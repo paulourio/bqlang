@@ -1,6 +1,7 @@
 package analysis_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -28,9 +29,11 @@ func newLintTestEngine(t *testing.T, customOpts func(*bqconfig.LSPOptions)) *ana
 	t.Cleanup(func() { _ = store.Close() })
 
 	// 1. Optional-partitioned table (time partitioning, requirePartitionFilter = false).
+	orderBytes := catalog.FlexInt64(10 << 30)
 	store.PutTable(&catalog.TableMeta{
-		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "orders"},
-		Type: catalog.TableTypeTable,
+		Ref:      catalog.TableRef{Project: "proj", Dataset: "ds", Table: "orders"},
+		Type:     catalog.TableTypeTable,
+		NumBytes: &orderBytes,
 		TimePartitioning: &catalog.TimePartitioning{
 			Type:  "DAY",
 			Field: "order_ts",
@@ -150,45 +153,84 @@ func TestMissingPartitionFilterLintRules(t *testing.T) {
 		assert.Empty(t, diagsOK)
 	})
 
-	t.Run("satisfied via WHERE, JOIN ON, CTE, BETWEEN, OR, and Pipe syntax", func(t *testing.T) {
+	t.Run("satisfied via WHERE, JOIN ON, CTE, BETWEEN, OR, BigQuery temporal wrappers, and Pipe syntax", func(t *testing.T) {
 		t.Parallel()
 		validQueries := []string{
 			"SELECT order_id FROM orders WHERE order_ts >= TIMESTAMP '2026-03-01 00:00:00 UTC'",
 			"SELECT order_id FROM orders WHERE order_ts BETWEEN TIMESTAMP '2026-03-01' AND TIMESTAMP '2026-03-02'",
 			"SELECT order_id FROM orders WHERE order_ts = TIMESTAMP '2026-03-01' OR order_ts = TIMESTAMP '2026-03-02'",
+			"SELECT DATE(order_ts) AS day, COUNT(*) AS n FROM orders WHERE DATE(order_ts) BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) AND status = 'PAID' GROUP BY day ORDER BY day",
+			"SELECT order_id FROM orders WHERE DATE(order_ts) = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE DATE(order_ts, 'America/Sao_Paulo') = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE CAST(order_ts AS DATE) BETWEEN DATE '2026-03-01' AND DATE '2026-03-07'",
+			"SELECT order_id FROM orders WHERE CAST(order_ts AS DATETIME) >= DATETIME '2026-03-01 00:00:00'",
+			"SELECT order_id FROM orders WHERE EXTRACT(DATE FROM order_ts) = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE EXTRACT(DATE FROM order_ts AT TIME ZONE 'America/Sao_Paulo') = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE TIMESTAMP_TRUNC(order_ts, DAY) = TIMESTAMP '2026-03-01 00:00:00 UTC'",
+			"SELECT order_id FROM orders WHERE DATE_TRUNC(DATE(order_ts), MONTH) = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE TIMESTAMP_ADD(order_ts, INTERVAL 1 HOUR) >= TIMESTAMP '2026-03-01 00:00:00 UTC'",
+			"SELECT order_id FROM orders WHERE TIMESTAMP_SUB(order_ts, INTERVAL 1 HOUR) >= TIMESTAMP '2026-03-01 00:00:00 UTC'",
+			"SELECT kind FROM telemetry WHERE TIMESTAMP(event_dt) >= TIMESTAMP '2026-03-01 00:00:00 UTC' AND ctx.org_id = 42",
+			"SELECT kind FROM telemetry WHERE DATETIME(event_dt) >= DATETIME '2026-03-01 00:00:00' AND ctx.org_id = 42",
 			"SELECT o.order_id FROM orgs g JOIN orders o ON o.order_ts >= g.created_ts",
 			"WITH c AS (SELECT order_id, order_ts FROM orders) SELECT order_id FROM c WHERE order_ts >= TIMESTAMP '2026-03-01'",
+			"WITH d AS (SELECT order_id, DATE(order_ts) AS day FROM orders) SELECT order_id FROM d WHERE day = DATE '2026-03-01'",
+			"SELECT DATE(order_ts) AS day, COUNT(*) FROM orders GROUP BY day HAVING day = DATE '2026-03-01'",
 			"FROM orders |> WHERE order_ts >= TIMESTAMP '2026-03-01' |> SELECT order_id",
+			"FROM orders |> EXTEND DATE(order_ts) AS day |> WHERE day = DATE '2026-03-01' |> SELECT order_id",
 			"DELETE FROM orders WHERE order_ts < TIMESTAMP '2025-01-01'",
 		}
 
 		for i, q := range validQueries {
-			uri := "file:///p_valid_" + string(rune('a'+i)) + ".sql"
+			uri := fmt.Sprintf("file:///p_valid_%d.sql", i)
 			eng.OpenDocument(uri, q, 1, nil)
 			diags, err := eng.Diagnostics(ctx, uri)
 			require.NoError(t, err, q)
 			assert.Empty(t, diags, "expected no lint warnings for %q", q)
 		}
+
+		// Offline cost summary also marks DATE(order_ts) BETWEEN ... as PartitionFiltered.
+		costURI := "file:///p_cost_date_between.sql"
+		eng.OpenDocument(
+			costURI,
+			"SELECT DATE(order_ts) AS day, COUNT(*) FROM orders WHERE DATE(order_ts) BETWEEN DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) GROUP BY day",
+			1,
+			nil,
+		)
+		costSum, err := eng.DocumentCost(ctx, costURI)
+		require.NoError(t, err)
+		require.Len(t, costSum.Statements, 1)
+		assert.True(t, costSum.Statements[0].PartitionFiltered)
 	})
 
-	t.Run("non-sargable function wrapper, cast, unpruned OR, and intra-table comparison", func(t *testing.T) {
+	t.Run("non-prunable expressions, unpruned OR, and intra-table comparison", func(t *testing.T) {
 		t.Parallel()
-		nonSargable := []string{
-			"SELECT order_id FROM orders WHERE DATE(order_ts) = DATE '2026-03-01'",
+		nonPrunable := []string{
+			"SELECT order_id FROM orders WHERE DATETIME(order_ts) >= DATETIME '2026-03-01 00:00:00'",
+			"SELECT order_id FROM orders WHERE EXTRACT(DATETIME FROM order_ts) >= DATETIME '2026-03-01 00:00:00'",
+			"SELECT order_id FROM orders WHERE UNIX_SECONDS(order_ts) >= 1700000000",
+			"SELECT order_id FROM orders WHERE COALESCE(order_ts, TIMESTAMP '2026-01-01') >= TIMESTAMP '2026-03-01'",
+			"SELECT order_id FROM orders WHERE SAFE.DATE(order_ts) = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE SAFE_CAST(order_ts AS DATE) = DATE '2026-03-01'",
+			"SELECT order_id FROM orders WHERE EXTRACT(HOUR FROM order_ts) = 12",
 			"SELECT order_id FROM orders WHERE EXTRACT(YEAR FROM order_ts) = 2026",
 			"SELECT order_id FROM orders WHERE CAST(order_ts AS STRING) LIKE '2026%'",
+			"SELECT order_id FROM orders WHERE TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), order_ts, DAY) <= 7",
+			"SELECT order_id FROM orders WHERE order_ts + INTERVAL 1 HOUR >= TIMESTAMP '2026-03-01'",
+			"SELECT order_id FROM orders WHERE TIMESTAMP_ADD(order_ts, INTERVAL order_id HOUR) >= TIMESTAMP '2026-03-01'",
+			"SELECT order_id FROM orders WHERE DATE(order_ts) = DATE '2026-03-01' OR status = 'OPEN'",
 			"SELECT order_id FROM orders WHERE order_ts >= TIMESTAMP '2026-03-01' OR status = 'OPEN'",
 			"SELECT order_id FROM orders WHERE order_ts >= ship_ts",
 		}
 
-		for i, q := range nonSargable {
-			uri := "file:///p_nonsarg_" + string(rune('a'+i)) + ".sql"
+		for i, q := range nonPrunable {
+			uri := fmt.Sprintf("file:///p_nonprune_%d.sql", i)
 			eng.OpenDocument(uri, q, 1, nil)
 			diags, err := eng.Diagnostics(ctx, uri)
 			require.NoError(t, err, q)
-			require.Len(t, diags, 1, "expected non-sargable warning for %q", q)
+			require.Len(t, diags, 1, "expected non-prunable warning for %q", q)
 			assert.Equal(t, analysis.DiagCodeMissingPartitionFilter, diags[0].Code)
-			assert.Contains(t, strings.ToLower(diags[0].Message), "not sargable", q)
+			assert.Contains(t, strings.ToLower(diags[0].Message), "cannot prune partitions", q)
 		}
 	})
 }
@@ -221,14 +263,14 @@ func TestClusteringFilterLintRules(t *testing.T) {
 		assert.Contains(t, diags[0].Message, "without leading cluster column tenant_id")
 	})
 
-	t.Run("non-sargable wrapper on leading cluster column", func(t *testing.T) {
+	t.Run("non-prunable wrapper on leading cluster column", func(t *testing.T) {
 		t.Parallel()
 		eng.OpenDocument("file:///c_nonsarg.sql", "SELECT plan FROM accounts WHERE LOWER(tenant_id) = 'acme'", 1, nil)
 		diags, err := eng.Diagnostics(ctx, "file:///c_nonsarg.sql")
 		require.NoError(t, err)
 		require.Len(t, diags, 1)
 		assert.Equal(t, analysis.DiagCodeClusteringFilter, diags[0].Code)
-		assert.Contains(t, strings.ToLower(diags[0].Message), "not sargable")
+		assert.Contains(t, strings.ToLower(diags[0].Message), "cannot prune storage blocks")
 	})
 
 	t.Run("satisfied via WHERE, JOIN ON, JOIN USING, IN, LIKE, STARTS_WITH, nested STRUCT, DML, and Pipe", func(t *testing.T) {

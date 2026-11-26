@@ -269,9 +269,10 @@ type analyzedScanInfo struct {
 }
 
 type scanColOrigin struct {
-	scanID  int
-	meta    *catalog.TableMeta
-	colPath string
+	scanID        int
+	meta          *catalog.TableMeta
+	colPath       string
+	partitionOnly bool
 }
 
 type sargableTarget struct {
@@ -340,9 +341,8 @@ func evaluatePartitionLint(sc analyzedScanInfo, st *scanFilterState) (ScanLintIs
 		msg := fmt.Sprintf("table %s requires a filter on partition column %s", tblName, field)
 		if st.partReferenced {
 			msg = fmt.Sprintf(
-				"table %s requires a sargable filter on partition column %s; avoid wrapping %s in functions, casts, or unpruned OR branches",
+				"table %s requires a prunable filter on partition column %s; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
 				tblName,
-				field,
 				field,
 			)
 		}
@@ -362,10 +362,9 @@ func evaluatePartitionLint(sc analyzedScanInfo, st *scanFilterState) (ScanLintIs
 	)
 	if st.partReferenced {
 		msg = fmt.Sprintf(
-			"filter on partition column %s of table %s is not sargable; avoid wrapping %s in functions, casts, or unpruned OR branches",
+			"filter on partition column %s of table %s cannot prune partitions; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
 			field,
 			tblName,
-			field,
 		)
 	}
 
@@ -395,7 +394,7 @@ func evaluateClusteringLint(sc analyzedScanInfo, st *scanFilterState) (ScanLintI
 			Code:      DiagCodeClusteringFilter,
 			LocalSpan: sc.localSpan,
 			Message: fmt.Sprintf(
-				"filter on leading cluster column %s of table %s is not sargable; avoid wrapping %s in functions, casts, or unpruned OR branches",
+				"filter on leading cluster column %s of table %s cannot prune storage blocks; avoid wrapping %s in functions, casts, or unpruned OR branches",
 				lead,
 				tblName,
 				lead,
@@ -700,7 +699,7 @@ func propagateScanComputedCols(cols []*googlesql.ResolvedComputedColumn, colOrig
 			continue
 		}
 
-		origins := extractDirectScanOrigins(expr, colOrigins)
+		origins := extractPrunableScanOrigins(expr, colOrigins)
 		if len(origins) > 0 {
 			dstID, _ := dst.ColumnId()
 			if mergeScanColOrigins(colOrigins, dstID, origins) {
@@ -741,6 +740,140 @@ func mergeScanColOrigins(colOrigins map[int32][]scanColOrigin, dstID int32, add 
 	return changed
 }
 
+func extractPrunableScanOrigins(
+	expr googlesql.ResolvedExprNode,
+	colOrigins map[int32][]scanColOrigin,
+) []scanColOrigin {
+	cur := unwrapLosslessCast(expr)
+	if isNilNode(cur) {
+		return nil
+	}
+
+	if inner, ok := unwrapPartitionTemporalCast(cur); ok {
+		return markOriginsPartitionOnly(extractPrunableScanOrigins(inner, colOrigins), nil)
+	}
+
+	if inner, blockedScans, ok := unwrapPartitionTemporalCall(cur, colOrigins); ok {
+		return markOriginsPartitionOnly(extractPrunableScanOrigins(inner, colOrigins), blockedScans)
+	}
+
+	return extractDirectScanOrigins(cur, colOrigins)
+}
+
+func unwrapPartitionTemporalCast(expr googlesql.ResolvedExprNode) (googlesql.ResolvedExprNode, bool) {
+	castNode, ok := expr.(*googlesql.ResolvedCast)
+	if !ok || isNilNode(castNode) {
+		return nil, false
+	}
+
+	if safe, err := castNode.ReturnNullOnError(); err != nil || safe {
+		return nil, false
+	}
+
+	if fmtExpr, _ := castNode.Format(); !isNilNode(fmtExpr) {
+		return nil, false
+	}
+
+	inner, err := castNode.Expr()
+	if err != nil || isNilNode(inner) {
+		return nil, false
+	}
+
+	if !isTemporalExpr(inner) || !isTemporalExpr(castNode) {
+		return nil, false
+	}
+
+	return inner, true
+}
+
+func unwrapPartitionTemporalCall(
+	expr googlesql.ResolvedExprNode,
+	colOrigins map[int32][]scanColOrigin,
+) (googlesql.ResolvedExprNode, map[int]bool, bool) {
+	fc, ok := expr.(*googlesql.ResolvedFunctionCall)
+	if !ok || isNilNode(fc) {
+		return nil, nil, false
+	}
+
+	if mode, err := fc.ErrorMode(); err == nil &&
+		mode == googlesql.ResolvedFunctionCallBaseEnums_ErrorModeSafeErrorMode {
+		return nil, nil, false
+	}
+
+	args, _ := fc.ArgumentList()
+	if len(args) == 0 || !isTemporalExpr(args[0]) {
+		return nil, nil, false
+	}
+
+	if !isPartitionPrunableTemporalFunc(resolvedFunctionKey(fc), args) {
+		return nil, nil, false
+	}
+
+	return args[0], referencedScanSetForSlice(args[1:], colOrigins), true
+}
+
+func isPartitionPrunableTemporalFunc(fnKey string, args []googlesql.ResolvedExprNode) bool {
+	switch fnKey {
+	case "date", "$extract_date", "timestamp":
+		return len(args) >= 1 && len(args) <= 2
+	case "datetime":
+		return len(args) == 1 && exprBaseTypeName(args[0]) == "DATE"
+	case "timestamp_trunc", "date_trunc", "datetime_trunc":
+		return len(args) >= 2 && len(args) <= 3
+	case "timestamp_add", "timestamp_sub", "date_add", "date_sub", "datetime_add", "datetime_sub":
+		return len(args) == 3
+	default:
+		return false
+	}
+}
+
+func exprBaseTypeName(expr googlesql.ResolvedExprNode) string {
+	if isNilNode(expr) {
+		return ""
+	}
+
+	t, err := expr.Type()
+	if err != nil || isNilNode(t) {
+		return ""
+	}
+
+	name := strings.ToUpper(strings.TrimSpace(formatGoogleSQLType(t)))
+	if idx := strings.IndexByte(name, '('); idx > 0 {
+		name = strings.TrimSpace(name[:idx])
+	}
+
+	return name
+}
+
+func isTemporalExpr(expr googlesql.ResolvedExprNode) bool {
+	switch exprBaseTypeName(expr) {
+	case "DATE", "DATETIME", "TIMESTAMP":
+		return true
+	default:
+		return false
+	}
+}
+
+func markOriginsPartitionOnly(origins []scanColOrigin, blockedScans map[int]bool) []scanColOrigin {
+	if len(origins) == 0 {
+		return nil
+	}
+
+	out := make([]scanColOrigin, 0, len(origins))
+	for _, orig := range origins {
+		if blockedScans[orig.scanID] {
+			continue
+		}
+
+		orig.partitionOnly = true
+		if !slices.Contains(out, orig) {
+			out = append(out, orig)
+		}
+	}
+
+	return out
+}
+
 func extractDirectScanOrigins(
 	expr googlesql.ResolvedExprNode,
 	colOrigins map[int32][]scanColOrigin,
@@ -776,17 +909,21 @@ func extractDirectScanOrigins(
 
 	colID, _ := rc.ColumnId()
 	baseOrigins := colOrigins[colID]
-	if len(baseOrigins) == 0 {
-		return nil
-	}
-
-	if len(fieldIdxs) == 0 {
+	if len(baseOrigins) == 0 || len(fieldIdxs) == 0 {
 		return baseOrigins
 	}
 
+	return extendOriginsWithFields(baseOrigins, fieldIdxs)
+}
+
+func extendOriginsWithFields(baseOrigins []scanColOrigin, fieldIdxs []int32) []scanColOrigin {
 	slices.Reverse(fieldIdxs)
 	var extended []scanColOrigin
 	for _, base := range baseOrigins {
+		if base.partitionOnly {
+			continue
+		}
+
 		if subPath := extendScanColPath(base, fieldIdxs); subPath != "" {
 			extended = append(extended, scanColOrigin{
 				scanID:  base.scanID,
@@ -1013,14 +1150,14 @@ func evalSargableTargets(
 	case *googlesql.ResolvedSubqueryExpr:
 		inExpr, _ := node.InExpr()
 		if !isNilNode(inExpr) {
-			return targetsFromDirectExpr(inExpr, colOrigins)
+			return targetsFromPrunableExpr(inExpr, colOrigins)
 		}
 
 		return nil
 	case *googlesql.ResolvedFunctionCall:
 		return evalFunctionSargableTargets(node, negated, colOrigins)
 	case *googlesql.ResolvedColumnRef, *googlesql.ResolvedGetStructField:
-		return targetsFromDirectExpr(node, colOrigins)
+		return targetsFromPrunableExpr(node, colOrigins)
 	default:
 		return nil
 	}
@@ -1059,11 +1196,14 @@ func evalFunctionSargableTargets(
 	case "$between":
 		return evalBetweenTargets(args, colOrigins)
 	case "$is_null", "$is_true", "$is_false", "range_contains", "range_overlaps":
-		return collectArgsDirectTargets(args, colOrigins)
+		return collectArgsPrunableTargets(args, colOrigins)
 	case "$in", "$in_array", "$like", "$like_any", "$like_all",
 		"$like_any_array", "$like_all_array", "starts_with":
 		if len(args) > 0 {
-			return targetsFromDirectExpr(args[0], colOrigins)
+			out := make(map[sargableTarget]struct{})
+			addFilteredSideTargets(out, args[0], referencedScanSetForSlice(args[1:], colOrigins), colOrigins)
+
+			return out
 		}
 
 		return nil
@@ -1095,7 +1235,7 @@ func evalBinaryComparisonTargets(
 	colOrigins map[int32][]scanColOrigin,
 ) map[sargableTarget]struct{} {
 	if len(args) != 2 {
-		return collectArgsDirectTargets(args, colOrigins)
+		return collectArgsPrunableTargets(args, colOrigins)
 	}
 
 	lhsScans := referencedScanSet(args[0], colOrigins)
@@ -1113,14 +1253,11 @@ func evalBetweenTargets(
 	colOrigins map[int32][]scanColOrigin,
 ) map[sargableTarget]struct{} {
 	if len(args) != 3 {
-		return collectArgsDirectTargets(args, colOrigins)
+		return collectArgsPrunableTargets(args, colOrigins)
 	}
 
 	valScans := referencedScanSet(args[0], colOrigins)
-	boundScans := referencedScanSet(args[1], colOrigins)
-	for id := range referencedScanSet(args[2], colOrigins) {
-		boundScans[id] = true
-	}
+	boundScans := referencedScanSetForSlice(args[1:], colOrigins)
 
 	out := make(map[sargableTarget]struct{})
 	addFilteredSideTargets(out, args[0], boundScans, colOrigins)
@@ -1136,13 +1273,27 @@ func addFilteredSideTargets(
 	otherSideScans map[int]bool,
 	colOrigins map[int32][]scanColOrigin,
 ) {
-	for tgt := range targetsFromDirectExpr(side, colOrigins) {
+	for tgt := range targetsFromPrunableExpr(side, colOrigins) {
 		// Reject intra-scan column comparisons (e.g. t.event_date = t.other_date),
 		// while preserving cross-scan join predicates (t1.id = t2.id).
 		if !otherSideScans[tgt.scanID] {
 			dst[tgt] = struct{}{}
 		}
 	}
+}
+
+func referencedScanSetForSlice(
+	exprs []googlesql.ResolvedExprNode,
+	colOrigins map[int32][]scanColOrigin,
+) map[int]bool {
+	scans := make(map[int]bool)
+	for _, expr := range exprs {
+		for id := range referencedScanSet(expr, colOrigins) {
+			scans[id] = true
+		}
+	}
+
+	return scans
 }
 
 func referencedScanSet(expr googlesql.ResolvedExprNode, colOrigins map[int32][]scanColOrigin) map[int]bool {
@@ -1173,13 +1324,13 @@ func referencedScanSet(expr googlesql.ResolvedExprNode, colOrigins map[int32][]s
 	return scans
 }
 
-func collectArgsDirectTargets(
+func collectArgsPrunableTargets(
 	args []googlesql.ResolvedExprNode,
 	colOrigins map[int32][]scanColOrigin,
 ) map[sargableTarget]struct{} {
 	var out map[sargableTarget]struct{}
 	for _, arg := range args {
-		for tgt := range targetsFromDirectExpr(arg, colOrigins) {
+		for tgt := range targetsFromPrunableExpr(arg, colOrigins) {
 			if out == nil {
 				out = make(map[sargableTarget]struct{})
 			}
@@ -1190,37 +1341,37 @@ func collectArgsDirectTargets(
 	return out
 }
 
-func targetsFromDirectExpr(
+func targetsFromPrunableExpr(
 	expr googlesql.ResolvedExprNode,
 	colOrigins map[int32][]scanColOrigin,
 ) map[sargableTarget]struct{} {
-	origins := extractDirectScanOrigins(expr, colOrigins)
+	origins := extractPrunableScanOrigins(expr, colOrigins)
 	if len(origins) == 0 {
 		return nil
 	}
 
-	var out map[sargableTarget]struct{}
+	out := make(map[sargableTarget]struct{})
 	for _, orig := range origins {
-		if orig.meta == nil {
-			continue
-		}
-
-		if orig.meta.IsPartitionColumn(orig.colPath) {
-			if out == nil {
-				out = make(map[sargableTarget]struct{})
-			}
-			out[sargableTarget{scanID: orig.scanID, isPartition: true}] = struct{}{}
-		}
-
-		if rank, ok := orig.meta.ClusterRank(orig.colPath); ok {
-			if out == nil {
-				out = make(map[sargableTarget]struct{})
-			}
-			out[sargableTarget{scanID: orig.scanID, clusterRank: rank}] = struct{}{}
-		}
+		addOriginTargets(out, orig)
 	}
 
 	return out
+}
+
+func addOriginTargets(out map[sargableTarget]struct{}, orig scanColOrigin) {
+	if orig.meta == nil {
+		return
+	}
+
+	if orig.meta.IsPartitionColumn(orig.colPath) {
+		out[sargableTarget{scanID: orig.scanID, isPartition: true}] = struct{}{}
+	}
+
+	if !orig.partitionOnly {
+		if rank, ok := orig.meta.ClusterRank(orig.colPath); ok {
+			out[sargableTarget{scanID: orig.scanID, clusterRank: rank}] = struct{}{}
+		}
+	}
 }
 
 func unionArgTargets(
