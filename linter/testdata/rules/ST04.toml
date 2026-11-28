@@ -1,0 +1,83 @@
+rule = "ST04"
+
+[[cases]]
+description = "Searched CASE nested in ELSE triggers ST04"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT CASE
+         WHEN user_id = 1 THEN 'one'
+         ELSE CASE
+                WHEN user_id = 2 THEN 'two'
+                ELSE 'many'
+              END
+       END AS label
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved simple CASE nested in ELSE with the same operand triggers ST04"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT CASE user_id WHEN 1 THEN 'one' ELSE CASE user_id WHEN 2 THEN 'two' END END AS label
+  FROM users;
+"""
+
+[[cases]]
+description = "Different operands, mixed CASE forms, nesting outside ELSE, and STRUCT operands that differ are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT CASE user_id WHEN 1 THEN 'one' ELSE CASE country WHEN 'x' THEN 'two' END END AS a,
+       CASE WHEN user_id = 1 THEN 'one' ELSE CASE user_id WHEN 2 THEN 'two' END END AS b,
+       CASE WHEN user_id = 1 THEN CASE WHEN country = 'x' THEN 'a' ELSE 'b' END ELSE 'c' END AS c,
+       CASE WHEN user_id = 1 THEN 'one' ELSE UPPER(CASE WHEN user_id = 2 THEN 'two' END) END AS d
+  FROM users;
+
+SELECT CASE p.address.city WHEN 'a' THEN 1 ELSE CASE p.address.zip WHEN 'b' THEN 2 END END AS e
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Jinja template nested ELSE CASE triggers ST04"
+kind = "jinja"
+filename = "nested_case.sql.j2"
+expect_count = 1
+input = """
+SELECT CASE WHEN user_id = 1 THEN 'one' ELSE CASE WHEN user_id = 2 THEN 'two' END END AS label
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND nested ELSE CASE triggers ST04"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> EXTEND CASE WHEN user_id = 1 THEN 'one' ELSE CASE WHEN user_id = 2 THEN 'two' END END AS label;
+"""
+
+[[cases]]
+description = "Safe fix flattens parenthesized nested CASE and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT CASE WHEN user_id = 1 THEN 'one' WHEN user_id = 2 THEN 'two' ELSE 'many' END AS label
+  FROM users;
+"""
+input = """
+SELECT CASE WHEN user_id = 1 THEN 'one' ELSE (CASE WHEN user_id = 2 THEN 'two' ELSE 'many' END) END AS label
+  FROM users;
+"""
+
+[[cases]]
+description = "Comment between ELSE and nested CASE downgrades the fix to Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+SELECT CASE WHEN user_id = 1 THEN 'one' ELSE /* fallback */ CASE WHEN user_id = 2 THEN 'two' END END AS label
+  FROM users;
+"""

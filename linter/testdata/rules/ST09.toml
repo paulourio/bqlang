@@ -1,0 +1,132 @@
+rule = "ST09"
+
+[[cases]]
+description = "Opt-in ST09 flags ON operands listing the later table first"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+input = """
+SELECT u.user_id, i.price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON i.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Resolved three-way join flags each reversed comparison including range operators"
+kind = "positive"
+resolve = true
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.user_id
+       INNER JOIN
+       orders AS o
+       ON o.user_id = i.user_id
+      AND o.order_id > u.user_id;
+"""
+
+[[cases]]
+description = "Ordered operands, function-wrapped operands, STRUCT fields, and USING joins are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       m3b_profiles AS p
+       ON u.user_id = p.user_id
+      AND LOWER(p.address.city) = u.country
+      AND u.country = p.address.city
+       INNER JOIN
+       items AS i
+       USING (user_id);
+"""
+
+[[cases]]
+description = "preferred_first_table_in_join_clause = later accepts later-table-first operands"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+
+[lint.rules.st09]
+preferred_first_table_in_join_clause = "later"
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON i.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Jinja template reversed ON operands trigger ST09"
+kind = "jinja"
+filename = "join_order.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u
+       INNER JOIN
+       {{ ref('items') }} AS i
+       ON i.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Pipe JOIN reversed ON operands trigger ST09"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+input = """
+FROM users AS u
+|> JOIN items AS i ON i.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Safe fix swaps operands, mirrors range operators, and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+expected_fixed = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+      AND u.created_dt <= o.order_dt;
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON o.user_id = u.user_id
+      AND o.order_dt >= u.created_dt;
+"""

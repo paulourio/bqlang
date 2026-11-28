@@ -1,0 +1,112 @@
+rule = "ST02"
+
+[[cases]]
+description = "CASE returning TRUE/FALSE literals triggers ST02"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 0
+input = """
+SELECT CASE WHEN user_id > 10 THEN TRUE ELSE FALSE END AS is_big
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved IS NULL / IS NOT NULL checks returning the tested column trigger ST02"
+kind = "positive"
+resolve = true
+expect_count = 3
+input = """
+SELECT CASE WHEN country IS NULL THEN 'n/a' ELSE country END AS c1,
+       CASE WHEN country IS NOT NULL THEN country ELSE 'n/a' END AS c2,
+       CASE WHEN country IS NOT NULL THEN country END AS c3
+  FROM users;
+"""
+
+[[cases]]
+description = "Non-collapsible CASE shapes, STRUCT field mismatches, and value CASE are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT CASE WHEN country IS NULL THEN 'n/a' END AS c1,
+       CASE WHEN country IS NULL THEN 'n/a' ELSE UPPER(country) END AS c2,
+       CASE WHEN user_id > 0 THEN 1 ELSE 0 END AS c3,
+       CASE user_id WHEN 1 THEN TRUE ELSE FALSE END AS c4,
+       CASE WHEN user_id > 0 THEN TRUE ELSE NULL END AS c5,
+       CASE WHEN user_id > 0 THEN TRUE WHEN user_id < 0 THEN FALSE ELSE FALSE END AS c6
+  FROM users;
+
+SELECT CASE WHEN p.address.city IS NULL THEN 'n/a' ELSE p.address.zip END AS c7
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Jinja template null-check CASE triggers ST02"
+kind = "jinja"
+filename = "case_null.sql.j2"
+expect_count = 1
+input = """
+SELECT CASE WHEN country IS NULL THEN '{{ var("fallback") }}' ELSE country END AS c
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe SELECT boolean CASE triggers ST02"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT CASE WHEN user_id > 10 THEN FALSE ELSE TRUE END AS is_small;
+"""
+
+[[cases]]
+description = "Safe fix rewrites to COALESCE, parenthesizes NOT in operator context, and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT COALESCE(country, 'n/a') AS c,
+       COALESCE(user_id > 10, FALSE) AS b,
+       (NOT COALESCE(user_id > 10, FALSE)) = TRUE AS nb,
+       country || '!' AS e
+  FROM users;
+"""
+input = """
+SELECT CASE WHEN country IS NULL THEN 'n/a' ELSE country END AS c,
+       CASE WHEN user_id > 10 THEN TRUE ELSE FALSE END AS b,
+       CASE WHEN user_id > 10 THEN FALSE ELSE TRUE END = TRUE AS nb,
+       CASE WHEN country IS NULL THEN NULL ELSE country END || '!' AS e
+  FROM users;
+"""
+
+[[cases]]
+description = "Lowercase keyword style renders the inserted COALESCE and FALSE in lowercase"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+default_style = "lower"
+
+[[styles]]
+name = "lower"
+
+[styles.options]
+keyword_style = "LOWER_CASE"
+builtin_function_name_style = "LOWER_CASE"
+bool_style = "LOWER_CASE"
+"""
+expected_fixed = """
+select coalesce(user_id > 10, false) as b
+  from users;
+"""
+input = """
+select case when user_id > 10 then true else false end as b
+  from users;
+"""
+
+[[cases]]
+description = "Volatile RAND() tested expression keeps the rewrite Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+SELECT CASE WHEN RAND() IS NULL THEN 0.5 ELSE RAND() END AS r
+  FROM users;
+"""
