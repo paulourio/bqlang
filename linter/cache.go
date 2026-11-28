@@ -44,6 +44,10 @@ const (
 	defaultMaxStmtsPerShard  = 4096
 	statTouchThrottleNs      = int64(time.Minute)
 	evictBatchSize           = 64
+	// evictLowWaterPercent is the share of cache_max_mb that eviction
+	// shrinks the cache to once it exceeds the cap.
+	evictLowWaterPercent        = 85
+	sqliteAutoVacuumIncremental = 2
 )
 
 var (
@@ -916,28 +920,27 @@ func (c *LintCache) execPendingTouchesLocked(ctx context.Context, touches map[li
 	return nil
 }
 
+// enforceSizeLimitLocked evicts least recently used entries once the pages
+// in use exceed maxBytes, down to evictLowWaterPercent of it, so the next
+// flushes have headroom instead of evicting again. Free pages do not count:
+// Flush returns them to the filesystem with incremental_vacuum.
 func (c *LintCache) enforceSizeLimitLocked(ctx context.Context) (bool, error) {
-	dbBytes, err := querySQLiteDBBytes(ctx, c.db)
-	if err != nil || dbBytes <= c.maxBytes {
+	used, err := querySQLiteUsedBytes(ctx, c.db)
+	if err != nil || used <= c.maxBytes {
 		return false, err
 	}
 
-	targetFreed := dbBytes - (c.maxBytes * 85 / 100)
-	var freed int64
+	lowWater := c.maxBytes * evictLowWaterPercent / 100
 	evicted := false
 
-	for freed < targetFreed {
+	for {
 		batch, err := selectOldestLintCacheEntries(ctx, c.db, evictBatchSize)
-		if err != nil {
+		if err != nil || len(batch) == 0 {
 			return evicted, err
 		}
 
-		if len(batch) == 0 {
-			break
-		}
-
 		for _, victim := range batch {
-			if _, err := c.db.ExecContext(
+			if _, err = c.db.ExecContext(
 				ctx,
 				"DELETE FROM lint_file_cache WHERE path_key = ? AND config_hash = ?",
 				victim.pathKey,
@@ -946,37 +949,43 @@ func (c *LintCache) enforceSizeLimitLocked(ctx context.Context) (bool, error) {
 				return evicted, fmt.Errorf("evict lint cache entry: %w", err)
 			}
 
-			freed += victim.payloadLen + 128
 			evicted = true
+
+			if used, err = querySQLiteUsedBytes(ctx, c.db); err != nil || used <= lowWater {
+				return evicted, err
+			}
 		}
 	}
-
-	return evicted, nil
 }
 
 type lruVictim struct {
 	pathKey    string
 	configHash []byte
-	payloadLen int64
 }
 
-func querySQLiteDBBytes(ctx context.Context, db *sql.DB) (int64, error) {
-	var pageCount, pageSize int64
+// querySQLiteUsedBytes returns the bytes of the database pages holding data,
+// excluding pages on the freelist.
+func querySQLiteUsedBytes(ctx context.Context, db *sql.DB) (int64, error) {
+	var pageCount, freePages, pageSize int64
 	if err := db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
 		return 0, fmt.Errorf("query page_count: %w", err)
+	}
+
+	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freePages); err != nil {
+		return 0, fmt.Errorf("query freelist_count: %w", err)
 	}
 
 	if err := db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
 		return 0, fmt.Errorf("query page_size: %w", err)
 	}
 
-	return pageCount * pageSize, nil
+	return (pageCount - freePages) * pageSize, nil
 }
 
 func selectOldestLintCacheEntries(ctx context.Context, db *sql.DB, limit int) ([]lruVictim, error) {
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT path_key, config_hash, length(payload)
+		`SELECT path_key, config_hash
 		   FROM lint_file_cache
 		  ORDER BY last_access_ns ASC, path_key ASC
 		  LIMIT ?`,
@@ -990,7 +999,7 @@ func selectOldestLintCacheEntries(ctx context.Context, db *sql.DB, limit int) ([
 	var out []lruVictim
 	for rows.Next() {
 		var v lruVictim
-		if scanErr := rows.Scan(&v.pathKey, &v.configHash, &v.payloadLen); scanErr != nil {
+		if scanErr := rows.Scan(&v.pathKey, &v.configHash); scanErr != nil {
 			return nil, fmt.Errorf("scan oldest lint cache entry: %w", scanErr)
 		}
 
@@ -1053,14 +1062,8 @@ func (c *LintCache) openAndInitSQLite(dbPath string, create bool) (*sql.DB, erro
 		}
 	}
 
-	createdEmpty := false
-	if info, statErr := os.Stat(dbPath); statErr == nil && info.Size() == 0 {
-		createdEmpty = true
-	}
-
 	if create {
 		if f, openErr := os.OpenFile(filepath.Clean(dbPath), os.O_CREATE|os.O_EXCL|os.O_WRONLY, lintCacheFilePerm); openErr == nil {
-			createdEmpty = true
 			_ = f.Close()
 		}
 	}
@@ -1077,14 +1080,6 @@ func (c *LintCache) openAndInitSQLite(dbPath string, create bool) (*sql.DB, erro
 	ctx, cancel := context.WithTimeout(context.Background(), lintCacheOpTimeout)
 	defer cancel()
 
-	if createdEmpty {
-		if _, err = db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
-			_ = db.Close()
-
-			return nil, fmt.Errorf("enable auto_vacuum on lint cache: %w", err)
-		}
-	}
-
 	if _, err = db.ExecContext(ctx, lintCacheSchemaSQL); err != nil {
 		_ = db.Close()
 
@@ -1097,7 +1092,23 @@ func (c *LintCache) openAndInitSQLite(dbPath string, create bool) (*sql.DB, erro
 		return nil, fmt.Errorf("probe lint cache schema: %w", err)
 	}
 
+	migrateAutoVacuum(ctx, db)
+
 	return db, nil
+}
+
+// migrateAutoVacuum rebuilds a lint cache created without incremental
+// auto_vacuum, which the DSN can only set before page 1 exists. Without it
+// evicted pages stay in the file for good. A failed VACUUM (for example
+// while another process holds the database) leaves the cache usable and is
+// retried on the next open.
+func migrateAutoVacuum(ctx context.Context, db *sql.DB) {
+	var mode int
+	if err := db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil || mode == sqliteAutoVacuumIncremental {
+		return
+	}
+
+	_, _ = db.ExecContext(ctx, "VACUUM")
 }
 
 func (c *LintCache) resetDBLocked() {
@@ -1130,6 +1141,7 @@ func lintCacheDSN(dbPath string) string {
 
 	return "file://" + escaped +
 		"?_busy_timeout=5000" +
+		"&_auto_vacuum=INCREMENTAL" +
 		"&_journal_mode=WAL" +
 		"&_synchronous=NORMAL" +
 		"&_foreign_keys=OFF" +

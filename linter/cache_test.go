@@ -302,6 +302,139 @@ func TestLintCacheMaxMBLRUEviction(t *testing.T) {
 	assert.Less(t, count, 220, "LRU eviction should drop oldest rows when exceeding maxMB")
 }
 
+// incompressibleDiags returns one diagnostic whose message gzip cannot
+// shrink, so each cache entry occupies about size bytes.
+func incompressibleDiags(seed uint64, size int) []linter.Diagnostic {
+	state := seed*0x9e3779b97f4a7c15 + 1
+	buf := make([]byte, size)
+	for j := range buf {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		buf[j] = '!' + byte(state%90)
+	}
+
+	return []linter.Diagnostic{{Code: "CV04", Severity: bqconfig.SeverityWarning, Message: string(buf)}}
+}
+
+func lintCacheRows(t *testing.T, dbPath string) int {
+	t.Helper()
+
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	var count int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM lint_file_cache`).Scan(&count))
+
+	return count
+}
+
+func lintCacheFileBytes(t *testing.T, dbPath string) int64 {
+	t.Helper()
+
+	var total int64
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		if info, err := os.Stat(p); err == nil {
+			total += info.Size()
+		}
+	}
+
+	return total
+}
+
+func TestLintCacheMaxMBEvictsToLowWaterAndShrinksFile(t *testing.T) {
+	t.Parallel()
+
+	const capMB = 1
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	dbPath := filepath.Join(cacheDir, linter.LintCacheFilename)
+	c, err := linter.OpenLintCache(cacheDir, capMB)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+
+	cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
+	put := func(i int) {
+		path := fmt.Sprintf("/ws/f_%03d.sql", i)
+		require.NoError(t, c.Put(path, cfgHash, int64(i+1), 100, sha256.Sum256([]byte(path)), []byte{}, nil, incompressibleDiags(uint64(i), 8192)))
+	}
+
+	// Below the cap nothing is evicted.
+	for i := range 40 {
+		put(i)
+	}
+	require.NoError(t, c.Flush(t.Context()))
+	require.Equal(t, 40, lintCacheRows(t, dbPath))
+
+	// Far above the cap, eviction keeps the most recent entries that fit
+	// under the low-water mark and returns the freed pages to the
+	// filesystem.
+	for i := 40; i < 400; i++ {
+		put(i)
+	}
+	require.NoError(t, c.Flush(t.Context()))
+	kept := lintCacheRows(t, dbPath)
+	t.Logf("rows kept=%d file bytes=%d", kept, lintCacheFileBytes(t, dbPath))
+	assert.Greater(t, kept, 40, "eviction must stop at the low-water mark, not empty the cache")
+	assert.Less(t, kept, 400)
+	assert.LessOrEqual(t, lintCacheFileBytes(t, dbPath), int64(capMB<<20), "evicted pages must leave the file")
+
+	// The headroom below the cap absorbs the next flush without evicting.
+	put(400)
+	require.NoError(t, c.Flush(t.Context()))
+	assert.Equal(t, kept+1, lintCacheRows(t, dbPath))
+}
+
+func TestLintCacheEnablesIncrementalAutoVacuum(t *testing.T) {
+	t.Parallel()
+
+	autoVacuum := func(t *testing.T, dbPath string) int {
+		t.Helper()
+
+		db, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+
+		var mode int
+		require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA auto_vacuum`).Scan(&mode))
+
+		return mode
+	}
+	putOne := func(t *testing.T, cacheDir string) {
+		t.Helper()
+
+		c, err := linter.OpenLintCache(cacheDir, 1)
+		require.NoError(t, err)
+		cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
+		require.NoError(t, c.Put("/ws/q.sql", cfgHash, 1, 1, sha256.Sum256([]byte("q")), []byte{}, nil, nil))
+		require.NoError(t, c.Close())
+	}
+
+	t.Run("new database", func(t *testing.T) {
+		t.Parallel()
+
+		cacheDir := t.TempDir()
+		putOne(t, cacheDir)
+		assert.Equal(t, 2, autoVacuum(t, filepath.Join(cacheDir, linter.LintCacheFilename)), "auto_vacuum must be INCREMENTAL")
+	})
+
+	t.Run("database created without it", func(t *testing.T) {
+		t.Parallel()
+
+		cacheDir := t.TempDir()
+		dbPath := filepath.Join(cacheDir, linter.LintCacheFilename)
+		db, err := sql.Open("sqlite", dbPath)
+		require.NoError(t, err)
+		_, err = db.ExecContext(t.Context(), `PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER)`)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		require.Equal(t, 0, autoVacuum(t, dbPath))
+
+		putOne(t, cacheDir)
+		assert.Equal(t, 2, autoVacuum(t, dbPath), "opening the cache must migrate it to INCREMENTAL")
+	})
+}
+
 func TestStmtArenaCacheShardsAndConcurrentReuse(t *testing.T) {
 	t.Parallel()
 
