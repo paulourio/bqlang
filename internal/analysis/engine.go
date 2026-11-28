@@ -41,8 +41,14 @@ type Engine struct {
 	linter       *linter.Linter
 
 	catalogGen atomic.Uint64
-	costGen    atomic.Uint64
-	resultSeq  atomic.Uint64
+	// catalogMu guards the catalog change log (engine_catalog_changes.go).
+	catalogMu       sync.Mutex
+	catalogChanges  []catalogChange
+	catalogFloor    uint64
+	catalogView     *catalogChangeView
+	catalogLogDrops atomic.Uint64
+	costGen         atomic.Uint64
+	resultSeq       atomic.Uint64
 
 	// freshParses and freshAnalyses count statement cache misses; tests and
 	// benchmarks read them to measure work per document change.
@@ -112,7 +118,6 @@ type cachedAST struct {
 
 type resolvedCacheKey struct {
 	stmtHash       [32]byte
-	catalogGen     uint64
 	overlayDigest  [32]byte
 	defaultProject string
 	defaultDataset string
@@ -137,6 +142,12 @@ type cachedResolved struct {
 	declaredVars       []DeclaredVarInfo
 	tempTables         []TempTableInfo
 	hasExprPlaceholder bool
+
+	// analyzedGen is the catalog generation the analysis ran at, and
+	// catalogDeps the tables it depends on (see catalogChangeView.stale).
+	analyzedGen    uint64
+	catalogDeps    []string
+	catalogDepsAll bool
 }
 
 // InnerAnalyzeResult records per-statement analysis errors and ref resolution
@@ -603,11 +614,6 @@ func (e *Engine) LineIndex(uri string) (*syntax.LineIndex, bool) {
 	return idx, true
 }
 
-// InvalidateCatalog notifies the engine that cached catalog metadata changed.
-func (e *Engine) InvalidateCatalog(_ catalog.TableRef) {
-	e.catalogGen.Add(1)
-}
-
 // InvalidateCost notifies the engine that cached dry-run cost estimates changed
 // so cost diagnostics can refresh without re-running WASM SQL analysis.
 func (e *Engine) InvalidateCost() {
@@ -673,6 +679,9 @@ type scriptState struct {
 	allTempTbls  []TempTableInfo
 	overlayHash  [32]byte
 	probe        map[string]bool
+	// catalogChanges tells which cached analyses catalog updates made
+	// stale; nil outside a document pass.
+	catalogChanges *catalogChangeView
 
 	// catStale is set when the overlay gained variables since cat was
 	// built. A catalog copies the overlay's variables when it is built, so
@@ -783,6 +792,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		ss, err = newScriptState(entry.cfg.Store, e.analyzerOpts)
 		stmts = make([]*AnalyzedStatement, 0, len(spans))
 		if err == nil {
+			ss.catalogChanges = e.catalogChangesAt(gen)
 			stmts = e.analyzeStatementsLocked(entry, proj, spans, gen, ss)
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
@@ -1095,13 +1105,13 @@ func (e *Engine) analyzeCachedStatementLocked(
 ) (resolvedCacheKey, bool) {
 	key := resolvedCacheKey{
 		stmtHash:       st.Hash,
-		catalogGen:     gen,
 		overlayDigest:  ss.overlayHash,
 		defaultProject: entry.cfg.Options.DefaultProject,
 		defaultDataset: entry.cfg.Options.DefaultDataset,
 	}
 
-	if cached, ok := entry.resolvedCache[key]; ok && !ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
+	if cached, ok := entry.resolvedCache[key]; ok && !ss.catalogChanges.stale(cached) &&
+		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
 		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables)
@@ -1118,6 +1128,8 @@ func (e *Engine) analyzeCachedStatementLocked(
 	e.freshAnalyses.Add(1)
 	res := &cachedResolved{}
 	e.processParsedStatementWASM(st.SQL, om, shadowStart, st.ASTStmt, st.FlatAST, ss, res)
+	res.analyzedGen = gen
+	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	putResolvedCacheLocked(entry, key, res)
 	applyCachedResolvedToStmt(st, res)
 
