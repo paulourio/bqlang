@@ -1,0 +1,129 @@
+rule = "BQP010"
+
+[[cases]]
+description = "CROSS JOIN between two persistent tables filtered only by a theta predicate triggers BQP010"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 2
+input = """
+SELECT o.order_id, p.item_id
+  FROM proj.ds.orders AS o
+       CROSS JOIN
+       proj.ds.items AS p
+ WHERE o.amount >= p.price;
+"""
+
+[[cases]]
+description = "Unfiltered CROSS JOIN of a table with a multi-row CTE and a grouped subquery triggers BQP010"
+kind = "positive"
+expect_count = 2
+input = """
+WITH
+  countries AS (
+    SELECT country
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT u.user_id, c.country
+  FROM proj.ds.users AS u
+       CROSS JOIN countries AS c;
+
+SELECT u.user_id, s.user_id AS other_id
+  FROM proj.ds.users AS u
+       CROSS JOIN (SELECT user_id FROM proj.ds.stg) AS s;
+"""
+
+[[cases]]
+description = "Equi-join WHERE, single-row CTEs and subqueries, literal rows, UNNEST, correlated array paths, and LIMIT 1 are exempt"
+kind = "negative"
+input = """
+-- CROSS JOIN proj.ds.items in a comment is ignored
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       CROSS JOIN proj.ds.items AS i
+ WHERE o.user_id = i.user_id
+   AND o.amount > 10;
+
+WITH
+  params AS (
+    SELECT DATE '2024-01-01' AS start_dt
+  ),
+  totals AS (
+    SELECT SUM(amount) AS tot_amt
+      FROM proj.ds.orders
+  ),
+  spine AS (
+    SELECT d
+      FROM UNNEST(GENERATE_DATE_ARRAY('2024-01-01', '2024-01-31')) AS d
+  )
+SELECT u.user_id, p.start_dt, t.tot_amt, s.d, tag, n.cnt, l.item_id
+  FROM proj.ds.users AS u
+       CROSS JOIN params AS p
+       CROSS JOIN totals AS t
+       CROSS JOIN spine AS s
+       CROSS JOIN UNNEST(u.tags) AS tag
+       CROSS JOIN u.tags AS tag2
+       CROSS JOIN (SELECT COUNT(*) AS cnt FROM proj.ds.items) AS n
+       CROSS JOIN (SELECT item_id FROM proj.ds.items ORDER BY price DESC LIMIT 1) AS l
+       CROSS JOIN (SELECT 1 AS k UNION ALL SELECT 2) AS lit;
+
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       CROSS JOIN proj.ds.items AS i
+ WHERE order_status = item_status;
+"""
+
+[[cases]]
+description = "Jinja template unfiltered CROSS JOIN triggers BQP010"
+kind = "jinja"
+filename = "grid.sql.j2"
+expect_count = 1
+input = """
+SELECT u.user_id, i.item_id
+  FROM proj.ds.users AS u
+       CROSS JOIN proj.ds.items AS i
+{% if limit_rows %}
+ LIMIT 100
+{% endif %};
+"""
+
+[[cases]]
+description = "Pipe CROSS JOIN triggers BQP010 unless a following pipe WHERE equi-joins or the input is aggregated"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.users AS u
+|> CROSS JOIN proj.ds.items AS i
+|> SELECT u.user_id, i.item_id;
+
+FROM proj.ds.users AS u
+|> CROSS JOIN proj.ds.items AS i
+|> WHERE u.user_id = i.user_id
+|> SELECT u.user_id, i.item_id;
+
+FROM proj.ds.users
+|> AGGREGATE COUNT(*) AS n
+|> CROSS JOIN proj.ds.items AS i
+|> SELECT n, i.item_id;
+"""
+
+[[cases]]
+description = "An equality across both sides in a later JOIN ON clause also counts as a join key"
+kind = "negative"
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       CROSS JOIN proj.ds.items AS i
+       INNER JOIN proj.ds.users AS u
+       ON u.user_id = i.user_id AND o.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP010 is deterministic and Fix is a no-op"
+kind = "idempotence"
+input = """
+SELECT u.user_id, i.item_id
+  FROM proj.ds.users AS u
+       CROSS JOIN proj.ds.items AS i;
+"""
