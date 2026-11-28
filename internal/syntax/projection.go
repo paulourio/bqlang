@@ -240,10 +240,14 @@ func ProjectSQL(src string, tokens []Token) ProjectedSQL {
 // ProjectBranch projects src with the specified secondary BranchSpan active instead
 // of the enclosing block's primary branch.
 func ProjectBranch(src string, tokens []Token, branch BranchSpan) ProjectedSQL {
-	return project(src, tokens, &branch)
+	return project(src, tokens, []BranchSpan{branch})
 }
 
-func project(src string, tokens []Token, target *BranchSpan) ProjectedSQL {
+// project projects src with every branch in targets active. A target selects
+// itself in its own block and, in every enclosing block, the branch whose body
+// contains it. Targets must not demand different branches of one block (see
+// branchLayers); any single target is valid.
+func project(src string, tokens []Token, targets []BranchSpan) ProjectedSQL {
 	if src == "" {
 		return ProjectedSQL{
 			OffsetMap: &OffsetMap{},
@@ -255,10 +259,10 @@ func project(src string, tokens []Token, target *BranchSpan) ProjectedSQL {
 
 	blocks := analyzeJinjaBlocks(src, tokens)
 	p := projector{
-		src:          src,
-		tokens:       tokens,
-		blocks:       blocks,
-		targetBranch: target,
+		src:      src,
+		tokens:   tokens,
+		blocks:   blocks,
+		selected: selectBranches(blocks, targets),
 	}
 	p.buf.Grow(len(src) + 64)
 	p.run()
@@ -445,10 +449,13 @@ type projFrame struct {
 }
 
 type projector struct {
-	src          string
-	tokens       []Token
-	blocks       map[int]*jinjaBlockMeta
-	targetBranch *BranchSpan
+	src    string
+	tokens []Token
+	blocks map[int]*jinjaBlockMeta
+	// selected maps a block's start offset to the TagStart of the secondary
+	// branch projected in place of its primary branch. Blocks absent from it
+	// keep their primary branch; nil projects every block's primary branch.
+	selected map[int]int
 
 	buf         strings.Builder
 	segments    []offsetSegment
@@ -602,19 +609,44 @@ func (p *projector) newOpenFrame(openIdx int, kw string, depth int) (projFrame, 
 }
 
 func (p *projector) shouldBlankPrimaryBranch(meta *jinjaBlockMeta) bool {
-	if p.targetBranch == nil {
-		return false
-	}
-	if meta.blockStart == p.targetBranch.BlockStart {
-		return true
-	}
-	for _, b := range meta.branches {
-		if b.BodyStart <= p.targetBranch.TagStart && p.targetBranch.TagStart < b.BodyEnd {
-			return true
-		}
+	_, ok := p.selected[meta.blockStart]
+
+	return ok
+}
+
+// selectBranches resolves targets into the per-block choice read by
+// shouldBlankPrimaryBranch and shouldBlankSecondaryBranch. A target selects
+// itself in its own block and, in every block with a secondary branch whose
+// body contains the target's tag, that branch.
+func selectBranches(blocks map[int]*jinjaBlockMeta, targets []BranchSpan) map[int]int {
+	if len(targets) == 0 {
+		return nil
 	}
 
-	return false
+	tagStarts := make([]int, len(targets))
+	for i, t := range targets {
+		tagStarts[i] = t.TagStart
+	}
+	slices.Sort(tagStarts)
+
+	selected := make(map[int]int, len(targets))
+	for _, meta := range blocks {
+		for _, b := range meta.branches {
+			i, _ := slices.BinarySearch(tagStarts, b.BodyStart)
+			if i < len(tagStarts) && tagStarts[i] < b.BodyEnd {
+				selected[meta.blockStart] = b.TagStart
+
+				break
+			}
+		}
+	}
+	// A target's own block wins over containment, matching the original
+	// single-target comparison order.
+	for _, t := range targets {
+		selected[t.BlockStart] = t.TagStart
+	}
+
+	return selected
 }
 
 func (p *projector) switchBranchOnStack(stack []projFrame, kw string, tagStart, tagEnd int, recordBranches bool) {
@@ -658,19 +690,9 @@ func (p *projector) switchBranchOnStack(stack []projFrame, kw string, tagStart, 
 }
 
 func (p *projector) shouldBlankSecondaryBranch(meta *jinjaBlockMeta, tagStart int) bool {
-	if p.targetBranch == nil {
-		return true
-	}
-	if meta.blockStart == p.targetBranch.BlockStart {
-		return tagStart != p.targetBranch.TagStart
-	}
-	for _, b := range meta.branches {
-		if b.TagStart == tagStart && b.BodyStart <= p.targetBranch.TagStart && p.targetBranch.TagStart < b.BodyEnd {
-			return false
-		}
-	}
+	sel, ok := p.selected[meta.blockStart]
 
-	return true
+	return !ok || sel != tagStart
 }
 
 func (p *projector) popCloseOnStack(stack []projFrame, opener string, tagStart, tagEnd int, recordBranches bool) []projFrame {

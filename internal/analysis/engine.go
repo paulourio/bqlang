@@ -1899,35 +1899,29 @@ func (e *Engine) analyzeBranchesLocked(entry *docEntry, proj syntax.ProjectedSQL
 		return nil
 	}
 
-	out := make([]BranchAnalysis, 0, len(proj.Branches))
-	for _, br := range proj.Branches {
-		out = append(out, e.analyzeSingleBranchLocked(entry, br))
+	resolved := syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
+		c := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
+
+		return c, c.parseErr == nil && !isNilNode(c.astStmt)
+	})
+
+	out := make([]BranchAnalysis, 0, len(resolved))
+	for _, res := range resolved {
+		out = append(out, branchAnalysis(res))
 	}
 
 	return out
 }
 
-func (e *Engine) analyzeSingleBranchLocked(entry *docEntry, br syntax.BranchSpan) BranchAnalysis {
-	brProj := syntax.ProjectBranch(entry.text, entry.tokens, br)
-	brSpans := syntax.SplitStatements(brProj.SQL, nil)
-
+// branchAnalysis collects the parser tokens inside the branch body and its
+// first parse error from the statements the branch was checked in.
+func branchAnalysis(res syntax.BranchResolution[*cachedAST]) BranchAnalysis {
+	br := res.Branch
+	om := res.Projection.OffsetMap
 	ba := BranchAnalysis{Branch: br}
-	shadowBodyStart := brProj.OffsetMap.OrigByteToShadow(br.BodyStart)
-	shadowBodyEnd := brProj.OffsetMap.OrigByteToShadow(br.BodyEnd)
-
-	for _, sp := range brSpans {
-		if sp.End <= shadowBodyStart || sp.Start >= shadowBodyEnd {
-			continue
-		}
-
-		stmtSQL := brProj.SQL[sp.Start:sp.End]
-		if strings.TrimSpace(stmtSQL) == "" {
-			continue
-		}
-
-		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
-		appendBranchTokens(&ba, brProj.OffsetMap, sp.Start, br, cachedAST.parserTokens)
-		recordBranchParseError(&ba, brProj.OffsetMap, sp.Start, br, stmtSQL, cachedAST)
+	for _, st := range res.Statements {
+		appendBranchTokens(&ba, om, st.Span.Start, br, st.Result.parserTokens)
+		recordBranchParseError(&ba, om, st.Span.Start, br, st.SQL, st.Result)
 	}
 
 	return ba

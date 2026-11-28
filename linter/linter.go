@@ -534,9 +534,15 @@ func parseBranchesLocked(
 		return nil
 	}
 
+	resolved := syntax.ResolveBranches(src, tokens, branches, func(stmtSQL string) (error, bool) {
+		_, _, err := parseSingleStatementLocked(stmtSQL, parserOpts)
+
+		return err, err == nil
+	})
+
 	var out []BranchSyntaxError
-	for _, br := range branches {
-		if brErr, ok := parseSingleBranchLocked(src, tokens, br, parserOpts); ok {
+	for _, res := range resolved {
+		if brErr, ok := branchSyntaxError(res); ok {
 			out = append(out, brErr)
 		}
 	}
@@ -544,39 +550,22 @@ func parseBranchesLocked(
 	return out
 }
 
-func parseSingleBranchLocked(
-	src string,
-	tokens []syntax.Token,
-	br syntax.BranchSpan,
-	parserOpts *googlesql.ParserOptions,
-) (BranchSyntaxError, bool) {
-	brProj := syntax.ProjectBranch(src, tokens, br)
-	brSpans := syntax.SplitStatements(brProj.SQL, nil)
-	shadowBodyStart := brProj.OffsetMap.OrigByteToShadow(br.BodyStart)
-	shadowBodyEnd := brProj.OffsetMap.OrigByteToShadow(br.BodyEnd)
-
-	for _, sp := range brSpans {
-		if sp.End <= shadowBodyStart || sp.Start >= shadowBodyEnd {
+// branchSyntaxError returns the first parse error located inside the branch
+// body among the statements the branch was checked in.
+func branchSyntaxError(res syntax.BranchResolution[error]) (BranchSyntaxError, bool) {
+	br := res.Branch
+	for _, st := range res.Statements {
+		if st.Result == nil {
 			continue
 		}
 
-		stmtSQL := brProj.SQL[sp.Start:sp.End]
-		if strings.TrimSpace(stmtSQL) == "" {
-			continue
-		}
-
-		_, _, err := parseSingleStatementLocked(stmtSQL, parserOpts)
-		if err == nil {
-			continue
-		}
-
-		line, col, msg := parseGoogleSQLError(err)
+		line, col, msg := parseGoogleSQLError(st.Result)
 		if line <= 0 || strings.Contains(msg, "__bqpls_expr_") {
 			continue
 		}
 
-		localOff := syntax.NewLineIndex(stmtSQL).ByteOffsetFromGoogleSQL(line, col)
-		if origOff, ok := brProj.OffsetMap.ShadowByteToOrig(sp.Start + localOff); ok &&
+		localOff := syntax.NewLineIndex(st.SQL).ByteOffsetFromGoogleSQL(line, col)
+		if origOff, ok := res.Projection.OffsetMap.ShadowByteToOrig(st.Span.Start + localOff); ok &&
 			origOff >= br.BodyStart && origOff < br.BodyEnd {
 			return BranchSyntaxError{OrigOffset: origOff, Message: msg}, true
 		}
