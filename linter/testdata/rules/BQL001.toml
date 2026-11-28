@@ -55,3 +55,60 @@ input = """
 SELECT user_id
   FROM users -- noqa: BQP004
 """
+
+[[cases]]
+description = "Resolution-only rule codes are not called unused when resolution is off"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM users; -- noqa: BQP001
+"""
+
+[[cases]]
+description = "Resolution-only rule codes are verified once the statement resolves"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT user_id
+  FROM users; -- noqa: BQP001
+"""
+
+[[cases]]
+description = "Codes of rules disabled by configuration are not called unused"
+kind = "negative"
+config_toml = """
+[lint]
+ignore = ["CV04"]
+"""
+input = """
+SELECT user_id
+  FROM users; -- noqa: CV04, BQC012
+"""
+
+[[cases]]
+description = "Blanket noqa is not called unused while an enabled rule cannot run"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM users; -- noqa
+"""
+
+[[cases]]
+description = "Blanket noqa is called unused once every enabled rule could run"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT user_id
+  FROM users; -- noqa
+"""
+
+[[cases]]
+description = "Only the verifiable entry of a mixed directive is reported"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM users; -- noqa: BQP004, BQP001
+"""

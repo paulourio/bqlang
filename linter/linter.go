@@ -327,6 +327,10 @@ type effectiveConfig struct {
 	lint         *bqconfig.LintOptions
 	precInput    bqconfig.PrecedenceInput
 	enabledRules RuleSet
+	// modeGated holds rules the configuration enables but this linter cannot
+	// run in the current mode (CLI-only rules outside the CLI, resolution-only
+	// rules without resolution). BQL001 must not call their noqa unused.
+	modeGated    RuleSet
 	fixableRules RuleSet
 	severities   [MaxRules]bqconfig.Severity
 	resolve      bool
@@ -351,9 +355,10 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 	shouldResolve := (resolveMode == bqconfig.ResolveModeTrue || resolveMode == bqconfig.ResolveModeAuto) && store != nil
 
 	var (
-		enabled RuleSet
-		fixable RuleSet
-		sevs    [MaxRules]bqconfig.Severity
+		enabled   RuleSet
+		modeGated RuleSet
+		fixable   RuleSet
+		sevs      [MaxRules]bqconfig.Severity
 	)
 
 	for i := range l.registry.rules {
@@ -364,8 +369,15 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 
 		res := bqconfig.ResolveRule(m.RuleSpec(), prec)
 		sevs[m.ID] = res.Severity
-		if res.Enabled && (l.cliOnlyRules || !cliOnlyRuleCodes[m.Code]) {
+		switch {
+		case !res.Enabled:
+		case !l.cliOnlyRules && cliOnlyRuleCodes[m.Code]:
+			modeGated = modeGated.With(m.ID)
+		default:
 			enabled = enabled.With(m.ID)
+			if m.ResolutionMode == ResolutionRequired && !shouldResolve {
+				modeGated = modeGated.With(m.ID)
+			}
 		}
 
 		if res.Fixable {
@@ -383,6 +395,7 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 		lint:         mergedLint,
 		precInput:    prec,
 		enabledRules: enabled,
+		modeGated:    modeGated,
 		fixableRules: fixable,
 		severities:   sevs,
 		resolve:      shouldResolve,
@@ -1087,7 +1100,8 @@ func (l *Linter) appendNoqaDiagnostics(
 			sev = bqconfig.SeverityWarning
 		}
 
-		for _, u := range noqa.UnusedDirectives() {
+		unverifiable, blanketUnverifiable := l.unverifiableNoqaRules(input, eff)
+		for _, u := range noqa.UnusedDirectivesExcept(unverifiable, blanketUnverifiable) {
 			os := clampOffset(u.Span.Start, srcLen)
 			oe := clampOffset(max(u.Span.End, os), srcLen)
 			r := li.RangeAt(os, oe)
@@ -1153,6 +1167,42 @@ func (l *Linter) appendNoqaDiagnostics(
 	}
 
 	return out
+}
+
+// unverifiableNoqaRules returns the rules whose absence of findings in this
+// run does not prove a suppression unused, and whether that also holds for
+// blanket suppressions. A rule is unverifiable when the configuration
+// disables it or sets it off (another config, override, or the IDE may enable
+// it), when this mode cannot run it, or, for resolution-only rules, when some
+// statement went unresolved. Blankets cover only enabled rules, so they are
+// unverifiable only when an enabled rule could not run.
+func (l *Linter) unverifiableNoqaRules(input PreparedInput, eff effectiveConfig) (RuleSet, bool) {
+	gated := eff.modeGated
+	if eff.resolve && hasUnresolvedStatement(input) {
+		gated = gated.Or(l.registry.resolutionRequired.And(eff.enabledRules))
+	}
+
+	out := l.registry.allSet.AndNot(eff.enabledRules).Or(gated)
+	eff.enabledRules.ForEach(func(id RuleID) bool {
+		if eff.severities[id] == bqconfig.SeverityOff {
+			out = out.With(id)
+		}
+
+		return true
+	})
+
+	return out, !gated.IsEmpty()
+}
+
+func hasUnresolvedStatement(input PreparedInput) bool {
+	for i := range input.Statements {
+		st := &input.Statements[i]
+		if strings.TrimSpace(st.SQL) != "" && len(st.Resolved) == 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {

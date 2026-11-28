@@ -811,3 +811,61 @@ func TestCodeActionNoRepairForOtherSyntaxErrors(t *testing.T) {
 	syn := findDiag(t, f.open("SELECT 1 AS a FROM\n"), "syntax")
 	assert.Empty(t, f.codeActions(syn.Range, []string{"quickfix"}, syn))
 }
+
+func TestCodeActionQuickFixGlueGuard(t *testing.T) {
+	t.Parallel()
+
+	// ST04 flattens the nested CASE by replacing "ELSE(CASE ... 2 END)" with
+	// "WHEN ... 2", which used to glue onto the parent's END as "2END".
+	const src = "SELECT CASE WHEN a > 0 THEN 1 ELSE(CASE WHEN b > 0 THEN 2 END)END AS z FROM t\n"
+
+	for name, caps := range map[string]lsp.ClientCapabilities{
+		"with data":    modernCaps(),
+		"without data": literalOnlyCaps(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f, _ := newCAFixture(t, caps)
+			st04 := findDiag(t, f.open(src), "ST04")
+			fix := findAction(t, f.codeActions(st04.Range, []string{"quickfix"}, st04), func(a lsp.CodeAction) bool {
+				return strings.HasPrefix(a.Title, "ST04:")
+			})
+			edits, _ := editsFor(t, fix.Edit, f.uri)
+			out := applyTextEdits(t, src, edits)
+			assert.Equal(t, "SELECT CASE WHEN a > 0 THEN 1 WHEN b > 0 THEN 2 END AS z FROM t\n", out)
+
+			for _, d := range f.replace(2, out).Diagnostics {
+				assert.NotEqual(t, "syntax", d.Code, "quick fix produced a syntax error: %s", d.Message)
+			}
+		})
+	}
+}
+
+func TestCodeActionQuickFixNeverLeaksJinjaPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	// ST02 rewrites the CASE from projected SQL, where {{ cond }} reads as
+	// __bqpls_expr_0__; applying it would destroy the template expression.
+	const src = "SELECT CASE WHEN {{ cond }} THEN TRUE ELSE FALSE END AS z FROM t\n"
+
+	f, _ := newCAFixture(t, modernCaps())
+	f.uri = strings.TrimSuffix(f.uri, ".sql") + ".sql.j2"
+	st02 := findDiag(t, f.open(src), "ST02")
+
+	actions := f.codeActions(st02.Range, nil, st02)
+	require.NotEmpty(t, actions, "the noqa action is still offered")
+	for _, a := range actions {
+		if a.Edit == nil {
+			a = f.resolve(a)
+		}
+
+		assert.False(t, strings.HasPrefix(a.Title, "ST02:"), "placeholder-leaking fix offered: %q", a.Title)
+		if a.Edit == nil {
+			continue
+		}
+
+		edits, _ := editsFor(t, a.Edit, f.uri)
+		assert.NotContains(t, applyTextEdits(t, src, edits), "__bqpls_expr_", a.Title)
+	}
+}

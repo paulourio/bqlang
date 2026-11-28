@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
@@ -808,6 +810,206 @@ func TestSafetyInvariantI4BisectAndQuarantine(t *testing.T) {
 	})
 }
 
+func TestSafetyInvariantI1DowngradesEditsIntroducingComments(t *testing.T) {
+	t.Parallel()
+
+	// A pure insertion overlaps no original comment, yet it can move or
+	// duplicate one; I1 must judge the replacement text too.
+	l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+		Code: "AL09",
+		CheckLexical: func(ctx *rules.LexicalContext) {
+			idx := strings.Index(ctx.Source, "SELECT 2")
+			if idx < 0 {
+				return
+			}
+
+			ctx.Report(rules.Finding{
+				Code:       "AL09",
+				Span:       syntax.ByteSpan{Start: idx, End: idx},
+				IsOrigSpan: true,
+				Message:    "inserts a comment",
+				Fixes: []rules.FixSpec{{
+					Description:   "insert comment line",
+					Applicability: rules.ApplicabilitySafe,
+					Cosmetic:      true,
+					Edits:         []rules.EditSpec{{Start: idx, End: idx, NewText: "-- c\n"}},
+				}},
+			})
+		},
+	}})
+
+	sql := "SELECT 1;\nSELECT 2;\n"
+	diags, err := l.Check(t.Context(), sql, CheckOptions{})
+	require.NoError(t, err)
+	require.Len(t, diags, 1)
+	require.Len(t, diags[0].Fixes, 1)
+	assert.Equal(t, ApplicabilityUnsafe, diags[0].Fixes[0].Applicability)
+
+	res, err := l.Fix(t.Context(), sql, FixOptions{})
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+
+	assert.False(t, textIntroducesComment("'--' AS dash"))
+	assert.True(t, textIntroducesComment("x /* y */"))
+	assert.True(t, textIntroducesComment("{# y #}"))
+}
+
+func TestSafetyInvariantI4QuarantinesAnalysisRegressions(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.SchemaDirs = []string{filepath.Join("testdata", "schemas")}
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = ""
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// The rewrite still parses but no longer analyzes: month 13 is not a
+	// valid TIMESTAMP literal. A parse-only I4 accepted it.
+	newLinter := func(t *testing.T) *Linter {
+		t.Helper()
+
+		l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+			Code: "CV04",
+			CheckLexical: func(ctx *rules.LexicalContext) {
+				const lit = "'2026-03-01 10:00:00'"
+				idx := strings.Index(ctx.Source, lit)
+				if idx < 0 {
+					return
+				}
+
+				ctx.Report(rules.Finding{
+					Code:       "CV04",
+					Span:       syntax.ByteSpan{Start: idx, End: idx + len(lit)},
+					IsOrigSpan: true,
+					Message:    "rewrites a literal",
+					Fixes: []rules.FixSpec{{
+						Description:   "invalid literal rewrite",
+						Applicability: rules.ApplicabilitySafe,
+						Edits:         []rules.EditSpec{{Start: idx, End: idx + len(lit), NewText: "'2026-13-01 10:00:00'"}},
+					}},
+				})
+			},
+		}})
+		l.store = store
+
+		return l
+	}
+
+	sql := "SELECT TIMESTAMP '2026-03-01 10:00:00' AS ts FROM users\n"
+
+	t.Run("resolved run quarantines the fix", func(t *testing.T) {
+		t.Parallel()
+
+		l := newLinter(t)
+		l.resolveMode, l.resolveSet = bqconfig.ResolveModeTrue, true
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.False(t, res.Changed, "got %q", res.Source)
+		require.Len(t, res.Quarantined, 1)
+		assert.Equal(t, "CV04", res.Quarantined[0].Code)
+		assert.Equal(t, quarantineReasonI4Analysis, res.Quarantined[0].Reason)
+	})
+
+	t.Run("unresolved run cannot see analysis and applies it", func(t *testing.T) {
+		t.Parallel()
+
+		l := newLinter(t)
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.True(t, res.Changed)
+		assert.Empty(t, res.Quarantined)
+	})
+}
+
+func TestFixersNeverWriteJinjaPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	// The edit span avoids {{ x }}, so I2 alone accepts it, but its text was
+	// copied from projected SQL and carries the expression's placeholder.
+	l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+		Code: "CV04",
+		CheckLexical: func(ctx *rules.LexicalContext) {
+			idx := strings.Index(ctx.Source, "COUNT(1)")
+			if idx < 0 {
+				return
+			}
+
+			ctx.Report(rules.Finding{
+				Code:       "CV04",
+				Span:       syntax.ByteSpan{Start: idx, End: idx + len("COUNT(1)")},
+				IsOrigSpan: true,
+				Message:    "copies a placeholder",
+				Fixes: []rules.FixSpec{{
+					Description:   "leaky rewrite",
+					Applicability: rules.ApplicabilitySafe,
+					Edits:         []rules.EditSpec{{Start: idx, End: idx + len("COUNT(1)"), NewText: "COUNT(__bqpls_expr_0__)"}},
+				}},
+			})
+		},
+	}})
+
+	sql := "SELECT COUNT(1) AS n, {{ x }} AS y FROM t\n"
+	opts := CheckOptions{Filename: "leak.sql.j2"}
+	diags, err := l.Check(t.Context(), sql, opts)
+	require.NoError(t, err)
+	require.Len(t, diags, 1)
+	require.Len(t, diags[0].Fixes, 1)
+	assert.Equal(t, ApplicabilityDisplayOnly, diags[0].Fixes[0].Applicability)
+
+	res, err := l.Fix(t.Context(), sql, FixOptions{CheckOptions: opts, UnsafeFixes: true})
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+	require.Len(t, res.Skipped, 1)
+	assert.Equal(t, skipReasonJinjaI2, res.Skipped[0].Reason)
+
+	_, ok := NewQuickFixGuard(sql).Reconcile("CV04", diags[0].Fixes[0])
+	assert.False(t, ok, "quick fixes must never offer placeholder text")
+}
+
+func TestQuickFixGuardReconcile(t *testing.T) {
+	t.Parallel()
+
+	src := "SELECT CASE WHEN a THEN 2 END, b /* c */ FROM t\n"
+	g := NewQuickFixGuard(src)
+	end := strings.Index(src, "END")
+
+	// I3: replacing " " before END with "" would glue "2END".
+	fx, ok := g.Reconcile("ST04", Fix{
+		Applicability: ApplicabilitySafe,
+		Edits:         []Edit{{Start: end - 1, End: end, NewText: ""}},
+	})
+	require.True(t, ok)
+	assert.Equal(t, src, applyEdits(src, fx.Edits))
+	assert.Equal(t, ApplicabilitySafe, fx.Applicability)
+
+	// I1: touching the comment downgrades to Unsafe.
+	c := strings.Index(src, "/*")
+	fx, ok = g.Reconcile("AL09", Fix{
+		Applicability: ApplicabilitySafe,
+		Edits:         []Edit{{Start: c, End: c + len("/* c */"), NewText: ""}},
+	})
+	require.True(t, ok)
+	assert.Equal(t, ApplicabilityUnsafe, fx.Applicability)
+
+	// Overlapping or out-of-bounds edits are never offered.
+	_, ok = g.Reconcile("AL09", Fix{Edits: []Edit{{Start: 0, End: 4}, {Start: 2, End: 6}}})
+	assert.False(t, ok)
+	_, ok = g.Reconcile("AL09", Fix{Edits: []Edit{{Start: 0, End: len(src) + 1}}})
+	assert.False(t, ok)
+
+	// I2: an edit crossing a Jinja expression is never offered.
+	j := "SELECT {{ x }} FROM t\n"
+	_, ok = NewQuickFixGuard(j).Reconcile("AL09", Fix{
+		Applicability: ApplicabilityDisplayOnly,
+		Edits:         []Edit{{Start: 7, End: 10, NewText: "y"}},
+	})
+	assert.False(t, ok)
+}
+
 func TestSafetyInvariantI5CosmeticMerkleVerification(t *testing.T) {
 	t.Parallel()
 
@@ -865,6 +1067,42 @@ func TestSafetyInvariantI5CosmeticMerkleVerification(t *testing.T) {
 		assert.Equal(t, quarantineReasonI5, res.Quarantined[0].Reason)
 		require.Len(t, res.Remaining, 1)
 		assert.Equal(t, "AL09", res.Remaining[0].Code)
+	})
+
+	t.Run("cosmetic fix dropping a flag keyword absent from ExprHashes is quarantined", func(t *testing.T) {
+		t.Parallel()
+
+		// CREATE FUNCTION ... REMOTE without WITH CONNECTION: the REMOTE flag is
+		// not part of the FlatAST hashes, so before ownedKeywordsPreserved a
+		// formatter that dropped it passed I5 as a "cosmetic" edit.
+		l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+			Code: "AL09",
+			CheckLexical: func(ctx *rules.LexicalContext) {
+				if idx := strings.Index(ctx.Source, " REMOTE"); idx >= 0 {
+					ctx.Report(rules.Finding{
+						Code:       "AL09",
+						Span:       syntax.ByteSpan{Start: idx, End: idx + len(" REMOTE")},
+						IsOrigSpan: true,
+						Message:    "lying cosmetic fix",
+						Fixes: []rules.FixSpec{{
+							Description:   "drops REMOTE under Cosmetic=true",
+							Applicability: rules.ApplicabilitySafe,
+							Cosmetic:      true,
+							Edits:         []rules.EditSpec{{Start: idx, End: idx + len(" REMOTE")}},
+						}},
+					})
+				}
+			},
+		}})
+
+		sql := "CREATE FUNCTION ds.f(x FLOAT64) RETURNS FLOAT64 REMOTE;\n"
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.False(t, res.Changed)
+		assert.Equal(t, sql, res.Source)
+		require.Len(t, res.Quarantined, 1)
+		assert.Equal(t, "AL09", res.Quarantined[0].Code)
+		assert.Equal(t, quarantineReasonI5, res.Quarantined[0].Reason)
 	})
 
 	t.Run("valid cosmetic fixes BQL001 JJ01 ST12 preserve ExprHashes", func(t *testing.T) {

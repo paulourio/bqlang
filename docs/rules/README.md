@@ -129,7 +129,7 @@ Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`).
 | [`BQC006`](bqc006.md) | Division without SAFE_DIVIDE | `division-without-safe-divide` | Off | `warning` | Hybrid | `unsafe` | Implemented |
 | [`BQC007`](bqc007.md) | Implicit window frame with ORDER BY | `window-default-range-frame` | On | `info` | AST | `display_only` | Implemented |
 | [`BQC008`](bqc008.md) | FLOAT64 equality comparison | `float64-equality` | On | `warning` | Hybrid | `none` | Implemented |
-| [`BQC009`](bqc009.md) | WITH RECURSIVE with UNION DISTINCT | `recursive-cte-union-distinct` | On | `error` | AST | `safe` | Implemented |
+| [`BQC009`](bqc009.md) | WITH RECURSIVE with UNION DISTINCT | `recursive-cte-union-distinct` | On | `error` | AST | `unsafe` | Implemented |
 | [`BQC010`](bqc010.md) | NOT IN list containing NULL | `not-in-list-with-null` | On | `error` | AST | `none` | Implemented |
 | [`BQC011`](bqc011.md) | Implicit timezone in temporal call | `implicit-timezone-temporal` | Off | `info` | AST | `unsafe` | Implemented |
 | [`BQC012`](bqc012.md) | CONCAT with nullable argument | `concat-nullable-arg` | Off | `warning` | Semantic | `unsafe` | Implemented |

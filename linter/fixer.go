@@ -275,10 +275,10 @@ func (l *Linter) planAndApplyBatch(
 		state.seenHashes[sum] = struct{}{}
 		state.curSrc = nextSrc
 		state.curInput = nextInput
-		if !eff.resolve {
-			cached := nextInput
-			state.cachedPrepared = &cached
-		}
+		// verifyBatchSafetyI4I5 prepared nextInput exactly as the next
+		// iteration would (with analysis when resolution is on).
+		cached := nextInput
+		state.cachedPrepared = &cached
 
 		state.iterations++
 		for _, cand := range reconciledCands {
@@ -447,7 +447,7 @@ func classifySkipReason(
 
 	switch fx.Applicability {
 	case ApplicabilityDisplayOnly:
-		if fixViolatesJinjaI2(input, code, fx.Edits) {
+		if fixLeaksJinjaPlaceholder(fx.Edits) || fixViolatesJinjaI2(input, code, fx.Edits) {
 			return skipReasonJinjaI2
 		}
 
@@ -935,7 +935,7 @@ func firstEligibleFix(
 		}
 
 		sorted, valid := validateAndSortFixEdits(fx.Edits, srcLen)
-		if !valid || fixViolatesJinjaI2(input, d.Code, sorted) {
+		if !valid || fixLeaksJinjaPlaceholder(sorted) || fixViolatesJinjaI2(input, d.Code, sorted) {
 			continue
 		}
 

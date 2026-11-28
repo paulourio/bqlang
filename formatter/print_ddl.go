@@ -502,6 +502,10 @@ func (p *printer) visitCreateFunctionStatement(n *googlesql.ASTCreateFunctionSta
 	wcc, _ := n.WithConnectionClause()
 	body, _ := n.SqlFunctionBody()
 
+	if rem, _ := n.IsRemote(); rem && !nodeDefined(wcc) {
+		p.printBareRemote()
+	}
+
 	p.lnaccept(wcc, d)
 	p.accept(body, d)
 
@@ -615,6 +619,8 @@ func (p *printer) visitCreateModelStatement(n *googlesql.ASTCreateModelStatement
 
 	if wcc, _ := n.WithConnectionClause(); nodeDefined(wcc) {
 		p.lnaccept(wcc, d)
+	} else if rem, _ := n.IsRemote(); rem {
+		p.printBareRemote()
 	}
 
 	if opt, _ := n.OptionsList(); nodeDefined(opt) {
@@ -1781,6 +1787,15 @@ func (p *printer) visitTableConstraint(n *googlesql.ASTTableConstraint, d printe
 	p.moveBefore(n)
 	cn, _ := n.ConstraintName()
 	p.accept(cn, d)
+}
+
+// printBareRemote prints the REMOTE flag of a CREATE FUNCTION or CREATE MODEL
+// that has no WITH CONNECTION clause; with one, visitWithConnectionClause
+// prints "REMOTE WITH" instead. Dropping it would turn a remote function into
+// a body-less SQL function, which changes the statement's meaning.
+func (p *printer) printBareRemote() {
+	p.println("")
+	p.print(p.keyword("REMOTE"))
 }
 
 func (p *printer) visitWithConnectionClause(n *googlesql.ASTWithConnectionClause, d printerData) {

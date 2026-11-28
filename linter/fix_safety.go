@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/goccy/go-googlesql"
+
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter/rules"
@@ -16,7 +18,10 @@ const (
 	skipReasonUnsafe   = "unsafe: requires --unsafe-fixes"
 	skipReasonUnfix    = "unfixable: rule excluded from fixable set"
 	quarantineReasonI4 = "I4: parse regression after autofix splice"
-	quarantineReasonI5 = "I5: cosmetic fix altered normalized AST ExprHashes"
+	// quarantineReasonI4Analysis is I4 for a statement that analyzed cleanly
+	// against the catalog before the splice and fails analysis after it.
+	quarantineReasonI4Analysis = "I4: analysis regression after autofix splice"
+	quarantineReasonI5         = "I5: cosmetic fix altered normalized AST ExprHashes"
 )
 
 func isCosmeticRuleCode(code string) bool {
@@ -80,13 +85,23 @@ func mapSingleFindingFix(
 		}
 
 		// Invariant I1: any Safe edit whose original byte span overlaps a SQL or
-		// Jinja comment automatically downgrades to Unsafe (except BQL001/JJ01).
+		// Jinja comment, or whose replacement text introduces one (moving or
+		// duplicating a comment), automatically downgrades to Unsafe (except
+		// BQL001/JJ01).
 		if checkComments && mapped.Applicability == ApplicabilitySafe &&
-			editOverlapsComment(input.Tokens, mappedEdit.Start, mappedEdit.End) {
+			(editOverlapsComment(input.Tokens, mappedEdit.Start, mappedEdit.End) ||
+				textIntroducesComment(mappedEdit.NewText)) {
 			mapped.Applicability = ApplicabilityUnsafe
 		}
 
 		mapped.Edits = append(mapped.Edits, mappedEdit)
+	}
+
+	// A replacement built from projected SQL can carry a Jinja expression
+	// placeholder even when its span avoids the expression; it is never
+	// batch-applied (and QuickFixGuard never offers it).
+	if fixLeaksJinjaPlaceholder(mapped.Edits) {
+		allContiguous = false
 	}
 
 	if !allContiguous && (mapped.Applicability == ApplicabilitySafe || mapped.Applicability == ApplicabilityUnsafe) {
@@ -94,6 +109,24 @@ func mapSingleFindingFix(
 	}
 
 	return mapped, true
+}
+
+// textIntroducesComment reports whether text scans to at least one SQL or Jinja
+// comment token. Scanning a fragment out of context can only over-report
+// (for example a quote opened earlier in the document), which downgrades a
+// Safe edit and never lets a comment-moving edit through.
+func textIntroducesComment(text string) bool {
+	if !strings.ContainsAny(text, "-#/{") {
+		return false
+	}
+
+	for _, tok := range syntax.Scan(text) {
+		if tok.IsComment() {
+			return true
+		}
+	}
+
+	return false
 }
 
 func editOverlapsComment(tokens []syntax.Token, origStart, origEnd int) bool {
@@ -590,6 +623,31 @@ func hasParseRegression(before, after PreparedInput, edits []Edit) bool {
 	return false
 }
 
+// hasAnalysisRegression reports whether a statement that analyzed cleanly
+// before the edits overlaps a statement that fails analysis after them, such
+// as a fix producing an invalid TIMESTAMP literal. Only statements resolved
+// before the edits count, so a document that was never analyzed (resolution
+// off, or a table missing from the catalog) cannot regress.
+func hasAnalysisRegression(before, after PreparedInput, edits []Edit) bool {
+	for i := range before.Statements {
+		st := &before.Statements[i]
+		if st.ParseErr != nil || st.AnalyzeErr != nil || len(st.Resolved) == 0 {
+			continue
+		}
+
+		shStart, shEnd := shiftSpanByEdits(st.OrigSpan.Start, st.OrigSpan.End, edits)
+		for j := range after.Statements {
+			aSt := &after.Statements[j]
+			if aSt.ParseErr == nil && aSt.AnalyzeErr != nil &&
+				spansOverlap(shStart, shEnd, aSt.OrigSpan.Start, aSt.OrigSpan.End) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func countParseErrors(in PreparedInput) int {
 	n := 0
 	for i := range in.Statements {
@@ -644,12 +702,106 @@ func cosmeticASTsPreserved(before, after PreparedInput) bool {
 	}
 
 	for i := range beforeASTs {
-		if !sqlir.EqualSubtreeAcross(beforeASTs[i], 0, afterASTs[i], 0) {
+		if !sqlir.EqualSubtreeAcross(beforeASTs[i], 0, afterASTs[i], 0) ||
+			!ownedKeywordsPreserved(beforeASTs[i], afterASTs[i]) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// cosmeticKeywordNoise lists keywords bqfmt may insert, drop, or respell
+// without changing the parsed statement (AS before aliases, MERGE INTO,
+// SELECT ALL, ROW ACCESS POLICY ... FILTER USING, FOR SYSTEM TIME AS OF,
+// LEFT OUTER JOIN, ASC, GENERATED ALWAYS AS). The FlatAST flags already
+// cover the structural ones; this list only keeps ownedKeywordsPreserved
+// from flagging the formatter's canonical spellings.
+var cosmeticKeywordNoise = map[string]struct{}{
+	"ACCESS": {}, "ALL": {}, "ALWAYS": {}, "AS": {}, "ASC": {}, "FILTER": {},
+	"GENERATED": {}, "INNER": {}, "INTO": {}, "OUTER": {}, "SYSTEM": {},
+	"SYSTEM_TIME": {}, "TIME": {},
+}
+
+// ownedKeywordsPreserved reports whether every node of before and after (which
+// EqualSubtreeAcross has already shown to have identical shapes) owns the same
+// multiset of bare words, ignoring cosmeticKeywordNoise and TEMP/TEMPORARY. A
+// node "owns" the identifier-like tokens inside its span that no child covers:
+// for most nodes these are its keywords. FlatAST hashes do not encode every
+// parser flag (for example CREATE FUNCTION ... REMOTE or SQL SECURITY), so this
+// catches a cosmetic edit, such as a formatter printing bug, that silently
+// drops or changes a flag keyword.
+func ownedKeywordsPreserved(before, after *sqlir.FlatAST) bool {
+	b := ownedKeywordCounts(before)
+	a := ownedKeywordCounts(after)
+	if len(b) != len(a) {
+		return false
+	}
+
+	for i := range b {
+		if len(b[i]) != len(a[i]) {
+			return false
+		}
+
+		for w, n := range b[i] {
+			if a[i][w] != n {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func ownedKeywordCounts(ast *sqlir.FlatAST) []map[string]int {
+	if ast == nil || len(ast.Nodes) == 0 {
+		return nil
+	}
+
+	// owner[t] is the deepest node whose span contains token t: preorder
+	// visits parents before children, so children overwrite their parent.
+	owner := make([]uint32, len(ast.Tokens))
+	for i := range owner {
+		owner[i] = sqlir.InvalidNode
+	}
+
+	for id := range ast.Nodes {
+		n := ast.Nodes[id]
+		lo := sort.Search(len(ast.Tokens), func(t int) bool { return ast.Tokens[t].Start >= int(n.Start) })
+		for t := lo; t < len(ast.Tokens) && ast.Tokens[t].End <= int(n.End); t++ {
+			owner[t] = uint32(id)
+		}
+	}
+
+	out := make([]map[string]int, len(ast.Nodes))
+	for t, tok := range ast.Tokens {
+		if owner[t] == sqlir.InvalidNode || tok.Kind != syntax.TokenIdent || ownerIsName(ast, owner[t]) {
+			continue
+		}
+
+		w := strings.ToUpper(tok.Text(ast.SQL))
+		if w == "" || isASCIIDigit(w[0]) || gluedToPrecedingNumber(ast.Tokens, t) {
+			// Digit-leading path components (a.b.2daysago) scan as a number
+			// glued to a word; they are names, not keywords.
+			continue
+		}
+
+		if _, noise := cosmeticKeywordNoise[w]; noise {
+			continue
+		}
+
+		if w == "TEMP" {
+			w = "TEMPORARY"
+		}
+
+		if out[owner[t]] == nil {
+			out[owner[t]] = make(map[string]int)
+		}
+
+		out[owner[t]][w]++
+	}
+
+	return out
 }
 
 func nonEmptyCleanASTs(in PreparedInput) []*sqlir.FlatAST {
@@ -662,6 +814,22 @@ func nonEmptyCleanASTs(in PreparedInput) []*sqlir.FlatAST {
 	}
 
 	return out
+}
+
+// ownerIsName reports whether id is an identifier or path node, whose words
+// are names (compared case-insensitively by the Merkle payload, and freely
+// re-quoted by RF06) rather than keywords.
+func ownerIsName(ast *sqlir.FlatAST, id uint32) bool {
+	switch ast.Kind(id) {
+	case googlesql.ASTNodeKindAstIdentifier, googlesql.ASTNodeKindAstPathExpression:
+		return true
+	default:
+		return false
+	}
+}
+
+func gluedToPrecedingNumber(tokens []syntax.Token, i int) bool {
+	return i > 0 && tokens[i-1].Kind == syntax.TokenNumber && tokens[i-1].End == tokens[i].Start
 }
 
 func splitCosmeticCandidates(cands []fixCandidate) (cosmetic []fixCandidate, allCosmetic bool) {
@@ -686,20 +854,34 @@ func (l *Linter) verifyBatchSafetyI4I5(
 	batchEdits []Edit,
 	nextSrc string,
 ) (nextInput PreparedInput, culprit *fixCandidate, reason string, err error) {
-	nextInput, err = l.fastReparseForFix(ctx, nextSrc, opts.CheckOptions, eff)
+	// With resolution on, the next iteration re-prepares with analysis anyway,
+	// so verifying against the analyzed input costs no extra pass (the caller
+	// caches it) and lets I4 catch analysis regressions too.
+	nextInput, err = l.reparseForFixCheck(ctx, nextSrc, opts, eff, eff.resolve)
 	if err != nil {
 		return PreparedInput{}, nil, "", err
 	}
 
 	if hasParseRegression(curInput, nextInput, batchEdits) {
 		bad, bisectErr := l.bisectRegressingCandidate(
-			ctx, curInput, opts, eff, batchCands, hasParseRegression,
+			ctx, curInput, opts, eff, batchCands, hasParseRegression, false,
 		)
 		if bisectErr != nil {
 			return PreparedInput{}, nil, "", bisectErr
 		}
 
 		return PreparedInput{}, &bad, quarantineReasonI4, nil
+	}
+
+	if eff.resolve && hasAnalysisRegression(curInput, nextInput, batchEdits) {
+		bad, bisectErr := l.bisectRegressingCandidate(
+			ctx, curInput, opts, eff, batchCands, hasAnalysisRegression, true,
+		)
+		if bisectErr != nil {
+			return PreparedInput{}, nil, "", bisectErr
+		}
+
+		return PreparedInput{}, &bad, quarantineReasonI4Analysis, nil
 	}
 
 	cosmeticCands, allCosmetic := splitCosmeticCandidates(batchCands)
@@ -757,6 +939,7 @@ func (l *Linter) bisectCosmeticCandidate(
 		func(before, after PreparedInput, _ []Edit) bool {
 			return !cosmeticASTsPreserved(before, after)
 		},
+		false,
 	)
 }
 
@@ -767,6 +950,7 @@ func (l *Linter) bisectRegressingCandidate(
 	eff effectiveConfig,
 	cands []fixCandidate,
 	failPred func(before, after PreparedInput, edits []Edit) bool,
+	analyze bool,
 ) (fixCandidate, error) {
 	if len(cands) <= 1 {
 		return cands[0], nil
@@ -775,7 +959,7 @@ func (l *Linter) bisectRegressingCandidate(
 	cur := cands
 	for len(cur) > 1 {
 		mid := len(cur) / 2
-		leftFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[:mid], failPred)
+		leftFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[:mid], failPred, analyze)
 		if err != nil {
 			return fixCandidate{}, err
 		}
@@ -786,7 +970,7 @@ func (l *Linter) bisectRegressingCandidate(
 			continue
 		}
 
-		rightFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[mid:], failPred)
+		rightFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[mid:], failPred, analyze)
 		if err != nil {
 			return fixCandidate{}, err
 		}
@@ -812,6 +996,7 @@ func (l *Linter) testCandidateSubset(
 	eff effectiveConfig,
 	subset []fixCandidate,
 	failPred func(before, after PreparedInput, edits []Edit) bool,
+	analyze bool,
 ) (bool, error) {
 	edits := reconcileBatchEditsI3(curInput.Source, collectSortedEditsFromCandidates(subset))
 	if len(edits) == 0 {
@@ -819,12 +1004,28 @@ func (l *Linter) testCandidateSubset(
 	}
 
 	subSrc := applyEdits(curInput.Source, edits)
-	subInput, err := l.fastReparseForFix(ctx, subSrc, opts.CheckOptions, eff)
+	subInput, err := l.reparseForFixCheck(ctx, subSrc, opts, eff, analyze)
 	if err != nil {
 		return false, err
 	}
 
 	return failPred(curInput, subInput, edits), nil
+}
+
+// reparseForFixCheck re-prepares src for an invariant check: parse-only by
+// default, or with catalog analysis when analyze is set and resolution is on.
+func (l *Linter) reparseForFixCheck(
+	ctx context.Context,
+	src string,
+	opts FixOptions,
+	eff effectiveConfig,
+	analyze bool,
+) (PreparedInput, error) {
+	if analyze && eff.resolve {
+		return l.prepareInput(ctx, src, opts.CheckOptions, eff)
+	}
+
+	return l.fastReparseForFix(ctx, src, opts.CheckOptions, eff)
 }
 
 func collectSortedEditsFromCandidates(cands []fixCandidate) []Edit {
@@ -846,4 +1047,76 @@ func sortEditsByOffset(edits []Edit) {
 
 		return edits[i].End < edits[j].End
 	})
+}
+
+// jinjaExprPlaceholderPrefix prefixes the identifiers that stand in for Jinja
+// expressions in projected SQL. Rules see them as ordinary identifiers, so a
+// fix built from projected text can copy one into its replacement.
+const jinjaExprPlaceholderPrefix = "__bqpls_expr_"
+
+// fixLeaksJinjaPlaceholder reports whether any edit would write a Jinja
+// expression placeholder into user text, which no fix may ever do.
+func fixLeaksJinjaPlaceholder(edits []Edit) bool {
+	for _, ed := range edits {
+		if strings.Contains(ed.NewText, jinjaExprPlaceholderPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// QuickFixGuard applies the per-fix safety invariants of the batch fixer to
+// fixes an editor applies one at a time (LSP quick fixes), so that every
+// consumer of a Diagnostic's fixes shares one definition of a safe edit.
+// Build it once per document text; it is immutable and safe for concurrent
+// use.
+type QuickFixGuard struct {
+	input PreparedInput
+}
+
+// NewQuickFixGuard scans src once for the comment, Jinja, and projection
+// facts that Reconcile checks.
+func NewQuickFixGuard(src string) *QuickFixGuard {
+	tokens, mask := syntax.ScanWithFlags(src)
+
+	return &QuickFixGuard{input: PreparedInput{
+		Source:      src,
+		Tokens:      tokens,
+		TriggerMask: mask,
+		Projected:   syntax.ProjectSQL(src, tokens),
+	}}
+}
+
+// Reconcile returns fx as it should be applied on its own to the guard's
+// source, or false when it must not be offered at all. It rejects fixes with
+// out-of-bounds or overlapping edits, fixes that write a Jinja expression
+// placeholder (__bqpls_expr_N__) into user text, and fixes crossing Jinja
+// boundaries (I2). It downgrades a Safe fix touching or introducing a comment
+// to Unsafe (I1), and pads edits whose boundaries would glue tokens together,
+// such as "2" followed by "END" (I3).
+func (g *QuickFixGuard) Reconcile(code string, fx Fix) (Fix, bool) {
+	if g == nil {
+		return Fix{}, false
+	}
+
+	sorted, valid := validateAndSortFixEdits(fx.Edits, len(g.input.Source))
+	if !valid || fixLeaksJinjaPlaceholder(sorted) || fixViolatesJinjaI2(g.input, code, sorted) {
+		return Fix{}, false
+	}
+
+	upper := strings.ToUpper(strings.TrimSpace(code))
+	if fx.Applicability == ApplicabilitySafe && upper != "BQL001" && upper != "JJ01" {
+		for _, ed := range sorted {
+			if editOverlapsComment(g.input.Tokens, ed.Start, ed.End) || textIntroducesComment(ed.NewText) {
+				fx.Applicability = ApplicabilityUnsafe
+
+				break
+			}
+		}
+	}
+
+	fx.Edits = reconcileBatchEditsI3(g.input.Source, sorted)
+
+	return fx, true
 }

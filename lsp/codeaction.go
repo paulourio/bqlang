@@ -316,6 +316,14 @@ func buildQuickFixActions(
 ) []CodeAction {
 	var fixes, disables []CodeAction
 	seen := make(map[string]struct{})
+	var guard *linter.QuickFixGuard
+	guardFor := func() *linter.QuickFixGuard {
+		if guard == nil {
+			guard = linter.NewQuickFixGuard(st.Text)
+		}
+
+		return guard
+	}
 	addOnce := func(dst *[]CodeAction, a CodeAction) {
 		key := a.Title + "\x00" + editKey(a.Edit)
 		if _, dup := seen[key]; dup {
@@ -345,7 +353,7 @@ func buildQuickFixActions(
 			continue
 		}
 
-		diagFixes, disable := lintFixActions(uri, st, cd, df, f)
+		diagFixes, disable := lintFixActions(uri, st, cd, df, f, guardFor)
 		for _, a := range diagFixes {
 			addOnce(&fixes, a)
 		}
@@ -360,24 +368,33 @@ func buildQuickFixActions(
 
 // lintFixActions converts the fixes and noqa edit of one lint diagnostic into
 // quickfix actions; disable is nil when the diagnostic cannot be suppressed.
+// Every fix passes through linter.QuickFixGuard first, the same comment (I1),
+// Jinja (I2), and token-glue (I3) checks the batch fixer applies, because a
+// quick fix is applied on its own, outside any batch reconciliation.
 func lintFixActions(
 	uri string,
 	st analysis.LintState,
 	cd clientDiagnostic,
 	df diagFixes,
 	f clientFeatures,
+	guard func() *linter.QuickFixGuard,
 ) (fixes []CodeAction, disable *CodeAction) {
-	for _, fx := range df.fixes {
-		edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), fx.Edits)
+	for _, fd := range df.fixes {
+		fx, ok := guard().Reconcile(df.code, fixFromData(fd))
+		if !ok {
+			continue
+		}
+
+		edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), toByteEdits(fx.Edits))
 		if !ok {
 			continue
 		}
 
 		fixes = append(fixes, CodeAction{
-			Title:       fx.Title,
+			Title:       fd.Title,
 			Kind:        CodeActionKindQuickFix,
 			Diagnostics: []json.RawMessage{cd.Raw},
-			IsPreferred: fx.Applicability == linter.ApplicabilitySafe.String(),
+			IsPreferred: fx.Applicability == linter.ApplicabilitySafe,
 			Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
 		})
 	}
@@ -397,6 +414,38 @@ func lintFixActions(
 		Diagnostics: []json.RawMessage{cd.Raw},
 		Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
 	}
+}
+
+// fixFromData rebuilds the linter fix behind fd. An unknown applicability
+// label (possible in client-echoed data) maps to display-only, so it is never
+// marked preferred.
+func fixFromData(fd FixData) linter.Fix {
+	fx := linter.Fix{
+		Description:   fd.Title,
+		Applicability: linter.ApplicabilityDisplayOnly,
+		Edits:         make([]linter.Edit, len(fd.Edits)),
+	}
+
+	for _, a := range []linter.Applicability{linter.ApplicabilitySafe, linter.ApplicabilityUnsafe} {
+		if fd.Applicability == a.String() {
+			fx.Applicability = a
+		}
+	}
+
+	for i, e := range fd.Edits {
+		fx.Edits[i] = linter.Edit{Start: e.Start, End: e.End, NewText: e.NewText}
+	}
+
+	return fx
+}
+
+func toByteEdits(edits []linter.Edit) []ByteEdit {
+	out := make([]ByteEdit, len(edits))
+	for i, e := range edits {
+		out[i] = ByteEdit{Start: e.Start, End: e.End, NewText: e.NewText}
+	}
+
+	return out
 }
 
 // syntaxRepairActions returns the repair quick fixes for a client syntax

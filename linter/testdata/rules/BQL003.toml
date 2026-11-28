@@ -103,3 +103,66 @@ expected_fixed = """
 SELECT user_id
   FROM users
 """
+
+[[cases]]
+description = "A comment bqfmt moves is one all-or-nothing unsafe fix and is never duplicated"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+SELECT 1;
+
+SELECT 2;
+-- c
+
+SELECT 3;
+"""
+expected_fixed = """
+SELECT 1;
+
+SELECT 2;
+
+-- c
+SELECT 3;
+"""
+
+[[cases]]
+description = "Mutually dependent hunks apply together and the second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+SELECT 0;BEGIN
+  SELECT 0 A;
+
+SELECT#0
+0; END
+"""
+expected_fixed = """
+SELECT 0;
+
+BEGIN
+  SELECT 0 AS A;
+
+  SELECT #0
+         0;
+END;
+"""
+
+[[cases]]
+description = "Documents with noqa directives are never reformatted unattended, even with unsafe fixes"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+SELECT a, b, COUNT(1) AS c FROM t GROUP BY a, b -- noqa: CV04
+"""
