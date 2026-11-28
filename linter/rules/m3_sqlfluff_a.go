@@ -462,8 +462,9 @@ func sfaExprHasImplicitName(a *sqlir.FlatAST, exprID uint32) bool {
 
 // sfaSelectOutputNamesMatter reports whether the output column names of selID
 // are observable: it excludes expression subqueries (scalar, ARRAY, EXISTS,
-// IN), INSERT sources, GQL RETURN, and non-leading positional set-operation
-// branches, whose column names GoogleSQL discards.
+// IN), INSERT sources, GQL RETURN, non-leading positional set-operation
+// branches, and (materialized) views with an explicit column list, whose
+// column names GoogleSQL discards or replaces.
 func sfaSelectOutputNamesMatter(a *sqlir.FlatAST, selID uint32) bool {
 	cur := selID
 	for {
@@ -484,6 +485,10 @@ func sfaSelectOutputNamesMatter(a *sqlir.FlatAST, selID uint32) bool {
 			}
 
 			cur = parent
+		case googlesql.ASTNodeKindAstCreateViewStatement,
+			googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
+			// A view column list names the outputs positionally.
+			return a.ChildByKind(parent, googlesql.ASTNodeKindAstColumnWithOptionsList) == sqlir.InvalidNode
 		case googlesql.ASTNodeKindAstExpressionSubquery,
 			googlesql.ASTNodeKindAstInExpression,
 			googlesql.ASTNodeKindAstInsertStatement,

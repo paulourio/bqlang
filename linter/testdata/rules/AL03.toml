@@ -95,3 +95,29 @@ SELECT country, COUNT(*)
   FROM users
  GROUP BY country;
 """
+
+[[cases]]
+description = "View and materialized view column lists name the outputs, so unaliased expressions are exempt"
+kind = "negative"
+input = """
+CREATE VIEW ds.v_country (country, n_users) AS
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country;
+
+CREATE MATERIALIZED VIEW ds.mv_country (country, n_users) AS
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "A view without a column list still exposes the anonymous column"
+kind = "positive"
+expect_count = 1
+input = """
+CREATE VIEW ds.v_country AS
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country;
+"""
