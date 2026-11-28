@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter"
@@ -305,7 +306,14 @@ func codeActionKindRequested(only []string, kind string) bool {
 
 // buildQuickFixActions builds quickfix and "disable for this line" actions for
 // the client diagnostics of a codeAction request against the current state.
-func buildQuickFixActions(uri string, st analysis.LintState, p CodeActionParams, f clientFeatures) []CodeAction {
+// printOpts is called only when a syntax repair needs the keyword style.
+func buildQuickFixActions(
+	uri string,
+	st analysis.LintState,
+	p CodeActionParams,
+	f clientFeatures,
+	printOpts func() *formatter.PrintOptions,
+) []CodeAction {
 	var fixes, disables []CodeAction
 	seen := make(map[string]struct{})
 	addOnce := func(dst *[]CodeAction, a CodeAction) {
@@ -324,42 +332,105 @@ func buildQuickFixActions(uri string, st analysis.LintState, p CodeActionParams,
 			continue
 		}
 
+		if cd.Code == analysis.DiagCodeSyntax {
+			for _, a := range syntaxRepairActions(uri, st, p.Range, cd, f, printOpts) {
+				addOnce(&fixes, a)
+			}
+
+			continue
+		}
+
 		df, ok := resolveDiagFixes(cd, st, p.Range)
 		if !ok {
 			continue
 		}
 
-		for _, fx := range df.fixes {
-			edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), fx.Edits)
-			if !ok {
-				continue
-			}
-
-			addOnce(&fixes, CodeAction{
-				Title:       fx.Title,
-				Kind:        CodeActionKindQuickFix,
-				Diagnostics: []json.RawMessage{cd.Raw},
-				IsPreferred: fx.Applicability == linter.ApplicabilitySafe.String(),
-				Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
-			})
+		diagFixes, disable := lintFixActions(uri, st, cd, df, f)
+		for _, a := range diagFixes {
+			addOnce(&fixes, a)
 		}
 
-		if df.noqa != nil {
-			edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), []ByteEdit{*df.noqa})
-			if !ok {
-				continue
-			}
-
-			addOnce(&disables, CodeAction{
-				Title:       fmt.Sprintf("Disable %s for this line", df.code),
-				Kind:        CodeActionKindQuickFix,
-				Diagnostics: []json.RawMessage{cd.Raw},
-				Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
-			})
+		if disable != nil {
+			addOnce(&disables, *disable)
 		}
 	}
 
 	return append(fixes, disables...)
+}
+
+// lintFixActions converts the fixes and noqa edit of one lint diagnostic into
+// quickfix actions; disable is nil when the diagnostic cannot be suppressed.
+func lintFixActions(
+	uri string,
+	st analysis.LintState,
+	cd clientDiagnostic,
+	df diagFixes,
+	f clientFeatures,
+) (fixes []CodeAction, disable *CodeAction) {
+	for _, fx := range df.fixes {
+		edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), fx.Edits)
+		if !ok {
+			continue
+		}
+
+		fixes = append(fixes, CodeAction{
+			Title:       fx.Title,
+			Kind:        CodeActionKindQuickFix,
+			Diagnostics: []json.RawMessage{cd.Raw},
+			IsPreferred: fx.Applicability == linter.ApplicabilitySafe.String(),
+			Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
+		})
+	}
+
+	if df.noqa == nil {
+		return fixes, nil
+	}
+
+	edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), []ByteEdit{*df.noqa})
+	if !ok {
+		return fixes, nil
+	}
+
+	return fixes, &CodeAction{
+		Title:       fmt.Sprintf("Disable %s for this line", df.code),
+		Kind:        CodeActionKindQuickFix,
+		Diagnostics: []json.RawMessage{cd.Raw},
+		Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
+	}
+}
+
+// syntaxRepairActions returns the repair quick fixes for a client syntax
+// diagnostic, matched to the current one so offsets always refer to st.Text.
+func syntaxRepairActions(
+	uri string,
+	st analysis.LintState,
+	reqRange Range,
+	cd clientDiagnostic,
+	f clientFeatures,
+	printOpts func() *formatter.PrintOptions,
+) []CodeAction {
+	d, ok := matchCurrentDiagnostic(st.Diagnostics, cd, reqRange)
+	if !ok || !isBareSetOpError(d) {
+		return nil
+	}
+
+	var actions []CodeAction
+	for _, r := range bareSetOpRepairs(st.Text, st.LineIndex, d, printOpts()) {
+		edits, ok := byteEditsToTextEdits(st.LineIndex, len(st.Text), []ByteEdit{r.edit})
+		if !ok {
+			continue
+		}
+
+		actions = append(actions, CodeAction{
+			Title:       r.title,
+			Kind:        CodeActionKindQuickFix,
+			Diagnostics: []json.RawMessage{cd.Raw},
+			IsPreferred: r.preferred,
+			Edit:        newWorkspaceEdit(uri, st.Version, edits, f),
+		})
+	}
+
+	return actions
 }
 
 func editKey(we *WorkspaceEdit) string {

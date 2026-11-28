@@ -591,7 +591,10 @@ func TestTier4_03_CIPipelineAutofixAndReporters(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, "hint.sql"), "SELECT COUNT(DISTINCT user_id) AS u FROM users\n")
-		writeFile(t, filepath.Join(ws, "info.sql"), "SELECT user_id, user_id + 1 FROM users\n")
+		// info.sql needs a default-on info-severity rule. The draft used an
+		// unaliased expression, but AL03 defaults to warning in the registry,
+		// so BQI002 (prefer-countif, info) provides the info finding instead.
+		writeFile(t, filepath.Join(ws, "info.sql"), "SELECT COUNT(CASE WHEN country = 'BR' THEN 1 END) AS c FROM users\n")
 		writeFile(t, filepath.Join(ws, "warn.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 		writeFile(t, filepath.Join(ws, "err.sql"), "SELECT user_id FROM users WHERE country = NULL\n")
 
@@ -658,7 +661,7 @@ func TestTier4_03_CIPipelineAutofixAndReporters(t *testing.T) {
 	})
 }
 
-// T4-4: Multi-dialect (.sql.j2, Pipe |>, GQL GRAPH_TABLE, BQML) + hierarchical .bqfmt.toml + .gitignore negation + per_file_ignores + BQN001-BQN004.
+// T4-4: Multi-dialect (.sql.j2, Pipe |>, GQL GRAPH_TABLE, BQML) + bqlang.toml extends hierarchy + .gitignore negation + per_file_ignores + BQN001-BQN004.
 func TestTier4_04_MultiDialectWorkspaceAndNamingPack(t *testing.T) {
 	t.Parallel()
 
@@ -667,7 +670,11 @@ func TestTier4_04_MultiDialectWorkspaceAndNamingPack(t *testing.T) {
 	ws := t.TempDir()
 
 	writeFile(t, filepath.Join(ws, ".gitignore"), "ignored_gen/*\n!ignored_gen/keep.sql\n")
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), strings.Join([]string{
+	// The child config inherits the root one through extends: since the
+	// bqlang.toml migration the nearest file decides and the implicit
+	// ancestor [lint] cascade this case was drafted against is gone
+	// (docs/config.md sections 4 and 7).
+	writeFile(t, filepath.Join(ws, "bqlang.toml"), strings.Join([]string{
 		"[lint]",
 		`extend_select = ["BQN"]`,
 		`exclude = ["vendor/**"]`,
@@ -678,7 +685,7 @@ func TestTier4_04_MultiDialectWorkspaceAndNamingPack(t *testing.T) {
 		"[lint.rules.bqn]",
 		`exempt_columns = ["legacy_col"]`,
 	}, "\n")+"\n")
-	writeFile(t, filepath.Join(ws, "sub", ".bqfmt.toml"), "[lint]\nextend_ignore = [\"CV04\"]\n")
+	writeFile(t, filepath.Join(ws, "sub", "bqlang.toml"), "extends = \"../bqlang.toml\"\n\n[lint]\nextend_ignore = [\"CV04\"]\n")
 
 	writeFile(t, filepath.Join(ws, "vendor", "ignored.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 	writeFile(t, filepath.Join(ws, "ignored_gen", "drop.sql"), "SELECT COUNT(1) AS cnt FROM users\n")

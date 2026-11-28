@@ -237,14 +237,37 @@ func applyTextEdits(t *testing.T, text string, edits []lsp.TextEdit) string {
 func TestCodeActionCapabilitiesAdvertised(t *testing.T) {
 	t.Parallel()
 
-	_, res := newCAFixture(t, lsp.ClientCapabilities{})
+	_, res := newCAFixture(t, literalOnlyCaps())
 	require.NotNil(t, res.Capabilities.CodeActionProvider)
+	require.NotNil(t, res.Capabilities.CodeActionProvider.CodeActionOptions)
 	assert.ElementsMatch(t, []string{"quickfix", "source.fixAll", "source.fixAll.bqpls"},
 		res.Capabilities.CodeActionProvider.CodeActionKinds)
 	assert.True(t, res.Capabilities.CodeActionProvider.ResolveProvider)
 	require.NotNil(t, res.Capabilities.ExecuteCommandProvider)
 	assert.ElementsMatch(t, []string{"bqpls.applyFixAll", "bqpls.explainRule"},
 		res.Capabilities.ExecuteCommandProvider.Commands)
+}
+
+func TestCodeActionProviderIsTrueWithoutLiteralSupport(t *testing.T) {
+	t.Parallel()
+
+	// LSP 3.17: CodeActionOptions may only be sent to clients that declare
+	// codeActionLiteralSupport; others get the plain boolean.
+	c := startTestServer(t, lsp.ServerOptions{})
+	resp := c.call("initialize", lsp.InitializeParams{RootURI: costFileURI(t.TempDir())})
+	require.Nil(t, resp.Error)
+
+	var raw struct {
+		Capabilities map[string]json.RawMessage `json:"capabilities"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Result, &raw))
+	assert.JSONEq(t, "true", string(raw.Capabilities["codeActionProvider"]))
+	assert.Contains(t, string(raw.Capabilities["executeCommandProvider"]), "bqpls.applyFixAll")
+
+	var res lsp.InitializeResult
+	require.NoError(t, json.Unmarshal(resp.Result, &res))
+	require.NotNil(t, res.Capabilities.CodeActionProvider)
+	assert.Nil(t, res.Capabilities.CodeActionProvider.CodeActionOptions)
 }
 
 func TestDiagnosticExtensionsNegotiation(t *testing.T) {
@@ -525,7 +548,9 @@ func TestCodeActionFixAllResolveStaleVersion(t *testing.T) {
 func TestCodeActionOldClientGetsCommands(t *testing.T) {
 	t.Parallel()
 
-	f, _ := newCAFixture(t, lsp.ClientCapabilities{})
+	f, _ := newCAFixture(t, lsp.ClientCapabilities{
+		Workspace: &lsp.WorkspaceClientCapabilities{ApplyEdit: true},
+	})
 	f.open("SELECT COUNT(1) AS n FROM t\n")
 
 	resp := f.codeActionsRaw(lsp.Range{}, nil)
@@ -535,6 +560,40 @@ func TestCodeActionOldClientGetsCommands(t *testing.T) {
 	require.Len(t, cmds, 1)
 	assert.Equal(t, "bqpls.applyFixAll", cmds[0].Command)
 	assert.Equal(t, []any{f.uri}, cmds[0].Arguments)
+}
+
+func TestCodeActionNoFixAllCommandWithoutApplyEdit(t *testing.T) {
+	t.Parallel()
+
+	// bqpls.applyFixAll fails without workspace/applyEdit, so a client
+	// lacking it is never offered the command.
+	f, _ := newCAFixture(t, lsp.ClientCapabilities{})
+	f.open("SELECT COUNT(1) AS n FROM t\n")
+
+	resp := f.codeActionsRaw(lsp.Range{}, nil)
+	require.Nil(t, resp.Error)
+	assert.JSONEq(t, "[]", string(resp.Result))
+}
+
+func TestCodeActionLightbulbSkipsFixAllWithoutResolveOrApplyEdit(t *testing.T) {
+	t.Parallel()
+
+	const src = "SELECT COUNT(1) AS n FROM t\n"
+
+	f, _ := newCAFixture(t, literalOnlyCaps())
+	pub := f.open(src)
+
+	// Neither lazy resolution nor applyEdit: an unfiltered request would
+	// have to run the fixer on every cursor move, so fix-all is omitted.
+	for _, a := range f.codeActions(lsp.Range{}, nil, findDiag(t, pub, "CV04")) {
+		assert.NotEqual(t, "source.fixAll.bqpls", a.Kind)
+	}
+
+	// An explicit request still computes the edit eagerly.
+	explicit := f.codeActions(lsp.Range{}, []string{"source.fixAll.bqpls"})
+	require.Len(t, explicit, 1)
+	edits, _ := editsFor(t, explicit[0].Edit, f.uri)
+	assert.Equal(t, "SELECT COUNT(*) AS n FROM t\n", applyTextEdits(t, src, edits))
 }
 
 func TestExecuteCommandExplainRule(t *testing.T) {
@@ -620,4 +679,135 @@ func TestExecuteCommandApplyFixAllRequiresApplyEdit(t *testing.T) {
 	})
 	require.NotNil(t, resp.Error)
 	assert.Equal(t, lsp.ErrCodeInvalidRequest, resp.Error.Code)
+}
+
+func TestExecuteCommandApplyFixAllUnopenedIsInvalidParams(t *testing.T) {
+	t.Parallel()
+
+	// Argument validation precedes the applyEdit capability check, so a
+	// client without applyEdit still learns that the URI is wrong.
+	for name, caps := range map[string]lsp.ClientCapabilities{
+		"with applyEdit":    modernCaps(),
+		"without applyEdit": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f, _ := newCAFixture(t, caps)
+			resp := f.c.call("workspace/executeCommand", map[string]any{
+				"command":   "bqpls.applyFixAll",
+				"arguments": []any{f.uri},
+			})
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, lsp.ErrCodeInvalidParams, resp.Error.Code)
+
+			resp = f.c.call("workspace/executeCommand", map[string]any{"command": "bqpls.applyFixAll"})
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, lsp.ErrCodeInvalidParams, resp.Error.Code)
+		})
+	}
+}
+
+func TestCodeActionBareSetOperationRepairs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		src       string
+		want      map[string]string // title -> fixed text
+		preferred string
+	}{
+		{
+			name: "union offers all and distinct",
+			src:  "SELECT 1 AS a\nUNION\nSELECT 2 AS a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a\nUNION ALL\nSELECT 2 AS a\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a\nUNION DISTINCT\nSELECT 2 AS a\n",
+			},
+		},
+		{
+			// The parser reports EXCEPT itself rather than the next token.
+			name:      "except offers distinct only",
+			src:       "SELECT 1 AS a EXCEPT SELECT 2 AS a\n",
+			want:      map[string]string{"Use EXCEPT DISTINCT": "SELECT 1 AS a EXCEPT DISTINCT SELECT 2 AS a\n"},
+			preferred: "Use EXCEPT DISTINCT",
+		},
+		{
+			name:      "intersect offers distinct only",
+			src:       "SELECT 1 AS a INTERSECT SELECT 2 AS a\n",
+			want:      map[string]string{"Use INTERSECT DISTINCT": "SELECT 1 AS a INTERSECT DISTINCT SELECT 2 AS a\n"},
+			preferred: "Use INTERSECT DISTINCT",
+		},
+		{
+			name: "comment between operator and query",
+			src:  "SELECT 1 AS a UNION -- keep\n(SELECT 2)\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL -- keep\n(SELECT 2)\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT -- keep\n(SELECT 2)\n",
+			},
+		},
+		{
+			name: "operator at end of input",
+			src:  "SELECT 1 AS a UNION\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT\n",
+			},
+		},
+		{
+			name: "pipe union",
+			src:  "FROM t\n|> UNION (SELECT 1)\n",
+			want: map[string]string{
+				"Use UNION ALL":      "FROM t\n|> UNION ALL (SELECT 1)\n",
+				"Use UNION DISTINCT": "FROM t\n|> UNION DISTINCT (SELECT 1)\n",
+			},
+		},
+		{
+			name: "by name modifier follows the inserted keyword",
+			src:  "SELECT 1 AS a UNION BY NAME SELECT 2 AS a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS a\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT BY NAME SELECT 2 AS a\n",
+			},
+		},
+		{
+			// Inserted keywords follow keyword_style (UPPER_CASE by default),
+			// as bqfmt would print them.
+			name: "keyword style applies to inserted keyword",
+			src:  "select 1 as a union select 2 as a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "select 1 as a union ALL select 2 as a\n",
+				"Use UNION DISTINCT": "select 1 as a union DISTINCT select 2 as a\n",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f, _ := newCAFixture(t, modernCaps())
+			syn := findDiag(t, f.open(tt.src), "syntax")
+
+			actions := f.codeActions(syn.Range, []string{"quickfix"}, syn)
+			got := make(map[string]string, len(actions))
+			for _, a := range actions {
+				assert.NotContains(t, a.Title, "Disable", "syntax errors cannot be suppressed")
+				assert.Equal(t, tt.preferred == a.Title, a.IsPreferred, "isPreferred of %q", a.Title)
+				require.Len(t, a.Diagnostics, 1)
+				edits, ver := editsFor(t, a.Edit, f.uri)
+				assert.Equal(t, 1, ver)
+				got[a.Title] = applyTextEdits(t, tt.src, edits)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestCodeActionNoRepairForOtherSyntaxErrors(t *testing.T) {
+	t.Parallel()
+
+	f, _ := newCAFixture(t, modernCaps())
+	syn := findDiag(t, f.open("SELECT 1 AS a FROM\n"), "syntax")
+	assert.Empty(t, f.codeActions(syn.Range, []string{"quickfix"}, syn))
 }

@@ -236,7 +236,7 @@ The `bqpls` server publishes `bqlint` findings as standard diagnostics and turns
 
 ### 5.1 Capability Negotiation
 
-The `initialize` response always advertises the code action and command providers:
+The `initialize` response always advertises the command provider. For clients that declare `textDocument.codeAction.codeActionLiteralSupport` it advertises the code action provider with its options:
 
 ```json
 {
@@ -252,6 +252,8 @@ The `initialize` response always advertises the code action and command provider
 }
 ```
 
+LSP 3.17 allows `CodeActionOptions` only for clients with literal support, so other clients receive `"codeActionProvider": true`.
+
 Optional diagnostic fields are sent only when the client declares support for them. A client that declares none of the capabilities below receives the same `publishDiagnostics` payload as earlier releases (`range`, `severity`, `code`, `source`, `message`).
 
 | Client capability | Server behavior when present |
@@ -259,8 +261,8 @@ Optional diagnostic fields are sent only when the client declares support for th
 | `textDocument.publishDiagnostics.tagSupport.valueSet` | Emits `tags` restricted to the listed values: `1` (`Unnecessary`, such as `AL05` and `AL09`) and `2` (`Deprecated`). |
 | `textDocument.publishDiagnostics.codeDescriptionSupport` | Emits `codeDescription.href` with the rule documentation URL. |
 | `textDocument.publishDiagnostics.dataSupport` | Emits `data` with a `DiagnosticFixData` payload (Section 5.2). |
-| `textDocument.codeAction.codeActionLiteralSupport` | Returns `CodeAction` literals. Without it, `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`. |
-| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly for requests that set `context.only`, and unfiltered requests receive a `bqpls.applyFixAll` command when the client supports `workspace.applyEdit`. |
+| `textDocument.codeAction.codeActionLiteralSupport` | Advertises `CodeActionOptions` and returns `CodeAction` literals. Without it, `codeActionProvider` is `true` and `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`, and only when the client also supports `workspace.applyEdit` (otherwise `[]`). |
+| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly for requests that set `context.only`, and unfiltered requests receive a `bqpls.applyFixAll` command when the client supports `workspace.applyEdit` and no fix-all action when it does not, so cursor moves never run the fixer. |
 | `workspace.workspaceEdit.documentChanges` | Wraps edits in version-guarded `documentChanges`; otherwise uses `changes`. |
 | `workspace.applyEdit` | Required by `bqpls.applyFixAll`. |
 
@@ -301,6 +303,15 @@ For each diagnostic in `context.diagnostics`, the server returns:
 - One `quickfix` action per fix, titled `<CODE>: <description>`. Safe fixes set `isPreferred: true`. Unsafe fixes carry a ` (unsafe)` title suffix, and neither unsafe nor display-only fixes are preferred.
 - One `quickfix` action titled `Disable <CODE> for this line` that applies the `noqa` edit.
 
+Compiler diagnostics (`code` `syntax` or `semantic`) carry no `codeDescription` or `data` and never get a `Disable` action, because they cannot be suppressed. One syntax error has repair quick fixes. GoogleSQL requires `ALL` or `DISTINCT` after a set operator, so a bare `UNION`, `INTERSECT`, or `EXCEPT` (including the pipe forms such as `|> UNION`) is a syntax error. For that diagnostic the server returns:
+
+| Operator | Actions | `isPreferred` |
+| :--- | :--- | :--- |
+| `UNION` | `Use UNION ALL` and `Use UNION DISTINCT` | Neither, since only the author knows whether duplicate rows matter. |
+| `INTERSECT`, `EXCEPT` | `Use INTERSECT DISTINCT` or `Use EXCEPT DISTINCT` | Yes, since BigQuery accepts only `DISTINCT` there. |
+
+Each action inserts the keyword right after the operator, so comments and a following `BY NAME` modifier stay in place. The keyword follows the document's `keyword_style`; when that style keeps case as written, it follows the case of the operator. The server matches the client diagnostic to the current syntax diagnostic (exact range first, then any range intersecting the request range), so it never applies stale offsets. Operators inside Jinja tags get no repair.
+
 The server also returns one `source.fixAll.bqpls` action titled `Fix all auto-fixable bqlint problems` when the current diagnostics contain at least one safe fix. The action runs the multi-pass fixer (`linter.FixPrepared`) with safe fixes only, whatever `lint.unsafe_fixes` says, because editors run it unattended on save. The `context.only` filter uses hierarchical kind matching, so `"source"`, `"source.fixAll"`, and `"source.fixAll.bqpls"` all select the fix-all action, and `"quickfix"` excludes it.
 
 Every quick-fix edit targets the current document version. With `documentChanges` support, the edit names that version so the client rejects it if the buffer changed in the meantime.
@@ -319,7 +330,7 @@ Resolution always runs the fixer against the current text, so an action created 
 
 | Command | Arguments | Result |
 | :--- | :--- | :--- |
-| `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32600` when the client lacks `workspace.applyEdit`. |
+| `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32602` when the URI argument is missing or names a document that is not open, and otherwise with `-32600` when the client lacks `workspace.applyEdit`. |
 | `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry. Unknown rules and unknown commands fail with `-32602`. |
 
 The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-rows-style`), and legacy aliases case-insensitively:

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter"
@@ -123,4 +124,73 @@ func TestParseClientDiagnosticNumericCode(t *testing.T) {
 	cd, ok := parseClientDiagnostic(json.RawMessage(`{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"code":42,"message":"x"}`))
 	require.True(t, ok)
 	assert.Equal(t, "42", cd.Code)
+}
+
+func TestSetOpKeywordCase(t *testing.T) {
+	t.Parallel()
+
+	withStyle := func(style formatter.PrintCase) *formatter.PrintOptions {
+		opts := formatter.DefaultPrintOptions()
+		opts.KeywordStyle = style
+
+		return opts
+	}
+
+	tests := []struct {
+		name, written, want string
+		opts                *formatter.PrintOptions
+	}{
+		{name: "upper style", written: "union", want: "ALL", opts: withStyle(formatter.UpperCase)},
+		{name: "lower style", written: "UNION", want: "all", opts: withStyle(formatter.LowerCase)},
+		{name: "as is mirrors lowercase operator", written: "union", want: "all", opts: withStyle(formatter.AsIs)},
+		{name: "as is mirrors mixed case as upper", written: "Union", want: "ALL", opts: withStyle(formatter.AsIs)},
+		{name: "nil options mirror operator", written: "union", want: "all"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, setOpKeywordCase("ALL", tt.written, tt.opts))
+		})
+	}
+}
+
+func TestBareSetOpRepairsIgnoresUnrelatedDiagnostics(t *testing.T) {
+	t.Parallel()
+
+	const src = "SELECT 1 AS a\nUNION\nSELECT 2 AS a\n"
+	li := syntax.NewLineIndex(src)
+	d := analysis.Diagnostic{
+		Code:    analysis.DiagCodeSyntax,
+		Message: "Syntax error: Expected keyword ALL or keyword DISTINCT but got keyword SELECT [at 3:1]",
+		Range:   li.RangeAt(20, 26),
+	}
+	require.Len(t, bareSetOpRepairs(src, li, d, nil), 2)
+
+	semantic := d
+	semantic.Code = analysis.DiagCodeSemantic
+	assert.Empty(t, bareSetOpRepairs(src, li, semantic, nil), "only syntax diagnostics qualify")
+
+	other := d
+	other.Message = "Syntax error: Unexpected end of script"
+	assert.Empty(t, bareSetOpRepairs(src, li, other, nil), "other syntax errors get no repair")
+
+	// The message matches but no set operator precedes the error.
+	noOp := d
+	noOp.Range = li.RangeAt(0, 6)
+	assert.Empty(t, bareSetOpRepairs(src, li, noOp, nil))
+}
+
+func TestBareSetOpTokenSkipsJinja(t *testing.T) {
+	t.Parallel()
+
+	// "union" inside a Jinja expression is not a SQL operator.
+	const src = "SELECT 1 {{ union }} SELECT 2"
+	_, ok := bareSetOpToken(src, len("SELECT 1 {{ union }} "))
+	assert.False(t, ok)
+
+	const plain = "SELECT 1 UNION SELECT 2"
+	tok, ok := bareSetOpToken(plain, len("SELECT 1 UNION "))
+	require.True(t, ok)
+	assert.Equal(t, "UNION", tok.Text(plain))
 }

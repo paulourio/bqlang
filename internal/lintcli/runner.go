@@ -572,6 +572,10 @@ type session struct {
 	warnMu      sync.Mutex
 	warnedRules map[string]bool
 	reqRules    []linter.RuleMeta
+
+	// baseDir is the working directory relative display paths resolve
+	// against ("" when unknown).
+	baseDir string
 }
 
 type fileOutcome struct {
@@ -633,6 +637,9 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 		lintCaches:  make(map[string]*linter.LintCache),
 		warnedRules: make(map[string]bool),
 		reqRules:    collectExplicitRequiredRules(opts.Select, opts.ExtendSelect),
+	}
+	if wd, err := os.Getwd(); err == nil {
+		sess.baseDir = wd
 	}
 	defer sess.closeLintCaches()
 	defer sess.closeStores()
@@ -892,7 +899,7 @@ type aggregatedPathOutcomes struct {
 func (s *session) collectPathOutcomes(outcomes []fileOutcome, hadErr bool) aggregatedPathOutcomes {
 	progName := s.opts.Profile.ProgName()
 	agg := aggregatedPathOutcomes{hadErr: hadErr}
-	if s.opts.Format == FormatFull {
+	if s.opts.Format.needsSource() {
 		agg.sources = make(map[string]string)
 	}
 
@@ -999,6 +1006,7 @@ func (s *session) reportData(findings []Finding, sources map[string]string) Repo
 		ToolVersion: s.opts.Version,
 		Findings:    findings,
 		Sources:     sources,
+		BaseDir:     s.baseDir,
 	}
 }
 
@@ -1587,7 +1595,7 @@ func (s *session) cachedOutcome(
 	diags []linter.Diagnostic,
 ) fileOutcome {
 	var srcText string
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		if raw, err := readBoundedFile(entry, s.fdSem); err == nil {
 			srcText = string(raw)
 		}
@@ -1603,7 +1611,7 @@ func (s *session) cachedOutcomeWithSrc(
 	src string,
 ) fileOutcome {
 	srcText := ""
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		srcText = src
 	}
 
@@ -1616,7 +1624,7 @@ func (s *session) buildCheckOutcome(
 	diags []linter.Diagnostic,
 ) fileOutcome {
 	var keepSrc string
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		keepSrc = srcText
 	}
 

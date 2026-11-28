@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -18,6 +20,24 @@ func (s *Server) features() clientFeatures {
 	}
 
 	return clientFeatures{}
+}
+
+// codeActionProvider returns the codeActionProvider capability: the plain
+// true for clients without codeActionLiteralSupport, which LSP 3.17 does not
+// allow to receive CodeActionOptions, and the full options otherwise.
+func codeActionProvider(f clientFeatures) *CodeActionProvider {
+	if !f.actionLiterals {
+		return &CodeActionProvider{}
+	}
+
+	return &CodeActionProvider{CodeActionOptions: &CodeActionOptions{
+		CodeActionKinds: []string{
+			CodeActionKindQuickFix,
+			CodeActionKindSourceFixAll,
+			CodeActionKindSourceFixAllBQPLS,
+		},
+		ResolveProvider: true,
+	}}
 }
 
 // handleCodeAction serves textDocument/codeAction with per-diagnostic quick
@@ -39,8 +59,10 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 	wantFixAll := codeActionKindRequested(only, CodeActionKindSourceFixAllBQPLS) && hasSafeFix(st.Diagnostics)
 
 	if !f.actionLiterals {
+		// Such clients can only run Commands, and bqpls.applyFixAll needs
+		// workspace/applyEdit, so without it there is nothing to offer.
 		cmds := []Command{}
-		if wantFixAll {
+		if wantFixAll && f.applyEdit {
 			cmds = append(cmds, Command{Title: fixAllTitle, Command: CommandApplyFixAll, Arguments: []any{uri}})
 		}
 
@@ -49,7 +71,8 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 
 	actions := []CodeAction{}
 	if codeActionKindRequested(only, CodeActionKindQuickFix) {
-		actions = append(actions, buildQuickFixActions(uri, st, params, f)...)
+		printOpts := func() *formatter.PrintOptions { return s.loadRawConfigForURI(ctx, uri).PrintOptions }
+		actions = append(actions, buildQuickFixActions(uri, st, params, f, printOpts)...)
 	}
 
 	if wantFixAll {
@@ -69,8 +92,9 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 // fixAllAction builds the source.fixAll.bqpls action, deferring the edit to
 // codeAction/resolve when the client can resolve it lazily. Clients without
 // lazy resolution get the edit eagerly only when they explicitly asked for
-// source actions (for example on save); unfiltered lightbulb requests get a
-// bqpls.applyFixAll command instead, so cursor moves never run the fixer.
+// source actions (for example on save). Unfiltered lightbulb requests get a
+// bqpls.applyFixAll command instead when the client supports applyEdit, and
+// no fix-all action otherwise, so cursor moves never run the fixer.
 func (s *Server) fixAllAction(
 	ctx context.Context,
 	uri string,
@@ -85,7 +109,11 @@ func (s *Server) fixAllAction(
 		return action, true, nil
 	}
 
-	if !explicit && f.applyEdit {
+	if !explicit {
+		if !f.applyEdit {
+			return CodeAction{}, false, nil
+		}
+
 		action.Command = &Command{Title: fixAllTitle, Command: CommandApplyFixAll, Arguments: []any{uri}}
 
 		return action, true, nil
@@ -175,6 +203,12 @@ func (s *Server) executeApplyFixAll(ctx context.Context, tr *Transport, args []j
 	uri, ok := commandStringArg(args, "uri")
 	if !ok {
 		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: CommandApplyFixAll + " expects a document URI argument"}
+	}
+
+	// Malformed parameters are reported before the capability check, so a
+	// client learns about a bad URI whatever it advertises.
+	if _, open := s.engine.DocumentText(uri); !open {
+		return nil, mapAnalysisError(fmt.Errorf("%w: %s", analysis.ErrDocumentNotOpen, uri))
 	}
 
 	f := s.features()
