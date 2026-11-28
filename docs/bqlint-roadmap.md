@@ -450,8 +450,8 @@ Three independent adversarial reviews preceded the final fixes. They found Safe 
 | `BQI006` only, 300-deep call pyramid, allocations | 184,224 | 5,428 |
 | `linter.Fix`, all rules, 150-deep call pyramid, allocations per call | 1,034 | 76,847 (335,631 at `9085779`) |
 | `formatter.Format`, 150-deep call pyramid, allocations per call | 326,088 (memo disabled) | 67,965 |
-| `CacheConfigDigest`, default rules, allocations per file | 821 (at `da407be`) | 12 (at `9d5e505`) |
-| `CacheConfigDigest`, `select` and `ignore` lists, allocations per file | 641 (at `4b6807b`) | 35 (at `9d5e505`) |
+| `CacheConfigDigest`, no config file, allocations per file | 821 (at `da407be`) | 2 (at `c2aa3dc`) |
+| `CacheConfigDigest`, `select` and `ignore` lists, allocations per file | 641 (at `4b6807b`) | 34 (at `c2aa3dc`) |
 | Typical model, default rules, allocations per call | 730 | 648 |
 | Typical model, all rules, allocations per call | 823 | 1,046 |
 
@@ -474,24 +474,24 @@ Three independent adversarial reviews preceded the final fixes. They found Safe 
 
 Within the head build, the flat-IR kernel `DebugStringArena` beats `WrapperWalk` by 2.6 times on the typical model (192 µs against 491 µs) and on the 50-statement script (9.65 ms against 24.8 ms).
 
-**CLI timings** (`bqlint --format concise --fail-on error`). Trial spreads stay within 10% of each median, except the 22 to 28 ms warm runs on the generated repository, which vary by up to 5 ms.
+**CLI timings** (`bqlint --format concise --fail-on error`), at `c2aa3dc` from a run at 11:58 under the same conditions. Each median lies within 6% of its block's fastest trial; single trials ran up to 35% slower.
 
 | Repository | Mode | Before | After | Peak RSS after |
 | :--- | :--- | ---: | ---: | ---: |
-| 300 generated files | no cache | 386 ms | 396 ms | 155 MiB |
-| 300 generated files | cold cache | 456 ms | 446 ms | 224 MiB |
-| 300 generated files | warm cache | 28 ms | 22 ms | 28 MiB |
-| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | no cache | 216 ms | 214 ms | 101 MiB |
-| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | cold cache | 539 ms | 491 ms | 151 MiB |
-| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | warm cache | 200 ms | 152 ms | 46 MiB |
+| 300 generated files | no cache | 375 ms | 355 ms | 156 MiB |
+| 300 generated files | cold cache | 449 ms | 410 ms | 242 MiB |
+| 300 generated files | warm cache | 27 ms | 18 ms | 29 MiB |
+| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | no cache | 212 ms | 184 ms | 101 MiB |
+| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | cold cache | 522 ms | 424 ms | 152 MiB |
+| `e2e/testdata/bqlint_corpus` × 40 (2,440 files) | warm cache | 194 ms | 121 ms | 55 MiB |
 
-The A/B runs exposed two regressions, both now fixed. First, every file resolved all 108 rules and hashed the result into its cache key, which cost 821 allocations per file. At `da407be`, warm runs over the corpus took 344 ms and cold runs 836 ms. Commit `0b1ff30` builds rule identifiers only for non-empty selector lists, and `4b6807b` hashes the key input in one pass with byte-identical digests (`TestCacheDigestsAreStable`). Second, `Fix` on the call pyramid now applies `CV02`'s `IFNULL` to `COALESCE` fix, which triggers format-after-fix. The formatter's `isSimpleFunctionCall` then re-walked the chain below every nesting level; `e10a802` memoizes it per call node (`TestFormatScalesWithCallNesting`). The remaining `LinterFix/deep150` cost is the formatting that baseline never ran on this input.
+The A/B runs exposed two regressions, both now fixed. First, every file resolved all 108 rules and hashed the result into its cache key, which cost 821 allocations per file. At `da407be`, warm runs over the corpus took 344 ms and cold runs 836 ms. Commit `0b1ff30` builds rule identifiers only for non-empty selector lists, and `4b6807b` hashes the key input in one pass with byte-identical digests (`TestCacheDigestsAreStable`). With those two, warm corpus runs took 146 ms. Commits `dac843f` and `9d5e505` then precompute rule identifiers, and `c2aa3dc` caches the resolved rule table per parsed configuration (`TestRuleTableCacheMatchesUncachedResolution`), which brings them to 121 ms. Second, `Fix` on the call pyramid now applies `CV02`'s `IFNULL` to `COALESCE` fix, which triggers format-after-fix. The formatter's `isSimpleFunctionCall` then re-walked the chain below every nesting level; `e10a802` memoizes it per call node (`TestFormatScalesWithCallNesting`). The remaining `LinterFix/deep150` cost is the formatting that baseline never ran on this input.
 
 The other slowdowns of 8% to 28% are the work of the rules added since M1, of secondary-branch linting, and, for `DebugStringArena/deep150`, of depth-capped chunk splicing. Before the Jinja fix, the baseline benchmark binary also crashed in repeated `default_resolved/jinja200` runs with `slice bounds out of range` inside go-googlesql, once WASM memory passed 2 GiB.
 
 ### 7.3 Open Work
 
-1. **Remaining per-file cost (M2 follow-up):** under all rules, small and typical inputs run 1.08 to 1.28 times slower than at `e591569` (§7.2). After `9d5e505`, a selection that runs no rule costs the same as at `e591569` on the typical model and 4% to 6% more on the one-line and 150-deep inputs, so the remainder is rule work. Rule resolution still runs once per file: caching the resolved rule table per parsed `bqconfig` chain, plus a per-file `per_file_ignores` adjustment, would remove it. Inline directives filter findings after the rules run and do not affect that table. The §7.2 timings ran beside a guest on the E-cores; rerun them with it stopped before quoting single-digit percentages.
+1. **Remaining per-file cost (M2 follow-up):** under all rules, small and typical inputs run 1.08 to 1.28 times slower than at `e591569` (§7.2). After `9d5e505`, a selection that runs no rule costs the same as at `e591569` on the typical model and 4% to 6% more on the one-line and 150-deep inputs, so the remainder is rule work. Rule resolution now runs once per configuration (`c2aa3dc`); what remains per file is the cache-key hash plus, with a config file, the loader's stat validation and merge: 5 to 10 µs (`BenchmarkCacheConfigDigest`). The §7.2 timings ran beside a guest on the E-cores; rerun them with it stopped before quoting single-digit percentages.
 2. **`go-googlesql` isolate pool (M4):** `Isolate` and `Pool` in the external `go-googlesql` repository, then the multi-core cold-parse benchmarks and the `< 24 MiB` per-isolate RSS check.
 3. **Pre-existing analyzer gaps** that produce `error[semantic]` on valid SQL under `--resolve` and in `bqpls` (unchanged since v1.2.0): `UPDATE ... FROM`, set operations with `BY NAME` or `CORRESPONDING`, temp functions and procedures defined earlier in a script, `FOR rec IN (...)` record fields, and `ML.FORECAST` / `ML.GENERATE_TEXT`. These look like language options or catalog entries in `catalog/googlesql_bridge.go`.
 4. **Known rule limitations:** `BQC008` misses `FLOAT64` column-to-column equality; `AM04` still fires on resolved `SELECT *` over known tables; `BQN004` misses CTAS renames such as `order_ts AS created_dt`; past the branch split budget, error-dense templates report about 30 of their branch syntax errors.
