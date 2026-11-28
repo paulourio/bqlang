@@ -94,3 +94,17 @@ SELECT TIMESTAMP '2026-03-01 10:00:00' AS ts
 input = """
 SELECT CAST('2026-03-01 10:00:00' AS TIMESTAMP) AS ts
 """
+
+[[cases]]
+description = "TIMESTAMP strings the typed literal rejects (zone without time, space before a numeric offset, offset beyond 14:00) are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI010"]
+"""
+input = """
+SELECT CAST('2020-01-01 00:00:00 -05:30' AS TIMESTAMP) AS a,
+       CAST('2020-01-01 UTC' AS TIMESTAMP)             AS b,
+       CAST('2020-01-01 00:00:00+15' AS TIMESTAMP)     AS c,
+       CAST('0001-01-01 00:00:00+01' AS TIMESTAMP)     AS d;
+"""
