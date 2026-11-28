@@ -100,6 +100,7 @@ func preparedInputFor(snap *DocumentSnapshot) linter.PreparedInput {
 		TriggerMask:       snap.TriggerMask,
 		Projected:         snap.Projected,
 		Statements:        buildPreparedStatements(snap.Statements),
+		Branches:          snap.lintBranches,
 		BranchErrors:      buildBranchSyntaxErrors(snap.Branches),
 		Config:            resolvedPreparedConfig(snap),
 		ClientLint:        snap.ClientLint,

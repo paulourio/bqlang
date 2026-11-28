@@ -64,21 +64,32 @@ func parseBranchesLocked(
 	})
 
 	var errs []BranchSyntaxError
-	prepared := make([]PreparedBranch, 0, len(resolved))
 	for _, res := range resolved {
 		if brErr, ok := branchSyntaxError(res); ok {
 			errs = append(errs, brErr)
 		}
+	}
 
+	return errs, PrepareBranches(resolved, func(e StmtArenaEntry) StmtArenaEntry { return e })
+}
+
+// PrepareBranches converts the result of syntax.ResolveBranches into the
+// PreparedInput.Branches a caller passes to CheckPrepared. A caller that has
+// already parsed the branches, such as the LSP analysis engine, uses it so
+// the linter does not parse them again; entry maps the caller's parse result
+// to the statement's flat AST and parse error.
+func PrepareBranches[R any](resolved []syntax.BranchResolution[R], entry func(R) StmtArenaEntry) []PreparedBranch {
+	prepared := make([]PreparedBranch, 0, len(resolved))
+	for _, res := range resolved {
 		pb := PreparedBranch{Branch: res.Branch, Projected: *res.Projection}
 		for _, st := range res.Statements {
-			pb.Statements = append(pb.Statements, preparedStmtFromEntry(st.SQL, res.Projection.OffsetMap, st.Span, st.Result))
+			pb.Statements = append(pb.Statements, preparedStmtFromEntry(st.SQL, res.Projection.OffsetMap, st.Span, entry(st.Result)))
 		}
 
 		prepared = append(prepared, pb)
 	}
 
-	return errs, prepared
+	return prepared
 }
 
 // branchSyntaxError returns the first parse error located inside the branch

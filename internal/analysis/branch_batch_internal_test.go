@@ -84,7 +84,7 @@ func compareEngineBranches(t *testing.T, eng *Engine, uri string, c jinjacorpus.
 		resolved  []syntax.BranchResolution[*cachedAST]
 	)
 	wasm.WithLock(func() {
-		got = eng.analyzeBranchesLocked(entry, proj)
+		got, _ = eng.analyzeBranchesLocked(entry, proj)
 		resolved = syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
 			ca := eng.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
 

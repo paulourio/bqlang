@@ -225,14 +225,17 @@ type DocumentSnapshot struct {
 	Projected          syntax.ProjectedSQL
 	Statements         []*AnalyzedStatement
 	Branches           []BranchAnalysis
-	DeclaredVars       []DeclaredVarInfo
-	TempTables         []TempTableInfo
-	HasPendingTables   bool
-	HasUnresolvedRefs  bool
-	AllByteTokens      []ByteSemanticToken
-	AbsTokens          []AbsSemanticToken
-	TokensEncoded      []uint32
-	Diagnostics        []Diagnostic
+	// lintBranches holds the secondary branches parsed for Branches, in the
+	// form CheckPrepared takes, so linting does not parse them again.
+	lintBranches      []linter.PreparedBranch
+	DeclaredVars      []DeclaredVarInfo
+	TempTables        []TempTableInfo
+	HasPendingTables  bool
+	HasUnresolvedRefs bool
+	AllByteTokens     []ByteSemanticToken
+	AbsTokens         []AbsSemanticToken
+	TokensEncoded     []uint32
+	Diagnostics       []Diagnostic
 }
 
 // NewEngine creates an incremental analysis Engine using defaultStore and defaultOpts.
@@ -742,6 +745,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		ss            *scriptState
 		stmts         []*AnalyzedStatement
 		branches      []BranchAnalysis
+		lintBranches  []linter.PreparedBranch
 		hasPending    bool
 		hasUnresolved bool
 	)
@@ -754,7 +758,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 			stmts = e.analyzeStatementsLocked(entry, proj, spans, gen, ss)
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
-		branches = e.analyzeBranchesLocked(entry, proj)
+		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
 		entry.endCachePass()
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
 	})
@@ -780,6 +784,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		Projected:          proj,
 		Statements:         stmts,
 		Branches:           branches,
+		lintBranches:       lintBranches,
 		DeclaredVars:       ssVars(ss),
 		TempTables:         ssTables(ss),
 		HasPendingTables:   hasPending,
@@ -1894,9 +1899,12 @@ func rangeTypeToColumnMeta(name string, t googlesql.Googlesql_TypeNode) catalog.
 	return col
 }
 
-func (e *Engine) analyzeBranchesLocked(entry *docEntry, proj syntax.ProjectedSQL) []BranchAnalysis {
+func (e *Engine) analyzeBranchesLocked(
+	entry *docEntry,
+	proj syntax.ProjectedSQL,
+) ([]BranchAnalysis, []linter.PreparedBranch) {
 	if len(proj.Branches) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	resolved := syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
@@ -1910,7 +1918,18 @@ func (e *Engine) analyzeBranchesLocked(entry *docEntry, proj syntax.ProjectedSQL
 		out = append(out, branchAnalysis(res))
 	}
 
-	return out
+	return out, linter.PrepareBranches(resolved, lintStmtEntry)
+}
+
+// lintStmtEntry maps a parsed statement to the linter's view of it.
+func lintStmtEntry(c *cachedAST) linter.StmtArenaEntry {
+	return linter.StmtArenaEntry{
+		FlatAST:      c.flatAST,
+		ParseErr:     c.parseErr,
+		ParseErrLine: c.errLine,
+		ParseErrCol:  c.errCol,
+		ParseErrMsg:  c.errMsg,
+	}
 }
 
 // branchAnalysis collects the parser tokens inside the branch body and its
