@@ -904,10 +904,12 @@ func (e *Engine) analyzeStatementsLocked(
 		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
 
+		// SQL takes the cache entry's copy of the same text, not stmtSQL:
+		// resolved results derive strings from it and outlive this pass.
 		st := &AnalyzedStatement{
 			ShadowSpan:     syntax.ByteSpan{Start: sp.Start, End: sp.End},
 			OrigSpan:       syntax.ByteSpan{Start: origStart, End: origEnd},
-			SQL:            stmtSQL,
+			SQL:            cachedAST.sql,
 			Hash:           stmtHash,
 			ASTStmt:        cachedAST.astStmt,
 			FlatAST:        cachedAST.flatAST,
@@ -988,6 +990,12 @@ func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [
 	if c, ok := entry.astCache[stmtHash]; ok {
 		return c
 	}
+
+	// stmtSQL is a substring of this pass's projected document. Everything
+	// the cache entry keeps (and the resolved entry built from its text)
+	// would pin that whole document across later edits, so keep a copy of
+	// the statement alone.
+	stmtSQL = strings.Clone(stmtSQL)
 
 	e.freshParses.Add(1)
 	out, astStmt, parseErr := e.parseSingleStatementWASM(stmtSQL)
