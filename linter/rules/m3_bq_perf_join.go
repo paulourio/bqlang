@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -836,16 +837,8 @@ func bqp019ResolvedKey(
 		}
 
 		for _, n := range names {
-			if sc.PartitionField != "" && strings.EqualFold(n, sc.PartitionField) {
-				return n, "partition", true
-			}
-
-			if sc.Meta.Clustering != nil {
-				for _, f := range sc.Meta.Clustering.Fields {
-					if strings.EqualFold(n, f) {
-						return n, "clustering", true
-					}
-				}
+			if role := scanKeyRole(sc, n); role != "" {
+				return n, role, true
 			}
 		}
 
@@ -853,6 +846,22 @@ func bqp019ResolvedKey(
 	}
 
 	return names[0], "", true
+}
+
+// scanKeyRole returns "partition" or "clustering" when col is that kind of
+// column of the resolved table scan, or "".
+func scanKeyRole(sc sqlir.TableScanInfo, col string) string {
+	if sc.PartitionField != "" && strings.EqualFold(col, sc.PartitionField) {
+		return "partition"
+	}
+
+	if sc.Meta.Clustering != nil && slices.ContainsFunc(sc.Meta.Clustering.Fields, func(f string) bool {
+		return strings.EqualFold(col, f)
+	}) {
+		return "clustering"
+	}
+
+	return ""
 }
 
 // bqp019ConditionRoot returns the join predicate of an ON clause or MERGE
