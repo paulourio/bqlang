@@ -11,9 +11,9 @@ Package `github.com/paulourio/bqlang/linter` unifies static analysis, SQL lintin
 | **Baseline (`v1.2.0`)** | Initial LSP & CLI scan diagnostics | `internal/syntax`, `catalog.Store` (`cache.db` WAL), `bqpls check\|lint` | `3` (`require_partition_filter`, `missing_partition_filter`, `clustering_filter`) | Completed |
 | **M0: Foundation** | Lock-free Flat IR, shared `linter` core, `[lint]` config | `internal/wasm`, `internal/sqlir`, `linter`, `bqconfig`, `internal/lintcli`, `cmd/bqlint` | `3` migrated (`BQP001`–`BQP003`, zero WASM-held rule walks) | Completed |
 | **M1: 20/80 Core Pack** | Highest-ROI BigQuery cost, safety, ML, GQL, and SQL hygiene rules | Rule test harness, Jinja/Pipe/GQL/BQML fixture suites, LSP diagnostic parity | `+33` new (`36` cumulative: `19` BQ-native + `2` Meta + `15` SQLFluff) | Completed |
-| **M2: Fix, Cache & LSP** | Multi-pass `--fix`, `lint_cache.db`, `--resolve` batch prewarm, CodeActions | `linter/fixer.go`, `fix_safety.go`, `lint_cache.db`, SARIF/GH, VS Code/Kiro/Neovim clients | `36` cumulative (autofix + 1-click IDE actions wired end to end) | In Progress (M2.1 complete; M2.2 implemented & verified; M2.3 pending) |
-| **M3: Full Parity & Idioms** | Complete SQLFluff BigQuery parity, GoogleSQL idioms (`BQI*`), deep BQ checks | Monotone hybrid ladder tests, chained-call parenthesizer, generated rule docs | `+68` new (`104` cumulative: `31` SQLFluff + `37` BQ-native/idiom/meta) | Pending |
-| **M4: Naming & Scale-Out** | Opt-in ISO 11179/Kimball naming (`BQN*`), WASM isolate pool, migration CLI | `--add-noqa`, `migrate-sqlfluff`, `.pre-commit-hooks.yaml`, `go-googlesql` isolate pool | `+4` new (`108` total: `46` SQLFluff + `62` BQ-native/meta) | Pending |
+| **M2: Fix, Cache & LSP** | Multi-pass `--fix`, `lint_cache.db`, `--resolve` batch prewarm, CodeActions | `linter/fixer.go`, `fix_safety.go`, `lint_cache.db`, SARIF/GH, VS Code/Kiro/Neovim clients | `36` cumulative (autofix + 1-click IDE actions wired end to end) | Completed (M2.1–M2.3; wall-clock A/B pending an idle host, §7.3) |
+| **M3: Full Parity & Idioms** | Complete SQLFluff BigQuery parity, GoogleSQL idioms (`BQI*`), deep BQ checks | Monotone hybrid ladder tests, chained-call parenthesizer, generated rule docs | `+68` new (`104` cumulative: `31` SQLFluff + `37` BQ-native/idiom/meta) | Completed (all 68 rules; exit gate passed) |
+| **M4: Naming & Scale-Out** | Opt-in ISO 11179/Kimball naming (`BQN*`), WASM isolate pool, migration CLI | `--add-noqa`, `migrate-sqlfluff`, `.pre-commit-hooks.yaml`, `go-googlesql` isolate pool | `+4` new (`108` total: `46` SQLFluff + `62` BQ-native/meta) | Rules and tooling completed; `go-googlesql` isolate pool pending |
 
 ---
 
@@ -88,7 +88,7 @@ flowchart LR
 ### 2.3 Six Non-Negotiable Engine Invariants
 
 1. **Single Rule Implementation (`Zero Duplication`):** Every rule, suppression directive, and autofix builder lives once in `linter/`. Standalone `bqlint`, `bqpls check|lint`, and `bqpls serve` invoke the exact same rule table and produce identical ranges, severities, and edits.
-2. **Bounded WASM Critical Section (`1-RPC Fast Path`):** `internal/sqlir` invokes `ASTNodeBase.DebugString(1<<30)` once per unique statement under `wasm.WithLock`, then decodes a pointer-free 32-byte `[]FlatASTNode` (`noscan`) slice outside the lock with literal/identifier span verification against `stmtSQL[start:end]` and a 2-RPC `GetLocationString()` + concrete Go type-switch fallback.
+2. **Bounded WASM Critical Section (`1-RPC Fast Path`):** `internal/sqlir` invokes `ASTNodeBase.DebugString(64)` once per unique statement under `wasm.WithLock` (a statement deeper than 64 levels adds one depth-capped chunk per cut node, keeping the dump O(nodes) instead of O(nodes x depth)), then decodes a pointer-free 32-byte `[]FlatASTNode` (`noscan`) slice outside the lock with literal/identifier span verification against `stmtSQL[start:end]` and a 2-RPC `GetLocationString()` + concrete Go type-switch fallback.
 3. **Formatter Commutation (`No Oscillation with bqfmt`):** Layout (`LT01`–`LT15`), casing (`CP01`–`CP05`), quote style (`CV10`), trailing commas (`CV03`), and statement semicolons (`CV06`) belong exclusively to `bqfmt`. Inserted keywords and built-in functions render through `formatter.ApplyCase(tok, printOpts)`, and every fixable rule satisfies `Check(Format(Fix(src))) == ∅` for all fixed rules.
 4. **Template and Comment Safety (`I1`–`I6`):**
    - `I1`: Any `Safe` edit whose original byte span overlaps a `TokenComment` or `TokenJinjaComment` automatically downgrades to `Unsafe`.
@@ -122,7 +122,7 @@ flowchart LR
 - [x] **`formatter` Case Helper Export:** Export `formatter.ApplyCase(text string, style PrintCase) string` (and keyword/function/literal helpers) so `linter` fix builders match `.bqfmt.toml` casing options without duplicating logic.
 - [x] **`internal/sqlir` Flat AST Arena:**
   - [x] Define 32-byte pointer-free `FlatASTNode` (`Kind`, `Flags`, `Start`, `End`, `Parent`, `FirstChild`, `NextSibling`, `SubtreeEnd`) and `FlatAST` (`Nodes`, `ExprHashes []uint64`, `KindPresent [8]uint64`, `AuxPayloads`, `Strings`).
-  - [x] Implement regex-free $O(\text{bytes})$ `ASTNodeBase.DebugString(1<<30)` 1-RPC fast-path decoder with `stmtSQL[start:end]` payload validation and token-backed disambiguation (`OrderingExpression` explicit `ASC`, `LEFT OUTER` vs `LEFT`, parenthesized expressions).
+  - [x] Implement regex-free $O(\text{bytes})$ `ASTNodeBase.DebugString` 1-RPC fast-path decoder (depth-capped at 64 since the M3 memory fix) with `stmtSQL[start:end]` payload validation and token-backed disambiguation (`OrderingExpression` explicit `ASC`, `LEFT OUTER` vs `LEFT`, parenthesized expressions).
   - [x] Implement 2-RPC `ASTNodeBase.GetLocationString()` + concrete Go wrapper type-switch fallback extractor on decoder validation mismatch.
   - [x] Implement reverse-preorder bottom-up 64-bit structural Merkle hasher (`ExprHashes`) and lazy `ScopeIndex` (CTEs, `FROM` aliases, column refs, `DECLARE` variables, `TEMP` tables).
 - [x] **`internal/sqlir` Flat Resolved Arena & Sargability Migration:**
@@ -223,19 +223,19 @@ flowchart LR
   - [x] Collect `ASTTablePathExpression` refs across all parsed `FlatAST` arenas in pure Go, warm `catalog.Store` (`schema_dirs` -> `cache.db` -> optional `--bigquery-api` async fetches) in one concurrent batch, and call `googlesql.AnalyzeStatementFromParserAST` without double-parsing.
 - [x] **Structured CI Reporters (`internal/lintcli/reporters.go`):**
   - [x] Implement `text`, `concise`, `full` (caret code snippets), `json`, `sarif` (SARIF 2.1.0), `github`, and `gitlab` output formats.
-- [ ] **`bqpls` LSP 3.17 Server Extensions (`lsp/`):**
-  - [ ] Extend `lsp.Diagnostic` in `lsp/protocol.go` with `Tags` (`Unnecessary = 1`, `Deprecated = 2`), `CodeDescription`, and `Data` (`DiagnosticFixData` carrying versioned quick-fix and `noqa` edits).
-  - [ ] Advertise `CodeActionProvider` (`quickfix`, `source.fixAll`, `source.fixAll.bqpls`, `resolveProvider: true`) and negotiate client `tagSupport`, `codeDescriptionSupport`, `dataSupport`, and `resolveSupport`.
-  - [ ] Implement `textDocument/codeAction` (per-diagnostic `quickfix` with `isPreferred: true` on `Safe` fixes, `Disable <code> for this line` quick-fix, bare-`UNION` syntax quick-fixes, and deferred `source.fixAll.bqpls`), `codeAction/resolve` (minimal common-prefix/suffix `TextEdit`), and `workspace/executeCommand` (`bqpls.applyFixAll`, `bqpls.explainRule`).
-  - [ ] Document wire extensions in `lsp/PROTOCOL.md`.
-- [ ] **Embedded Editor Bundles (`internal/editors/assets/`):**
-  - [ ] **VS Code & Kiro (`vscode/extension.js`, `vscode/package.json`):** Advertise `codeAction` and `publishDiagnostics` capabilities; map `d.tags` -> `vscode.DiagnosticTag.Unnecessary` / `Deprecated` and `d.codeDescription.href`; store raw LSP diagnostics in a `WeakMap` so `provideCodeActions` forwards `d.data`; register `vscode.languages.registerCodeActionsProvider` (with `resolveCodeAction`), `bqpls.fixAll` command, and `bqpls.lint.*` settings.
-  - [ ] **Neovim (`nvim/lua/bqpls/init.lua`):** Add `:BqplsFixAll` command, `M.fix_all(bufnr)`, and optional `fix_on_save` (`BufWritePre` sequencing `source.fixAll.bqpls` synchronously before `vim.lsp.buf.format`).
+- [x] **`bqpls` LSP 3.17 Server Extensions (`lsp/`):**
+  - [x] Extend `lsp.Diagnostic` in `lsp/protocol.go` with `Tags` (`Unnecessary = 1`, `Deprecated = 2`), `CodeDescription`, and `Data` (`DiagnosticFixData` carrying versioned quick-fix and `noqa` edits).
+  - [x] Advertise `CodeActionProvider` (`quickfix`, `source.fixAll`, `source.fixAll.bqpls`, `resolveProvider: true`) and negotiate client `tagSupport`, `codeDescriptionSupport`, `dataSupport`, and `resolveSupport`.
+  - [x] Implement `textDocument/codeAction` (per-diagnostic `quickfix` with `isPreferred: true` on `Safe` fixes, `Disable <code> for this line` quick-fix, bare-`UNION` syntax quick-fixes, and deferred `source.fixAll.bqpls`), `codeAction/resolve` (minimal common-prefix/suffix `TextEdit`), and `workspace/executeCommand` (`bqpls.applyFixAll`, `bqpls.explainRule`).
+  - [x] Document wire extensions in `lsp/PROTOCOL.md`.
+- [x] **Embedded Editor Bundles (`internal/editors/assets/`):**
+  - [x] **VS Code & Kiro (`vscode/extension.js`, `vscode/package.json`):** Advertise `codeAction` and `publishDiagnostics` capabilities; map `d.tags` -> `vscode.DiagnosticTag.Unnecessary` / `Deprecated` and `d.codeDescription.href`; store raw LSP diagnostics in a `WeakMap` so `provideCodeActions` forwards `d.data`; register `vscode.languages.registerCodeActionsProvider` (with `resolveCodeAction`), `bqpls.fixAll` command, and `bqpls.lint.*` settings.
+  - [x] **Neovim (`nvim/lua/bqpls/init.lua`):** Add `:BqplsFixAll` command, `M.fix_all(bufnr)`, and optional `fix_on_save` (`BufWritePre` sequencing `source.fixAll.bqpls` synchronously before `vim.lsp.buf.format`).
 
 #### M2 Exit Gate
-- [ ] Fuzz/property gate `FuzzLintFixPreservesSyntaxAndFormat` confirms `Check(Format(Fix(s)))` never oscillates or introduces syntax errors across all fixable rules and Jinja templates.
-- [ ] E2E LSP tests (`e2e/` and `lsp/`) verify `quickfix`, `-- noqa` insertion, stale-version fallback recomputation, `DiagnosticTag.Unnecessary`, and `source.fixAll.bqpls` + `formatOnSave` convergence.
-- [ ] Quiescence-gated A/B benchmarks record verified kernel (`WrapperWalk` vs `DebugStringArena`) and end-to-end (`cold` vs `warm` `lint_cache.db`) speedups.
+- [x] Fuzz/property gate `FuzzLintFixPreservesSyntaxAndFormat` confirms `Check(Format(Fix(s)))` never oscillates or introduces syntax errors across all fixable rules and Jinja templates.
+- [x] E2E LSP tests (`e2e/` and `lsp/`) verify `quickfix`, `-- noqa` insertion, stale-version fallback recomputation, `DiagnosticTag.Unnecessary`, and `source.fixAll.bqpls` + `formatOnSave` convergence.
+- [ ] Quiescence-gated A/B benchmarks record verified kernel (`WrapperWalk` vs `DebugStringArena`) and end-to-end (`cold` vs `warm` `lint_cache.db`) speedups. Deterministic allocation A/B recorded in §7.2; wall-clock runs pending.
 
 ---
 
@@ -243,34 +243,34 @@ flowchart LR
 **Goal:** Complete all remaining BigQuery-applicable SQLFluff rules, ship the full modern GoogleSQL readability idiom suite (`BQI001`–`BQI011`), and add deep BigQuery performance, transaction, ML, and GQL checks.
 
 #### Remaining SQLFluff BigQuery-Applicable Rules (`31` New Rules)
-- [ ] **Aliasing (`4`):** `AL01` (`aliasing.table`, opt-in `explicit`, `Safe`), `AL02` (`aliasing.column`, opt-in `explicit`, `Safe`), `AL03` (`aliasing.expression`, `On`), `AL06` (`aliasing.length`, opt-in).
-- [ ] **Ambiguous (`5`):** `AM01` (`ambiguous.distinct`, `On`, `Unsafe`), `AM03` (`ambiguous.order_by`, opt-in, `Safe`), `AM04` (`ambiguous.column_count`, opt-in, `DisplayOnly` catalog `*` expansion), `AM05` (`ambiguous.join`, opt-in `inner`, `Safe`), `AM07` (`ambiguous.set_columns`, `On`, exempting `BY NAME` / `CORRESPONDING`).
-- [ ] **BigQuery SQLFluff (`1`):** `BQ01` (`bigquery.forbid_with_expressions`, opt-in).
-- [ ] **Convention (`7`):** `CV01` (`convention.not_equal`, opt-in, `Safe`), `CV02` (`convention.coalesce`, opt-in skipping `.IFNULL()`, `Safe`), `CV07` (`convention.statement_brackets`, `On`, `Safe`), `CV08` (`convention.left_join`, opt-in), `CV09` (`convention.blocked_words`, opt-in), `CV12` (`convention.join_condition`, `On`, `Unsafe`), `CV13` (`convention.last_select_star`, opt-in).
-- [ ] **References (`5`):** `RF01` (`references.from`, `On` Resolved-only, `STRUCT`-safe), `RF03` (`references.consistent`, opt-in, `Unsafe` -> `Safe` when resolved), `RF04` (`references.keywords`, opt-in), `RF06` (`references.quoting`, opt-in, `Safe` preserving table-path backticks), `RF07` (`references.window_alias`, `On` `error`).
-- [ ] **Structure (`9`):** `ST02` (`structure.simple_case`, `On`, `Safe` `COALESCE`), `ST04` (`structure.nested_case`, `On`, `Safe`), `ST05` (`structure.subquery`, opt-in, `Unsafe` CTE hoist), `ST06` (`structure.column_order`, opt-in, `Unsafe`), `ST07` (`structure.using`, opt-in, `Unsafe`), `ST08` (`structure.distinct`, `On`, `Safe` exempting `(a).TRIM()`), `ST09` (`structure.join_condition_order`, opt-in, `Safe`), `ST10` (`structure.constant_expression`, `On`, exempting DML `WHERE TRUE`), `ST11` (`structure.unused_join`, `On` when resolved, `TagUnnecessary`).
+- [x] **Aliasing (`4`):** `AL01` (`aliasing.table`, opt-in `explicit`, `Safe`), `AL02` (`aliasing.column`, opt-in `explicit`, `Safe`), `AL03` (`aliasing.expression`, `On`), `AL06` (`aliasing.length`, opt-in).
+- [x] **Ambiguous (`5`):** `AM01` (`ambiguous.distinct`, `On`, `Unsafe`), `AM03` (`ambiguous.order_by`, opt-in, `Safe`), `AM04` (`ambiguous.column_count`, opt-in, `DisplayOnly` catalog `*` expansion), `AM05` (`ambiguous.join`, opt-in `inner`, `Safe`), `AM07` (`ambiguous.set_columns`, `On`, exempting `BY NAME` / `CORRESPONDING`).
+- [x] **BigQuery SQLFluff (`1`):** `BQ01` (`bigquery.forbid_with_expressions`, opt-in).
+- [x] **Convention (`7`):** `CV01` (`convention.not_equal`, opt-in, `Safe`), `CV02` (`convention.coalesce`, opt-in skipping `.IFNULL()`, `Safe`), `CV07` (`convention.statement_brackets`, `On`, `Safe`), `CV08` (`convention.left_join`, opt-in), `CV09` (`convention.blocked_words`, opt-in), `CV12` (`convention.join_condition`, `On`, `Unsafe`), `CV13` (`convention.last_select_star`, opt-in).
+- [x] **References (`5`):** `RF01` (`references.from`, `On` Resolved-only, `STRUCT`-safe), `RF03` (`references.consistent`, opt-in, `Unsafe` -> `Safe` when resolved), `RF04` (`references.keywords`, opt-in), `RF06` (`references.quoting`, opt-in, `Safe` preserving table-path backticks), `RF07` (`references.window_alias`, `On` `error`).
+- [x] **Structure (`9`):** `ST02` (`structure.simple_case`, `On`, `Safe` `COALESCE`), `ST04` (`structure.nested_case`, `On`, `Safe`), `ST05` (`structure.subquery`, opt-in, `Unsafe` CTE hoist), `ST06` (`structure.column_order`, opt-in, `Unsafe`), `ST07` (`structure.using`, opt-in, `Unsafe`), `ST08` (`structure.distinct`, `On`, `Safe` exempting `(a).TRIM()`), `ST09` (`structure.join_condition_order`, opt-in, `Safe`), `ST10` (`structure.constant_expression`, `On`, exempting DML `WHERE TRUE`), `ST11` (`structure.unused_join`, `On` when resolved, `TagUnnecessary`).
 
 #### Modern GoogleSQL Idioms (`11` New Rules: `BQI001`–`BQI011`)
-- [ ] `BQI001` (`prefer-qualify`): outer `WHERE rn <= k` over window subquery -> `QUALIFY` (`DisplayOnly`).
-- [ ] `BQI002` (`prefer-countif`): `COUNT(CASE WHEN p THEN 1 END)` -> `COUNTIF(p)` (`Safe`); `SUM(CASE WHEN p THEN 1 ELSE 0 END)` -> `COUNTIF(p)` (`Safe` with `GROUP BY` or `IFNULL(...,0)`, `Unsafe` ungrouped).
-- [ ] `BQI003` (`prefer-logical-agg`): `MAX/MIN(CASE WHEN p THEN 1 ELSE 0 END) = 1` -> `LOGICAL_OR` / `LOGICAL_AND` (`Unsafe`).
-- [ ] `BQI004` (`prefer-group-by-all`): exhaustive `GROUP BY` ordinals/keys -> `GROUP BY ALL` (opt-in, `Safe` on ordinals).
-- [ ] `BQI005` (`prefer-chained-calls`): inside-out function pyramids (depth $\ge 3$) -> `.FN()` chains enforcing GoogleSQL root parens `(col).TRIM()`, `(a - b).ABS()`, `(SUM(x) OVER (...)).IFNULL(0)` and mid-chain `(SAFE.FN)()` (opt-in, `Safe`).
-- [ ] `BQI006` (`prefer-with-expression`): duplicated composite subtrees ($\ge 6$ nodes via `ExprHashes`) -> `WITH(v AS expr, ...)` (opt-in, `DisplayOnly`).
-- [ ] `BQI007` (`prefer-named-window`): repeated identical `OVER (...)` specs -> `WINDOW w AS (...)` placed after `QUALIFY` (opt-in, `Unsafe`).
-- [ ] `BQI008` (`prefer-if-over-case`): binary `CASE WHEN c THEN a ELSE b END` -> `IF(c, a, b)` (opt-in, `Safe`).
-- [ ] `BQI009` (`pipe-prefer-extend`): Pipe `|> SELECT *, expr AS alias` -> `|> EXTEND expr AS alias` (`On`, `Safe`).
-- [ ] `BQI010` (`prefer-typed-literal`): `CAST('lit' AS DATE|TIMESTAMP|NUMERIC|JSON)` -> `DATE 'lit'` (opt-in, `Safe`).
-- [ ] `BQI011` (`legacy-sql-syntax`): `#legacySQL`, `[project:dataset.table]`, `TABLE_DATE_RANGE` (`On`, `error`).
+- [x] `BQI001` (`prefer-qualify`): outer `WHERE rn <= k` over window subquery -> `QUALIFY` (`DisplayOnly`).
+- [x] `BQI002` (`prefer-countif`): `COUNT(CASE WHEN p THEN 1 END)` -> `COUNTIF(p)` (`Safe`); `SUM(CASE WHEN p THEN 1 ELSE 0 END)` -> `COUNTIF(p)` (`Safe` with `GROUP BY` or `IFNULL(...,0)`, `Unsafe` ungrouped).
+- [x] `BQI003` (`prefer-logical-agg`): `MAX/MIN(CASE WHEN p THEN 1 ELSE 0 END) = 1` -> `LOGICAL_OR` / `LOGICAL_AND` (`Unsafe`).
+- [x] `BQI004` (`prefer-group-by-all`): exhaustive `GROUP BY` ordinals/keys -> `GROUP BY ALL` (opt-in, `Safe` on ordinals).
+- [x] `BQI005` (`prefer-chained-calls`): inside-out function pyramids (depth $\ge 3$) -> `.FN()` chains enforcing GoogleSQL root parens `(col).TRIM()`, `(a - b).ABS()`, `(SUM(x) OVER (...)).IFNULL(0)` and mid-chain `(SAFE.FN)()` (opt-in, `Safe`).
+- [x] `BQI006` (`prefer-with-expression`): duplicated composite subtrees ($\ge 6$ nodes via `ExprHashes`) -> `WITH(v AS expr, ...)` (opt-in, `DisplayOnly`).
+- [x] `BQI007` (`prefer-named-window`): repeated identical `OVER (...)` specs -> `WINDOW w AS (...)` placed after `QUALIFY` (opt-in, `Unsafe`).
+- [x] `BQI008` (`prefer-if-over-case`): binary `CASE WHEN c THEN a ELSE b END` -> `IF(c, a, b)` (opt-in, `Safe`).
+- [x] `BQI009` (`pipe-prefer-extend`): Pipe `|> SELECT *, expr AS alias` -> `|> EXTEND expr AS alias` (`On`, `Safe`).
+- [x] `BQI010` (`prefer-typed-literal`): `CAST('lit' AS DATE|TIMESTAMP|NUMERIC|JSON)` -> `DATE 'lit'` (opt-in, `Safe`).
+- [x] `BQI011` (`legacy-sql-syntax`): `#legacySQL`, `[project:dataset.table]`, `TABLE_DATE_RANGE` (`On`, `error`).
 
 #### Deep BigQuery Storage, Safety, ML, GQL & Bridge Rules (`26` New Rules)
-- [ ] **Performance (`11`):** `BQP008` (`multi-consumer-heavy-cte`), `BQP009` (`self-join-dedup`), `BQP010` (`unfiltered-cross-join`), `BQP011` (`numeric-before-shuffle`), `BQP012` (`bignumeric-overuse`), `BQP013` (`count-distinct-approx`), `BQP016` (`ddl-missing-require-partition-filter`), `BQP017` (`cluster-low-cardinality-lead`), `BQP018` (`unused-unnest`), `BQP019` (`function-wrapped-join-key`), `BQP020` (`delete-all-use-truncate`).
-- [ ] **Correctness (`9`):** `BQC005` (`prohibited-stmt-in-transaction`), `BQC006` (`division-without-safe-divide`), `BQC007` (`window-default-range-frame`), `BQC008` (`float64-equality`), `BQC009` (`recursive-cte-union-distinct`, `Safe`), `BQC011` (`implicit-timezone-temporal`), `BQC012` (`concat-nullable-arg`), `BQC013` (`insert-without-column-list`, `Safe` when resolved), `BQC014` (`unrounded-float64-output`).
-- [ ] **ML, Graph & Bridge (`6`):** `BQM003` (`cte-inlined-ai-inference`), `BQM004` (`ml-external-feature-transform`), `BQM005` (`materialized-view-unsupported`), `BQG002` (`gql-missing-acyclic-guard`), `BQG004` (`gql-unused-declare-or-let`), `BQL003` (`format-drift`, opt-in CLI bridge).
+- [x] **Performance (`11`):** `BQP008` (`multi-consumer-heavy-cte`), `BQP009` (`self-join-dedup`), `BQP010` (`unfiltered-cross-join`), `BQP011` (`numeric-before-shuffle`), `BQP012` (`bignumeric-overuse`), `BQP013` (`count-distinct-approx`), `BQP016` (`ddl-missing-require-partition-filter`), `BQP017` (`cluster-low-cardinality-lead`), `BQP018` (`unused-unnest`), `BQP019` (`function-wrapped-join-key`), `BQP020` (`delete-all-use-truncate`).
+- [x] **Correctness (`9`):** `BQC005` (`prohibited-stmt-in-transaction`), `BQC006` (`division-without-safe-divide`), `BQC007` (`window-default-range-frame`), `BQC008` (`float64-equality`), `BQC009` (`recursive-cte-union-distinct`, `Safe`), `BQC011` (`implicit-timezone-temporal`), `BQC012` (`concat-nullable-arg`), `BQC013` (`insert-without-column-list`, `Safe` when resolved), `BQC014` (`unrounded-float64-output`).
+- [x] **ML, Graph & Bridge (`6`):** `BQM003` (`cte-inlined-ai-inference`), `BQM004` (`ml-external-feature-transform`), `BQM005` (`materialized-view-unsupported`), `BQG002` (`gql-missing-acyclic-guard`), `BQG004` (`gql-unused-declare-or-let`), `BQL003` (`format-drift`, opt-in CLI bridge).
 
 #### M3 Exit Gate
-- [ ] Monotonicity suite verifies `locations(resolved) <= locations(ast)` across every `TierHybrid` rule.
-- [ ] `go generate ./linter/...` emits Markdown documentation, JSON Schema for `.bqfmt.toml`, VS Code `package.json` rule enums, and SARIF rule descriptors from one canonical registry, gated by a staleness unit test.
+- [x] Monotonicity suite verifies `locations(resolved) <= locations(ast)` across every `TierHybrid` rule.
+- [x] `go generate ./linter/...` emits Markdown documentation, JSON Schema for `.bqfmt.toml`, VS Code `package.json` rule enums, and SARIF rule descriptors from one canonical registry, gated by a staleness unit test.
 
 ---
 
@@ -278,25 +278,27 @@ flowchart LR
 **Goal:** Ship configurable ISO 11179 / Kimball / Data Vault 2.0 naming governance, legacy codebase onboarding helpers, and linear multi-core cold-parse scaling.
 
 #### Work Items
-- [ ] **Opt-In Architectural Naming Pack (`4` Rules, Off by Default):**
-  - [ ] `BQN001` (`dataset-naming-layer`): `<domain>_<subdomain>_(01_lnd|02_str|03_int|03_uni|04_anl|05_fea|05_feat|06_trn|07_inf|08_met)`.
-  - [ ] `BQN002` (`table-naming-suffix`): approved Kimball/DV2/ML suffixes (`_fact`, `_dim`, `_jnl`, `_feat`, `_pred`, `_met`, `_vw`, `_mvw`, etc.) on persistent DDL targets.
-  - [ ] `BQN003` (`column-iso11179-class-word`): ISO 11179 class-word suffixes (`_id`, `_bk`, `_nm`, `_cd`, `_ind`, `_dt`, `_ts`, `_amt`, `_qty`, `_val`, `_p`, `_rt`, etc.) with configurable `exempt_columns`.
-  - [ ] `BQN004` (`class-word-type-mismatch`): column suffix vs BigQuery type consistency (`created_dt TIMESTAMP`, `item_qty FLOAT64`).
-- [ ] **Onboarding & Ecosystem Tooling:**
-  - [ ] `bqlint --add-noqa [path ...]` to baseline existing repositories cleanly.
-  - [ ] `bqlint migrate-sqlfluff <path-to-.sqlfluff>` emitting a translated `[lint]` block for `.bqfmt.toml`.
-  - [ ] `.pre-commit-hooks.yaml` defining `bqfmt` and `bqlint` hooks.
+- [x] **Opt-In Architectural Naming Pack (`4` Rules, Off by Default):**
+  - [x] `BQN001` (`dataset-naming-layer`): `<domain>_<subdomain>_(01_lnd|02_str|03_int|03_uni|04_anl|05_fea|05_feat|06_trn|07_inf|08_met)`.
+  - [x] `BQN002` (`table-naming-suffix`): approved Kimball/DV2/ML suffixes (`_fact`, `_dim`, `_jnl`, `_feat`, `_pred`, `_met`, `_vw`, `_mvw`, etc.) on persistent DDL targets.
+  - [x] `BQN003` (`column-iso11179-class-word`): ISO 11179 class-word suffixes (`_id`, `_bk`, `_nm`, `_cd`, `_ind`, `_dt`, `_ts`, `_amt`, `_qty`, `_val`, `_p`, `_rt`, etc.) with configurable `exempt_columns`.
+  - [x] `BQN004` (`class-word-type-mismatch`): column suffix vs BigQuery type consistency (`created_dt TIMESTAMP`, `item_qty FLOAT64`).
+- [x] **Onboarding & Ecosystem Tooling:**
+  - [x] `bqlint --add-noqa [path ...]` to baseline existing repositories cleanly.
+  - [x] `bqlint migrate-sqlfluff <path-to-.sqlfluff>` emitting a translated `[lint]` block for `.bqfmt.toml`.
+  - [x] `.pre-commit-hooks.yaml` defining `bqfmt` and `bqlint` hooks.
 - [ ] **Multi-Instance `go-googlesql` WASM Pool:**
   - [ ] Co-develop `Isolate` / `Pool` ($K = \min(\text{GOMAXPROCS}, 4)$ per-instance `wasm2go` linear-memory modules) in `go-googlesql` so cold-cache CLI runs parse across multiple cores without global lock serialization.
 
 #### M4 Exit Gate
-- [ ] All 108 rules (`46` SQLFluff + `62` BigQuery-native/meta) implemented, documented, and passing `go test -race ./...` and `golangci-lint`.
+- [x] All 108 rules (`46` SQLFluff + `62` BigQuery-native/meta) implemented, documented, and passing `go test -race ./...` and `golangci-lint`.
 - [ ] Quiescence-gated multi-core cold-parse A/B benchmarks verify throughput scaling and confirm `< 24 MiB` RSS overhead per WASM isolate.
 
 ---
 
-## 4. Unified `.bqfmt.toml` Reference Schema
+## 4. `bqlang.toml` `[lint]` Reference Schema
+
+The configuration file is `bqlang.toml` (legacy name `.bqfmt.toml`). The generated JSON Schema for the `[lint]` section is [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json).
 
 ```toml
 default_style = "default"
@@ -347,56 +349,31 @@ exempt_columns = ["record_source"]
 
 ## 5. Master Rule Registry
 
-### 5.1 SQLFluff Included Rules (`46` Rules)
+The registry in `linter/registry.go` (`canonicalRuleCatalog()`) is the single source for every rule's code, slug, default selection, severity, resolution tier, and fixability. Running `go generate ./linter/...` renders it, together with the `bqconfig` option schemas, into [`docs/rules/README.md`](rules/README.md), one page per rule under `docs/rules/`, and the `[lint]` JSON Schema at [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json). The test `TestGeneratedRuleArtifactsCurrent` fails when those artifacts drift from the registry. This roadmap no longer copies per-rule metadata: earlier per-rule tables diverged from the shipped registry within one milestone.
 
-| Done | Phase | Code | Slug | Default | Tier | Fixability | BigQuery & `bqfmt` Contract |
-| :---: | :---: | :--- | :--- | :---: | :---: | :---: | :--- |
-| [ ] | M3 | `AL01` | `explicit-table-alias` | Opt-In | Syn | `Safe` | Inserts `AS `; warns if configured `implicit` (conflicts with `bqfmt`). |
-| [ ] | M3 | `AL02` | `explicit-column-alias` | Opt-In | Syn | `Safe` | Inserts `AS ` on `ASTSelectColumn`; warns if configured `implicit`. |
-| [ ] | M3 | `AL03` | `unaliased-expression` | **On** | Syn | `None` | Flags anonymous non-column `SELECT` expressions (`f0_`); exempts `EXISTS`/`IN`. |
-| [x] | M1 | `AL04` | `duplicate-table-alias` | **On** | Syn | `None` | Unique exposed table names/aliases per `FROM` clause. |
-| [x] | M1 | `AL05` | `unused-table-alias` | **On** | Hyb | `Unsafe`->`Safe` | Honors BQ row-`STRUCT` refs (`SELECT a`, `TO_JSON(a)`, `a.*`). `TagUnnecessary`. |
-| [ ] | M3 | `AL06` | `table-alias-length` | Opt-In | Syn | `None` | Enforces `min_alias_length` / `max_alias_length`. |
-| [x] | M1 | `AL08` | `duplicate-column-alias` | **On** | Hyb | `None` | Case-insensitive duplicate column names in `SELECT`. |
-| [x] | M1 | `AL09` | `self-alias-column` | **On** | Syn | `Safe` | Strips exact-case `col AS col`. `TagUnnecessary`. |
-| [ ] | M3 | `AM01` | `distinct-with-group-by` | **On** | Syn | `Unsafe` | Redundant `SELECT DISTINCT` paired with `GROUP BY`. |
-| [ ] | M3 | `AM03` | `ambiguous-order-by` | Opt-In | Syn | `Safe` | Inserts explicit `ASC` when mixed sort directions appear. |
-| [ ] | M3 | `AM04` | `unknown-column-count` | Opt-In | Hyb | `DisplayOnly` | Wildcard column count check; offers catalog `*` expansion in LSP. |
-| [ ] | M3 | `AM05` | `unqualified-join` | Opt-In | Syn | `Safe` | Rewrites bare `JOIN` -> `INNER JOIN` (never inserts `OUTER`). |
-| [x] | M1 | `AM06` | `inconsistent-group-order-refs` | **On** | Syn | `None` | Mixing ordinal (`1`) and named refs in `GROUP BY`/`ORDER BY`; allows `GROUP BY ALL`. |
-| [ ] | M3 | `AM07` | `mismatched-set-columns` | **On** | Hyb | `None` | Set-op column count mismatch; exempts `BY NAME` and `CORRESPONDING`. |
-| [x] | M1 | `AM08` | `implicit-cross-join` | **On** | Syn | `Unsafe` | Non-`UNNEST` comma cross joins and conditionless `JOIN`s. |
-| [x] | M1 | `AM09` | `limit-offset-without-order-by` | **On** | Syn | `None` | `LIMIT ... OFFSET ...` without `ORDER BY`. |
-| [ ] | M3 | `BQ01` | `forbid-with-expression` | Opt-In | Syn | `None` | Optional ban on inline `WITH()` expressions for SQLFluff parity. |
-| [ ] | M3 | `CV01` | `not-equal-style` | Opt-In | Syn | `Safe` | Normalizes `<>` <-> `!=` (`preferred_not_equal_style = "c_style"`). |
-| [ ] | M3 | `CV02` | `prefer-coalesce` | Opt-In | Syn | `Safe` | Standalone `IFNULL(a, b)` -> `COALESCE(a, b)`; skips chained `.IFNULL()`. |
-| [x] | M1 | `CV04` | `count-rows-style` | **On** | Syn | `Safe` | Normalizes `COUNT(1)` / `COUNT(0)` -> `COUNT(*)`. |
-| [x] | M1 | `CV05` | `null-comparison` | **On** | Syn | `Unsafe` | `= NULL` / `!= NULL` / `<> NULL` -> `IS [NOT] NULL` (SQL + GQL). |
-| [ ] | M3 | `CV07` | `top-level-statement-brackets` | **On** | Syn | `Safe` | Strips outer parens around standalone `(SELECT ...)`. `TagUnnecessary`. |
-| [ ] | M3 | `CV08` | `prefer-left-join` | Opt-In | Syn | `None` | Flags `RIGHT [OUTER] JOIN`. |
-| [ ] | M3 | `CV09` | `blocked-words` | Opt-In | Lex | `None` | Configurable `blocked_words` and `blocked_regex`. |
-| [ ] | M3 | `CV12` | `where-join-condition` | **On** | Syn | `Unsafe` | Equijoin predicates placed in `WHERE` over comma/`CROSS` joins. |
-| [ ] | M3 | `CV13` | `final-cte-select-star` | Opt-In | Syn | `None` | Enforces dbt final-CTE `SELECT * FROM final` pattern. |
-| [x] | M1 | `JJ01` | `jinja-tag-padding` | **On** | Lex | `Safe` | Enforces single space inside `{{ x }}`, `{% tag %}`, `{# comment #}`. |
-| [ ] | M3 | `RF01` | `undefined-table-qualifier` | **On** (Res) | Sem | `None` | `ResolvedGetStructField`-aware table qualifier validation (zero `STRUCT` false positives). |
-| [x] | M1 | `RF02` | `unqualified-column-multi-table` | **On** | Hyb | `None`->`Safe` | Unqualified column in multi-table `SELECT`; `Safe` `alias.col` fix when resolved. |
-| [ ] | M3 | `RF03` | `inconsistent-single-table-qual` | Opt-In | Hyb | `Unsafe`->`Safe` | Single-table qualifier consistency (`Safe` under `--resolve`, avoiding `DECLARE` ambiguity). |
-| [ ] | M3 | `RF04` | `keyword-as-identifier` | Opt-In | Syn | `None` | Unquoted non-reserved keywords used as identifiers. |
-| [x] | M1 | `RF05` | `special-chars-in-identifier` | **On** | Syn | `None` | Special chars in backticked identifiers; exempts GCP project `-`/`:` and `*`. |
-| [ ] | M3 | `RF06` | `unnecessary-backticks` | Opt-In | Syn | `Safe` | Strips redundant backticks on simple columns; keeps backticks on table paths. |
-| [ ] | M3 | `RF07` | `window-references-own-alias` | **On** | Hyb | `None` | Referencing a `SELECT` alias inside sibling `OVER (...)`. |
-| [x] | M1 | `ST01` | `redundant-else-null` | **On** | Syn | `Safe` | Removes `ELSE NULL` in scalar `CASE` expressions. `TagUnnecessary`. |
-| [ ] | M3 | `ST02` | `unnecessary-case` | **On** | Syn | `Safe` | Simplifies boolean/null-check `CASE` into `COALESCE`. |
-| [x] | M1 | `ST03` | `unused-cte` | **On** | Syn | `Unsafe` | Unreferenced `WITH` and Pipe `\|> WITH` CTEs. `TagUnnecessary`. |
-| [ ] | M3 | `ST04` | `nested-case-in-else` | **On** | Syn | `Safe` | Flattens `ELSE CASE ... END` into parent `CASE`. |
-| [ ] | M3 | `ST05` | `derived-table-subquery` | Opt-In | Syn | `Unsafe` | `FROM`/`JOIN (SELECT ...)` -> CTE; exempts `ML.*`/`AI.*` TVFs and `FOR ... IN`. |
-| [ ] | M3 | `ST06` | `select-column-order` | Opt-In | Syn | `Unsafe` | Wildcards -> simple cols -> calculations/aggregates (`Unsafe` positional change). |
-| [ ] | M3 | `ST07` | `forbid-using-join` | Opt-In | Syn | `Unsafe` | Rewrites `JOIN ... USING` -> `ON` (`Unsafe` `SELECT *` arity change). |
-| [ ] | M3 | `ST08` | `distinct-parentheses` | **On** | Syn | `Safe` | `SELECT DISTINCT(a), b` -> `SELECT DISTINCT a, b`; exempts `(a).TRIM()`. |
-| [ ] | M3 | `ST09` | `join-condition-table-order` | Opt-In | Syn | `Safe` | Orders `ON` operands by join appearance, mirroring `<`/`>`. |
-| [ ] | M3 | `ST10` | `constant-predicate` | **On** | Syn | `None` | Flags `1 = 1` / `col = col`; exempts mandatory BQ DML `WHERE TRUE`. |
-| [ ] | M3 | `ST11` | `unused-join` | **On** (Res) | Hyb | `None` | Unreferenced `LEFT`/`RIGHT`/`FULL` outer joins. `TagUnnecessary`. |
-| [x] | M1 | `ST12` | `consecutive-semicolons` | **On** | Lex | `Safe` | Collapses `;;` empty statements in pure-Go token stream. `TagUnnecessary`. |
+All 108 registry rules are implemented; 68 are in the default selection.
+
+### 5.1 Contract Deviations
+
+Shipped behavior differs from the original M3/M4 plan in the following places. Each entry records why.
+
+| Rule | Planned | Shipped | Rationale |
+| :--- | :--- | :--- | :--- |
+| `RF01` | Resolution-required qualifier check | Runs on the failed analysis of a complete catalog (`RuleBinding.RunOnAnalyzeError`) and maps the analyzer's `Unrecognized name: X` to the qualifier path; silent without `--resolve`; at most one finding per statement | Analysis never succeeds on an undefined qualifier, so a resolved-only rule could not fire, and an AST-only check cannot separate a typo from `STRUCT` field access |
+| `ST10` | Flag `1 = 1` | Flags it except inside statements with `{% ... %}` control flow, a whole-predicate DML `WHERE TRUE` / `WHERE 1 = 1`, and `MERGE ... ON FALSE` | `WHERE 1 = 1 {% if %} AND ...` is the dbt scaffolding idiom; elsewhere the constant is dead code |
+| `ST11` | Hybrid, on when resolved | `ResolutionRequired` | Attributing unqualified columns to the joined table needs the schema; an AST pass would either be noisy or let resolution add locations |
+| `BQG002` | Flag bound > 1 | Default `max_unguarded_hops = 1`, configurable | Matches the contract and e2e Tier 4; `cf_24` keeps one expected `BQG002` |
+| `BQC009` | `Safe` | `Unsafe` | `UNION ALL` keeps duplicate rows the original `UNION DISTINCT` removed, which can change recursion termination |
+| `BQP008`, `BQP017`, `BQP018` | Hybrid | AST only | Their AST checks are exact or deliberately conservative; resolution could only add locations |
+| `BQP019` | AST only | Hybrid: AST mode flags wrapped keys of persistent tables; resolution keeps only partition and clustering columns | The rationale (lost pruning) does not hold for CTE or derived sides |
+| `BQP018` | `TagUnnecessary` | No tag; silent when the consumer aggregates or uses `DISTINCT` | Removing a cardinality-changing `UNNEST` join is never dead-code removal |
+| `BQP017` | Configurable column cap | Fixed at BigQuery's limit of 4 | No option schema existed; the hard limit is not a preference |
+| `BQL003` | Per-hunk `Safe` edits | One atomic fix per document, offered only when `bqfmt` keeps every comment verbatim and in order, and display-only when the file holds a suppression directive | Independent hunks duplicated moved comments up to 32 times and could move a `noqa` off its line |
+| `BQL001` | Unused when never matched | Also requires the rule to be enabled and runnable in the current mode | `bqlint --fix` without `--resolve` deleted `noqa: BQP001` directives that `bqpls` needs |
+| `CV01` | Default `c_style` | `c_style`; `migrate-sqlfluff` pins SQLFluff's `consistent` | Migrated configs keep their behavior |
+| `ST05` | `FROM` and `JOIN` subqueries | Default `forbid_subquery_in = "both"`; `migrate-sqlfluff` pins SQLFluff's `join` | Same as `CV01` |
+| Default severities | Per §5 draft | Follow the e2e Tier 1 contract (for example `AL03`, `BQI001`–`BQI003`, `BQI009` at `info`; `AM07`, `RF07` at `error`) | Tests written before implementation fixed these values; `docs/rules/` lists every one |
+| `{% elif %}` / `{% else %}` bodies | Syntax errors only | AST and statement rules also run on each secondary branch; findings are report-only (fixes dropped, per I2) | Rules never saw code that renders under non-default variables |
 
 ### 5.2 SQLFluff Delegated (`23`) and Excluded (`12`) Reference Ledger
 
@@ -409,131 +386,85 @@ exempt_columns = ["record_source"]
 | `AM02`, `CV11` (`2` rules) | **Exclude-Non-BQ** | Bare `UNION` (`AM02`) is already a GoogleSQL syntax error; `::` and `CONVERT()` (`CV11`) do not exist in GoogleSQL. |
 | `OR01`, `PG01`–`PG02`, `TQ01`–`TQ05` (`8` rules) | **Exclude-Non-BQ** | Dialect-specific Oracle `/`, PostgreSQL DDL lock/`NOT VALID` FK, and T-SQL `sp_`/`GO`/`alias = expr` rules do not apply to BigQuery. |
 
-### 5.3 BigQuery-Native and Meta Rules (`62` Rules)
-
-| Done | Phase | Code | Slug (Legacy Alias) | Default | Tier | Fixability | Mechanical Contract |
-| :---: | :---: | :--- | :--- | :---: | :---: | :---: | :--- |
-| [x] | M0 | `BQP001` | `require-partition-filter` (`require_partition_filter`) | **On** | Sem | `None` | Scanned table/view has `requirePartitionFilter=true` without sargable filter (migrate off `wasmMu`). |
-| [x] | M0 | `BQP002` | `missing-partition-filter` (`missing_partition_filter`) | **On** | Sem | `None` | Partitioned table scanned without sargable partition predicate (migrate off `wasmMu`). |
-| [x] | M0 | `BQP003` | `clustering-filter` (`clustering_filter`) | **On** | Sem | `None` | Clustered table scanned without sargable predicate on leading cluster key $C_1$ (migrate off `wasmMu`). |
-| [x] | M1 | `BQP004` | `select-star-persistent` | **On** | Hyb | `DisplayOnly` | `SELECT *` on persistent base table; exempts CTEs, `TEMP` tables, `EXISTS`, `COUNT(*)`, `* EXCEPT`. |
-| [x] | M1 | `BQP005` | `select-star-external` | **On** | Sem | `DisplayOnly` | `SELECT *` on `EXTERNAL` / BigLake / Sheets table (`error`: schema drift risk). |
-| [x] | M1 | `BQP006` | `non-sargable-partition-predicate` | **On** | Hyb | `None` | AST fallback on `_PARTITIONTIME`, `_PARTITIONDATE`, `*_dt`/`*_ts` (exempts BQ-prunable `DATE(ts)`). |
-| [x] | M1 | `BQP007` | `unbounded-information-schema` | **On** | Syn | `None` | `INFORMATION_SCHEMA.JOBS*` / `JOBS_TIMELINE*` without `creation_time` / `period_start` filter. |
-| [ ] | M3 | `BQP008` | `multi-consumer-heavy-cte` | **On** | Hyb | `None` | Heavy CTE (`JOIN`/`GROUP BY`/window/`UNION`) referenced $\ge 2$ times outside `CREATE VIEW`. |
-| [ ] | M3 | `BQP009` | `self-join-dedup` | **On** | Syn | `DisplayOnly` | Self-join against `MAX`/`MIN` aggregate subquery over same table (`QUALIFY ROW_NUMBER() = 1`). |
-| [ ] | M3 | `BQP010` | `unfiltered-cross-join` | **On** | Syn | `None` | `CROSS JOIN` between two persistent tables (excluding `UNNEST` and 1-row scalar CTEs). |
-| [ ] | M3 | `BQP011` | `numeric-before-shuffle` | Opt-In | Hyb | `Unsafe` | `CAST(SUM/AVG(numeric_col) AS FLOAT64)` shuffling 16B/32B `NUMERIC` before narrowing. |
-| [ ] | M3 | `BQP012` | `bignumeric-overuse` | Opt-In | Syn | `None` | `BIGNUMERIC` (32B) used in DDL/casts without 38+ digit requirement. |
-| [ ] | M3 | `BQP013` | `count-distinct-approx` | Opt-In | Syn | `Unsafe` | Advisory suggesting `APPROX_COUNT_DISTINCT(col)` for high-cardinality telemetry. |
-| [x] | M1 | `BQP014` | `order-by-without-limit-in-write` | **On** | Syn | `Unsafe` | `ORDER BY` without `LIMIT` in CTE, subquery, `CREATE VIEW`, CTAS, or `INSERT ... SELECT`. |
-| [x] | M1 | `BQP015` | `dml-in-procedural-loop` | **On** | Syn | `None` | Single-row/iterative DML inside `FOR`/`WHILE`/`LOOP`/`REPEAT` (`error`). |
-| [ ] | M3 | `BQP016` | `ddl-missing-require-partition-filter` | Opt-In | Syn | `Unsafe` | `CREATE TABLE ... PARTITION BY` lacking `OPTIONS(require_partition_filter = TRUE)`. |
-| [ ] | M3 | `BQP017` | `cluster-low-cardinality-lead` | Opt-In | Hyb | `None` | Leading `CLUSTER BY` key is `BOOL`/`*_ind`, or $> 4$ cluster columns declared. |
-| [ ] | M3 | `BQP018` | `unused-unnest` | **On** | Hyb | `Unsafe` | `UNNEST(arr) AS el` with zero references to `el` or `OFFSET`. `TagUnnecessary`. |
-| [ ] | M3 | `BQP019` | `function-wrapped-join-key` | **On** | Syn | `None` | Scalar function/cast wrapping join column in `ON` predicate. |
-| [ ] | M3 | `BQP020` | `delete-all-use-truncate` | **On** | Syn | `DisplayOnly` | `DELETE FROM tbl WHERE TRUE` vs zero-cost metadata `TRUNCATE TABLE`. |
-| [x] | M1 | `BQP021` | `wildcard-table-unbounded` | **On** | Syn | `None` | Wildcard table `` `proj.ds.tbl_*` `` without `_TABLE_SUFFIX` filter in `WHERE`. |
-| [x] | M1 | `BQC001` | `not-in-nullable-subquery` | **On** | Hyb | `Unsafe` | `x NOT IN (SELECT c ...)` 3VL silent 0-row trap; suppressed when `c` is `NOT NULL` / `ModeRequired`. |
-| [x] | M1 | `BQC002` | `comma-unnest-drops-rows` | **On** | Syn | `Unsafe` | `FROM t, UNNEST(t.arr)` silent parent-row drop on `[]` or `NULL` arrays. |
-| [x] | M1 | `BQC003` | `merge-partition-purge-trap` | **On** | Hyb | `DisplayOnly` | `MERGE` target filter in `ON` + unguarded `WHEN NOT MATCHED BY SOURCE THEN DELETE` (`error`). |
-| [x] | M1 | `BQC004` | `unshielded-rollback-in-exception` | **On** | Syn | `Unsafe` | Bare `ROLLBACK TRANSACTION;` inside `EXCEPTION WHEN ERROR THEN` (HTTP 400 on OCC auto-abort). |
-| [ ] | M3 | `BQC005` | `prohibited-stmt-in-transaction` | **On** | Syn | `None` | Persistent DDL or `EXPORT DATA` inside `BEGIN TRANSACTION ... COMMIT` (`error`). |
-| [ ] | M3 | `BQC006` | `division-without-safe-divide` | Opt-In | Hyb | `Unsafe` | Non-constant divisor `a / b` without `NULLIF` guard -> `SAFE_DIVIDE(a, b)`. |
-| [ ] | M3 | `BQC007` | `window-default-range-frame` | **On** | Syn | `DisplayOnly` | Aggregate/`LAST_VALUE` window with `ORDER BY` and no explicit `ROWS`/`RANGE` frame. |
-| [ ] | M3 | `BQC008` | `float64-equality` | **On** | Hyb | `None` | `FLOAT64` compared via `=`/`!=`/`<>` or used as `GROUP BY` key. |
-| [ ] | M3 | `BQC009` | `recursive-cte-union-distinct` | **On** | Syn | `Safe` | `WITH RECURSIVE` using invalid `UNION DISTINCT` instead of `UNION ALL` (`error`). |
-| [x] | M1 | `BQC010` | `not-in-list-with-null` | **On** | Syn | `None` | `x NOT IN ('a', NULL)` constant `UNKNOWN` predicate (`error`). |
-| [ ] | M3 | `BQC011` | `implicit-timezone-temporal` | Opt-In | Syn | `Unsafe` | `CURRENT_DATE()`, `DATE(ts)`, `EXTRACT(... FROM ts)` without explicit timezone. |
-| [ ] | M3 | `BQC012` | `concat-nullable-arg` | Opt-In | Sem | `Unsafe` | `CONCAT` / `\|\|` over `ModeNullable` column without `IFNULL`. |
-| [ ] | M3 | `BQC013` | `insert-without-column-list` | **On** | Hyb | `None`->`Safe` | `INSERT INTO tbl SELECT ...` without explicit target column list (`Safe` fix when resolved). |
-| [ ] | M3 | `BQC014` | `unrounded-float64-output` | Opt-In | Hyb | `DisplayOnly` | Transformed `FLOAT64` projected into terminal CTAS/`CREATE VIEW` without `.ROUND(n)`. |
-| [x] | M1 | `BQM001` | `ml-scaler-missing-over` | **On** | Syn | `Safe` | BQML `TRANSFORM` scalers/encoders missing mandatory `OVER ()` (`error`, `Safe` fix). |
-| [x] | M1 | `BQM002` | `unbounded-ai-inference` | **On** | Hyb | `None` | `AI.GENERATE*`, `AI.EMBED`, `ML.GENERATE_*` over table without `WHERE`/`LIMIT`/partition bound (`error`). |
-| [ ] | M3 | `BQM003` | `cte-inlined-ai-inference` | **On** | Syn | `None` | CTE invoking `AI.*` or `ML.PREDICT`/`ML.GENERATE_*` referenced $\ge 2$ times (`error`). |
-| [ ] | M3 | `BQM004` | `ml-external-feature-transform` | Opt-In | Syn | `None` | Manual feature scaling in `CREATE MODEL` `AS` query without `TRANSFORM (...)`. |
-| [ ] | M3 | `BQM005` | `materialized-view-unsupported` | **On** | Syn | `None` | Non-deterministic functions, `OVER (...)`, or `ORDER BY` in `CREATE MATERIALIZED VIEW` (`error`). |
-| [x] | M1 | `BQG001` | `gql-unbounded-path-quantifier` | **On** | Syn | `DisplayOnly` | Unbounded `->*`, `->+`, `->{m,}` (or upper bound $> 10$) in `GRAPH_TABLE` (`error`). |
-| [ ] | M3 | `BQG002` | `gql-missing-acyclic-guard` | **On** | Syn | `None` | Multi-hop quantified GQL path `{m, n}` ($n > 1$) lacking `ACYCLIC`/`TRAIL` or `IS_ACYCLIC(p)`. |
-| [x] | M1 | `BQG003` | `gql-raw-element-return` | **On** | Syn | `DisplayOnly` | Returning bare graph node/edge variable `RETURN n` inside `GRAPH_TABLE` (`error`). |
-| [ ] | M3 | `BQG004` | `gql-unused-declare-or-let` | **On** | Syn | `Unsafe` | Unreferenced script `DECLARE` variable or GQL `LET` variable. `TagUnnecessary`. |
-| [ ] | M3 | `BQI001` | `prefer-qualify` | **On** | Syn | `DisplayOnly` | Outer `WHERE rn <= k` over window subquery -> `QUALIFY`. |
-| [ ] | M3 | `BQI002` | `prefer-countif` | **On** | Hyb | `Safe`/`Unsafe` | `COUNT(CASE...)` -> `COUNTIF` (`Safe`); `SUM(CASE...)` -> `COUNTIF` (`Safe` grouped, `Unsafe` ungrouped). |
-| [ ] | M3 | `BQI003` | `prefer-logical-agg` | **On** | Syn | `Unsafe` | `MAX/MIN(CASE WHEN p THEN 1 ELSE 0 END) = 1` -> `LOGICAL_OR` / `LOGICAL_AND`. |
-| [ ] | M3 | `BQI004` | `prefer-group-by-all` | Opt-In | Hyb | `Safe`/`Unsafe` | Exhaustive `GROUP BY` ordinals/keys -> `GROUP BY ALL`. |
-| [ ] | M3 | `BQI005` | `prefer-chained-calls` | Opt-In | Syn | `Safe` | Nested function pyramids (depth $\ge 3$) -> `.FN()` chains with GoogleSQL root/mid-chain parens. |
-| [ ] | M3 | `BQI006` | `prefer-with-expression` | Opt-In | Syn | `DisplayOnly` | Duplicated composite subtrees ($\ge 6$ nodes via `ExprHashes`) -> inline `WITH(v AS expr, ...)`. |
-| [ ] | M3 | `BQI007` | `prefer-named-window` | Opt-In | Syn | `Unsafe` | Repeated identical `OVER (...)` specs -> `WINDOW w AS (...)` after `QUALIFY`. |
-| [ ] | M3 | `BQI008` | `prefer-if-over-case` | Opt-In | Syn | `Safe` | Single-branch `CASE WHEN c THEN a ELSE b END` -> `IF(c, a, b)`. |
-| [ ] | M3 | `BQI009` | `pipe-prefer-extend` | **On** | Syn | `Safe` | Pipe `\|> SELECT *, expr AS alias` -> `\|> EXTEND expr AS alias`. |
-| [ ] | M3 | `BQI010` | `prefer-typed-literal` | Opt-In | Syn | `Safe` | `CAST('lit' AS DATE\|TIMESTAMP\|NUMERIC\|JSON)` -> `DATE 'lit'`. |
-| [ ] | M3 | `BQI011` | `legacy-sql-syntax` | **On** | Lex | `None` | Detects `#legacySQL`, `[project:dataset.table]`, or `TABLE_DATE_RANGE` (`error`). |
-| [ ] | M4 | `BQN001` | `dataset-naming-layer` | Opt-In | Syn | `None` | Dataset matches `<domain>_<subdomain>_(01_lnd\|...\|08_met)`. |
-| [ ] | M4 | `BQN002` | `table-naming-suffix` | Opt-In | Syn | `None` | Persistent DDL table/view ends in approved Kimball/DV2/ML suffix. |
-| [ ] | M4 | `BQN003` | `column-iso11179-class-word` | Opt-In | Syn | `None` | Persistent DDL/CTAS columns end in ISO 11179 class words. |
-| [ ] | M4 | `BQN004` | `class-word-type-mismatch` | Opt-In | Hyb | `None` | Column suffix contradicts declared/resolved BigQuery type (`created_dt TIMESTAMP`). |
-| [x] | M1 | `BQL001` | `unused-noqa` | **On** | Lex | `Safe` | Stale suppression comment matched zero diagnostics (`Safe` removal; `TagUnnecessary`). |
-| [x] | M1 | `BQL002` | `unknown-noqa-code` | **On** | Lex | `None` | Unrecognized rule code or slug in `-- noqa:`. |
-| [ ] | M3 | `BQL003` | `format-drift` | Opt-In | Lex | `Safe` | Optional CLI-only bridge emitting `bqfmt` diff hunks as `Safe` edits (off in `bqpls serve`). |
-
 ---
 
 ## 6. Verification and Benchmark Gate Protocol
 
-Every milestone pull request must pass all four deterministic checks before merge, plus quiescence-gated A/B benchmarks whenever hot-path extraction, dispatch, or caching changes:
+Every milestone change must pass these deterministic checks before merge:
 
 ```bash
-# 1. Full race-enabled unit and integration test suite
-go test -race ./...
+# 1. Race-enabled unit and integration suites, plus the e2e contract suite
+go test -race -count=1 ./...
+go test -count=1 -tags bqlint_e2e ./e2e/...
 
-# 2. Differential decoder equivalence & autofix/bqfmt commutation fuzzers
-go test -fuzz=FuzzFlatASTDecoderEquivalence -fuzztime=30s ./internal/sqlir/
-go test -fuzz=FuzzLintFixPreservesSyntaxAndFormat -fuzztime=30s ./linter/
+# 2. Decoder equivalence and autofix/bqfmt commutation fuzzers
+go test -run='^$' -fuzz=FuzzFlatASTDecoderEquivalence -fuzztime=60s -parallel=4 ./internal/sqlir/
+go test -run='^$' -fuzz=FuzzLintFixPreservesSyntaxAndFormat -fuzztime=60s -parallel=4 ./linter/
 
-# 3. Zero-debt Go linter gate
-golangci-lint run ./...
-
-# 4. Quiescence-gated single-core & end-to-end A/B benchmarks (verify idle CPU first!)
-top -bn1 | head -n 15 && cat /proc/pressure/cpu && ps -eo pid,pcpu,comm --sort=-pcpu | head -n 10
-taskset -c 2 go test -run='^$' -bench='BenchmarkASTExtract/(WrapperWalk|DebugStringArena)' -benchmem -count=10 ./internal/sqlir/
-taskset -c 2 go test -run='^$' -bench='BenchmarkLinterEndToEnd' -benchmem -count=10 ./linter/
+# 3. Generated rule reference is current, and zero-debt lint.
+#    Use a private cache: the default one is shared across worktrees, and
+#    gosec's interprocedural taint results then reflect another tree's code.
+go generate ./linter/... && git diff --exit-code docs/
+GOLANGCI_LINT_CACHE="$(mktemp -d)" golangci-lint run --allow-parallel-runners ./...
 ```
+
+Allocation counts and bytes per operation do not depend on host load, so `-benchmem` comparisons run on any host. Wall-clock claims additionally require a quiescent host (`top -bn1`, `/proc/pressure/cpu`, `ps -eo pid,pcpu,comm --sort=-pcpu`) and a pinned core:
+
+```bash
+taskset -c 2 go test -run='^$' -bench='BenchmarkASTExtract' -benchmem -count=10 ./internal/sqlir/
+taskset -c 2 go test -run='^$' -bench='BenchmarkLinterEndToEnd|BenchmarkLinterFix|BenchmarkLinterJinjaScaling' -benchmem -count=10 ./linter/
+go build -o /tmp/bqlint ./cmd/bqlint
+go run ./internal/benchdata/clibench -bin /tmp/bqlint -gen 300 -trials 10 -cpus 2
+go run ./internal/benchdata/clibench -bin /tmp/bqlint -seed e2e/testdata/bqlint_corpus -copies 40 -trials 10 -cpus 2
+```
+
+The package `internal/benchdata` generates the shared input matrix: a one-line query, a typical dbt model, a 50-statement script, a 150-deep call pyramid, a 500-column select, and a 200-branch Jinja template. The `clibench` driver backdates files and waits past the lint cache's 2-second racy-clean window; without that wait, every warm run correctly re-hashes freshly written files.
 
 ---
 
-## 7. Resume Checkpoint and Next-Session Handoff
+## 7. Status at 2026-11-28 and Next Steps
 
-Implementation paused cleanly at **2026-11-28** between **M2.2** and **M2.3** to preserve model quota. Every completed deliverable remains uncommitted on the working tree and passes race-enabled unit tests and `golangci-lint`.
+### 7.1 Delivered
 
-### 7.1 Verified Workspace State at Pause
+Milestones M2 and M3 are complete, and M4 is complete except for the `go-googlesql` isolate pool. The work sits on branch `worktree-feat+linter`, not yet on `master`.
 
-| Layer / Phase | Key Packages & Files | Verification Status |
-| :--- | :--- | :--- |
-| **Parallel E2E Harness** | `e2e/bqlint_harness_test.go`, `e2e/bqlint_tier1..4_test.go`, `e2e/testdata/bqlint_corpus/` | Complete (`424` leaf E2E cases) |
-| **M0: Foundation** | `internal/wasm/`, `internal/syntax/`, `formatter/case.go`, `internal/sqlir/`, `bqconfig/lint_config.go`, `linter/`, `internal/lintcli/`, `cmd/bqlint/` | Exit Gate passed |
-| **M1: 20/80 Core (`36` Rules)** | `linter/rules/{bq_perf,bq_correctness,bq_ml,bq_graph,aliasing,references,structure,convention}.go`, `linter/testdata/rules/`, `lsp/lint_parity_test.go` | Exit Gate passed (`0` corpus warnings; CLI/LSP parity) |
-| **M2.1: Multi-Pass Autofix** | `linter/fixer.go`, `linter/fix_safety.go`, `linter/fixer_test.go`, `linter/fuzz_test.go` | Exit Gate passed (`FuzzLintFixPreservesSyntaxAndFormat`) |
-| **M2.2: Cache, Prewarm & CLI** | `linter/cache.go`, `linter/prepare.go`, `internal/lintcli/{runner,prewarm,reporters,diff,subcommands}.go` | Implemented & passing `-race` + `golangci-lint`; paused before dedicated multi-reviewer wave |
+- **M2.3:** LSP quick fixes, `source.fixAll.bqpls` with `codeAction/resolve`, `workspace/executeCommand` (`bqpls.applyFixAll`, `bqpls.explainRule`), diagnostic `tags`, `codeDescription`, and versioned `data`, bare `UNION`/`INTERSECT`/`EXCEPT` quick fixes, and VS Code and Neovim fix-all wiring (`lsp/PROTOCOL.md` §5).
+- **M3:** all 68 rules, the generated rule reference and `[lint]` JSON Schema, and `TestTierHybridMonotonicityRegistryWide`, which found 0 violations across 20 hybrid rules and 736 inputs.
+- **M4:** `BQN001`–`BQN004`, `bqlint --add-noqa`, `bqlint migrate-sqlfluff`, and `.pre-commit-hooks.yaml`.
+- **Contract suite:** the `bqlint_e2e` suite went from 211 failing tests and subtests to 0.
 
-### 7.2 Ordered Resume Plan
+Three independent adversarial reviews preceded the final fixes. They found Safe autofixes that changed semantics (`AL05`, `BQI004`, `BQI009`), a corrupting `BQL003` fix, `BQL001` deleting needed suppressions, quick fixes that bypassed invariants I2 and I3, default-on false positives (`RF02` on `CAST` types, `BQP006` on `@run_date`, `BQP019`, `ST11`), a lint cache that emptied itself under `cache_max_mb` and trusted forgeable stat keys, and Jinja branch batching that could add syntax errors past its split budget. Each fix landed with a regression test that failed before it.
 
-Execute these steps sequentially when resuming this roadmap:
+### 7.2 Measured Results
 
-1. **Orient and verify baseline:** Run the health commands in Section 7.3 (`git status -s`, `go test -race -count=1 ./...`, and `golangci-lint run ./...`) to confirm the uncommitted checkpoint builds cleanly.
-2. **Hardening & optional commit of M0–M2.2:** Review `linter/cache.go`, `linter/prepare.go`, and `internal/lintcli/{runner,prewarm,reporters,diff,subcommands}.go` for edge cases; optionally create an atomic checkpoint commit covering M0–M2.2 using the `conventional-commits` skill.
-3. **Complete M2.3 (LSP 3.17, Editors & M2 Exit Gate):**
-   - Extend `lsp/protocol.go` and `lsp/server.go` with `Tags`, `CodeDescription`, `Data` (`DiagnosticFixData`), `textDocument/codeAction`, `codeAction/resolve`, and `workspace/executeCommand` (`lsp/PROTOCOL.md`).
-   - Update `internal/editors/assets/vscode/{extension.js,package.json}` and `internal/editors/assets/nvim/lua/bqpls/init.lua` for IDE Quick Fixes and Fix-All-on-Save.
-   - Run `e2e/` LSP suites, `FuzzLintFixPreservesSyntaxAndFormat`, and quiescence-gated M2 A/B benchmarks to close Milestone M2.
-4. **Execute M3 (+68 Rules -> `104` Active):** Implement remaining `31` SQLFluff rules, `11` GoogleSQL idioms (`BQI001`–`BQI011`), and `26` deep BigQuery rules, then verify `TierHybrid` monotonicity and `go generate ./linter/...`.
-5. **Execute M4 (+4 Rules -> `108` Total & Scale-Out):** Implement `BQN001`–`BQN004`, `--add-noqa`, `migrate-sqlfluff`, `.pre-commit-hooks.yaml`, and the multi-instance `Isolate` / `Pool` in `/home/ff/dev/go-googlesql` with quiescence-gated multi-core benchmarks.
+The host was never idle during this session, so every figure below is an allocation count or a peak RSS, not a timing.
 
-### 7.3 Fast Orientation Commands
+| Workload | Before | After |
+| :--- | ---: | ---: |
+| `linter.Check`, 200-branch Jinja template, allocations per call | 297,981 | 12,737 |
+| Jinja scaling, n=25 to n=400 `{% if %}` blocks, allocations | 6.5k to 1.2M (quadratic) | 2.2k to 25.5k (linear) |
+| `bqlint`, 3,000 nested subqueries, peak RSS | 3,751 MiB | 59 MiB |
+| `bqlint`, 6,000 nested subqueries | WASM `bad_alloc` | 81 MiB |
+| `BQI006` only, 300-deep call pyramid, allocations | 184,224 | 5,428 |
+| Typical model, default rules, allocations per call | 730 | 1,080 |
+| Typical model, all rules, allocations per call | 825 | 1,643 |
 
-Execute these checks at the start of the next session before writing new code:
+The last two rows show the cost of the rules added since M1 and of secondary-branch linting. Before the Jinja fix, the baseline benchmark binary also crashed in repeated `default_resolved/jinja200` runs with `slice bounds out of range` inside go-googlesql, once WASM memory passed 2 GiB.
+
+### 7.3 Open Work
+
+1. **Wall-clock A/B (M2 exit gate, pending):** run the §6 timing commands on an idle host against commit `e591569`, which predates this work. Earlier CPU-time screens on a busy host are not results.
+2. **`go-googlesql` isolate pool (M4):** `Isolate` and `Pool` in the external `go-googlesql` repository, then the multi-core cold-parse benchmarks and the `< 24 MiB` per-isolate RSS check.
+3. **Pre-existing analyzer gaps** that produce `error[semantic]` on valid SQL under `--resolve` and in `bqpls` (unchanged since v1.2.0): `UPDATE ... FROM`, set operations with `BY NAME` or `CORRESPONDING`, temp functions and procedures defined earlier in a script, `FOR rec IN (...)` record fields, and `ML.FORECAST` / `ML.GENERATE_TEXT`. These look like language options or catalog entries in `catalog/googlesql_bridge.go`.
+4. **Known rule limitations:** `BQC008` misses `FLOAT64` column-to-column equality; `AM04` still fires on resolved `SELECT *` over known tables; `BQN004` misses CTAS renames such as `order_ts AS created_dt`; past the branch split budget, error-dense templates report about 30 of their branch syntax errors.
+5. **Performance follow-ups:** the formatter is super-linear on deep nesting (`bqfmt` takes 8 s on a 500-deep `CASE`), and `formatter.nodeByteRange` makes five WASM calls per lookup across 41 call sites; `encoding.go` calls `DebugString(10000)` per node (reached only by `cmd/bqdump`); the LSP engine parses secondary branches twice per analysis.
+6. **Flaky under load:** `TestSharedRestClientConcurrentStoresRaceAndCancellation`, `TestNeovimFixAllAndFixOnSave`, and `TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig` each failed once while the host load average was above 9, then passed on every rerun.
+7. **SARIF:** reports now embed the absolute working directory in `run.originalUriBaseIds`, which consumers need to resolve `%SRCROOT%`.
+
+### 7.4 Orientation Commands
 
 ```bash
-git status -s
-go test -race -count=1 ./...
-golangci-lint run ./...
+git log --oneline master..worktree-feat+linter
+go test -race -count=1 ./... && go test -count=1 -tags bqlint_e2e ./e2e/...
+GOLANGCI_LINT_CACHE="$(mktemp -d)" golangci-lint run --allow-parallel-runners ./...
 ```
