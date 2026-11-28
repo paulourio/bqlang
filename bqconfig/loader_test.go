@@ -641,3 +641,34 @@ func TestCacheValidation(t *testing.T) {
 		assert.Same(t, before, l.files[cfgPath])
 	})
 }
+
+func TestHomeBoundaryIgnoresCaseWhereVolumesDo(t *testing.T) {
+	t.Parallel()
+
+	if !caseFoldPaths {
+		t.Skip("case-sensitive paths on this platform")
+	}
+
+	root := tree(t, map[string]string{
+		"home/bqlang.toml": "[format]\nindentation = 8\n",
+		"home/lib/q.sql":   "",
+	})
+	l, err := NewLoader("", WithHome(filepath.Join(root, "home")), WithUserConfig(""))
+	require.NoError(t, err)
+
+	// Monaco's LSP client lowercases document URIs.
+	lower := strings.ToLower(filepath.Join(root, "home/lib/q.sql"))
+	cfg, err := l.ConfigFor(lower, false)
+	require.NoError(t, err)
+	assert.Empty(t, cfg.ConfigPath, "the walk still stops below home")
+}
+
+func TestSamePath(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, samePath("/a/b", "/a/b"))
+	assert.Equal(t, caseFoldPaths, samePath("/Users/x", "/users/x"))
+	assert.True(t, within("/a/b/c", "/a/b"))
+	assert.False(t, within("/a/bc", "/a/b"))
+	assert.Equal(t, caseFoldPaths, within("/users/x/lib", "/Users/x"))
+}

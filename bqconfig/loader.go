@@ -331,7 +331,7 @@ func (l *Loader) discoverLocked(dir string) (string, []string, error) {
 
 	var warnings []string
 
-	for d := dir; !inHome || d != l.home; d = filepath.Dir(d) {
+	for d := dir; !inHome || !samePath(d, l.home); d = filepath.Dir(d) {
 		entry, ok := l.dirLocked(d, start, inHome)
 		if !ok {
 			break
@@ -558,13 +558,6 @@ func readDep(path string) (fileDep, []byte, error) {
 
 func isRacy(id statID, now time.Time) bool {
 	return now.Sub(time.Unix(0, id.mtime)) < racyWindow
-}
-
-// within reports whether path is inside dir (or equal to it).
-func within(path, dir string) bool {
-	rel, err := filepath.Rel(dir, path)
-
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (p *parsedConfig) selectOptions(filename string, isStdin bool) *formatter.PrintOptions {
