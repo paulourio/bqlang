@@ -195,6 +195,22 @@ Cancels any pending debounce timer for `textDocument.uri`, forces an immediate b
 }
 ```
 
+### 3.4 `bqpls/reloadConfig` (Client -> Server Notification)
+
+Re-resolves the configuration (`.bqlang/config.toml`, the user file, a legacy `.bqfmt.toml`) of every open document, then republishes its diagnostics and cost. Send it after a configuration file may have changed outside the client, for example when an embedding application regains focus. It takes no parameters (`{}` or omitted).
+
+### 3.5 Configuration file watching
+
+After `initialized`, when the client sets `workspace.didChangeWatchedFiles.dynamicRegistration`, `bqpls` sends `client/registerCapability` for `workspace/didChangeWatchedFiles` with these watchers:
+
+| Watcher | Covers |
+| :--- | :--- |
+| `**/.bqlang/config.toml` | folder files |
+| `**/.bqfmt.toml` | legacy files |
+| the user file, and the `-config` file when set | a `RelativePattern` when the client sets `relativePatternSupport`, otherwise the absolute path |
+
+A `workspace/didChangeWatchedFiles` event that names any configuration file has the same effect as `bqpls/reloadConfig`; events for other files are ignored.
+
 ## 4. Semantic Token Legend
 
 The server encodes `textDocument/semanticTokens/full`, `textDocument/semanticTokens/full/delta`, and `textDocument/semanticTokens/range` using a fixed 14-type, 7-modifier legend.

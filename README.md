@@ -151,7 +151,7 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
 
 #### Editor Settings
 
-`bqpls` reads `[format]`, `[lint]` and `[cost]` from `.bqlang/config.toml`. The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
+`bqpls` reads `[format]`, `[lint]` and `[cost]` from `.bqlang/config.toml`, and re-reads it for open documents when the client reports a change (a save, a watched-file event, or `bqpls/reloadConfig`). The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
 
 ```toml
 [lsp]

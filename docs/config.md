@@ -130,6 +130,12 @@ A directory's `mtime` changes when an entry is created, removed or renamed, whic
 
 Checks run only when a caller asks for a configuration. No goroutine watches the file system. bqui and its in-process `bqpls` share one `Loader` through `lsp.ServerOptions.Loader`, so both parse each file once.
 
+**Open documents in `bqpls`.** `bqpls` resolves a document's configuration when the document opens and keeps it, so a file edited by another program needs a signal. Three signals re-resolve every open document:
+
+1. `textDocument/didSave` of a configuration file open in the client;
+2. `workspace/didChangeWatchedFiles` for a configuration file. When the client supports dynamic registration, `bqpls` registers watchers for `**/.bqlang/config.toml`, `**/.bqfmt.toml`, the user file and the `-config` file after `initialized`;
+3. the `bqpls/reloadConfig` notification, for clients that cannot watch files. bqui sends it whenever it comes to the front.
+
 ## 6. Settings that are not in the file
 
 Execution context and implementation knobs stay out of the configuration file:
@@ -170,6 +176,7 @@ Tests build directory trees under `t.TempDir()` with an injected home directory 
 | `unset` | inherited key; label; billing label; unknown path; limit stays |
 | Labels | the four-step order; placeholder sanitizing; invalid key; 65 labels |
 | Cache | in-place edit; save by rename; `cp -p` of an older copy; new file in a visited directory; `config.toml` added to an existing `.bqlang`; deletion; racy rewrite within 2 s |
+| `bqpls` | reload on `bqpls/reloadConfig` and on a watched-file event; no reload for other files; watcher registration only with client support |
 | Legacy | every `formatter/testdata/*.toml` yields identical `PrintOptions`; `[lsp]` severities map to `BQP001`–`BQP003` |
 
 **Pending measurement.** A cold resolve (walk and parse), a warm resolve (checks only) and a SQLite open plus lookup, at depths 5 and 20, decide whether a persistent cache is worth building. Run on an idle host:

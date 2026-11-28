@@ -212,6 +212,8 @@ type Server struct {
 	exitReceived           atomic.Bool
 	refreshSupport         atomic.Bool
 	codeLensRefreshSupport atomic.Bool
+	watchSupport           atomic.Bool
+	relativeWatchSupport   atomic.Bool
 	sigLabelOffsetSupport  atomic.Bool
 	clientFeatures         atomic.Pointer[clientFeatures]
 
@@ -1037,6 +1039,11 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		params.Capabilities.Workspace.CodeLens.RefreshSupport
 	s.codeLensRefreshSupport.Store(codeLensRefreshSupport)
 
+	if ws := params.Capabilities.Workspace; ws != nil && ws.DidChangeWatchedFiles != nil {
+		s.watchSupport.Store(ws.DidChangeWatchedFiles.DynamicRegistration)
+		s.relativeWatchSupport.Store(ws.DidChangeWatchedFiles.RelativePatternSupport)
+	}
+
 	labelOffsetSupport := params.Capabilities.TextDocument != nil &&
 		params.Capabilities.TextDocument.SignatureHelp != nil &&
 		params.Capabilities.TextDocument.SignatureHelp.SignatureInformation != nil &&
@@ -1131,7 +1138,9 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 	}
 
 	switch msg.Method {
-	case "initialized", "$/setTrace":
+	case "initialized":
+		s.registerConfigWatchers(ctx, tr)
+	case "$/setTrace":
 		return
 	case "textDocument/didOpen":
 		s.handleDidOpen(ctx, tr, msg.Params)
@@ -1143,6 +1152,10 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 		s.handleDidClose(ctx, tr, msg.Params)
 	case "workspace/didChangeConfiguration":
 		s.handleDidChangeConfiguration(ctx, tr, msg.Params)
+	case "workspace/didChangeWatchedFiles":
+		s.handleDidChangeWatchedFiles(ctx, tr, msg.Params)
+	case reloadConfigMethod:
+		s.reloadAllOpenDocs(ctx, tr)
 	default:
 		if !strings.HasPrefix(msg.Method, "$/") {
 			s.logger.DebugContext(ctx, "ignoring unknown notification", slog.String("method", msg.Method))
@@ -1400,6 +1413,85 @@ func (s *Server) isConfigDocument(uri string) bool {
 	}
 
 	return false
+}
+
+// reloadConfigMethod is the bqpls notification that re-resolves the
+// configuration of every open document, for clients that cannot watch files
+// (an embedding application that just regained focus, an editor command).
+const reloadConfigMethod = "bqpls/reloadConfig"
+
+// configWatchRegistrationID identifies the file watcher registration.
+const configWatchRegistrationID = "bqpls-config-watch"
+
+// configWatchers returns the file watchers that cover every configuration
+// file: folder files and legacy files anywhere, plus the user file and the
+// explicit -config file.
+func (s *Server) configWatchers() []FileSystemWatcher {
+	watchers := []FileSystemWatcher{
+		{GlobPattern: "**/" + bqconfig.DirName + "/" + bqconfig.FileName},
+		{GlobPattern: "**/" + bqconfig.LegacyFileName},
+	}
+
+	for _, p := range []string{s.loader.UserConfigPath(), s.opts.ConfigPath} {
+		if p == "" {
+			continue
+		}
+
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			continue
+		}
+
+		// These files usually lie outside the workspace, which a plain glob
+		// does not reach.
+		if s.relativeWatchSupport.Load() {
+			watchers = append(watchers, FileSystemWatcher{GlobPattern: RelativePattern{
+				BaseURI: pathToFileURI(filepath.Dir(abs)), Pattern: filepath.Base(abs),
+			}})
+		} else {
+			watchers = append(watchers, FileSystemWatcher{GlobPattern: filepath.ToSlash(abs)})
+		}
+	}
+
+	return watchers
+}
+
+// registerConfigWatchers asks the client to report configuration file
+// changes made outside it (another editor, git checkout). The request runs on
+// its own goroutine: the dispatcher must not wait for the client's reply.
+func (s *Server) registerConfigWatchers(ctx context.Context, tr *Transport) {
+	if !s.watchSupport.Load() {
+		return
+	}
+
+	params := RegistrationParams{Registrations: []Registration{{
+		ID:              configWatchRegistrationID,
+		Method:          "workspace/didChangeWatchedFiles",
+		RegisterOptions: DidChangeWatchedFilesRegistrationOptions{Watchers: s.configWatchers()},
+	}}}
+
+	go func() {
+		regCtx, cancel := context.WithTimeout(ctx, semanticRefreshPeriod)
+		defer cancel()
+
+		if _, err := tr.SendRequest(regCtx, "client/registerCapability", params); err != nil && ctx.Err() == nil {
+			s.logger.DebugContext(ctx, "config watcher registration failed", slog.Any("error", err))
+		}
+	}()
+}
+
+func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, tr *Transport, raw json.RawMessage) {
+	var params DidChangeWatchedFilesParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		s.logger.WarnContext(ctx, "invalid workspace/didChangeWatchedFiles params", slog.Any("error", err))
+		return
+	}
+
+	// The loader revalidates every cached file by stat identity, so a
+	// reload sees the change; one reload covers any number of events.
+	if slices.ContainsFunc(params.Changes, func(e FileEvent) bool { return s.isConfigDocument(e.URI) }) {
+		s.reloadAllOpenDocs(ctx, tr)
+	}
 }
 
 func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport, raw json.RawMessage) {
@@ -2240,6 +2332,17 @@ func formatProjectTTLCacheKey(m map[string]int) string {
 	}
 
 	return b.String()
+}
+
+// pathToFileURI returns the file URI of an absolute path, escaped so that
+// characters such as '#', '%' and spaces survive the round trip.
+func pathToFileURI(p string) string {
+	slash := filepath.ToSlash(p)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash // Windows drive paths: file:///C:/...
+	}
+
+	return (&url.URL{Scheme: "file", Path: slash}).String()
 }
 
 func uriToPath(rawURI string) (string, bool) {

@@ -8,6 +8,7 @@ All notable changes to `bqlang` are documented in this file.
 
 - Added one configuration format for `bqfmt`, `bqlint`, `bqpls` and embedding applications: `.bqlang/config.toml` in a folder, and a user file at `os.UserConfigDir()/bqlang/config.toml` (`BQLANG_USER_CONFIG` overrides it). `docs/config.md` specifies discovery, `extends` (a file or a folder), `unset`, `[cost]`, `[labels]`, `[billing_labels]` and `[ui]`; `bqfmt config migrate` converts a `.bqfmt.toml`.
 - Added `bqconfig.DirName`, `bqconfig.FolderConfigPath` and `bqconfig.IsFolderConfigPath`.
+- Added the `bqpls/reloadConfig` notification, and `workspace/didChangeWatchedFiles` handling with dynamic watcher registration, so open documents follow configuration edited outside the client.
 - Added `(*catalog.Store).Stats`, returning cumulative `GetTable` calls and disk cache table queries as a `catalog.StoreStats`.
 - Implemented the remaining 72 lint rules, completing all 108 registry rules: SQLFluff parity (`AL`, `AM`, `BQ01`, `CV`, `RF`, `ST`), GoogleSQL idioms (`BQI001`–`BQI011`), deep BigQuery performance, correctness, ML, and graph checks (`BQP008`–`BQP020`, `BQC005`–`BQC014`, `BQM003`–`BQM005`, `BQG002`, `BQG004`), the opt-in `BQL003` format-drift bridge, and the opt-in naming pack (`BQN001`–`BQN004`). The reference is generated from the registry into `docs/rules/`, with a `[lint]` JSON Schema at `docs/schemas/bqlang-lint.schema.json`.
 - Linted `{% elif %}` and `{% else %}` bodies with AST and statement rules (report-only, no fixes).
