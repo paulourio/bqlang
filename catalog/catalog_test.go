@@ -1396,7 +1396,11 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 		assert.False(t, ok1)
 		assert.False(t, ok2)
 
-		time.Sleep(25 * time.Millisecond)
+		// Release the response only once both Stores' workers have joined
+		// the one request; a fixed sleep let a late worker start a second.
+		require.Eventually(t, func() bool {
+			return rest.FlightWaiters("table:"+ref.FullName()) == 2
+		}, 10*time.Second, time.Millisecond)
 		close(gate)
 
 		<-upd1
@@ -1473,11 +1477,16 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 	t.Run("FetchTable respects 40ms caller deadline and shared flight keeps waiting for active caller", func(t *testing.T) {
 		t.Parallel()
 
-		var hits atomic.Int32
+		// Only shared-flight requests are counted: whether the abandoned
+		// single-caller request reaches the server before its flight is
+		// canceled depends on scheduling.
+		var sharedHits atomic.Int32
 		gate := make(chan struct{})
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			hits.Add(1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/slow_flight") {
+				sharedHits.Add(1)
+			}
 			<-gate
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"schema":{"fields":[{"name":"id","type":"INT64"}]}}`))
@@ -1491,6 +1500,7 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 			catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
 		)
 
+		single := catalog.TableRef{Project: "p1", Dataset: "d1", Table: "slow_single"}
 		ref := catalog.TableRef{Project: "p1", Dataset: "d1", Table: "slow_flight"}
 
 		// Single caller with 40ms deadline returns promptly (< 250ms) instead of 1s.
@@ -1498,7 +1508,7 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 		defer cancelSingle()
 
 		start := time.Now()
-		_, err := rest.FetchTable(ctxSingle, ref)
+		_, err := rest.FetchTable(ctxSingle, single)
 		elapsed := time.Since(start)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Less(t, elapsed, 250*time.Millisecond)
@@ -1512,7 +1522,11 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 			bgMeta, bgErr = rest.FetchTable(context.Background(), ref)
 		})
 
-		time.Sleep(15 * time.Millisecond)
+		// The short caller must join the background caller's flight, not
+		// start one the background caller would join and lose at 40ms.
+		require.Eventually(t, func() bool {
+			return rest.FlightWaiters("table:"+ref.FullName()) == 1
+		}, 10*time.Second, time.Millisecond)
 
 		ctxShort, cancelShort := context.WithTimeout(context.Background(), 40*time.Millisecond)
 		defer cancelShort()
@@ -1526,14 +1540,14 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 		wg.Wait()
 		require.NoError(t, bgErr)
 		require.NotNil(t, bgMeta)
-		assert.Equal(t, int32(2), hits.Load())
+		assert.Equal(t, int32(1), sharedHits.Load(), "both callers shared one request")
 	})
 
 	t.Run("ListDatasets cancels mid-pagination without waiting for client timeout", func(t *testing.T) {
 		t.Parallel()
 
 		ctx, cancel := context.WithCancel(context.Background())
-		var pages atomic.Int32
+		var pages, abortedPages atomic.Int32
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			pages.Add(1)
@@ -1546,6 +1560,7 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 			}
 
 			<-r.Context().Done()
+			abortedPages.Add(1)
 		}))
 		defer srv.Close()
 
@@ -1561,7 +1576,15 @@ func TestSharedRestClientConcurrentStoresRaceAndCancellation(t *testing.T) {
 		elapsed := time.Since(start)
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Less(t, elapsed, 250*time.Millisecond)
-		assert.Equal(t, int32(1), pages.Load())
+
+		// The page loop runs in the shared flight, whose context is canceled
+		// by the caller's goroutine after it sees ctx.Done. If the flight
+		// reads page 1 first, it may send the page 2 request; that request
+		// must then be aborted rather than left to the client timeout.
+		require.Eventually(t, func() bool {
+			return pages.Load() == 1+abortedPages.Load()
+		}, 10*time.Second, time.Millisecond)
+		assert.LessOrEqual(t, pages.Load(), int32(2))
 	})
 
 	t.Run("Store.Close returns promptly while FetchTable HTTP call is stalled", func(t *testing.T) {
