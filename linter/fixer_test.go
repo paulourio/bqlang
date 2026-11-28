@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
@@ -850,6 +852,77 @@ func TestSafetyInvariantI1DowngradesEditsIntroducingComments(t *testing.T) {
 	assert.False(t, textIntroducesComment("'--' AS dash"))
 	assert.True(t, textIntroducesComment("x /* y */"))
 	assert.True(t, textIntroducesComment("{# y #}"))
+}
+
+func TestSafetyInvariantI4QuarantinesAnalysisRegressions(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.SchemaDirs = []string{filepath.Join("testdata", "schemas")}
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = ""
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// The rewrite still parses but no longer analyzes: month 13 is not a
+	// valid TIMESTAMP literal. A parse-only I4 accepted it.
+	newLinter := func(t *testing.T) *Linter {
+		t.Helper()
+
+		l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+			Code: "CV04",
+			CheckLexical: func(ctx *rules.LexicalContext) {
+				const lit = "'2026-03-01 10:00:00'"
+				idx := strings.Index(ctx.Source, lit)
+				if idx < 0 {
+					return
+				}
+
+				ctx.Report(rules.Finding{
+					Code:       "CV04",
+					Span:       syntax.ByteSpan{Start: idx, End: idx + len(lit)},
+					IsOrigSpan: true,
+					Message:    "rewrites a literal",
+					Fixes: []rules.FixSpec{{
+						Description:   "invalid literal rewrite",
+						Applicability: rules.ApplicabilitySafe,
+						Edits:         []rules.EditSpec{{Start: idx, End: idx + len(lit), NewText: "'2026-13-01 10:00:00'"}},
+					}},
+				})
+			},
+		}})
+		l.store = store
+
+		return l
+	}
+
+	sql := "SELECT TIMESTAMP '2026-03-01 10:00:00' AS ts FROM users\n"
+
+	t.Run("resolved run quarantines the fix", func(t *testing.T) {
+		t.Parallel()
+
+		l := newLinter(t)
+		l.resolveMode, l.resolveSet = bqconfig.ResolveModeTrue, true
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.False(t, res.Changed, "got %q", res.Source)
+		require.Len(t, res.Quarantined, 1)
+		assert.Equal(t, "CV04", res.Quarantined[0].Code)
+		assert.Equal(t, quarantineReasonI4Analysis, res.Quarantined[0].Reason)
+	})
+
+	t.Run("unresolved run cannot see analysis and applies it", func(t *testing.T) {
+		t.Parallel()
+
+		l := newLinter(t)
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.True(t, res.Changed)
+		assert.Empty(t, res.Quarantined)
+	})
 }
 
 func TestFixersNeverWriteJinjaPlaceholders(t *testing.T) {

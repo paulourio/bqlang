@@ -18,7 +18,10 @@ const (
 	skipReasonUnsafe   = "unsafe: requires --unsafe-fixes"
 	skipReasonUnfix    = "unfixable: rule excluded from fixable set"
 	quarantineReasonI4 = "I4: parse regression after autofix splice"
-	quarantineReasonI5 = "I5: cosmetic fix altered normalized AST ExprHashes"
+	// quarantineReasonI4Analysis is I4 for a statement that analyzed cleanly
+	// against the catalog before the splice and fails analysis after it.
+	quarantineReasonI4Analysis = "I4: analysis regression after autofix splice"
+	quarantineReasonI5         = "I5: cosmetic fix altered normalized AST ExprHashes"
 )
 
 func isCosmeticRuleCode(code string) bool {
@@ -620,6 +623,31 @@ func hasParseRegression(before, after PreparedInput, edits []Edit) bool {
 	return false
 }
 
+// hasAnalysisRegression reports whether a statement that analyzed cleanly
+// before the edits overlaps a statement that fails analysis after them, such
+// as a fix producing an invalid TIMESTAMP literal. Only statements resolved
+// before the edits count, so a document that was never analyzed (resolution
+// off, or a table missing from the catalog) cannot regress.
+func hasAnalysisRegression(before, after PreparedInput, edits []Edit) bool {
+	for i := range before.Statements {
+		st := &before.Statements[i]
+		if st.ParseErr != nil || st.AnalyzeErr != nil || len(st.Resolved) == 0 {
+			continue
+		}
+
+		shStart, shEnd := shiftSpanByEdits(st.OrigSpan.Start, st.OrigSpan.End, edits)
+		for j := range after.Statements {
+			aSt := &after.Statements[j]
+			if aSt.ParseErr == nil && aSt.AnalyzeErr != nil &&
+				spansOverlap(shStart, shEnd, aSt.OrigSpan.Start, aSt.OrigSpan.End) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func countParseErrors(in PreparedInput) int {
 	n := 0
 	for i := range in.Statements {
@@ -826,20 +854,34 @@ func (l *Linter) verifyBatchSafetyI4I5(
 	batchEdits []Edit,
 	nextSrc string,
 ) (nextInput PreparedInput, culprit *fixCandidate, reason string, err error) {
-	nextInput, err = l.fastReparseForFix(ctx, nextSrc, opts.CheckOptions, eff)
+	// With resolution on, the next iteration re-prepares with analysis anyway,
+	// so verifying against the analyzed input costs no extra pass (the caller
+	// caches it) and lets I4 catch analysis regressions too.
+	nextInput, err = l.reparseForFixCheck(ctx, nextSrc, opts, eff, eff.resolve)
 	if err != nil {
 		return PreparedInput{}, nil, "", err
 	}
 
 	if hasParseRegression(curInput, nextInput, batchEdits) {
 		bad, bisectErr := l.bisectRegressingCandidate(
-			ctx, curInput, opts, eff, batchCands, hasParseRegression,
+			ctx, curInput, opts, eff, batchCands, hasParseRegression, false,
 		)
 		if bisectErr != nil {
 			return PreparedInput{}, nil, "", bisectErr
 		}
 
 		return PreparedInput{}, &bad, quarantineReasonI4, nil
+	}
+
+	if eff.resolve && hasAnalysisRegression(curInput, nextInput, batchEdits) {
+		bad, bisectErr := l.bisectRegressingCandidate(
+			ctx, curInput, opts, eff, batchCands, hasAnalysisRegression, true,
+		)
+		if bisectErr != nil {
+			return PreparedInput{}, nil, "", bisectErr
+		}
+
+		return PreparedInput{}, &bad, quarantineReasonI4Analysis, nil
 	}
 
 	cosmeticCands, allCosmetic := splitCosmeticCandidates(batchCands)
@@ -897,6 +939,7 @@ func (l *Linter) bisectCosmeticCandidate(
 		func(before, after PreparedInput, _ []Edit) bool {
 			return !cosmeticASTsPreserved(before, after)
 		},
+		false,
 	)
 }
 
@@ -907,6 +950,7 @@ func (l *Linter) bisectRegressingCandidate(
 	eff effectiveConfig,
 	cands []fixCandidate,
 	failPred func(before, after PreparedInput, edits []Edit) bool,
+	analyze bool,
 ) (fixCandidate, error) {
 	if len(cands) <= 1 {
 		return cands[0], nil
@@ -915,7 +959,7 @@ func (l *Linter) bisectRegressingCandidate(
 	cur := cands
 	for len(cur) > 1 {
 		mid := len(cur) / 2
-		leftFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[:mid], failPred)
+		leftFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[:mid], failPred, analyze)
 		if err != nil {
 			return fixCandidate{}, err
 		}
@@ -926,7 +970,7 @@ func (l *Linter) bisectRegressingCandidate(
 			continue
 		}
 
-		rightFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[mid:], failPred)
+		rightFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[mid:], failPred, analyze)
 		if err != nil {
 			return fixCandidate{}, err
 		}
@@ -952,6 +996,7 @@ func (l *Linter) testCandidateSubset(
 	eff effectiveConfig,
 	subset []fixCandidate,
 	failPred func(before, after PreparedInput, edits []Edit) bool,
+	analyze bool,
 ) (bool, error) {
 	edits := reconcileBatchEditsI3(curInput.Source, collectSortedEditsFromCandidates(subset))
 	if len(edits) == 0 {
@@ -959,12 +1004,28 @@ func (l *Linter) testCandidateSubset(
 	}
 
 	subSrc := applyEdits(curInput.Source, edits)
-	subInput, err := l.fastReparseForFix(ctx, subSrc, opts.CheckOptions, eff)
+	subInput, err := l.reparseForFixCheck(ctx, subSrc, opts, eff, analyze)
 	if err != nil {
 		return false, err
 	}
 
 	return failPred(curInput, subInput, edits), nil
+}
+
+// reparseForFixCheck re-prepares src for an invariant check: parse-only by
+// default, or with catalog analysis when analyze is set and resolution is on.
+func (l *Linter) reparseForFixCheck(
+	ctx context.Context,
+	src string,
+	opts FixOptions,
+	eff effectiveConfig,
+	analyze bool,
+) (PreparedInput, error) {
+	if analyze && eff.resolve {
+		return l.prepareInput(ctx, src, opts.CheckOptions, eff)
+	}
+
+	return l.fastReparseForFix(ctx, src, opts.CheckOptions, eff)
 }
 
 func collectSortedEditsFromCandidates(cands []fixCandidate) []Edit {
