@@ -1,0 +1,103 @@
+rule = "BQC005"
+
+[[cases]]
+description = "Persistent CREATE TABLE inside BEGIN TRANSACTION block triggers BQC005 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+expect_line = 2
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  CREATE TABLE ds.perm (x INT64);
+  COMMIT TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Top-level transaction flags EXPORT DATA, persistent DROP, ALTER, and CREATE VIEW but not DML"
+kind = "positive"
+expect_count = 4
+input = """
+BEGIN TRANSACTION;
+INSERT INTO ds.t (x) SELECT 1;
+EXPORT DATA OPTIONS (uri = 'gs://bucket/out/*.csv', format = 'CSV') AS SELECT 1 AS x;
+DROP TABLE ds.old_tbl;
+ALTER TABLE ds.t ADD COLUMN y INT64;
+CREATE VIEW ds.v AS SELECT 1 AS x;
+COMMIT TRANSACTION;
+"""
+
+[[cases]]
+description = "Persistent DDL inside a stored procedure body transaction triggers BQC005"
+kind = "positive"
+expect_count = 1
+input = """
+CREATE OR REPLACE PROCEDURE ds.load_proc()
+BEGIN
+  BEGIN TRANSACTION;
+  CREATE TABLE ds.perm2 (x INT64);
+  COMMIT TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Temporary table and function DDL, DROP of a temp table, DDL outside the transaction, and non-transactional BEGIN blocks are exempt"
+kind = "negative"
+input = """
+CREATE TABLE ds.before_tx (x INT64);
+BEGIN TRANSACTION;
+CREATE TEMP TABLE tmp AS SELECT 1 AS x;
+CREATE TEMP FUNCTION add_one(v INT64) AS (v + 1);
+INSERT INTO ds.t (x) SELECT add_one(x) FROM tmp;
+TRUNCATE TABLE ds.stage;
+DROP TABLE tmp;
+DROP TABLE IF EXISTS _SESSION.tmp2;
+COMMIT TRANSACTION;
+CREATE TABLE ds.after_tx (x INT64);
+BEGIN
+  CREATE TABLE ds.in_block (x INT64);
+END;
+BEGIN TRANSACTION;
+DELETE FROM ds.t WHERE x = 0;
+ROLLBACK TRANSACTION;
+DROP TABLE ds.after_rollback;
+"""
+
+[[cases]]
+description = "Jinja templated persistent DDL inside a transaction triggers BQC005"
+kind = "jinja"
+filename = "tx_ddl.sql.j2"
+expect_count = 1
+input = """
+{% if target.name == 'prod' %}
+BEGIN TRANSACTION;
+INSERT INTO {{ ref('events') }} (x) SELECT 1;
+CREATE TABLE {{ target.schema }}.perm (x INT64);
+COMMIT TRANSACTION;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe query followed by persistent CREATE TABLE AS inside a transaction triggers BQC005"
+kind = "pipe"
+expect_count = 1
+input = """
+BEGIN TRANSACTION;
+FROM ds.events
+|> WHERE x > 0
+|> SELECT x;
+CREATE TABLE ds.snapshot AS FROM ds.events |> SELECT x;
+COMMIT TRANSACTION;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQC005 never modifies source and is deterministic"
+kind = "idempotence"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  CREATE TABLE ds.perm (x INT64);
+  COMMIT TRANSACTION;
+END;
+"""

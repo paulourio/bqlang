@@ -1,0 +1,79 @@
+rule = "BQC009"
+
+[[cases]]
+description = "Recursive CTE joined with UNION DISTINCT triggers BQC009 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+WITH RECURSIVE
+  r AS (
+    SELECT 1 AS n
+    UNION DISTINCT
+    SELECT n + 1 FROM r WHERE n < 5
+  )
+SELECT n FROM r;
+"""
+
+[[cases]]
+description = "Parenthesized recursive terms are still checked"
+kind = "positive"
+expect_count = 1
+input = """
+WITH RECURSIVE
+  t1 AS ((SELECT 1 AS n) UNION DISTINCT (SELECT n + 1 AS n FROM t1 WHERE n < 3))
+SELECT n FROM t1;
+"""
+
+[[cases]]
+description = "UNION ALL recursion, non-recursive WITH, and non-self-referencing CTEs are exempt"
+kind = "negative"
+input = """
+WITH RECURSIVE
+  base AS (SELECT 1 AS n UNION DISTINCT SELECT 2),
+  r AS (
+    SELECT n FROM base
+    UNION ALL
+    SELECT n + 1 FROM r WHERE n < 5
+  )
+SELECT n FROM r;
+WITH plain AS (SELECT 1 AS n UNION DISTINCT SELECT 1)
+SELECT n FROM plain;
+"""
+
+[[cases]]
+description = "Jinja templated recursive CTE with UNION DISTINCT triggers BQC009"
+kind = "jinja"
+filename = "hierarchy.sql.j2"
+expect_count = 1
+input = """
+WITH RECURSIVE
+  tree AS (
+    SELECT id, parent_id FROM {{ ref('nodes') }} WHERE parent_id IS NULL
+    UNION DISTINCT
+    SELECT c.id, c.parent_id FROM {{ ref('nodes') }} AS c INNER JOIN tree AS p ON c.parent_id = p.id
+  )
+SELECT id FROM tree;
+"""
+
+[[cases]]
+description = "Pipe consumer of a recursive CTE with UNION DISTINCT triggers BQC009"
+kind = "pipe"
+expect_count = 1
+input = """
+WITH RECURSIVE
+  r AS (SELECT 1 AS n UNION DISTINCT SELECT n + 1 FROM r WHERE n < 5)
+FROM r
+|> WHERE n > 1
+|> SELECT n;
+"""
+
+[[cases]]
+description = "Safe fix rewrites UNION DISTINCT to UNION ALL and second pass is a no-op"
+kind = "idempotence"
+input = """
+WITH RECURSIVE r AS (SELECT 1 AS n UNION DISTINCT SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r;
+"""
+expected_fixed = """
+WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r;
+"""

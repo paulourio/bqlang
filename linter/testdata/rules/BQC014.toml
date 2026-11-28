@@ -1,0 +1,126 @@
+rule = "BQC014"
+
+[[cases]]
+description = "Unrounded AVG and ratio outputs in a CTAS trigger opt-in BQC014"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE OR REPLACE TABLE ds.daily_metric
+AS (
+  SELECT customer_id,
+         AVG(order_amt) AS avg_order_amt,
+         SUM(order_amt * discount_rt) / SUM(order_amt) AS effective_discount_rt
+    FROM ds.order_fact
+   GROUP BY customer_id
+);
+"""
+
+[[cases]]
+description = "CREATE VIEW projecting SAFE_DIVIDE and float scaling triggers BQC014"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE VIEW ds.v AS
+SELECT SAFE_DIVIDE(clicks, impressions) AS ctr,
+       amount * 1.1 AS taxed_amt
+  FROM ds.ad_stats;
+"""
+
+[[cases]]
+description = "Resolved FLOAT64 SAFE_DIVIDE output keeps BQC014"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE TABLE proj.ds.out_tbl AS SELECT SAFE_DIVIDE(score, qty) AS r FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "Rounded, chained ROUND, NUMERIC casts, passthrough columns, TEMP tables, intermediate CTEs, and plain queries are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE OR REPLACE TABLE ds.daily_metric AS
+WITH per_customer AS (
+  SELECT customer_id, AVG(order_amt) AS raw_avg FROM ds.order_fact GROUP BY customer_id
+)
+SELECT customer_id,
+       ROUND(raw_avg, 2) AS avg_order_amt,
+       SAFE_DIVIDE(raw_avg, 3).IFNULL(0.0).ROUND(4) AS chained_rt,
+       CAST(raw_avg / 2 AS NUMERIC) AS numeric_half,
+       raw_avg AS passthrough_avg,
+       COUNT(*) AS cnt
+  FROM per_customer
+ GROUP BY customer_id, raw_avg;
+CREATE TEMP TABLE scratch AS SELECT AVG(order_amt) AS a FROM ds.order_fact;
+SELECT AVG(order_amt) AS a FROM ds.order_fact;
+"""
+
+[[cases]]
+description = "Resolved AVG over NUMERIC returns NUMERIC and is exempt"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE TABLE proj.ds.out_tbl AS SELECT AVG(ratio_num) AS r FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "Jinja templated CTAS with an unrounded ratio triggers BQC014"
+kind = "jinja"
+filename = "metric.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE OR REPLACE TABLE {{ this }} AS
+SELECT clicks / impressions AS ctr
+  FROM {{ ref('ad_stats') }}
+"""
+
+[[cases]]
+description = "Pipe CTAS with a trailing SELECT stage of an unrounded AVG triggers BQC014"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE TABLE ds.agg AS
+FROM ds.order_fact
+|> AGGREGATE AVG(order_amt) AS avg_amt GROUP BY customer_id
+|> SELECT customer_id, avg_amt * 1.0 AS avg_amt_scaled;
+"""
+
+[[cases]]
+description = "DisplayOnly ROUND suggestion is never batch-applied"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQC014"]
+"""
+input = """
+CREATE TABLE ds.t AS SELECT AVG(x) AS a FROM ds.src;
+"""

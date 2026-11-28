@@ -1,0 +1,92 @@
+rule = "BQG004"
+
+[[cases]]
+description = "Unreferenced DECLARE variable and unused GQL LET variable trigger BQG004 warnings"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+BEGIN
+  DECLARE unused_v INT64 DEFAULT 1;
+  SELECT *
+    FROM GRAPH_TABLE (
+           g
+           MATCH (a:Account)
+           LET unused_l = 1
+           RETURN a.id AS id
+         );
+END;
+"""
+
+[[cases]]
+description = "Variables that are only assigned with SET or EXECUTE ... INTO are still unused"
+kind = "positive"
+expect_count = 2
+input = """
+DECLARE set_only INT64;
+DECLARE into_only STRING;
+SET set_only = 2;
+EXECUTE IMMEDIATE 'SELECT 1' INTO into_only;
+"""
+
+[[cases]]
+description = "Variables read in queries, DEFAULT clauses, EXECUTE USING, dynamic SQL strings, SET right-hand sides, and LET consumers are exempt"
+kind = "negative"
+input = """
+DECLARE threshold INT64 DEFAULT 10;
+DECLARE doubled INT64 DEFAULT threshold * 2;
+DECLARE dyn_col STRING;
+DECLARE counter INT64 DEFAULT 0;
+DECLARE param_v INT64 DEFAULT 5;
+SET counter = counter + 1;
+SELECT doubled;
+EXECUTE IMMEDIATE 'SELECT dyn_col FROM ds.t';
+EXECUTE IMMEDIATE 'SELECT @p' USING param_v AS p;
+SELECT *
+  FROM GRAPH_TABLE (
+         g
+         MATCH (a:Account)-[t:Transfers]->(b:Account)
+         LET amt = t.amount
+         FILTER amt > 0
+         RETURN a.id AS id
+       );
+"""
+
+[[cases]]
+description = "Jinja templated script with an unused DECLARE triggers BQG004"
+kind = "jinja"
+filename = "script.sql.j2"
+expect_count = 1
+input = """
+DECLARE run_date DATE DEFAULT CURRENT_DATE();
+DECLARE unused_limit INT64 DEFAULT 100;
+SELECT * FROM {{ ref('events') }} WHERE event_dt = run_date;
+"""
+
+[[cases]]
+description = "Pipe query script with an unused DECLARE triggers BQG004"
+kind = "pipe"
+expect_count = 1
+input = """
+DECLARE unused_v INT64 DEFAULT 1;
+FROM ds.events
+|> WHERE event_dt > DATE '2026-01-01'
+|> SELECT event_id;
+"""
+
+[[cases]]
+description = "Unsafe fix removes the unused DECLARE and LET and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+BEGIN
+  DECLARE unused_v INT64 DEFAULT 1;
+  SELECT * FROM GRAPH_TABLE (g MATCH (a:Account) LET unused_l = 1 RETURN a.id AS account_id);
+END;
+"""
+expected_fixed = """
+BEGIN
+  SELECT * FROM GRAPH_TABLE (g MATCH (a:Account) RETURN a.id AS account_id);
+END;
+"""

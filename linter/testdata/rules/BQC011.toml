@@ -1,0 +1,91 @@
+rule = "BQC011"
+
+[[cases]]
+description = "CURRENT_DATE(), DATE(ts), EXTRACT(HOUR FROM ts), and TIMESTAMP_TRUNC(ts, DAY) without time zone trigger opt-in BQC011"
+kind = "positive"
+expect_count = 5
+expect_severity = "info"
+config_toml = """
+[lint]
+extend_select = ["BQC011"]
+"""
+input = """
+SELECT CURRENT_DATE() AS today,
+       CURRENT_DATETIME AS now_dt,
+       DATE(created_ts) AS created_date,
+       EXTRACT(HOUR FROM updated_at) AS updated_hour,
+       TIMESTAMP_TRUNC(event_ts, DAY) AS event_day
+  FROM ds.events;
+"""
+
+[[cases]]
+description = "Explicit time zones, DATE columns, sub-minute EXTRACT parts, partition pseudo-columns, and date constructors are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQC011"]
+"""
+input = """
+SELECT CURRENT_DATE('America/Sao_Paulo') AS today,
+       CURRENT_TIMESTAMP() AS now_ts,
+       DATE(created_ts, 'UTC') AS created_date,
+       DATE(2026, 3, 1) AS fixed_date,
+       DATE(_PARTITIONTIME) AS part_date,
+       DATE(order_dt) AS same_date,
+       EXTRACT(HOUR FROM updated_at AT TIME ZONE 'Europe/Berlin') AS local_hour,
+       EXTRACT(YEAR FROM order_dt) AS order_year,
+       EXTRACT(SECOND FROM event_ts) AS event_second,
+       TIMESTAMP_TRUNC(event_ts, HOUR) AS event_hour,
+       TIMESTAMP_TRUNC(event_ts, DAY, 'UTC') AS event_day
+  FROM ds.events;
+"""
+
+[[cases]]
+description = "Opt-in BQC011 stays silent under the default rule selection"
+kind = "negative"
+input = """
+SELECT CURRENT_DATE() AS today;
+"""
+
+[[cases]]
+description = "Jinja templated DATE(timestamp) triggers BQC011"
+kind = "jinja"
+filename = "daily.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC011"]
+"""
+input = """
+SELECT DATE(event_ts) AS event_date, COUNT(*) AS cnt
+  FROM {{ ref('events') }}
+ GROUP BY 1
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE grouped by EXTRACT without time zone triggers BQC011"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC011"]
+"""
+input = """
+FROM ds.events
+|> AGGREGATE COUNT(*) AS cnt GROUP BY EXTRACT(DAYOFWEEK FROM event_ts) AS dow;
+"""
+
+[[cases]]
+description = "Unsafe fix makes the UTC default explicit and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQC011"]
+"""
+input = """
+SELECT CURRENT_DATE() AS today, DATE(created_ts) AS d, EXTRACT(HOUR FROM created_ts) AS h FROM ds.events;
+"""
+expected_fixed = """
+SELECT CURRENT_DATE('UTC') AS today, DATE(created_ts, 'UTC') AS d, EXTRACT(HOUR FROM created_ts AT TIME ZONE 'UTC') AS h FROM ds.events;
+"""

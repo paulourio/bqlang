@@ -1,0 +1,89 @@
+rule = "BQG002"
+
+[[cases]]
+description = "Unguarded {1, 4} quantified path triggers BQG002 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT *
+  FROM GRAPH_TABLE (
+         g
+         MATCH p = (a:Account)-[e:Transfers]->{1, 4}(b:Account)
+         RETURN a.id AS src_id
+       );
+"""
+
+[[cases]]
+description = "Fixed {5} quantifier and configured lower hop threshold trigger BQG002"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint.rules.bqg002]
+max_unguarded_hops = 1
+"""
+input = """
+SELECT *
+  FROM GRAPH_TABLE (
+         g
+         MATCH (a:Account)-[e:Transfers]->{5}(b:Account),
+               (b)-[f:Transfers]->{1, 2}(c:Account)
+         RETURN a.id AS src_id
+       );
+"""
+
+[[cases]]
+description = "IS_ACYCLIC, ACYCLIC/TRAIL path modes, search prefixes, and short hops are exempt"
+kind = "negative"
+input = """
+SELECT *
+  FROM GRAPH_TABLE (
+         g
+         MATCH p = (a:Account)-[e:Transfers]->{1, 4}(b:Account)
+         WHERE IS_ACYCLIC(p)
+         RETURN a.id AS src_id
+       );
+SELECT *
+  FROM GRAPH_TABLE (g MATCH ACYCLIC (a:Account)-[e:Transfers]->{1, 6}(b:Account) RETURN a.id AS src_id);
+SELECT *
+  FROM GRAPH_TABLE (g MATCH (TRAIL (a:Account)-[e:Transfers]->(b:Account)){1, 6} RETURN a.id AS src_id);
+SELECT *
+  FROM GRAPH_TABLE (g MATCH ANY SHORTEST (a:Account)-[e:Transfers]->{1, 5}(b:Account) RETURN a.id AS src_id);
+SELECT *
+  FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Transfers]->{1, 3}(b:Account) RETURN a.id AS src_id);
+"""
+
+[[cases]]
+description = "Jinja templated unguarded quantified path triggers BQG002"
+kind = "jinja"
+filename = "graph.sql.j2"
+expect_count = 1
+input = """
+SELECT src_id
+  FROM GRAPH_TABLE (
+         {{ var('graph_name') }}
+         MATCH (a:Account)-[e:Transfers]->{2, 5}(b:Account)
+         RETURN a.id AS src_id
+       )
+"""
+
+[[cases]]
+description = "Pipe consumer of an unguarded quantified GRAPH_TABLE triggers BQG002"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM GRAPH_TABLE (
+       g
+       MATCH (a:Account)-[e:Transfers]->{1, 8}(b:Account)
+       RETURN a.id AS src_id, b.id AS dst_id
+     )
+|> WHERE src_id != dst_id
+|> SELECT src_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQG002 never modifies source"
+kind = "idempotence"
+input = """
+SELECT * FROM GRAPH_TABLE (g MATCH (a:Account)-[e:Transfers]->{1, 4}(b:Account) RETURN a.id AS src_id);
+"""

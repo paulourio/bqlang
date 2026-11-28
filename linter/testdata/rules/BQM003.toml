@@ -1,0 +1,91 @@
+rule = "BQM003"
+
+[[cases]]
+description = "CTE invoking AI.EMBED referenced twice by a self-join triggers BQM003 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+WITH
+  item_embeddings AS (
+    SELECT item_id,
+           AI.EMBED(item_desc, connection_id => 'us.vertex_conn', endpoint => 'gemini-embedding-001').result AS embedding_vec
+      FROM ds.item_dim
+     WHERE item_id > 0
+  )
+SELECT a.item_id AS src_item_id,
+       b.item_id AS dst_item_id
+  FROM item_embeddings AS a
+       INNER JOIN
+       item_embeddings AS b
+       ON a.item_id < b.item_id;
+"""
+
+[[cases]]
+description = "ML.PREDICT CTE consumed by a later CTE and the outer query triggers BQM003"
+kind = "positive"
+expect_count = 1
+input = """
+WITH
+  scored AS (SELECT * FROM ML.PREDICT(MODEL ds.churn_model, (SELECT * FROM ds.customers))),
+  high_risk AS (SELECT customer_id FROM scored WHERE predicted_churn_probs[OFFSET(0)].prob > 0.9)
+SELECT s.customer_id
+  FROM scored AS s
+ WHERE s.customer_id IN (SELECT customer_id FROM high_risk);
+"""
+
+[[cases]]
+description = "Single-consumer inference CTEs, multi-consumer non-AI CTEs, shadowed names, and TEMP tables are exempt"
+kind = "negative"
+input = """
+WITH
+  emb AS (SELECT id, AI.EMBED(txt, connection_id => 'us.conn', endpoint => 'gemini-embedding-001').result AS v FROM ds.items),
+  plain AS (SELECT id FROM ds.items)
+SELECT e.id
+  FROM emb AS e
+       INNER JOIN plain AS p1 ON e.id = p1.id
+       INNER JOIN plain AS p2 ON e.id = p2.id
+       INNER JOIN (WITH emb AS (SELECT 1 AS id) SELECT id FROM emb) AS shadow ON e.id = shadow.id;
+CREATE TEMP TABLE emb_tmp AS
+SELECT id, AI.EMBED(txt, connection_id => 'us.conn', endpoint => 'gemini-embedding-001').result AS v FROM ds.items;
+SELECT a.id FROM emb_tmp AS a INNER JOIN emb_tmp AS b ON a.id < b.id;
+"""
+
+[[cases]]
+description = "Jinja templated multi-consumer AI.GENERATE CTE triggers BQM003"
+kind = "jinja"
+filename = "ai_cte.sql.j2"
+expect_count = 1
+input = """
+WITH gen AS (
+  SELECT id, AI.GENERATE(prompt, connection_id => 'us.conn').result AS answer
+    FROM {{ ref('prompts') }}
+   LIMIT 100
+)
+SELECT id FROM gen
+UNION ALL
+SELECT id FROM gen
+"""
+
+[[cases]]
+description = "Pipe JOIN consuming an inference CTE twice triggers BQM003"
+kind = "pipe"
+expect_count = 1
+input = """
+WITH emb AS (
+  SELECT id, AI.EMBED(txt, connection_id => 'us.conn', endpoint => 'gemini-embedding-001').result AS v
+    FROM ds.items
+   WHERE id > 0
+)
+FROM emb AS a
+|> JOIN emb AS b ON a.id < b.id
+|> SELECT a.id;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQM003 never modifies source"
+kind = "idempotence"
+input = """
+WITH emb AS (SELECT id, AI.EMBED(txt, connection_id => 'us.conn', endpoint => 'gemini-embedding-001').result AS v FROM ds.items WHERE id > 0)
+SELECT a.id FROM emb AS a INNER JOIN emb AS b ON a.id < b.id;
+"""

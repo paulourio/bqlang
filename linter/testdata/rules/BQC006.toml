@@ -1,0 +1,126 @@
+rule = "BQC006"
+
+[[cases]]
+description = "Division by a non-constant column divisor triggers opt-in BQC006"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT SUM(amount * discount_rt) / SUM(amount) AS effective_rt,
+       amount / qty AS unit_amt
+  FROM ds.sales;
+"""
+
+[[cases]]
+description = "Division by a literal zero is flagged even though the divisor is constant"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT amount / 0 AS broken FROM ds.sales;
+"""
+
+[[cases]]
+description = "Resolved INT64 divisor column keeps BQC006 (monotone subset of AST findings)"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT score / qty AS per_unit FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "Non-zero literal, CAST literal, NULLIF, GREATEST, SAFE_DIVIDE, IF and CASE guards are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT amount / 100 AS pct,
+       amount / -2.5 AS neg,
+       amount / CAST(12 AS FLOAT64) AS monthly,
+       amount / NULLIF(qty, 0) AS unit_amt,
+       amount / GREATEST(qty, 1) AS floor_unit,
+       SAFE_DIVIDE(amount, qty) AS safe_unit,
+       IF(qty = 0, NULL, amount / qty) AS if_guard,
+       CASE WHEN qty <> 0 THEN amount / qty END AS case_guard,
+       CASE qty WHEN 0 THEN NULL ELSE amount / qty END AS simple_case_guard
+  FROM ds.sales;
+"""
+
+[[cases]]
+description = "Opt-in BQC006 stays silent under the default rule selection"
+kind = "negative"
+input = """
+SELECT amount / qty AS unit_amt FROM ds.sales;
+"""
+
+[[cases]]
+description = "Guard on a different expression does not exempt the division"
+kind = "negative"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT IF(qty = 0, NULL, amount / price) AS wrong_guard FROM ds.sales;
+"""
+
+[[cases]]
+description = "Jinja templated division triggers BQC006"
+kind = "jinja"
+filename = "ratio.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT clicks / impressions AS ctr
+  FROM {{ ref('ad_stats') }}
+{% if is_incremental() %}
+ WHERE dt > DATE '2026-01-01'
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe EXTEND division triggers BQC006"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+FROM ds.ad_stats
+|> EXTEND clicks / impressions AS ctr
+|> SELECT ctr;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites divisions to SAFE_DIVIDE preserving parenthesized operands"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQC006"]
+"""
+input = """
+SELECT (revenue - cost) / (units + returns) AS margin_per_unit FROM ds.sales;
+"""
+expected_fixed = """
+SELECT SAFE_DIVIDE((revenue - cost), (units + returns)) AS margin_per_unit FROM ds.sales;
+"""

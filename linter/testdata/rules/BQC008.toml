@@ -1,0 +1,95 @@
+rule = "BQC008"
+
+[[cases]]
+description = "Equality against float literals and FLOAT64 casts triggers BQC008"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+input = """
+SELECT metric_id
+  FROM ds.readings
+ WHERE score = 0.1
+    OR ratio != -1.5e-3
+    OR CAST(raw_val AS FLOAT64) <> threshold;
+"""
+
+[[cases]]
+description = "GROUP BY on a FLOAT64 cast key triggers BQC008"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT CAST(price AS FLOAT64) AS price_key, COUNT(*) AS cnt
+  FROM ds.items
+ GROUP BY CAST(price AS FLOAT64);
+"""
+
+[[cases]]
+description = "Resolved FLOAT64 column compared with a float literal keeps BQC008"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT metric_id FROM bqc_metrics WHERE score = 1.5;
+"""
+
+[[cases]]
+description = "Tolerance checks, range comparisons, integer equality, and non-float casts are exempt"
+kind = "negative"
+input = """
+SELECT metric_id
+  FROM ds.readings
+ WHERE ABS(score - 0.1) < 1e-9
+   AND score >= 0.5
+   AND qty = 1
+   AND CAST(code AS INT64) = 3
+   AND label = 'x'
+   AND flag IS NOT NULL;
+"""
+
+[[cases]]
+description = "Resolved NUMERIC column coerces the float literal, so no FLOAT64 equality exists"
+kind = "negative"
+resolve = true
+input = """
+SELECT metric_id FROM bqc_metrics WHERE ratio_num = 1.5;
+"""
+
+[[cases]]
+description = "Jinja templated float equality triggers BQC008"
+kind = "jinja"
+filename = "float_eq.sql.j2"
+expect_count = 1
+input = """
+SELECT id
+  FROM {{ ref('readings') }}
+ WHERE score = {{ var('target') }}
+    OR ratio = 0.25
+"""
+
+[[cases]]
+description = "Pipe WHERE float equality triggers BQC008"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM ds.readings
+|> WHERE score = 0.75
+|> SELECT metric_id;
+"""
+
+[[cases]]
+description = "Resolved pipe on FLOAT64 column keeps BQC008"
+kind = "pipe"
+resolve = true
+expect_count = 1
+input = """
+FROM bqc_metrics
+|> WHERE score <> 2.0
+|> SELECT metric_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQC008 never modifies source"
+kind = "idempotence"
+input = """
+SELECT metric_id FROM ds.readings WHERE score = 0.1;
+"""

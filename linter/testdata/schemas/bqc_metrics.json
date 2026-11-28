@@ -1,0 +1,21 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.bqc_metrics",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "bqc_metrics"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "metric_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "qty", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "ratio_num", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "score", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "label", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "code", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "payload", "type": "BYTES", "mode": "NULLABLE"}
+    ]
+  }
+}
