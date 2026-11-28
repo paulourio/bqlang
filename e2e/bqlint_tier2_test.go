@@ -1371,7 +1371,10 @@ func TestTier2_FA10_ReportersAndExitCodeBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, "hint.sql"), "SELECT COUNT(DISTINCT user_id) AS u FROM users\n")
-		writeFile(t, filepath.Join(ws, "info.sql"), "SELECT user_id, user_id + 1 FROM users\n")
+		// info.sql needs a default-on info-severity rule. The draft used an
+		// unaliased expression, but AL03 defaults to warning in the registry,
+		// so BQI002 (prefer-countif, info) provides the info finding instead.
+		writeFile(t, filepath.Join(ws, "info.sql"), "SELECT COUNT(CASE WHEN country = 'BR' THEN 1 END) AS c FROM users\n")
 		writeFile(t, filepath.Join(ws, "warn.sql"), "SELECT COUNT(1) AS c FROM users\n")
 		writeFile(t, filepath.Join(ws, "err.sql"), "SELECT user_id FROM users WHERE country = NULL\n")
 

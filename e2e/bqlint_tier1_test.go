@@ -184,7 +184,10 @@ func TestTier1_FA01_CLIProfiles(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier1SetupResolveSchemas(t, ws)
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\nrequire_partition_filter = true\n")
+		// The legacy [lsp] key is require_partition_filter_severity (bridged to
+		// BQP001); the draft's "require_partition_filter = true" was never a
+		// key, and bqconfig rejects unknown keys with exit 2.
+		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\nrequire_partition_filter_severity = \"error\"\n")
 		writeFile(t, filepath.Join(ws, "query.sql"), "SELECT tenant_id FROM events\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "query.sql")
@@ -1947,7 +1950,9 @@ func TestTier1_FA12_Onboarding(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "q.sql")
-		writeFile(t, qPath, "SELECT * FROM users\nSELECT COUNT(1) FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		// GoogleSQL scripts need ";" between statements: without it the second
+		// SELECT is a syntax error, which --add-noqa rightly refuses to baseline.
+		writeFile(t, qPath, "SELECT * FROM users;\nSELECT COUNT(1) FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
 
 		resAdd := runCLI(t, bin, ws, env.env, "", "--add-noqa", "q.sql")
 		assert.Equal(t, 0, resAdd.exitCode, "stderr: %s", resAdd.stderr)
