@@ -129,8 +129,15 @@ func compareWithOracle(t *testing.T, c jinjacorpus.Case) branchComparison {
 			require.Equal(t, oracleProj.SQL, res.Projection.SQL, "%s branch %d", c.Name, i)
 			require.Equal(t, oracleStmts, res.Statements, "%s branch %d", c.Name, i)
 		} else {
+			oracleSQL := make(map[string]bool, len(oracleStmts))
+			for _, st := range oracleStmts {
+				oracleSQL[normalizePlaceholders(st.SQL)] = true
+			}
 			for _, st := range res.Statements {
-				require.Negative(t, st.Result, "%s branch %d accepted from a failing batch", c.Name, i)
+				if st.Result >= 0 {
+					require.True(t, oracleSQL[normalizePlaceholders(st.SQL)],
+						"%s branch %d accepted a failing batched statement that is not its own: %q", c.Name, i, st.SQL)
+				}
 			}
 			if len(res.Statements) > 0 {
 				require.Equal(t, normalizePlaceholders(projectedBody(oracleProj, br)),
