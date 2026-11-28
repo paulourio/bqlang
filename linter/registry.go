@@ -7,6 +7,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter/rules"
 )
@@ -285,13 +286,12 @@ func lookupRuleID(codeOrSlug string) (RuleID, bool) {
 		return InvalidRuleID, false
 	}
 
-	lower := strings.ToLower(trimmed)
-	if id, ok := globalRegistry.byKey[lower]; ok {
+	if id, ok := foldkey.Lower(globalRegistry.byKey, trimmed); ok {
 		return id, true
 	}
 
-	if strings.Contains(lower, "_") {
-		hyphenated := strings.ReplaceAll(lower, "_", "-")
+	if strings.Contains(trimmed, "_") {
+		hyphenated := strings.ReplaceAll(strings.ToLower(trimmed), "_", "-")
 		if id, ok := globalRegistry.byKey[hyphenated]; ok {
 			return id, true
 		}

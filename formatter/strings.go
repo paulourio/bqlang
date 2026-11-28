@@ -1,6 +1,10 @@
 package formatter
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/paulourio/bqlang/internal/foldkey"
+)
 
 // stringMapSet maps case-insensitive keys to canonical case-sensitive values.
 type stringMapSet map[string]string
@@ -26,7 +30,7 @@ func (s stringMapSet) GetWithFallback(key, def string) string {
 		return def
 	}
 
-	if val, ok := s[strings.ToLower(key)]; ok {
+	if val, ok := foldkey.Lower(s, key); ok {
 		return val
 	}
 

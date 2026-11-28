@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -88,13 +89,12 @@ type SuppressionIndex struct {
 // IsNonSuppressibleCode reports whether code represents a compiler or meta
 // diagnostic that must never be suppressed by inline noqa directives.
 func IsNonSuppressibleCode(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "syntax", "semantic", "bql001", "bql002":
-		return true
-	default:
-		return false
-	}
+	_, ok := foldkey.Lower(nonSuppressibleCodes, strings.TrimSpace(code))
+
+	return ok
 }
+
+var nonSuppressibleCodes = map[string]struct{}{"syntax": {}, "semantic": {}, "bql001": {}, "bql002": {}}
 
 // ParseSuppressions parses all SQL and Jinja suppression comments in src.
 // When !mask.Has(syntax.MaskHasNoqa), it short-circuits immediately in O(1).

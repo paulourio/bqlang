@@ -1,6 +1,10 @@
 package rules
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/paulourio/bqlang/internal/foldkey"
+)
 
 // m3bReservedKeywords lists the GoogleSQL reserved keywords (plus the
 // conditionally reserved QUALIFY, MATCH_RECOGNIZE, and GRAPH_TABLE). Reserved
@@ -79,7 +83,7 @@ func m3bWordSet(words ...string) map[string]struct{} {
 }
 
 func m3bInSet(set map[string]struct{}, word string) bool {
-	_, ok := set[strings.ToUpper(word)]
+	_, ok := foldkey.Upper(set, word)
 
 	return ok
 }

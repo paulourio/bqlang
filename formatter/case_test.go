@@ -338,3 +338,14 @@ func TestFormatIdentifierParityWithFormatterFormat(t *testing.T) {
 		}
 	}
 }
+
+// TestIsBuiltinFunctionDoesNotAllocate guards the catalog lookup that lint
+// rules run per function call: folding the name must not allocate.
+func TestIsBuiltinFunctionDoesNotAllocate(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = formatter.IsBuiltinFunction("IFNULL")
+		_ = formatter.IsBuiltinFunction("Coalesce")
+		_ = formatter.IsBuiltinFunction("NOT_A_FUNCTION")
+	})
+	assert.Zero(t, allocs)
+}
