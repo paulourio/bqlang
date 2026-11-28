@@ -422,7 +422,9 @@ func bqm005Report(ctx *ASTContext, a *sqlir.FlatAST, id uint32, msg string) {
 
 // --- BQG002: multi-hop quantified GQL path without an acyclic guard ---
 
-const defaultBQG002MaxUnguardedHops = 3
+// defaultBQG002MaxUnguardedHops follows the roadmap contract: any quantified
+// path with an upper bound above 1 needs ACYCLIC, TRAIL, or IS_ACYCLIC.
+const defaultBQG002MaxUnguardedHops = 1
 
 func loadBQG002MaxUnguardedHops(opts bqconfig.RuleOptions) int {
 	if opts == nil {

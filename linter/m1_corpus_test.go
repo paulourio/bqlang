@@ -53,6 +53,7 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 
 				diags, checkErr := l.Check(t.Context(), string(raw), linter.CheckOptions{Filename: path})
 				require.NoError(t, checkErr, path)
+				diags = dropContractFindings(filepath.Base(path), diags)
 				assert.Empty(t, diags, "unexpected diagnostics in %s: %+v", path, diags)
 			}
 
@@ -105,6 +106,7 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 				require.NoError(t, checkErr, path)
 
 				base := filepath.Base(path)
+				diags = dropContractFindings(base, diags)
 				if semanticOnlyCF[base] {
 					for _, d := range diags {
 						assert.Equal(t, "semantic", d.Code, "expected semantic-only diagnostic in %s, got %+v", base, d)
@@ -227,11 +229,12 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 		}
 
 		for i, blk := range catalogBlocks {
-			_, matched := corpusCFSet[strings.TrimSpace(blk)]
+			cfName, matched := corpusCFSet[strings.TrimSpace(blk)]
 			assert.True(t, matched, "anti_patterns_catalog.md compliant block #%d drifted from e2e corpus:\n%s", i+1, blk)
 
 			diags, checkErr := lUnres.Check(t.Context(), blk, linter.CheckOptions{Filename: "catalog_compliant.sql"})
 			require.NoError(t, checkErr)
+			diags = dropContractFindings(cfName, diags)
 			assert.Empty(t, diags, "unexpected diagnostics in catalog block #%d: %+v", i+1, diags)
 		}
 
@@ -408,6 +411,32 @@ func extractAllSQLFences(md string) []string {
 		}
 
 		cur = append(cur, line)
+	}
+
+	return out
+}
+
+// corpusContractFindings lists findings a compliant corpus file must carry
+// because it is compliant for a different anti-pattern: cf_24 fixes the path
+// metric scope leak but keeps an unguarded {1, 3} quantifier, which the
+// BQG002 contract flags (e2e Tier 4 asserts the same reconciliation).
+var corpusContractFindings = map[string]map[string]bool{
+	"cf_24_gql_path_length_in_return.sql": {"BQG002": true},
+}
+
+// dropContractFindings removes the findings corpusContractFindings expects
+// for base, leaving every other diagnostic for the zero-warning assertion.
+func dropContractFindings(base string, diags []linter.Diagnostic) []linter.Diagnostic {
+	allowed := corpusContractFindings[base]
+	if len(allowed) == 0 {
+		return diags
+	}
+
+	out := diags[:0:0]
+	for _, d := range diags {
+		if !allowed[d.Code] {
+			out = append(out, d)
+		}
 	}
 
 	return out
