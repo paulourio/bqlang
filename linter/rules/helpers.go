@@ -46,13 +46,25 @@ func pathTail(parts []string) string {
 	return parts[len(parts)-1]
 }
 
+// findAncestorKind returns the nearest proper ancestor of id whose kind is
+// one of kinds. Rules call it once per node, so on a statement that has no
+// node of those kinds it answers from FlatAST.KindPresent instead of
+// walking to the root: the walk would make deeply nested statements
+// quadratic.
 func findAncestorKind(a *sqlir.FlatAST, id uint32, kinds ...googlesql.ASTNodeKind) uint32 {
 	if a == nil || int(id) >= len(a.Nodes) {
 		return sqlir.InvalidNode
 	}
 
+	var mask [8]uint64
+	sqlir.SetKindMask(&mask, kinds...)
+	if !a.HasAnyKind(&mask) {
+		return sqlir.InvalidNode
+	}
+
 	for cur := a.Nodes[id].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
-		if slices.Contains(kinds, a.Kind(cur)) {
+		k := uint32(a.Nodes[cur].Kind)
+		if int(k>>6) < len(mask) && mask[k>>6]&(uint64(1)<<(k&63)) != 0 {
 			return cur
 		}
 	}

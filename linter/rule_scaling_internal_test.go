@@ -41,8 +41,6 @@ const ruleScalingLimit = 2.8
 // linearly on that input.
 var superlinearRules = map[string]string{
 	"ST05/subqueries":  "each nested derived table's CTE fix copies its body, so the fix text alone is quadratic in the depth",
-	"RF03/subqueries":  "known: walks to the root per reference",
-	"ST06/subqueries":  "known: walks to the root per SELECT list",
 	"ST03/cte_chain":   "known: CTE lookup scans every CTE of the scope",
 	"BQP008/cte_chain": "known: CTE lookup scans every CTE of the scope",
 }
