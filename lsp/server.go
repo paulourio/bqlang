@@ -213,6 +213,7 @@ type Server struct {
 	refreshSupport         atomic.Bool
 	codeLensRefreshSupport atomic.Bool
 	sigLabelOffsetSupport  atomic.Bool
+	clientFeatures         atomic.Pointer[clientFeatures]
 
 	inflightMu sync.Mutex
 	inflight   map[string]inflightEntry
@@ -930,7 +931,7 @@ func (s *Server) dispatchRequestItem(
 				return
 			}
 
-			res, rpcErr := s.handleFeatureRequest(item.reqCtx, item.msg)
+			res, rpcErr := s.handleFeatureRequest(item.reqCtx, tr, item.msg)
 			if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
 				s.sendCancelledError(ctx, tr, item.msg.ID)
 				return
@@ -1043,6 +1044,9 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		params.Capabilities.TextDocument.SignatureHelp.SignatureInformation.ParameterInformation.LabelOffsetSupport
 	s.sigLabelOffsetSupport.Store(labelOffsetSupport)
 
+	features := negotiateClientFeatures(params.Capabilities)
+	s.clientFeatures.Store(&features)
+
 	s.lifecycle = stateInitialized
 	s.logger.InfoContext(ctx, "LSP server initialized", slog.String("rootDir", rootDir))
 
@@ -1061,10 +1065,21 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 				TriggerCharacters:   []string{"(", ","},
 				RetriggerCharacters: []string{",", " "},
 			},
-			DefinitionProvider:         true,
-			DocumentSymbolProvider:     true,
+			DefinitionProvider:     true,
+			DocumentSymbolProvider: true,
+			CodeActionProvider: &CodeActionOptions{
+				CodeActionKinds: []string{
+					CodeActionKindQuickFix,
+					CodeActionKindSourceFixAll,
+					CodeActionKindSourceFixAllBQPLS,
+				},
+				ResolveProvider: true,
+			},
 			CodeLensProvider:           &CodeLensOptions{ResolveProvider: false},
 			DocumentFormattingProvider: true,
+			ExecuteCommandProvider: &ExecuteCommandOptions{
+				Commands: []string{CommandApplyFixAll, CommandExplainRule},
+			},
 			SemanticTokensProvider: &SemanticTokensOptions{
 				Legend: fromAnalysisSemanticLegend(analysis.DefaultSemanticTokensLegend()),
 				Range:  true,
@@ -1142,8 +1157,14 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 	}
 }
 
-func (s *Server) handleFeatureRequest(ctx context.Context, msg RPCMessage) (any, *ResponseError) {
+func (s *Server) handleFeatureRequest(ctx context.Context, tr *Transport, msg RPCMessage) (any, *ResponseError) {
 	switch msg.Method {
+	case "textDocument/codeAction":
+		return s.handleCodeAction(ctx, msg.Params)
+	case "codeAction/resolve":
+		return s.handleCodeActionResolve(ctx, msg.Params)
+	case "workspace/executeCommand":
+		return s.handleExecuteCommand(ctx, tr, msg.Params)
 	case "textDocument/semanticTokens/full":
 		return s.handleSemanticTokensFull(ctx, msg.Params)
 	case "textDocument/semanticTokens/full/delta":
@@ -1448,7 +1469,7 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 
 	diags := []Diagnostic{}
 	if diagEnabled {
-		rawDiags, err := s.engine.Diagnostics(ctx, uri)
+		state, err := s.engine.LintState(ctx, uri)
 		if err != nil {
 			if !errors.Is(err, analysis.ErrDocumentNotOpen) && !errors.Is(err, context.Canceled) {
 				s.logger.WarnContext(ctx, "diagnostics computation failed", slog.String("uri", uri), slog.Any("error", err))
@@ -1457,7 +1478,7 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 			return
 		}
 
-		diags = fromAnalysisDiagnostics(rawDiags)
+		diags = toLSPDiagnostics(state.Diagnostics, state.Version, s.features())
 	}
 
 	if !s.isDocDiagStateCurrent(uri, version, diagEnabled) {
@@ -2155,25 +2176,6 @@ func fromAnalysisSemanticEdits(edits []analysis.SemanticTokensEdit) []SemanticTo
 			Start:       e.Start,
 			DeleteCount: e.DeleteCount,
 			Data:        slices.Clone(e.Data),
-		}
-	}
-
-	return out
-}
-
-func fromAnalysisDiagnostics(diags []analysis.Diagnostic) []Diagnostic {
-	if len(diags) == 0 {
-		return []Diagnostic{}
-	}
-
-	out := make([]Diagnostic, len(diags))
-	for i, d := range diags {
-		out[i] = Diagnostic{
-			Range:    fromSyntaxRange(d.Range),
-			Severity: DiagnosticSeverity(d.Severity),
-			Code:     d.Code,
-			Source:   d.Source,
-			Message:  d.Message,
 		}
 	}
 

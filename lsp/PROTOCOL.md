@@ -229,3 +229,114 @@ The server encodes `textDocument/semanticTokens/full`, `textDocument/semanticTok
 | 4 | `16` (`0x10`) | `clustered` | Table clustering column |
 | 5 | `32` (`0x20`) | `pseudo` | BigQuery pseudo-columns (`_PARTITIONTIME`, `_PARTITIONDATE`, `_TABLE_SUFFIX`, `_FILE_NAME`) |
 | 6 | `64` (`0x40`) | `modification` | Target table or column modified by DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) |
+
+## 5. Lint Diagnostics, Code Actions, and Commands
+
+The `bqpls` server publishes `bqlint` findings as standard diagnostics and turns their autofixes into LSP 3.17 code actions. Every edit comes from the `linter` package; the server only converts UTF-8 byte offsets into UTF-16 positions.
+
+### 5.1 Capability Negotiation
+
+The `initialize` response always advertises the code action and command providers:
+
+```json
+{
+  "capabilities": {
+    "codeActionProvider": {
+      "codeActionKinds": ["quickfix", "source.fixAll", "source.fixAll.bqpls"],
+      "resolveProvider": true
+    },
+    "executeCommandProvider": {
+      "commands": ["bqpls.applyFixAll", "bqpls.explainRule"]
+    }
+  }
+}
+```
+
+Optional diagnostic fields are sent only when the client declares support for them. A client that declares none of the capabilities below receives the same `publishDiagnostics` payload as earlier releases (`range`, `severity`, `code`, `source`, `message`).
+
+| Client capability | Server behavior when present |
+| :--- | :--- |
+| `textDocument.publishDiagnostics.tagSupport.valueSet` | Emits `tags` restricted to the listed values: `1` (`Unnecessary`, such as `AL05` and `AL09`) and `2` (`Deprecated`). |
+| `textDocument.publishDiagnostics.codeDescriptionSupport` | Emits `codeDescription.href` with the rule documentation URL. |
+| `textDocument.publishDiagnostics.dataSupport` | Emits `data` with a `DiagnosticFixData` payload (Section 5.2). |
+| `textDocument.codeAction.codeActionLiteralSupport` | Returns `CodeAction` literals. Without it, `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`. |
+| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly. |
+| `workspace.workspaceEdit.documentChanges` | Wraps edits in version-guarded `documentChanges`; otherwise uses `changes`. |
+| `workspace.applyEdit` | Required by `bqpls.applyFixAll`. |
+
+### 5.2 `DiagnosticFixData` (`Diagnostic.data`)
+
+The payload carries the candidate fixes of one diagnostic in byte offsets of document version `docVersion`. Short keys keep large documents cheap to publish.
+
+```json
+{
+  "v": 1,
+  "docVersion": 3,
+  "code": "CV04",
+  "fixes": [
+    {
+      "title": "CV04: Replace COUNT(1) with COUNT(*)",
+      "applicability": "safe",
+      "edits": [{ "s": 13, "e": 14, "t": "*" }]
+    }
+  ],
+  "noqa": { "s": 26, "e": 26, "t": " -- noqa: CV04" }
+}
+```
+
+| Field | Contract |
+| :--- | :--- |
+| `v` | Schema version, currently `1`. The server ignores payloads with any other value. |
+| `docVersion` | Document version the byte offsets refer to. |
+| `fixes[].applicability` | `safe`, `unsafe`, or `display_only`. |
+| `fixes[].edits[]` | Non-overlapping UTF-8 byte replacements `[s, e)` with replacement text `t`. |
+| `noqa` | Edit inserting or extending the `-- noqa` directive for the diagnostic line. Absent when suppression is impossible. |
+
+The payload is opaque to clients: editors must echo it back unchanged in `CodeActionContext.diagnostics`. When `docVersion` differs from the current version, the server discards the offsets, matches the diagnostic to a freshly computed one with the same `code` (exact range first, then any range intersecting the request range), and builds edits from that match. Clients without `dataSupport` always take this recomputation path.
+
+### 5.3 `textDocument/codeAction`
+
+For each diagnostic in `context.diagnostics`, the server returns:
+
+- One `quickfix` action per fix, titled `<CODE>: <description>`. Safe fixes set `isPreferred: true`. Unsafe fixes carry a ` (unsafe)` title suffix, and neither unsafe nor display-only fixes are preferred.
+- One `quickfix` action titled `Disable <CODE> for this line` that applies the `noqa` edit.
+
+The server also returns one `source.fixAll.bqpls` action titled `Fix all auto-fixable bqlint problems` when the current diagnostics contain at least one safe fix. The action runs the multi-pass fixer (`linter.FixPrepared`) with safe fixes only, whatever `lint.unsafe_fixes` says, because editors run it unattended on save. The `context.only` filter uses hierarchical kind matching, so `"source"`, `"source.fixAll"`, and `"source.fixAll.bqpls"` all select the fix-all action, and `"quickfix"` excludes it.
+
+Every quick-fix edit targets the current document version. With `documentChanges` support, the edit names that version so the client rejects it if the buffer changed in the meantime.
+
+### 5.4 `codeAction/resolve`
+
+A deferred fix-all action carries this `data` payload and no `edit`:
+
+```json
+{ "v": 1, "kind": "fixAll", "uri": "file:///workspace/query.sql", "docVersion": 3 }
+```
+
+Resolution always runs the fixer against the current text, so an action created for an older version never applies stale offsets. The server returns a single `TextEdit` trimmed to the common prefix and suffix of the original and fixed text. Its boundaries never split a UTF-8 rune, a UTF-16 surrogate pair, or a CRLF pair. When the fixer changes nothing, the resolved `edit` is `{}`. Actions that already contain an `edit` are returned unchanged.
+
+### 5.5 `workspace/executeCommand`
+
+| Command | Arguments | Result |
+| :--- | :--- | :--- |
+| `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32600` when the client lacks `workspace.applyEdit`. |
+| `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry. Unknown rules and unknown commands fail with `-32602`. |
+
+The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-rows-style`), and legacy aliases case-insensitively:
+
+```json
+{
+  "code": "CV04",
+  "slug": "count-rows-style",
+  "name": "COUNT rows style",
+  "description": "Normalizes COUNT(1) and COUNT(0) to COUNT(*).",
+  "category": "convention",
+  "defaultSeverity": "warning",
+  "defaultEnabled": true,
+  "resolution": "none",
+  "fixability": "safe",
+  "docUrl": "https://bqlang.dev/rules/cv04",
+  "implemented": true,
+  "markdown": "### CV04 `count-rows-style`: COUNT rows style\n\n..."
+}
+```
