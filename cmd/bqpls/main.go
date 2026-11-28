@@ -15,6 +15,8 @@ import (
 	"syscall"
 
 	"github.com/paulourio/bqlang/internal/editors"
+	"github.com/paulourio/bqlang/internal/lintcli"
+	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/lsp"
 )
 
@@ -26,6 +28,10 @@ const (
 var version = "dev"
 
 func main() {
+	if workerpool.Role() == lintcli.WorkerRole {
+		os.Exit(lintcli.ServeWorker(lintcli.ProfileBQPLS, versionString(), os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 

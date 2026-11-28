@@ -19,6 +19,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/linter"
 )
 
@@ -106,6 +107,14 @@ type Options struct {
 	Paths            []string
 	StoreOptions     []catalog.StoreOption
 	OnStoreCreate    func(*bqconfig.LSPOptions)
+	// Workers is the number of parsers to lint files with: 0 picks one per
+	// available CPU up to maxAutoParsers, 1 lints in this process only.
+	Workers int
+
+	// workerArgs are the command-line arguments Run parsed. Worker processes
+	// parse them again to build the same session; without them, as when a
+	// caller builds Options itself, Execute starts no workers.
+	workerArgs []string
 }
 
 // Run parses CLI args for profile and executes the lint pipeline, returning exit code 0, 1, or 2.
@@ -124,6 +133,7 @@ func Run(
 	}
 
 	opts.StoreOptions = storeOpts
+	opts.workerArgs = args
 
 	return Execute(ctx, opts, stdin, stdout, stderr)
 }
@@ -273,6 +283,7 @@ type flagValues struct {
 	statistics       bool
 	cache            bool
 	noCache          bool
+	workers          int
 	respectGitignore bool
 	project          string
 	dataset          string
@@ -364,6 +375,8 @@ func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
 	fs.BoolVar(&v.statistics, "statistics", false, "display aggregated diagnostic counts per rule")
 	fs.BoolVar(&v.cache, "cache", true, "enable persistent lint_cache.db caching")
 	fs.BoolVar(&v.noCache, "no-cache", false, "disable persistent lint_cache.db reads and writes")
+	fs.IntVar(&v.workers, "workers", 0,
+		fmt.Sprintf("parsers to lint files with: 0 picks one per CPU, up to %d; 1 lints in this process only", maxAutoParsers))
 	fs.BoolVar(&v.respectGitignore, "respect-gitignore", true, "respect .gitignore files during directory traversal")
 	fs.Var(&v.selectRules, "select", "rule codes, slugs, or prefixes to enable (comma-separated or repeatable)")
 	fs.Var(&v.extendSelect, "extend-select", "additional rule codes, slugs, or prefixes to enable")
@@ -479,6 +492,7 @@ func buildParsedOptions(
 		ShowFixes:        v.showFixes,
 		Statistics:       v.statistics,
 		NoCache:          v.noCache,
+		Workers:          v.workers,
 		CacheOverride:    cacheOverride,
 		RespectGitignore: respectGitignorePtr,
 		Exclude:          slices.Clone(v.excludeGlobs.items),
@@ -554,6 +568,9 @@ func normalizeCLIPaths(args []string, stdinFilename string) ([]string, error) {
 }
 
 type session struct {
+	// pool lints files without --resolve or --fix on this process's parser
+	// and on worker processes; nil lints every file here.
+	pool      *workerpool.Pool
 	opts      Options
 	loader    *bqconfig.Loader
 	overrides *bqconfig.LintOverrides
@@ -604,11 +621,42 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 		return 2
 	}
 
-	loader, err := bqconfig.NewLoader(opts.ConfigPath)
+	sess, err := newSession(opts, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
 
 		return 2
+	}
+	defer sess.closeLintCaches()
+	defer sess.closeStores()
+
+	sess.startPool()
+	defer sess.closePool()
+
+	if opts.AddNoqa {
+		if len(opts.Paths) == 0 {
+			fmt.Fprintf(stderr, "%s: --add-noqa requires file or directory paths\n", progName)
+
+			return 2
+		}
+
+		return sess.runAddNoqa(ctx, stdout)
+	}
+
+	if len(opts.Paths) == 0 {
+		return sess.runStdin(ctx, stdin, stdout)
+	}
+
+	return sess.runPaths(ctx, stdout)
+}
+
+// newSession builds the loader, linter and caches a lint run uses. Worker
+// processes call it with the parent's options, so both resolve each file's
+// configuration the same way.
+func newSession(opts Options, stderr io.Writer) (*session, error) {
+	loader, err := bqconfig.NewLoader(opts.ConfigPath)
+	if err != nil {
+		return nil, err
 	}
 
 	overrides := buildLintOverrides(opts)
@@ -622,9 +670,7 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 		linter.WithCLIOnlyRules(),
 	)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
-
-		return 2
+		return nil, err
 	}
 
 	sess := &session{
@@ -643,24 +689,8 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 	if wd, err := os.Getwd(); err == nil {
 		sess.baseDir = wd
 	}
-	defer sess.closeLintCaches()
-	defer sess.closeStores()
 
-	if opts.AddNoqa {
-		if len(opts.Paths) == 0 {
-			fmt.Fprintf(stderr, "%s: --add-noqa requires file or directory paths\n", progName)
-
-			return 2
-		}
-
-		return sess.runAddNoqa(ctx, stdout)
-	}
-
-	if len(opts.Paths) == 0 {
-		return sess.runStdin(ctx, stdin, stdout)
-	}
-
-	return sess.runPaths(ctx, stdout)
+	return sess, nil
 }
 
 func normalizeOptions(opts Options) Options {
@@ -1328,7 +1358,7 @@ func (s *session) dispatchChunkMiss(
 		return nil, outcome, true
 	}
 
-	res, checkErr := s.linter.CheckWithMeta(ctx, src, checkOpts)
+	diags, checkErr := s.checkFile(ctx, entry.Path, src, checkOpts)
 	if checkErr != nil {
 		return nil, fileOutcome{err: checkErr}, true
 	}
@@ -1341,11 +1371,11 @@ func (s *session) dispatchChunkMiss(
 			sha256.Sum256(rawBytes),
 			[]byte{},
 			nil,
-			res.Diagnostics,
+			diags,
 		))
 	}
 
-	return nil, s.buildCheckOutcome(entry.Path, src, loaded, res.Diagnostics), true
+	return nil, s.buildCheckOutcome(entry.Path, src, loaded, diags), true
 }
 
 func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkItem) fileOutcome {

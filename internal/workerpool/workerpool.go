@@ -51,6 +51,7 @@ type Pool struct {
 	role string
 	max  int
 	exe  string
+	env  []string
 
 	// local, when set, handles requests in this process through localW,
 	// a slot that is never started or stopped.
@@ -85,6 +86,15 @@ func NewWithLocal(role string, maxWorkers int, local func(req []byte) []byte) *P
 	p.local = local
 	p.localW = &worker{local: true}
 	p.localIdle = true
+
+	return p
+}
+
+// WithEnv adds key=value entries to the environment of the workers the pool
+// starts, for example the arguments a worker needs to rebuild its caller's
+// state. Call it before the first Call.
+func (p *Pool) WithEnv(kv ...string) *Pool {
+	p.env = append(p.env, kv...)
 
 	return p
 }
@@ -155,7 +165,7 @@ func (p *Pool) acquire(ctx context.Context) (*worker, error) {
 		p.started++
 		p.mu.Unlock()
 
-		w, err := startWorker(p.exe, p.role)
+		w, err := startWorker(p.exe, p.role, p.env)
 		if err != nil {
 			p.mu.Lock()
 			p.live--
@@ -245,7 +255,7 @@ func (p *Pool) release(w *worker) {
 			p.started++
 
 			go func() {
-				nw, err := startWorker(p.exe, p.role)
+				nw, err := startWorker(p.exe, p.role, p.env)
 				if err != nil {
 					p.mu.Lock()
 					p.live--
@@ -311,11 +321,11 @@ type worker struct {
 	out *bufio.Reader
 }
 
-func startWorker(exe, role string) (*worker, error) {
+func startWorker(exe, role string, env []string) (*worker, error) {
 	// Workers outlive any one request; Close and release stop them by
 	// closing their input, so no request context applies.
 	cmd := exec.CommandContext(context.Background(), exe)
-	cmd.Env = append(os.Environ(), EnvRole+"="+role)
+	cmd.Env = append(append(os.Environ(), env...), EnvRole+"="+role)
 	cmd.Stderr = os.Stderr
 
 	in, err := cmd.StdinPipe()
