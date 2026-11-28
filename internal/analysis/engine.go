@@ -65,6 +65,7 @@ type docEntry struct {
 	lineIdx   *syntax.LineIndex
 	tokens    []syntax.Token
 	projected syntax.ProjectedSQL
+	dirty     bool // text changed since tokens and projected were built
 
 	astCache      map[[32]byte]*cachedAST
 	astOrder      [][32]byte
@@ -380,22 +381,7 @@ func (e *Engine) ChangeDocument(uri string, version int, changes []syntax.TextCh
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	curText := entry.text
-	curIdx := entry.lineIdx
-	lkg := entry.lkgTokens
-
-	for _, ch := range changes {
-		curText, curIdx, lkg = applySingleChange(curText, curIdx, lkg, ch)
-	}
-
-	entry.version = version
-	entry.text = curText
-	entry.lineIdx = curIdx
-	entry.lkgTokens = lkg
-	entry.tokens = syntax.Scan(curText)
-	entry.projected = syntax.ProjectSQL(curText, entry.tokens)
-	entry.snapshot = nil
-
+	entry.applyChangesLocked(version, changes)
 	e.analyzeEntryLocked(entry)
 
 	return nil
@@ -639,6 +625,7 @@ func (s *scriptState) updateOverlayDigest() {
 
 func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
+	entry.rescanIfDirtyLocked()
 	proj := entry.projected
 	spans := syntax.SplitStatements(proj.SQL, nil)
 	entry.beginCachePass(len(spans))
