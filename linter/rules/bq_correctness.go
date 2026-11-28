@@ -1397,6 +1397,13 @@ func isUnshieldedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
 			if a.ChildByKind(cur, googlesql.ASTNodeKindAstExceptionHandlerList) != sqlir.InvalidNode {
 				return false
 			}
+		case googlesql.ASTNodeKindAstStatementList:
+			if isInTransactionGuardedBranch(a, cur) {
+				// IF @@in_transaction THEN ROLLBACK ...: the rollback only
+				// runs while a transaction is still open, so it cannot hit
+				// the auto-aborted case.
+				return false
+			}
 		case googlesql.ASTNodeKindAstExceptionHandler:
 			return true
 		default:
@@ -1404,6 +1411,60 @@ func isUnshieldedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
 	}
 
 	return false
+}
+
+// isInTransactionGuardedBranch reports whether listID is the THEN branch of
+// an IF or ELSEIF whose condition requires @@in_transaction to be TRUE.
+func isInTransactionGuardedBranch(a *sqlir.FlatAST, listID uint32) bool {
+	owner := a.Nodes[listID].Parent
+	if owner == sqlir.InvalidNode {
+		return false
+	}
+
+	switch a.Kind(owner) {
+	case googlesql.ASTNodeKindAstIfStatement, googlesql.ASTNodeKindAstElseifClause:
+	default:
+		return false
+	}
+
+	cond := a.Nodes[owner].FirstChild
+	if cond == sqlir.InvalidNode || a.Nodes[cond].NextSibling != listID {
+		// listID is the ELSE branch (or the condition is missing).
+		return false
+	}
+
+	for _, c := range andConjuncts(a, cond) {
+		if isInTransactionTrue(a, c) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isInTransactionTrue matches @@in_transaction and @@in_transaction = TRUE.
+func isInTransactionTrue(a *sqlir.FlatAST, exprID uint32) bool {
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstSystemVariableExpr:
+		path := a.ChildByKind(exprID, googlesql.ASTNodeKindAstPathExpression)
+		parts := a.PathParts(path)
+
+		return len(parts) == 1 && strings.EqualFold(parts[0], "in_transaction")
+	case googlesql.ASTNodeKindAstBinaryExpression:
+		if a.Payload(exprID) != "=" {
+			return false
+		}
+
+		lhs, rhs, ok := binaryOperands(a, exprID)
+		if !ok {
+			return false
+		}
+
+		return (isInTransactionTrue(a, lhs) && isBoolLiteral(a, rhs, true)) ||
+			(isInTransactionTrue(a, rhs) && isBoolLiteral(a, lhs, true))
+	default:
+		return false
+	}
 }
 
 // --- BQC010: NOT IN list containing NULL ---
