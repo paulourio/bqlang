@@ -1,13 +1,16 @@
 rule = "CV01"
 
 [[cases]]
-description = "Consistent style (default) flags operators that differ from the first one in the file"
+description = "Consistent style flags operators that differ from the first one in the file"
 kind = "positive"
 expect_count = 2
 expect_severity = "warning"
 config_toml = """
 [lint]
 extend_select = ["CV01"]
+
+[lint.rules.cv01]
+preferred_not_equal_style = "consistent"
 """
 input = """
 SELECT user_id
@@ -18,6 +21,20 @@ SELECT user_id
 SELECT user_id
   FROM users
  WHERE user_id <> ALL (SELECT user_id FROM orders);
+"""
+
+[[cases]]
+description = "Default c_style flags a lone <> operator"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE country <> 'US';
 """
 
 [[cases]]
@@ -57,17 +74,33 @@ SELECT user_id
 """
 
 [[cases]]
-description = "Uniform style, STRUCT<> types, string literals, and comments are exempt"
+description = "Uniform consistent style, STRUCT<> types, string literals, and comments are exempt"
 kind = "negative"
 config_toml = """
 [lint]
 extend_select = ["CV01"]
+
+[lint.rules.cv01]
+preferred_not_equal_style = "consistent"
 """
 input = """
 SELECT CAST(NULL AS STRUCT<>) AS empty_s, ARRAY<STRUCT<>>[] AS empty_a, '<>' AS lit -- a != b
   FROM users
  WHERE user_id <> 1
    AND country <> 'BR';
+"""
+
+[[cases]]
+description = "Default c_style accepts != and ignores STRUCT<> types and string literals"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+SELECT CAST(NULL AS STRUCT<>) AS empty_s, '<>' AS lit -- a <> b
+  FROM users
+ WHERE user_id != 1;
 """
 
 [[cases]]

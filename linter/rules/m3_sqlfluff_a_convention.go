@@ -32,14 +32,20 @@ func checkBQ01Node(ctx *ASTContext, nodeID uint32) {
 	})
 }
 
-// --- CV01: consistent not-equal operator style ---
+// --- CV01: not-equal operator style ---
+
+// cv01DefaultStyle is c_style ("!="), the roadmap contract for CV01. SQLFluff
+// defaults to "consistent", which can never flag a file with a single
+// inequality and so makes opting into the rule a no-op for most queries;
+// "consistent" remains available as an explicit option.
+const cv01DefaultStyle = "c_style"
 
 func checkCV01(ctx *LexicalContext) {
 	if ctx == nil {
 		return
 	}
 
-	style := "consistent"
+	style := cv01DefaultStyle
 	if v, ok := ctx.RuleOptions("CV01").String("preferred_not_equal_style"); ok && v != "" {
 		style = strings.ToLower(strings.TrimSpace(v))
 	}
