@@ -1,0 +1,120 @@
+rule = "BQP018"
+
+[[cases]]
+description = "Comma-joined UNNEST alias never referenced triggers BQP018"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+expect_line = 2
+input = """
+SELECT u.user_id, u.country
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+"""
+
+[[cases]]
+description = "Unused element and offset aliases, LEFT JOIN, CROSS JOIN UNNEST, and literal arrays trigger BQP018"
+kind = "positive"
+expect_count = 4
+input = """
+SELECT user_id
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(['a', 'b']) AS copy_label;
+
+SELECT u.user_id
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag WITH OFFSET AS pos;
+
+SELECT u.user_id
+  FROM proj.ds.users AS u
+       LEFT JOIN UNNEST(u.tags) AS tag;
+
+SELECT u.user_id, i.item_id
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(u.tags) AS tag
+       INNER JOIN proj.ds.items AS i
+       ON i.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Referenced aliases, offsets, wildcards, unattributed columns, generated arrays, leading UNNEST, and correlated uses are exempt"
+kind = "negative"
+input = """
+-- UNNEST(u.tags) AS tag in a comment is ignored
+SELECT u.user_id
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag
+ WHERE tag = 'vip';
+
+SELECT u.user_id, pos
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag WITH OFFSET AS pos;
+
+SELECT *
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+
+SELECT user_id
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+
+SELECT u.user_id
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(GENERATE_ARRAY(1, u.user_id)) AS seq;
+
+SELECT 'x' AS label
+  FROM UNNEST(GENERATE_ARRAY(1, 10)) AS i;
+
+SELECT u.user_id
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag
+ WHERE EXISTS (
+         SELECT 1
+           FROM proj.ds.items AS i
+          WHERE i.country = tag
+       );
+
+SELECT u.user_id, ARRAY(SELECT AS STRUCT tag.* FROM UNNEST(u.tags) AS t2) AS x
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+"""
+
+[[cases]]
+description = "Jinja template unused UNNEST alias triggers BQP018"
+kind = "jinja"
+filename = "tags.sql.j2"
+expect_count = 1
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u,
+       UNNEST(u.tags) AS tag
+ WHERE u.country = '{{ var("country") }}';
+"""
+
+[[cases]]
+description = "Pipe JOIN UNNEST projected away triggers BQP018 while an unprojected pipeline exposes it"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.users AS u
+|> JOIN UNNEST(u.tags) AS tag
+|> SELECT u.user_id;
+
+FROM proj.ds.users AS u
+|> JOIN UNNEST(u.tags) AS tag
+|> WHERE u.country = 'BR';
+"""
+
+[[cases]]
+description = "Unsafe fix removes the unused UNNEST join and converges"
+kind = "idempotence"
+input = """
+SELECT u.user_id
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+"""
+expected_fixed = """
+SELECT u.user_id
+  FROM proj.ds.users AS u;
+"""
