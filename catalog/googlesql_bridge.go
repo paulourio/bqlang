@@ -1381,16 +1381,16 @@ func buildVariadicAny1Signatures(maxArgs int) ([]*googlesql.FunctionSignature, e
 // one type (see docReturnType), and STRING otherwise.
 func (c *catalogState) stubFunctionReturnType(upperName string) (googlesql.Googlesql_TypeNode, error) {
 	switch upperName {
-	case "AI.GENERATE_BOOL", "AI.IF", "SEARCH":
+	case "AI.IF", "SEARCH":
 		return c.tf.GetBool()
-	case "AI.GENERATE_INT":
-		return c.tf.GetInt64()
-	case "AI.GENERATE_DOUBLE", "AI.SCORE", "AI.SIMILARITY":
+	case "AI.SCORE", "AI.SIMILARITY":
 		return c.tf.GetDouble()
-	case "AI.GENERATE":
+	case "AI.GENERATE", "AI.GENERATE_BOOL", "AI.GENERATE_INT", "AI.GENERATE_DOUBLE":
 		// https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-generate#output
+		// and the matching pages for the typed variants: the same STRUCT,
+		// with result typed by the function name.
 		return c.columnTypeToGoogleSQL(ColumnMeta{Type: "STRUCT", Fields: []ColumnMeta{
-			{Name: "result", Type: "STRING"},
+			{Name: "result", Type: aiGenerateResultType(upperName)},
 			{Name: "full_response", Type: "JSON"},
 			{Name: "status", Type: "STRING"},
 		}})
@@ -1407,6 +1407,21 @@ func (c *catalogState) stubFunctionReturnType(upperName string) (googlesql.Googl
 	}
 
 	return c.tf.GetString()
+}
+
+// aiGenerateResultType returns the type of the result field in the STRUCT
+// that AI.GENERATE and its typed variants return.
+func aiGenerateResultType(upperName string) string {
+	switch upperName {
+	case "AI.GENERATE_BOOL":
+		return "BOOL"
+	case "AI.GENERATE_INT":
+		return "INT64"
+	case "AI.GENERATE_DOUBLE":
+		return "FLOAT64"
+	default:
+		return "STRING"
+	}
 }
 
 func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, error) {

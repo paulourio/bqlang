@@ -1017,6 +1017,8 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT ML.DISTANCE([1.0, 2.0], [3.0, 4.0]) + 1",
 			"SELECT REGEXP_SUBSTR(b'ab', b'a') || b'x', REGEXP_SUBSTR(name, 'a') || 'x' FROM emp",
 			"SELECT ARRAY_LENGTH(AI.EMBED(name).result), AI.EMBED(name).status FROM emp",
+			"SELECT name FROM emp WHERE AI.GENERATE_BOOL(name).result AND AI.GENERATE_BOOL(name).status = ''",
+			"SELECT AI.GENERATE_INT(name).result + 1, AI.GENERATE_DOUBLE(name).result * 2.5, JSON_TYPE(AI.GENERATE_INT(name).full_response) FROM emp",
 		}
 
 		for _, q := range queries {
@@ -1029,11 +1031,14 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 
 		// Controls: the documented types still reject misuse.
 		for q, want := range map[string]string{
-			"SELECT CONTAINS_SUBSTR(name, 'a') + 1 FROM emp":    "operator +",
-			"SELECT ML.DISTANCE([1.0], [2.0]) || 'x'":           "operator ||",
-			"SELECT REGEXP_SUBSTR(b'ab', b'a') || 'x' FROM emp": "operator ||",
-			"SELECT ML.STANDARD_SCALER(salary) FROM emp":        "OVER",
-			"SELECT totally_unknown_fn(name) + 1 FROM emp":      "function not found",
+			"SELECT CONTAINS_SUBSTR(name, 'a') + 1 FROM emp":         "operator +",
+			"SELECT ML.DISTANCE([1.0], [2.0]) || 'x'":                "operator ||",
+			"SELECT REGEXP_SUBSTR(b'ab', b'a') || 'x' FROM emp":      "operator ||",
+			"SELECT ML.STANDARD_SCALER(salary) FROM emp":             "OVER",
+			"SELECT totally_unknown_fn(name) + 1 FROM emp":           "function not found",
+			"SELECT name FROM emp WHERE AI.GENERATE_BOOL(name)":      "WHERE clause should return type BOOL",
+			"SELECT AI.GENERATE_INT(name).result || 'x' FROM emp":    "operator ||",
+			"SELECT AI.GENERATE_DOUBLE(name).result || 'x' FROM emp": "operator ||",
 		} {
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)

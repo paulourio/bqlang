@@ -82,6 +82,7 @@ All notable changes to `bqlang` are documented in this file.
 - Typed the record of `FOR rec IN (query)` loops from the loop query, so `rec.col` no longer reports an unrecognized name.
 - Resolved `ML.FORECAST` and `ML.GENERATE_TEXT`, stopped reporting `ML.PREDICT(MODEL m, (SELECT ...))` as an ambiguous signature, and stopped reporting columns that model table functions pass through from their input.
 - Gave stubbed BigQuery functions their documented result types, so `CONTAINS_SUBSTR` in `WHERE`, arithmetic on `ML.DISTANCE` and `ML.STANDARD_SCALER(...) OVER ()` analyze.
+- `AI.GENERATE_BOOL`, `AI.GENERATE_INT` and `AI.GENERATE_DOUBLE` return the documented `STRUCT` of `result`, `full_response` and `status`, so `AI.GENERATE_BOOL(x).result` analyzes and a bare `WHERE AI.GENERATE_BOOL(x)` is reported.
 - Kept stub table-valued functions alive for the catalog's lifetime; a garbage collection during analysis could free one the analyzer was still using.
 - Stopped `RF03` and `ST06` from slowing down quadratically on nested derived tables, and `ST03` and `BQP008` on long CTE chains (`RF03` on subqueries 80 to 160 deep went from 3.2 to 10.2 million instructions; all four now grow linearly). `ST05` is still quadratic, since its CTE fix copies each nested subquery's body.
 

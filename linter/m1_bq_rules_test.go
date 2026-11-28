@@ -535,8 +535,8 @@ func TestM1LinterIteration2RegressionsAndCompliantCorpus(t *testing.T) {
 					"SELECT (SELECT AI.GENERATE(txt).result FROM (FROM (SELECT 'a' AS txt) |> RENAME txt AS other)) FROM feedback;",
 					"SELECT (SELECT AI.GENERATE(txt).result FROM (SELECT * EXCEPT(txt) FROM other_tbl LIMIT 1)) FROM feedback;",
 					"SELECT (SELECT AI.GENERATE(txt).result FROM (SELECT AS VALUE 'a') LIMIT 1) FROM feedback;",
-					"SELECT * FROM feedback WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS id) AS o JOIN (SELECT TRUE AS b) AS d ON d.b = AI.GENERATE_BOOL(txt) WHERE d.b) AND AI.GENERATE_BOOL(txt2);",
-					"SELECT * FROM feedback WHERE (FROM (SELECT 1 AS one) |> JOIN (SELECT TRUE AS b) AS d ON d.b = AI.GENERATE_BOOL(txt) |> WHERE d.b |> SELECT d.b) AND AI.GENERATE_BOOL(txt2);",
+					"SELECT * FROM feedback WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS id) AS o JOIN (SELECT TRUE AS b) AS d ON d.b = AI.GENERATE_BOOL(txt).result WHERE d.b) AND AI.GENERATE_BOOL(txt2).result;",
+					"SELECT * FROM feedback WHERE (FROM (SELECT 1 AS one) |> JOIN (SELECT TRUE AS b) AS d ON d.b = AI.GENERATE_BOOL(txt).result |> WHERE d.b |> SELECT d.b) AND AI.GENERATE_BOOL(txt2).result;",
 				}, "\n"),
 				want: 10,
 			},
@@ -749,7 +749,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				wantRes: 1,
 			},
 			{
-				sql:     "SELECT * FROM feedback WHERE EXISTS (FROM other_tbl |> WHERE id > 0 |> IF TRUE THEN (|> JOIN (SELECT AI.GENERATE_BOOL(txt) AS b FROM other_tbl2) ON TRUE) ELSE (|> SELECT 1 AS one)) AND AI.GENERATE_BOOL(txt2);",
+				sql:     "SELECT * FROM feedback WHERE EXISTS (FROM other_tbl |> WHERE id > 0 |> IF TRUE THEN (|> JOIN (SELECT AI.GENERATE_BOOL(txt).result AS b FROM other_tbl2) ON TRUE) ELSE (|> SELECT 1 AS one)) AND AI.GENERATE_BOOL(txt2).result;",
 				code:    "BQM002",
 				wantAST: 2,
 				wantRes: 2,
@@ -863,7 +863,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				wantRes: 0,
 			},
 			{
-				sql:     "SELECT (FROM (SELECT 'a' AS txt, 1 AS n) |> RECURSIVE UNION ALL (|> WHERE n < 2 |> DROP txt |> WHERE AI.GENERATE_BOOL(txt)) |> SELECT 1) FROM feedback;",
+				sql:     "SELECT (FROM (SELECT 'a' AS txt, 1 AS n) |> RECURSIVE UNION ALL (|> WHERE n < 2 |> DROP txt |> WHERE AI.GENERATE_BOOL(txt).result) |> SELECT 1) FROM feedback;",
 				code:    "BQM002",
 				wantAST: 1,
 				wantRes: 1,
