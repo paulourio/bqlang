@@ -2019,6 +2019,37 @@ func applyPerFileIgnoresPrecedence(spec RuleSpec, state *resolvedRuleState, in P
 	}
 }
 
+// PerFileIgnoreKey names the [lint.per_file_ignores] patterns that match
+// in.FilePath, sorted and NUL-separated, using the same paths as ResolveRule.
+// ResolveRule depends on in.FilePath only through this set, so inputs that
+// agree on every other field and on this key resolve every rule identically.
+// It returns "" when no pattern matches.
+func PerFileIgnoreKey(in PrecedenceInput) string {
+	if in.FileLint == nil || len(in.FileLint.PerFileIgnores) == 0 || in.FilePath == "" {
+		return ""
+	}
+
+	relPath := NormalizeMatchPath(in.BaseDir, in.FilePath)
+	absPath := ""
+	if in.BaseDir != "" && (relPath == ".." || strings.HasPrefix(relPath, "../")) {
+		slashFile := normalizeDriveCase(strings.ReplaceAll(strings.TrimSpace(in.FilePath), "\\", "/"))
+		if isAbsSlashPath(slashFile) {
+			absPath = NormalizeMatchPath("", in.FilePath)
+		}
+	}
+
+	var matched []string
+	for pat := range in.FileLint.PerFileIgnores {
+		if (relPath != "" && MatchGlob(pat, relPath)) || (absPath != "" && MatchGlob(pat, absPath)) {
+			matched = append(matched, pat)
+		}
+	}
+
+	slices.Sort(matched)
+
+	return strings.Join(matched, "\x00")
+}
+
 func applyCLIPrecedence(spec RuleSpec, state *resolvedRuleState, defaultSev Severity, in PrecedenceInput) {
 	cli := in.CLI
 	if cli == nil {

@@ -51,6 +51,46 @@ type LoadedConfig struct {
 	// Warnings are non-fatal problems: deprecated file names, skipped files
 	// owned by another user, [ui] in a folder file.
 	Warnings []string
+
+	// src is the parsed file chain (or builtinDefaults) that Lint and LSP
+	// were composed from; srcLint and srcLSP record the composed pointers so
+	// RuleSourceKey can tell when a caller has replaced either field.
+	src     *parsedConfig
+	srcLint *LintOptions
+	srcLSP  *LSPOptions
+}
+
+// builtinDefaults is the RuleSourceKey of configurations composed from the
+// built-in defaults, when no folder or user file applies.
+var builtinDefaults = &parsedConfig{}
+
+// DefaultLoadedConfig returns the configuration that applies when no folder
+// or user file exists. Its RuleSourceKey equals that of every such
+// configuration the Loader composes.
+func DefaultLoadedConfig() *LoadedConfig {
+	c := &LoadedConfig{
+		PrintOptions: formatter.DefaultPrintOptions(),
+		LSP:          DefaultLSPOptions(),
+		Lint:         DefaultLintOptions(),
+		src:          builtinDefaults,
+	}
+	c.srcLint, c.srcLSP = c.Lint, c.LSP
+
+	return c
+}
+
+// RuleSourceKey returns an opaque comparable key for the parsed configuration
+// that c's Lint and LSP options were composed from, or nil when c was built
+// by hand or either field was replaced after composition. Configurations with
+// equal non-nil keys carry equal Lint and LSP contents, so callers may cache
+// work derived from them, as long as nobody modifies those option objects in
+// place: replace a field instead, as LSP clients do.
+func (c *LoadedConfig) RuleSourceKey() any {
+	if c == nil || c.src == nil || c.Lint != c.srcLint || c.LSP != c.srcLSP {
+		return nil
+	}
+
+	return c.src
 }
 
 // LoaderOption configures a Loader.
@@ -272,12 +312,16 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 		UserConfigPath: l.userPath,
 	}
 
+	out.src = builtinDefaults
 	if sql != nil {
 		out.PrintOptions = sql.selectOptions(target, isStdin)
 		out.LSP, out.LSPDefined = cloneLSPOptions(sql.lsp), sql.lspDefined
 		out.Lint, out.LintDefined = cloneLintOptions(sql.lint), sql.lintDefined
 		out.BaseDir, out.ConfigPath = sql.baseDir, sql.configPath
+		out.src = sql
 	}
+
+	out.srcLint, out.srcLSP = out.Lint, out.LSP
 
 	labels := &Labels{chain: newLabelLayer(), user: newLabelLayer(), file: target}
 	if isStdin {
