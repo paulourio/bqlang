@@ -19,6 +19,12 @@ import (
 	"github.com/paulourio/bqlang/linter"
 )
 
+// fstat returns a stat observed now, long after mtime, so the stat fast path
+// trusts it.
+func fstat(mtimeNs, size int64) linter.FileStat {
+	return linter.FileStat{MtimeNs: mtimeNs, Size: size, ObservedNs: time.Now().UnixNano()}
+}
+
 func TestLintCacheLazyCreationAndCleanPreservesCatalogDB(t *testing.T) {
 	t.Parallel()
 
@@ -31,7 +37,7 @@ func TestLintCacheLazyCreationAndCleanPreservesCatalogDB(t *testing.T) {
 	require.ErrorIs(t, statErr, os.ErrNotExist, "OpenLintCache must be lazy and not create lint_cache.db")
 
 	cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "test"})
-	miss := c.GetByStat(t.Context(), "/tmp/q.sql", cfgHash, 100, 10, false, nil, 0)
+	miss := c.GetByStat(t.Context(), "/tmp/q.sql", cfgHash, fstat(100, 10), false, nil, 0)
 	assert.False(t, miss.Hit)
 
 	_, statErr = os.Stat(dbPath)
@@ -51,8 +57,7 @@ func TestLintCacheLazyCreationAndCleanPreservesCatalogDB(t *testing.T) {
 	require.NoError(t, c.Put(
 		"/tmp/q.sql",
 		cfgHash,
-		100,
-		int64(len(content)),
+		fstat(100, int64(len(content))),
 		sha256.Sum256(content),
 		[]byte{},
 		nil,
@@ -84,33 +89,155 @@ func TestLintCacheStatHitContentTouchAndSameSizeInvalidation(t *testing.T) {
 	src1 := []byte("SELECT COUNT(1) FROM users\n")
 	diags := []linter.Diagnostic{{Code: "CV04", Severity: bqconfig.SeverityWarning, Message: "COUNT(*)"}}
 
-	require.NoError(t, c.Put("/ws/q.sql", cfgHash, 1000, int64(len(src1)), sha256.Sum256(src1), []byte{}, nil, diags))
+	require.NoError(t, c.Put("/ws/q.sql", cfgHash, fstat(1000, int64(len(src1))), sha256.Sum256(src1), []byte{}, nil, diags))
 	require.NoError(t, c.Flush(t.Context()))
 
 	// Stat fast-path hit.
-	hit := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, 1000, int64(len(src1)), false, nil, 0)
+	hit := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, fstat(1000, int64(len(src1))), false, nil, 0)
 	require.True(t, hit.Hit)
 	require.Len(t, hit.Diagnostics, 1)
 	assert.Equal(t, "CV04", hit.Diagnostics[0].Code)
 
 	// Changed mtime misses stat fast-path, hits content SHA-256, and queues mtime touch.
-	statMiss := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, 2000, int64(len(src1)), false, nil, 0)
+	statMiss := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, fstat(2000, int64(len(src1))), false, nil, 0)
 	assert.False(t, statMiss.Hit)
 
-	contentHit := c.GetByContent(t.Context(), "/ws/q.sql", cfgHash, 2000, int64(len(src1)), src1, false, nil, 0)
+	contentHit := c.GetByContent(t.Context(), "/ws/q.sql", cfgHash, fstat(2000, int64(len(src1))), src1, false, nil, 0)
 	require.True(t, contentHit.Hit)
 	assert.True(t, contentHit.NeedsTouch)
 	require.NoError(t, c.Flush(t.Context()))
 
 	// After Flush, new mtime hits GetByStat directly.
-	afterTouch := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, 2000, int64(len(src1)), false, nil, 0)
+	afterTouch := c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, fstat(2000, int64(len(src1))), false, nil, 0)
 	require.True(t, afterTouch.Hit)
 
 	// Same-size content edit misses GetByContent.
 	src2 := []byte("SELECT COUNT(*) FROM users\n")
 	require.Len(t, src2, len(src1))
-	sameSizeMiss := c.GetByContent(t.Context(), "/ws/q.sql", cfgHash, 2000, int64(len(src2)), src2, false, nil, 0)
+	sameSizeMiss := c.GetByContent(t.Context(), "/ws/q.sql", cfgHash, fstat(2000, int64(len(src2))), src2, false, nil, 0)
 	assert.False(t, sameSizeMiss.Hit)
+}
+
+// statLater stats path as if observed well after any racy window, as a
+// later run would.
+func statLater(t *testing.T, path string) linter.FileStat {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	st := linter.FileStatOf(info)
+	st.ObservedNs += int64(10 * time.Second)
+
+	return st
+}
+
+func TestLintCacheStatFastPathRejectsRacyAndForgedStats(t *testing.T) {
+	t.Parallel()
+
+	cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
+	diags := []linter.Diagnostic{{Code: "CV04", Severity: bqconfig.SeverityWarning, Message: "COUNT(*)"}}
+	srcA := []byte("SELECT COUNT(1) FROM users\n")
+	srcB := []byte("SELECT COUNT(*) FROM users\n")
+	require.Len(t, srcB, len(srcA))
+
+	setup := func(t *testing.T) (*linter.LintCache, string, linter.FileStat) {
+		t.Helper()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "q.sql")
+		require.NoError(t, os.WriteFile(path, srcA, 0o600))
+		old := time.Now().Add(-time.Hour)
+		require.NoError(t, os.Chtimes(path, old, old))
+
+		c, err := linter.OpenLintCache(filepath.Join(dir, "cache"), 64)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+
+		st := statLater(t, path)
+		require.NoError(t, c.Put(path, cfgHash, st, sha256.Sum256(srcA), []byte{}, nil, diags))
+		require.NoError(t, c.Flush(t.Context()))
+		require.True(t, c.GetByStat(t.Context(), path, cfgHash, statLater(t, path), false, nil, 0).Hit,
+			"control: an unchanged file hits the stat fast path")
+
+		return c, path, st
+	}
+
+	t.Run("racy entry", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "q.sql")
+		require.NoError(t, os.WriteFile(path, srcA, 0o600))
+		c, err := linter.OpenLintCache(filepath.Join(dir, "cache"), 64)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+
+		// Written in the same instant as the file: a same-size edit within
+		// the timestamp granularity could keep this exact stat.
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		st := linter.FileStatOf(info)
+		require.NoError(t, c.Put(path, cfgHash, st, sha256.Sum256(srcA), []byte{}, nil, diags))
+		require.NoError(t, c.Flush(t.Context()))
+		assert.False(t, c.GetByStat(t.Context(), path, cfgHash, statLater(t, path), false, nil, 0).Hit)
+
+		// The content path re-validates it and re-keys the stat, observed
+		// now; once that observation is old enough the stat is trusted.
+		later := statLater(t, path)
+		require.True(t, c.GetByContent(t.Context(), path, cfgHash, later, srcA, false, nil, 0).Hit)
+		require.NoError(t, c.Flush(t.Context()))
+		assert.True(t, c.GetByStat(t.Context(), path, cfgHash, later, false, nil, 0).Hit)
+	})
+
+	t.Run("same-size edit with mtime restored", func(t *testing.T) {
+		t.Parallel()
+
+		c, path, st := setup(t)
+		require.NoError(t, os.WriteFile(path, srcB, 0o600))
+		mtime := time.Unix(0, st.MtimeNs)
+		require.NoError(t, os.Chtimes(path, mtime, mtime))
+
+		forged := statLater(t, path)
+		require.Equal(t, st.MtimeNs, forged.MtimeNs)
+		require.Equal(t, st.Size, forged.Size)
+		assert.False(t, c.GetByStat(t.Context(), path, cfgHash, forged, false, nil, 0).Hit)
+		assert.False(t, c.GetByContent(t.Context(), path, cfgHash, forged, srcB, false, nil, 0).Hit)
+	})
+
+	t.Run("file replaced with mtime preserved", func(t *testing.T) {
+		t.Parallel()
+
+		c, path, st := setup(t)
+		tmp := path + ".tmp"
+		require.NoError(t, os.WriteFile(tmp, srcB, 0o600))
+		mtime := time.Unix(0, st.MtimeNs)
+		require.NoError(t, os.Chtimes(tmp, mtime, mtime))
+		require.NoError(t, os.Rename(tmp, path))
+
+		assert.False(t, c.GetByStat(t.Context(), path, cfgHash, statLater(t, path), false, nil, 0).Hit)
+	})
+
+	t.Run("touch does not re-key a row rewritten since", func(t *testing.T) {
+		t.Parallel()
+
+		c, path, _ := setup(t)
+		require.NoError(t, os.Chmod(path, 0o640)) // ctime only; content unchanged
+		touched := statLater(t, path)
+		require.True(t, c.GetByContent(t.Context(), path, cfgHash, touched, srcA, false, nil, 0).Hit)
+
+		// Before c flushes its touch, another process rewrites the row for
+		// different content of the same size.
+		other, err := linter.OpenLintCache(filepath.Dir(c.DBPath()), 64)
+		require.NoError(t, err)
+		rewritten := touched
+		rewritten.MtimeNs++
+		require.NoError(t, other.Put(path, cfgHash, rewritten, sha256.Sum256(srcB), []byte{}, nil, nil))
+		require.NoError(t, other.Close())
+
+		require.NoError(t, c.Flush(t.Context()))
+		assert.False(t, c.GetByStat(t.Context(), path, cfgHash, touched, false, nil, 0).Hit,
+			"the touch must not attach the old content's stat to the new row")
+	})
 }
 
 func TestLintCacheConfigDigestSensitivity(t *testing.T) {
@@ -178,13 +305,13 @@ func TestLintCachePerFileSchemaDigestInvalidation(t *testing.T) {
 	shOrdersCold := linter.ComputeSchemaDigest(t.Context(), store, true, ordersRef, 0)
 	shUsersCold := linter.ComputeSchemaDigest(t.Context(), store, true, usersRef, 0)
 
-	require.NoError(t, c.Put("/ws/affected.sql", cfgHash, 100, int64(len(ordersSQL)), sha256.Sum256(ordersSQL), shOrdersCold, ordersRef, nil))
-	require.NoError(t, c.Put("/ws/untouched.sql", cfgHash, 100, int64(len(usersSQL)), sha256.Sum256(usersSQL), shUsersCold, usersRef, nil))
+	require.NoError(t, c.Put("/ws/affected.sql", cfgHash, fstat(100, int64(len(ordersSQL))), sha256.Sum256(ordersSQL), shOrdersCold, ordersRef, nil))
+	require.NoError(t, c.Put("/ws/untouched.sql", cfgHash, fstat(100, int64(len(usersSQL))), sha256.Sum256(usersSQL), shUsersCold, usersRef, nil))
 	require.NoError(t, c.Flush(t.Context()))
 
 	// Warm hit before schema evolution.
-	assert.True(t, c.GetByStat(t.Context(), "/ws/affected.sql", cfgHash, 100, int64(len(ordersSQL)), true, store, 0).Hit)
-	assert.True(t, c.GetByStat(t.Context(), "/ws/untouched.sql", cfgHash, 100, int64(len(usersSQL)), true, store, 0).Hit)
+	assert.True(t, c.GetByStat(t.Context(), "/ws/affected.sql", cfgHash, fstat(100, int64(len(ordersSQL))), true, store, 0).Hit)
+	assert.True(t, c.GetByStat(t.Context(), "/ws/untouched.sql", cfgHash, fstat(100, int64(len(usersSQL))), true, store, 0).Hit)
 
 	// Evolve req_orders metadata only: invalidates affected.sql while untouched.sql stays warm.
 	updatedOrders := &catalog.TableMeta{
@@ -198,8 +325,8 @@ func TestLintCachePerFileSchemaDigestInvalidation(t *testing.T) {
 	updatedOrders.Normalize(updatedOrders.Ref)
 	store.PutTable(updatedOrders)
 
-	assert.False(t, c.GetByStat(t.Context(), "/ws/affected.sql", cfgHash, 100, int64(len(ordersSQL)), true, store, 0).Hit)
-	assert.True(t, c.GetByStat(t.Context(), "/ws/untouched.sql", cfgHash, 100, int64(len(usersSQL)), true, store, 0).Hit)
+	assert.False(t, c.GetByStat(t.Context(), "/ws/affected.sql", cfgHash, fstat(100, int64(len(ordersSQL))), true, store, 0).Hit)
+	assert.True(t, c.GetByStat(t.Context(), "/ws/untouched.sql", cfgHash, fstat(100, int64(len(usersSQL))), true, store, 0).Hit)
 }
 
 func TestLintCacheCorruptTruncatedAndSchemaMismatchRecovery(t *testing.T) {
@@ -248,13 +375,13 @@ func TestLintCacheCorruptTruncatedAndSchemaMismatchRecovery(t *testing.T) {
 			t.Cleanup(func() { _ = c.Close() })
 
 			cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
-			assert.False(t, c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, 10, 10, false, nil, 0).Hit)
+			assert.False(t, c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, fstat(10, 10), false, nil, 0).Hit)
 
 			src := []byte("SELECT COUNT(1) FROM t\n")
-			require.NoError(t, c.Put("/ws/q.sql", cfgHash, 10, int64(len(src)), sha256.Sum256(src), []byte{}, nil, nil))
+			require.NoError(t, c.Put("/ws/q.sql", cfgHash, fstat(10, int64(len(src))), sha256.Sum256(src), []byte{}, nil, nil))
 			require.NoError(t, c.Flush(t.Context()))
 
-			assert.True(t, c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, 10, int64(len(src)), false, nil, 0).Hit)
+			assert.True(t, c.GetByStat(t.Context(), "/ws/q.sql", cfgHash, fstat(10, int64(len(src))), false, nil, 0).Hit)
 		})
 	}
 }
@@ -287,7 +414,7 @@ func TestLintCacheMaxMBLRUEviction(t *testing.T) {
 		}}
 
 		path := fmt.Sprintf("/ws/f_%03d.sql", i)
-		require.NoError(t, c.Put(path, cfgHash, int64(i+1), 100, sha256.Sum256([]byte(path)), []byte{}, nil, entryDiags))
+		require.NoError(t, c.Put(path, cfgHash, fstat(int64(i+1), 100), sha256.Sum256([]byte(path)), []byte{}, nil, entryDiags))
 		time.Sleep(100 * time.Microsecond)
 	}
 
@@ -356,7 +483,7 @@ func TestLintCacheMaxMBEvictsToLowWaterAndShrinksFile(t *testing.T) {
 	cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
 	put := func(i int) {
 		path := fmt.Sprintf("/ws/f_%03d.sql", i)
-		require.NoError(t, c.Put(path, cfgHash, int64(i+1), 100, sha256.Sum256([]byte(path)), []byte{}, nil, incompressibleDiags(uint64(i), 8192)))
+		require.NoError(t, c.Put(path, cfgHash, fstat(int64(i+1), 100), sha256.Sum256([]byte(path)), []byte{}, nil, incompressibleDiags(uint64(i), 8192)))
 	}
 
 	// Below the cap nothing is evicted.
@@ -406,7 +533,7 @@ func TestLintCacheEnablesIncrementalAutoVacuum(t *testing.T) {
 		c, err := linter.OpenLintCache(cacheDir, 1)
 		require.NoError(t, err)
 		cfgHash := linter.ComputeConfigDigest(linter.CacheConfigInput{Version: "1.0"})
-		require.NoError(t, c.Put("/ws/q.sql", cfgHash, 1, 1, sha256.Sum256([]byte("q")), []byte{}, nil, nil))
+		require.NoError(t, c.Put("/ws/q.sql", cfgHash, fstat(1, 1), sha256.Sum256([]byte("q")), []byte{}, nil, nil))
 		require.NoError(t, c.Close())
 	}
 

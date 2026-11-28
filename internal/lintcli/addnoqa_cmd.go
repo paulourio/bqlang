@@ -104,7 +104,7 @@ func (s *session) runAddNoqa(ctx context.Context, stdout io.Writer) int {
 func (s *session) addNoqaFile(ctx context.Context, entry WalkEntry) addNoqaResult {
 	res := addNoqaResult{path: entry.Path}
 
-	_, _, perm, err := fileStatMeta(entry)
+	_, perm, err := fileStatMeta(entry)
 	if err != nil {
 		res.err = err
 

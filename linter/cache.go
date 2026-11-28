@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS lint_file_cache (
 	config_hash    BLOB NOT NULL,
 	mtime_ns       INTEGER NOT NULL,
 	file_size      INTEGER NOT NULL,
+	file_id        BLOB NOT NULL,
+	stat_ns        INTEGER NOT NULL,
 	content_hash   BLOB NOT NULL,
 	schema_hash    BLOB NOT NULL,
 	table_refs     BLOB,
@@ -74,24 +76,29 @@ CREATE INDEX IF NOT EXISTS idx_lint_file_cache_lru
 `
 
 const lintCacheProbeSQL = `
-SELECT path_key, config_hash, mtime_ns, file_size, content_hash,
-       schema_hash, table_refs, payload, updated_at, last_access_ns
+SELECT path_key, config_hash, mtime_ns, file_size, file_id, stat_ns,
+       content_hash, schema_hash, table_refs, payload, updated_at,
+       last_access_ns
   FROM lint_file_cache
  LIMIT 0`
 
 const lintCacheGetSQL = `
-SELECT mtime_ns, file_size, content_hash, schema_hash, table_refs, payload, last_access_ns
+SELECT mtime_ns, file_size, file_id, stat_ns, content_hash, schema_hash,
+       table_refs, payload, last_access_ns
   FROM lint_file_cache
  WHERE path_key = ? AND config_hash = ?`
 
 const lintCacheUpsertSQL = `
 INSERT INTO lint_file_cache (
-	path_key, config_hash, mtime_ns, file_size, content_hash,
-	schema_hash, table_refs, payload, updated_at, last_access_ns
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	path_key, config_hash, mtime_ns, file_size, file_id, stat_ns,
+	content_hash, schema_hash, table_refs, payload, updated_at,
+	last_access_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(path_key, config_hash) DO UPDATE SET
 	mtime_ns       = excluded.mtime_ns,
 	file_size      = excluded.file_size,
+	file_id        = excluded.file_id,
+	stat_ns        = excluded.stat_ns,
 	content_hash   = excluded.content_hash,
 	schema_hash    = excluded.schema_hash,
 	table_refs     = excluded.table_refs,
@@ -99,10 +106,17 @@ ON CONFLICT(path_key, config_hash) DO UPDATE SET
 	updated_at     = excluded.updated_at,
 	last_access_ns = excluded.last_access_ns`
 
-const lintCacheTouchSQL = `
+// The touch statements only apply while the row still holds the content
+// the touch was decided on; another process may have rewritten it since.
+const lintCacheTouchAccessSQL = `
 UPDATE lint_file_cache
-   SET mtime_ns = ?, last_access_ns = ?
- WHERE path_key = ? AND config_hash = ?`
+   SET last_access_ns = ?
+ WHERE path_key = ? AND config_hash = ? AND content_hash = ?`
+
+const lintCacheTouchStatSQL = `
+UPDATE lint_file_cache
+   SET mtime_ns = ?, file_id = ?, stat_ns = ?, last_access_ns = ?
+ WHERE path_key = ? AND config_hash = ? AND content_hash = ? AND file_size = ?`
 
 // CacheConfigInput captures all effective settings that can alter diagnostics for a file.
 type CacheConfigInput struct {
@@ -434,8 +448,7 @@ type lintCacheKey struct {
 
 type pendingCacheWrite struct {
 	key         lintCacheKey
-	mtimeNs     int64
-	fileSize    int64
+	stat        FileStat
 	contentHash [32]byte
 	schemaHash  []byte
 	tableRefs   []byte
@@ -443,16 +456,21 @@ type pendingCacheWrite struct {
 	updatedAtNs int64
 }
 
+// pendingCacheTouch refreshes a row's access time and, with updateStat,
+// re-keys its stat fast path to stat after the content was found unchanged.
 type pendingCacheTouch struct {
 	key          lintCacheKey
-	mtimeNs      int64
+	contentHash  []byte
+	stat         FileStat
 	lastAccessNs int64
-	updateMtime  bool
+	updateStat   bool
 }
 
 type lintCacheRow struct {
 	mtimeNs      int64
 	fileSize     int64
+	fileID       []byte
+	statNs       int64
 	contentHash  []byte
 	schemaHash   []byte
 	tableRefs    []byte
@@ -518,13 +536,16 @@ func (c *LintCache) DBPath() string {
 	return filepath.Join(c.dir, LintCacheFilename)
 }
 
-// GetByStat checks lint_cache.db using file stat metadata (mtime_ns, file_size)
-// without reading file contents.
+// GetByStat checks lint_cache.db using file stat metadata (mtime, size,
+// ctime, inode and device) without reading file contents. It misses when the
+// entry's stat was racy, that is observed within lintCacheRacyWindow of the
+// file's mtime or ctime, so a same-size edit inside the timestamp granularity
+// cannot be served from the cache; GetByContent then re-validates it.
 func (c *LintCache) GetByStat(
 	ctx context.Context,
 	absPath string,
 	configHash [32]byte,
-	mtimeNs, fileSize int64,
+	st FileStat,
 	resolve bool,
 	store *catalog.Store,
 	waitTimeout time.Duration,
@@ -534,7 +555,9 @@ func (c *LintCache) GetByStat(
 		return CacheLookupResult{}
 	}
 
-	if row.mtimeNs != mtimeNs || row.fileSize != fileSize {
+	written := st
+	written.ObservedNs = row.statNs
+	if row.mtimeNs != st.MtimeNs || row.fileSize != st.Size || !bytes.Equal(row.fileID, st.fileID()) || written.racy() {
 		return CacheLookupResult{}
 	}
 
@@ -545,7 +568,7 @@ func (c *LintCache) GetByStat(
 
 	nowNs := time.Now().UnixNano()
 	if nowNs-row.lastAccessNs > statTouchThrottleNs {
-		c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, row.mtimeNs, nowNs, false)
+		c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, row.contentHash, st, nowNs, false)
 	}
 
 	return CacheLookupResult{
@@ -554,13 +577,14 @@ func (c *LintCache) GetByStat(
 	}
 }
 
-// GetByContent checks lint_cache.db using SHA-256 over srcBytes as a fallback
-// when mtime changed without modifying content.
+// GetByContent checks lint_cache.db using SHA-256 over srcBytes, read after
+// st was observed, as a fallback when the stat changed or was racy without
+// the content changing. A hit re-keys the stat fast path to st.
 func (c *LintCache) GetByContent(
 	ctx context.Context,
 	absPath string,
 	configHash [32]byte,
-	mtimeNs, fileSize int64,
+	st FileStat,
 	srcBytes []byte,
 	resolve bool,
 	store *catalog.Store,
@@ -572,7 +596,7 @@ func (c *LintCache) GetByContent(
 	}
 
 	sum := sha256.Sum256(srcBytes)
-	if row.fileSize != fileSize || !bytes.Equal(sum[:], row.contentHash) {
+	if row.fileSize != int64(len(srcBytes)) || !bytes.Equal(sum[:], row.contentHash) {
 		return CacheLookupResult{}
 	}
 
@@ -581,7 +605,7 @@ func (c *LintCache) GetByContent(
 		return CacheLookupResult{}
 	}
 
-	c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, mtimeNs, time.Now().UnixNano(), true)
+	c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, row.contentHash, st, time.Now().UnixNano(), true)
 
 	return CacheLookupResult{
 		Hit:         true,
@@ -590,11 +614,13 @@ func (c *LintCache) GetByContent(
 	}
 }
 
-// Put compresses diagnostics in the caller goroutine and buffers a cache upsert for Flush.
+// Put compresses diagnostics in the caller goroutine and buffers a cache
+// upsert for Flush. st must have been observed before the content hashed
+// into contentHash was read.
 func (c *LintCache) Put(
 	absPath string,
 	configHash [32]byte,
-	mtimeNs, fileSize int64,
+	st FileStat,
 	contentHash [32]byte,
 	schemaHash []byte,
 	tableRefs []catalog.TableRef,
@@ -634,8 +660,7 @@ func (c *LintCache) Put(
 	key := lintCacheKey{pathKey: absPath, configHash: configHash}
 	entry := &pendingCacheWrite{
 		key:         key,
-		mtimeNs:     mtimeNs,
-		fileSize:    fileSize,
+		stat:        st,
 		contentHash: contentHash,
 		schemaHash:  sh,
 		tableRefs:   encodedRefs,
@@ -729,6 +754,8 @@ func (c *LintCache) lookupRow(ctx context.Context, absPath string, configHash [3
 	err := c.db.QueryRowContext(qCtx, lintCacheGetSQL, absPath, configHash[:]).Scan(
 		&row.mtimeNs,
 		&row.fileSize,
+		&row.fileID,
+		&row.statNs,
 		&row.contentHash,
 		&row.schemaHash,
 		&row.tableRefs,
@@ -785,27 +812,28 @@ func (c *LintCache) validateAndDecodeRow(
 	return diags, true
 }
 
-func (c *LintCache) queueTouch(key lintCacheKey, mtimeNs, lastAccessNs int64, updateMtime bool) {
+func (c *LintCache) queueTouch(key lintCacheKey, contentHash []byte, st FileStat, lastAccessNs int64, updateStat bool) {
 	c.mu.Lock()
-	if !c.closed {
-		if _, hasPending := c.pending[key]; !hasPending {
-			prev, exists := c.touches[key]
-			if !exists || updateMtime || !prev.updateMtime {
-				if exists && prev.updateMtime && !updateMtime {
-					mtimeNs = prev.mtimeNs
-					updateMtime = true
-				}
+	defer c.mu.Unlock()
 
-				c.touches[key] = pendingCacheTouch{
-					key:          key,
-					mtimeNs:      mtimeNs,
-					lastAccessNs: lastAccessNs,
-					updateMtime:  updateMtime,
-				}
-			}
-		}
+	if _, hasPending := c.pending[key]; c.closed || hasPending {
+		return
 	}
-	c.mu.Unlock()
+
+	touch := pendingCacheTouch{
+		key:          key,
+		contentHash:  contentHash,
+		stat:         st,
+		lastAccessNs: lastAccessNs,
+		updateStat:   updateStat,
+	}
+	// An access-only touch must not drop a queued stat update for the same
+	// content.
+	if prev, ok := c.touches[key]; ok && prev.updateStat && !updateStat && bytes.Equal(prev.contentHash, contentHash) {
+		prev.lastAccessNs = max(prev.lastAccessNs, lastAccessNs)
+		touch = prev
+	}
+	c.touches[key] = touch
 }
 
 func (c *LintCache) flushLocked(
@@ -883,8 +911,10 @@ func (c *LintCache) execPendingUpsertsLocked(ctx context.Context, pending map[li
 			ctx,
 			item.key.pathKey,
 			item.key.configHash[:],
-			item.mtimeNs,
-			item.fileSize,
+			item.stat.MtimeNs,
+			item.stat.Size,
+			item.stat.fileID(),
+			item.stat.ObservedNs,
 			item.contentHash[:],
 			item.schemaHash,
 			item.tableRefs,
@@ -905,14 +935,18 @@ func (c *LintCache) execPendingTouchesLocked(ctx context.Context, touches map[li
 		return nil
 	}
 
-	stmt, err := c.db.PrepareContext(ctx, lintCacheTouchSQL)
-	if err != nil {
-		return fmt.Errorf("prepare lint cache touch: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
 	for _, item := range touches {
-		if _, err := stmt.ExecContext(ctx, item.mtimeNs, item.lastAccessNs, item.key.pathKey, item.key.configHash[:]); err != nil {
+		var err error
+		if item.updateStat {
+			_, err = c.db.ExecContext(ctx, lintCacheTouchStatSQL,
+				item.stat.MtimeNs, item.stat.fileID(), item.stat.ObservedNs, item.lastAccessNs,
+				item.key.pathKey, item.key.configHash[:], item.contentHash, item.stat.Size)
+		} else {
+			_, err = c.db.ExecContext(ctx, lintCacheTouchAccessSQL,
+				item.lastAccessNs, item.key.pathKey, item.key.configHash[:], item.contentHash)
+		}
+
+		if err != nil {
 			return fmt.Errorf("touch lint cache entry: %w", err)
 		}
 	}

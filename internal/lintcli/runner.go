@@ -1052,8 +1052,7 @@ type chunkWorkItem struct {
 	store       *catalog.Store
 	lintCache   *linter.LintCache
 	cfgDigest   [32]byte
-	mtimeNs     int64
-	fileSize    int64
+	stat        linter.FileStat
 	perm        os.FileMode
 	rawBytes    []byte
 	parsed      *linter.ParsedInput
@@ -1202,7 +1201,7 @@ func (s *session) prepareChunkFile(
 		return nil, fileOutcome{err: err}, true
 	}
 
-	mtimeNs, fileSize, perm, err := fileStatMeta(entry)
+	stat, perm, err := fileStatMeta(entry)
 	if err != nil {
 		return nil, fileOutcome{err: err}, true
 	}
@@ -1215,7 +1214,7 @@ func (s *session) prepareChunkFile(
 
 	checkOpts := s.buildCheckOptions(entry.Path, loaded, resolveMode, store)
 	cfgDigest, shouldResolve, statOutcome, statHit, statErr := s.tryStatCacheHit(
-		ctx, entry, loaded, lintCache, checkOpts, mtimeNs, fileSize, fixMode, store,
+		ctx, entry, loaded, lintCache, checkOpts, stat, fixMode, store,
 	)
 	if statErr != nil {
 		return nil, fileOutcome{err: statErr}, true
@@ -1231,7 +1230,7 @@ func (s *session) prepareChunkFile(
 	}
 
 	if lintCache != nil && !fixMode {
-		hit := lintCache.GetByContent(ctx, entry.AbsPath, cfgDigest, mtimeNs, int64(len(rawBytes)), rawBytes, shouldResolve, store, s.opts.FetchTimeout)
+		hit := lintCache.GetByContent(ctx, entry.AbsPath, cfgDigest, stat, rawBytes, shouldResolve, store, s.opts.FetchTimeout)
 		if hit.Hit {
 			return nil, s.cachedOutcomeWithSrc(entry, loaded, hit.Diagnostics, string(rawBytes)), true
 		}
@@ -1239,7 +1238,7 @@ func (s *session) prepareChunkFile(
 
 	return s.dispatchChunkMiss(
 		ctx, idx, entry, loaded, resolveMode, lspOpts, store,
-		lintCache, cfgDigest, mtimeNs, perm, rawBytes, checkOpts, fixMode,
+		lintCache, cfgDigest, stat, perm, rawBytes, checkOpts, fixMode,
 	)
 }
 
@@ -1249,7 +1248,7 @@ func (s *session) tryStatCacheHit(
 	loaded *bqconfig.LoadedConfig,
 	lintCache *linter.LintCache,
 	checkOpts linter.CheckOptions,
-	mtimeNs, fileSize int64,
+	stat linter.FileStat,
 	fixMode bool,
 	store *catalog.Store,
 ) (cfgDigest [32]byte, shouldResolve bool, outcome fileOutcome, hit bool, err error) {
@@ -1266,7 +1265,7 @@ func (s *session) tryStatCacheHit(
 		return cfgDigest, shouldResolve, fileOutcome{}, false, nil
 	}
 
-	res := lintCache.GetByStat(ctx, entry.AbsPath, cfgDigest, mtimeNs, fileSize, shouldResolve, store, s.opts.FetchTimeout)
+	res := lintCache.GetByStat(ctx, entry.AbsPath, cfgDigest, stat, shouldResolve, store, s.opts.FetchTimeout)
 	if !res.Hit {
 		return cfgDigest, shouldResolve, fileOutcome{}, false, nil
 	}
@@ -1284,7 +1283,7 @@ func (s *session) dispatchChunkMiss(
 	store *catalog.Store,
 	lintCache *linter.LintCache,
 	cfgDigest [32]byte,
-	mtimeNs int64,
+	stat linter.FileStat,
 	perm os.FileMode,
 	rawBytes []byte,
 	checkOpts linter.CheckOptions,
@@ -1306,8 +1305,7 @@ func (s *session) dispatchChunkMiss(
 			store:       store,
 			lintCache:   lintCache,
 			cfgDigest:   cfgDigest,
-			mtimeNs:     mtimeNs,
-			fileSize:    int64(len(rawBytes)),
+			stat:        stat,
 			perm:        perm,
 			rawBytes:    rawBytes,
 			parsed:      parsed,
@@ -1315,7 +1313,7 @@ func (s *session) dispatchChunkMiss(
 	}
 
 	if fixMode {
-		outcome := s.runFixOnContent(ctx, entry.Path, entry.AbsPath, perm, src, loaded, resolveMode, nil, lintCache, cfgDigest, mtimeNs, int64(len(rawBytes)), rawBytes, nil)
+		outcome := s.runFixOnContent(ctx, entry.Path, entry.AbsPath, perm, src, loaded, resolveMode, nil, lintCache, cfgDigest, stat, rawBytes, nil)
 
 		return nil, outcome, true
 	}
@@ -1329,8 +1327,7 @@ func (s *session) dispatchChunkMiss(
 		_ = lintCache.Put(
 			entry.AbsPath,
 			cfgDigest,
-			mtimeNs,
-			int64(len(rawBytes)),
+			stat,
 			sha256.Sum256(rawBytes),
 			[]byte{},
 			nil,
@@ -1360,8 +1357,7 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 			item.store,
 			item.lintCache,
 			item.cfgDigest,
-			item.mtimeNs,
-			item.fileSize,
+			item.stat,
 			item.rawBytes,
 			&prepared,
 		)
@@ -1378,8 +1374,7 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 		_ = item.lintCache.Put(
 			item.entry.AbsPath,
 			item.cfgDigest,
-			item.mtimeNs,
-			item.fileSize,
+			item.stat,
 			sha256.Sum256(item.rawBytes),
 			schemaHash,
 			refs,
@@ -1402,7 +1397,7 @@ func (s *session) processSingleContent(
 	}
 
 	if s.isFixMode() {
-		return s.runFixOnContent(ctx, displayPath, "", 0, src, prep.loaded, prep.resolveMode, prep.store, nil, [32]byte{}, 0, 0, nil, prep.prepared)
+		return s.runFixOnContent(ctx, displayPath, "", 0, src, prep.loaded, prep.resolveMode, prep.store, nil, [32]byte{}, linter.FileStat{}, nil, prep.prepared)
 	}
 
 	diags, err := s.checkContent(ctx, prep, src)
@@ -1494,7 +1489,7 @@ func (s *session) runFixOnContent(
 	store *catalog.Store,
 	lintCache *linter.LintCache,
 	cfgDigest [32]byte,
-	mtimeNs, fileSize int64,
+	stat linter.FileStat,
 	rawBytes []byte,
 	prepared *linter.PreparedInput,
 ) fileOutcome {
@@ -1533,7 +1528,7 @@ func (s *session) runFixOnContent(
 			}
 		} else if lintCache != nil && rawBytes != nil {
 			schemaHash := linter.ComputeSchemaDigest(ctx, store, store != nil, res.TableRefs, s.opts.FetchTimeout)
-			_ = lintCache.Put(absPath, cfgDigest, mtimeNs, fileSize, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.Remaining)
+			_ = lintCache.Put(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.Remaining)
 		}
 	}
 
@@ -1572,8 +1567,7 @@ func (s *session) cachePostFix(
 	_ = lintCache.Put(
 		absPath,
 		cfgDigest,
-		info.ModTime().UnixNano(),
-		info.Size(),
+		linter.FileStatOf(info),
 		sha256.Sum256(fixedBytes),
 		schemaHash,
 		res.TableRefs,
@@ -1746,16 +1740,18 @@ func (s *session) closeLintCaches() {
 	}
 }
 
-func fileStatMeta(entry WalkEntry) (mtimeNs, fileSize int64, perm os.FileMode, err error) {
+// fileStatMeta returns the lint cache stat of entry, observed now and so
+// before its content is read, and its permission bits.
+func fileStatMeta(entry WalkEntry) (stat linter.FileStat, perm os.FileMode, err error) {
 	info := entry.Info
 	if info == nil {
 		info, err = os.Stat(entry.Path)
 		if err != nil {
-			return 0, 0, 0, fmt.Errorf("stat %s: %w", entry.Path, err)
+			return linter.FileStat{}, 0, fmt.Errorf("stat %s: %w", entry.Path, err)
 		}
 	}
 
-	return info.ModTime().UnixNano(), info.Size(), info.Mode().Perm(), nil
+	return linter.FileStatOf(info), info.Mode().Perm(), nil
 }
 
 func readBoundedFile(entry WalkEntry, fdSem chan struct{}) ([]byte, error) {
