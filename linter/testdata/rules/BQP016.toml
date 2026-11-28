@@ -1,0 +1,122 @@
+rule = "BQP016"
+
+[[cases]]
+description = "Partitioned CREATE TABLE without OPTIONS triggers BQP016 when enabled"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 4
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+CREATE TABLE proj.ds.order_fact (
+  order_id INT64,
+  order_dt DATE
+)
+PARTITION BY order_dt;
+"""
+
+[[cases]]
+description = "OPTIONS without the key, explicit FALSE, CTAS, and pipe CREATE TABLE trigger BQP016"
+kind = "positive"
+expect_count = 3
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+CREATE OR REPLACE TABLE proj.ds.a (order_dt DATE)
+PARTITION BY order_dt
+CLUSTER BY order_dt
+OPTIONS (description = 'orders');
+
+CREATE TABLE proj.ds.b
+PARTITION BY order_dt
+OPTIONS (require_partition_filter = FALSE)
+AS SELECT order_dt FROM proj.ds.orders WHERE order_dt = '2024-01-01';
+
+CREATE TABLE IF NOT EXISTS proj.ds.c
+PARTITION BY DATE_TRUNC(order_dt, MONTH)
+AS SELECT order_dt FROM proj.ds.orders WHERE order_dt = '2024-01-01';
+"""
+
+[[cases]]
+description = "TRUE option, unpartitioned, TEMP, non-literal option, and disabled default are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+-- PARTITION BY order_dt in a comment is ignored
+CREATE TABLE proj.ds.a (order_dt DATE)
+PARTITION BY order_dt
+OPTIONS (require_partition_filter = TRUE);
+
+CREATE TABLE proj.ds.b (order_dt DATE)
+CLUSTER BY order_dt;
+
+CREATE TEMP TABLE tmp_orders
+PARTITION BY order_dt
+AS SELECT order_dt FROM proj.ds.orders WHERE order_dt = '2024-01-01';
+
+CREATE TABLE proj.ds.c (order_dt DATE)
+PARTITION BY order_dt
+OPTIONS (require_partition_filter = @require_filter);
+"""
+
+[[cases]]
+description = "BQP016 is opt-in and silent by default"
+kind = "negative"
+input = """
+CREATE TABLE proj.ds.a (order_dt DATE)
+PARTITION BY order_dt;
+"""
+
+[[cases]]
+description = "Jinja template partitioned DDL triggers BQP016"
+kind = "jinja"
+filename = "ddl.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+CREATE TABLE {{ target }} (order_dt DATE)
+PARTITION BY order_dt;
+"""
+
+[[cases]]
+description = "Pipe CREATE TABLE with PARTITION BY triggers BQP016"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+FROM proj.ds.orders
+|> WHERE order_dt = '2024-01-01'
+|> CREATE TABLE proj.ds.order_copy PARTITION BY order_dt;
+"""
+
+[[cases]]
+description = "Unsafe fix appends require_partition_filter to an existing OPTIONS list and converges"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQP016"]
+"""
+input = """
+CREATE TABLE proj.ds.a (order_dt DATE)
+PARTITION BY order_dt
+OPTIONS (description = 'orders');
+"""
+expected_fixed = """
+CREATE TABLE proj.ds.a (order_dt DATE)
+PARTITION BY order_dt
+OPTIONS (require_partition_filter = TRUE, description = 'orders');
+"""
