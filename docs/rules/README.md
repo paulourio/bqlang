@@ -2,7 +2,7 @@
 
 # bqlint rule reference
 
-The registry defines 108 rules. 107 are implemented, and 67 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
+The registry defines 108 rules. 108 are implemented, and 68 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
 
 Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`). The JSON Schema for that section is [`docs/schemas/bqlang-lint.schema.json`](../schemas/bqlang-lint.schema.json).
 
@@ -16,7 +16,7 @@ Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`).
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | [`AL01`](al01.md) | Explicit table alias | `explicit-table-alias` | Off | `warning` | AST | `safe` | Implemented |
 | [`AL02`](al02.md) | Explicit column alias | `explicit-column-alias` | Off | `warning` | AST | `safe` | Implemented |
-| [`AL03`](al03.md) | Unaliased expression | `unaliased-expression` | On | `warning` | AST | `none` | Implemented |
+| [`AL03`](al03.md) | Unaliased expression | `unaliased-expression` | On | `info` | AST | `none` | Implemented |
 | [`AL04`](al04.md) | Duplicate table alias | `duplicate-table-alias` | On | `error` | AST | `none` | Implemented |
 | [`AL05`](al05.md) | Unused table alias | `unused-table-alias` | On | `warning` | Hybrid | `safe` | Implemented |
 | [`AL06`](al06.md) | Table alias length | `table-alias-length` | Off | `warning` | AST | `none` | Implemented |
@@ -32,7 +32,7 @@ Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`).
 | [`AM04`](am04.md) | Unknown column count | `unknown-column-count` | Off | `warning` | Hybrid | `display_only` | Implemented |
 | [`AM05`](am05.md) | Unqualified JOIN | `unqualified-join` | Off | `warning` | AST | `safe` | Implemented |
 | [`AM06`](am06.md) | Inconsistent GROUP/ORDER references | `inconsistent-group-order-refs` | On | `warning` | AST | `none` | Implemented |
-| [`AM07`](am07.md) | Mismatched set-op columns | `mismatched-set-columns` | On | `warning` | Hybrid | `none` | Implemented |
+| [`AM07`](am07.md) | Mismatched set-op columns | `mismatched-set-columns` | On | `error` | Hybrid | `none` | Implemented |
 | [`AM08`](am08.md) | Implicit cross join | `implicit-cross-join` | On | `warning` | AST | `unsafe` | Implemented |
 | [`AM09`](am09.md) | LIMIT/OFFSET without ORDER BY | `limit-offset-without-order-by` | On | `warning` | AST | `none` | Implemented |
 
@@ -66,13 +66,13 @@ Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`).
 
 | Code | Rule | Slug | Default | Severity | Tier | Fix | Status |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| [`RF01`](rf01.md) | Undefined table qualifier | `undefined-table-qualifier` | On | `warning` | Semantic | `none` | **Not implemented** |
+| [`RF01`](rf01.md) | Undefined table qualifier | `undefined-table-qualifier` | On | `error` | Semantic | `none` | Implemented |
 | [`RF02`](rf02.md) | Unqualified column in multi-table query | `unqualified-column-multi-table` | On | `warning` | Hybrid | `safe` | Implemented |
 | [`RF03`](rf03.md) | Inconsistent single-table qualifier | `inconsistent-single-table-qual` | Off | `warning` | Hybrid | `safe` | Implemented |
 | [`RF04`](rf04.md) | Keyword as identifier | `keyword-as-identifier` | Off | `warning` | AST | `none` | Implemented |
 | [`RF05`](rf05.md) | Special characters in identifier | `special-chars-in-identifier` | On | `warning` | AST | `none` | Implemented |
 | [`RF06`](rf06.md) | Unnecessary backticks | `unnecessary-backticks` | Off | `warning` | AST | `safe` | Implemented |
-| [`RF07`](rf07.md) | Window references own alias | `window-references-own-alias` | On | `warning` | Hybrid | `none` | Implemented |
+| [`RF07`](rf07.md) | Window references own alias | `window-references-own-alias` | On | `error` | Hybrid | `none` | Implemented |
 
 ## structure
 

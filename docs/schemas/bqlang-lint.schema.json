@@ -994,7 +994,7 @@
     },
     "ruleOptionsRF01": {
       "additionalProperties": false,
-      "description": "Options for RF01 (undefined-table-qualifier). Not implemented: the rule produces no diagnostics.",
+      "description": "Options for RF01 (undefined-table-qualifier).",
       "properties": {
         "force_enable": {
           "type": "boolean"
