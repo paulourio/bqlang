@@ -1,0 +1,17 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_05_feat.product_embedding_feat",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_05_feat",
+    "tableId": "product_embedding_feat"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "product_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "product_nm", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "embedding_vec", "type": "FLOAT64", "mode": "REPEATED"}
+    ]
+  }
+}

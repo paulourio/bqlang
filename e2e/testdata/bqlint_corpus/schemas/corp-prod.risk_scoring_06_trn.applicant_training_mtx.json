@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:risk_scoring_06_trn.applicant_training_mtx",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "risk_scoring_06_trn",
+    "tableId": "applicant_training_mtx"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "age_qty", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "target_val", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

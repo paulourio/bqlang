@@ -1,0 +1,20 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:telem_traffic_04_anl.user_action_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "telem_traffic_04_anl",
+    "tableId": "user_action_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "event_ts"
+  },
+  "schema": {
+    "fields": [
+      {"name": "action_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "event_ts", "type": "TIMESTAMP", "mode": "REQUIRED"}
+    ]
+  }
+}

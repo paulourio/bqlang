@@ -11,6 +11,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 // Hover returns Markdown hover documentation for the symbol at pos in uri,
@@ -39,10 +40,12 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 		entry.mu.Lock()
 		defer entry.mu.Unlock()
 
-		wasmMu.Lock()
-		defer wasmMu.Unlock()
+		h := wasm.WithLockResult(func() *Hover {
+			return e.hoverInBranchWASM(snap, br, tok, origOff)
+		})
+		wasm.MaybeNudgeGC()
 
-		return e.hoverInBranchWASM(snap, br, tok, origOff), nil
+		return h, nil
 	}
 
 	shadowOff := snap.Projected.OffsetMap.OrigByteToShadow(origOff)
@@ -76,10 +79,9 @@ func evalStatementHoverWASM(
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	wasmMu.Lock()
-	defer wasmMu.Unlock()
-
-	return hoverInStatementWASM(snap, st, tok, localOff)
+	return wasm.WithLockResult(func() *Hover {
+		return hoverInStatementWASM(snap, st, tok, localOff)
+	})
 }
 
 func (e *Engine) retryHoverAfterFetch(uri string, pos syntax.Position) (*Hover, error) {
@@ -162,7 +164,7 @@ func (e *Engine) buildBranchHoverStmtWASM(
 	if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
 		replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables)
 		res := &cachedResolved{}
-		e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, ss, res)
+		e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, nil, ss, res)
 		applyCachedResolvedToStmt(brSt, res)
 	}
 

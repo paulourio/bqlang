@@ -11,6 +11,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 // SignatureHelp returns LSP 3.17 signature help for the innermost callable
@@ -845,26 +846,25 @@ func (e *Engine) signatureHelpFromResolvedWASM(
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	wasmMu.Lock()
-	defer wasmMu.Unlock()
+	return wasm.WithLockResult(func() *SignatureHelp {
+		matchedFn := findResolvedFunctionByName(rsList, funcName)
+		if isNilNode(matchedFn) {
+			return nil
+		}
 
-	matchedFn := findResolvedFunctionByName(rsList, funcName)
-	if isNilNode(matchedFn) {
-		return nil
-	}
+		sigText, err := matchedFn.GetSupportedSignaturesUserFacingText(
+			catalog.DefaultLSPLanguageOptions(),
+			googlesql.NamePrintingStyleKIfNamedOnly,
+			false,
+		)
+		if err != nil || strings.TrimSpace(sigText) == "" {
+			return nil
+		}
 
-	sigText, err := matchedFn.GetSupportedSignaturesUserFacingText(
-		catalog.DefaultLSPLanguageOptions(),
-		googlesql.NamePrintingStyleKIfNamedOnly,
-		false,
-	)
-	if err != nil || strings.TrimSpace(sigText) == "" {
-		return nil
-	}
+		doc := buildFallbackGoogleSQLFuncDoc(funcName, sigText)
 
-	doc := buildFallbackGoogleSQLFuncDoc(funcName, sigText)
-
-	return buildFuncDocSignatureHelp(doc, false, argIdx, argIdx+1, "", labelOffsetSupport)
+		return buildFuncDocSignatureHelp(doc, false, argIdx, argIdx+1, "", labelOffsetSupport)
+	})
 }
 
 func resolvedStatementsForStmt(st *AnalyzedStatement) []googlesql.ResolvedStatementNode {

@@ -14,6 +14,7 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 const (
@@ -67,20 +68,22 @@ func (e *Engine) runSQLCompletion(
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	wasmMu.Lock()
-	defer wasmMu.Unlock()
+	items := wasm.WithLockResult(func() []CompletionItem {
+		if pipePrefix, isAtPipe := detectPipeCompletionPrefix(stmtSQL, localOff); isAtPipe {
+			return e.completeAfterPipeWASM(branchSnap, pipePrefix)
+		}
 
-	if pipePrefix, isAtPipe := detectPipeCompletionPrefix(stmtSQL, localOff); isAtPipe {
-		return e.completeAfterPipeWASM(branchSnap, pipePrefix)
-	}
+		pipeCols := e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
 
-	pipeCols := e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
+		if items, ok := e.completeViaPhantomASTWASM(branchSnap, stmtSQL, localOff, pipeCols); ok {
+			return items
+		}
 
-	if items, ok := e.completeViaPhantomASTWASM(branchSnap, stmtSQL, localOff, pipeCols); ok {
-		return items
-	}
+		return completeTokenFallback(branchSnap, stmtSQL, localOff, pipeCols)
+	})
+	wasm.MaybeNudgeGC()
 
-	return completeTokenFallback(branchSnap, stmtSQL, localOff, pipeCols)
+	return items
 }
 
 func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string) []catalog.TableRef {

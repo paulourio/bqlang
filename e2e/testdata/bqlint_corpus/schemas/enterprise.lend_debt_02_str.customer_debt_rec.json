@@ -1,0 +1,23 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:lend_debt_02_str.customer_debt_rec",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "lend_debt_02_str",
+    "tableId": "customer_debt_rec"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "month_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "person_bk", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "month_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "debt_amt", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "delinquent_ind", "type": "BOOL", "mode": "NULLABLE"},
+      {"name": "active_ind", "type": "BOOL", "mode": "NULLABLE"}
+    ]
+  }
+}

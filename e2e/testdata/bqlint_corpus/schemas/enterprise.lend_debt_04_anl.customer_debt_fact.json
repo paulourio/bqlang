@@ -1,0 +1,26 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:lend_debt_04_anl.customer_debt_fact",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "lend_debt_04_anl",
+    "tableId": "customer_debt_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "month_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "person_bk", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "month_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "debt_amt", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "delinquent_ind", "type": "BOOL", "mode": "NULLABLE"},
+      {"name": "active_ind", "type": "BOOL", "mode": "NULLABLE"},
+      {"name": "load_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "update_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "data_hd", "type": "INT64", "mode": "NULLABLE"}
+    ]
+  }
+}

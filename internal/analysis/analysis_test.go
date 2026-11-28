@@ -429,7 +429,7 @@ func TestDiagnosticsSyntaxSemanticPartitionAndSuppression(t *testing.T) {
 
 	ctx := context.Background()
 
-	t.Run("require_partition_filter_modes", func(t *testing.T) {
+	t.Run("bqp_partition_and_clustering_modes", func(t *testing.T) {
 		t.Parallel()
 		_, eng := newTestStoreAndEngine(t)
 
@@ -439,9 +439,10 @@ func TestDiagnosticsSyntaxSemanticPartitionAndSuppression(t *testing.T) {
 		diags, err := eng.Diagnostics(ctx, uriMissing)
 		require.NoError(t, err)
 		require.Len(t, diags, 2)
-		assert.Equal(t, "clustering_filter", diags[0].Code)
+		assert.Equal(t, "BQP001", diags[0].Code)
+		assert.Equal(t, analysis.SeverityWarning, diags[0].Severity)
+		assert.Equal(t, "BQP003", diags[1].Code)
 		assert.Equal(t, analysis.SeverityWarning, diags[1].Severity)
-		assert.Equal(t, "require_partition_filter", diags[1].Code)
 
 		// Satisfied in WHERE.
 		eng.OpenDocument("file:///ok_where.sql", "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'", 1, nil)
@@ -472,7 +473,7 @@ func TestDiagnosticsSyntaxSemanticPartitionAndSuppression(t *testing.T) {
 		diagsRange, err := eng.Diagnostics(ctx, "file:///miss_range.sql")
 		require.NoError(t, err)
 		require.Len(t, diagsRange, 1)
-		assert.Equal(t, "require_partition_filter", diagsRange[0].Code)
+		assert.Equal(t, "BQP001", diagsRange[0].Code)
 
 		// Severity off + DiagnosticsEnabled false.
 		offOpts := bqconfig.DefaultLSPOptions()
@@ -923,7 +924,7 @@ func TestCatalogInvalidationRefreshesDiagnosticsAndTokens(t *testing.T) {
 	diags2, err := eng.Diagnostics(ctx, uri)
 	require.NoError(t, err)
 	require.Len(t, diags2, 1)
-	assert.Equal(t, "missing_partition_filter", diags2[0].Code)
+	assert.Equal(t, "BQP002", diags2[0].Code)
 
 	res, err := eng.SemanticTokensFull(ctx, uri)
 	require.NoError(t, err)
@@ -1211,8 +1212,8 @@ func TestRegressionBeginEndMultiStatementHoverAndDiagnostics(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, diags, 3)
 	assert.Equal(t, "semantic", diags[0].Code)
-	assert.Equal(t, "clustering_filter", diags[1].Code)
-	assert.Equal(t, "require_partition_filter", diags[2].Code)
+	assert.Equal(t, "BQP001", diags[1].Code)
+	assert.Equal(t, "BQP003", diags[2].Code)
 }
 
 func TestRegressionJinjaRawEndBoundaryAndSQLBeforeTag(t *testing.T) {

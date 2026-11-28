@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_04_anl.wallet_transfer_jnl",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_04_anl",
+    "tableId": "wallet_transfer_jnl"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "sender_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "recipient_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "transfer_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "transfer_ts", "type": "TIMESTAMP", "mode": "NULLABLE"}
+    ]
+  }
+}

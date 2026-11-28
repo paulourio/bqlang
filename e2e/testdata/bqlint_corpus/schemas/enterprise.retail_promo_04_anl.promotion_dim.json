@@ -1,0 +1,19 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:retail_promo_04_anl.promotion_dim",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "retail_promo_04_anl",
+    "tableId": "promotion_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "promotion_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "promotion_nm", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "discount_rt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "is_active_ind", "type": "BOOL", "mode": "NULLABLE"},
+      {"name": "region_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

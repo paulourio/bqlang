@@ -1,0 +1,20 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ext_partner_01_lnd.partner_event_raw",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ext_partner_01_lnd",
+    "tableId": "partner_event_raw"
+  },
+  "type": "EXTERNAL",
+  "externalDataConfiguration": {
+    "sourceFormat": "PARQUET",
+    "sourceUris": ["gs://ext-partner/events/*.parquet"]
+  },
+  "schema": {
+    "fields": [
+      {"name": "event_id", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "payload_txt", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

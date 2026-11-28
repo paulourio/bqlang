@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:lend_loan_04_anl.loan_application_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "lend_loan_04_anl",
+    "tableId": "loan_application_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "income_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "is_defaulted_ind", "type": "BOOL", "mode": "NULLABLE"}
+    ]
+  }
+}

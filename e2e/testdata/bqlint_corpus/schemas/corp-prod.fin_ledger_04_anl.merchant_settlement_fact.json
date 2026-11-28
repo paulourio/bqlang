@@ -1,0 +1,23 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_ledger_04_anl.merchant_settlement_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_ledger_04_anl",
+    "tableId": "merchant_settlement_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "settlement_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "merchant_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "settlement_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "order_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "refund_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "fee_amt", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

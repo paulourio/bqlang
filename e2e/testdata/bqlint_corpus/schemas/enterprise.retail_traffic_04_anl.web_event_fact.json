@@ -1,0 +1,22 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:retail_traffic_04_anl.web_event_fact",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "retail_traffic_04_anl",
+    "tableId": "web_event_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "event_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "acquisition_channel_cd", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "session_id", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "category_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "event_dt", "type": "DATE", "mode": "REQUIRED"}
+    ]
+  }
+}

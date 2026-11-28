@@ -43,7 +43,8 @@ func TestT4_W1_BigQueryAnalyticsWorkload(t *testing.T) {
 	client.didOpen(t, uri, "bqlang", initialSQL, 1)
 	cur, ev1 := client.waitDiagnostics(t, uri, cur, 10*time.Second)
 	require.Len(t, ev1.Diagnostics, 2)
-	assert.Contains(t, strings.ToLower(ev1.Diagnostics[1].Message), "partition")
+	assert.Contains(t, strings.ToLower(ev1.Diagnostics[0].Message), "partition")
+	assert.Contains(t, strings.ToLower(ev1.Diagnostics[1].Message), "clustered")
 
 	// Step 2: add WHERE e.event_date >= '2026-01-01' AND e.tenant_id = 't1' via incremental didChange -> clears warnings.
 	client.didChange(t, uri, 2, lspContentChange{

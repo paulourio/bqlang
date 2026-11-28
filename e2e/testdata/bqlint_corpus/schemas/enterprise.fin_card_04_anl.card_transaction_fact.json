@@ -1,0 +1,23 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:fin_card_04_anl.card_transaction_fact",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "fin_card_04_anl",
+    "tableId": "card_transaction_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "transaction_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "merchant_id", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "merchant_category_cd", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "transaction_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "transaction_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "transaction_dt", "type": "DATE", "mode": "REQUIRED"}
+    ]
+  }
+}

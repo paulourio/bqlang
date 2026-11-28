@@ -272,7 +272,8 @@ func TestT3_F7_F11_FormatFixesLayoutPreservingDiagnostics(t *testing.T) {
 	client.didChange(t, uri, 2, lspContentChange{Text: formatted})
 	_, ev2 := client.waitDiagnostics(t, uri, cur, 10*time.Second)
 	require.Len(t, ev2.Diagnostics, 2)
-	assert.Contains(t, strings.ToLower(ev2.Diagnostics[1].Message), "partition")
+	assert.Contains(t, strings.ToLower(ev2.Diagnostics[0].Message), "partition")
+	assert.Contains(t, strings.ToLower(ev2.Diagnostics[1].Message), "clustered")
 }
 
 func TestT3_F4_F9_UTF16SurrogateBeforeCompletionDot(t *testing.T) {

@@ -587,8 +587,9 @@ func TestT1_F7_RequirePartitionFilterMissingAndSatisfied(t *testing.T) {
 
 	cur, ev1 := client.waitDiagnostics(t, uri, cur, 10*time.Second)
 	require.Len(t, ev1.Diagnostics, 2)
-	assert.Equal(t, 2, ev1.Diagnostics[1].Severity)
-	assert.Contains(t, strings.ToLower(ev1.Diagnostics[1].Message), "partition")
+	assert.Equal(t, 2, ev1.Diagnostics[0].Severity)
+	assert.Contains(t, strings.ToLower(ev1.Diagnostics[0].Message), "partition")
+	assert.Contains(t, strings.ToLower(ev1.Diagnostics[1].Message), "clustered")
 
 	client.didChange(t, uri, 2, lspContentChange{
 		Text: "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'",

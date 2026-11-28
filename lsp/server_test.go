@@ -796,7 +796,7 @@ require_partition_filter_severity = "warning"
 	refreshReq := c.waitSemanticTokensRefresh()
 	assert.Equal(t, "workspace/semanticTokens/refresh", refreshReq.Method)
 
-	// Wait until refreshed diagnostics carry require_partition_filter warning for remote_events.
+	// Wait until refreshed diagnostics carry BQP001 warning for remote_events.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		c.mu.Lock()
@@ -806,7 +806,7 @@ require_partition_filter_severity = "warning"
 		foundWarning := false
 		for _, ev := range list {
 			for _, d := range ev.Diagnostics {
-				if strings.Contains(d.Message, "event_date") || strings.Contains(d.Code, "partition") {
+				if d.Code == "BQP001" && strings.Contains(d.Message, "event_date") {
 					foundWarning = true
 				}
 			}
@@ -1322,4 +1322,137 @@ schema_dirs = [%q]
 	})
 	diagCleared := c.waitDiagnostics(uriNoCfg, cur)
 	assert.Empty(t, diagCleared.Diagnostics, "live didChangeConfiguration should disable diagnostics")
+}
+
+func TestConcurrentFormattingAndAnalysisRace(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	c := startTestServer(t, lsp.ServerOptions{})
+	initResp := c.call("initialize", lsp.InitializeParams{
+		RootURI: pathToURI(ws),
+	})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	queries := []string{
+		"select a, b, count(*) as n from (select 1 as a, 'x' as b) group by a, b",
+		"with cte as (select 1 as id, lower('ABC') as s) select id, s from cte |> where id > 0",
+		"select array_agg(struct(x as k, y as v)) from unnest([struct(1 as x, 2 as y)])",
+		"declare z int64 default 1; select z + 2 as total;",
+	}
+
+	uris := make([]string, len(queries))
+	for i, q := range queries {
+		uris[i] = pathToURI(filepath.Join(ws, fmt.Sprintf("q%d.sql", i)))
+		c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+			TextDocument: lsp.TextDocumentItem{
+				URI:        uris[i],
+				LanguageID: "bqlang",
+				Version:    1,
+				Text:       q,
+			},
+		})
+	}
+
+	const rounds = 12
+	type pendingReq struct {
+		method string
+		ch     <-chan lsp.RPCMessage
+	}
+
+	var (
+		reqs []pendingReq
+		wg   sync.WaitGroup
+	)
+	errCh := make(chan error, rounds*len(uris))
+
+	wg.Go(func() {
+		for r := range rounds {
+			for i, uri := range uris {
+				ver := r + 2
+				text := fmt.Sprintf("%s -- v%d\n", queries[i], ver)
+				if err := c.tr.SendNotification("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+					TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: ver},
+					ContentChanges: []lsp.TextDocumentContentChangeEvent{
+						{Text: text},
+					},
+				}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}
+	})
+
+	for r := range rounds {
+		for i, uri := range uris {
+			idBase := r*len(uris)*4 + i*4 + 100
+			reqs = append(reqs,
+				pendingReq{
+					method: "textDocument/formatting",
+					ch: c.startRequest(
+						json.RawMessage(strconv.Itoa(idBase)),
+						"textDocument/formatting",
+						lsp.DocumentFormattingParams{
+							TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+							Options:      lsp.FormattingOptions{TabSize: 2, InsertSpaces: true},
+						},
+					),
+				},
+				pendingReq{
+					method: "textDocument/hover",
+					ch: c.startRequest(
+						json.RawMessage(strconv.Itoa(idBase+1)),
+						"textDocument/hover",
+						lsp.HoverParams{
+							TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+							Position:     lsp.Position{Line: 0, Character: 7},
+						},
+					),
+				},
+				pendingReq{
+					method: "textDocument/completion",
+					ch: c.startRequest(
+						json.RawMessage(strconv.Itoa(idBase+2)),
+						"textDocument/completion",
+						lsp.CompletionParams{
+							TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+							Position:     lsp.Position{Line: 0, Character: 7},
+						},
+					),
+				},
+				pendingReq{
+					method: "textDocument/documentSymbol",
+					ch: c.startRequest(
+						json.RawMessage(strconv.Itoa(idBase+3)),
+						"textDocument/documentSymbol",
+						lsp.DocumentSymbolParams{
+							TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+						},
+					),
+				},
+			)
+		}
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+
+	for _, req := range reqs {
+		select {
+		case resp := <-req.ch:
+			require.Nil(t, resp.Error, "method %s returned error: %+v", req.method, resp.Error)
+			if req.method == "textDocument/formatting" {
+				var edits []lsp.TextEdit
+				require.NoError(t, json.Unmarshal(resp.Result, &edits))
+				assert.NotEmpty(t, edits, "unformatted SQL should produce formatting edits")
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for %s response", req.method)
+		}
+	}
 }

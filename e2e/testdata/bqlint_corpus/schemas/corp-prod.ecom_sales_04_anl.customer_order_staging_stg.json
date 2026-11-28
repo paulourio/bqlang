@@ -1,0 +1,25 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_04_anl.customer_order_staging_stg",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_04_anl",
+    "tableId": "customer_order_staging_stg"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "order_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "order_ts", "type": "TIMESTAMP", "mode": "REQUIRED"},
+      {"name": "order_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "order_status_cd", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "order_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "cdc_action_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

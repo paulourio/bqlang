@@ -1,0 +1,23 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:telem_service_08_met.service_metric_met",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "telem_service_08_met",
+    "tableId": "service_metric_met"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "metric_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "service_nm", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "deployment_environment_cd", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "event_qty", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "event_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "metric_dt", "type": "DATE", "mode": "REQUIRED"}
+    ]
+  }
+}

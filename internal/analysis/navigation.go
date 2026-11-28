@@ -9,6 +9,7 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 type jinjaSymbol struct {
@@ -140,10 +141,12 @@ func (e *Engine) Definition(ctx context.Context, uri string, pos syntax.Position
 		entry.mu.Lock()
 		defer entry.mu.Unlock()
 
-		wasmMu.Lock()
-		defer wasmMu.Unlock()
+		locs := wasm.WithLockResult(func() []Location {
+			return e.definitionInBranchWASM(uri, snap, br, tok, origOff)
+		})
+		wasm.MaybeNudgeGC()
 
-		return e.definitionInBranchWASM(uri, snap, br, tok, origOff), nil
+		return locs, nil
 	}
 
 	shadowOff := snap.Projected.OffsetMap.OrigByteToShadow(origOff)
@@ -160,10 +163,9 @@ func (e *Engine) Definition(ctx context.Context, uri string, pos syntax.Position
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	wasmMu.Lock()
-	defer wasmMu.Unlock()
-
-	return e.definitionInSQLWASM(uri, snap, st, tok, origOff, localOff), nil
+	return wasm.WithLockResult(func() []Location {
+		return e.definitionInSQLWASM(uri, snap, st, tok, origOff, localOff)
+	}), nil
 }
 
 func definitionInJinja(uri string, snap *DocumentSnapshot, tok syntax.Token) []Location {
@@ -4703,17 +4705,16 @@ func (e *Engine) DocumentSymbols(ctx context.Context, uri string) ([]DocumentSym
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	wasmMu.Lock()
-	defer wasmMu.Unlock()
-
 	symbols := make([]DocumentSymbol, 0)
 	symbols = append(symbols, collectJinjaDocSymbols(snap)...)
 
-	for _, st := range snap.Statements {
-		if st.ParseErr == nil && !isNilNode(st.ASTStmt) {
-			symbols = append(symbols, collectASTDocSymbols(snap, st, st.ASTStmt)...)
+	wasm.WithLock(func() {
+		for _, st := range snap.Statements {
+			if st.ParseErr == nil && !isNilNode(st.ASTStmt) {
+				symbols = append(symbols, collectASTDocSymbols(snap, st, st.ASTStmt)...)
+			}
 		}
-	}
+	})
 
 	sort.Slice(symbols, func(i, j int) bool {
 		return posLess(symbols[i].Range.Start, symbols[j].Range.Start)

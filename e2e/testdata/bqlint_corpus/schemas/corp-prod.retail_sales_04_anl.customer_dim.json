@@ -1,0 +1,28 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:retail_sales_04_anl.customer_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "retail_sales_04_anl",
+    "tableId": "customer_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "customer_nm", "type": "STRING", "mode": "NULLABLE"},
+      {
+        "name": "transactions",
+        "type": "RECORD",
+        "mode": "REPEATED",
+        "fields": [
+          {"name": "transaction_id", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "transaction_amt", "type": "NUMERIC", "mode": "NULLABLE"}
+        ]
+      },
+      {"name": "update_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "tier_cd", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "is_active_ind", "type": "BOOL", "mode": "NULLABLE"}
+    ]
+  }
+}

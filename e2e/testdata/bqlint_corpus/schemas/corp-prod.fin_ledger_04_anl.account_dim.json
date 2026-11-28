@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_ledger_04_anl.account_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_ledger_04_anl",
+    "tableId": "account_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "account_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "balance_amt", "type": "NUMERIC", "mode": "NULLABLE"}
+    ]
+  }
+}

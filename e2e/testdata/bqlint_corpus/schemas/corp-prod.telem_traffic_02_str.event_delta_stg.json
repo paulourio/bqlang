@@ -1,0 +1,17 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:telem_traffic_02_str.event_delta_stg",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "telem_traffic_02_str",
+    "tableId": "event_delta_stg"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "event_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "event_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "payload_txt", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

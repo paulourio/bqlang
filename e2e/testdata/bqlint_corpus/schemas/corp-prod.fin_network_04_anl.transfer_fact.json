@@ -1,0 +1,19 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_network_04_anl.transfer_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_network_04_anl",
+    "tableId": "transfer_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "transfer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "src_account_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "dst_account_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "transfer_amt", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "transfer_ts", "type": "TIMESTAMP", "mode": "REQUIRED"}
+    ]
+  }
+}

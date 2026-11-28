@@ -1,0 +1,22 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:crm_care_04_anl.customer_feedback_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "crm_care_04_anl",
+    "tableId": "customer_feedback_fact"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "feedback_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "feedback_txt", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "feedback_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "sentiment_status_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

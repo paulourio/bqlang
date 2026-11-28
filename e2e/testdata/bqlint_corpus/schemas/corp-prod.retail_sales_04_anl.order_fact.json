@@ -1,0 +1,22 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:retail_sales_04_anl.order_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "retail_sales_04_anl",
+    "tableId": "order_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "order_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "discount_rt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "cost_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "order_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "order_dt", "type": "DATE", "mode": "NULLABLE"},
+      {"name": "order_status_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

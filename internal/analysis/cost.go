@@ -12,6 +12,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -1058,75 +1059,24 @@ func collectASTTablePartsList(root googlesql.ASTNode) [][]string {
 	return out
 }
 
-func collectResolvedScannedTables(rs googlesql.ResolvedNode, cat *catalog.Catalog) []TableCostBreakdown {
-	if isNilNode(rs) || cat == nil {
+func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBreakdown {
+	if fr == nil || len(fr.TableScans) == 0 {
 		return nil
 	}
 
-	scanByID, colOrigins, scanCount := collectResolvedScanMetadata(rs, cat)
-	if scanCount == 0 {
-		return nil
-	}
+	filteredScans := sqlir.CollectSargablePartitionScans(fr)
+	byKey := make(map[string]int, len(fr.TableScans))
+	out := make([]TableCostBreakdown, 0, len(fr.TableScans))
 
-	propagateScanColOrigins(rs, colOrigins)
-	filteredScans := collectSargablePartitionScans(rs, colOrigins)
-
-	return buildScannedTableBreakdowns(scanByID, filteredScans, scanCount)
-}
-
-func collectResolvedScanMetadata(
-	rs googlesql.ResolvedNode,
-	cat *catalog.Catalog,
-) (map[int]*catalog.TableMeta, map[int32][]scanColOrigin, int) {
-	colOrigins := make(map[int32][]scanColOrigin)
-	scanByID := make(map[int]*catalog.TableMeta)
-	scanCounter := 0
-
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		scan, ok := n.(*googlesql.ResolvedTableScan)
-		if !ok || isNilNode(scan) {
-			return true
-		}
-
-		tbl, err := scan.Table()
-		if err != nil || isNilNode(tbl) {
-			return true
-		}
-
-		meta, found := cat.LookupTable(tbl)
-		if !found || meta == nil {
-			return true
-		}
-
-		scanCounter++
-		scanByID[scanCounter] = meta
-		if meta.EffectivePartitioning() != nil {
-			recordScanColOrigins(scan, tbl, meta, scanCounter, colOrigins)
-		}
-
-		return true
-	})
-
-	return scanByID, colOrigins, scanCounter
-}
-
-func buildScannedTableBreakdowns(
-	scanByID map[int]*catalog.TableMeta,
-	filteredScans map[int]bool,
-	scanCount int,
-) []TableCostBreakdown {
-	byKey := make(map[string]int, scanCount)
-	out := make([]TableCostBreakdown, 0, scanCount)
-
-	for id := 1; id <= scanCount; id++ {
-		meta := scanByID[id]
+	for _, sc := range fr.TableScans {
+		meta := sc.Meta
 		if meta == nil {
 			continue
 		}
 
 		key := strings.ToLower(meta.Ref.FullName())
 		if idx, exists := byKey[key]; exists {
-			if filteredScans[id] {
+			if filteredScans[sc.ScanID] {
 				out[idx].PartitionFiltered = true
 			}
 
@@ -1136,7 +1086,7 @@ func buildScannedTableBreakdowns(
 		entry := TableCostBreakdown{
 			Table:             meta.Ref.FullName(),
 			Partitioned:       meta.EffectivePartitioning() != nil,
-			PartitionFiltered: filteredScans[id],
+			PartitionFiltered: filteredScans[sc.ScanID],
 		}
 		if meta.NumBytes != nil {
 			entry.NumBytes = meta.NumBytes.Int64()

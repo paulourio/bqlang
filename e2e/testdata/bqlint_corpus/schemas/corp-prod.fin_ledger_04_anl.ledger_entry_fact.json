@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_ledger_04_anl.ledger_entry_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_ledger_04_anl",
+    "tableId": "ledger_entry_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "account_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "transaction_amt", "type": "NUMERIC", "mode": "NULLABLE"}
+    ]
+  }
+}

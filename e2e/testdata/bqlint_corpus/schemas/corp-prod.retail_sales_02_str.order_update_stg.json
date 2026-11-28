@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:retail_sales_02_str.order_update_stg",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "retail_sales_02_str",
+    "tableId": "order_update_stg"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "new_status_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

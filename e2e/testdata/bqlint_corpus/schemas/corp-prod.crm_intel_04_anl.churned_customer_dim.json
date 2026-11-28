@@ -1,0 +1,15 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:crm_intel_04_anl.churned_customer_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "crm_intel_04_anl",
+    "tableId": "churned_customer_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "NULLABLE"}
+    ]
+  }
+}

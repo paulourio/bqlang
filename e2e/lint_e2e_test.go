@@ -120,8 +120,8 @@ func TestE2E_LintMissingPartitionAndClusteringLSPAndCLI(t *testing.T) {
 	// 2. CLI check on directory finds unfiltered.sql and returns exit 1 with both lint codes.
 	resText := runCLI(t, bqpls, ws, env.env, "", "check", filepath.Join(ws, "queries"))
 	assert.Equal(t, 1, resText.exitCode, resText.stderr)
-	assert.Contains(t, resText.stdout, "warning[missing_partition_filter]")
-	assert.Contains(t, resText.stdout, "warning[clustering_filter]")
+	assert.Contains(t, resText.stdout, "warning[BQP002]")
+	assert.Contains(t, resText.stdout, "warning[BQP003]")
 
 	// 3. CLI lint -format json returns structured JSON diagnostics.
 	resJSON := runCLI(t, bqpls, ws, env.env, "", "lint", "-format", "json", badFile)

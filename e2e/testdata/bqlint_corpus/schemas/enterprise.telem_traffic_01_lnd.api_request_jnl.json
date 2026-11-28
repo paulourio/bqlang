@@ -1,0 +1,22 @@
+{
+  "kind": "bigquery#table",
+  "id": "enterprise:telem_traffic_01_lnd.api_request_jnl",
+  "tableReference": {
+    "projectId": "enterprise",
+    "datasetId": "telem_traffic_01_lnd",
+    "tableId": "api_request_jnl"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "request_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "tenant_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "user_id", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "request_latency_ms", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "request_dt", "type": "DATE", "mode": "REQUIRED"}
+    ]
+  }
+}

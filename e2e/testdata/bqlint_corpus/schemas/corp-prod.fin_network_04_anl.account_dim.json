@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_network_04_anl.account_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_network_04_anl",
+    "tableId": "account_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "account_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "account_type_cd", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "balance_amt", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "is_blocked_ind", "type": "BOOL", "mode": "REQUIRED"}
+    ]
+  }
+}

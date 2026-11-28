@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_04_anl.customer_wallet_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_04_anl",
+    "tableId": "customer_wallet_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "balance_amt", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

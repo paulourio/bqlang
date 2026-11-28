@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:risk_scoring_05_feat.customer_daily_feat",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "risk_scoring_05_feat",
+    "tableId": "customer_daily_feat"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "entity_id", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "time", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "credit_scorecard_val", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

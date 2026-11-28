@@ -1,0 +1,21 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:risk_scoring_07_inf.credit_scorecard_pred",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "risk_scoring_07_inf",
+    "tableId": "credit_scorecard_pred"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "partition_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "partition_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "credit_scorecard_val", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "default_ind", "type": "INT64", "mode": "NULLABLE"}
+    ]
+  }
+}

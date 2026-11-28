@@ -494,7 +494,7 @@ func TestLSPDryRunInfersViewPartitionColumnUpdatesDiagnosticsHoverAndSemanticTok
 	})
 
 	// 1. Dry-run failure must infer event_date as partition column on v_events,
-	// triggering a require_partition_filter diagnostic and semantic token refresh.
+	// triggering a BQP001 diagnostic and semantic token refresh.
 	diag := c.waitDiagMatching(uri, func(p lsp.PublishDiagnosticsParams) bool {
 		for _, d := range p.Diagnostics {
 			if d.Code == analysis.DiagCodeRequirePartitionFilter && strings.Contains(d.Message, "event_date") {
@@ -527,7 +527,7 @@ func TestLSPDryRunInfersViewPartitionColumnUpdatesDiagnosticsHoverAndSemanticTok
 	assert.True(t, hasSemanticTokenWithModifier(semRes.Data, 0, 7, uint32(analysis.ModPartitioned)), "expected ModPartitioned on event_date")
 
 	// 2. Once the user adds WHERE event_date = '2026-01-01', dry-run succeeds,
-	// require_partition_filter clears, and event_date REMAINS flagged as partitioned.
+	// BQP001 clears, and event_date REMAINS flagged as partitioned.
 	sqlFiltered := "SELECT event_date, user_id FROM proj.ds.v_events WHERE event_date = '2026-01-01'"
 	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
 		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
@@ -662,7 +662,7 @@ func TestLSPViewProbeStage3AuthorizedViewMissingPartitionFilterHoverAndSemanticT
 	})
 
 	// Stage 1 (200 GiB) -> Stage 2 (403 on restricted.events_base) -> Stage 3 binary search
-	// discovers optional partition column event_date and publishes missing_partition_filter.
+	// discovers optional partition column event_date and publishes BQP002.
 	diag := c.waitDiagMatching(uri, func(p lsp.PublishDiagnosticsParams) bool {
 		for _, d := range p.Diagnostics {
 			if d.Code == analysis.DiagCodeMissingPartitionFilter && strings.Contains(d.Message, "event_date") {
@@ -674,7 +674,7 @@ func TestLSPViewProbeStage3AuthorizedViewMissingPartitionFilterHoverAndSemanticT
 	})
 	assert.NotEmpty(t, diag.Diagnostics)
 	for _, d := range diag.Diagnostics {
-		assert.NotEqual(t, analysis.DiagCodeRequirePartitionFilter, d.Code, "Stage 3 optional partition must not emit require_partition_filter")
+		assert.NotEqual(t, analysis.DiagCodeRequirePartitionFilter, d.Code, "Stage 3 optional partition must not emit BQP001")
 	}
 	assert.GreaterOrEqual(t, baseGetDenied.Load(), int32(1), "expected Stage 2 tables.get attempt on underlying base table")
 
@@ -702,7 +702,7 @@ func TestLSPViewProbeStage3AuthorizedViewMissingPartitionFilterHoverAndSemanticT
 	assert.False(t, hasSemanticTokenWithModifier(semRes.Data, 0, 16, uint32(analysis.ModPartitioned)), "created_at must not be marked ModPartitioned")
 	assert.False(t, hasSemanticTokenWithModifier(semRes.Data, 0, 40, uint32(analysis.ModPartitioned)), "updated_at must not be marked ModPartitioned")
 
-	// Adding WHERE event_date = '2026-01-01' clears missing_partition_filter while ModPartitioned persists.
+	// Adding WHERE event_date = '2026-01-01' clears BQP002 while ModPartitioned persists.
 	sqlFiltered := sqlUnfiltered + "\nWHERE event_date = '2026-01-01'"
 	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
 		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},

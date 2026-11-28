@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_ledger_04_anl.credit_limit_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_ledger_04_anl",
+    "tableId": "credit_limit_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "credit_limit_amt", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

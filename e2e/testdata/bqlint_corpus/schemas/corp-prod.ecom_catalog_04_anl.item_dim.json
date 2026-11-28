@@ -1,0 +1,16 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_catalog_04_anl.item_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_catalog_04_anl",
+    "tableId": "item_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "item_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "item_desc", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

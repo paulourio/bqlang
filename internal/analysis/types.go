@@ -9,7 +9,9 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/linter"
 )
 
 // ErrDocumentNotOpen is returned when an analysis query targets an unopened URI.
@@ -124,19 +126,24 @@ const (
 const (
 	DiagCodeSyntax                 = "syntax"
 	DiagCodeSemantic               = "semantic"
-	DiagCodeRequirePartitionFilter = "require_partition_filter"
-	DiagCodeMissingPartitionFilter = "missing_partition_filter"
-	DiagCodeClusteringFilter       = "clustering_filter"
+	DiagCodeRequirePartitionFilter = bqconfig.RuleCodeBQP001
+	DiagCodeMissingPartitionFilter = bqconfig.RuleCodeBQP002
+	DiagCodeClusteringFilter       = bqconfig.RuleCodeBQP003
 	DiagCodeEstimatedCost          = "estimated_cost"
 )
 
-// Diagnostic represents a syntax, semantic, cost, or storage-layout lint diagnostic.
+// Diagnostic represents a syntax, semantic, cost, or lint diagnostic.
 type Diagnostic struct {
-	Range    syntax.Range       `json:"range"`
-	Severity DiagnosticSeverity `json:"severity,omitempty"`
-	Code     string             `json:"code,omitempty"`
-	Source   string             `json:"source,omitempty"`
-	Message  string             `json:"message"`
+	Range    syntax.Range           `json:"range"`
+	Severity DiagnosticSeverity     `json:"severity,omitempty"`
+	Code     string                 `json:"code,omitempty"`
+	Slug     string                 `json:"slug,omitempty"`
+	Source   string                 `json:"source,omitempty"`
+	Message  string                 `json:"message"`
+	Tags     []linter.DiagnosticTag `json:"tags,omitempty"`
+	DocURL   string                 `json:"docUrl,omitempty"`
+	Fixes    []linter.Fix           `json:"fixes,omitempty"`
+	NoqaEdit *linter.Edit           `json:"noqaEdit,omitempty"`
 }
 
 // MarkupContent holds formatted hover or completion documentation.
@@ -268,10 +275,25 @@ type CodeLens struct {
 	Command *Command     `json:"command,omitempty"`
 }
 
-// DocumentConfig specifies per-document catalog and LSP options overrides.
+// DocumentConfig specifies per-document catalog, LSP, lint, and formatter options overrides.
+//
+// When Options is nil, effective LSP options merge LoadedConfig.LSP (per
+// LoadedConfig.LSPDefined) > ClientLSP (per ClientLSPDefined) > Engine default
+// options > rule defaults across BQP001-BQP003 severities, DiagnosticsEnabled,
+// cost thresholds/severities, and default project/dataset. When LoadedConfig is
+// non-nil, LoadedConfig drives lint rule configuration and severities at the
+// file tier (taking precedence over Options for lint rules). When LoadedConfig
+// is nil and Options is non-nil, Options overrides ClientLSP at the file tier.
 type DocumentConfig struct {
-	Store   *catalog.Store
-	Options *bqconfig.LSPOptions
+	Store             *catalog.Store
+	Options           *bqconfig.LSPOptions
+	PrintOptions      *formatter.PrintOptions
+	FilePath          string
+	LoadedConfig      *bqconfig.LoadedConfig
+	ClientLint        *bqconfig.LintOptions
+	ClientLintDefined bqconfig.LintDefinedFields
+	ClientLSP         *bqconfig.LSPOptions
+	ClientLSPDefined  bqconfig.LSPDefinedFields
 }
 
 // isNilNode guards optional go-googlesql interface values against typed-nil pointers.

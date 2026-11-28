@@ -1,0 +1,19 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_04_anl.monthly_customer_summary_agg",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_04_anl",
+    "tableId": "monthly_customer_summary_agg"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "summary_month_dt", "type": "DATE", "mode": "NULLABLE"},
+      {"name": "customer_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "order_qty", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "spend_tot_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "order_avg_amt", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

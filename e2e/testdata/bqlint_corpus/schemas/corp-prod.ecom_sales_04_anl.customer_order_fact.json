@@ -1,0 +1,44 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:ecom_sales_04_anl.customer_order_fact",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "ecom_sales_04_anl",
+    "tableId": "customer_order_fact"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "order_ts", "type": "TIMESTAMP", "mode": "REQUIRED"},
+      {"name": "order_amt", "type": "FLOAT64", "mode": "NULLABLE"},
+      {"name": "order_status_cd", "type": "STRING", "mode": "NULLABLE"},
+      {
+        "name": "shipping_address",
+        "type": "RECORD",
+        "mode": "NULLABLE",
+        "fields": [
+          {"name": "street_desc", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "city_nm", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "postal_cd", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "country_cd", "type": "STRING", "mode": "NULLABLE"}
+        ]
+      },
+      {
+        "name": "line_items",
+        "type": "RECORD",
+        "mode": "REPEATED",
+        "fields": [
+          {"name": "sku_cd", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "item_qty", "type": "INT64", "mode": "NULLABLE"},
+          {"name": "unit_price_amt", "type": "FLOAT64", "mode": "NULLABLE"}
+        ]
+      },
+      {"name": "order_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "created_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "tracking_num", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "priority_cd", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

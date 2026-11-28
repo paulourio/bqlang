@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_network_04_anl.customer_dim",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_network_04_anl",
+    "tableId": "customer_dim"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "customer_nm", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "city_nm", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "tax_bk", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

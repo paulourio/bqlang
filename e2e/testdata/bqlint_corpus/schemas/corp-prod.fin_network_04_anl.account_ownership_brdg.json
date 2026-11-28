@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:fin_network_04_anl.account_ownership_brdg",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "fin_network_04_anl",
+    "tableId": "account_ownership_brdg"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "ownership_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "account_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "assigned_ts", "type": "TIMESTAMP", "mode": "REQUIRED"}
+    ]
+  }
+}

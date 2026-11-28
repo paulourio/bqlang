@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 const (
@@ -306,6 +308,16 @@ func (s *Server) baseLSPOptions() *bqconfig.LSPOptions {
 	return bqconfig.DefaultLSPOptions()
 }
 
+func clonePrintOptions(opts *formatter.PrintOptions) *formatter.PrintOptions {
+	if opts == nil {
+		return formatter.DefaultPrintOptions()
+	}
+
+	cp := *opts
+
+	return &cp
+}
+
 func (s *Server) loadInitialDefaultConfig() *bqconfig.LoadedConfig {
 	return s.normalizeLoadedConfig(loadInitialDefaultConfig(s.loader, s.logger))
 }
@@ -323,6 +335,7 @@ func loadInitialDefaultConfig(loader *bqconfig.Loader, logger *slog.Logger) *bqc
 	return &bqconfig.LoadedConfig{
 		PrintOptions: formatter.DefaultPrintOptions(),
 		LSP:          bqconfig.DefaultLSPOptions(),
+		Lint:         bqconfig.DefaultLintOptions(),
 	}
 }
 
@@ -1684,9 +1697,12 @@ func (s *Server) handleFormatting(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	loaded, _ := s.resolveDocConfig(ctx, uri)
-	formatted, err := formatter.NewBigQueryFormatter(
-		formatter.WithPrintOptions(loaded.PrintOptions),
-	).Format(text)
+	formatted, err := wasm.WithLockErr(func() (string, error) {
+		return formatter.NewBigQueryFormatter(
+			formatter.WithPrintOptions(loaded.PrintOptions),
+		).Format(text)
+	})
+	wasm.MaybeNudgeGC()
 	if err != nil {
 		s.logger.DebugContext(ctx, "formatting skipped due to syntax or print error", slog.String("uri", uri), slog.Any("error", err))
 		return []TextEdit{}, nil
@@ -1744,20 +1760,22 @@ func mapAnalysisError(err error) *ResponseError {
 }
 
 func (s *Server) resolveDocConfig(ctx context.Context, rawURI string) (*bqconfig.LoadedConfig, *analysis.DocumentConfig) {
-	loaded := s.loadConfigForURI(ctx, rawURI)
+	rawLoaded := s.loadRawConfigForURI(ctx, rawURI)
+	loaded := cloneLoadedConfig(rawLoaded)
+	s.applyClientLSPFallback(loaded)
 	store := s.getOrCreateStore(ctx, loaded.LSP)
+	fsPath, _ := uriToPath(rawURI)
+	effClientLSP, effClientLSPDef := s.effectiveClientLSP()
 
 	return loaded, &analysis.DocumentConfig{
-		Store:   store,
-		Options: loaded.LSP,
+		Store:            store,
+		Options:          loaded.LSP,
+		PrintOptions:     loaded.PrintOptions,
+		FilePath:         fsPath,
+		LoadedConfig:     rawLoaded,
+		ClientLSP:        effClientLSP,
+		ClientLSPDefined: effClientLSPDef,
 	}
-}
-
-func (s *Server) loadConfigForURI(ctx context.Context, rawURI string) *bqconfig.LoadedConfig {
-	loaded := s.loadRawConfigForURI(ctx, rawURI)
-	s.applyClientLSPFallback(loaded)
-
-	return loaded
 }
 
 func (s *Server) loadRawConfigForURI(ctx context.Context, rawURI string) *bqconfig.LoadedConfig {
@@ -1816,6 +1834,117 @@ func (s *Server) applyClientLSPFallback(loaded *bqconfig.LoadedConfig) {
 	loaded.LSP = bqconfig.MergeLSPOptionsOver(s.baseLSPOptions(), loaded.LSP, loaded.LSPDefined, clientLSP, clientDef)
 }
 
+func (s *Server) effectiveClientLSP() (*bqconfig.LSPOptions, bqconfig.LSPDefinedFields) {
+	s.docsMu.RLock()
+	clientLSP := s.clientLSP
+	clientDef := s.clientLSPDefined
+	s.docsMu.RUnlock()
+
+	if s.defaultLSPOptions == nil {
+		if clientLSP == nil {
+			return nil, bqconfig.LSPDefinedFields{}
+		}
+
+		return cloneLSPOptions(clientLSP), clientDef
+	}
+
+	effLSP := bqconfig.MergeLSPOptionsOver(s.defaultLSPOptions, clientLSP, clientDef, nil, bqconfig.LSPDefinedFields{})
+	effDef := clientDef
+	if s.defaultLSPOptions.RequirePartitionFilterSeverity.IsValid() {
+		effDef.RequirePartitionFilterSeverity = true
+	}
+	if s.defaultLSPOptions.MissingPartitionFilterSeverity.IsValid() {
+		effDef.MissingPartitionFilterSeverity = true
+	}
+	if s.defaultLSPOptions.ClusteringFilterSeverity.IsValid() {
+		effDef.ClusteringFilterSeverity = true
+	}
+
+	return effLSP, effDef
+}
+
+func cloneLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	cp := *cfg
+	if cfg.PrintOptions != nil {
+		cp.PrintOptions = clonePrintOptions(cfg.PrintOptions)
+	}
+	if cfg.LSP != nil {
+		cp.LSP = cloneLSPOptions(cfg.LSP)
+	}
+	if cfg.Lint != nil {
+		cp.Lint = cloneLintOptions(cfg.Lint)
+	}
+
+	return &cp
+}
+
+func cloneLintOptions(opts *bqconfig.LintOptions) *bqconfig.LintOptions {
+	if opts == nil {
+		return nil
+	}
+
+	cp := *opts
+	cp.Select = slices.Clone(opts.Select)
+	cp.ExtendSelect = slices.Clone(opts.ExtendSelect)
+	cp.Ignore = slices.Clone(opts.Ignore)
+	cp.ExtendIgnore = slices.Clone(opts.ExtendIgnore)
+	cp.Fixable = slices.Clone(opts.Fixable)
+	cp.Unfixable = slices.Clone(opts.Unfixable)
+	cp.Exclude = slices.Clone(opts.Exclude)
+	cp.ExtendExclude = slices.Clone(opts.ExtendExclude)
+	cp.Severity = maps.Clone(opts.Severity)
+	cp.PerFileIgnores = cloneStringSliceMap(opts.PerFileIgnores)
+	cp.Rules = cloneRuleOptionsMap(opts.Rules)
+
+	return &cp
+}
+
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	if src == nil {
+		return nil
+	}
+
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = slices.Clone(v)
+	}
+
+	return out
+}
+
+func cloneRuleOptionsMap(src map[string]bqconfig.RuleOptions) map[string]bqconfig.RuleOptions {
+	if src == nil {
+		return nil
+	}
+
+	out := make(map[string]bqconfig.RuleOptions, len(src))
+	for k, v := range src {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+
+		ro := make(bqconfig.RuleOptions, len(v))
+		for rk, rv := range v {
+			switch s := rv.(type) {
+			case []string:
+				ro[rk] = slices.Clone(s)
+			case []any:
+				ro[rk] = slices.Clone(s)
+			default:
+				ro[rk] = rv
+			}
+		}
+		out[k] = ro
+	}
+
+	return out
+}
+
 func (s *Server) normalizeLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
 	if cfg.PrintOptions == nil {
 		cfg.PrintOptions = formatter.DefaultPrintOptions()
@@ -1827,6 +1956,10 @@ func (s *Server) normalizeLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.Loa
 		cfg.LSP = bqconfig.MergeLSPOptionsOver(s.baseLSPOptions(), cfg.LSP, cfg.LSPDefined, nil, bqconfig.LSPDefinedFields{})
 	}
 
+	if cfg.Lint == nil {
+		cfg.Lint = bqconfig.DefaultLintOptions()
+	}
+
 	return cfg
 }
 
@@ -1834,6 +1967,7 @@ func (s *Server) defaultLoadedConfig() *bqconfig.LoadedConfig {
 	return &bqconfig.LoadedConfig{
 		PrintOptions: formatter.DefaultPrintOptions(),
 		LSP:          s.baseLSPOptions(),
+		Lint:         bqconfig.DefaultLintOptions(),
 	}
 }
 

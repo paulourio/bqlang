@@ -1,0 +1,21 @@
+{
+  "kind": "bigquery#table",
+  "id": "corp-prod:telem_traffic_01_lnd.daily_event_jnl",
+  "tableReference": {
+    "projectId": "corp-prod",
+    "datasetId": "telem_traffic_01_lnd",
+    "tableId": "daily_event_jnl"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "event_dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "event_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "event_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "payload_txt", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}
