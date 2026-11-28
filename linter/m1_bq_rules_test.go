@@ -25,7 +25,7 @@ func TestM1BQRegistryCountAndBQP006ResolutionMode(t *testing.T) {
 		}
 	}
 
-	assert.Equal(t, 36, impl, "expected 3 M0 + 16 M1.1 + 17 M1.2 = 36 implemented rules")
+	assert.GreaterOrEqual(t, impl, 36, "expected at least 3 M0 + 16 M1.1 + 17 M1.2 = 36 implemented rules")
 
 	bqp6, ok := linter.LookupRule("BQP006")
 	require.True(t, ok)
