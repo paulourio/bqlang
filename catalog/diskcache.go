@@ -348,8 +348,7 @@ func (c *diskCache) getTable(ref TableRef, now time.Time) (*TableMeta, time.Time
 
 	c.tableQueries.Add(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
-	defer cancel()
+	ctx := diskReadContext()
 
 	var (
 		payload   []byte
@@ -610,9 +609,7 @@ func (c *diskCache) listTableSummaries(project, dataset string, now time.Time) [
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
-	defer cancel()
-
+	ctx := diskReadContext()
 	cutoff := now.Add(-ttl).UnixNano()
 	out, queryErr := queryDiskTableSummaries(ctx, db, project, dataset, cutoff)
 	release()
