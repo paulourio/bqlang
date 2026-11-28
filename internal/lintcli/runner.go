@@ -149,6 +149,8 @@ func ParseArgs(
 			return Options{}, runRulesSubcommand(args[1:], stdout, stderr)
 		case "clean":
 			return Options{}, runCleanSubcommand(args[1:], stderr)
+		case "migrate-sqlfluff":
+			return Options{}, runMigrateSQLFluffSubcommand(args[1:], stdout, stderr)
 		case "check", "lint":
 			args = args[1:]
 		}
@@ -313,7 +315,7 @@ func parseLintFlagSet(
 	registerLintFlags(fs, profile, &vals)
 	fs.Usage = func() {
 		if profile == ProfileStandalone {
-			fmt.Fprintf(stderr, "usage: %s [rules|clean|version] [flags] [path ...]\n", progName)
+			fmt.Fprintf(stderr, "usage: %s [rules|clean|version|migrate-sqlfluff] [flags] [path ...]\n", progName)
 		} else {
 			fmt.Fprintf(stderr, "usage: %s [flags] [path ...]\n", progName)
 		}
