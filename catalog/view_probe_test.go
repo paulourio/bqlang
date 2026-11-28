@@ -653,7 +653,10 @@ func TestViewProbeStage3AuthorizedViewBinarySearch7TemporalColumns(t *testing.T)
 	}))
 	t.Cleanup(srv.Close)
 
-	fixedNow := time.Now().UTC().Truncate(time.Second)
+	// Both Stores share one fixed clock: the probe literals below are derived
+	// from its year (2026 + 2), and the reload must see the row written by
+	// the first Store as fresh under the 24 h cache TTL.
+	fixedNow := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	cacheDir := t.TempDir()
 	store := newViewProbeTestStore(
 		t,
