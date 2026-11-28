@@ -1773,7 +1773,7 @@ func TestProjectSQL_LeadingBOM(t *testing.T) {
 
 	proj := syntax.ProjectSQL(src, tokens)
 	assert.Equal(t, "   SELECT 1 AS x\n", proj.SQL)
-	assert.Equal(t, len(src), len(proj.SQL), "BOM blanking must preserve byte offsets")
+	assert.Len(t, proj.SQL, len(src), "BOM blanking must preserve byte offsets")
 
 	orig, ok := proj.OffsetMap.ShadowByteToOrig(strings.Index(proj.SQL, "SELECT"))
 	require.True(t, ok)
