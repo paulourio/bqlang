@@ -92,6 +92,47 @@ func DeepNesting(depth int) string {
 	return "SELECT " + expr + " AS v FROM `proj.ds.users`;\n"
 }
 
+// DeepSubqueries returns a statement whose FROM clause nests depth derived
+// tables, each filtering and re-projecting the one below (adversarial for
+// rules that resolve references or walk scopes per query block).
+func DeepSubqueries(depth int) string {
+	q := "SELECT user_id, country FROM `proj.ds.users`"
+	for i := range depth {
+		q = fmt.Sprintf("SELECT t%[1]d.user_id, t%[1]d.country FROM (%[2]s) AS t%[1]d WHERE t%[1]d.user_id > %[1]d", i, q)
+	}
+
+	return q + ";\n"
+}
+
+// CTEChain returns a statement with n CTEs, each reading the previous one
+// (adversarial for CTE reference, ordering, and unused-CTE rules).
+func CTEChain(n int) string {
+	var b strings.Builder
+	b.WriteString("WITH c0 AS (SELECT user_id, country FROM `proj.ds.users`)")
+	for i := 1; i < n; i++ {
+		fmt.Fprintf(&b, ",\nc%d AS (SELECT user_id, country FROM c%d WHERE user_id > %d)", i, i-1, i)
+	}
+	fmt.Fprintf(&b, "\nSELECT user_id, country FROM c%d;\n", n-1)
+
+	return b.String()
+}
+
+// WidePredicate returns a statement whose WHERE clause is an n-term AND
+// chain of OR pairs (adversarial for predicate and comparison rules).
+func WidePredicate(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT user_id FROM `proj.ds.users` WHERE ")
+	for i := range n {
+		if i > 0 {
+			b.WriteString(" AND ")
+		}
+		fmt.Fprintf(&b, "(user_id <> %d OR country = 'c%d')", i, i)
+	}
+	b.WriteString(";\n")
+
+	return b.String()
+}
+
 // WideSelect returns a statement projecting n computed columns (adversarial
 // for per-column alias, duplicate, and qualification rules).
 func WideSelect(n int) string {
