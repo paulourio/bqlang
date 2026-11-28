@@ -191,6 +191,10 @@ func (s *Server) handleExecuteCommand(ctx context.Context, tr *Transport, raw js
 		return s.executeApplyFixAll(ctx, tr, params.Arguments)
 	case CommandExplainRule:
 		return executeExplainRule(params.Arguments)
+	case CommandRefreshTable:
+		return s.executeRefreshTable(ctx, params.Arguments)
+	case CommandRefreshCatalog:
+		return s.executeRefreshCatalog(params.Arguments)
 	default:
 		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: "unknown command: " + params.Command}
 	}

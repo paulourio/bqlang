@@ -49,6 +49,7 @@
 //   - Diagnostic.data (DiagnosticFixData): versioned quick-fix and noqa edits, sent only to
 //     clients that declare publishDiagnostics.dataSupport.
 //   - source.fixAll.bqpls code actions and the bqpls.applyFixAll / bqpls.explainRule commands.
+//   - bqpls.refreshTable / bqpls.refreshCatalog commands: refetch cached table metadata.
 //
 // See PROTOCOL.md in this package for full wire schemas and the semantic token legend.
 package lsp
@@ -818,6 +819,10 @@ const (
 const (
 	CommandApplyFixAll = "bqpls.applyFixAll"
 	CommandExplainRule = "bqpls.explainRule"
+	// CommandRefreshTable discards the cached metadata of one table.
+	CommandRefreshTable = "bqpls.refreshTable"
+	// CommandRefreshCatalog discards the cached metadata of every table.
+	CommandRefreshCatalog = "bqpls.refreshCatalog"
 )
 
 // CodeActionContext carries the diagnostics and kind filter of a code action request.

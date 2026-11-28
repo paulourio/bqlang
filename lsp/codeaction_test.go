@@ -244,7 +244,7 @@ func TestCodeActionCapabilitiesAdvertised(t *testing.T) {
 		res.Capabilities.CodeActionProvider.CodeActionKinds)
 	assert.True(t, res.Capabilities.CodeActionProvider.ResolveProvider)
 	require.NotNil(t, res.Capabilities.ExecuteCommandProvider)
-	assert.ElementsMatch(t, []string{"bqpls.applyFixAll", "bqpls.explainRule"},
+	assert.ElementsMatch(t, []string{"bqpls.applyFixAll", "bqpls.explainRule", "bqpls.refreshTable", "bqpls.refreshCatalog"},
 		res.Capabilities.ExecuteCommandProvider.Commands)
 }
 

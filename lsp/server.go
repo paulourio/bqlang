@@ -1078,7 +1078,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			CodeLensProvider:           &CodeLensOptions{ResolveProvider: false},
 			DocumentFormattingProvider: true,
 			ExecuteCommandProvider: &ExecuteCommandOptions{
-				Commands: []string{CommandApplyFixAll, CommandExplainRule},
+				Commands: []string{CommandApplyFixAll, CommandExplainRule, CommandRefreshTable, CommandRefreshCatalog},
 			},
 			SemanticTokensProvider: &SemanticTokensOptions{
 				Legend: fromAnalysisSemanticLegend(analysis.DefaultSemanticTokensLegend()),

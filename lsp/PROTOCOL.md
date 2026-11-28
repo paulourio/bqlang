@@ -262,7 +262,10 @@ The `initialize` response always advertises the command provider. For clients th
       "resolveProvider": true
     },
     "executeCommandProvider": {
-      "commands": ["bqpls.applyFixAll", "bqpls.explainRule"]
+      "commands": [
+        "bqpls.applyFixAll", "bqpls.explainRule",
+        "bqpls.refreshTable", "bqpls.refreshCatalog"
+      ]
     }
   }
 }
@@ -348,6 +351,8 @@ Resolution always runs the fixer against the current text, so an action created 
 | :--- | :--- | :--- |
 | `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32602` when the URI argument is missing or names a document that is not open, and otherwise with `-32600` when the client lacks `workspace.applyEdit`. |
 | `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry. Unknown rules and unknown commands fail with `-32602`. |
+| `bqpls.refreshTable` | `[ref]`, `[{"table": ref, "uri": uri}]`, or `[{"projectId": p, "datasetId": d, "tableId": t, "uri": uri}]` | Refreshes the cached metadata of one table (Section 5.6) and returns a `RefreshStats` object. `uri` is optional. |
+| `bqpls.refreshCatalog` | `[]`, `[uri]`, or `[{"uri": uri}]` | Refreshes the cached metadata of every table (Section 5.6) and returns a `RefreshStats` object. |
 
 The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-rows-style`), and legacy aliases case-insensitively:
 
@@ -367,6 +372,36 @@ The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-
   "markdown": "### CV04 `count-rows-style`: COUNT rows style\n\n..."
 }
 ```
+
+### 5.6 Catalog Refresh Commands
+
+The server caches table metadata in memory and in the disk cache under `cache_dir` until `cache_ttl_seconds` passes. After a schema changes in BigQuery, `bqpls.refreshTable` and `bqpls.refreshCatalog` make hover, completion, and diagnostics use the new schema before the cache expires.
+
+The argument `ref` is a table reference as written in SQL, with or without backticks: `table`, `dataset.table`, or `project.dataset.table`. Missing parts come from `default_project` and `default_dataset`. With `uri`, the command acts on the catalog of that open document only; without it, the command acts on every catalog the server holds, since documents with different configurations use different catalogs.
+
+| Mode | `bqpls.refreshTable` | `bqpls.refreshCatalog` |
+| :--- | :--- | :--- |
+| `bigquery_api_enabled = true` | Queues a fetch of the table at once. The cached metadata stays in use until the fetch completes. A `404` reply removes the table from memory and from the disk cache. | Marks every cached table and disk cache row as stale and drops cached dataset and table listings. A stale table stays in use and is fetched again the next time a document looks it up. |
+| `bigquery_api_enabled = false` | Drops the table from memory, so the next lookup reads the disk cache, which another process may have updated. | Drops every cached table and listing from memory, so the next lookups read the disk cache. |
+
+Both commands clear negative lookup backoffs, so a table created after a failed lookup is fetched again. Tables loaded from `schema_dirs` are never refreshed; edit their files instead. Neither command waits for BigQuery. Each re-analyzes the open documents at once, republishes their diagnostics, and sends `workspace/semanticTokens/refresh` and `workspace/codeLens/refresh` when the client supports them. Every fetch that completes later does the same.
+
+The `bqpls.refreshCatalog` command starts no fetch by itself. Only tables that open documents still use are fetched, through the catalog's fetch queue of 128 tables and its two workers. When the queue is full, the server logs a warning and fetches the table on a later lookup, so a catalog of any size never starts more than two concurrent fetches.
+
+The `RefreshStats` result counts the tables each mode handled, summed over the catalogs the command acted on:
+
+```json
+{ "queued": 1, "stale": 0, "evicted": 0, "static": 0 }
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `queued` | Tables whose fetch the command queued. |
+| `stale` | Cached tables marked for a fetch on their next lookup. |
+| `evicted` | Cached tables dropped from memory to be read from the disk cache again. |
+| `static` | Tables from `schema_dirs`, left unchanged. |
+
+The `bqpls.refreshTable` command fails with `-32602` when the arguments name no table, the reference has an empty part, the `uri` names no open document, or no catalog can complete the reference with a project and dataset. It fails with `-32603` when the fetch queue is full; the message names the queue size, and the client can retry.
 
 ## 6. Completion Text Edits
 
