@@ -613,6 +613,7 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 		linter.WithOverrides(overrides),
 		linter.WithResolve(opts.Profile.DefaultResolve()),
 		linter.WithStmtCache(stmtCache),
+		linter.WithCLIOnlyRules(),
 	)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", progName, err)

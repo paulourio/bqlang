@@ -1,0 +1,102 @@
+rule = "BQC007"
+
+[[cases]]
+description = "LAST_VALUE and running SUM with ORDER BY and no frame trigger BQC007 info"
+kind = "positive"
+expect_count = 2
+expect_severity = "info"
+input = """
+SELECT user_id,
+       LAST_VALUE(country) OVER (PARTITION BY user_id ORDER BY signup_at) AS last_country,
+       SUM(amount) OVER (PARTITION BY user_id ORDER BY signup_at) AS running_amt
+  FROM ds.users;
+"""
+
+[[cases]]
+description = "Named WINDOW supplying ORDER BY without a frame triggers BQC007"
+kind = "positive"
+expect_count = 2
+input = """
+SELECT AVG(amount) OVER w AS avg_amt,
+       COUNT(*) OVER (w2 ORDER BY ts) AS cnt
+  FROM ds.events
+WINDOW w AS (PARTITION BY user_id ORDER BY ts),
+       w2 AS (PARTITION BY user_id);
+"""
+
+[[cases]]
+description = "Numbering, navigation, FIRST_VALUE, explicit frames, and ORDER BY-less windows are exempt"
+kind = "negative"
+input = """
+SELECT ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ts) AS rn,
+       RANK() OVER (ORDER BY ts) AS rnk,
+       DENSE_RANK() OVER (ORDER BY ts) AS drnk,
+       LAG(amount) OVER (ORDER BY ts) AS prev_amt,
+       LEAD(amount) OVER (ORDER BY ts) AS next_amt,
+       FIRST_VALUE(amount) OVER (PARTITION BY user_id ORDER BY ts) AS first_amt,
+       NTILE(4) OVER (ORDER BY ts) AS quartile,
+       SUM(amount) OVER (PARTITION BY user_id) AS total_amt,
+       SUM(amount) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_amt,
+       LAST_VALUE(amount) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_amt,
+       AVG(amount) OVER w AS framed_avg
+  FROM ds.events
+WINDOW w AS (ORDER BY ts ROWS BETWEEN 6 PRECEDING AND CURRENT ROW);
+"""
+
+[[cases]]
+description = "Cumulative aggregates ordered by a provably unique GROUP BY key have no peers and are exempt"
+kind = "negative"
+input = """
+WITH
+  score_agg AS (SELECT score_val, COUNT(*) AS cnt FROM ds.t GROUP BY score_val),
+  totals AS (SELECT SUM(cnt) AS tot FROM score_agg)
+SELECT s.score_val,
+       SAFE_DIVIDE(SUM(s.cnt) OVER (ORDER BY s.score_val ASC), t.tot) AS cdf
+  FROM score_agg AS s
+       CROSS JOIN
+       totals AS t;
+SELECT d, SUM(SUM(x)) OVER (ORDER BY d) AS running FROM ds.t GROUP BY d;
+SELECT k, d, SUM(SUM(x)) OVER (PARTITION BY k ORDER BY d) AS running FROM ds.t GROUP BY k, d;
+"""
+
+[[cases]]
+description = "Unique-key exemption never covers LAST_VALUE, partial keys, or fan-out joins"
+kind = "positive"
+expect_count = 3
+input = """
+SELECT d, LAST_VALUE(SUM(x)) OVER (ORDER BY d) AS last_sum FROM ds.t GROUP BY d;
+SELECT k, d, SUM(SUM(x)) OVER (ORDER BY d) AS running FROM ds.t GROUP BY k, d;
+WITH agg AS (SELECT d, COUNT(*) AS cnt FROM ds.t GROUP BY d)
+SELECT SUM(a.cnt) OVER (ORDER BY a.d) AS running
+  FROM agg AS a
+       INNER JOIN ds.events AS e ON a.d = e.d;
+"""
+
+[[cases]]
+description = "Jinja templated running aggregate triggers BQC007"
+kind = "jinja"
+filename = "running.sql.j2"
+expect_count = 1
+expect_severity = "info"
+input = """
+SELECT {{ key_col }},
+       SUM(amount) OVER (PARTITION BY {{ key_col }} ORDER BY ts) AS running_amt
+  FROM {{ ref('events') }}
+"""
+
+[[cases]]
+description = "Pipe EXTEND running aggregate triggers BQC007"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM ds.events
+|> EXTEND SUM(amount) OVER (PARTITION BY user_id ORDER BY ts) AS running_amt
+|> SELECT user_id, running_amt;
+"""
+
+[[cases]]
+description = "DisplayOnly frame suggestion is never batch-applied"
+kind = "idempotence"
+input = """
+SELECT LAST_VALUE(amount) OVER (ORDER BY ts) AS last_amt FROM ds.events;
+"""

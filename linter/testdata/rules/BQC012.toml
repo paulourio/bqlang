@@ -1,0 +1,105 @@
+rule = "BQC012"
+
+[[cases]]
+description = "CONCAT and || over resolved NULLABLE columns trigger opt-in BQC012"
+kind = "positive"
+resolve = true
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+SELECT CONCAT('m:', label) AS tag,
+       label || '-' || code AS combo
+  FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "BYTES CONCAT over a NULLABLE column triggers BQC012"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+SELECT CONCAT(b'\\x00', payload) AS framed FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "REQUIRED columns, IFNULL-wrapped args, outer IFNULL guards, and computed args are exempt"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+SELECT CONCAT('c:', code) AS required_tag,
+       CONCAT('m:', IFNULL(label, '')) AS guarded_tag,
+       IFNULL(CONCAT('m:', label), 'n/a') AS outer_guard,
+       CONCAT('id:', CAST(metric_id AS STRING)) AS id_tag
+  FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "Without resolution the semantic rule never runs"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+SELECT CONCAT('m:', label) AS tag FROM bqc_metrics;
+"""
+
+[[cases]]
+description = "Resolved Jinja template CONCAT over a nullable column triggers BQC012"
+kind = "jinja"
+filename = "labels.sql.j2"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+{% if true %}
+SELECT CONCAT('m:', label) AS tag
+  FROM bqc_metrics
+{% endif %}
+"""
+
+[[cases]]
+description = "Resolved pipe EXTEND concatenation over a nullable column triggers BQC012"
+kind = "pipe"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+FROM bqc_metrics
+|> EXTEND label || code AS combo
+|> SELECT combo;
+"""
+
+[[cases]]
+description = "Unsafe fix wraps nullable arguments in IFNULL and second pass is a no-op"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQC012"]
+"""
+input = """
+SELECT CONCAT('m:', label, code) AS tag FROM bqc_metrics;
+"""
+expected_fixed = """
+SELECT CONCAT('m:', IFNULL(label, ''), code) AS tag FROM bqc_metrics;
+"""

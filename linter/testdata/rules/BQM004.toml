@@ -1,0 +1,114 @@
+rule = "BQM004"
+
+[[cases]]
+description = "Manual z-score scaling in a CREATE MODEL query without TRANSFORM triggers opt-in BQM004 info"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE MODEL ds.m OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT (x - 35.0) / 12.0 AS sx, y FROM ds.t);
+"""
+
+[[cases]]
+description = "Window-statistic scaling and ML preprocessing functions outside TRANSFORM trigger BQM004 once per model"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE MODEL ds.m1 OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS SELECT (age - AVG(age) OVER ()) / STDDEV(age) OVER () AS z_age, y FROM ds.t;
+CREATE MODEL ds.m2 OPTIONS (model_type = 'LOGISTIC_REG', input_label_cols = ['y'])
+AS SELECT ML.MIN_MAX_SCALER(income) OVER () AS s_income, y FROM ds.t;
+"""
+
+[[cases]]
+description = "Scaling materialized in an earlier TEMP table that feeds CREATE MODEL triggers BQM004"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE TEMP TABLE temp_prepped_feature_stg
+AS (
+  SELECT (age_qty - 35.0) / 12.0 AS scaled_age_val, target_val
+    FROM ds.applicant_training_mtx
+);
+
+CREATE MODEL ds.mdl_applicant_score
+OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['target_val'])
+AS (SELECT * FROM temp_prepped_feature_stg);
+"""
+
+[[cases]]
+description = "TRANSFORM clauses, ratio features, and non-model queries are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE MODEL ds.m TRANSFORM (ML.STANDARD_SCALER(x) OVER () AS sx, y)
+OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT x, y FROM ds.t);
+CREATE MODEL ds.m2 OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT (revenue - cost) / revenue AS margin_rt, y FROM ds.t);
+SELECT (x - 35.0) / 12.0 AS sx FROM ds.t;
+"""
+
+[[cases]]
+description = "Opt-in BQM004 stays silent under the default rule selection"
+kind = "negative"
+input = """
+CREATE MODEL ds.m OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT (x - 35.0) / 12.0 AS sx, y FROM ds.t);
+"""
+
+[[cases]]
+description = "Jinja templated CREATE MODEL with manual scaling triggers BQM004"
+kind = "jinja"
+filename = "train.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE OR REPLACE MODEL {{ this }}
+OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT (x - 10) / 2.5 AS sx, y FROM {{ ref('train') }});
+"""
+
+[[cases]]
+description = "Pipe training query with manual scaling triggers BQM004"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE MODEL ds.m OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS FROM ds.t |> SELECT (x - 35.0) / 12.0 AS sx, y;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQM004 never modifies source"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQM004"]
+"""
+input = """
+CREATE MODEL ds.m OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y'])
+AS (SELECT (x - 35.0) / 12.0 AS sx, y FROM ds.t);
+"""

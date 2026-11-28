@@ -2340,7 +2340,7 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQM004", slug: "ml-external-feature-transform"},
 		{code: "BQM005", slug: "materialized-view-unsupported"},
 		{code: "BQG001", slug: "gql-unbounded-path-quantifier", schema: new(schemaBQG001())},
-		{code: "BQG002", slug: "gql-missing-acyclic-guard"},
+		{code: "BQG002", slug: "gql-missing-acyclic-guard", schema: new(schemaBQG002())},
 		{code: "BQG003", slug: "gql-raw-element-return"},
 		{code: "BQG004", slug: "gql-unused-declare-or-let"},
 		{code: "BQI001", slug: "prefer-qualify"},
@@ -3167,6 +3167,35 @@ func schemaBQG001() ruleSchema {
 
 			out := make(RuleOptions)
 			setPtrInt(out, "max_quantifier_bound", t.MaxQuantifierBound)
+
+			return out, validate(out)
+		},
+		validateMap: validate,
+	}
+}
+
+func schemaBQG002() ruleSchema {
+	type opts struct {
+		MaxUnguardedHops *int `toml:"max_unguarded_hops"`
+	}
+
+	validate := func(m RuleOptions) error {
+		if v, ok := m.Int("max_unguarded_hops"); ok && v < 1 {
+			return fmt.Errorf("max_unguarded_hops=%d: %w", v, ErrInvalidLintOption)
+		}
+
+		return nil
+	}
+
+	return ruleSchema{
+		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
+			var t opts
+			if err := md.PrimitiveDecode(prim, &t); err != nil {
+				return nil, err
+			}
+
+			out := make(RuleOptions)
+			setPtrInt(out, "max_unguarded_hops", t.MaxUnguardedHops)
 
 			return out, validate(out)
 		},

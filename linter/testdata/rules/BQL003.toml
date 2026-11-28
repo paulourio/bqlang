@@ -1,0 +1,105 @@
+rule = "BQL003"
+
+[[cases]]
+description = "Unformatted query triggers opt-in BQL003 format drift"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 0
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+select   user_id   from   users
+"""
+
+[[cases]]
+description = "Drift in separate regions is reported as separate hunks"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+select   user_id
+  FROM users;
+
+SELECT order_id
+  FROM orders;
+
+select   item_id
+  FROM items;
+"""
+
+[[cases]]
+description = "bqfmt-clean input emits no BQL003"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+SELECT user_id
+  FROM users
+"""
+
+[[cases]]
+description = "Opt-in BQL003 stays silent under the default rule selection"
+kind = "negative"
+input = """
+select   user_id   from   users
+"""
+
+[[cases]]
+description = "Unparsable documents are skipped instead of reformatted"
+kind = "negative"
+expect_syntax_ok = false
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+select   user_id   from
+"""
+
+[[cases]]
+description = "Jinja templates are never reformatted by the bridge"
+kind = "jinja"
+filename = "drift.sql.j2"
+expect_count = 0
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+select   user_id   from   {{ ref('users') }}
+"""
+
+[[cases]]
+description = "Unformatted pipe query triggers BQL003"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+FROM users |> where user_id>1 |> SELECT user_id
+"""
+
+[[cases]]
+description = "Safe fix applies bqfmt output and the second pass is a no-op"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQL003"]
+"""
+input = """
+select   user_id   from   users
+"""
+expected_fixed = """
+SELECT user_id
+  FROM users
+"""

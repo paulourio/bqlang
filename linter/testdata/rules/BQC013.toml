@@ -1,0 +1,74 @@
+rule = "BQC013"
+
+[[cases]]
+description = "INSERT INTO ... SELECT without a column list triggers BQC013"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+input = """
+INSERT INTO ds.users_copy SELECT * FROM ds.users;
+INSERT ds.audit SELECT 1, 'US', CURRENT_TIMESTAMP();
+"""
+
+[[cases]]
+description = "Resolved INSERT keeps BQC013 and offers the target column list"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+INSERT INTO users SELECT 1, 'US', ['a'], DATE '2026-01-01';
+"""
+
+[[cases]]
+description = "Explicit column lists and VALUES inserts are exempt"
+kind = "negative"
+input = """
+INSERT INTO ds.users_copy (user_id, country) SELECT user_id, country FROM ds.users;
+INSERT INTO ds.audit (id, country) VALUES (1, 'US');
+INSERT INTO ds.audit VALUES (2, 'CA');
+"""
+
+[[cases]]
+description = "Jinja templated INSERT SELECT without a column list triggers BQC013"
+kind = "jinja"
+filename = "load.sql.j2"
+expect_count = 1
+input = """
+INSERT INTO {{ this }}
+SELECT *
+  FROM {{ ref('stg_users') }}
+"""
+
+[[cases]]
+description = "Pipe query source without a column list triggers BQC013"
+kind = "pipe"
+expect_count = 1
+input = """
+INSERT INTO ds.users_copy
+FROM ds.users
+|> WHERE country = 'US'
+|> SELECT user_id, country;
+"""
+
+[[cases]]
+description = "Resolved pipe INSERT keeps BQC013"
+kind = "pipe"
+resolve = true
+expect_count = 1
+input = """
+INSERT INTO users
+FROM users
+|> WHERE user_id > 0
+|> SELECT user_id, country, tags, created_dt;
+"""
+
+[[cases]]
+description = "Resolved safe fix inserts the full target column list and second pass is a no-op"
+kind = "idempotence"
+resolve = true
+input = """
+INSERT INTO users SELECT 1, 'US', ['a'], DATE '2026-01-01';
+"""
+expected_fixed = """
+INSERT INTO users (user_id, country, tags, created_dt) SELECT 1, 'US', ['a'], DATE '2026-01-01';
+"""

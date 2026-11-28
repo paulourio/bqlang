@@ -1,0 +1,78 @@
+rule = "BQM005"
+
+[[cases]]
+description = "Non-deterministic CURRENT_DATE in a materialized view triggers BQM005 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+CREATE MATERIALIZED VIEW ds.mv AS SELECT user_id, CURRENT_DATE() AS d FROM ds.users;
+"""
+
+[[cases]]
+description = "RAND, GENERATE_UUID, analytic OVER, query-level ORDER BY and LIMIT each trigger BQM005"
+kind = "positive"
+expect_count = 5
+input = """
+CREATE MATERIALIZED VIEW ds.mv2 AS
+SELECT user_id,
+       RAND() AS r,
+       GENERATE_UUID() AS u,
+       SUM(amount) OVER (PARTITION BY user_id) AS tot
+  FROM ds.orders
+ ORDER BY user_id
+ LIMIT 100;
+"""
+
+[[cases]]
+description = "Non-incremental materialized views still reject non-deterministic functions"
+kind = "positive"
+expect_count = 1
+input = """
+CREATE MATERIALIZED VIEW ds.mv3
+OPTIONS (allow_non_incremental_definition = TRUE, max_staleness = INTERVAL '4' HOUR)
+AS SELECT user_id, SESSION_USER() AS who, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM ds.users;
+"""
+
+[[cases]]
+description = "Deterministic aggregates, ORDER BY inside aggregates, non-incremental windows, and plain views are exempt"
+kind = "negative"
+input = """
+CREATE MATERIALIZED VIEW ds.mv AS
+SELECT country, COUNT(*) AS cnt, ARRAY_AGG(user_id ORDER BY user_id LIMIT 10) AS sample_ids
+  FROM ds.users
+ GROUP BY country;
+CREATE MATERIALIZED VIEW ds.mv_nonincr
+OPTIONS (allow_non_incremental_definition = true, max_staleness = INTERVAL '4' HOUR)
+AS SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM ds.users ORDER BY user_id;
+CREATE VIEW ds.v AS SELECT user_id, CURRENT_DATE() AS d FROM ds.users ORDER BY user_id LIMIT 5;
+"""
+
+[[cases]]
+description = "Jinja templated materialized view with CURRENT_TIMESTAMP triggers BQM005"
+kind = "jinja"
+filename = "mv.sql.j2"
+expect_count = 1
+input = """
+CREATE MATERIALIZED VIEW {{ this }} AS
+SELECT order_id, CURRENT_TIMESTAMP() AS loaded_ts
+  FROM {{ ref('orders') }}
+"""
+
+[[cases]]
+description = "Pipe materialized view with a trailing ORDER BY stage triggers BQM005"
+kind = "pipe"
+expect_count = 1
+input = """
+CREATE MATERIALIZED VIEW ds.mv AS
+FROM ds.orders
+|> AGGREGATE SUM(amount) AS tot GROUP BY user_id
+|> ORDER BY tot DESC;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQM005 never modifies source"
+kind = "idempotence"
+input = """
+CREATE MATERIALIZED VIEW ds.mv AS SELECT user_id, CURRENT_DATE() AS d FROM ds.users;
+"""
