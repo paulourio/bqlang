@@ -98,3 +98,114 @@ SELECT country, user_id, COUNT(*) AS cnt
   FROM users
  GROUP BY 2, 1;
 """
+
+[[cases]]
+description = "Resolved Safe fix: every grouped item reads a FROM-clause column"
+kind = "idempotence"
+resolve = true
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+expected_fixed = """
+SELECT country, UPPER(country) AS cc, COUNT(*) AS cnt
+  FROM users
+ GROUP BY ALL;
+"""
+input = """
+SELECT country, UPPER(country) AS cc, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1, 2;
+"""
+
+[[cases]]
+description = "A DECLAREd script variable is no GROUP BY ALL key: the fix stays Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+DECLARE v INT64 DEFAULT 1;
+
+SELECT v, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1;
+"""
+
+[[cases]]
+description = "Resolved: a DECLAREd script variable keeps the fix Unsafe"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+DECLARE v INT64 DEFAULT 1;
+
+SELECT v, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1;
+"""
+
+[[cases]]
+description = "Block-scoped DECLARE variable keeps the fix Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+BEGIN
+  DECLARE v INT64 DEFAULT 1;
+  SELECT v, COUNT(*) AS cnt FROM users GROUP BY 1;
+END;
+"""
+
+[[cases]]
+description = "IN subqueries may group by correlated outer columns: the fix stays Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country
+  FROM users
+ WHERE country IN (SELECT users.country FROM items GROUP BY 1);
+"""
+
+[[cases]]
+description = "ANY subqueries may group by correlated outer columns: the fix stays Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country
+  FROM users
+ WHERE country = ANY (SELECT users.country FROM items GROUP BY 1);
+"""
+
+[[cases]]
+description = "Jinja expression placeholder in a grouped item keeps the fix Unsafe"
+kind = "idempotence"
+filename = "group_all_placeholder.sql.j2"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT {{ run_date }} AS d, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1;
+"""

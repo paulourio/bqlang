@@ -249,7 +249,7 @@ func checkBQI004Node(ctx *ASTContext, nodeIdx uint32) {
 	// differently (FROM column vs. select alias); correlated references and
 	// script variables cannot be told apart from columns without resolution.
 	app := ApplicabilityUnsafe
-	if allOrdinals && !mayHaveCorrelatedRefs(a, sel) {
+	if allOrdinals && !mayHaveCorrelatedRefs(a, sel) && groupedItemsReadFromColumns(ctx, a, items, groupable) {
 		app = ApplicabilitySafe
 	}
 
@@ -296,14 +296,84 @@ func groupingKeysCoverExactly(a *sqlir.FlatAST, keys, items []uint32, groupable 
 	return allOrdinals, true
 }
 
+// groupedItemsReadFromColumns reports whether every select item GROUP BY ALL
+// would infer as a key provably reads a FROM-clause column. GROUP BY ALL skips
+// items built only from constants, script variables, or correlated outer
+// columns, which a GROUP BY ordinal still groups by. With resolution each item
+// must hold a non-correlated resolved column reference; without it, items
+// naming a DECLAREd script variable or a Jinja expression placeholder fail.
+func groupedItemsReadFromColumns(ctx *ASTContext, a *sqlir.FlatAST, items []uint32, groupable []int) bool {
+	for _, gi := range groupable {
+		expr := a.Nodes[items[gi]].FirstChild
+		if ctx.FlatResolved != nil {
+			if !resolvedSpanReadsColumn(ctx.FlatResolved, a.Nodes[expr].Start, a.Nodes[expr].End) {
+				return false
+			}
+
+			continue
+		}
+
+		if exprMayNameNonColumn(ctx, a, expr) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func resolvedSpanReadsColumn(fr *sqlir.FlatResolved, start, end uint32) bool {
+	for _, ref := range fr.ColRefs {
+		if !ref.IsCorrelated && ref.ColumnID != 0 && ref.Start >= start && ref.End <= end && ref.End > ref.Start {
+			return true
+		}
+	}
+
+	return false
+}
+
+// exprMayNameNonColumn reports whether a name under expr may be a script
+// variable or a Jinja placeholder rather than a column.
+func exprMayNameNonColumn(ctx *ASTContext, a *sqlir.FlatAST, expr uint32) bool {
+	end := a.Nodes[expr].SubtreeEnd
+	for i := expr; i < end; i++ {
+		if a.Kind(i) != googlesql.ASTNodeKindAstPathExpression {
+			continue
+		}
+
+		parts := a.PathParts(i)
+		if len(parts) == 0 {
+			continue
+		}
+
+		head := parts[0]
+		if strings.Contains(head, jinjaExprMarker) {
+			return true
+		}
+
+		if _, ok := ctx.ScriptVars[strings.ToLower(head)]; ok {
+			return true
+		}
+
+		if _, ok := a.Scope().LookupDeclaredVar(head, i); ok {
+			return true
+		}
+
+		i = a.Nodes[i].SubtreeEnd - 1
+	}
+
+	return false
+}
+
 // mayHaveCorrelatedRefs reports whether sel sits in a scope that can see outer
-// columns: an expression subquery, or a derived table joined to a preceding
-// FROM item (correlated join). GROUP BY ALL excludes items that reference only
-// correlated columns, which syntax alone cannot detect.
+// columns: an expression subquery (scalar, ARRAY, EXISTS), an IN or ANY/ALL
+// subquery, or a derived table joined to a preceding FROM item (correlated
+// join). GROUP BY ALL excludes items that reference only correlated columns,
+// which syntax alone cannot detect.
 func mayHaveCorrelatedRefs(a *sqlir.FlatAST, sel uint32) bool {
 	for cur := a.Nodes[sel].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
 		switch a.Kind(cur) {
-		case googlesql.ASTNodeKindAstExpressionSubquery:
+		case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstInExpression,
+			googlesql.ASTNodeKindAstQuantifiedComparisonExpression:
 			return true
 		case googlesql.ASTNodeKindAstTableSubquery:
 			if p := a.Nodes[cur].Parent; p != sqlir.InvalidNode &&

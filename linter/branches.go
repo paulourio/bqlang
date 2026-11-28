@@ -187,7 +187,7 @@ func (l *Linter) runBranchRules(
 				continue
 			}
 
-			l.runStatementRules(brInput, eff, st, nil, printOpts, ruleOptsFn, emit)
+			l.runStatementRules(brInput, eff, st, nil, nil, printOpts, ruleOptsFn, emit)
 		}
 	}
 
