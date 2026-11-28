@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -50,7 +51,8 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 
 	actions := []CodeAction{}
 	if codeActionKindRequested(only, CodeActionKindQuickFix) {
-		actions = append(actions, buildQuickFixActions(uri, st, params, f)...)
+		printOpts := func() *formatter.PrintOptions { return s.loadRawConfigForURI(ctx, uri).PrintOptions }
+		actions = append(actions, buildQuickFixActions(uri, st, params, f, printOpts)...)
 	}
 
 	if wantFixAll {

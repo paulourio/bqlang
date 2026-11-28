@@ -301,6 +301,15 @@ For each diagnostic in `context.diagnostics`, the server returns:
 - One `quickfix` action per fix, titled `<CODE>: <description>`. Safe fixes set `isPreferred: true`. Unsafe fixes carry a ` (unsafe)` title suffix, and neither unsafe nor display-only fixes are preferred.
 - One `quickfix` action titled `Disable <CODE> for this line` that applies the `noqa` edit.
 
+Compiler diagnostics (`code` `syntax` or `semantic`) carry no `codeDescription` or `data` and never get a `Disable` action, because they cannot be suppressed. One syntax error has repair quick fixes. GoogleSQL requires `ALL` or `DISTINCT` after a set operator, so a bare `UNION`, `INTERSECT`, or `EXCEPT` (including the pipe forms such as `|> UNION`) is a syntax error. For that diagnostic the server returns:
+
+| Operator | Actions | `isPreferred` |
+| :--- | :--- | :--- |
+| `UNION` | `Use UNION ALL` and `Use UNION DISTINCT` | Neither, since only the author knows whether duplicate rows matter. |
+| `INTERSECT`, `EXCEPT` | `Use INTERSECT DISTINCT` or `Use EXCEPT DISTINCT` | Yes, since BigQuery accepts only `DISTINCT` there. |
+
+Each action inserts the keyword right after the operator, so comments and a following `BY NAME` modifier stay in place. The keyword follows the document's `keyword_style`; when that style keeps case as written, it follows the case of the operator. The server matches the client diagnostic to the current syntax diagnostic (exact range first, then any range intersecting the request range), so it never applies stale offsets. Operators inside Jinja tags get no repair.
+
 The server also returns one `source.fixAll.bqpls` action titled `Fix all auto-fixable bqlint problems` when the current diagnostics contain at least one safe fix. The action runs the multi-pass fixer (`linter.FixPrepared`) with safe fixes only, whatever `lint.unsafe_fixes` says, because editors run it unattended on save. The `context.only` filter uses hierarchical kind matching, so `"source"`, `"source.fixAll"`, and `"source.fixAll.bqpls"` all select the fix-all action, and `"quickfix"` excludes it.
 
 Every quick-fix edit targets the current document version. With `documentChanges` support, the edit names that version so the client rejects it if the buffer changed in the meantime.

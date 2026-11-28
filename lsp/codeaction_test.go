@@ -648,3 +648,107 @@ func TestExecuteCommandApplyFixAllUnopenedIsInvalidParams(t *testing.T) {
 		})
 	}
 }
+
+func TestCodeActionBareSetOperationRepairs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		src       string
+		want      map[string]string // title -> fixed text
+		preferred string
+	}{
+		{
+			name: "union offers all and distinct",
+			src:  "SELECT 1 AS a\nUNION\nSELECT 2 AS a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a\nUNION ALL\nSELECT 2 AS a\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a\nUNION DISTINCT\nSELECT 2 AS a\n",
+			},
+		},
+		{
+			// The parser reports EXCEPT itself rather than the next token.
+			name:      "except offers distinct only",
+			src:       "SELECT 1 AS a EXCEPT SELECT 2 AS a\n",
+			want:      map[string]string{"Use EXCEPT DISTINCT": "SELECT 1 AS a EXCEPT DISTINCT SELECT 2 AS a\n"},
+			preferred: "Use EXCEPT DISTINCT",
+		},
+		{
+			name:      "intersect offers distinct only",
+			src:       "SELECT 1 AS a INTERSECT SELECT 2 AS a\n",
+			want:      map[string]string{"Use INTERSECT DISTINCT": "SELECT 1 AS a INTERSECT DISTINCT SELECT 2 AS a\n"},
+			preferred: "Use INTERSECT DISTINCT",
+		},
+		{
+			name: "comment between operator and query",
+			src:  "SELECT 1 AS a UNION -- keep\n(SELECT 2)\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL -- keep\n(SELECT 2)\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT -- keep\n(SELECT 2)\n",
+			},
+		},
+		{
+			name: "operator at end of input",
+			src:  "SELECT 1 AS a UNION\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT\n",
+			},
+		},
+		{
+			name: "pipe union",
+			src:  "FROM t\n|> UNION (SELECT 1)\n",
+			want: map[string]string{
+				"Use UNION ALL":      "FROM t\n|> UNION ALL (SELECT 1)\n",
+				"Use UNION DISTINCT": "FROM t\n|> UNION DISTINCT (SELECT 1)\n",
+			},
+		},
+		{
+			name: "by name modifier follows the inserted keyword",
+			src:  "SELECT 1 AS a UNION BY NAME SELECT 2 AS a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "SELECT 1 AS a UNION ALL BY NAME SELECT 2 AS a\n",
+				"Use UNION DISTINCT": "SELECT 1 AS a UNION DISTINCT BY NAME SELECT 2 AS a\n",
+			},
+		},
+		{
+			// Inserted keywords follow keyword_style (UPPER_CASE by default),
+			// as bqfmt would print them.
+			name: "keyword style applies to inserted keyword",
+			src:  "select 1 as a union select 2 as a\n",
+			want: map[string]string{
+				"Use UNION ALL":      "select 1 as a union ALL select 2 as a\n",
+				"Use UNION DISTINCT": "select 1 as a union DISTINCT select 2 as a\n",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f, _ := newCAFixture(t, modernCaps())
+			syn := findDiag(t, f.open(tt.src), "syntax")
+
+			actions := f.codeActions(syn.Range, []string{"quickfix"}, syn)
+			got := make(map[string]string, len(actions))
+			for _, a := range actions {
+				assert.NotContains(t, a.Title, "Disable", "syntax errors cannot be suppressed")
+				assert.Equal(t, tt.preferred == a.Title, a.IsPreferred, "isPreferred of %q", a.Title)
+				require.Len(t, a.Diagnostics, 1)
+				edits, ver := editsFor(t, a.Edit, f.uri)
+				assert.Equal(t, 1, ver)
+				got[a.Title] = applyTextEdits(t, tt.src, edits)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestCodeActionNoRepairForOtherSyntaxErrors(t *testing.T) {
+	t.Parallel()
+
+	f, _ := newCAFixture(t, modernCaps())
+	syn := findDiag(t, f.open("SELECT 1 AS a FROM\n"), "syntax")
+	assert.Empty(t, f.codeActions(syn.Range, []string{"quickfix"}, syn))
+}
