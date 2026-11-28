@@ -35,58 +35,6 @@ func bqi006Root(a *sqlir.FlatAST, nodeIdx uint32) uint32 {
 	return expr
 }
 
-// bqi006Bindable reports whether subtree id can be bound once in WITH(): it
-// must be a composite expression free of window calls, subqueries, scoped
-// bindings (lambdas, nested WITH), and volatile calls whose repeated
-// evaluation differs from a single binding.
-func bqi006Bindable(a *sqlir.FlatAST, id uint32) bool {
-	switch a.Kind(id) {
-	case googlesql.ASTNodeKindAstPathExpression, googlesql.ASTNodeKindAstIdentifier,
-		googlesql.ASTNodeKindAstNamedArgument, googlesql.ASTNodeKindAstAlias,
-		googlesql.ASTNodeKindAstWindowSpecification, googlesql.ASTNodeKindAstOrderBy,
-		googlesql.ASTNodeKindAstStringLiteral, googlesql.ASTNodeKindAstBytesLiteral:
-		return false
-	default:
-	}
-
-	end := a.Nodes[id].SubtreeEnd
-	for i := id; i < end; i++ {
-		switch a.Kind(i) {
-		case googlesql.ASTNodeKindAstAnalyticFunctionCall, googlesql.ASTNodeKindAstExpressionSubquery,
-			googlesql.ASTNodeKindAstLambda, googlesql.ASTNodeKindAstWithExpression,
-			googlesql.ASTNodeKindAstStar:
-			return false
-		case googlesql.ASTNodeKindAstFunctionCall:
-			name, _ := functionCallNameAndArgs(a, i)
-			if isVolatileFunctionName(name) {
-				return false
-			}
-		default:
-		}
-	}
-
-	return true
-}
-
-// insideAggregateBelow reports whether id sits inside an aggregate call's
-// argument list strictly below root. Such occurrences are evaluated per input
-// row and cannot be hoisted into a group-level WITH() binding.
-func insideAggregateBelow(a *sqlir.FlatAST, root, id uint32) bool {
-	for cur := a.Nodes[id].Parent; cur != sqlir.InvalidNode && cur != a.Nodes[root].Parent; cur = a.Nodes[cur].Parent {
-		if a.Kind(cur) == googlesql.ASTNodeKindAstFunctionCall {
-			if name, _ := functionCallNameAndArgs(a, cur); isAggregateFunctionName(name) {
-				return true
-			}
-		}
-
-		if cur == root {
-			break
-		}
-	}
-
-	return false
-}
-
 func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
 		return
@@ -114,10 +62,11 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 		}
 	}
 
+	bindable, inAgg := bqi006Classify(a, root)
 	groups := make(map[uint64][]uint32)
 	var order []uint64
 	for i := root + 1; i < end; i++ {
-		if int(a.Nodes[i].SubtreeEnd-i) < minNodes || !bqi006Bindable(a, i) || insideAggregateBelow(a, root, i) {
+		if int(a.Nodes[i].SubtreeEnd-i) < minNodes || !bindable[i-root] || inAgg[i-root] {
 			continue
 		}
 
@@ -163,6 +112,59 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 			Edits:         []EditSpec{{Start: rootStart, End: rootEnd, NewText: newText}},
 		}},
 	})
+}
+
+// bqi006Classify computes, for every node of root's subtree (indexed by
+// id - root), bqi006Bindable and insideAggregateBelow in two linear passes:
+// a reverse-preorder pass propagates disqualifying descendants upward, and a
+// preorder pass propagates enclosing aggregate calls downward. Calling the
+// per-node predicates in a loop costs O(nodes x depth) on nested calls.
+func bqi006Classify(a *sqlir.FlatAST, root uint32) (bindable, inAgg []bool) {
+	end := a.Nodes[root].SubtreeEnd
+	n := int(end - root)
+	tainted := make([]bool, n) // subtree contains a node that blocks binding
+	isAgg := make([]bool, n)
+	bindable = make([]bool, n)
+	inAgg = make([]bool, n)
+
+	for i := end - 1; ; i-- {
+		k := i - root
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstAnalyticFunctionCall, googlesql.ASTNodeKindAstExpressionSubquery,
+			googlesql.ASTNodeKindAstLambda, googlesql.ASTNodeKindAstWithExpression,
+			googlesql.ASTNodeKindAstStar:
+			tainted[k] = true
+		case googlesql.ASTNodeKindAstFunctionCall:
+			name, _ := functionCallNameAndArgs(a, i)
+			tainted[k] = isVolatileFunctionName(name)
+			isAgg[k] = isAggregateFunctionName(name)
+		default:
+		}
+
+		for c := a.Nodes[i].FirstChild; c != sqlir.InvalidNode && !tainted[k]; c = a.Nodes[c].NextSibling {
+			tainted[k] = tainted[c-root]
+		}
+
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstPathExpression, googlesql.ASTNodeKindAstIdentifier,
+			googlesql.ASTNodeKindAstNamedArgument, googlesql.ASTNodeKindAstAlias,
+			googlesql.ASTNodeKindAstWindowSpecification, googlesql.ASTNodeKindAstOrderBy,
+			googlesql.ASTNodeKindAstStringLiteral, googlesql.ASTNodeKindAstBytesLiteral:
+		default:
+			bindable[k] = !tainted[k]
+		}
+
+		if i == root {
+			break
+		}
+	}
+
+	for i := root + 1; i < end; i++ {
+		p := a.Nodes[i].Parent - root
+		inAgg[i-root] = isAgg[p] || (p != 0 && inAgg[p])
+	}
+
+	return bindable, inAgg
 }
 
 // bqi006BestGroup verifies hash groups structurally and returns the
