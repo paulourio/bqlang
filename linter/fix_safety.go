@@ -94,6 +94,13 @@ func mapSingleFindingFix(
 		mapped.Edits = append(mapped.Edits, mappedEdit)
 	}
 
+	// A replacement built from projected SQL can carry a Jinja expression
+	// placeholder even when its span avoids the expression; it is never
+	// batch-applied (and QuickFixGuard never offers it).
+	if fixLeaksJinjaPlaceholder(mapped.Edits) {
+		allContiguous = false
+	}
+
 	if !allContiguous && (mapped.Applicability == ApplicabilitySafe || mapped.Applicability == ApplicabilityUnsafe) {
 		mapped.Applicability = ApplicabilityDisplayOnly
 	}
@@ -979,4 +986,76 @@ func sortEditsByOffset(edits []Edit) {
 
 		return edits[i].End < edits[j].End
 	})
+}
+
+// jinjaExprPlaceholderPrefix prefixes the identifiers that stand in for Jinja
+// expressions in projected SQL. Rules see them as ordinary identifiers, so a
+// fix built from projected text can copy one into its replacement.
+const jinjaExprPlaceholderPrefix = "__bqpls_expr_"
+
+// fixLeaksJinjaPlaceholder reports whether any edit would write a Jinja
+// expression placeholder into user text, which no fix may ever do.
+func fixLeaksJinjaPlaceholder(edits []Edit) bool {
+	for _, ed := range edits {
+		if strings.Contains(ed.NewText, jinjaExprPlaceholderPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// QuickFixGuard applies the per-fix safety invariants of the batch fixer to
+// fixes an editor applies one at a time (LSP quick fixes), so that every
+// consumer of a Diagnostic's fixes shares one definition of a safe edit.
+// Build it once per document text; it is immutable and safe for concurrent
+// use.
+type QuickFixGuard struct {
+	input PreparedInput
+}
+
+// NewQuickFixGuard scans src once for the comment, Jinja, and projection
+// facts that Reconcile checks.
+func NewQuickFixGuard(src string) *QuickFixGuard {
+	tokens, mask := syntax.ScanWithFlags(src)
+
+	return &QuickFixGuard{input: PreparedInput{
+		Source:      src,
+		Tokens:      tokens,
+		TriggerMask: mask,
+		Projected:   syntax.ProjectSQL(src, tokens),
+	}}
+}
+
+// Reconcile returns fx as it should be applied on its own to the guard's
+// source, or false when it must not be offered at all. It rejects fixes with
+// out-of-bounds or overlapping edits, fixes that write a Jinja expression
+// placeholder (__bqpls_expr_N__) into user text, and fixes crossing Jinja
+// boundaries (I2). It downgrades a Safe fix touching or introducing a comment
+// to Unsafe (I1), and pads edits whose boundaries would glue tokens together,
+// such as "2" followed by "END" (I3).
+func (g *QuickFixGuard) Reconcile(code string, fx Fix) (Fix, bool) {
+	if g == nil {
+		return Fix{}, false
+	}
+
+	sorted, valid := validateAndSortFixEdits(fx.Edits, len(g.input.Source))
+	if !valid || fixLeaksJinjaPlaceholder(sorted) || fixViolatesJinjaI2(g.input, code, sorted) {
+		return Fix{}, false
+	}
+
+	upper := strings.ToUpper(strings.TrimSpace(code))
+	if fx.Applicability == ApplicabilitySafe && upper != "BQL001" && upper != "JJ01" {
+		for _, ed := range sorted {
+			if editOverlapsComment(g.input.Tokens, ed.Start, ed.End) || textIntroducesComment(ed.NewText) {
+				fx.Applicability = ApplicabilityUnsafe
+
+				break
+			}
+		}
+	}
+
+	fx.Edits = reconcileBatchEditsI3(g.input.Source, sorted)
+
+	return fx, true
 }

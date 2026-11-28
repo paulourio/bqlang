@@ -447,7 +447,7 @@ func classifySkipReason(
 
 	switch fx.Applicability {
 	case ApplicabilityDisplayOnly:
-		if fixViolatesJinjaI2(input, code, fx.Edits) {
+		if fixLeaksJinjaPlaceholder(fx.Edits) || fixViolatesJinjaI2(input, code, fx.Edits) {
 			return skipReasonJinjaI2
 		}
 
@@ -935,7 +935,7 @@ func firstEligibleFix(
 		}
 
 		sorted, valid := validateAndSortFixEdits(fx.Edits, srcLen)
-		if !valid || fixViolatesJinjaI2(input, d.Code, sorted) {
+		if !valid || fixLeaksJinjaPlaceholder(sorted) || fixViolatesJinjaI2(input, d.Code, sorted) {
 			continue
 		}
 
