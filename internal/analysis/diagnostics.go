@@ -56,18 +56,35 @@ func (e *Engine) computeDiagnostics(snap *DocumentSnapshot) []Diagnostic {
 		return []Diagnostic{}
 	}
 
-	var l *linter.Linter
-	if e != nil {
-		l = e.linter
-	}
-	if l == nil {
-		var err error
-		l, err = linter.New()
-		if err != nil {
-			return []Diagnostic{}
-		}
+	l, err := e.lintEngine()
+	if err != nil {
+		return []Diagnostic{}
 	}
 
+	lintDiags, err := l.CheckPrepared(context.Background(), preparedInputFor(snap))
+	if err != nil {
+		return []Diagnostic{}
+	}
+
+	out := fromLinterDiagnostics(lintDiags)
+	out = appendCostDiagnostics(out, snap)
+	sortDiagnostics(out)
+
+	return out
+}
+
+// lintEngine returns the engine's shared Linter, or a fresh one for a zero Engine.
+func (e *Engine) lintEngine() (*linter.Linter, error) {
+	if e != nil && e.linter != nil {
+		return e.linter, nil
+	}
+
+	return linter.New()
+}
+
+// preparedInputFor projects the snapshot's already-parsed IR into linter input
+// so CheckPrepared and FixPrepared reuse it instead of parsing again.
+func preparedInputFor(snap *DocumentSnapshot) linter.PreparedInput {
 	filename := snap.FilePath
 	if filename == "" {
 		filename = uriToFSPath(snap.URI)
@@ -75,7 +92,7 @@ func (e *Engine) computeDiagnostics(snap *DocumentSnapshot) []Diagnostic {
 
 	clientLSP, clientLSPDef := preparedClientLSP(snap)
 
-	prepared := linter.PreparedInput{
+	return linter.PreparedInput{
 		Filename:          filename,
 		Source:            snap.Text,
 		LineIndex:         snap.LineIndex,
@@ -90,17 +107,6 @@ func (e *Engine) computeDiagnostics(snap *DocumentSnapshot) []Diagnostic {
 		ClientLSP:         clientLSP,
 		ClientLSPDefined:  clientLSPDef,
 	}
-
-	lintDiags, err := l.CheckPrepared(context.Background(), prepared)
-	if err != nil {
-		return []Diagnostic{}
-	}
-
-	out := fromLinterDiagnostics(lintDiags)
-	out = appendCostDiagnostics(out, snap)
-	sortDiagnostics(out)
-
-	return out
 }
 
 func buildPreparedStatements(stmts []*AnalyzedStatement) []linter.PreparedStatement {
