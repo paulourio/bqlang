@@ -1,0 +1,182 @@
+rule = "AM04"
+
+[[cases]]
+description = "Final wildcards over catalog tables, unknown CTEs, and view bodies trigger AM04"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+SELECT *
+  FROM users;
+
+SELECT u.*
+  FROM users AS u;
+
+WITH c AS (
+  SELECT *
+    FROM users
+)
+SELECT *
+  FROM c;
+
+CREATE VIEW ds.v AS
+SELECT *
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved mode keeps the AST locations and offers a catalog expansion"
+kind = "positive"
+resolve = true
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+SELECT *
+  FROM users;
+
+SELECT * EXCEPT (tags)
+  FROM users;
+"""
+
+[[cases]]
+description = "Wildcards over explicit CTEs, derived tables, UNNEST, COUNT(*), and expression subqueries are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+WITH c AS (
+  SELECT user_id, country
+    FROM users
+)
+SELECT *
+  FROM c;
+
+SELECT d.*
+  FROM (SELECT 1 AS a, 2 AS b) AS d;
+
+SELECT *
+  FROM UNNEST([1, 2]) AS x;
+
+SELECT COUNT(*) AS n
+  FROM users
+ WHERE EXISTS (SELECT * FROM orders);
+
+FROM users
+|> SELECT user_id
+|> SELECT *;
+"""
+
+[[cases]]
+description = "allow_cte_and_temp_star = true accepts wildcards over any CTE or script temp table but not catalog tables"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+
+[lint.rules.am04]
+allow_cte_and_temp_star = true
+"""
+input = """
+CREATE TEMP TABLE tmp AS
+SELECT user_id
+  FROM users;
+
+SELECT *
+  FROM tmp;
+
+WITH c AS (
+  SELECT *
+    FROM users
+)
+SELECT *
+  FROM c;
+
+SELECT *
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja ref() wildcard source has an unknown column count"
+kind = "jinja"
+filename = "star_ref.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+SELECT *
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Resolved Jinja block wildcard over a catalog table triggers AM04"
+kind = "jinja"
+filename = "star_block.sql.j2"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+{% if true %}
+SELECT *
+  FROM users;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe SELECT * over a table triggers AM04 while wildcards after projections or AGGREGATE do not"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+FROM users
+|> WHERE user_id > 0
+|> SELECT *;
+
+FROM users
+|> AGGREGATE COUNT(*) AS n
+|> SELECT *;
+"""
+
+[[cases]]
+description = "Resolved pipe wildcard keeps the AST location"
+kind = "pipe"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+FROM users
+|> SELECT *;
+"""
+
+[[cases]]
+description = "DisplayOnly expansion is never batch-applied"
+kind = "idempotence"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["AM04"]
+"""
+input = """
+SELECT *
+  FROM users;
+"""

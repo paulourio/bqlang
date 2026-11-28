@@ -1,0 +1,109 @@
+rule = "AM05"
+
+[[cases]]
+description = "Bare JOIN, bare HASH JOIN, and bare JOIN inside a parenthesized join trigger AM05"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+  JOIN orders AS o ON u.user_id = o.user_id
+  HASH JOIN (items AS i JOIN orders AS o2 USING (order_id)) ON TRUE;
+"""
+
+[[cases]]
+description = "Explicit INNER, LEFT, CROSS, comma joins, and JOIN UNNEST with a type are exempt in inner mode"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+  INNER JOIN orders AS o ON u.user_id = o.user_id
+  LEFT JOIN items AS i ON i.order_id = o.order_id
+  CROSS JOIN UNNEST(u.tags) AS tag,
+  orders AS o3;
+"""
+
+[[cases]]
+description = "fully_qualify_join_types = outer flags LEFT/FULL joins without OUTER and ignores bare JOIN"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+
+[lint.rules.am05]
+fully_qualify_join_types = "outer"
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+  JOIN orders AS o ON u.user_id = o.user_id
+  LEFT JOIN items AS i ON TRUE
+  FULL JOIN items AS i2 ON TRUE
+  LEFT OUTER JOIN items AS i3 ON TRUE;
+"""
+
+[[cases]]
+description = "Jinja ref() bare JOIN triggers AM05"
+kind = "jinja"
+filename = "bare_join.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+"""
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u
+  JOIN {{ ref('orders') }} AS o USING (user_id);
+"""
+
+[[cases]]
+description = "Pipe bare JOIN triggers AM05 while pipe LEFT JOIN does not"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+"""
+input = """
+FROM users
+|> JOIN orders USING (user_id)
+|> LEFT JOIN items USING (order_id);
+"""
+
+[[cases]]
+description = "Safe fix inserts INNER before JOIN and HASH JOIN in classic and pipe syntax; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["AM05"]
+"""
+expected_fixed = """
+SELECT u.user_id
+  FROM users AS u
+  INNER JOIN orders AS o ON u.user_id = o.user_id
+  INNER HASH JOIN items AS i ON TRUE;
+
+FROM users
+|> INNER JOIN orders USING (user_id);
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+  JOIN orders AS o ON u.user_id = o.user_id
+  HASH JOIN items AS i ON TRUE;
+
+FROM users
+|> JOIN orders USING (user_id);
+"""

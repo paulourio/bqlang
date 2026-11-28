@@ -1,0 +1,129 @@
+rule = "CV09"
+
+[[cases]]
+description = "Blocked words match keywords, identifiers, and backtick path segments case-insensitively"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["deprecated_users", "TODO", "qualify"]
+"""
+input = """
+SELECT user_id AS todo
+  FROM `proj.ds.Deprecated_Users`
+QUALIFY ROW_NUMBER() OVER (PARTITION BY user_id) = 1;
+"""
+
+[[cases]]
+description = "blocked_regex matches identifier tokens"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_regex = "^(tmp|bak)_"
+"""
+input = """
+SELECT tmp_col
+  FROM bak_users;
+"""
+
+[[cases]]
+description = "Strings, comments, partial word matches, and anchored regex misses are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["todo"]
+blocked_regex = "^tmp_"
+"""
+input = """
+SELECT 'todo' AS note, todos, `my_tmp_col` -- todo tmp_x
+  FROM users;
+"""
+
+[[cases]]
+description = "An enabled rule without blocked words or patterns reports nothing"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+"""
+input = """
+SELECT todo
+  FROM users;
+"""
+
+[[cases]]
+description = "match_source = true also matches identifiers inside Jinja template code"
+kind = "jinja"
+filename = "blocked_source.sql.j2"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["legacy"]
+match_source = true
+"""
+input = """
+SELECT legacy
+  FROM {{ legacy.ref('users') }};
+"""
+
+[[cases]]
+description = "Jinja template code is not matched; SQL identifiers outside delimiters are"
+kind = "jinja"
+filename = "blocked.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["legacy"]
+"""
+input = """
+SELECT legacy
+  FROM {{ ref('legacy') }};
+"""
+
+[[cases]]
+description = "Pipe syntax identifiers are matched"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["old_flag"]
+"""
+input = """
+FROM users
+|> WHERE old_flag;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["CV09"]
+
+[lint.rules.cv09]
+blocked_words = ["todo"]
+"""
+input = """
+SELECT todo
+  FROM users;
+"""

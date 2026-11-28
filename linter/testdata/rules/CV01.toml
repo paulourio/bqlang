@@ -1,0 +1,127 @@
+rule = "CV01"
+
+[[cases]]
+description = "Consistent style (default) flags operators that differ from the first one in the file"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE country != 'BR'
+   AND user_id <> 1;
+
+SELECT user_id
+  FROM users
+ WHERE user_id <> ALL (SELECT user_id FROM orders);
+"""
+
+[[cases]]
+description = "preferred_not_equal_style = c_style flags every <> operator"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+
+[lint.rules.cv01]
+preferred_not_equal_style = "c_style"
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE user_id <> 1
+   AND country != 'BR';
+"""
+
+[[cases]]
+description = "preferred_not_equal_style = ansi flags every != operator"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+
+[lint.rules.cv01]
+preferred_not_equal_style = "ansi"
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE user_id != 1
+   AND country != 'BR';
+"""
+
+[[cases]]
+description = "Uniform style, STRUCT<> types, string literals, and comments are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+SELECT CAST(NULL AS STRUCT<>) AS empty_s, ARRAY<STRUCT<>>[] AS empty_a, '<>' AS lit -- a != b
+  FROM users
+ WHERE user_id <> 1
+   AND country <> 'BR';
+"""
+
+[[cases]]
+description = "Jinja control-flow comparisons are template code; SQL operators are checked"
+kind = "jinja"
+filename = "not_equal.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ WHERE user_id <> 1
+{% if target != 'prod' %}
+   AND country != 'BR'
+{% endif %}
+;
+"""
+
+[[cases]]
+description = "Pipe WHERE with mixed operators triggers CV01"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+"""
+input = """
+FROM users
+|> WHERE user_id != 1 AND country <> 'BR';
+"""
+
+[[cases]]
+description = "Safe fix rewrites <> to != under c_style and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["CV01"]
+
+[lint.rules.cv01]
+preferred_not_equal_style = "c_style"
+"""
+expected_fixed = """
+SELECT user_id
+  FROM users
+ WHERE user_id != 1
+   AND country!='BR';
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE user_id <> 1
+   AND country<>'BR';
+"""

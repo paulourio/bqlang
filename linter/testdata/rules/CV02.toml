@@ -1,0 +1,114 @@
+rule = "CV02"
+
+[[cases]]
+description = "Standalone IFNULL calls, including nested ones, trigger CV02"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+"""
+input = """
+SELECT IFNULL(country, 'n/a') AS c,
+       ifnull(IFNULL(created_dt, CURRENT_DATE()), DATE '2000-01-01') AS d
+  FROM users;
+"""
+
+[[cases]]
+description = "Chained (x).IFNULL(y), COALESCE, SAFE.IFNULL, and columns named ifnull are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+"""
+input = """
+SELECT (country).IFNULL('n/a') AS c,
+       COALESCE(country, 'n/a') AS c2,
+       SAFE.IFNULL(country, 'n/a') AS c3,
+       u.ifnull
+  FROM (SELECT 1 AS ifnull, 'BR' AS country) AS u;
+"""
+
+[[cases]]
+description = "ignore_chained_ifnull = false also flags chained (x).IFNULL(y)"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+
+[lint.rules.cv02]
+ignore_chained_ifnull = false
+"""
+input = """
+SELECT (country).IFNULL('n/a') AS c,
+       IFNULL(country, 'n/a') AS c2
+  FROM users;
+"""
+
+[[cases]]
+description = "Safe fix renames a chained IFNULL to COALESCE when chained calls are checked"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+
+[lint.rules.cv02]
+ignore_chained_ifnull = false
+"""
+expected_fixed = """
+SELECT (country).COALESCE('n/a') AS c
+  FROM users;
+"""
+input = """
+SELECT (country).IFNULL('n/a') AS c
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja-templated IFNULL arguments trigger CV02"
+kind = "jinja"
+filename = "ifnull.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+"""
+input = """
+SELECT IFNULL({{ col }}, 0) AS v
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND IFNULL triggers CV02 while chained IFNULL does not"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+"""
+input = """
+FROM users
+|> EXTEND IFNULL(country, '') AS c, (country).IFNULL('') AS c2;
+"""
+
+[[cases]]
+description = "Safe fix renames IFNULL to COALESCE honoring builtin function casing; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["CV02"]
+"""
+expected_fixed = """
+SELECT COALESCE(country, 'n/a') AS c,
+       COALESCE(COALESCE(created_dt, CURRENT_DATE()), DATE '2000-01-01') AS d
+  FROM users;
+"""
+input = """
+SELECT IFNULL(country, 'n/a') AS c,
+       ifnull(IFNULL(created_dt, CURRENT_DATE()), DATE '2000-01-01') AS d
+  FROM users;
+"""

@@ -1,0 +1,101 @@
+rule = "CV13"
+
+[[cases]]
+description = "Final queries that project, filter, order, or read a non-final CTE trigger CV13"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["CV13"]
+"""
+input = """
+WITH base AS (SELECT user_id FROM users), final AS (SELECT user_id FROM base)
+SELECT user_id
+  FROM final;
+
+WITH base AS (SELECT user_id FROM users), final AS (SELECT user_id FROM base)
+SELECT *
+  FROM base;
+
+WITH final AS (SELECT user_id FROM users)
+SELECT *
+  FROM final
+ WHERE user_id > 0;
+
+WITH final AS (SELECT user_id FROM users)
+SELECT *
+  FROM final
+ ORDER BY user_id;
+"""
+
+[[cases]]
+description = "SELECT * FROM the last CTE (any letter case, optional alias) and queries without WITH are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV13"]
+"""
+input = """
+WITH base AS (SELECT user_id FROM users), final AS (SELECT user_id FROM base)
+SELECT *
+  FROM FINAL;
+
+WITH final AS (SELECT user_id FROM users)
+SELECT *
+  FROM final AS f;
+
+SELECT user_id
+  FROM users;
+
+INSERT INTO users (user_id)
+WITH c AS (SELECT 1 AS user_id)
+SELECT user_id
+  FROM c;
+"""
+
+[[cases]]
+description = "Jinja dbt model ending with a projection over the final CTE triggers CV13"
+kind = "jinja"
+filename = "dbt_model.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV13"]
+"""
+input = """
+WITH source AS (SELECT * FROM {{ source('app', 'users') }}),
+     final AS (SELECT user_id FROM source)
+SELECT user_id
+  FROM final;
+"""
+
+[[cases]]
+description = "Pipe FROM final is accepted while extra pipe stages trigger CV13"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV13"]
+"""
+input = """
+WITH final AS (SELECT user_id FROM users)
+FROM final;
+
+WITH final AS (SELECT user_id FROM users)
+FROM final
+|> WHERE user_id > 0;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["CV13"]
+"""
+input = """
+WITH final AS (SELECT user_id FROM users)
+SELECT user_id
+  FROM final;
+"""
