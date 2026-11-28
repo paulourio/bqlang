@@ -798,12 +798,35 @@ func verifyCorpusSQL(t *testing.T, path string, caseIdx int, rawSQL string, po *
 
 		assert.True(t, flatFast.Equal(flatWalk), "%s case %d mismatch on:\n%s", path, caseIdx, stmtSQL)
 		validateArenaInvariants(t, flatFast)
+		assertChunkedMatchesWalk(t, stmtSQL, stmt, stmtTokens, stmtMask, flatWalk)
 		_ = flatFast.Scope()
 		_ = projMask
 		count++
 	}
 
 	return count
+}
+
+// assertChunkedMatchesWalk checks that depth-chunked DebugString extraction
+// with tiny chunk depths (forcing a cut at almost every level) reproduces the
+// wrapper walk exactly.
+func assertChunkedMatchesWalk(
+	t *testing.T,
+	stmtSQL string,
+	stmt googlesql.ASTNode,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	flatWalk *sqlir.FlatAST,
+) {
+	t.Helper()
+
+	for _, depth := range []int32{1, 3} {
+		flat, err := wasm.WithLockErr(func() (*sqlir.FlatAST, error) {
+			return sqlir.ExtractFlatASTChunkedLocked(stmtSQL, stmt, tokens, mask, depth)
+		})
+		require.NoError(t, err, "chunk depth %d: %s", depth, stmtSQL)
+		assert.True(t, flat.Equal(flatWalk), "chunk depth %d mismatch on:\n%s", depth, stmtSQL)
+	}
 }
 
 func TestMerkleExprHashes(t *testing.T) {

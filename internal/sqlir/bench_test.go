@@ -1,6 +1,8 @@
 package sqlir_test
 
 import (
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -97,4 +99,45 @@ func BenchmarkASTExtract(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkASTExtractDeep measures both extraction paths on
+// SELECT x FROM (SELECT x FROM ... (SELECT 1 AS x)) nested N deep, the input
+// on which an unbounded DebugString costs O(nodes × depth) bytes. B/op is the
+// load-independent signal; peak-heap-MB is the process HeapSys high-water mark
+// (go-googlesql's WASM linear memory lives in the Go heap and never shrinks).
+func BenchmarkASTExtractDeep(b *testing.B) {
+	for _, n := range []int{250, 500, 1000, 2000} {
+		stmts := parseBenchStatements(b, nestedSubqueries(n))
+		name := "subq" + strconv.Itoa(n)
+
+		b.Run("WrapperWalk/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := sqlir.ExtractFlatASTFallback(stmts[0].sql, stmts[0].root, stmts[0].tokens, stmts[0].mask); err != nil {
+					b.Fatal(err)
+				}
+			}
+			reportPeakHeap(b)
+		})
+
+		b.Run("DebugStringArena/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				flat, err := sqlir.ExtractFlatAST(stmts[0].sql, stmts[0].root, stmts[0].tokens, stmts[0].mask)
+				if err != nil || flat.UsedFallback {
+					b.Fatalf("err=%v fallback=%v", err, flat != nil && flat.UsedFallback)
+				}
+			}
+			reportPeakHeap(b)
+		})
+	}
+}
+
+func reportPeakHeap(b *testing.B) {
+	b.Helper()
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	b.ReportMetric(float64(ms.HeapSys)/(1<<20), "peak-heap-MB")
 }

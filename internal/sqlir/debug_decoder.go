@@ -39,10 +39,12 @@ func init() {
 }
 
 // ExtractFlatAST converts a parsed statement AST into a pointer-free FlatAST.
-// It acquires wasm.WithLockErr solely to call DebugString(1<<30) (1 WASM RPC),
-// calls wasm.MaybeNudgeGC outside the lock, and runs decoding and token
-// disambiguation completely lock-free. If DebugString fails or decoding fails
-// validation, it falls back to directWalkFallback inside wasm.WithLockErr.
+// It holds wasm.WithLockErr only around WASM RPCs: one DebugString call for
+// any tree shallower than debugChunkDepth, plus one Child/DebugString batch per
+// depth-limited subtree for deeper trees (see extractChunked). Decoding and
+// token disambiguation run lock-free. wasm.MaybeNudgeGC runs outside the lock.
+// If DebugString or decoding fails validation, it falls back to the direct
+// wrapper walk inside wasm.WithLockErr.
 func ExtractFlatAST(
 	stmtSQL string,
 	root googlesql.ASTNode,
@@ -53,15 +55,11 @@ func ExtractFlatAST(
 		return nil, ErrNilASTNode
 	}
 
-	ds, dsErr := wasm.WithLockErr(func() (string, error) {
-		return ExtractRawDebugStringLocked(root)
-	})
+	flat, err := extractChunked(stmtSQL, root, tokens, mask, debugChunkDepth, acquireLock)
 	wasm.MaybeNudgeGC()
 
-	if dsErr == nil && ds != "" {
-		if flat, err := DecodeDebugString(stmtSQL, ds, tokens, mask); err == nil {
-			return flat, nil
-		}
+	if err == nil {
+		return flat, nil
 	}
 
 	flat, fbErr := wasm.WithLockErr(func() (*FlatAST, error) {
@@ -85,19 +83,22 @@ func ExtractFlatASTLocked(
 		return nil, ErrNilASTNode
 	}
 
-	ds, dsErr := ExtractRawDebugStringLocked(root)
-	if dsErr == nil && ds != "" {
-		if flat, err := DecodeDebugString(stmtSQL, ds, tokens, mask); err == nil {
-			return flat, nil
-		}
+	if flat, err := extractChunked(stmtSQL, root, tokens, mask, debugChunkDepth, callerHoldsLock); err == nil {
+		return flat, nil
 	}
 
 	return ExtractFlatASTFallbackLocked(stmtSQL, root, tokens, mask)
 }
 
-// ExtractRawDebugStringLocked invokes DebugString(1<<30) on root. Callers must
-// hold wasm.WithLock.
+// ExtractRawDebugStringLocked invokes the unbounded DebugString(1<<30) on
+// root. Its output grows as O(nodes × depth) because every line is indented
+// by its depth, so production extraction uses the depth-chunked path instead;
+// this entry point exists for decoder tests. Callers must hold wasm.WithLock.
 func ExtractRawDebugStringLocked(root googlesql.ASTNode) (string, error) {
+	return debugStringDepth(root, 1<<30)
+}
+
+func debugStringDepth(root googlesql.ASTNode, maxDepth int32) (string, error) {
 	if isNilASTNode(root) {
 		return "", ErrNilASTNode
 	}
@@ -109,7 +110,7 @@ func ExtractRawDebugStringLocked(root googlesql.ASTNode) (string, error) {
 		return "", ErrDebugStringUnsupported
 	}
 
-	ds, err := dumper.DebugString(1 << 30)
+	ds, err := dumper.DebugString(maxDepth)
 	if err != nil {
 		return "", fmt.Errorf("sqlir: DebugString: %w", err)
 	}
@@ -117,8 +118,10 @@ func ExtractRawDebugStringLocked(root googlesql.ASTNode) (string, error) {
 	return ds, nil
 }
 
-// DecodeDebugString parses GoogleSQL ASTNode.DebugString(1<<30) output in O(bytes)
-// without regular expressions, verifying byte spans and payloads against stmtSQL.
+// DecodeDebugString parses complete (unbounded-depth) GoogleSQL
+// ASTNode.DebugString output in O(bytes) without regular expressions,
+// verifying byte spans and payloads against stmtSQL. Depth-limited output
+// containing "Subtree skipped" markers is rejected.
 func DecodeDebugString(
 	stmtSQL, debugStr string,
 	tokens []syntax.Token,
@@ -128,20 +131,10 @@ func DecodeDebugString(
 		return nil, fmt.Errorf("%w: empty debug string", ErrInvalidDebugString)
 	}
 
-	lineCount := strings.Count(debugStr, "\n") + 1
-	b := newArenaBuilder(lineCount)
-	pos := 0
-	sqlLen := intToUint32(len(stmtSQL))
-
-	for pos < len(debugStr) {
-		var nextPos int
-		var err error
-		nextPos, err = decodeDebugNode(debugStr, pos, stmtSQL, sqlLen, b)
-		if err != nil {
-			return nil, err
-		}
-
-		pos = nextPos
+	b := newArenaBuilder(strings.Count(debugStr, "\n") + 1)
+	d := chunkDecoder{stmtSQL: stmtSQL, sqlLen: intToUint32(len(stmtSQL))}
+	if err := d.decode(b, debugStr, nil); err != nil {
+		return nil, err
 	}
 
 	if len(b.nodes) == 0 {
@@ -151,26 +144,33 @@ func DecodeDebugString(
 	return b.finish(stmtSQL, tokens, mask, false), nil
 }
 
-func decodeDebugNode(
+// debugNodeLine is one decoded DebugString node line.
+type debugNodeLine struct {
+	kind       googlesql.ASTNodeKind
+	flags      uint16
+	start, end uint32
+	payload    string
+}
+
+// parseDebugNodeLine decodes the node line whose kind starts at afterIndent.
+// rel is the line's depth within its DebugString chunk (it drives line
+// boundary checks); abs is the node's depth in the full tree (it selects the
+// parent already in b).
+func parseDebugNodeLine(
 	ds string,
-	pos int,
+	afterIndent, rel, abs int,
 	stmtSQL string,
 	sqlLen uint32,
 	b *arenaBuilder,
-) (int, error) {
-	depth, afterIndent, err := parseDebugIndent(ds, pos, len(b.nodes), len(b.stack))
-	if err != nil {
-		return 0, err
-	}
-
+) (debugNodeLine, int, error) {
 	kindStr, afterKind := scanASCIIIdent(ds, afterIndent)
 	if kindStr == "" || kindStr == "Subtree" {
-		return 0, fmt.Errorf("%w: invalid or truncated node %q", ErrInvalidDebugString, kindStr)
+		return debugNodeLine{}, 0, fmt.Errorf("%w: invalid or truncated node %q", ErrInvalidDebugString, kindStr)
 	}
 
 	kind, ok := debugNameToKind[strings.ToLower(kindStr)]
 	if !ok {
-		return 0, fmt.Errorf("%w: unknown node kind %q", ErrInvalidDebugString, kindStr)
+		return debugNodeLine{}, 0, fmt.Errorf("%w: unknown node kind %q", ErrInvalidDebugString, kindStr)
 	}
 
 	var baseFlags uint16
@@ -180,33 +180,33 @@ func decodeDebugNode(
 
 	var parentKind googlesql.ASTNodeKind
 	var parentStart, parentEnd uint32
-	hasParent := depth > 0
+	hasParent := abs > 0
 	if hasParent {
-		pn := b.nodes[b.stack[depth-1]]
+		pn := b.nodes[b.stack[abs-1]]
 		parentKind = googlesql.ASTNodeKind(pn.Kind)
 		parentStart = pn.Start
 		parentEnd = pn.End
 	}
 
 	suffix, start, end, nextPos, err := parseDebugSuffixAndSpan(
-		ds, afterKind, depth, kind, stmtSQL, sqlLen,
+		ds, afterKind, rel, kind, stmtSQL, sqlLen,
 		parentKind, parentStart, parentEnd, hasParent,
 	)
 	if err != nil {
-		return 0, err
+		return debugNodeLine{}, 0, err
 	}
 
 	flags, payload, ok := parseSingleNodeDebugPayload(kind, baseFlags, suffix, stmtSQL[start:end], parentKind)
 	if !ok {
-		return 0, fmt.Errorf("%w: payload mismatch for %s", ErrInvalidDebugString, kindStr)
+		return debugNodeLine{}, 0, fmt.Errorf("%w: payload mismatch for %s", ErrInvalidDebugString, kindStr)
 	}
 
-	b.pushNode(kind, flags, start, end, payload, depth)
-
-	return nextPos, nil
+	return debugNodeLine{kind: kind, flags: flags, start: start, end: end, payload: payload}, nextPos, nil
 }
 
-func parseDebugIndent(ds string, pos, nodeCount, stackLen int) (int, int, error) {
+// parseDebugIndent returns the depth encoded by the two-space indentation at
+// pos and the offset of the first non-space byte.
+func parseDebugIndent(ds string, pos int) (int, int, error) {
 	spaces := 0
 	for pos+spaces < len(ds) && ds[pos+spaces] == ' ' {
 		spaces++
@@ -216,18 +216,7 @@ func parseDebugIndent(ds string, pos, nodeCount, stackLen int) (int, int, error)
 		return 0, 0, fmt.Errorf("%w: odd indentation %d", ErrInvalidDebugString, spaces)
 	}
 
-	depth := spaces / 2
-	if nodeCount == 0 && depth != 0 {
-		return 0, 0, fmt.Errorf("%w: root depth %d != 0", ErrInvalidDebugString, depth)
-	}
-	if nodeCount > 0 && depth == 0 {
-		return 0, 0, fmt.Errorf("%w: multiple root nodes at depth 0", ErrInvalidDebugString)
-	}
-	if depth > stackLen {
-		return 0, 0, fmt.Errorf("%w: depth jump %d > %d", ErrInvalidDebugString, depth, stackLen)
-	}
-
-	return depth, pos + spaces, nil
+	return spaces / 2, pos + spaces, nil
 }
 
 func scanASCIIIdent(s string, pos int) (string, int) {
