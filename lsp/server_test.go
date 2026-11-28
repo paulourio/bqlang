@@ -424,7 +424,7 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 			URI:        sqlURI,
 			LanguageID: "bqlang",
 			Version:    1,
-			Text:       "select '😀', tenant_id from events",
+			Text:       "select '😀' AS e, tenant_id from events",
 		},
 	})
 	d1 := c.waitDiagnostics(sqlURI, cur)
@@ -432,7 +432,7 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 
 	// Sequential multi-change in one didChange (including UTF-16 surrogate pair 😀).
 	cur = c.diagCount(sqlURI)
-	prefix := "select '😀', tenant_id from events"
+	prefix := "select '😀' AS e, tenant_id from events"
 	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
 		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: sqlURI, Version: 2},
 		ContentChanges: []lsp.TextDocumentContentChangeEvent{
@@ -445,7 +445,7 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 			},
 			{
 				Range: &lsp.Range{
-					Start: lsp.Position{Line: 0, Character: len("SELECT '") + 2 + len("', tenant_id from events")},
+					Start: lsp.Position{Line: 0, Character: len("SELECT '") + 2 + len("' AS e, tenant_id from events")},
 					End:   lsp.Position{Line: 0, Character: len(prefix) + 1}, // emoji is 2 UTF-16 units vs 4 UTF-8 bytes; use LineIndex below for exactness
 				},
 				Text: " WHERE event_date = '2026-01-01' AND tenant_id = 't1'",
@@ -489,8 +489,8 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 	assert.NotContains(t, staleMap, "edits")
 
 	// Real delta edit after an incremental change.
-	li := syntax.NewLineIndex("SELECT '😀', tenant_id from events WHERE event_date = '2026-01-01'")
-	fromPos := li.PositionAt(strings.Index("SELECT '😀', tenant_id from events WHERE event_date = '2026-01-01'", "from"))
+	li := syntax.NewLineIndex("SELECT '😀' AS e, tenant_id from events WHERE event_date = '2026-01-01'")
+	fromPos := li.PositionAt(strings.Index("SELECT '😀' AS e, tenant_id from events WHERE event_date = '2026-01-01'", "from"))
 	cur = c.diagCount(sqlURI)
 	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
 		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: sqlURI, Version: 3},
@@ -525,7 +525,7 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 	assert.NotNil(t, rangeTok.Data)
 
 	// 8. Hover (card + null on whitespace).
-	updatedSQL := "SELECT '😀', tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'"
+	updatedSQL := "SELECT '😀' AS e, tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'"
 	li2 := syntax.NewLineIndex(updatedSQL)
 	rawColPos := li2.PositionAt(strings.Index(updatedSQL, "tenant_id"))
 	colPos := lsp.Position{Line: rawColPos.Line, Character: rawColPos.Character}

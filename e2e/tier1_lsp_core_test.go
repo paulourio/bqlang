@@ -445,7 +445,7 @@ func TestT1_F6_RESTv2AndBqShowFormats(t *testing.T) {
 	client.initialize(t, ws)
 
 	uri := pathToURI(t, filepath.Join(ws, "formats.sql"))
-	sql := "SELECT b.id + 1, b.amount * 2.0, b.is_active, e.tenant_id FROM bqshow_tbl b JOIN events e ON e.event_date = '2026-01-01' AND e.tenant_id = 't1'"
+	sql := "SELECT b.id + 1 AS x1, b.amount * 2.0 AS x2, b.is_active, e.tenant_id FROM bqshow_tbl b JOIN events e ON e.event_date = '2026-01-01' AND e.tenant_id = 't1'"
 	cur := client.diagCursor()
 	client.didOpen(t, uri, "bqlang", sql, 1)
 

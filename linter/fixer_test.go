@@ -123,7 +123,7 @@ func TestFixClientLintSettingsResolutionAndObservability(t *testing.T) {
 			},
 		})
 
-		sql := "SELECT COUNT(1), COUNT(1), COUNT(1) FROM t"
+		sql := "SELECT COUNT(1) AS a, COUNT(1) AS b, COUNT(1) AS c FROM t"
 		res, err := lIter.Fix(t.Context(), sql, FixOptions{
 			CheckOptions: CheckOptions{
 				ClientLint:        &bqconfig.LintOptions{MaxFixIterations: 1},
@@ -134,7 +134,7 @@ func TestFixClientLintSettingsResolutionAndObservability(t *testing.T) {
 		assert.True(t, res.Changed)
 		assert.False(t, res.Converged)
 		assert.Equal(t, 1, res.Iterations)
-		assert.Equal(t, "SELECT COUNT(*), COUNT(1), COUNT(1) FROM t", res.Source)
+		assert.Equal(t, "SELECT COUNT(*) AS a, COUNT(1) AS b, COUNT(1) AS c FROM t", res.Source)
 		require.Len(t, res.Remaining, 1)
 	})
 
@@ -730,12 +730,12 @@ func TestSafetyInvariantI4BisectAndQuarantine(t *testing.T) {
 			},
 		})
 
-		sql := "SELECT COUNT(1), CASE WHEN x THEN 1 ELSE NULL END FROM t\n"
+		sql := "SELECT COUNT(1) AS n, CASE WHEN x THEN 1 ELSE NULL END AS c FROM t\n"
 		res, err := l.Fix(t.Context(), sql, FixOptions{})
 		require.NoError(t, err)
 		assert.True(t, res.Changed)
 		assert.True(t, res.Converged)
-		assert.Equal(t, "SELECT COUNT(*), CASE WHEN x THEN 1 END FROM t\n", res.Source)
+		assert.Equal(t, "SELECT COUNT(*) AS n, CASE WHEN x THEN 1 END AS c FROM t\n", res.Source)
 		assert.Equal(t, 1, res.AppliedByRule["CV04"])
 		assert.Equal(t, 1, res.AppliedByRule["ST01"])
 		assert.Zero(t, res.AppliedByRule["AL09"])
@@ -855,11 +855,11 @@ func TestSafetyInvariantI5CosmeticMerkleVerification(t *testing.T) {
 			},
 		})
 
-		sql := "SELECT COUNT(1), 99 FROM t\n"
+		sql := "SELECT COUNT(1) AS n, 99 AS c FROM t\n"
 		res, err := l.Fix(t.Context(), sql, FixOptions{})
 		require.NoError(t, err)
 		assert.True(t, res.Changed)
-		assert.Equal(t, "SELECT COUNT(*), 99 FROM t\n", res.Source)
+		assert.Equal(t, "SELECT COUNT(*) AS n, 99 AS c FROM t\n", res.Source)
 		require.Len(t, res.Quarantined, 1)
 		assert.Equal(t, "AL09", res.Quarantined[0].Code)
 		assert.Equal(t, quarantineReasonI5, res.Quarantined[0].Reason)
