@@ -996,6 +996,12 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT name FROM emp WHERE AI.SCORE(name, 'Rate the name') > 0.5",
 			"SELECT AI.SIMILARITY(name, dept) + 1 FROM emp",
 			"SELECT SAFE.NET.FORMAT_IP(1), SAFE.ABS(salary) FROM emp",
+			"UPDATE emp AS e SET salary = o.salary + 1 FROM emp AS o WHERE e.name = o.name",
+			"SELECT dept, name FROM emp UNION ALL BY NAME SELECT name, dept FROM emp",
+			"SELECT dept, name FROM emp UNION DISTINCT CORRESPONDING SELECT name, dept FROM emp",
+			"SELECT dept FROM emp FULL UNION ALL CORRESPONDING SELECT name FROM emp",
+			"SELECT PI() * 2, TYPEOF(1) = 'INT64'",
+			"SELECT KLL_QUANTILES.EXTRACT_POINT_FLOAT64(KLL_QUANTILES.INIT_FLOAT64(CAST(salary AS FLOAT64)), 0.5) + 1 FROM emp",
 		}
 
 		for _, q := range queries {

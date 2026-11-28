@@ -307,7 +307,19 @@ func TestTier4_01_BigQueryCorpusCompliantZeroWarnings(t *testing.T) {
 				}
 			}
 		}
-		assert.True(t, tier4HasCode(tier4FindingsForFile(allFindings, "examples/ddl_and_dml_patterns.sql"), "semantic"), "ddl_and_dml_patterns.sql must be scanned under --resolve=true despite -- bqfmt: skip")
+		// The corpus file is valid, so it emits no semantic finding. A copy
+		// that ends with a statement the analyzer rejects proves that a
+		// "-- bqfmt: skip" file is still analyzed under --resolve=true.
+		assert.Empty(t, tier4FindByCode(tier4FindingsForFile(allFindings, "examples/ddl_and_dml_patterns.sql"), "semantic"))
+		for _, f := range exampleFiles {
+			if f.Name == "ddl_and_dml_patterns.sql" {
+				writeFile(t, filepath.Join(ws, "probe", f.Name), f.Content+"\nSELECT 1 + TRUE AS bad_sum;\n")
+			}
+		}
+		resProbe := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./schemas", "--project", "corp-prod", "--config", cfgPath, "--format", "json", "probe")
+		probeSemantic := tier4FindByCode(parseJSONFindings(t, resProbe.stdout), "semantic")
+		require.Len(t, probeSemantic, 1, "ddl_and_dml_patterns.sql must be scanned under --resolve=true despite -- bqfmt: skip")
+		assert.Contains(t, probeSemantic[0].Message, "operator +")
 
 		for _, f := range tier4FindingsForFile(allFindings, "examples/scorecard_metrics.sql") {
 			if (f.Severity == "warning" || f.Severity == "error") && f.Code != "semantic" && f.Code != "BQC008" {

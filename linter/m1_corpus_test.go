@@ -128,11 +128,6 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 				switch filepath.Base(path) {
 				case "graph_and_gql_patterns.sql":
 					assertExpectedGraphAndGQLDiagnostics(t, diags, true)
-				case "ddl_and_dml_patterns.sql":
-					require.NotEmpty(t, diags)
-					for _, d := range diags {
-						assert.Equal(t, "semantic", d.Code, "unexpected non-semantic diagnostic in ddl_and_dml_patterns.sql: %+v", d)
-					}
 				default:
 					assert.Empty(t, diags, "unexpected diagnostics under resolve=true in %s: %+v", path, diags)
 				}

@@ -46,11 +46,23 @@ var lspLanguageFeatures = []googlesql.LanguageFeature{
 	googlesql.LanguageFeatureFeatureAdditionalStringFunctions,
 	googlesql.LanguageFeatureFeatureTimeBucketFunctions,
 	googlesql.LanguageFeatureFeatureNullifzeroZeroifnull,
+	// UPDATE ... FROM, and set operations with BY NAME or CORRESPONDING.
+	// The parser accepts these without the features; the analyzer rejects them.
+	googlesql.LanguageFeatureFeatureDmlUpdateWithJoin,
+	googlesql.LanguageFeatureFeatureV14ByName,
+	googlesql.LanguageFeatureFeatureV14Corresponding,
+	googlesql.LanguageFeatureFeatureV14CorrespondingFull,
+	// PI, TYPEOF, and the KLL_QUANTILES.*_FLOAT64 functions, which would
+	// otherwise resolve to untyped stubs or not at all.
+	googlesql.LanguageFeatureFeaturePiFunctions,
+	googlesql.LanguageFeatureFeatureTypeofFunction,
+	googlesql.LanguageFeatureFeatureKllFloat64PrimaryWithDoubleAlias,
 }
 
 // DefaultLSPLanguageOptions returns LanguageOptions extending
 // bqlang.DefaultLanguageOptions with ANNOTATION_FRAMEWORK, RANGE, UUID,
-// encryption, vector search, and extended BigQuery JSON/array/math/date features.
+// encryption, vector search, UPDATE ... FROM, BY NAME and CORRESPONDING set
+// operations, and extended BigQuery JSON/array/math/date features.
 //
 // Important: googlesql.ParserOptions.SetLanguageOptions moves/consumes the
 // passed *googlesql.LanguageOptions handle. Callers creating both ParserOptions

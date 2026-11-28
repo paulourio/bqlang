@@ -4345,9 +4345,9 @@ func TestM1BQP006AndBQM002DMLWhereRegressions(t *testing.T) {
 				name:    "update_from_where_non_sargable",
 				sql:     "UPDATE proj.ds.opt_orders AS o SET status = s.txt FROM other_tbl AS s WHERE o.order_id = s.id AND UNIX_SECONDS(o.order_ts) > 1700000000;",
 				wantAST: 1,
-				// DefaultLanguageOptions does not enable FeatureDmlUpdateWithJoin, so analyzer
-				// falls back to AST mode and preserves TierHybrid monotonicity (1 <= 1).
-				wantRes: 1,
+				// The analyzer resolves UPDATE ... FROM (FeatureDmlUpdateWithJoin), so the
+				// resolved tier agrees with the plain UPDATE case above.
+				wantRes: 0,
 			},
 			{
 				name:    "merge_on_non_sargable",
