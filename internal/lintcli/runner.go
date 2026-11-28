@@ -366,8 +366,8 @@ func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
 	fs.BoolVar(&v.fix, "fix", false, "apply safe autofixes to files in place")
 	fs.BoolVar(&v.fixOnly, "fix-only", false, "apply autofixes and exit 0 even when unfixable diagnostics remain")
 	fs.BoolVar(&v.unsafeFixes, "unsafe-fixes", false, "enable unsafe autofixes in addition to safe fixes")
-	fs.Var(&v.fixable, "fixable", "rule codes, slugs, or prefixes eligible for autofix (comma-separated or repeatable)")
-	fs.Var(&v.unfixable, "unfixable", "rule codes, slugs, or prefixes excluded from autofix")
+	fs.Var(&v.fixable, "fixable", "rule codes, slugs, prefixes, or @rule-sets eligible for autofix (comma-separated or repeatable)")
+	fs.Var(&v.unfixable, "unfixable", "rule codes, slugs, prefixes, or @rule-sets excluded from autofix")
 	fs.Var(&v.formatAfterFix, "format-after-fix", "reformat modified statements after autofix (auto|true|false)")
 	fs.BoolVar(&v.diff, "diff", false, "print unified diff of autofixes without modifying files on disk")
 	fs.BoolVar(&v.addNoqa, "add-noqa", false, "baseline files in place by adding noqa suppressions for all current findings")
@@ -378,10 +378,10 @@ func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
 	fs.IntVar(&v.workers, "workers", 0,
 		fmt.Sprintf("parsers to lint files with: 0 picks one per CPU, up to %d; 1 lints in this process only", maxAutoParsers))
 	fs.BoolVar(&v.respectGitignore, "respect-gitignore", true, "respect .gitignore files during directory traversal")
-	fs.Var(&v.selectRules, "select", "rule codes, slugs, or prefixes to enable (comma-separated or repeatable)")
-	fs.Var(&v.extendSelect, "extend-select", "additional rule codes, slugs, or prefixes to enable")
-	fs.Var(&v.ignoreRules, "ignore", "rule codes, slugs, or prefixes to disable")
-	fs.Var(&v.extendIgnore, "extend-ignore", "additional rule codes, slugs, or prefixes to disable")
+	fs.Var(&v.selectRules, "select", "rule codes, slugs, prefixes, or @rule-sets to enable (comma-separated or repeatable)")
+	fs.Var(&v.extendSelect, "extend-select", "additional rule codes, slugs, prefixes, or @rule-sets to enable")
+	fs.Var(&v.ignoreRules, "ignore", "rule codes, slugs, prefixes, or @rule-sets to disable")
+	fs.Var(&v.extendIgnore, "extend-ignore", "additional rule codes, slugs, prefixes, or @rule-sets to disable")
 	fs.Var(&v.excludeGlobs, "exclude", "glob patterns of paths to exclude")
 	fs.Var(&v.extendExcludes, "extend-exclude", "additional glob patterns of paths to exclude")
 	fs.StringVar(&v.project, "project", "", "override default GCP project ID")
@@ -447,6 +447,12 @@ func buildParsedOptions(
 		return Options{}, 2
 	}
 
+	if err := validateSelectorFlags(v); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
+
+		return Options{}, 2
+	}
+
 	if v.addNoqa && (v.fix || v.fixOnly || v.diff) {
 		fmt.Fprintf(stderr, "%s: --add-noqa cannot be combined with --fix, --fix-only, or --diff\n", progName)
 
@@ -506,6 +512,28 @@ func buildParsedOptions(
 		FetchTimeout:     v.timeout,
 		Paths:            paths,
 	}, -1
+}
+
+// validateSelectorFlags rejects unknown rule sets ("@name") in the rule
+// selector flags, as config validation does for [lint].
+func validateSelectorFlags(v *flagValues) error {
+	for _, f := range []struct {
+		name string
+		vals []string
+	}{
+		{"--select", v.selectRules.items},
+		{"--extend-select", v.extendSelect.items},
+		{"--ignore", v.ignoreRules.items},
+		{"--extend-ignore", v.extendIgnore.items},
+		{"--fixable", v.fixable.items},
+		{"--unfixable", v.unfixable.items},
+	} {
+		if err := bqconfig.ValidateRuleSelectors(f.name, f.vals); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func resolveFlagOverride(resolveVal, noResolveVal bool, visited map[string]bool) (*bqconfig.ResolveMode, error) {
