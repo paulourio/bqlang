@@ -437,27 +437,33 @@ Three independent adversarial reviews preceded the final fixes. They found Safe 
 
 ### 7.2 Measured Results
 
-The host was never idle during this session, so every figure below is an allocation count or a peak RSS, not a timing.
+Every confirmed figure below is an allocation count or a peak RSS, which host load does not change. "Before" is commit `e591569`. Benchmark rows are medians of 10 interleaved runs of `BenchmarkLinterEndToEnd`, `BenchmarkLinterFix`, and `BenchmarkLinterJinjaScaling` against commit `9085779`; the `Fix` "After" figure and the `formatter.Format` row were measured at `e10a802`, the `Format` "Before" with its memo disabled.
 
 | Workload | Before | After |
 | :--- | ---: | ---: |
-| `linter.Check`, 200-branch Jinja template, allocations per call | 297,981 | 12,737 |
-| Jinja scaling, n=25 to n=400 `{% if %}` blocks, allocations | 6.5k to 1.2M (quadratic) | 2.2k to 25.5k (linear) |
+| `linter.Check`, 200-branch Jinja template, allocations per call | 297,980 | 12,737 |
+| Jinja scaling, n=25 to n=400 `{% if %}` blocks, allocations | 6,467 to 1,216,138 (quadratic) | 2,167 to 25,515 (linear) |
 | `bqlint`, 3,000 nested subqueries, peak RSS | 3,751 MiB | 59 MiB |
 | `bqlint`, 6,000 nested subqueries | WASM `bad_alloc` | 81 MiB |
 | `BQI006` only, 300-deep call pyramid, allocations | 184,224 | 5,428 |
+| `linter.Fix`, all rules, 150-deep call pyramid, allocations per call | 1,034 | 77,490 (335,631 before `e10a802`) |
+| `formatter.Format`, 150-deep call pyramid, allocations per call | 326,088 | 67,965 |
 | Typical model, default rules, allocations per call | 730 | 1,080 |
-| Typical model, all rules, allocations per call | 825 | 1,643 |
+| Typical model, all rules, allocations per call | 823 | 1,694 |
 
 The last two rows show the cost of the rules added since M1 and of secondary-branch linting. Before the Jinja fix, the baseline benchmark binary also crashed in repeated `default_resolved/jinja200` runs with `slice bounds out of range` inside go-googlesql, once WASM memory passed 2 GiB.
 
+The `Fix` row is a regression the A/B run exposed. Baseline `Fix` found nothing to fix in the pyramid; head applies `CV02`'s `IFNULL` to `COALESCE` fix, which triggers format-after-fix, and the formatter's `isSimpleFunctionCall` re-walked the chain below every nesting level. Commit `e10a802` memoizes that check per call node, which makes formatting linear in depth (`TestFormatScalesWithCallNesting`). The remaining gap to baseline is the formatting work itself.
+
+**Timing (unconfirmed).** The 10 interleaved, single-core runs on 2026-11-28 started on an idle host, but another session's test binaries raised the load average to 20 in rounds 4 and 5, and a `qemu-system-x86` guest ran from round 6 on. Their medians are screens, not results. The Jinja rows ran 25 to 35 times faster (200 branches: 260 ms to 8.6 ms). Small inputs under all rules ran 1.3 to 1.5 times slower (one-line query: 71 µs to 108 µs), consistent with their allocation growth. The `ASTExtract` kernel showed no difference except `DebugStringArena/deep150`, 18% slower, from the depth-capped chunk splicing.
+
 ### 7.3 Open Work
 
-1. **Wall-clock A/B (M2 exit gate, pending):** run the §6 timing commands on an idle host against commit `e591569`, which predates this work. Earlier CPU-time screens on a busy host are not results.
+1. **Wall-clock A/B (M2 exit gate, pending):** the 2026-11-28 run lost host quiescence after round 3 (§7.2). Rerun the §6 timing commands on an idle host against commit `e591569`, interleaving baseline and head each round, then the two `clibench` workloads.
 2. **`go-googlesql` isolate pool (M4):** `Isolate` and `Pool` in the external `go-googlesql` repository, then the multi-core cold-parse benchmarks and the `< 24 MiB` per-isolate RSS check.
 3. **Pre-existing analyzer gaps** that produce `error[semantic]` on valid SQL under `--resolve` and in `bqpls` (unchanged since v1.2.0): `UPDATE ... FROM`, set operations with `BY NAME` or `CORRESPONDING`, temp functions and procedures defined earlier in a script, `FOR rec IN (...)` record fields, and `ML.FORECAST` / `ML.GENERATE_TEXT`. These look like language options or catalog entries in `catalog/googlesql_bridge.go`.
 4. **Known rule limitations:** `BQC008` misses `FLOAT64` column-to-column equality; `AM04` still fires on resolved `SELECT *` over known tables; `BQN004` misses CTAS renames such as `order_ts AS created_dt`; past the branch split budget, error-dense templates report about 30 of their branch syntax errors.
-5. **Performance follow-ups:** the formatter is super-linear on deep nesting (`bqfmt` takes 8 s on a 500-deep `CASE`), and `formatter.nodeByteRange` makes five WASM calls per lookup across 41 call sites; `encoding.go` calls `DebugString(10000)` per node (reached only by `cmd/bqdump`); the LSP engine parses secondary branches twice per analysis.
+5. **Performance follow-ups:** nested function calls now format in linear time (`e10a802`), but a 500-deep `CASE` took `bqfmt` 8 s before that change and has not been re-measured; `formatter.nodeByteRange` makes five WASM calls per lookup across 41 call sites; `encoding.go` calls `DebugString(10000)` per node (reached only by `cmd/bqdump`); the LSP engine parses secondary branches twice per analysis.
 6. **Flaky under load:** `TestSharedRestClientConcurrentStoresRaceAndCancellation`, `TestNeovimFixAllAndFixOnSave`, and `TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig` each failed once while the host load average was above 9, then passed on every rerun.
 7. **SARIF:** reports now embed the absolute working directory in `run.originalUriBaseIds`, which consumers need to resolve `%SRCROOT%`.
 
