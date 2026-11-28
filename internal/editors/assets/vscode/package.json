@@ -106,6 +106,10 @@
       {
         "command": "bqpls.refreshCost",
         "title": "BigQuery SQL: Refresh Estimated Query Cost"
+      },
+      {
+        "command": "bqpls.fixAll",
+        "title": "BigQuery SQL: Fix All Auto-Fixable bqlint Problems"
       }
     ],
     "configuration": {
@@ -115,6 +119,12 @@
           "type": "string",
           "default": "",
           "description": "Path to the bqpls language server executable. Leave empty to use the bundled or PATH executable."
+        },
+        "bqpls.lint.fixOnSave": {
+          "type": "boolean",
+          "default": false,
+          "scope": "language-overridable",
+          "description": "Apply safe bqlint autofixes (source.fixAll.bqpls) before saving. Equivalent to adding \"source.fixAll.bqpls\": \"explicit\" to editor.codeActionsOnSave."
         },
         "bqpls.trace.server": {
           "type": "string",

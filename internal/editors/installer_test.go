@@ -157,6 +157,8 @@ func TestBuildVSIXDeterministicAndValid(t *testing.T) {
 		"bqpls.costPricePerTibUsd",
 		"bqpls.costDryRunDebounceMs",
 		"bqpls.refreshCost",
+		"bqpls.fixAll",
+		"bqpls.lint.fixOnSave",
 	} {
 		assert.Contains(t, pkgStr, setting)
 	}
@@ -177,6 +179,63 @@ func TestBuildVSIXDeterministicAndValid(t *testing.T) {
 	assert.Contains(t, extJS, "bqpls/queryCost")
 	assert.Contains(t, extJS, "bqpls/refreshCost")
 	assert.Contains(t, extJS, "createStatusBarItem")
+
+	// LSP 3.17 lint integration: capabilities, quick fixes, fix-all, and save hooks.
+	for _, want := range []string{
+		"tagSupport",
+		"codeDescriptionSupport",
+		"dataSupport",
+		"resolveSupport",
+		"codeActionLiteralSupport",
+		"documentChanges",
+		"registerCodeActionsProvider",
+		"resolveCodeAction",
+		"textDocument/codeAction",
+		"codeAction/resolve",
+		"workspace/executeCommand",
+		"bqpls.applyFixAll",
+		"workspace/applyEdit",
+		"vscode.DiagnosticTag.Unnecessary",
+		"vscode.DiagnosticTag.Deprecated",
+		"rawDiagnostics.get(d)",
+		"onWillSaveTextDocument",
+		"lint.fixOnSave",
+		"source.fixAll",
+	} {
+		assert.Contains(t, extJS, want)
+	}
+
+	// Every command the extension registers is contributed in package.json and
+	// vice versa, so the command palette never lists a dead entry.
+	var contrib struct {
+		Contributes struct {
+			Commands []struct {
+				Command string `json:"command"`
+			} `json:"commands"`
+			Configuration struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"configuration"`
+		} `json:"contributes"`
+	}
+	require.NoError(t, json.Unmarshal(entries["extension/package.json"], &contrib))
+
+	declared := make([]string, 0, len(contrib.Contributes.Commands))
+	for _, c := range contrib.Contributes.Commands {
+		declared = append(declared, c.Command)
+	}
+
+	var registered []string
+	for _, m := range regexp.MustCompile(`registerCommand\('([^']+)'`).FindAllStringSubmatch(extJS, -1) {
+		registered = append(registered, m[1])
+	}
+	assert.ElementsMatch(t, declared, registered)
+
+	// Lint settings read by the extension are declared, and none leak into the
+	// server settings payload (LSP_SETTING_KEYS).
+	assert.Contains(t, contrib.Contributes.Configuration.Properties, "bqpls.lint.fixOnSave")
+	keysBlock := regexp.MustCompile(`(?s)const LSP_SETTING_KEYS = \[(.*?)\];`).FindStringSubmatch(extJS)
+	require.Len(t, keysBlock, 2)
+	assert.NotContains(t, keysBlock[1], "lint.")
 }
 
 func TestTextMateGrammarRE2AndSamples(t *testing.T) {
@@ -409,6 +468,11 @@ func TestInstallNeovimXDGAndFallback(t *testing.T) {
 	assert.Contains(t, string(initData), "M.query_cost")
 	assert.Contains(t, string(initData), "M.refresh_cost")
 	assert.Contains(t, string(initData), "BqplsRefreshCost")
+	assert.Contains(t, string(initData), "BqplsFixAll")
+	assert.Contains(t, string(initData), "function M.fix_all(")
+	assert.Contains(t, string(initData), "source.fixAll.bqpls")
+	assert.Contains(t, string(initData), "BufWritePre")
+	assert.Contains(t, string(initData), "fix_on_save")
 
 	// Verify idempotent atomic overwrite on repeat install.
 	require.NoError(t, editors.InstallNeovim(editors.Options{BinPath: "/usr/bin/bqpls"}))

@@ -144,6 +144,96 @@ function M.refresh_cost(bufnr)
   return true
 end
 
+local FIX_ALL_KIND = "source.fixAll.bqpls"
+
+local function bqpls_client(bufnr)
+  local clients = vim.lsp.get_clients({ bufnr = bufnr, name = "bqpls" })
+  if type(clients) ~= "table" or #clients == 0 then
+    return nil
+  end
+  return clients[1]
+end
+
+-- Synchronously requests source.fixAll.bqpls for bufnr, resolves the deferred
+-- edit, and applies it. Returns true when an edit was applied.
+function M.fix_all(bufnr, opts)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+
+  local client = bqpls_client(bufnr)
+  if not client then
+    return false
+  end
+
+  local timeout = (type(opts) == "table" and opts.timeout_ms) or M._opts.fix_all_timeout_ms or 3000
+  local params = {
+    textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+    range = {
+      start = { line = 0, character = 0 },
+      ["end"] = { line = vim.api.nvim_buf_line_count(bufnr), character = 0 },
+    },
+    context = { diagnostics = {}, only = { FIX_ALL_KIND } },
+  }
+
+  local resp = client:request_sync("textDocument/codeAction", params, timeout, bufnr)
+  if not resp or resp.err or type(resp.result) ~= "table" then
+    return false
+  end
+
+  for _, action in ipairs(resp.result) do
+    if type(action) == "table" and action.kind == FIX_ALL_KIND then
+      if action.edit == nil then
+        local resolved = client:request_sync("codeAction/resolve", action, timeout, bufnr)
+        if not resolved or resolved.err or type(resolved.result) ~= "table" then
+          return false
+        end
+        action = resolved.result
+      end
+      if type(action.edit) == "table" and (action.edit.documentChanges or action.edit.changes) then
+        vim.lsp.util.apply_workspace_edit(action.edit, client.offset_encoding or "utf-16")
+        return true
+      end
+      return false
+    end
+  end
+
+  return false
+end
+
+-- Runs fix-all and then formatting, in that order, before the buffer is written.
+local function on_write_pre(bufnr)
+  if M._opts.fix_on_save then
+    M.fix_all(bufnr)
+  end
+  if M._opts.format_on_save then
+    pcall(vim.lsp.buf.format, {
+      bufnr = bufnr,
+      name = "bqpls",
+      async = false,
+      timeout_ms = M._opts.fix_all_timeout_ms or 3000,
+    })
+  end
+end
+
+local function setup_save_hooks(bufnr)
+  if not (M._opts.fix_on_save or M._opts.format_on_save) then
+    return
+  end
+  local group = vim.api.nvim_create_augroup("bqpls_save_" .. bufnr, { clear = true })
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    group = group,
+    buffer = bufnr,
+    callback = function(ev)
+      on_write_pre(ev.buf)
+    end,
+  })
+end
+
 function M.attach(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -208,6 +298,7 @@ function M.setup(opts)
       local client = vim.lsp.get_client_by_id(ev.data.client_id)
       if client and client.name == "bqpls" then
         refresh_codelens(ev.buf)
+        setup_save_hooks(ev.buf)
       end
     end,
   })
@@ -222,6 +313,12 @@ function M.setup(opts)
     vim.api.nvim_create_user_command("BqplsRefreshCost", function()
       M.refresh_cost(vim.api.nvim_get_current_buf())
     end, { desc = "Refresh estimated BigQuery query cost via bqpls" })
+  end
+
+  if vim.fn.exists(":BqplsFixAll") ~= 2 then
+    vim.api.nvim_create_user_command("BqplsFixAll", function()
+      M.fix_all(vim.api.nvim_get_current_buf())
+    end, { desc = "Apply all safe bqlint autofixes via bqpls (source.fixAll.bqpls)" })
   end
 
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
