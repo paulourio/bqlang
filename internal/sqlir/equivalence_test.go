@@ -8,10 +8,12 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
+	"github.com/goccy/go-googlesql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang"
+	"github.com/paulourio/bqlang/internal/benchdata"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
@@ -123,16 +125,74 @@ func TestSinglePathPartMatchesPathParts(t *testing.T) {
 	assert.Zero(t, allocs)
 }
 
+// TestScopePartsMatchPathParts checks that the arena-backed Parts of every
+// scope entry equal PathParts of its path node (or the single identifier
+// of a bare column), and that appending to one entry's Parts never
+// overwrites another's.
+func TestScopePartsMatchPathParts(t *testing.T) {
+	t.Parallel()
+
+	entries := 0
+	for _, flat := range corpusFlatASTs(t) {
+		sc := flat.Scope()
+		check := func(node uint32, parts []string) {
+			t.Helper()
+
+			want := flat.PathParts(node)
+			if flat.Kind(node) != googlesql.ASTNodeKindAstPathExpression {
+				want = []string{flat.Payload(node)}
+				if want[0] == "" {
+					want[0] = flat.Text(node)
+				}
+			}
+
+			require.Equal(t, want, parts, "node %d in:\n%s", node, flat.SQL)
+			require.Equal(t, len(parts), cap(parts), "node %d in:\n%s", node, flat.SQL)
+			entries++
+		}
+
+		for _, r := range sc.TableRefs() {
+			check(r.PathNode, r.Parts)
+		}
+
+		for _, r := range sc.TempTables() {
+			check(r.PathNode, r.Parts)
+		}
+
+		for id := range uint32(flat.NodeCount()) {
+			for _, r := range sc.ColumnRefs(id) {
+				check(r.Node, r.Parts)
+			}
+
+			for _, r := range sc.FromTables(id) {
+				if len(r.Parts) > 0 {
+					check(r.PathNode, r.Parts)
+				}
+			}
+		}
+	}
+
+	assert.Greater(t, entries, 5000)
+}
+
 // corpusFlatASTs parses extra and every statement of the formatter corpus
 // and the linter rule fixtures, skipping statements that do not parse.
 func corpusFlatASTs(t *testing.T, extra ...string) []*sqlir.FlatAST {
 	t.Helper()
 
-	require.NoError(t, wasm.Init())
-
 	sources := slices.Clone(extra)
 	sources = append(sources, corpusInputs(t, filepath.Join("..", "..", "formatter", "testdata", "*.toml"))...)
 	sources = append(sources, corpusInputs(t, filepath.Join("..", "..", "linter", "testdata", "rules", "*.toml"))...)
+
+	return parseFlatASTs(t, sources...)
+}
+
+// parseFlatASTs parses every statement of sources, skipping statements
+// that do not parse.
+func parseFlatASTs(t *testing.T, sources ...string) []*sqlir.FlatAST {
+	t.Helper()
+
+	require.NoError(t, wasm.Init())
 
 	po := bqlang.DefaultParserOptions()
 	var out []*sqlir.FlatAST
@@ -159,6 +219,21 @@ func corpusFlatASTs(t *testing.T, extra ...string) []*sqlir.FlatAST {
 	}
 
 	return out
+}
+
+// TestScopeIndexAllocations pins the allocation count of building the
+// scope index of the typical benchmark model. It was 97 when every path
+// allocated its own Parts slice; the part arena brings it to 71.
+func TestScopeIndexAllocations(t *testing.T) {
+	flat := parseFlatASTs(t, benchdata.Typical())[0]
+	allocs := testing.AllocsPerRun(10, func() {
+		fresh := &sqlir.FlatAST{
+			SQL: flat.SQL, Nodes: flat.Nodes, ExprHashes: flat.ExprHashes, KindPresent: flat.KindPresent,
+			AuxPayloads: flat.AuxPayloads, Strings: flat.Strings, Tokens: flat.Tokens,
+		}
+		_ = fresh.Scope()
+	})
+	assert.LessOrEqual(t, allocs, 75.0)
 }
 
 // corpusInputs returns the input and formatted SQL of every case in the

@@ -108,6 +108,10 @@ type ScopeIndex struct {
 	varsByBlock       map[uint32][]int
 	tempTables        []TempTableEntry
 	tempTablePathFold map[string]struct{}
+	// partArena backs the Parts slices of the entries, so indexing a
+	// statement allocates O(log n) times for its paths instead of once per
+	// path. Each Parts slice is capped at its own length.
+	partArena []string
 }
 
 // Scope lazily builds and caches the ScopeIndex for a. It is safe for
@@ -443,7 +447,7 @@ func (s *ScopeIndex) indexTablePathExpr(id uint32) {
 
 	var parts []string
 	if pathID != InvalidNode {
-		parts = s.ast.PathParts(pathID)
+		parts = s.pathParts(pathID)
 		n := s.ast.Nodes[pathID]
 		s.tableRefs = append(s.tableRefs, TableRefEntry{
 			Node:      id,
@@ -525,7 +529,7 @@ func (s *ScopeIndex) indexDMLTarget(id uint32) {
 
 	var parts []string
 	if pathID != InvalidNode {
-		parts = s.ast.PathParts(pathID)
+		parts = s.pathParts(pathID)
 		n := s.ast.Nodes[pathID]
 		s.tableRefs = append(s.tableRefs, TableRefEntry{
 			Node:      id,
@@ -653,7 +657,7 @@ func (s *ScopeIndex) indexPathColRef(id uint32) {
 		return
 	}
 
-	parts := s.ast.PathParts(id)
+	parts := s.pathParts(id)
 	if len(parts) == 0 {
 		return
 	}
@@ -690,7 +694,7 @@ func (s *ScopeIndex) indexStandaloneIdentColRef(id uint32) {
 	entry := ColRefEntry{
 		Node:      id,
 		ScopeNode: scopeNode,
-		Parts:     []string{name},
+		Parts:     s.storeParts(name),
 	}
 	s.colRefs = append(s.colRefs, entry)
 	s.colRefsByScope[scopeNode] = append(s.colRefsByScope[scopeNode], entry)
@@ -733,7 +737,7 @@ func (s *ScopeIndex) indexTempTable(createID uint32) {
 		return
 	}
 
-	parts := s.ast.PathParts(pathID)
+	parts := s.pathParts(pathID)
 	if len(parts) == 0 {
 		return
 	}
@@ -755,6 +759,40 @@ func (s *ScopeIndex) indexTempTable(createID uint32) {
 	} else if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
 		s.tempTablePathFold[strings.ToLower(parts[1])] = struct{}{}
 	}
+}
+
+// pathParts returns s.ast.PathParts(pathID), stored in the part arena.
+func (s *ScopeIndex) pathParts(pathID uint32) []string {
+	a := s.ast
+	if a.Kind(pathID) != googlesql.ASTNodeKindAstPathExpression {
+		return nil
+	}
+
+	start := len(s.partArena)
+	for c := a.Nodes[pathID].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) == googlesql.ASTNodeKindAstIdentifier {
+			s.partArena = append(s.partArena, a.pathPart(c))
+		}
+	}
+
+	return s.arenaSlice(start)
+}
+
+// storeParts returns parts as a slice of the part arena.
+func (s *ScopeIndex) storeParts(parts ...string) []string {
+	start := len(s.partArena)
+	s.partArena = append(s.partArena, parts...)
+
+	return s.arenaSlice(start)
+}
+
+func (s *ScopeIndex) arenaSlice(start int) []string {
+	end := len(s.partArena)
+	if end == start {
+		return nil
+	}
+
+	return s.partArena[start:end:end]
 }
 
 func (s *ScopeIndex) identName(id uint32) string {
