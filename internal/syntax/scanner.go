@@ -47,7 +47,8 @@ type TokenKind uint8
 const (
 	// TokenInvalid represents an unrecognized byte or invalid UTF-8 sequence.
 	TokenInvalid TokenKind = iota
-	// TokenWhitespace represents horizontal whitespace (' ', '\t', '\v', '\f').
+	// TokenWhitespace represents horizontal whitespace (' ', '\t', '\v', '\f',
+	// and in SQL mode also '\b', which the GoogleSQL lexer skips).
 	TokenWhitespace
 	// TokenNewline represents a line terminator ("\r\n", "\n", or "\r").
 	TokenNewline
@@ -780,9 +781,13 @@ func (s *scanner) tryScanTrivia(mode ScannerMode) bool {
 	}
 
 	b := s.src[s.pos]
-	if isHorizSpace(b) {
+	isSpace := isHorizSpace
+	if mode == ModeSQL {
+		isSpace = isSQLHorizSpace
+	}
+	if isSpace(b) {
 		end := s.pos + 1
-		for end < len(s.src) && isHorizSpace(s.src[end]) {
+		for end < len(s.src) && isSpace(s.src[end]) {
 			end++
 		}
 		s.emit(TokenWhitespace, mode, s.pos, end, false)
@@ -1448,6 +1453,13 @@ func hasPrefixAt(s string, pos int, prefix string) bool {
 
 func isHorizSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\v' || b == '\f'
+}
+
+// isSQLHorizSpace reports whether b is horizontal whitespace to the
+// GoogleSQL lexer, whose whitespace class is [ \n\r\t\b\f\v]: unlike Jinja,
+// it also skips backspace (0x08).
+func isSQLHorizSpace(b byte) bool {
+	return isHorizSpace(b) || b == '\b'
 }
 
 func isAnySpace(b byte) bool {

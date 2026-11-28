@@ -1783,3 +1783,31 @@ func TestProjectSQL_LeadingBOM(t *testing.T) {
 	mid := "SELECT 1" + syntax.UTF8BOM
 	assert.Contains(t, syntax.ProjectSQL(mid, nil).SQL, syntax.UTF8BOM)
 }
+
+// GoogleSQL's lexer skips backspace (0x08) as whitespace, so the SQL-mode
+// scanner must classify it as trivia; otherwise token-based heuristics (such
+// as the flat-AST decoder's parenthesis detection) see a token the parser
+// never produced. Jinja does not treat backspace as whitespace.
+func TestScan_BackspaceIsSQLWhitespace(t *testing.T) {
+	t.Parallel()
+
+	src := "SELECT(\b\v1)"
+	tokens := syntax.Scan(src)
+	require.Len(t, tokens, 5)
+	assert.Equal(t, syntax.TokenWhitespace, tokens[2].Kind)
+	assert.Equal(t, "\b\v", tokens[2].Text(src))
+	assert.True(t, tokens[2].IsTrivia())
+
+	// A statement holding only backspaces is empty to the parser.
+	assert.Empty(t, syntax.SplitStatements("\b\b", syntax.Scan("\b\b")))
+
+	jinja := "{{\bx}}"
+	found := false
+	for _, tok := range syntax.Scan(jinja) {
+		if tok.Text(jinja) == "\b" {
+			found = true
+			assert.False(t, tok.IsTrivia())
+		}
+	}
+	assert.True(t, found)
+}
