@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 
@@ -51,19 +52,35 @@ func checkAM04(ctx *StmtContext) {
 		}
 
 		for _, star := range sfaQueryUnknownStars(a, q, root) {
-			var fixes []FixSpec
+			var (
+				fixes []FixSpec
+				n     int
+			)
 			if stmtID == 0 && a.Kind(stmtID) == googlesql.ASTNodeKindAstQueryStatement {
-				fixes = sfaWildcardExpansionFix(a, fr, q, star)
+				fixes, n = sfaWildcardExpansionFix(a, fr, q, star)
 			}
 
 			ctx.Report(Finding{
 				Code:    "AM04",
 				Span:    nodeSpan(a, star),
-				Message: "wildcard expands to an unknown number of columns; list the output columns explicitly",
+				Message: am04Message(n),
 				Fixes:   fixes,
 			})
 		}
 	}
+}
+
+// am04Message describes a wildcard over a source the query text does not fix.
+// Resolution can count its columns (n > 0) in the current catalog, but the
+// finding stays: the output still changes whenever that schema does, which
+// is the hazard AM04 reports, and the expansion quick fix needs the finding.
+func am04Message(n int) string {
+	if n == 0 {
+		return "wildcard expands to an unknown number of columns; list the output columns explicitly"
+	}
+
+	return fmt.Sprintf("wildcard expands to the %d columns of the current catalog schema and changes with it; "+
+		"list the output columns explicitly", n)
 }
 
 func sfaIsAM04Statement(k googlesql.ASTNodeKind) bool {
@@ -386,17 +403,18 @@ func sfaTablePathKnown(a *sqlir.FlatAST, src uint32, scope sfaCTEScope) bool {
 }
 
 // sfaWildcardExpansionFix builds a DisplayOnly quick-fix that replaces the
-// sole wildcard of the top-level SELECT with its resolved output columns.
-func sfaWildcardExpansionFix(a *sqlir.FlatAST, fr *sqlir.FlatResolved, q, star uint32) []FixSpec {
+// sole wildcard of the top-level SELECT with its resolved output columns, and
+// returns the number of columns it expands to (0 without a fix).
+func sfaWildcardExpansionFix(a *sqlir.FlatAST, fr *sqlir.FlatResolved, q, star uint32) ([]FixSpec, int) {
 	if fr == nil || fr.IsValueTable || len(fr.OutputColumns) == 0 || !sfaIsSoleTopLevelStar(a, q, star) {
-		return nil
+		return nil, 0
 	}
 
 	prefix := ""
 	if k := a.Kind(star); k == googlesql.ASTNodeKindAstDotStar || k == googlesql.ASTNodeKindAstDotStarWithModifiers {
 		path := a.ChildByKind(star, googlesql.ASTNodeKindAstPathExpression)
 		if path == sqlir.InvalidNode {
-			return nil
+			return nil, 0
 		}
 
 		prefix = a.Text(path) + "."
@@ -404,7 +422,7 @@ func sfaWildcardExpansionFix(a *sqlir.FlatAST, fr *sqlir.FlatResolved, q, star u
 
 	names, ok := sfaExpansionNames(fr.OutputColumns, prefix)
 	if !ok {
-		return nil
+		return nil, 0
 	}
 
 	sp := nodeSpan(a, star)
@@ -413,7 +431,7 @@ func sfaWildcardExpansionFix(a *sqlir.FlatAST, fr *sqlir.FlatResolved, q, star u
 		Description:   "Expand wildcard into resolved output columns",
 		Applicability: ApplicabilityDisplayOnly,
 		Edits:         []EditSpec{{Start: sp.Start, End: sp.End, NewText: strings.Join(names, ", ")}},
-	}}
+	}}, len(names)
 }
 
 // sfaIsSoleTopLevelStar reports whether star is the only select-list item of

@@ -1,6 +1,7 @@
 package rules_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -214,9 +215,16 @@ func TestSFAAM04ResolvedExpansion(t *testing.T) {
 		require.Len(t, am04, 1, tc.input)
 		if tc.want == "" {
 			assert.Empty(t, am04[0].Fixes, tc.input)
+			assert.Contains(t, am04[0].Message, "unknown number of columns", tc.input)
 
 			continue
 		}
+
+		// Resolution counts the columns, so the message must not call the
+		// count unknown; the finding stays because the schema can change.
+		wantCols := strings.Count(tc.want, ",") + 1
+		assert.Contains(t, am04[0].Message, fmt.Sprintf("expands to the %d columns of the current catalog schema", wantCols), tc.input)
+		assert.NotContains(t, am04[0].Message, "unknown", tc.input)
 
 		require.Len(t, am04[0].Fixes, 1, tc.input)
 		fx := am04[0].Fixes[0]
@@ -232,4 +240,5 @@ func TestSFAAM04ResolvedExpansion(t *testing.T) {
 	am04 := sfaCodeDiags(diags, "AM04")
 	require.Len(t, am04, 1)
 	assert.Empty(t, am04[0].Fixes)
+	assert.Contains(t, am04[0].Message, "unknown number of columns")
 }
