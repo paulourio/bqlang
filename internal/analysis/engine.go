@@ -47,6 +47,11 @@ type Engine struct {
 	wasmOps    atomic.Uint64
 	gcPending  atomic.Bool
 
+	// freshParses and freshAnalyses count statement cache misses; tests and
+	// benchmarks read them to measure work per document change.
+	freshParses   atomic.Uint64
+	freshAnalyses atomic.Uint64
+
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
 }
@@ -860,6 +865,7 @@ func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [
 		return c
 	}
 
+	e.freshParses.Add(1)
 	out, astStmt, parseErr := e.parseSingleStatementWASM(stmtSQL)
 	var (
 		errLine, errCol int
@@ -966,6 +972,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 		return resolvedCacheKey{}, false
 	}
 
+	e.freshAnalyses.Add(1)
 	res := &cachedResolved{}
 	e.processParsedStatementWASM(st.SQL, om, shadowStart, st.ASTStmt, ss, res)
 	putResolvedCacheLocked(entry, key, res)
