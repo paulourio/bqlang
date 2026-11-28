@@ -899,7 +899,7 @@ type aggregatedPathOutcomes struct {
 func (s *session) collectPathOutcomes(outcomes []fileOutcome, hadErr bool) aggregatedPathOutcomes {
 	progName := s.opts.Profile.ProgName()
 	agg := aggregatedPathOutcomes{hadErr: hadErr}
-	if s.opts.Format == FormatFull {
+	if s.opts.Format.needsSource() {
 		agg.sources = make(map[string]string)
 	}
 
@@ -1595,7 +1595,7 @@ func (s *session) cachedOutcome(
 	diags []linter.Diagnostic,
 ) fileOutcome {
 	var srcText string
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		if raw, err := readBoundedFile(entry, s.fdSem); err == nil {
 			srcText = string(raw)
 		}
@@ -1611,7 +1611,7 @@ func (s *session) cachedOutcomeWithSrc(
 	src string,
 ) fileOutcome {
 	srcText := ""
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		srcText = src
 	}
 
@@ -1624,7 +1624,7 @@ func (s *session) buildCheckOutcome(
 	diags []linter.Diagnostic,
 ) fileOutcome {
 	var keepSrc string
-	if s.opts.Format == FormatFull && len(diags) > 0 {
+	if s.opts.Format.needsSource() && len(diags) > 0 {
 		keepSrc = srcText
 	}
 

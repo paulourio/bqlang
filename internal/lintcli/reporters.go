@@ -1,8 +1,6 @@
 package lintcli
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,6 +169,13 @@ func DiagnosticsToFindings(displayFile, sourceName string, diags []linter.Diagno
 	return out
 }
 
+// needsSource reports whether the format reads file text from
+// ReportData.Sources: full prints snippets, and gitlab fingerprints the
+// source line.
+func (f Format) needsSource() bool {
+	return f == FormatFull || f == FormatGitLab
+}
+
 // WriteFindings renders findings in the requested Format to w.
 func WriteFindings(w io.Writer, format Format, findings []Finding) error {
 	return WriteReport(w, format, ReportData{Findings: findings})
@@ -192,7 +197,7 @@ func WriteReport(w io.Writer, format Format, data ReportData) error {
 	case FormatGitHub:
 		return writeGitHubFindings(w, data.Findings)
 	case FormatGitLab:
-		return writeGitLabFindings(w, data.Findings)
+		return writeGitLabFindings(w, data.Findings, data.Sources)
 	default:
 		return fmt.Errorf("unsupported output format %q: %w", format, ErrInvalidCLIArg)
 	}
@@ -637,20 +642,12 @@ type gitlabIssue struct {
 	Location    gitlabLocation `json:"location"`
 }
 
-func writeGitLabFindings(w io.Writer, findings []Finding) error {
+func writeGitLabFindings(w io.Writer, findings []Finding, sources map[string]string) error {
 	issues := make([]gitlabIssue, 0, len(findings))
-	occ := make(map[string]int, len(findings))
+	fingerprints := gitlabFingerprints(findings, sources)
 
-	for _, f := range findings {
+	for i, f := range findings {
 		slashPath := filepath.ToSlash(f.File)
-		baseKey := fmt.Sprintf(
-			"%s\x00%s\x00%d\x00%d\x00%d\x00%d\x00%s",
-			slashPath, f.Code, f.Line, f.Column, f.EndLine, f.EndColumn, f.Message,
-		)
-		idx := occ[baseKey]
-		occ[baseKey] = idx + 1
-
-		sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", baseKey, idx))
 		checkName := f.Code
 		if checkName == "" {
 			checkName = "bqlint"
@@ -659,7 +656,7 @@ func writeGitLabFindings(w io.Writer, findings []Finding) error {
 		issues = append(issues, gitlabIssue{
 			Description: f.Message,
 			CheckName:   checkName,
-			Fingerprint: hex.EncodeToString(sum[:]),
+			Fingerprint: fingerprints[i],
 			Severity:    gitlabSeverity(f.RawSev, f.Severity),
 			Location: gitlabLocation{
 				Path:  slashPath,
