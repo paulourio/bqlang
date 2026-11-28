@@ -428,7 +428,7 @@ The package `internal/benchdata` generates the shared input matrix: a one-line q
 
 ### 7.1 Delivered
 
-Milestones M2, M3 and M4 are complete; M4's parser pool shipped as worker processes rather than in-process isolates. The work sits on branch `worktree-feat+linter`, not yet on `master`.
+Milestones M2, M3 and M4 are complete; M4's parser pool shipped as worker processes rather than in-process isolates. The work shipped in `v1.3.0`.
 
 - **M2.3:** LSP quick fixes, `source.fixAll.bqpls` with `codeAction/resolve`, `workspace/executeCommand` (`bqpls.applyFixAll`, `bqpls.explainRule`), diagnostic `tags`, `codeDescription`, and versioned `data`, bare `UNION`/`INTERSECT`/`EXCEPT` quick fixes, and VS Code and Neovim fix-all wiring (`lsp/PROTOCOL.md` §5).
 - **M3:** all 68 rules, the generated rule reference and `[lint]` JSON Schema, and `TestTierHybridMonotonicityRegistryWide`, which found 0 violations across 20 hybrid rules and 736 inputs.
@@ -520,7 +520,7 @@ Closed in this round, each with a regression test that failed before it:
 
 bqui embeds `bqpls` and the catalog in-process, and its roadmap (`docs/ROADMAP.md` in the bqui repository, 2026-11-28) lists the work below on the bqlang side.
 
-1. **Release for bqui (open):** bqui pins `bqlang v1.2.0`, so none of this branch reaches it. Merge `worktree-feat+linter`, tag a release, and bqui bumps together with its `f8f8ae9`, which follows the rename of the custom methods from `bqls/` to `bqpls/`. The merge condition bqui recorded, that `rescanIfDirtyLocked` compute `triggerMask` with `syntax.ScanWithFlags`, already holds (`internal/analysis/engine_lazy.go`).
+1. **Release for bqui (done):** `v1.3.0` carries this branch. bqui still pins `bqlang v1.2.0` and bumps together with its `f8f8ae9`, which follows the rename of the custom methods from `bqls/` to `bqpls/`. The merge condition bqui recorded, that `rescanIfDirtyLocked` compute `triggerMask` with `syntax.ScanWithFlags`, already holds (`internal/analysis/engine_lazy.go`).
 2. **Editor memory growth per edit (done):** `ea9a32e` and `aaded7d`; see §7.3.
 3. **Completion duplicates the typed prefix (done):** every completion item carries a `textEdit` over the typed word, multi-word keywords included (`bc7d02b`). bqui's smoke harness has not run it yet.
 4. **Stale schema after a table changes (done):** `bqpls.refreshTable` and `bqpls.refreshCatalog` (`28da5ad`, `97127e2`; `lsp/PROTOCOL.md` §5.5 and §5.6). Neither waits for the network; open documents are re-analyzed, and semantic tokens and code lenses refreshed, at once.
@@ -533,7 +533,7 @@ bqui embeds `bqpls` and the catalog in-process, and its roadmap (`docs/ROADMAP.m
 ### 7.5 Orientation Commands
 
 ```bash
-git log --oneline master..worktree-feat+linter
+git log --oneline v1.3.0..master
 go test -race -count=1 ./... && go test -count=1 -tags bqlint_e2e ./e2e/...
 GOLANGCI_LINT_CACHE="$(mktemp -d)" golangci-lint run --allow-parallel-runners ./...
 ```

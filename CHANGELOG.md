@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-28
+
 ### Added
 
 - Linted files in parallel in `bqlint` and `bqpls check`: files linted or fixed without `--resolve` spread over worker processes, each with its own parser, plus the command's own. `bqlint --fix` over 2,440 files with every rule takes 6.85 s with 8 parsers instead of 38.41 s with 1. `--workers N` sets the count (`0`, the default, picks one per available CPU up to 8; `1` keeps a single process). A cold run over 2,440 files on eight P-cores takes 0.46 s with 8 parsers instead of 2.01 s with 1. With `--fix` or `--diff`, workers compute the fixes and the command writes files, prints diffs and fills the lint cache. `--resolve`, `--add-noqa` and standard input stay in one process, and a fully cached run starts no worker.
