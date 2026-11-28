@@ -70,7 +70,7 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 	legacy := filepath.Join(filepath.Clean(dir), bqconfig.LegacyFileName)
 	target := filepath.Join(filepath.Clean(dir), bqconfig.FileName)
 
-	if _, err := os.Stat(target); err == nil {
+	if _, err := os.Stat(target); err == nil { //nolint:gosec // G703: dir is the user's own command-line argument
 		fmt.Fprintf(stderr, "bqfmt: %s already exists; not overwriting it\n", target)
 
 		return 1
@@ -93,8 +93,8 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	if err := os.Rename(legacy, legacy+".bak"); err != nil {
-		_ = os.Remove(target)
+	if err := os.Rename(legacy, legacy+".bak"); err != nil { //nolint:gosec // G703: dir is the user's own command-line argument
+		_ = os.Remove(target) //nolint:gosec // G703: dir is the user's own command-line argument
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 
 		return 1
