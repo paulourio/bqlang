@@ -53,7 +53,7 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	if wantFixAll {
-		action, ok, rpcErr := s.fixAllAction(ctx, uri, st.Version, f)
+		action, ok, rpcErr := s.fixAllAction(ctx, uri, st.Version, len(only) > 0, f)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -67,11 +67,26 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 }
 
 // fixAllAction builds the source.fixAll.bqpls action, deferring the edit to
-// codeAction/resolve when the client can resolve it lazily.
-func (s *Server) fixAllAction(ctx context.Context, uri string, version int, f clientFeatures) (CodeAction, bool, *ResponseError) {
+// codeAction/resolve when the client can resolve it lazily. Clients without
+// lazy resolution get the edit eagerly only when they explicitly asked for
+// source actions (for example on save); unfiltered lightbulb requests get a
+// bqpls.applyFixAll command instead, so cursor moves never run the fixer.
+func (s *Server) fixAllAction(
+	ctx context.Context,
+	uri string,
+	version int,
+	explicit bool,
+	f clientFeatures,
+) (CodeAction, bool, *ResponseError) {
 	action := CodeAction{Title: fixAllTitle, Kind: CodeActionKindSourceFixAllBQPLS}
 	if f.actionResolveEdit {
 		action.Data = encodeFixAllData(uri, version)
+
+		return action, true, nil
+	}
+
+	if !explicit && f.applyEdit {
+		action.Command = &Command{Title: fixAllTitle, Command: CommandApplyFixAll, Arguments: []any{uri}}
 
 		return action, true, nil
 	}

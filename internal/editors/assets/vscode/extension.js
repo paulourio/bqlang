@@ -197,6 +197,12 @@ function convertLspCodeAction(item, vscodeDiags) {
   }
   if (item.edit) {
     action.edit = toWorkspaceEdit(item.edit);
+  } else if (item.command && item.command.command === 'bqpls.applyFixAll') {
+    action.command = {
+      title: item.command.title || item.title || '',
+      command: 'bqpls.fixAll',
+      arguments: Array.isArray(item.command.arguments) ? item.command.arguments : []
+    };
   } else {
     rawCodeActions.set(action, item);
   }

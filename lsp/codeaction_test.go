@@ -481,6 +481,30 @@ func TestCodeActionFixAllEagerWithoutResolveSupport(t *testing.T) {
 	assert.Equal(t, "SELECT COUNT(*) AS n FROM t\n", applyTextEdits(t, src, edits))
 }
 
+func TestCodeActionFixAllLightbulbUsesCommandWithoutResolveSupport(t *testing.T) {
+	t.Parallel()
+
+	caps := literalOnlyCaps()
+	caps.Workspace = &lsp.WorkspaceClientCapabilities{ApplyEdit: true}
+
+	f, _ := newCAFixture(t, caps)
+	f.open("SELECT COUNT(1) AS n FROM t\n")
+
+	// An unfiltered (lightbulb) request must not run the fixer eagerly.
+	fixAll := findAction(t, f.codeActions(lsp.Range{}, nil), func(a lsp.CodeAction) bool {
+		return a.Kind == "source.fixAll.bqpls"
+	})
+	assert.Nil(t, fixAll.Edit)
+	require.NotNil(t, fixAll.Command)
+	assert.Equal(t, "bqpls.applyFixAll", fixAll.Command.Command)
+	assert.Equal(t, []any{f.uri}, fixAll.Command.Arguments)
+
+	// An explicit source request (codeActionsOnSave) still gets the edit.
+	explicit := f.codeActions(lsp.Range{}, []string{"source.fixAll.bqpls"})
+	require.Len(t, explicit, 1)
+	assert.NotNil(t, explicit[0].Edit)
+}
+
 func TestCodeActionFixAllResolveStaleVersion(t *testing.T) {
 	t.Parallel()
 

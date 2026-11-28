@@ -260,7 +260,7 @@ Optional diagnostic fields are sent only when the client declares support for th
 | `textDocument.publishDiagnostics.codeDescriptionSupport` | Emits `codeDescription.href` with the rule documentation URL. |
 | `textDocument.publishDiagnostics.dataSupport` | Emits `data` with a `DiagnosticFixData` payload (Section 5.2). |
 | `textDocument.codeAction.codeActionLiteralSupport` | Returns `CodeAction` literals. Without it, `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`. |
-| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly. |
+| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly for requests that set `context.only`, and unfiltered requests receive a `bqpls.applyFixAll` command when the client supports `workspace.applyEdit`. |
 | `workspace.workspaceEdit.documentChanges` | Wraps edits in version-guarded `documentChanges`; otherwise uses `changes`. |
 | `workspace.applyEdit` | Required by `bqpls.applyFixAll`. |
 
