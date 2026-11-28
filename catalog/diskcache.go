@@ -19,7 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite" // Pure-Go (CGo-free) SQLite driver for multi-process WAL disk cache.
+	"modernc.org/sqlite" // Pure-Go (CGo-free) SQLite driver for multi-process WAL disk cache.
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/paulourio/bqlang/bqconfig"
 )
@@ -34,6 +35,8 @@ const (
 	defaultDisabledPruneFloor = 24 * time.Hour
 	pruneTimeInterval         = 15 * time.Minute
 	pruneWriteInterval        = 64
+	initBusyBackoffFirst      = 2 * time.Millisecond
+	initBusyBackoffCap        = 50 * time.Millisecond
 	gzipMagicByte0            = 0x1f
 	gzipMagicByte1            = 0x8b
 )
@@ -304,7 +307,7 @@ func (c *diskCache) openAndInitSQLite(dbPath string) (*sql.DB, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	defer cancel()
 
-	if _, err := db.ExecContext(ctx, diskCacheSchemaSQL); err != nil {
+	if err := initSQLiteSchema(ctx, db); err != nil {
 		_ = db.Close()
 
 		return nil, fmt.Errorf("init sqlite cache schema: %w", err)
@@ -315,6 +318,41 @@ func (c *diskCache) openAndInitSQLite(dbPath string) (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// initSQLiteSchema opens the first connection, which switches a new database
+// to WAL, and creates the tables. SQLite enters WAL mode by upgrading a read
+// transaction to an exclusive lock, and to avoid deadlock it returns
+// SQLITE_BUSY at once, without calling the busy handler, when another process
+// holds a lock during that upgrade. Only concurrent first opens of a fresh
+// cache.db race this way; the failed attempt holds no lock, and once the file
+// is in WAL mode the pragma is a no-op, so the open is retried until ctx ends.
+func initSQLiteSchema(ctx context.Context, db *sql.DB) error {
+	delay := initBusyBackoffFirst
+
+	for {
+		_, err := db.ExecContext(ctx, diskCacheSchemaSQL)
+		if err == nil || !isSQLiteBusy(err) {
+			return err
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return err
+		case <-timer.C:
+		}
+
+		delay = min(2*delay, initBusyBackoffCap)
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+
+	return errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 func (c *diskCache) resetIfCorrupt(badDB *sql.DB, err error) {
