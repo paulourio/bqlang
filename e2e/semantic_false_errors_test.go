@@ -115,6 +115,13 @@ func semanticFalseErrorCases() []semanticCase {
 			wantSemantic: []string{"Unrecognized name: no_such_col"},
 		},
 		{
+			// echo's result type is a placeholder, which can only cause type
+			// errors, so a misspelled column beside its call is reported.
+			name:         "control_unknown_column_beside_any_type_function",
+			sql:          "CREATE TEMP FUNCTION echo(x ANY TYPE) AS (x);\nSELECT echo(country), no_such_col FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: no_such_col"},
+		},
+		{
 			name:         "control_type_error_beside_stub_tvf",
 			sql:          "SELECT 1 + TRUE FROM ML.FORECAST(MODEL analytics.arima);\n",
 			wantSemantic: []string{"operator +"},

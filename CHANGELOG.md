@@ -78,6 +78,7 @@ All notable changes to `bqlang` are documented in this file.
 - Stopped clearing the disk-cache miss memo in the middle of a pass past 4,096 distinct missing tables. Past the limit, new misses are not remembered until older ones expire after 5 s, with one warning naming the limit.
 - Stopped reporting false `error[semantic]` under `--resolve` and in `bqpls` for `UPDATE ... FROM`, set operations with `BY NAME` or `CORRESPONDING`, and `PI`, `TYPEOF` and `KLL_QUANTILES.*_FLOAT64`.
 - Resolved functions, table functions and procedures that a script defines earlier, and checked their calls against the declared signatures.
+- In a statement that calls a script function with `ANY TYPE` arguments and no `RETURNS`, semantic analysis now reports unknown columns, tables and functions; it still drops other errors there, since the placeholder result type may cause them.
 - Typed the record of `FOR rec IN (query)` loops from the loop query, so `rec.col` no longer reports an unrecognized name.
 - Resolved `ML.FORECAST` and `ML.GENERATE_TEXT`, stopped reporting `ML.PREDICT(MODEL m, (SELECT ...))` as an ambiguous signature, and stopped reporting columns that model table functions pass through from their input.
 - Gave stubbed BigQuery functions their documented result types, so `CONTAINS_SUBSTR` in `WHERE`, arithmetic on `ML.DISTANCE` and `ML.STANDARD_SCALER(...) OVER ()` analyze.

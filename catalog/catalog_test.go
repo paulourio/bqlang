@@ -1140,13 +1140,32 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 		}
 
 		// echo has ANY TYPE arguments and no RETURNS clause, so its result
-		// type is a placeholder and errors in statements calling it are
+		// type is a placeholder and type errors in statements calling it are
 		// approximations; pick forwards its input schema, so it is a stub TVF.
-		for _, q := range []string{"SELECT echo(1) + 1", "SELECT nope FROM pick(TABLE emp)"} {
+		for _, q := range []string{
+			"SELECT echo(1) + 1",
+			"SELECT echo(salary) + 1 FROM emp",
+			"SELECT nope FROM pick(TABLE emp)",
+		} {
 			mark := routineCat.Mark()
 			_, qErr := analyzeWith(q)
 			require.Error(t, qErr, "query: %s", q)
 			assert.True(t, routineCat.IsApproximationError(mark, qErr), "query: %s: %v", q, qErr)
+		}
+
+		// A placeholder result type cannot make a name unknown, so unknown
+		// columns, tables and functions next to an echo call stay reported.
+		for q, want := range map[string]string{
+			"SELECT echo(salary), nope FROM emp":                             "Unrecognized name: nope",
+			"SELECT echo(e.salary), e.nope FROM emp e":                       "not found inside",
+			"WITH a AS (SELECT echo(1) AS v) SELECT v FROM a, no_such_table": "not found: no_such_table",
+			"SELECT echo(1), no_such_fn(1)":                                  "not found: no_such_fn",
+		} {
+			mark := routineCat.Mark()
+			_, qErr := analyzeWith(q)
+			require.Error(t, qErr, "query: %s", q)
+			assert.Contains(t, qErr.Error(), want, "query: %s", q)
+			assert.False(t, routineCat.IsApproximationError(mark, qErr), "query: %s: %v", q, qErr)
 		}
 
 		// A redefinition replaces the earlier routine and changes its fingerprint.

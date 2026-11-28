@@ -1544,31 +1544,36 @@ func (c *Catalog) Mark() AnalysisMark {
 // it; the cost is that a genuine error of the same kind in that statement goes
 // unreported. Two cases qualify:
 //
-//   - A name-resolution error in a statement that used a stub table-valued
-//     function such as ML.PREDICT or ML.GENERATE_TEXT. Those functions return
-//     the columns of their input table and columns that depend on the model,
-//     so a valid reference to such a column fails against the stub schema.
-//   - Any error in a statement that called a script function with ANY TYPE
-//     arguments and no RETURNS clause. BigQuery infers its result type at
-//     each call from the body, which GoogleSQL can only do for its own
-//     templated SQL functions, so the catalog declares a placeholder type.
+//   - An unrecognized column or field in a statement that used a stub
+//     table-valued function such as ML.PREDICT or ML.GENERATE_TEXT. Those
+//     functions return the columns of their input table and columns that
+//     depend on the model, so a valid reference to such a column fails
+//     against the stub schema.
+//   - Any error other than an unknown name in a statement that called a
+//     script function with ANY TYPE arguments and no RETURNS clause. BigQuery
+//     infers its result type at each call from the body, which GoogleSQL can
+//     only do for its own templated SQL functions, so the catalog declares a
+//     placeholder type. A wrong placeholder causes type errors; it cannot make
+//     a column, table, function or other object name unknown, so those errors
+//     stay reported.
 func (c *Catalog) IsApproximationError(mark AnalysisMark, err error) bool {
 	if err == nil || c == nil || c.state == nil {
 		return false
 	}
 
-	if c.state.opaqueFunctionLookups.Load() != mark.opaqueFunctions {
+	msg := err.Error()
+	unknownColumn := strings.Contains(msg, "Unrecognized name: ") ||
+		(strings.Contains(msg, "Name ") && strings.Contains(msg, " not found inside "))
+
+	if c.state.stubTVFLookups.Load() != mark.stubTVFs && unknownColumn {
 		return true
 	}
 
-	if c.state.stubTVFLookups.Load() == mark.stubTVFs {
-		return false
+	if c.state.opaqueFunctionLookups.Load() != mark.opaqueFunctions {
+		return !unknownColumn && !strings.Contains(strings.ToLower(msg), "not found: ")
 	}
 
-	msg := err.Error()
-
-	return strings.Contains(msg, "Unrecognized name: ") ||
-		(strings.Contains(msg, "Name ") && strings.Contains(msg, " not found inside "))
+	return false
 }
 
 func (c *catalogState) findModel(path []string) (googlesql.ModelNode, error) {
