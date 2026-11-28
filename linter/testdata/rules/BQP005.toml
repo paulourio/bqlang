@@ -1,0 +1,65 @@
+rule = "BQP005"
+
+[[cases]]
+description = "SELECT * on EXTERNAL table with resolve=true emits error"
+kind = "positive"
+resolve = true
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT *
+  FROM ext_raw;
+"""
+
+[[cases]]
+description = "Explicit column projection on EXTERNAL table emits zero BQP005"
+kind = "negative"
+resolve = true
+input = """
+SELECT event_id, payload
+  FROM ext_raw;
+"""
+
+[[cases]]
+description = "Unresolved mode without catalog emits zero BQP005"
+kind = "negative"
+resolve = false
+input = """
+SELECT *
+  FROM ext_raw;
+"""
+
+[[cases]]
+description = "Jinja block around resolved EXTERNAL table triggers BQP005"
+kind = "jinja"
+filename = "ext_scan.sql.j2"
+resolve = true
+expect_count = 1
+expect_severity = "error"
+input = """
+{% if true %}
+SELECT *
+  FROM ext_raw;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax SELECT * on resolved EXTERNAL table triggers BQP005"
+kind = "pipe"
+resolve = true
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM ext_raw
+|> SELECT *;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQP005 is deterministic and Fix is a no-op"
+kind = "idempotence"
+resolve = true
+fix_mode = "none"
+input = """
+SELECT *
+  FROM ext_raw;
+"""

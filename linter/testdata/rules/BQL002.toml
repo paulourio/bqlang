@@ -1,0 +1,47 @@
+rule = "BQL002"
+
+[[cases]]
+description = "Unrecognized rule code in noqa directive triggers BQL002 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT user_id
+  FROM users -- noqa: FAKE999
+"""
+
+[[cases]]
+description = "Valid canonical rule code in noqa directive emits zero BQL002"
+kind = "negative"
+input = """
+SELECT * -- noqa: BQP004
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja comment with unknown rule code triggers BQL002"
+kind = "jinja"
+filename = "unknown_noqa.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ ref('users') }} {# noqa: FAKE999 #}
+"""
+
+[[cases]]
+description = "Pipe syntax with unknown rule code in noqa triggers BQL002"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT user_id; -- noqa: FAKE999
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQL002 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT user_id
+  FROM users -- noqa: FAKE999
+"""

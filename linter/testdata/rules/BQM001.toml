@@ -1,0 +1,94 @@
+rule = "BQM001"
+
+[[cases]]
+description = "BQML TRANSFORM scaler missing OVER () triggers BQM001 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+CREATE OR REPLACE MODEL m
+TRANSFORM (
+  ML.STANDARD_SCALER(x) AS sx,
+  y
+)
+OPTIONS (
+  model_type = 'LINEAR_REG',
+  input_label_cols = ['y']
+) AS (
+  SELECT x, y FROM t
+);
+"""
+
+[[cases]]
+description = "BQML TRANSFORM scaler with OVER () emits zero BQM001"
+kind = "negative"
+input = """
+CREATE OR REPLACE MODEL m
+TRANSFORM (
+  ML.STANDARD_SCALER(x) OVER () AS sx,
+  y
+)
+OPTIONS (
+  model_type = 'LINEAR_REG',
+  input_label_cols = ['y']
+) AS (
+  SELECT x, y FROM t
+);
+"""
+
+[[cases]]
+description = "Jinja template CREATE MODEL TRANSFORM missing OVER () triggers BQM001"
+kind = "jinja"
+filename = "model_train.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+CREATE OR REPLACE MODEL {{ ref('m') }}
+TRANSFORM (
+  ML.STANDARD_SCALER(x) AS sx,
+  y
+)
+OPTIONS (
+  model_type = 'LINEAR_REG',
+  input_label_cols = ['y']
+) AS (
+  SELECT x, y FROM {{ ref('t') }}
+);
+"""
+
+[[cases]]
+description = "Pipe query inside CREATE MODEL TRANSFORM triggers BQM001"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+CREATE OR REPLACE MODEL m
+TRANSFORM (
+  ML.MIN_MAX_SCALER(x) AS sx,
+  y
+)
+OPTIONS (
+  model_type = 'LINEAR_REG',
+  input_label_cols = ['y']
+) AS (
+  FROM t |> SELECT x, y
+);
+"""
+
+[[cases]]
+description = "Safe fix inserts OVER () and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+input = """
+CREATE OR REPLACE MODEL m
+TRANSFORM (
+  ML.STANDARD_SCALER(x) AS sx,
+  y
+)
+OPTIONS (
+  model_type = 'LINEAR_REG',
+  input_label_cols = ['y']
+) AS (
+  SELECT x, y FROM t
+);
+"""

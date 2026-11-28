@@ -1,0 +1,76 @@
+rule = "BQC004"
+
+[[cases]]
+description = "Bare ROLLBACK TRANSACTION inside EXCEPTION WHEN ERROR THEN triggers BQC004"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "ROLLBACK TRANSACTION wrapped inside nested BEGIN EXCEPTION block is exempt"
+kind = "negative"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  BEGIN
+    ROLLBACK TRANSACTION;
+  EXCEPTION WHEN ERROR THEN
+  END;
+END;
+"""
+
+[[cases]]
+description = "Jinja block wrapping unshielded ROLLBACK in EXCEPTION triggers BQC004"
+kind = "jinja"
+filename = "rollback.sql.j2"
+expect_count = 1
+input = """
+{% if true %}
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe query in BEGIN TRANSACTION with unshielded ROLLBACK triggers BQC004"
+kind = "pipe"
+expect_count = 1
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  FROM users |> SELECT user_id;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Unsafe fix wraps ROLLBACK in nested BEGIN EXCEPTION block and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""

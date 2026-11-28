@@ -1,0 +1,20 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.ext_raw",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "ext_raw"
+  },
+  "type": "EXTERNAL",
+  "externalDataConfiguration": {
+    "sourceFormat": "PARQUET",
+    "sourceUris": ["gs://bqlint-fixture/ext_raw/*.parquet"]
+  },
+  "schema": {
+    "fields": [
+      {"name": "event_id", "type": "STRING", "mode": "REQUIRED"},
+      {"name": "payload", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

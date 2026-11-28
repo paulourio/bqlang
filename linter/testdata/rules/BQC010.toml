@@ -1,0 +1,55 @@
+rule = "BQC010"
+
+[[cases]]
+description = "NOT IN literal list containing NULL triggers BQC010 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country NOT IN ('US', NULL);
+"""
+
+[[cases]]
+description = "NOT IN non-null list and positive IN with NULL are exempt"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country NOT IN ('US', 'CA')
+    OR country IN ('US', NULL);
+"""
+
+[[cases]]
+description = "Jinja template NOT IN list containing NULL triggers BQC010"
+kind = "jinja"
+filename = "not_in_null.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ WHERE country NOT IN ('US', NULL);
+"""
+
+[[cases]]
+description = "Pipe syntax NOT IN list containing NULL triggers BQC010"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM users
+|> WHERE country NOT IN ('US', NULL)
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQC010 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country NOT IN ('US', NULL);
+"""

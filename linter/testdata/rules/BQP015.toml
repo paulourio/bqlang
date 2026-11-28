@@ -1,0 +1,63 @@
+rule = "BQP015"
+
+[[cases]]
+description = "DML UPDATE inside FOR loop triggers BQP015 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+FOR r IN (SELECT user_id FROM users) DO
+  UPDATE orders
+     SET order_status = 'DONE'
+   WHERE user_id = r.user_id;
+END FOR;
+"""
+
+[[cases]]
+description = "Set-based DML outside procedural loop emits zero BQP015"
+kind = "negative"
+input = """
+UPDATE orders
+   SET order_status = 'DONE'
+ WHERE user_id IN (SELECT user_id FROM users);
+"""
+
+[[cases]]
+description = "Jinja block wrapping DELETE inside FOR loop triggers BQP015"
+kind = "jinja"
+filename = "loop_dml.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+{% if true %}
+FOR r IN (SELECT user_id FROM users) DO
+  DELETE FROM orders
+   WHERE user_id = r.user_id;
+END FOR;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe INSERT inside FOR loop triggers BQP015"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FOR r IN (SELECT user_id FROM users) DO
+  FROM orders
+  |> WHERE user_id = r.user_id
+  |> INSERT INTO archive;
+END FOR;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP015 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+FOR r IN (SELECT user_id FROM users) DO
+  UPDATE orders
+     SET order_status = 'DONE'
+   WHERE user_id = r.user_id;
+END FOR;
+"""

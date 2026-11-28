@@ -1,0 +1,65 @@
+rule = "CV05"
+
+[[cases]]
+description = "Equality and inequality comparison with NULL triggers CV05 error"
+kind = "positive"
+expect_count = 3
+expect_severity = "error"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country = NULL
+    OR country != NULL
+    OR NULL <> country;
+"""
+
+[[cases]]
+description = "IS NULL, IS NOT NULL, and IS DISTINCT FROM NULL are exempt"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country IS NULL
+    OR country IS NOT NULL
+    OR country IS DISTINCT FROM NULL;
+"""
+
+[[cases]]
+description = "Jinja template comparison with NULL triggers CV05 error"
+kind = "jinja"
+filename = "null_cmp.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ WHERE country = NULL;
+"""
+
+[[cases]]
+description = "Pipe syntax WHERE with = NULL triggers CV05 error"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM users
+|> WHERE country = NULL
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites = NULL and <> NULL to IS [NOT] NULL and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT user_id
+  FROM users
+ WHERE country IS NULL
+   AND country IS NOT NULL;
+"""
+input = """
+SELECT user_id
+  FROM users
+ WHERE country = NULL
+   AND country <> NULL;
+"""

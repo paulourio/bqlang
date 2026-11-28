@@ -1,0 +1,67 @@
+rule = "ST03"
+
+[[cases]]
+description = "Unreferenced CTE triggers ST03 warning with TagUnnecessary"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+WITH unused_cte AS (
+  SELECT 1 AS x
+)
+SELECT user_id
+  FROM users;
+"""
+
+[[cases]]
+description = "Referenced CTE emits zero ST03"
+kind = "negative"
+input = """
+WITH used_cte AS (
+  SELECT user_id
+    FROM users
+)
+SELECT user_id
+  FROM used_cte;
+"""
+
+[[cases]]
+description = "Jinja template unused CTE triggers ST03"
+kind = "jinja"
+filename = "unused_cte.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+WITH unused_cte AS (
+  SELECT 1 AS x
+)
+SELECT user_id
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe syntax |> WITH unused CTE triggers ST03"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> WITH unused_cte AS (SELECT 1 AS x)
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix removes unused CTE and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT user_id
+  FROM users;
+"""
+input = """
+WITH unused_cte AS (
+  SELECT 1 AS x
+)
+SELECT user_id
+  FROM users;
+"""

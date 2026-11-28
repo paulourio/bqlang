@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.stg",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "stg"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "user_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "order_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "order_status", "type": "STRING", "mode": "NULLABLE"}
+    ]
+  }
+}

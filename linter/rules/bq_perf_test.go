@@ -1,0 +1,425 @@
+package rules_test
+
+import (
+	"testing"
+
+	"github.com/goccy/go-googlesql"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
+	"github.com/paulourio/bqlang/linter/rules"
+)
+
+func setupPerfTestStore(t *testing.T) *catalog.Store {
+	t.Helper()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.BigQueryAPIEnabled = false
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. Required-partition table.
+	reqMeta := &catalog.TableMeta{
+		Ref:                    catalog.TableRef{Project: "proj", Dataset: "ds", Table: "req_orders"},
+		Type:                   catalog.TableTypeTable,
+		RequirePartitionFilter: true,
+		TimePartitioning: &catalog.TimePartitioning{
+			Type:                   "DAY",
+			Field:                  "order_ts",
+			RequirePartitionFilter: true,
+		},
+		Schema: []catalog.ColumnMeta{
+			{Name: "order_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "order_ts", Type: "TIMESTAMP", Mode: catalog.ModeRequired},
+			{Name: "ship_ts", Type: "TIMESTAMP", Mode: catalog.ModeNullable},
+			{Name: "status", Type: "STRING", Mode: catalog.ModeNullable},
+		},
+	}
+	reqMeta.Normalize(reqMeta.Ref)
+	store.PutTable(reqMeta)
+
+	// 2. Optional-partition table.
+	optMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "opt_orders"},
+		Type: catalog.TableTypeTable,
+		TimePartitioning: &catalog.TimePartitioning{
+			Type:  "DAY",
+			Field: "order_ts",
+		},
+		Schema: []catalog.ColumnMeta{
+			{Name: "order_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "order_ts", Type: "TIMESTAMP", Mode: catalog.ModeRequired},
+			{Name: "ship_ts", Type: "TIMESTAMP", Mode: catalog.ModeNullable},
+			{Name: "status", Type: "STRING", Mode: catalog.ModeNullable},
+		},
+	}
+	optMeta.Normalize(optMeta.Ref)
+	store.PutTable(optMeta)
+
+	// 3. Ingestion-time partitioned table.
+	ingMeta := &catalog.TableMeta{
+		Ref:              catalog.TableRef{Project: "proj", Dataset: "ds", Table: "raw_logs"},
+		Type:             catalog.TableTypeTable,
+		TimePartitioning: &catalog.TimePartitioning{Type: "DAY"},
+		Schema: []catalog.ColumnMeta{
+			{Name: "msg", Type: "STRING", Mode: catalog.ModeNullable},
+		},
+	}
+	ingMeta.Normalize(ingMeta.Ref)
+	store.PutTable(ingMeta)
+
+	// 4. Clustered table (multi-column).
+	accMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "accounts"},
+		Type: catalog.TableTypeTable,
+		Clustering: &catalog.ClusteringInfo{
+			Fields: []string{"tenant_id", "region"},
+		},
+		Schema: []catalog.ColumnMeta{
+			{Name: "tenant_id", Type: "STRING", Mode: catalog.ModeRequired},
+			{Name: "region", Type: "STRING", Mode: catalog.ModeNullable},
+			{Name: "plan", Type: "STRING", Mode: catalog.ModeNullable},
+		},
+	}
+	accMeta.Normalize(accMeta.Ref)
+	store.PutTable(accMeta)
+
+	// 5. Dual partitioned + nested-struct clustered table.
+	telMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "telemetry"},
+		Type: catalog.TableTypeTable,
+		TimePartitioning: &catalog.TimePartitioning{
+			Type:  "DAY",
+			Field: "event_dt",
+		},
+		Clustering: &catalog.ClusteringInfo{
+			Fields: []string{"ctx.org_id", "kind"},
+		},
+		Schema: []catalog.ColumnMeta{
+			{Name: "event_dt", Type: "DATE", Mode: catalog.ModeRequired},
+			{Name: "kind", Type: "STRING", Mode: catalog.ModeNullable},
+			{
+				Name: "ctx",
+				Type: "STRUCT",
+				Mode: catalog.ModeNullable,
+				Fields: []catalog.ColumnMeta{
+					{Name: "org_id", Type: "INT64", Mode: catalog.ModeRequired},
+				},
+			},
+		},
+	}
+	telMeta.Normalize(telMeta.Ref)
+	store.PutTable(telMeta)
+
+	// 6. Dimension table for joins.
+	orgMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "orgs"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "org_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "tenant_id", Type: "STRING", Mode: catalog.ModeRequired},
+			{Name: "created_ts", Type: "TIMESTAMP", Mode: catalog.ModeNullable},
+		},
+	}
+	orgMeta.Normalize(orgMeta.Ref)
+	store.PutTable(orgMeta)
+
+	return store
+}
+
+func extractFlatResolvedForSQL(t *testing.T, store *catalog.Store, stmtSQL string) *sqlir.FlatResolved {
+	t.Helper()
+
+	require.NoError(t, wasm.Init())
+	po, err := wasm.NewParserOptions()
+	require.NoError(t, err)
+	ao, tf, err := wasm.NewAnalyzerOptions()
+	require.NoError(t, err)
+
+	tokens, mask := syntax.ScanWithFlags(stmtSQL)
+
+	fr, err := wasm.WithLockErr(func() (*sqlir.FlatResolved, error) {
+		cat, catErr := catalog.NewCatalogForAnalysis(store, nil, nil)
+		if catErr != nil {
+			return nil, catErr
+		}
+
+		resLoc, rErr := googlesql.NewParseResumeLocationFromString(stmtSQL)
+		if rErr != nil {
+			return nil, rErr
+		}
+
+		pOut, pErr := googlesql.ParseNextScriptStatement(resLoc, po)
+		if pErr != nil {
+			return nil, pErr
+		}
+
+		astStmt, sErr := pOut.Statement()
+		if sErr != nil {
+			return nil, sErr
+		}
+
+		flatAST, fErr := sqlir.ExtractFlatASTLocked(stmtSQL, astStmt, tokens, mask)
+		if fErr != nil {
+			return nil, fErr
+		}
+
+		aOut, aErr := googlesql.AnalyzeStatementFromParserAST(astStmt, ao, stmtSQL, cat.GoogleSQLCatalog(), tf)
+		if aErr != nil {
+			return nil, aErr
+		}
+
+		return sqlir.ExtractFlatResolvedOutputLocked(stmtSQL, flatAST, aOut, cat)
+	})
+	wasm.MaybeNudgeGC()
+	require.NoError(t, err, "SQL: %s", stmtSQL)
+
+	return fr
+}
+
+func TestBQP001RequirePartitionFilter(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	t.Run("missing filter emits BQP001", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT order_id FROM req_orders WHERE status = 'PAID'")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP001", findings[0].Code)
+		assert.Equal(t, "table proj.ds.req_orders requires a filter on partition column order_ts", findings[0].Message)
+		assert.Equal(t, "req_orders", fr.SQL[findings[0].Span.Start:findings[0].Span.End])
+	})
+
+	t.Run("non-prunable filter emits prunable BQP001 message", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT order_id FROM req_orders WHERE UNIX_SECONDS(order_ts) >= 1700000000")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP001", findings[0].Code)
+		assert.Equal(t,
+			"table proj.ds.req_orders requires a prunable filter on partition column order_ts; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
+			findings[0].Message,
+		)
+	})
+
+	t.Run("sargable filter emits zero findings", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT order_id FROM req_orders WHERE DATE(order_ts) = DATE '2026-03-01'")
+		assert.Empty(t, rules.EvalBQPerf(fr, true, true, true))
+	})
+}
+
+func TestBQP002MissingPartitionFilter(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	t.Run("missing filter emits BQP002", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT order_id FROM opt_orders WHERE status = 'PAID'")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP002", findings[0].Code)
+		assert.Equal(t, "table proj.ds.opt_orders is partitioned by order_ts; filter or join on order_ts to prune partitions", findings[0].Message)
+	})
+
+	t.Run("non-prunable filter emits cannot-prune BQP002 message", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT order_id FROM opt_orders WHERE order_ts >= ship_ts")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP002", findings[0].Code)
+		assert.Equal(t,
+			"filter on partition column order_ts of table proj.ds.opt_orders cannot prune partitions; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
+			findings[0].Message,
+		)
+	})
+
+	t.Run("ingestion-time table missing vs satisfied", func(t *testing.T) {
+		t.Parallel()
+		frMiss := extractFlatResolvedForSQL(t, store, "SELECT msg FROM raw_logs")
+		findings := rules.EvalBQPerf(frMiss, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP002", findings[0].Code)
+		assert.Contains(t, findings[0].Message, "_PARTITIONTIME/_PARTITIONDATE")
+
+		frOK := extractFlatResolvedForSQL(t, store, "SELECT msg FROM raw_logs WHERE _PARTITIONDATE = DATE '2026-03-01'")
+		assert.Empty(t, rules.EvalBQPerf(frOK, true, true, true))
+	})
+}
+
+func TestBQP003ClusteringAndDualEmission(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	t.Run("missing cluster filter", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT plan FROM accounts WHERE plan = 'PRO'")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP003", findings[0].Code)
+		assert.Equal(t,
+			"table proj.ds.accounts is clustered by (tenant_id, region); filter or join on tenant_id to prune storage blocks",
+			findings[0].Message,
+		)
+	})
+
+	t.Run("secondary cluster column without lead", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT plan FROM accounts WHERE region = 'US'")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP003", findings[0].Code)
+		assert.Equal(t,
+			"table proj.ds.accounts is clustered by (tenant_id, region); filtering or joining on region without leading cluster column tenant_id reduces block pruning",
+			findings[0].Message,
+		)
+	})
+
+	t.Run("non-prunable wrapper on leading cluster column", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT plan FROM accounts WHERE LOWER(tenant_id) = 'acme'")
+		findings := rules.EvalBQPerf(fr, true, true, true)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "BQP003", findings[0].Code)
+		assert.Equal(t,
+			"filter on leading cluster column tenant_id of table proj.ds.accounts cannot prune storage blocks; avoid wrapping tenant_id in functions, casts, or unpruned OR branches",
+			findings[0].Message,
+		)
+	})
+
+	t.Run("dual partition and clustering emission and CTE/JOIN satisfaction", func(t *testing.T) {
+		t.Parallel()
+		frMiss := extractFlatResolvedForSQL(t, store, "SELECT kind FROM telemetry")
+		findings := rules.EvalBQPerf(frMiss, true, true, true)
+		require.Len(t, findings, 2)
+		assert.Equal(t, []string{"BQP002", "BQP003"}, []string{findings[0].Code, findings[1].Code})
+
+		frSatisfied := extractFlatResolvedForSQL(
+			t,
+			store,
+			"WITH c AS (SELECT event_dt, ctx.org_id AS oid, kind FROM telemetry) SELECT kind FROM c WHERE event_dt = DATE '2026-03-01' AND oid = 7",
+		)
+		assert.Empty(t, rules.EvalBQPerf(frSatisfied, true, true, true))
+
+		frJoin := extractFlatResolvedForSQL(
+			t,
+			store,
+			"SELECT t.kind FROM orgs g JOIN telemetry t ON g.org_id = t.ctx.org_id WHERE t.event_dt = DATE '2026-03-01'",
+		)
+		assert.Empty(t, rules.EvalBQPerf(frJoin, true, true, true))
+	})
+
+	t.Run("StmtContext shares single ScanTargets pass across BQP001-BQP003", func(t *testing.T) {
+		t.Parallel()
+		fr := extractFlatResolvedForSQL(t, store, "SELECT kind FROM telemetry")
+		var emitted []rules.Finding
+		ctx := &rules.StmtContext{
+			StmtSQL:  fr.SQL,
+			Resolved: []*sqlir.FlatResolved{fr},
+			ReportFn: func(f rules.Finding) {
+				emitted = append(emitted, f)
+			},
+		}
+
+		for _, b := range rules.BuiltinRules() {
+			if b.CheckStmt == nil {
+				continue
+			}
+
+			ctx.CurrentCode = b.Code
+			b.CheckStmt(ctx)
+		}
+
+		require.Len(t, emitted, 2)
+		assert.Equal(t, "BQP002", emitted[0].Code)
+		assert.Equal(t, "BQP003", emitted[1].Code)
+	})
+}
+
+func TestBQPTruncateTableIteration8(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	checkWithStmtCtx := func(fr *sqlir.FlatResolved) []rules.Finding {
+		var emitted []rules.Finding
+		ctx := &rules.StmtContext{
+			StmtSQL:  fr.SQL,
+			Resolved: []*sqlir.FlatResolved{fr},
+			ReportFn: func(f rules.Finding) {
+				emitted = append(emitted, f)
+			},
+		}
+
+		for _, b := range rules.BuiltinRules() {
+			if b.CheckStmt == nil {
+				continue
+			}
+
+			if b.Code != "BQP001" && b.Code != "BQP002" && b.Code != "BQP003" {
+				continue
+			}
+
+			ctx.CurrentCode = b.Code
+			b.CheckStmt(ctx)
+		}
+
+		return emitted
+	}
+
+	t.Run("unconditional TRUNCATE TABLE suppresses BQP002 and BQP003 while preserving BQP001", func(t *testing.T) {
+		t.Parallel()
+
+		frOpt := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE opt_orders;")
+		assert.Empty(t, rules.EvalBQPerf(frOpt, true, true, true))
+		assert.Empty(t, checkWithStmtCtx(frOpt))
+
+		frTel := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE telemetry;")
+		assert.Empty(t, rules.EvalBQPerf(frTel, true, true, true))
+		assert.Empty(t, checkWithStmtCtx(frTel))
+
+		frReq := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE req_orders;")
+		evalReq := rules.EvalBQPerf(frReq, true, true, true)
+		require.Len(t, evalReq, 1)
+		assert.Equal(t, "BQP001", evalReq[0].Code)
+
+		stmtReq := checkWithStmtCtx(frReq)
+		require.Len(t, stmtReq, 1)
+		assert.Equal(t, "BQP001", stmtReq[0].Code)
+	})
+
+	t.Run("conditional TRUNCATE TABLE WHERE still evaluates BQP002 and BQP003", func(t *testing.T) {
+		t.Parallel()
+
+		frNonPart := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE opt_orders WHERE status = 'A';")
+		evalNonPart := rules.EvalBQPerf(frNonPart, true, true, true)
+		require.Len(t, evalNonPart, 1)
+		assert.Equal(t, "BQP002", evalNonPart[0].Code)
+		require.Len(t, checkWithStmtCtx(frNonPart), 1)
+
+		frSarg := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE opt_orders WHERE order_ts < TIMESTAMP '2025-01-01';")
+		assert.Empty(t, rules.EvalBQPerf(frSarg, true, true, true))
+		assert.Empty(t, checkWithStmtCtx(frSarg))
+
+		frTelBad := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE telemetry WHERE kind = 'A';")
+		evalTelBad := rules.EvalBQPerf(frTelBad, true, true, true)
+		require.Len(t, evalTelBad, 2)
+		assert.Equal(t, []string{"BQP002", "BQP003"}, []string{evalTelBad[0].Code, evalTelBad[1].Code})
+
+		frTelGood := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE telemetry WHERE event_dt = DATE '2026-03-01' AND ctx.org_id = 7;")
+		assert.Empty(t, rules.EvalBQPerf(frTelGood, true, true, true))
+	})
+}

@@ -1,0 +1,83 @@
+rule = "BQM002"
+
+[[cases]]
+description = "AI.GENERATE over unfiltered table triggers BQM002 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback;
+"""
+
+[[cases]]
+description = "Bounded AI.GENERATE with WHERE, LIMIT, or TEMP TABLE is exempt"
+kind = "negative"
+input = """
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback
+ WHERE dt >= DATE '2026-03-01';
+
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback
+ LIMIT 10;
+
+CREATE TEMP TABLE tmp_fb AS
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback;
+"""
+
+[[cases]]
+description = "Jinja template AST mode unbounded AI.GENERATE triggers BQM002"
+kind = "jinja"
+filename = "ai_infer.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM {{ ref('feedback') }};
+"""
+
+[[cases]]
+description = "Jinja block resolved mode preserves bounded WHERE suppression"
+kind = "jinja"
+filename = "ai_infer_bounded.sql.j2"
+resolve = true
+expect_count = 0
+input = """
+{% if true %}
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback
+ WHERE dt >= DATE '2026-03-01';
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax unbounded EXTEND AI.GENERATE triggers BQM002"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM feedback
+|> EXTEND AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+|> SELECT id, res;
+"""
+
+[[cases]]
+description = "Pipe syntax bounded WHERE before EXTEND AI.GENERATE is exempt"
+kind = "negative"
+input = """
+FROM feedback
+|> WHERE dt >= DATE '2026-03-01'
+|> EXTEND AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+|> SELECT id, res;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQM002 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result AS res
+  FROM feedback;
+"""

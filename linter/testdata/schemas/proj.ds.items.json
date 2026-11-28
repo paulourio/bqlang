@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.items",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "items"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "item_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "user_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "country", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "price", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

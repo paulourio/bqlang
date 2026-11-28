@@ -1,0 +1,99 @@
+rule = "RF02"
+
+[[cases]]
+description = "Unqualified column in multi-table JOIN triggers RF02 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT a.user_id, country
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+"""
+
+[[cases]]
+description = "All qualified columns, _TABLE_SUFFIX, and SELECT alias in ORDER BY are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT a.user_id, a.country AS c
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id
+ ORDER BY c;
+"""
+
+[[cases]]
+description = "Jinja template AST mode triggers RF02 on unqualified multi-table column"
+kind = "jinja"
+filename = "qual_ast.sql.j2"
+expect_count = 1
+input = """
+SELECT a.user_id, country
+  FROM {{ ref('users') }} AS a
+       INNER JOIN
+       {{ ref('items') }} AS b
+       ON a.user_id = b.user_id;
+"""
+
+[[cases]]
+description = "Jinja block resolved mode triggers RF02 when unambiguous"
+kind = "jinja"
+filename = "qual_resolved.sql.j2"
+resolve = true
+expect_count = 1
+input = """
+{% if true %}
+SELECT a.user_id, price
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax multi-table JOIN with unqualified column triggers RF02"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users AS a
+|> JOIN items AS b ON a.user_id = b.user_id
+|> SELECT a.user_id, price;
+"""
+
+[[cases]]
+description = "Resolved Safe fix qualifies unambiguous column and second Fix pass is a no-op"
+kind = "idempotence"
+resolve = true
+fix_mode = "safe"
+expected_fixed = """
+SELECT a.user_id, b.price
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+"""
+input = """
+SELECT a.user_id, price
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+"""
+
+[[cases]]
+description = "Unresolved RF02 is diagnostic-only and deterministic"
+kind = "idempotence"
+resolve = false
+fix_mode = "none"
+input = """
+SELECT a.user_id, price
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+"""

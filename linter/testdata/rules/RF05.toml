@@ -1,0 +1,48 @@
+rule = "RF05"
+
+[[cases]]
+description = "Backticked identifier with space triggers RF05 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT 1 AS `bad col`
+  FROM users;
+"""
+
+[[cases]]
+description = "GCP project hyphen/colon and wildcard table paths are exempt"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`
+ WHERE _TABLE_SUFFIX = '20260301';
+"""
+
+[[cases]]
+description = "Jinja template backticked identifier with special char triggers RF05"
+kind = "jinja"
+filename = "special_ident.sql.j2"
+expect_count = 1
+input = """
+SELECT 1 AS `bad col`
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe syntax backticked identifier with space triggers RF05"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT 1 AS `bad col`;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule RF05 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT 1 AS `bad col`
+  FROM users;
+"""

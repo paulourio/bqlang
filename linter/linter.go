@@ -1,0 +1,1941 @@
+package linter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang"
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
+	"github.com/paulourio/bqlang/linter/rules"
+)
+
+var googleSQLErrLocRe = regexp.MustCompile(`\[at (\d+):(\d+)\]`)
+
+// Option configures a Linter instance during New.
+type Option func(*Linter) error
+
+// WithConfigLoader configures the hierarchical .bqfmt.toml loader.
+func WithConfigLoader(loader *bqconfig.Loader) Option {
+	return func(l *Linter) error {
+		l.loader = loader
+
+		return nil
+	}
+}
+
+// WithDefaultConfig sets the fallback configuration used when no loader or
+// per-call Config is provided.
+func WithDefaultConfig(cfg *bqconfig.LoadedConfig) Option {
+	return func(l *Linter) error {
+		l.defaultCfg = cfg
+
+		return nil
+	}
+}
+
+// WithStore attaches a caller-owned catalog.Store for semantic resolution.
+func WithStore(store *catalog.Store) Option {
+	return func(l *Linter) error {
+		l.store = store
+
+		return nil
+	}
+}
+
+// WithResolve overrides the default catalog resolution mode.
+func WithResolve(mode bqconfig.ResolveMode) Option {
+	return func(l *Linter) error {
+		l.resolveMode = mode
+		l.resolveSet = true
+
+		return nil
+	}
+}
+
+// WithOverrides configures default CLI-level rule/severity overrides.
+func WithOverrides(overrides *bqconfig.LintOverrides) Option {
+	return func(l *Linter) error {
+		l.overrides = overrides
+
+		return nil
+	}
+}
+
+// WithClientConfig configures IDE/LSP client-level settings in 5-level precedence.
+func WithClientConfig(
+	lintOpts *bqconfig.LintOptions,
+	lintDef bqconfig.LintDefinedFields,
+	lspOpts *bqconfig.LSPOptions,
+	lspDef bqconfig.LSPDefinedFields,
+) Option {
+	return func(l *Linter) error {
+		l.clientLint = lintOpts
+		l.clientLintDefined = lintDef
+		l.clientLSP = lspOpts
+		l.clientLSPDefined = lspDef
+
+		return nil
+	}
+}
+
+// WithStmtCache attaches an in-run statement FlatAST deduplication cache to Linter.
+func WithStmtCache(cache *StmtArenaCache) Option {
+	return func(l *Linter) error {
+		l.stmtCache = cache
+
+		return nil
+	}
+}
+
+// CheckOptions supplies per-check overrides and configuration inputs.
+type CheckOptions struct {
+	Filename          string
+	Config            *bqconfig.LoadedConfig
+	Overrides         *bqconfig.LintOverrides
+	ClientLint        *bqconfig.LintOptions
+	ClientLintDefined bqconfig.LintDefinedFields
+	ClientLSP         *bqconfig.LSPOptions
+	ClientLSPDefined  bqconfig.LSPDefinedFields
+	Resolve           *bqconfig.ResolveMode
+	Store             *catalog.Store
+	StmtCache         *StmtArenaCache
+}
+
+// CheckResult holds diagnostics from CheckWithMeta along with unique referenced
+// catalog tables extracted from the parsed statements.
+type CheckResult struct {
+	Diagnostics []Diagnostic
+	TableRefs   []catalog.TableRef
+}
+
+// InnerAnalyzeErr captures a semantic error from an inner statement inside a
+// procedural block (BEGIN...END, IF, CASE, loops).
+type InnerAnalyzeErr struct {
+	Err                error
+	Line               int
+	Col                int
+	Message            string
+	HasExprPlaceholder bool
+	UnresolvedRefs     []catalog.TableRef
+	PendingRefs        []catalog.TableRef
+}
+
+// BranchSyntaxError captures a parse error discovered inside a secondary Jinja2 branch.
+type BranchSyntaxError struct {
+	OrigOffset int
+	Message    string
+}
+
+// PreparedStatement holds pre-parsed and optionally pre-analyzed IR for one
+// top-level statement in PreparedInput.
+type PreparedStatement struct {
+	ShadowSpan         syntax.ByteSpan
+	OrigSpan           syntax.ByteSpan
+	SQL                string
+	ParseErr           error
+	ParseErrLine       int
+	ParseErrCol        int
+	ParseErrMsg        string
+	AnalyzeErr         error
+	AnalyzeErrLine     int
+	AnalyzeErrCol      int
+	AnalyzeErrMsg      string
+	InnerAnalyzeErrs   []InnerAnalyzeErr
+	FlatAST            *sqlir.FlatAST
+	Resolved           []*sqlir.FlatResolved
+	HasExprPlaceholder bool
+	UnresolvedRefs     []catalog.TableRef
+	PendingRefs        []catalog.TableRef
+}
+
+// PreparedInput carries pre-extracted syntax and flat IR arenas for
+// lock-free linting via CheckPrepared and FixPrepared.
+type PreparedInput struct {
+	Filename          string
+	Source            string
+	LineIndex         *syntax.LineIndex
+	Tokens            []syntax.Token
+	TriggerMask       syntax.TokenTriggerMask
+	Projected         syntax.ProjectedSQL
+	Statements        []PreparedStatement
+	BranchErrors      []BranchSyntaxError
+	Config            *bqconfig.LoadedConfig
+	Overrides         *bqconfig.LintOverrides
+	ClientLint        *bqconfig.LintOptions
+	ClientLintDefined bqconfig.LintDefinedFields
+	ClientLSP         *bqconfig.LSPOptions
+	ClientLSPDefined  bqconfig.LSPDefinedFields
+}
+
+// Linter evaluates SQL diagnostics and autofixes using pure-Go flat IR and
+// optional WASM parsing/resolution.
+type Linter struct {
+	registry          *ruleRegistry
+	loader            *bqconfig.Loader
+	defaultCfg        *bqconfig.LoadedConfig
+	store             *catalog.Store
+	resolveMode       bqconfig.ResolveMode
+	resolveSet        bool
+	overrides         *bqconfig.LintOverrides
+	clientLint        *bqconfig.LintOptions
+	clientLintDefined bqconfig.LintDefinedFields
+	clientLSP         *bqconfig.LSPOptions
+	clientLSPDefined  bqconfig.LSPDefinedFields
+	stmtCache         *StmtArenaCache
+
+	parserOnce   sync.Once
+	parserOpts   *googlesql.ParserOptions
+	parserErr    error
+	analyzerOnce sync.Once
+	analyzerOpts *googlesql.AnalyzerOptions
+	sysVarTF     *googlesql.TypeFactory
+	analyzerErr  error
+}
+
+// New constructs a Linter configured with opts.
+func New(opts ...Option) (*Linter, error) {
+	l := &Linter{
+		registry:    globalRegistry,
+		resolveMode: bqconfig.ResolveModeFalse,
+	}
+
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+
+		if err := opt(l); err != nil {
+			return nil, err
+		}
+	}
+
+	return l, nil
+}
+
+// Close releases resources held by l without closing caller-provided stores.
+func (l *Linter) Close() error {
+	return nil
+}
+
+// Check lints src in memory and returns deterministically sorted diagnostics.
+// When effective resolution is false or no catalog.Store is configured, zero
+// catalog/cache.db files are opened or queried.
+func (l *Linter) Check(ctx context.Context, src string, opts CheckOptions) ([]Diagnostic, error) {
+	res, err := l.CheckWithMeta(ctx, src, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	return res.Diagnostics, nil
+}
+
+// CheckWithMeta lints src in memory and returns diagnostics alongside unique
+// external table references extracted from the parsed statements.
+func (l *Linter) CheckWithMeta(ctx context.Context, src string, opts CheckOptions) (CheckResult, error) {
+	if l == nil {
+		return CheckResult{}, errors.New("linter: nil Linter")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return CheckResult{}, err
+	}
+
+	parsed, err := l.ParseInput(ctx, src, opts)
+	if err != nil {
+		return CheckResult{}, err
+	}
+
+	prepared, err := l.AnalyzeParsed(ctx, parsed, parsed.eff.store)
+	if err != nil {
+		return CheckResult{}, err
+	}
+
+	diags, err := l.checkPreparedWithConfig(ctx, prepared, parsed.eff)
+	if err != nil {
+		return CheckResult{}, err
+	}
+
+	var refs []catalog.TableRef
+	if parsed.eff.resolve && parsed.eff.store != nil {
+		refs = CollectPreparedTableRefs(prepared, parsed.eff.store.DefaultProject(), parsed.eff.store.DefaultDataset())
+	}
+
+	return CheckResult{
+		Diagnostics: diags,
+		TableRefs:   refs,
+	}, nil
+}
+
+// CheckPrepared evaluates all enabled rules over pre-parsed/pre-resolved arenas
+// without acquiring wasm.WithLock or opening catalog files.
+func (l *Linter) CheckPrepared(ctx context.Context, input PreparedInput) ([]Diagnostic, error) {
+	if l == nil {
+		return nil, errors.New("linter: nil Linter")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	eff, err := l.resolveEffectiveConfig(CheckOptions{
+		Filename:          input.Filename,
+		Config:            input.Config,
+		Overrides:         input.Overrides,
+		ClientLint:        input.ClientLint,
+		ClientLintDefined: input.ClientLintDefined,
+		ClientLSP:         input.ClientLSP,
+		ClientLSPDefined:  input.ClientLSPDefined,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return l.checkPreparedWithConfig(ctx, input, eff)
+}
+
+type effectiveConfig struct {
+	loaded       *bqconfig.LoadedConfig
+	lint         *bqconfig.LintOptions
+	precInput    bqconfig.PrecedenceInput
+	enabledRules RuleSet
+	fixableRules RuleSet
+	severities   [MaxRules]bqconfig.Severity
+	resolve      bool
+	store        *catalog.Store
+}
+
+func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, error) {
+	cfg, err := l.pickLoadedConfig(opts)
+	if err != nil {
+		return effectiveConfig{}, err
+	}
+
+	prec := cfg.PrecedenceInput(opts.Filename)
+	l.applyOverridesAndClient(&prec, opts)
+
+	store := opts.Store
+	if store == nil {
+		store = l.store
+	}
+
+	resolveMode := l.effectiveResolveMode(opts, cfg, prec)
+	shouldResolve := (resolveMode == bqconfig.ResolveModeTrue || resolveMode == bqconfig.ResolveModeAuto) && store != nil
+
+	var (
+		enabled RuleSet
+		fixable RuleSet
+		sevs    [MaxRules]bqconfig.Severity
+	)
+
+	for i := range l.registry.rules {
+		m := &l.registry.rules[i]
+		if !m.Implemented {
+			continue
+		}
+
+		res := bqconfig.ResolveRule(m.RuleSpec(), prec)
+		sevs[m.ID] = res.Severity
+		if res.Enabled {
+			enabled = enabled.With(m.ID)
+		}
+
+		if res.Fixable {
+			fixable = fixable.With(m.ID)
+		}
+	}
+
+	mergedLint := cfg.Lint
+	if prec.ClientLint != nil && prec.ClientLintDefined.Any() {
+		mergedLint = bqconfig.MergeLintOptions(cfg.Lint, cfg.LintDefined, prec.ClientLint, prec.ClientLintDefined)
+	}
+
+	return effectiveConfig{
+		loaded:       cfg,
+		lint:         mergedLint,
+		precInput:    prec,
+		enabledRules: enabled,
+		fixableRules: fixable,
+		severities:   sevs,
+		resolve:      shouldResolve,
+		store:        store,
+	}, nil
+}
+
+func (l *Linter) pickLoadedConfig(opts CheckOptions) (*bqconfig.LoadedConfig, error) {
+	if opts.Config != nil {
+		return opts.Config, nil
+	}
+
+	if l.loader != nil {
+		cfg, err := l.loader.ConfigFor(opts.Filename, opts.Filename == "")
+		if err != nil {
+			return nil, err
+		}
+
+		if cfg != nil {
+			return cfg, nil
+		}
+	}
+
+	if l.defaultCfg != nil {
+		return l.defaultCfg, nil
+	}
+
+	return &bqconfig.LoadedConfig{
+		PrintOptions: formatter.DefaultPrintOptions(),
+		LSP:          bqconfig.DefaultLSPOptions(),
+		Lint:         bqconfig.DefaultLintOptions(),
+	}, nil
+}
+
+func (l *Linter) applyOverridesAndClient(prec *bqconfig.PrecedenceInput, opts CheckOptions) {
+	if opts.Overrides != nil {
+		prec.CLI = opts.Overrides
+	} else if l.overrides != nil {
+		prec.CLI = l.overrides
+	}
+
+	if opts.ClientLint != nil || opts.ClientLintDefined.Any() {
+		prec.ClientLint = opts.ClientLint
+		prec.ClientLintDefined = opts.ClientLintDefined
+	} else {
+		prec.ClientLint = l.clientLint
+		prec.ClientLintDefined = l.clientLintDefined
+	}
+
+	if opts.ClientLSP != nil || opts.ClientLSPDefined.Any() {
+		prec.ClientLSP = opts.ClientLSP
+		prec.ClientLSPDefined = opts.ClientLSPDefined
+	} else {
+		prec.ClientLSP = l.clientLSP
+		prec.ClientLSPDefined = l.clientLSPDefined
+	}
+}
+
+func (l *Linter) effectiveResolveMode(
+	opts CheckOptions,
+	cfg *bqconfig.LoadedConfig,
+	prec bqconfig.PrecedenceInput,
+) bqconfig.ResolveMode {
+	if opts.Resolve != nil {
+		return *opts.Resolve
+	}
+
+	if prec.CLI != nil && prec.CLI.Resolve != nil {
+		return *prec.CLI.Resolve
+	}
+
+	if cfg != nil && cfg.Lint != nil && cfg.LintDefined.Resolve {
+		return cfg.Lint.Resolve
+	}
+
+	if prec.ClientLint != nil && prec.ClientLintDefined.Resolve {
+		return prec.ClientLint.Resolve
+	}
+
+	if l.resolveSet {
+		return l.resolveMode
+	}
+
+	return bqconfig.ResolveModeFalse
+}
+
+func (l *Linter) ensureParserOptions() (*googlesql.ParserOptions, error) {
+	l.parserOnce.Do(func() {
+		if err := wasm.Init(); err != nil {
+			l.parserErr = err
+
+			return
+		}
+
+		l.parserOpts, l.parserErr = wasm.NewParserOptions()
+	})
+
+	return l.parserOpts, l.parserErr
+}
+
+func (l *Linter) ensureAnalyzerOptions() (*googlesql.AnalyzerOptions, error) {
+	l.analyzerOnce.Do(func() {
+		if err := wasm.Init(); err != nil {
+			l.analyzerErr = err
+
+			return
+		}
+
+		l.analyzerOpts, l.sysVarTF, l.analyzerErr = wasm.NewAnalyzerOptions()
+	})
+
+	return l.analyzerOpts, l.analyzerErr
+}
+
+func (l *Linter) prepareInput(
+	ctx context.Context,
+	src string,
+	opts CheckOptions,
+	eff effectiveConfig,
+) (PreparedInput, error) {
+	return l.prepareInputWithMode(ctx, src, opts, eff, eff.resolve)
+}
+
+func precCLI(p bqconfig.PrecedenceInput) *bqconfig.LintOverrides {
+	return p.CLI
+}
+
+func parseSingleStatementLocked(
+	stmtSQL string,
+	parserOpts *googlesql.ParserOptions,
+) (*googlesql.ParserOutput, googlesql.ASTStatementNode, error) {
+	resume, err := googlesql.NewParseResumeLocationFromString(stmtSQL)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	out, err := googlesql.ParseNextScriptStatement(resume, parserOpts)
+	if err != nil {
+		if !googleSQLErrLocRe.MatchString(err.Error()) {
+			if _, scriptErr := googlesql.ParseScript(stmtSQL, parserOpts, bqlang.DefaultErrorMessageOptions()); scriptErr != nil {
+				return nil, nil, scriptErr
+			}
+		}
+
+		return nil, nil, err
+	}
+
+	stmt, stmtErr := out.Statement()
+	if stmtErr != nil || isNilNode(stmt) {
+		return out, nil, stmtErr
+	}
+
+	return out, stmt, nil
+}
+
+func parseBranchesLocked(
+	src string,
+	tokens []syntax.Token,
+	branches []syntax.BranchSpan,
+	parserOpts *googlesql.ParserOptions,
+) []BranchSyntaxError {
+	if len(branches) == 0 {
+		return nil
+	}
+
+	var out []BranchSyntaxError
+	for _, br := range branches {
+		if brErr, ok := parseSingleBranchLocked(src, tokens, br, parserOpts); ok {
+			out = append(out, brErr)
+		}
+	}
+
+	return out
+}
+
+func parseSingleBranchLocked(
+	src string,
+	tokens []syntax.Token,
+	br syntax.BranchSpan,
+	parserOpts *googlesql.ParserOptions,
+) (BranchSyntaxError, bool) {
+	brProj := syntax.ProjectBranch(src, tokens, br)
+	brSpans := syntax.SplitStatements(brProj.SQL, nil)
+	shadowBodyStart := brProj.OffsetMap.OrigByteToShadow(br.BodyStart)
+	shadowBodyEnd := brProj.OffsetMap.OrigByteToShadow(br.BodyEnd)
+
+	for _, sp := range brSpans {
+		if sp.End <= shadowBodyStart || sp.Start >= shadowBodyEnd {
+			continue
+		}
+
+		stmtSQL := brProj.SQL[sp.Start:sp.End]
+		if strings.TrimSpace(stmtSQL) == "" {
+			continue
+		}
+
+		_, _, err := parseSingleStatementLocked(stmtSQL, parserOpts)
+		if err == nil {
+			continue
+		}
+
+		line, col, msg := parseGoogleSQLError(err)
+		if line <= 0 || strings.Contains(msg, "__bqpls_expr_") {
+			continue
+		}
+
+		localOff := syntax.NewLineIndex(stmtSQL).ByteOffsetFromGoogleSQL(line, col)
+		if origOff, ok := brProj.OffsetMap.ShadowByteToOrig(sp.Start + localOff); ok &&
+			origOff >= br.BodyStart && origOff < br.BodyEnd {
+			return BranchSyntaxError{OrigOffset: origOff, Message: msg}, true
+		}
+	}
+
+	return BranchSyntaxError{}, false
+}
+
+type resolveScriptState struct {
+	store        *catalog.Store
+	tf           *googlesql.TypeFactory
+	overlay      *catalog.ScriptOverlay
+	analyzerOpts *googlesql.AnalyzerOptions
+	cat          *catalog.Catalog
+}
+
+func newResolveScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*resolveScriptState, error) {
+	tf, err := googlesql.NewTypeFactory()
+	if err != nil {
+		return nil, err
+	}
+
+	overlay, err := catalog.NewScriptOverlay(tf)
+	if err != nil {
+		return nil, err
+	}
+
+	cat, err := catalog.NewCatalogForAnalysis(store, nil, overlay)
+	if err != nil {
+		return nil, err
+	}
+
+	return &resolveScriptState{
+		store:        store,
+		tf:           tf,
+		overlay:      overlay,
+		analyzerOpts: analyzerOpts,
+		cat:          cat,
+	}, nil
+}
+
+func (s *resolveScriptState) rebuildCatalog() {
+	if cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay); err == nil {
+		s.cat = cat
+	}
+}
+
+func processResolvedStatementLocked(
+	stmtSQL string,
+	astStmt googlesql.ASTStatementNode,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	if isNilNode(astStmt) {
+		return
+	}
+
+	if varDecl, ok := astStmt.(*googlesql.ASTVariableDeclaration); ok {
+		registerDeclaredVarsLocked(stmtSQL, varDecl, ss)
+
+		return
+	}
+
+	if recurseControlStmtLocked(stmtSQL, astStmt, flatAST, ss, ps) {
+		return
+	}
+
+	isSQL, err := astStmt.IsSqlStatement()
+	if err != nil || !isSQL {
+		return
+	}
+
+	analyzeSQLNodeLocked(stmtSQL, astStmt, flatAST, ss, ps)
+}
+
+func recurseControlStmtLocked(
+	stmtSQL string,
+	astStmt googlesql.ASTStatementNode,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) bool {
+	switch s := astStmt.(type) {
+	case *googlesql.ASTBeginEndBlock:
+		walkBeginEndLocked(stmtSQL, s, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTIfStatement:
+		walkIfStmtLocked(stmtSQL, s, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTCaseStatement:
+		walkCaseStmtLocked(stmtSQL, s, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTWhileStatement:
+		body, _ := s.Body()
+		walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTRepeatStatement:
+		body, _ := s.Body()
+		walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTForInStatement:
+		body, _ := s.Body()
+		walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+
+		return true
+	case *googlesql.ASTLoopStatement:
+		body, _ := s.Body()
+		walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+
+		return true
+	default:
+		return false
+	}
+}
+
+func walkBeginEndLocked(
+	stmtSQL string,
+	blk *googlesql.ASTBeginEndBlock,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	sl, _ := blk.StatementListNode()
+	walkStmtListLocked(stmtSQL, sl, flatAST, ss, ps)
+
+	hl, _ := blk.HandlerList()
+	if isNilNode(hl) {
+		return
+	}
+
+	walkASTChildrenByKindLocked(hl, func(child googlesql.ASTNode) {
+		if h, ok := child.(*googlesql.ASTExceptionHandler); ok && !isNilNode(h) {
+			hsl, _ := h.StatementList()
+			walkStmtListLocked(stmtSQL, hsl, flatAST, ss, ps)
+		}
+	})
+}
+
+func walkIfStmtLocked(
+	stmtSQL string,
+	ifStmt *googlesql.ASTIfStatement,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	thenList, _ := ifStmt.ThenList()
+	walkStmtListLocked(stmtSQL, thenList, flatAST, ss, ps)
+
+	if elseifs, _ := ifStmt.ElseifClauses(); !isNilNode(elseifs) {
+		walkASTChildrenByKindLocked(elseifs, func(child googlesql.ASTNode) {
+			if ec, ok := child.(*googlesql.ASTElseifClause); ok && !isNilNode(ec) {
+				body, _ := ec.Body()
+				walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+			}
+		})
+	}
+
+	elseList, _ := ifStmt.ElseList()
+	walkStmtListLocked(stmtSQL, elseList, flatAST, ss, ps)
+}
+
+func walkCaseStmtLocked(
+	stmtSQL string,
+	caseStmt *googlesql.ASTCaseStatement,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	if whens, _ := caseStmt.WhenThenClauses(); !isNilNode(whens) {
+		walkASTChildrenByKindLocked(whens, func(child googlesql.ASTNode) {
+			if wc, ok := child.(*googlesql.ASTWhenThenClause); ok && !isNilNode(wc) {
+				body, _ := wc.Body()
+				walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+			}
+		})
+	}
+
+	elseList, _ := caseStmt.ElseList()
+	walkStmtListLocked(stmtSQL, elseList, flatAST, ss, ps)
+}
+
+func walkASTChildrenByKindLocked(parent googlesql.ASTNode, fn func(googlesql.ASTNode)) {
+	n, err := parent.NumChildren()
+	if err != nil || n <= 0 {
+		return
+	}
+
+	for i := range n {
+		child, childErr := parent.Child(i)
+		if childErr == nil && !isNilNode(child) {
+			fn(child)
+		}
+	}
+}
+
+func walkStmtListLocked(
+	stmtSQL string,
+	sl *googlesql.ASTStatementList,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	if isNilNode(sl) {
+		return
+	}
+
+	walkASTChildrenByKindLocked(sl, func(child googlesql.ASTNode) {
+		if childStmt, ok := child.(googlesql.ASTStatementNode); ok && !isNilNode(childStmt) {
+			processResolvedStatementLocked(stmtSQL, childStmt, flatAST, ss, ps)
+		}
+	})
+}
+
+func registerDeclaredVarsLocked(stmtSQL string, decl *googlesql.ASTVariableDeclaration, ss *resolveScriptState) {
+	varList, err := decl.VariableList()
+	if err != nil || isNilNode(varList) {
+		return
+	}
+
+	typeSQL := extractDeclTypeSQLLocked(stmtSQL, decl)
+	if typeSQL == "" {
+		return
+	}
+
+	resolvedType, rtErr := catalog.AnalyzeType(typeSQL, ss.analyzerOpts, ss.tf)
+	if rtErr != nil || isNilNode(resolvedType) {
+		return
+	}
+
+	added := false
+	walkASTChildrenByKindLocked(varList, func(child googlesql.ASTNode) {
+		id, ok := child.(*googlesql.ASTIdentifier)
+		if !ok || isNilNode(id) {
+			return
+		}
+
+		if name, nErr := id.GetAsString(); nErr == nil && name != "" {
+			if ss.overlay.AddVariable(name, resolvedType) == nil {
+				added = true
+			}
+		}
+	})
+
+	if added {
+		ss.rebuildCatalog()
+	}
+}
+
+func extractDeclTypeSQLLocked(stmtSQL string, decl *googlesql.ASTVariableDeclaration) string {
+	typeNode, err := decl.Type()
+	if err != nil || isNilNode(typeNode) {
+		return ""
+	}
+
+	loc, err := typeNode.Location()
+	if err != nil || loc == nil {
+		return ""
+	}
+
+	sp, sErr := loc.Start()
+	ep, eErr := loc.End()
+	if sErr != nil || eErr != nil || sp == nil || ep == nil {
+		return ""
+	}
+
+	so, _ := sp.GetByteOffset()
+	eo, _ := ep.GetByteOffset()
+	if so < 0 || eo < so || int(eo) > len(stmtSQL) {
+		return ""
+	}
+
+	return strings.TrimSpace(stmtSQL[so:eo])
+}
+
+func analyzeSQLNodeLocked(
+	stmtSQL string,
+	astStmt googlesql.ASTStatementNode,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	if strings.Contains(stmtSQL, "__bqpls_expr_") {
+		ps.HasExprPlaceholder = true
+
+		return
+	}
+
+	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
+	beforePending := tableRefKeySet(ss.cat.PendingRefs())
+
+	out, err := googlesql.AnalyzeStatementFromParserAST(
+		astStmt,
+		ss.analyzerOpts,
+		stmtSQL,
+		ss.cat.GoogleSQLCatalog(),
+		ss.tf,
+	)
+
+	stmtRefs := collectStatementTableRefKeysLocked(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	stmtUnresolved := diffRefs(ss.cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
+	stmtPending := diffRefs(ss.cat.PendingRefs(), beforePending, stmtRefs)
+	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
+	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
+
+	if err != nil {
+		line, col, msg := parseGoogleSQLError(err)
+		if ps.AnalyzeErr == nil {
+			ps.AnalyzeErr = err
+			ps.AnalyzeErrLine = line
+			ps.AnalyzeErrCol = col
+			ps.AnalyzeErrMsg = msg
+		}
+
+		ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
+			Err:                err,
+			Line:               line,
+			Col:                col,
+			Message:            msg,
+			HasExprPlaceholder: strings.Contains(msg, "__bqpls_expr_"),
+			UnresolvedRefs:     stmtUnresolved,
+			PendingRefs:        stmtPending,
+		})
+
+		return
+	}
+
+	ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
+		UnresolvedRefs: stmtUnresolved,
+		PendingRefs:    stmtPending,
+	})
+
+	fr, frErr := sqlir.ExtractFlatResolvedOutputLocked(stmtSQL, flatAST, out, ss.cat)
+	if frErr == nil && fr != nil {
+		ps.Resolved = append(ps.Resolved, fr)
+	}
+
+	registerTempTableFromOutputLocked(out, ss)
+}
+
+func registerTempTableFromOutputLocked(out *googlesql.AnalyzerOutput, ss *resolveScriptState) {
+	if out == nil || ss == nil || ss.overlay == nil || ss.store == nil {
+		return
+	}
+
+	rs, err := out.ResolvedStatement()
+	if err != nil || isNilNode(rs) {
+		return
+	}
+
+	namePath, cols, isTemp, ok := extractResolvedCreateTableLocked(rs)
+	if !ok {
+		return
+	}
+
+	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	if ref.Table == "" {
+		return
+	}
+
+	if isTemp {
+		_ = ss.overlay.AddTempTable(ref, cols)
+
+		return
+	}
+
+	if _, exists := ss.store.GetTable(ref); exists {
+		return
+	}
+
+	_ = ss.overlay.AddTableMeta(catalog.NewOverlayTableMeta(ref, cols, false))
+}
+
+func extractResolvedCreateTableLocked(
+	rs googlesql.ResolvedStatementNode,
+) (namePath []string, cols []catalog.OverlayColumn, isTemp, ok bool) {
+	switch stmt := rs.(type) {
+	case *googlesql.ResolvedCreateTableAsSelectStmt:
+		scope, scopeErr := stmt.CreateScope()
+		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		namePath, _ = stmt.NamePath()
+		outCols, _ := stmt.OutputColumnList()
+		for _, oc := range outCols {
+			if isNilNode(oc) {
+				continue
+			}
+
+			nm, _ := oc.Name()
+			rc, _ := oc.Column()
+			if !isNilNode(rc) {
+				tp, _ := rc.Type()
+				cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
+			}
+		}
+
+		return namePath, cols, isTemp, true
+	case *googlesql.ResolvedCreateTableStmt:
+		scope, scopeErr := stmt.CreateScope()
+		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		namePath, _ = stmt.NamePath()
+		colDefs, _ := stmt.ColumnDefinitionList()
+		for _, cd := range colDefs {
+			if isNilNode(cd) {
+				continue
+			}
+
+			nm, _ := cd.Name()
+			tp, _ := cd.Type()
+			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
+		}
+
+		return namePath, cols, isTemp, true
+	default:
+		return nil, nil, false, false
+	}
+}
+
+func (l *Linter) checkPreparedWithConfig(
+	ctx context.Context,
+	input PreparedInput,
+	eff effectiveConfig,
+) ([]Diagnostic, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	li := input.LineIndex
+	if li == nil {
+		li = syntax.NewLineIndex(input.Source)
+	}
+
+	tokens := input.Tokens
+	mask := input.TriggerMask
+	if tokens == nil && input.Source != "" {
+		tokens, mask = syntax.ScanWithFlags(input.Source)
+		input.Tokens = tokens
+		input.TriggerMask = mask
+	} else if mask == 0 && len(tokens) > 0 {
+		mask = syntax.ComputeTriggerMask(input.Source, tokens)
+		input.TriggerMask = mask
+	}
+
+	noqa := ParseSuppressions(input.Source, tokens, mask, li, nil)
+	out := make([]Diagnostic, 0)
+	out = appendCompilerDiagnostics(out, input, li, tokens)
+
+	if noqa.FileSkipped() {
+		noqa.MarkFileSkipUsed()
+		sortDiagnostics(out)
+
+		return out, nil
+	}
+
+	if eff.enabledRules.IsEmpty() {
+		sortDiagnostics(out)
+
+		return out, nil
+	}
+
+	out = l.runLintRules(ctx, out, input, eff, li, tokens, mask, noqa)
+	sortDiagnostics(out)
+
+	return out, nil
+}
+
+func (l *Linter) runLintRules(
+	ctx context.Context,
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	noqa *SuppressionIndex,
+) []Diagnostic {
+	ruleOptsFn := func(code string) bqconfig.RuleOptions {
+		if eff.lint != nil {
+			ruleOpts, _ := eff.lint.RuleConfig(code)
+
+			return ruleOpts
+		}
+
+		return nil
+	}
+
+	var printOpts *formatter.PrintOptions
+	if eff.loaded != nil {
+		printOpts = eff.loaded.PrintOptions
+	}
+
+	emit := func(st *PreparedStatement, f rules.Finding) {
+		if d, ok := l.findingToDiagnostic(input, li, noqa, eff, st, f); ok {
+			out = append(out, d)
+		}
+	}
+
+	l.runLexicalRules(input, eff, tokens, mask, printOpts, ruleOptsFn, emit)
+
+	var scriptTempTables map[string]struct{}
+	for i := range input.Statements {
+		if ctx.Err() != nil {
+			return out
+		}
+
+		st := &input.Statements[i]
+		if st.ParseErr != nil {
+			continue
+		}
+
+		var stmtDiags []Diagnostic
+		stmtEmit := func(stmt *PreparedStatement, f rules.Finding) {
+			if d, ok := l.findingToDiagnostic(input, li, noqa, eff, stmt, f); ok {
+				stmtDiags = append(stmtDiags, d)
+			}
+		}
+		l.runStatementRules(input, eff, st, scriptTempTables, printOpts, ruleOptsFn, stmtEmit)
+		reconcileAL05WithRF02(stmtDiags, eff.fixableRules)
+		out = append(out, stmtDiags...)
+		scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
+	}
+
+	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
+	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
+
+	return out
+}
+
+func (l *Linter) appendNoqaDiagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	li *syntax.LineIndex,
+	mask syntax.TokenTriggerMask,
+	noqa *SuppressionIndex,
+) []Diagnostic {
+	if !mask.Has(syntax.MaskHasNoqa) || noqa == nil || noqa.FileSkipped() {
+		return out
+	}
+
+	srcLen := len(input.Source)
+
+	if idBQL001, ok := lookupRuleID("BQL001"); ok &&
+		eff.enabledRules.Has(idBQL001) &&
+		eff.severities[idBQL001] != bqconfig.SeverityOff &&
+		l.registry.bindings[idBQL001].CheckLexical == nil {
+		m := &l.registry.rules[idBQL001]
+		sev := eff.severities[idBQL001]
+		if sev == "" {
+			sev = bqconfig.SeverityWarning
+		}
+
+		for _, u := range noqa.UnusedDirectives() {
+			os := clampOffset(u.Span.Start, srcLen)
+			oe := clampOffset(max(u.Span.End, os), srcLen)
+			r := li.RangeAt(os, oe)
+
+			var fixes []Fix
+			if u.RemoveEdit.Start >= 0 && u.RemoveEdit.End > u.RemoveEdit.Start && u.RemoveEdit.End <= srcLen &&
+				!editViolatesJinjaI2(input, "BQL001", u.RemoveEdit) {
+				fixes = []Fix{{
+					Description:   "Remove unused noqa directive",
+					Applicability: ApplicabilitySafe,
+					Cosmetic:      true,
+					Edits:         []Edit{u.RemoveEdit},
+				}}
+			}
+
+			out = append(out, Diagnostic{
+				Code:     m.Code,
+				Slug:     m.Slug,
+				Category: m.Category,
+				Severity: sev,
+				Start:    os,
+				End:      oe,
+				Range:    toLinterRange(r),
+				Message:  fmt.Sprintf("unused suppression directive %q", u.Raw),
+				RuleTags: slices.Clone(m.Tags),
+				DocURL:   m.DocURL,
+				Fixes:    fixes,
+				NoqaEdit: nil,
+			})
+		}
+	}
+
+	if idBQL002, ok := lookupRuleID("BQL002"); ok &&
+		eff.enabledRules.Has(idBQL002) &&
+		eff.severities[idBQL002] != bqconfig.SeverityOff &&
+		l.registry.bindings[idBQL002].CheckLexical == nil {
+		m := &l.registry.rules[idBQL002]
+		sev := eff.severities[idBQL002]
+		if sev == "" {
+			sev = bqconfig.SeverityWarning
+		}
+
+		for _, e := range noqa.UnknownEntries() {
+			os := clampOffset(e.Span.Start, srcLen)
+			oe := clampOffset(max(e.Span.End, os), srcLen)
+			r := li.RangeAt(os, oe)
+
+			out = append(out, Diagnostic{
+				Code:     m.Code,
+				Slug:     m.Slug,
+				Category: m.Category,
+				Severity: sev,
+				Start:    os,
+				End:      oe,
+				Range:    toLinterRange(r),
+				Message:  fmt.Sprintf("unknown rule code %q in suppression directive", e.Raw),
+				RuleTags: slices.Clone(m.Tags),
+				DocURL:   m.DocURL,
+				Fixes:    nil,
+				NoqaEdit: nil,
+			})
+		}
+	}
+
+	return out
+}
+
+func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {
+	if flatAST == nil || !flatAST.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) {
+		return existing
+	}
+
+	temps := flatAST.Scope().TempTables()
+	if len(temps) == 0 {
+		return existing
+	}
+
+	next := make(map[string]struct{}, len(existing)+len(temps)*2)
+	for k := range existing {
+		next[k] = struct{}{}
+	}
+
+	for _, tt := range temps {
+		if tt.LowerPath == "" {
+			continue
+		}
+
+		next[tt.LowerPath] = struct{}{}
+		if len(tt.Parts) == 1 {
+			next["_session."+tt.LowerPath] = struct{}{}
+		} else if len(tt.Parts) == 2 && strings.EqualFold(tt.Parts[0], "_session") {
+			next[strings.ToLower(tt.Parts[1])] = struct{}{}
+		}
+	}
+
+	return next
+}
+
+func (l *Linter) runLexicalRules(
+	input PreparedInput,
+	eff effectiveConfig,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	emit func(*PreparedStatement, rules.Finding),
+) {
+	lexCtx := &rules.LexicalContext{
+		FilePath:    input.Filename,
+		Source:      input.Source,
+		Tokens:      tokens,
+		TriggerMask: mask,
+		PrintOpts:   printOpts,
+		RuleOptsFn:  ruleOptsFn,
+		ReportFn:    func(f rules.Finding) { emit(nil, f) },
+	}
+
+	eff.enabledRules.ForEach(func(id RuleID) bool {
+		b := &l.registry.bindings[id]
+		if b.CheckLexical == nil || !mask.Has(b.RequiredTokens) {
+			return true
+		}
+
+		lexCtx.CurrentCode = l.registry.rules[id].Code
+		b.CheckLexical(lexCtx)
+
+		return true
+	})
+}
+
+func (l *Linter) runStatementRules(
+	input PreparedInput,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	scriptTempTables map[string]struct{},
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	emit func(*PreparedStatement, rules.Finding),
+) {
+	if st.FlatAST != nil {
+		astActive := eff.enabledRules
+		if len(st.Resolved) == 0 {
+			astActive = astActive.AndNot(l.registry.resolutionRequired)
+		}
+
+		stmtActive := l.registry.dispatcher.PruneStatement(
+			astActive,
+			st.FlatAST.TriggerMask,
+			&st.FlatAST.KindPresent,
+		)
+		if !stmtActive.IsEmpty() {
+			var primaryResolved *sqlir.FlatResolved
+			if len(st.Resolved) > 0 {
+				primaryResolved = st.Resolved[0]
+			}
+
+			astCtx := rules.NewASTContext(
+				input.Filename,
+				st.SQL,
+				st.FlatAST,
+				primaryResolved,
+				printOpts,
+				ruleOptsFn,
+				func(f rules.Finding) { emit(st, f) },
+			)
+			l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
+		}
+	}
+
+	stmtCtx := &rules.StmtContext{
+		FilePath:           input.Filename,
+		StmtSQL:            st.SQL,
+		FlatAST:            st.FlatAST,
+		Resolved:           st.Resolved,
+		ScriptTempTables:   scriptTempTables,
+		HasExprPlaceholder: st.HasExprPlaceholder,
+		UnresolvedRefs:     st.UnresolvedRefs,
+		PendingRefs:        st.PendingRefs,
+		PrintOpts:          printOpts,
+		RuleOptsFn:         ruleOptsFn,
+		ReportFn:           func(f rules.Finding) { emit(st, f) },
+	}
+
+	eff.enabledRules.ForEach(func(id RuleID) bool {
+		b := &l.registry.bindings[id]
+		if b.CheckStmt == nil {
+			return true
+		}
+
+		m := &l.registry.rules[id]
+		if m.ResolutionMode == ResolutionRequired && len(st.Resolved) == 0 {
+			return true
+		}
+
+		if st.FlatAST != nil && !st.FlatAST.TriggerMask.Has(b.RequiredTokens) {
+			return true
+		}
+
+		stmtCtx.CurrentCode = m.Code
+		b.CheckStmt(stmtCtx)
+
+		return true
+	})
+}
+
+func (l *Linter) runScriptRules(
+	input PreparedInput,
+	eff effectiveConfig,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	emit func(*PreparedStatement, rules.Finding),
+) {
+	var scriptStmts []rules.ScriptStmt
+	built := false
+	active := eff.enabledRules
+	if !hasAnyResolved(input.Statements) {
+		active = active.AndNot(l.registry.resolutionRequired)
+	}
+
+	active.ForEach(func(id RuleID) bool {
+		b := &l.registry.bindings[id]
+		if b.CheckScript == nil {
+			return true
+		}
+
+		if !built {
+			scriptStmts = make([]rules.ScriptStmt, len(input.Statements))
+			for i, st := range input.Statements {
+				scriptStmts[i] = rules.ScriptStmt{
+					SQL:        st.SQL,
+					ShadowSpan: st.ShadowSpan,
+					OrigSpan:   st.OrigSpan,
+					FlatAST:    st.FlatAST,
+					Resolved:   st.Resolved,
+				}
+			}
+			built = true
+		}
+
+		scCtx := &rules.ScriptContext{
+			FilePath:    input.Filename,
+			Source:      input.Source,
+			Statements:  scriptStmts,
+			PrintOpts:   printOpts,
+			RuleOptsFn:  ruleOptsFn,
+			CurrentCode: l.registry.rules[id].Code,
+			ReportFn:    func(f rules.Finding) { emit(nil, f) },
+		}
+		b.CheckScript(scCtx)
+
+		return true
+	})
+}
+
+func hasAnyResolved(stmts []PreparedStatement) bool {
+	for i := range stmts {
+		if len(stmts[i].Resolved) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (l *Linter) findingToDiagnostic(
+	input PreparedInput,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	f rules.Finding,
+) (Diagnostic, bool) {
+	id, ok := lookupRuleID(f.Code)
+	if !ok || !eff.enabledRules.Has(id) {
+		return Diagnostic{}, false
+	}
+
+	m := &l.registry.rules[id]
+	sev := eff.severities[id]
+	if f.Severity.IsValid() && f.Severity != bqconfig.SeverityOff {
+		sev = f.Severity
+	}
+
+	if sev == bqconfig.SeverityOff {
+		return Diagnostic{}, false
+	}
+
+	if sev == "" {
+		sev = bqconfig.SeverityWarning
+	}
+
+	os, oe, _ := mapFindingSpan(input, st, f.Span, f.IsOrigSpan)
+	r := li.RangeAt(os, oe)
+
+	if noqa.MatchAndMark(m.Code, r.Start.Line) {
+		return Diagnostic{}, false
+	}
+
+	tags := slices.Clone(m.Tags)
+	if len(f.Tags) > 0 {
+		tags = make([]DiagnosticTag, len(f.Tags))
+		for i, t := range f.Tags {
+			tags[i] = DiagnosticTag(t)
+		}
+	}
+
+	fixes := mapFindingFixes(input, st, m.Code, f)
+
+	return Diagnostic{
+		Code:     m.Code,
+		Slug:     m.Slug,
+		Category: m.Category,
+		Severity: sev,
+		Start:    os,
+		End:      oe,
+		Range:    toLinterRange(r),
+		Message:  f.Message,
+		RuleTags: tags,
+		DocURL:   m.DocURL,
+		Fixes:    fixes,
+		NoqaEdit: noqa.ComputeNoqaEdit(m.Code, r.Start.Line),
+	}, true
+}
+
+func mapFindingSpan(
+	input PreparedInput,
+	st *PreparedStatement,
+	span syntax.ByteSpan,
+	isOrig bool,
+) (origStart, origEnd int, contiguous bool) {
+	srcLen := len(input.Source)
+	if isOrig || st == nil {
+		os := clampOffset(span.Start, srcLen)
+		oe := clampOffset(max(span.End, os), srcLen)
+
+		return os, oe, true
+	}
+
+	sStart := st.ShadowSpan.Start + span.Start
+	sEnd := st.ShadowSpan.Start + span.End
+	if input.Projected.OffsetMap != nil {
+		os, oe, ok := input.Projected.OffsetMap.ShadowRangeToOrig(sStart, sEnd)
+		if ok {
+			return os, oe, true
+		}
+
+		// Even across non-contiguous Jinja placeholders, use mapped bounds when ordered,
+		// falling back to OrigSpan when mapping degenerates.
+		if oe > os && os >= 0 && oe <= srcLen {
+			return os, oe, false
+		}
+	} else if sEnd <= srcLen && sStart >= 0 && sEnd >= sStart {
+		return sStart, sEnd, true
+	}
+
+	os := clampOffset(st.OrigSpan.Start, srcLen)
+	oe := min(os+1, srcLen)
+
+	return os, oe, false
+}
+
+func appendCompilerDiagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+) []Diagnostic {
+	for i := range input.Statements {
+		st := &input.Statements[i]
+		if st.ParseErr != nil {
+			line, col, msg := parseErrDetails(st.ParseErr, st.ParseErrLine, st.ParseErrCol, st.ParseErrMsg)
+			if d, ok := buildCompilerDiag(input, li, tokens, st, line, col, msg, "syntax"); ok {
+				out = append(out, d)
+			}
+
+			continue
+		}
+
+		out = appendSemanticDiagnostics(out, input, li, tokens, st)
+	}
+
+	for _, br := range input.BranchErrors {
+		if strings.Contains(br.Message, "__bqpls_expr_") {
+			continue
+		}
+
+		os, oe, r := tokenRangeAtOffset(li, tokens, input.Source, br.OrigOffset)
+		out = append(out, Diagnostic{
+			Code:     "syntax",
+			Severity: bqconfig.SeverityError,
+			Start:    os,
+			End:      oe,
+			Range:    toLinterRange(r),
+			Message:  br.Message,
+			NoqaEdit: nil,
+		})
+	}
+
+	return out
+}
+
+func appendSemanticDiagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+	st *PreparedStatement,
+) []Diagnostic {
+	if len(st.InnerAnalyzeErrs) == 0 {
+		if st.AnalyzeErr != nil {
+			line, col, msg := parseErrDetails(st.AnalyzeErr, st.AnalyzeErrLine, st.AnalyzeErrCol, st.AnalyzeErrMsg)
+			if !shouldSuppressRefs(st.HasExprPlaceholder, msg, st.PendingRefs, st.UnresolvedRefs) {
+				if d, ok := buildCompilerDiag(input, li, tokens, st, line, col, msg, "semantic"); ok {
+					out = append(out, d)
+				}
+			}
+		}
+
+		return out
+	}
+
+	for _, ir := range st.InnerAnalyzeErrs {
+		if ir.Err == nil && ir.Message == "" {
+			continue
+		}
+
+		line, col, msg := parseErrDetails(ir.Err, ir.Line, ir.Col, ir.Message)
+		if shouldSuppressRefs(ir.HasExprPlaceholder, msg, ir.PendingRefs, ir.UnresolvedRefs) {
+			continue
+		}
+
+		if d, ok := buildCompilerDiag(input, li, tokens, st, line, col, msg, "semantic"); ok {
+			out = append(out, d)
+		}
+	}
+
+	return out
+}
+
+func shouldSuppressRefs(
+	hasPlaceholder bool,
+	errMsg string,
+	pendingRefs, unresolvedRefs []catalog.TableRef,
+) bool {
+	if hasPlaceholder || strings.Contains(errMsg, "__bqpls_expr_") {
+		return true
+	}
+
+	return len(pendingRefs) > 0 || len(unresolvedRefs) > 0
+}
+
+func buildCompilerDiag(
+	input PreparedInput,
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+	st *PreparedStatement,
+	errLine, errCol int,
+	errMsg, code string,
+) (Diagnostic, bool) {
+	if strings.Contains(errMsg, "__bqpls_expr_") {
+		return Diagnostic{}, false
+	}
+
+	origOff := st.OrigSpan.Start
+	if errLine > 0 {
+		stmtIdx := syntax.NewLineIndex(st.SQL)
+		localOff := stmtIdx.ByteOffsetFromGoogleSQL(errLine, errCol)
+		if input.Projected.OffsetMap != nil {
+			mapped, ok := input.Projected.OffsetMap.ShadowByteToOrig(st.ShadowSpan.Start + localOff)
+			if !ok {
+				return Diagnostic{}, false
+			}
+
+			origOff = mapped
+		} else {
+			origOff = st.ShadowSpan.Start + localOff
+		}
+	}
+
+	os, oe, r := tokenRangeAtOffset(li, tokens, input.Source, origOff)
+
+	return Diagnostic{
+		Code:     code,
+		Severity: bqconfig.SeverityError,
+		Start:    os,
+		End:      oe,
+		Range:    toLinterRange(r),
+		Message:  errMsg,
+		NoqaEdit: nil,
+	}, true
+}
+
+func tokenRangeAtOffset(
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+	text string,
+	off int,
+) (start, end int, r syntax.Range) {
+	off = clampOffset(off, len(text))
+
+	if tok, _, ok := syntax.TokenAt(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
+		return tok.Start, tok.End, li.RangeAt(tok.Start, tok.End)
+	}
+
+	if tok, _, ok := syntax.TokenBefore(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
+		return tok.Start, tok.End, li.RangeAt(tok.Start, tok.End)
+	}
+
+	end = min(off+1, len(text))
+
+	return off, end, li.RangeAt(off, end)
+}
+
+func sortDiagnostics(diags []Diagnostic) {
+	sort.Slice(diags, func(i, j int) bool {
+		a, b := diags[i], diags[j]
+		if a.Range.Start.Line != b.Range.Start.Line {
+			return a.Range.Start.Line < b.Range.Start.Line
+		}
+
+		if a.Range.Start.Character != b.Range.Start.Character {
+			return a.Range.Start.Character < b.Range.Start.Character
+		}
+
+		if a.End != b.End {
+			return a.End < b.End
+		}
+
+		if a.Code != b.Code {
+			return a.Code < b.Code
+		}
+
+		return a.Message < b.Message
+	})
+}
+
+func toLinterRange(r syntax.Range) Range {
+	return Range{
+		Start: Position{Line: r.Start.Line, Character: r.Start.Character},
+		End:   Position{Line: r.End.Line, Character: r.End.Character},
+	}
+}
+
+func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
+	if om == nil {
+		return sStart, sEnd
+	}
+
+	os, _ := om.ShadowByteToOrig(sStart)
+	oe, _ := om.ShadowByteToOrig(sEnd)
+	if oe < os {
+		oe = os
+	}
+
+	return os, oe
+}
+
+func clampOffset(off, maxLen int) int {
+	if off < 0 {
+		return 0
+	}
+
+	if off > maxLen {
+		return maxLen
+	}
+
+	return off
+}
+
+func parseErrDetails(err error, line, col int, msg string) (outLine, outCol int, outMsg string) {
+	if err == nil {
+		return line, col, msg
+	}
+
+	if msg != "" && line > 0 {
+		return line, col, msg
+	}
+
+	pLine, pCol, pMsg := parseGoogleSQLError(err)
+	if line == 0 {
+		line = pLine
+		col = pCol
+	}
+
+	if msg == "" {
+		msg = pMsg
+	}
+
+	return line, col, msg
+}
+
+func parseGoogleSQLError(err error) (line, col int, msg string) {
+	if err == nil {
+		return 0, 0, ""
+	}
+
+	raw := strings.TrimSpace(err.Error())
+	if m := googleSQLErrLocRe.FindStringSubmatchIndex(raw); len(m) >= 6 {
+		line, _ = strconv.Atoi(raw[m[2]:m[3]])
+		col, _ = strconv.Atoi(raw[m[4]:m[5]])
+	}
+
+	firstLine, _, _ := strings.Cut(raw, "\n")
+
+	return line, col, strings.TrimSpace(firstLine)
+}
+
+func isNilNode(v any) bool {
+	if v == nil {
+		return true
+	}
+
+	rv := reflect.ValueOf(v)
+
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {
+	if len(refs) == 0 {
+		return nil
+	}
+
+	out := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		out[strings.ToLower(ref.FullName())] = struct{}{}
+	}
+
+	return out
+}
+
+func collectStatementTableRefKeysLocked(astStmt googlesql.ASTNode, defProj, defDS string) map[string]struct{} {
+	if isNilNode(astStmt) {
+		return nil
+	}
+
+	keys := make(map[string]struct{})
+	walkASTNodesLocked(astStmt, func(n googlesql.ASTNode) bool {
+		pe := extractTableOrDMLPathExprLocked(n)
+		if isNilNode(pe) {
+			return true
+		}
+
+		parts, _ := pe.ToIdentifierVector()
+		ref := tableRefFromPath(parts, defProj, defDS)
+		if ref.Table != "" {
+			keys[strings.ToLower(ref.FullName())] = struct{}{}
+		}
+
+		return true
+	})
+
+	return keys
+}
+
+func extractTableOrDMLPathExprLocked(n googlesql.ASTNode) *googlesql.ASTPathExpression {
+	switch node := n.(type) {
+	case *googlesql.ASTTablePathExpression:
+		if isNilNode(node) {
+			return nil
+		}
+		pe, err := node.PathExpr()
+		if err != nil {
+			return nil
+		}
+
+		return pe
+	case *googlesql.ASTInsertStatement:
+		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
+	case *googlesql.ASTDeleteStatement:
+		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
+	case *googlesql.ASTUpdateStatement:
+		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
+	case *googlesql.ASTMergeStatement:
+		if isNilNode(node) {
+			return nil
+		}
+		pe, err := node.TargetPath()
+		if err != nil {
+			return nil
+		}
+
+		return pe
+	case *googlesql.ASTTruncateStatement:
+		if isNilNode(node) {
+			return nil
+		}
+		pe, err := node.TargetPath()
+		if err != nil {
+			return nil
+		}
+
+		return pe
+	default:
+		return nil
+	}
+}
+
+func dmlGeneralizedTargetPathLocked(
+	node googlesql.ASTNode,
+	getter func() (googlesql.ASTGeneralizedPathExpressionNode, error),
+) *googlesql.ASTPathExpression {
+	if isNilNode(node) {
+		return nil
+	}
+	target, err := getter()
+	if err != nil || isNilNode(target) {
+		return nil
+	}
+	pe, _ := target.(*googlesql.ASTPathExpression)
+
+	return pe
+}
+
+func walkASTNodesLocked(node googlesql.ASTNode, fn func(googlesql.ASTNode) bool) {
+	if isNilNode(node) || !fn(node) {
+		return
+	}
+
+	n, err := node.NumChildren()
+	if err != nil || n <= 0 {
+		return
+	}
+
+	for i := range n {
+		child, childErr := node.Child(i)
+		if childErr == nil && !isNilNode(child) {
+			walkASTNodesLocked(child, fn)
+		}
+	}
+}
+
+func tableRefFromPath(parts []string, defProj, defDS string) catalog.TableRef {
+	cleaned := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		if seg := strings.Trim(raw, "`"); seg != "" {
+			cleaned = append(cleaned, seg)
+		}
+	}
+
+	if len(cleaned) == 1 {
+		var split []string
+		for seg := range strings.SplitSeq(cleaned[0], ".") {
+			if seg = strings.Trim(seg, "`"); seg != "" {
+				split = append(split, seg)
+			}
+		}
+		cleaned = split
+	}
+
+	if len(cleaned) > 3 {
+		cleaned = []string{
+			strings.Join(cleaned[:len(cleaned)-2], "."),
+			cleaned[len(cleaned)-2],
+			cleaned[len(cleaned)-1],
+		}
+	}
+
+	switch len(cleaned) {
+	case 1:
+		return catalog.TableRef{Project: defProj, Dataset: defDS, Table: cleaned[0]}
+	case 2:
+		return catalog.TableRef{Project: defProj, Dataset: cleaned[0], Table: cleaned[1]}
+	case 3:
+		return catalog.TableRef{Project: cleaned[0], Dataset: cleaned[1], Table: cleaned[2]}
+	default:
+		return catalog.TableRef{}
+	}
+}
+
+func diffRefs(allRefs []catalog.TableRef, beforeSet, stmtRefs map[string]struct{}) []catalog.TableRef {
+	var out []catalog.TableRef
+	for _, ref := range allRefs {
+		key := strings.ToLower(ref.FullName())
+		_, existed := beforeSet[key]
+		_, inStmt := stmtRefs[key]
+		if !existed || inStmt {
+			out = append(out, ref)
+		}
+	}
+
+	return out
+}
+
+func appendUniqueRefs(dst, add []catalog.TableRef) []catalog.TableRef {
+	if len(add) == 0 {
+		return dst
+	}
+
+	seen := tableRefKeySet(dst)
+	if seen == nil {
+		seen = make(map[string]struct{}, len(add))
+	}
+
+	for _, ref := range add {
+		key := strings.ToLower(ref.FullName())
+		if _, exists := seen[key]; exists {
+			continue
+		}
+
+		seen[key] = struct{}{}
+		dst = append(dst, ref)
+	}
+
+	return dst
+}

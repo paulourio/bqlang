@@ -1,0 +1,82 @@
+rule = "BQP004"
+
+[[cases]]
+description = "SELECT * on persistent base table triggers BQP004"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT *
+  FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "SELECT * on CTE, TEMP TABLE, EXISTS, COUNT(*), and EXCEPT are exempt"
+kind = "negative"
+input = """
+CREATE TEMP TABLE tmp_u AS
+SELECT user_id, country FROM proj.ds.users;
+
+WITH base AS (
+  SELECT user_id, country FROM proj.ds.users
+)
+SELECT * FROM base
+UNION ALL
+SELECT * FROM tmp_u;
+
+SELECT COUNT(*) AS cnt
+  FROM proj.ds.users
+ WHERE EXISTS (SELECT * FROM proj.ds.items AS i WHERE i.user_id = users.user_id);
+
+SELECT * EXCEPT (country)
+  FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "Jinja template AST mode triggers BQP004 on ref table"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+input = """
+SELECT *
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Jinja template resolved mode suppresses BQP004 on EXTERNAL table in favor of BQP005"
+kind = "jinja"
+filename = "ext_model.sql.j2"
+resolve = true
+expect_count = 0
+input = """
+{% if true %}
+SELECT *
+  FROM ext_raw;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax FROM persistent |> SELECT * triggers BQP004"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.users
+|> SELECT *;
+"""
+
+[[cases]]
+description = "Pipe syntax FROM persistent |> SELECT *, expr AS x is exempt extend form"
+kind = "negative"
+input = """
+FROM proj.ds.users
+|> SELECT *, 1 AS x;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQP004 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT *
+  FROM proj.ds.users;
+"""

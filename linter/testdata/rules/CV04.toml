@@ -1,0 +1,51 @@
+rule = "CV04"
+
+[[cases]]
+description = "COUNT(1) and COUNT(0) trigger CV04 warning"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+input = """
+SELECT COUNT(1) AS cnt1, COUNT(0) AS cnt0
+  FROM users;
+"""
+
+[[cases]]
+description = "COUNT(*), COUNT(col), and COUNT(DISTINCT 1) are exempt"
+kind = "negative"
+input = """
+SELECT COUNT(*) AS cnt, COUNT(country) AS c_cnt, COUNT(DISTINCT 1) AS d_cnt
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template COUNT(1) triggers CV04"
+kind = "jinja"
+filename = "count_one.sql.j2"
+expect_count = 1
+input = """
+SELECT COUNT(1) AS cnt
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe syntax |> AGGREGATE COUNT(1) triggers CV04"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> AGGREGATE COUNT(1) AS cnt;
+"""
+
+[[cases]]
+description = "Safe fix rewrites COUNT(1) and COUNT((0)) to COUNT(*) and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT COUNT(*) AS cnt1, COUNT(*) AS cnt0
+  FROM users;
+"""
+input = """
+SELECT COUNT(1) AS cnt1, COUNT((0)) AS cnt0
+  FROM users;
+"""

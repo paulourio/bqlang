@@ -1,0 +1,78 @@
+rule = "BQP006"
+
+[[cases]]
+description = "Non-sargable FORMAT_DATE wrapper on partition column triggers BQP006"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT order_id
+  FROM orders
+ WHERE FORMAT_DATE('%Y%m', order_dt) = '202603';
+"""
+
+[[cases]]
+description = "Non-sargable wrapper in UPDATE WHERE triggers BQP006"
+kind = "positive"
+expect_count = 1
+input = """
+UPDATE orders
+   SET order_status = 'ARCHIVED'
+ WHERE UNIX_SECONDS(order_ts) < 1700000000;
+"""
+
+[[cases]]
+description = "BigQuery-prunable DATE(ts), TIMESTAMP_TRUNC, and EXTRACT(DATE FROM ts) are exempt"
+kind = "negative"
+input = """
+SELECT order_id
+  FROM orders
+ WHERE DATE(order_ts) >= DATE '2026-03-01'
+   AND TIMESTAMP_TRUNC(order_ts, DAY) >= TIMESTAMP '2026-03-01 00:00:00 UTC'
+   AND EXTRACT(DATE FROM order_ts) <= DATE '2026-03-31';
+"""
+
+[[cases]]
+description = "Jinja template AST and resolved non-sargable partition filter trigger BQP006"
+kind = "jinja"
+filename = "partition_pred.sql.j2"
+expect_count = 1
+input = """
+SELECT event_id
+  FROM {{ ref('events') }}
+ WHERE FORMAT_DATE('%Y%m', event_dt) = '202603';
+"""
+
+[[cases]]
+description = "Resolved Jinja block suppresses AST heuristic on non-partitioned column"
+kind = "jinja"
+filename = "resolved_non_part.sql.j2"
+resolve = true
+expect_count = 0
+input = """
+{% if true %}
+SELECT user_id
+  FROM users
+ WHERE FORMAT_DATE('%Y%m', created_dt) = '202603';
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax WHERE with non-sargable partition expression triggers BQP006"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM events
+|> WHERE FORMAT_DATE('%Y%m', event_dt) = '202603'
+|> SELECT event_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP006 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT event_id
+  FROM events
+ WHERE FORMAT_DATE('%Y%m', event_dt) = '202603';
+"""

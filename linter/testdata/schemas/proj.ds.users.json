@@ -1,0 +1,18 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.users",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "users"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "country", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "tags", "type": "STRING", "mode": "REPEATED"},
+      {"name": "created_dt", "type": "DATE", "mode": "NULLABLE"}
+    ]
+  }
+}

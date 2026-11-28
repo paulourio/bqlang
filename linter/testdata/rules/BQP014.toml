@@ -1,0 +1,84 @@
+rule = "BQP014"
+
+[[cases]]
+description = "ORDER BY without LIMIT inside CTE triggers BQP014"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+WITH sorted_users AS (
+  SELECT user_id
+    FROM users
+   ORDER BY user_id
+)
+SELECT user_id
+  FROM sorted_users;
+"""
+
+[[cases]]
+description = "Top-level ORDER BY and bounded nested ORDER BY LIMIT are exempt"
+kind = "negative"
+input = """
+WITH top_users AS (
+  SELECT user_id
+    FROM users
+   ORDER BY user_id
+   LIMIT 10
+)
+SELECT user_id
+  FROM top_users
+ ORDER BY user_id;
+"""
+
+[[cases]]
+description = "Jinja template CTE with ORDER BY without LIMIT triggers BQP014"
+kind = "jinja"
+filename = "cte_sort.sql.j2"
+expect_count = 1
+input = """
+WITH sorted_users AS (
+  SELECT user_id
+    FROM {{ ref('users') }}
+   ORDER BY user_id
+)
+SELECT user_id
+  FROM sorted_users;
+"""
+
+[[cases]]
+description = "Pipe syntax CTE with |> ORDER BY without |> LIMIT triggers BQP014"
+kind = "pipe"
+expect_count = 1
+input = """
+WITH sorted_users AS (
+  FROM users
+  |> SELECT user_id
+  |> ORDER BY user_id
+)
+SELECT user_id
+  FROM sorted_users;
+"""
+
+[[cases]]
+description = "Pipe syntax |> ORDER BY |> LIMIT 10 is exempt"
+kind = "negative"
+input = """
+FROM users
+|> SELECT user_id
+|> ORDER BY user_id
+|> LIMIT 10;
+"""
+
+[[cases]]
+description = "Unsafe fix removes nested ORDER BY and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+WITH sorted_users AS (
+  SELECT user_id
+    FROM users
+   ORDER BY user_id
+)
+SELECT user_id
+  FROM sorted_users;
+"""

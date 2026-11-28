@@ -1,0 +1,105 @@
+rule = "BQC003"
+
+[[cases]]
+description = "MERGE with target partition filter in ON and unguarded WHEN NOT MATCHED BY SOURCE THEN DELETE triggers BQC003"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+MERGE INTO orders AS t
+USING stg AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;
+"""
+
+[[cases]]
+description = "MERGE with partition guard moved into WHEN NOT MATCHED BY SOURCE AND is exempt"
+kind = "negative"
+resolve = true
+input = """
+MERGE INTO orders AS t
+USING stg AS s
+   ON t.order_id = s.order_id
+  AND t.order_dt >= DATE '2026-03-01'
+ WHEN NOT MATCHED BY SOURCE AND t.order_dt >= DATE '2026-03-01' THEN
+      DELETE;
+"""
+
+[[cases]]
+description = "Jinja template AST mode triggers BQC003"
+kind = "jinja"
+filename = "merge_ast.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+MERGE INTO {{ ref('orders') }} AS t
+USING {{ ref('stg') }} AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;
+"""
+
+[[cases]]
+description = "Jinja block resolved mode detects BQC003 on partitioned orders"
+kind = "jinja"
+filename = "merge_resolved_pos.sql.j2"
+resolve = true
+expect_count = 1
+expect_severity = "error"
+input = """
+{% if true %}
+MERGE INTO orders AS t
+USING stg AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;
+{% endif %}
+"""
+
+[[cases]]
+description = "Jinja block resolved mode suppresses BQC003 when DELETE is guarded"
+kind = "jinja"
+filename = "merge_resolved_neg.sql.j2"
+resolve = true
+expect_count = 0
+input = """
+{% if true %}
+MERGE INTO orders AS t
+USING stg AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE AND t.order_dt >= DATE '2026-03-01' THEN
+      DELETE;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe subquery inside MERGE USING triggers BQC003"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+MERGE INTO orders AS t
+USING (FROM stg |> SELECT order_id) AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQC003 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+MERGE INTO orders AS t
+USING stg AS s
+   ON t.order_dt >= DATE '2026-03-01'
+  AND t.order_id = s.order_id
+ WHEN NOT MATCHED BY SOURCE THEN
+      DELETE;
+"""

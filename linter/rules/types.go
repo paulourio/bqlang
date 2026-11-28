@@ -1,0 +1,294 @@
+package rules
+
+import (
+	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
+)
+
+// Applicability describes how safely a fix may be applied automatically.
+type Applicability uint8
+
+// Supported Applicability values matching linter.Applicability.
+const (
+	ApplicabilityNone Applicability = iota
+	ApplicabilityDisplayOnly
+	ApplicabilityUnsafe
+	ApplicabilitySafe
+)
+
+// DiagnosticTag classifies diagnostic metadata for LSP 3.17 consumers.
+type DiagnosticTag uint8
+
+// Supported DiagnosticTag values matching linter.DiagnosticTag.
+const (
+	TagUnnecessary DiagnosticTag = 1
+	TagDeprecated  DiagnosticTag = 2
+)
+
+// EditSpec describes a single UTF-8 byte replacement proposed by a rule.
+type EditSpec struct {
+	Start   int
+	End     int
+	NewText string
+}
+
+// FixSpec describes a candidate autofix or IDE quick-fix proposed by a rule.
+type FixSpec struct {
+	Description    string
+	Applicability  Applicability
+	IsolationLevel uint32
+	Cosmetic       bool
+	Edits          []EditSpec
+}
+
+// Finding represents a raw rule diagnostic before span mapping and severity resolution.
+type Finding struct {
+	Code       string
+	Span       syntax.ByteSpan
+	IsOrigSpan bool
+	Message    string
+	Severity   bqconfig.Severity
+	Tags       []DiagnosticTag
+	Fixes      []FixSpec
+}
+
+// RuleBinding connects a registered rule code to its pure-Go evaluation handlers.
+type RuleBinding struct {
+	Code           string
+	RequiredTokens syntax.TokenTriggerMask
+	ASTKinds       []googlesql.ASTNodeKind
+	RequiredKinds  []googlesql.ASTNodeKind
+	CheckLexical   func(ctx *LexicalContext)
+	CheckASTNode   func(ctx *ASTContext, nodeIdx uint32)
+	CheckStmt      func(ctx *StmtContext)
+	CheckScript    func(ctx *ScriptContext)
+}
+
+// LexicalContext provides document-level lexical inputs to TierLexical rules.
+type LexicalContext struct {
+	FilePath    string
+	Source      string
+	Tokens      []syntax.Token
+	TriggerMask syntax.TokenTriggerMask
+	PrintOpts   *formatter.PrintOptions
+	RuleOptsFn  func(code string) bqconfig.RuleOptions
+	CurrentCode string
+	ReportFn    func(Finding)
+}
+
+// Report emits a Finding tagged with the current rule code if unset.
+func (c *LexicalContext) Report(f Finding) {
+	if c == nil || c.ReportFn == nil {
+		return
+	}
+
+	if f.Code == "" {
+		f.Code = c.CurrentCode
+	}
+
+	f.IsOrigSpan = true
+	c.ReportFn(f)
+}
+
+// RuleOptions returns normalized [lint.rules.*] configuration for code.
+func (c *LexicalContext) RuleOptions(code string) bqconfig.RuleOptions {
+	if c == nil || c.RuleOptsFn == nil {
+		return nil
+	}
+
+	return c.RuleOptsFn(code)
+}
+
+// ASTContext provides per-statement flat IR inputs to single-pass AST node handlers.
+type ASTContext struct {
+	FilePath     string
+	StmtSQL      string
+	FlatAST      *sqlir.FlatAST
+	FlatResolved *sqlir.FlatResolved
+	PrintOpts    *formatter.PrintOptions
+	RuleOptsFn   func(code string) bqconfig.RuleOptions
+	currentCode  string
+	reportFn     func(Finding)
+}
+
+// NewASTContext constructs an ASTContext bound to a single statement and finding sink.
+func NewASTContext(
+	filePath, stmtSQL string,
+	flatAST *sqlir.FlatAST,
+	flatResolved *sqlir.FlatResolved,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(code string) bqconfig.RuleOptions,
+	reportFn func(Finding),
+) *ASTContext {
+	return &ASTContext{
+		FilePath:     filePath,
+		StmtSQL:      stmtSQL,
+		FlatAST:      flatAST,
+		FlatResolved: flatResolved,
+		PrintOpts:    printOpts,
+		RuleOptsFn:   ruleOptsFn,
+		reportFn:     reportFn,
+	}
+}
+
+// SetCurrentCode sets the rule code attributed to subsequent Report calls.
+func (c *ASTContext) SetCurrentCode(code string) {
+	if c != nil {
+		c.currentCode = code
+	}
+}
+
+// Report emits a Finding tagged with the current rule code if unset.
+func (c *ASTContext) Report(f Finding) {
+	if c == nil || c.reportFn == nil {
+		return
+	}
+
+	if f.Code == "" {
+		f.Code = c.currentCode
+	}
+
+	c.reportFn(f)
+}
+
+// RuleOptions returns normalized [lint.rules.*] configuration for code.
+func (c *ASTContext) RuleOptions(code string) bqconfig.RuleOptions {
+	if c == nil || c.RuleOptsFn == nil {
+		return nil
+	}
+
+	return c.RuleOptsFn(code)
+}
+
+type scanTargetEntry struct {
+	scans  []sqlir.TableScanInfo
+	states map[uint32]*sqlir.ScanFilterState
+}
+
+// StmtContext provides statement-level AST and FlatResolved arenas to rules.
+type StmtContext struct {
+	FilePath           string
+	StmtSQL            string
+	FlatAST            *sqlir.FlatAST
+	Resolved           []*sqlir.FlatResolved
+	ScriptTempTables   map[string]struct{}
+	HasExprPlaceholder bool
+	UnresolvedRefs     []catalog.TableRef
+	PendingRefs        []catalog.TableRef
+	PrintOpts          *formatter.PrintOptions
+	RuleOptsFn         func(code string) bqconfig.RuleOptions
+	CurrentCode        string
+	ReportFn           func(Finding)
+	scanCache          map[*sqlir.FlatResolved]scanTargetEntry
+}
+
+// Report emits a Finding tagged with the current rule code if unset.
+func (c *StmtContext) Report(f Finding) {
+	if c == nil || c.ReportFn == nil {
+		return
+	}
+
+	if f.Code == "" {
+		f.Code = c.CurrentCode
+	}
+
+	c.ReportFn(f)
+}
+
+// RuleOptions returns normalized [lint.rules.*] configuration for code.
+func (c *StmtContext) RuleOptions(code string) bqconfig.RuleOptions {
+	if c == nil || c.RuleOptsFn == nil {
+		return nil
+	}
+
+	return c.RuleOptsFn(code)
+}
+
+// ScanTargets returns cached sqlir.AnalyzeScanTargets results for fr so
+// multiple rules (BQP001-BQP003) share a single evaluation per FlatResolved.
+func (c *StmtContext) ScanTargets(fr *sqlir.FlatResolved) ([]sqlir.TableScanInfo, map[uint32]*sqlir.ScanFilterState) {
+	if fr == nil {
+		return nil, nil
+	}
+
+	if c != nil && c.scanCache != nil {
+		if cached, ok := c.scanCache[fr]; ok {
+			return cached.scans, cached.states
+		}
+	}
+
+	scans, states := sqlir.AnalyzeScanTargets(fr)
+	if c != nil {
+		if c.scanCache == nil {
+			c.scanCache = make(map[*sqlir.FlatResolved]scanTargetEntry, len(c.Resolved))
+		}
+
+		c.scanCache[fr] = scanTargetEntry{scans: scans, states: states}
+	}
+
+	return scans, states
+}
+
+// ScriptStmt holds prepared IR for a single statement within ScriptContext.
+type ScriptStmt struct {
+	SQL        string
+	ShadowSpan syntax.ByteSpan
+	OrigSpan   syntax.ByteSpan
+	FlatAST    *sqlir.FlatAST
+	Resolved   []*sqlir.FlatResolved
+}
+
+// ScriptContext provides script-wide inputs across all statements in a document.
+type ScriptContext struct {
+	FilePath    string
+	Source      string
+	Statements  []ScriptStmt
+	PrintOpts   *formatter.PrintOptions
+	RuleOptsFn  func(code string) bqconfig.RuleOptions
+	CurrentCode string
+	ReportFn    func(Finding)
+}
+
+// Report emits a Finding tagged with the current rule code if unset.
+func (c *ScriptContext) Report(f Finding) {
+	if c == nil || c.ReportFn == nil {
+		return
+	}
+
+	if f.Code == "" {
+		f.Code = c.CurrentCode
+	}
+
+	c.ReportFn(f)
+}
+
+// RuleOptions returns normalized [lint.rules.*] configuration for code.
+func (c *ScriptContext) RuleOptions(code string) bqconfig.RuleOptions {
+	if c == nil || c.RuleOptsFn == nil {
+		return nil
+	}
+
+	return c.RuleOptsFn(code)
+}
+
+// BuiltinRules returns all implemented rule bindings in canonical registration order.
+func BuiltinRules() []RuleBinding {
+	out := make([]RuleBinding, 0, 34)
+	out = append(out, bqPerfRuleBindings()...)
+	out = append(out, bqCorrectnessRuleBindings()...)
+	out = append(out, bqMLRuleBindings()...)
+	out = append(out, bqGraphRuleBindings()...)
+	out = append(out, aliasingRuleBindings()...)
+	out = append(out, ambiguousRuleBindings()...)
+	out = append(out, conventionRuleBindings()...)
+	out = append(out, jinjaRuleBindings()...)
+	out = append(out, referencesRuleBindings()...)
+	out = append(out, structureRuleBindings()...)
+
+	return out
+}

@@ -1,0 +1,70 @@
+rule = "JJ01"
+
+[[cases]]
+description = "Missing or extra padding inside Jinja tags, expressions, and comments triggers JJ01"
+kind = "positive"
+filename = "model.sql.j2"
+expect_count = 4
+expect_severity = "warning"
+input = """
+{#bad#}
+{%if true%}
+SELECT user_id
+  FROM {{ref('users')}};
+{%endif%}
+"""
+
+[[cases]]
+description = "Single-space padded and multiline Jinja tags are exempt"
+kind = "negative"
+filename = "clean.sql.j2"
+input = """
+{# ok #}
+{% if true %}
+SELECT user_id
+  FROM {{ ref('users') }};
+{% endif %}
+SELECT {{
+  'a'
+}} AS val;
+"""
+
+[[cases]]
+description = "Jinja template expression without padding triggers JJ01"
+kind = "jinja"
+filename = "expr_pad.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ref('users')}};
+"""
+
+[[cases]]
+description = "Pipe syntax with unpadded Jinja expression triggers JJ01"
+kind = "pipe"
+filename = "pipe_pad.sql.j2"
+expect_count = 1
+input = """
+FROM {{ref('users')}}
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Safe fix normalizes Jinja delimiter padding and second Fix pass is a no-op"
+kind = "idempotence"
+filename = "fix_pad.sql.j2"
+fix_mode = "safe"
+expected_fixed = """
+{# ok #}
+{% if true %}
+SELECT user_id
+  FROM {{ ref('users') }};
+{% endif %}
+"""
+input = """
+{#ok#}
+{%if true%}
+SELECT user_id
+  FROM {{  ref('users')  }};
+{%endif%}
+"""

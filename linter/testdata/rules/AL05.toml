@@ -1,0 +1,97 @@
+rule = "AL05"
+
+[[cases]]
+description = "Unused table alias triggers AL05 warning with TagUnnecessary"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT 1 AS c
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Used alias, BQ row-STRUCT SELECT, TO_JSON(u), and u.* are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT u.user_id
+  FROM users AS u;
+
+SELECT u
+  FROM users AS u;
+
+SELECT TO_JSON(u) AS j
+  FROM users AS u;
+
+SELECT u.*
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Jinja template AST mode triggers AL05 on unused alias"
+kind = "jinja"
+filename = "unused_alias_ast.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+SELECT 1 AS c
+  FROM {{ ref('users') }} AS u;
+"""
+
+[[cases]]
+description = "Jinja block resolved mode triggers AL05 and suppresses row-STRUCT SELECT u"
+kind = "jinja"
+filename = "unused_alias_resolved.sql.j2"
+resolve = true
+expect_count = 1
+input = """
+{% if true %}
+SELECT 1 AS c
+  FROM users AS u;
+SELECT u2
+  FROM users AS u2;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax unused table alias and |> AS alias trigger AL05"
+kind = "pipe"
+expect_count = 2
+input = """
+FROM users AS u
+|> SELECT 1 AS c;
+
+FROM users
+|> AS s1
+|> SELECT 1 AS c;
+"""
+
+[[cases]]
+description = "Resolved Safe fix removes unused alias and second pass is a no-op"
+kind = "idempotence"
+resolve = true
+fix_mode = "safe"
+expected_fixed = """
+SELECT 1 AS c
+  FROM users;
+"""
+input = """
+SELECT 1 AS c
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Unresolved Unsafe fix removes unused alias with UnsafeFixes=true and second pass is a no-op"
+kind = "idempotence"
+resolve = false
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT 1 AS c
+  FROM users;
+"""
+input = """
+SELECT 1 AS c
+  FROM users AS u;
+"""

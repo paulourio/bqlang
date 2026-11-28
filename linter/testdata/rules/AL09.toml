@@ -1,0 +1,54 @@
+rule = "AL09"
+
+[[cases]]
+description = "Exact-case column self-alias triggers AL09 warning with TagUnnecessary"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT u.user_id AS user_id, country AS country
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Case-changing alias and inline WITH() expression bindings are exempt"
+kind = "negative"
+input = """
+SELECT user_id AS USER_ID, WITH(country AS country, country) AS c
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template self-alias column triggers AL09"
+kind = "jinja"
+filename = "self_alias.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+SELECT user_id AS user_id
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe syntax |> SELECT and |> EXTEND self-aliases trigger AL09"
+kind = "pipe"
+expect_count = 2
+input = """
+FROM users AS a
+|> EXTEND a.country AS country
+|> SELECT a.user_id AS user_id, country;
+"""
+
+[[cases]]
+description = "Safe fix strips redundant self-alias and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT u.user_id, country
+  FROM users AS u;
+"""
+input = """
+SELECT u.user_id AS user_id, country AS country
+  FROM users AS u;
+"""

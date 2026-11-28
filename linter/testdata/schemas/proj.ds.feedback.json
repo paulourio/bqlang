@@ -1,0 +1,21 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.feedback",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "feedback"
+  },
+  "type": "TABLE",
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "dt"
+  },
+  "schema": {
+    "fields": [
+      {"name": "id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "txt", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "dt", "type": "DATE", "mode": "REQUIRED"}
+    ]
+  }
+}

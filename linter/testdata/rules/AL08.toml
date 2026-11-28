@@ -1,0 +1,60 @@
+rule = "AL08"
+
+[[cases]]
+description = "Case-insensitive duplicate SELECT column aliases trigger AL08 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT 1 AS dup, 2 AS DUP;
+"""
+
+[[cases]]
+description = "Distinct column aliases and SELECT AS VALUE are exempt"
+kind = "negative"
+input = """
+SELECT 1 AS col_a, 2 AS col_b
+  FROM users;
+
+SELECT AS VALUE STRUCT(1 AS a, 2 AS b);
+"""
+
+[[cases]]
+description = "Jinja template duplicate column alias triggers AL08"
+kind = "jinja"
+filename = "dup_col.sql.j2"
+expect_count = 1
+input = """
+SELECT 1 AS dup, 2 AS DUP
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Jinja block resolved mode detects duplicate column alias"
+kind = "jinja"
+filename = "dup_col_resolved.sql.j2"
+resolve = true
+expect_count = 1
+input = """
+{% if true %}
+SELECT user_id AS dup, country AS DUP
+  FROM users;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax duplicate column aliases in |> SELECT trigger AL08"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT 1 AS dup, 2 AS DUP;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule AL08 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT 1 AS dup, 2 AS DUP;
+"""

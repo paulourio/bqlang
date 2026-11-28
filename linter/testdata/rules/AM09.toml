@@ -1,0 +1,81 @@
+rule = "AM09"
+
+[[cases]]
+description = "LIMIT with OFFSET without ORDER BY triggers AM09 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT user_id
+  FROM users
+ LIMIT 10 OFFSET 5;
+"""
+
+[[cases]]
+description = "LIMIT OFFSET with ORDER BY and plain LIMIT without OFFSET are exempt"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM users
+ ORDER BY user_id
+ LIMIT 10 OFFSET 5;
+
+SELECT user_id
+  FROM users
+ LIMIT 10;
+"""
+
+[[cases]]
+description = "Config require_order_by_without_offset flags plain LIMIT without ORDER BY"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint.rules.am09]
+require_order_by_without_offset = true
+"""
+input = """
+SELECT user_id
+  FROM users
+ LIMIT 10;
+"""
+
+[[cases]]
+description = "Jinja template LIMIT OFFSET without ORDER BY triggers AM09"
+kind = "jinja"
+filename = "limit_offset.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ LIMIT 10 OFFSET 5;
+"""
+
+[[cases]]
+description = "Pipe syntax |> LIMIT 10 OFFSET 5 without |> ORDER BY triggers AM09"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT user_id
+|> LIMIT 10 OFFSET 5;
+"""
+
+[[cases]]
+description = "Pipe syntax |> ORDER BY |> LIMIT 10 OFFSET 5 is exempt"
+kind = "negative"
+input = """
+FROM users
+|> SELECT user_id
+|> ORDER BY user_id
+|> LIMIT 10 OFFSET 5;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule AM09 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT user_id
+  FROM users
+ LIMIT 10 OFFSET 5;
+"""

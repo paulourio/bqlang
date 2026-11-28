@@ -1,0 +1,1337 @@
+package linter
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // Register pure-Go SQLite driver for lint_cache.db.
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
+)
+
+// LintCacheFilename is the SQLite WAL database filename for persistent lint caching.
+// It is strictly separate from catalog's cache.db.
+const LintCacheFilename = "lint_cache.db"
+
+const (
+	lintCacheDriver          = "sqlite"
+	lintCacheDirPerm         = 0o750
+	lintCacheFilePerm        = 0o600
+	lintCacheOpTimeout       = 5 * time.Second
+	maxLintCachePayloadBytes = 32 << 20
+	gzipMagicByte0           = 0x1f
+	gzipMagicByte1           = 0x8b
+	numStmtArenaShards       = 64
+	defaultMaxStmtsPerShard  = 4096
+	statTouchThrottleNs      = int64(time.Minute)
+	evictBatchSize           = 64
+)
+
+var (
+	errLintCacheClosed     = errors.New("linter: lint cache closed")
+	errLintCacheNotCreated = errors.New("linter: lint cache not created")
+)
+
+const lintCacheSchemaSQL = `
+CREATE TABLE IF NOT EXISTS lint_file_cache (
+	path_key       TEXT NOT NULL,
+	config_hash    BLOB NOT NULL,
+	mtime_ns       INTEGER NOT NULL,
+	file_size      INTEGER NOT NULL,
+	content_hash   BLOB NOT NULL,
+	schema_hash    BLOB NOT NULL,
+	table_refs     BLOB,
+	payload        BLOB NOT NULL,
+	updated_at     INTEGER NOT NULL,
+	last_access_ns INTEGER NOT NULL,
+	PRIMARY KEY (path_key, config_hash)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_lint_file_cache_lru
+	ON lint_file_cache (last_access_ns, path_key, config_hash);
+`
+
+const lintCacheProbeSQL = `
+SELECT path_key, config_hash, mtime_ns, file_size, content_hash,
+       schema_hash, table_refs, payload, updated_at, last_access_ns
+  FROM lint_file_cache
+ LIMIT 0`
+
+const lintCacheGetSQL = `
+SELECT mtime_ns, file_size, content_hash, schema_hash, table_refs, payload, last_access_ns
+  FROM lint_file_cache
+ WHERE path_key = ? AND config_hash = ?`
+
+const lintCacheUpsertSQL = `
+INSERT INTO lint_file_cache (
+	path_key, config_hash, mtime_ns, file_size, content_hash,
+	schema_hash, table_refs, payload, updated_at, last_access_ns
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(path_key, config_hash) DO UPDATE SET
+	mtime_ns       = excluded.mtime_ns,
+	file_size      = excluded.file_size,
+	content_hash   = excluded.content_hash,
+	schema_hash    = excluded.schema_hash,
+	table_refs     = excluded.table_refs,
+	payload        = excluded.payload,
+	updated_at     = excluded.updated_at,
+	last_access_ns = excluded.last_access_ns`
+
+const lintCacheTouchSQL = `
+UPDATE lint_file_cache
+   SET mtime_ns = ?, last_access_ns = ?
+ WHERE path_key = ? AND config_hash = ?`
+
+// CacheConfigInput captures all effective settings that can alter diagnostics for a file.
+type CacheConfigInput struct {
+	Version        string
+	Resolve        bool
+	DefaultProject string
+	DefaultDataset string
+	PrintOptions   *formatter.PrintOptions
+	UnsafeFixes    bool
+	FormatAfterFix bqconfig.FormatAfterFixMode
+	MaxFixIters    int
+	EnabledRules   RuleSet
+	FixableRules   RuleSet
+	Severities     [MaxRules]bqconfig.Severity
+	RuleOptions    map[string]bqconfig.RuleOptions
+}
+
+// ComputeConfigDigest computes a deterministic SHA-256 digest over CacheConfigInput.
+func ComputeConfigDigest(in CacheConfigInput) [32]byte {
+	h := sha256.New()
+	writeHashString(h, in.Version)
+	writeHashBool(h, in.Resolve)
+
+	if in.Resolve {
+		writeHashString(h, in.DefaultProject)
+		writeHashString(h, in.DefaultDataset)
+	}
+
+	writeHashJSON(h, in.PrintOptions)
+	writeHashBool(h, in.UnsafeFixes)
+	writeHashString(h, string(in.FormatAfterFix))
+	writeHashInt64(h, int64(in.MaxFixIters))
+
+	for _, word := range in.EnabledRules {
+		writeHashUint64(h, word)
+	}
+
+	for _, word := range in.FixableRules {
+		writeHashUint64(h, word)
+	}
+
+	for i := range MaxRules {
+		writeHashString(h, string(in.Severities[i]))
+	}
+
+	writeRuleOptionsHash(h, in.RuleOptions)
+
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+
+	return out
+}
+
+func writeRuleOptionsHash(h hash.Hash, opts map[string]bqconfig.RuleOptions) {
+	writeHashInt64(h, int64(len(opts)))
+	if len(opts) == 0 {
+		return
+	}
+
+	keys := make([]string, 0, len(opts))
+	for k := range opts {
+		keys = append(keys, k)
+	}
+
+	slices.Sort(keys)
+
+	for _, k := range keys {
+		writeHashString(h, k)
+		writeHashJSON(h, opts[k])
+	}
+}
+
+// CacheConfigDigest computes the per-file config digest and effective resolution flag
+// using the exact same precedence rules as Check.
+func (l *Linter) CacheConfigDigest(version string, opts CheckOptions) ([32]byte, bool, error) {
+	if l == nil {
+		return [32]byte{}, false, errors.New("linter: nil Linter")
+	}
+
+	eff, err := l.resolveEffectiveConfig(opts)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+
+	in := cacheConfigInputFromEffective(version, eff)
+
+	return ComputeConfigDigest(in), eff.resolve, nil
+}
+
+func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheConfigInput {
+	var (
+		defProj   string
+		defDS     string
+		printOpts *formatter.PrintOptions
+	)
+
+	if eff.resolve && eff.store != nil {
+		defProj = eff.store.DefaultProject()
+		defDS = eff.store.DefaultDataset()
+	}
+
+	if eff.loaded != nil {
+		printOpts = eff.loaded.PrintOptions
+	}
+
+	var (
+		unsafeFixes    bool
+		formatAfterFix bqconfig.FormatAfterFixMode
+		maxFixIters    int
+		ruleOpts       map[string]bqconfig.RuleOptions
+	)
+
+	if eff.lint != nil {
+		unsafeFixes = eff.lint.UnsafeFixes
+		formatAfterFix = eff.lint.FormatAfterFix
+		maxFixIters = eff.lint.MaxFixIterations
+		ruleOpts = eff.lint.Rules
+	}
+
+	return CacheConfigInput{
+		Version:        version,
+		Resolve:        eff.resolve,
+		DefaultProject: defProj,
+		DefaultDataset: defDS,
+		PrintOptions:   printOpts,
+		UnsafeFixes:    unsafeFixes,
+		FormatAfterFix: formatAfterFix,
+		MaxFixIters:    maxFixIters,
+		EnabledRules:   eff.enabledRules,
+		FixableRules:   eff.fixableRules,
+		Severities:     eff.severities,
+		RuleOptions:    ruleOpts,
+	}
+}
+
+// ComputeSchemaDigest computes a deterministic digest over sorted unique catalog refs.
+// When resolve is false or store is nil, it returns an empty non-nil slice ([]byte{}).
+func ComputeSchemaDigest(
+	ctx context.Context,
+	store *catalog.Store,
+	resolve bool,
+	refs []catalog.TableRef,
+	waitTimeout time.Duration,
+) []byte {
+	if !resolve || store == nil {
+		return []byte{}
+	}
+
+	sorted := sortUniqueTableRefs(refs)
+	h := sha256.New()
+	writeHashInt64(h, int64(len(sorted)))
+
+	for _, ref := range sorted {
+		writeHashString(h, ref.NormalizedKey())
+
+		meta, ok := lookupRefForSchemaDigest(ctx, store, ref, waitTimeout)
+		if !ok || meta == nil {
+			writeHashString(h, "missing")
+
+			continue
+		}
+
+		writeHashString(h, "present")
+		hashTableMeta(h, meta)
+	}
+
+	return h.Sum(nil)
+}
+
+func sortUniqueTableRefs(refs []catalog.TableRef) []catalog.TableRef {
+	if len(refs) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]catalog.TableRef, len(refs))
+	keys := make([]string, 0, len(refs))
+
+	for _, ref := range refs {
+		k := ref.NormalizedKey()
+		if k == "" {
+			continue
+		}
+
+		if _, exists := seen[k]; !exists {
+			seen[k] = ref
+			keys = append(keys, k)
+		}
+	}
+
+	slices.Sort(keys)
+
+	out := make([]catalog.TableRef, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, seen[k])
+	}
+
+	return out
+}
+
+func lookupRefForSchemaDigest(
+	ctx context.Context,
+	store *catalog.Store,
+	ref catalog.TableRef,
+	waitTimeout time.Duration,
+) (*catalog.TableMeta, bool) {
+	if prefix, isWild := strings.CutSuffix(ref.Table, "*"); isWild {
+		if meta, ok := store.MatchWildcardTable(ref.Project, ref.Dataset, prefix); ok {
+			return meta, true
+		}
+
+		if waitTimeout > 0 && ctx.Err() == nil {
+			return store.WaitForTable(ctx, ref, waitTimeout)
+		}
+
+		return nil, false
+	}
+
+	if meta, ok := store.GetTable(ref); ok {
+		return meta, true
+	}
+
+	if waitTimeout > 0 && ctx.Err() == nil {
+		return store.WaitForTable(ctx, ref, waitTimeout)
+	}
+
+	return nil, false
+}
+
+func hashTableMeta(h hash.Hash, meta *catalog.TableMeta) {
+	writeHashString(h, meta.Ref.NormalizedKey())
+	writeHashString(h, string(meta.Type))
+	writeHashBool(h, meta.EffectiveRequirePartitionFilter())
+	hashPartitionInfo(h, meta.EffectivePartitioning())
+	hashClustering(h, meta.Clustering)
+	hashColumns(h, meta.Schema)
+
+	if meta.View != nil {
+		writeHashBool(h, true)
+		writeHashString(h, meta.View.Query)
+		writeHashBool(h, meta.View.UseLegacySQL)
+	} else {
+		writeHashBool(h, false)
+	}
+
+	if meta.MaterializedView != nil {
+		writeHashBool(h, true)
+		writeHashString(h, meta.MaterializedView.Query)
+	} else {
+		writeHashBool(h, false)
+	}
+
+	if meta.ExternalDataConfig != nil {
+		writeHashBool(h, true)
+		writeHashString(h, meta.ExternalDataConfig.SourceFormat)
+	} else {
+		writeHashBool(h, false)
+	}
+}
+
+func hashPartitionInfo(h hash.Hash, p *catalog.PartitionInfo) {
+	if p == nil {
+		writeHashBool(h, false)
+
+		return
+	}
+
+	writeHashBool(h, true)
+	writeHashString(h, string(p.Kind))
+	writeHashString(h, p.Type)
+	writeHashString(h, p.Field)
+	writeHashBool(h, p.RequireFilter)
+
+	if p.Range != nil {
+		writeHashBool(h, true)
+		writeHashInt64(h, int64(p.Range.Start))
+		writeHashInt64(h, int64(p.Range.End))
+		writeHashInt64(h, int64(p.Range.Interval))
+	} else {
+		writeHashBool(h, false)
+	}
+}
+
+func hashClustering(h hash.Hash, c *catalog.ClusteringInfo) {
+	if c == nil {
+		writeHashInt64(h, 0)
+
+		return
+	}
+
+	writeHashInt64(h, int64(len(c.Fields)))
+	for _, f := range c.Fields {
+		writeHashString(h, f)
+	}
+}
+
+func hashColumns(h hash.Hash, cols []catalog.ColumnMeta) {
+	writeHashInt64(h, int64(len(cols)))
+	for i := range cols {
+		col := &cols[i]
+		writeHashString(h, col.Name)
+		writeHashString(h, col.Type)
+		writeHashString(h, string(col.EffectiveMode()))
+		writeHashInt64(h, int64(col.MaxLength))
+		writeHashInt64(h, int64(col.Precision))
+		writeHashInt64(h, int64(col.Scale))
+		writeHashInt64(h, int64(col.TimestampPrecision))
+
+		if col.RangeElementType != nil {
+			writeHashString(h, col.RangeElementType.Type)
+		} else {
+			writeHashString(h, "")
+		}
+
+		hashColumns(h, col.Fields)
+	}
+}
+
+// CacheLookupResult describes the result of a LintCache stat or content lookup.
+type CacheLookupResult struct {
+	Hit         bool
+	Diagnostics []Diagnostic
+	NeedsTouch  bool
+}
+
+type lintCacheKey struct {
+	pathKey    string
+	configHash [32]byte
+}
+
+type pendingCacheWrite struct {
+	key         lintCacheKey
+	mtimeNs     int64
+	fileSize    int64
+	contentHash [32]byte
+	schemaHash  []byte
+	tableRefs   []byte
+	payload     []byte
+	updatedAtNs int64
+}
+
+type pendingCacheTouch struct {
+	key          lintCacheKey
+	mtimeNs      int64
+	lastAccessNs int64
+	updateMtime  bool
+}
+
+type lintCacheRow struct {
+	mtimeNs      int64
+	fileSize     int64
+	contentHash  []byte
+	schemaHash   []byte
+	tableRefs    []byte
+	payload      []byte
+	lastAccessNs int64
+}
+
+// LintCache persists per-file lint diagnostics inside <cacheDir>/lint_cache.db
+// using SQLite WAL mode and batched single-transaction writes on Flush/Close.
+type LintCache struct {
+	dir      string
+	maxBytes int64
+
+	mu      sync.Mutex
+	db      *sql.DB
+	closed  bool
+	pending map[lintCacheKey]*pendingCacheWrite
+	touches map[lintCacheKey]pendingCacheTouch
+}
+
+// OpenLintCache initializes a lazy LintCache backed by <cacheDir>/lint_cache.db.
+// It never opens or creates lint_cache.db on disk until an entry is queried against
+// an existing DB or flushed via Put/Flush.
+func OpenLintCache(cacheDir string, maxMB int) (*LintCache, error) {
+	cleaned := strings.TrimSpace(cacheDir)
+	if cleaned == "" {
+		return nil, errors.New("linter: empty cache directory")
+	}
+
+	var maxBytes int64
+	if maxMB > 0 {
+		maxBytes = int64(maxMB) << 20
+	}
+
+	return &LintCache{
+		dir:      filepath.Clean(cleaned),
+		maxBytes: maxBytes,
+		pending:  make(map[lintCacheKey]*pendingCacheWrite),
+		touches:  make(map[lintCacheKey]pendingCacheTouch),
+	}, nil
+}
+
+// CleanLintCache removes lint_cache.db and its SQLite sidecar files (-wal, -shm, -journal)
+// inside cacheDir while leaving catalog's cache.db untouched. Absent files return nil.
+func CleanLintCache(cacheDir string) error {
+	cleaned := strings.TrimSpace(cacheDir)
+	if cleaned == "" {
+		return nil
+	}
+
+	base := filepath.Join(filepath.Clean(cleaned), LintCacheFilename)
+	for _, path := range []string{base, base + "-wal", base + "-shm", base + "-journal"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", path, err)
+		}
+	}
+
+	return nil
+}
+
+// DBPath returns the full filesystem path to lint_cache.db.
+func (c *LintCache) DBPath() string {
+	return filepath.Join(c.dir, LintCacheFilename)
+}
+
+// GetByStat checks lint_cache.db using file stat metadata (mtime_ns, file_size)
+// without reading file contents.
+func (c *LintCache) GetByStat(
+	ctx context.Context,
+	absPath string,
+	configHash [32]byte,
+	mtimeNs, fileSize int64,
+	resolve bool,
+	store *catalog.Store,
+	waitTimeout time.Duration,
+) CacheLookupResult {
+	row, ok := c.lookupRow(ctx, absPath, configHash)
+	if !ok {
+		return CacheLookupResult{}
+	}
+
+	if row.mtimeNs != mtimeNs || row.fileSize != fileSize {
+		return CacheLookupResult{}
+	}
+
+	diags, valid := c.validateAndDecodeRow(ctx, row, resolve, store, waitTimeout)
+	if !valid {
+		return CacheLookupResult{}
+	}
+
+	nowNs := time.Now().UnixNano()
+	if nowNs-row.lastAccessNs > statTouchThrottleNs {
+		c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, row.mtimeNs, nowNs, false)
+	}
+
+	return CacheLookupResult{
+		Hit:         true,
+		Diagnostics: diags,
+	}
+}
+
+// GetByContent checks lint_cache.db using SHA-256 over srcBytes as a fallback
+// when mtime changed without modifying content.
+func (c *LintCache) GetByContent(
+	ctx context.Context,
+	absPath string,
+	configHash [32]byte,
+	mtimeNs, fileSize int64,
+	srcBytes []byte,
+	resolve bool,
+	store *catalog.Store,
+	waitTimeout time.Duration,
+) CacheLookupResult {
+	row, ok := c.lookupRow(ctx, absPath, configHash)
+	if !ok {
+		return CacheLookupResult{}
+	}
+
+	sum := sha256.Sum256(srcBytes)
+	if row.fileSize != fileSize || !bytes.Equal(sum[:], row.contentHash) {
+		return CacheLookupResult{}
+	}
+
+	diags, valid := c.validateAndDecodeRow(ctx, row, resolve, store, waitTimeout)
+	if !valid {
+		return CacheLookupResult{}
+	}
+
+	c.queueTouch(lintCacheKey{pathKey: absPath, configHash: configHash}, mtimeNs, time.Now().UnixNano(), true)
+
+	return CacheLookupResult{
+		Hit:         true,
+		Diagnostics: diags,
+		NeedsTouch:  true,
+	}
+}
+
+// Put compresses diagnostics in the caller goroutine and buffers a cache upsert for Flush.
+func (c *LintCache) Put(
+	absPath string,
+	configHash [32]byte,
+	mtimeNs, fileSize int64,
+	contentHash [32]byte,
+	schemaHash []byte,
+	tableRefs []catalog.TableRef,
+	diags []Diagnostic,
+) error {
+	if c == nil {
+		return nil
+	}
+
+	if diags == nil {
+		diags = []Diagnostic{}
+	}
+
+	rawDiags, err := json.Marshal(diags)
+	if err != nil {
+		return fmt.Errorf("marshal lint cache diagnostics: %w", err)
+	}
+
+	compressed, err := compressCachePayload(rawDiags)
+	if err != nil {
+		return err
+	}
+
+	var encodedRefs []byte
+	if len(tableRefs) > 0 {
+		encodedRefs, err = json.Marshal(sortUniqueTableRefs(tableRefs))
+		if err != nil {
+			return fmt.Errorf("marshal lint cache table refs: %w", err)
+		}
+	}
+
+	sh := bytes.Clone(schemaHash)
+	if sh == nil {
+		sh = []byte{}
+	}
+
+	key := lintCacheKey{pathKey: absPath, configHash: configHash}
+	entry := &pendingCacheWrite{
+		key:         key,
+		mtimeNs:     mtimeNs,
+		fileSize:    fileSize,
+		contentHash: contentHash,
+		schemaHash:  sh,
+		tableRefs:   encodedRefs,
+		payload:     compressed,
+		updatedAtNs: time.Now().UnixNano(),
+	}
+
+	c.mu.Lock()
+	if !c.closed {
+		c.pending[key] = entry
+		delete(c.touches, key)
+	}
+	c.mu.Unlock()
+
+	return nil
+}
+
+// Flush writes all buffered upserts and touches in a single BEGIN IMMEDIATE WAL transaction.
+func (c *LintCache) Flush(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed || (len(c.pending) == 0 && len(c.touches) == 0) {
+		return nil
+	}
+
+	pending := c.pending
+	touches := c.touches
+	c.pending = make(map[lintCacheKey]*pendingCacheWrite)
+	c.touches = make(map[lintCacheKey]pendingCacheTouch)
+
+	create := len(pending) > 0
+	if err := c.flushLocked(ctx, pending, touches, create); err != nil {
+		if isCorruptLintCacheErr(err) {
+			c.resetDBLocked()
+			removeLintCacheFiles(c.DBPath())
+
+			if create {
+				return c.flushLocked(ctx, pending, touches, true)
+			}
+
+			return nil
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// Close flushes pending writes and closes the underlying SQLite connection.
+func (c *LintCache) Close() error {
+	if c == nil {
+		return nil
+	}
+
+	flushErr := c.Flush(context.Background())
+
+	c.mu.Lock()
+	c.closed = true
+	closeErr := c.closeDBLocked()
+	c.mu.Unlock()
+
+	return errors.Join(flushErr, closeErr)
+}
+
+func (c *LintCache) lookupRow(ctx context.Context, absPath string, configHash [32]byte) (lintCacheRow, bool) {
+	if c == nil || absPath == "" {
+		return lintCacheRow{}, false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return lintCacheRow{}, false
+	}
+
+	if err := c.ensureDBLocked(false); err != nil {
+		return lintCacheRow{}, false
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, lintCacheOpTimeout)
+	defer cancel()
+
+	var row lintCacheRow
+	err := c.db.QueryRowContext(qCtx, lintCacheGetSQL, absPath, configHash[:]).Scan(
+		&row.mtimeNs,
+		&row.fileSize,
+		&row.contentHash,
+		&row.schemaHash,
+		&row.tableRefs,
+		&row.payload,
+		&row.lastAccessNs,
+	)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && isCorruptLintCacheErr(err) {
+			c.resetDBLocked()
+			removeLintCacheFiles(c.DBPath())
+		}
+
+		return lintCacheRow{}, false
+	}
+
+	return row, true
+}
+
+func (c *LintCache) validateAndDecodeRow(
+	ctx context.Context,
+	row lintCacheRow,
+	resolve bool,
+	store *catalog.Store,
+	waitTimeout time.Duration,
+) ([]Diagnostic, bool) {
+	if !resolve {
+		if len(row.schemaHash) != 0 {
+			return nil, false
+		}
+	} else {
+		var refs []catalog.TableRef
+		if len(row.tableRefs) > 0 {
+			if err := json.Unmarshal(row.tableRefs, &refs); err != nil {
+				return nil, false
+			}
+		}
+
+		curSchema := ComputeSchemaDigest(ctx, store, true, refs, waitTimeout)
+		if !bytes.Equal(curSchema, row.schemaHash) {
+			return nil, false
+		}
+	}
+
+	raw, err := decompressCachePayload(row.payload)
+	if err != nil {
+		return nil, false
+	}
+
+	var diags []Diagnostic
+	if err := json.Unmarshal(raw, &diags); err != nil {
+		return nil, false
+	}
+
+	return diags, true
+}
+
+func (c *LintCache) queueTouch(key lintCacheKey, mtimeNs, lastAccessNs int64, updateMtime bool) {
+	c.mu.Lock()
+	if !c.closed {
+		if _, hasPending := c.pending[key]; !hasPending {
+			prev, exists := c.touches[key]
+			if !exists || updateMtime || !prev.updateMtime {
+				if exists && prev.updateMtime && !updateMtime {
+					mtimeNs = prev.mtimeNs
+					updateMtime = true
+				}
+
+				c.touches[key] = pendingCacheTouch{
+					key:          key,
+					mtimeNs:      mtimeNs,
+					lastAccessNs: lastAccessNs,
+					updateMtime:  updateMtime,
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *LintCache) flushLocked(
+	ctx context.Context,
+	pending map[lintCacheKey]*pendingCacheWrite,
+	touches map[lintCacheKey]pendingCacheTouch,
+	create bool,
+) error {
+	if err := c.ensureDBLocked(create); err != nil {
+		if errors.Is(err, errLintCacheNotCreated) {
+			return nil
+		}
+
+		return err
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, lintCacheOpTimeout)
+	defer cancel()
+
+	if _, err := c.db.ExecContext(opCtx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin lint cache flush: %w", err)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = c.db.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	if err := c.execPendingUpsertsLocked(opCtx, pending); err != nil {
+		return err
+	}
+
+	if err := c.execPendingTouchesLocked(opCtx, touches); err != nil {
+		return err
+	}
+
+	evicted := false
+	if c.maxBytes > 0 && len(pending) > 0 {
+		var err error
+		evicted, err = c.enforceSizeLimitLocked(opCtx)
+		if err != nil {
+			return err
+		}
+	}
+
+	if _, err := c.db.ExecContext(opCtx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit lint cache flush: %w", err)
+	}
+
+	committed = true
+
+	if evicted {
+		_, _ = c.db.ExecContext(opCtx, "PRAGMA incremental_vacuum")
+		_, _ = c.db.ExecContext(opCtx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
+
+	return nil
+}
+
+func (c *LintCache) execPendingUpsertsLocked(ctx context.Context, pending map[lintCacheKey]*pendingCacheWrite) error {
+	if len(pending) == 0 {
+		return nil
+	}
+
+	stmt, err := c.db.PrepareContext(ctx, lintCacheUpsertSQL)
+	if err != nil {
+		return fmt.Errorf("prepare lint cache upsert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, item := range pending {
+		_, err := stmt.ExecContext(
+			ctx,
+			item.key.pathKey,
+			item.key.configHash[:],
+			item.mtimeNs,
+			item.fileSize,
+			item.contentHash[:],
+			item.schemaHash,
+			item.tableRefs,
+			item.payload,
+			item.updatedAtNs,
+			item.updatedAtNs,
+		)
+		if err != nil {
+			return fmt.Errorf("upsert lint cache entry: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (c *LintCache) execPendingTouchesLocked(ctx context.Context, touches map[lintCacheKey]pendingCacheTouch) error {
+	if len(touches) == 0 {
+		return nil
+	}
+
+	stmt, err := c.db.PrepareContext(ctx, lintCacheTouchSQL)
+	if err != nil {
+		return fmt.Errorf("prepare lint cache touch: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, item := range touches {
+		if _, err := stmt.ExecContext(ctx, item.mtimeNs, item.lastAccessNs, item.key.pathKey, item.key.configHash[:]); err != nil {
+			return fmt.Errorf("touch lint cache entry: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (c *LintCache) enforceSizeLimitLocked(ctx context.Context) (bool, error) {
+	dbBytes, err := querySQLiteDBBytes(ctx, c.db)
+	if err != nil || dbBytes <= c.maxBytes {
+		return false, err
+	}
+
+	targetFreed := dbBytes - (c.maxBytes * 85 / 100)
+	var freed int64
+	evicted := false
+
+	for freed < targetFreed {
+		batch, err := selectOldestLintCacheEntries(ctx, c.db, evictBatchSize)
+		if err != nil {
+			return evicted, err
+		}
+
+		if len(batch) == 0 {
+			break
+		}
+
+		for _, victim := range batch {
+			if _, err := c.db.ExecContext(
+				ctx,
+				"DELETE FROM lint_file_cache WHERE path_key = ? AND config_hash = ?",
+				victim.pathKey,
+				victim.configHash,
+			); err != nil {
+				return evicted, fmt.Errorf("evict lint cache entry: %w", err)
+			}
+
+			freed += victim.payloadLen + 128
+			evicted = true
+		}
+	}
+
+	return evicted, nil
+}
+
+type lruVictim struct {
+	pathKey    string
+	configHash []byte
+	payloadLen int64
+}
+
+func querySQLiteDBBytes(ctx context.Context, db *sql.DB) (int64, error) {
+	var pageCount, pageSize int64
+	if err := db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+		return 0, fmt.Errorf("query page_count: %w", err)
+	}
+
+	if err := db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return 0, fmt.Errorf("query page_size: %w", err)
+	}
+
+	return pageCount * pageSize, nil
+}
+
+func selectOldestLintCacheEntries(ctx context.Context, db *sql.DB, limit int) ([]lruVictim, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT path_key, config_hash, length(payload)
+		   FROM lint_file_cache
+		  ORDER BY last_access_ns ASC, path_key ASC
+		  LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("select oldest lint cache entries: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []lruVictim
+	for rows.Next() {
+		var v lruVictim
+		if scanErr := rows.Scan(&v.pathKey, &v.configHash, &v.payloadLen); scanErr != nil {
+			return nil, fmt.Errorf("scan oldest lint cache entry: %w", scanErr)
+		}
+
+		out = append(out, v)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate oldest lint cache entries: %w", err)
+	}
+
+	return out, nil
+}
+
+func (c *LintCache) ensureDBLocked(create bool) error {
+	if c.closed {
+		return errLintCacheClosed
+	}
+
+	if c.db != nil {
+		return nil
+	}
+
+	dbPath := c.DBPath()
+	if !create {
+		if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+			return errLintCacheNotCreated
+		}
+	}
+
+	db, err := c.openAndInitSQLite(dbPath, create)
+	if err == nil {
+		c.db = db
+
+		return nil
+	}
+
+	if !isCorruptLintCacheErr(err) {
+		return err
+	}
+
+	removeLintCacheFiles(dbPath)
+	if !create {
+		return errLintCacheNotCreated
+	}
+
+	db, retryErr := c.openAndInitSQLite(dbPath, true)
+	if retryErr != nil {
+		return retryErr
+	}
+
+	c.db = db
+
+	return nil
+}
+
+func (c *LintCache) openAndInitSQLite(dbPath string, create bool) (*sql.DB, error) {
+	if create {
+		if mkErr := os.MkdirAll(c.dir, lintCacheDirPerm); mkErr != nil {
+			return nil, fmt.Errorf("create lint cache dir: %w", mkErr)
+		}
+	}
+
+	createdEmpty := false
+	if info, statErr := os.Stat(dbPath); statErr == nil && info.Size() == 0 {
+		createdEmpty = true
+	}
+
+	if create {
+		if f, openErr := os.OpenFile(filepath.Clean(dbPath), os.O_CREATE|os.O_EXCL|os.O_WRONLY, lintCacheFilePerm); openErr == nil {
+			createdEmpty = true
+			_ = f.Close()
+		}
+	}
+
+	db, err := sql.Open(lintCacheDriver, lintCacheDSN(dbPath))
+	if err != nil {
+		return nil, fmt.Errorf("open lint cache sqlite: %w", err)
+	}
+
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), lintCacheOpTimeout)
+	defer cancel()
+
+	if createdEmpty {
+		if _, err = db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
+			_ = db.Close()
+
+			return nil, fmt.Errorf("enable auto_vacuum on lint cache: %w", err)
+		}
+	}
+
+	if _, err = db.ExecContext(ctx, lintCacheSchemaSQL); err != nil {
+		_ = db.Close()
+
+		return nil, fmt.Errorf("init lint cache schema: %w", err)
+	}
+
+	if _, err = db.ExecContext(ctx, lintCacheProbeSQL); err != nil {
+		_ = db.Close()
+
+		return nil, fmt.Errorf("probe lint cache schema: %w", err)
+	}
+
+	return db, nil
+}
+
+func (c *LintCache) resetDBLocked() {
+	_ = c.closeDBLocked()
+}
+
+func (c *LintCache) closeDBLocked() error {
+	if c.db != nil {
+		err := c.db.Close()
+		c.db = nil
+
+		return err
+	}
+
+	return nil
+}
+
+func lintCacheDSN(dbPath string) string {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		absPath = filepath.Clean(dbPath)
+	}
+
+	slashPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+
+	escaped := (&url.URL{Path: slashPath}).EscapedPath()
+
+	return "file://" + escaped +
+		"?_busy_timeout=5000" +
+		"&_journal_mode=WAL" +
+		"&_synchronous=NORMAL" +
+		"&_foreign_keys=OFF" +
+		"&_defensive=1" +
+		"&_pragma=temp_store(MEMORY)"
+}
+
+func compressCachePayload(raw []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, fmt.Errorf("create gzip writer: %w", err)
+	}
+
+	if _, err := gw.Write(raw); err != nil {
+		_ = gw.Close()
+
+		return nil, fmt.Errorf("write gzip payload: %w", err)
+	}
+
+	if err := gw.Close(); err != nil {
+		return nil, fmt.Errorf("close gzip payload: %w", err)
+	}
+
+	return buf.Bytes(), nil
+}
+
+func decompressCachePayload(blob []byte) ([]byte, error) {
+	if len(blob) >= 2 && blob[0] == gzipMagicByte0 && blob[1] == gzipMagicByte1 {
+		gr, err := gzip.NewReader(bytes.NewReader(blob))
+		if err != nil {
+			return nil, fmt.Errorf("open gzip payload: %w", err)
+		}
+		defer func() { _ = gr.Close() }()
+
+		out, err := io.ReadAll(io.LimitReader(gr, maxLintCachePayloadBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read gzip payload: %w", err)
+		}
+
+		if len(out) > maxLintCachePayloadBytes {
+			return nil, fmt.Errorf("gzip payload exceeds %d bytes", maxLintCachePayloadBytes)
+		}
+
+		return out, nil
+	}
+
+	return blob, nil
+}
+
+func isCorruptLintCacheErr(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "not a database") ||
+		strings.Contains(msg, "malformed") ||
+		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "unsupported file format") ||
+		strings.Contains(msg, "no such column") ||
+		strings.Contains(msg, "no such table")
+}
+
+func removeLintCacheFiles(dbPath string) {
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	_ = os.Remove(dbPath + "-journal")
+}
+
+// StmtArenaEntry holds the cached immutable FlatAST or parse error for a single statement.
+type StmtArenaEntry struct {
+	FlatAST      *sqlir.FlatAST
+	ParseErr     error
+	ParseErrLine int
+	ParseErrCol  int
+	ParseErrMsg  string
+}
+
+type stmtArenaShard struct {
+	mu      sync.RWMutex
+	entries map[[32]byte]StmtArenaEntry
+}
+
+// StmtArenaCache deduplicates parsed FlatAST arenas and parse errors across files
+// in a single run using 64 lock-sharded maps keyed by statement SHA-256.
+type StmtArenaCache struct {
+	shards      [numStmtArenaShards]stmtArenaShard
+	maxPerShard int
+}
+
+// NewStmtArenaCache creates a 64-shard statement arena deduplication cache.
+// When maxPerShard <= 0, each shard defaults to 4096 entries.
+func NewStmtArenaCache(maxPerShard ...int) *StmtArenaCache {
+	limit := defaultMaxStmtsPerShard
+	if len(maxPerShard) > 0 && maxPerShard[0] > 0 {
+		limit = maxPerShard[0]
+	}
+
+	c := &StmtArenaCache{maxPerShard: limit}
+	for i := range c.shards {
+		c.shards[i].entries = make(map[[32]byte]StmtArenaEntry)
+	}
+
+	return c
+}
+
+// StmtCacheKey computes the SHA-256 lookup key for stmtSQL under parser option key optsKey.
+func StmtCacheKey(stmtSQL, optsKey string) [32]byte {
+	if optsKey == "" {
+		optsKey = "default"
+	}
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(optsKey))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(stmtSQL))
+
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+
+	return out
+}
+
+// Get returns a cached statement entry if present.
+func (c *StmtArenaCache) Get(key [32]byte) (StmtArenaEntry, bool) {
+	if c == nil {
+		return StmtArenaEntry{}, false
+	}
+
+	shard := &c.shards[key[0]&(numStmtArenaShards-1)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[key]
+	shard.mu.RUnlock()
+
+	return entry, ok
+}
+
+// Put stores a parsed FlatAST or parse error entry in the shard for key.
+func (c *StmtArenaCache) Put(key [32]byte, entry StmtArenaEntry) {
+	if c == nil {
+		return
+	}
+
+	shard := &c.shards[key[0]&(numStmtArenaShards-1)]
+	shard.mu.Lock()
+
+	if _, exists := shard.entries[key]; !exists && c.maxPerShard > 0 && len(shard.entries) >= c.maxPerShard {
+		for k := range shard.entries {
+			delete(shard.entries, k)
+
+			break
+		}
+	}
+
+	shard.entries[key] = entry
+	shard.mu.Unlock()
+}
+
+func writeHashString(h hash.Hash, s string) {
+	writeHashInt64(h, int64(len(s)))
+	_, _ = h.Write([]byte(s))
+}
+
+func writeHashBool(h hash.Hash, v bool) {
+	if v {
+		_, _ = h.Write([]byte{1})
+
+		return
+	}
+
+	_, _ = h.Write([]byte{0})
+}
+
+func writeHashInt64(h hash.Hash, v int64) {
+	var buf [8]byte
+	_, _ = binary.Encode(buf[:], binary.LittleEndian, v)
+	_, _ = h.Write(buf[:])
+}
+
+func writeHashUint64(h hash.Hash, v uint64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v)
+	_, _ = h.Write(buf[:])
+}
+
+func writeHashJSON(h hash.Hash, v any) {
+	if v == nil {
+		writeHashString(h, "nil")
+
+		return
+	}
+
+	b, err := json.Marshal(v)
+	if err != nil {
+		writeHashString(h, "marshal_err")
+
+		return
+	}
+
+	writeHashInt64(h, int64(len(b)))
+	_, _ = h.Write(b)
+}

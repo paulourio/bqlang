@@ -1,0 +1,68 @@
+rule = "AM08"
+
+[[cases]]
+description = "Comma cross join and conditionless JOIN trigger AM08 warning"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+input = """
+SELECT a.user_id, b.item_id
+  FROM users AS a, items AS b;
+
+SELECT a.user_id, b.item_id
+  FROM users AS a
+       JOIN
+       items AS b;
+"""
+
+[[cases]]
+description = "Explicit CROSS JOIN, JOIN ON, NATURAL JOIN, and comma UNNEST are exempt"
+kind = "negative"
+input = """
+SELECT a.user_id, b.item_id
+  FROM users AS a
+       CROSS JOIN
+       items AS b;
+
+SELECT a.user_id, b.item_id
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+
+SELECT u.user_id, el
+  FROM users AS u, UNNEST(u.tags) AS el;
+"""
+
+[[cases]]
+description = "Jinja template comma join triggers AM08"
+kind = "jinja"
+filename = "comma_join.sql.j2"
+expect_count = 1
+input = """
+SELECT a.user_id, b.item_id
+  FROM {{ ref('users') }} AS a, {{ ref('items') }} AS b;
+"""
+
+[[cases]]
+description = "Pipe syntax conditionless |> JOIN triggers AM08"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users AS a
+|> JOIN items AS b
+|> SELECT a.user_id, b.item_id;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites comma join to CROSS JOIN and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT a.user_id, b.item_id
+  FROM users AS a CROSS JOIN items AS b;
+"""
+input = """
+SELECT a.user_id, b.item_id
+  FROM users AS a, items AS b;
+"""

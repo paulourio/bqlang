@@ -1,0 +1,64 @@
+rule = "BQG003"
+
+[[cases]]
+description = "Returning raw graph element variable in GRAPH_TABLE triggers BQG003 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT n
+  FROM GRAPH_TABLE (
+    g MATCH (n:Account)
+    RETURN n
+  );
+"""
+
+[[cases]]
+description = "Returning scalar property or ELEMENT_ID of graph variable is exempt"
+kind = "negative"
+input = """
+SELECT account_id
+  FROM GRAPH_TABLE (
+    g MATCH (n:Account)
+    RETURN n.id AS account_id
+  );
+"""
+
+[[cases]]
+description = "Jinja template GRAPH_TABLE raw element return triggers BQG003"
+kind = "jinja"
+filename = "gql_return.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT n
+  FROM GRAPH_TABLE (
+    {{ ref('g') }} MATCH (n:Account)
+    RETURN n
+  );
+"""
+
+[[cases]]
+description = "Pipe syntax over GRAPH_TABLE raw element return triggers BQG003"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM GRAPH_TABLE (
+  g MATCH (n:Account)
+  RETURN n
+)
+|> SELECT n;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQG003 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT n
+  FROM GRAPH_TABLE (
+    g MATCH (n:Account)
+    RETURN n
+  );
+"""

@@ -1,0 +1,63 @@
+rule = "AM06"
+
+[[cases]]
+description = "Mixing ordinal and named column references in GROUP BY triggers AM06"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1, country;
+"""
+
+[[cases]]
+description = "Consistent ordinals, consistent names, and GROUP BY ALL are exempt"
+kind = "negative"
+input = """
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1, 2;
+
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM users
+ GROUP BY user_id, country;
+
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM users
+ GROUP BY ALL;
+"""
+
+[[cases]]
+description = "Jinja template mixed GROUP BY ordinals and names triggers AM06"
+kind = "jinja"
+filename = "group_mix.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM {{ ref('users') }}
+ GROUP BY 1, country;
+"""
+
+[[cases]]
+description = "Pipe syntax |> AGGREGATE GROUP BY and |> ORDER BY mixed refs trigger AM06"
+kind = "pipe"
+expect_count = 2
+input = """
+FROM users
+|> AGGREGATE COUNT(*) AS cnt GROUP BY 1, country;
+
+FROM users
+|> SELECT user_id, country
+|> ORDER BY 1, country;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule AM06 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT user_id, country, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1, country;
+"""

@@ -1,0 +1,80 @@
+rule = "BQC001"
+
+[[cases]]
+description = "NOT IN nullable subquery triggers BQC001 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id NOT IN (SELECT i.user_id FROM items AS i);
+"""
+
+[[cases]]
+description = "NOT IN nullable subquery with resolve=true on NULLABLE column fires BQC001"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id NOT IN (SELECT i.user_id FROM items AS i);
+"""
+
+[[cases]]
+description = "IS NOT NULL, COALESCE, and resolved ModeRequired column suppress BQC001"
+kind = "negative"
+resolve = true
+input = """
+SELECT i.item_id
+  FROM items AS i
+ WHERE i.user_id NOT IN (SELECT u.user_id FROM users AS u)
+   AND i.item_id NOT IN (SELECT u2.user_id FROM users AS u2 WHERE u2.user_id IS NOT NULL)
+   AND i.item_id NOT IN (SELECT COALESCE(i2.user_id, 0) FROM items AS i2);
+"""
+
+[[cases]]
+description = "Jinja template AST mode triggers BQC001"
+kind = "jinja"
+filename = "not_in_ast.sql.j2"
+expect_count = 1
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u
+ WHERE u.user_id NOT IN (SELECT i.user_id FROM {{ ref('items') }} AS i);
+"""
+
+[[cases]]
+description = "Jinja block resolved mode suppresses BQC001 on ModeRequired column"
+kind = "jinja"
+filename = "not_in_req.sql.j2"
+resolve = true
+expect_count = 0
+input = """
+{% if true %}
+SELECT i.item_id
+  FROM items AS i
+ WHERE i.user_id NOT IN (SELECT u.user_id FROM users AS u);
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax NOT IN nullable subquery triggers BQC001"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users AS u
+|> WHERE u.user_id NOT IN (SELECT i.user_id FROM items AS i)
+|> SELECT u.user_id;
+"""
+
+[[cases]]
+description = "Unsafe NOT EXISTS fix rewrites eligible BQC001 and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id NOT IN (SELECT i.user_id FROM items AS i);
+"""

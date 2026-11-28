@@ -1,0 +1,30 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.orders",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "orders"
+  },
+  "type": "TABLE",
+  "requirePartitionFilter": true,
+  "timePartitioning": {
+    "type": "DAY",
+    "field": "order_dt",
+    "requirePartitionFilter": true
+  },
+  "clustering": {
+    "fields": ["customer_id", "order_status"]
+  },
+  "schema": {
+    "fields": [
+      {"name": "order_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "user_id", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "customer_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "order_dt", "type": "DATE", "mode": "REQUIRED"},
+      {"name": "order_ts", "type": "TIMESTAMP", "mode": "NULLABLE"},
+      {"name": "order_status", "type": "STRING", "mode": "NULLABLE"},
+      {"name": "amount", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

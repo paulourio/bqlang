@@ -1,0 +1,59 @@
+rule = "BQP021"
+
+[[cases]]
+description = "Wildcard table scan without _TABLE_SUFFIX filter triggers BQP021"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`;
+"""
+
+[[cases]]
+description = "Wildcard table scan with _TABLE_SUFFIX filter in WHERE is exempt"
+kind = "negative"
+input = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`
+ WHERE _TABLE_SUFFIX BETWEEN '20260301' AND '20260307';
+"""
+
+[[cases]]
+description = "Jinja template wildcard table without _TABLE_SUFFIX triggers BQP021"
+kind = "jinja"
+filename = "wildcard.sql.j2"
+expect_count = 1
+input = """
+{% if true %}
+SELECT user_id
+  FROM `my-proj.analytics.events_*`;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax unbounded wildcard table triggers BQP021"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM `my-proj.analytics.events_*`
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Pipe syntax wildcard table filtered on _TABLE_SUFFIX is exempt"
+kind = "negative"
+input = """
+FROM `my-proj.analytics.events_*`
+|> WHERE _TABLE_SUFFIX = '20260301'
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP021 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`;
+"""

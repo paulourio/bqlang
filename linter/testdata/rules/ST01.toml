@@ -1,0 +1,55 @@
+rule = "ST01"
+
+[[cases]]
+description = "Redundant ELSE NULL in scalar CASE triggers ST01 with TagUnnecessary"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT CASE WHEN user_id > 0 THEN 1 ELSE NULL END AS flag
+  FROM users;
+"""
+
+[[cases]]
+description = "CASE without ELSE NULL and CASE with non-NULL ELSE are exempt"
+kind = "negative"
+input = """
+SELECT CASE WHEN user_id > 0 THEN 1 END AS f1,
+       CASE WHEN user_id > 0 THEN 1 ELSE 0 END AS f2
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template CASE ELSE NULL triggers ST01"
+kind = "jinja"
+filename = "case_else_null.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+SELECT CASE WHEN user_id > 0 THEN 1 ELSE NULL END AS flag
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe syntax |> EXTEND CASE ELSE NULL triggers ST01"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> EXTEND CASE WHEN user_id > 0 THEN 1 ELSE NULL END AS flag
+|> SELECT flag;
+"""
+
+[[cases]]
+description = "Safe fix removes redundant ELSE NULL and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT CASE WHEN user_id > 0 THEN 1 END AS flag
+  FROM users;
+"""
+input = """
+SELECT CASE WHEN user_id > 0 THEN 1 ELSE NULL END AS flag
+  FROM users;
+"""

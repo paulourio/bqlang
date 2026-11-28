@@ -1,0 +1,82 @@
+rule = "BQG001"
+
+[[cases]]
+description = "Unbounded GQL path quantifier ->* triggers BQG001 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT id
+  FROM GRAPH_TABLE (
+    g MATCH (a)-[e]->*(b)
+    RETURN a.id AS id
+  );
+"""
+
+[[cases]]
+description = "Bounded GQL quantifier within default bound 10 is exempt"
+kind = "negative"
+input = """
+SELECT id
+  FROM GRAPH_TABLE (
+    g MATCH p = ACYCLIC (a)-[e]->{1, 10}(b)
+    WHERE IS_ACYCLIC(p)
+    RETURN a.id AS id
+  );
+"""
+
+[[cases]]
+description = "Custom max_quantifier_bound flags bound exceeding configured limit"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+config_toml = """
+[lint.rules.bqg001]
+max_quantifier_bound = 3
+"""
+input = """
+SELECT id
+  FROM GRAPH_TABLE (
+    g MATCH (a)-[e]->{1, 4}(b)
+    RETURN a.id AS id
+  );
+"""
+
+[[cases]]
+description = "Jinja template GQL unbounded path quantifier triggers BQG001"
+kind = "jinja"
+filename = "gql_path.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT id
+  FROM GRAPH_TABLE (
+    {{ ref('g') }} MATCH (a)-[e]->*(b)
+    RETURN a.id AS id
+  );
+"""
+
+[[cases]]
+description = "Pipe syntax over GRAPH_TABLE with unbounded quantifier triggers BQG001"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM GRAPH_TABLE (
+  g MATCH (a)-[e]->+(b)
+  RETURN a.id AS id
+)
+|> SELECT id;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQG001 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT node_id
+  FROM GRAPH_TABLE (
+    g MATCH (a)-[e]->*(b)
+    RETURN a.id AS node_id
+  );
+"""

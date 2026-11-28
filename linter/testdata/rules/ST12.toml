@@ -1,0 +1,49 @@
+rule = "ST12"
+
+[[cases]]
+description = "Consecutive semicolons trigger ST12 warning with TagUnnecessary"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT 1 AS x;;
+"""
+
+[[cases]]
+description = "Single semicolon and semicolons inside string literals are exempt"
+kind = "negative"
+input = """
+SELECT ';;' AS literal;
+"""
+
+[[cases]]
+description = "Jinja template consecutive semicolons trigger ST12"
+kind = "jinja"
+filename = "double_semi.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+SELECT user_id
+  FROM {{ ref('users') }};;
+"""
+
+[[cases]]
+description = "Pipe syntax consecutive semicolons trigger ST12"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT user_id;;
+"""
+
+[[cases]]
+description = "Safe fix collapses consecutive semicolons and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT 1 AS x;
+"""
+input = """
+SELECT 1 AS x;;
+"""

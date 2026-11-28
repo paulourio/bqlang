@@ -1,0 +1,57 @@
+rule = "BQL001"
+
+[[cases]]
+description = "Stale noqa directive emits BQL001 warning with TagUnnecessary"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT user_id
+  FROM users -- noqa: BQP004
+"""
+
+[[cases]]
+description = "Used noqa and bqlint ignore-next-line directives emit zero BQL001"
+kind = "negative"
+input = """
+SELECT * -- noqa: BQP004
+  FROM users;
+
+-- bqlint: ignore-next-line CV04
+SELECT COUNT(1) AS cnt
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja comment stale noqa emits BQL001"
+kind = "jinja"
+filename = "stale_noqa.sql.j2"
+expect_count = 1
+expect_tags = ["unnecessary"]
+input = """
+SELECT user_id
+  FROM {{ ref('users') }} {# noqa: BQP004 #}
+"""
+
+[[cases]]
+description = "Pipe syntax with stale noqa comment emits BQL001"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT user_id; -- noqa: BQP004
+"""
+
+[[cases]]
+description = "Safe fix removes stale noqa directive and second Fix pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT user_id
+  FROM users
+"""
+input = """
+SELECT user_id
+  FROM users -- noqa: BQP004
+"""

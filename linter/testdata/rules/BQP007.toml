@@ -1,0 +1,62 @@
+rule = "BQP007"
+
+[[cases]]
+description = "Unbounded INFORMATION_SCHEMA.JOBS_BY_PROJECT scan triggers BQP007"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT job_id
+  FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT;
+"""
+
+[[cases]]
+description = "Filtered JOBS_BY_PROJECT on creation_time and non-JOBS views are exempt"
+kind = "negative"
+input = """
+SELECT job_id
+  FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT
+ WHERE creation_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY);
+
+SELECT property_graph_name
+  FROM `region-us`.INFORMATION_SCHEMA.PROPERTY_GRAPHS;
+"""
+
+[[cases]]
+description = "Jinja template wrapping unbounded JOBS_BY_PROJECT triggers BQP007"
+kind = "jinja"
+filename = "jobs_audit.sql.j2"
+expect_count = 1
+input = """
+{% if true %}
+SELECT job_id
+  FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax unbounded JOBS_BY_PROJECT triggers BQP007"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT
+|> SELECT job_id;
+"""
+
+[[cases]]
+description = "Pipe syntax filtered JOBS_BY_PROJECT with creation_time is exempt"
+kind = "negative"
+input = """
+FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT
+|> WHERE creation_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)
+|> SELECT job_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP007 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT job_id
+  FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT;
+"""

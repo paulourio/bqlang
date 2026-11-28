@@ -1,0 +1,849 @@
+package linter
+
+import (
+	"context"
+	"sort"
+	"strings"
+
+	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/linter/rules"
+)
+
+const (
+	skipReasonJinjaI2  = "I2: overlaps Jinja template or branch boundary"
+	skipReasonDisplay  = "display_only: requires manual IDE quick-fix"
+	skipReasonUnsafe   = "unsafe: requires --unsafe-fixes"
+	skipReasonUnfix    = "unfixable: rule excluded from fixable set"
+	quarantineReasonI4 = "I4: parse regression after autofix splice"
+	quarantineReasonI5 = "I5: cosmetic fix altered normalized AST ExprHashes"
+)
+
+func isCosmeticRuleCode(code string) bool {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "BQL001", "BQL003", "JJ01", "ST12":
+		return true
+	default:
+		return false
+	}
+}
+
+func mapFindingFixes(
+	input PreparedInput,
+	st *PreparedStatement,
+	code string,
+	f rules.Finding,
+) []Fix {
+	if len(f.Fixes) == 0 {
+		return nil
+	}
+
+	checkComments := code != "BQL001" && code != "JJ01"
+	out := make([]Fix, 0, len(f.Fixes))
+	for _, fx := range f.Fixes {
+		if mapped, ok := mapSingleFindingFix(input, st, code, fx, f.IsOrigSpan, checkComments); ok {
+			out = append(out, mapped)
+		}
+	}
+
+	return out
+}
+
+func mapSingleFindingFix(
+	input PreparedInput,
+	st *PreparedStatement,
+	code string,
+	fx rules.FixSpec,
+	isOrigSpan, checkComments bool,
+) (Fix, bool) {
+	if len(fx.Edits) == 0 {
+		return Fix{}, false
+	}
+
+	mapped := Fix{
+		Description:    fx.Description,
+		Applicability:  Applicability(fx.Applicability),
+		IsolationLevel: IsolationLevel(fx.IsolationLevel),
+		Cosmetic:       fx.Cosmetic || isCosmeticRuleCode(code),
+		Edits:          make([]Edit, 0, len(fx.Edits)),
+	}
+
+	allContiguous := true
+	for _, ed := range fx.Edits {
+		mappedEdit, ok, edValid := mapFixEdit(input, st, ed, isOrigSpan)
+		if !edValid {
+			return Fix{}, false
+		}
+
+		if !ok || editViolatesJinjaI2(input, code, mappedEdit) {
+			allContiguous = false
+		}
+
+		// Invariant I1: any Safe edit whose original byte span overlaps a SQL or
+		// Jinja comment automatically downgrades to Unsafe (except BQL001/JJ01).
+		if checkComments && mapped.Applicability == ApplicabilitySafe &&
+			editOverlapsComment(input.Tokens, mappedEdit.Start, mappedEdit.End) {
+			mapped.Applicability = ApplicabilityUnsafe
+		}
+
+		mapped.Edits = append(mapped.Edits, mappedEdit)
+	}
+
+	if !allContiguous && (mapped.Applicability == ApplicabilitySafe || mapped.Applicability == ApplicabilityUnsafe) {
+		mapped.Applicability = ApplicabilityDisplayOnly
+	}
+
+	return mapped, true
+}
+
+func editOverlapsComment(tokens []syntax.Token, origStart, origEnd int) bool {
+	if len(tokens) == 0 || origEnd < origStart {
+		return false
+	}
+
+	idx := sort.Search(len(tokens), func(i int) bool {
+		return tokens[i].End > origStart
+	})
+	for i := idx; i < len(tokens); i++ {
+		tok := tokens[i]
+		if origStart == origEnd {
+			if tok.Start >= origStart {
+				break
+			}
+		} else if tok.Start >= origEnd {
+			break
+		}
+
+		if tok.IsComment() && tok.Start < origEnd && origStart < tok.End {
+			return true
+		}
+	}
+
+	return false
+}
+
+func mapFixEdit(
+	input PreparedInput,
+	st *PreparedStatement,
+	ed rules.EditSpec,
+	isOrig bool,
+) (edit Edit, contiguous, valid bool) {
+	srcLen := len(input.Source)
+	if ed.Start < 0 || ed.End < ed.Start {
+		return Edit{}, false, false
+	}
+
+	if isOrig || st == nil {
+		if ed.End > srcLen {
+			return Edit{}, false, false
+		}
+
+		return Edit{Start: ed.Start, End: ed.End, NewText: ed.NewText}, true, true
+	}
+
+	if st.SQL != "" && ed.End > len(st.SQL) {
+		return Edit{}, false, false
+	}
+
+	sStart := st.ShadowSpan.Start + ed.Start
+	sEnd := st.ShadowSpan.Start + ed.End
+	if sStart < 0 || (st.ShadowSpan.End > st.ShadowSpan.Start && sEnd > st.ShadowSpan.End) {
+		return Edit{}, false, false
+	}
+
+	if input.Projected.OffsetMap != nil {
+		if input.Projected.SQL != "" && sEnd > len(input.Projected.SQL) {
+			return Edit{}, false, false
+		}
+
+		os, oe, ok := input.Projected.OffsetMap.ShadowRangeToOrig(sStart, sEnd)
+		if os < 0 || oe < os || oe > srcLen {
+			return Edit{}, false, false
+		}
+
+		return Edit{Start: os, End: oe, NewText: ed.NewText}, ok, true
+	}
+
+	if sEnd > srcLen {
+		return Edit{}, false, false
+	}
+
+	return Edit{Start: sStart, End: sEnd, NewText: ed.NewText}, true, true
+}
+
+// --- Invariant I2: Jinja / OffsetMap / BranchSpan Boundary Guard ---
+
+func fixViolatesJinjaI2(input PreparedInput, code string, edits []Edit) bool {
+	for _, ed := range edits {
+		if editViolatesJinjaI2(input, code, ed) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func editViolatesJinjaI2(input PreparedInput, code string, ed Edit) bool {
+	if !input.TriggerMask.Has(syntax.MaskHasJinja) &&
+		len(input.Projected.Branches) == 0 &&
+		len(input.Projected.Exprs) == 0 {
+		return false
+	}
+
+	upper := strings.ToUpper(strings.TrimSpace(code))
+	if upper == "JJ01" && isInsideSingleJinjaDelimiters(input.Tokens, input.Source, ed) {
+		return false
+	}
+
+	if upper == "BQL001" && isBQL001JinjaCommentEdit(input, ed) {
+		return false
+	}
+
+	if editOverlapsJinjaToken(input.Tokens, ed) {
+		return true
+	}
+
+	if editOverlapsExprPlaceholder(input.Projected.Exprs, ed) {
+		return true
+	}
+
+	if editOverlapsBranchBoundary(input.Projected.Branches, ed) {
+		return true
+	}
+
+	if om := input.Projected.OffsetMap; om != nil && ed.Start < ed.End {
+		sStart := om.OrigByteToShadow(ed.Start)
+		sEnd := om.OrigByteToShadow(ed.End)
+		if _, _, ok := om.ShadowRangeToOrig(sStart, sEnd); !ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isInsideSingleJinjaDelimiters(tokens []syntax.Token, src string, ed Edit) bool {
+	for i := range tokens {
+		tok := tokens[i]
+		if tok.Start > ed.Start {
+			break
+		}
+
+		if tok.Kind == syntax.TokenJinjaComment {
+			openLen, closeLen := jinjaCommentDelimLens(tok.Text(src))
+			if openLen > 0 && closeLen > 0 &&
+				ed.Start >= tok.Start+openLen && ed.End <= tok.End-closeLen {
+				return true
+			}
+
+			continue
+		}
+
+		if tok.Kind != syntax.TokenJinjaExprOpen && tok.Kind != syntax.TokenJinjaBlockOpen {
+			continue
+		}
+
+		closeKind := syntax.TokenJinjaExprClose
+		if tok.Kind == syntax.TokenJinjaBlockOpen {
+			closeKind = syntax.TokenJinjaBlockClose
+		}
+
+		if closeTok, ok := findMatchingJinjaCloseToken(tokens, i, tok.Kind, closeKind); ok {
+			if ed.Start >= tok.End && ed.End <= closeTok.Start {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func findMatchingJinjaCloseToken(
+	tokens []syntax.Token,
+	openIdx int,
+	openKind, closeKind syntax.TokenKind,
+) (syntax.Token, bool) {
+	for j := openIdx + 1; j < len(tokens); j++ {
+		k := tokens[j].Kind
+		if k == closeKind {
+			return tokens[j], true
+		}
+
+		if k == openKind || k == syntax.TokenJinjaExprOpen || k == syntax.TokenJinjaBlockOpen {
+			return syntax.Token{}, false
+		}
+	}
+
+	return syntax.Token{}, false
+}
+
+func jinjaCommentDelimLens(raw string) (openLen, closeLen int) {
+	switch {
+	case strings.HasPrefix(raw, "{#-"), strings.HasPrefix(raw, "{#+"):
+		openLen = 3
+	case strings.HasPrefix(raw, "{#"):
+		openLen = 2
+	default:
+		return 0, 0
+	}
+
+	switch {
+	case strings.HasSuffix(raw, "-#}"), strings.HasSuffix(raw, "+#}"):
+		closeLen = 3
+	case strings.HasSuffix(raw, "#}"):
+		closeLen = 2
+	default:
+		return 0, 0
+	}
+
+	return openLen, closeLen
+}
+
+func isBQL001JinjaCommentEdit(input PreparedInput, ed Edit) bool {
+	if ed.End <= ed.Start {
+		return false
+	}
+
+	for _, br := range input.Projected.Branches {
+		if spansOverlap(ed.Start, ed.End, br.TagStart, br.TagEnd) ||
+			crossesOffset(ed.Start, ed.End, br.BlockStart) ||
+			crossesOffset(ed.Start, ed.End, br.BlockEnd) {
+			return false
+		}
+	}
+
+	sawComment := false
+	idx := sort.Search(len(input.Tokens), func(i int) bool {
+		return input.Tokens[i].End > ed.Start
+	})
+	for i := idx; i < len(input.Tokens); i++ {
+		tok := input.Tokens[i]
+		if tok.Start >= ed.End {
+			break
+		}
+
+		switch tok.Kind {
+		case syntax.TokenJinjaComment:
+			sawComment = true
+		case syntax.TokenWhitespace, syntax.TokenNewline, syntax.TokenComment:
+		default:
+			return false
+		}
+	}
+
+	return sawComment
+}
+
+func isNonCommentJinjaToken(tok syntax.Token) bool {
+	return tok.IsJinja() && tok.Kind != syntax.TokenJinjaComment
+}
+
+func editOverlapsJinjaToken(tokens []syntax.Token, ed Edit) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+
+	idx := sort.Search(len(tokens), func(i int) bool {
+		return tokens[i].End > ed.Start
+	})
+	for i := idx; i < len(tokens); i++ {
+		tok := tokens[i]
+		if ed.Start == ed.End {
+			if tok.Start >= ed.Start {
+				break
+			}
+
+			if isNonCommentJinjaToken(tok) && tok.Start < ed.Start && ed.Start < tok.End {
+				return true
+			}
+
+			continue
+		}
+
+		if tok.Start >= ed.End {
+			break
+		}
+
+		if isNonCommentJinjaToken(tok) && tok.Start < ed.End && ed.Start < tok.End {
+			return true
+		}
+	}
+
+	return false
+}
+
+func editOverlapsExprPlaceholder(exprs []syntax.ExprPlaceholder, ed Edit) bool {
+	for _, ex := range exprs {
+		if ed.Start == ed.End {
+			if ex.OrigStart < ed.Start && ed.Start < ex.OrigEnd {
+				return true
+			}
+
+			continue
+		}
+
+		if spansOverlap(ed.Start, ed.End, ex.OrigStart, ex.OrigEnd) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func editOverlapsBranchBoundary(branches []syntax.BranchSpan, ed Edit) bool {
+	for _, br := range branches {
+		if ed.Start == ed.End {
+			if (br.TagStart < ed.Start && ed.Start < br.BodyEnd) ||
+				ed.Start == br.BlockStart || ed.Start == br.BlockEnd {
+				return true
+			}
+
+			continue
+		}
+
+		if spansOverlap(ed.Start, ed.End, br.TagStart, br.BodyEnd) ||
+			crossesOffset(ed.Start, ed.End, br.BlockStart) ||
+			crossesOffset(ed.Start, ed.End, br.BlockEnd) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func spansOverlap(aStart, aEnd, bStart, bEnd int) bool {
+	return aStart < bEnd && bStart < aEnd
+}
+
+func crossesOffset(start, end, off int) bool {
+	return off > 0 && start < off && off < end
+}
+
+// --- Invariant I3: Boundary Token Gluing Guard ---
+
+func wouldGlueBytes(a, b byte) bool {
+	if isSQLWordByte(a) && isSQLWordByte(b) {
+		return true
+	}
+
+	if (a == 'b' || a == 'B' || a == 'r' || a == 'R') && (b == '\'' || b == '"') {
+		return true
+	}
+
+	if (isASCIIDigit(a) && b == '.') || (a == '.' && isASCIIDigit(b)) {
+		return true
+	}
+
+	if (a == '`' && b == '`') || (a == '`' && isSQLWordByte(b)) || (isSQLWordByte(a) && b == '`') {
+		return true
+	}
+
+	return isSigilOrJinjaGlue(a, b) || isTwoCharOperatorGlue(a, b)
+}
+
+func isSigilOrJinjaGlue(a, b byte) bool {
+	if a == '@' && (b == '@' || isASCIIIdentStart(b) || b >= 0x80) {
+		return true
+	}
+
+	if (isSQLWordByte(a) || a == '`') && (b == '@' || b == '{') {
+		return true
+	}
+
+	return a == '}' && (isSQLWordByte(b) || b == '`' || b == '\'' || b == '"' || b == '{')
+}
+
+func isTwoCharOperatorGlue(a, b byte) bool {
+	switch [2]byte{a, b} {
+	case [2]byte{'-', '-'},
+		[2]byte{'/', '*'},
+		[2]byte{'/', '/'},
+		[2]byte{'*', '/'},
+		[2]byte{'|', '>'},
+		[2]byte{'-', '>'},
+		[2]byte{'=', '>'},
+		[2]byte{'|', '|'},
+		[2]byte{'<', '<'},
+		[2]byte{'>', '>'},
+		[2]byte{'<', '>'},
+		[2]byte{'!', '='},
+		[2]byte{'<', '='},
+		[2]byte{'>', '='},
+		[2]byte{'+', '='},
+		[2]byte{'-', '='},
+		[2]byte{'{', '{'},
+		[2]byte{'{', '%'},
+		[2]byte{'{', '#'}:
+		return true
+	default:
+		return false
+	}
+}
+
+func isSQLWordByte(c byte) bool {
+	return isASCIIIdentStart(c) || isASCIIDigit(c) || c >= 0x80
+}
+
+func isASCIIIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isASCIIDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func reconcileBatchEditsI3(src string, edits []Edit) []Edit {
+	if len(edits) == 0 {
+		return nil
+	}
+
+	out := make([]Edit, len(edits))
+	var (
+		hasLeft  bool
+		leftByte byte
+	)
+
+	for i, ed := range edits {
+		if i == 0 || ed.Start > edits[i-1].End {
+			hasLeft, leftByte = leftBoundaryByte(src, ed.Start)
+		}
+
+		touchesNext := i+1 < len(edits) && ed.End == edits[i+1].Start
+		out[i], hasLeft, leftByte = reconcileSingleEditI3(src, ed, hasLeft, leftByte, touchesNext)
+	}
+
+	return out
+}
+
+func leftBoundaryByte(src string, start int) (bool, byte) {
+	if start > 0 && start <= len(src) {
+		return true, src[start-1]
+	}
+
+	return false, 0
+}
+
+func reconcileSingleEditI3(
+	src string,
+	ed Edit,
+	hasLeft bool,
+	leftByte byte,
+	touchesNext bool,
+) (Edit, bool, byte) {
+	if ed.Start < 0 || ed.End < ed.Start || ed.End > len(src) {
+		return ed, false, 0
+	}
+
+	if ed.NewText == "" {
+		if !touchesNext && hasLeft && ed.End < len(src) && wouldGlueBytes(leftByte, src[ed.End]) {
+			ed.NewText = " "
+			return ed, true, ' '
+		}
+
+		return ed, hasLeft, leftByte
+	}
+
+	text := ed.NewText
+	if hasLeft && wouldGlueBytes(leftByte, text[0]) {
+		text = " " + text
+	}
+
+	if !touchesNext && ed.End < len(src) && wouldGlueBytes(text[len(text)-1], src[ed.End]) {
+		text += " "
+	}
+
+	ed.NewText = text
+
+	return ed, true, text[len(text)-1]
+}
+
+// --- Invariant I4 & I5: Parse-Regression Quarantine & Cosmetic Merkle Verification ---
+
+func hasParseRegression(before, after PreparedInput, edits []Edit) bool {
+	if len(after.BranchErrors) > len(before.BranchErrors) {
+		return true
+	}
+
+	if countParseErrors(after) > countParseErrors(before) {
+		return true
+	}
+
+	for i := range before.Statements {
+		st := &before.Statements[i]
+		if st.ParseErr != nil || strings.TrimSpace(st.SQL) == "" {
+			continue
+		}
+
+		shStart, shEnd := shiftSpanByEdits(st.OrigSpan.Start, st.OrigSpan.End, edits)
+		if shEnd <= shStart && strings.TrimSpace(sliceClamped(after.Source, shStart, shEnd)) == "" {
+			continue
+		}
+
+		for j := range after.Statements {
+			aSt := &after.Statements[j]
+			if spansOverlap(shStart, shEnd, aSt.OrigSpan.Start, aSt.OrigSpan.End) && aSt.ParseErr != nil {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func countParseErrors(in PreparedInput) int {
+	n := 0
+	for i := range in.Statements {
+		if in.Statements[i].ParseErr != nil {
+			n++
+		}
+	}
+
+	return n
+}
+
+func shiftSpanByEdits(start, end int, sortedEdits []Edit) (int, int) {
+	return shiftOffsetByEdits(start, sortedEdits, false), shiftOffsetByEdits(end, sortedEdits, true)
+}
+
+func shiftOffsetByEdits(off int, sortedEdits []Edit, isEnd bool) int {
+	delta := 0
+	for _, e := range sortedEdits {
+		if e.End <= off {
+			delta += len(e.NewText) - (e.End - e.Start)
+
+			continue
+		}
+
+		if e.Start >= off {
+			break
+		}
+
+		// Edit straddles off.
+		if isEnd {
+			return e.Start + delta + len(e.NewText)
+		}
+
+		return e.Start + delta
+	}
+
+	return off + delta
+}
+
+func sliceClamped(s string, start, end int) string {
+	start = clampOffset(start, len(s))
+	end = clampOffset(max(end, start), len(s))
+
+	return s[start:end]
+}
+
+func cosmeticASTsPreserved(before, after PreparedInput) bool {
+	beforeASTs := nonEmptyCleanASTs(before)
+	afterASTs := nonEmptyCleanASTs(after)
+	if len(beforeASTs) != len(afterASTs) {
+		return false
+	}
+
+	for i := range beforeASTs {
+		if !sqlir.EqualSubtreeAcross(beforeASTs[i], 0, afterASTs[i], 0) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func nonEmptyCleanASTs(in PreparedInput) []*sqlir.FlatAST {
+	out := make([]*sqlir.FlatAST, 0, len(in.Statements))
+	for i := range in.Statements {
+		st := &in.Statements[i]
+		if st.ParseErr == nil && st.FlatAST != nil && len(st.FlatAST.ExprHashes) > 0 {
+			out = append(out, st.FlatAST)
+		}
+	}
+
+	return out
+}
+
+func splitCosmeticCandidates(cands []fixCandidate) (cosmetic []fixCandidate, allCosmetic bool) {
+	allCosmetic = true
+	for _, c := range cands {
+		if c.isCosmetic() {
+			cosmetic = append(cosmetic, c)
+		} else {
+			allCosmetic = false
+		}
+	}
+
+	return cosmetic, allCosmetic
+}
+
+func (l *Linter) verifyBatchSafetyI4I5(
+	ctx context.Context,
+	curInput PreparedInput,
+	opts FixOptions,
+	eff effectiveConfig,
+	batchCands []fixCandidate,
+	batchEdits []Edit,
+	nextSrc string,
+) (nextInput PreparedInput, culprit *fixCandidate, reason string, err error) {
+	nextInput, err = l.fastReparseForFix(ctx, nextSrc, opts.CheckOptions, eff)
+	if err != nil {
+		return PreparedInput{}, nil, "", err
+	}
+
+	if hasParseRegression(curInput, nextInput, batchEdits) {
+		bad, bisectErr := l.bisectRegressingCandidate(
+			ctx, curInput, opts, eff, batchCands, hasParseRegression,
+		)
+		if bisectErr != nil {
+			return PreparedInput{}, nil, "", bisectErr
+		}
+
+		return PreparedInput{}, &bad, quarantineReasonI4, nil
+	}
+
+	cosmeticCands, allCosmetic := splitCosmeticCandidates(batchCands)
+	if len(cosmeticCands) == 0 {
+		return nextInput, nil, "", nil
+	}
+
+	if allCosmetic {
+		if !cosmeticASTsPreserved(curInput, nextInput) {
+			bad, bisectErr := l.bisectCosmeticCandidate(ctx, curInput, opts, eff, cosmeticCands)
+			if bisectErr != nil {
+				return PreparedInput{}, nil, "", bisectErr
+			}
+
+			return PreparedInput{}, &bad, quarantineReasonI5, nil
+		}
+
+		return nextInput, nil, "", nil
+	}
+
+	// Mixed batch (cosmetic + structural): verify cosmetic fixes independently so
+	// structural AST edits cannot mask an I5-violating cosmetic fix.
+	cosmeticEdits := reconcileBatchEditsI3(curInput.Source, collectSortedEditsFromCandidates(cosmeticCands))
+	cosmeticSrc := applyEdits(curInput.Source, cosmeticEdits)
+	cosmeticInput, cErr := l.fastReparseForFix(ctx, cosmeticSrc, opts.CheckOptions, eff)
+	if cErr != nil {
+		return PreparedInput{}, nil, "", cErr
+	}
+
+	if !cosmeticASTsPreserved(curInput, cosmeticInput) {
+		bad, bisectErr := l.bisectCosmeticCandidate(ctx, curInput, opts, eff, cosmeticCands)
+		if bisectErr != nil {
+			return PreparedInput{}, nil, "", bisectErr
+		}
+
+		return PreparedInput{}, &bad, quarantineReasonI5, nil
+	}
+
+	return nextInput, nil, "", nil
+}
+
+func (l *Linter) bisectCosmeticCandidate(
+	ctx context.Context,
+	curInput PreparedInput,
+	opts FixOptions,
+	eff effectiveConfig,
+	cosmeticCands []fixCandidate,
+) (fixCandidate, error) {
+	return l.bisectRegressingCandidate(
+		ctx,
+		curInput,
+		opts,
+		eff,
+		cosmeticCands,
+		func(before, after PreparedInput, _ []Edit) bool {
+			return !cosmeticASTsPreserved(before, after)
+		},
+	)
+}
+
+func (l *Linter) bisectRegressingCandidate(
+	ctx context.Context,
+	curInput PreparedInput,
+	opts FixOptions,
+	eff effectiveConfig,
+	cands []fixCandidate,
+	failPred func(before, after PreparedInput, edits []Edit) bool,
+) (fixCandidate, error) {
+	if len(cands) <= 1 {
+		return cands[0], nil
+	}
+
+	cur := cands
+	for len(cur) > 1 {
+		mid := len(cur) / 2
+		leftFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[:mid], failPred)
+		if err != nil {
+			return fixCandidate{}, err
+		}
+
+		if leftFailed {
+			cur = cur[:mid]
+
+			continue
+		}
+
+		rightFailed, err := l.testCandidateSubset(ctx, curInput, opts, eff, cur[mid:], failPred)
+		if err != nil {
+			return fixCandidate{}, err
+		}
+
+		if rightFailed {
+			cur = cur[mid:]
+
+			continue
+		}
+
+		// Neither half failed alone (pairwise interaction): quarantine the
+		// lowest-priority candidate in the second half so higher-priority fixes survive.
+		return cur[len(cur)-1], nil
+	}
+
+	return cur[0], nil
+}
+
+func (l *Linter) testCandidateSubset(
+	ctx context.Context,
+	curInput PreparedInput,
+	opts FixOptions,
+	eff effectiveConfig,
+	subset []fixCandidate,
+	failPred func(before, after PreparedInput, edits []Edit) bool,
+) (bool, error) {
+	edits := reconcileBatchEditsI3(curInput.Source, collectSortedEditsFromCandidates(subset))
+	if len(edits) == 0 {
+		return false, nil
+	}
+
+	subSrc := applyEdits(curInput.Source, edits)
+	subInput, err := l.fastReparseForFix(ctx, subSrc, opts.CheckOptions, eff)
+	if err != nil {
+		return false, err
+	}
+
+	return failPred(curInput, subInput, edits), nil
+}
+
+func collectSortedEditsFromCandidates(cands []fixCandidate) []Edit {
+	var edits []Edit
+	for _, c := range cands {
+		edits = append(edits, c.fix.Edits...)
+	}
+
+	sortEditsByOffset(edits)
+
+	return edits
+}
+
+func sortEditsByOffset(edits []Edit) {
+	sort.SliceStable(edits, func(i, j int) bool {
+		if edits[i].Start != edits[j].Start {
+			return edits[i].Start < edits[j].Start
+		}
+
+		return edits[i].End < edits[j].End
+	})
+}

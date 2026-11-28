@@ -1,0 +1,67 @@
+rule = "AL04"
+
+[[cases]]
+description = "Duplicate table alias in FROM join triggers AL04 error"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT a.user_id
+  FROM users AS a
+       INNER JOIN
+       items AS a
+       ON a.user_id = a.item_id;
+"""
+
+[[cases]]
+description = "Distinct table aliases and unaliased UNNESTs are exempt"
+kind = "negative"
+input = """
+SELECT a.user_id, b.item_id
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id;
+
+SELECT el1, el2
+  FROM UNNEST([1, 2]) AS el1
+       CROSS JOIN
+       UNNEST([3, 4]) AS el2;
+"""
+
+[[cases]]
+description = "Jinja template duplicate table alias triggers AL04 error"
+kind = "jinja"
+filename = "dup_alias.sql.j2"
+expect_count = 1
+expect_severity = "error"
+input = """
+SELECT a.user_id
+  FROM {{ ref('users') }} AS a
+       INNER JOIN
+       {{ ref('items') }} AS a
+       ON a.user_id = a.item_id;
+"""
+
+[[cases]]
+description = "Pipe syntax duplicate table alias across JOIN triggers AL04 error"
+kind = "pipe"
+expect_count = 1
+expect_severity = "error"
+input = """
+FROM users AS a
+|> JOIN items AS a ON TRUE
+|> SELECT a.user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule AL04 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT a.user_id
+  FROM users AS a
+       INNER JOIN
+       items AS a
+       ON a.user_id = a.item_id;
+"""
