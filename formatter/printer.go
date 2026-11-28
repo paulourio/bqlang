@@ -19,6 +19,10 @@ type printer struct {
 	tracker     *locationTracker
 	logger      *log.Logger
 	errs        *errorQueue
+	// simpleCalls memoizes isSimpleFunctionCall across nested printers.
+	// The check recurses through nested call arguments, so without the memo
+	// every level of f(g(h(...))) re-walks the whole chain below it.
+	simpleCalls map[simpleCallKey]bool
 }
 
 type printerData struct {
@@ -690,6 +694,7 @@ func (p *printer) nest() *printer {
 		tracker:     p.tracker,
 		logger:      p.logger,
 		errs:        p.errs,
+		simpleCalls: p.simpleCalls,
 	}
 }
 

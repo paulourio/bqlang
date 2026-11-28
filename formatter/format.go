@@ -147,6 +147,7 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 		tracker:     tracker,
 		logger:      f.Logger,
 		errs:        errs,
+		simpleCalls: map[simpleCallKey]bool{},
 	}
 
 	p.accept(root, printerData{})

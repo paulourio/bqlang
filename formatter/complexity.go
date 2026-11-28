@@ -143,7 +143,35 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 	return false
 }
 
+// simpleCallKey identifies one function call node of the formatted input by
+// its byte range; no two distinct call nodes share both offsets.
+type simpleCallKey struct {
+	start, end, maxArgs int
+}
+
 func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
+	if p.simpleCalls == nil {
+		return p.computeSimpleFunctionCall(n, maxArgs)
+	}
+
+	start, end := nodeByteRange(n)
+	if end <= start { // location unavailable: do not risk a key collision
+		return p.computeSimpleFunctionCall(n, maxArgs)
+	}
+
+	key := simpleCallKey{start: start, end: end, maxArgs: maxArgs}
+
+	if v, ok := p.simpleCalls[key]; ok {
+		return v
+	}
+
+	v := p.computeSimpleFunctionCall(n, maxArgs)
+	p.simpleCalls[key] = v
+
+	return v
+}
+
+func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
 	args := functionCallArgs(n)
 
 	return len(args) <= maxArgs &&
