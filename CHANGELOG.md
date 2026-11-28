@@ -18,6 +18,7 @@ All notable changes to `bqlang` are documented in this file.
 ### Fixed
 
 - Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.
+- Bounded `schema_dirs` walks, so a directory set to a repository root no longer walks its dependency trees or every file in it. Hidden folders and dependency or build trees (`node_modules`, `vendor`, `target`, `dist`, `build`, `__pycache__`, `site-packages`, `bower_components`) are skipped, and schema files inside them no longer load. A walk stops after 100,000 entries or 8 folder levels and logs a warning. Schema files over 8 MiB are skipped with a warning.
 
 ## [1.2.0] - 2026-11-26
 
