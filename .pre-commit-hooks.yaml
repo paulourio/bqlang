@@ -1,0 +1,35 @@
+# pre-commit hooks for github.com/paulourio/bqlang.
+# pre-commit builds the cmd/ binaries with `go install ./...` (language: golang).
+# Configuration comes from the nearest bqlang.toml, as on the command line.
+
+- id: bqfmt
+  name: bqfmt
+  description: Format BigQuery SQL and Jinja SQL templates in place.
+  entry: bqfmt -w
+  language: golang
+  files: \.(sql|bql)(\.(j2|tpl))?$
+  types: [file]
+
+- id: bqfmt-check
+  name: bqfmt (check)
+  description: Fail when BigQuery SQL files are not bqfmt-formatted, without rewriting them.
+  entry: bqfmt -check
+  language: golang
+  files: \.(sql|bql)(\.(j2|tpl))?$
+  types: [file]
+
+- id: bqlint
+  name: bqlint
+  description: Lint BigQuery SQL and Jinja SQL templates.
+  entry: bqlint
+  language: golang
+  files: \.(sql|bql)(\.(j2|tpl))?$
+  types: [file]
+
+- id: bqlint-fix
+  name: bqlint (fix)
+  description: Apply safe bqlint autofixes in place, then report remaining findings.
+  entry: bqlint --fix
+  language: golang
+  files: \.(sql|bql)(\.(j2|tpl))?$
+  types: [file]
