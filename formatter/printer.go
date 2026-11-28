@@ -2,7 +2,6 @@ package formatter
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"reflect"
 	"strings"
@@ -943,20 +942,6 @@ func alignNested(s string) string {
 
 func leftAlignNested(s string) string {
 	return alignTabwriter(s, 0)
-}
-
-func alignTabwriter(s string, flags uint) string {
-	if !strings.ContainsAny(s, "\t\v") {
-		return strings.Trim(s, "\n")
-	}
-
-	var buf strings.Builder
-
-	w := tabwriter.NewWriter(&buf, 0, 0, 0, ' ', flags)
-	_, _ = io.WriteString(w, s)
-	_ = w.Flush()
-
-	return strings.Trim(buf.String(), "\n")
 }
 
 func isInsideOfMergeStatement(n googlesql.ASTNode) bool {

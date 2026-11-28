@@ -1,6 +1,7 @@
 package formatter_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,14 +11,15 @@ import (
 	"github.com/paulourio/bqlang/internal/benchdata"
 )
 
-// TestFormatScalesWithCallNesting asserts formatting allocations grow about
-// linearly with call-pyramid depth. Without the isSimpleFunctionCall memo,
-// every nesting level re-walked the chain below it, so doubling the depth
-// multiplied allocations by about 3.6.
-func TestFormatScalesWithCallNesting(t *testing.T) {
+// assertLinearAllocs asserts that formatting allocations grow about linearly
+// with nesting depth: doubling the depth from 75 to 150 must stay below a
+// 2.5x allocation ratio (linear growth is about 2x; quadratic about 4x).
+func assertLinearAllocs(t *testing.T, gen func(depth int) string) {
+	t.Helper()
+
 	bqf := formatter.NewBigQueryFormatter()
 	measure := func(depth int) float64 {
-		src := benchdata.DeepNesting(depth)
+		src := gen(depth)
 		_, err := bqf.Format(src)
 		require.NoError(t, err)
 
@@ -27,5 +29,40 @@ func TestFormatScalesWithCallNesting(t *testing.T) {
 	small, large := measure(75), measure(150)
 	ratio := large / small
 	t.Logf("allocs depth75=%.0f depth150=%.0f ratio=%.2f", small, large, ratio)
-	assert.Less(t, ratio, 2.8, "linear growth is about 2x for 2x depth; quadratic is about 4x")
+	assert.Less(t, ratio, 2.5, "linear growth is about 2x for 2x depth; quadratic is about 4x")
+}
+
+// TestFormatScalesWithCallNesting asserts formatting allocations grow about
+// linearly with call-pyramid depth. Without the isSimpleFunctionCall memo,
+// every nesting level re-walked the chain below it, so doubling the depth
+// multiplied allocations by about 3.6.
+func TestFormatScalesWithCallNesting(t *testing.T) {
+	assertLinearAllocs(t, benchdata.DeepNesting)
+}
+
+// nestedSelect returns "SELECT <open>^depth <leaf> <close>^depth AS c FROM t".
+func nestedSelect(open, leaf, closing string) func(depth int) string {
+	return func(depth int) string {
+		return "SELECT " + strings.Repeat(open, depth) + leaf + strings.Repeat(closing, depth) + " AS c FROM t\n"
+	}
+}
+
+// TestFormatScalesWithExpressionNesting covers nested CASE expressions and
+// scalar subqueries. Every nesting level realigns the text of its whole
+// subtree; with text/tabwriter, which allocates per line, doubling the depth
+// multiplied allocations by 2.6 to 3.2 here, and by 3.2 to 3.5 from depth 160
+// to 320.
+func TestFormatScalesWithExpressionNesting(t *testing.T) {
+	cases := map[string]func(int) string{
+		"searched case in else": nestedSelect("CASE WHEN x = 1 THEN 1 ELSE ", "0", " END"),
+		"searched case in then": nestedSelect("CASE WHEN x = 1 THEN ", "0", " ELSE 1 END"),
+		"simple case":           nestedSelect("CASE x WHEN 1 THEN ", "0", " END"),
+		"scalar subquery":       nestedSelect("(SELECT ", "1", ")"),
+		"array literal":         nestedSelect("[1, ", "0", "]"),
+	}
+	for name, gen := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertLinearAllocs(t, gen)
+		})
+	}
 }
