@@ -85,3 +85,18 @@ SELECT user_id
   FROM users
  ORDER BY user_id DESC, (created_dt) NULLS LAST, country COLLATE 'und:ci';
 """
+
+[[cases]]
+description = "No ASC is appended after a trailing Jinja expression, which may render its own direction"
+kind = "idempotence"
+filename = "mixed_order_placeholder.sql.j2"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+input = """
+SELECT user_id
+  FROM users
+ ORDER BY {{ sort_col }}, user_id DESC;
+"""

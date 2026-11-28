@@ -79,8 +79,7 @@ func m3SQLFluffBRuleBindings() []RuleBinding {
 		{
 			Code:           "ST09",
 			RequiredTokens: syntax.MaskHasJoin,
-			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstOnClause},
-			CheckASTNode:   checkST09Node,
+			CheckStmt:      checkST09,
 		},
 		{
 			Code:           "ST10",

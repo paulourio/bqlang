@@ -288,8 +288,11 @@ var (
 	reTime      = regexp.MustCompile(`^` + reTimePart + `$`)
 	reDatetime  = regexp.MustCompile(`^` + reDatePart + `(?:[ T]` + reTimePart + `)?$`)
 	reTimestamp = regexp.MustCompile(`^` + reDatePart + `(?:[ T]` + reTimePart + `)?(.*)$`)
-	reTZOffset  = regexp.MustCompile(`^(?:Z| ?UTC| ?[+-]\d{1,2}(?::\d{2})?)$`)
-	reNumeric   = regexp.MustCompile(`^[+-]?(\d*)(?:\.(\d*))?$`)
+	// reTZSuffix is the strict subset of GoogleSQL timestamp zone suffixes
+	// the typed literal accepts: Z/z or a numeric offset directly after the
+	// time, or one space then UTC (no space before a numeric offset).
+	reTZSuffix = regexp.MustCompile(`^(?:([Zz])| (UTC)|([+-])(\d{1,2})(?::(\d{2}))?)$`)
+	reNumeric  = regexp.MustCompile(`^[+-]?(\d*)(?:\.(\d*))?$`)
 )
 
 // typedLiteralKeyword maps a CAST target type to its typed literal keyword.
@@ -417,16 +420,7 @@ func typedLiteralApplicability(kw, value string) (Applicability, bool) {
 		m := reDatetime.FindStringSubmatch(value)
 		return ApplicabilitySafe, m != nil && validDate(m[1], m[2], m[3]) && (m[4] == "" || validClock(m[4], m[5], m[6]))
 	case "TIMESTAMP":
-		m := reTimestamp.FindStringSubmatch(value)
-		if m == nil || !validDate(m[1], m[2], m[3]) || (m[4] != "" && !validClock(m[4], m[5], m[6])) {
-			return ApplicabilityNone, false
-		}
-
-		if reTZOffset.MatchString(m[7]) {
-			return ApplicabilitySafe, true
-		}
-
-		return ApplicabilityUnsafe, m[7] == ""
+		return timestampLiteralApplicability(value)
 	case "NUMERIC":
 		return ApplicabilitySafe, validDecimal(value, 29, 9)
 	case "BIGNUMERIC":
@@ -434,6 +428,78 @@ func typedLiteralApplicability(kw, value string) (Applicability, bool) {
 	default:
 		return ApplicabilityNone, false
 	}
+}
+
+// Timestamp range bounds in Unix seconds (0001-01-01 and 9999-12-31 UTC).
+const (
+	minTimestampUnix = -62135596800
+	maxTimestampUnix = 253402300799
+	// maxZoneOffsetSecs bounds both numeric offsets (+-14:00) and any session
+	// time zone a zoneless literal is interpreted in.
+	maxZoneOffsetSecs = 14 * 3600
+)
+
+// timestampLiteralApplicability validates value as a TIMESTAMP literal: Safe
+// with an explicit zone (which requires a time part), Unsafe without one
+// (session time zone), and unreported whenever the analyzer could reject it
+// at compile time, including instants pushed out of range by the zone.
+func timestampLiteralApplicability(value string) (Applicability, bool) {
+	m := reTimestamp.FindStringSubmatch(value)
+	if m == nil || !validDate(m[1], m[2], m[3]) || (m[4] != "" && !validClock(m[4], m[5], m[6])) {
+		return ApplicabilityNone, false
+	}
+
+	y, _ := strconv.Atoi(m[1])
+	mo, _ := strconv.Atoi(m[2])
+	d, _ := strconv.Atoi(m[3])
+	h, _ := strconv.Atoi(m[4])
+	mi, _ := strconv.Atoi(m[5])
+	sec, _ := strconv.Atoi(m[6])
+	local := time.Date(y, time.Month(mo), d, h, mi, sec, 0, time.UTC).Unix()
+
+	if m[7] == "" {
+		inRange := local-maxZoneOffsetSecs >= minTimestampUnix && local+maxZoneOffsetSecs <= maxTimestampUnix
+
+		return ApplicabilityUnsafe, inRange
+	}
+
+	offset, ok := timestampZoneOffset(m[7])
+	if !ok || m[4] == "" {
+		return ApplicabilityNone, false
+	}
+
+	utc := local - int64(offset)
+
+	return ApplicabilitySafe, utc >= minTimestampUnix && utc <= maxTimestampUnix
+}
+
+// timestampZoneOffset parses a strict zone suffix into its UTC offset.
+func timestampZoneOffset(suffix string) (int, bool) {
+	z := reTZSuffix.FindStringSubmatch(suffix)
+	if z == nil {
+		return 0, false
+	}
+
+	if z[1] != "" || z[2] != "" {
+		return 0, true
+	}
+
+	hh, _ := strconv.Atoi(z[4])
+	mm := 0
+	if z[5] != "" {
+		mm, _ = strconv.Atoi(z[5])
+	}
+
+	secs := hh*3600 + mm*60
+	if mm >= 60 || secs > maxZoneOffsetSecs {
+		return 0, false
+	}
+
+	if z[3] == "-" {
+		secs = -secs
+	}
+
+	return secs, true
 }
 
 func validDate(ys, ms, ds string) bool {

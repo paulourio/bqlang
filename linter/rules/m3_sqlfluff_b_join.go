@@ -44,7 +44,8 @@ func checkST11(ctx *StmtContext) {
 		}
 
 		scope := st11ReferenceScope(a, joinID)
-		if scope == sqlir.InvalidNode || st11SourceReferenced(ctx, scope, joinID, src, aliases) {
+		if scope == sqlir.InvalidNode ||
+			st11SourceReferenced(ctx, scope, st11QueryTailClauses(a, scope), joinID, src, aliases) {
 			continue
 		}
 
@@ -92,7 +93,8 @@ func st11OptionalSide(a *sqlir.FlatAST, joinID uint32) (uint32, string) {
 }
 
 // st11ReferenceScope returns the subtree in which the joined source's alias is
-// visible: the enclosing SELECT, or the whole pipe query for pipe JOINs.
+// visible: the enclosing SELECT, or the whole pipe query for pipe JOINs. The
+// clauses of the query wrapping a SELECT (st11QueryTailClauses) see it too.
 func st11ReferenceScope(a *sqlir.FlatAST, joinID uint32) uint32 {
 	parent := a.Nodes[joinID].Parent
 	if parent != sqlir.InvalidNode && a.Kind(parent) == googlesql.ASTNodeKindAstPipeJoin {
@@ -110,6 +112,29 @@ func st11ReferenceScope(a *sqlir.FlatAST, joinID uint32) uint32 {
 	}
 
 	return sqlir.InvalidNode
+}
+
+// st11QueryTailClauses returns the clauses that follow scope inside the
+// ASTQuery directly wrapping it (ORDER BY, LIMIT/OFFSET, and any pipe
+// operators): ORDER BY can still read the SELECT's FROM range variables, and
+// later clauses are scanned conservatively. QUALIFY and WINDOW live inside
+// the SELECT itself.
+func st11QueryTailClauses(a *sqlir.FlatAST, scope uint32) []uint32 {
+	if a.Kind(scope) != googlesql.ASTNodeKindAstSelect {
+		return nil
+	}
+
+	q := a.Nodes[scope].Parent
+	if q == sqlir.InvalidNode || a.Kind(q) != googlesql.ASTNodeKindAstQuery {
+		return nil
+	}
+
+	var out []uint32
+	for c := a.Nodes[scope].NextSibling; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		out = append(out, c)
+	}
+
+	return out
 }
 
 func st11AllSourceAliases(a *sqlir.FlatAST) map[string]struct{} {
@@ -131,11 +156,18 @@ func st11AllSourceAliases(a *sqlir.FlatAST) map[string]struct{} {
 	return out
 }
 
-// st11SourceReferenced conservatively reports whether anything in scope
-// outside the join's own ON/USING clause may read the optional source: its
-// alias, a wildcard, or an unqualified name that is (or may be) one of its
-// columns.
-func st11SourceReferenced(ctx *StmtContext, scope, joinID uint32, src fromSourceInfo, aliases map[string]struct{}) bool {
+// st11SourceReferenced conservatively reports whether anything in scope (or
+// in the tail clauses of its query) outside the join's own ON/USING clause
+// may read the optional source: its alias, a wildcard, or an unqualified name
+// that is (or may be) one of its columns.
+func st11SourceReferenced(
+	ctx *StmtContext,
+	scope uint32,
+	tail []uint32,
+	joinID uint32,
+	src fromSourceInfo,
+	aliases map[string]struct{},
+) bool {
 	a := ctx.FlatAST
 	if st11ScopeHasWildcard(a, scope, src.nodeID) {
 		return true
@@ -154,8 +186,9 @@ func st11SourceReferenced(ctx *StmtContext, scope, joinID uint32, src fromSource
 
 	lowerAlias := strings.ToLower(src.alias)
 	end := a.Nodes[scope].SubtreeEnd
+	inTail := func(n uint32) bool { return slices.ContainsFunc(tail, func(c uint32) bool { return a.Contains(c, n) }) }
 	for _, ref := range a.Scope().ColumnRefs(sqlir.InvalidNode) {
-		if ref.Node <= scope || ref.Node >= end || len(ref.Parts) == 0 ||
+		if len(ref.Parts) == 0 || ((ref.Node <= scope || ref.Node >= end) && !inTail(ref.Node)) ||
 			slices.ContainsFunc(excluded, func(d uint32) bool { return a.Contains(d, ref.Node) }) {
 			continue
 		}

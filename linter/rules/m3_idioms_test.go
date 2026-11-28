@@ -81,6 +81,14 @@ func applyFixEdits(src string, fx rules.FixSpec) string {
 func assertParsesAndAnalyzes(t *testing.T, store *catalog.Store, sql string, analyze bool) {
 	t.Helper()
 
+	require.NoError(t, parseAndAnalyze(t, store, sql, analyze), "SQL must parse and analyze: %s", sql)
+}
+
+// parseAndAnalyze parses sql and, when analyze is set, runs the real
+// GoogleSQL analyzer over it, returning the first error.
+func parseAndAnalyze(t *testing.T, store *catalog.Store, sql string, analyze bool) error {
+	t.Helper()
+
 	require.NoError(t, wasm.Init())
 	po, err := wasm.NewParserOptions()
 	require.NoError(t, err)
@@ -117,7 +125,8 @@ func assertParsesAndAnalyzes(t *testing.T, store *catalog.Store, sql string, ana
 		return struct{}{}, aErr
 	})
 	wasm.MaybeNudgeGC()
-	require.NoError(t, err, "SQL must parse and analyze: %s", sql)
+
+	return err
 }
 
 func runM3IdiomCases(t *testing.T, cases []m3IdiomCase) {
@@ -287,6 +296,10 @@ func TestM3IdiomIfTypedLiteralAndExtend(t *testing.T) {
 		{name: "extend_later_range_var_unsafe", code: "BQI009", sql: "FROM t AS a |> SELECT *, 1 AS z |> WHERE a = 'x'", want: 1, app: rules.ApplicabilityUnsafe, fixUnchecked: true},
 		{name: "extend_alias_shadows_table_unsafe", code: "BQI009", sql: "FROM t |> SELECT *, 1 AS t |> SELECT t + 1 AS u", want: 1, app: rules.ApplicabilityUnsafe, fixUnchecked: true},
 		{name: "extend_value_table_unsafe", code: "BQI009", sql: "FROM UNNEST([STRUCT(1 AS f)]) AS e |> SELECT *, 1 AS z", want: 1, app: rules.ApplicabilityUnsafe},
+		{name: "extend_value_cte_indirection_unsafe", code: "BQI009", sql: "WITH v AS (SELECT AS STRUCT 1 AS a, 2 AS b), c AS (FROM v) FROM c |> SELECT *, a + 1 AS z", want: 1, app: rules.ApplicabilityUnsafe, fixUnchecked: true},
+		{name: "extend_value_cte_table_chain_unsafe", code: "BQI009", sql: "WITH v AS (SELECT AS VALUE STRUCT(1 AS a, 2 AS b)), c AS (FROM v |> WHERE a > 0), d AS (FROM (FROM c) AS e) FROM d |> SELECT *, a + 1 AS z", want: 1, app: rules.ApplicabilityUnsafe, fixUnchecked: true},
+		{name: "extend_value_cte_select_from_unsafe", code: "BQI009", sql: "WITH v AS (SELECT AS STRUCT 1 AS a, 2 AS b), c AS (SELECT * FROM v WHERE a > 0) FROM c |> SELECT *, a + 1 AS z", want: 1, app: rules.ApplicabilityUnsafe, fixUnchecked: true},
+		{name: "extend_plain_cte_safe", code: "BQI009", sql: "WITH c AS (SELECT a, b FROM t) FROM c |> SELECT *, b + 1 AS z", want: 1, app: rules.ApplicabilitySafe, fixed: "WITH c AS (SELECT a, b FROM t) FROM c |> EXTEND b + 1 AS z"},
 		{name: "neg_star_except", code: "BQI009", sql: "FROM t |> SELECT * EXCEPT (a), 1 AS z"},
 		{name: "neg_dot_star", code: "BQI009", sql: "FROM t |> SELECT t.*, 1 AS z"},
 		{name: "neg_star_not_first", code: "BQI009", sql: "FROM t |> SELECT 1 AS z, *"},
@@ -308,4 +321,105 @@ func TestM3IdiomPreferQualify(t *testing.T) {
 		{name: "neg_non_window_filter", code: "BQI001", sql: "SELECT * FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY b) AS rn FROM t) WHERE b = 1"},
 		{name: "neg_cte", code: "BQI001", sql: "WITH r AS (SELECT a, ROW_NUMBER() OVER (ORDER BY b) AS rn FROM t) SELECT a FROM r WHERE rn = 1"},
 	})
+}
+
+// TestBQI010TimestampLiteralOracle pins the BQI010 TIMESTAMP literal grammar
+// and checks every reported rewrite against the real analyzer: a literal the
+// analyzer rejects must never be offered as a fix (Safe or Unsafe).
+func TestBQI010TimestampLiteralOracle(t *testing.T) {
+	t.Parallel()
+
+	const (
+		none   = rules.ApplicabilityNone
+		safe   = rules.ApplicabilitySafe
+		unsafe = rules.ApplicabilityUnsafe
+	)
+
+	samples := []struct {
+		lit      string
+		want     rules.Applicability
+		accepted bool // analyzer verdict on TIMESTAMP '<lit>'
+	}{
+		{"2020-01-01 00:00:00+00", safe, true},
+		{"2020-01-01 00:00:00+5", safe, true},
+		{"2020-01-01 00:00:00+05:30", safe, true},
+		{"2020-01-01 00:00:00-12:00", safe, true},
+		{"2020-01-01 00:00:00+14", safe, true},
+		{"2020-01-01 00:00:00+14:00", safe, true},
+		{"2020-01-01 00:00:00-14:00", safe, true},
+		{"2020-01-01 00:00:00+13:59", safe, true},
+		{"2020-01-01 00:00:00Z", safe, true},
+		{"2020-01-01 00:00:00z", safe, true},
+		{"2020-01-01T00:00:00Z", safe, true},
+		{"2020-01-01 00:00:00 UTC", safe, true},
+		{"2020-01-01T00:00:00 UTC", safe, true},
+		{"2020-01-01 00:00:00.123456 UTC", safe, true},
+		{"0001-01-01 00:00:00+00", safe, true},
+		{"9999-12-31 23:59:59.999999+00", safe, true},
+		{"2020-01-01 00:00:00", unsafe, true},
+		{"2020-01-01", unsafe, true},
+		{"2020-01-01T00:00:00", unsafe, true},
+		{"9999-12-31", unsafe, true},
+		// Rejected by the analyzer: never offered.
+		{"2020-01-01 UTC", none, false},
+		{"2020-01-01UTC", none, false},
+		{"2020-01-01 Z", none, false},
+		{"2020-01-01Z", none, false},
+		{"2020-01-01+00", none, false},
+		{"2020-01-01 00:00:00UTC", none, false},
+		{"2020-01-01 00:00:00 utc", none, false},
+		{"2020-01-01 00:00:00  UTC", none, false},
+		{"2020-01-01 00:00:00 Z", none, false},
+		{"2020-01-01 00:00:00 +05:30", none, false},
+		{"2020-01-01 00:00:00 -05:30", none, false},
+		{"2020-01-01 00:00:00 +00", none, false},
+		{"2020-01-01 00:00:00+15", none, false},
+		{"2020-01-01 00:00:00-15", none, false},
+		{"2020-01-01 00:00:00+99", none, false},
+		{"2020-01-01 00:00:00+14:59", none, false},
+		{"2020-01-01 00:00:00-14:01", none, false},
+		{"2020-01-01 00:00:00+05:60", none, false},
+		{"2020-01-01 00:00:00+00:00:00", none, false},
+		{"2020-01-01 00:00:00+00:00 UTC", none, false},
+		{"2020-01-01 00:00:00.1234567+00", none, false},
+		{"2020-01-01 00:00:00.+00", none, false},
+		{"2020-01-01 24:00:00+00", none, false},
+		{"2020-01-01 00:00+00", none, false},
+		{"2020-01-01 00:00:00 Foo/Bar", none, false},
+		{"0001-01-01 00:00:00+01", none, false},
+		{"9999-12-31 23:59:59.999999-01", none, false},
+		{"9999-12-31 23:59:59", none, false},
+		// Accepted by the analyzer but outside the strict grammar: not
+		// reported (named zones, compact offsets, single-digit fields,
+		// zoneless literals at the range edges).
+		{"2020-01-01 00:00:00 America/Los_Angeles", none, true},
+		{"2020-01-01 00:00:00 UTC+3", none, true},
+		{"2020-01-01 00:00:00+0530", none, true},
+		{"2020-01-01 +00", none, true},
+		{"2020-1-1 0:0:0+00", none, true},
+		{"0001-01-01 00:00:00", none, true},
+	}
+
+	store := setupM3IdiomStore(t)
+	for _, tc := range samples {
+		t.Run(tc.lit, func(t *testing.T) {
+			t.Parallel()
+
+			typed := "SELECT TIMESTAMP '" + tc.lit + "' AS v"
+			aErr := parseAndAnalyze(t, store, typed, true)
+			require.Equal(t, tc.accepted, aErr == nil, "analyzer verdict for %s: %v", typed, aErr)
+
+			findings := runSingleRuleOnSQL(t, "BQI010", "SELECT CAST('"+tc.lit+"' AS TIMESTAMP) AS v", nil, nil, nil)
+			if tc.want == none {
+				assert.Empty(t, findings)
+
+				return
+			}
+
+			require.Len(t, findings, 1)
+			require.Len(t, findings[0].Fixes, 1)
+			assert.Equal(t, tc.want, findings[0].Fixes[0].Applicability)
+			require.NoError(t, aErr, "BQI010 offered a fix the analyzer rejects: %s", typed)
+		})
+	}
 }

@@ -69,3 +69,20 @@ FROM users
           user_id + 1 AS next_id
 |> WHERE next_id > 1;
 """
+
+[[cases]]
+description = "Value table reached through CTE indirection keeps the EXTEND rewrite Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+WITH v AS (SELECT AS STRUCT 1 AS a, 2 AS b),
+     c AS (FROM v)
+FROM c
+|> EXTEND a + 1 AS z;
+"""
+input = """
+WITH v AS (SELECT AS STRUCT 1 AS a, 2 AS b),
+     c AS (FROM v)
+FROM c
+|> SELECT *, a + 1 AS z;
+"""

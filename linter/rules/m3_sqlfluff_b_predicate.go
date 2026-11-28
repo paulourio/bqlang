@@ -21,95 +21,244 @@ var st09MirroredOps = map[string]string{
 	">=": "<=",
 }
 
-func checkST09Node(ctx *ASTContext, nodeIdx uint32) {
-	if ctx == nil || ctx.FlatAST == nil {
+func checkST09(ctx *StmtContext) {
+	if ctx == nil || ctx.FlatAST == nil || !ctx.FlatAST.HasKind(googlesql.ASTNodeKindAstJoin) {
 		return
 	}
 
 	a := ctx.FlatAST
-	joinID := a.Nodes[nodeIdx].Parent
-	if joinID == sqlir.InvalidNode || a.Kind(joinID) != googlesql.ASTNodeKindAstJoin {
-		return
-	}
-
-	order := st09JoinAliasOrder(a, joinID)
-	if len(order) < 2 {
-		return
-	}
-
 	preferLater := false
 	if v, ok := ctx.RuleOptions("ST09").String("preferred_first_table_in_join_clause"); ok && strings.EqualFold(v, "later") {
 		preferLater = true
 	}
 
-	end := a.Nodes[nodeIdx].SubtreeEnd
-	for i := nodeIdx + 1; i < end; {
-		switch a.Kind(i) {
-		case googlesql.ASTNodeKindAstExpressionSubquery:
-			i = a.Nodes[i].SubtreeEnd
+	for i := range a.Nodes {
+		id := uint32(i)
+		switch a.Kind(id) {
+		case googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
+			if p := a.Nodes[id].Parent; p != sqlir.InvalidNode && st09IsJoinTreeParent(a.Kind(p)) {
+				continue
+			}
 
-			continue
-		case googlesql.ASTNodeKindAstBinaryExpression:
-			checkST09Comparison(ctx, i, order, preferLater)
+			// Root of a FROM join tree: rank its sources once and check every
+			// ON clause of the tree against that order.
+			var tree st09JoinTree
+			tree.collect(a, id)
+			st09CheckOnClauses(ctx, tree.ons, st09RankAliases(tree.sources), preferLater)
+		case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
+			st09CheckPipeJoins(ctx, id, preferLater)
 		default:
 		}
-
-		i++
 	}
 }
 
-// st09JoinAliasOrder maps each lower-cased source alias visible to joinID's ON
-// clause to its appearance rank (earlier sources rank lower).
-func st09JoinAliasOrder(a *sqlir.FlatAST, joinID uint32) map[string]int {
-	var sources []fromSourceInfo
-	if parent := a.Nodes[joinID].Parent; parent != sqlir.InvalidNode && a.Kind(parent) == googlesql.ASTNodeKindAstPipeJoin {
-		container := a.Nodes[parent].Parent
-		if container == sqlir.InvalidNode {
-			return nil
-		}
+// st09IsJoinTreeParent reports whether a node of kind k nests a join inside
+// a larger join tree (whose root owns the alias order).
+func st09IsJoinTreeParent(k googlesql.ASTNodeKind) bool {
+	switch k {
+	case googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin, googlesql.ASTNodeKindAstPipeJoin:
+		return true
+	default:
+		return false
+	}
+}
 
-		sources = pipeContainerSources(a, container, parent)
-		for c := a.Nodes[joinID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-			if a.Kind(c) != googlesql.ASTNodeKindAstPipeJoinLhsPlaceholder {
-				sources = append(sources, st09DirectSourcesOfChild(a, c)...)
-			}
+// st09JoinTree accumulates the sources (in appearance order) and the ON
+// clauses of one join tree, skipping subqueries, which own their join trees.
+type st09JoinTree struct {
+	sources []fromSourceInfo
+	ons     []uint32
+}
+
+func (t *st09JoinTree) collect(a *sqlir.FlatAST, id uint32) {
+	for c := a.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
+			t.collect(a, c)
+		case googlesql.ASTNodeKindAstOnClause:
+			t.ons = append(t.ons, c)
+		default:
+			t.sources = st09AppendSource(a, c, t.sources)
 		}
-	} else {
-		sources = st09DirectSources(a, joinID)
+	}
+}
+
+// st09CheckPipeJoins checks the pipe JOIN stages of a pipe container. The
+// sources visible to each stage are threaded through the stages once, so a
+// chain of pipe JOINs costs linear time.
+func st09CheckPipeJoins(ctx *StmtContext, containerID uint32, preferLater bool) {
+	a := ctx.FlatAST
+	if a.ChildByKind(containerID, googlesql.ASTNodeKindAstPipeJoin) == sqlir.InvalidNode {
+		return
 	}
 
-	order := make(map[string]int, len(sources))
-	for idx, src := range sources {
+	var sources []fromSourceInfo
+	if a.Kind(containerID) == googlesql.ASTNodeKindAstSubpipeline {
+		sources = subpipelineInitialSources(a, containerID)
+	}
+
+	var ranks st09Ranks
+	for c := a.Nodes[containerID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) != googlesql.ASTNodeKindAstPipeJoin {
+			next := stepPipeSources(a, c, sources)
+			if !st09SameSources(next, sources) {
+				ranks.reset()
+			}
+
+			sources = next
+
+			continue
+		}
+
+		joinID := a.ChildByKind(c, googlesql.ASTNodeKindAstJoin)
+		if joinID == sqlir.InvalidNode {
+			continue
+		}
+
+		var tree st09JoinTree
+		tree.collect(a, joinID)
+		ranks.extend(sources)
+		st09CheckOnClauses(ctx, tree.ons, ranks.with(tree.sources), preferLater)
+		// Same sources as appendPipeJoinSources, appended in place.
+		sources = append(sources, collectFromSources(a, joinID)...)
+	}
+}
+
+// st09SameSources reports whether next is prev unchanged (same backing array
+// and length), so incremental ranks stay valid.
+func st09SameSources(next, prev []fromSourceInfo) bool {
+	return len(next) == len(prev) && (len(next) == 0 || &next[0] == &prev[0])
+}
+
+// st09Ranks incrementally ranks the lower-cased aliases of a growing source
+// list; a duplicate alias makes the order ambiguous.
+type st09Ranks struct {
+	order map[string]int
+	n     int
+	dup   bool
+}
+
+func (r *st09Ranks) reset() {
+	*r = st09Ranks{}
+}
+
+func (r *st09Ranks) extend(sources []fromSourceInfo) {
+	if r.order == nil {
+		r.order = make(map[string]int, len(sources))
+	}
+
+	for ; r.n < len(sources); r.n++ {
+		r.dup = r.add(r.order, sources[r.n].alias, r.n) || r.dup
+	}
+}
+
+func (*st09Ranks) add(order map[string]int, alias string, rank int) (dup bool) {
+	if alias == "" {
+		return false
+	}
+
+	key := strings.ToLower(alias)
+	if _, seen := order[key]; seen {
+		return true
+	}
+
+	order[key] = rank
+
+	return false
+}
+
+// with returns the ranks extended by extra (ranked after the current
+// sources) without copying or mutating r; the order is empty when any alias
+// is duplicated.
+func (r *st09Ranks) with(extra []fromSourceInfo) st09Order {
+	if r.dup {
+		return st09Order{}
+	}
+
+	ext := make(map[string]int, len(extra))
+	for i, src := range extra {
 		if src.alias == "" {
 			continue
 		}
 
-		key := strings.ToLower(src.alias)
-		if _, dup := order[key]; dup {
-			return nil
+		if _, seen := r.order[strings.ToLower(src.alias)]; seen || r.add(ext, src.alias, r.n+i) {
+			return st09Order{}
 		}
-
-		order[key] = idx
 	}
 
-	return order
+	return st09Order{base: r.order, extra: ext}
 }
 
-// st09DirectSources lists the FROM sources under a join tree in appearance
-// order, skipping ON/USING clauses.
-func st09DirectSources(a *sqlir.FlatAST, joinID uint32) []fromSourceInfo {
-	var out []fromSourceInfo
-	for c := a.Nodes[joinID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		out = append(out, st09DirectSourcesOfChild(a, c)...)
+// st09Order maps lower-cased source aliases to appearance ranks (earlier
+// sources rank lower) as a base map plus a small extension.
+type st09Order struct {
+	base, extra map[string]int
+}
+
+func (o st09Order) size() int { return len(o.base) + len(o.extra) }
+
+func (o st09Order) rank(key string) (int, bool) {
+	if v, ok := o.extra[key]; ok {
+		return v, true
 	}
 
-	return out
+	v, ok := o.base[key]
+
+	return v, ok
+}
+
+// st09RankAliases ranks sources in appearance order; the order is empty
+// when an alias is duplicated.
+func st09RankAliases(sources []fromSourceInfo) st09Order {
+	var r st09Ranks
+	r.extend(sources)
+	if r.dup {
+		return st09Order{}
+	}
+
+	return st09Order{base: r.order}
+}
+
+// st09CheckOnClauses checks the comparisons of each ON clause against order.
+// Subqueries are skipped: their joins are checked against their own order.
+func st09CheckOnClauses(ctx *StmtContext, ons []uint32, order st09Order, preferLater bool) {
+	if order.size() < 2 {
+		return
+	}
+
+	a := ctx.FlatAST
+	for _, on := range ons {
+		end := a.Nodes[on].SubtreeEnd
+		for i := on + 1; i < end; {
+			switch a.Kind(i) {
+			case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstQuery:
+				i = a.Nodes[i].SubtreeEnd
+
+				continue
+			case googlesql.ASTNodeKindAstBinaryExpression:
+				checkST09Comparison(ctx, i, order, preferLater)
+			default:
+			}
+
+			i++
+		}
+	}
 }
 
 func st09DirectSourcesOfChild(a *sqlir.FlatAST, c uint32) []fromSourceInfo {
+	return st09AppendSource(a, c, nil)
+}
+
+// st09AppendSource appends the FROM sources of join child c to out. It
+// accumulates into one slice, so deep left-nested join chains stay linear.
+func st09AppendSource(a *sqlir.FlatAST, c uint32, out []fromSourceInfo) []fromSourceInfo {
 	switch a.Kind(c) {
 	case googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
-		return st09DirectSources(a, c)
+		for gc := a.Nodes[c].FirstChild; gc != sqlir.InvalidNode; gc = a.Nodes[gc].NextSibling {
+			out = st09AppendSource(a, gc, out)
+		}
+
+		return out
 	case googlesql.ASTNodeKindAstTablePathExpression,
 		googlesql.ASTNodeKindAstTableSubquery,
 		googlesql.ASTNodeKindAstUnnestExpressionWithOptAliasAndOffset,
@@ -121,13 +270,13 @@ func st09DirectSourcesOfChild(a *sqlir.FlatAST, c uint32) []fromSourceInfo {
 			}
 		}
 
-		return []fromSourceInfo{{nodeID: c, alias: alias}}
+		return append(out, fromSourceInfo{nodeID: c, alias: alias})
 	default:
-		return nil
+		return out
 	}
 }
 
-func st09OperandAlias(a *sqlir.FlatAST, id uint32, order map[string]int) (int, bool) {
+func st09OperandAlias(a *sqlir.FlatAST, id uint32, order st09Order) (int, bool) {
 	if a.Kind(id) != googlesql.ASTNodeKindAstPathExpression {
 		return 0, false
 	}
@@ -137,12 +286,10 @@ func st09OperandAlias(a *sqlir.FlatAST, id uint32, order map[string]int) (int, b
 		return 0, false
 	}
 
-	rank, ok := order[strings.ToLower(parts[0])]
-
-	return rank, ok
+	return order.rank(strings.ToLower(parts[0]))
 }
 
-func checkST09Comparison(ctx *ASTContext, binID uint32, order map[string]int, preferLater bool) {
+func checkST09Comparison(ctx *StmtContext, binID uint32, order st09Order, preferLater bool) {
 	a := ctx.FlatAST
 	op := a.Payload(binID)
 	mirrored, ok := st09MirroredOps[op]
@@ -188,7 +335,7 @@ func checkST09Comparison(ctx *ASTContext, binID uint32, order map[string]int, pr
 	})
 }
 
-func st09SwapEdits(ctx *ASTContext, lhs, rhs uint32, op, mirrored string) ([]EditSpec, bool) {
+func st09SwapEdits(ctx *StmtContext, lhs, rhs uint32, op, mirrored string) ([]EditSpec, bool) {
 	a := ctx.FlatAST
 	ls, le := m3bOuterSpan(a, lhs)
 	rs, re := m3bOuterSpan(a, rhs)

@@ -319,6 +319,10 @@ type al05ExplicitAlias struct {
 	quoted     bool
 	isPipeAs   bool
 	pipeAsNode uint32
+	// exposedRebinds records that the name exposed by removing the alias
+	// (the table's implicit alias) is referenced in the alias's scope, so
+	// removal could rebind that reference to the table's row.
+	exposedRebinds bool
 }
 
 func collectExplicitFromAliases(a *sqlir.FlatAST, sources []fromSourceInfo) []al05ExplicitAlias {
@@ -383,6 +387,11 @@ func checkAL05SelectScope(
 			continue
 		}
 
+		// Name resolution is case-insensitive: probe without alias_case_check.
+		al.exposedRebinds = al05ExposedNameUsed(al, func(probe al05ExplicitAlias) bool {
+			return isAliasUsedInSelectScope(a, selID, fromID, orderByID, probe, "") ||
+				al05TablePathHeadUsed(a, selID, al.src.nodeID, probe)
+		})
 		unused = append(unused, al)
 	}
 
@@ -471,6 +480,11 @@ func collectPipeStageUnusedAliases(
 		}
 
 		if !isAliasUsedInFollowingPipeStages(a, stageID, al, caseMode) {
+			al.exposedRebinds = al05ExposedNameUsed(al, func(probe al05ExplicitAlias) bool {
+				return isAliasUsedInSubtree(a, clauseID, probe, "", al.aliasID) ||
+					isAliasUsedInFollowingPipeStages(a, stageID, probe, "") ||
+					al05TablePathHeadUsed(a, clauseID, al.src.nodeID, probe)
+			})
 			out = append(out, al)
 		}
 	}
@@ -696,7 +710,17 @@ func isAL05SkippedSubtreeKind(k googlesql.ASTNodeKind) bool {
 		googlesql.ASTNodeKindAstUsingClause,
 		googlesql.ASTNodeKindAstStarExceptList,
 		googlesql.ASTNodeKindAstParameterExpr,
-		googlesql.ASTNodeKindAstSystemVariableExpr:
+		googlesql.ASTNodeKindAstSystemVariableExpr,
+		// Type names (CAST(x AS NUMERIC), ARRAY<STRING>, ...) are not
+		// references to a same-named table alias.
+		googlesql.ASTNodeKindAstSimpleType,
+		googlesql.ASTNodeKindAstArrayType,
+		googlesql.ASTNodeKindAstStructType,
+		googlesql.ASTNodeKindAstMapType,
+		googlesql.ASTNodeKindAstRangeType,
+		googlesql.ASTNodeKindAstFunctionType,
+		googlesql.ASTNodeKindAstTemplatedParameterType,
+		googlesql.ASTNodeKindAstTypeParameterList:
 		return true
 	default:
 		return false
@@ -855,6 +879,10 @@ func al05SafeToRemove(
 		return true
 	}
 
+	if al.exposedRebinds {
+		return false
+	}
+
 	// Removing AS alias on a table/TVF exposes pathTail(src.parts) in the FROM scope.
 	// Safe only when it does not collide with another source's exposed name or
 	// another unused candidate's post-removal exposed name in the same scope.
@@ -883,6 +911,49 @@ func al05SafeToRemove(
 	}
 
 	return true
+}
+
+// al05ExposedNameUsed reports whether the implicit alias that removing al
+// would expose (the table's last path segment) is referenced where the new
+// range variable becomes visible. A range variable takes precedence over a
+// same-named column, and correlated subqueries see it too, so such a reference
+// (`t.a` in a nested subquery, or a column named like the table) would bind
+// to the table's row after the removal. usedIn evaluates a probe alias over the
+// scope, including nested subqueries.
+func al05ExposedNameUsed(al al05ExplicitAlias, usedIn func(al05ExplicitAlias) bool) bool {
+	if al.src.kind == fromSourceSubquery || al.src.kind == fromSourceGraph {
+		return false
+	}
+
+	exposed := pathTail(al.src.parts)
+	if exposed == "" {
+		return true
+	}
+
+	return usedIn(al05ExplicitAlias{src: al.src, aliasID: al.aliasID, alias: exposed})
+}
+
+// al05TablePathHeadUsed reports whether a multi-part FROM path under rootID
+// other than srcID starts with the probe name: GoogleSQL resolves such heads
+// against range variables first (correlated array paths such as `t.arr`).
+func al05TablePathHeadUsed(a *sqlir.FlatAST, rootID, srcID uint32, probe al05ExplicitAlias) bool {
+	end := a.Nodes[rootID].SubtreeEnd
+	for i := rootID + 1; i < end; i++ {
+		if a.Kind(i) != googlesql.ASTNodeKindAstTablePathExpression || i == srcID {
+			continue
+		}
+
+		pathID := a.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression)
+		if pathID == sqlir.InvalidNode || len(a.PathParts(pathID)) < 2 {
+			continue
+		}
+
+		if pathFirstIdentMatches(a, pathID, probe, "") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // --- AL08: Duplicate column alias in SELECT list (TierHybrid) ---

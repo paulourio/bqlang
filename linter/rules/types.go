@@ -128,8 +128,11 @@ type ASTContext struct {
 	// a Jinja block tag ({% if %}, {% for %}, ...), so clauses may be appended
 	// or removed at render time.
 	JinjaControlFlow bool
-	currentCode      string
-	reportFn         func(Finding)
+	// ScriptVars holds the lower-cased names of variables DECLAREd by earlier
+	// statements of the script (nil when unknown).
+	ScriptVars  map[string]struct{}
+	currentCode string
+	reportFn    func(Finding)
 }
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.

@@ -1046,7 +1046,7 @@ func (l *Linter) runLintRules(
 
 	l.runLexicalRules(input, eff, tokens, mask, printOpts, ruleOptsFn, emit)
 
-	var scriptTempTables map[string]struct{}
+	var scriptTempTables, scriptVars map[string]struct{}
 	for i := range input.Statements {
 		if ctx.Err() != nil {
 			return out
@@ -1063,10 +1063,11 @@ func (l *Linter) runLintRules(
 				stmtDiags = append(stmtDiags, d)
 			}
 		}
-		l.runStatementRules(input, eff, st, scriptTempTables, printOpts, ruleOptsFn, stmtEmit)
+		l.runStatementRules(input, eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn, stmtEmit)
 		reconcileAL05WithRF02(stmtDiags, eff.fixableRules)
 		out = append(out, stmtDiags...)
 		scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
+		scriptVars = collectDeclaredVars(scriptVars, st.FlatAST)
 	}
 
 	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
@@ -1236,6 +1237,31 @@ func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatA
 	return next
 }
 
+// collectDeclaredVars returns existing extended with the lower-cased names of
+// the variables DECLAREd in flatAST, so later statements' rules can tell
+// script variables from columns.
+func collectDeclaredVars(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {
+	if flatAST == nil || !flatAST.HasKind(googlesql.ASTNodeKindAstVariableDeclaration) {
+		return existing
+	}
+
+	vars := flatAST.Scope().DeclaredVars()
+	if len(vars) == 0 {
+		return existing
+	}
+
+	next := make(map[string]struct{}, len(existing)+len(vars))
+	for k := range existing {
+		next[k] = struct{}{}
+	}
+
+	for _, v := range vars {
+		next[v.LowerName] = struct{}{}
+	}
+
+	return next
+}
+
 func (l *Linter) runLexicalRules(
 	input PreparedInput,
 	eff effectiveConfig,
@@ -1272,7 +1298,7 @@ func (l *Linter) runStatementRules(
 	input PreparedInput,
 	eff effectiveConfig,
 	st *PreparedStatement,
-	scriptTempTables map[string]struct{},
+	scriptTempTables, scriptVars map[string]struct{},
 	printOpts *formatter.PrintOptions,
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	emit func(*PreparedStatement, rules.Finding),
@@ -1304,6 +1330,7 @@ func (l *Linter) runStatementRules(
 				func(f rules.Finding) { emit(st, f) },
 			)
 			astCtx.JinjaControlFlow = stmtHasJinjaBlockTag(input, st)
+			astCtx.ScriptVars = scriptVars
 			l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
 		}
 	}

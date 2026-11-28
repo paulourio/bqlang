@@ -130,3 +130,26 @@ SELECT u.user_id
        ON o.user_id = u.user_id
       AND o.order_dt >= u.created_dt;
 """
+
+[[cases]]
+description = "Joins nested in an ON-clause IN subquery follow their own alias order; fixes converge without a cycle"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["ST09"]
+"""
+expected_fixed = """
+SELECT COUNT(*) AS z
+  FROM users AS u
+       INNER JOIN
+       items AS t
+       ON u.user_id IN (SELECT t.user_id FROM items AS t INNER JOIN users AS u ON t.user_id = u.user_id);
+"""
+input = """
+SELECT COUNT(*) AS z
+  FROM users AS u
+       INNER JOIN
+       items AS t
+       ON u.user_id IN (SELECT t.user_id FROM items AS t INNER JOIN users AS u ON u.user_id = t.user_id);
+"""
