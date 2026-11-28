@@ -120,7 +120,10 @@ UPDATE lint_file_cache
 
 // CacheConfigInput captures all effective settings that can alter diagnostics for a file.
 type CacheConfigInput struct {
-	Version        string
+	Version string
+	// Build identifies the running build beyond Version (see
+	// buildFingerprint); CacheConfigDigest fills it in.
+	Build          [32]byte
 	Resolve        bool
 	DefaultProject string
 	DefaultDataset string
@@ -138,6 +141,7 @@ type CacheConfigInput struct {
 func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 	h := sha256.New()
 	writeHashString(h, in.Version)
+	_, _ = h.Write(in.Build[:])
 	writeHashBool(h, in.Resolve)
 
 	if in.Resolve {
@@ -238,6 +242,7 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 
 	return CacheConfigInput{
 		Version:        version,
+		Build:          buildFingerprint(),
 		Resolve:        eff.resolve,
 		DefaultProject: defProj,
 		DefaultDataset: defDS,

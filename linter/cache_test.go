@@ -273,6 +273,12 @@ func TestLintCacheConfigDigestSensitivity(t *testing.T) {
 	changedSev.Severities[0] = bqconfig.SeverityError
 	assert.NotEqual(t, baseSum, linter.ComputeConfigDigest(changedSev))
 
+	// Two builds reporting the same version (dirty rebuilds, "dev") differ
+	// in their build fingerprint.
+	rebuilt := base
+	rebuilt.Build[0] = 1
+	assert.NotEqual(t, baseSum, linter.ComputeConfigDigest(rebuilt))
+
 	// When Resolve == false, DefaultProject/DefaultDataset do not alter config digest.
 	noResA := base
 	noResA.Resolve = false
