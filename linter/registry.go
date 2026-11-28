@@ -163,7 +163,32 @@ func (m RuleMeta) RuleSpec() bqconfig.RuleSpec {
 		Aliases:         slices.Clone(m.Aliases),
 		DefaultEnabled:  m.DefaultEnabled,
 		DefaultSeverity: m.DefaultSeverity,
+		Presets:         m.presets(),
 	}
+}
+
+// presets returns the rule sets that m's metadata places it in. It is the
+// only definition of their membership; bqconfig adds @default and @all.
+func (m RuleMeta) presets() bqconfig.RulePresetSet {
+	var s bqconfig.RulePresetSet
+
+	switch m.ResolutionMode {
+	case ResolutionNone:
+		s = s.With(bqconfig.PresetASTOnly)
+	case ResolutionRequired:
+		s = s.With(bqconfig.PresetSemantic)
+	case ResolutionUpgradable:
+	}
+
+	if m.Fixability != ApplicabilityNone {
+		s = s.With(bqconfig.PresetFixable)
+	}
+
+	if m.Fixability == ApplicabilitySafe {
+		s = s.With(bqconfig.PresetSafeFix)
+	}
+
+	return s
 }
 
 type ruleRegistry struct {
@@ -173,8 +198,10 @@ type ruleRegistry struct {
 	defaultSet         RuleSet
 	allSet             RuleSet
 	resolutionRequired RuleSet
-	bindings           [MaxRules]rules.RuleBinding
-	dispatcher         ASTDispatcher
+	// byPreset holds each rule set's members, indexed by bqconfig.RulePreset.
+	byPreset   []RuleSet
+	bindings   [MaxRules]rules.RuleBinding
+	dispatcher ASTDispatcher
 	// specs holds each rule's prepared bqconfig.RuleSpec, indexed like rules.
 	specs []bqconfig.RuleSpec
 }
@@ -203,7 +230,8 @@ func LookupRule(codeOrSlug string) (RuleMeta, bool) {
 }
 
 // LookupRules resolves a rule selector (code, slug, alias, domain prefix,
-// "DEFAULT", or "ALL") to matching RuleMeta entries.
+// rule set such as "@ast-only", "DEFAULT", or "ALL") to matching RuleMeta
+// entries.
 func LookupRules(selector string) ([]RuleMeta, bool) {
 	set, ok := ResolveSelector(selector)
 	if !ok {
@@ -221,11 +249,15 @@ func LookupRules(selector string) ([]RuleMeta, bool) {
 }
 
 // ResolveSelector resolves a rule selector (code, slug, alias, domain prefix,
-// "DEFAULT", or "ALL") to its RuleSet bitmask.
+// rule set such as "@ast-only", "DEFAULT", or "ALL") to its RuleSet bitmask.
 func ResolveSelector(selector string) (RuleSet, bool) {
 	trimmed := strings.TrimSpace(selector)
 	if trimmed == "" {
 		return RuleSet{}, false
+	}
+
+	if p, ok := bqconfig.LookupRulePreset(trimmed); ok {
+		return globalRegistry.byPreset[p], true
 	}
 
 	upper := strings.ToUpper(trimmed)
@@ -318,6 +350,8 @@ func buildGlobalRegistry() *ruleRegistry {
 		}
 	}
 
+	reg.byPreset = presetSets(reg.specs)
+
 	for _, b := range rules.BuiltinRules() {
 		reg.registerBinding(b)
 	}
@@ -333,6 +367,24 @@ func buildGlobalRegistry() *ruleRegistry {
 	}
 
 	return reg
+}
+
+// presetSets returns each rule set's members, indexed by
+// bqconfig.RulePreset and decided by the same InPreset that selector
+// matching calls.
+func presetSets(specs []bqconfig.RuleSpec) []RuleSet {
+	presets := bqconfig.RulePresets()
+	out := make([]RuleSet, len(presets))
+
+	for _, p := range presets {
+		for i, spec := range specs {
+			if spec.InPreset(p) {
+				out[p] = out[p].With(RuleID(i))
+			}
+		}
+	}
+
+	return out
 }
 
 func (r *ruleRegistry) registerBinding(b rules.RuleBinding) {

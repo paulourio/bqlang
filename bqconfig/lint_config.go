@@ -494,6 +494,10 @@ func (o *LintOptions) validateLists() error {
 		if err := validateNonEmptyStrings(item.name, item.vals); err != nil {
 			return err
 		}
+
+		if err := ValidateRuleSelectors(item.name, item.vals); err != nil {
+			return fmt.Errorf("Validate %w", err)
+		}
 	}
 
 	if err := validateGlobList("exclude", o.Exclude); err != nil {
@@ -532,6 +536,13 @@ func (o *LintOptions) validateMaps() error {
 		if !sev.IsValid() {
 			return fmt.Errorf("Validate severity[%q]=%q: %w", ruleSel, sev, ErrInvalidLintOption)
 		}
+
+		// A rule can belong to several rule sets, so a rule set key could
+		// give it two severities with no order between them.
+		if isRulePresetSelector(ruleSel) {
+			return fmt.Errorf("Validate severity[%q]: rule sets are not severity keys; use a rule code, prefix, or ALL: %w",
+				ruleSel, ErrInvalidLintOption)
+		}
 	}
 
 	if err := validatePerFileIgnores(o.PerFileIgnores); err != nil {
@@ -553,6 +564,10 @@ func validatePerFileIgnores(ignores map[string][]string) error {
 
 		if err := validateNonEmptyStrings("per_file_ignores["+pat+"]", rules); err != nil {
 			return err
+		}
+
+		if err := ValidateRuleSelectors("per_file_ignores["+pat+"]", rules); err != nil {
+			return fmt.Errorf("Validate %w", err)
 		}
 	}
 
@@ -1566,20 +1581,28 @@ func relativeMatchPath(baseDir, slashFile string, fileIsAbs bool) (string, bool)
 
 // MatchPerFileIgnore reports whether any glob in perFileIgnores matches relSlashPath
 // and targets any rule identifier (code, slug, alias, prefix, or "ALL") in identifiers.
+// Rule set selectors ("@name") need the rule's metadata, so they match nothing
+// here; ResolveRule evaluates them.
 func MatchPerFileIgnore(perFileIgnores map[string][]string, relSlashPath string, identifiers ...string) bool {
-	if len(perFileIgnores) == 0 || relSlashPath == "" || len(identifiers) == 0 {
+	if len(identifiers) == 0 {
+		return false
+	}
+
+	return matchPerFileIgnore(perFileIgnores, relSlashPath, func(sel string) bool {
+		return selectorMatchesAny(sel, identifiers)
+	})
+}
+
+// matchPerFileIgnore reports whether any glob in perFileIgnores matches
+// relSlashPath and lists a selector for which matches is true.
+func matchPerFileIgnore(perFileIgnores map[string][]string, relSlashPath string, matches func(string) bool) bool {
+	if len(perFileIgnores) == 0 || relSlashPath == "" {
 		return false
 	}
 
 	for pat, selectors := range perFileIgnores {
-		if !MatchGlob(pat, relSlashPath) {
-			continue
-		}
-
-		for _, sel := range selectors {
-			if selectorMatchesAny(sel, identifiers) {
-				return true
-			}
+		if MatchGlob(pat, relSlashPath) && slices.ContainsFunc(selectors, matches) {
+			return true
 		}
 	}
 
@@ -1746,6 +1769,9 @@ type RuleSpec struct {
 	Aliases         []string
 	DefaultEnabled  bool
 	DefaultSeverity Severity
+	// Presets holds the rule sets the rule belongs to by its registry
+	// metadata. InPreset decides @default and @all without it.
+	Presets RulePresetSet
 
 	// ids caches the match identifiers; see Prepared.
 	ids []string
@@ -2003,12 +2029,22 @@ func applyPerFileIgnoresPrecedence(spec RuleSpec, state *resolvedRuleState, in P
 	}
 
 	ids := ruleIdentifiers(spec)
+	matches := func(sel string) bool {
+		if isRulePresetSelector(sel) {
+			p, ok := LookupRulePreset(sel)
+
+			return ok && spec.InPreset(p)
+		}
+
+		return selectorMatchesAny(sel, ids)
+	}
+
 	relPath := NormalizeMatchPath(in.BaseDir, in.FilePath)
-	matched := MatchPerFileIgnore(in.FileLint.PerFileIgnores, relPath, ids...)
+	matched := matchPerFileIgnore(in.FileLint.PerFileIgnores, relPath, matches)
 	if !matched && in.BaseDir != "" && (relPath == ".." || strings.HasPrefix(relPath, "../")) {
 		slashFile := normalizeDriveCase(strings.ReplaceAll(strings.TrimSpace(in.FilePath), "\\", "/"))
 		if isAbsSlashPath(slashFile) {
-			matched = MatchPerFileIgnore(in.FileLint.PerFileIgnores, NormalizeMatchPath("", in.FilePath), ids...)
+			matched = matchPerFileIgnore(in.FileLint.PerFileIgnores, NormalizeMatchPath("", in.FilePath), matches)
 		}
 	}
 
@@ -2178,14 +2214,8 @@ func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
 			continue
 		}
 
-		// EqualFold instead of ToUpper: selectors are matched against every
-		// rule, and ToUpper allocates for each lowercase selector.
-		if strings.EqualFold(norm, "ALL") {
-			return true
-		}
-
-		if strings.EqualFold(norm, "DEFAULT") {
-			if spec.DefaultEnabled {
+		if match, handled := keywordSelectorMatches(spec, norm); handled {
+			if match {
 				return true
 			}
 
@@ -2206,6 +2236,26 @@ func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
 	}
 
 	return false
+}
+
+// keywordSelectorMatches evaluates the selectors that need no rule
+// identifiers: ALL, DEFAULT, and rule sets. handled reports whether norm, a
+// trimmed selector, is one of them.
+func keywordSelectorMatches(spec RuleSpec, norm string) (match, handled bool) {
+	// EqualFold instead of ToUpper: selectors are matched against every
+	// rule, and ToUpper allocates for each lowercase selector.
+	switch {
+	case strings.EqualFold(norm, "ALL"):
+		return true, true
+	case strings.EqualFold(norm, "DEFAULT"):
+		return spec.DefaultEnabled, true
+	case isRulePresetSelector(norm):
+		p, ok := LookupRulePreset(norm)
+
+		return ok && spec.InPreset(p), true
+	default:
+		return false, false
+	}
 }
 
 func selectorMatchesAny(selector string, identifiers []string) bool {

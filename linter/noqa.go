@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -1058,6 +1059,16 @@ func resolveNoqaSelector(raw string) (resolvedNoqaSel, bool) {
 	upper := strings.ToUpper(trimmed)
 	if upper == "ALL" {
 		return resolvedNoqaSel{name: "ALL", rules: globalRegistry.allSet}, true
+	}
+
+	if p, ok := bqconfig.LookupRulePreset(trimmed); ok {
+		name := p.Name()
+		if p == bqconfig.PresetAll {
+			// "@all" is a blanket entry, as "ALL" is (see entryMaybeUsed).
+			name = "ALL"
+		}
+
+		return resolvedNoqaSel{name: name, rules: globalRegistry.byPreset[p]}, true
 	}
 
 	if set, ok := globalRegistry.byPrefix[upper]; ok {
