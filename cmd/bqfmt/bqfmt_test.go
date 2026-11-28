@@ -22,7 +22,7 @@ func TestBqfmtCLI(t *testing.T) {
 
 		code := run(nil, strings.NewReader("select a, b from my_table where a = 1;"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 		assert.Equal(t, "SELECT a, b\n  FROM my_table\n WHERE a = 1\n", stdout.String())
 	})
 
@@ -35,7 +35,7 @@ func TestBqfmtCLI(t *testing.T) {
 
 		code := run(nil, strings.NewReader(alreadyFormatted), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 		assert.Equal(t, alreadyFormatted, stdout.String())
 	})
 
@@ -276,7 +276,7 @@ func TestBqfmtFlagsAndStreams(t *testing.T) {
 		code := run([]string{"-l"}, strings.NewReader("select 1"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Equal(t, "<standard input>\n", stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 
 		stdout.Reset()
 		stderr.Reset()
@@ -284,7 +284,7 @@ func TestBqfmtFlagsAndStreams(t *testing.T) {
 		code = run([]string{"-l"}, strings.NewReader("SELECT 1\n"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Empty(t, stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 	})
 
 	t.Run("-debug emits trace to stderr without polluting stdout", func(t *testing.T) {
@@ -321,7 +321,7 @@ func TestBqfmtFlagsAndStreams(t *testing.T) {
 
 				code := run(nil, strings.NewReader(tc.input), &stdout, &stderr)
 				require.Equal(t, 0, code, stderr.String())
-				assert.Empty(t, stderr.String())
+				assert.Empty(t, withoutDeprecation(stderr.String()))
 				assert.Equal(t, tc.want, stdout.String())
 			})
 		}
@@ -438,7 +438,7 @@ func TestBqfmtWalkSymlinksAndWriteSafety(t *testing.T) {
 
 		code := run([]string{"-l", "-w", dir}, strings.NewReader(""), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 		assert.Equal(t, bql+"\n"+bqlJ2+"\n"+sqlJ2+"\n"+bqlTpl+"\n"+sqlTpl+"\n", stdout.String())
 
 		tplContent, err := os.ReadFile(sqlTpl)
@@ -715,7 +715,7 @@ func TestRestoreOriginalAndReadSizeMismatch(t *testing.T) {
 		code := run([]string{"-l", dir}, strings.NewReader(""), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Equal(t, good+"\n", stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 	})
 
 	t.Run("explicitly targeted hidden directory is walked while its hidden children are skipped", func(t *testing.T) {
@@ -735,7 +735,7 @@ func TestRestoreOriginalAndReadSizeMismatch(t *testing.T) {
 		code := run([]string{"-l", hiddenRoot}, strings.NewReader(""), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Equal(t, target+"\n", stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 	})
 }
 
@@ -750,7 +750,7 @@ func TestBqfmtDiffCheckStdinFilenameAndVersion(t *testing.T) {
 		code := run([]string{"-version"}, strings.NewReader(""), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.True(t, strings.HasPrefix(stdout.String(), "bqfmt "), "got %q", stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 	})
 
 	t.Run("-d emits unified diff on changes and empty output when already formatted", func(t *testing.T) {
@@ -760,7 +760,7 @@ func TestBqfmtDiffCheckStdinFilenameAndVersion(t *testing.T) {
 
 		code := run([]string{"-d"}, strings.NewReader("select a, b from t"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 		assert.Contains(t, stdout.String(), "--- <standard input>.orig\n+++ <standard input>\n")
 		assert.Contains(t, stdout.String(), "-select a, b from t\n\\ No newline at end of file\n")
 		assert.Contains(t, stdout.String(), "+SELECT a, b\n+  FROM t\n")
@@ -771,7 +771,7 @@ func TestBqfmtDiffCheckStdinFilenameAndVersion(t *testing.T) {
 		code = run([]string{"-d"}, strings.NewReader("SELECT a, b\n  FROM t\n"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Empty(t, stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 	})
 
 	t.Run("-check exits 0 when clean, 1 on diff, 2 on error, and rejects -w", func(t *testing.T) {
@@ -792,19 +792,19 @@ func TestBqfmtDiffCheckStdinFilenameAndVersion(t *testing.T) {
 		code := run([]string{"-check", clean}, strings.NewReader(""), &stdout, &stderr)
 		assert.Equal(t, 0, code)
 		assert.Empty(t, stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 
 		// Dirty file with -check alone -> exit 1, quiet stdout
 		code = run([]string{"-check", dirty}, strings.NewReader(""), &stdout, &stderr)
 		assert.Equal(t, 1, code)
 		assert.Empty(t, stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 
 		// Dirty file with -check -l -> exit 1 + listed filename
 		code = run([]string{"-check", "-l", dirty}, strings.NewReader(""), &stdout, &stderr)
 		assert.Equal(t, 1, code)
 		assert.Equal(t, dirty+"\n", stdout.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 
 		// Dirty + broken -> error exit 2 takes precedence over diff exit 1
 		stdout.Reset()
@@ -928,7 +928,7 @@ keyword_style = "UPPER_CASE"
 			&stderr,
 		)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, stderr.String())
+		assert.Empty(t, withoutDeprecation(stderr.String()))
 		assert.Equal(t, "select 1 as x\n", stdout.String())
 	})
 
@@ -979,7 +979,7 @@ keyword_style = "UPPER_CASE"
 
 				code := run([]string{"-config", cfgPath}, strings.NewReader("SELECT 1 AS x"), &stdout, &stderr)
 				require.Equal(t, 0, code, stderr.String())
-				assert.Empty(t, stderr.String())
+				assert.Empty(t, withoutDeprecation(stderr.String()))
 				assert.Equal(t, tc.want, stdout.String())
 			})
 		}

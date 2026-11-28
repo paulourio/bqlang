@@ -40,6 +40,10 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "config" {
+		return runConfigCommand(args[1:], stdout, stderr)
+	}
+
 	flagSet := flag.NewFlagSet("bqfmt", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
 
@@ -47,7 +51,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	writeFlag := flagSet.Bool("w", false, "write result to (source) file instead of stdout")
 	diffFlag := flagSet.Bool("d", false, "display diffs instead of rewriting files")
 	checkFlag := flagSet.Bool("check", false, "exit with code 1 if any file's formatting differs from bqfmt's")
-	configFlag := flagSet.String("config", "", "path to .bqfmt.toml configuration file")
+	configFlag := flagSet.String("config", "", "path to a bqlang.toml configuration file (replaces discovery)")
 	stdinFilenameFlag := flagSet.String(
 		"stdin-filename",
 		"",
@@ -57,7 +61,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	versionFlag := flagSet.Bool("version", false, "print bqfmt version and exit")
 
 	flagSet.Usage = func() {
-		fmt.Fprintf(stderr, "usage: bqfmt [flags] [path ...]\n")
+		fmt.Fprintf(stderr, "usage: bqfmt [flags] [path ...]\n       bqfmt config migrate [dir]\n")
 		flagSet.PrintDefaults()
 	}
 
@@ -93,7 +97,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfgLoader, err := newConfigLoader(*configFlag)
+	cfgLoader, err := newConfigLoader(*configFlag, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 

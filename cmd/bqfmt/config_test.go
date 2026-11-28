@@ -70,7 +70,7 @@ func TestConfigSchemas(t *testing.T) {
 
 			code := run([]string{"-config", cfgPath}, strings.NewReader(tc.sql), &stdout, &stderr)
 			require.Equal(t, 0, code, stderr.String())
-			assert.Empty(t, stderr.String())
+			assert.Empty(t, withoutDeprecation(stderr.String()))
 			assert.Equal(t, tc.want, stdout.String())
 		})
 	}
