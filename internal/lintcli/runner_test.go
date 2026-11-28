@@ -649,3 +649,26 @@ func TestRunRulesCleanAndLintCacheEndToEnd(t *testing.T) {
 	_, catStatErr := os.Stat(catDB)
 	require.NoError(t, catStatErr)
 }
+
+func TestRunWarnsOnceWhenLintCacheCannotBeSaved(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	// A regular file where the cache directory should be: every write fails.
+	cacheDir := filepath.Join(ws, "cache")
+	require.NoError(t, os.WriteFile(cacheDir, []byte("not a directory"), 0o600))
+	var paths []string
+	for _, name := range []string{"a.sql", "b.sql", "c.sql"} {
+		p := filepath.Join(ws, name)
+		require.NoError(t, os.WriteFile(p, []byte("SELECT COUNT(1) AS c FROM t\n"), 0o600))
+		paths = append(paths, p)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), ProfileStandalone, "1.0", append([]string{"--cache-dir", cacheDir}, paths...),
+		strings.NewReader(""), &stdout, &stderr)
+
+	assert.Equal(t, 1, code, "lint findings still decide the exit code")
+	assert.Equal(t, 3, strings.Count(stdout.String(), "CV04"))
+	assert.Equal(t, 1, strings.Count(stderr.String(), "lint cache not saved"), stderr.String())
+}

@@ -568,6 +568,8 @@ type session struct {
 
 	lintCachesMu sync.Mutex
 	lintCaches   map[string]*linter.LintCache
+	// lintCacheWarn reports the first lint cache write error of the run.
+	lintCacheWarn sync.Once
 
 	warnMu      sync.Mutex
 	warnedRules map[string]bool
@@ -1324,7 +1326,7 @@ func (s *session) dispatchChunkMiss(
 	}
 
 	if lintCache != nil {
-		_ = lintCache.Put(
+		s.warnLintCache(lintCache.Put(
 			entry.AbsPath,
 			cfgDigest,
 			stat,
@@ -1332,7 +1334,7 @@ func (s *session) dispatchChunkMiss(
 			[]byte{},
 			nil,
 			res.Diagnostics,
-		)
+		))
 	}
 
 	return nil, s.buildCheckOutcome(entry.Path, src, loaded, res.Diagnostics), true
@@ -1371,7 +1373,7 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 	if item.lintCache != nil {
 		refs := item.parsed.TableRefs(item.store.DefaultProject(), item.store.DefaultDataset())
 		schemaHash := linter.ComputeSchemaDigest(ctx, item.store, true, refs, s.opts.FetchTimeout)
-		_ = item.lintCache.Put(
+		s.warnLintCache(item.lintCache.Put(
 			item.entry.AbsPath,
 			item.cfgDigest,
 			item.stat,
@@ -1379,7 +1381,7 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 			schemaHash,
 			refs,
 			diags,
-		)
+		))
 	}
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
@@ -1528,7 +1530,7 @@ func (s *session) runFixOnContent(
 			}
 		} else if lintCache != nil && rawBytes != nil {
 			schemaHash := linter.ComputeSchemaDigest(ctx, store, store != nil, res.TableRefs, s.opts.FetchTimeout)
-			_ = lintCache.Put(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.Remaining)
+			s.warnLintCache(lintCache.Put(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.Remaining))
 		}
 	}
 
@@ -1564,7 +1566,7 @@ func (s *session) cachePostFix(
 
 	fixedBytes := []byte(res.Source)
 	schemaHash := linter.ComputeSchemaDigest(ctx, store, store != nil, res.TableRefs, s.opts.FetchTimeout)
-	_ = lintCache.Put(
+	s.warnLintCache(lintCache.Put(
 		absPath,
 		cfgDigest,
 		linter.FileStatOf(info),
@@ -1572,7 +1574,7 @@ func (s *session) cachePostFix(
 		schemaHash,
 		res.TableRefs,
 		res.Remaining,
-	)
+	))
 }
 
 func (s *session) cachedOutcome(
@@ -1735,9 +1737,22 @@ func (s *session) closeLintCaches() {
 
 	for _, c := range caches {
 		if c != nil {
-			_ = c.Close()
+			s.warnLintCache(c.Close())
 		}
 	}
+}
+
+// warnLintCache reports a failed lint cache write once per run on stderr.
+// The run itself goes on: the cache only saves work, so the affected files
+// are linted again next time.
+func (s *session) warnLintCache(err error) {
+	if err == nil || s.stderr == nil {
+		return
+	}
+
+	s.lintCacheWarn.Do(func() {
+		fmt.Fprintf(s.stderr, "%s: warning: lint cache not saved: %v\n", s.opts.Profile.ProgName(), err)
+	})
 }
 
 // fileStatMeta returns the lint cache stat of entry, observed now and so
