@@ -1,0 +1,89 @@
+rule = "BQI006"
+
+[[cases]]
+description = "Repeated composite aggregate difference triggers opt-in BQI006"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+"""
+input = """
+SELECT merchant_id,
+       ROUND(SAFE_DIVIDE((SUM(order_amt) - SUM(refund_amt)) - SUM(fee_amt), SUM(order_amt) - SUM(refund_amt)), 4) AS net_margin_rt
+  FROM settlement
+ GROUP BY merchant_id;
+"""
+
+[[cases]]
+description = "min_nodes = 12 exempts an 11-node duplicate"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+
+[lint.rules.bqi006]
+min_nodes = 12
+"""
+input = """
+SELECT SAFE_DIVIDE(SUM(order_amt) - SUM(refund_amt), SUM(order_amt) - SUM(refund_amt)) AS r
+  FROM settlement;
+"""
+
+[[cases]]
+description = "Small duplicates, per-row duplicates inside aggregates, volatile calls, and cross-column duplicates are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+"""
+input = """
+SELECT SUM(order_amt) / SUM(order_amt)                         AS a,
+       SUM(order_amt * 2 + fee_amt) + MAX(order_amt * 2 + fee_amt) AS b,
+       (RAND() * 2 + 1) - (RAND() * 2 + 1)                     AS c,
+       (order_amt * 2 + fee_amt)                               AS d,
+       (order_amt * 2 + fee_amt) * 3                           AS e
+  FROM settlement;
+"""
+
+[[cases]]
+description = "Jinja template duplicated WHERE subexpression triggers BQI006"
+kind = "jinja"
+filename = "with_expr.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+"""
+input = """
+SELECT merchant_id
+  FROM {{ ref('settlement') }}
+ WHERE (order_amt * 2 + fee_amt) > 0
+   AND (order_amt * 2 + fee_amt) < 100;
+"""
+
+[[cases]]
+description = "Pipe EXTEND duplicated subexpression triggers BQI006"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+"""
+input = """
+FROM settlement
+|> EXTEND (order_amt - refund_amt - fee_amt) / (order_amt - refund_amt - fee_amt + 1) AS ratio;
+"""
+
+[[cases]]
+description = "DisplayOnly WITH() rewrite is never batch-applied and Fix leaves the source untouched"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQI006"]
+"""
+input = """
+SELECT ROUND(SAFE_DIVIDE((SUM(order_amt) - SUM(refund_amt)) - SUM(fee_amt), SUM(order_amt) - SUM(refund_amt)), 4) AS r
+  FROM settlement;
+"""

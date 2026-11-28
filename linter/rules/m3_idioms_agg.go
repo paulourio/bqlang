@@ -1,0 +1,464 @@
+package rules
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
+)
+
+// --- BQI002: COUNT(CASE WHEN p THEN 1 END) / SUM(CASE WHEN p THEN 1 ELSE 0 END) -> COUNTIF(p) ---
+
+func checkBQI002Node(ctx *ASTContext, nodeIdx uint32) {
+	if ctx == nil || ctx.FlatAST == nil {
+		return
+	}
+
+	a := ctx.FlatAST
+	name, args, ok := plainCall(a, nodeIdx)
+	if !ok || len(args) != 1 || (name != "COUNT" && name != "SUM") {
+		return
+	}
+
+	ind, ok := matchIndicator(a, args[0])
+	if !ok {
+		return
+	}
+
+	var safe bool
+	if name == "COUNT" {
+		safe, ok = bqi002CountForm(a, ind)
+	} else {
+		safe, ok = bqi002SumForm(a, nodeIdx, ind)
+	}
+
+	if !ok {
+		return
+	}
+
+	condStart, condEnd := exprSpan(a, ind.cond)
+	n := a.Nodes[nodeIdx]
+	countIf := formatter.FormatFunction("COUNTIF", ctx.PrintOpts)
+
+	app := ApplicabilitySafe
+	desc := fmt.Sprintf("Replace %s(...) with %s(...)", name, countIf)
+	if !safe {
+		app = ApplicabilityUnsafe
+		desc += " (returns 0 instead of NULL when no row matches or the input is empty)"
+	}
+
+	form := "CASE WHEN cond THEN ... END"
+	if ind.isIfFun {
+		form = "IF(cond, ...)"
+	}
+
+	ctx.Report(Finding{
+		Span:    nodeSpan(a, nodeIdx),
+		Message: fmt.Sprintf("use COUNTIF(cond) instead of %s(%s)", name, form),
+		Fixes: []FixSpec{{
+			Description:   desc,
+			Applicability: app,
+			Edits: []EditSpec{
+				{Start: int(n.Start), End: condStart, NewText: countIf + "("},
+				{Start: condEnd, End: int(n.End), NewText: ")"},
+			},
+		}},
+	})
+}
+
+// bqi002CountForm matches COUNT(<indicator>) where the indicator is non-NULL
+// exactly when the condition is TRUE, which is what COUNTIF counts. The
+// rewrite holds for every group, window frame, and empty input (both 0).
+func bqi002CountForm(a *sqlir.FlatAST, ind indicatorForm) (safe, ok bool) {
+	if !isConstantLiteralKind(a.Kind(ind.then)) {
+		return false, false
+	}
+
+	if ind.els != sqlir.InvalidNode && !isNullLiteralNode(a, ind.els) {
+		return false, false
+	}
+
+	return true, true
+}
+
+// bqi002SumForm matches SUM(<1/0 indicator>). SUM returns NULL when it
+// aggregates zero rows (or only NULLs when ELSE is absent) while COUNTIF
+// returns 0, so the rewrite is exact only when the result is already
+// coalesced to 0, or when ELSE 0 makes every input non-NULL and plain GROUP BY
+// keys guarantee non-empty groups.
+func bqi002SumForm(a *sqlir.FlatAST, callID uint32, ind indicatorForm) (safe, ok bool) {
+	if !intLiteralIs(a, ind.then, "1") {
+		return false, false
+	}
+
+	elseZero := intLiteralIs(a, ind.els, "0")
+	if !elseZero && ind.els != sqlir.InvalidNode && !isNullLiteralNode(a, ind.els) {
+		return false, false
+	}
+
+	outer := callID
+	inWindow := a.Kind(a.Nodes[callID].Parent) == googlesql.ASTNodeKindAstAnalyticFunctionCall
+	if inWindow {
+		outer = a.Nodes[callID].Parent
+	}
+
+	if isCoalescedToZero(a, outer) {
+		return true, true
+	}
+
+	if !elseZero || inWindow {
+		return false, true
+	}
+
+	sel := owningSelect(a, callID)
+
+	return sel != sqlir.InvalidNode && selectHasNonEmptyGrouping(a, sel), true
+}
+
+// isCoalescedToZero reports whether id is the first argument of IFNULL(id, 0)
+// or a two-argument COALESCE(id, 0).
+func isCoalescedToZero(a *sqlir.FlatAST, id uint32) bool {
+	parent := a.Nodes[id].Parent
+	if parent == sqlir.InvalidNode {
+		return false
+	}
+
+	name, args, ok := plainCall(a, parent)
+	if !ok || (name != "IFNULL" && name != "COALESCE") || len(args) != 2 || args[0] != id {
+		return false
+	}
+
+	return intLiteralIs(a, args[1], "0")
+}
+
+// --- BQI003: MAX/MIN(CASE WHEN p THEN 1 ELSE 0 END) = 1 -> LOGICAL_OR/LOGICAL_AND(p) ---
+
+func checkBQI003Node(ctx *ASTContext, nodeIdx uint32) {
+	if ctx == nil || ctx.FlatAST == nil {
+		return
+	}
+
+	a := ctx.FlatAST
+	n := a.Nodes[nodeIdx]
+	if strings.TrimSpace(a.Payload(nodeIdx)) != "=" || n.Flags&sqlir.FlagIsNot != 0 {
+		return
+	}
+
+	lhs := n.FirstChild
+	if lhs == sqlir.InvalidNode {
+		return
+	}
+
+	rhs := a.Nodes[lhs].NextSibling
+	if rhs == sqlir.InvalidNode {
+		return
+	}
+
+	call := lhs
+	if intLiteralIs(a, lhs, "1") {
+		call = rhs
+	} else if !intLiteralIs(a, rhs, "1") {
+		return
+	}
+
+	name, args, ok := plainCall(a, call)
+	if !ok || len(args) != 1 || (name != "MAX" && name != "MIN") {
+		return
+	}
+
+	ind, ok := matchIndicator(a, args[0])
+	if !ok || !intLiteralIs(a, ind.then, "1") || !intLiteralIs(a, ind.els, "0") {
+		return
+	}
+
+	target := "LOGICAL_OR"
+	if name == "MIN" {
+		target = "LOGICAL_AND"
+	}
+
+	fn := formatter.FormatFunction(target, ctx.PrintOpts)
+	condStart, condEnd := exprSpan(a, ind.cond)
+
+	form := "CASE WHEN cond THEN 1 ELSE 0 END"
+	if ind.isIfFun {
+		form = "IF(cond, 1, 0)"
+	}
+
+	ctx.Report(Finding{
+		Span:    nodeSpan(a, nodeIdx),
+		Message: fmt.Sprintf("use %s(cond) instead of %s(%s) = 1", target, name, form),
+		Fixes: []FixSpec{{
+			Description: fmt.Sprintf(
+				"Replace with %s(...) (differs when cond is NULL for every row: %s ignores NULL inputs)",
+				fn, target,
+			),
+			Applicability: ApplicabilityUnsafe,
+			Edits: []EditSpec{
+				{Start: int(n.Start), End: condStart, NewText: fn + "("},
+				{Start: condEnd, End: int(n.End), NewText: ")"},
+			},
+		}},
+	})
+}
+
+// --- BQI004: exhaustive GROUP BY ordinals/keys -> GROUP BY ALL ---
+
+func checkBQI004Node(ctx *ASTContext, nodeIdx uint32) {
+	if ctx == nil || ctx.FlatAST == nil {
+		return
+	}
+
+	a := ctx.FlatAST
+	sel := nodeIdx
+	parent := a.Nodes[sel].Parent
+	// Pipe AGGREGATE has its own GROUP BY semantics; GROUP BY ALL applies only
+	// to standard SELECT.
+	if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstQuery &&
+		a.Kind(parent) != googlesql.ASTNodeKindAstSetOperation {
+		return
+	}
+
+	if a.Nodes[sel].Flags&sqlir.FlagDistinct != 0 ||
+		a.ChildByKind(sel, googlesql.ASTNodeKindAstSelectAs) != sqlir.InvalidNode {
+		return
+	}
+
+	gb := a.ChildByKind(sel, googlesql.ASTNodeKindAstGroupBy)
+	list := a.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList)
+	if gb == sqlir.InvalidNode || list == sqlir.InvalidNode {
+		return
+	}
+
+	items := childList(a, list)
+	groupable, ok := classifyGroupByAllItems(a, items)
+	if !ok || len(groupable) == 0 {
+		return
+	}
+
+	allOrdinals, ok := groupingKeysCoverExactly(a, childList(a, gb), items, groupable)
+	if !ok {
+		return
+	}
+
+	// Ordinals name the select items directly, so GROUP BY ALL infers the
+	// exact same keys. Key expressions are matched structurally and may bind
+	// differently (FROM column vs. select alias); correlated references and
+	// script variables cannot be told apart from columns without resolution.
+	app := ApplicabilityUnsafe
+	if allOrdinals && !mayHaveCorrelatedRefs(a, sel) {
+		app = ApplicabilitySafe
+	}
+
+	gbStart, gbEnd := int(a.Nodes[gb].Start), int(a.Nodes[gb].End)
+	newText := formatter.FormatKeyword("GROUP BY ALL", ctx.PrintOpts)
+
+	ctx.Report(Finding{
+		Span:    nodeSpan(a, gb),
+		Message: "GROUP BY lists every non-aggregated SELECT item; use GROUP BY ALL",
+		Fixes: []FixSpec{{
+			Description:   "Replace with " + newText,
+			Applicability: app,
+			Edits:         []EditSpec{{Start: gbStart, End: gbEnd, NewText: newText}},
+		}},
+	})
+}
+
+// groupingKeysCoverExactly reports whether the GROUP BY keys designate
+// exactly the groupable select items, each once, and whether all keys are
+// ordinals.
+func groupingKeysCoverExactly(a *sqlir.FlatAST, keys, items []uint32, groupable []int) (allOrdinals, ok bool) {
+	if len(keys) != len(groupable) {
+		return false, false
+	}
+
+	matched := make(map[int]bool, len(keys))
+	allOrdinals = true
+	for _, k := range keys {
+		idx, isOrdinal, kOK := groupingKeySelectIndex(a, k, items)
+		if !kOK || matched[idx] {
+			return false, false
+		}
+
+		matched[idx] = true
+		allOrdinals = allOrdinals && isOrdinal
+	}
+
+	for _, gi := range groupable {
+		if !matched[gi] {
+			return false, false
+		}
+	}
+
+	return allOrdinals, true
+}
+
+// mayHaveCorrelatedRefs reports whether sel sits in a scope that can see outer
+// columns: an expression subquery, or a derived table joined to a preceding
+// FROM item (correlated join). GROUP BY ALL excludes items that reference only
+// correlated columns, which syntax alone cannot detect.
+func mayHaveCorrelatedRefs(a *sqlir.FlatAST, sel uint32) bool {
+	for cur := a.Nodes[sel].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstExpressionSubquery:
+			return true
+		case googlesql.ASTNodeKindAstTableSubquery:
+			if p := a.Nodes[cur].Parent; p != sqlir.InvalidNode &&
+				(a.Kind(p) == googlesql.ASTNodeKindAstJoin || a.Kind(p) == googlesql.ASTNodeKindAstPipeJoin) {
+				return true
+			}
+		default:
+		}
+	}
+
+	return false
+}
+
+// classifyGroupByAllItems returns the 0-based indices of select items that
+// GROUP BY ALL would infer as grouping keys. It fails (ok=false) whenever an
+// item cannot be classified from syntax alone: stars, unknown (possibly
+// aggregate) functions, volatile functions, or subqueries.
+func classifyGroupByAllItems(a *sqlir.FlatAST, items []uint32) ([]int, bool) {
+	var groupable []int
+	for i, col := range items {
+		if a.Kind(col) != googlesql.ASTNodeKindAstSelectColumn {
+			return nil, false
+		}
+
+		expr := a.Nodes[col].FirstChild
+		if expr == sqlir.InvalidNode {
+			return nil, false
+		}
+
+		switch a.Kind(expr) {
+		case googlesql.ASTNodeKindAstStar, googlesql.ASTNodeKindAstStarWithModifiers,
+			googlesql.ASTNodeKindAstDotStar, googlesql.ASTNodeKindAstDotStarWithModifiers:
+			return nil, false
+		default:
+		}
+
+		hasAgg, hasRef, ok := scanGroupByAllExpr(a, expr)
+		if !ok {
+			return nil, false
+		}
+
+		if !hasAgg && hasRef {
+			groupable = append(groupable, i)
+		}
+	}
+
+	return groupable, true
+}
+
+// scanGroupByAllExpr walks expr reporting whether it contains an aggregate or
+// window call and whether it references any (non-function) name.
+func scanGroupByAllExpr(a *sqlir.FlatAST, expr uint32) (hasAgg, hasRef, ok bool) {
+	end := a.Nodes[expr].SubtreeEnd
+	for i := expr; i < end; i++ {
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstLambda,
+			googlesql.ASTNodeKindAstWithExpression:
+			return false, false, false
+		case googlesql.ASTNodeKindAstAnalyticFunctionCall:
+			hasAgg = true
+		case googlesql.ASTNodeKindAstFunctionCall:
+			name, _ := functionCallNameAndArgs(a, i)
+			switch {
+			case isAggregateFunctionName(name):
+				hasAgg = true
+			case isVolatileFunctionName(name) || !formatter.IsBuiltinFunction(name):
+				return false, false, false
+			default:
+			}
+
+			// The first child is always the callee path (also for chained
+			// calls); skip it so function names are not counted as refs.
+			if callee := a.Nodes[i].FirstChild; callee != sqlir.InvalidNode &&
+				a.Kind(callee) == googlesql.ASTNodeKindAstPathExpression {
+				i = a.Nodes[callee].SubtreeEnd - 1
+			}
+		case googlesql.ASTNodeKindAstPathExpression:
+			hasRef = true
+			i = a.Nodes[i].SubtreeEnd - 1
+		default:
+		}
+	}
+
+	return hasAgg, hasRef, true
+}
+
+func isVolatileFunctionName(upperName string) bool {
+	switch upperName {
+	case "RAND", "GENERATE_UUID", "SAFE.RAND":
+		return true
+	default:
+		return false
+	}
+}
+
+// groupingKeySelectIndex maps a GROUP BY item to the 0-based select-list index
+// it designates: an integer ordinal, a single-part select alias, or an
+// expression structurally equal to a select item's expression.
+func groupingKeySelectIndex(a *sqlir.FlatAST, item uint32, items []uint32) (idx int, isOrdinal, ok bool) {
+	if a.Kind(item) != googlesql.ASTNodeKindAstGroupingItem {
+		return 0, false, false
+	}
+
+	key := a.Nodes[item].FirstChild
+	if key == sqlir.InvalidNode || a.Nodes[key].NextSibling != sqlir.InvalidNode {
+		return 0, false, false
+	}
+
+	if a.Kind(key) == googlesql.ASTNodeKindAstIntLiteral {
+		ord, err := strconv.Atoi(strings.TrimSpace(a.Text(key)))
+		if err != nil || ord < 1 || ord > len(items) {
+			return 0, false, false
+		}
+
+		return ord - 1, true, true
+	}
+
+	aliasName := ""
+	if parts := a.PathParts(key); len(parts) == 1 {
+		aliasName = parts[0]
+	}
+
+	// Every select item the key designates (structurally or by alias) must be
+	// one and the same item.
+	found := -1
+	for i, col := range items {
+		if !groupingKeyDesignates(a, key, aliasName, col) {
+			continue
+		}
+
+		if found >= 0 {
+			return 0, false, false
+		}
+
+		found = i
+	}
+
+	return found, false, found >= 0
+}
+
+func groupingKeyDesignates(a *sqlir.FlatAST, key uint32, aliasName string, col uint32) bool {
+	if expr := a.Nodes[col].FirstChild; expr != sqlir.InvalidNode && sqlir.EqualSubtree(a, expr, key) {
+		return true
+	}
+
+	if aliasName == "" {
+		return false
+	}
+
+	alias := a.ChildByKind(col, googlesql.ASTNodeKindAstAlias)
+	if alias == sqlir.InvalidNode {
+		return false
+	}
+
+	id := a.Nodes[alias].FirstChild
+
+	return id != sqlir.InvalidNode && strings.EqualFold(identValue(a, id), aliasName)
+}

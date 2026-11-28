@@ -1,0 +1,100 @@
+rule = "BQI004"
+
+[[cases]]
+description = "Exhaustive GROUP BY ordinals trigger opt-in BQI004"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country, user_id, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 1, 2;
+"""
+
+[[cases]]
+description = "Exhaustive GROUP BY keys and select aliases trigger BQI004"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country, user_id, COUNT(*) AS cnt FROM users GROUP BY country, user_id;
+SELECT UPPER(country) AS cc, COUNT(*) AS cnt FROM users GROUP BY cc;
+"""
+
+[[cases]]
+description = "Partial keys, extra keys, constants, ROLLUP, volatile items, unknown functions, and GROUP BY ALL are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country, user_id, COUNT(*) AS cnt FROM users GROUP BY 1, 2, signup_at;
+SELECT country, 'x' AS tag, COUNT(*) AS cnt FROM users GROUP BY 1, 2;
+SELECT country, COUNT(*) AS cnt FROM users GROUP BY ROLLUP(country);
+SELECT country, RAND() AS r, COUNT(*) AS cnt FROM users GROUP BY 1, 2;
+SELECT country, my_udaf(user_id) AS v FROM users GROUP BY 1;
+SELECT country, COUNT(*) AS cnt FROM users GROUP BY ALL;
+"""
+
+[[cases]]
+description = "Opt-in BQI004 does not fire under the default rule set"
+kind = "negative"
+input = """
+SELECT country, user_id, COUNT(*) AS cnt FROM users GROUP BY 1, 2;
+"""
+
+[[cases]]
+description = "Jinja template GROUP BY ordinals trigger BQI004"
+kind = "jinja"
+filename = "group_all.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country, COUNT(*) AS cnt
+  FROM {{ ref('users') }}
+ GROUP BY 1;
+"""
+
+[[cases]]
+description = "Standard SELECT feeding a pipe triggers BQI004; pipe AGGREGATE GROUP BY is exempt"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+input = """
+SELECT country, COUNT(*) AS cnt FROM users GROUP BY 1
+|> WHERE cnt > 1
+|> AGGREGATE SUM(cnt) AS total GROUP BY country;
+"""
+
+[[cases]]
+description = "Safe fix rewrites ordinal GROUP BY to GROUP BY ALL; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["BQI004"]
+"""
+expected_fixed = """
+SELECT country, user_id, COUNT(*) AS cnt
+  FROM users
+ GROUP BY ALL;
+"""
+input = """
+SELECT country, user_id, COUNT(*) AS cnt
+  FROM users
+ GROUP BY 2, 1;
+"""

@@ -1,0 +1,73 @@
+rule = "BQI001"
+
+[[cases]]
+description = "Outer WHERE rn = 1 over a ROW_NUMBER derived table triggers BQI001"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+expect_line = 3
+input = """
+SELECT user_id, country
+  FROM (SELECT user_id, country, ROW_NUMBER() OVER (PARTITION BY country ORDER BY signup_at DESC) AS rn
+          FROM users)
+ WHERE rn = 1;
+"""
+
+[[cases]]
+description = "Qualified alias reference with a rank bound and an extra predicate triggers BQI001"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT * EXCEPT (rnk)
+  FROM (SELECT user_id, country, RANK() OVER (ORDER BY signup_at) AS rnk FROM users) AS r
+ WHERE r.rnk <= 3
+   AND country = 'US';
+"""
+
+[[cases]]
+description = "QUALIFY, CTE-based ranking, inner LIMIT, non-window filters, and joined derived tables are exempt"
+kind = "negative"
+input = """
+SELECT user_id FROM users QUALIFY ROW_NUMBER() OVER (ORDER BY user_id) = 1;
+WITH ranked AS (SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users)
+SELECT user_id FROM ranked WHERE rn = 1;
+SELECT * FROM (SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users LIMIT 10) WHERE rn = 1;
+SELECT * FROM (SELECT user_id, country, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users) WHERE country = 'US';
+SELECT q.user_id
+  FROM (SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users) AS q
+       INNER JOIN orders AS o
+       ON q.user_id = o.user_id
+ WHERE q.rn = 1;
+"""
+
+[[cases]]
+description = "Jinja template derived-table window filter triggers BQI001"
+kind = "jinja"
+filename = "dedup.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM (SELECT user_id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY signup_at DESC) AS rn
+          FROM {{ ref('users') }})
+ WHERE rn = 1;
+"""
+
+[[cases]]
+description = "Pipe query filtering a window derived table with WHERE triggers BQI001 in the leading SELECT"
+kind = "pipe"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM (SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users)
+ WHERE rn = 1
+|> LIMIT 5;
+"""
+
+[[cases]]
+description = "DisplayOnly QUALIFY rewrite is never batch-applied and Fix leaves the source untouched"
+kind = "idempotence"
+input = """
+SELECT user_id
+  FROM (SELECT user_id, ROW_NUMBER() OVER (ORDER BY user_id) AS rn FROM users)
+ WHERE rn = 1;
+"""

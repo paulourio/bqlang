@@ -1,0 +1,87 @@
+rule = "BQI008"
+
+[[cases]]
+description = "Single-branch CASE with ELSE triggers opt-in BQI008"
+kind = "positive"
+expect_count = 1
+expect_severity = "hint"
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+input = """
+SELECT CASE WHEN user_id > 0 THEN 'pos' ELSE 'neg' END AS sign_cd
+  FROM users;
+"""
+
+[[cases]]
+description = "Nested single-branch CASE expressions report independently"
+kind = "positive"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+input = """
+SELECT CASE WHEN user_id > 0 THEN CASE WHEN country = 'US' THEN 1 ELSE 2 END ELSE NULL END AS v
+  FROM users;
+"""
+
+[[cases]]
+description = "Simple CASE, CASE without ELSE, multi-branch CASE, and IF() are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+input = """
+SELECT CASE country WHEN 'US' THEN 1 ELSE 0 END                       AS a,
+       CASE WHEN user_id > 0 THEN 1 END                               AS b,
+       CASE WHEN user_id > 0 THEN 1 WHEN user_id < 0 THEN -1 ELSE 0 END AS c,
+       IF(user_id > 0, 1, 0)                                          AS d
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template CASE with substituted branches triggers BQI008"
+kind = "jinja"
+filename = "if_case.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+input = """
+SELECT CASE WHEN {{ flag }} THEN 'a' ELSE 'b' END AS v
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND single-branch CASE triggers BQI008"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+input = """
+FROM users
+|> EXTEND CASE WHEN user_id > 0 THEN 'pos' ELSE 'neg' END AS sign_cd;
+"""
+
+[[cases]]
+description = "Safe fix rewrites nested CASE to nested IF() across passes; second Fix is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["BQI008"]
+"""
+expected_fixed = """
+SELECT IF(user_id > 0, IF(country = 'US', 'us', 'intl'), (NULL)) AS v
+  FROM users;
+"""
+input = """
+SELECT CASE WHEN user_id > 0 THEN CASE WHEN country = 'US' THEN 'us' ELSE 'intl' END ELSE (NULL) END AS v
+  FROM users;
+"""

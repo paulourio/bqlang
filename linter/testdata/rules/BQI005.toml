@@ -1,0 +1,106 @@
+rule = "BQI005"
+
+[[cases]]
+description = "Four-deep scalar pyramid triggers opt-in BQI005"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+"""
+input = """
+SELECT ROUND(GREATEST(IFNULL(SAFE_DIVIDE(order_amt, cost_amt), 0.0), 0.0), 4) AS margin_rt
+  FROM metrics;
+"""
+
+[[cases]]
+description = "min_nesting_depth = 2 flags ROUND(MAX(x), 2)"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+
+[lint.rules.bqi005]
+min_nesting_depth = 2
+"""
+input = """
+SELECT ROUND(MAX(order_amt), 2) AS max_amt FROM metrics;
+"""
+
+[[cases]]
+description = "Depth-two calls, peer-operand calls, aggregate spines, and existing chains are exempt by default"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+"""
+input = """
+SELECT ROUND(MAX(order_amt), 2)                     AS a,
+       COALESCE(UPPER(TRIM(country)), region)       AS b,
+       SUM(ABS(ROUND(order_amt, 2)))                AS c,
+       SAFE_DIVIDE(order_amt, cost_amt).IFNULL(0.0).ROUND(4) AS d,
+       ROUND(GREATEST(ABS(order_amt), cost_amt), 2) AS e
+  FROM metrics;
+"""
+
+[[cases]]
+description = "min_chain_depth = 3 exempts a three-deep pyramid producing two links"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+
+[lint.rules.bqi005]
+min_chain_depth = 3
+"""
+input = """
+SELECT UPPER(TRIM(LOWER(country))) AS c FROM users;
+"""
+
+[[cases]]
+description = "Jinja template pyramid around a substituted column triggers BQI005"
+kind = "jinja"
+filename = "chain.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+"""
+input = """
+SELECT UPPER(TRIM(LOWER({{ col }}))) AS c
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND pyramid triggers BQI005"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+"""
+input = """
+FROM users
+|> EXTEND UPPER(TRIM(LOWER(country))) AS c;
+"""
+
+[[cases]]
+description = "Safe fix rewrites pyramids into chains with (SAFE.FN)() links; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["BQI005"]
+"""
+expected_fixed = """
+SELECT SAFE_DIVIDE(order_amt, cost_amt).IFNULL(0.0).GREATEST(0.0).ROUND(4) AS margin_rt,
+       SAFE.LOG10(order_amt).ABS().(SAFE.ROUND)(2)                     AS log_amt
+  FROM metrics;
+"""
+input = """
+SELECT ROUND(GREATEST(IFNULL(SAFE_DIVIDE(order_amt, cost_amt), 0.0), 0.0), 4) AS margin_rt,
+       SAFE.ROUND(ABS(SAFE.LOG10(order_amt)), 2)                     AS log_amt
+  FROM metrics;
+"""

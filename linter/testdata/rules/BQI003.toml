@@ -1,0 +1,68 @@
+rule = "BQI003"
+
+[[cases]]
+description = "MAX(CASE ... THEN 1 ELSE 0 END) = 1 and 1 = MIN(IF(...)) trigger BQI003"
+kind = "positive"
+expect_count = 2
+expect_severity = "info"
+input = """
+SELECT user_id,
+       1 = MIN(IF(status = 'SHIPPED', 1, 0)) AS all_shipped
+  FROM orders
+ GROUP BY user_id
+HAVING MAX(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) = 1;
+"""
+
+[[cases]]
+description = "Comparisons with 0, missing ELSE, windowed MAX, and LOGICAL_OR are exempt"
+kind = "negative"
+input = """
+SELECT user_id,
+       MAX(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) = 0 AS none_paid,
+       MAX(CASE WHEN status = 'PAID' THEN 1 END) = 1        AS any_paid,
+       LOGICAL_OR(status = 'PAID')                          AS any_paid2
+  FROM orders
+ GROUP BY user_id;
+SELECT MAX(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) OVER () = 1 AS w FROM orders;
+"""
+
+[[cases]]
+description = "Jinja template HAVING MAX(CASE ...) = 1 triggers BQI003"
+kind = "jinja"
+filename = "logical_or.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ ref('orders') }}
+ GROUP BY user_id
+HAVING MAX(CASE WHEN status = '{{ var("paid") }}' THEN 1 ELSE 0 END) = 1;
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE with MIN(CASE ...) = 1 triggers BQI003"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM orders
+|> AGGREGATE MIN(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) = 1 AS all_paid
+   GROUP BY user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites to LOGICAL_OR/LOGICAL_AND only with unsafe fixes and converges"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT user_id,
+       LOGICAL_AND(status = 'SHIPPED') AS all_shipped
+  FROM orders
+ GROUP BY user_id
+HAVING LOGICAL_OR(status = 'PAID');
+"""
+input = """
+SELECT user_id,
+       MIN(CASE WHEN status = 'SHIPPED' THEN 1 ELSE 0 END) = 1 AS all_shipped
+  FROM orders
+ GROUP BY user_id
+HAVING MAX(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) = 1;
+"""
