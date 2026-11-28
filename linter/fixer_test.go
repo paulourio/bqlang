@@ -808,6 +808,50 @@ func TestSafetyInvariantI4BisectAndQuarantine(t *testing.T) {
 	})
 }
 
+func TestSafetyInvariantI1DowngradesEditsIntroducingComments(t *testing.T) {
+	t.Parallel()
+
+	// A pure insertion overlaps no original comment, yet it can move or
+	// duplicate one; I1 must judge the replacement text too.
+	l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+		Code: "AL09",
+		CheckLexical: func(ctx *rules.LexicalContext) {
+			idx := strings.Index(ctx.Source, "SELECT 2")
+			if idx < 0 {
+				return
+			}
+
+			ctx.Report(rules.Finding{
+				Code:       "AL09",
+				Span:       syntax.ByteSpan{Start: idx, End: idx},
+				IsOrigSpan: true,
+				Message:    "inserts a comment",
+				Fixes: []rules.FixSpec{{
+					Description:   "insert comment line",
+					Applicability: rules.ApplicabilitySafe,
+					Cosmetic:      true,
+					Edits:         []rules.EditSpec{{Start: idx, End: idx, NewText: "-- c\n"}},
+				}},
+			})
+		},
+	}})
+
+	sql := "SELECT 1;\nSELECT 2;\n"
+	diags, err := l.Check(t.Context(), sql, CheckOptions{})
+	require.NoError(t, err)
+	require.Len(t, diags, 1)
+	require.Len(t, diags[0].Fixes, 1)
+	assert.Equal(t, ApplicabilityUnsafe, diags[0].Fixes[0].Applicability)
+
+	res, err := l.Fix(t.Context(), sql, FixOptions{})
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+
+	assert.False(t, textIntroducesComment("'--' AS dash"))
+	assert.True(t, textIntroducesComment("x /* y */"))
+	assert.True(t, textIntroducesComment("{# y #}"))
+}
+
 func TestSafetyInvariantI5CosmeticMerkleVerification(t *testing.T) {
 	t.Parallel()
 

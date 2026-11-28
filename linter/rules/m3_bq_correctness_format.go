@@ -40,8 +40,14 @@ func bql003RuleBinding() RuleBinding {
 }
 
 // checkBQL003 formats the whole document with bqfmt and reports each differing
-// line hunk with a Safe, cosmetic edit that rewrites it to the formatted text.
-// Jinja templates and unparsable documents are skipped.
+// line hunk. Jinja templates and unparsable documents are skipped.
+//
+// The fix is one all-or-nothing edit set for the whole document, attached to
+// the first finding only. The hunks are not independent: bqfmt moves comments
+// across lines (a deletion hunk plus an insertion hunk) and reflows blocks
+// whose partial application can fail to parse. Per-hunk fixes let the fixer
+// apply the Safe insertion while I1 held back the comment-overlapping
+// deletion, duplicating the comment on every pass.
 func checkBQL003(ctx *LexicalContext) {
 	if ctx == nil || strings.TrimSpace(ctx.Source) == "" || ctx.TriggerMask.Has(syntax.MaskHasJinja) {
 		return
@@ -52,19 +58,82 @@ func checkBQL003(ctx *LexicalContext) {
 		return
 	}
 
-	for _, h := range bql003Hunks(ctx.Source, formatted) {
-		ctx.Report(Finding{
+	hunks := bql003Hunks(ctx.Source, formatted)
+	fixes := bql003Fixes(ctx, formatted, hunks)
+	for i, h := range hunks {
+		f := Finding{
 			Code:    "BQL003",
 			Span:    syntax.ByteSpan{Start: h.origStart, End: h.origEnd},
 			Message: bql003Message(ctx.Source, h),
-			Fixes: []FixSpec{{
-				Description:   "Apply bqfmt formatting",
-				Applicability: ApplicabilitySafe,
-				Cosmetic:      true,
-				Edits:         []EditSpec{{Start: h.origStart, End: h.origEnd, NewText: h.newText}},
-			}},
-		})
+		}
+		if i == 0 {
+			f.Fixes = fixes
+		}
+
+		ctx.Report(f)
 	}
+}
+
+// bql003Fixes returns the document-wide fix, or nil when bqfmt does not
+// reproduce the document's comments verbatim and in order (a formatter defect
+// the fix must not spread). The fix is Safe, unless the document carries
+// suppression directives: reformatting moves lines relative to noqa comments
+// and can rewrite lines a `noqa: BQL003` exempts, so it is then display-only.
+// The linter's I1 still downgrades a Safe fix whose hunks touch comments.
+func bql003Fixes(ctx *LexicalContext, formatted string, hunks []bql003Hunk) []FixSpec {
+	if len(hunks) == 0 || !bql003CommentsPreserved(ctx.Source, ctx.Tokens, formatted) {
+		return nil
+	}
+
+	applicability := ApplicabilitySafe
+	if ctx.TriggerMask.Has(syntax.MaskHasNoqa) {
+		applicability = ApplicabilityDisplayOnly
+	}
+
+	edits := make([]EditSpec, len(hunks))
+	for i, h := range hunks {
+		edits[i] = EditSpec{Start: h.origStart, End: h.origEnd, NewText: h.newText}
+	}
+
+	return []FixSpec{{
+		Description:   "Apply bqfmt formatting to the document",
+		Applicability: applicability,
+		Cosmetic:      true,
+		Edits:         edits,
+	}}
+}
+
+// bql003CommentsPreserved reports whether formatted carries exactly the
+// comments of src, in the same order, ignoring trailing whitespace.
+func bql003CommentsPreserved(src string, srcTokens []syntax.Token, formatted string) bool {
+	if srcTokens == nil {
+		srcTokens = syntax.Scan(src)
+	}
+
+	want := bql003Comments(src, srcTokens)
+	got := bql003Comments(formatted, syntax.Scan(formatted))
+	if len(want) != len(got) {
+		return false
+	}
+
+	for i := range want {
+		if want[i] != got[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func bql003Comments(src string, tokens []syntax.Token) []string {
+	var out []string
+	for _, tok := range tokens {
+		if tok.IsComment() {
+			out = append(out, strings.TrimRight(tok.Text(src), " \t\r\n"))
+		}
+	}
+
+	return out
 }
 
 func bql003Format(src string, printOpts *formatter.PrintOptions) (string, bool) {

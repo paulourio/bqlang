@@ -82,9 +82,12 @@ func mapSingleFindingFix(
 		}
 
 		// Invariant I1: any Safe edit whose original byte span overlaps a SQL or
-		// Jinja comment automatically downgrades to Unsafe (except BQL001/JJ01).
+		// Jinja comment, or whose replacement text introduces one (moving or
+		// duplicating a comment), automatically downgrades to Unsafe (except
+		// BQL001/JJ01).
 		if checkComments && mapped.Applicability == ApplicabilitySafe &&
-			editOverlapsComment(input.Tokens, mappedEdit.Start, mappedEdit.End) {
+			(editOverlapsComment(input.Tokens, mappedEdit.Start, mappedEdit.End) ||
+				textIntroducesComment(mappedEdit.NewText)) {
 			mapped.Applicability = ApplicabilityUnsafe
 		}
 
@@ -96,6 +99,24 @@ func mapSingleFindingFix(
 	}
 
 	return mapped, true
+}
+
+// textIntroducesComment reports whether text scans to at least one SQL or Jinja
+// comment token. Scanning a fragment out of context can only over-report
+// (for example a quote opened earlier in the document), which downgrades a
+// Safe edit and never lets a comment-moving edit through.
+func textIntroducesComment(text string) bool {
+	if !strings.ContainsAny(text, "-#/{") {
+		return false
+	}
+
+	for _, tok := range syntax.Scan(text) {
+		if tok.IsComment() {
+			return true
+		}
+	}
+
+	return false
 }
 
 func editOverlapsComment(tokens []syntax.Token, origStart, origEnd int) bool {
