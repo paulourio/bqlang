@@ -1172,11 +1172,7 @@ func inspectBQP006Range(ctx *StmtContext, a *sqlir.FlatAST, startID, subEnd uint
 		case googlesql.ASTNodeKindAstBinaryExpression:
 			op := a.Payload(i)
 			if isComparisonOperator(op) {
-				a.ForEachChild(i, func(child uint32) bool {
-					checkBQP006Operand(ctx, a, child)
-
-					return true
-				})
+				checkBQP006Comparison(ctx, a, i)
 				i = a.Nodes[i].SubtreeEnd
 
 				continue
@@ -1199,6 +1195,40 @@ func inspectBQP006Range(ctx *StmtContext, a *sqlir.FlatAST, startID, subEnd uint
 		default:
 			i++
 		}
+	}
+}
+
+// checkBQP006Comparison inspects the operands of a comparison. When one
+// operand is already a bare partition-like column the predicate prunes on
+// that side, so the other operand is the comparison value (a literal,
+// parameter, script variable, or expression over them) and is not
+// inspected: its identifiers are not partition columns of the scan.
+func checkBQP006Comparison(ctx *StmtContext, a *sqlir.FlatAST, cmpID uint32) {
+	lhs := a.Nodes[cmpID].FirstChild
+	if lhs == sqlir.InvalidNode {
+		return
+	}
+
+	rhs := a.Nodes[lhs].NextSibling
+	switch {
+	case rhs == sqlir.InvalidNode:
+		checkBQP006Operand(ctx, a, lhs)
+	case isBarePartitionLikeColumn(a, lhs):
+		return
+	case isBarePartitionLikeColumn(a, rhs):
+		checkBQP006Operand(ctx, a, lhs)
+	default:
+		checkBQP006Operand(ctx, a, lhs)
+		checkBQP006Operand(ctx, a, rhs)
+	}
+}
+
+func isBarePartitionLikeColumn(a *sqlir.FlatAST, exprID uint32) bool {
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstIdentifier, googlesql.ASTNodeKindAstPathExpression:
+		return partitionColNameAtNode(a, exprID) != ""
+	default:
+		return false
 	}
 }
 
@@ -1421,7 +1451,15 @@ func findPartitionLikeColumnInExpr(a *sqlir.FlatAST, exprID uint32) string {
 			googlesql.ASTNodeKindAstWindowSpecification,
 			googlesql.ASTNodeKindAstExpressionSubquery,
 			googlesql.ASTNodeKindAstQuery,
-			googlesql.ASTNodeKindAstSelect:
+			googlesql.ASTNodeKindAstSelect,
+			// Query parameters (@p), system variables (@@v), and type names
+			// carry identifier children that are never table columns.
+			googlesql.ASTNodeKindAstParameterExpr,
+			googlesql.ASTNodeKindAstSystemVariableExpr,
+			googlesql.ASTNodeKindAstSimpleType,
+			googlesql.ASTNodeKindAstArrayType,
+			googlesql.ASTNodeKindAstStructType,
+			googlesql.ASTNodeKindAstRangeType:
 			i = a.Nodes[i].SubtreeEnd
 
 			continue
@@ -1452,7 +1490,13 @@ func partitionColNameAtNode(a *sqlir.FlatAST, i uint32) string {
 		}
 		name = identValue(a, i)
 	case googlesql.ASTNodeKindAstPathExpression:
-		name = pathTail(a.PathParts(i))
+		parts := a.PathParts(i)
+		if len(parts) == 1 && isVisibleScriptVariable(a, parts[0], i) {
+			// A DECLAREd script variable is a per-query constant, not a
+			// partition column.
+			return ""
+		}
+		name = pathTail(parts)
 	default:
 		return ""
 	}
@@ -1462,6 +1506,12 @@ func partitionColNameAtNode(a *sqlir.FlatAST, i uint32) string {
 	}
 
 	return ""
+}
+
+func isVisibleScriptVariable(a *sqlir.FlatAST, name string, fromNode uint32) bool {
+	_, ok := a.Scope().LookupDeclaredVar(name, fromNode)
+
+	return ok
 }
 
 func isPartitionLikeColumnName(name string) bool {

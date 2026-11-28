@@ -76,3 +76,28 @@ SELECT event_id
   FROM events
  WHERE FORMAT_DATE('%Y%m', event_dt) = '202603';
 """
+
+[[cases]]
+description = "Query parameters, system variables, and script variables on the value side are not partition columns"
+kind = "negative"
+input = """
+DECLARE start_date DATE DEFAULT CURRENT_DATE();
+DECLARE n INT64 DEFAULT 3;
+SELECT order_id FROM orders WHERE order_date >= DATE_SUB(@run_date, INTERVAL 7 DAY);
+SELECT order_id FROM orders WHERE order_date = @run_date;
+SELECT order_id FROM orders WHERE order_date >= DATE_ADD(@start_date, INTERVAL @n DAY);
+SELECT order_id FROM orders WHERE order_date = CAST(@@current_date AS DATE);
+SELECT order_id FROM orders WHERE order_date >= DATE_ADD(start_date, INTERVAL n DAY);
+BEGIN
+  DECLARE end_date DATE DEFAULT CURRENT_DATE();
+  SELECT order_id FROM orders WHERE DATE_SUB(end_date, INTERVAL n DAY) <= order_date;
+END;
+"""
+
+[[cases]]
+description = "Wrapped partition column compared to a query parameter still triggers BQP006"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT order_id FROM orders WHERE CAST(order_date AS STRING) = @run_date;
+"""
