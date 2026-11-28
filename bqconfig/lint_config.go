@@ -1819,7 +1819,7 @@ func applyClientPrecedence(
 	in PrecedenceInput,
 	overriddenByFileEnable bool,
 ) {
-	if sev, ok := LegacyLSPSeverities(in.ClientLSP, in.ClientLSPDefined)[CanonicalRuleCode(spec.Code)]; ok {
+	if sev, ok := legacyLSPSeverity(in.ClientLSP, in.ClientLSPDefined, spec); ok {
 		applyExplicitSeverity(state, sev, "client_lsp")
 	}
 
@@ -1836,9 +1836,22 @@ func applyClientPrecedence(
 }
 
 func applyFileLSPPrecedence(spec RuleSpec, state *resolvedRuleState, in PrecedenceInput) {
-	if sev, ok := LegacyLSPSeverities(in.FileLSP, in.FileLSPDefined)[CanonicalRuleCode(spec.Code)]; ok {
+	if sev, ok := legacyLSPSeverity(in.FileLSP, in.FileLSPDefined, spec); ok {
 		applyExplicitSeverity(state, sev, "lsp")
 	}
+}
+
+// legacyLSPSeverity looks up spec in LegacyLSPSeverities, canonicalizing the
+// code only when the legacy [lsp] block sets a severity.
+func legacyLSPSeverity(lsp *LSPOptions, def LSPDefinedFields, spec RuleSpec) (Severity, bool) {
+	m := LegacyLSPSeverities(lsp, def)
+	if len(m) == 0 {
+		return "", false
+	}
+
+	sev, ok := m[CanonicalRuleCode(spec.Code)]
+
+	return sev, ok
 }
 
 func applyFileLintPrecedence(spec RuleSpec, state *resolvedRuleState, defaultSev Severity, in PrecedenceInput) {
@@ -2068,7 +2081,13 @@ func ruleIdentifiers(spec RuleSpec) []string {
 }
 
 func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
-	ids := ruleIdentifiers(spec)
+	// ResolveRule calls this several times per rule for every linted file,
+	// usually with empty lists; build identifiers only when a selector needs them.
+	if len(selectors) == 0 {
+		return false
+	}
+
+	var ids []string
 	prefix := RulePrefix(spec.Code)
 
 	for _, sel := range selectors {
@@ -2091,6 +2110,10 @@ func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
 
 		if prefix != "" && upper == prefix {
 			return true
+		}
+
+		if ids == nil {
+			ids = ruleIdentifiers(spec)
 		}
 
 		if selectorMatchesAny(norm, ids) {
