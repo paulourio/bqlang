@@ -125,11 +125,20 @@ func (l *Linter) AnalyzeParsed(
 		return PreparedInput{}, err
 	}
 
+	parserOpts, err := l.ensureParserOptions()
+	if err != nil {
+		p.Release()
+
+		return PreparedInput{}, err
+	}
+
 	wasm.WithLock(func() {
 		ss, _ := newResolveScriptState(store, analyzerOpts)
 		if ss == nil {
 			return
 		}
+
+		ss.parserOpts = parserOpts
 
 		for i := range p.stmts {
 			st := &p.stmts[i]

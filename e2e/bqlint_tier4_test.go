@@ -479,8 +479,8 @@ func TestTier4_02_BigQueryCorpusAntiPatternDetection(t *testing.T) {
 			assert.NotEqual(t, "error", f.Severity)
 		}
 
-		// Layer schemas_strict/ for partitioned order_fact enforcement on ap_00, ap_04, ap_06, ap_08, ap_11.
-		// (ap_12 uses FOR ... IN cursor row_rec, leaving ResolvedStmt == nil so it emits BQP015 + semantic rather than Sem-tier BQP002.)
+		// Layer schemas_strict/ for partitioned order_fact enforcement on ap_00, ap_04, ap_06, ap_08, ap_11, ap_12.
+		// (ap_12 updates order_fact inside FOR ... IN, whose cursor row_rec is typed from the loop query.)
 		wsStrict := t.TempDir()
 		tier4LayerCorpusSchemas(t, wsStrict, true)
 		writeFile(t, filepath.Join(wsStrict, "dot_bqfmt.toml"), dotCfg)
@@ -499,7 +499,9 @@ func TestTier4_02_BigQueryCorpusAntiPatternDetection(t *testing.T) {
 		}
 		ap12Strict := tier4FindingsForFile(strictFindings, fileByPrefix["ap_12"].Name)
 		assert.True(t, tier4HasCode(ap12Strict, "BQP015"), "expected BQP015 under schemas_strict for ap_12")
-		assert.True(t, tier4HasCode(ap12Strict, "semantic"), "expected semantic diagnostic for FOR-loop cursor in ap_12")
+		assert.True(t, tier4HasCode(ap12Strict, "BQP002"), "expected BQP002 under schemas_strict for ap_12")
+		assert.False(t, tier4HasCode(ap12Strict, "semantic"), "the FOR-loop cursor in ap_12 must resolve")
+		assert.False(t, tier4HasCode(ap12Strict, "RF01"), "the FOR-loop cursor in ap_12 is a valid qualifier")
 	})
 
 	t.Run("opt_in_select_all", func(t *testing.T) {

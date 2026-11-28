@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -566,7 +567,11 @@ type resolveScriptState struct {
 	tf           *googlesql.TypeFactory
 	overlay      *catalog.ScriptOverlay
 	analyzerOpts *googlesql.AnalyzerOptions
+	parserOpts   *googlesql.ParserOptions
 	cat          *catalog.Catalog
+	// loopUntyped names the variables of enclosing FOR ... IN loops whose
+	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
+	loopUntyped []string
 }
 
 func newResolveScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*resolveScriptState, error) {
@@ -626,7 +631,7 @@ func processResolvedStatementLocked(
 		return
 	}
 
-	analyzeSQLNodeLocked(stmtSQL, astStmt, flatAST, ss, ps)
+	_ = analyzeSQLNodeLocked(stmtSQL, astStmt, flatAST, ss, ps)
 }
 
 func recurseControlStmtLocked(
@@ -660,8 +665,7 @@ func recurseControlStmtLocked(
 
 		return true
 	case *googlesql.ASTForInStatement:
-		body, _ := s.Body()
-		walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+		walkForInLocked(stmtSQL, s, flatAST, ss, ps)
 
 		return true
 	case *googlesql.ASTLoopStatement:
@@ -672,6 +676,113 @@ func recurseControlStmtLocked(
 	default:
 		return false
 	}
+}
+
+// walkForInLocked analyzes the query of a FOR ... IN loop, binds the loop
+// variable to a STRUCT of its output columns for the body, and walks the body.
+func walkForInLocked(
+	stmtSQL string,
+	forIn *googlesql.ASTForInStatement,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
+	body, _ := forIn.Body()
+	unbind := bindForInVariableLocked(stmtSQL, forIn, flatAST, ss, ps)
+	walkStmtListLocked(stmtSQL, body, flatAST, ss, ps)
+	unbind()
+}
+
+func bindForInVariableLocked(
+	stmtSQL string,
+	forIn *googlesql.ASTForInStatement,
+	flatAST *sqlir.FlatAST,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) func() {
+	noop := func() {}
+
+	variable, _ := forIn.Variable()
+	query, _ := forIn.Query()
+	if ss.parserOpts == nil || isNilNode(variable) || isNilNode(query) {
+		return noop
+	}
+
+	name, err := variable.GetAsString()
+	qs, qe, ok := astByteRangeLocked(query)
+	if err != nil || name == "" || !ok || qe > len(stmtSQL) {
+		return noop
+	}
+
+	// Analyze the query on its own, at its own offsets, so its errors map
+	// back to the statement.
+	querySQL := syntax.MaskOutside(stmtSQL, qs, qe)
+	parsed, parseErr := googlesql.ParseStatement(querySQL, ss.parserOpts)
+	if parseErr != nil {
+		return noop
+	}
+
+	queryStmt, stmtErr := parsed.Statement()
+	if stmtErr != nil || isNilNode(queryStmt) {
+		return noop
+	}
+
+	out := analyzeSQLNodeLocked(querySQL, queryStmt, flatAST, ss, ps)
+
+	var (
+		recType googlesql.Googlesql_TypeNode
+		typed   bool
+	)
+	if out != nil {
+		if rs, rsErr := out.ResolvedStatement(); rsErr == nil && !isNilNode(rs) {
+			recType, typed = catalog.LoopRecordType(ss.tf, rs)
+		}
+	}
+
+	runtime.KeepAlive(out)
+	runtime.KeepAlive(parsed)
+
+	if !typed {
+		// The query's error, if any, is reported; references to the
+		// variable in the body would only repeat it.
+		prevUntyped := ss.loopUntyped
+		ss.loopUntyped = append(slices.Clip(ss.loopUntyped), name)
+
+		return func() { ss.loopUntyped = prevUntyped }
+	}
+
+	unbind, bindErr := ss.overlay.BindVariable(name, recType)
+	if bindErr != nil {
+		return noop
+	}
+
+	ss.rebuildCatalog()
+
+	return func() {
+		unbind()
+		ss.rebuildCatalog()
+	}
+}
+
+func astByteRangeLocked(n googlesql.ASTNode) (start, end int, ok bool) {
+	loc, err := n.Location()
+	if err != nil || loc == nil {
+		return 0, 0, false
+	}
+
+	sp, sErr := loc.Start()
+	ep, eErr := loc.End()
+	if sErr != nil || eErr != nil || sp == nil || ep == nil {
+		return 0, 0, false
+	}
+
+	so, soErr := sp.GetByteOffset()
+	eo, eoErr := ep.GetByteOffset()
+	if soErr != nil || eoErr != nil || so < 0 || eo < so {
+		return 0, 0, false
+	}
+
+	return int(so), int(eo), true
 }
 
 func walkBeginEndLocked(
@@ -839,11 +950,11 @@ func analyzeSQLNodeLocked(
 	flatAST *sqlir.FlatAST,
 	ss *resolveScriptState,
 	ps *PreparedStatement,
-) {
+) *googlesql.AnalyzerOutput {
 	if strings.Contains(stmtSQL, "__bqpls_expr_") {
 		ps.HasExprPlaceholder = true
 
-		return
+		return nil
 	}
 
 	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
@@ -864,13 +975,13 @@ func analyzeSQLNodeLocked(
 	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
 	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
 
-	if ss.cat.IsApproximationError(mark, err) {
+	if ss.cat.IsApproximationError(mark, err) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
 		ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,
 		})
 
-		return
+		return nil
 	}
 
 	if err != nil {
@@ -892,7 +1003,7 @@ func analyzeSQLNodeLocked(
 			PendingRefs:        stmtPending,
 		})
 
-		return
+		return nil
 	}
 
 	ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
@@ -907,6 +1018,8 @@ func analyzeSQLNodeLocked(
 
 	registerTempTableFromOutputLocked(out, ss)
 	registerRoutineFromOutputLocked(out, ss)
+
+	return out
 }
 
 // registerRoutineFromOutputLocked makes a function, table function, or

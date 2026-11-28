@@ -124,24 +124,27 @@ type resolvedCacheKey struct {
 }
 
 type cachedResolved struct {
-	analyzerOut        *googlesql.AnalyzerOutput
-	analyzerOuts       []*googlesql.AnalyzerOutput
-	catalog            *catalog.Catalog
-	resolvedStmt       googlesql.ResolvedStatementNode
-	resolvedStmts      []googlesql.ResolvedStatementNode
-	innerResults       []InnerAnalyzeResult
-	analyzeErr         error
-	errLine            int
-	errCol             int
-	errMsg             string
-	resolvedTokens     []ByteSemanticToken
-	flatResolved       []*sqlir.FlatResolved
-	scannedTables      []TableCostBreakdown
-	unresolvedRefs     []catalog.TableRef
-	pendingRefs        []catalog.TableRef
-	declaredVars       []DeclaredVarInfo
-	tempTables         []TempTableInfo
-	routines           []catalog.ScriptRoutine
+	analyzerOut    *googlesql.AnalyzerOutput
+	analyzerOuts   []*googlesql.AnalyzerOutput
+	catalog        *catalog.Catalog
+	resolvedStmt   googlesql.ResolvedStatementNode
+	resolvedStmts  []googlesql.ResolvedStatementNode
+	innerResults   []InnerAnalyzeResult
+	analyzeErr     error
+	errLine        int
+	errCol         int
+	errMsg         string
+	resolvedTokens []ByteSemanticToken
+	flatResolved   []*sqlir.FlatResolved
+	scannedTables  []TableCostBreakdown
+	unresolvedRefs []catalog.TableRef
+	pendingRefs    []catalog.TableRef
+	declaredVars   []DeclaredVarInfo
+	tempTables     []TempTableInfo
+	routines       []catalog.ScriptRoutine
+	// loopQueries keeps the parse trees of FOR ... IN queries alive for as
+	// long as their analysis is.
+	loopQueries        []*googlesql.ParserOutput
 	hasExprPlaceholder bool
 
 	// analyzedGen is the catalog generation the analysis ran at, and
@@ -683,7 +686,10 @@ type scriptState struct {
 	allTempTbls  []TempTableInfo
 	allRoutines  []catalog.ScriptRoutine
 	overlayHash  [32]byte
-	probe        map[string]bool
+	// loopUntyped names the variables of enclosing FOR ... IN loops whose
+	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
+	loopUntyped []string
+	probe       map[string]bool
 	// catalogChanges tells which cached analyses catalog updates made
 	// stale; nil outside a document pass.
 	catalogChanges *catalogChangeView
@@ -1276,8 +1282,7 @@ func (e *Engine) recurseScriptControlStmtWASM(
 		e.walkStatementList(stmtSQL, om, shadowStart, body, flatAST, ss, res)
 		return true
 	case *googlesql.ASTForInStatement:
-		body, _ := s.Body()
-		e.walkStatementList(stmtSQL, om, shadowStart, body, flatAST, ss, res)
+		e.walkForIn(stmtSQL, om, shadowStart, s, flatAST, ss, res)
 		return true
 	case *googlesql.ASTLoopStatement:
 		body, _ := s.Body()
@@ -1285,6 +1290,93 @@ func (e *Engine) recurseScriptControlStmtWASM(
 		return true
 	default:
 		return false
+	}
+}
+
+// walkForIn analyzes the query of a FOR ... IN loop, binds the loop variable
+// to a STRUCT of its output columns for the body, and walks the body.
+func (e *Engine) walkForIn(
+	stmtSQL string,
+	om *syntax.OffsetMap,
+	shadowStart int,
+	forIn *googlesql.ASTForInStatement,
+	flatAST *sqlir.FlatAST,
+	ss *scriptState,
+	res *cachedResolved,
+) {
+	body, _ := forIn.Body()
+	unbind := e.bindForInVariable(stmtSQL, om, shadowStart, forIn, flatAST, ss, res)
+	e.walkStatementList(stmtSQL, om, shadowStart, body, flatAST, ss, res)
+	unbind()
+}
+
+func (e *Engine) bindForInVariable(
+	stmtSQL string,
+	om *syntax.OffsetMap,
+	shadowStart int,
+	forIn *googlesql.ASTForInStatement,
+	flatAST *sqlir.FlatAST,
+	ss *scriptState,
+	res *cachedResolved,
+) func() {
+	noop := func() {}
+
+	variable, _ := forIn.Variable()
+	query, _ := forIn.Query()
+	if isNilNode(variable) || isNilNode(query) {
+		return noop
+	}
+
+	name, err := variable.GetAsString()
+	qs, qe, ok := astNodeByteRange(query)
+	if err != nil || name == "" || !ok || qe > len(stmtSQL) {
+		return noop
+	}
+
+	// Analyze the query on its own, at its own offsets, so its errors and
+	// tokens map back to the statement.
+	querySQL := syntax.MaskOutside(stmtSQL, qs, qe)
+	parsed, parseErr := googlesql.ParseStatement(querySQL, e.parserOpts)
+	if parseErr != nil {
+		return noop
+	}
+
+	queryStmt, stmtErr := parsed.Statement()
+	if stmtErr != nil || isNilNode(queryStmt) {
+		return noop
+	}
+
+	res.loopQueries = append(res.loopQueries, parsed)
+	resolvedBefore := len(res.resolvedStmts)
+	analyzeSQLStatementWASM(querySQL, om, shadowStart, queryStmt, flatAST, ss, res)
+
+	var (
+		recType googlesql.Googlesql_TypeNode
+		typed   bool
+	)
+	if len(res.resolvedStmts) > resolvedBefore {
+		recType, typed = catalog.LoopRecordType(ss.tf, res.resolvedStmts[len(res.resolvedStmts)-1])
+	}
+
+	if !typed {
+		// The query's error, if any, is reported; references to the
+		// variable in the body would only repeat it.
+		prevUntyped := ss.loopUntyped
+		ss.loopUntyped = append(slices.Clip(ss.loopUntyped), name)
+
+		return func() { ss.loopUntyped = prevUntyped }
+	}
+
+	unbind, bindErr := ss.overlay.BindVariable(name, recType)
+	if bindErr != nil {
+		return noop
+	}
+
+	ss.catStale = true
+
+	return func() {
+		unbind()
+		ss.catStale = true
 	}
 }
 
@@ -1512,7 +1604,7 @@ func analyzeSQLStatementWASM(
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
 
-	if cat.IsApproximationError(mark, err) {
+	if cat.IsApproximationError(mark, err) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
 		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,

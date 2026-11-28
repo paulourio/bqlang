@@ -64,6 +64,37 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:  "CREATE OR REPLACE PROCEDURE analytics.touch(x INT64)\nBEGIN\n  SELECT x;\nEND;\nCALL analytics.touch(1);\n",
 		},
 		{
+			name: "for_in_record_fields",
+			sql:  "FOR rec IN (SELECT user_id, country FROM users)\nDO\n  SELECT rec.user_id + 1, rec.country;\nEND FOR;\n",
+		},
+		{
+			name: "for_in_nested",
+			sql: "BEGIN\n  DECLARE n INT64 DEFAULT 0;\n  FOR u IN (SELECT user_id FROM users) DO\n" +
+				"    FOR v IN (SELECT country FROM users WHERE user_id = u.user_id) DO\n" +
+				"      SET n = n + u.user_id + LENGTH(v.country);\n    END FOR;\n  END FOR;\nEND;\n",
+		},
+		{
+			name: "for_in_missing_table",
+			sql:  "FOR rec IN (SELECT x FROM analytics.not_in_schema_dir)\nDO\n  SELECT rec.x;\nEND FOR;\n",
+		},
+		{
+			name:         "control_for_in_unknown_field",
+			sql:          "FOR rec IN (SELECT user_id FROM users)\nDO\n  SELECT rec.nope;\nEND FOR;\n",
+			wantSemantic: []string{"Field name nope does not exist"},
+		},
+		{
+			name:         "control_for_in_variable_after_loop",
+			sql:          "FOR rec IN (SELECT user_id FROM users)\nDO\n  SELECT rec.user_id;\nEND FOR;\nSELECT rec.user_id;\n",
+			wantSemantic: []string{"Unrecognized name: rec"},
+		},
+		{
+			// The query's error is reported once, without a follow-on error
+			// for the loop variable it leaves untyped.
+			name:         "control_for_in_invalid_query",
+			sql:          "FOR rec IN (SELECT nope FROM users)\nDO\n  SELECT rec.nope;\nEND FOR;\n",
+			wantSemantic: []string{"Unrecognized name: nope"},
+		},
+		{
 			name:         "control_function_called_before_definition",
 			sql:          "SELECT sq(1.5);\nCREATE TEMP FUNCTION sq(x FLOAT64) AS (x * x);\n",
 			wantSemantic: []string{"function not found: sq"},
