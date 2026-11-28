@@ -184,9 +184,11 @@ func TestTier1_FA01_CLIProfiles(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier1SetupResolveSchemas(t, ws)
-		// The legacy [lsp] key is require_partition_filter_severity (bridged to
-		// BQP001); the draft's "require_partition_filter = true" was never a
-		// key, and bqconfig rejects unknown keys with exit 2.
+		// The legacy [lsp] severity key is require_partition_filter_severity
+		// (roadmap invariant 6); a bare require_partition_filter is not an
+		// [lsp] option and strict config validation rejects it with exit 2.
+		// Raising BQP001 to error keeps the point of the case: even an
+		// error-severity semantic rule must stay silent without --resolve.
 		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\nrequire_partition_filter_severity = \"error\"\n")
 		writeFile(t, filepath.Join(ws, "query.sql"), "SELECT tenant_id FROM events\n")
 
@@ -1076,8 +1078,10 @@ func TestTier1_FA06_Suppressions(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM users -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "model.sql.j2"), "SELECT * FROM users {# noqa: BQP004 #}\n")                                   //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		// GoogleSQL requires ';' between statements; without it the second
+		// SELECT is a syntax error and neither directive matches a finding.
+		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM users; -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */;\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "model.sql.j2"), "SELECT * FROM users {# noqa: BQP004 #}\n")                                     //nolint:unqueryvet // SQL test fixture exercising SELECT *
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "q.sql", "model.sql.j2")
 		assert.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
@@ -2285,10 +2289,14 @@ func TestTier1_FA15_OfflineResolve(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier1SetupResolveSchemas(t, ws)
+		// Lines 1-2 filter on tenant_id, the leading cluster key of both
+		// events and orders, so BQP003 cannot fire on them; line 4 prunes
+		// orders by partition only and is the BQP003 trigger.
 		sql := strings.Join([]string{
 			"SELECT tenant_id FROM events WHERE tenant_id = 't1';",
 			"SELECT order_id FROM orders WHERE tenant_id = 't1';",
 			"SELECT * FROM ext_raw;",
+			"SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01';",
 		}, "\n") + "\n"
 		writeFile(t, filepath.Join(ws, "q.sql"), sql)
 

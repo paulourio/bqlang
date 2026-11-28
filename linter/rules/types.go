@@ -67,6 +67,18 @@ type RuleBinding struct {
 	CheckASTNode   func(ctx *ASTContext, nodeIdx uint32)
 	CheckStmt      func(ctx *StmtContext)
 	CheckScript    func(ctx *ScriptContext)
+	// RunOnAnalyzeError lets a ResolutionRequired CheckStmt rule run on a
+	// statement whose resolution was attempted against a complete catalog
+	// but failed, so it can interpret StmtContext.AnalyzeErrors.
+	RunOnAnalyzeError bool
+}
+
+// AnalyzeError is a GoogleSQL analyzer error for a statement whose referenced
+// tables were all present in the catalog, located at a byte offset of
+// StmtContext.StmtSQL.
+type AnalyzeError struct {
+	Offset  int
+	Message string
 }
 
 // LexicalContext provides document-level lexical inputs to TierLexical rules.
@@ -112,8 +124,12 @@ type ASTContext struct {
 	FlatResolved *sqlir.FlatResolved
 	PrintOpts    *formatter.PrintOptions
 	RuleOptsFn   func(code string) bqconfig.RuleOptions
-	currentCode  string
-	reportFn     func(Finding)
+	// JinjaControlFlow reports that the statement's original source contains
+	// a Jinja block tag ({% if %}, {% for %}, ...), so clauses may be appended
+	// or removed at render time.
+	JinjaControlFlow bool
+	currentCode      string
+	reportFn         func(Finding)
 }
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.
@@ -180,11 +196,15 @@ type StmtContext struct {
 	HasExprPlaceholder bool
 	UnresolvedRefs     []catalog.TableRef
 	PendingRefs        []catalog.TableRef
-	PrintOpts          *formatter.PrintOptions
-	RuleOptsFn         func(code string) bqconfig.RuleOptions
-	CurrentCode        string
-	ReportFn           func(Finding)
-	scanCache          map[*sqlir.FlatResolved]scanTargetEntry
+	// AnalyzeErrors lists the analyzer errors of a resolution attempt over a
+	// complete catalog (errors caused by missing tables or Jinja
+	// placeholders are excluded).
+	AnalyzeErrors []AnalyzeError
+	PrintOpts     *formatter.PrintOptions
+	RuleOptsFn    func(code string) bqconfig.RuleOptions
+	CurrentCode   string
+	ReportFn      func(Finding)
+	scanCache     map[*sqlir.FlatResolved]scanTargetEntry
 }
 
 // Report emits a Finding tagged with the current rule code if unset.

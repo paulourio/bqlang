@@ -26,7 +26,26 @@ SELECT user_id
 """
 
 [[cases]]
-description = "Mandatory DML WHERE TRUE, MERGE ON FALSE, 1 = 1 scaffolding, NaN checks, and STRUCT fields are exempt"
+description = "1 = 1 and 1 = 0 scaffolding in plain SQL triggers ST10"
+kind = "positive"
+expect_count = 3
+input = """
+SELECT user_id
+  FROM users
+ WHERE 1 = 1
+   AND country = 'BR';
+
+SELECT CASE WHEN 1 = 0 THEN 'a' ELSE 'b' END AS c
+  FROM users;
+
+CREATE TABLE ds.users_empty AS
+SELECT *
+  FROM ds.users
+ WHERE 0 = 1;
+"""
+
+[[cases]]
+description = "Mandatory DML WHERE TRUE / WHERE 1 = 1, MERGE ON FALSE, NaN checks, and STRUCT fields are exempt"
 kind = "negative"
 resolve = true
 input = """
@@ -42,14 +61,13 @@ WHEN NOT MATCHED THEN
 
 SELECT p.profile_id
   FROM m3b_profiles AS p
- WHERE 1 = 1
-   AND p.address.city = p.address.zip
+ WHERE p.address.city = p.address.zip
    AND p.score != p.score
    AND p.user_id = p.profile_id;
 """
 
 [[cases]]
-description = "Jinja substitutions are not treated as identical operands, while a real self-comparison still triggers"
+description = "Jinja control-flow scaffolding (1 = 1) and substitutions are exempt, while a real self-comparison still triggers"
 kind = "jinja"
 filename = "constant_predicate.sql.j2"
 expect_count = 1
@@ -63,6 +81,17 @@ SELECT user_id
    {% if flag %}
    AND country = country
    {% endif %};
+"""
+
+[[cases]]
+description = "Templated statement without Jinja control flow still flags 1 = 1"
+kind = "jinja"
+filename = "constant_ref_only.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ WHERE 1 = 1;
 """
 
 [[cases]]

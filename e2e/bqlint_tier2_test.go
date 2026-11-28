@@ -1076,17 +1076,29 @@ func TestTier2_FA07_AutofixSafetyBoundaries(t *testing.T) {
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nmax_fix_iterations = 1\n")
 		qPath := filepath.Join(ws, "iter.sql")
-		orig := "SELECT CASE WHEN user_id = 1 THEN 'a' ELSE CASE WHEN user_id = 2 THEN 'b' ELSE NULL END END AS lbl FROM users\n"
+		// The bound needs a fix chain where pass 2 depends on pass 1. Nested
+		// ST04 + ST01 does not qualify: their edits are disjoint, so the
+		// engine applies both in one batch (pinned by linter/fixer_test.go).
+		// Removing the unused CTE b (ST03) is what leaves CTE a unused, so a
+		// single iteration must leave a behind.
+		orig := "WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT 1 AS y\n"
 		writeFile(t, qPath, orig)
 
-		resBound := runCLI(t, bin, ws, env.env, "", "--fix", "iter.sql")
+		resBound := runCLI(t, bin, ws, env.env, "", "--fix", "--unsafe-fixes", "iter.sql")
 		assert.Contains(t, []int{1, 2}, resBound.exitCode)
 		afterBound, err := os.ReadFile(qPath)
 		require.NoError(t, err)
-		assert.NotEmpty(t, string(afterBound))
-		assert.Contains(t, string(afterBound), "ELSE NULL")
+		assert.NotContains(t, string(afterBound), "b AS")
+		assert.Contains(t, string(afterBound), "WITH a AS")
 
 		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nmax_fix_iterations = 32\n")
+		writeFile(t, qPath, orig)
+		resUnbound := runCLI(t, bin, ws, env.env, "", "--fix", "--unsafe-fixes", "iter.sql")
+		assert.Equal(t, 0, resUnbound.exitCode, "stderr: %s", resUnbound.stderr)
+		afterUnbound, err := os.ReadFile(qPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(afterUnbound), "WITH")
+
 		overlapPath := filepath.Join(ws, "overlap.sql")
 		writeFile(t, overlapPath, "SELECT DISTINCT(user_id) AS user_id, COUNT(1) AS cnt;;\n")
 		resConverge := runCLI(t, bin, ws, env.env, "", "--fix", "overlap.sql")

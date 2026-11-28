@@ -1,0 +1,195 @@
+package linter
+
+import (
+	"strings"
+
+	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
+	"github.com/paulourio/bqlang/linter/rules"
+)
+
+// BranchSyntaxError captures a parse error discovered inside a secondary Jinja2 branch.
+type BranchSyntaxError struct {
+	OrigOffset int
+	Message    string
+}
+
+// PreparedBranch is a secondary {% elif %} / {% else %} branch parsed in a
+// projection that activates it.
+//
+// The primary projection blanks every secondary branch, so statement rules
+// would never see the SQL inside one. Branch linting runs the AST and
+// statement rules over Statements and keeps only findings that lie entirely
+// inside the branch body; text shared with the primary projection is already
+// linted there. Branch findings are report-only: I2 blocks batch edits in
+// secondary branches, so their fixes are dropped. Branch statements are not
+// resolved, so ResolutionRequired rules skip them and hybrid rules run in
+// their AST form.
+type PreparedBranch struct {
+	Branch     syntax.BranchSpan
+	Projected  syntax.ProjectedSQL
+	Statements []PreparedStatement
+}
+
+// parseBranchesLocked parses every secondary branch with as few projections
+// as syntax.ResolveBranches allows and returns the first syntax error inside
+// each branch body together with the parsed branches. Callers hold the WASM
+// lock.
+func parseBranchesLocked(
+	src string,
+	tokens []syntax.Token,
+	branches []syntax.BranchSpan,
+	parserOpts *googlesql.ParserOptions,
+	cache *StmtArenaCache,
+) ([]BranchSyntaxError, []PreparedBranch) {
+	if len(branches) == 0 {
+		return nil, nil
+	}
+
+	resolved := syntax.ResolveBranches(src, tokens, branches, func(stmtSQL string) (StmtArenaEntry, bool) {
+		ps, _ := parseStmtWithCacheLocked(stmtSQL, nil, syntax.StatementSpan{}, parserOpts, cache, false)
+		entry := StmtArenaEntry{
+			FlatAST:      ps.FlatAST,
+			ParseErr:     ps.ParseErr,
+			ParseErrLine: ps.ParseErrLine,
+			ParseErrCol:  ps.ParseErrCol,
+			ParseErrMsg:  ps.ParseErrMsg,
+		}
+
+		return entry, entry.ParseErr == nil
+	})
+
+	var errs []BranchSyntaxError
+	prepared := make([]PreparedBranch, 0, len(resolved))
+	for _, res := range resolved {
+		if brErr, ok := branchSyntaxError(res); ok {
+			errs = append(errs, brErr)
+		}
+
+		pb := PreparedBranch{Branch: res.Branch, Projected: *res.Projection}
+		for _, st := range res.Statements {
+			pb.Statements = append(pb.Statements, preparedStmtFromEntry(st.SQL, res.Projection.OffsetMap, st.Span, st.Result))
+		}
+
+		prepared = append(prepared, pb)
+	}
+
+	return errs, prepared
+}
+
+// branchSyntaxError returns the first parse error located inside the branch
+// body among the statements the branch was checked in.
+func branchSyntaxError(res syntax.BranchResolution[StmtArenaEntry]) (BranchSyntaxError, bool) {
+	br := res.Branch
+	for _, st := range res.Statements {
+		if st.Result.ParseErr == nil {
+			continue
+		}
+
+		line, col, msg := parseGoogleSQLError(st.Result.ParseErr)
+		if line <= 0 || strings.Contains(msg, "__bqpls_expr_") {
+			continue
+		}
+
+		localOff := syntax.NewLineIndex(st.SQL).ByteOffsetFromGoogleSQL(line, col)
+		if origOff, ok := res.Projection.OffsetMap.ShadowByteToOrig(st.Span.Start + localOff); ok &&
+			origOff >= br.BodyStart && origOff < br.BodyEnd {
+			return BranchSyntaxError{OrigOffset: origOff, Message: msg}, true
+		}
+	}
+
+	return BranchSyntaxError{}, false
+}
+
+// preparedBranches returns input.Branches, parsing the secondary branches of
+// input.Projected when the caller (for example the LSP analysis engine)
+// supplied only the primary statements.
+func (l *Linter) preparedBranches(input PreparedInput) []PreparedBranch {
+	if input.Branches != nil || len(input.Projected.Branches) == 0 {
+		return input.Branches
+	}
+
+	parserOpts, err := l.ensureParserOptions()
+	if err != nil {
+		return nil
+	}
+
+	tokens := input.Tokens
+	if tokens == nil {
+		tokens = syntax.Scan(input.Source)
+	}
+
+	var branches []PreparedBranch
+	wasm.WithLock(func() {
+		_, branches = parseBranchesLocked(input.Source, tokens, input.Projected.Branches, parserOpts, l.stmtCache)
+	})
+	wasm.MaybeNudgeGC()
+
+	return branches
+}
+
+// runBranchRules lints the statements of every secondary Jinja branch and
+// appends the report-only findings located inside each branch body.
+func (l *Linter) runBranchRules(
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+) []Diagnostic {
+	branches := l.preparedBranches(input)
+	if len(branches) == 0 {
+		return out
+	}
+
+	type diagKey struct {
+		code       string
+		start, end int
+	}
+
+	seen := make(map[diagKey]struct{}, len(out))
+	for _, d := range out {
+		seen[diagKey{d.Code, d.Start, d.End}] = struct{}{}
+	}
+
+	for bi := range branches {
+		br := &branches[bi]
+		brInput := input
+		brInput.Projected = br.Projected
+
+		emit := func(st *PreparedStatement, f rules.Finding) {
+			os, oe := mapFindingSpan(brInput, st, f.Span, f.IsOrigSpan)
+			if os < br.Branch.BodyStart || oe > br.Branch.BodyEnd {
+				return
+			}
+
+			key := diagKey{f.Code, os, oe}
+			if _, dup := seen[key]; dup {
+				return
+			}
+
+			f.Fixes = nil
+			if d, ok := l.findingToDiagnostic(brInput, li, noqa, eff, st, f); ok {
+				seen[diagKey{d.Code, d.Start, d.End}] = struct{}{}
+				out = append(out, d)
+			}
+		}
+
+		for si := range br.Statements {
+			st := &br.Statements[si]
+			if st.ParseErr != nil || st.FlatAST == nil {
+				continue
+			}
+
+			l.runStatementRules(brInput, eff, st, nil, printOpts, ruleOptsFn, emit)
+		}
+	}
+
+	return out
+}

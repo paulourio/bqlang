@@ -241,7 +241,7 @@ func checkST10Node(ctx *ASTContext, nodeIdx uint32) {
 	var msg string
 	switch {
 	case st10IsLiteral(a, lhs) && st10IsLiteral(a, rhs):
-		if st10IsTemplatingIdiom(a, op, lhs, rhs) || st10IsDMLPlaceholder(a, nodeIdx) ||
+		if (ctx.JinjaControlFlow && st10IsTemplatingIdiom(a, op, lhs, rhs)) || st10IsDMLPlaceholder(a, nodeIdx) ||
 			st10IsTemplated(a.Text(lhs)) || st10IsTemplated(a.Text(rhs)) {
 			return
 		}
@@ -294,8 +294,13 @@ func st10IsColumnish(a *sqlir.FlatAST, id uint32) bool {
 	}
 }
 
-// st10IsTemplatingIdiom exempts 1 = 1 and 1 = 0 (and 0 = 1), the scaffolding
-// predicates that dynamic SQL and Jinja templates append clauses to.
+// st10IsTemplatingIdiom matches 1 = 1 and 1 = 0 (and 0 = 1), the scaffolding
+// predicates that Jinja templates append conditional clauses to
+// (WHERE 1 = 1 {% if %} AND ... {% endif %}). They are exempt only in
+// statements with Jinja control flow, where the rendered predicate is not
+// constant; in plain SQL they are dead code that TRUE / FALSE spells directly,
+// so ST10 flags them as the roadmap contract requires. SQLFluff exempts them
+// everywhere.
 func st10IsTemplatingIdiom(a *sqlir.FlatAST, op string, lhs, rhs uint32) bool {
 	if op != "=" || a.Kind(lhs) != googlesql.ASTNodeKindAstIntLiteral || a.Kind(rhs) != googlesql.ASTNodeKindAstIntLiteral {
 		return false

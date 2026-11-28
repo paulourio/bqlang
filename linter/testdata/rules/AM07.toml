@@ -4,7 +4,7 @@ rule = "AM07"
 description = "Set operations whose inputs project different column counts trigger AM07"
 kind = "positive"
 expect_count = 3
-expect_severity = "warning"
+expect_severity = "error"
 input = """
 SELECT 1 AS a, 2 AS b
 UNION ALL

@@ -18,16 +18,13 @@ SELECT u.user_id, i.price
 """
 
 [[cases]]
-description = "forbid_subquery_in = both also flags FROM-position subqueries"
+description = "Default forbid_subquery_in = both also flags FROM-position subqueries"
 kind = "positive"
 resolve = true
 expect_count = 2
 config_toml = """
 [lint]
 extend_select = ["ST05"]
-
-[lint.rules.st05]
-forbid_subquery_in = "both"
 """
 input = """
 SELECT s.user_id, i.price
@@ -38,16 +35,28 @@ SELECT s.user_id, i.price
 """
 
 [[cases]]
-description = "Default join-only policy skips FROM subqueries, ML TVF arguments, UNNEST, and expression subqueries"
+description = "forbid_subquery_in = join skips FROM subqueries"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+
+[lint.rules.st05]
+forbid_subquery_in = "join"
+"""
+input = """
+SELECT s.user_id
+  FROM (SELECT user_id FROM users) AS s;
+"""
+
+[[cases]]
+description = "Default policy skips ML TVF arguments, UNNEST, and expression subqueries"
 kind = "negative"
 config_toml = """
 [lint]
 extend_select = ["ST05"]
 """
 input = """
-SELECT s.user_id
-  FROM (SELECT user_id FROM users) AS s;
-
 SELECT *
   FROM ML.PREDICT(MODEL `proj.ds.m`, (SELECT user_id FROM users));
 
@@ -67,6 +76,25 @@ SELECT u.user_id
        INNER JOIN
        (SELECT user_id FROM items) AS i
        ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "forbid_subquery_in = from flags only the FROM-position subquery"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+
+[lint.rules.st05]
+forbid_subquery_in = "from"
+"""
+input = """
+SELECT s.user_id, i.price
+  FROM (SELECT user_id FROM users) AS s
+       INNER JOIN
+       (SELECT user_id, price FROM items) AS i
+       ON s.user_id = i.user_id;
 """
 
 [[cases]]

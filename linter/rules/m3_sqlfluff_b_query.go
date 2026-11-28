@@ -24,7 +24,9 @@ func checkST05Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	position := st05Position(a, nodeIdx)
-	forbid := "join"
+	// The roadmap contract covers FROM and JOIN derived tables, so the
+	// default is "both" rather than SQLFluff's "join"; the rule is opt-in.
+	forbid := "both"
 	if v, ok := ctx.RuleOptions("ST05").String("forbid_subquery_in"); ok && v != "" {
 		forbid = strings.ToLower(v)
 	}

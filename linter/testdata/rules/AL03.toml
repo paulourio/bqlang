@@ -4,7 +4,7 @@ rule = "AL03"
 description = "Unaliased expressions in a final SELECT, CTE body, and CREATE TABLE AS SELECT trigger AL03"
 kind = "positive"
 expect_count = 4
-expect_severity = "warning"
+expect_severity = "info"
 input = """
 SELECT country, COUNT(*)
   FROM users
