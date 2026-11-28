@@ -848,6 +848,7 @@ func analyzeSQLNodeLocked(
 
 	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
 	beforePending := tableRefKeySet(ss.cat.PendingRefs())
+	stubMark := ss.cat.StubTVFMark()
 
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -862,6 +863,15 @@ func analyzeSQLNodeLocked(
 	stmtPending := diffRefs(ss.cat.PendingRefs(), beforePending, stmtRefs)
 	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
 	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
+
+	if ss.cat.IsStubTVFSchemaError(stubMark, err) {
+		ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
+			UnresolvedRefs: stmtUnresolved,
+			PendingRefs:    stmtPending,
+		})
+
+		return
+	}
 
 	if err != nil {
 		line, col, msg := parseGoogleSQLError(err)

@@ -469,6 +469,8 @@ type catalogState struct {
 	overlay *ScriptOverlay
 
 	nextID atomic.Int64
+	// stubTVFLookups counts findTVF successes; see IsStubTVFSchemaError.
+	stubTVFLookups atomic.Int64
 
 	mu               sync.Mutex
 	tablesByFullName map[string]*TableMeta
@@ -1392,21 +1394,18 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
 	}
 
-	strType, err := c.tf.GetString()
-	if err != nil {
-		return nil, err
+	outCols := stubTVFOutputColumns(upper)
+	schemaCols := make([]*googlesql.TVFSchemaColumn, 0, len(outCols))
+	for _, col := range outCols {
+		colType, err := c.columnTypeToGoogleSQL(col)
+		if err != nil {
+			return nil, fmt.Errorf("TVF %q column %q: %w", upper, col.Name, err)
+		}
+
+		schemaCols = append(schemaCols, &googlesql.TVFSchemaColumn{Name: col.Name, Type_: colType})
 	}
 
-	doubleType, err := c.tf.GetDouble()
-	if err != nil {
-		return nil, err
-	}
-
-	relSchema, err := googlesql.NewTVFRelation([]*googlesql.TVFSchemaColumn{
-		{Name: "result", Type_: strType},
-		{Name: "content", Type_: strType},
-		{Name: "distance", Type_: doubleType},
-	})
+	relSchema, err := googlesql.NewTVFRelation(schemaCols)
 	if err != nil {
 		return nil, fmt.Errorf("NewTVFRelation %q: %w", upper, err)
 	}
@@ -1431,7 +1430,74 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 	c.keepTVFs = append(c.keepTVFs, tvf)
 	c.mu.Unlock()
 
+	c.stubTVFLookups.Add(1)
+
 	return base, nil
+}
+
+// stubTVFOutputColumns returns the fixed output schema of a stubbed BigQuery
+// table-valued function. Most of these functions also pass through the columns
+// of their input table, or add columns that depend on the model, which a fixed
+// schema cannot express; IsStubTVFSchemaError covers the resulting misses.
+func stubTVFOutputColumns(upperName string) []ColumnMeta {
+	switch upperName {
+	case "ML.FORECAST":
+		// https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-forecast#output
+		return []ColumnMeta{
+			{Name: "forecast_timestamp", Type: "TIMESTAMP"},
+			{Name: "forecast_value", Type: "FLOAT64"},
+			{Name: "standard_error", Type: "FLOAT64"},
+			{Name: "confidence_level", Type: "FLOAT64"},
+			{Name: "prediction_interval_lower_bound", Type: "FLOAT64"},
+			{Name: "prediction_interval_upper_bound", Type: "FLOAT64"},
+			{Name: "confidence_interval_lower_bound", Type: "FLOAT64"},
+			{Name: "confidence_interval_upper_bound", Type: "FLOAT64"},
+		}
+	case "ML.GENERATE_TEXT":
+		// https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-generate-text#output
+		return []ColumnMeta{
+			{Name: "ml_generate_text_result", Type: "JSON"},
+			{Name: "ml_generate_text_llm_result", Type: "STRING"},
+			{Name: "ml_generate_text_rai_result", Type: "STRING"},
+			{Name: "ml_generate_text_grounding_result", Type: "STRING"},
+			{Name: "ml_generate_text_status", Type: "STRING"},
+		}
+	default:
+		return []ColumnMeta{
+			{Name: "result", Type: "STRING"},
+			{Name: "content", Type: "STRING"},
+			{Name: "distance", Type: "FLOAT64"},
+		}
+	}
+}
+
+// StubTVFMark returns a mark to pass to IsStubTVFSchemaError after analyzing
+// one statement with this catalog.
+func (c *Catalog) StubTVFMark() int64 {
+	if c == nil || c.state == nil {
+		return 0
+	}
+
+	return c.state.stubTVFLookups.Load()
+}
+
+// IsStubTVFSchemaError reports whether err, returned by analyzing a statement
+// after StubTVFMark returned mark, is a name-resolution error that may come
+// from the approximate output schema of a stubbed table-valued function such
+// as ML.PREDICT or ML.GENERATE_TEXT. Those functions return the columns of
+// their input table and columns that depend on the model, so a valid
+// reference to such a column fails against the fixed stub schema. Callers
+// drop the error rather than report it; the cost is that a misspelled column
+// in the same statement goes unreported.
+func (c *Catalog) IsStubTVFSchemaError(mark int64, err error) bool {
+	if err == nil || c == nil || c.state == nil || c.state.stubTVFLookups.Load() == mark {
+		return false
+	}
+
+	msg := err.Error()
+
+	return strings.Contains(msg, "Unrecognized name: ") ||
+		(strings.Contains(msg, "Name ") && strings.Contains(msg, " not found inside "))
 }
 
 func (c *catalogState) findModel(path []string) (googlesql.ModelNode, error) {
@@ -1520,11 +1586,34 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 
 	var patterns [][]googlesql.SignatureArgumentKind
 	switch upperName {
-	case "ML.PREDICT", "ML.EVALUATE", "AI.GENERATE_TABLE", "AI.GENERATE_TEXT":
-		patterns = append(patterns, []googlesql.SignatureArgumentKind{
-			googlesql.SignatureArgumentKindArgTypeModel,
-			googlesql.SignatureArgumentKindArgTypeArbitrary,
-		})
+	case "ML.FORECAST":
+		// ML.FORECAST(MODEL m [, STRUCT(...)] [, {TABLE t | (query)}]); the
+		// input table comes last and only for ARIMA_PLUS_XREG models.
+		patterns = append(patterns,
+			[]googlesql.SignatureArgumentKind{googlesql.SignatureArgumentKindArgTypeModel},
+			[]googlesql.SignatureArgumentKind{
+				googlesql.SignatureArgumentKindArgTypeModel,
+				googlesql.SignatureArgumentKindArgStructAny,
+			},
+			[]googlesql.SignatureArgumentKind{
+				googlesql.SignatureArgumentKindArgTypeModel,
+				googlesql.SignatureArgumentKindArgStructAny,
+				googlesql.SignatureArgumentKindArgTypeRelation,
+			},
+		)
+	case "ML.PREDICT", "ML.EVALUATE", "ML.GENERATE_TEXT", "AI.GENERATE_TABLE", "AI.GENERATE_TEXT":
+		// (MODEL, STRUCT options) and (MODEL, TABLE or query, ...). The options
+		// argument is ARG_STRUCT_ANY rather than arbitrary: a query in second
+		// position would otherwise also match it as a scalar subquery, and
+		// GoogleSQL rejects TVFs whose signatures overlap. Do not add a
+		// (MODEL)-only signature here: next to the (MODEL, relation, ...)
+		// signatures it makes the GoogleSQL WASM build fault on some calls.
+		patterns = append(patterns,
+			[]googlesql.SignatureArgumentKind{
+				googlesql.SignatureArgumentKindArgTypeModel,
+				googlesql.SignatureArgumentKindArgStructAny,
+			},
+		)
 		for extra := 0; extra <= maxStubArity-2; extra++ {
 			pat := make([]googlesql.SignatureArgumentKind, 0, 2+extra)
 			pat = append(pat,
@@ -1602,6 +1691,8 @@ func isBigQueryTVF(upperName string) bool {
 	switch upperName {
 	case "ML.PREDICT",
 		"ML.EVALUATE",
+		"ML.FORECAST",
+		"ML.GENERATE_TEXT",
 		"AI.GENERATE_TABLE",
 		"AI.GENERATE_TEXT",
 		"AI.FORECAST",

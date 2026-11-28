@@ -1,0 +1,125 @@
+//go:build bqlint_e2e
+
+package e2e_test
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// semanticCase is one script analyzed with catalog resolution. wantSemantic
+// lists substrings of the semantic errors it must report, in order; an empty
+// list means the script is valid BigQuery and must report none.
+type semanticCase struct {
+	name         string
+	sql          string
+	wantSemantic []string
+}
+
+func semanticFalseErrorCases() []semanticCase {
+	return []semanticCase{
+		{
+			name: "update_from",
+			sql:  "UPDATE users AS u SET country = o.country FROM users AS o WHERE u.user_id = o.user_id;\n",
+		},
+		{
+			name: "union_by_name",
+			sql:  "SELECT user_id, country FROM users\nUNION ALL BY NAME\nSELECT country, user_id FROM users;\n",
+		},
+		{
+			name: "union_corresponding",
+			sql:  "SELECT user_id, country FROM users\nUNION DISTINCT CORRESPONDING\nSELECT country, user_id FROM users;\n",
+		},
+		{
+			name: "ml_forecast",
+			sql:  "SELECT forecast_timestamp, forecast_value FROM ML.FORECAST(MODEL analytics.arima, STRUCT(7 AS horizon));\n",
+		},
+		{
+			name: "ml_generate_text_pass_through",
+			sql:  "SELECT country, ml_generate_text_llm_result\n  FROM ML.GENERATE_TEXT(MODEL analytics.llm, TABLE users, STRUCT(TRUE AS flatten_json_output));\n",
+		},
+		{
+			name: "ml_predict_query_input",
+			sql:  "SELECT * FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id, country FROM users));\n",
+		},
+		{
+			name:         "control_unknown_column",
+			sql:          "SELECT no_such_col FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: no_such_col"},
+		},
+		{
+			name:         "control_type_error_beside_stub_tvf",
+			sql:          "SELECT 1 + TRUE FROM ML.FORECAST(MODEL analytics.arima);\n",
+			wantSemantic: []string{"operator +"},
+		},
+	}
+}
+
+// TestSemanticFalseErrorsAcrossSurfaces checks that valid BigQuery scripts
+// analyze without semantic errors, and that genuine errors are still reported,
+// in bqlint --resolve, bqpls check, and editor diagnostics.
+func TestSemanticFalseErrorsAcrossSurfaces(t *testing.T) {
+	t.Parallel()
+
+	lintBin := requireBqlint(t)
+	plsBin := requireBqpls(t)
+	env := newIsolatedEnv(t)
+	ws, _ := setupStandardWorkspace(t, "")
+
+	cases := semanticFalseErrorCases()
+	for _, tc := range cases {
+		writeFile(t, filepath.Join(ws, tc.name+".sql"), tc.sql)
+	}
+
+	semanticMessages := func(findings []cliFinding) []string {
+		var out []string
+		for _, f := range tier4FindByCode(findings, "semantic") {
+			out = append(out, f.Message)
+		}
+
+		return out
+	}
+
+	assertMessages := func(t *testing.T, surface string, tc semanticCase, got []string) {
+		t.Helper()
+
+		require.Len(t, got, len(tc.wantSemantic), "%s semantic errors for %s: %q", surface, tc.name, got)
+		for i, want := range tc.wantSemantic {
+			assert.Contains(t, got[i], want, "%s semantic error for %s", surface, tc.name)
+		}
+	}
+
+	for _, tc := range cases {
+		file := tc.name + ".sql"
+
+		resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--select", "semantic", "--format", "json", file)
+		assertMessages(t, "bqlint --resolve", tc, semanticMessages(parseJSONFindings(t, resLint.stdout)))
+
+		resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--format", "json", file)
+		assertMessages(t, "bqpls check", tc, semanticMessages(parseJSONFindings(t, resCheck.stdout)))
+	}
+
+	client := startLSP(t, ws, env.env)
+	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
+
+	client.initializeWithLintCaps(t, ws, nil)
+	for _, tc := range cases {
+		uri := pathToURI(t, filepath.Join(ws, tc.name+".sql"))
+		cursor := client.diagCursor()
+		client.didOpen(t, uri, "bqlang", tc.sql, 1)
+		_, diags, _ := client.waitDiagnostics317(t, uri, cursor, 10*time.Second)
+
+		var got []string
+		for _, d := range diags {
+			if fmt.Sprint(d.Code) == "semantic" {
+				got = append(got, d.Message)
+			}
+		}
+		assertMessages(t, "editor", tc, got)
+	}
+}

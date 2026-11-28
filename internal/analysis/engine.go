@@ -1471,6 +1471,7 @@ func analyzeSQLStatementWASM(
 	cat := ss.catalog()
 	beforeUnresolved := tableRefKeySet(cat.UnresolvedRefs())
 	beforePending := tableRefKeySet(cat.PendingRefs())
+	stubMark := cat.StubTVFMark()
 
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -1485,6 +1486,15 @@ func analyzeSQLStatementWASM(
 	stmtPending := diffOrReferencedRefs(cat.PendingRefs(), beforePending, stmtRefs)
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
+
+	if cat.IsStubTVFSchemaError(stubMark, err) {
+		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
+			UnresolvedRefs: stmtUnresolved,
+			PendingRefs:    stmtPending,
+		})
+
+		return
+	}
 
 	if err != nil {
 		line, col, msg := parseGoogleSQLError(err)

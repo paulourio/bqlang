@@ -1002,6 +1002,13 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT dept FROM emp FULL UNION ALL CORRESPONDING SELECT name FROM emp",
 			"SELECT PI() * 2, TYPEOF(1) = 'INT64'",
 			"SELECT KLL_QUANTILES.EXTRACT_POINT_FLOAT64(KLL_QUANTILES.INIT_FLOAT64(CAST(salary AS FLOAT64)), 0.5) + 1 FROM emp",
+			"SELECT * FROM ML.FORECAST(MODEL myproj.analytics.arima_model)",
+			"SELECT forecast_timestamp, forecast_value * 2 FROM ML.FORECAST(MODEL myproj.analytics.arima_model, STRUCT(30 AS horizon, 0.8 AS confidence_level))",
+			"SELECT * FROM ML.FORECAST(MODEL myproj.analytics.xreg_model, STRUCT(7 AS horizon), TABLE myproj.analytics.model_input)",
+			"SELECT ml_generate_text_llm_result FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, (SELECT 'hi' AS prompt), STRUCT(0.2 AS temperature, TRUE AS flatten_json_output))",
+			"SELECT * FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, (SELECT 'hi' AS prompt))",
+			"SELECT * FROM ML.PREDICT(MODEL myproj.analytics.my_model, (SELECT prompt FROM myproj.analytics.model_input))",
+			"SELECT JSON_VALUE(ml_generate_text_result, '$.text') FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, TABLE myproj.analytics.model_input)",
 		}
 
 		for _, q := range queries {
@@ -1011,6 +1018,34 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			require.NoError(t, stmtErr)
 			require.NotNil(t, stmt)
 		}
+	})
+
+	t.Run("stub TVF pass-through columns are reported as stub schema errors", func(t *testing.T) {
+		passThrough := []string{
+			"SELECT prompt, ml_generate_text_llm_result FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, TABLE myproj.analytics.model_input)",
+			"SELECT g.prompt FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, (SELECT 'hi' AS prompt)) AS g",
+			"SELECT predicted_label, prompt FROM ML.PREDICT(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)",
+		}
+		for _, q := range passThrough {
+			mark := cat.StubTVFMark()
+			_, analyzeErr := analyzeSQL(q)
+			require.Error(t, analyzeErr, "query: %s", q)
+			assert.True(t, cat.IsStubTVFSchemaError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+		}
+
+		// Controls: the same kind of error without a stub TVF, and a different
+		// error kind with one, stay reportable.
+		for _, q := range []string{
+			"SELECT no_such_column FROM emp",
+			"SELECT 1 + TRUE FROM ML.FORECAST(MODEL myproj.analytics.arima_model)",
+		} {
+			mark := cat.StubTVFMark()
+			_, analyzeErr := analyzeSQL(q)
+			require.Error(t, analyzeErr, "query: %s", q)
+			assert.False(t, cat.IsStubTVFSchemaError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+		}
+
+		assert.False(t, cat.IsStubTVFSchemaError(cat.StubTVFMark(), nil))
 	})
 
 	t.Run("Pipe syntax, CREATE TABLE, and INSERT INTO DML", func(t *testing.T) {
