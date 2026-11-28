@@ -151,9 +151,10 @@ type DeclaredVarInfo struct {
 
 // TempTableInfo records a CREATE [TEMP] TABLE schema extracted from a statement.
 type TempTableInfo struct {
-	Ref      catalog.TableRef
-	Meta     *catalog.TableMeta
-	OrigSpan syntax.ByteSpan
+	Ref       catalog.TableRef
+	Meta      *catalog.TableMeta
+	LocalSpan syntax.ByteSpan
+	OrigSpan  syntax.ByteSpan
 }
 
 // ScanLintIssue records a partition or clustering lint finding on a table scan.
@@ -962,7 +963,8 @@ func (e *Engine) analyzeCachedStatementLocked(
 
 	if cached, ok := entry.resolvedCache[key]; ok && !ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
-		replayOverlayFromCache(ss, cached)
+		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
+		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables)
 
 		return key, true
 	}
@@ -999,10 +1001,6 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.DeclaredVars = res.declaredVars
 	st.TempTables = res.tempTables
 	st.HasExprPlaceholder = res.hasExprPlaceholder
-}
-
-func replayOverlayFromCache(ss *scriptState, res *cachedResolved) {
-	replayScriptOverlay(ss, res.declaredVars, res.tempTables)
 }
 
 func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo) {
@@ -1541,15 +1539,16 @@ func registerTempTableFromResolved(
 	}
 
 	meta := buildTempTableMeta(ref, cols)
-	var origSpan syntax.ByteSpan
+	var localSpan, origSpan syntax.ByteSpan
 	if nameNode := ddlTargetNameNode(astStmt); !isNilNode(nameNode) {
 		if ls, le, ok := astNodeByteRange(nameNode); ok {
 			os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
+			localSpan = syntax.ByteSpan{Start: ls, End: le}
 			origSpan = syntax.ByteSpan{Start: os, End: oe}
 		}
 	}
 
-	info := TempTableInfo{Ref: ref, Meta: meta, OrigSpan: origSpan}
+	info := TempTableInfo{Ref: ref, Meta: meta, LocalSpan: localSpan, OrigSpan: origSpan}
 	ss.allTempTbls = append(ss.allTempTbls, info)
 	res.tempTables = append(res.tempTables, info)
 	ss.updateOverlayDigest()
