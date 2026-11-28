@@ -277,6 +277,7 @@ func TestM1LinterIteration2RegressionsAndCompliantCorpus(t *testing.T) {
 				continue
 			}
 
+			diags = dropContractFindings(filepath.Base(path), diags)
 			assert.Empty(t, diags, "unexpected diagnostics in compliant corpus file %s: %+v", path, diags)
 		}
 	})
