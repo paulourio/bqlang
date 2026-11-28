@@ -57,8 +57,23 @@ func WithLogger(logger *log.Logger) Option {
 	}
 }
 
+// utf8BOM is the UTF-8 byte order mark some Windows editors write at the
+// start of a file; GoogleSQL rejects it as an illegal input character.
+const utf8BOM = "\uFEFF"
+
 // Format parses and formats input according to f's configured options.
+// A leading UTF-8 byte order mark is kept out of the parser and restored on
+// the output, so formatting never changes a file's encoding marker.
 func (f *SQLFormatter) Format(input string) (string, error) {
+	if body, ok := strings.CutPrefix(input, utf8BOM); ok {
+		out, err := f.Format(body)
+		if err != nil {
+			return input, err
+		}
+
+		return utf8BOM + out, nil
+	}
+
 	if strings.TrimSpace(input) == "" {
 		return "", nil
 	}
