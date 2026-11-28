@@ -34,6 +34,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
+
+	"github.com/paulourio/bqlang/bqconfig"
 )
 
 const (
@@ -98,6 +100,9 @@ func TestMain(m *testing.M) {
 }
 
 func runMain(m *testing.M) int {
+	// Spawned binaries inherit this: keep them off the developer's user file.
+	_ = os.Setenv(bqconfig.UserConfigEnv, "")
+
 	dir, err := os.MkdirTemp("", "bqlang-e2e-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "e2e TestMain MkdirTemp: %v\n", err)
