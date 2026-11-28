@@ -100,6 +100,22 @@ func BenchmarkLinterJinjaScaling(b *testing.B) {
 	}
 }
 
+// BenchmarkCacheConfigDigest measures the per-file config digest that every
+// warm-cache CLI lookup computes before it can reuse a stored result.
+func BenchmarkCacheConfigDigest(b *testing.B) {
+	for _, p := range benchProfiles[:2] {
+		l := newBenchLinter(b, p)
+		b.Run(p.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := l.CacheConfigDigest("bench", linter.CheckOptions{Filename: "models/m.sql"}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkLinterFix measures the multi-pass safe fixer on inputs that carry
 // fixable findings.
 func BenchmarkLinterFix(b *testing.B) {

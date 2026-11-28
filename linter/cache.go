@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"net/url"
 	"os"
@@ -139,7 +138,7 @@ type CacheConfigInput struct {
 
 // ComputeConfigDigest computes a deterministic SHA-256 digest over CacheConfigInput.
 func ComputeConfigDigest(in CacheConfigInput) [32]byte {
-	h := sha256.New()
+	h := &hashBuf{b: make([]byte, 0, 4096)}
 	writeHashString(h, in.Version)
 	_, _ = h.Write(in.Build[:])
 	writeHashBool(h, in.Resolve)
@@ -174,7 +173,7 @@ func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 	return out
 }
 
-func writeRuleOptionsHash(h hash.Hash, opts map[string]bqconfig.RuleOptions) {
+func writeRuleOptionsHash(h *hashBuf, opts map[string]bqconfig.RuleOptions) {
 	writeHashInt64(h, int64(len(opts)))
 	if len(opts) == 0 {
 		return
@@ -271,7 +270,7 @@ func ComputeSchemaDigest(
 	}
 
 	sorted := sortUniqueTableRefs(refs)
-	h := sha256.New()
+	h := &hashBuf{}
 	writeHashInt64(h, int64(len(sorted)))
 
 	for _, ref := range sorted {
@@ -350,7 +349,7 @@ func lookupRefForSchemaDigest(
 	return nil, false
 }
 
-func hashTableMeta(h hash.Hash, meta *catalog.TableMeta) {
+func hashTableMeta(h *hashBuf, meta *catalog.TableMeta) {
 	writeHashString(h, meta.Ref.NormalizedKey())
 	writeHashString(h, string(meta.Type))
 	writeHashBool(h, meta.EffectiveRequirePartitionFilter())
@@ -381,7 +380,7 @@ func hashTableMeta(h hash.Hash, meta *catalog.TableMeta) {
 	}
 }
 
-func hashPartitionInfo(h hash.Hash, p *catalog.PartitionInfo) {
+func hashPartitionInfo(h *hashBuf, p *catalog.PartitionInfo) {
 	if p == nil {
 		writeHashBool(h, false)
 
@@ -404,7 +403,7 @@ func hashPartitionInfo(h hash.Hash, p *catalog.PartitionInfo) {
 	}
 }
 
-func hashClustering(h hash.Hash, c *catalog.ClusteringInfo) {
+func hashClustering(h *hashBuf, c *catalog.ClusteringInfo) {
 	if c == nil {
 		writeHashInt64(h, 0)
 
@@ -417,7 +416,7 @@ func hashClustering(h hash.Hash, c *catalog.ClusteringInfo) {
 	}
 }
 
-func hashColumns(h hash.Hash, cols []catalog.ColumnMeta) {
+func hashColumns(h *hashBuf, cols []catalog.ColumnMeta) {
 	writeHashInt64(h, int64(len(cols)))
 	for i := range cols {
 		col := &cols[i]
@@ -1342,34 +1341,51 @@ func (c *StmtArenaCache) Put(key [32]byte, entry StmtArenaEntry) {
 	shard.mu.Unlock()
 }
 
-func writeHashString(h hash.Hash, s string) {
-	writeHashInt64(h, int64(len(s)))
-	_, _ = h.Write([]byte(s))
+// hashBuf accumulates digest input in memory and hashes it once in Sum.
+// Writing through hash.Hash made every small integer and string write
+// heap-allocate its scratch buffer, because the buffer escaped through the
+// interface; the bytes, and so the digests, are unchanged.
+type hashBuf struct {
+	b []byte
 }
 
-func writeHashBool(h hash.Hash, v bool) {
+func (w *hashBuf) Write(p []byte) (int, error) {
+	w.b = append(w.b, p...)
+
+	return len(p), nil
+}
+
+// Sum returns the SHA-256 of everything written, like hash.Hash.Sum(nil).
+func (w *hashBuf) Sum(_ []byte) []byte {
+	sum := sha256.Sum256(w.b)
+
+	return sum[:]
+}
+
+func writeHashString(h *hashBuf, s string) {
+	writeHashInt64(h, int64(len(s)))
+	h.b = append(h.b, s...)
+}
+
+func writeHashBool(h *hashBuf, v bool) {
 	if v {
-		_, _ = h.Write([]byte{1})
+		h.b = append(h.b, 1)
 
 		return
 	}
 
-	_, _ = h.Write([]byte{0})
+	h.b = append(h.b, 0)
 }
 
-func writeHashInt64(h hash.Hash, v int64) {
-	var buf [8]byte
-	_, _ = binary.Encode(buf[:], binary.LittleEndian, v)
-	_, _ = h.Write(buf[:])
+func writeHashInt64(h *hashBuf, v int64) {
+	h.b = binary.LittleEndian.AppendUint64(h.b, uint64(v)) //nolint:gosec // two's-complement bits, as binary.Encode wrote
 }
 
-func writeHashUint64(h hash.Hash, v uint64) {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], v)
-	_, _ = h.Write(buf[:])
+func writeHashUint64(h *hashBuf, v uint64) {
+	h.b = binary.LittleEndian.AppendUint64(h.b, v)
 }
 
-func writeHashJSON(h hash.Hash, v any) {
+func writeHashJSON(h *hashBuf, v any) {
 	if v == nil {
 		writeHashString(h, "nil")
 

@@ -1,7 +1,6 @@
 package linter
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,7 +37,7 @@ var buildFingerprint = sync.OnceValue(func() [32]byte {
 // binary on every run. An unknown executable contributes nothing, leaving
 // the other parts.
 func buildFingerprintOf(rules []RuleMeta, buildInfo, exePath string) [32]byte {
-	h := sha256.New()
+	h := &hashBuf{}
 
 	writeHashInt64(h, int64(len(rules)))
 	for _, r := range rules {
