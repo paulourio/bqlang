@@ -523,6 +523,42 @@ type CodeActionOptions struct {
 	ResolveProvider bool     `json:"resolveProvider,omitempty"`
 }
 
+// CodeActionProvider is ServerCapabilities.codeActionProvider. LSP 3.17
+// allows CodeActionOptions only for clients that declare
+// codeActionLiteralSupport; for other clients the server sends the literal
+// true, which is how a nil Options field marshals.
+type CodeActionProvider struct {
+	*CodeActionOptions
+}
+
+// MarshalJSON encodes the options object, or true when Options is nil.
+func (p CodeActionProvider) MarshalJSON() ([]byte, error) {
+	if p.CodeActionOptions == nil {
+		return []byte("true"), nil
+	}
+
+	return json.Marshal(p.CodeActionOptions)
+}
+
+// UnmarshalJSON accepts a boolean or a CodeActionOptions object.
+func (p *CodeActionProvider) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("true")) || bytes.Equal(trimmed, []byte("false")) {
+		p.CodeActionOptions = nil
+
+		return nil
+	}
+
+	var opts CodeActionOptions
+	if err := json.Unmarshal(trimmed, &opts); err != nil {
+		return fmt.Errorf("codeActionProvider: %w", err)
+	}
+
+	p.CodeActionOptions = &opts
+
+	return nil
+}
+
 // ExecuteCommandOptions lists the commands served by workspace/executeCommand.
 type ExecuteCommandOptions struct {
 	Commands []string `json:"commands"`
@@ -541,7 +577,7 @@ type ServerCapabilities struct {
 	SignatureHelpProvider      *SignatureHelpOptions     `json:"signatureHelpProvider,omitempty"`
 	DefinitionProvider         bool                      `json:"definitionProvider,omitempty"`
 	DocumentSymbolProvider     bool                      `json:"documentSymbolProvider,omitempty"`
-	CodeActionProvider         *CodeActionOptions        `json:"codeActionProvider,omitempty"`
+	CodeActionProvider         *CodeActionProvider       `json:"codeActionProvider,omitempty"`
 	CodeLensProvider           *CodeLensOptions          `json:"codeLensProvider,omitempty"`
 	DocumentFormattingProvider bool                      `json:"documentFormattingProvider,omitempty"`
 	ExecuteCommandProvider     *ExecuteCommandOptions    `json:"executeCommandProvider,omitempty"`

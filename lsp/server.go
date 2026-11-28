@@ -1065,16 +1065,9 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 				TriggerCharacters:   []string{"(", ","},
 				RetriggerCharacters: []string{",", " "},
 			},
-			DefinitionProvider:     true,
-			DocumentSymbolProvider: true,
-			CodeActionProvider: &CodeActionOptions{
-				CodeActionKinds: []string{
-					CodeActionKindQuickFix,
-					CodeActionKindSourceFixAll,
-					CodeActionKindSourceFixAllBQPLS,
-				},
-				ResolveProvider: true,
-			},
+			DefinitionProvider:         true,
+			DocumentSymbolProvider:     true,
+			CodeActionProvider:         codeActionProvider(features),
 			CodeLensProvider:           &CodeLensOptions{ResolveProvider: false},
 			DocumentFormattingProvider: true,
 			ExecuteCommandProvider: &ExecuteCommandOptions{

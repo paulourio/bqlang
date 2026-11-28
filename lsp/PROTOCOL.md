@@ -236,7 +236,7 @@ The `bqpls` server publishes `bqlint` findings as standard diagnostics and turns
 
 ### 5.1 Capability Negotiation
 
-The `initialize` response always advertises the code action and command providers:
+The `initialize` response always advertises the command provider. For clients that declare `textDocument.codeAction.codeActionLiteralSupport` it advertises the code action provider with its options:
 
 ```json
 {
@@ -252,6 +252,8 @@ The `initialize` response always advertises the code action and command provider
 }
 ```
 
+LSP 3.17 allows `CodeActionOptions` only for clients with literal support, so other clients receive `"codeActionProvider": true`.
+
 Optional diagnostic fields are sent only when the client declares support for them. A client that declares none of the capabilities below receives the same `publishDiagnostics` payload as earlier releases (`range`, `severity`, `code`, `source`, `message`).
 
 | Client capability | Server behavior when present |
@@ -259,8 +261,8 @@ Optional diagnostic fields are sent only when the client declares support for th
 | `textDocument.publishDiagnostics.tagSupport.valueSet` | Emits `tags` restricted to the listed values: `1` (`Unnecessary`, such as `AL05` and `AL09`) and `2` (`Deprecated`). |
 | `textDocument.publishDiagnostics.codeDescriptionSupport` | Emits `codeDescription.href` with the rule documentation URL. |
 | `textDocument.publishDiagnostics.dataSupport` | Emits `data` with a `DiagnosticFixData` payload (Section 5.2). |
-| `textDocument.codeAction.codeActionLiteralSupport` | Returns `CodeAction` literals. Without it, `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`. |
-| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly for requests that set `context.only`, and unfiltered requests receive a `bqpls.applyFixAll` command when the client supports `workspace.applyEdit`. |
+| `textDocument.codeAction.codeActionLiteralSupport` | Advertises `CodeActionOptions` and returns `CodeAction` literals. Without it, `codeActionProvider` is `true` and `textDocument/codeAction` returns only a `bqpls.applyFixAll` `Command`, and only when the client also supports `workspace.applyEdit` (otherwise `[]`). |
+| `textDocument.codeAction.resolveSupport.properties` containing `"edit"`, plus `textDocument.codeAction.dataSupport` | Defers the `source.fixAll.bqpls` edit to `codeAction/resolve`. Otherwise the edit is computed eagerly for requests that set `context.only`, and unfiltered requests receive a `bqpls.applyFixAll` command when the client supports `workspace.applyEdit` and no fix-all action when it does not, so cursor moves never run the fixer. |
 | `workspace.workspaceEdit.documentChanges` | Wraps edits in version-guarded `documentChanges`; otherwise uses `changes`. |
 | `workspace.applyEdit` | Required by `bqpls.applyFixAll`. |
 

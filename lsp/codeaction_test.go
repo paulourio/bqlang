@@ -237,14 +237,37 @@ func applyTextEdits(t *testing.T, text string, edits []lsp.TextEdit) string {
 func TestCodeActionCapabilitiesAdvertised(t *testing.T) {
 	t.Parallel()
 
-	_, res := newCAFixture(t, lsp.ClientCapabilities{})
+	_, res := newCAFixture(t, literalOnlyCaps())
 	require.NotNil(t, res.Capabilities.CodeActionProvider)
+	require.NotNil(t, res.Capabilities.CodeActionProvider.CodeActionOptions)
 	assert.ElementsMatch(t, []string{"quickfix", "source.fixAll", "source.fixAll.bqpls"},
 		res.Capabilities.CodeActionProvider.CodeActionKinds)
 	assert.True(t, res.Capabilities.CodeActionProvider.ResolveProvider)
 	require.NotNil(t, res.Capabilities.ExecuteCommandProvider)
 	assert.ElementsMatch(t, []string{"bqpls.applyFixAll", "bqpls.explainRule"},
 		res.Capabilities.ExecuteCommandProvider.Commands)
+}
+
+func TestCodeActionProviderIsTrueWithoutLiteralSupport(t *testing.T) {
+	t.Parallel()
+
+	// LSP 3.17: CodeActionOptions may only be sent to clients that declare
+	// codeActionLiteralSupport; others get the plain boolean.
+	c := startTestServer(t, lsp.ServerOptions{})
+	resp := c.call("initialize", lsp.InitializeParams{RootURI: costFileURI(t.TempDir())})
+	require.Nil(t, resp.Error)
+
+	var raw struct {
+		Capabilities map[string]json.RawMessage `json:"capabilities"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Result, &raw))
+	assert.JSONEq(t, "true", string(raw.Capabilities["codeActionProvider"]))
+	assert.Contains(t, string(raw.Capabilities["executeCommandProvider"]), "bqpls.applyFixAll")
+
+	var res lsp.InitializeResult
+	require.NoError(t, json.Unmarshal(resp.Result, &res))
+	require.NotNil(t, res.Capabilities.CodeActionProvider)
+	assert.Nil(t, res.Capabilities.CodeActionProvider.CodeActionOptions)
 }
 
 func TestDiagnosticExtensionsNegotiation(t *testing.T) {
@@ -525,7 +548,9 @@ func TestCodeActionFixAllResolveStaleVersion(t *testing.T) {
 func TestCodeActionOldClientGetsCommands(t *testing.T) {
 	t.Parallel()
 
-	f, _ := newCAFixture(t, lsp.ClientCapabilities{})
+	f, _ := newCAFixture(t, lsp.ClientCapabilities{
+		Workspace: &lsp.WorkspaceClientCapabilities{ApplyEdit: true},
+	})
 	f.open("SELECT COUNT(1) AS n FROM t\n")
 
 	resp := f.codeActionsRaw(lsp.Range{}, nil)
@@ -535,6 +560,40 @@ func TestCodeActionOldClientGetsCommands(t *testing.T) {
 	require.Len(t, cmds, 1)
 	assert.Equal(t, "bqpls.applyFixAll", cmds[0].Command)
 	assert.Equal(t, []any{f.uri}, cmds[0].Arguments)
+}
+
+func TestCodeActionNoFixAllCommandWithoutApplyEdit(t *testing.T) {
+	t.Parallel()
+
+	// bqpls.applyFixAll fails without workspace/applyEdit, so a client
+	// lacking it is never offered the command.
+	f, _ := newCAFixture(t, lsp.ClientCapabilities{})
+	f.open("SELECT COUNT(1) AS n FROM t\n")
+
+	resp := f.codeActionsRaw(lsp.Range{}, nil)
+	require.Nil(t, resp.Error)
+	assert.JSONEq(t, "[]", string(resp.Result))
+}
+
+func TestCodeActionLightbulbSkipsFixAllWithoutResolveOrApplyEdit(t *testing.T) {
+	t.Parallel()
+
+	const src = "SELECT COUNT(1) AS n FROM t\n"
+
+	f, _ := newCAFixture(t, literalOnlyCaps())
+	pub := f.open(src)
+
+	// Neither lazy resolution nor applyEdit: an unfiltered request would
+	// have to run the fixer on every cursor move, so fix-all is omitted.
+	for _, a := range f.codeActions(lsp.Range{}, nil, findDiag(t, pub, "CV04")) {
+		assert.NotEqual(t, "source.fixAll.bqpls", a.Kind)
+	}
+
+	// An explicit request still computes the edit eagerly.
+	explicit := f.codeActions(lsp.Range{}, []string{"source.fixAll.bqpls"})
+	require.Len(t, explicit, 1)
+	edits, _ := editsFor(t, explicit[0].Edit, f.uri)
+	assert.Equal(t, "SELECT COUNT(*) AS n FROM t\n", applyTextEdits(t, src, edits))
 }
 
 func TestExecuteCommandExplainRule(t *testing.T) {
