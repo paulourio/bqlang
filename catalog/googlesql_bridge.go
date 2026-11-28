@@ -479,7 +479,7 @@ type catalogState struct {
 	keepTables       []*googlesql.SimpleTable
 	keepCols         []*googlesql.SimpleColumn
 	keepFuncs        []*googlesql.Function
-	keepTVFs         []*googlesql.TableValuedFunction
+	keepTVFs         []*googlesql.FixedOutputSchemaTVF
 	keepModels       []*googlesql.SimpleModel
 	unresolved       map[string]TableRef
 	pending          map[string]TableRef
@@ -1421,10 +1421,14 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, fmt.Errorf("NewFixedOutputSchemaTVF3 %q: %w", upper, err)
 	}
 
+	// The finalizer that frees the WASM object belongs to the
+	// FixedOutputSchemaTVF wrapper, not to its embedded TableValuedFunction,
+	// so the wrapper itself must stay reachable while the analyzer and its
+	// output refer to the function.
 	base := tvf.TableValuedFunction
 
 	c.mu.Lock()
-	c.keepTVFs = append(c.keepTVFs, base)
+	c.keepTVFs = append(c.keepTVFs, tvf)
 	c.mu.Unlock()
 
 	return base, nil
