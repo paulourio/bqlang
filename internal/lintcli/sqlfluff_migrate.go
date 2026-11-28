@@ -625,11 +625,11 @@ func convertSQLFluffValue(spec sqlfluffOption, raw string) (any, error) {
 	}
 }
 
-// renderLintTOML renders m as a [lint] block ready to paste into bqlang.toml.
+// renderLintTOML renders m as a [lint] block ready to paste into .bqlang/config.toml.
 func renderLintTOML(m lintMigration, sources []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Translated by `bqlint migrate-sqlfluff` from %s.\n", strings.Join(sources, ", "))
-	b.WriteString("# Review before adding to bqlang.toml.\n")
+	b.WriteString("# Review before adding to .bqlang/config.toml.\n")
 	for _, n := range m.Notes {
 		b.WriteString("# " + n + "\n")
 	}

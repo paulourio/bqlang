@@ -28,7 +28,7 @@ type LabelSource struct {
 	// From is the config file path that set the value.
 	From string
 	// Replaced describes the value it overrode ("" when it overrode nothing),
-	// for example `prod (/home/u/.config/bqlang/bqlang.toml)`.
+	// for example `prod (/home/u/.config/bqlang/config.toml)`.
 	Replaced string
 }
 

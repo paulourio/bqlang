@@ -1,6 +1,6 @@
-// Package bqconfig discovers, parses, validates and caches bqlang.toml
-// configuration (and legacy .bqfmt.toml files) for bqfmt, bqlint, bqpls and
-// embedding applications. docs/config.md specifies the format.
+// Package bqconfig discovers, parses, validates and caches the bqlang
+// configuration (.bqlang/config.toml, and legacy .bqfmt.toml files) for bqfmt,
+// bqlint, bqpls and embedding applications. docs/config.md specifies the format.
 package bqconfig
 
 import (

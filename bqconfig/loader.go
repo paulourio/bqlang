@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // UserConfigEnv overrides the user file path; an empty value disables it.
@@ -22,8 +23,8 @@ const UserConfigEnv = "BQLANG_USER_CONFIG"
 // maxExtendsDepth bounds an extends chain, the file itself included.
 const maxExtendsDepth = 8
 
-// ErrConfigConflict is returned when one directory holds both bqlang.toml and
-// .bqfmt.toml.
+// ErrConfigConflict is returned when one directory holds both
+// .bqlang/config.toml and .bqfmt.toml.
 var ErrConfigConflict = errors.New("conflicting config files")
 
 // LoadedConfig is the resolved configuration for one SQL file.
@@ -103,12 +104,14 @@ func WithHome(dir string) LoaderOption {
 }
 
 // WithUserConfig sets the user file path; "" disables the user file. The
-// default comes from BQLANG_USER_CONFIG, then os.UserConfigDir()/bqlang.
+// default comes from BQLANG_USER_CONFIG, then
+// os.UserConfigDir()/bqlang/config.toml.
 func WithUserConfig(path string) LoaderOption {
 	return func(l *Loader) { l.userPath, l.userSet = path, true }
 }
 
-// Loader resolves bqlang.toml configuration for SQL files (docs/config.md).
+// Loader resolves .bqlang/config.toml configuration for SQL files
+// (docs/config.md).
 // It is safe for concurrent use and caches parsed files in memory, revalidated
 // by stat identity on every call.
 type Loader struct {
@@ -126,10 +129,15 @@ type Loader struct {
 }
 
 type dirEntry struct {
-	id      statID
-	name    string // config file name found in the directory, "" = none
-	warning string
-	err     error
+	id statID
+	// sub is the identity of the directory's .bqlang folder; subExists is
+	// false when there is none. Adding or removing config.toml inside an
+	// existing .bqlang changes only the folder's own mtime.
+	sub       statID
+	subExists bool
+	path      string // config file found for the directory, "" = none
+	warning   string
+	err       error
 }
 
 type fileEntry struct {
@@ -393,8 +401,8 @@ func (l *Loader) discoverLocked(dir string) (string, []string, error) {
 			warnings = append(warnings, entry.warning)
 		}
 
-		if entry.name != "" {
-			return filepath.Join(d, entry.name), warnings, nil
+		if entry.path != "" {
+			return entry.path, warnings, nil
 		}
 
 		if filepath.Dir(d) == d {
@@ -435,9 +443,16 @@ func (l *Loader) dirLocked(d string, start fileInfo, inHome bool) (dirEntry, boo
 		return dirEntry{}, false
 	}
 
+	sub, subErr := statPath(filepath.Join(d, DirName))
+	subExists := subErr == nil && sub.isDir
+
 	entry, ok := l.dirs[d]
-	if !ok || entry.id != info.id {
+	if !ok || entry.id != info.id || entry.subExists != subExists || (subExists && entry.sub != sub.id) {
 		entry = l.scanDir(d, info.id)
+		if entry.subExists = subExists; subExists {
+			entry.sub = sub.id
+		}
+
 		l.dirs[d] = entry
 	}
 
@@ -449,27 +464,28 @@ func (l *Loader) scanDir(dir string, id statID) dirEntry {
 
 	var found []string
 
-	for _, name := range []string{FileName, LegacyFileName} {
-		info, err := statPath(filepath.Join(dir, name))
+	for _, path := range []string{FolderConfigPath(dir), filepath.Join(dir, LegacyFileName)} {
+		info, err := statPath(path)
 		if err != nil || info.isDir {
 			continue
 		}
 
 		if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
-			entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", filepath.Join(dir, name), info.uid)
+			entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", path, info.uid)
 
 			continue
 		}
 
-		found = append(found, name)
+		found = append(found, path)
 	}
 
 	switch len(found) {
 	case 0:
 	case 1:
-		entry.name = found[0]
+		entry.path = found[0]
 	default:
-		entry.err = fmt.Errorf("config %s: %w: both %s and %s exist; keep one", dir, ErrConfigConflict, FileName, LegacyFileName)
+		entry.err = fmt.Errorf("config %s: %w: both %s and %s exist; keep one",
+			dir, ErrConfigConflict, filepath.Join(DirName, FileName), LegacyFileName)
 	}
 
 	return entry
@@ -524,9 +540,11 @@ func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
 	var parent *parsedConfig
 
 	if cfg.extends != "" {
-		if parent, err = l.chainLocked(cfg.extends, seen); err != nil {
+		target := extendsTarget(cfg.extends)
+
+		if parent, err = l.chainLocked(target, seen); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				err = fmt.Errorf("config %s: extends %s: file not found", path, cfg.extends)
+				err = fmt.Errorf("config %s: extends %s: file not found", path, target)
 			}
 
 			e.err = err
@@ -534,7 +552,7 @@ func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
 			return e
 		}
 
-		e.deps = append(e.deps, l.files[cfg.extends].deps...)
+		e.deps = append(e.deps, l.files[target].deps...)
 	}
 
 	e.cfg, e.err = mergeChild(parent, cfg)
@@ -562,7 +580,7 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 		}
 
 		if d.racy {
-			data, err := os.ReadFile(d.path)
+			data, err := fsbound.ReadFile(d.path, maxConfigBytes)
 			if err != nil || sha256.Sum256(data) != d.sum {
 				return false
 			}
@@ -573,6 +591,9 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 
 	return true
 }
+
+// maxConfigBytes caps a configuration file read; real ones are a few KiB.
+const maxConfigBytes = 1 << 20
 
 func readDep(path string) (fileDep, []byte, error) {
 	dep := fileDep{path: path}
@@ -586,7 +607,7 @@ func readDep(path string) (fileDep, []byte, error) {
 		return dep, nil, fmt.Errorf("config %s: %w", path, err)
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := fsbound.ReadFile(path, maxConfigBytes)
 	if err != nil {
 		return dep, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -594,7 +615,7 @@ func readDep(path string) (fileDep, []byte, error) {
 	// Re-stat after reading so a write racing the read is not cached as clean.
 	if after, err := statPath(path); err == nil && after.id != info.id {
 		info = after
-		data, _ = os.ReadFile(path)
+		data, _ = fsbound.ReadFile(path, maxConfigBytes)
 	}
 
 	dep.id, dep.exists = info.id, true
@@ -602,6 +623,23 @@ func readDep(path string) (fileDep, []byte, error) {
 	dep.racy = isRacy(info.id, time.Now())
 
 	return dep, bytes.Clone(data), nil
+}
+
+// extendsTarget resolves an extends value that names a folder to the
+// configuration file of that folder: dir/.bqlang/config.toml, or
+// dir/config.toml when dir is the .bqlang folder itself. A file, or a path
+// that does not exist, is returned unchanged.
+func extendsTarget(target string) string {
+	info, err := statPath(target)
+	if err != nil || !info.isDir {
+		return target
+	}
+
+	if filepath.Base(target) == DirName {
+		return filepath.Join(target, FileName)
+	}
+
+	return FolderConfigPath(target)
 }
 
 func isRacy(id statID, now time.Time) bool {

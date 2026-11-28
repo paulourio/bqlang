@@ -195,7 +195,7 @@ func runCleanSubcommand(args []string, stderr io.Writer) int {
 	)
 
 	fs.StringVar(&cacheDirRaw, "cache-dir", "", "override lint cache directory to clean")
-	fs.StringVar(&configPath, "config", "", "path to .bqfmt.toml configuration file")
+	fs.StringVar(&configPath, "config", "", "path to a configuration file (replaces .bqlang/config.toml discovery)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: bqlint clean [--cache-dir dir] [--config path]")
 		fs.PrintDefaults()

@@ -51,8 +51,8 @@ func (c *configLoader) optionsFor(filename string, isStdin bool) (*formatter.Pri
 }
 
 // runConfigCommand handles `bqfmt config migrate [dir]`: it writes
-// dir/bqlang.toml from dir/.bqfmt.toml and keeps the old file as
-// .bqfmt.toml.bak, since both names in one directory are an error.
+// dir/.bqlang/config.toml from dir/.bqfmt.toml and keeps the old file as
+// .bqfmt.toml.bak, since both files in one directory are an error.
 func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] != "migrate" || len(args) > 2 {
 		fmt.Fprintln(stderr, "usage: bqfmt config migrate [dir]")
@@ -68,7 +68,7 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 	// The directory is the user's own command-line argument; every file
 	// operation goes through an os.Root so it stays inside that directory.
 	legacy := filepath.Join(filepath.Clean(dir), bqconfig.LegacyFileName)
-	target := filepath.Join(filepath.Clean(dir), bqconfig.FileName)
+	target := bqconfig.FolderConfigPath(filepath.Clean(dir))
 
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -78,7 +78,9 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	defer root.Close()
 
-	if _, statErr := root.Stat(bqconfig.FileName); statErr == nil {
+	relTarget := filepath.Join(bqconfig.DirName, bqconfig.FileName)
+
+	if _, statErr := root.Stat(relTarget); statErr == nil {
 		fmt.Fprintf(stderr, "bqfmt: %s already exists; not overwriting it\n", target)
 
 		return 1
@@ -95,14 +97,28 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	if err := root.WriteFile(bqconfig.FileName, content, 0o644); err != nil {
+	// A folder meant to be committed, like .vscode.
+	mkErr := root.Mkdir(bqconfig.DirName, 0o755)
+	createdDir := mkErr == nil
+
+	if mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+		fmt.Fprintf(stderr, "bqfmt: %v\n", mkErr)
+
+		return 1
+	}
+
+	if err := root.WriteFile(relTarget, content, 0o644); err != nil {
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 
 		return 1
 	}
 
 	if err := root.Rename(bqconfig.LegacyFileName, bqconfig.LegacyFileName+".bak"); err != nil {
-		_ = root.Remove(bqconfig.FileName)
+		_ = root.Remove(relTarget)
+		if createdDir {
+			_ = root.Remove(bqconfig.DirName)
+		}
+
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 
 		return 1

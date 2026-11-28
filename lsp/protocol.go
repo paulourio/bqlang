@@ -28,8 +28,8 @@
 // # Client Settings Shape
 //
 // Both initialize.initializationOptions and workspace/didChangeConfiguration
-// settings accept a JSON object with the same keys as the [lsp] table in
-// .bqfmt.toml, in either snake_case (default_project, default_dataset,
+// settings accept a JSON object with the same keys as the [lsp] table of a
+// legacy .bqfmt.toml, in either snake_case (default_project, default_dataset,
 // schema_dirs, bigquery_api_enabled, gcloud_path, cache_dir,
 // cache_ttl_seconds, project_cache_ttl_seconds, diagnostics_enabled,
 // require_partition_filter_severity, missing_partition_filter_severity,
@@ -293,12 +293,61 @@ type WorkspaceEditClientCapabilities struct {
 	DocumentChanges bool `json:"documentChanges,omitempty"`
 }
 
+// DidChangeWatchedFilesClientCapabilities declares whether the client accepts
+// file watchers registered with client/registerCapability.
+type DidChangeWatchedFilesClientCapabilities struct {
+	DynamicRegistration    bool `json:"dynamicRegistration,omitempty"`
+	RelativePatternSupport bool `json:"relativePatternSupport,omitempty"`
+}
+
 // WorkspaceClientCapabilities declares workspace-level client capabilities.
 type WorkspaceClientCapabilities struct {
-	ApplyEdit      bool                                       `json:"applyEdit,omitempty"`
-	WorkspaceEdit  *WorkspaceEditClientCapabilities           `json:"workspaceEdit,omitempty"`
-	SemanticTokens *SemanticTokensWorkspaceClientCapabilities `json:"semanticTokens,omitempty"`
-	CodeLens       *CodeLensWorkspaceClientCapabilities       `json:"codeLens,omitempty"`
+	ApplyEdit             bool                                       `json:"applyEdit,omitempty"`
+	WorkspaceEdit         *WorkspaceEditClientCapabilities           `json:"workspaceEdit,omitempty"`
+	SemanticTokens        *SemanticTokensWorkspaceClientCapabilities `json:"semanticTokens,omitempty"`
+	CodeLens              *CodeLensWorkspaceClientCapabilities       `json:"codeLens,omitempty"`
+	DidChangeWatchedFiles *DidChangeWatchedFilesClientCapabilities   `json:"didChangeWatchedFiles,omitempty"`
+}
+
+// Registration is one capability in a client/registerCapability request.
+type Registration struct {
+	ID              string `json:"id"`
+	Method          string `json:"method"`
+	RegisterOptions any    `json:"registerOptions,omitempty"`
+}
+
+// RegistrationParams carries the parameters of client/registerCapability.
+type RegistrationParams struct {
+	Registrations []Registration `json:"registrations"`
+}
+
+// RelativePattern is a glob pattern relative to a base URI (LSP 3.17).
+type RelativePattern struct {
+	BaseURI string `json:"baseUri"`
+	Pattern string `json:"pattern"`
+}
+
+// FileSystemWatcher is one watcher of a workspace/didChangeWatchedFiles
+// registration. GlobPattern is a string pattern or a RelativePattern.
+type FileSystemWatcher struct {
+	GlobPattern any `json:"globPattern"`
+}
+
+// DidChangeWatchedFilesRegistrationOptions lists the files a client watches.
+type DidChangeWatchedFilesRegistrationOptions struct {
+	Watchers []FileSystemWatcher `json:"watchers"`
+}
+
+// FileEvent is one change in workspace/didChangeWatchedFiles.
+type FileEvent struct {
+	URI string `json:"uri"`
+	// Type is 1 for created, 2 for changed and 3 for deleted.
+	Type int `json:"type"`
+}
+
+// DidChangeWatchedFilesParams carries workspace/didChangeWatchedFiles.
+type DidChangeWatchedFilesParams struct {
+	Changes []FileEvent `json:"changes"`
 }
 
 // DiagnosticTagSupport lists the diagnostic tags a client renders.

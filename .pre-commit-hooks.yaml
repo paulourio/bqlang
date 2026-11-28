@@ -1,6 +1,6 @@
 # pre-commit hooks for github.com/paulourio/bqlang.
 # pre-commit builds the cmd/ binaries with `go install ./...` (language: golang).
-# Configuration comes from the nearest bqlang.toml, as on the command line.
+# Configuration comes from the nearest .bqlang/config.toml, as on the command line.
 
 - id: bqfmt
   name: bqfmt

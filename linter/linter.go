@@ -29,7 +29,7 @@ var googleSQLErrLocRe = regexp.MustCompile(`\[at (\d+):(\d+)\]`)
 // Option configures a Linter instance during New.
 type Option func(*Linter) error
 
-// WithConfigLoader configures the hierarchical .bqfmt.toml loader.
+// WithConfigLoader configures the .bqlang/config.toml loader.
 func WithConfigLoader(loader *bqconfig.Loader) Option {
 	return func(l *Linter) error {
 		l.loader = loader

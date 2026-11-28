@@ -45,8 +45,8 @@ const (
 // ServerOptions configures a bqpls LSP Server instance.
 type ServerOptions struct {
 	// ConfigPath points to an explicit configuration file. When empty, the
-	// server discovers bqlang.toml (or a legacy .bqfmt.toml) upward from each
-	// document's directory; see docs/config.md.
+	// server discovers .bqlang/config.toml (or a legacy .bqfmt.toml) upward
+	// from each document's directory; see docs/config.md.
 	ConfigPath string
 
 	// Loader, when non-nil, resolves configuration instead of a server-owned
@@ -65,8 +65,8 @@ type ServerOptions struct {
 
 	// Store, when non-nil, is used as the default catalog store instead of
 	// creating one. The server does not Close an injected Store; documents whose
-	// directory resolves to a different .bqfmt.toml may still get their own
-	// server-owned stores.
+	// configuration selects a different catalog (offline, credentials) may
+	// still get their own server-owned stores.
 	Store *catalog.Store
 
 	// TokenProvider, when non-nil, replaces the default ADC→gcloud chain for
@@ -74,7 +74,7 @@ type ServerOptions struct {
 	TokenProvider catalog.TokenProvider
 
 	// DefaultLSPOptions, when non-nil, replaces bqconfig.DefaultLSPOptions()
-	// as the base configuration when no .bqfmt.toml is found.
+	// as the base configuration when no configuration file is found.
 	DefaultLSPOptions *bqconfig.LSPOptions
 }
 
@@ -212,6 +212,8 @@ type Server struct {
 	exitReceived           atomic.Bool
 	refreshSupport         atomic.Bool
 	codeLensRefreshSupport atomic.Bool
+	watchSupport           atomic.Bool
+	relativeWatchSupport   atomic.Bool
 	sigLabelOffsetSupport  atomic.Bool
 	clientFeatures         atomic.Pointer[clientFeatures]
 
@@ -1037,6 +1039,11 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		params.Capabilities.Workspace.CodeLens.RefreshSupport
 	s.codeLensRefreshSupport.Store(codeLensRefreshSupport)
 
+	if ws := params.Capabilities.Workspace; ws != nil && ws.DidChangeWatchedFiles != nil {
+		s.watchSupport.Store(ws.DidChangeWatchedFiles.DynamicRegistration)
+		s.relativeWatchSupport.Store(ws.DidChangeWatchedFiles.RelativePatternSupport)
+	}
+
 	labelOffsetSupport := params.Capabilities.TextDocument != nil &&
 		params.Capabilities.TextDocument.SignatureHelp != nil &&
 		params.Capabilities.TextDocument.SignatureHelp.SignatureInformation != nil &&
@@ -1131,7 +1138,9 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 	}
 
 	switch msg.Method {
-	case "initialized", "$/setTrace":
+	case "initialized":
+		s.registerConfigWatchers(ctx, tr)
+	case "$/setTrace":
 		return
 	case "textDocument/didOpen":
 		s.handleDidOpen(ctx, tr, msg.Params)
@@ -1143,6 +1152,10 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 		s.handleDidClose(ctx, tr, msg.Params)
 	case "workspace/didChangeConfiguration":
 		s.handleDidChangeConfiguration(ctx, tr, msg.Params)
+	case "workspace/didChangeWatchedFiles":
+		s.handleDidChangeWatchedFiles(ctx, tr, msg.Params)
+	case reloadConfigMethod:
+		s.reloadAllOpenDocs(ctx, tr)
 	default:
 		if !strings.HasPrefix(msg.Method, "$/") {
 			s.logger.DebugContext(ctx, "ignoring unknown notification", slog.String("method", msg.Method))
@@ -1371,23 +1384,114 @@ func (s *Server) triggerSemanticRefresh() {
 	}
 }
 
+// isConfigDocument reports whether uri names a file whose change can alter
+// the configuration of open documents: a folder file, a legacy file, the user
+// file or the explicit -config file.
 func (s *Server) isConfigDocument(uri string) bool {
 	fsPath, ok := uriToPath(uri)
 	if !ok {
 		return false
 	}
 
-	if s.opts.ConfigPath != "" {
-		absCfg, err := filepath.Abs(s.opts.ConfigPath)
-		absPath, pathErr := filepath.Abs(fsPath)
-		if err == nil && pathErr == nil && absCfg == absPath {
+	if bqconfig.IsFolderConfigPath(fsPath) || filepath.Base(fsPath) == bqconfig.LegacyFileName {
+		return true
+	}
+
+	absPath, err := filepath.Abs(fsPath)
+	if err != nil {
+		return false
+	}
+
+	for _, p := range []string{s.opts.ConfigPath, s.loader.UserConfigPath()} {
+		if p == "" {
+			continue
+		}
+
+		if abs, err := filepath.Abs(p); err == nil && abs == absPath {
 			return true
 		}
 	}
 
-	base := filepath.Base(fsPath)
+	return false
+}
 
-	return base == bqconfig.FileName || base == bqconfig.LegacyFileName
+// reloadConfigMethod is the bqpls notification that re-resolves the
+// configuration of every open document, for clients that cannot watch files
+// (an embedding application that just regained focus, an editor command).
+const reloadConfigMethod = "bqpls/reloadConfig"
+
+// configWatchRegistrationID identifies the file watcher registration.
+const configWatchRegistrationID = "bqpls-config-watch"
+
+// configWatchers returns the file watchers that cover every configuration
+// file: folder files and legacy files anywhere, plus the user file and the
+// explicit -config file.
+func (s *Server) configWatchers() []FileSystemWatcher {
+	watchers := []FileSystemWatcher{
+		{GlobPattern: "**/" + bqconfig.DirName + "/" + bqconfig.FileName},
+		{GlobPattern: "**/" + bqconfig.LegacyFileName},
+	}
+
+	for _, p := range []string{s.loader.UserConfigPath(), s.opts.ConfigPath} {
+		if p == "" {
+			continue
+		}
+
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			continue
+		}
+
+		// These files usually lie outside the workspace, which a plain glob
+		// does not reach.
+		if s.relativeWatchSupport.Load() {
+			watchers = append(watchers, FileSystemWatcher{GlobPattern: RelativePattern{
+				BaseURI: pathToFileURI(filepath.Dir(abs)), Pattern: filepath.Base(abs),
+			}})
+		} else {
+			watchers = append(watchers, FileSystemWatcher{GlobPattern: filepath.ToSlash(abs)})
+		}
+	}
+
+	return watchers
+}
+
+// registerConfigWatchers asks the client to report configuration file
+// changes made outside it (another editor, git checkout). The request runs on
+// its own goroutine: the dispatcher must not wait for the client's reply.
+func (s *Server) registerConfigWatchers(ctx context.Context, tr *Transport) {
+	if !s.watchSupport.Load() {
+		return
+	}
+
+	params := RegistrationParams{Registrations: []Registration{{
+		ID:              configWatchRegistrationID,
+		Method:          "workspace/didChangeWatchedFiles",
+		RegisterOptions: DidChangeWatchedFilesRegistrationOptions{Watchers: s.configWatchers()},
+	}}}
+
+	go func() {
+		regCtx, cancel := context.WithTimeout(ctx, semanticRefreshPeriod)
+		defer cancel()
+
+		if _, err := tr.SendRequest(regCtx, "client/registerCapability", params); err != nil && ctx.Err() == nil {
+			s.logger.DebugContext(ctx, "config watcher registration failed", slog.Any("error", err))
+		}
+	}()
+}
+
+func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, tr *Transport, raw json.RawMessage) {
+	var params DidChangeWatchedFilesParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		s.logger.WarnContext(ctx, "invalid workspace/didChangeWatchedFiles params", slog.Any("error", err))
+		return
+	}
+
+	// The loader revalidates every cached file by stat identity, so a
+	// reload sees the change; one reload covers any number of events.
+	if slices.ContainsFunc(params.Changes, func(e FileEvent) bool { return s.isConfigDocument(e.URI) }) {
+		s.reloadAllOpenDocs(ctx, tr)
+	}
 }
 
 func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport, raw json.RawMessage) {
@@ -2228,6 +2332,17 @@ func formatProjectTTLCacheKey(m map[string]int) string {
 	}
 
 	return b.String()
+}
+
+// pathToFileURI returns the file URI of an absolute path, escaped so that
+// characters such as '#', '%' and spaces survive the round trip.
+func pathToFileURI(p string) string {
+	slash := filepath.ToSlash(p)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash // Windows drive paths: file:///C:/...
+	}
+
+	return (&url.URL{Scheme: "file", Path: slash}).String()
 }
 
 func uriToPath(rawURI string) (string, bool) {

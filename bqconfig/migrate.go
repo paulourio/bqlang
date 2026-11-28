@@ -29,7 +29,7 @@ var editorOnlyLSPKeys = []string{
 	"cost_hover_enabled", "cost_dry_run_debounce_ms",
 }
 
-// MigrateLegacy converts the .bqfmt.toml at path to bqlang.toml content. The
+// MigrateLegacy converts the .bqfmt.toml at path to .bqlang/config.toml content. The
 // notes list settings that changed place or were dropped. Formatting, lint
 // and cost settings resolve identically before and after.
 func MigrateLegacy(path string) (content []byte, notes []string, err error) {

@@ -20,12 +20,40 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 )
 
-// FileName is the configuration file every bqlang tool reads (docs/config.md).
-const FileName = "bqlang.toml"
+// DirName is the folder that holds a folder's configuration
+// (docs/config.md): dir/.bqlang/config.toml governs the SQL below dir.
+const DirName = ".bqlang"
 
-// LegacyFileName is the configuration file name before bqlang.toml. It is
-// still read in its old layout, with a deprecation warning.
+// FileName is the configuration file every bqlang tool reads, inside DirName
+// for a folder and inside os.UserConfigDir()/bqlang for the user file.
+const FileName = "config.toml"
+
+// LegacyFileName is the configuration file name before .bqlang/config.toml.
+// It is still read in its old layout, with a deprecation warning.
 const LegacyFileName = ".bqfmt.toml"
+
+// FolderConfigPath returns the configuration file that governs the SQL below
+// dir: dir/.bqlang/config.toml. The file may not exist.
+func FolderConfigPath(dir string) string {
+	return filepath.Join(dir, DirName, FileName)
+}
+
+// IsFolderConfigPath reports whether path names a folder configuration file
+// (a config.toml whose parent is a .bqlang folder).
+func IsFolderConfigPath(path string) bool {
+	return filepath.Base(path) == FileName && filepath.Base(filepath.Dir(path)) == DirName
+}
+
+// configBaseDir is the folder a configuration file's relative paths
+// (extends, style globs, lint globs) resolve against: the folder that holds
+// .bqlang for a folder file, the file's own folder otherwise.
+func configBaseDir(cfgPath string) string {
+	if IsFolderConfigPath(cfgPath) {
+		return filepath.Dir(filepath.Dir(cfgPath))
+	}
+
+	return filepath.Dir(cfgPath)
+}
 
 // ConfigFileName is the legacy configuration file name.
 //
@@ -88,8 +116,8 @@ type rawStyleEntry struct {
 	Options *toml.Primitive `toml:"options"`
 }
 
-// rawFile is the bqlang.toml schema. Legacy-only keys are decoded so that a
-// bqlang.toml using them gets a pointed error instead of "unknown option".
+// rawFile is the config.toml schema. Legacy-only keys are decoded so that a
+// config.toml using them gets a pointed error instead of "unknown option".
 type rawFile struct {
 	Extends       string                       `toml:"extends"`
 	Unset         []string                     `toml:"unset"`
@@ -128,8 +156,8 @@ type rawLegacyFile struct {
 	Lint         *toml.Primitive `toml:"lint"`
 }
 
-// parseAnyFile parses a bqlang.toml or, for any other name, a legacy
-// .bqfmt.toml. data is the file content.
+// parseAnyFile parses a config.toml or a legacy .bqfmt.toml; any other name
+// is recognized by its layout. data is the file content.
 func parseAnyFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	abs, err := filepath.Abs(cfgPath)
 	if err != nil {
@@ -152,7 +180,7 @@ func parseAnyFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	return parseFile(abs, data)
 }
 
-// legacyOnlyKeys are top-level keys of .bqfmt.toml that bqlang.toml lacks.
+// legacyOnlyKeys are top-level keys of .bqfmt.toml that config.toml lacks.
 var legacyOnlyKeys = []string{"lsp", "styles", "options", "print_options", "default_style"}
 
 func isLegacyLayout(data []byte) bool {
@@ -179,7 +207,7 @@ func isLegacyLayout(data []byte) bool {
 func newParsedConfig(cfgPath string) *parsedConfig {
 	return &parsedConfig{
 		configPath: cfgPath,
-		baseDir:    filepath.Dir(cfgPath),
+		baseDir:    configBaseDir(cfgPath),
 		format:     map[string]any{},
 		lsp:        DefaultLSPOptions(),
 		lint:       DefaultLintOptions(),
@@ -483,7 +511,7 @@ func parseLegacyFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	cfg := newParsedConfig(cfgPath)
 	cfg.legacy = true
 	cfg.warnings = append(cfg.warnings, fmt.Sprintf(
-		"config %s: %s is deprecated; rename it to %s and run `bqfmt config migrate`", cfgPath, LegacyFileName, FileName))
+		"config %s: %s is deprecated; run `bqfmt config migrate` to move it to %s", cfgPath, LegacyFileName, filepath.Join(DirName, FileName)))
 
 	if cfg.lsp, cfg.lspDefined, err = decodeLSPOptions(cfgPath, cfg.baseDir, md, raw.LSP); err != nil {
 		return nil, err

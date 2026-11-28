@@ -304,5 +304,5 @@ func assertLoadsAsBQLangConfig(t *testing.T, lintBlock string) {
 	loader, err := bqconfig.NewLoader(path)
 	require.NoError(t, err)
 	_, err = loader.ConfigFor(path, false)
-	require.NoError(t, err, "rendered block must be valid bqlang.toml:\n%s", lintBlock)
+	require.NoError(t, err, "rendered block must be valid .bqlang/config.toml:\n%s", lintBlock)
 }

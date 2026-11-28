@@ -38,7 +38,7 @@ type rawClientLSPSettings struct {
 	CostPricePerTiBUSDCamel             *float64        `json:"costPricePerTibUsd,omitempty"`
 	CostDryRunDebounceMsCamel           *int            `json:"costDryRunDebounceMs,omitempty"`
 
-	// snake_case (.bqfmt.toml / Neovim convention)
+	// snake_case (legacy .bqfmt.toml [lsp] / Neovim convention)
 	DefaultProjectSnake                 *string         `json:"default_project,omitempty"`
 	DefaultDatasetSnake                 *string         `json:"default_dataset,omitempty"`
 	SchemaDirsSnake                     *[]string       `json:"schema_dirs,omitempty"`

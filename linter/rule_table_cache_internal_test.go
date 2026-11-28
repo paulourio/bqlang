@@ -64,7 +64,9 @@ func writeRuleTableRepo(t *testing.T, config string) string {
 	t.Helper()
 
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, bqconfig.FileName), []byte(config), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(root)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte(config), 0o600))
 	for _, dir := range []string{"models", "legacy/old", "pkg/tests", "pkg/sub"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o750))
 	}
@@ -136,7 +138,7 @@ func TestRuleTableCacheSeesReplacedOptions(t *testing.T) {
 	assert.NotEqual(t, before.enabledRules, after.enabledRules)
 }
 
-// TestRuleTableCacheFollowsConfigEdits rewrites bqlang.toml and checks that
+// TestRuleTableCacheFollowsConfigEdits rewrites the folder config and checks that
 // the loader's fresh parse produces a fresh table.
 func TestRuleTableCacheFollowsConfigEdits(t *testing.T) {
 	t.Parallel()
@@ -152,7 +154,7 @@ func TestRuleTableCacheFollowsConfigEdits(t *testing.T) {
 	before, err := l.resolveEffectiveConfig(opts)
 	require.NoError(t, err)
 
-	cfgPath := filepath.Join(root, bqconfig.FileName)
+	cfgPath := bqconfig.FolderConfigPath(root)
 	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\nselect = [\"ST\"]\n"), 0o600))
 	later := time.Now().Add(time.Minute)
 	require.NoError(t, os.Chtimes(cfgPath, later, later))

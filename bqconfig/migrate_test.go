@@ -1,7 +1,6 @@
 package bqconfig
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -50,9 +49,7 @@ select = ["DEFAULT", "AL06"]
 			content, notes, err := MigrateLegacy(filepath.Join(root, "home/old", LegacyFileName))
 			require.NoError(t, err)
 
-			newDir := filepath.Join(root, "home/new")
-			require.NoError(t, os.MkdirAll(newDir, 0o750))
-			require.NoError(t, os.WriteFile(filepath.Join(newDir, FileName), content, 0o600))
+			require.NoError(t, writeFolderConfig(filepath.Join(root, "home/new"), content))
 
 			l := loaderIn(t, root)
 

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // tree writes files under a fresh root and returns the root. Keys are slash
@@ -30,6 +31,15 @@ func tree(t *testing.T, files map[string]string) string {
 	}
 
 	return root
+}
+
+// writeFolderConfig writes dir/.bqlang/config.toml, creating .bqlang.
+func writeFolderConfig(dir string, content []byte) error {
+	if err := os.MkdirAll(filepath.Join(dir, DirName), 0o750); err != nil {
+		return err
+	}
+
+	return os.WriteFile(FolderConfigPath(dir), content, 0o600)
 }
 
 // loaderIn returns a loader whose home is root/home and whose user file is
@@ -59,13 +69,13 @@ func TestDiscovery(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml":    "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n",
-			"home/lib/wb/bqlang.toml": "[format]\nsoft_max_cols = 80\n",
-			"home/lib/wb/q.sql":       "",
+			"home/lib/.bqlang/config.toml":    "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n",
+			"home/lib/wb/.bqlang/config.toml": "[format]\nsoft_max_cols = 80\n",
+			"home/lib/wb/q.sql":               "",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/wb/q.sql")
 
-		assert.Equal(t, filepath.Join(root, "home/lib/wb", FileName), cfg.ConfigPath)
+		assert.Equal(t, FolderConfigPath(filepath.Join(root, "home/lib/wb")), cfg.ConfigPath)
 		assert.Equal(t, 80, cfg.PrintOptions.SoftMaxColumns)
 		assert.Equal(t, formatter.DefaultPrintOptions().KeywordStyle, cfg.PrintOptions.KeywordStyle, "no merge without extends")
 		assert.Equal(t, formatter.DefaultPrintOptions().Indentation, cfg.PrintOptions.Indentation)
@@ -75,19 +85,19 @@ func TestDiscovery(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/bqlang.toml": "[format]\nindentation = 8\n",
-			"home/lib/q.sql":   "",
+			"home/.bqlang/config.toml": "[format]\nindentation = 8\n",
+			"home/lib/q.sql":           "",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/q.sql")
 
-		assert.Empty(t, cfg.ConfigPath, "a bqlang.toml directly in home is not a folder file")
+		assert.Empty(t, cfg.ConfigPath, "a .bqlang folder directly in home is not a folder file")
 		assert.Equal(t, formatter.DefaultPrintOptions().Indentation, cfg.PrintOptions.Indentation)
 	})
 
 	t.Run("a directory that does not exist resolves from its nearest ancestor", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/lib/bqlang.toml": "[format]\nindentation = 6\n"})
+		root := tree(t, map[string]string{"home/lib/.bqlang/config.toml": "[format]\nindentation = 6\n"})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/new/deeper/q.sql")
 
 		assert.Equal(t, 6, cfg.PrintOptions.Indentation)
@@ -97,8 +107,8 @@ func TestDiscovery(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml": "",
-			"home/lib/.bqfmt.toml": "",
+			"home/lib/.bqlang/config.toml": "",
+			"home/lib/.bqfmt.toml":         "",
 		})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
 
@@ -109,8 +119,8 @@ func TestDiscovery(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml":    "[format]\nindentation = 6\n",
-			"home/lib/wb/bqlang.toml": "[format]\nindentation = 3\n",
+			"home/lib/.bqlang/config.toml":    "[format]\nindentation = 6\n",
+			"home/lib/wb/.bqlang/config.toml": "[format]\nindentation = 3\n",
 		})
 		l := loaderIn(t, root)
 		l.uid = os.Getuid() + 1 // every file now looks foreign
@@ -126,8 +136,8 @@ func TestDiscovery(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml": "[format]\nindentation = 6\n",
-			"custom.toml":          "[format]\nindentation = 3\n",
+			"home/lib/.bqlang/config.toml": "[format]\nindentation = 6\n",
+			"custom.toml":                  "[format]\nindentation = 3\n",
 		})
 		l, err := NewLoader(filepath.Join(root, "custom.toml"), WithHome(filepath.Join(root, "home")), WithUserConfig(""))
 		require.NoError(t, err)
@@ -169,8 +179,8 @@ font_size = 14
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"user.toml":            user,
-			"home/lib/bqlang.toml": "[format]\nsoft_max_cols = 90\n[cost]\nmax_bytes_billed = \"500 GB\"\n[labels]\nteam = \"growth\"\n",
+			"user.toml":                    user,
+			"home/lib/.bqlang/config.toml": "[format]\nsoft_max_cols = 90\n[cost]\nmax_bytes_billed = \"500 GB\"\n[labels]\nteam = \"growth\"\n",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/q.sql")
 
@@ -187,7 +197,7 @@ font_size = 14
 	t.Run("[ui] in a folder file is ignored with a warning", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/lib/bqlang.toml": "[ui]\ntheme = \"x\"\n"})
+		root := tree(t, map[string]string{"home/lib/.bqlang/config.toml": "[ui]\ntheme = \"x\"\n"})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/q.sql")
 
 		assert.Nil(t, cfg.UI)
@@ -203,8 +213,8 @@ func TestExtends(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml":    "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n[lint]\nselect = [\"DEFAULT\", \"AL06\"]\n",
-			"home/lib/wb/bqlang.toml": "extends = \"../bqlang.toml\"\n[format]\nindentation = 2\n[lint]\nselect = [\"BQP001\"]\n",
+			"home/lib/.bqlang/config.toml":    "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n[lint]\nselect = [\"DEFAULT\", \"AL06\"]\n",
+			"home/lib/wb/.bqlang/config.toml": "extends = \"..\"\n[format]\nindentation = 2\n[lint]\nselect = [\"BQP001\"]\n",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/wb/q.sql")
 
@@ -217,8 +227,8 @@ func TestExtends(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/a/bqlang.toml": "extends = \"../b/bqlang.toml\"\n",
-			"home/b/bqlang.toml": "extends = \"../a/bqlang.toml\"\n",
+			"home/a/.bqlang/config.toml": "extends = \"../b\"\n",
+			"home/b/.bqlang/config.toml": "extends = \"../a\"\n",
 		})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/a/q.sql"), false)
 
@@ -233,10 +243,10 @@ func TestExtends(t *testing.T) {
 		for i := range 9 {
 			content := ""
 			if i < 8 {
-				content = fmt.Sprintf("extends = \"../f%d/bqlang.toml\"\n", i+1)
+				content = fmt.Sprintf("extends = \"../f%d\"\n", i+1)
 			}
 
-			files[fmt.Sprintf("home/f%d/bqlang.toml", i)] = content
+			files[fmt.Sprintf("home/f%d/.bqlang/config.toml", i)] = content
 		}
 
 		root := tree(t, files)
@@ -249,7 +259,7 @@ func TestExtends(t *testing.T) {
 	t.Run("missing target", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/a/bqlang.toml": "extends = \"../nope.toml\"\n"})
+		root := tree(t, map[string]string{"home/a/.bqlang/config.toml": "extends = \"../nope.toml\"\n"})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/a/q.sql"), false)
 
 		require.Error(t, err)
@@ -264,8 +274,8 @@ func TestUnset(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/bqlang.toml":    "[format]\nsoft_max_cols = 100\nindentation = 4\n",
-			"home/lib/wb/bqlang.toml": "extends = \"../bqlang.toml\"\nunset = [\"format.soft_max_cols\"]\n",
+			"home/lib/.bqlang/config.toml":    "[format]\nsoft_max_cols = 100\nindentation = 4\n",
+			"home/lib/wb/.bqlang/config.toml": "extends = \"..\"\nunset = [\"format.soft_max_cols\"]\n",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/wb/q.sql")
 
@@ -277,8 +287,8 @@ func TestUnset(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"user.toml":            "[labels]\nenv = \"dev\"\n",
-			"home/lib/bqlang.toml": "unset = [\"labels.env\"]\n[labels]\nenv = \"analysis\"\n",
+			"user.toml":                    "[labels]\nenv = \"dev\"\n",
+			"home/lib/.bqlang/config.toml": "unset = [\"labels.env\"]\n[labels]\nenv = \"analysis\"\n",
 		})
 		labels, _, err := resolve(t, loaderIn(t, root), root, "home/lib/q.sql").Labels.For("p")
 
@@ -290,8 +300,8 @@ func TestUnset(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"user.toml":            "[labels]\nclient = \"bqui\"\nenv = \"plain\"\n[billing_labels.prod]\nenv = \"prod\"\ncost_center = \"cc-1\"\n",
-			"home/lib/bqlang.toml": "unset = [\"labels.client\", \"billing_labels.prod.env\"]\n",
+			"user.toml":                    "[labels]\nclient = \"bqui\"\nenv = \"plain\"\n[billing_labels.prod]\nenv = \"prod\"\ncost_center = \"cc-1\"\n",
+			"home/lib/.bqlang/config.toml": "unset = [\"labels.client\", \"billing_labels.prod.env\"]\n",
 		})
 		labels, _, err := resolve(t, loaderIn(t, root), root, "home/lib/q.sql").Labels.For("prod")
 
@@ -303,7 +313,7 @@ func TestUnset(t *testing.T) {
 	t.Run("unknown path is an error", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/lib/bqlang.toml": "unset = [\"format.soft_max_col\"]\n"})
+		root := tree(t, map[string]string{"home/lib/.bqlang/config.toml": "unset = [\"format.soft_max_col\"]\n"})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
 
 		require.Error(t, err)
@@ -314,9 +324,9 @@ func TestUnset(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"user.toml":               "[cost]\nmax_bytes_billed = \"10 GB\"\n",
-			"home/lib/bqlang.toml":    "[cost]\nmax_bytes_billed = \"5 GB\"\n",
-			"home/lib/wb/bqlang.toml": "extends = \"../bqlang.toml\"\nunset = [\"cost.max_bytes_billed\"]\n",
+			"user.toml":                       "[cost]\nmax_bytes_billed = \"10 GB\"\n",
+			"home/lib/.bqlang/config.toml":    "[cost]\nmax_bytes_billed = \"5 GB\"\n",
+			"home/lib/wb/.bqlang/config.toml": "extends = \"..\"\nunset = [\"cost.max_bytes_billed\"]\n",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/lib/wb/q.sql")
 
@@ -331,8 +341,8 @@ func TestLabels(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"user.toml":             "[labels]\nowner = \"pat\"\nclient = \"bqui\"\n[billing_labels.acme-prod]\ncost_center = \"cc-1234\"\nenv = \"prod\"\n",
-			"home/work/bqlang.toml": "[labels]\nteam = \"growth\"\nanalysis = \"{folder}\"\nenv = \"analysis\"\n",
+			"user.toml":                     "[labels]\nowner = \"pat\"\nclient = \"bqui\"\n[billing_labels.acme-prod]\ncost_center = \"cc-1234\"\nenv = \"prod\"\n",
+			"home/work/.bqlang/config.toml": "[labels]\nteam = \"growth\"\nanalysis = \"{folder}\"\nenv = \"analysis\"\n",
 		})
 		cfg := resolve(t, loaderIn(t, root), root, "home/work/Q4 Forecast/Revenue (draft).sql")
 
@@ -350,7 +360,7 @@ func TestLabels(t *testing.T) {
 			}
 		}
 
-		assert.Equal(t, filepath.Join(root, "home/work", FileName), env.From)
+		assert.Equal(t, FolderConfigPath(filepath.Join(root, "home/work")), env.From)
 		assert.Contains(t, env.Replaced, "prod")
 
 		dev, _, err := cfg.Labels.For("acme-dev")
@@ -361,7 +371,7 @@ func TestLabels(t *testing.T) {
 	t.Run("file placeholder is sanitized", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/w/bqlang.toml": "[labels]\nquery = \"{file}\"\n"})
+		root := tree(t, map[string]string{"home/w/.bqlang/config.toml": "[labels]\nquery = \"{file}\"\n"})
 		labels, _, err := resolve(t, loaderIn(t, root), root, "home/w/Revenue (Draft).sql").Labels.For("p")
 
 		require.NoError(t, err)
@@ -371,7 +381,7 @@ func TestLabels(t *testing.T) {
 	t.Run("invalid key", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/w/bqlang.toml": "[labels]\nCost-Center = \"x\"\n"})
+		root := tree(t, map[string]string{"home/w/.bqlang/config.toml": "[labels]\nCost-Center = \"x\"\n"})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
 
 		require.Error(t, err)
@@ -381,7 +391,7 @@ func TestLabels(t *testing.T) {
 	t.Run("unknown placeholder", func(t *testing.T) {
 		t.Parallel()
 
-		root := tree(t, map[string]string{"home/w/bqlang.toml": "[labels]\nx = \"{user}\"\n"})
+		root := tree(t, map[string]string{"home/w/.bqlang/config.toml": "[labels]\nx = \"{user}\"\n"})
 		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
 
 		require.Error(t, err)
@@ -398,7 +408,7 @@ func TestLabels(t *testing.T) {
 			fmt.Fprintf(&b, "k%d = \"v\"\n", i)
 		}
 
-		root := tree(t, map[string]string{"home/w/bqlang.toml": b.String()})
+		root := tree(t, map[string]string{"home/w/.bqlang/config.toml": b.String()})
 		_, _, err := resolve(t, loaderIn(t, root), root, "home/w/q.sql").Labels.For("p")
 
 		require.ErrorIs(t, err, ErrTooManyLabels)
@@ -409,9 +419,9 @@ func TestCost(t *testing.T) {
 	t.Parallel()
 
 	root := tree(t, map[string]string{
-		"home/a/bqlang.toml": "[cost]\nwarn_above = \"$5\"\nseverity = \"error\"\nprice_per_tib = 5.0\n",
-		"home/b/bqlang.toml": "[cost]\nwarn_above = \"1.5 TiB\"\n",
-		"home/c/bqlang.toml": "[cost]\nwarn_above = \"lots\"\n",
+		"home/a/.bqlang/config.toml": "[cost]\nwarn_above = \"$5\"\nseverity = \"error\"\nprice_per_tib = 5.0\n",
+		"home/b/.bqlang/config.toml": "[cost]\nwarn_above = \"1.5 TiB\"\n",
+		"home/c/.bqlang/config.toml": "[cost]\nwarn_above = \"lots\"\n",
 	})
 	l := loaderIn(t, root)
 
@@ -440,7 +450,7 @@ func TestSchemaStrictness(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			root := tree(t, map[string]string{"home/w/bqlang.toml": content})
+			root := tree(t, map[string]string{"home/w/.bqlang/config.toml": content})
 			_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
 
 			require.Error(t, err)
@@ -451,7 +461,7 @@ func TestSchemaStrictness(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/w/bqlang.toml": "[format]\nkeyword_style = \"LOWER_CASE\"\n[[format.styles]]\nname = \"dbt\"\ninclude = \"models/*.sql\"\n[format.styles.options]\nindentation = 4\n",
+			"home/w/.bqlang/config.toml": "[format]\nkeyword_style = \"LOWER_CASE\"\n[[format.styles]]\nname = \"dbt\"\ninclude = \"models/*.sql\"\n[format.styles.options]\nindentation = 4\n",
 		})
 		l := loaderIn(t, root)
 
@@ -466,7 +476,7 @@ func TestSchemaStrictness(t *testing.T) {
 
 // TestLegacyEquivalence checks that every formatter fixture's options give the
 // same PrintOptions as a direct decode, whether written as a legacy flat
-// file, a legacy [print_options] file or a bqlang.toml [format] table.
+// file, a legacy [print_options] file or a config.toml [format] table.
 func TestLegacyEquivalence(t *testing.T) {
 	t.Parallel()
 
@@ -495,9 +505,9 @@ func TestLegacyEquivalence(t *testing.T) {
 			require.NoError(t, err)
 
 			for layout, content := range map[string]string{
-				"home/flat/" + LegacyFileName:   body.String(),
-				"home/legacy/" + LegacyFileName: "[print_options]\n" + body.String(),
-				"home/new/" + FileName:          "[format]\n" + body.String(),
+				"home/flat/" + LegacyFileName:          body.String(),
+				"home/legacy/" + LegacyFileName:        "[print_options]\n" + body.String(),
+				"home/new/" + DirName + "/" + FileName: "[format]\n" + body.String(),
 			} {
 				root := tree(t, map[string]string{layout: content})
 				got := resolve(t, loaderIn(t, root), root, filepath.Dir(layout)+"/q.sql")
@@ -545,8 +555,8 @@ func TestCacheValidation(t *testing.T) {
 	setup := func(t *testing.T) (string, string, *Loader) {
 		t.Helper()
 
-		root := tree(t, map[string]string{"home/w/bqlang.toml": "[format]\nindentation = 4\n"})
-		cfgPath := filepath.Join(root, "home/w", FileName)
+		root := tree(t, map[string]string{"home/w/.bqlang/config.toml": "[format]\nindentation = 4\n"})
+		cfgPath := FolderConfigPath(filepath.Join(root, "home/w"))
 		l := loaderIn(t, root)
 		assert.Equal(t, 4, resolve(t, l, root, "home/w/q.sql").PrintOptions.Indentation)
 
@@ -601,7 +611,7 @@ func TestCacheValidation(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, "home/w/sub"), 0o750))
 		assert.Equal(t, 4, resolve(t, l, root, "home/w/sub/q.sql").PrintOptions.Indentation)
 
-		require.NoError(t, os.WriteFile(filepath.Join(root, "home/w/sub", FileName), []byte("[format]\nindentation = 7\n"), 0o600))
+		require.NoError(t, writeFolderConfig(filepath.Join(root, "home/w/sub"), []byte("[format]\nindentation = 7\n")))
 		assert.Equal(t, 7, resolve(t, l, root, "home/w/sub/q.sql").PrintOptions.Indentation)
 	})
 
@@ -618,13 +628,13 @@ func TestCacheValidation(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/w/bqlang.toml":   "[format]\nindentation = 4\n",
-			"home/w/x/bqlang.toml": "extends = \"../bqlang.toml\"\n",
+			"home/w/.bqlang/config.toml":   "[format]\nindentation = 4\n",
+			"home/w/x/.bqlang/config.toml": "extends = \"..\"\n",
 		})
 		l := loaderIn(t, root)
 		assert.Equal(t, 4, resolve(t, l, root, "home/w/x/q.sql").PrintOptions.Indentation)
 
-		require.NoError(t, os.WriteFile(filepath.Join(root, "home/w", FileName), []byte("[format]\nindentation = 9\n"), 0o600))
+		require.NoError(t, os.WriteFile(FolderConfigPath(filepath.Join(root, "home/w")), []byte("[format]\nindentation = 9\n"), 0o600))
 		assert.Equal(t, 9, resolve(t, l, root, "home/w/x/q.sql").PrintOptions.Indentation)
 	})
 
@@ -650,8 +660,8 @@ func TestHomeBoundaryIgnoresCaseWhereVolumesDo(t *testing.T) {
 	}
 
 	root := tree(t, map[string]string{
-		"home/bqlang.toml": "[format]\nindentation = 8\n",
-		"home/lib/q.sql":   "",
+		"home/.bqlang/config.toml": "[format]\nindentation = 8\n",
+		"home/lib/q.sql":           "",
 	})
 	l, err := NewLoader("", WithHome(filepath.Join(root, "home")), WithUserConfig(""))
 	require.NoError(t, err)
@@ -676,11 +686,102 @@ func TestSamePath(t *testing.T) {
 func TestUserConfigPath(t *testing.T) {
 	t.Parallel()
 
-	l, err := NewLoader("", WithUserConfig("/x/bqlang.toml"))
+	l, err := NewLoader("", WithUserConfig("/x/bqlang/config.toml"))
 	require.NoError(t, err)
-	assert.Equal(t, "/x/bqlang.toml", l.UserConfigPath())
+	assert.Equal(t, "/x/bqlang/config.toml", l.UserConfigPath())
 
 	off, err := NewLoader("", WithUserConfig(""))
 	require.NoError(t, err)
 	assert.Empty(t, off.UserConfigPath())
+}
+
+func TestOversizedConfigIsRefused(t *testing.T) {
+	t.Parallel()
+
+	root := tree(t, map[string]string{
+		"home/lib/.bqlang/config.toml": "[format]\nindentation = 4\n",
+		"home/lib/q.sql":               "",
+	})
+	require.NoError(t, os.Truncate(filepath.Join(root, "home/lib/.bqlang/config.toml"), maxConfigBytes+1))
+
+	_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
+	require.ErrorIs(t, err, fsbound.ErrTooLarge)
+}
+
+func TestFolderLayout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a .bqlang folder without config.toml does not stop the walk", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/lib/.bqlang/config.toml":                 "[format]\nindentation = 6\n",
+			"home/lib/wb/.bqlang/snippets/a.code-snippets": "{}",
+		})
+		cfg := resolve(t, loaderIn(t, root), root, "home/lib/wb/q.sql")
+		assert.Equal(t, 6, cfg.PrintOptions.Indentation)
+		assert.Equal(t, filepath.Join(root, "home/lib"), cfg.BaseDir)
+	})
+
+	t.Run("config.toml added inside an existing .bqlang folder is found", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/lib/.bqlang/config.toml":                 "[format]\nindentation = 6\n",
+			"home/lib/wb/.bqlang/snippets/a.code-snippets": "{}",
+		})
+		l := loaderIn(t, root)
+		assert.Equal(t, 6, resolve(t, l, root, "home/lib/wb/q.sql").PrintOptions.Indentation)
+
+		require.NoError(t, writeFolderConfig(filepath.Join(root, "home/lib/wb"), []byte("[format]\nindentation = 3\n")))
+		assert.Equal(t, 3, resolve(t, l, root, "home/lib/wb/q.sql").PrintOptions.Indentation)
+	})
+
+	t.Run("extends names a folder or its .bqlang folder", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/shared/.bqlang/config.toml": "[format]\nindentation = 5\n",
+			"home/a/.bqlang/config.toml":      "extends = \"../shared\"\n",
+			"home/b/.bqlang/config.toml":      "extends = \"../shared/.bqlang\"\n",
+			"home/c/.bqlang/config.toml":      "extends = \"../shared/.bqlang/config.toml\"\n",
+		})
+		l := loaderIn(t, root)
+
+		for _, dir := range []string{"a", "b", "c"} {
+			assert.Equal(t, 5, resolve(t, l, root, "home/"+dir+"/q.sql").PrintOptions.Indentation, dir)
+		}
+	})
+
+	t.Run("extends of a folder without configuration names the missing file", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/empty/q.sql":           "",
+			"home/a/.bqlang/config.toml": "extends = \"../empty\"\n",
+		})
+		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/a/q.sql"), false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), FolderConfigPath(filepath.Join(root, "home/empty")))
+	})
+
+	t.Run("a folder file and a legacy file in one folder conflict", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/w/.bqlang/config.toml": "",
+			"home/w/" + LegacyFileName:   "",
+		})
+		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
+		require.ErrorIs(t, err, ErrConfigConflict)
+	})
+
+	t.Run("folder config paths", func(t *testing.T) {
+		t.Parallel()
+
+		assert.Equal(t, filepath.Join("/r", ".bqlang", "config.toml"), FolderConfigPath("/r"))
+		assert.True(t, IsFolderConfigPath("/r/.bqlang/config.toml"))
+		assert.False(t, IsFolderConfigPath("/home/u/.config/bqlang/config.toml"))
+		assert.False(t, IsFolderConfigPath("/r/config.toml"))
+	})
 }

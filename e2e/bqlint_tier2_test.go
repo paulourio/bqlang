@@ -800,8 +800,8 @@ func TestTier2_FA05_ConfigValidationBoundaries(t *testing.T) {
 		// inheritance needs an explicit extends; the ancestor-wide [lint]
 		// cascade this case was drafted against was replaced. The child
 		// therefore extends the parent to merge the two levels.
-		writeFile(t, filepath.Join(ws, "bqlang.toml"), "[lint.rules.al06]\nmin_alias_length = 10\n")
-		writeFile(t, filepath.Join(ws, "sub", "bqlang.toml"), "extends = \"../bqlang.toml\"\n\n[lint.rules.al06]\nmax_alias_length = 5\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.rules.al06]\nmin_alias_length = 10\n")
+		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint.rules.al06]\nmax_alias_length = 5\n")
 		writeFile(t, filepath.Join(ws, "sub", "q.sql"), "SELECT a.user_id FROM users AS a\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--select", "AL06", "sub/q.sql")
@@ -2046,12 +2046,12 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		fmtBin := requireBqfmt(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		// docs/config.md sections 4 and 7: the nearest bqlang.toml decides,
+		// docs/config.md sections 4 and 7: the nearest .bqlang/config.toml decides,
 		// and a child inherits its parent only through extends. Within the
 		// chain [lint] merges (MergeLintHierarchy) while the child's [format]
 		// keys override the parent's, which is the contract this case checks.
-		writeFile(t, filepath.Join(ws, "bqlang.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[lint]\nignore = [\"BQP004\"]\n")
-		writeFile(t, filepath.Join(ws, "sub", "bqlang.toml"), "extends = \"../bqlang.toml\"\n\n[format]\nkeyword_style = \"UPPER_CASE\"\n\n[lint]\nextend_ignore = [\"CV04\"]\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[lint]\nignore = [\"BQP004\"]\n")
+		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[format]\nkeyword_style = \"UPPER_CASE\"\n\n[lint]\nextend_ignore = [\"CV04\"]\n")
 		rootFile := filepath.Join(ws, "root.sql")
 		writeFile(t, rootFile, "SELECT *, COUNT(1) AS cnt FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
 		subFile := filepath.Join(ws, "sub", "child.sql")
@@ -2093,8 +2093,8 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		// The child extends the parent so it really inherits extend_select
 		// (docs/config.md section 4); without extends the nearest file alone
 		// decides and this case would pass without exercising the reset.
-		writeFile(t, filepath.Join(ws, "bqlang.toml"), "[lint]\nextend_select = [\"BQI008\"]\n")
-		writeFile(t, filepath.Join(ws, "sub", "bqlang.toml"), "extends = \"../bqlang.toml\"\n\n[lint]\nselect = [\"DEFAULT\"]\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nextend_select = [\"BQI008\"]\n")
+		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint]\nselect = [\"DEFAULT\"]\n")
 		writeFile(t, filepath.Join(ws, "root.sql"), "SELECT CASE WHEN user_id > 0 THEN 'a' ELSE 'b' END AS c FROM users\n")
 		writeFile(t, filepath.Join(ws, "sub", "child.sql"), "SELECT CASE WHEN user_id > 0 THEN 'a' ELSE 'b' END AS c FROM users\n")
 
@@ -2124,8 +2124,8 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		ws := t.TempDir()
 		// Glob rebasing happens along an extends chain (docs/config.md
 		// section 4); the implicit ancestor cascade was replaced (section 7).
-		writeFile(t, filepath.Join(ws, "bqlang.toml"), "[lint.per_file_ignores]\n\"sub/ign/*.sql\" = [\"BQP004\"]\n\"other/*.sql\" = [\"BQP004\"]\n")
-		writeFile(t, filepath.Join(ws, "sub", "bqlang.toml"), "extends = \"../bqlang.toml\"\n\n[lint]\nunsafe_fixes = false\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.per_file_ignores]\n\"sub/ign/*.sql\" = [\"BQP004\"]\n\"other/*.sql\" = [\"BQP004\"]\n")
+		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint]\nunsafe_fixes = false\n")
 		writeFile(t, filepath.Join(ws, "sub", "ign", "a.sql"), "SELECT * FROM users\n")    //nolint:unqueryvet // SQL test fixture exercising SELECT *
 		writeFile(t, filepath.Join(ws, "sub", "active", "b.sql"), "SELECT * FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
 

@@ -8,6 +8,9 @@ All notable changes to `bqlang` are documented in this file.
 
 - Linted files in parallel in `bqlint` and `bqpls check`: files linted without `--resolve` or `--fix` spread over worker processes, each with its own parser, plus the command's own. `--workers N` sets the count (`0`, the default, picks one per available CPU up to 8; `1` keeps a single process). A cold run over 2,440 files on eight P-cores takes 0.46 s with 8 parsers instead of 2.01 s with 1. `--resolve`, `--fix`, `--add-noqa` and standard input stay in one process, and a fully cached run starts no worker.
 - Formatted files in parallel in `bqfmt`: go-googlesql serializes every parser call in a process, so `bqfmt` now spreads files over worker processes, each with its own parser, plus its own. `-workers N` sets the count (`0`, the default, picks one per available CPU up to 8; `1` keeps a single process). Over 2,440 files on eight P-cores, `bqfmt -l` takes 1.90 s with 8 parsers instead of 16.7 s with 1. Standard input, single files and `-debug` never start a worker.
+- Added one configuration format for `bqfmt`, `bqlint`, `bqpls` and embedding applications: `.bqlang/config.toml` in a folder, and a user file at `os.UserConfigDir()/bqlang/config.toml` (`BQLANG_USER_CONFIG` overrides it). `docs/config.md` specifies discovery, `extends` (a file or a folder), `unset`, `[cost]`, `[labels]`, `[billing_labels]` and `[ui]`; `bqfmt config migrate` converts a `.bqfmt.toml`.
+- Added `bqconfig.DirName`, `bqconfig.FolderConfigPath` and `bqconfig.IsFolderConfigPath`.
+- Added the `bqpls/reloadConfig` notification, and `workspace/didChangeWatchedFiles` handling with dynamic watcher registration, so open documents follow configuration edited outside the client.
 - Added `(*catalog.Store).Stats`, returning cumulative `GetTable` calls and disk cache table queries as a `catalog.StoreStats`.
 - Implemented the remaining 72 lint rules, completing all 108 registry rules: SQLFluff parity (`AL`, `AM`, `BQ01`, `CV`, `RF`, `ST`), GoogleSQL idioms (`BQI001`–`BQI011`), deep BigQuery performance, correctness, ML, and graph checks (`BQP008`–`BQP020`, `BQC005`–`BQC014`, `BQM003`–`BQM005`, `BQG002`, `BQG004`), the opt-in `BQL003` format-drift bridge, and the opt-in naming pack (`BQN001`–`BQN004`). The reference is generated from the registry into `docs/rules/`, with a `[lint]` JSON Schema at `docs/schemas/bqlang-lint.schema.json`.
 - Linted `{% elif %}` and `{% else %}` bodies with AST and statement rules (report-only, no fixes).
@@ -51,6 +54,8 @@ All notable changes to `bqlang` are documented in this file.
 - Kept `REMOTE` on `CREATE FUNCTION ... REMOTE` and `CREATE MODEL ... REMOTE` when no connection is given.
 - Removed default-rule false positives: `RF02` on `CAST` target types, `BQP006` on query parameters such as `@run_date`, `ST11` on joins referenced only in `ORDER BY`, `BQC004` on rollbacks guarded by `IF @@in_transaction`, and `BQG003` on intermediate `RETURN ... NEXT`.
 - Stopped batched Jinja branch checking from reporting syntax errors in valid branches once its split budget is exhausted.
+- Bounded `schema_dirs` walks, so a directory set to a repository root no longer walks its dependency trees or every file in it. Hidden folders and dependency or build trees (`node_modules`, `vendor`, `target`, `dist`, `build`, `__pycache__`, `site-packages`, `bower_components`) are skipped, and schema files inside them no longer load. A walk stops after 100,000 entries or 8 folder levels and logs a warning. Schema files over 8 MiB are skipped with a warning.
+- Refused configuration files over 1 MiB with an error instead of reading them whole.
 
 ## [1.2.0] - 2026-11-26
 

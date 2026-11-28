@@ -59,7 +59,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	writeFlag := flagSet.Bool("w", false, "write result to (source) file instead of stdout")
 	diffFlag := flagSet.Bool("d", false, "display diffs instead of rewriting files")
 	checkFlag := flagSet.Bool("check", false, "exit with code 1 if any file's formatting differs from bqfmt's")
-	configFlag := flagSet.String("config", "", "path to a bqlang.toml configuration file (replaces discovery)")
+	configFlag := flagSet.String("config", "", "path to a configuration file (replaces .bqlang/config.toml discovery)")
 	stdinFilenameFlag := flagSet.String(
 		"stdin-filename",
 		"",
