@@ -138,3 +138,23 @@ input = """
 SELECT users
   FROM users AS x, (SELECT 1 AS users);
 """
+
+[[cases]]
+description = "Type names in CAST targets (NUMERIC, ARRAY<STRING>, STRUCT<x INT64>) are not uses of same-named aliases"
+kind = "positive"
+expect_count = 3
+input = """
+SELECT CAST(u.user_id AS NUMERIC) AS v,
+       CAST(u.tags AS ARRAY<STRING>) AS a,
+       CAST(NULL AS STRUCT<x INT64>) AS s
+  FROM users AS u
+       INNER JOIN
+       items AS numeric
+       ON TRUE
+       INNER JOIN
+       orders AS string
+       ON TRUE
+       INNER JOIN
+       users AS int64
+       ON TRUE;
+"""

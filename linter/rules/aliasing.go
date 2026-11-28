@@ -710,7 +710,17 @@ func isAL05SkippedSubtreeKind(k googlesql.ASTNodeKind) bool {
 		googlesql.ASTNodeKindAstUsingClause,
 		googlesql.ASTNodeKindAstStarExceptList,
 		googlesql.ASTNodeKindAstParameterExpr,
-		googlesql.ASTNodeKindAstSystemVariableExpr:
+		googlesql.ASTNodeKindAstSystemVariableExpr,
+		// Type names (CAST(x AS NUMERIC), ARRAY<STRING>, ...) are not
+		// references to a same-named table alias.
+		googlesql.ASTNodeKindAstSimpleType,
+		googlesql.ASTNodeKindAstArrayType,
+		googlesql.ASTNodeKindAstStructType,
+		googlesql.ASTNodeKindAstMapType,
+		googlesql.ASTNodeKindAstRangeType,
+		googlesql.ASTNodeKindAstFunctionType,
+		googlesql.ASTNodeKindAstTemplatedParameterType,
+		googlesql.ASTNodeKindAstTypeParameterList:
 		return true
 	default:
 		return false
