@@ -334,3 +334,28 @@ func TestPruneUnusedOwnedStoresOnConfigChange(t *testing.T) {
 	assert.Contains(t, srv.storeUnsubs, shared)
 	srv.storesMu.Unlock()
 }
+
+func TestServerUsesInjectedLoader(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, bqconfig.FileName), []byte("[cost]\nwarn_above = \"$3\"\n"), 0o600))
+
+	loader, err := bqconfig.NewLoader("", bqconfig.WithUserConfig(""))
+	require.NoError(t, err)
+
+	srv, err := NewServer(ServerOptions{Loader: loader})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	assert.Same(t, loader, srv.loader)
+
+	loaded := srv.loadRawConfigForURI(t.Context(), "file://"+filepath.ToSlash(filepath.Join(dir, "q.sql")))
+	assert.InDelta(t, 3.0, loaded.LSP.CostWarningThresholdUSD, 0)
+
+	// An edit is visible without didSave invalidation.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, bqconfig.FileName), []byte("[cost]\nwarn_above = \"$7\"\n"), 0o600))
+
+	loaded = srv.loadRawConfigForURI(t.Context(), "file://"+filepath.ToSlash(filepath.Join(dir, "q.sql")))
+	assert.InDelta(t, 7.0, loaded.LSP.CostWarningThresholdUSD, 0)
+}

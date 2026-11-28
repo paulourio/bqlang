@@ -44,9 +44,15 @@ const (
 
 // ServerOptions configures a bqpls LSP Server instance.
 type ServerOptions struct {
-	// ConfigPath points to an explicit .bqfmt.toml file. When empty, the server
-	// discovers .bqfmt.toml upward from each document's directory.
+	// ConfigPath points to an explicit configuration file. When empty, the
+	// server discovers bqlang.toml (or a legacy .bqfmt.toml) upward from each
+	// document's directory; see docs/config.md.
 	ConfigPath string
+
+	// Loader, when non-nil, resolves configuration instead of a server-owned
+	// loader built from ConfigPath, so an embedding application and the server
+	// share one cache and always agree.
+	Loader *bqconfig.Loader
 
 	// Logger receives structured server logs. When nil, logs are discarded.
 	Logger *slog.Logger
@@ -181,6 +187,8 @@ type Server struct {
 	defaultLSPOptions *bqconfig.LSPOptions
 	logger            *slog.Logger
 	loader            *bqconfig.Loader
+	warnedMu          sync.Mutex
+	warned            map[string]bool
 	engine            *analysis.Engine
 
 	storesMu     sync.Mutex
@@ -246,9 +254,12 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		defaultLSPOpts = cloneLSPOptions(opts.DefaultLSPOptions)
 	}
 
-	loader, err := bqconfig.NewLoader(opts.ConfigPath)
-	if err != nil {
-		return nil, fmt.Errorf("NewServer config loader: %w", err)
+	loader := opts.Loader
+	if loader == nil {
+		var err error
+		if loader, err = bqconfig.NewLoader(opts.ConfigPath); err != nil {
+			return nil, fmt.Errorf("NewServer config loader: %w", err)
+		}
 	}
 
 	s := &Server{
@@ -1235,10 +1246,8 @@ func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawM
 		return
 	}
 
-	if err := s.loader.Invalidate(); err != nil {
-		s.logger.WarnContext(ctx, "config reload failed on didSave", slog.Any("error", err))
-	}
-
+	// The loader revalidates cached configuration by stat identity, so a save
+	// needs no explicit invalidation.
 	uri := params.TextDocument.URI
 	if s.isConfigDocument(uri) {
 		s.reloadAllOpenDocs(ctx, tr)
@@ -1781,11 +1790,34 @@ func (s *Server) resolveDocConfig(ctx context.Context, rawURI string) (*bqconfig
 	}
 }
 
+// logConfigWarnings logs each configuration warning once per server.
+func (s *Server) logConfigWarnings(ctx context.Context, warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+
+	s.warnedMu.Lock()
+	defer s.warnedMu.Unlock()
+
+	if s.warned == nil {
+		s.warned = map[string]bool{}
+	}
+
+	for _, w := range warnings {
+		if !s.warned[w] {
+			s.warned[w] = true
+			s.logger.WarnContext(ctx, "configuration", slog.String("warning", w))
+		}
+	}
+}
+
 func (s *Server) loadRawConfigForURI(ctx context.Context, rawURI string) *bqconfig.LoadedConfig {
 	fsPath, isFile := uriToPath(rawURI)
 	if isFile {
 		loaded, err := s.loader.ConfigFor(fsPath, false)
 		if err == nil && loaded != nil {
+			s.logConfigWarnings(ctx, loaded.Warnings)
+
 			return s.normalizeLoadedConfig(loaded)
 		}
 
