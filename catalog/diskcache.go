@@ -165,6 +165,7 @@ type diskCache struct {
 	db                *sql.DB
 	closed            bool
 	writes            atomic.Uint64
+	tableQueries      atomic.Uint64
 	lastPruneUnixNano atomic.Int64
 }
 
@@ -344,6 +345,8 @@ func (c *diskCache) getTable(ref TableRef, now time.Time) (*TableMeta, time.Time
 	if err != nil {
 		return nil, time.Time{}, false
 	}
+
+	c.tableQueries.Add(1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	defer cancel()

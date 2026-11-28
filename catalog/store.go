@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
@@ -110,6 +111,7 @@ type Store struct {
 	now                     func() time.Time
 	logger                  *slog.Logger
 	viewProbeThresholdBytes int64
+	getTableCalls           atomic.Uint64
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -485,6 +487,8 @@ func (s *Store) isMemEntryExpiredLocked(entry cacheEntry, now time.Time) bool {
 // network I/O. On cache miss, if BigQueryAPIEnabled is true, it enqueues an
 // asynchronous fetch and returns (nil, false).
 func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
+	s.getTableCalls.Add(1)
+
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
 	if resolved.Table == "" {
 		return nil, false
