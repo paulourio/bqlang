@@ -1078,8 +1078,10 @@ func TestTier1_FA06_Suppressions(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM users -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "model.sql.j2"), "SELECT * FROM users {# noqa: BQP004 #}\n")                                   //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		// GoogleSQL requires ';' between statements; without it the second
+		// SELECT is a syntax error and neither directive matches a finding.
+		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM users; -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */;\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "model.sql.j2"), "SELECT * FROM users {# noqa: BQP004 #}\n")                                     //nolint:unqueryvet // SQL test fixture exercising SELECT *
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "q.sql", "model.sql.j2")
 		assert.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
