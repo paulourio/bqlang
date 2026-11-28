@@ -47,11 +47,12 @@ func nestedSelect(open, leaf, closing string) func(depth int) string {
 	}
 }
 
-// TestFormatScalesWithExpressionNesting covers nested CASE expressions and
-// scalar subqueries. Every nesting level realigns the text of its whole
-// subtree; with text/tabwriter, which allocates per line, doubling the depth
-// multiplied allocations by 2.6 to 3.2 here, and by 3.2 to 3.5 from depth 160
-// to 320.
+// TestFormatScalesWithExpressionNesting covers nested CASE expressions,
+// scalar subqueries, and parenthesized AND/OR. Every nesting level realigns
+// the text of its whole subtree; with text/tabwriter, which allocates per
+// line, doubling the depth multiplied allocations by 2.6 to 3.2 here, and by
+// 3.2 to 3.5 from depth 160 to 320. Each AND/OR level also walked all its
+// AND/OR ancestors to find an enclosing WHERE or ON clause (ratio 3.3).
 func TestFormatScalesWithExpressionNesting(t *testing.T) {
 	cases := map[string]func(int) string{
 		"searched case in else": nestedSelect("CASE WHEN x = 1 THEN 1 ELSE ", "0", " END"),
@@ -59,6 +60,7 @@ func TestFormatScalesWithExpressionNesting(t *testing.T) {
 		"simple case":           nestedSelect("CASE x WHEN 1 THEN ", "0", " END"),
 		"scalar subquery":       nestedSelect("(SELECT ", "1", ")"),
 		"array literal":         nestedSelect("[1, ", "0", "]"),
+		"parenthesized and/or":  nestedSelect("(a AND (b OR ", "c", "))"),
 	}
 	for name, gen := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -22,6 +22,9 @@ type printer struct {
 	// The check recurses through nested call arguments, so without the memo
 	// every level of f(g(h(...))) re-walks the whole chain below it.
 	simpleCalls map[simpleCallKey]bool
+	// logicalClauses memoizes inLogicalClause per AND/OR node for the same
+	// reason: every level of a nested AND/OR chain asks about its ancestors.
+	logicalClauses map[nodeKey]bool
 }
 
 type printerData struct {
@@ -688,12 +691,13 @@ func (p *printer) nest() *printer {
 			sentinels: p.fmt.sentinels,
 			maxLength: capacity,
 		},
-		input:       p.input,
-		erasedInput: p.erasedInput,
-		tracker:     p.tracker,
-		logger:      p.logger,
-		errs:        p.errs,
-		simpleCalls: p.simpleCalls,
+		input:          p.input,
+		erasedInput:    p.erasedInput,
+		tracker:        p.tracker,
+		logger:         p.logger,
+		errs:           p.errs,
+		simpleCalls:    p.simpleCalls,
+		logicalClauses: p.logicalClauses,
 	}
 }
 
@@ -950,39 +954,63 @@ func isInsideOfMergeStatement(n googlesql.ASTNode) bool {
 	return nodeDefined(parent) && nodeKind(parent) == googlesql.ASTNodeKindAstMergeStatement
 }
 
-func isInsideOfOnClause(n googlesql.ASTNode) bool {
-	for parent := nodeParent(n); nodeDefined(parent); parent = nodeParent(parent) {
-		k := nodeKind(parent)
-		if k == googlesql.ASTNodeKindAstOnClause {
-			return true
-		}
-
-		if k != googlesql.ASTNodeKindAstAndExpr && k != googlesql.ASTNodeKindAstOrExpr {
-			return false
-		}
+// inLogicalClause reports whether the AND/OR expression n is the condition
+// of a WHERE clause (outside a function call), an UPDATE or DELETE
+// statement, or an ON clause, possibly as an operand of enclosing AND/OR
+// expressions.
+func (p *printer) inLogicalClause(n googlesql.ASTNode) bool {
+	parent := nodeParent(n)
+	if !nodeDefined(parent) {
+		return false
 	}
 
-	return false
+	switch nodeKind(parent) {
+	case googlesql.ASTNodeKindAstAndExpr, googlesql.ASTNodeKindAstOrExpr:
+		return p.cachedInLogicalClause(parent)
+	case googlesql.ASTNodeKindAstWhereClause:
+		return nodeKind(nodeParent(parent)) != googlesql.ASTNodeKindAstFunctionCall
+	case googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstOnClause:
+		return true
+	default:
+		return false
+	}
 }
 
-func isInsideOfWhereClause(n googlesql.ASTNode) bool {
-	for parent := nodeParent(n); nodeDefined(parent); parent = nodeParent(parent) {
-		k := nodeKind(parent)
-		if k == googlesql.ASTNodeKindAstWhereClause {
-			return nodeKind(nodeParent(parent)) != googlesql.ASTNodeKindAstFunctionCall
-		}
-
-		if k == googlesql.ASTNodeKindAstDeleteStatement ||
-			k == googlesql.ASTNodeKindAstUpdateStatement {
-			return true
-		}
-
-		if k != googlesql.ASTNodeKindAstAndExpr && k != googlesql.ASTNodeKindAstOrExpr {
-			return false
-		}
+// cachedInLogicalClause is inLogicalClause memoized per node, so a chain of
+// nested AND/OR expressions walks its ancestors once instead of once per
+// level.
+func (p *printer) cachedInLogicalClause(n googlesql.ASTNode) bool {
+	key, ok := newNodeKey(n)
+	if !ok || p.logicalClauses == nil {
+		return p.inLogicalClause(n)
 	}
 
-	return false
+	if v, found := p.logicalClauses[key]; found {
+		return v
+	}
+
+	v := p.inLogicalClause(n)
+	p.logicalClauses[key] = v
+
+	return v
+}
+
+// nodeKey identifies one node of the formatted input by kind and byte range.
+type nodeKey struct {
+	kind       googlesql.ASTNodeKind
+	start, end int
+}
+
+// newNodeKey returns n's key; ok is false when n has no usable location.
+func newNodeKey(n googlesql.ASTNode) (nodeKey, bool) {
+	start, end := nodeByteRange(n)
+	if end <= start {
+		return nodeKey{}, false
+	}
+
+	return nodeKey{kind: nodeKind(n), start: start, end: end}, true
 }
 
 func hasLowerPrecedence(parent, child googlesql.ASTNode) (eval, ok bool) {

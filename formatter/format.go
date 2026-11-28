@@ -142,12 +142,13 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 			sentinels: sentinels,
 			maxLength: opts.SoftMaxColumns,
 		},
-		input:       input,
-		erasedInput: erasedInput,
-		tracker:     tracker,
-		logger:      f.Logger,
-		errs:        errs,
-		simpleCalls: map[simpleCallKey]bool{},
+		input:          input,
+		erasedInput:    erasedInput,
+		tracker:        tracker,
+		logger:         f.Logger,
+		errs:           errs,
+		simpleCalls:    map[simpleCallKey]bool{},
+		logicalClauses: map[nodeKey]bool{},
 	}
 
 	p.accept(root, printerData{})

@@ -55,7 +55,7 @@ func (p *printer) visitAnalyticFunctionCall(n *googlesql.ASTAnalyticFunctionCall
 
 func (p *printer) visitAndExpr(n *googlesql.ASTAndExpr, d printerData) {
 	conjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
-	inClause := isInsideOfWhereClause(n) || isInsideOfOnClause(n)
+	inClause := p.cachedInLogicalClause(n)
 	alignWithClause := p.fmt.opts.AlignLogicalWithClauses && inClause
 	inMerge := isInsideOfMergeStatement(n)
 	simple := p.isSimpleAndExpr(n)
@@ -180,7 +180,7 @@ func prefixAlignedAndLines(s string, andLines []int, andTok string) string {
 func (p *printer) visitOrExpr(n *googlesql.ASTOrExpr, d printerData) {
 	disjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
 	paren := p.isParenNeeded(n)
-	inClause := !paren && (isInsideOfWhereClause(n) || isInsideOfOnClause(n))
+	inClause := !paren && p.cachedInLogicalClause(n)
 	simple := len(disjuncts) < 4 && p.areSimpleExprs(disjuncts)
 
 	p.moveBefore(n)
