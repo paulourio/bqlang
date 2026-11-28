@@ -115,8 +115,11 @@ func bqc009ReportDistinct(ctx *ASTContext, a *sqlir.FlatAST, setOp uint32, cteNa
 			Span:    nodeSpan(a, metaID),
 			Message: fmt.Sprintf("recursive CTE %q joins its base and recursive terms with UNION DISTINCT, which BigQuery rejects; WITH RECURSIVE requires UNION ALL", cteName),
 			Fixes: []FixSpec{{
-				Description:   "Replace UNION DISTINCT with UNION ALL",
-				Applicability: ApplicabilitySafe,
+				// Unsafe: BigQuery rejects UNION DISTINCT here, but UNION ALL keeps
+				// duplicate rows the author meant to drop, which can change results or
+				// stop a cycle-terminated recursion from converging.
+				Description:   "Replace UNION DISTINCT with UNION ALL (keeps duplicate rows; review recursion termination)",
+				Applicability: ApplicabilityUnsafe,
 				Edits:         []EditSpec{{Start: sp.Start, End: sp.End, NewText: formatter.FormatKeyword("ALL", ctx.PrintOpts)}},
 			}},
 		})

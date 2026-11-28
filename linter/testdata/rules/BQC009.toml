@@ -69,11 +69,13 @@ FROM r
 """
 
 [[cases]]
-description = "Safe fix rewrites UNION DISTINCT to UNION ALL and second pass is a no-op"
+description = "Unsafe fix rewrites UNION DISTINCT to UNION ALL and second pass is a no-op"
 kind = "idempotence"
+fix_mode = "unsafe"
 input = """
 WITH RECURSIVE r AS (SELECT 1 AS n UNION DISTINCT SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r;
 """
 expected_fixed = """
 WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r;
 """
+
