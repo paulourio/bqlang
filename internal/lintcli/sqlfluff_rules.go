@@ -166,6 +166,18 @@ var sqlfluffRuleOptions = map[string]map[string]sqlfluffOption{
 	"ST09": {"preferred_first_table_in_join_clause": {kind: optString, allowed: []string{"earlier", "later"}}},
 }
 
+// sqlfluffDivergentDefaults lists options whose bqlint default differs from
+// SQLFluff's, keyed by bqlint code, with the SQLFluff default as value. A
+// migrated config pins these explicitly when the .sqlfluff leaves them unset,
+// so the translated rule keeps SQLFluff behavior.
+var sqlfluffDivergentDefaults = map[string]map[string]string{
+	// bqlint CV01 defaults to "c_style"; SQLFluff accepts either style as
+	// long as a file is consistent.
+	"CV01": {"preferred_not_equal_style": "consistent"},
+	// bqlint ST05 defaults to "both"; SQLFluff only flags JOIN subqueries.
+	"ST05": {"forbid_subquery_in": "join"},
+}
+
 // sqlfluffSharedRuleOptions maps keys of the shared [sqlfluff:rules] section
 // onto the bqlint rule that consumes them.
 var sqlfluffSharedRuleOptions = map[string]string{

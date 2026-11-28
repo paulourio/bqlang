@@ -306,6 +306,8 @@ func translateSQLFluff(cfg sqlfluffConfig) lintMigration {
 		t.enableConfiguredOptIns()
 	}
 
+	t.pinDivergentDefaults()
+
 	if len(t.delegated) > 0 {
 		t.note("Layout, capitalisation, and quoting rules are enforced by bqfmt, not bqlint: " +
 			strings.Join(slices.Sorted(maps.Keys(t.delegated)), ", ") + ".")
@@ -442,6 +444,48 @@ func (t *sqlfluffTranslator) enableConfiguredOptIns() {
 		t.note("SQLFluff runs all rules by default; these bqlint parity rules are opt-in and stay off: " +
 			strings.Join(others, ", ") + ".")
 	}
+}
+
+// pinDivergentDefaults writes SQLFluff's default for options whose bqlint
+// default differs (sqlfluffDivergentDefaults) when the config leaves them
+// unset. Rules removed by exclude_rules, or omitted from an explicit rules
+// list, are skipped: neither tool runs them.
+func (t *sqlfluffTranslator) pinDivergentDefaults() {
+	var pinned []string
+	for _, code := range slices.Sorted(maps.Keys(sqlfluffDivergentDefaults)) {
+		if classifySQLFluffCode(code) != dispIncluded || t.disabled[code] || (t.explicit && !t.enabled(code)) {
+			continue
+		}
+
+		defaults := sqlfluffDivergentDefaults[code]
+		for _, key := range slices.Sorted(maps.Keys(defaults)) {
+			if _, set := t.m.RuleOptions[code][key]; set {
+				continue
+			}
+
+			if t.m.RuleOptions[code] == nil {
+				t.m.RuleOptions[code] = make(map[string]any)
+			}
+
+			t.m.RuleOptions[code][key] = defaults[key]
+			pinned = append(pinned, fmt.Sprintf("%s %s = %q", code, key, defaults[key]))
+		}
+	}
+
+	if len(pinned) > 0 {
+		t.note("Pinned to SQLFluff defaults because bqlint defaults differ: " + strings.Join(pinned, ", ") + ".")
+	}
+}
+
+// enabled reports whether the migrated selection turns code on.
+func (t *sqlfluffTranslator) enabled(code string) bool {
+	if slices.Contains(t.m.ExtendSelect, code) {
+		return true
+	}
+
+	meta, _ := linter.LookupRule(code)
+
+	return meta.DefaultEnabled && !slices.Contains(t.m.Ignore, code)
 }
 
 // applyExplicitSelection reproduces "only these SQLFluff rules" on top of
