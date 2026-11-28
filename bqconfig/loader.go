@@ -169,6 +169,10 @@ func defaultUserConfigPath() string {
 	return filepath.Join(dir, "bqlang", FileName)
 }
 
+// UserConfigPath is the user file the loader consults ("" when disabled).
+// It may not exist yet.
+func (l *Loader) UserConfigPath() string { return l.userPath }
+
 // Invalidate drops every cached entry. Callers rarely need it: entries are
 // revalidated against the file system on every lookup.
 func (l *Loader) Invalidate() error {

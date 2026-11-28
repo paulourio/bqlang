@@ -672,3 +672,15 @@ func TestSamePath(t *testing.T) {
 	assert.False(t, within("/a/bc", "/a/b"))
 	assert.Equal(t, caseFoldPaths, within("/users/x/lib", "/Users/x"))
 }
+
+func TestUserConfigPath(t *testing.T) {
+	t.Parallel()
+
+	l, err := NewLoader("", WithUserConfig("/x/bqlang.toml"))
+	require.NoError(t, err)
+	assert.Equal(t, "/x/bqlang.toml", l.UserConfigPath())
+
+	off, err := NewLoader("", WithUserConfig(""))
+	require.NoError(t, err)
+	assert.Empty(t, off.UserConfigPath())
+}
