@@ -7,6 +7,11 @@ All notable changes to `bqlang` are documented in this file.
 ### Added
 
 - Added `(*catalog.Store).Stats`, returning cumulative `GetTable` calls and disk cache table queries as a `catalog.StoreStats`.
+- Implemented the remaining 72 lint rules, completing all 108 registry rules: SQLFluff parity (`AL`, `AM`, `BQ01`, `CV`, `RF`, `ST`), GoogleSQL idioms (`BQI001`–`BQI011`), deep BigQuery performance, correctness, ML, and graph checks (`BQP008`–`BQP020`, `BQC005`–`BQC014`, `BQM003`–`BQM005`, `BQG002`, `BQG004`), the opt-in `BQL003` format-drift bridge, and the opt-in naming pack (`BQN001`–`BQN004`). The reference is generated from the registry into `docs/rules/`, with a `[lint]` JSON Schema at `docs/schemas/bqlang-lint.schema.json`.
+- Linted `{% elif %}` and `{% else %}` bodies with AST and statement rules (report-only, no fixes).
+- Added LSP code actions: per-diagnostic quick fixes, "Disable CODE for this line", `source.fixAll.bqpls` with `codeAction/resolve`, `ALL`/`DISTINCT` quick fixes for bare set operators, and `workspace/executeCommand` for `bqpls.applyFixAll` and `bqpls.explainRule`. Diagnostics carry `tags`, `codeDescription`, and versioned `data` when the client supports them (`lsp/PROTOCOL.md` §5).
+- Added fix-all commands and fix-on-save to the bundled VS Code (`bqpls.lint.fixOnSave`) and Neovim (`:BqplsFixAll`, `fix_on_save`) clients.
+- Added `bqlint --add-noqa` to baseline existing repositories, `bqlint migrate-sqlfluff` to translate `.sqlfluff` and `pyproject.toml` settings into a `[lint]` block, and `.pre-commit-hooks.yaml` with `bqfmt` and `bqlint` hooks.
 
 ### Changed
 
@@ -14,10 +19,25 @@ All notable changes to `bqlang` are documented in this file.
 - Read the disk cache without a cancellable context, so lookups no longer start per-query goroutines in `database/sql` and the SQLite driver.
 - Kept a statement cache entry for every live statement instead of at most 256, so one edit in a large document parses and analyzes only the edited statement. Retained memory now grows with the statement count.
 - Coalesced queued `textDocument/didChange` notifications for the same document: superseded versions update the text without publishing diagnostics or cost.
+- Checked Jinja `{% elif %}`/`{% else %}` branches in batched projections instead of one full-document parse per branch, so a template with n branches costs linear rather than quadratic work. A 200-branch dbt model now allocates 12,737 times per lint instead of 297,981.
+- Capped `DebugString` depth at 64 and spliced deeper subtrees in chunks, so flat-IR extraction memory is linear in the node count. Linting 3,000 nested subqueries peaks at 59 MiB instead of 3,751 MiB.
+- Emitted RFC 3986 `artifactLocation.uri` values with `uriBaseId: "%SRCROOT%"` in SARIF reports; `run.originalUriBaseIds` now records the absolute working directory.
+- Keyed GitLab code-quality fingerprints on path, rule code, source-line text, and occurrence index, so unrelated edits above a finding no longer change it. Existing fingerprints change once.
+- Advertised `codeActionProvider: true` instead of `CodeActionOptions` to clients without `codeActionLiteralSupport`.
 
 ### Fixed
 
 - Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.
+- Kept `lint_cache.db` within `cache_max_mb`: incremental auto-vacuum now takes effect, size excludes free pages, and eviction stops at 85% of the cap instead of emptying the cache on every flush.
+- Stopped the lint cache from serving stale results: stat keys include ctime, inode, and device, entries observed within 2 seconds of a file change are re-validated by content hash, and the cache key includes a build fingerprint so rebuilt binaries with the same version string miss.
+- Kept a leading UTF-8 byte order mark out of the GoogleSQL parser in `bqfmt` and `bqlint`, which previously reported the whole file as a syntax error.
+- Stopped `BQL001` from reporting or removing suppressions for rules that are disabled or cannot run in the current mode (for example `noqa: BQP001` without `--resolve`).
+- Downgraded or withheld autofixes that changed query meaning: `AL05` alias removal that rebinds correlated or same-named references, `BQI009` `EXTEND` on value tables reached through CTEs, `BQI004` `GROUP BY ALL` over script variables or Jinja expressions, `BQC009` `UNION ALL`, and `BQI010` timestamp literals the analyzer rejects.
+- Made `BQL003` a single all-or-nothing fix that preserves comments, after per-hunk fixes duplicated moved comments.
+- Ran LSP quick fixes through the same comment, Jinja, and token-glue checks as batch fixing, and refused any edit containing a Jinja placeholder.
+- Kept `REMOTE` on `CREATE FUNCTION ... REMOTE` and `CREATE MODEL ... REMOTE` when no connection is given.
+- Removed default-rule false positives: `RF02` on `CAST` target types, `BQP006` on query parameters such as `@run_date`, `ST11` on joins referenced only in `ORDER BY`, `BQC004` on rollbacks guarded by `IF @@in_transaction`, and `BQG003` on intermediate `RETURN ... NEXT`.
+- Stopped batched Jinja branch checking from reporting syntax errors in valid branches once its split budget is exhausted.
 
 ## [1.2.0] - 2026-11-26
 
