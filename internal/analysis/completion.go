@@ -55,6 +55,7 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 	}
 
 	isIncomplete := len(items) == 0 && hasPendingCompletionTables(branchSnap, stmtSQL)
+	items = applyCompletionCase(items, branchSnap.PrintOptions, cursorInBacktick(snap.Tokens, origOff))
 
 	return finalizeCompletions(items, isIncomplete), nil
 }

@@ -15,6 +15,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- Cased `bqpls` completion items like `bqfmt` output: keywords, built-in functions, columns and variables follow the document's style options, names typed inside backticks keep their spelling, and table and dataset names keep their catalog case.
 - Remembered disk cache misses in memory for 5 seconds. Local writes, successful fetches, `PutTable`, and `ClearNegativeCache` forget them at once; rows written by another process become visible within that delay.
 - Read the disk cache without a cancellable context, so lookups no longer start per-query goroutines in `database/sql` and the SQLite driver.
 - Kept a statement cache entry for every live statement instead of at most 256, so one edit in a large document parses and analyzes only the edited statement. Retained memory now grows with the statement count.

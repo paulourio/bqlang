@@ -220,6 +220,11 @@ type CompletionItem struct {
 	SortText      string                      `json:"sortText,omitempty"`
 	FilterText    string                      `json:"filterText,omitempty"`
 	InsertText    string                      `json:"insertText,omitempty"`
+
+	// qualifier is the namespace of a function item whose label is only the
+	// part after it (PREDICT after "ML."), so the label can be cased as the
+	// qualified name bqfmt sees.
+	qualifier string
 }
 
 // CompletionList holds completion results returned by Complete.

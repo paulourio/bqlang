@@ -190,7 +190,9 @@ func completeFunctionNamespace(ns string) []CompletionItem {
 	for _, doc := range funcdocs.ByNamespace(upperNS) {
 		suffix := strings.TrimPrefix(doc.Name, prefix)
 		seen[suffix] = struct{}{}
-		items = append(items, funcDocCompletionItem(suffix, doc, "0_"))
+		item := funcDocCompletionItem(suffix, doc, "0_")
+		item.qualifier = upperNS
+		items = append(items, item)
 	}
 
 	for _, fn := range formatter.BigQueryBuiltinFunctions() {
@@ -201,10 +203,11 @@ func completeFunctionNamespace(ns string) []CompletionItem {
 			}
 
 			items = append(items, CompletionItem{
-				Label:    suffix,
-				Kind:     CompletionKindFunction,
-				Detail:   fn,
-				SortText: "0_" + suffix,
+				Label:     suffix,
+				Kind:      CompletionKindFunction,
+				Detail:    fn,
+				SortText:  "0_" + suffix,
+				qualifier: upperNS,
 			})
 		}
 	}

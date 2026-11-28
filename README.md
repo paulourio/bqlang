@@ -115,6 +115,8 @@ Legacy `.bqfmt.toml` files are still read, with a deprecation warning. `bqfmt co
 
 The `bqpls` binary serves LSP 3.17 diagnostics, semantic tokens (`partitioned`, `clustered`, and `pseudo` column modifiers), Markdown hover cards, estimated query cost CodeLenses and status notifications, pipe-aware (`|>`) and Jinja2/dbt autocomplete, go-to-definition, document symbols, and formatting over stdio JSON-RPC 2.0. It also embeds zero-dependency editor bundles for VS Code, Kiro, and Neovim without requiring Node.js, `npm`, `vsce`, or Tree-sitter compilation.
 
+Completion inserts names the way `bqfmt` prints them under the document's style options: keywords take `keyword_style`, built-in functions `builtin_function_name_style`, and columns and variables `identifier_style`. Inside a backtick-quoted name, completion keeps the catalog's spelling, because `bqfmt` prints quoted names verbatim. Table and dataset names always keep their catalog case: BigQuery treats them as case-sensitive, so `Sales.DailyOrders` and `sales.dailyorders` are different tables.
+
 ```bash
 # Analyze and lint SQL files or directories for syntax, semantic, partition, and clustering issues
 bqpls check queries/
