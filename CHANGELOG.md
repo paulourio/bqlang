@@ -31,6 +31,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- Returned the cancellation error from a lint check cancelled mid-file instead of the findings gathered so far, which `bqlint` cached as the file's complete result after a Ctrl-C.
 - Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.
 - Kept `lint_cache.db` within `cache_max_mb`: incremental auto-vacuum now takes effect, size excludes free pages, and eviction stops at 85% of the cap instead of emptying the cache on every flush.
 - Stopped the lint cache from serving stale results: stat keys include ctime, inode, and device, entries observed within 2 seconds of a file change are re-validated by content hash, and the cache key includes a build fingerprint so rebuilt binaries with the same version string miss.
