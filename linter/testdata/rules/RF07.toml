@@ -1,0 +1,90 @@
+rule = "RF07"
+
+[[cases]]
+description = "OVER (PARTITION BY alias) referencing a sibling computed alias triggers RF07"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT LOWER(country) AS country_key,
+       COUNT(*) OVER (PARTITION BY country_key) AS n
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved alias that shadows a different input column inside OVER triggers RF07"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT CAST(user_id AS STRING) AS country,
+       ROW_NUMBER() OVER (PARTITION BY country ORDER BY user_id) AS rn
+  FROM users;
+"""
+
+[[cases]]
+description = "Named WINDOW clause referencing a SELECT alias triggers RF07"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT LOWER(country) AS country_key,
+       ROW_NUMBER() OVER w AS rn
+  FROM users
+WINDOW w AS (PARTITION BY country_key ORDER BY user_id);
+"""
+
+[[cases]]
+description = "Pass-through and transform-in-place aliases, qualified refs, own alias, QUALIFY, and subquery scopes are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT u.country AS country,
+       UPPER(u.country) AS u_country,
+       COUNT(*) OVER (PARTITION BY country, u.country) AS n
+  FROM users AS u;
+
+SELECT UPPER(country) AS country,
+       COUNT(*) OVER (PARTITION BY country) AS n
+  FROM users;
+
+SELECT SUM(user_id) OVER (PARTITION BY country) AS country
+  FROM users;
+
+SELECT LOWER(country) AS c,
+       user_id
+  FROM users
+QUALIFY ROW_NUMBER() OVER (PARTITION BY c ORDER BY user_id) = 1;
+
+SELECT p.address.city AS city,
+       COUNT(*) OVER (PARTITION BY p.address.city) AS n
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Jinja template OVER referencing a SELECT alias triggers RF07"
+kind = "jinja"
+filename = "window_alias.sql.j2"
+expect_count = 1
+input = """
+SELECT LOWER(country) AS country_key,
+       COUNT(*) OVER (PARTITION BY country_key) AS n
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe SELECT window referencing a sibling alias triggers RF07"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT LOWER(country) AS country_key, COUNT(*) OVER (PARTITION BY country_key) AS n;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source unchanged"
+kind = "idempotence"
+input = """
+SELECT LOWER(country) AS country_key,
+       COUNT(*) OVER (PARTITION BY country_key) AS n
+  FROM users;
+"""

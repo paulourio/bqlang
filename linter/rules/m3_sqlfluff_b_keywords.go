@@ -62,6 +62,13 @@ var m3bNiladicFunctions = m3bWordSet(
 	"CURRENT_USER", "SESSION_USER",
 )
 
+// m3bPseudoColumns lists BigQuery pseudo-columns whose quoting is kept as
+// written.
+var m3bPseudoColumns = m3bWordSet(
+	"_PARTITIONTIME", "_PARTITIONDATE", "_TABLE_SUFFIX", "_FILE_NAME",
+	"_CHANGE_TYPE", "_CHANGE_TIMESTAMP", "_CHANGE_SEQUENCE_NUMBER",
+)
+
 func m3bWordSet(words ...string) map[string]struct{} {
 	out := make(map[string]struct{}, len(words))
 	for _, w := range words {

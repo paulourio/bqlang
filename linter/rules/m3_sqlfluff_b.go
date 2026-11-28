@@ -13,6 +13,26 @@ import (
 func m3SQLFluffBRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
+			Code:           "RF03",
+			RequiredTokens: 0,
+			CheckStmt:      checkRF03,
+		},
+		{
+			Code:           "RF04",
+			RequiredTokens: 0,
+			CheckStmt:      checkRF04,
+		},
+		{
+			Code:           "RF06",
+			RequiredTokens: syntax.MaskHasBacktick,
+			CheckStmt:      checkRF06,
+		},
+		{
+			Code:           "RF07",
+			RequiredTokens: syntax.MaskHasOver,
+			CheckStmt:      checkRF07,
+		},
+		{
 			Code:           "ST02",
 			RequiredTokens: syntax.MaskHasCase,
 			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstCaseNoValueExpression},
