@@ -211,6 +211,9 @@ type Linter struct {
 	clientLSPDefined  bqconfig.LSPDefinedFields
 	stmtCache         *StmtArenaCache
 	cliOnlyRules      bool
+	ruleTables        ruleTableCache
+	builtinOnce       sync.Once
+	builtinCfg        *bqconfig.LoadedConfig
 
 	parserOnce   sync.Once
 	parserOpts   *googlesql.ParserOptions
@@ -354,35 +357,11 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 	resolveMode := l.effectiveResolveMode(opts, cfg, prec)
 	shouldResolve := (resolveMode == bqconfig.ResolveModeTrue || resolveMode == bqconfig.ResolveModeAuto) && store != nil
 
-	var (
-		enabled   RuleSet
-		modeGated RuleSet
-		fixable   RuleSet
-		sevs      [MaxRules]bqconfig.Severity
-	)
-
-	for i := range l.registry.rules {
-		m := &l.registry.rules[i]
-		if !m.Implemented {
-			continue
-		}
-
-		res := bqconfig.ResolveRule(l.registry.specs[i], prec)
-		sevs[m.ID] = res.Severity
-		switch {
-		case !res.Enabled:
-		case !l.cliOnlyRules && cliOnlyRuleCodes[m.Code]:
-			modeGated = modeGated.With(m.ID)
-		default:
-			enabled = enabled.With(m.ID)
-			if m.ResolutionMode == ResolutionRequired && !shouldResolve {
-				modeGated = modeGated.With(m.ID)
-			}
-		}
-
-		if res.Fixable {
-			fixable = fixable.With(m.ID)
-		}
+	key := newRuleTableKey(cfg, prec, shouldResolve)
+	table, ok := l.ruleTables.get(key)
+	if !ok {
+		table = l.resolveRuleTable(prec, shouldResolve)
+		l.ruleTables.put(key, table)
 	}
 
 	mergedLint := cfg.Lint
@@ -394,13 +373,44 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 		loaded:       cfg,
 		lint:         mergedLint,
 		precInput:    prec,
-		enabledRules: enabled,
-		modeGated:    modeGated,
-		fixableRules: fixable,
-		severities:   sevs,
+		enabledRules: table.enabled,
+		modeGated:    table.modeGated,
+		fixableRules: table.fixable,
+		severities:   table.sevs,
 		resolve:      shouldResolve,
 		store:        store,
 	}, nil
+}
+
+// resolveRuleTable resolves every implemented registry rule against prec.
+func (l *Linter) resolveRuleTable(prec bqconfig.PrecedenceInput, shouldResolve bool) *ruleTable {
+	t := &ruleTable{}
+
+	for i := range l.registry.rules {
+		m := &l.registry.rules[i]
+		if !m.Implemented {
+			continue
+		}
+
+		res := bqconfig.ResolveRule(l.registry.specs[i], prec)
+		t.sevs[m.ID] = res.Severity
+		switch {
+		case !res.Enabled:
+		case !l.cliOnlyRules && cliOnlyRuleCodes[m.Code]:
+			t.modeGated = t.modeGated.With(m.ID)
+		default:
+			t.enabled = t.enabled.With(m.ID)
+			if m.ResolutionMode == ResolutionRequired && !shouldResolve {
+				t.modeGated = t.modeGated.With(m.ID)
+			}
+		}
+
+		if res.Fixable {
+			t.fixable = t.fixable.With(m.ID)
+		}
+	}
+
+	return t
 }
 
 func (l *Linter) pickLoadedConfig(opts CheckOptions) (*bqconfig.LoadedConfig, error) {
@@ -423,11 +433,11 @@ func (l *Linter) pickLoadedConfig(opts CheckOptions) (*bqconfig.LoadedConfig, er
 		return l.defaultCfg, nil
 	}
 
-	return &bqconfig.LoadedConfig{
-		PrintOptions: formatter.DefaultPrintOptions(),
-		LSP:          bqconfig.DefaultLSPOptions(),
-		Lint:         bqconfig.DefaultLintOptions(),
-	}, nil
+	// One shared built-in configuration, so its rule table is resolved once.
+	// Nothing modifies a picked configuration.
+	l.builtinOnce.Do(func() { l.builtinCfg = bqconfig.DefaultLoadedConfig() })
+
+	return l.builtinCfg, nil
 }
 
 func (l *Linter) applyOverridesAndClient(prec *bqconfig.PrecedenceInput, opts CheckOptions) {
