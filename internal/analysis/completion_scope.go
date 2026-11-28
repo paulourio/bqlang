@@ -167,10 +167,8 @@ func completeQualifiedPath(
 	cursorID *googlesql.ASTIdentifier,
 	segs []string,
 ) []CompletionItem {
-	if len(segs) == 1 {
-		if fnItems := completeFunctionNamespace(segs[0]); len(fnItems) > 0 {
-			return fnItems
-		}
+	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
+		return fnItems
 	}
 
 	if items := resolveAliasOrSubqueryCompletion(snap, astStmt, cursorID, segs); len(items) > 0 {
@@ -178,6 +176,82 @@ func completeQualifiedPath(
 	}
 
 	return resolveStructColumnFallback(snap, astStmt, cursorID, segs)
+}
+
+// completeFunctionPath lists the functions that can follow a qualifier: a
+// namespace such as ML or NET, SAFE, or SAFE.<namespace>.
+func completeFunctionPath(segs []string) []CompletionItem {
+	switch {
+	case len(segs) == 1 && strings.EqualFold(segs[0], "SAFE"):
+		return completeSafeFunctions("")
+	case len(segs) == 1:
+		return completeFunctionNamespace(segs[0])
+	case len(segs) == 2 && strings.EqualFold(segs[0], "SAFE"):
+		return completeSafeFunctions(segs[1])
+	default:
+		return nil
+	}
+}
+
+// safePrefixCategories are the documented function categories whose members
+// are scalar functions. BigQuery accepts the SAFE. prefix only on scalar
+// functions, never on aggregate, window or table functions.
+var safePrefixCategories = map[string]bool{
+	"array functions": true, "bit functions": true, "compression functions": true,
+	"conversion functions": true, "date functions": true, "datetime functions": true,
+	"geography functions": true, "hash functions": true, "interval functions": true,
+	"json functions": true, "mathematical functions": true, "net functions": true,
+	"range functions": true, "string functions": true, "text analysis functions": true,
+	"time functions": true, "timestamp functions": true,
+}
+
+// acceptsSafePrefix reports whether doc is a scalar function that the SAFE.
+// prefix applies to, judged by its documented category. The scalar
+// categories also hold a few aggregates, window functions and table
+// functions, which are excluded by name; of the time series functions only
+// the *_BUCKET ones are scalar.
+func acceptsSafePrefix(doc *funcdocs.FuncDoc) bool {
+	name := doc.Name
+	if strings.HasSuffix(name, "_BUCKET") {
+		return true
+	}
+
+	if !safePrefixCategories[strings.ToLower(doc.Category)] {
+		return false
+	}
+
+	switch name {
+	case "ST_EXTENT", "ST_CLUSTERDBSCAN", "RANGE_SESSIONIZE":
+		return false
+	default:
+		return !strings.HasSuffix(name, "_AGG")
+	}
+}
+
+// completeSafeFunctions lists the functions that accept the SAFE. prefix:
+// all of them after "SAFE.", or the members of ns after "SAFE.<ns>.". Each
+// item is cased as the full SAFE.-qualified name.
+func completeSafeFunctions(ns string) []CompletionItem {
+	upperNS := strings.ToUpper(ns)
+	nsPrefix := ""
+	qualifier := "SAFE"
+	if upperNS != "" {
+		nsPrefix = upperNS + "."
+		qualifier = "SAFE." + upperNS
+	}
+
+	var items []CompletionItem
+	for _, doc := range funcdocs.All() {
+		if !acceptsSafePrefix(doc) || !strings.HasPrefix(doc.Name, nsPrefix) {
+			continue
+		}
+
+		item := funcDocCompletionItem(doc.Name[len(nsPrefix):], doc, "0_")
+		item.qualifier = qualifier
+		items = append(items, item)
+	}
+
+	return items
 }
 
 func completeFunctionNamespace(ns string) []CompletionItem {
@@ -1035,10 +1109,8 @@ func completeQualifiedFromTokens(snap *DocumentSnapshot, stmtSQL, prefix string)
 	}
 
 	reverseStrings(segs)
-	if len(segs) == 1 {
-		if fnItems := completeFunctionNamespace(segs[0]); len(fnItems) > 0 {
-			return fnItems, true
-		}
+	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
+		return fnItems, true
 	}
 
 	alias := segs[0]

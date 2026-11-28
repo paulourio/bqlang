@@ -109,6 +109,29 @@ func TestCompletionFollowsConfiguredCase(t *testing.T) {
 		assert.NotContains(t, got[analysis.CompletionKindFunction], "PREDICT")
 	})
 
+	t.Run("SAFE. offers scalar functions only", func(t *testing.T) {
+		t.Parallel()
+
+		got := completeByKind(t, eng, lowerCfg, "SELECT SAFE."+from, "SAFE.")[analysis.CompletionKindFunction]
+		for _, want := range []string{"abs", "parse_date", "date_bucket", "net.host", "st_distance"} {
+			assert.Contains(t, got, want)
+		}
+
+		for _, notScalar := range []string{"count", "sum", "row_number", "st_union_agg", "st_extent", "appends", "range_sessionize", "ai.generate"} {
+			assert.NotContains(t, got, notScalar)
+		}
+	})
+
+	t.Run("SAFE.<namespace>. offers that namespace cased as the full name", func(t *testing.T) {
+		t.Parallel()
+
+		got := completeByKind(t, eng, lowerCfg, "SELECT SAFE.NET."+from, "SAFE.NET.")[analysis.CompletionKindFunction]
+		assert.Contains(t, got, "host")
+		assert.Contains(t, got, "format_ip")
+		assert.NotContains(t, got, "HOST")
+		assert.NotContains(t, got, "abs")
+	})
+
 	t.Run("default styles leave labels unchanged", func(t *testing.T) {
 		t.Parallel()
 
