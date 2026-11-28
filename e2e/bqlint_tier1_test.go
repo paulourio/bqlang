@@ -2272,10 +2272,14 @@ func TestTier1_FA15_OfflineResolve(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier1SetupResolveSchemas(t, ws)
+		// Lines 1-2 filter on tenant_id, the leading cluster key of both
+		// events and orders, so BQP003 cannot fire on them; line 4 prunes
+		// orders by partition only and is the BQP003 trigger.
 		sql := strings.Join([]string{
 			"SELECT tenant_id FROM events WHERE tenant_id = 't1';",
 			"SELECT order_id FROM orders WHERE tenant_id = 't1';",
 			"SELECT * FROM ext_raw;",
+			"SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01';",
 		}, "\n") + "\n"
 		writeFile(t, filepath.Join(ws, "q.sql"), sql)
 
