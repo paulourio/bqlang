@@ -1,0 +1,153 @@
+rule = "ST05"
+
+[[cases]]
+description = "Opt-in ST05 flags a JOIN derived-table subquery"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+input = """
+SELECT u.user_id, i.price
+  FROM users AS u
+       INNER JOIN
+       (SELECT user_id, price FROM items) AS i
+       ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "forbid_subquery_in = both also flags FROM-position subqueries"
+kind = "positive"
+resolve = true
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+
+[lint.rules.st05]
+forbid_subquery_in = "both"
+"""
+input = """
+SELECT s.user_id, i.price
+  FROM (SELECT user_id FROM users) AS s
+       INNER JOIN
+       (SELECT user_id, price FROM items) AS i
+       ON s.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Default join-only policy skips FROM subqueries, ML TVF arguments, UNNEST, and expression subqueries"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+input = """
+SELECT s.user_id
+  FROM (SELECT user_id FROM users) AS s;
+
+SELECT *
+  FROM ML.PREDICT(MODEL `proj.ds.m`, (SELECT user_id FROM users));
+
+SELECT u.user_id, t
+  FROM users AS u
+       CROSS JOIN
+       UNNEST(u.tags) AS t
+ WHERE u.user_id IN (SELECT user_id FROM items);
+"""
+
+[[cases]]
+description = "Rule is off by default"
+kind = "negative"
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       (SELECT user_id FROM items) AS i
+       ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Jinja template JOIN subquery triggers ST05"
+kind = "jinja"
+filename = "join_subquery.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u
+       INNER JOIN
+       (SELECT user_id FROM {{ ref('items') }}) AS i
+       ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Pipe JOIN subquery triggers ST05"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+input = """
+FROM users AS u
+|> JOIN (SELECT user_id FROM items) AS i ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix hoists the subquery before the consuming CTE and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+expected_fixed = """
+WITH i AS (SELECT user_id FROM items),
+     base AS (
+       SELECT u.user_id
+         FROM users AS u
+              LEFT JOIN
+              i
+              ON u.user_id = i.user_id
+     )
+SELECT *
+  FROM base;
+"""
+input = """
+WITH base AS (
+       SELECT u.user_id
+         FROM users AS u
+              LEFT JOIN
+              (SELECT user_id FROM items) AS i
+              ON u.user_id = i.user_id
+     )
+SELECT *
+  FROM base;
+"""
+
+[[cases]]
+description = "Correlated EXISTS subquery is diagnostic-only"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["ST05"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE EXISTS (
+         SELECT 1
+           FROM items AS i
+                INNER JOIN
+                (SELECT user_id FROM orders) AS o
+                ON i.user_id = o.user_id
+          WHERE i.user_id = u.user_id
+       );
+"""

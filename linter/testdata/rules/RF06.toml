@@ -1,0 +1,124 @@
+rule = "RF06"
+
+[[cases]]
+description = "Opt-in RF06 flags backticks around simple column references and aliases"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+input = """
+SELECT `user_id`, country AS `country_code`
+  FROM `proj.ds.users`;
+"""
+
+[[cases]]
+description = "Resolved STRUCT field path segments with redundant backticks trigger RF06"
+kind = "positive"
+resolve = true
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+input = """
+SELECT p.`address`.`city`
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Table paths, reserved and non-reserved keywords, niladic functions, dashes, leading digits, and pseudo-columns keep backticks"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+input = """
+SELECT `select`, `date`, `current_date`, `my-col`, `1abc`, `_PARTITIONTIME`, `a b`
+  FROM `proj`.`ds`.`users` AS `from`
+       INNER JOIN
+       `proj-x.ds.items` AS i
+       ON `from`.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "ignore_words and case_sensitive keep matching identifiers quoted"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+
+[lint.rules.rf06]
+case_sensitive = true
+ignore_words = ["country"]
+"""
+input = """
+SELECT `UserId`, `country`
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template redundant backticks trigger RF06"
+kind = "jinja"
+filename = "backticks.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+input = """
+SELECT `country`
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe stage redundant backticks trigger RF06"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+input = """
+FROM `proj.ds.users`
+|> SELECT `country`;
+"""
+
+[[cases]]
+description = "Safe fix strips redundant backticks without gluing tokens and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+"""
+expected_fixed = """
+SELECT user_id, `select`.country AS c
+  FROM `proj.ds.users` AS `select`;
+"""
+input = """
+SELECT `user_id`, `select`.`country` AS `c`
+  FROM `proj.ds.users` AS `select`;
+"""
+
+[[cases]]
+description = "preserve_table_path_backticks = false also strips simple single-segment table names"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["RF06"]
+
+[lint.rules.rf06]
+preserve_table_path_backticks = false
+"""
+expected_fixed = """
+SELECT country
+  FROM users;
+"""
+input = """
+SELECT country
+  FROM `users`;
+"""

@@ -435,7 +435,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("ST08", "distinct-parentheses", "DISTINCT parentheses", "Flags redundant parentheses immediately after SELECT DISTINCT.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil),
 		metaEntry("ST09", "join-condition-table-order", "JOIN condition table order", "Orders JOIN ON predicates to match table appearance order.", CategoryStructure, false, warn, ResolutionNone, ApplicabilitySafe, nil),
 		metaEntry("ST10", "constant-predicate", "Constant predicate", "Flags tautological predicates such as 1 = 1 or col = col.", CategoryStructure, true, warn, ResolutionNone, ApplicabilityNone, nil),
-		metaEntry("ST11", "unused-join", "Unused JOIN", "Flags outer joins whose columns are never referenced.", CategoryStructure, true, warn, ResolutionUpgradable, ApplicabilityNone, nil, TagUnnecessary),
+		metaEntry("ST11", "unused-join", "Unused JOIN", "Flags outer joins whose columns are never referenced.", CategoryStructure, true, warn, ResolutionRequired, ApplicabilityNone, nil, TagUnnecessary),
 		metaEntry("ST12", "consecutive-semicolons", "Consecutive semicolons", "Flags redundant consecutive semicolons creating empty statements.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil, TagUnnecessary),
 
 		// 62 BigQuery-native and meta rules

@@ -1,0 +1,146 @@
+rule = "ST11"
+
+[[cases]]
+description = "Resolved LEFT JOIN never referenced outside its ON clause triggers ST11"
+kind = "positive"
+resolve = true
+expect_count = 1
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+SELECT u.user_id, u.country
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Resolved unused CTE and derived-table LEFT JOINs trigger ST11, including USING joins"
+kind = "positive"
+resolve = true
+expect_count = 2
+input = """
+WITH c AS (SELECT user_id, 1 AS k FROM items)
+SELECT u.user_id
+  FROM users AS u
+       LEFT JOIN
+       c
+       ON u.user_id = c.user_id;
+
+SELECT u.country
+  FROM users AS u
+       LEFT JOIN
+       (SELECT user_id, price FROM items) AS s
+       USING (user_id);
+"""
+
+[[cases]]
+description = "Rule needs resolution: AST-only mode stays silent"
+kind = "negative"
+input = """
+SELECT u.user_id
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+"""
+
+[[cases]]
+description = "Qualified, unqualified, STRUCT, row, wildcard, correlated, and INNER join references are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT u.user_id, price
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+
+SELECT u.user_id, address.city
+  FROM users AS u
+       LEFT JOIN
+       m3b_profiles AS p
+       ON u.user_id = p.user_id;
+
+SELECT u.user_id, TO_JSON_STRING(i) AS j
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+
+SELECT *
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+
+SELECT u.user_id
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id
+ WHERE EXISTS (SELECT 1 FROM orders AS o WHERE o.user_id = i.user_id);
+
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+
+SELECT u.user_id, t
+  FROM users AS u
+       LEFT JOIN
+       UNNEST(u.tags) AS t;
+"""
+
+[[cases]]
+description = "Resolved Jinja block with an unused LEFT JOIN triggers ST11"
+kind = "jinja"
+filename = "unused_join.sql.j2"
+resolve = true
+expect_count = 1
+input = """
+{% if true %}
+SELECT u.user_id
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+{% endif %}
+"""
+
+[[cases]]
+description = "Resolved pipe LEFT JOIN dropped by a later SELECT stage triggers ST11"
+kind = "pipe"
+resolve = true
+expect_count = 1
+input = """
+FROM users AS a
+|> LEFT JOIN items AS b ON a.user_id = b.user_id
+|> SELECT a.country;
+"""
+
+[[cases]]
+description = "Resolved pipe JOIN referenced by a later stage is exempt"
+kind = "pipe"
+resolve = true
+expect_count = 0
+input = """
+FROM users AS a
+|> LEFT JOIN items AS b ON a.user_id = b.user_id
+|> WHERE b.price > 10
+|> SELECT a.country;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source unchanged"
+kind = "idempotence"
+resolve = true
+input = """
+SELECT u.user_id
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+"""

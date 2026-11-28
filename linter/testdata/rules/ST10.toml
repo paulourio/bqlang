@@ -1,0 +1,84 @@
+rule = "ST10"
+
+[[cases]]
+description = "Column compared with itself in a JOIN condition triggers ST10"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Resolved literal-vs-literal comparisons trigger ST10"
+kind = "positive"
+resolve = true
+expect_count = 2
+input = """
+SELECT user_id
+  FROM users
+ WHERE 'a' = 'b'
+    OR 2 > 3;
+"""
+
+[[cases]]
+description = "Mandatory DML WHERE TRUE, MERGE ON FALSE, 1 = 1 scaffolding, NaN checks, and STRUCT fields are exempt"
+kind = "negative"
+resolve = true
+input = """
+DELETE FROM ds.users WHERE TRUE;
+
+UPDATE ds.users SET country = 'x' WHERE 1 = 1;
+
+MERGE ds.users AS t
+USING ds.items AS s
+ON FALSE
+WHEN NOT MATCHED THEN
+  INSERT (user_id) VALUES (s.user_id);
+
+SELECT p.profile_id
+  FROM m3b_profiles AS p
+ WHERE 1 = 1
+   AND p.address.city = p.address.zip
+   AND p.score != p.score
+   AND p.user_id = p.profile_id;
+"""
+
+[[cases]]
+description = "Jinja substitutions are not treated as identical operands, while a real self-comparison still triggers"
+kind = "jinja"
+filename = "constant_predicate.sql.j2"
+expect_count = 1
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ WHERE 1 = 1
+   AND '{{ target.name }}' = 'prod'
+   AND '{{ env }}' = '{{ env }}'
+   AND {{ col }} = {{ col }}
+   {% if flag %}
+   AND country = country
+   {% endif %};
+"""
+
+[[cases]]
+description = "Pipe WHERE self-comparison triggers ST10"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> WHERE user_id >= user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source unchanged"
+kind = "idempotence"
+input = """
+SELECT user_id
+  FROM users
+ WHERE country = country;
+"""

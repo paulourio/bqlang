@@ -1,0 +1,89 @@
+rule = "ST08"
+
+[[cases]]
+description = "Parenthesized first column after SELECT DISTINCT triggers ST08"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 0
+input = """
+SELECT DISTINCT(country), user_id
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved parenthesized DISTINCT target triggers ST08"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT DISTINCT (country)
+  FROM users;
+"""
+
+[[cases]]
+description = "Chained call (a).TRIM(), arithmetic on a parenthesized operand, and field access on a parenthesized STRUCT are exempt"
+kind = "negative"
+resolve = true
+input = """
+SELECT DISTINCT (country).TRIM() AS c
+  FROM users;
+
+SELECT DISTINCT (user_id) + 1 AS c, (country) AS d
+  FROM users;
+
+SELECT DISTINCT (address).city
+  FROM m3b_profiles;
+"""
+
+[[cases]]
+description = "Scalar subquery and plain DISTINCT are exempt"
+kind = "negative"
+input = """
+SELECT DISTINCT (SELECT 1) AS c
+  FROM users;
+
+SELECT DISTINCT country
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template parenthesized DISTINCT target triggers ST08"
+kind = "jinja"
+filename = "distinct.sql.j2"
+expect_count = 1
+input = """
+SELECT DISTINCT(country)
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe SELECT DISTINCT with parenthesized target triggers ST08"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT DISTINCT (country);
+"""
+
+[[cases]]
+description = "Safe fix removes parentheses without gluing the alias and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT DISTINCT country AS c, user_id
+  FROM users;
+"""
+input = """
+SELECT DISTINCT((country))AS c, user_id
+  FROM users;
+"""
+
+[[cases]]
+description = "Comment inside the parentheses downgrades the fix to Unsafe"
+kind = "idempotence"
+fix_mode = "unsafe"
+input = """
+SELECT DISTINCT ( /* keep */ country)
+  FROM users;
+"""

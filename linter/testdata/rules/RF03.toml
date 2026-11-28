@@ -1,0 +1,150 @@
+rule = "RF03"
+
+[[cases]]
+description = "Opt-in RF03 flags mixed qualification in a single-table query"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+"""
+input = """
+SELECT u.user_id, country
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Resolved qualified policy flags unqualified STRUCT column access"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+
+[lint.rules.rf03]
+single_table_references = "qualified"
+"""
+input = """
+SELECT p.profile_id, address.city
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Consistent queries, SELECT aliases, correlated subqueries, UNNEST, joins, and pseudo-columns are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+"""
+input = """
+SELECT p.profile_id, p.address.city
+  FROM m3b_profiles AS p;
+
+SELECT u.user_id AS id
+  FROM users AS u
+ ORDER BY id;
+
+SELECT u.user_id,
+       (SELECT MAX(i.price) FROM items AS i WHERE i.user_id = u.user_id) AS max_price
+  FROM users AS u;
+
+SELECT u.user_id, t
+  FROM users AS u, UNNEST(u.tags) AS t;
+
+SELECT u.user_id, price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.user_id;
+
+SELECT t.event_id
+  FROM events AS t
+ WHERE _PARTITIONDATE = '2026-01-01';
+"""
+
+[[cases]]
+description = "Resolved mode drops unqualified names that are script variables rather than table columns"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+
+[lint.rules.rf03]
+single_table_references = "qualified"
+"""
+input = """
+DECLARE min_id INT64 DEFAULT 0;
+
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id > min_id;
+"""
+
+[[cases]]
+description = "Jinja template mixed qualification triggers RF03"
+kind = "jinja"
+filename = "consistent_refs.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+"""
+input = """
+SELECT user_id, u.country
+  FROM {{ ref('users') }} AS u;
+"""
+
+[[cases]]
+description = "Single-table query feeding pipe stages triggers RF03"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+"""
+input = """
+SELECT u.user_id, country
+  FROM users AS u
+|> WHERE user_id > 0;
+"""
+
+[[cases]]
+description = "Resolved unqualified policy Safe fix drops the qualifier and second pass is a no-op"
+kind = "idempotence"
+resolve = true
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+
+[lint.rules.rf03]
+single_table_references = "unqualified"
+"""
+expected_fixed = """
+SELECT user_id, country, TO_JSON_STRING(u) AS j
+  FROM users AS u;
+"""
+input = """
+SELECT u.user_id, u.country, TO_JSON_STRING(u) AS j
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "AST-only qualification fix is Unsafe because the bare name may be a script variable"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["RF03"]
+"""
+expected_fixed = """
+SELECT u.user_id, u.country
+  FROM users AS u;
+"""
+input = """
+SELECT u.user_id, country
+  FROM users AS u;
+"""

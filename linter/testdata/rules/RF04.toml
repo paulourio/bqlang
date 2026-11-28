@@ -1,0 +1,106 @@
+rule = "RF04"
+
+[[cases]]
+description = "Opt-in RF04 flags unquoted keywords used as column and table aliases"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+"""
+input = """
+SELECT country AS date
+  FROM users AS source;
+"""
+
+[[cases]]
+description = "Resolved column_aliases policy flags only column aliases"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+
+[lint.rules.rf04]
+unquoted_identifiers_policy = "column_aliases"
+"""
+input = """
+SELECT country AS value
+  FROM users AS source;
+"""
+
+[[cases]]
+description = "Quoted keywords, function names, type names, column references, and ignore_words are exempt by default"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+
+[lint.rules.rf04]
+ignore_words = ["key"]
+"""
+input = """
+SELECT country AS `date`,
+       DATE(created_dt) AS created_day,
+       CAST(user_id AS STRING) AS user_key,
+       user_id AS key
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "quoted_identifiers_policy = all flags backtick-quoted keywords too"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+
+[lint.rules.rf04]
+quoted_identifiers_policy = "all"
+unquoted_identifiers_policy = "none"
+"""
+input = """
+SELECT country AS `select`, user_id AS date
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template keyword alias triggers RF04"
+kind = "jinja"
+filename = "keyword_alias.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+"""
+input = """
+SELECT country AS timestamp
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe AS alias using a keyword triggers RF04"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+"""
+input = """
+FROM users
+|> SELECT country AS source;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source unchanged"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["RF04"]
+"""
+input = """
+SELECT country AS date
+  FROM users;
+"""

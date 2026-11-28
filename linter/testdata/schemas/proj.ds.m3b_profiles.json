@@ -1,0 +1,26 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.m3b_profiles",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "m3b_profiles"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "profile_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "user_id", "type": "INT64", "mode": "NULLABLE"},
+      {
+        "name": "address",
+        "type": "RECORD",
+        "mode": "NULLABLE",
+        "fields": [
+          {"name": "city", "type": "STRING", "mode": "NULLABLE"},
+          {"name": "zip", "type": "STRING", "mode": "NULLABLE"}
+        ]
+      },
+      {"name": "score", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}
