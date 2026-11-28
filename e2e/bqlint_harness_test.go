@@ -428,6 +428,32 @@ func (c *lspClient) waitDiagnostics317(t *testing.T, uri string, afterIdx int, t
 	}
 }
 
+// waitDiagnostics317Until returns the first publish for uri after afterIdx
+// whose diagnostics satisfy ok. A server may still deliver publishes from an
+// analysis that started before the change under test; clients keep only the
+// latest, so tests must wait for the expected state, not the next publish.
+func (c *lspClient) waitDiagnostics317Until(
+	t *testing.T,
+	uri string,
+	afterIdx int,
+	timeout time.Duration,
+	ok func([]lspDiagnostic317) bool,
+) []lspDiagnostic317 {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	idx := afterIdx
+
+	for {
+		next, diags, _ := c.waitDiagnostics317(t, uri, idx, time.Until(deadline))
+		if ok(diags) {
+			return diags
+		}
+
+		idx = next
+	}
+}
+
 func (c *lspClient) codeAction(t *testing.T, uri string, rng lspRange, diags []lspDiagnostic317, only ...string) ([]lspCodeAction, *rpcError) {
 	t.Helper()
 

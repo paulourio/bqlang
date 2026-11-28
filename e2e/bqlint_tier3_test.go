@@ -864,10 +864,22 @@ func TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig(t *testing.T)
 			},
 		},
 	})
-	_, diagsOff, _ := client.waitDiagnostics317(t, uri, curOff, 10*time.Second)
-	for _, d := range diagsOff {
-		assert.NotEqual(t, "BQP001", d.Code)
+	hasBQP001 := func(diags []lspDiagnostic317, severity int) bool {
+		for _, d := range diags {
+			if d.Code == "BQP001" && (severity == 0 || d.Severity == severity) {
+				return true
+			}
+		}
+
+		return false
 	}
+
+	// Each toggle must eventually be reflected; a publish from the previous
+	// state may still arrive after the notification.
+	diagsOff := client.waitDiagnostics317Until(t, uri, curOff, 10*time.Second, func(d []lspDiagnostic317) bool {
+		return !hasBQP001(d, 0)
+	})
+	assert.False(t, hasBQP001(diagsOff, 0))
 
 	curErr := client.diagCursor()
 	client.notify(t, "workspace/didChangeConfiguration", map[string]any{
@@ -877,14 +889,10 @@ func TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig(t *testing.T)
 			},
 		},
 	})
-	_, diagsErr, _ := client.waitDiagnostics317(t, uri, curErr, 10*time.Second)
-	var foundBQP1Err bool
-	for _, d := range diagsErr {
-		if d.Code == "BQP001" && d.Severity == 1 {
-			foundBQP1Err = true
-		}
-	}
-	assert.True(t, foundBQP1Err)
+	diagsErr := client.waitDiagnostics317Until(t, uri, curErr, 10*time.Second, func(d []lspDiagnostic317) bool {
+		return hasBQP001(d, 1)
+	})
+	assert.True(t, hasBQP001(diagsErr, 1))
 }
 
 // T3-19: Procedural script (BEGIN...CREATE TEMP TABLE...EXCEPTION...ROLLBACK) + --resolve=true + --fix --unsafe-fixes.
