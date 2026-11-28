@@ -1,0 +1,72 @@
+rule = "BQI011"
+
+[[cases]]
+description = "#legacySQL pragma triggers a single BQI011 error even though the statement fails to parse"
+kind = "positive"
+expect_count = 1
+expect_severity = "error"
+expect_line = 0
+expect_syntax_ok = false
+input = """
+#legacySQL
+SELECT user_id FROM [my-proj:analytics.users];
+"""
+
+[[cases]]
+description = "Bracketed project:dataset.table, FROM [dataset.table], and TABLE_DATE_RANGE trigger BQI011 without a pragma"
+kind = "positive"
+expect_count = 3
+expect_syntax_ok = false
+input = """
+SELECT 1 FROM [my-proj:analytics.users];
+SELECT 1 FROM [analytics.users];
+SELECT 1 FROM TABLE_DATE_RANGE([analytics.events_], TIMESTAMP('2026-01-01'), TIMESTAMP('2026-01-31'));
+"""
+
+[[cases]]
+description = "Comment-only legacy pragma still triggers BQI011"
+kind = "positive"
+expect_count = 1
+expect_syntax_ok = false
+input = """
+#legacySQL
+"""
+
+[[cases]]
+description = "#standardSQL, backticked paths, array subscripts, array literals, strings, and comments are exempt"
+kind = "negative"
+input = """
+#standardSQL
+SELECT tags[OFFSET(0)] AS t0, [1, 2][SAFE_OFFSET(1)] AS second, '[p:d.t]' AS s
+  FROM `my-proj.analytics.users`; -- [p:d.t] TABLE_DATE_RANGE(x)
+"""
+
+[[cases]]
+description = "Jinja template with a legacy bracketed reference triggers BQI011"
+kind = "jinja"
+filename = "legacy.sql.j2"
+expect_count = 1
+expect_syntax_ok = false
+input = """
+{# legacy export #}
+SELECT {{ cols }} FROM [my-proj:analytics.users];
+"""
+
+[[cases]]
+description = "Pipe query over a legacy bracketed reference triggers BQI011"
+kind = "pipe"
+expect_count = 1
+expect_syntax_ok = false
+input = """
+FROM [my-proj:analytics.users]
+|> WHERE user_id > 0;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule: Fix leaves the legacy source untouched"
+kind = "idempotence"
+expect_syntax_ok = false
+input = """
+#legacySQL
+SELECT user_id FROM [my-proj:analytics.users];
+"""

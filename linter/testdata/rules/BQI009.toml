@@ -1,0 +1,71 @@
+rule = "BQI009"
+
+[[cases]]
+description = "Pipe |> SELECT *, expr AS alias triggers BQI009"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+input = """
+FROM users
+|> SELECT *, UPPER(country) AS country_up;
+"""
+
+[[cases]]
+description = "Later reference to a range variable keeps BQI009 but its fix is Unsafe"
+kind = "positive"
+expect_count = 1
+input = """
+FROM users AS u
+|> SELECT *, UPPER(country) AS country_up
+|> WHERE u.user_id > 0;
+"""
+
+[[cases]]
+description = "Star modifiers, qualified stars, non-leading stars, DISTINCT, and EXTEND are exempt"
+kind = "negative"
+input = """
+FROM users |> SELECT * EXCEPT (country), 1 AS one;
+FROM users AS u |> SELECT u.*, 1 AS one;
+FROM users |> SELECT 1 AS one, *;
+FROM users |> SELECT DISTINCT *, 1 AS one;
+FROM users |> SELECT *;
+FROM users |> EXTEND UPPER(country) AS country_up;
+"""
+
+[[cases]]
+description = "Jinja template pipe SELECT *, expr triggers BQI009"
+kind = "jinja"
+filename = "extend.sql.j2"
+expect_count = 1
+input = """
+FROM {{ ref('users') }}
+|> SELECT *, {{ derived_col }} AS derived;
+"""
+
+[[cases]]
+description = "Pipe SELECT *, window expr after WHERE triggers BQI009"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> WHERE user_id > 0
+|> SELECT *, ROW_NUMBER() OVER (ORDER BY user_id) AS rn
+|> WHERE rn <= 10;
+"""
+
+[[cases]]
+description = "Safe fix rewrites to |> EXTEND; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+FROM users
+|> EXTEND UPPER(country) AS country_up,
+          user_id + 1 AS next_id
+|> WHERE next_id > 1;
+"""
+input = """
+FROM users
+|> SELECT *, UPPER(country) AS country_up,
+          user_id + 1 AS next_id
+|> WHERE next_id > 1;
+"""

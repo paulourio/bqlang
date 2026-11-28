@@ -1,0 +1,91 @@
+rule = "BQI002"
+
+[[cases]]
+description = "COUNT(CASE WHEN ...) and ungrouped SUM(CASE ... ELSE 0 END) both trigger BQI002"
+kind = "positive"
+expect_count = 2
+expect_severity = "info"
+input = """
+SELECT COUNT(CASE WHEN country = 'US' THEN 1 END)          AS us_cnt,
+       SUM(CASE WHEN country = 'CA' THEN 1 ELSE 0 END)     AS ca_cnt
+  FROM users;
+"""
+
+[[cases]]
+description = "Grouped SUM, IFNULL-wrapped SUM, IF() indicators, and windowed COUNT trigger BQI002"
+kind = "positive"
+expect_count = 4
+input = """
+SELECT country,
+       SUM(CASE WHEN user_id > 10 THEN 1 ELSE 0 END)           AS big_cnt,
+       IFNULL(SUM(IF(user_id > 20, 1, 0)), 0)                  AS bigger_cnt,
+       COUNT(IF(user_id > 30, 1, NULL))                        AS biggest_cnt,
+       COUNT(CASE WHEN user_id > 40 THEN 1 END) OVER ()        AS win_cnt
+  FROM users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "DISTINCT, non-constant THEN, multi-branch CASE, non-indicator SUM, and COUNTIF are exempt"
+kind = "negative"
+input = """
+SELECT COUNT(DISTINCT CASE WHEN country = 'US' THEN 1 END)             AS d,
+       COUNT(CASE WHEN country = 'US' THEN user_id END)                AS v,
+       COUNT(CASE WHEN country = 'US' THEN 1 WHEN country = 'CA' THEN 1 END) AS m,
+       COUNT(CASE WHEN country = 'US' THEN 1 ELSE 0 END)               AS all_rows,
+       SUM(CASE WHEN country = 'US' THEN 2 ELSE 0 END)                 AS weighted,
+       COUNTIF(country = 'US')                                         AS ok
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template COUNT(CASE WHEN {{ expr }} ...) triggers BQI002"
+kind = "jinja"
+filename = "countif.sql.j2"
+expect_count = 1
+input = """
+SELECT COUNT(CASE WHEN {{ is_active('u') }} THEN 1 END) AS active_cnt
+  FROM {{ ref('users') }} AS u;
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE with GROUP BY triggers BQI002"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> AGGREGATE SUM(CASE WHEN user_id > 0 THEN 1 ELSE 0 END) AS pos_cnt
+   GROUP BY country;
+"""
+
+[[cases]]
+description = "Safe fix rewrites COUNT(CASE ...) and grouped SUM(CASE ...) to COUNTIF; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT country,
+       COUNTIF(user_id > 0) AS pos_cnt,
+       COUNTIF((user_id > 10 OR user_id < 0)) AS edge_cnt
+  FROM users
+ GROUP BY country;
+"""
+input = """
+SELECT country,
+       COUNT(CASE WHEN user_id > 0 THEN 1 END) AS pos_cnt,
+       SUM(CASE WHEN (user_id > 10 OR user_id < 0) THEN 1 ELSE 0 END) AS edge_cnt
+  FROM users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "Ungrouped SUM(CASE ...) fix is Unsafe: applies only with unsafe fixes and converges"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT COUNTIF(country = 'CA') AS ca_cnt
+  FROM users;
+"""
+input = """
+SELECT SUM(CASE WHEN country = 'CA' THEN 1 ELSE 0 END) AS ca_cnt
+  FROM users;
+"""

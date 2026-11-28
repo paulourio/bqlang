@@ -1,0 +1,87 @@
+rule = "BQI007"
+
+[[cases]]
+description = "Two identical OVER specs trigger opt-in BQI007"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQI007"]
+"""
+input = """
+SELECT SUM(amount) OVER (PARTITION BY user_id ORDER BY signup_at) AS s1,
+       AVG(amount) OVER (PARTITION BY user_id ORDER BY signup_at) AS s2
+  FROM metrics;
+"""
+
+[[cases]]
+description = "Empty OVER (), distinct specs, named windows, and specs in different SELECTs are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQI007"]
+"""
+input = """
+SELECT COUNT(*) OVER () AS c1, SUM(amount) OVER () AS c2,
+       SUM(amount) OVER (PARTITION BY user_id) AS s1,
+       SUM(amount) OVER (PARTITION BY country) AS s2,
+       AVG(amount) OVER w AS a1, MAX(amount) OVER w AS a2
+  FROM metrics
+WINDOW w AS (ORDER BY signup_at);
+SELECT (SELECT SUM(amount) OVER (PARTITION BY user_id) FROM metrics LIMIT 1) AS x,
+       SUM(amount) OVER (PARTITION BY user_id) AS y
+  FROM metrics;
+"""
+
+[[cases]]
+description = "Jinja template repeated OVER specs trigger BQI007"
+kind = "jinja"
+filename = "named_window.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI007"]
+"""
+input = """
+SELECT SUM(amount) OVER (PARTITION BY user_id) AS s1,
+       MAX(amount) OVER (PARTITION BY user_id) AS m1
+  FROM {{ ref('metrics') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND repeated OVER specs trigger BQI007"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQI007"]
+"""
+input = """
+FROM metrics
+|> EXTEND SUM(amount) OVER (PARTITION BY user_id) AS s1,
+          AVG(amount) OVER (PARTITION BY user_id) AS a1;
+"""
+
+[[cases]]
+description = "Unsafe fix names the window after QUALIFY, before ORDER BY; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["BQI007"]
+"""
+expected_fixed = """
+SELECT SUM(amount) OVER w AS s1,
+       AVG(amount) OVER w AS s2
+  FROM metrics
+QUALIFY s1 > 0 WINDOW w AS (PARTITION BY user_id ORDER BY signup_at)
+ ORDER BY s1;
+"""
+input = """
+SELECT SUM(amount) OVER (PARTITION BY user_id ORDER BY signup_at) AS s1,
+       AVG(amount) OVER (PARTITION BY user_id ORDER BY signup_at) AS s2
+  FROM metrics
+QUALIFY s1 > 0
+ ORDER BY s1;
+"""

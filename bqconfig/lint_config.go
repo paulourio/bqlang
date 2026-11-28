@@ -2348,7 +2348,7 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQI003", slug: "prefer-logical-agg"},
 		{code: "BQI004", slug: "prefer-group-by-all"},
 		{code: "BQI005", slug: "prefer-chained-calls", schema: new(schemaBQI005())},
-		{code: "BQI006", slug: "prefer-with-expression"},
+		{code: "BQI006", slug: "prefer-with-expression", schema: new(schemaBQI006())},
 		{code: "BQI007", slug: "prefer-named-window"},
 		{code: "BQI008", slug: "prefer-if-over-case"},
 		{code: "BQI009", slug: "pipe-prefer-extend"},
