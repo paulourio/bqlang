@@ -339,6 +339,10 @@ func TestBQP003ClusteringAndDualEmission(t *testing.T) {
 				continue
 			}
 
+			if b.Code != "BQP001" && b.Code != "BQP002" && b.Code != "BQP003" {
+				continue
+			}
+
 			ctx.CurrentCode = b.Code
 			b.CheckStmt(ctx)
 		}

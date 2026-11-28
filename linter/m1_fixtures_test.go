@@ -58,6 +58,28 @@ var m1RuleCodes = []string{
 	"BQL002",
 }
 
+// fixtureExemptCodes lists implemented rules covered by dedicated resolved
+// catalog suites (linter/rules/bq_perf_test.go, internal/analysis) instead of
+// testdata/rules/ fixtures.
+var fixtureExemptCodes = map[string]bool{
+	"BQP001": true,
+	"BQP002": true,
+	"BQP003": true,
+}
+
+// fixtureRuleCodes returns every implemented registry rule that must ship a
+// testdata/rules/<CODE>.toml fixture file, in registry order.
+func fixtureRuleCodes() []string {
+	var codes []string
+	for _, m := range linter.Rules() {
+		if m.Implemented && !fixtureExemptCodes[m.Code] {
+			codes = append(codes, m.Code)
+		}
+	}
+
+	return codes
+}
+
 var requiredFixtureKinds = []string{
 	"positive",
 	"negative",
@@ -96,13 +118,16 @@ func TestM1RuleFixturesCompleteness(t *testing.T) {
 	entries, err := os.ReadDir(rulesDir)
 	require.NoError(t, err)
 
-	expectedFiles := make(map[string]struct{}, len(m1RuleCodes))
 	for _, code := range m1RuleCodes {
-		expectedFiles[code+".toml"] = struct{}{}
-
 		meta, ok := linter.LookupRule(code)
 		require.True(t, ok, "rule %s must exist in registry", code)
 		assert.True(t, meta.Implemented, "rule %s must be marked Implemented", code)
+	}
+
+	codes := fixtureRuleCodes()
+	expectedFiles := make(map[string]struct{}, len(codes))
+	for _, code := range codes {
+		expectedFiles[code+".toml"] = struct{}{}
 	}
 
 	actualFiles := make(map[string]struct{})
@@ -113,9 +138,9 @@ func TestM1RuleFixturesCompleteness(t *testing.T) {
 
 		actualFiles[entry.Name()] = struct{}{}
 	}
-	assert.Equal(t, expectedFiles, actualFiles, "testdata/rules/ must contain exactly the 33 M1 rule TOML files")
+	assert.Equal(t, expectedFiles, actualFiles, "testdata/rules/ must contain exactly one TOML fixture per implemented rule")
 
-	for _, code := range m1RuleCodes {
+	for _, code := range codes {
 		path := filepath.Join(rulesDir, code+".toml")
 		td := mustDecodeRuleFixtureFile(t, path)
 		assert.Equal(t, code, td.Rule, "fixture file %s rule header mismatch", path)
@@ -174,7 +199,7 @@ func TestM1RuleFixtures(t *testing.T) {
 
 	store := newFixtureCatalogStore(t)
 
-	for _, code := range m1RuleCodes {
+	for _, code := range fixtureRuleCodes() {
 		path := filepath.Join("testdata", "rules", code+".toml")
 		td := mustDecodeRuleFixtureFile(t, path)
 		meta, ok := linter.LookupRule(code)
