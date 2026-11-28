@@ -1,0 +1,2486 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "lint": {
+      "additionalProperties": false,
+      "description": "bqlint configuration.",
+      "properties": {
+        "cache": {
+          "default": true,
+          "description": "Enable the on-disk lint cache. Machine setting; see docs/config.md.",
+          "type": "boolean"
+        },
+        "cache_dir": {
+          "description": "Directory of the on-disk lint cache. Defaults to the OS user cache directory. Machine setting.",
+          "type": "string"
+        },
+        "cache_max_mb": {
+          "default": 256,
+          "description": "Size cap of the on-disk lint cache in MiB. Machine setting.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Master switch for bqlint in this configuration scope.",
+          "type": "boolean"
+        },
+        "exclude": {
+          "description": "Glob patterns of files to skip. Replaces the inherited list.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "extend_exclude": {
+          "description": "Glob patterns of files to skip in addition to exclude.",
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "extend_ignore": {
+          "description": "Rule selectors disabled in addition to ignore.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "extend_select": {
+          "description": "Rule selectors enabled in addition to select.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "fail_on": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/severity"
+            }
+          ],
+          "default": "warning",
+          "description": "Lowest severity that makes bqlint exit non-zero."
+        },
+        "fixable": {
+          "default": [
+            "ALL"
+          ],
+          "description": "Rule selectors whose fixes may be applied.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "format_after_fix": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "false",
+                "true",
+                "auto"
+              ],
+              "type": "string"
+            }
+          ],
+          "default": "auto",
+          "description": "Reformat with bqfmt after applying fixes: true, false, or \"auto\"."
+        },
+        "ignore": {
+          "description": "Rule selectors to disable. Replaces the inherited ignore list.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "max_fix_iterations": {
+          "default": 32,
+          "description": "Upper bound on fix passes per file.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "per_file_ignores": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/definitions/ruleSelector"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "description": "Glob pattern to rule selectors ignored for matching files.",
+          "type": "object"
+        },
+        "preview": {
+          "default": false,
+          "description": "Opt in to preview behavior (reserved).",
+          "type": "boolean"
+        },
+        "resolve": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "false",
+                "true",
+                "auto"
+              ],
+              "type": "string"
+            }
+          ],
+          "default": false,
+          "description": "Catalog resolution: false (AST only), true (resolve against schemas), or \"auto\" (resolve when a catalog is available)."
+        },
+        "respect_gitignore": {
+          "default": true,
+          "description": "Skip files ignored by .gitignore when walking directories.",
+          "type": "boolean"
+        },
+        "rules": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/rules"
+            }
+          ],
+          "description": "Per-rule option tables, keyed by rule code, slug, or alias."
+        },
+        "select": {
+          "default": [
+            "DEFAULT"
+          ],
+          "description": "Rule selectors to enable. Replaces the inherited selection.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "severity": {
+          "additionalProperties": {
+            "$ref": "#/definitions/severity"
+          },
+          "description": "Severity override per rule selector (code, slug, alias, prefix, or ALL).",
+          "propertyNames": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "object"
+        },
+        "unfixable": {
+          "description": "Rule selectors whose fixes are never applied.",
+          "items": {
+            "$ref": "#/definitions/ruleSelector"
+          },
+          "type": "array"
+        },
+        "unsafe_fixes": {
+          "default": false,
+          "description": "Apply fixes with unsafe applicability.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL01": {
+      "additionalProperties": false,
+      "description": "Options for AL01 (explicit-table-alias).",
+      "properties": {
+        "aliasing": {
+          "enum": [
+            "explicit",
+            "implicit"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL02": {
+      "additionalProperties": false,
+      "description": "Options for AL02 (explicit-column-alias).",
+      "properties": {
+        "aliasing": {
+          "enum": [
+            "explicit",
+            "implicit"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL03": {
+      "additionalProperties": false,
+      "description": "Options for AL03 (unaliased-expression).",
+      "properties": {
+        "allow_scalar": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL04": {
+      "additionalProperties": false,
+      "description": "Options for AL04 (duplicate-table-alias).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAL05": {
+      "additionalProperties": false,
+      "description": "Options for AL05 (unused-table-alias).",
+      "properties": {
+        "alias_case_check": {
+          "enum": [
+            "dialect",
+            "case_insensitive",
+            "quoted_cs_sensitive"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL06": {
+      "additionalProperties": false,
+      "description": "Options for AL06 (table-alias-length).",
+      "properties": {
+        "max_alias_length": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_alias_length": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAL08": {
+      "additionalProperties": false,
+      "description": "Options for AL08 (duplicate-column-alias).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAL09": {
+      "additionalProperties": false,
+      "description": "Options for AL09 (self-alias-column).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAM01": {
+      "additionalProperties": false,
+      "description": "Options for AM01 (distinct-with-group-by).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAM03": {
+      "additionalProperties": false,
+      "description": "Options for AM03 (ambiguous-order-by).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAM04": {
+      "additionalProperties": false,
+      "description": "Options for AM04 (unknown-column-count).",
+      "properties": {
+        "allow_cte_and_temp_star": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAM05": {
+      "additionalProperties": false,
+      "description": "Options for AM05 (unqualified-join).",
+      "properties": {
+        "fully_qualify_join_types": {
+          "enum": [
+            "inner",
+            "outer",
+            "both"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAM06": {
+      "additionalProperties": false,
+      "description": "Options for AM06 (inconsistent-group-order-refs).",
+      "properties": {
+        "group_by_and_order_by_style": {
+          "enum": [
+            "consistent",
+            "explicit",
+            "implicit"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsAM07": {
+      "additionalProperties": false,
+      "description": "Options for AM07 (mismatched-set-columns).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAM08": {
+      "additionalProperties": false,
+      "description": "Options for AM08 (implicit-cross-join).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsAM09": {
+      "additionalProperties": false,
+      "description": "Options for AM09 (limit-offset-without-order-by).",
+      "properties": {
+        "require_order_by_without_offset": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQ01": {
+      "additionalProperties": false,
+      "description": "Options for BQ01 (forbid-with-expression).",
+      "properties": {
+        "forbid_with_expressions": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQC001": {
+      "additionalProperties": false,
+      "description": "Options for BQC001 (not-in-nullable-subquery).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC002": {
+      "additionalProperties": false,
+      "description": "Options for BQC002 (comma-unnest-drops-rows).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC003": {
+      "additionalProperties": false,
+      "description": "Options for BQC003 (merge-partition-purge-trap).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC004": {
+      "additionalProperties": false,
+      "description": "Options for BQC004 (unshielded-rollback-in-exception).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC005": {
+      "additionalProperties": false,
+      "description": "Options for BQC005 (prohibited-stmt-in-transaction).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC006": {
+      "additionalProperties": false,
+      "description": "Options for BQC006 (division-without-safe-divide).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC007": {
+      "additionalProperties": false,
+      "description": "Options for BQC007 (window-default-range-frame).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC008": {
+      "additionalProperties": false,
+      "description": "Options for BQC008 (float64-equality).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC009": {
+      "additionalProperties": false,
+      "description": "Options for BQC009 (recursive-cte-union-distinct).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC010": {
+      "additionalProperties": false,
+      "description": "Options for BQC010 (not-in-list-with-null).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC011": {
+      "additionalProperties": false,
+      "description": "Options for BQC011 (implicit-timezone-temporal).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC012": {
+      "additionalProperties": false,
+      "description": "Options for BQC012 (concat-nullable-arg).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC013": {
+      "additionalProperties": false,
+      "description": "Options for BQC013 (insert-without-column-list).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQC014": {
+      "additionalProperties": false,
+      "description": "Options for BQC014 (unrounded-float64-output).",
+      "properties": {
+        "amount_scale": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "default_scale": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_scale": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQG001": {
+      "additionalProperties": false,
+      "description": "Options for BQG001 (gql-unbounded-path-quantifier).",
+      "properties": {
+        "max_quantifier_bound": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQG002": {
+      "additionalProperties": false,
+      "description": "Options for BQG002 (gql-missing-acyclic-guard).",
+      "properties": {
+        "max_unguarded_hops": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQG003": {
+      "additionalProperties": false,
+      "description": "Options for BQG003 (gql-raw-element-return).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQG004": {
+      "additionalProperties": false,
+      "description": "Options for BQG004 (gql-unused-declare-or-let).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI001": {
+      "additionalProperties": false,
+      "description": "Options for BQI001 (prefer-qualify).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI002": {
+      "additionalProperties": false,
+      "description": "Options for BQI002 (prefer-countif).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI003": {
+      "additionalProperties": false,
+      "description": "Options for BQI003 (prefer-logical-agg).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI004": {
+      "additionalProperties": false,
+      "description": "Options for BQI004 (prefer-group-by-all).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI005": {
+      "additionalProperties": false,
+      "description": "Options for BQI005 (prefer-chained-calls).",
+      "properties": {
+        "min_chain_depth": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_nesting_depth": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQI006": {
+      "additionalProperties": false,
+      "description": "Options for BQI006 (prefer-with-expression).",
+      "properties": {
+        "min_nodes": {
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQI007": {
+      "additionalProperties": false,
+      "description": "Options for BQI007 (prefer-named-window).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI008": {
+      "additionalProperties": false,
+      "description": "Options for BQI008 (prefer-if-over-case).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI009": {
+      "additionalProperties": false,
+      "description": "Options for BQI009 (pipe-prefer-extend).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI010": {
+      "additionalProperties": false,
+      "description": "Options for BQI010 (prefer-typed-literal).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQI011": {
+      "additionalProperties": false,
+      "description": "Options for BQI011 (legacy-sql-syntax).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQL001": {
+      "additionalProperties": false,
+      "description": "Options for BQL001 (unused-noqa).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQL002": {
+      "additionalProperties": false,
+      "description": "Options for BQL002 (unknown-noqa-code).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQL003": {
+      "additionalProperties": false,
+      "description": "Options for BQL003 (format-drift).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQM001": {
+      "additionalProperties": false,
+      "description": "Options for BQM001 (ml-scaler-missing-over).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQM002": {
+      "additionalProperties": false,
+      "description": "Options for BQM002 (unbounded-ai-inference).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQM003": {
+      "additionalProperties": false,
+      "description": "Options for BQM003 (cte-inlined-ai-inference).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQM004": {
+      "additionalProperties": false,
+      "description": "Options for BQM004 (ml-external-feature-transform).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQM005": {
+      "additionalProperties": false,
+      "description": "Options for BQM005 (materialized-view-unsupported).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQN": {
+      "additionalProperties": false,
+      "description": "Options shared by every BQN rule.",
+      "properties": {
+        "allowed_layers": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "column_class_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dataset_pattern": {
+          "format": "regex",
+          "type": "string"
+        },
+        "exempt_columns": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ignore_datasets": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "table_suffixes": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQN001": {
+      "additionalProperties": false,
+      "description": "Options for BQN001 (dataset-naming-layer).",
+      "properties": {
+        "allowed_layers": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dataset_pattern": {
+          "format": "regex",
+          "type": "string"
+        },
+        "ignore_datasets": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQN002": {
+      "additionalProperties": false,
+      "description": "Options for BQN002 (table-naming-suffix).",
+      "properties": {
+        "table_suffixes": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQN003": {
+      "additionalProperties": false,
+      "description": "Options for BQN003 (column-iso11179-class-word).",
+      "properties": {
+        "column_class_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exempt_columns": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQN004": {
+      "additionalProperties": false,
+      "description": "Options for BQN004 (class-word-type-mismatch).",
+      "properties": {
+        "exempt_columns": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQP001": {
+      "additionalProperties": false,
+      "description": "Options for BQP001 (require-partition-filter).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP002": {
+      "additionalProperties": false,
+      "description": "Options for BQP002 (missing-partition-filter).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP003": {
+      "additionalProperties": false,
+      "description": "Options for BQP003 (clustering-filter).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP004": {
+      "additionalProperties": false,
+      "description": "Options for BQP004 (select-star-persistent).",
+      "properties": {
+        "allow_ctes": {
+          "type": "boolean"
+        },
+        "allow_select_star_except": {
+          "type": "boolean"
+        },
+        "allow_temp_tables": {
+          "type": "boolean"
+        },
+        "exempt_tables": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQP005": {
+      "additionalProperties": false,
+      "description": "Options for BQP005 (select-star-external).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP006": {
+      "additionalProperties": false,
+      "description": "Options for BQP006 (non-sargable-partition-predicate).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP007": {
+      "additionalProperties": false,
+      "description": "Options for BQP007 (unbounded-information-schema).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP008": {
+      "additionalProperties": false,
+      "description": "Options for BQP008 (multi-consumer-heavy-cte).",
+      "properties": {
+        "min_consumers": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "require_heavy_op": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsBQP009": {
+      "additionalProperties": false,
+      "description": "Options for BQP009 (self-join-dedup).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP010": {
+      "additionalProperties": false,
+      "description": "Options for BQP010 (unfiltered-cross-join).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP011": {
+      "additionalProperties": false,
+      "description": "Options for BQP011 (numeric-before-shuffle).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP012": {
+      "additionalProperties": false,
+      "description": "Options for BQP012 (bignumeric-overuse).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP013": {
+      "additionalProperties": false,
+      "description": "Options for BQP013 (count-distinct-approx).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP014": {
+      "additionalProperties": false,
+      "description": "Options for BQP014 (order-by-without-limit-in-write).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP015": {
+      "additionalProperties": false,
+      "description": "Options for BQP015 (dml-in-procedural-loop).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP016": {
+      "additionalProperties": false,
+      "description": "Options for BQP016 (ddl-missing-require-partition-filter).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP017": {
+      "additionalProperties": false,
+      "description": "Options for BQP017 (cluster-low-cardinality-lead).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP018": {
+      "additionalProperties": false,
+      "description": "Options for BQP018 (unused-unnest).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP019": {
+      "additionalProperties": false,
+      "description": "Options for BQP019 (function-wrapped-join-key).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP020": {
+      "additionalProperties": false,
+      "description": "Options for BQP020 (delete-all-use-truncate).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsBQP021": {
+      "additionalProperties": false,
+      "description": "Options for BQP021 (wildcard-table-unbounded).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsCV01": {
+      "additionalProperties": false,
+      "description": "Options for CV01 (not-equal-style).",
+      "properties": {
+        "preferred_not_equal_style": {
+          "enum": [
+            "c_style",
+            "ansi",
+            "consistent"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsCV02": {
+      "additionalProperties": false,
+      "description": "Options for CV02 (prefer-coalesce).",
+      "properties": {
+        "ignore_chained_ifnull": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsCV04": {
+      "additionalProperties": false,
+      "description": "Options for CV04 (count-rows-style).",
+      "properties": {
+        "prefer_count": {
+          "enum": [
+            "star",
+            "1",
+            "0"
+          ],
+          "type": "string"
+        },
+        "prefer_count_0": {
+          "type": "boolean"
+        },
+        "prefer_count_1": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsCV05": {
+      "additionalProperties": false,
+      "description": "Options for CV05 (null-comparison).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsCV07": {
+      "additionalProperties": false,
+      "description": "Options for CV07 (top-level-statement-brackets).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsCV08": {
+      "additionalProperties": false,
+      "description": "Options for CV08 (prefer-left-join).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsCV09": {
+      "additionalProperties": false,
+      "description": "Options for CV09 (blocked-words).",
+      "properties": {
+        "blocked_regex": {
+          "format": "regex",
+          "type": "string"
+        },
+        "blocked_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "match_source": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsCV12": {
+      "additionalProperties": false,
+      "description": "Options for CV12 (where-join-condition).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsCV13": {
+      "additionalProperties": false,
+      "description": "Options for CV13 (final-cte-select-star).",
+      "properties": {
+        "force_enable": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsJJ01": {
+      "additionalProperties": false,
+      "description": "Options for JJ01 (jinja-tag-padding).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsRF01": {
+      "additionalProperties": false,
+      "description": "Options for RF01 (undefined-table-qualifier). Not implemented: the rule produces no diagnostics.",
+      "properties": {
+        "force_enable": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF02": {
+      "additionalProperties": false,
+      "description": "Options for RF02 (unqualified-column-multi-table).",
+      "properties": {
+        "ignore_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ignore_words_regex": {
+          "format": "regex",
+          "type": "string"
+        },
+        "subqueries_ignore_external_references": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF03": {
+      "additionalProperties": false,
+      "description": "Options for RF03 (inconsistent-single-table-qual).",
+      "properties": {
+        "force_enable": {
+          "type": "boolean"
+        },
+        "single_table_references": {
+          "enum": [
+            "consistent",
+            "qualified",
+            "unqualified"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF04": {
+      "additionalProperties": false,
+      "description": "Options for RF04 (keyword-as-identifier).",
+      "properties": {
+        "ignore_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ignore_words_regex": {
+          "format": "regex",
+          "type": "string"
+        },
+        "quoted_identifiers_policy": {
+          "enum": [
+            "all",
+            "aliases",
+            "column_aliases",
+            "none"
+          ],
+          "type": "string"
+        },
+        "unquoted_identifiers_policy": {
+          "enum": [
+            "all",
+            "aliases",
+            "column_aliases",
+            "none"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF05": {
+      "additionalProperties": false,
+      "description": "Options for RF05 (special-chars-in-identifier).",
+      "properties": {
+        "additional_allowed_characters": {
+          "type": "string"
+        },
+        "allow_space_in_identifier": {
+          "type": "boolean"
+        },
+        "ignore_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ignore_words_regex": {
+          "format": "regex",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF06": {
+      "additionalProperties": false,
+      "description": "Options for RF06 (unnecessary-backticks).",
+      "properties": {
+        "case_sensitive": {
+          "type": "boolean"
+        },
+        "ignore_words": {
+          "items": {
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preserve_table_path_backticks": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsRF07": {
+      "additionalProperties": false,
+      "description": "Options for RF07 (window-references-own-alias).",
+      "properties": {
+        "force_enable": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsST01": {
+      "additionalProperties": false,
+      "description": "Options for ST01 (redundant-else-null).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST02": {
+      "additionalProperties": false,
+      "description": "Options for ST02 (unnecessary-case).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST03": {
+      "additionalProperties": false,
+      "description": "Options for ST03 (unused-cte).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST04": {
+      "additionalProperties": false,
+      "description": "Options for ST04 (nested-case-in-else).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST05": {
+      "additionalProperties": false,
+      "description": "Options for ST05 (derived-table-subquery).",
+      "properties": {
+        "forbid_subquery_in": {
+          "enum": [
+            "both",
+            "from",
+            "join"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsST06": {
+      "additionalProperties": false,
+      "description": "Options for ST06 (select-column-order).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST07": {
+      "additionalProperties": false,
+      "description": "Options for ST07 (forbid-using-join).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST08": {
+      "additionalProperties": false,
+      "description": "Options for ST08 (distinct-parentheses).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST09": {
+      "additionalProperties": false,
+      "description": "Options for ST09 (join-condition-table-order).",
+      "properties": {
+        "preferred_first_table_in_join_clause": {
+          "enum": [
+            "earlier",
+            "later"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ruleOptionsST10": {
+      "additionalProperties": false,
+      "description": "Options for ST10 (constant-predicate).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST11": {
+      "additionalProperties": false,
+      "description": "Options for ST11 (unused-join).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleOptionsST12": {
+      "additionalProperties": false,
+      "description": "Options for ST12 (consecutive-semicolons).",
+      "properties": {},
+      "type": "object"
+    },
+    "ruleSelector": {
+      "anyOf": [
+        {
+          "enum": [
+            "ALL",
+            "DEFAULT",
+            "AL",
+            "AM",
+            "BQ",
+            "CV",
+            "JJ",
+            "RF",
+            "ST",
+            "BQP",
+            "BQC",
+            "BQM",
+            "BQG",
+            "BQI",
+            "BQN",
+            "BQL",
+            "AL01",
+            "explicit-table-alias",
+            "AL02",
+            "explicit-column-alias",
+            "AL03",
+            "unaliased-expression",
+            "AL04",
+            "duplicate-table-alias",
+            "AL05",
+            "unused-table-alias",
+            "AL06",
+            "table-alias-length",
+            "AL08",
+            "duplicate-column-alias",
+            "AL09",
+            "self-alias-column",
+            "AM01",
+            "distinct-with-group-by",
+            "AM03",
+            "ambiguous-order-by",
+            "AM04",
+            "unknown-column-count",
+            "AM05",
+            "unqualified-join",
+            "AM06",
+            "inconsistent-group-order-refs",
+            "AM07",
+            "mismatched-set-columns",
+            "AM08",
+            "implicit-cross-join",
+            "AM09",
+            "limit-offset-without-order-by",
+            "BQ01",
+            "forbid-with-expression",
+            "CV01",
+            "not-equal-style",
+            "CV02",
+            "prefer-coalesce",
+            "CV04",
+            "count-rows-style",
+            "CV05",
+            "null-comparison",
+            "CV07",
+            "top-level-statement-brackets",
+            "CV08",
+            "prefer-left-join",
+            "CV09",
+            "blocked-words",
+            "CV12",
+            "where-join-condition",
+            "CV13",
+            "final-cte-select-star",
+            "JJ01",
+            "jinja-tag-padding",
+            "RF01",
+            "undefined-table-qualifier",
+            "RF02",
+            "unqualified-column-multi-table",
+            "RF03",
+            "inconsistent-single-table-qual",
+            "RF04",
+            "keyword-as-identifier",
+            "RF05",
+            "special-chars-in-identifier",
+            "RF06",
+            "unnecessary-backticks",
+            "RF07",
+            "window-references-own-alias",
+            "ST01",
+            "redundant-else-null",
+            "ST02",
+            "unnecessary-case",
+            "ST03",
+            "unused-cte",
+            "ST04",
+            "nested-case-in-else",
+            "ST05",
+            "derived-table-subquery",
+            "ST06",
+            "select-column-order",
+            "ST07",
+            "forbid-using-join",
+            "ST08",
+            "distinct-parentheses",
+            "ST09",
+            "join-condition-table-order",
+            "ST10",
+            "constant-predicate",
+            "ST11",
+            "unused-join",
+            "ST12",
+            "consecutive-semicolons",
+            "BQP001",
+            "require-partition-filter",
+            "require_partition_filter",
+            "BQP002",
+            "missing-partition-filter",
+            "missing_partition_filter",
+            "BQP003",
+            "clustering-filter",
+            "clustering_filter",
+            "BQP004",
+            "select-star-persistent",
+            "BQP005",
+            "select-star-external",
+            "BQP006",
+            "non-sargable-partition-predicate",
+            "BQP007",
+            "unbounded-information-schema",
+            "BQP008",
+            "multi-consumer-heavy-cte",
+            "BQP009",
+            "self-join-dedup",
+            "BQP010",
+            "unfiltered-cross-join",
+            "BQP011",
+            "numeric-before-shuffle",
+            "BQP012",
+            "bignumeric-overuse",
+            "BQP013",
+            "count-distinct-approx",
+            "BQP014",
+            "order-by-without-limit-in-write",
+            "BQP015",
+            "dml-in-procedural-loop",
+            "BQP016",
+            "ddl-missing-require-partition-filter",
+            "BQP017",
+            "cluster-low-cardinality-lead",
+            "BQP018",
+            "unused-unnest",
+            "BQP019",
+            "function-wrapped-join-key",
+            "BQP020",
+            "delete-all-use-truncate",
+            "BQP021",
+            "wildcard-table-unbounded",
+            "BQC001",
+            "not-in-nullable-subquery",
+            "BQC002",
+            "comma-unnest-drops-rows",
+            "BQC003",
+            "merge-partition-purge-trap",
+            "BQC004",
+            "unshielded-rollback-in-exception",
+            "BQC005",
+            "prohibited-stmt-in-transaction",
+            "BQC006",
+            "division-without-safe-divide",
+            "BQC007",
+            "window-default-range-frame",
+            "BQC008",
+            "float64-equality",
+            "BQC009",
+            "recursive-cte-union-distinct",
+            "BQC010",
+            "not-in-list-with-null",
+            "BQC011",
+            "implicit-timezone-temporal",
+            "BQC012",
+            "concat-nullable-arg",
+            "BQC013",
+            "insert-without-column-list",
+            "BQC014",
+            "unrounded-float64-output",
+            "BQM001",
+            "ml-scaler-missing-over",
+            "BQM002",
+            "unbounded-ai-inference",
+            "BQM003",
+            "cte-inlined-ai-inference",
+            "BQM004",
+            "ml-external-feature-transform",
+            "BQM005",
+            "materialized-view-unsupported",
+            "BQG001",
+            "gql-unbounded-path-quantifier",
+            "BQG002",
+            "gql-missing-acyclic-guard",
+            "BQG003",
+            "gql-raw-element-return",
+            "BQG004",
+            "gql-unused-declare-or-let",
+            "BQI001",
+            "prefer-qualify",
+            "BQI002",
+            "prefer-countif",
+            "BQI003",
+            "prefer-logical-agg",
+            "BQI004",
+            "prefer-group-by-all",
+            "BQI005",
+            "prefer-chained-calls",
+            "BQI006",
+            "prefer-with-expression",
+            "BQI007",
+            "prefer-named-window",
+            "BQI008",
+            "prefer-if-over-case",
+            "BQI009",
+            "pipe-prefer-extend",
+            "BQI010",
+            "prefer-typed-literal",
+            "BQI011",
+            "legacy-sql-syntax",
+            "BQN001",
+            "dataset-naming-layer",
+            "BQN002",
+            "table-naming-suffix",
+            "BQN003",
+            "column-iso11179-class-word",
+            "BQN004",
+            "class-word-type-mismatch",
+            "BQL001",
+            "unused-noqa",
+            "BQL002",
+            "unknown-noqa-code",
+            "BQL003",
+            "format-drift"
+          ]
+        },
+        {
+          "pattern": "^(?:[Aa][Ll][Ll]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Aa][Ll]|[Aa][Mm]|[Bb][Qq]|[Cc][Vv]|[Jj][Jj]|[Rr][Ff]|[Ss][Tt]|[Bb][Qq][Pp]|[Bb][Qq][Cc]|[Bb][Qq][Mm]|[Bb][Qq][Gg]|[Bb][Qq][Ii]|[Bb][Qq][Nn]|[Bb][Qq][Ll]|[Aa][Ll]01|[Aa][Ll]02|[Aa][Ll]03|[Aa][Ll]04|[Aa][Ll]05|[Aa][Ll]06|[Aa][Ll]08|[Aa][Ll]09|[Aa][Mm]01|[Aa][Mm]03|[Aa][Mm]04|[Aa][Mm]05|[Aa][Mm]06|[Aa][Mm]07|[Aa][Mm]08|[Aa][Mm]09|[Bb][Qq]01|[Cc][Vv]01|[Cc][Vv]02|[Cc][Vv]04|[Cc][Vv]05|[Cc][Vv]07|[Cc][Vv]08|[Cc][Vv]09|[Cc][Vv]12|[Cc][Vv]13|[Jj][Jj]01|[Rr][Ff]01|[Rr][Ff]02|[Rr][Ff]03|[Rr][Ff]04|[Rr][Ff]05|[Rr][Ff]06|[Rr][Ff]07|[Ss][Tt]01|[Ss][Tt]02|[Ss][Tt]03|[Ss][Tt]04|[Ss][Tt]05|[Ss][Tt]06|[Ss][Tt]07|[Ss][Tt]08|[Ss][Tt]09|[Ss][Tt]10|[Ss][Tt]11|[Ss][Tt]12|[Bb][Qq][Pp]001|[Bb][Qq][Pp]002|[Bb][Qq][Pp]003|[Bb][Qq][Pp]004|[Bb][Qq][Pp]005|[Bb][Qq][Pp]006|[Bb][Qq][Pp]007|[Bb][Qq][Pp]008|[Bb][Qq][Pp]009|[Bb][Qq][Pp]010|[Bb][Qq][Pp]011|[Bb][Qq][Pp]012|[Bb][Qq][Pp]013|[Bb][Qq][Pp]014|[Bb][Qq][Pp]015|[Bb][Qq][Pp]016|[Bb][Qq][Pp]017|[Bb][Qq][Pp]018|[Bb][Qq][Pp]019|[Bb][Qq][Pp]020|[Bb][Qq][Pp]021|[Bb][Qq][Cc]001|[Bb][Qq][Cc]002|[Bb][Qq][Cc]003|[Bb][Qq][Cc]004|[Bb][Qq][Cc]005|[Bb][Qq][Cc]006|[Bb][Qq][Cc]007|[Bb][Qq][Cc]008|[Bb][Qq][Cc]009|[Bb][Qq][Cc]010|[Bb][Qq][Cc]011|[Bb][Qq][Cc]012|[Bb][Qq][Cc]013|[Bb][Qq][Cc]014|[Bb][Qq][Mm]001|[Bb][Qq][Mm]002|[Bb][Qq][Mm]003|[Bb][Qq][Mm]004|[Bb][Qq][Mm]005|[Bb][Qq][Gg]001|[Bb][Qq][Gg]002|[Bb][Qq][Gg]003|[Bb][Qq][Gg]004|[Bb][Qq][Ii]001|[Bb][Qq][Ii]002|[Bb][Qq][Ii]003|[Bb][Qq][Ii]004|[Bb][Qq][Ii]005|[Bb][Qq][Ii]006|[Bb][Qq][Ii]007|[Bb][Qq][Ii]008|[Bb][Qq][Ii]009|[Bb][Qq][Ii]010|[Bb][Qq][Ii]011|[Bb][Qq][Nn]001|[Bb][Qq][Nn]002|[Bb][Qq][Nn]003|[Bb][Qq][Nn]004|[Bb][Qq][Ll]001|[Bb][Qq][Ll]002|[Bb][Qq][Ll]003)$"
+        }
+      ],
+      "description": "Rule selector: a rule code, slug, or alias, a domain prefix, ALL, or DEFAULT.",
+      "type": "string"
+    },
+    "rules": {
+      "additionalProperties": false,
+      "description": "Per-rule option tables.",
+      "patternProperties": {
+        "^[Aa][Ll]01$": {
+          "$ref": "#/definitions/ruleOptionsAL01"
+        },
+        "^[Aa][Ll]02$": {
+          "$ref": "#/definitions/ruleOptionsAL02"
+        },
+        "^[Aa][Ll]03$": {
+          "$ref": "#/definitions/ruleOptionsAL03"
+        },
+        "^[Aa][Ll]04$": {
+          "$ref": "#/definitions/ruleOptionsAL04"
+        },
+        "^[Aa][Ll]05$": {
+          "$ref": "#/definitions/ruleOptionsAL05"
+        },
+        "^[Aa][Ll]06$": {
+          "$ref": "#/definitions/ruleOptionsAL06"
+        },
+        "^[Aa][Ll]08$": {
+          "$ref": "#/definitions/ruleOptionsAL08"
+        },
+        "^[Aa][Ll]09$": {
+          "$ref": "#/definitions/ruleOptionsAL09"
+        },
+        "^[Aa][Mm]01$": {
+          "$ref": "#/definitions/ruleOptionsAM01"
+        },
+        "^[Aa][Mm]03$": {
+          "$ref": "#/definitions/ruleOptionsAM03"
+        },
+        "^[Aa][Mm]04$": {
+          "$ref": "#/definitions/ruleOptionsAM04"
+        },
+        "^[Aa][Mm]05$": {
+          "$ref": "#/definitions/ruleOptionsAM05"
+        },
+        "^[Aa][Mm]06$": {
+          "$ref": "#/definitions/ruleOptionsAM06"
+        },
+        "^[Aa][Mm]07$": {
+          "$ref": "#/definitions/ruleOptionsAM07"
+        },
+        "^[Aa][Mm]08$": {
+          "$ref": "#/definitions/ruleOptionsAM08"
+        },
+        "^[Aa][Mm]09$": {
+          "$ref": "#/definitions/ruleOptionsAM09"
+        },
+        "^[Bb][Qq]01$": {
+          "$ref": "#/definitions/ruleOptionsBQ01"
+        },
+        "^[Bb][Qq][Cc]001$": {
+          "$ref": "#/definitions/ruleOptionsBQC001"
+        },
+        "^[Bb][Qq][Cc]002$": {
+          "$ref": "#/definitions/ruleOptionsBQC002"
+        },
+        "^[Bb][Qq][Cc]003$": {
+          "$ref": "#/definitions/ruleOptionsBQC003"
+        },
+        "^[Bb][Qq][Cc]004$": {
+          "$ref": "#/definitions/ruleOptionsBQC004"
+        },
+        "^[Bb][Qq][Cc]005$": {
+          "$ref": "#/definitions/ruleOptionsBQC005"
+        },
+        "^[Bb][Qq][Cc]006$": {
+          "$ref": "#/definitions/ruleOptionsBQC006"
+        },
+        "^[Bb][Qq][Cc]007$": {
+          "$ref": "#/definitions/ruleOptionsBQC007"
+        },
+        "^[Bb][Qq][Cc]008$": {
+          "$ref": "#/definitions/ruleOptionsBQC008"
+        },
+        "^[Bb][Qq][Cc]009$": {
+          "$ref": "#/definitions/ruleOptionsBQC009"
+        },
+        "^[Bb][Qq][Cc]010$": {
+          "$ref": "#/definitions/ruleOptionsBQC010"
+        },
+        "^[Bb][Qq][Cc]011$": {
+          "$ref": "#/definitions/ruleOptionsBQC011"
+        },
+        "^[Bb][Qq][Cc]012$": {
+          "$ref": "#/definitions/ruleOptionsBQC012"
+        },
+        "^[Bb][Qq][Cc]013$": {
+          "$ref": "#/definitions/ruleOptionsBQC013"
+        },
+        "^[Bb][Qq][Cc]014$": {
+          "$ref": "#/definitions/ruleOptionsBQC014"
+        },
+        "^[Bb][Qq][Gg]001$": {
+          "$ref": "#/definitions/ruleOptionsBQG001"
+        },
+        "^[Bb][Qq][Gg]002$": {
+          "$ref": "#/definitions/ruleOptionsBQG002"
+        },
+        "^[Bb][Qq][Gg]003$": {
+          "$ref": "#/definitions/ruleOptionsBQG003"
+        },
+        "^[Bb][Qq][Gg]004$": {
+          "$ref": "#/definitions/ruleOptionsBQG004"
+        },
+        "^[Bb][Qq][Ii]001$": {
+          "$ref": "#/definitions/ruleOptionsBQI001"
+        },
+        "^[Bb][Qq][Ii]002$": {
+          "$ref": "#/definitions/ruleOptionsBQI002"
+        },
+        "^[Bb][Qq][Ii]003$": {
+          "$ref": "#/definitions/ruleOptionsBQI003"
+        },
+        "^[Bb][Qq][Ii]004$": {
+          "$ref": "#/definitions/ruleOptionsBQI004"
+        },
+        "^[Bb][Qq][Ii]005$": {
+          "$ref": "#/definitions/ruleOptionsBQI005"
+        },
+        "^[Bb][Qq][Ii]006$": {
+          "$ref": "#/definitions/ruleOptionsBQI006"
+        },
+        "^[Bb][Qq][Ii]007$": {
+          "$ref": "#/definitions/ruleOptionsBQI007"
+        },
+        "^[Bb][Qq][Ii]008$": {
+          "$ref": "#/definitions/ruleOptionsBQI008"
+        },
+        "^[Bb][Qq][Ii]009$": {
+          "$ref": "#/definitions/ruleOptionsBQI009"
+        },
+        "^[Bb][Qq][Ii]010$": {
+          "$ref": "#/definitions/ruleOptionsBQI010"
+        },
+        "^[Bb][Qq][Ii]011$": {
+          "$ref": "#/definitions/ruleOptionsBQI011"
+        },
+        "^[Bb][Qq][Ll]001$": {
+          "$ref": "#/definitions/ruleOptionsBQL001"
+        },
+        "^[Bb][Qq][Ll]002$": {
+          "$ref": "#/definitions/ruleOptionsBQL002"
+        },
+        "^[Bb][Qq][Ll]003$": {
+          "$ref": "#/definitions/ruleOptionsBQL003"
+        },
+        "^[Bb][Qq][Mm]001$": {
+          "$ref": "#/definitions/ruleOptionsBQM001"
+        },
+        "^[Bb][Qq][Mm]002$": {
+          "$ref": "#/definitions/ruleOptionsBQM002"
+        },
+        "^[Bb][Qq][Mm]003$": {
+          "$ref": "#/definitions/ruleOptionsBQM003"
+        },
+        "^[Bb][Qq][Mm]004$": {
+          "$ref": "#/definitions/ruleOptionsBQM004"
+        },
+        "^[Bb][Qq][Mm]005$": {
+          "$ref": "#/definitions/ruleOptionsBQM005"
+        },
+        "^[Bb][Qq][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQN"
+        },
+        "^[Bb][Qq][Nn]001$": {
+          "$ref": "#/definitions/ruleOptionsBQN001"
+        },
+        "^[Bb][Qq][Nn]002$": {
+          "$ref": "#/definitions/ruleOptionsBQN002"
+        },
+        "^[Bb][Qq][Nn]003$": {
+          "$ref": "#/definitions/ruleOptionsBQN003"
+        },
+        "^[Bb][Qq][Nn]004$": {
+          "$ref": "#/definitions/ruleOptionsBQN004"
+        },
+        "^[Bb][Qq][Pp]001$": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
+        },
+        "^[Bb][Qq][Pp]002$": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "^[Bb][Qq][Pp]003$": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "^[Bb][Qq][Pp]004$": {
+          "$ref": "#/definitions/ruleOptionsBQP004"
+        },
+        "^[Bb][Qq][Pp]005$": {
+          "$ref": "#/definitions/ruleOptionsBQP005"
+        },
+        "^[Bb][Qq][Pp]006$": {
+          "$ref": "#/definitions/ruleOptionsBQP006"
+        },
+        "^[Bb][Qq][Pp]007$": {
+          "$ref": "#/definitions/ruleOptionsBQP007"
+        },
+        "^[Bb][Qq][Pp]008$": {
+          "$ref": "#/definitions/ruleOptionsBQP008"
+        },
+        "^[Bb][Qq][Pp]009$": {
+          "$ref": "#/definitions/ruleOptionsBQP009"
+        },
+        "^[Bb][Qq][Pp]010$": {
+          "$ref": "#/definitions/ruleOptionsBQP010"
+        },
+        "^[Bb][Qq][Pp]011$": {
+          "$ref": "#/definitions/ruleOptionsBQP011"
+        },
+        "^[Bb][Qq][Pp]012$": {
+          "$ref": "#/definitions/ruleOptionsBQP012"
+        },
+        "^[Bb][Qq][Pp]013$": {
+          "$ref": "#/definitions/ruleOptionsBQP013"
+        },
+        "^[Bb][Qq][Pp]014$": {
+          "$ref": "#/definitions/ruleOptionsBQP014"
+        },
+        "^[Bb][Qq][Pp]015$": {
+          "$ref": "#/definitions/ruleOptionsBQP015"
+        },
+        "^[Bb][Qq][Pp]016$": {
+          "$ref": "#/definitions/ruleOptionsBQP016"
+        },
+        "^[Bb][Qq][Pp]017$": {
+          "$ref": "#/definitions/ruleOptionsBQP017"
+        },
+        "^[Bb][Qq][Pp]018$": {
+          "$ref": "#/definitions/ruleOptionsBQP018"
+        },
+        "^[Bb][Qq][Pp]019$": {
+          "$ref": "#/definitions/ruleOptionsBQP019"
+        },
+        "^[Bb][Qq][Pp]020$": {
+          "$ref": "#/definitions/ruleOptionsBQP020"
+        },
+        "^[Bb][Qq][Pp]021$": {
+          "$ref": "#/definitions/ruleOptionsBQP021"
+        },
+        "^[Cc][Vv]01$": {
+          "$ref": "#/definitions/ruleOptionsCV01"
+        },
+        "^[Cc][Vv]02$": {
+          "$ref": "#/definitions/ruleOptionsCV02"
+        },
+        "^[Cc][Vv]04$": {
+          "$ref": "#/definitions/ruleOptionsCV04"
+        },
+        "^[Cc][Vv]05$": {
+          "$ref": "#/definitions/ruleOptionsCV05"
+        },
+        "^[Cc][Vv]07$": {
+          "$ref": "#/definitions/ruleOptionsCV07"
+        },
+        "^[Cc][Vv]08$": {
+          "$ref": "#/definitions/ruleOptionsCV08"
+        },
+        "^[Cc][Vv]09$": {
+          "$ref": "#/definitions/ruleOptionsCV09"
+        },
+        "^[Cc][Vv]12$": {
+          "$ref": "#/definitions/ruleOptionsCV12"
+        },
+        "^[Cc][Vv]13$": {
+          "$ref": "#/definitions/ruleOptionsCV13"
+        },
+        "^[Jj][Jj]01$": {
+          "$ref": "#/definitions/ruleOptionsJJ01"
+        },
+        "^[Rr][Ff]01$": {
+          "$ref": "#/definitions/ruleOptionsRF01"
+        },
+        "^[Rr][Ff]02$": {
+          "$ref": "#/definitions/ruleOptionsRF02"
+        },
+        "^[Rr][Ff]03$": {
+          "$ref": "#/definitions/ruleOptionsRF03"
+        },
+        "^[Rr][Ff]04$": {
+          "$ref": "#/definitions/ruleOptionsRF04"
+        },
+        "^[Rr][Ff]05$": {
+          "$ref": "#/definitions/ruleOptionsRF05"
+        },
+        "^[Rr][Ff]06$": {
+          "$ref": "#/definitions/ruleOptionsRF06"
+        },
+        "^[Rr][Ff]07$": {
+          "$ref": "#/definitions/ruleOptionsRF07"
+        },
+        "^[Ss][Tt]01$": {
+          "$ref": "#/definitions/ruleOptionsST01"
+        },
+        "^[Ss][Tt]02$": {
+          "$ref": "#/definitions/ruleOptionsST02"
+        },
+        "^[Ss][Tt]03$": {
+          "$ref": "#/definitions/ruleOptionsST03"
+        },
+        "^[Ss][Tt]04$": {
+          "$ref": "#/definitions/ruleOptionsST04"
+        },
+        "^[Ss][Tt]05$": {
+          "$ref": "#/definitions/ruleOptionsST05"
+        },
+        "^[Ss][Tt]06$": {
+          "$ref": "#/definitions/ruleOptionsST06"
+        },
+        "^[Ss][Tt]07$": {
+          "$ref": "#/definitions/ruleOptionsST07"
+        },
+        "^[Ss][Tt]08$": {
+          "$ref": "#/definitions/ruleOptionsST08"
+        },
+        "^[Ss][Tt]09$": {
+          "$ref": "#/definitions/ruleOptionsST09"
+        },
+        "^[Ss][Tt]10$": {
+          "$ref": "#/definitions/ruleOptionsST10"
+        },
+        "^[Ss][Tt]11$": {
+          "$ref": "#/definitions/ruleOptionsST11"
+        },
+        "^[Ss][Tt]12$": {
+          "$ref": "#/definitions/ruleOptionsST12"
+        }
+      },
+      "properties": {
+        "AL01": {
+          "$ref": "#/definitions/ruleOptionsAL01"
+        },
+        "AL02": {
+          "$ref": "#/definitions/ruleOptionsAL02"
+        },
+        "AL03": {
+          "$ref": "#/definitions/ruleOptionsAL03"
+        },
+        "AL04": {
+          "$ref": "#/definitions/ruleOptionsAL04"
+        },
+        "AL05": {
+          "$ref": "#/definitions/ruleOptionsAL05"
+        },
+        "AL06": {
+          "$ref": "#/definitions/ruleOptionsAL06"
+        },
+        "AL08": {
+          "$ref": "#/definitions/ruleOptionsAL08"
+        },
+        "AL09": {
+          "$ref": "#/definitions/ruleOptionsAL09"
+        },
+        "AM01": {
+          "$ref": "#/definitions/ruleOptionsAM01"
+        },
+        "AM03": {
+          "$ref": "#/definitions/ruleOptionsAM03"
+        },
+        "AM04": {
+          "$ref": "#/definitions/ruleOptionsAM04"
+        },
+        "AM05": {
+          "$ref": "#/definitions/ruleOptionsAM05"
+        },
+        "AM06": {
+          "$ref": "#/definitions/ruleOptionsAM06"
+        },
+        "AM07": {
+          "$ref": "#/definitions/ruleOptionsAM07"
+        },
+        "AM08": {
+          "$ref": "#/definitions/ruleOptionsAM08"
+        },
+        "AM09": {
+          "$ref": "#/definitions/ruleOptionsAM09"
+        },
+        "BQ01": {
+          "$ref": "#/definitions/ruleOptionsBQ01"
+        },
+        "BQC001": {
+          "$ref": "#/definitions/ruleOptionsBQC001"
+        },
+        "BQC002": {
+          "$ref": "#/definitions/ruleOptionsBQC002"
+        },
+        "BQC003": {
+          "$ref": "#/definitions/ruleOptionsBQC003"
+        },
+        "BQC004": {
+          "$ref": "#/definitions/ruleOptionsBQC004"
+        },
+        "BQC005": {
+          "$ref": "#/definitions/ruleOptionsBQC005"
+        },
+        "BQC006": {
+          "$ref": "#/definitions/ruleOptionsBQC006"
+        },
+        "BQC007": {
+          "$ref": "#/definitions/ruleOptionsBQC007"
+        },
+        "BQC008": {
+          "$ref": "#/definitions/ruleOptionsBQC008"
+        },
+        "BQC009": {
+          "$ref": "#/definitions/ruleOptionsBQC009"
+        },
+        "BQC010": {
+          "$ref": "#/definitions/ruleOptionsBQC010"
+        },
+        "BQC011": {
+          "$ref": "#/definitions/ruleOptionsBQC011"
+        },
+        "BQC012": {
+          "$ref": "#/definitions/ruleOptionsBQC012"
+        },
+        "BQC013": {
+          "$ref": "#/definitions/ruleOptionsBQC013"
+        },
+        "BQC014": {
+          "$ref": "#/definitions/ruleOptionsBQC014"
+        },
+        "BQG001": {
+          "$ref": "#/definitions/ruleOptionsBQG001"
+        },
+        "BQG002": {
+          "$ref": "#/definitions/ruleOptionsBQG002"
+        },
+        "BQG003": {
+          "$ref": "#/definitions/ruleOptionsBQG003"
+        },
+        "BQG004": {
+          "$ref": "#/definitions/ruleOptionsBQG004"
+        },
+        "BQI001": {
+          "$ref": "#/definitions/ruleOptionsBQI001"
+        },
+        "BQI002": {
+          "$ref": "#/definitions/ruleOptionsBQI002"
+        },
+        "BQI003": {
+          "$ref": "#/definitions/ruleOptionsBQI003"
+        },
+        "BQI004": {
+          "$ref": "#/definitions/ruleOptionsBQI004"
+        },
+        "BQI005": {
+          "$ref": "#/definitions/ruleOptionsBQI005"
+        },
+        "BQI006": {
+          "$ref": "#/definitions/ruleOptionsBQI006"
+        },
+        "BQI007": {
+          "$ref": "#/definitions/ruleOptionsBQI007"
+        },
+        "BQI008": {
+          "$ref": "#/definitions/ruleOptionsBQI008"
+        },
+        "BQI009": {
+          "$ref": "#/definitions/ruleOptionsBQI009"
+        },
+        "BQI010": {
+          "$ref": "#/definitions/ruleOptionsBQI010"
+        },
+        "BQI011": {
+          "$ref": "#/definitions/ruleOptionsBQI011"
+        },
+        "BQL001": {
+          "$ref": "#/definitions/ruleOptionsBQL001"
+        },
+        "BQL002": {
+          "$ref": "#/definitions/ruleOptionsBQL002"
+        },
+        "BQL003": {
+          "$ref": "#/definitions/ruleOptionsBQL003"
+        },
+        "BQM001": {
+          "$ref": "#/definitions/ruleOptionsBQM001"
+        },
+        "BQM002": {
+          "$ref": "#/definitions/ruleOptionsBQM002"
+        },
+        "BQM003": {
+          "$ref": "#/definitions/ruleOptionsBQM003"
+        },
+        "BQM004": {
+          "$ref": "#/definitions/ruleOptionsBQM004"
+        },
+        "BQM005": {
+          "$ref": "#/definitions/ruleOptionsBQM005"
+        },
+        "BQN": {
+          "$ref": "#/definitions/ruleOptionsBQN"
+        },
+        "BQN001": {
+          "$ref": "#/definitions/ruleOptionsBQN001"
+        },
+        "BQN002": {
+          "$ref": "#/definitions/ruleOptionsBQN002"
+        },
+        "BQN003": {
+          "$ref": "#/definitions/ruleOptionsBQN003"
+        },
+        "BQN004": {
+          "$ref": "#/definitions/ruleOptionsBQN004"
+        },
+        "BQP001": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
+        },
+        "BQP002": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "BQP003": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "BQP004": {
+          "$ref": "#/definitions/ruleOptionsBQP004"
+        },
+        "BQP005": {
+          "$ref": "#/definitions/ruleOptionsBQP005"
+        },
+        "BQP006": {
+          "$ref": "#/definitions/ruleOptionsBQP006"
+        },
+        "BQP007": {
+          "$ref": "#/definitions/ruleOptionsBQP007"
+        },
+        "BQP008": {
+          "$ref": "#/definitions/ruleOptionsBQP008"
+        },
+        "BQP009": {
+          "$ref": "#/definitions/ruleOptionsBQP009"
+        },
+        "BQP010": {
+          "$ref": "#/definitions/ruleOptionsBQP010"
+        },
+        "BQP011": {
+          "$ref": "#/definitions/ruleOptionsBQP011"
+        },
+        "BQP012": {
+          "$ref": "#/definitions/ruleOptionsBQP012"
+        },
+        "BQP013": {
+          "$ref": "#/definitions/ruleOptionsBQP013"
+        },
+        "BQP014": {
+          "$ref": "#/definitions/ruleOptionsBQP014"
+        },
+        "BQP015": {
+          "$ref": "#/definitions/ruleOptionsBQP015"
+        },
+        "BQP016": {
+          "$ref": "#/definitions/ruleOptionsBQP016"
+        },
+        "BQP017": {
+          "$ref": "#/definitions/ruleOptionsBQP017"
+        },
+        "BQP018": {
+          "$ref": "#/definitions/ruleOptionsBQP018"
+        },
+        "BQP019": {
+          "$ref": "#/definitions/ruleOptionsBQP019"
+        },
+        "BQP020": {
+          "$ref": "#/definitions/ruleOptionsBQP020"
+        },
+        "BQP021": {
+          "$ref": "#/definitions/ruleOptionsBQP021"
+        },
+        "CV01": {
+          "$ref": "#/definitions/ruleOptionsCV01"
+        },
+        "CV02": {
+          "$ref": "#/definitions/ruleOptionsCV02"
+        },
+        "CV04": {
+          "$ref": "#/definitions/ruleOptionsCV04"
+        },
+        "CV05": {
+          "$ref": "#/definitions/ruleOptionsCV05"
+        },
+        "CV07": {
+          "$ref": "#/definitions/ruleOptionsCV07"
+        },
+        "CV08": {
+          "$ref": "#/definitions/ruleOptionsCV08"
+        },
+        "CV09": {
+          "$ref": "#/definitions/ruleOptionsCV09"
+        },
+        "CV12": {
+          "$ref": "#/definitions/ruleOptionsCV12"
+        },
+        "CV13": {
+          "$ref": "#/definitions/ruleOptionsCV13"
+        },
+        "JJ01": {
+          "$ref": "#/definitions/ruleOptionsJJ01"
+        },
+        "RF01": {
+          "$ref": "#/definitions/ruleOptionsRF01"
+        },
+        "RF02": {
+          "$ref": "#/definitions/ruleOptionsRF02"
+        },
+        "RF03": {
+          "$ref": "#/definitions/ruleOptionsRF03"
+        },
+        "RF04": {
+          "$ref": "#/definitions/ruleOptionsRF04"
+        },
+        "RF05": {
+          "$ref": "#/definitions/ruleOptionsRF05"
+        },
+        "RF06": {
+          "$ref": "#/definitions/ruleOptionsRF06"
+        },
+        "RF07": {
+          "$ref": "#/definitions/ruleOptionsRF07"
+        },
+        "ST01": {
+          "$ref": "#/definitions/ruleOptionsST01"
+        },
+        "ST02": {
+          "$ref": "#/definitions/ruleOptionsST02"
+        },
+        "ST03": {
+          "$ref": "#/definitions/ruleOptionsST03"
+        },
+        "ST04": {
+          "$ref": "#/definitions/ruleOptionsST04"
+        },
+        "ST05": {
+          "$ref": "#/definitions/ruleOptionsST05"
+        },
+        "ST06": {
+          "$ref": "#/definitions/ruleOptionsST06"
+        },
+        "ST07": {
+          "$ref": "#/definitions/ruleOptionsST07"
+        },
+        "ST08": {
+          "$ref": "#/definitions/ruleOptionsST08"
+        },
+        "ST09": {
+          "$ref": "#/definitions/ruleOptionsST09"
+        },
+        "ST10": {
+          "$ref": "#/definitions/ruleOptionsST10"
+        },
+        "ST11": {
+          "$ref": "#/definitions/ruleOptionsST11"
+        },
+        "ST12": {
+          "$ref": "#/definitions/ruleOptionsST12"
+        },
+        "ambiguous-order-by": {
+          "$ref": "#/definitions/ruleOptionsAM03"
+        },
+        "bignumeric-overuse": {
+          "$ref": "#/definitions/ruleOptionsBQP012"
+        },
+        "blocked-words": {
+          "$ref": "#/definitions/ruleOptionsCV09"
+        },
+        "class-word-type-mismatch": {
+          "$ref": "#/definitions/ruleOptionsBQN004"
+        },
+        "cluster-low-cardinality-lead": {
+          "$ref": "#/definitions/ruleOptionsBQP017"
+        },
+        "clustering-filter": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "clustering_filter": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "column-iso11179-class-word": {
+          "$ref": "#/definitions/ruleOptionsBQN003"
+        },
+        "comma-unnest-drops-rows": {
+          "$ref": "#/definitions/ruleOptionsBQC002"
+        },
+        "concat-nullable-arg": {
+          "$ref": "#/definitions/ruleOptionsBQC012"
+        },
+        "consecutive-semicolons": {
+          "$ref": "#/definitions/ruleOptionsST12"
+        },
+        "constant-predicate": {
+          "$ref": "#/definitions/ruleOptionsST10"
+        },
+        "count-distinct-approx": {
+          "$ref": "#/definitions/ruleOptionsBQP013"
+        },
+        "count-rows-style": {
+          "$ref": "#/definitions/ruleOptionsCV04"
+        },
+        "cte-inlined-ai-inference": {
+          "$ref": "#/definitions/ruleOptionsBQM003"
+        },
+        "dataset-naming-layer": {
+          "$ref": "#/definitions/ruleOptionsBQN001"
+        },
+        "ddl-missing-require-partition-filter": {
+          "$ref": "#/definitions/ruleOptionsBQP016"
+        },
+        "delete-all-use-truncate": {
+          "$ref": "#/definitions/ruleOptionsBQP020"
+        },
+        "derived-table-subquery": {
+          "$ref": "#/definitions/ruleOptionsST05"
+        },
+        "distinct-parentheses": {
+          "$ref": "#/definitions/ruleOptionsST08"
+        },
+        "distinct-with-group-by": {
+          "$ref": "#/definitions/ruleOptionsAM01"
+        },
+        "division-without-safe-divide": {
+          "$ref": "#/definitions/ruleOptionsBQC006"
+        },
+        "dml-in-procedural-loop": {
+          "$ref": "#/definitions/ruleOptionsBQP015"
+        },
+        "duplicate-column-alias": {
+          "$ref": "#/definitions/ruleOptionsAL08"
+        },
+        "duplicate-table-alias": {
+          "$ref": "#/definitions/ruleOptionsAL04"
+        },
+        "explicit-column-alias": {
+          "$ref": "#/definitions/ruleOptionsAL02"
+        },
+        "explicit-table-alias": {
+          "$ref": "#/definitions/ruleOptionsAL01"
+        },
+        "final-cte-select-star": {
+          "$ref": "#/definitions/ruleOptionsCV13"
+        },
+        "float64-equality": {
+          "$ref": "#/definitions/ruleOptionsBQC008"
+        },
+        "forbid-using-join": {
+          "$ref": "#/definitions/ruleOptionsST07"
+        },
+        "forbid-with-expression": {
+          "$ref": "#/definitions/ruleOptionsBQ01"
+        },
+        "format-drift": {
+          "$ref": "#/definitions/ruleOptionsBQL003"
+        },
+        "function-wrapped-join-key": {
+          "$ref": "#/definitions/ruleOptionsBQP019"
+        },
+        "gql-missing-acyclic-guard": {
+          "$ref": "#/definitions/ruleOptionsBQG002"
+        },
+        "gql-raw-element-return": {
+          "$ref": "#/definitions/ruleOptionsBQG003"
+        },
+        "gql-unbounded-path-quantifier": {
+          "$ref": "#/definitions/ruleOptionsBQG001"
+        },
+        "gql-unused-declare-or-let": {
+          "$ref": "#/definitions/ruleOptionsBQG004"
+        },
+        "implicit-cross-join": {
+          "$ref": "#/definitions/ruleOptionsAM08"
+        },
+        "implicit-timezone-temporal": {
+          "$ref": "#/definitions/ruleOptionsBQC011"
+        },
+        "inconsistent-group-order-refs": {
+          "$ref": "#/definitions/ruleOptionsAM06"
+        },
+        "inconsistent-single-table-qual": {
+          "$ref": "#/definitions/ruleOptionsRF03"
+        },
+        "insert-without-column-list": {
+          "$ref": "#/definitions/ruleOptionsBQC013"
+        },
+        "jinja-tag-padding": {
+          "$ref": "#/definitions/ruleOptionsJJ01"
+        },
+        "join-condition-table-order": {
+          "$ref": "#/definitions/ruleOptionsST09"
+        },
+        "keyword-as-identifier": {
+          "$ref": "#/definitions/ruleOptionsRF04"
+        },
+        "legacy-sql-syntax": {
+          "$ref": "#/definitions/ruleOptionsBQI011"
+        },
+        "limit-offset-without-order-by": {
+          "$ref": "#/definitions/ruleOptionsAM09"
+        },
+        "materialized-view-unsupported": {
+          "$ref": "#/definitions/ruleOptionsBQM005"
+        },
+        "merge-partition-purge-trap": {
+          "$ref": "#/definitions/ruleOptionsBQC003"
+        },
+        "mismatched-set-columns": {
+          "$ref": "#/definitions/ruleOptionsAM07"
+        },
+        "missing-partition-filter": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "missing_partition_filter": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "ml-external-feature-transform": {
+          "$ref": "#/definitions/ruleOptionsBQM004"
+        },
+        "ml-scaler-missing-over": {
+          "$ref": "#/definitions/ruleOptionsBQM001"
+        },
+        "multi-consumer-heavy-cte": {
+          "$ref": "#/definitions/ruleOptionsBQP008"
+        },
+        "nested-case-in-else": {
+          "$ref": "#/definitions/ruleOptionsST04"
+        },
+        "non-sargable-partition-predicate": {
+          "$ref": "#/definitions/ruleOptionsBQP006"
+        },
+        "not-equal-style": {
+          "$ref": "#/definitions/ruleOptionsCV01"
+        },
+        "not-in-list-with-null": {
+          "$ref": "#/definitions/ruleOptionsBQC010"
+        },
+        "not-in-nullable-subquery": {
+          "$ref": "#/definitions/ruleOptionsBQC001"
+        },
+        "null-comparison": {
+          "$ref": "#/definitions/ruleOptionsCV05"
+        },
+        "numeric-before-shuffle": {
+          "$ref": "#/definitions/ruleOptionsBQP011"
+        },
+        "order-by-without-limit-in-write": {
+          "$ref": "#/definitions/ruleOptionsBQP014"
+        },
+        "pipe-prefer-extend": {
+          "$ref": "#/definitions/ruleOptionsBQI009"
+        },
+        "prefer-chained-calls": {
+          "$ref": "#/definitions/ruleOptionsBQI005"
+        },
+        "prefer-coalesce": {
+          "$ref": "#/definitions/ruleOptionsCV02"
+        },
+        "prefer-countif": {
+          "$ref": "#/definitions/ruleOptionsBQI002"
+        },
+        "prefer-group-by-all": {
+          "$ref": "#/definitions/ruleOptionsBQI004"
+        },
+        "prefer-if-over-case": {
+          "$ref": "#/definitions/ruleOptionsBQI008"
+        },
+        "prefer-left-join": {
+          "$ref": "#/definitions/ruleOptionsCV08"
+        },
+        "prefer-logical-agg": {
+          "$ref": "#/definitions/ruleOptionsBQI003"
+        },
+        "prefer-named-window": {
+          "$ref": "#/definitions/ruleOptionsBQI007"
+        },
+        "prefer-qualify": {
+          "$ref": "#/definitions/ruleOptionsBQI001"
+        },
+        "prefer-typed-literal": {
+          "$ref": "#/definitions/ruleOptionsBQI010"
+        },
+        "prefer-with-expression": {
+          "$ref": "#/definitions/ruleOptionsBQI006"
+        },
+        "prohibited-stmt-in-transaction": {
+          "$ref": "#/definitions/ruleOptionsBQC005"
+        },
+        "recursive-cte-union-distinct": {
+          "$ref": "#/definitions/ruleOptionsBQC009"
+        },
+        "redundant-else-null": {
+          "$ref": "#/definitions/ruleOptionsST01"
+        },
+        "require-partition-filter": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
+        },
+        "require_partition_filter": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
+        },
+        "select-column-order": {
+          "$ref": "#/definitions/ruleOptionsST06"
+        },
+        "select-star-external": {
+          "$ref": "#/definitions/ruleOptionsBQP005"
+        },
+        "select-star-persistent": {
+          "$ref": "#/definitions/ruleOptionsBQP004"
+        },
+        "self-alias-column": {
+          "$ref": "#/definitions/ruleOptionsAL09"
+        },
+        "self-join-dedup": {
+          "$ref": "#/definitions/ruleOptionsBQP009"
+        },
+        "special-chars-in-identifier": {
+          "$ref": "#/definitions/ruleOptionsRF05"
+        },
+        "table-alias-length": {
+          "$ref": "#/definitions/ruleOptionsAL06"
+        },
+        "table-naming-suffix": {
+          "$ref": "#/definitions/ruleOptionsBQN002"
+        },
+        "top-level-statement-brackets": {
+          "$ref": "#/definitions/ruleOptionsCV07"
+        },
+        "unaliased-expression": {
+          "$ref": "#/definitions/ruleOptionsAL03"
+        },
+        "unbounded-ai-inference": {
+          "$ref": "#/definitions/ruleOptionsBQM002"
+        },
+        "unbounded-information-schema": {
+          "$ref": "#/definitions/ruleOptionsBQP007"
+        },
+        "undefined-table-qualifier": {
+          "$ref": "#/definitions/ruleOptionsRF01"
+        },
+        "unfiltered-cross-join": {
+          "$ref": "#/definitions/ruleOptionsBQP010"
+        },
+        "unknown-column-count": {
+          "$ref": "#/definitions/ruleOptionsAM04"
+        },
+        "unknown-noqa-code": {
+          "$ref": "#/definitions/ruleOptionsBQL002"
+        },
+        "unnecessary-backticks": {
+          "$ref": "#/definitions/ruleOptionsRF06"
+        },
+        "unnecessary-case": {
+          "$ref": "#/definitions/ruleOptionsST02"
+        },
+        "unqualified-column-multi-table": {
+          "$ref": "#/definitions/ruleOptionsRF02"
+        },
+        "unqualified-join": {
+          "$ref": "#/definitions/ruleOptionsAM05"
+        },
+        "unrounded-float64-output": {
+          "$ref": "#/definitions/ruleOptionsBQC014"
+        },
+        "unshielded-rollback-in-exception": {
+          "$ref": "#/definitions/ruleOptionsBQC004"
+        },
+        "unused-cte": {
+          "$ref": "#/definitions/ruleOptionsST03"
+        },
+        "unused-join": {
+          "$ref": "#/definitions/ruleOptionsST11"
+        },
+        "unused-noqa": {
+          "$ref": "#/definitions/ruleOptionsBQL001"
+        },
+        "unused-table-alias": {
+          "$ref": "#/definitions/ruleOptionsAL05"
+        },
+        "unused-unnest": {
+          "$ref": "#/definitions/ruleOptionsBQP018"
+        },
+        "where-join-condition": {
+          "$ref": "#/definitions/ruleOptionsCV12"
+        },
+        "wildcard-table-unbounded": {
+          "$ref": "#/definitions/ruleOptionsBQP021"
+        },
+        "window-default-range-frame": {
+          "$ref": "#/definitions/ruleOptionsBQC007"
+        },
+        "window-references-own-alias": {
+          "$ref": "#/definitions/ruleOptionsRF07"
+        }
+      },
+      "type": "object"
+    },
+    "severity": {
+      "enum": [
+        "error",
+        "warning",
+        "info",
+        "hint",
+        "off"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Validates the [lint] table of bqlang.toml (legacy .bqfmt.toml). Code generated by internal/rulegen from linter.Rules() and bqconfig; DO NOT EDIT. Run `go generate ./linter/...`.",
+  "properties": {
+    "lint": {
+      "$ref": "#/definitions/lint"
+    }
+  },
+  "title": "bqlang.toml [lint] section",
+  "type": "object"
+}
