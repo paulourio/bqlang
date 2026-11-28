@@ -1018,6 +1018,13 @@ func (l *Linter) checkPreparedWithConfig(
 	}
 
 	out = l.runLintRules(ctx, out, input, eff, li, tokens, mask, noqa)
+	// runLintRules stops early when ctx is cancelled. Its findings are then
+	// partial, and a caller that cached or published them would report a
+	// file as cleaner than it is.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	sortDiagnostics(out)
 
 	return out, nil
