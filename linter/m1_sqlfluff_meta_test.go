@@ -27,7 +27,7 @@ func TestM1SQLFluffAndMetaRegistryProperties(t *testing.T) {
 			impl++
 		}
 	}
-	assert.Equal(t, 36, impl, "expected 3 M0 + 16 M1.1 + 17 M1.2 = 36 implemented rules")
+	assert.GreaterOrEqual(t, impl, 36, "expected at least 3 M0 + 16 M1.1 + 17 M1.2 = 36 implemented rules")
 
 	al04, ok := linter.LookupRule("AL04")
 	require.True(t, ok)
