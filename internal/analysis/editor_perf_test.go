@@ -94,6 +94,19 @@ func perfOptions(cacheDir string, apiEnabled bool) *bqconfig.LSPOptions {
 func seedPerfDiskCache(tb testing.TB, cacheDir string, n int, now func() time.Time) {
 	tb.Helper()
 
+	var tables []int
+	for i := 0; i < n; i += perfPresentEvery {
+		tables = append(tables, i)
+	}
+
+	seedPerfTables(tb, cacheDir, now, tables...)
+}
+
+// seedPerfTables writes proj.ds.table_N for each N into the disk cache in
+// cacheDir, the way another bqpls process would.
+func seedPerfTables(tb testing.TB, cacheDir string, now func() time.Time, tables ...int) {
+	tb.Helper()
+
 	srv := httptest.NewServer(http.HandlerFunc(perfTableHandler))
 	defer srv.Close()
 
@@ -105,7 +118,7 @@ func seedPerfDiskCache(tb testing.TB, cacheDir string, n int, now func() time.Ti
 	seeder, err := catalog.NewStore(perfOptions(cacheDir, true), catalog.WithRestClient(rest), catalog.WithClock(now))
 	require.NoError(tb, err)
 
-	for i := 0; i < n; i += perfPresentEvery {
+	for _, i := range tables {
 		ref := catalog.TableRef{Project: "proj", Dataset: "ds", Table: "table_" + strconv.Itoa(i)}
 		_, ok := seeder.WaitForTable(context.Background(), ref, 10*time.Second)
 		require.True(tb, ok, "seed %s", ref.FullName())

@@ -565,6 +565,7 @@ type scriptState struct {
 	allDeclVars  []DeclaredVarInfo
 	allTempTbls  []TempTableInfo
 	overlayHash  [32]byte
+	probe        map[string]bool
 }
 
 func newScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*scriptState, error) {
@@ -959,7 +960,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 		defaultDataset: entry.cfg.Options.DefaultDataset,
 	}
 
-	if cached, ok := entry.resolvedCache[key]; ok && !anyUnresolvedNowCached(ss.store, cached.unresolvedRefs) {
+	if cached, ok := entry.resolvedCache[key]; ok && !ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		replayOverlayFromCache(ss, cached)
 
@@ -979,20 +980,6 @@ func (e *Engine) analyzeCachedStatementLocked(
 	applyCachedResolvedToStmt(st, res)
 
 	return key, true
-}
-
-func anyUnresolvedNowCached(store *catalog.Store, refs []catalog.TableRef) bool {
-	if store == nil || len(refs) == 0 {
-		return false
-	}
-
-	for _, ref := range refs {
-		if _, ok := store.GetTable(ref); ok {
-			return true
-		}
-	}
-
-	return false
 }
 
 func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
