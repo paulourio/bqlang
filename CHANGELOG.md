@@ -49,6 +49,7 @@ All notable changes to `bqlang` are documented in this file.
 - Computed the `bqpls` document outline only for statements that changed since the last request (762,002 to 255 allocations per keystroke on 3,000 statements).
 - Re-analyzed only the statements that could read a table when its metadata arrives or is refreshed, instead of every statement of every open document (3,002 to 3 analyses for one update on 3,000 statements). Statements that miss a table or read a wildcard table still re-run on every update.
 - Split statements with the document's own tokens when a document has no Jinja and no comments, instead of scanning it twice per change.
+- Cut allocations per lint in rules that inspect function calls (`BQI005` on a 150-deep query: 3,602 to 2,553 per check), resolve column references (`RF02` to `RF07`, `ST03`, `BQP006`, `BQP008`) or look up keywords (`RF04`: 632 to 478 on the typical model). Findings are unchanged.
 
 ### Fixed
 
@@ -75,6 +76,7 @@ All notable changes to `bqlang` are documented in this file.
 - Scanned backspace (0x08) as whitespace in SQL, as GoogleSQL does, so the fast flat-AST decoder keeps the parentheses flag of a query next to one.
 - Kept the first table metadata writes of a `bqpls` or `bqlint` process that opens a new `cache.db` while another converts it to WAL; opening now retries SQLite's busy error within the existing 5 s deadline.
 - Stopped clearing the disk-cache miss memo in the middle of a pass past 4,096 distinct missing tables. Past the limit, new misses are not remembered until older ones expire after 5 s, with one warning naming the limit.
+- Stopped `RF03` and `ST06` from slowing down quadratically on nested derived tables, and `ST03` and `BQP008` on long CTE chains (`RF03` on subqueries 80 to 160 deep went from 3.2 to 10.2 million instructions; all four now grow linearly). `ST05` is still quadratic, since its CTE fix copies each nested subquery's body.
 
 ## [1.2.0] - 2026-11-26
 
