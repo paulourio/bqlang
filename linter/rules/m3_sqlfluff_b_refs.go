@@ -139,6 +139,87 @@ func m3bQueryOutputNames(a *sqlir.FlatAST, qID uint32) (map[string]struct{}, boo
 	return out, true
 }
 
+// --- RF01: Undefined table qualifier ---
+
+// rf01UnrecognizedPrefix is the GoogleSQL analyzer message for a path whose
+// leading name matches no column, table alias, range variable, or variable.
+const rf01UnrecognizedPrefix = "Unrecognized name: "
+
+// checkRF01 reports multi-part column references whose qualifier the
+// analyzer could not bind (SELECT missing_tbl.col FROM t AS e).
+//
+// An AST-only check cannot tell a mistyped qualifier from STRUCT field
+// access (SELECT payload.user_id FROM events), and a successfully resolved
+// statement has no undefined qualifiers. RF01 therefore runs only on a
+// resolution attempt that failed over a complete catalog and maps the
+// analyzer's "Unrecognized name: X" error to the path expression that starts
+// at the error location with X as its first of at least two segments. The
+// schema-backed analyzer has already ruled out STRUCT columns, so the rule
+// has no STRUCT false positives. It complements the semantic diagnostic with
+// a rule code that severity, per-file-ignores, noqa, and SARIF can target.
+// The analyzer stops at its first error, so RF01 reports at most one
+// qualifier per analyzed statement.
+func checkRF01(ctx *StmtContext) {
+	if ctx == nil || ctx.FlatAST == nil || len(ctx.AnalyzeErrors) == 0 {
+		return
+	}
+
+	a := ctx.FlatAST
+	for _, ae := range ctx.AnalyzeErrors {
+		name, ok := rf01UnrecognizedName(ae.Message)
+		if !ok {
+			continue
+		}
+
+		if ident, found := rf01QualifierAt(a, ae.Offset, name); found {
+			ctx.Report(Finding{
+				Code:    "RF01",
+				Span:    nodeSpan(a, ident),
+				Message: fmt.Sprintf("qualifier %q does not match any table, alias, or column in scope", a.Text(ident)),
+			})
+		}
+	}
+}
+
+// rf01UnrecognizedName extracts X from "Unrecognized name: X[; Did you mean
+// Y?] [at l:c]".
+func rf01UnrecognizedName(msg string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(msg), rf01UnrecognizedPrefix)
+	if !ok {
+		return "", false
+	}
+
+	if i := strings.IndexAny(rest, "; ["); i >= 0 {
+		rest = rest[:i]
+	}
+
+	rest = strings.Trim(rest, "`")
+
+	return rest, rest != ""
+}
+
+// rf01QualifierAt returns the leading identifier of the multi-part path
+// expression starting at off whose first segment is name.
+func rf01QualifierAt(a *sqlir.FlatAST, off int, name string) (uint32, bool) {
+	for i := range a.Nodes {
+		id := uint32(i)
+		if int(a.Nodes[id].Start) != off || a.Kind(id) != googlesql.ASTNodeKindAstPathExpression {
+			continue
+		}
+
+		parts := a.PathParts(id)
+		if len(parts) < 2 || !strings.EqualFold(parts[0], name) {
+			continue
+		}
+
+		if ident := a.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode {
+			return ident, true
+		}
+	}
+
+	return sqlir.InvalidNode, false
+}
+
 // --- RF03: Consistent qualification in single-table queries ---
 
 type rf03Ref struct {

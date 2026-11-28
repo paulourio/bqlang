@@ -1,0 +1,96 @@
+rule = "RF01"
+
+[[cases]]
+description = "Qualifier matching no table, alias, or column triggers RF01 once resolved"
+kind = "positive"
+resolve = true
+expect_count = 3
+expect_severity = "error"
+input = """
+SELECT missing_tbl.user_id
+  FROM users AS u;
+
+SELECT usr.country
+  FROM users AS u;
+
+SELECT 1 AS a
+  FROM users AS u
+ WHERE EXISTS (
+         SELECT 1
+           FROM items AS i
+          WHERE i.user_id = uz.user_id
+       );
+"""
+
+[[cases]]
+description = "STRUCT field access, aliases, CTEs, UNNEST, unknown columns, and missing fields are not RF01"
+kind = "negative"
+resolve = true
+input = """
+SELECT address.city, p.address.zip
+  FROM m3b_profiles AS p;
+
+WITH c AS (SELECT user_id FROM users)
+SELECT c.user_id, users.country
+  FROM c
+       INNER JOIN
+       users
+       ON c.user_id = users.user_id;
+
+SELECT t.x
+  FROM UNNEST([STRUCT(1 AS x)]) AS t;
+
+SELECT missing_col
+  FROM users;
+
+SELECT u.missing_field
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Without resolution RF01 stays silent, so STRUCT access is never guessed"
+kind = "negative"
+input = """
+SELECT missing_tbl.user_id, address.city
+  FROM m3b_profiles AS p;
+"""
+
+[[cases]]
+description = "Qualifiers of unknown tables are left to the catalog, not RF01"
+kind = "negative"
+resolve = true
+input = """
+SELECT missing_tbl.user_id
+  FROM proj.ds.not_in_catalog AS n;
+"""
+
+[[cases]]
+description = "Jinja template with an undefined qualifier triggers RF01 once resolved"
+kind = "jinja"
+filename = "undefined_qualifier.sql.j2"
+resolve = true
+expect_count = 1
+input = """
+{# undefined qualifier #}
+SELECT missing_tbl.user_id
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Pipe SELECT with an undefined qualifier triggers RF01 once resolved"
+kind = "pipe"
+resolve = true
+expect_count = 1
+input = """
+FROM users AS u
+|> SELECT uu.user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source unchanged"
+kind = "idempotence"
+resolve = true
+input = """
+SELECT missing_tbl.user_id, u.country
+  FROM users AS u;
+"""

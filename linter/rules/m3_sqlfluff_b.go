@@ -13,6 +13,11 @@ import (
 func m3SQLFluffBRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
+			Code:              "RF01",
+			CheckStmt:         checkRF01,
+			RunOnAnalyzeError: true,
+		},
+		{
 			Code:           "RF03",
 			RequiredTokens: 0,
 			CheckStmt:      checkRF03,

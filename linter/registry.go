@@ -417,7 +417,7 @@ func canonicalRuleCatalog() []RuleMeta {
 
 		metaEntry("JJ01", "jinja-tag-padding", "Jinja tag padding", "Enforces single-space padding inside Jinja tags, expressions, and comments.", CategoryJinja, true, warn, ResolutionNone, ApplicabilitySafe, nil),
 
-		metaEntry("RF01", "undefined-table-qualifier", "Undefined table qualifier", "Flags column qualifiers that do not match an in-scope table or alias.", CategoryReferences, true, warn, ResolutionRequired, ApplicabilityNone, nil),
+		metaEntry("RF01", "undefined-table-qualifier", "Undefined table qualifier", "Flags column qualifiers that do not match an in-scope table or alias.", CategoryReferences, true, errSev, ResolutionRequired, ApplicabilityNone, nil),
 		metaEntry("RF02", "unqualified-column-multi-table", "Unqualified column in multi-table query", "Requires table qualifiers on columns in multi-table queries.", CategoryReferences, true, warn, ResolutionUpgradable, ApplicabilitySafe, nil),
 		metaEntry("RF03", "inconsistent-single-table-qual", "Inconsistent single-table qualifier", "Enforces consistent column qualification in single-table queries.", CategoryReferences, false, warn, ResolutionUpgradable, ApplicabilitySafe, nil),
 		metaEntry("RF04", "keyword-as-identifier", "Keyword as identifier", "Flags unquoted non-reserved SQL keywords used as identifiers.", CategoryReferences, false, warn, ResolutionNone, ApplicabilityNone, nil),

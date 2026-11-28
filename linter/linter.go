@@ -1318,6 +1318,7 @@ func (l *Linter) runStatementRules(
 		HasExprPlaceholder: st.HasExprPlaceholder,
 		UnresolvedRefs:     st.UnresolvedRefs,
 		PendingRefs:        st.PendingRefs,
+		AnalyzeErrors:      stmtAnalyzeErrors(st),
 		PrintOpts:          printOpts,
 		RuleOptsFn:         ruleOptsFn,
 		ReportFn:           func(f rules.Finding) { emit(st, f) },
@@ -1330,7 +1331,8 @@ func (l *Linter) runStatementRules(
 		}
 
 		m := &l.registry.rules[id]
-		if m.ResolutionMode == ResolutionRequired && len(st.Resolved) == 0 {
+		if m.ResolutionMode == ResolutionRequired && len(st.Resolved) == 0 &&
+			(!b.RunOnAnalyzeError || len(stmtCtx.AnalyzeErrors) == 0) {
 			return true
 		}
 
@@ -1597,6 +1599,45 @@ func appendSemanticDiagnostics(
 		if d, ok := buildCompilerDiag(input, li, tokens, st, line, col, msg, "semantic"); ok {
 			out = append(out, d)
 		}
+	}
+
+	return out
+}
+
+// stmtAnalyzeErrors returns st's analyzer errors that appendSemanticDiagnostics
+// reports, located as byte offsets of st.SQL.
+func stmtAnalyzeErrors(st *PreparedStatement) []rules.AnalyzeError {
+	var (
+		out []rules.AnalyzeError
+		li  *syntax.LineIndex
+	)
+
+	add := func(err error, line, col int, msg string, hasPlaceholder bool, pending, unresolved []catalog.TableRef) {
+		if err == nil && msg == "" {
+			return
+		}
+
+		line, col, msg = parseErrDetails(err, line, col, msg)
+		if line <= 0 || shouldSuppressRefs(hasPlaceholder, msg, pending, unresolved) {
+			return
+		}
+
+		if li == nil {
+			li = syntax.NewLineIndex(st.SQL)
+		}
+
+		out = append(out, rules.AnalyzeError{Offset: li.ByteOffsetFromGoogleSQL(line, col), Message: msg})
+	}
+
+	if len(st.InnerAnalyzeErrs) == 0 {
+		add(st.AnalyzeErr, st.AnalyzeErrLine, st.AnalyzeErrCol, st.AnalyzeErrMsg,
+			st.HasExprPlaceholder, st.PendingRefs, st.UnresolvedRefs)
+
+		return out
+	}
+
+	for _, ir := range st.InnerAnalyzeErrs {
+		add(ir.Err, ir.Line, ir.Col, ir.Message, ir.HasExprPlaceholder, ir.PendingRefs, ir.UnresolvedRefs)
 	}
 
 	return out
