@@ -1,6 +1,7 @@
 package sqlir
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -95,7 +96,8 @@ type TempTableEntry struct {
 type ScopeIndex struct {
 	ast               *FlatAST
 	ctes              []CTEEntry
-	ctesByScope       map[uint32][]int
+	cteOrder          []int
+	ctesByName        map[string]cteRange
 	fromByScope       map[uint32][]FromTableEntry
 	tableRefs         []TableRefEntry
 	selectByNode      map[uint32][]SelectAliasEntry
@@ -134,24 +136,24 @@ func (s *ScopeIndex) CTEs() []CTEEntry {
 
 // LookupCTE resolves a CTE name visible from fromNode, walking enclosing query
 // scopes outward and honoring non-recursive CTE self-exclusion.
+//
+// Candidates come from a per-name index ordered nearest scope first (an
+// enclosing scope node has a smaller preorder index than the scopes it
+// contains), later definitions first within a scope. That order equals
+// walking fromNode's ancestors and scanning each scope's CTEs backwards, but
+// costs O(CTEs with that name) instead of O(depth x CTEs per scope): a
+// statement with n CTEs referencing each other made the walk quadratic.
 func (s *ScopeIndex) LookupCTE(name string, fromNode uint32) (CTEEntry, bool) {
 	if s == nil || s.ast == nil || name == "" || int(fromNode) >= len(s.ast.Nodes) {
 		return CTEEntry{}, false
 	}
 
-	target := strings.ToLower(name)
-	for cur := fromNode; cur != InvalidNode; cur = s.ast.Nodes[cur].Parent {
-		indices, ok := s.ctesByScope[cur]
-		if !ok {
-			continue
-		}
-
-		// Scan backwards so later/shadowing definitions match first if present.
-		for _, idx := range slices.Backward(indices) {
-			entry := s.ctes[idx]
-			if entry.LowerName == target && s.isCTEVisibleFrom(entry, fromNode) {
-				return entry, true
-			}
+	r := s.ctesByName[strings.ToLower(name)]
+	for _, idx := range s.cteOrder[r.start:r.end] {
+		entry := s.ctes[idx]
+		inScope := entry.ScopeNode == fromNode || s.ast.Contains(entry.ScopeNode, fromNode)
+		if inScope && s.isCTEVisibleFrom(entry, fromNode) {
+			return entry, true
 		}
 	}
 
@@ -305,7 +307,6 @@ func (s *ScopeIndex) IsTempTable(parts []string) bool {
 func buildScopeIndex(a *FlatAST) *ScopeIndex {
 	idx := &ScopeIndex{
 		ast:               a,
-		ctesByScope:       make(map[uint32][]int),
 		fromByScope:       make(map[uint32][]FromTableEntry),
 		selectByNode:      make(map[uint32][]SelectAliasEntry),
 		windowsByScope:    make(map[uint32][]WindowDefEntry),
@@ -319,7 +320,48 @@ func buildScopeIndex(a *FlatAST) *ScopeIndex {
 		idx.indexNode(id, googlesql.ASTNodeKind(a.Nodes[i].Kind))
 	}
 
+	idx.indexCTENames()
+
 	return idx
+}
+
+// cteRange is a half-open range of ScopeIndex.cteOrder.
+type cteRange struct{ start, end int }
+
+// indexCTENames orders CTE indices by name, then nearest scope first (larger
+// scope node index), then latest definition first, in the lookup order of
+// LookupCTE.
+func (s *ScopeIndex) indexCTENames() {
+	if len(s.ctes) == 0 {
+		return
+	}
+
+	s.cteOrder = make([]int, len(s.ctes))
+	for i := range s.cteOrder {
+		s.cteOrder[i] = i
+	}
+
+	slices.SortFunc(s.cteOrder, func(x, y int) int {
+		ex, ey := &s.ctes[x], &s.ctes[y]
+
+		return cmp.Or(
+			strings.Compare(ex.LowerName, ey.LowerName),
+			cmp.Compare(ey.ScopeNode, ex.ScopeNode),
+			cmp.Compare(y, x),
+		)
+	})
+
+	s.ctesByName = make(map[string]cteRange)
+	for start := 0; start < len(s.cteOrder); {
+		name := s.ctes[s.cteOrder[start]].LowerName
+		end := start + 1
+		for end < len(s.cteOrder) && s.ctes[s.cteOrder[end]].LowerName == name {
+			end++
+		}
+
+		s.ctesByName[name] = cteRange{start: start, end: end}
+		start = end
+	}
 }
 
 func (s *ScopeIndex) indexNode(id uint32, kind googlesql.ASTNodeKind) {
@@ -377,7 +419,6 @@ func (s *ScopeIndex) indexWithClause(withID uint32) {
 
 		name := s.identName(nameID)
 		queryID := s.ast.ChildByKind(aqID, googlesql.ASTNodeKindAstQuery)
-		idx := len(s.ctes)
 		s.ctes = append(s.ctes, CTEEntry{
 			Name:           name,
 			LowerName:      strings.ToLower(name),
@@ -388,7 +429,6 @@ func (s *ScopeIndex) indexWithClause(withID uint32) {
 			ScopeNode:      scopeNode,
 			IsRecursive:    isRec,
 		})
-		s.ctesByScope[scopeNode] = append(s.ctesByScope[scopeNode], idx)
 
 		return true
 	})

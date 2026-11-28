@@ -40,9 +40,7 @@ const ruleScalingLimit = 2.8
 // superlinearRules maps "CODE/input" to why that rule may grow faster than
 // linearly on that input.
 var superlinearRules = map[string]string{
-	"ST05/subqueries":  "each nested derived table's CTE fix copies its body, so the fix text alone is quadratic in the depth",
-	"ST03/cte_chain":   "known: CTE lookup scans every CTE of the scope",
-	"BQP008/cte_chain": "known: CTE lookup scans every CTE of the scope",
+	"ST05/subqueries": "each nested derived table's CTE fix copies its body, so the fix text alone is quadratic in the depth",
 }
 
 // noopRuleCode selects BQP001, which needs --resolve and so does nothing
