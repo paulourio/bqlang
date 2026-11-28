@@ -13,6 +13,10 @@ import (
 func m3BQPerfRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
+			Code:      "BQP008",
+			CheckStmt: checkBQP008,
+		},
+		{
 			Code:     "BQP009",
 			ASTKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstJoin},
 			CheckASTNode: func(ctx *ASTContext, nodeIdx uint32) {
