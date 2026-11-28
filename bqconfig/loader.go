@@ -1,0 +1,582 @@
+package bqconfig
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/paulourio/bqlang/formatter"
+)
+
+// UserConfigEnv overrides the user file path; an empty value disables it.
+const UserConfigEnv = "BQLANG_USER_CONFIG"
+
+// maxExtendsDepth bounds an extends chain, the file itself included.
+const maxExtendsDepth = 8
+
+// ErrConfigConflict is returned when one directory holds both bqlang.toml and
+// .bqfmt.toml.
+var ErrConfigConflict = errors.New("conflicting config files")
+
+// LoadedConfig is the resolved configuration for one SQL file.
+type LoadedConfig struct {
+	PrintOptions *formatter.PrintOptions
+	LSP          *LSPOptions
+	LSPDefined   LSPDefinedFields
+	Lint         *LintOptions
+	LintDefined  LintDefinedFields
+	// BaseDir and ConfigPath name the folder file that governs the SQL file
+	// (or the user file when no folder file exists); both are "" when the
+	// built-in defaults apply.
+	BaseDir    string
+	ConfigPath string
+
+	// MaxBytesBilled is the strictest limit across the user file and the
+	// folder chain; 0 means no limit.
+	MaxBytesBilled int64
+	// Labels computes job labels for a billing project.
+	Labels *Labels
+	// UI is the [ui] table of the user file, for the bqui app.
+	UI map[string]any
+	// UserConfigPath is the user file consulted ("" when disabled).
+	UserConfigPath string
+	// Warnings are non-fatal problems: deprecated file names, skipped files
+	// owned by another user, [ui] in a folder file.
+	Warnings []string
+}
+
+// LoaderOption configures a Loader.
+type LoaderOption func(*Loader)
+
+// WithHome sets the home directory that bounds discovery (default
+// os.UserHomeDir).
+func WithHome(dir string) LoaderOption {
+	return func(l *Loader) { l.home = filepath.Clean(dir) }
+}
+
+// WithUserConfig sets the user file path; "" disables the user file. The
+// default comes from BQLANG_USER_CONFIG, then os.UserConfigDir()/bqlang.
+func WithUserConfig(path string) LoaderOption {
+	return func(l *Loader) { l.userPath, l.userSet = path, true }
+}
+
+// Loader resolves bqlang.toml configuration for SQL files (docs/config.md).
+// It is safe for concurrent use and caches parsed files in memory, revalidated
+// by stat identity on every call.
+type Loader struct {
+	mu           sync.Mutex
+	explicitPath string
+	home         string
+	userPath     string
+	userSet      bool
+	uid          int
+
+	dirs  map[string]dirEntry
+	files map[string]*fileEntry
+	// explicitCfg is kept for callers that inspect the explicit file.
+	explicitCfg *parsedConfig
+}
+
+type dirEntry struct {
+	id      statID
+	name    string // config file name found in the directory, "" = none
+	warning string
+	err     error
+}
+
+type fileEntry struct {
+	cfg  *parsedConfig
+	err  error
+	deps []fileDep
+}
+
+type fileDep struct {
+	path   string
+	id     statID
+	exists bool
+	racy   bool
+	sum    [sha256.Size]byte
+}
+
+// NewLoader creates a Loader. A non-empty explicitPath replaces discovery for
+// every file, as the -config flag does.
+func NewLoader(explicitPath string, opts ...LoaderOption) (*Loader, error) {
+	l := &Loader{
+		explicitPath: explicitPath,
+		dirs:         map[string]dirEntry{},
+		files:        map[string]*fileEntry{},
+		uid:          os.Getuid(),
+	}
+
+	for _, opt := range opts {
+		opt(l)
+	}
+
+	if l.home == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			l.home = filepath.Clean(home)
+		}
+	}
+
+	if !l.userSet {
+		l.userPath = defaultUserConfigPath()
+	}
+
+	if explicitPath != "" {
+		abs, err := filepath.Abs(explicitPath)
+		if err != nil {
+			abs = explicitPath
+		}
+
+		l.explicitPath = abs
+
+		l.mu.Lock()
+		cfg, err := l.chainLocked(abs, nil)
+		l.mu.Unlock()
+
+		if errors.Is(err, fs.ErrNotExist) {
+			err = fmt.Errorf("read config %s: %w", abs, err)
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		l.explicitCfg = cfg
+	}
+
+	return l, nil
+}
+
+func defaultUserConfigPath() string {
+	if v, ok := os.LookupEnv(UserConfigEnv); ok {
+		return v
+	}
+
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+
+	return filepath.Join(dir, "bqlang", FileName)
+}
+
+// Invalidate drops every cached entry. Callers rarely need it: entries are
+// revalidated against the file system on every lookup.
+func (l *Loader) Invalidate() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	clear(l.dirs)
+	clear(l.files)
+
+	if l.explicitPath != "" {
+		cfg, err := l.chainLocked(l.explicitPath, nil)
+		if err != nil {
+			return err
+		}
+
+		l.explicitCfg = cfg
+	}
+
+	return nil
+}
+
+// ConfigFor resolves the configuration for filename. With isStdin the text is
+// treated as a file in the working directory.
+func (l *Loader) ConfigFor(filename string, isStdin bool) (*LoadedConfig, error) {
+	target := filename
+
+	if isStdin || filename == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("getwd: %w", err)
+		}
+
+		target = filepath.Join(wd, "stdin.sql")
+	} else if abs, err := filepath.Abs(filename); err == nil {
+		target = abs
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var warnings []string
+
+	user, _, err := l.userLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	var chain *parsedConfig
+
+	if l.explicitPath != "" {
+		if chain, err = l.chainLocked(l.explicitPath, nil); err != nil {
+			return nil, err
+		}
+
+		l.explicitCfg = chain
+	} else {
+		found, warn, err := l.discoverLocked(filepath.Dir(target))
+		if err != nil {
+			return nil, err
+		}
+
+		warnings = append(warnings, warn...)
+
+		if found != "" {
+			if chain, err = l.chainLocked(found, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return l.compose(target, isStdin, user, chain, warnings), nil
+}
+
+// OptionsFor returns the resolved formatter options for filename.
+func (l *Loader) OptionsFor(filename string, isStdin bool) (*formatter.PrintOptions, error) {
+	cfg, err := l.ConfigFor(filename, isStdin)
+	if err != nil {
+		return nil, err
+	}
+
+	return cfg.PrintOptions, nil
+}
+
+// compose combines the user file and the folder chain per docs/config.md
+// section 1: the chain decides format, lint and cost; the user file fills in
+// only when there is no chain; labels add up; the limit is the strictest.
+func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig, warnings []string) *LoadedConfig {
+	sql := chain
+	if sql == nil {
+		sql = user
+	}
+
+	out := &LoadedConfig{
+		PrintOptions:   formatter.DefaultPrintOptions(),
+		LSP:            DefaultLSPOptions(),
+		Lint:           DefaultLintOptions(),
+		UserConfigPath: l.userPath,
+	}
+
+	if sql != nil {
+		out.PrintOptions = sql.selectOptions(target, isStdin)
+		out.LSP, out.LSPDefined = cloneLSPOptions(sql.lsp), sql.lspDefined
+		out.Lint, out.LintDefined = cloneLintOptions(sql.lint), sql.lintDefined
+		out.BaseDir, out.ConfigPath = sql.baseDir, sql.configPath
+	}
+
+	labels := &Labels{chain: newLabelLayer(), user: newLabelLayer(), file: target}
+	if isStdin {
+		labels.file = ""
+	}
+
+	if user != nil {
+		out.UI = user.ui
+		out.MaxBytesBilled = user.maxBytes
+		labels.user, labels.userBilling = user.labels, user.billing
+		warnings = append(warnings, user.warnings...)
+	}
+
+	if chain != nil {
+		out.MaxBytesBilled = minLimit(out.MaxBytesBilled, chain.maxBytes)
+		labels.chain, labels.chainBill, labels.unset = chain.labels, chain.billing, chain.unset
+		warnings = append(warnings, chain.warnings...)
+
+		if len(chain.ui) > 0 {
+			warnings = append(warnings, fmt.Sprintf("config %s: [ui] applies only in your user file (%s); ignored here", chain.configPath, l.userPath))
+		}
+	}
+
+	out.Labels = labels
+	out.Warnings = slices.Compact(warnings)
+
+	return out
+}
+
+// userLocked returns the merged user file; ok is false when it is disabled
+// or missing.
+func (l *Loader) userLocked() (cfg *parsedConfig, ok bool, err error) {
+	if l.userPath == "" {
+		return nil, false, nil
+	}
+
+	cfg, err = l.chainLocked(l.userPath, nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+
+	return cfg, err == nil, err
+}
+
+// discoverLocked walks from dir upward and returns the nearest config file.
+// Inside the home directory the walk covers directories strictly below home;
+// outside it, it stops at the mount boundary.
+func (l *Loader) discoverLocked(dir string) (string, []string, error) {
+	dir, start, ok := existingAncestor(dir)
+	if !ok {
+		return "", nil, nil
+	}
+
+	inHome := l.home != "" && within(dir, l.home)
+
+	var warnings []string
+
+	for d := dir; !inHome || d != l.home; d = filepath.Dir(d) {
+		entry, ok := l.dirLocked(d, start, inHome)
+		if !ok {
+			break
+		}
+
+		if entry.err != nil {
+			return "", warnings, entry.err
+		}
+
+		if entry.warning != "" {
+			warnings = append(warnings, entry.warning)
+		}
+
+		if entry.name != "" {
+			return filepath.Join(d, entry.name), warnings, nil
+		}
+
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+
+	return "", warnings, nil
+}
+
+// existingAncestor returns dir, or its nearest existing ancestor when dir
+// does not exist yet (an unsaved buffer in a new folder).
+func existingAncestor(dir string) (string, fileInfo, bool) {
+	for {
+		if info, err := statPath(dir); err == nil {
+			return dir, info, true
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fileInfo{}, false
+		}
+
+		dir = parent
+	}
+}
+
+// dirLocked returns the cached scan of d, rescanning when d changed. ok is
+// false when the walk must stop: d is unreadable, or outside home it lies on
+// another mount than the start directory.
+func (l *Loader) dirLocked(d string, start fileInfo, inHome bool) (dirEntry, bool) {
+	info, err := statPath(d)
+	if err != nil {
+		return dirEntry{}, false
+	}
+
+	if !inHome && info.owned && start.owned && info.id.dev != start.id.dev {
+		return dirEntry{}, false
+	}
+
+	entry, ok := l.dirs[d]
+	if !ok || entry.id != info.id {
+		entry = l.scanDir(d, info.id)
+		l.dirs[d] = entry
+	}
+
+	return entry, true
+}
+
+func (l *Loader) scanDir(dir string, id statID) dirEntry {
+	entry := dirEntry{id: id}
+
+	var found []string
+
+	for _, name := range []string{FileName, LegacyFileName} {
+		info, err := statPath(filepath.Join(dir, name))
+		if err != nil || info.isDir {
+			continue
+		}
+
+		if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
+			entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", filepath.Join(dir, name), info.uid)
+
+			continue
+		}
+
+		found = append(found, name)
+	}
+
+	switch len(found) {
+	case 0:
+	case 1:
+		entry.name = found[0]
+	default:
+		entry.err = fmt.Errorf("config %s: %w: both %s and %s exist; keep one", dir, ErrConfigConflict, FileName, LegacyFileName)
+	}
+
+	return entry
+}
+
+// chainLocked returns path merged over its extends chain, from cache when
+// every file in the chain is unchanged. seen detects cycles.
+func (l *Loader) chainLocked(path string, seen []string) (*parsedConfig, error) {
+	if slices.Contains(seen, path) {
+		return nil, fmt.Errorf("config %s: extends cycle: %s", path, strings.Join(append(seen, path), " -> "))
+	}
+
+	if len(seen) >= maxExtendsDepth {
+		return nil, fmt.Errorf("config %s: extends chain deeper than %d files", path, maxExtendsDepth)
+	}
+
+	if e, ok := l.files[path]; ok && l.validLocked(e) {
+		return e.cfg, e.err
+	}
+
+	e := l.buildLocked(path, append(seen, path))
+	l.files[path] = e
+
+	return e.cfg, e.err
+}
+
+func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
+	dep, data, err := readDep(path)
+	e := &fileEntry{deps: []fileDep{dep}}
+
+	if err != nil {
+		e.err = err
+
+		return e
+	}
+
+	if len(seen) > 1 && dep.exists {
+		if info, serr := statPath(path); serr == nil && info.owned && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
+			e.err = fmt.Errorf("config %s: owned by another user (uid %d); refusing to extend it", path, info.uid)
+
+			return e
+		}
+	}
+
+	cfg, err := parseAnyFile(path, data)
+	if err != nil {
+		e.err = err
+
+		return e
+	}
+
+	var parent *parsedConfig
+
+	if cfg.extends != "" {
+		if parent, err = l.chainLocked(cfg.extends, seen); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				err = fmt.Errorf("config %s: extends %s: file not found", path, cfg.extends)
+			}
+
+			e.err = err
+
+			return e
+		}
+
+		e.deps = append(e.deps, l.files[cfg.extends].deps...)
+	}
+
+	e.cfg, e.err = mergeChild(parent, cfg)
+
+	return e
+}
+
+// validLocked reports whether every file an entry depends on is unchanged.
+// Racy files are reread and compared by content.
+func (l *Loader) validLocked(e *fileEntry) bool {
+	for i := range e.deps {
+		d := &e.deps[i]
+
+		info, err := statPath(d.path)
+		if err != nil {
+			if d.exists || !errors.Is(err, fs.ErrNotExist) {
+				return false
+			}
+
+			continue
+		}
+
+		if !d.exists || info.id != d.id {
+			return false
+		}
+
+		if d.racy {
+			data, err := os.ReadFile(d.path)
+			if err != nil || sha256.Sum256(data) != d.sum {
+				return false
+			}
+
+			d.racy = isRacy(info.id, time.Now())
+		}
+	}
+
+	return true
+}
+
+func readDep(path string) (fileDep, []byte, error) {
+	dep := fileDep{path: path}
+
+	info, err := statPath(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return dep, nil, err
+		}
+
+		return dep, nil, fmt.Errorf("config %s: %w", path, err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return dep, nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	// Re-stat after reading so a write racing the read is not cached as clean.
+	if after, err := statPath(path); err == nil && after.id != info.id {
+		info = after
+		data, _ = os.ReadFile(path)
+	}
+
+	dep.id, dep.exists = info.id, true
+	dep.sum = sha256.Sum256(data)
+	dep.racy = isRacy(info.id, time.Now())
+
+	return dep, bytes.Clone(data), nil
+}
+
+func isRacy(id statID, now time.Time) bool {
+	return now.Sub(time.Unix(0, id.mtime)) < racyWindow
+}
+
+// within reports whether path is inside dir (or equal to it).
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (p *parsedConfig) selectOptions(filename string, isStdin bool) *formatter.PrintOptions {
+	if !isStdin && len(p.styles) > 0 {
+		baseName := filepath.Base(filename)
+
+		for _, s := range p.styles {
+			if s.matches(matchPathFor(s.baseDir, filename), baseName) {
+				return clonePrintOptions(s.options)
+			}
+		}
+	}
+
+	return clonePrintOptions(p.fallback)
+}

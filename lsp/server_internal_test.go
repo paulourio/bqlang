@@ -158,12 +158,12 @@ func TestIsConfigDocumentAndLoadInitialConfigFallback(t *testing.T) {
 
 	assert.False(t, srv.isConfigDocument("untitled:foo.sql"))
 	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(customCfg)))
-	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.ConfigFileName))))
+	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.LegacyFileName))))
 	assert.False(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, "query.sql"))))
 
 	// loadInitialDefaultConfig warning fallback when loader encounters malformed .bqfmt.toml.
 	badDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(badDir, bqconfig.ConfigFileName), []byte("[lsp\nbad = ???"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(badDir, bqconfig.LegacyFileName), []byte("[lsp\nbad = ???"), 0o600))
 	loader, lErr := bqconfig.NewLoader("")
 	require.NoError(t, lErr)
 	cfg := loadInitialDefaultConfig(loader, slog.New(slog.DiscardHandler))
@@ -242,7 +242,7 @@ func TestTransportChunkedPayloadAndClosedSendRequest(t *testing.T) {
 func TestInjectedStoreNotBypassedByCWDBqfmtToml(t *testing.T) {
 	cwdDir := t.TempDir()
 	require.NoError(t, os.WriteFile(
-		filepath.Join(cwdDir, bqconfig.ConfigFileName),
+		filepath.Join(cwdDir, bqconfig.LegacyFileName),
 		[]byte("[lsp]\ndefault_project = \"cwd-proj\"\ndefault_dataset = \"cwd-ds\"\n"),
 		0o600,
 	))

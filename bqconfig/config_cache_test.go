@@ -109,7 +109,7 @@ cache_ttl_seconds = 43200
 		}
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, bqconfig.ConfigFileName)
+		cfgPath := filepath.Join(dir, bqconfig.LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`
 [lsp.project_cache_ttl_seconds]
 "repo-curated-mart" = 432000

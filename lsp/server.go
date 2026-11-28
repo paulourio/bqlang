@@ -1362,7 +1362,9 @@ func (s *Server) isConfigDocument(uri string) bool {
 		}
 	}
 
-	return filepath.Base(fsPath) == bqconfig.ConfigFileName
+	base := filepath.Base(fsPath)
+
+	return base == bqconfig.FileName || base == bqconfig.LegacyFileName
 }
 
 func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport, raw json.RawMessage) {

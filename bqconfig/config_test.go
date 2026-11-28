@@ -259,7 +259,7 @@ require_partition_filter_severity = "error"
 			t.Parallel()
 
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, ConfigFileName)
+			cfgPath := filepath.Join(dir, LegacyFileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 			target := filepath.Join(dir, "mart", "orders.sql")
@@ -302,7 +302,7 @@ func TestLSPFieldOverridesAndPathResolution(t *testing.T) {
 		require.NoError(t, os.MkdirAll(workspace, 0o750))
 
 		absSchemas := filepath.Join(root, "shared_schemas")
-		cfgPath := filepath.Join(workspace, ConfigFileName)
+		cfgPath := filepath.Join(workspace, LegacyFileName)
 		tomlContent := `
 [lsp]
 default_project = "analytics-prod"
@@ -354,7 +354,7 @@ require_partition_filter_severity = "error"
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte("[lsp]\ncache_dir = \"\"\n"), 0o600))
 
 		loader, err := NewLoader(cfgPath)
@@ -445,7 +445,7 @@ func TestLSPValidationErrors(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, ConfigFileName)
+			cfgPath := filepath.Join(dir, LegacyFileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 			_, err := NewLoader(cfgPath)
@@ -488,7 +488,7 @@ func TestLoaderDiscoveryCachingAndRace(t *testing.T) {
 		sub := filepath.Join(dir, "nested")
 		require.NoError(t, os.MkdirAll(sub, 0o750))
 
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		queryPath := filepath.Join(sub, "q.sql")
 
 		require.NoError(t, os.WriteFile(cfgPath, []byte("keyword_style = \"LOWER_CASE\"\n[lsp]\ndefault_project = \"p1\"\n"), 0o600))
@@ -501,14 +501,9 @@ func TestLoaderDiscoveryCachingAndRace(t *testing.T) {
 		assert.Equal(t, formatter.LowerCase, cfg1.PrintOptions.KeywordStyle)
 		assert.Equal(t, "p1", cfg1.LSP.DefaultProject)
 
-		// Update file on disk; cached loader still returns old values until Invalidate.
+		// Update file on disk; the cache revalidates by stat identity, so the
+		// next lookup sees the edit without Invalidate.
 		require.NoError(t, os.WriteFile(cfgPath, []byte("keyword_style = \"UPPER_CASE\"\n[lsp]\ndefault_project = \"p2\"\n"), 0o600))
-
-		cached, err := loader.ConfigFor(queryPath, false)
-		require.NoError(t, err)
-		assert.Equal(t, "p1", cached.LSP.DefaultProject)
-
-		require.NoError(t, loader.Invalidate())
 
 		reloaded, err := loader.ConfigFor(queryPath, false)
 		require.NoError(t, err)
@@ -541,7 +536,7 @@ func TestLoaderDiscoveryCachingAndRace(t *testing.T) {
 		require.NoError(t, os.MkdirAll(sub1, 0o750))
 		require.NoError(t, os.MkdirAll(sub2, 0o750))
 
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`
 default_style = "default"
 [[styles]]
@@ -603,7 +598,7 @@ func TestLoaderStdinDiscovery(t *testing.T) {
 	sub := filepath.Join(dir, "sub")
 	require.NoError(t, os.MkdirAll(sub, 0o750))
 
-	cfgPath := filepath.Join(dir, ConfigFileName)
+	cfgPath := filepath.Join(dir, LegacyFileName)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(`
 default_style = "default"
 
@@ -676,7 +671,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte("indentation = 4\n"), 0o600))
 
 		loader, err := NewLoader(cfgPath)
@@ -696,7 +691,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`
 [lsp]
 default_project = "file-proj"
@@ -822,7 +817,7 @@ exempt_columns = ["record_source"]
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ConfigFileName)
+				cfgPath := filepath.Join(dir, LegacyFileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 				target := filepath.Join(dir, "q.sql")
@@ -909,7 +904,7 @@ exempt_columns = ["record_source"]
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ConfigFileName)
+				cfgPath := filepath.Join(dir, LegacyFileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 				_, err := NewLoader(cfgPath)
@@ -923,7 +918,7 @@ exempt_columns = ["record_source"]
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\ncache_dir = \"\"\n"), 0o600))
 
 		loader, err := NewLoader(cfgPath)

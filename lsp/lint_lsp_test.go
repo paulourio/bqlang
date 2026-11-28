@@ -231,7 +231,7 @@ func TestLSPLintConfigPrecedencePerFileIgnoresAndDidSaveReload(t *testing.T) {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "my-proj.analytics.orders.json"), []byte(tableJSON), 0o600))
 
-	cfgPath := filepath.Join(wsDir, bqconfig.ConfigFileName)
+	cfgPath := filepath.Join(wsDir, bqconfig.LegacyFileName)
 	initialCfg := `
 [lsp]
 default_project = "my-proj"

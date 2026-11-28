@@ -9,6 +9,8 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/formatter"
 )
 
 func TestDefaultLintOptionsAndJSONRoundTrip(t *testing.T) {
@@ -159,7 +161,7 @@ func TestResolveAndFormatAfterFixModesTOMLAndJSON(t *testing.T) {
 			assert.Contains(t, err.Error(), ErrInvalidLintOption.Error())
 
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, ConfigFileName)
+			cfgPath := filepath.Join(dir, LegacyFileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\n"+tomlStr), 0o600))
 			_, loaderErr := NewLoader(cfgPath)
 			require.ErrorIs(t, loaderErr, ErrInvalidLintOption)
@@ -295,7 +297,7 @@ func TestLintRulesSchemaAll108RulesAndValidation(t *testing.T) {
 				}
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ConfigFileName)
+				cfgPath := filepath.Join(dir, LegacyFileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte("[lint.rules."+key+"]\n"), 0o600))
 
 				loader, err := NewLoader(cfgPath)
@@ -316,7 +318,7 @@ func TestLintRulesSchemaAll108RulesAndValidation(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, ConfigFileName)
+		cfgPath := filepath.Join(dir, LegacyFileName)
 		content := `
 [lint.rules.al06]
 min_alias_length = 2
@@ -454,7 +456,7 @@ match_source = true
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ConfigFileName)
+				cfgPath := filepath.Join(dir, LegacyFileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 				_, err := NewLoader(cfgPath)
@@ -586,7 +588,7 @@ func TestAbsoluteGlobPreservationAcrossDecodeMergeAndMatch(t *testing.T) {
 		t.Parallel()
 
 		repoDir := t.TempDir()
-		cfgPath := filepath.Join(repoDir, ConfigFileName)
+		cfgPath := filepath.Join(repoDir, LegacyFileName)
 		cfg := `
 [lint]
 exclude = ["/tmp/outside/*.sql", "//var//./log/*.sql/", 'c:\outside\*.sql\']
@@ -657,7 +659,7 @@ extend_exclude = ["/**/*.sql"]
 			"[lint.per_file_ignores]\n'C:/..' = ['BQP001']\n",
 		} {
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, ConfigFileName)
+			cfgPath := filepath.Join(dir, LegacyFileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte(bad), 0o600))
 			_, err := NewLoader(cfgPath)
 			require.ErrorIs(t, err, ErrInvalidLintOption)
@@ -713,14 +715,14 @@ extend_exclude = ["/**/*.sql"]
 		assert.Equal(t, []string{"BQP002"}, rebased.PerFileIgnores["models/*.sql"])
 	})
 
-	t.Run("Loader ConfigFor hierarchical merge preserves parent absolute globs", func(t *testing.T) {
+	t.Run("Loader ConfigFor extends merge preserves parent absolute globs", func(t *testing.T) {
 		t.Parallel()
 
 		root := t.TempDir()
 		childDir := filepath.Join(root, "tmp")
 		require.NoError(t, os.MkdirAll(childDir, 0o750))
 
-		require.NoError(t, os.WriteFile(filepath.Join(root, ConfigFileName), []byte(`
+		require.NoError(t, os.WriteFile(filepath.Join(root, FileName), []byte(`
 [lint]
 exclude = ["/tmp/outside/*.sql"]
 
@@ -728,7 +730,9 @@ exclude = ["/tmp/outside/*.sql"]
 "/**/*.sql" = ["BQP001"]
 "/tmp/outside/*.sql" = ["BQP004"]
 `), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(childDir, ConfigFileName), []byte(`
+		require.NoError(t, os.WriteFile(filepath.Join(childDir, FileName), []byte(`
+extends = "../bqlang.toml"
+
 [lint]
 extend_ignore = ["ST01"]
 `), 0o600))
@@ -751,7 +755,7 @@ extend_ignore = ["ST01"]
 func TestHierarchicalMergeAndPrecedence(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Loader merges ancestor [lint] parent-to-child while keeping PrintOptions and LSP nearest-wins", func(t *testing.T) {
+	t.Run("Loader merges an extends chain parent-to-child", func(t *testing.T) {
 		t.Parallel()
 
 		root := t.TempDir()
@@ -760,11 +764,11 @@ func TestHierarchicalMergeAndPrecedence(t *testing.T) {
 		require.NoError(t, os.MkdirAll(stagingDir, 0o750))
 
 		rootCfg := `
+[format]
 indentation = 4
 
-[lsp]
-default_project = "root-proj"
-require_partition_filter_severity = "error"
+[cost]
+warn_above = "1 TB"
 
 [lint]
 select = ["DEFAULT", "AL06"]
@@ -785,10 +789,10 @@ BQC001 = "warning"
 min_alias_length = 2
 `
 		childCfg := `
-keyword_style = "LOWER_CASE"
+extends = "../bqlang.toml"
 
-[lsp]
-default_project = "child-proj"
+[format]
+keyword_style = "LOWER_CASE"
 
 [lint]
 extend_select = ["BQI002", "BQI001"]
@@ -804,8 +808,8 @@ BQC001 = "error"
 [lint.rules.al06]
 max_alias_length = 20
 `
-		require.NoError(t, os.WriteFile(filepath.Join(root, ConfigFileName), []byte(rootCfg), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(modelsDir, ConfigFileName), []byte(childCfg), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, FileName), []byte(rootCfg), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(modelsDir, FileName), []byte(childCfg), 0o600))
 
 		loader, err := NewLoader("")
 		require.NoError(t, err)
@@ -814,13 +818,13 @@ max_alias_length = 20
 		loaded, err := loader.ConfigFor(target, false)
 		require.NoError(t, err)
 
-		// PrintOptions & LSP remain strictly nearest-wins (child config).
-		assert.Equal(t, filepath.Join(modelsDir, ConfigFileName), loaded.ConfigPath)
+		// extends merges [format] and [cost] key by key.
+		assert.Equal(t, filepath.Join(modelsDir, FileName), loaded.ConfigPath)
 		assert.Equal(t, modelsDir, loaded.BaseDir)
-		assert.Equal(t, 2, loaded.PrintOptions.Indentation, "PrintOptions must not inherit parent indentation=4")
-		assert.Equal(t, "child-proj", loaded.LSP.DefaultProject)
-		assert.Equal(t, SeverityWarning, loaded.LSP.RequirePartitionFilterSeverity, "LSP must not inherit parent [lsp] settings")
-		assert.False(t, loaded.LSPDefined.RequirePartitionFilterSeverity)
+		assert.Equal(t, 4, loaded.PrintOptions.Indentation, "[format] inherits the parent's indentation through extends")
+		assert.Equal(t, formatter.LowerCase, loaded.PrintOptions.KeywordStyle)
+		assert.Equal(t, int64(1e12), loaded.LSP.CostWarningThresholdBytes)
+		assert.True(t, loaded.LSPDefined.CostWarningThresholdBytes)
 
 		// [lint] merged parent-to-child.
 		assert.Equal(t, []string{"DEFAULT", "AL06"}, loaded.Lint.Select)
@@ -877,7 +881,7 @@ max_alias_length = 20
 		assert.Empty(t, merged.ExtendSelect)
 	})
 
-	t.Run("cross-level hierarchical merge runs post-merge Validate", func(t *testing.T) {
+	t.Run("extends merge runs post-merge Validate", func(t *testing.T) {
 		t.Parallel()
 
 		root := t.TempDir()
@@ -885,13 +889,13 @@ max_alias_length = 20
 		require.NoError(t, os.MkdirAll(childDir, 0o750))
 
 		require.NoError(t, os.WriteFile(
-			filepath.Join(root, ConfigFileName),
+			filepath.Join(root, FileName),
 			[]byte("[lint.rules.al06]\nmin_alias_length = 10\n"),
 			0o600,
 		))
 		require.NoError(t, os.WriteFile(
-			filepath.Join(childDir, ConfigFileName),
-			[]byte("[lint.rules.al06]\nmax_alias_length = 5\n"),
+			filepath.Join(childDir, FileName),
+			[]byte("extends = \"../bqlang.toml\"\n[lint.rules.al06]\nmax_alias_length = 5\n"),
 			0o600,
 		))
 

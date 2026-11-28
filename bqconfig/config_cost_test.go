@@ -32,7 +32,7 @@ func TestCostLSPOptionsTOMLDecodeAndMerge(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, bqconfig.ConfigFileName)
+	cfgPath := filepath.Join(dir, bqconfig.LegacyFileName)
 	content := `
 [lsp]
 gcloud_path = "~/.gcloudsdk/bin/gcloud"

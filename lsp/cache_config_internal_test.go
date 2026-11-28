@@ -54,7 +54,7 @@ func TestClientAndTOMLProjectCacheTTLAdditiveResolution(t *testing.T) {
 		t.Parallel()
 
 		wsDir := t.TempDir()
-		cfgPath := filepath.Join(wsDir, bqconfig.ConfigFileName)
+		cfgPath := filepath.Join(wsDir, bqconfig.LegacyFileName)
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`
 [lsp]
 default_project = "repo-proj"

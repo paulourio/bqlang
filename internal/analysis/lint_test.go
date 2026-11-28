@@ -1156,7 +1156,7 @@ func TestEngineDefaultOptsAndClientLSPPrecedence(t *testing.T) {
 		require.NoError(t, err)
 
 		dir := t.TempDir()
-		lintOnlyPath := filepath.Join(dir, bqconfig.ConfigFileName)
+		lintOnlyPath := filepath.Join(dir, bqconfig.LegacyFileName)
 		require.NoError(t, os.WriteFile(lintOnlyPath, []byte("[lint]\nenabled = true\n"), 0o600))
 		loader, err := bqconfig.NewLoader(lintOnlyPath)
 		require.NoError(t, err)
