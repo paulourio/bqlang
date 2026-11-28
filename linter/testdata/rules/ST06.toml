@@ -1,0 +1,105 @@
+rule = "ST06"
+
+[[cases]]
+description = "Opt-in ST06 flags a simple column listed after a calculation"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 1
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+input = """
+SELECT UPPER(country) AS country_code,
+       user_id
+  FROM users;
+"""
+
+[[cases]]
+description = "Resolved wildcard listed after simple columns triggers ST06"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+input = """
+SELECT u.user_id, u.*
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Position-sensitive SELECTs are exempt: set operations, ordinals, AS STRUCT, INSERT, IN tuples"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+input = """
+SELECT UPPER(country) AS c, user_id FROM users
+UNION ALL
+SELECT country, user_id FROM users;
+
+SELECT UPPER(country) AS c, user_id
+  FROM users
+ GROUP BY 1, 2;
+
+SELECT ARRAY(SELECT AS STRUCT UPPER(country) AS c, user_id FROM users) AS arr;
+
+INSERT INTO ds.users (country, user_id)
+SELECT UPPER(country), user_id FROM users;
+
+SELECT *
+  FROM users
+ WHERE (user_id, country) IN (SELECT (user_id + 1, country) FROM users);
+
+SELECT *, user_id, CAST(user_id AS STRING) AS s, UPPER(country) AS c
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template out-of-order SELECT triggers ST06"
+kind = "jinja"
+filename = "column_order.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+input = """
+SELECT COUNT(*) AS n, country
+  FROM {{ ref('users') }}
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "Pipe SELECT out-of-order targets trigger ST06"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+input = """
+FROM users
+|> SELECT UPPER(country) AS c, user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix reorders targets stably and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["ST06"]
+"""
+expected_fixed = """
+SELECT user_id, CAST(user_id AS STRING) AS s, UPPER(country) AS c
+  FROM users;
+"""
+input = """
+SELECT UPPER(country) AS c, user_id, CAST(user_id AS STRING) AS s
+  FROM users;
+"""

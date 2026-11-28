@@ -1,0 +1,139 @@
+rule = "ST07"
+
+[[cases]]
+description = "Opt-in ST07 flags JOIN ... USING"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+SELECT u.country, i.price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       USING (user_id);
+"""
+
+[[cases]]
+description = "Resolved LEFT JOIN USING with multiple columns triggers ST07"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+SELECT u.user_id, i.price
+  FROM users AS u
+       LEFT JOIN
+       items AS i
+       USING (user_id, country);
+"""
+
+[[cases]]
+description = "ON joins, comma UNNEST, and the default-off configuration are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+SELECT u.country, i.price, t
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.user_id
+       CROSS JOIN
+       UNNEST(u.tags) AS t;
+"""
+
+[[cases]]
+description = "Rule is off by default"
+kind = "negative"
+input = """
+SELECT u.country
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       USING (user_id);
+"""
+
+[[cases]]
+description = "Jinja template USING join triggers ST07"
+kind = "jinja"
+filename = "using_join.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+SELECT u.country
+  FROM {{ ref('users') }} AS u
+       INNER JOIN
+       {{ ref('items') }} AS i
+       USING (user_id);
+"""
+
+[[cases]]
+description = "Pipe JOIN USING triggers ST07 without an automatic rewrite"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+FROM users AS u
+|> JOIN items AS i USING (user_id)
+|> SELECT u.country, i.price;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites USING to qualified ON predicates and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+expected_fixed = """
+SELECT u.country, i.price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.user_id AND u.country = i.country;
+"""
+input = """
+SELECT u.country, i.price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       USING (user_id, country);
+"""
+
+[[cases]]
+description = "Bare reference to the merged USING column and FULL JOIN keep ST07 diagnostic-only"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+input = """
+SELECT user_id, u.country, i.price
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       USING (user_id);
+
+SELECT u.country, i.price
+  FROM users AS u
+       FULL JOIN
+       items AS i
+       USING (user_id);
+"""

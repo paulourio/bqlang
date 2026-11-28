@@ -28,6 +28,24 @@ func m3SQLFluffBRuleBindings() []RuleBinding {
 			CheckASTNode: checkST04Node,
 		},
 		{
+			Code:           "ST05",
+			RequiredTokens: 0,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTableSubquery},
+			CheckASTNode:   checkST05Node,
+		},
+		{
+			Code:           "ST06",
+			RequiredTokens: 0,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstSelectList},
+			CheckASTNode:   checkST06Node,
+		},
+		{
+			Code:           "ST07",
+			RequiredTokens: syntax.MaskHasUsing,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstUsingClause},
+			CheckASTNode:   checkST07Node,
+		},
+		{
 			Code:           "ST08",
 			RequiredTokens: syntax.MaskHasDistinct,
 			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstSelect},
