@@ -1561,20 +1561,19 @@ func (s *session) runFixOnContent(
 	rawBytes []byte,
 	prepared *linter.PreparedInput,
 ) fileOutcome {
-	fixOpts := linter.FixOptions{
-		CheckOptions:   s.buildCheckOptions(displayPath, loaded, resolveMode, store),
-		UnsafeFixes:    s.opts.UnsafeFixes,
-		FormatAfterFix: s.opts.FormatAfterFix,
-	}
+	fixOpts := s.fixOptions(displayPath, loaded, resolveMode, store)
 
 	var (
 		res *linter.FixResult
 		err error
 	)
 
-	if prepared != nil {
+	switch {
+	case prepared != nil:
 		res, err = s.linter.FixPrepared(ctx, *prepared, fixOpts)
-	} else {
+	case store == nil:
+		res, err = s.fixFile(ctx, displayPath, origSrc, fixOpts)
+	default:
 		res, err = s.linter.Fix(ctx, origSrc, fixOpts)
 	}
 
@@ -1615,6 +1614,21 @@ func (s *session) runFixOnContent(
 	}
 
 	return out
+}
+
+// fixOptions builds the options runFixOnContent and the worker pool pass to
+// linter.Fix, so both sides fix a file the same way.
+func (s *session) fixOptions(
+	filename string,
+	loaded *bqconfig.LoadedConfig,
+	resolveMode bqconfig.ResolveMode,
+	store *catalog.Store,
+) linter.FixOptions {
+	return linter.FixOptions{
+		CheckOptions:   s.buildCheckOptions(filename, loaded, resolveMode, store),
+		UnsafeFixes:    s.opts.UnsafeFixes,
+		FormatAfterFix: s.opts.FormatAfterFix,
+	}
 }
 
 func (s *session) cachePostFix(

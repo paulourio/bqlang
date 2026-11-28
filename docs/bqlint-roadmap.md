@@ -289,7 +289,7 @@ flowchart LR
   - [x] `.pre-commit-hooks.yaml` defining `bqfmt` and `bqlint` hooks.
 - [x] **Parser pool (worker processes, not in-process isolates):**
   - [x] `internal/workerpool` re-executes the running binary as worker processes, each with its own `go-googlesql` parser, and counts the command's own parser as a slot it prefers while idle. Workers start only when a request finds no slot idle, so a single file, standard input and a fully cached run start none.
-  - [x] `bqfmt -workers N` and `bqlint --workers N` (also `bqpls check`) set the parser count; `0`, the default, picks one per available CPU up to 8. The linter keeps `--resolve`, `--fix` and `--add-noqa` in one process; its workers rebuild the session from the parent's arguments and resolve configuration from disk.
+  - [x] `bqfmt -workers N` and `bqlint --workers N` (also `bqpls check`) set the parser count; `0`, the default, picks one per available CPU up to 8. The linter keeps `--resolve` and `--add-noqa` in one process, and `--fix` runs `linter.Fix` in workers while the parent writes files; its workers rebuild the session from the parent's arguments and resolve configuration from disk.
   - [x] Decision: the planned `Isolate` / `Pool` inside `go-googlesql` would have needed instance-aware bindings, and those are generated upstream (`goccy/googlesql-wasm`) around one process-global module. Worker processes needed no upstream change. In-process isolates stay an option if the editor ever needs parallel parsing.
 
 #### M4 Exit Gate

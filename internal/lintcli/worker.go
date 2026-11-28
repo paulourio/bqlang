@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync/atomic"
 
+	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -28,11 +29,18 @@ const maxAutoParsers = 8
 type checkRequest struct {
 	Path   string `json:"path"`
 	Source string `json:"source"`
+	// Fix asks for linter.Fix instead of a check; the parent still writes
+	// the result, prints diffs and fills the lint cache.
+	Fix bool `json:"fix,omitempty"`
 }
 
 type checkResponse struct {
 	Diagnostics []linter.Diagnostic `json:"diagnostics,omitempty"`
-	Err         string              `json:"err,omitempty"`
+	Fix         *linter.FixResult   `json:"fix,omitempty"`
+	// TableRefs carries FixResult.TableRefs, which FixResult's own JSON
+	// encoding leaves out.
+	TableRefs []catalog.TableRef `json:"tableRefs,omitempty"`
+	Err       string             `json:"err,omitempty"`
 }
 
 // ServeWorker runs a lint worker for profile: it rebuilds the parent's
@@ -115,6 +123,15 @@ func (s *session) checkLocally(r checkRequest) checkResponse {
 		return checkResponse{Err: "worker cannot lint with a catalog store"}
 	}
 
+	if r.Fix {
+		res, fixErr := s.linter.Fix(context.Background(), r.Source, s.fixOptions(r.Path, loaded, resolveMode, nil))
+		if fixErr != nil {
+			return checkResponse{Err: fixErr.Error()}
+		}
+
+		return checkResponse{Fix: res, TableRefs: res.TableRefs}
+	}
+
 	res, err := s.linter.CheckWithMeta(context.Background(), r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
 	if err != nil {
 		return checkResponse{Err: err.Error()}
@@ -150,13 +167,40 @@ func (s *session) checkFile(ctx context.Context, path, src string, checkOpts lin
 	return res.Diagnostics, nil
 }
 
-// startPool creates the pool for a run over paths without --fix, when Run
-// supplied the arguments workers need and more than one parser is wanted.
-// Files that need --resolve still lint here: the pool only takes the
-// no-resolve path.
+// fixFile runs linter.Fix on src on whichever parser frees first, this
+// process's or a worker's, for a file linted without a catalog store.
+// Without a pool, or when the pool cannot run the request, it fixes here
+// with fixOpts.
+func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.FixOptions) (*linter.FixResult, error) {
+	if s.pool != nil {
+		if req, err := json.Marshal(checkRequest{Path: path, Source: src, Fix: true}); err == nil {
+			if b, callErr := s.pool.Call(ctx, req); callErr == nil {
+				var resp checkResponse
+				if json.Unmarshal(b, &resp) == nil {
+					if resp.Err != "" {
+						return nil, errors.New(resp.Err)
+					}
+
+					if resp.Fix != nil {
+						resp.Fix.TableRefs = resp.TableRefs
+
+						return resp.Fix, nil
+					}
+				}
+			}
+		}
+	}
+
+	return s.linter.Fix(ctx, src, fixOpts)
+}
+
+// startPool creates the pool for a run over paths, when Run supplied the
+// arguments workers need and more than one parser is wanted. Files that need
+// a catalog store, for --resolve, still lint and fix here: the pool only
+// takes files linted without one.
 func (s *session) startPool() {
 	o := s.opts
-	if len(o.Paths) == 0 || o.Fix || o.AddNoqa || len(o.workerArgs) == 0 {
+	if len(o.Paths) == 0 || o.AddNoqa || len(o.workerArgs) == 0 {
 		return
 	}
 

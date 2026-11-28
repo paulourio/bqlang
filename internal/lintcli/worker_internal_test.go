@@ -142,3 +142,74 @@ func TestLintWorkersFillTheCache(t *testing.T) {
 	assert.Equal(t, want.stdout, warm.stdout)
 	assert.Equal(t, want.code, warm.code)
 }
+
+// readTree returns every regular file under dir by its slash-separated
+// relative path.
+func readTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+
+		b, err := os.ReadFile(p)
+		out[filepath.ToSlash(rel)] = string(b)
+
+		return err
+	})
+	require.NoError(t, err)
+
+	return out
+}
+
+// TestLintWorkersFixMatchesInProcess fixes two copies of the corpus, one
+// with a single parser and one with four, and requires the same report and
+// the same resulting files.
+func TestLintWorkersFixMatchesInProcess(t *testing.T) {
+	for _, extra := range [][]string{
+		{"--fix", "--show-fixes"},
+		{"--fix", "--unsafe-fixes"},
+	} {
+		t.Run(strings.Join(extra, " "), func(t *testing.T) {
+			one, four := copyLintCorpus(t), copyLintCorpus(t)
+			before := readTree(t, one)
+
+			args := append([]string{"--no-cache", "--format", "concise"}, extra...)
+			want := runLint(t, one, append([]string{"--workers", "1"}, args...)...)
+			got := runLint(t, four, append([]string{"--workers", "4"}, args...)...)
+
+			require.Positive(t, got.started, "the parallel run started no worker")
+			assert.Equal(t, want.code, got.code)
+			assert.Equal(t, strings.ReplaceAll(want.stderr, one, "<dir>"), strings.ReplaceAll(got.stderr, four, "<dir>"))
+			assert.Equal(t, strings.ReplaceAll(want.stdout, one, "<dir>"), strings.ReplaceAll(got.stdout, four, "<dir>"))
+
+			fixedOne, fixedFour := readTree(t, one), readTree(t, four)
+			assert.Equal(t, fixedOne, fixedFour)
+			assert.NotEqual(t, before, fixedOne, "the corpus should receive fixes")
+		})
+	}
+}
+
+// TestLintWorkersDiffMatchesInProcess checks --diff through workers: the
+// same diffs and no file written.
+func TestLintWorkersDiffMatchesInProcess(t *testing.T) {
+	dir := copyLintCorpus(t)
+	before := readTree(t, dir)
+
+	want := runLint(t, dir, "--workers", "1", "--no-cache", "--diff")
+	got := runLint(t, dir, "--workers", "4", "--no-cache", "--diff")
+
+	require.Positive(t, got.started)
+	assert.Equal(t, want.code, got.code)
+	assert.Equal(t, want.stderr, got.stderr)
+	assert.Equal(t, want.stdout, got.stdout)
+	assert.Contains(t, want.stdout, "@@", "the corpus should produce diffs")
+	assert.Equal(t, before, readTree(t, dir))
+}
