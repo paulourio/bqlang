@@ -20,6 +20,7 @@ All notable changes to `bqlang` are documented in this file.
 - Kept a statement cache entry for every live statement instead of at most 256, so one edit in a large document parses and analyzes only the edited statement. Retained memory now grows with the statement count.
 - Coalesced queued `textDocument/didChange` notifications for the same document: superseded versions update the text without publishing diagnostics or cost.
 - Checked Jinja `{% elif %}`/`{% else %}` branches in batched projections instead of one full-document parse per branch, so a template with n branches costs linear rather than quadratic work. A 200-branch dbt model now allocates 12,737 times per lint instead of 297,981.
+- Resolved per-file rule configuration and hashed lint cache keys without per-rule allocations (821 to 15 allocations per file), so a warm `bqlint` run over 2,440 files takes 152 ms instead of 344 ms. Cache keys are unchanged.
 - Memoized the formatter's function-call simplicity check, so formatting nested calls such as `f(g(h(...)))` is linear in depth. Fixing a 150-deep call chain with all rules (CV02 triggers format-after-fix) now allocates 77,490 times instead of 335,631.
 - Capped `DebugString` depth at 64 and spliced deeper subtrees in chunks, so flat-IR extraction memory is linear in the node count. Linting 3,000 nested subqueries peaks at 59 MiB instead of 3,751 MiB.
 - Emitted RFC 3986 `artifactLocation.uri` values with `uriBaseId: "%SRCROOT%"` in SARIF reports; `run.originalUriBaseIds` now records the absolute working directory.
