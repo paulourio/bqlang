@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 )
@@ -1606,6 +1608,34 @@ func RulePrefix(code string) string {
 // CanonicalRuleCode normalizes known rule codes, slugs, legacy aliases, and prefixes
 // (e.g. "require_partition_filter" -> "BQP001", "table-alias-length" -> "AL06", "bqp" -> "BQP").
 func CanonicalRuleCode(raw string) string {
+	if v, ok := canonicalCodeCache.Load(raw); ok {
+		if code, isStr := v.(string); isStr {
+			return code
+		}
+	}
+
+	out := canonicalRuleCodeUncached(raw)
+	if canonicalCodeCacheLen.Load() < canonicalCodeCacheMax {
+		if _, loaded := canonicalCodeCache.LoadOrStore(strings.Clone(raw), strings.Clone(out)); !loaded {
+			canonicalCodeCacheLen.Add(1)
+		}
+	}
+
+	return out
+}
+
+// canonicalCodeCache memoizes CanonicalRuleCode. Rule resolution
+// canonicalizes the same few selector strings once per rule for every
+// linted file; the inputs come from configuration, so the set is small, and
+// canonicalCodeCacheMax bounds it anyway.
+var (
+	canonicalCodeCache    sync.Map
+	canonicalCodeCacheLen atomic.Int32
+)
+
+const canonicalCodeCacheMax = 4096
+
+func canonicalRuleCodeUncached(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -1716,6 +1746,19 @@ type RuleSpec struct {
 	Aliases         []string
 	DefaultEnabled  bool
 	DefaultSeverity Severity
+
+	// ids caches the match identifiers; see Prepared.
+	ids []string
+}
+
+// Prepared returns s with its selector-match identifiers computed once.
+// ResolveRule otherwise rebuilds them on every call, and callers resolve
+// every registry rule for every linted file. The result must not be
+// modified afterwards.
+func (s RuleSpec) Prepared() RuleSpec {
+	s.ids = buildRuleIdentifiers(s)
+
+	return s
 }
 
 // LintOverrides carries CLI flag overrides for 5-level precedence evaluation.
@@ -2062,6 +2105,14 @@ func resolveRuleFixable(spec RuleSpec, in PrecedenceInput) bool {
 }
 
 func ruleIdentifiers(spec RuleSpec) []string {
+	if spec.ids != nil {
+		return spec.ids
+	}
+
+	return buildRuleIdentifiers(spec)
+}
+
+func buildRuleIdentifiers(spec RuleSpec) []string {
 	ids := make([]string, 0, 3+len(spec.Aliases))
 	if spec.Code != "" {
 		ids = append(ids, CanonicalRuleCode(spec.Code))
@@ -2096,11 +2147,13 @@ func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
 			continue
 		}
 
-		upper := strings.ToUpper(norm)
-		switch upper {
-		case "ALL":
+		// EqualFold instead of ToUpper: selectors are matched against every
+		// rule, and ToUpper allocates for each lowercase selector.
+		if strings.EqualFold(norm, "ALL") {
 			return true
-		case "DEFAULT":
+		}
+
+		if strings.EqualFold(norm, "DEFAULT") {
 			if spec.DefaultEnabled {
 				return true
 			}
@@ -2108,7 +2161,7 @@ func selectorListMatchesRule(spec RuleSpec, selectors []string) bool {
 			continue
 		}
 
-		if prefix != "" && upper == prefix {
+		if prefix != "" && strings.EqualFold(norm, prefix) {
 			return true
 		}
 
@@ -2130,8 +2183,7 @@ func selectorMatchesAny(selector string, identifiers []string) bool {
 		return false
 	}
 
-	upper := strings.ToUpper(norm)
-	if upper == "ALL" {
+	if strings.EqualFold(norm, "ALL") {
 		return true
 	}
 
@@ -2143,7 +2195,7 @@ func selectorMatchesAny(selector string, identifiers []string) bool {
 
 		trimmedID := strings.TrimSpace(id)
 		if !strings.ContainsAny(trimmedID, "-_") {
-			if p := RulePrefix(trimmedID); p != "" && isKnownPrefix(p) && upper == p {
+			if p := RulePrefix(trimmedID); p != "" && isKnownPrefix(p) && strings.EqualFold(norm, p) {
 				return true
 			}
 		}
