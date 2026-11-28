@@ -1,0 +1,81 @@
+rule = "AM01"
+
+[[cases]]
+description = "SELECT DISTINCT with GROUP BY and GROUP BY ALL triggers AM01"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+input = """
+SELECT DISTINCT country
+  FROM users
+ GROUP BY country;
+
+SELECT DISTINCT country, COUNT(*) AS n
+  FROM users
+ GROUP BY ALL;
+
+SELECT user_id
+  FROM users
+ WHERE user_id IN (
+         SELECT DISTINCT user_id
+           FROM orders
+          GROUP BY user_id, order_id
+       );
+"""
+
+[[cases]]
+description = "DISTINCT without GROUP BY, GROUP BY without DISTINCT, DISTINCT aggregates, and outer DISTINCT over a grouped subquery are exempt"
+kind = "negative"
+input = """
+SELECT DISTINCT country
+  FROM users;
+
+SELECT country, COUNT(DISTINCT user_id) AS n
+  FROM users
+ GROUP BY country;
+
+SELECT DISTINCT n
+  FROM (
+         SELECT country, COUNT(*) AS n
+           FROM users
+          GROUP BY country
+       );
+"""
+
+[[cases]]
+description = "Jinja-templated grouped query with DISTINCT triggers AM01"
+kind = "jinja"
+filename = "distinct_group_by.sql.j2"
+expect_count = 1
+input = """
+SELECT DISTINCT {{ dim }} AS d
+  FROM {{ ref('users') }}
+ GROUP BY 1;
+"""
+
+[[cases]]
+description = "Pipe SELECT DISTINCT after AGGREGATE is a separate projection and is exempt; classic input query still triggers"
+kind = "pipe"
+expect_count = 1
+input = """
+SELECT DISTINCT country
+  FROM users
+ GROUP BY country
+|> AGGREGATE COUNT(*) AS n GROUP BY country
+|> SELECT DISTINCT n;
+"""
+
+[[cases]]
+description = "Unsafe fix removes DISTINCT and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT country, COUNT(*) AS n
+  FROM users
+ GROUP BY country;
+"""
+input = """
+SELECT DISTINCT country, COUNT(*) AS n
+  FROM users
+ GROUP BY country;
+"""

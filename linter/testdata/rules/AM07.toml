@@ -1,0 +1,105 @@
+rule = "AM07"
+
+[[cases]]
+description = "Set operations whose inputs project different column counts trigger AM07"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+input = """
+SELECT 1 AS a, 2 AS b
+UNION ALL
+SELECT 3 AS a;
+
+SELECT user_id
+  FROM users
+EXCEPT DISTINCT
+(
+  SELECT user_id, country
+    FROM users
+   ORDER BY user_id
+   LIMIT 10
+);
+
+SELECT 1 AS a
+UNION ALL
+(SELECT 2 AS a UNION ALL SELECT 3 AS a)
+UNION ALL
+SELECT 4 AS a, 5 AS b;
+"""
+
+[[cases]]
+description = "Resolved run still reports set operations the analyzer cannot validate"
+kind = "positive"
+resolve = true
+expect_count = 1
+input = """
+SELECT user_id, country
+  FROM users
+UNION ALL
+SELECT user_id
+  FROM users;
+"""
+
+[[cases]]
+description = "BY NAME, CORRESPONDING, wildcard inputs, SELECT AS STRUCT/VALUE, and matching counts are exempt"
+kind = "negative"
+input = """
+SELECT 1 AS a, 2 AS b
+UNION ALL BY NAME
+SELECT 3 AS a;
+
+SELECT 1 AS a, 2 AS b
+INTERSECT DISTINCT CORRESPONDING
+SELECT 3 AS a;
+
+SELECT *
+  FROM users
+UNION ALL
+SELECT user_id, country, tags, created_dt
+  FROM users;
+
+SELECT AS STRUCT 1 AS a, 2 AS b
+UNION ALL
+SELECT AS VALUE STRUCT(3 AS a, 4 AS b);
+
+SELECT user_id, country
+  FROM users
+UNION DISTINCT
+SELECT user_id, country
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja-templated projections with mismatched counts trigger AM07"
+kind = "jinja"
+filename = "set_op_counts.sql.j2"
+expect_count = 1
+input = """
+SELECT {{ a }}, {{ b }}
+  FROM {{ ref('users') }}
+UNION ALL
+SELECT 1;
+"""
+
+[[cases]]
+description = "Pipe UNION ALL inputs are compared against the preceding pipe SELECT"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users
+|> SELECT user_id, country
+|> UNION ALL (SELECT 1, 'x'), (SELECT 2);
+
+FROM users
+|> SELECT user_id
+|> UNION ALL BY NAME (SELECT 1 AS user_id, 'x' AS country);
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+input = """
+SELECT 1 AS a, 2 AS b
+UNION ALL
+SELECT 3 AS a;
+"""

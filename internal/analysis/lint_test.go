@@ -180,7 +180,7 @@ func TestMissingPartitionFilterLintRules(t *testing.T) {
 			"SELECT o.order_id FROM orgs g JOIN orders o ON o.order_ts >= g.created_ts",
 			"WITH c AS (SELECT order_id, order_ts FROM orders) SELECT order_id FROM c WHERE order_ts >= TIMESTAMP '2026-03-01'",
 			"WITH d AS (SELECT order_id, DATE(order_ts) AS day FROM orders) SELECT order_id FROM d WHERE day = DATE '2026-03-01'",
-			"SELECT DATE(order_ts) AS day, COUNT(*) FROM orders GROUP BY day HAVING day = DATE '2026-03-01'",
+			"SELECT DATE(order_ts) AS day, COUNT(*) AS n FROM orders GROUP BY day HAVING day = DATE '2026-03-01'",
 			"FROM orders |> WHERE order_ts >= TIMESTAMP '2026-03-01' |> SELECT order_id",
 			"FROM orders |> EXTEND DATE(order_ts) AS day |> WHERE day = DATE '2026-03-01' |> SELECT order_id",
 			"DELETE FROM orders WHERE order_ts < TIMESTAMP '2025-01-01'",

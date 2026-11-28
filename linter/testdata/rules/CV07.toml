@@ -1,0 +1,79 @@
+rule = "CV07"
+
+[[cases]]
+description = "Parenthesized top-level query statements trigger CV07 with TagUnnecessary"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+expect_tags = ["unnecessary"]
+input = """
+(SELECT user_id FROM users);
+
+((
+  SELECT user_id
+    FROM users
+   UNION ALL
+  SELECT user_id
+    FROM orders
+));
+"""
+
+[[cases]]
+description = "Parenthesized set-op branches, ORDER BY/LIMIT over a bracketed query, subqueries, and CTAS bodies are exempt"
+kind = "negative"
+input = """
+(SELECT 1 AS a) UNION ALL (SELECT 2 AS a);
+
+(SELECT user_id FROM users) ORDER BY user_id LIMIT 1;
+
+SELECT x.a
+  FROM (SELECT 1 AS a) AS x;
+
+CREATE TEMP TABLE t AS (SELECT 1 AS a);
+
+(SELECT 1 AS a)
+|> WHERE a > 0;
+"""
+
+[[cases]]
+description = "Jinja-templated bracketed statement triggers CV07"
+kind = "jinja"
+filename = "bracketed.sql.j2"
+expect_count = 1
+input = """
+(
+  SELECT user_id
+    FROM {{ ref('users') }}
+);
+"""
+
+[[cases]]
+description = "Bracketed pipe query statement triggers CV07"
+kind = "pipe"
+expect_count = 1
+input = """
+(FROM users |> WHERE user_id > 0);
+"""
+
+[[cases]]
+description = "Safe fix strips nested statement brackets, keeps inner comments, and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT user_id -- keep
+    FROM users;
+
+BEGIN
+  SELECT 1 AS a;
+END;
+"""
+input = """
+((
+  SELECT user_id -- keep
+    FROM users
+));
+
+BEGIN
+  (SELECT 1 AS a);
+END;
+"""

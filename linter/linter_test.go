@@ -437,7 +437,7 @@ func TestLinterSystemVarTypeFactoryRetentionAcrossGC(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
 
-	sql := "SELECT @@script.bytes_billed, order_id FROM req_orders"
+	sql := "SELECT @@script.bytes_billed AS bytes_billed, order_id FROM req_orders"
 	for range 3 {
 		diags, checkErr := l.Check(t.Context(), sql, linter.CheckOptions{Filename: "sysvar.sql"})
 		require.NoError(t, checkErr)

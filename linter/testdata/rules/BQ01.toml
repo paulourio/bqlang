@@ -1,0 +1,88 @@
+rule = "BQ01"
+
+[[cases]]
+description = "Inline WITH(...) expressions in SELECT and WHERE trigger BQ01"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+"""
+input = """
+SELECT WITH(a AS user_id * 2, a + 1) AS b
+  FROM users
+ WHERE WITH(c AS LOWER(country), c = 'br');
+"""
+
+[[cases]]
+description = "WITH clauses (CTEs), WITH OFFSET, and WITH RECURSIVE are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+"""
+input = """
+WITH RECURSIVE c AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT n + 1
+    FROM c
+   WHERE n < 3
+)
+SELECT c.n, o
+  FROM c
+  CROSS JOIN UNNEST([1]) AS x WITH OFFSET AS o;
+"""
+
+[[cases]]
+description = "forbid_with_expressions = false turns BQ01 into a no-op"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+
+[lint.rules.bq01]
+forbid_with_expressions = false
+"""
+input = """
+SELECT WITH(a AS 1, a + 1) AS b;
+"""
+
+[[cases]]
+description = "Jinja-templated WITH(...) expression triggers BQ01"
+kind = "jinja"
+filename = "with_expr.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+"""
+input = """
+SELECT WITH(v AS {{ col }}, v * v) AS sq
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe EXTEND with a WITH(...) expression triggers BQ01"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+"""
+input = """
+FROM users
+|> EXTEND WITH(a AS user_id, a * 2) AS doubled;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQ01"]
+"""
+input = """
+SELECT WITH(a AS 1, a + 1) AS b;
+"""

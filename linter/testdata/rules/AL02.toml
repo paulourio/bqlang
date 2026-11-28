@@ -1,0 +1,112 @@
+rule = "AL02"
+
+[[cases]]
+description = "Implicit column aliases in SELECT, SELECT AS STRUCT subquery, and window expressions trigger AL02"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+"""
+input = """
+SELECT user_id id,
+       UPPER(country) country_uc,
+       ARRAY(SELECT AS STRUCT 1 one) AS arr,
+       ROW_NUMBER() OVER (ORDER BY user_id) rn
+  FROM users;
+"""
+
+[[cases]]
+description = "Explicit AS, bare columns, table aliases, WITH(...) bindings, REPLACE items, and GQL RETURN aliases are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+"""
+input = """
+SELECT user_id AS id,
+       country,
+       u.created_dt,
+       WITH(x AS 1, x + 1) AS y
+  FROM users u;
+
+SELECT * REPLACE (UPPER(country) AS country)
+  FROM users;
+
+SELECT *
+  FROM GRAPH_TABLE(
+         g
+         MATCH (n)
+         RETURN n.id AS id
+       );
+"""
+
+[[cases]]
+description = "Implicit aliasing style flags explicit AS on column aliases without a fix"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+
+[lint.rules.al02]
+aliasing = "implicit"
+"""
+input = """
+SELECT user_id AS id,
+       country c,
+       WITH(x AS 1, x + 1) y
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja-templated expressions with implicit aliases trigger AL02"
+kind = "jinja"
+filename = "implicit_column_alias.sql.j2"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+"""
+input = """
+SELECT {{ cents_to_dollars('amount') }} amount_usd,
+       user_id uid
+  FROM {{ ref('orders') }};
+"""
+
+[[cases]]
+description = "Pipe SELECT, EXTEND, AGGREGATE, and GROUP BY aliases without AS trigger AL02"
+kind = "pipe"
+expect_count = 4
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+"""
+input = """
+FROM users
+|> EXTEND UPPER(country) cu
+|> AGGREGATE COUNT(*) n GROUP BY cu c
+|> SELECT n cnt, c;
+"""
+
+[[cases]]
+description = "Safe fix inserts AS before implicit column aliases and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["AL02"]
+"""
+expected_fixed = """
+SELECT user_id AS id,
+       -- keep
+       UPPER(country) AS country_uc
+  FROM users;
+"""
+input = """
+SELECT user_id id,
+       -- keep
+       UPPER(country) country_uc
+  FROM users;
+"""

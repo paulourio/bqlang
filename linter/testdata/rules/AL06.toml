@@ -1,0 +1,105 @@
+rule = "AL06"
+
+[[cases]]
+description = "Table aliases shorter than min_alias_length or longer than max_alias_length trigger AL06"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+
+[lint.rules.al06]
+min_alias_length = 3
+max_alias_length = 10
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u
+  JOIN orders AS o2 USING (user_id)
+  JOIN items AS a_very_long_alias ON TRUE;
+"""
+
+[[cases]]
+description = "Aliases within bounds, column aliases, WITH OFFSET aliases, and CTE names are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+
+[lint.rules.al06]
+min_alias_length = 3
+max_alias_length = 10
+"""
+input = """
+WITH c AS (
+  SELECT user_id AS x
+    FROM users AS usr
+)
+SELECT c.x, tag, o
+  FROM c
+  CROSS JOIN UNNEST(['a']) AS tag WITH OFFSET AS o;
+"""
+
+[[cases]]
+description = "Without configured bounds AL06 reports nothing even when enabled"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u;
+"""
+
+[[cases]]
+description = "Jinja ref() source with a short alias triggers AL06 while a templated alias is skipped"
+kind = "jinja"
+filename = "short_alias.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+
+[lint.rules.al06]
+min_alias_length = 3
+"""
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u
+  JOIN orders AS {{ o }} ON TRUE;
+"""
+
+[[cases]]
+description = "Pipe JOIN alias and pipe AS alias are checked by AL06"
+kind = "pipe"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+
+[lint.rules.al06]
+min_alias_length = 3
+"""
+input = """
+FROM users
+|> JOIN orders AS o USING (user_id)
+|> AS x
+|> SELECT x.user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["AL06"]
+
+[lint.rules.al06]
+min_alias_length = 3
+"""
+input = """
+SELECT u.user_id
+  FROM users AS u;
+"""

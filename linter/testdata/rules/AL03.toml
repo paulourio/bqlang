@@ -1,0 +1,97 @@
+rule = "AL03"
+
+[[cases]]
+description = "Unaliased expressions in a final SELECT, CTE body, and CREATE TABLE AS SELECT trigger AL03"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+input = """
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country;
+
+WITH c AS (
+  SELECT user_id, user_id + 1
+    FROM users
+)
+SELECT *
+  FROM c;
+
+CREATE TEMP TABLE t AS
+SELECT user_id, CAST(created_dt AS STRING), country
+  FROM users;
+
+SELECT 1 AS a
+UNION ALL BY NAME
+SELECT 2, 3 AS a;
+"""
+
+[[cases]]
+description = "Columns, struct fields, wildcards, scalar SELECT, expression subqueries, INSERT sources, AS VALUE, and later set-op branches are exempt"
+kind = "negative"
+input = """
+SELECT COUNT(*)
+  FROM users;
+
+SELECT u.user_id, country, u.*, (STRUCT(1 AS f)).f, ARRAY(SELECT AS STRUCT tag, 1 FROM UNNEST(u.tags) AS tag) AS arr
+  FROM users AS u
+ WHERE u.user_id IN (SELECT o.user_id + 1 FROM orders AS o)
+   AND EXISTS (SELECT 1, 2 FROM orders)
+   AND u.user_id = (SELECT MAX(user_id) FROM orders);
+
+INSERT INTO users (user_id, country)
+SELECT user_id + 1, UPPER(country)
+  FROM users;
+
+SELECT AS VALUE STRUCT(user_id, country)
+  FROM users;
+
+SELECT user_id AS id, country AS c
+  FROM users
+UNION ALL
+SELECT user_id + 1, UPPER(country)
+  FROM users;
+"""
+
+[[cases]]
+description = "allow_scalar = false also flags a single unaliased expression"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint.rules.al03]
+allow_scalar = false
+"""
+input = """
+SELECT COUNT(*)
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja expression arithmetic is anonymous while a bare placeholder column is exempt"
+kind = "jinja"
+filename = "unaliased_expr.sql.j2"
+expect_count = 1
+input = """
+SELECT {{ col }},
+       {{ col }} + 1
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE and SELECT unaliased expressions trigger AL03"
+kind = "pipe"
+expect_count = 3
+input = """
+FROM users
+|> AGGREGATE COUNT(*), MAX(created_dt) GROUP BY country
+|> SELECT country, LOWER(country);
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+input = """
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country;
+"""

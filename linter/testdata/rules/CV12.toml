@@ -1,0 +1,100 @@
+rule = "CV12"
+
+[[cases]]
+description = "Equijoin predicates in WHERE over comma and CROSS joins trigger CV12; joins with ON are exempt"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+input = """
+SELECT u.user_id, o.order_id
+  FROM users AS u, orders AS o
+ WHERE u.user_id = o.user_id
+   AND u.country = 'BR';
+
+SELECT o.order_id
+  FROM orders AS o
+ CROSS JOIN items AS i
+  JOIN users ON TRUE
+ WHERE i.order_id = o.order_id
+   AND users.user_id = o.user_id;
+"""
+
+[[cases]]
+description = "UNNEST and correlated array joins, ON joins, unqualified or same-table predicates, non-equality, and UPDATE ... FROM are exempt"
+kind = "negative"
+input = """
+SELECT u.user_id, tag
+  FROM users AS u, UNNEST(u.tags) AS tag
+ WHERE tag = u.country;
+
+SELECT u.user_id
+  FROM users AS u, u.tags AS t2
+ WHERE t2 = u.country;
+
+SELECT u.user_id
+  FROM users AS u
+  JOIN orders AS o ON u.user_id = o.user_id
+ WHERE u.user_id = o.order_id;
+
+SELECT u.user_id
+  FROM users AS u, orders AS o
+ WHERE user_id = order_id
+   AND u.user_id = u.user_id
+   AND u.user_id < o.user_id
+   AND (u.user_id = o.user_id OR o.order_id IS NULL);
+
+UPDATE users AS u
+   SET country = o.status
+  FROM orders AS o
+ WHERE u.user_id = o.user_id;
+"""
+
+[[cases]]
+description = "Jinja ref() comma join with WHERE equijoin triggers CV12"
+kind = "jinja"
+filename = "where_join.sql.j2"
+expect_count = 1
+input = """
+SELECT u.user_id
+  FROM {{ ref('users') }} AS u, {{ ref('orders') }} AS o
+ WHERE u.user_id = o.user_id;
+"""
+
+[[cases]]
+description = "Pipe FROM comma join followed by |> WHERE equijoin triggers CV12 without a fix"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM users AS u, orders AS o
+|> WHERE u.user_id = o.user_id
+|> SELECT u.user_id;
+"""
+
+[[cases]]
+description = "Unsafe fix moves equijoins into INNER JOIN ... ON, keeps remaining predicates, and second pass is a no-op"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT u.user_id, o.order_id
+  FROM users AS u INNER JOIN orders AS o ON u.user_id = o.user_id
+ INNER JOIN items AS i ON i.order_id = o.order_id
+ WHERE u.country = 'BR' AND (o.order_id > 0 OR i.order_id IS NULL);
+
+SELECT u.user_id
+  FROM users AS u INNER JOIN orders AS o ON o.user_id = u.user_id
+ GROUP BY u.user_id;
+"""
+input = """
+SELECT u.user_id, o.order_id
+  FROM users AS u, orders AS o
+ CROSS JOIN items AS i
+ WHERE u.user_id = o.user_id
+   AND u.country = 'BR'
+   AND i.order_id = o.order_id
+   AND (o.order_id > 0 OR i.order_id IS NULL);
+
+SELECT u.user_id
+  FROM users AS u, orders AS o
+ WHERE o.user_id = u.user_id
+ GROUP BY u.user_id;
+"""

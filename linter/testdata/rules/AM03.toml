@@ -1,0 +1,87 @@
+rule = "AM03"
+
+[[cases]]
+description = "Implicit directions mixed with DESC in query, window, and aggregate ORDER BY trigger AM03"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+input = """
+SELECT user_id,
+       ARRAY_AGG(country ORDER BY created_dt DESC, user_id) AS cs,
+       ROW_NUMBER() OVER (ORDER BY created_dt, user_id DESC) AS rn
+  FROM users
+ GROUP BY user_id, created_dt
+ ORDER BY user_id DESC, (created_dt) NULLS LAST;
+"""
+
+[[cases]]
+description = "Uniformly implicit, uniformly explicit, and single-item ORDER BY lists are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+input = """
+SELECT user_id
+  FROM users
+ ORDER BY user_id, country;
+
+SELECT user_id
+  FROM users
+ ORDER BY user_id ASC, country DESC;
+
+SELECT user_id
+  FROM users
+ ORDER BY user_id DESC;
+"""
+
+[[cases]]
+description = "Jinja-templated ORDER BY item mixed with DESC triggers AM03"
+kind = "jinja"
+filename = "mixed_order.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+input = """
+SELECT user_id
+  FROM {{ ref('users') }}
+ ORDER BY {{ sort_col }}, user_id DESC;
+"""
+
+[[cases]]
+description = "Pipe ORDER BY with mixed directions triggers AM03"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+input = """
+FROM users
+|> ORDER BY country DESC, user_id;
+"""
+
+[[cases]]
+description = "Safe fix inserts ASC before NULLS LAST, after COLLATE, and outside parentheses; second pass is a no-op"
+kind = "idempotence"
+fix_mode = "safe"
+config_toml = """
+[lint]
+extend_select = ["AM03"]
+"""
+expected_fixed = """
+SELECT user_id
+  FROM users
+ ORDER BY user_id DESC, (created_dt) ASC NULLS LAST, country COLLATE 'und:ci' ASC;
+"""
+input = """
+SELECT user_id
+  FROM users
+ ORDER BY user_id DESC, (created_dt) NULLS LAST, country COLLATE 'und:ci';
+"""

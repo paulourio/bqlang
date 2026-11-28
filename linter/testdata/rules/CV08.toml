@@ -1,0 +1,73 @@
+rule = "CV08"
+
+[[cases]]
+description = "RIGHT JOIN and RIGHT OUTER JOIN trigger CV08"
+kind = "positive"
+expect_count = 2
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["CV08"]
+"""
+input = """
+SELECT o.order_id
+  FROM users AS u
+ RIGHT JOIN orders AS o ON u.user_id = o.user_id
+ RIGHT OUTER JOIN items AS i ON i.order_id = o.order_id;
+"""
+
+[[cases]]
+description = "LEFT, FULL, INNER joins and a column named right are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["CV08"]
+"""
+input = """
+SELECT u.`right`
+  FROM (SELECT 1 AS `right`, 1 AS user_id) AS u
+  LEFT JOIN orders AS o ON u.user_id = o.user_id
+  FULL OUTER JOIN items AS i ON i.order_id = o.order_id
+  INNER JOIN users AS u2 ON u2.user_id = u.user_id;
+"""
+
+[[cases]]
+description = "Jinja ref() RIGHT JOIN triggers CV08"
+kind = "jinja"
+filename = "right_join.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV08"]
+"""
+input = """
+SELECT o.order_id
+  FROM {{ ref('users') }} AS u
+ RIGHT JOIN {{ ref('orders') }} AS o USING (user_id);
+"""
+
+[[cases]]
+description = "Pipe RIGHT JOIN triggers CV08"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["CV08"]
+"""
+input = """
+FROM users
+|> RIGHT JOIN orders USING (user_id);
+"""
+
+[[cases]]
+description = "Diagnostic-only rule leaves source untouched under Fix"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["CV08"]
+"""
+input = """
+SELECT o.order_id, u.country
+  FROM users AS u
+ RIGHT JOIN orders AS o USING (user_id);
+"""
