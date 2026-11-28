@@ -113,7 +113,7 @@ Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`).
 | [`BQP016`](bqp016.md) | DDL missing require_partition_filter | `ddl-missing-require-partition-filter` | Off | `warning` | AST | `unsafe` | Implemented |
 | [`BQP017`](bqp017.md) | Low-cardinality leading cluster key | `cluster-low-cardinality-lead` | Off | `warning` | AST | `none` | Implemented |
 | [`BQP018`](bqp018.md) | Unused UNNEST alias | `unused-unnest` | On | `warning` | AST | `unsafe` | Implemented |
-| [`BQP019`](bqp019.md) | Function-wrapped join key | `function-wrapped-join-key` | On | `info` | AST | `none` | Implemented |
+| [`BQP019`](bqp019.md) | Function-wrapped join key | `function-wrapped-join-key` | On | `info` | Hybrid | `none` | Implemented |
 | [`BQP020`](bqp020.md) | Use TRUNCATE TABLE | `delete-all-use-truncate` | On | `info` | AST | `display_only` | Implemented |
 | [`BQP021`](bqp021.md) | Unbounded wildcard table | `wildcard-table-unbounded` | On | `warning` | AST | `none` | Implemented |
 

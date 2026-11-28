@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 
@@ -594,6 +595,13 @@ func exprSides(a *sqlir.FlatAST, exprID uint32, left, right map[string]struct{})
 
 // --- BQP019: Function-wrapped join key ---
 
+// checkBQP019Node flags an equi-join key wrapped in a function or cast when
+// the wrapped column belongs to a persistent base table. Wrapping a key of
+// a CTE, derived table, or UNNEST costs nothing BigQuery could have saved:
+// those relations have no partitions or clustered blocks to prune. With
+// resolution, the finding is kept only when the wrapped column is a
+// partition or clustering column of the resolved table (resolution only
+// suppresses, so resolved findings stay a subset of AST findings).
 func checkBQP019Node(ctx *ASTContext, nodeIdx uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
 		return
@@ -605,17 +613,246 @@ func checkBQP019Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
+	var sources []fromSourceInfo
 	for _, pred := range andConjuncts(a, condID) {
 		if !isFunctionWrappedEquiJoin(a, pred) {
+			continue
+		}
+
+		if sources == nil {
+			sources = bqp019Sources(a, nodeIdx)
+		}
+
+		key, ok := bqp019WrappedBaseKey(a, ctx.FlatResolved, pred, sources)
+		if !ok {
 			continue
 		}
 
 		ctx.Report(Finding{
 			Code:    "BQP019",
 			Span:    nodeSpan(a, pred),
-			Message: "function or CAST wrapping a join key forces per-row evaluation and blocks partition and cluster pruning on that side; store the key in a join-ready type or normalize it upstream",
+			Message: key.message(),
 		})
 	}
+}
+
+// bqp019Sources returns the FROM items visible to the join predicate of an
+// ON clause or MERGE statement.
+func bqp019Sources(a *sqlir.FlatAST, nodeIdx uint32) []fromSourceInfo {
+	if a.Kind(nodeIdx) == googlesql.ASTNodeKindAstMergeStatement {
+		return mergeSources(a, nodeIdx)
+	}
+
+	joinID := a.Nodes[nodeIdx].Parent
+	sources := collectFromSources(a, joinID)
+	if a.ChildByKind(joinID, googlesql.ASTNodeKindAstPipeJoinLhsPlaceholder) != sqlir.InvalidNode {
+		if stage := findAncestorKind(a, joinID, googlesql.ASTNodeKindAstPipeJoin); stage != sqlir.InvalidNode {
+			sources = append(pipeFromSources(a, stage), sources...)
+		}
+	}
+
+	return sources
+}
+
+// mergeSources returns the MERGE target (always a table) and its USING
+// source.
+func mergeSources(a *sqlir.FlatAST, mergeID uint32) []fromSourceInfo {
+	var out []fromSourceInfo
+	target := a.Nodes[mergeID].FirstChild
+	if target == sqlir.InvalidNode || a.Kind(target) != googlesql.ASTNodeKindAstPathExpression {
+		return nil
+	}
+
+	parts := a.PathParts(target)
+	alias := pathTail(parts)
+	next := a.Nodes[target].NextSibling
+	if next != sqlir.InvalidNode && a.Kind(next) == googlesql.ASTNodeKindAstAlias {
+		if id := a.ChildByKind(next, googlesql.ASTNodeKindAstIdentifier); id != sqlir.InvalidNode {
+			alias = identValue(a, id)
+		}
+
+		next = a.Nodes[next].NextSibling
+	}
+
+	out = append(out, fromSourceInfo{nodeID: target, kind: fromSourceTable, parts: parts, alias: alias})
+	if next == sqlir.InvalidNode {
+		return out
+	}
+
+	switch a.Kind(next) {
+	case googlesql.ASTNodeKindAstTablePathExpression:
+		srcParts := a.PathParts(a.ChildByKind(next, googlesql.ASTNodeKindAstPathExpression))
+		srcAlias := extractNodeAlias(a, next)
+		if srcAlias == "" {
+			srcAlias = pathTail(srcParts)
+		}
+
+		out = append(out, fromSourceInfo{nodeID: next, kind: fromSourceTable, parts: srcParts, alias: srcAlias})
+	case googlesql.ASTNodeKindAstTableSubquery:
+		out = append(out, fromSourceInfo{nodeID: next, kind: fromSourceSubquery, alias: extractNodeAlias(a, next)})
+	default:
+	}
+
+	return out
+}
+
+// isBaseTableSource reports whether src reads a persistent table rather than
+// a CTE, derived table, UNNEST, TVF, or INFORMATION_SCHEMA view.
+func isBaseTableSource(a *sqlir.FlatAST, src fromSourceInfo, fromNode uint32) bool {
+	if src.kind != fromSourceTable || len(src.parts) == 0 || isInformationSchemaPath(src.parts) {
+		return false
+	}
+
+	if len(src.parts) == 1 {
+		if _, isCTE := a.Scope().LookupCTE(src.parts[0], fromNode); isCTE {
+			return false
+		}
+	}
+
+	return true
+}
+
+// bqp019Key describes a wrapped join key of a persistent base table. role
+// is "partition" or "clustering" when resolution confirmed it, "" in AST
+// mode.
+type bqp019Key struct {
+	column string
+	table  string
+	role   string
+}
+
+func (k bqp019Key) message() string {
+	if k.role == "" {
+		return fmt.Sprintf(
+			"function or CAST wraps join key %s of table %s; if it is a partition or clustering column, the join cannot prune %s on it; join on the stored column or store a join-ready key upstream",
+			k.column, k.table, k.table,
+		)
+	}
+
+	return fmt.Sprintf(
+		"function or CAST wraps %s column %s of table %s, so the join cannot prune %s on it; join on the stored column or store a join-ready key upstream",
+		k.role, k.column, k.table, k.table,
+	)
+}
+
+// bqp019WrappedBaseKey returns the first wrapped operand of pred whose
+// columns all bind to one persistent base table. Unqualified columns bind to
+// a base table only when every visible source is one.
+func bqp019WrappedBaseKey(
+	a *sqlir.FlatAST,
+	fr *sqlir.FlatResolved,
+	pred uint32,
+	sources []fromSourceInfo,
+) (bqp019Key, bool) {
+	lhs, rhs, _ := binaryOperands(a, pred)
+	for _, side := range [2]uint32{lhs, rhs} {
+		if !isWrappedJoinKey(a, side) {
+			continue
+		}
+
+		src, found := bqp019OperandSource(a, side, sources, pred)
+		if !found {
+			continue
+		}
+
+		names := wrappedColumnNames(a, side)
+		if len(names) == 0 {
+			continue
+		}
+
+		col, role, keep := bqp019ResolvedKey(a, fr, src, names)
+		if !keep {
+			continue
+		}
+
+		return bqp019Key{column: col, table: strings.Join(src.parts, "."), role: role}, true
+	}
+
+	return bqp019Key{}, false
+}
+
+func bqp019OperandSource(a *sqlir.FlatAST, side uint32, sources []fromSourceInfo, pred uint32) (fromSourceInfo, bool) {
+	qual, ok := singleQualifier(a, side)
+	if ok && qual != "" {
+		for _, src := range sources {
+			if strings.EqualFold(src.alias, qual) {
+				return src, isBaseTableSource(a, src, pred)
+			}
+		}
+
+		return fromSourceInfo{}, false
+	}
+
+	// Unqualified or mixed: attributable only when every source is a base
+	// table, and then reported against the first.
+	if len(sources) == 0 {
+		return fromSourceInfo{}, false
+	}
+
+	for _, src := range sources {
+		if !isBaseTableSource(a, src, pred) {
+			return fromSourceInfo{}, false
+		}
+	}
+
+	return sources[0], true
+}
+
+// wrappedColumnNames returns the lowercase top-level column names referenced
+// by a wrapped join key.
+func wrappedColumnNames(a *sqlir.FlatAST, exprID uint32) []string {
+	var out []string
+	for _, ref := range exprColumnRefs(a, exprID) {
+		parts := a.PathParts(ref)
+		switch {
+		case len(parts) > 1:
+			out = append(out, strings.ToLower(parts[1]))
+		case len(parts) == 1:
+			out = append(out, strings.ToLower(parts[0]))
+		default:
+		}
+	}
+
+	return out
+}
+
+// bqp019ResolvedKey reports whether the wrapped key is kept and which column
+// to name. When a resolved scan with metadata backs src, the key is kept only
+// if one of names is its partition or clustering column; otherwise the AST
+// verdict stands with the first name and no role.
+func bqp019ResolvedKey(
+	a *sqlir.FlatAST,
+	fr *sqlir.FlatResolved,
+	src fromSourceInfo,
+	names []string,
+) (col, role string, keep bool) {
+	if fr == nil {
+		return names[0], "", true
+	}
+
+	for _, sc := range fr.TableScans {
+		if sc.Meta == nil || !scanMatchesAnySource(a, sc, []fromSourceInfo{src}) {
+			continue
+		}
+
+		for _, n := range names {
+			if sc.PartitionField != "" && strings.EqualFold(n, sc.PartitionField) {
+				return n, "partition", true
+			}
+
+			if sc.Meta.Clustering != nil {
+				for _, f := range sc.Meta.Clustering.Fields {
+					if strings.EqualFold(n, f) {
+						return n, "clustering", true
+					}
+				}
+			}
+		}
+
+		return "", "", false
+	}
+
+	return names[0], "", true
 }
 
 // bqp019ConditionRoot returns the join predicate of an ON clause or MERGE
