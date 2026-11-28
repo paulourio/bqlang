@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // tree writes files under a fresh root and returns the root. Keys are slash
@@ -683,4 +684,17 @@ func TestUserConfigPath(t *testing.T) {
 	off, err := NewLoader("", WithUserConfig(""))
 	require.NoError(t, err)
 	assert.Empty(t, off.UserConfigPath())
+}
+
+func TestOversizedConfigIsRefused(t *testing.T) {
+	t.Parallel()
+
+	root := tree(t, map[string]string{
+		"home/lib/bqlang.toml": "[format]\nindentation = 4\n",
+		"home/lib/q.sql":       "",
+	})
+	require.NoError(t, os.Truncate(filepath.Join(root, "home/lib/bqlang.toml"), maxConfigBytes+1))
+
+	_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
+	require.ErrorIs(t, err, fsbound.ErrTooLarge)
 }

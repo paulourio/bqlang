@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // UserConfigEnv overrides the user file path; an empty value disables it.
@@ -518,7 +519,7 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 		}
 
 		if d.racy {
-			data, err := os.ReadFile(d.path)
+			data, err := fsbound.ReadFile(d.path, maxConfigBytes)
 			if err != nil || sha256.Sum256(data) != d.sum {
 				return false
 			}
@@ -529,6 +530,9 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 
 	return true
 }
+
+// maxConfigBytes caps a bqlang.toml read; real ones are a few KiB.
+const maxConfigBytes = 1 << 20
 
 func readDep(path string) (fileDep, []byte, error) {
 	dep := fileDep{path: path}
@@ -542,7 +546,7 @@ func readDep(path string) (fileDep, []byte, error) {
 		return dep, nil, fmt.Errorf("config %s: %w", path, err)
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := fsbound.ReadFile(path, maxConfigBytes)
 	if err != nil {
 		return dep, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -550,7 +554,7 @@ func readDep(path string) (fileDep, []byte, error) {
 	// Re-stat after reading so a write racing the read is not cached as clean.
 	if after, err := statPath(path); err == nil && after.id != info.id {
 		info = after
-		data, _ = os.ReadFile(path)
+		data, _ = fsbound.ReadFile(path, maxConfigBytes)
 	}
 
 	dep.id, dep.exists = info.id, true
