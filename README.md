@@ -37,7 +37,7 @@ bqfmt -l queries/
 bqfmt -w queries/
 
 # Format with an explicit configuration file
-bqfmt -config .bqfmt.toml -w queries/
+bqfmt -config bqlang.toml -w queries/
 ```
 
 When given a directory path, `bqfmt` walks the directory tree (skipping hidden subdirectories and `node_modules`) and processes files ending in `.sql`, `.bql`, `.sql.j2`, `.bql.j2`, `.sql.tpl`, and `.bql.tpl`.
@@ -49,23 +49,36 @@ When given a directory path, `bqfmt` walks the directory tree (skipping hidden s
 | `-d` | Print unified diffs for files whose formatting differs from `bqfmt` output. |
 | `-check` | Exit with code `1` if any file's formatting differs from `bqfmt` output (`0` when clean, `2` on error). |
 | `-config <path>` | Read print options from the specified TOML file. |
-| `-stdin-filename <path>` | Filename used for `.bqfmt.toml` discovery, style matching, and diagnostics when reading `stdin`. |
+| `-stdin-filename <path>` | Filename used for `bqlang.toml` discovery, style matching, and diagnostics when reading `stdin`. |
 | `-debug` | Write formatter trace diagnostics to `stderr`. |
 | `-version` | Print the `bqfmt` version and exit. |
 
-#### Configuration (`.bqfmt.toml`)
+#### Configuration (`bqlang.toml`)
 
-When `-config` is omitted, `bqfmt` searches upward from each target file's directory (or the current working directory when reading from standard input) to the filesystem root for `.bqfmt.toml`.
-
-Configuration files support named style profiles with optional `regex` or `include` filename filters, as well as flat top-level option tables:
+Every bqlang tool reads one file, `bqlang.toml`; [docs/config.md](docs/config.md) specifies it. For each SQL file, the nearest `bqlang.toml` in its folder or the folders above it decides formatting, lint and cost. The search stops below your home directory. When no folder file exists, your user file (`~/.config/bqlang/bqlang.toml` on Linux, `~/Library/Application Support/bqlang/bqlang.toml` on macOS) applies. A folder file can inherit another with `extends`:
 
 ```toml
-default_style = "default"
+extends = "../bqlang.toml"
 
-[[styles]]
-name = "default"
+[format]
+keyword_style = "UPPER_CASE"
+soft_max_cols = 100
 
-[styles.options]
+[[format.styles]]
+include = "models/*.sql"
+[format.styles.options]
+indentation = 4
+
+[lint.severity]
+BQP001 = "error"
+
+[cost]
+warn_above = "1 TB"
+```
+
+Every `[format]` key is a `bqfmt` option:
+
+```toml
 soft_max_cols = 120
 newline_before_clause = true
 align_logical_with_clauses = true
@@ -96,6 +109,8 @@ bytes_style = "PREFER_SINGLE_QUOTE"
 string_style = "PREFER_SINGLE_QUOTE"
 ```
 
+Legacy `.bqfmt.toml` files are still read, with a deprecation warning. `bqfmt config migrate [dir]` rewrites one as `bqlang.toml` and keeps the original as `.bqfmt.toml.bak`.
+
 ### `bqpls`
 
 The `bqpls` binary serves LSP 3.17 diagnostics, semantic tokens (`partitioned`, `clustered`, and `pseudo` column modifiers), Markdown hover cards, estimated query cost CodeLenses and status notifications, pipe-aware (`|>`) and Jinja2/dbt autocomplete, go-to-definition, document symbols, and formatting over stdio JSON-RPC 2.0. It also embeds zero-dependency editor bundles for VS Code, Kiro, and Neovim without requiring Node.js, `npm`, `vsce`, or Tree-sitter compilation.
@@ -117,7 +132,7 @@ bqpls export -target vscode-dir -o ./dist/vscode
 bqpls export -target nvim -o ./dist/bqpls.nvim
 
 # Start the stdio language server manually with explicit config and debug logging
-bqpls serve -config .bqfmt.toml -log-file /tmp/bqpls.log -debug
+bqpls serve -config bqlang.toml -log-file /tmp/bqpls.log -debug
 
 # Print the bqpls version
 bqpls version
@@ -133,9 +148,9 @@ bqpls version
 
 Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOME/nvim/site/pack/bqlang/start/bqpls.nvim` (falling back to `~/.local/share/nvim/site/pack/bqlang/start/bqpls.nvim` when `XDG_DATA_HOME` is unset). Running `bqpls install vscode` or `bqpls install kiro` builds an in-memory `.vsix` and runs the corresponding `--install-extension` CLI, or extracts the extension directly into `~/.vscode/extensions/` or `~/.kiro/extensions/` when the CLI binary is absent from `PATH`. All editor bundles associate `.bql`, `.sql`, `.bql.j2`, `.sql.j2`, `.bql.tpl`, and `.sql.tpl` with language `bqlang`.
 
-#### LSP Configuration (`[lsp]` in `.bqfmt.toml`)
+#### Editor Settings
 
-Both `bqfmt` and `bqpls` read the same `.bqfmt.toml` configuration file. Language server settings live under an optional `[lsp]` table:
+`bqpls` reads `[format]`, `[lint]` and `[cost]` from `bqlang.toml`. The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
 
 ```toml
 [lsp]
