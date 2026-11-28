@@ -166,7 +166,10 @@ func checkAM03Node(ctx *ASTContext, orderID uint32) {
 		}
 
 		var fixes []FixSpec
-		if last, ok := sfaLastCodeToken(a.Tokens, int(a.Nodes[item].Start), limit); ok && last.Mode == syntax.ModeSQL {
+		// A trailing Jinja expression may render its own direction
+		// ({{ sort_col }} -> "x DESC"), so no ASC is appended after it.
+		if last, ok := sfaLastCodeToken(a.Tokens, int(a.Nodes[item].Start), limit); ok && last.Mode == syntax.ModeSQL &&
+			!strings.Contains(last.Text(a.SQL), jinjaExprMarker) {
 			fixes = []FixSpec{{
 				Description:   "Add explicit ASC",
 				Applicability: ApplicabilitySafe,
