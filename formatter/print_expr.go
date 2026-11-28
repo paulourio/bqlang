@@ -905,7 +905,7 @@ func (p *printer) visitExtractExpression(n *googlesql.ASTExtractExpression, d pr
 	rhs, _ := n.RhsExpr()
 	tz, _ := n.TimeZoneExpr()
 
-	p.print(p.typename(p.toString(lhs, d)))
+	p.print(p.typename(p.rawPathString(lhs, d)))
 
 	if !simple {
 		p.println("")
@@ -939,7 +939,9 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 
 	fn, _ := n.Function()
 	pp := p.nest()
-	pp.acceptNestedString(fn, d)
+	dRaw := d
+	dRaw.rawIdentifiers = true
+	pp.acceptNestedString(fn, dRaw)
 
 	expr := strings.TrimPrefix(pp.unnest(), "\v")
 	signature := lookupFunctionSignature(expr)
@@ -1145,10 +1147,16 @@ func emitFunctionModifier(
 	fn(pp2)
 }
 
-func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, _ printerData) {
+func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 	p.moveBefore(n)
 
 	raw := p.rawIdentifier(n)
+	if d.rawIdentifiers {
+		p.print(raw)
+
+		return
+	}
+
 	parent := nodeParent(n)
 
 	if p.fmt.opts.TableNameStyle != Unspecified {
@@ -1468,7 +1476,7 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 
 	names := selectChildrenOfType[*googlesql.ASTIdentifier](n)
 	sharedSegs := p.sharedSpanPathSegments(names)
-	tablePath := p.fmt.opts.TableNameStyle != Unspecified && isTablePath(n)
+	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(n)
 
 	for i, name := range names {
 		if i > 0 {
@@ -1477,7 +1485,7 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 
 		if i < len(sharedSegs) {
 			p.moveBefore(name)
-			p.printPathIdentifier(sharedSegs[i], tablePath)
+			p.printPathIdentifier(sharedSegs[i], tablePath, d.rawIdentifiers)
 		} else {
 			p.accept(name, d)
 		}
@@ -1486,7 +1494,13 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 	p.printCloseParenIfNeeded(n)
 }
 
-func (p *printer) printPathIdentifier(raw string, tablePath bool) {
+func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool) {
+	if rawIdentifiers {
+		p.print(raw)
+
+		return
+	}
+
 	if tablePath {
 		p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 

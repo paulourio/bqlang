@@ -933,7 +933,7 @@ func TestPrintOptionsCasing(t *testing.T) {
 					name:      "table_clause_tvf_argument",
 					sql:       "SELECT MyCol FROM my_tvf(TABLE MyDs.InputTbl)",
 					wantUpper: "SELECT mycol\n  FROM my_tvf(\n         TABLE MYDS.INPUTTBL\n       )\n",
-					wantLower: "SELECT MYCOL\n  FROM MY_TVF(\n         TABLE myds.inputtbl\n       )\n",
+					wantLower: "SELECT MYCOL\n  FROM my_tvf(\n         TABLE myds.inputtbl\n       )\n",
 				},
 				{
 					name:      "property_graph_element_table",

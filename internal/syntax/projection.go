@@ -53,12 +53,20 @@ type ExprPlaceholder struct {
 	ShadowEnd   int
 }
 
+type segmentKind uint8
+
+const (
+	segOneToOne segmentKind = iota
+	segJinjaBlanked
+	segSubstituted
+)
+
 type offsetSegment struct {
 	origStart   int
 	origEnd     int
 	shadowStart int
 	shadowEnd   int
-	substituted bool
+	kind        segmentKind
 }
 
 // OffsetMap translates byte offsets between original source and ProjectedSQL.SQL.
@@ -87,7 +95,7 @@ func (m *OffsetMap) ShadowByteToOrig(shadowOff int) (int, bool) {
 	}
 
 	seg := m.segments[idx]
-	if !seg.substituted {
+	if seg.kind != segSubstituted {
 		return seg.origStart + (shadowOff - seg.shadowStart), true
 	}
 	if shadowOff == seg.shadowStart {
@@ -95,6 +103,91 @@ func (m *OffsetMap) ShadowByteToOrig(shadowOff int) (int, bool) {
 	}
 
 	return seg.origStart, false
+}
+
+// ShadowRangeToOrig maps a byte range [start, end) in ProjectedSQL.SQL back to
+// [origStart, origEnd) in the original source. contiguous is true only when the
+// entire range lies within 1:1 SQL/comment segments without crossing any
+// substituted {{ expr }} placeholder or blanked Jinja tag/branch/block.
+func (m *OffsetMap) ShadowRangeToOrig(start, end int) (origStart, origEnd int, contiguous bool) {
+	if m == nil || start < 0 || end < start || end > m.shadowLen {
+		return 0, 0, false
+	}
+
+	if m.shadowLen == 0 {
+		return 0, 0, m.origLen == 0
+	}
+
+	if start == end {
+		return m.emptyShadowRangeToOrig(start)
+	}
+
+	startIdx := sort.Search(len(m.segments), func(i int) bool {
+		return m.segments[i].shadowEnd > start
+	})
+	endIdx := sort.Search(len(m.segments), func(i int) bool {
+		return m.segments[i].shadowEnd > end-1
+	})
+	if startIdx >= len(m.segments) || endIdx >= len(m.segments) {
+		return 0, 0, false
+	}
+
+	sSeg := m.segments[startIdx]
+	eSeg := m.segments[endIdx]
+
+	if sSeg.kind != segSubstituted {
+		origStart = sSeg.origStart + (start - sSeg.shadowStart)
+	} else {
+		origStart = sSeg.origStart
+	}
+
+	if eSeg.kind != segSubstituted {
+		origEnd = eSeg.origStart + (end - eSeg.shadowStart)
+	} else {
+		origEnd = eSeg.origEnd
+	}
+
+	contiguous = true
+	for i := startIdx; i <= endIdx; i++ {
+		if m.segments[i].kind != segOneToOne {
+			contiguous = false
+
+			break
+		}
+	}
+
+	return origStart, origEnd, contiguous
+}
+
+func (m *OffsetMap) emptyShadowRangeToOrig(off int) (origStart, origEnd int, contiguous bool) {
+	if off == m.shadowLen {
+		return m.origLen, m.origLen, true
+	}
+
+	idx := sort.Search(len(m.segments), func(i int) bool {
+		return m.segments[i].shadowEnd > off
+	})
+	if idx >= len(m.segments) {
+		return m.origLen, m.origLen, true
+	}
+
+	seg := m.segments[idx]
+	if seg.kind == segOneToOne {
+		pos := seg.origStart + (off - seg.shadowStart)
+
+		return pos, pos, true
+	}
+
+	if off == seg.shadowStart && idx > 0 && m.segments[idx-1].kind == segOneToOne {
+		return seg.origStart, seg.origStart, true
+	}
+
+	pos := seg.origStart
+	if seg.kind == segJinjaBlanked {
+		pos = seg.origStart + (off - seg.shadowStart)
+	}
+
+	return pos, pos, false
 }
 
 // OrigByteToShadow maps a byte offset in the original source to ProjectedSQL.SQL.
@@ -114,7 +207,7 @@ func (m *OffsetMap) OrigByteToShadow(origOff int) int {
 	}
 
 	seg := m.segments[idx]
-	if !seg.substituted {
+	if seg.kind != segSubstituted {
 		return seg.shadowStart + (origOff - seg.origStart)
 	}
 
@@ -387,11 +480,17 @@ func (p *projector) run() {
 			i = p.handleBlockTag(i)
 		case TokenJinjaExprOpen:
 			i = p.handleExprTag(i)
-		case TokenComment, TokenJinjaComment, TokenJinjaRawBody:
-			p.appendBlanked(tok.Start, tok.End)
+		case TokenComment, TokenJinjaComment:
+			kind := segOneToOne
+			if p.isBlanking() {
+				kind = segJinjaBlanked
+			}
+			p.appendBlanked(tok.Start, tok.End, kind)
+		case TokenJinjaRawBody:
+			p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
 		default:
 			if p.isBlanking() {
-				p.appendBlanked(tok.Start, tok.End)
+				p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
 			} else {
 				p.appendCopied(tok.Start, tok.End)
 				p.trackStatementState(tok)
@@ -456,7 +555,7 @@ func (p *projector) handleBlockTag(openIdx int) int {
 	tagEnd := p.tokens[endIdx].End
 
 	p.stack = p.applyBlockTagToStack(p.stack, openIdx, kw, tagStart, tagEnd, true)
-	p.appendBlanked(tagStart, tagEnd)
+	p.appendBlanked(tagStart, tagEnd, segJinjaBlanked)
 
 	return endIdx
 }
@@ -617,7 +716,7 @@ func (p *projector) handleExprTag(openIdx int) int {
 	origEnd := p.tokens[endIdx].End
 
 	if p.isBlanking() {
-		p.appendBlanked(origStart, origEnd)
+		p.appendBlanked(origStart, origEnd, segJinjaBlanked)
 
 		return endIdx
 	}
@@ -670,10 +769,10 @@ func (p *projector) appendCopied(origStart, origEnd int) {
 	}
 	shadowStart := p.buf.Len()
 	p.buf.WriteString(p.src[origStart:origEnd])
-	p.recordOneToOne(origStart, origEnd, shadowStart, p.buf.Len())
+	p.recordSpan(origStart, origEnd, shadowStart, p.buf.Len(), segOneToOne)
 }
 
-func (p *projector) appendBlanked(origStart, origEnd int) {
+func (p *projector) appendBlanked(origStart, origEnd int, kind segmentKind) {
 	if origStart >= origEnd {
 		return
 	}
@@ -686,7 +785,7 @@ func (p *projector) appendBlanked(origStart, origEnd int) {
 			p.buf.WriteByte(' ')
 		}
 	}
-	p.recordOneToOne(origStart, origEnd, shadowStart, p.buf.Len())
+	p.recordSpan(origStart, origEnd, shadowStart, p.buf.Len(), kind)
 }
 
 func (p *projector) appendReplaced(origStart, origEnd int, rep string) {
@@ -697,14 +796,14 @@ func (p *projector) appendReplaced(origStart, origEnd int, rep string) {
 		origEnd:     origEnd,
 		shadowStart: shadowStart,
 		shadowEnd:   p.buf.Len(),
-		substituted: true,
+		kind:        segSubstituted,
 	})
 }
 
-func (p *projector) recordOneToOne(origStart, origEnd, shadowStart, shadowEnd int) {
+func (p *projector) recordSpan(origStart, origEnd, shadowStart, shadowEnd int, kind segmentKind) {
 	if n := len(p.segments); n > 0 {
 		last := &p.segments[n-1]
-		if !last.substituted && last.origEnd == origStart && last.shadowEnd == shadowStart {
+		if kind != segSubstituted && last.kind == kind && last.origEnd == origStart && last.shadowEnd == shadowStart {
 			last.origEnd = origEnd
 			last.shadowEnd = shadowEnd
 
@@ -716,7 +815,7 @@ func (p *projector) recordOneToOne(origStart, origEnd, shadowStart, shadowEnd in
 		origEnd:     origEnd,
 		shadowStart: shadowStart,
 		shadowEnd:   shadowEnd,
-		substituted: false,
+		kind:        kind,
 	})
 }
 

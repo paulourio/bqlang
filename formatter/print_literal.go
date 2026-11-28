@@ -15,7 +15,7 @@ func (p *printer) visitBigNumericLiteral(n *googlesql.ASTBigNumericLiteral, _ pr
 func (p *printer) visitBoolLiteral(n *googlesql.ASTBooleanLiteral, _ printerData) {
 	p.moveBefore(n)
 	img, _ := n.Image()
-	p.print(applyPrintCase(img, p.fmt.opts.BoolStyle))
+	p.print(FormatBool(img, p.fmt.opts))
 }
 
 func (p *printer) visitBytesLiteral(n *googlesql.ASTBytesLiteral, _ printerData) {
@@ -64,7 +64,7 @@ func (p *printer) visitDateOrTimeLiteral(n *googlesql.ASTDateOrTimeLiteral, d pr
 func (p *printer) visitFloatLiteral(n *googlesql.ASTFloatLiteral, _ printerData) {
 	p.moveBefore(n)
 	img, _ := n.Image()
-	p.print(applyNumericCase(img, p.fmt.opts.NumericStyle))
+	p.print(FormatNumeric(img, p.fmt.opts))
 }
 
 func (p *printer) visitIntLiteral(n *googlesql.ASTIntLiteral, _ printerData) {
@@ -74,7 +74,7 @@ func (p *printer) visitIntLiteral(n *googlesql.ASTIntLiteral, _ printerData) {
 	if !maybeHexValue(v) {
 		p.print(v)
 	} else {
-		p.print("0x" + applyPrintCase(v[2:], p.fmt.opts.HexStyle))
+		p.print(FormatHex(v, p.fmt.opts))
 	}
 }
 
@@ -90,7 +90,7 @@ func (p *printer) visitJSONLiteral(n *googlesql.ASTJSONLiteral, d printerData) {
 func (p *printer) visitNullLiteral(n *googlesql.ASTNullLiteral, _ printerData) {
 	p.moveBefore(n)
 	img, _ := n.Image()
-	p.print(applyPrintCase(img, p.fmt.opts.NullStyle))
+	p.print(FormatNull(img, p.fmt.opts))
 }
 
 func (p *printer) visitNumericLiteral(n *googlesql.ASTNumericLiteral, _ printerData) {
@@ -113,7 +113,7 @@ func (p *printer) printScaledNumericLiteral(
 
 func (p *printer) printNumericStringLiteral(sl *googlesql.ASTStringLiteral) {
 	p.printStringLiteralWith(sl, func(raw string) (string, error) {
-		return FormatString(applyNumericCase(raw, p.fmt.opts.NumericStyle), p.fmt.opts.StringStyle)
+		return FormatString(FormatNumeric(raw, p.fmt.opts), p.fmt.opts.StringStyle)
 	})
 }
 
@@ -166,19 +166,6 @@ func (p *printer) printFormattedLiteral(
 
 	s = strings.ReplaceAll(s, "\v", p.fmt.sentinels.verticalTab)
 	p.print(strings.ReplaceAll(s, "\n", p.fmt.sentinels.literalLineBreak))
-}
-
-func applyNumericCase(s string, style PrintCase) string {
-	switch style {
-	case UpperCase:
-		return strings.ToUpper(s)
-	case AsIs:
-		return s
-	case LowerCase, Unspecified:
-		return strings.ToLower(s)
-	}
-
-	return s
 }
 
 // FormatBytes normalizes the quote delimiters and prefix casing of a GoogleSQL bytes literal.

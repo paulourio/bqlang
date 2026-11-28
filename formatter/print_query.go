@@ -1639,7 +1639,7 @@ func (p *printer) visitTVF(n *googlesql.ASTTVF, d printerData) {
 	args := selectChildrenOfType[*googlesql.ASTTVFArgument](n)
 	simple := p.areSimpleTVFArguments(args)
 
-	p.print(p.function(p.toString(name, d)) + "(")
+	p.print(p.function(p.rawPathString(name, d)) + "(")
 
 	if !simple {
 		p.println("")

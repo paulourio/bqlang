@@ -118,18 +118,12 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 	tracker := newStartLocationTracker(input, root)
 	errs := &errorQueue{}
 
-	var bqCatalog stringMapSet
-	if opts.FunctionCatalog == BigQueryCatalog {
-		bqCatalog = bigQueryFunctionCatalog
-	}
-
 	sentinels := newFormatSentinels(input)
 
 	p := &printer{
 		fmt: &formatterState{
 			opts:      opts,
 			comments:  &commentsQueue{comms},
-			bqCatalog: bqCatalog,
 			sentinels: sentinels,
 			maxLength: opts.SoftMaxColumns,
 		},

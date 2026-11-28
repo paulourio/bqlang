@@ -28,6 +28,7 @@ type printerData struct {
 	optionsSimple        bool
 	pivotForValuesSimple bool
 	procedureParams      bool
+	rawIdentifiers       bool
 	simpleCase           bool
 	singleLineCols       bool
 	unpivotInItemSimple  bool
@@ -681,7 +682,6 @@ func (p *printer) nest() *printer {
 		fmt: &formatterState{
 			opts:      p.fmt.opts,
 			comments:  p.fmt.comments,
-			bqCatalog: p.fmt.bqCatalog,
 			sentinels: p.fmt.sentinels,
 			maxLength: capacity,
 		},
@@ -763,6 +763,12 @@ func (p *printer) toString(n googlesql.ASTNode, d printerData) string {
 	pp.accept(n, d)
 
 	return pp.String()
+}
+
+func (p *printer) rawPathString(n googlesql.ASTNode, d printerData) string {
+	d.rawIdentifiers = true
+
+	return p.toString(n, d)
 }
 
 func (p *printer) toTrimmedString(n googlesql.ASTNode, d printerData) string {
@@ -863,84 +869,15 @@ func (p *printer) printClause(s string) {
 }
 
 func (p *printer) identifier(s string) string {
-	if len(s) == 0 || s[0] == '`' {
-		return s
-	}
-
-	if p.fmt.opts.PseudoColumnStyle != Unspecified && isPseudoColumn(s) {
-		return applyPrintCase(s, p.fmt.opts.PseudoColumnStyle)
-	}
-
-	return applyPrintCase(s, p.fmt.opts.IdentifierStyle)
-}
-
-func isPseudoColumn(s string) bool {
-	switch strings.ToUpper(s) {
-	case "_PARTITIONDATE", "_PARTITIONTIME", "_TABLE_SUFFIX", "_DBT_MAX_PARTITION", "_FILE_NAME", "_ROW_TIMESTAMP":
-		return true
-	default:
-		return false
-	}
-}
-
-func applyPrintCase(s string, c PrintCase) string {
-	switch c {
-	case AsIs, Unspecified:
-		return s
-	case UpperCase:
-		return strings.ToUpper(s)
-	case LowerCase:
-		return strings.ToLower(s)
-	}
-
-	return s
+	return FormatIdentifier(s, p.fmt.opts)
 }
 
 func (p *printer) function(s string) string {
-	if len(s) == 0 || s[0] == '`' {
-		return s
-	}
-
-	if p.fmt.opts.FunctionCatalog == BigQueryCatalog && p.fmt.bqCatalog != nil {
-		if canon := p.lookupBuiltinFunction(s); canon != "" {
-			switch p.fmt.opts.BuiltinFunctionNameStyle {
-			case AsIs:
-				return s
-			case LowerCase:
-				return strings.ToLower(canon)
-			case UpperCase, Unspecified:
-				return canon
-			}
-		}
-	}
-
-	return p.fallbackFunction(s)
-}
-
-func (p *printer) lookupBuiltinFunction(s string) string {
-	if canon := p.fmt.bqCatalog.GetWithFallback(s, ""); canon != "" {
-		return canon
-	}
-
-	if len(s) > 5 && strings.EqualFold(s[:5], "SAFE.") {
-		if canon := p.fmt.bqCatalog.GetWithFallback(s[5:], ""); canon != "" {
-			return "SAFE." + canon
-		}
-	}
-
-	return ""
-}
-
-func (p *printer) fallbackFunction(s string) string {
-	if len(s) == 0 || s[0] == '`' {
-		return s
-	}
-
-	return applyPrintCase(s, p.fmt.opts.FunctionNameStyle)
+	return FormatFunction(s, p.fmt.opts)
 }
 
 func (p *printer) keyword(s string) string {
-	return applyPrintCase(s, p.fmt.opts.KeywordStyle)
+	return FormatKeyword(s, p.fmt.opts)
 }
 
 func (p *printer) rawKeywordIdent(n *googlesql.ASTIdentifier) string {
@@ -950,11 +887,7 @@ func (p *printer) rawKeywordIdent(n *googlesql.ASTIdentifier) string {
 }
 
 func (p *printer) typename(s string) string {
-	if len(s) == 0 || s[0] == '`' {
-		return s
-	}
-
-	return applyPrintCase(s, p.fmt.opts.TypeStyle)
+	return FormatType(s, p.fmt.opts)
 }
 
 func (p *printer) identifierWithCase(s string, c PrintCase) string {
@@ -966,7 +899,7 @@ func (p *printer) identifierWithCase(s string, c PrintCase) string {
 		return p.identifier(s)
 	}
 
-	return applyPrintCase(s, c)
+	return ApplyCase(s, c)
 }
 
 func (p *printer) nodeInput(n googlesql.ASTNode) string {

@@ -182,7 +182,7 @@ func (p *printer) visitSimpleColumnSchema(n *googlesql.ASTSimpleColumnSchema, d 
 	typeName, _ := n.TypeName()
 
 	pp := p.nest()
-	pp.print(p.typename(pp.toString(typeName, d)))
+	pp.print(p.typename(pp.rawPathString(typeName, d)))
 	pp.printColumnSchemaTail(n, true, d)
 
 	p.print(pp.unnest())
@@ -196,7 +196,7 @@ func (p *printer) visitSimpleType(n *googlesql.ASTSimpleType, d printerData) {
 	tp, _ := n.TypeParameters()
 	collate, _ := n.Collate()
 
-	p.print(p.typename(p.toString(typeName, d)))
+	p.print(p.typename(p.rawPathString(typeName, d)))
 	p.accept(tp, d)
 	p.accept(collate, d)
 }

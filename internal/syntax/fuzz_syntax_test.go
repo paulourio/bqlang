@@ -101,8 +101,12 @@ func FuzzScan(f *testing.F) {
 		}
 
 		toks := syntax.Scan(input)
+		toksWithFlags, mask := syntax.ScanWithFlags(input)
+		require.Equal(t, toks, toksWithFlags)
+
 		if input == "" {
 			require.Empty(t, toks)
+			require.Equal(t, syntax.TokenTriggerMask(0), mask)
 
 			return
 		}
@@ -111,7 +115,22 @@ func FuzzScan(f *testing.F) {
 		require.Equal(t, 0, toks[0].Start)
 		require.Equal(t, len(input), toks[len(toks)-1].End)
 
+		var (
+			sawJinja    bool
+			sawComment  bool
+			sawBacktick bool
+		)
 		for i, tok := range toks {
+			if tok.IsJinja() {
+				sawJinja = true
+			}
+			if tok.IsComment() {
+				sawComment = true
+			}
+			if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenBacktickIdent {
+				sawBacktick = true
+			}
+
 			require.Less(t, tok.Start, tok.End)
 			require.Equal(t, tok.Len(), tok.End-tok.Start)
 			require.Equal(t, input[tok.Start:tok.End], tok.Text(input))
@@ -127,6 +146,10 @@ func FuzzScan(f *testing.F) {
 			require.Equal(t, i, idx)
 			require.Equal(t, tok, got)
 		}
+
+		require.Equal(t, sawJinja, mask.Has(syntax.MaskHasJinja))
+		require.Equal(t, sawComment, mask.Has(syntax.MaskHasComment))
+		require.Equal(t, sawBacktick, mask.Has(syntax.MaskHasBacktick))
 
 		_, lastIdx, ok := syntax.TokenBefore(toks, len(input))
 		require.True(t, ok)
@@ -216,7 +239,57 @@ func FuzzProjectSQL(f *testing.F) {
 			require.NotNil(t, brProj.OffsetMap)
 			require.Equal(t, strings.Count(input, "\n"), strings.Count(brProj.SQL, "\n"))
 		}
+
+		_, mask := syntax.ScanWithFlags(input)
+		assertShadowRangeInvariants(t, proj, input, mask)
 	})
+}
+
+func assertShadowRangeInvariants(t *testing.T, proj syntax.ProjectedSQL, input string, mask syntax.TokenTriggerMask) {
+	t.Helper()
+
+	shadowLen := len(proj.SQL)
+	step := max(1, shadowLen/16)
+
+	checkRange := func(s, e int) {
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(s, e)
+		require.GreaterOrEqual(t, os, 0)
+		require.LessOrEqual(t, os, oe)
+		require.LessOrEqual(t, oe, len(input))
+
+		if ok {
+			require.Equal(t, e-s, oe-os)
+			for k := range e - s {
+				require.Equal(t, s+k, proj.OffsetMap.OrigByteToShadow(os+k))
+				mapped, byteOK := proj.OffsetMap.ShadowByteToOrig(s + k)
+				require.True(t, byteOK)
+				require.Equal(t, os+k, mapped)
+			}
+		}
+
+		if len(proj.Exprs) == 0 && len(proj.Branches) == 0 && !mask.Has(syntax.MaskHasJinja) {
+			require.True(t, ok)
+			require.Equal(t, s, os)
+			require.Equal(t, e, oe)
+		}
+	}
+
+	checkRange(0, shadowLen)
+	for s := 0; s <= shadowLen; s += step {
+		checkRange(s, s)
+		if s < shadowLen {
+			e := min(shadowLen, s+step)
+			checkRange(s, e)
+		}
+	}
+	for _, ph := range proj.Exprs {
+		checkRange(ph.ShadowStart, ph.ShadowEnd)
+		checkRange(0, ph.ShadowEnd)
+		if ph.ShadowStart+1 < ph.ShadowEnd {
+			_, _, ok := proj.OffsetMap.ShadowRangeToOrig(ph.ShadowStart, ph.ShadowEnd)
+			require.False(t, ok)
+		}
+	}
 }
 
 // FuzzSplitStatements fuzzes syntax.SplitStatements and verifies monotonic,

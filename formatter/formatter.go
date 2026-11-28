@@ -11,7 +11,6 @@ import (
 type formatterState struct {
 	opts                   *PrintOptions
 	comments               *commentsQueue
-	bqCatalog              stringMapSet
 	sentinels              formatSentinels
 	buffer                 strings.Builder
 	formatted              strings.Builder

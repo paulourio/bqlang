@@ -1402,3 +1402,361 @@ func TestSplitStatements(t *testing.T) {
 		}
 	})
 }
+
+func TestScanWithFlags(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_and_equivalence", func(t *testing.T) {
+		t.Parallel()
+
+		toks, mask := syntax.ScanWithFlags("")
+		assert.Nil(t, toks)
+		assert.Equal(t, syntax.TokenTriggerMask(0), mask)
+		assert.True(t, mask.Has(0))
+		assert.False(t, mask.HasAny(syntax.MaskHasStar))
+	})
+
+	t.Run("all_trigger_masks_and_edge_cases", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name     string
+			src      string
+			wantAll  syntax.TokenTriggerMask
+			wantNone syntax.TokenTriggerMask
+		}{
+			{
+				name:     "not_in_across_comment_and_newline",
+				src:      "SELECT 1 WHERE x NOT /* c */ \n IN (1, 2)",
+				wantAll:  syntax.MaskHasNotIn | syntax.MaskHasComment | syntax.MaskHasComma,
+				wantNone: syntax.MaskHasJinja | syntax.MaskHasStar,
+			},
+			{
+				name:     "not_in_split_by_jinja_branch",
+				src:      "SELECT 1 WHERE x {% if flag %}NOT{% else %}IS{% endif %} IN (1, 2)",
+				wantAll:  syntax.MaskHasNotIn | syntax.MaskHasJinja | syntax.MaskHasComma,
+				wantNone: syntax.MaskHasStar,
+			},
+			{
+				name:    "ai_and_ml_dotted_calls_across_trivia",
+				src:     "SELECT AI /* c */ . GENERATE('hi'), ml.PREDICT(MODEL m, TABLE t)",
+				wantAll: syntax.MaskHasAI | syntax.MaskHasML | syntax.MaskHasModel | syntax.MaskHasComment | syntax.MaskHasComma,
+			},
+			{
+				name:     "graph_table_and_property_graph",
+				src:      "CREATE PROPERTY GRAPH g; SELECT * FROM GRAPH_TABLE(g MATCH (n));",
+				wantAll:  syntax.MaskHasDDL | syntax.MaskHasGraph | syntax.MaskHasStar | syntax.MaskHasSemicolon,
+				wantNone: syntax.MaskHasConsecutiveSemicolon,
+			},
+			{
+				name:     "plain_graph_ident_does_not_trigger_graph_mask",
+				src:      "SELECT graph FROM t",
+				wantNone: syntax.MaskHasGraph,
+			},
+			{
+				name:     "legacysql_vs_standardsql_vs_regular_comment",
+				src:      "#legacySQL\nSELECT [proj:ds.tbl] FROM TABLE_DATE_RANGE(ds.t, TIMESTAMP('2024-01-01'), TIMESTAMP('2024-01-02'))",
+				wantAll:  syntax.MaskHasLegacySQL | syntax.MaskHasLegacyRef | syntax.MaskHasComment,
+				wantNone: syntax.MaskHasStandardSQL,
+			},
+			{
+				name:     "standardsql_pragma",
+				src:      "#standardSQL\nSELECT 1",
+				wantAll:  syntax.MaskHasStandardSQL | syntax.MaskHasComment,
+				wantNone: syntax.MaskHasLegacySQL,
+			},
+			{
+				name:     "hash_regular_comment_and_dash_legacysql",
+				src:      "# legacy sql note\n#legacySQL_v2\n-- #legacySQL\nSELECT 1",
+				wantAll:  syntax.MaskHasComment,
+				wantNone: syntax.MaskHasLegacySQL | syntax.MaskHasStandardSQL,
+			},
+			{
+				name:     "noqa_and_bqlint_directives_in_comments_not_strings",
+				src:      "SELECT '-- noqa: AL01' -- bqlint: disable=BQP001\n{# noqa #}",
+				wantAll:  syntax.MaskHasNoqa | syntax.MaskHasComment | syntax.MaskHasJinja,
+				wantNone: syntax.MaskHasStar,
+			},
+			{
+				name:     "noqa_not_triggered_by_string_literal_alone",
+				src:      "SELECT '-- noqa: AL01', 'bqlint: ignore'",
+				wantNone: syntax.MaskHasNoqa | syntax.MaskHasComment,
+			},
+			{
+				name:    "consecutive_semicolons_across_comment",
+				src:     "SELECT 1; /* empty */ ; SELECT 2;",
+				wantAll: syntax.MaskHasSemicolon | syntax.MaskHasConsecutiveSemicolon | syntax.MaskHasComment,
+			},
+			{
+				name:     "star_isolation_from_backtick_comment_string_jinja",
+				src:      "SELECT '*', /* * */ `proj.ds.tbl_*`, {{ a * b }} FROM t",
+				wantAll:  syntax.MaskHasComment | syntax.MaskHasBacktick | syntax.MaskHasJinja | syntax.MaskHasComma,
+				wantNone: syntax.MaskHasStar | syntax.MaskHasDivide,
+			},
+			{
+				name:     "jinja_tokens_do_not_leak_sql_flags",
+				src:      "{{ a / b != c; not in }} {% for x in y %}{% raw %}SELECT * FROM UNNEST(z);{% endraw %}{% endfor %} SELECT 1",
+				wantAll:  syntax.MaskHasJinja,
+				wantNone: syntax.MaskHasStar | syntax.MaskHasDivide | syntax.MaskHasNotEqual | syntax.MaskHasSemicolon | syntax.MaskHasNotIn | syntax.MaskHasLoop | syntax.MaskHasUnnest,
+			},
+			{
+				name: "comprehensive_sql_keywords_and_operators",
+				src: `DECLARE x INT64 DEFAULT 1;
+WITH cte AS (
+  SELECT DISTINCT a / b AS r, COUNT(*) AS cnt, IFNULL(a, 0) AS z,
+         CAST(a AS STRING) AS s, CASE WHEN a != b THEN 1 ELSE 0 END AS f
+  FROM ` + "`p.d.INFORMATION_SCHEMA.TABLES`" + `
+  RIGHT JOIN UNNEST([1, 2]) AS u USING (a)
+  WHERE a <> 0 AND a IS NOT NULL
+  GROUP BY a
+  QUALIFY ROW_NUMBER() OVER (ORDER BY a) = 1
+  LIMIT 10
+)
+SELECT * FROM cte
+UNION ALL
+SELECT * FROM cte |> WHERE r > 0;
+MERGE t USING cte ON t.a = cte.a WHEN MATCHED THEN DELETE;
+TRUNCATE TABLE t;
+WHILE x > 0 DO ROLLBACK TRANSACTION; END WHILE;`,
+				wantAll: syntax.MaskHasDeclare |
+					syntax.MaskHasWith |
+					syntax.MaskHasDistinct |
+					syntax.MaskHasDivide |
+					syntax.MaskHasCount |
+					syntax.MaskHasStar |
+					syntax.MaskHasIfNull |
+					syntax.MaskHasCast |
+					syntax.MaskHasCase |
+					syntax.MaskHasNotEqual |
+					syntax.MaskHasBacktick |
+					syntax.MaskHasRight |
+					syntax.MaskHasJoin |
+					syntax.MaskHasUnnest |
+					syntax.MaskHasUsing |
+					syntax.MaskHasNull |
+					syntax.MaskHasGroup |
+					syntax.MaskHasQualify |
+					syntax.MaskHasOver |
+					syntax.MaskHasOrder |
+					syntax.MaskHasLimit |
+					syntax.MaskHasSetOp |
+					syntax.MaskHasPipe |
+					syntax.MaskHasSemicolon |
+					syntax.MaskHasMerge |
+					syntax.MaskHasDML |
+					syntax.MaskHasDDL |
+					syntax.MaskHasLoop |
+					syntax.MaskHasRollback |
+					syntax.MaskHasComma,
+			},
+			{
+				name:    "information_schema_unquoted",
+				src:     "SELECT table_name FROM myproj.myds.INFORMATION_SCHEMA.TABLES",
+				wantAll: syntax.MaskHasInfoSchema,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				toks, mask := syntax.ScanWithFlags(tc.src)
+				assert.Equal(t, syntax.Scan(tc.src), toks)
+				assert.True(t, mask.Has(tc.wantAll), "missing expected bits: got %064b, wantAll %064b", mask, tc.wantAll)
+				assert.False(t, mask.HasAny(tc.wantNone), "unexpected bits set: got %064b, wantNone %064b", mask, tc.wantNone)
+			})
+		}
+	})
+}
+
+func TestScanWithFlags_Allocs(t *testing.T) {
+	// Not parallel: testing.AllocsPerRun requires sequential execution.
+	sql := "SELECT a, COUNT(*) FROM t WHERE x NOT /* c */ IN (1, 2) GROUP BY a"
+	var sinkMask syntax.TokenTriggerMask
+	scanAllocs := testing.AllocsPerRun(50, func() {
+		toks := syntax.Scan(sql)
+		if len(toks) == 0 {
+			t.Fatal("unexpected empty scan result")
+		}
+	})
+	flagAllocs := testing.AllocsPerRun(50, func() {
+		toks, mask := syntax.ScanWithFlags(sql)
+		sinkMask = mask
+		if len(toks) == 0 {
+			t.Fatal("unexpected empty scan result")
+		}
+	})
+	assert.True(t, sinkMask.Has(syntax.MaskHasNotIn|syntax.MaskHasCount|syntax.MaskHasStar|syntax.MaskHasComment))
+	assert.InDelta(t, scanAllocs, flagAllocs, 0, "ScanWithFlags must add zero allocations over Scan")
+}
+
+func TestOffsetMap_ShadowRangeToOrig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_and_invalid_bounds", func(t *testing.T) {
+		t.Parallel()
+
+		var nilMap *syntax.OffsetMap
+		os, oe, ok := nilMap.ShadowRangeToOrig(0, 0)
+		assert.False(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, 0, oe)
+
+		proj := syntax.ProjectSQL("SELECT 1", nil)
+		_, _, ok = proj.OffsetMap.ShadowRangeToOrig(-1, 1)
+		assert.False(t, ok)
+		_, _, ok = proj.OffsetMap.ShadowRangeToOrig(5, 3)
+		assert.False(t, ok)
+		_, _, ok = proj.OffsetMap.ShadowRangeToOrig(0, len(proj.SQL)+1)
+		assert.False(t, ok)
+	})
+
+	t.Run("empty_document", func(t *testing.T) {
+		t.Parallel()
+
+		proj := syntax.ProjectSQL("", nil)
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(0, 0)
+		assert.True(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, 0, oe)
+	})
+
+	t.Run("sql_and_jinja_comments_remain_contiguous", func(t *testing.T) {
+		t.Parallel()
+
+		src := "SELECT /* sql */ {# jinja #} 1"
+		proj := syntax.ProjectSQL(src, nil)
+		require.Len(t, proj.SQL, len(src))
+
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(0, len(proj.SQL))
+		assert.True(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, len(src), oe)
+	})
+
+	t.Run("same_length_substitution_reports_non_contiguous", func(t *testing.T) {
+		t.Parallel()
+
+		// "{{ __col_name__ }}" is 18 bytes; "__bqpls_expr_0__" is 16 bytes,
+		// test exact equal byte length: "{{ __col_01__ }}" is 16 bytes!
+		src := "SELECT {{ __col_01__ }} FROM t"
+		proj := syntax.ProjectSQL(src, nil)
+		require.Len(t, proj.Exprs, 1)
+		ph := proj.Exprs[0]
+		require.Equal(t, ph.OrigEnd-ph.OrigStart, ph.ShadowEnd-ph.ShadowStart)
+
+		// Range before placeholder is contiguous.
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(0, 6)
+		assert.True(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, 6, oe)
+
+		// Range spanning across equal-length {{ expr }} MUST be non-contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(0, len(proj.SQL))
+		assert.False(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, len(src), oe)
+
+		// Range strictly inside placeholder maps to placeholder orig span with contiguous=false.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(ph.ShadowStart+1, ph.ShadowEnd-1)
+		assert.False(t, ok)
+		assert.Equal(t, ph.OrigStart, os)
+		assert.Equal(t, ph.OrigEnd, oe)
+
+		// Empty insertion at right edge of "SELECT " before {{ ... }} is contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(ph.ShadowStart, ph.ShadowStart)
+		assert.True(t, ok)
+		assert.Equal(t, ph.OrigStart, os)
+		assert.Equal(t, ph.OrigStart, oe)
+
+		// Empty insertion inside placeholder is non-contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(ph.ShadowStart+2, ph.ShadowStart+2)
+		assert.False(t, ok)
+		assert.Equal(t, ph.OrigStart, os)
+		assert.Equal(t, ph.OrigStart, oe)
+	})
+
+	t.Run("jinja_tags_branches_and_raw_blocks_non_contiguous", func(t *testing.T) {
+		t.Parallel()
+
+		src := "{% if flag %}\nSELECT a FROM t\n{% else %}\nSELECT b FROM u\n{% endif %}"
+		proj := syntax.ProjectSQL(src, nil)
+
+		selectAStart := strings.Index(proj.SQL, "SELECT a FROM t")
+		selectAEnd := selectAStart + len("SELECT a FROM t")
+
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(selectAStart, selectAEnd)
+		assert.True(t, ok)
+		assert.Equal(t, "SELECT a FROM t", src[os:oe])
+
+		// Spanning from SELECT a across {% else %} into blanked branch must be non-contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(selectAStart, len(proj.SQL))
+		assert.False(t, ok)
+		assert.Equal(t, strings.Index(src, "SELECT a FROM t"), os)
+		assert.Equal(t, len(src), oe)
+
+		// ProjectBranch makes secondary branch contiguous and primary branch non-contiguous.
+		require.Len(t, proj.Branches, 1)
+		brProj := syntax.ProjectBranch(src, nil, proj.Branches[0])
+		selectBStart := strings.Index(brProj.SQL, "SELECT b FROM u")
+		selectBEnd := selectBStart + len("SELECT b FROM u")
+
+		os, oe, ok = brProj.OffsetMap.ShadowRangeToOrig(selectBStart, selectBEnd)
+		assert.True(t, ok)
+		assert.Equal(t, "SELECT b FROM u", src[os:oe])
+
+		os, oe, ok = brProj.OffsetMap.ShadowRangeToOrig(selectAStart, selectAEnd)
+		assert.False(t, ok)
+		assert.Equal(t, strings.Index(src, "SELECT a FROM t"), os)
+		assert.Equal(t, strings.Index(src, "SELECT a FROM t")+len("SELECT a FROM t"), oe)
+	})
+
+	t.Run("standalone_expr_and_trailing_synthetic_space", func(t *testing.T) {
+		t.Parallel()
+
+		src := "{{ config(materialized='table') }}\nSELECT {{ a }}FROM t"
+		proj := syntax.ProjectSQL(src, nil)
+		require.Len(t, proj.Exprs, 2)
+
+		// Empty range at 0 inside standalone synthesized "SELECT __bqpls_expr_0__;" is non-contiguous.
+		os, oe, ok := proj.OffsetMap.ShadowRangeToOrig(0, 0)
+		assert.False(t, ok)
+		assert.Equal(t, 0, os)
+		assert.Equal(t, 0, oe)
+
+		// "FROM t" after synthetic trailing space is contiguous.
+		fromStart := strings.LastIndex(proj.SQL, "FROM t")
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(fromStart, fromStart+len("FROM t"))
+		assert.True(t, ok)
+		assert.Equal(t, "FROM t", src[os:oe])
+
+		// Crossing from synthetic trailing space into "FROM t" is non-contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(fromStart-1, fromStart+len("FROM t"))
+		assert.False(t, ok)
+		assert.Equal(t, "FROM t", src[os:oe])
+
+		// Crossing from placeholder into "FROM t" spans {{ a }} and is non-contiguous.
+		os, oe, ok = proj.OffsetMap.ShadowRangeToOrig(fromStart-2, fromStart+len("FROM t"))
+		assert.False(t, ok)
+		assert.Equal(t, "{{ a }}FROM t", src[os:oe])
+	})
+}
+
+func TestComputeTriggerMaskParity(t *testing.T) {
+	t.Parallel()
+
+	samples := []string{
+		"",
+		"SELECT 1",
+		"SELECT {{ col }} FROM t;; -- noqa: BQP004\n",
+		"#legacySQL\nSELECT * FROM [proj:ds.tbl]",
+		"WITH a AS (FROM t |> ORDER BY id) SELECT ML.PREDICT(MODEL m, TABLE a) WHERE x NOT IN (SELECT y FROM u);",
+		"{# noqa: CV04 #}\nSELECT COUNT(1), AI.GENERATE('hi') FROM GRAPH_TABLE(g MATCH (n)->{1,2}(m) RETURN n);",
+	}
+
+	for _, src := range samples {
+		toks, want := syntax.ScanWithFlags(src)
+		got := syntax.ComputeTriggerMask(src, toks)
+		assert.Equal(t, want, got, "mask parity mismatch for %q", src)
+	}
+}

@@ -244,11 +244,122 @@ var (
 	}
 )
 
+// TokenTriggerMask is a 64-bit bitmask of lexical triggers collected during ScanWithFlags.
+type TokenTriggerMask uint64
+
+const (
+	// MaskHasJinja indicates any token scanned outside ModeSQL.
+	MaskHasJinja TokenTriggerMask = 1 << iota
+	// MaskHasComment indicates any SQL or Jinja2 comment token.
+	MaskHasComment
+	// MaskHasNoqa indicates a case-insensitive "noqa" or "bqlint:" directive in a comment.
+	MaskHasNoqa
+	// MaskHasSemicolon indicates any ';' punctuation token in ModeSQL.
+	MaskHasSemicolon
+	// MaskHasConsecutiveSemicolon indicates consecutive ';' tokens in ModeSQL across trivia.
+	MaskHasConsecutiveSemicolon
+	// MaskHasLegacySQL indicates a #legacySQL pragma comment.
+	MaskHasLegacySQL
+	// MaskHasStandardSQL indicates a #standardSQL pragma comment.
+	MaskHasStandardSQL
+	// MaskHasLegacyRef indicates legacy [project:dataset.table] or TABLE_DATE_RANGE/TABLE_QUERY syntax.
+	MaskHasLegacyRef
+
+	// MaskHasStar indicates a '*' operator token in ModeSQL.
+	MaskHasStar
+	// MaskHasNotIn indicates 'NOT' followed by 'IN' in ModeSQL (across trivia or Jinja).
+	MaskHasNotIn
+	// MaskHasUnnest indicates an 'UNNEST' identifier in ModeSQL.
+	MaskHasUnnest
+	// MaskHasMerge indicates a 'MERGE' identifier in ModeSQL.
+	MaskHasMerge
+	// MaskHasRollback indicates a 'ROLLBACK' identifier in ModeSQL.
+	MaskHasRollback
+	// MaskHasGraph indicates 'GRAPH_TABLE' or 'PROPERTY GRAPH' in ModeSQL.
+	MaskHasGraph
+	// MaskHasModel indicates a 'MODEL' identifier in ModeSQL.
+	MaskHasModel
+	// MaskHasML indicates 'ML' followed by '.' in ModeSQL.
+	MaskHasML
+	// MaskHasAI indicates 'AI' followed by '.' in ModeSQL.
+	MaskHasAI
+	// MaskHasWith indicates a 'WITH' identifier in ModeSQL.
+	MaskHasWith
+	// MaskHasCase indicates a 'CASE' identifier in ModeSQL.
+	MaskHasCase
+	// MaskHasDistinct indicates a 'DISTINCT' identifier in ModeSQL.
+	MaskHasDistinct
+	// MaskHasJoin indicates a 'JOIN' identifier in ModeSQL.
+	MaskHasJoin
+	// MaskHasRight indicates a 'RIGHT' identifier in ModeSQL.
+	MaskHasRight
+	// MaskHasUsing indicates a 'USING' identifier in ModeSQL.
+	MaskHasUsing
+	// MaskHasSetOp indicates 'UNION', 'INTERSECT', or 'EXCEPT' in ModeSQL.
+	MaskHasSetOp
+	// MaskHasOrder indicates an 'ORDER' identifier in ModeSQL.
+	MaskHasOrder
+	// MaskHasLimit indicates a 'LIMIT' identifier in ModeSQL.
+	MaskHasLimit
+	// MaskHasGroup indicates a 'GROUP' identifier in ModeSQL.
+	MaskHasGroup
+	// MaskHasNull indicates a 'NULL' identifier in ModeSQL.
+	MaskHasNull
+	// MaskHasNotEqual indicates '!=' or '<>' in ModeSQL.
+	MaskHasNotEqual
+	// MaskHasCount indicates a 'COUNT' identifier in ModeSQL.
+	MaskHasCount
+	// MaskHasIfNull indicates an 'IFNULL' identifier in ModeSQL.
+	MaskHasIfNull
+	// MaskHasCast indicates a 'CAST' identifier in ModeSQL.
+	MaskHasCast
+	// MaskHasQualify indicates a 'QUALIFY' identifier in ModeSQL.
+	MaskHasQualify
+	// MaskHasOver indicates an 'OVER' identifier in ModeSQL.
+	MaskHasOver
+	// MaskHasPipe indicates a '|>' pipe operator in ModeSQL.
+	MaskHasPipe
+	// MaskHasDivide indicates a '/' operator in ModeSQL.
+	MaskHasDivide
+	// MaskHasComma indicates a ',' punctuation token in ModeSQL.
+	MaskHasComma
+	// MaskHasBacktick indicates a backtick-quoted identifier in ModeSQL.
+	MaskHasBacktick
+	// MaskHasDDL indicates 'CREATE', 'ALTER', 'DROP', or 'TRUNCATE' in ModeSQL.
+	MaskHasDDL
+	// MaskHasDML indicates 'INSERT', 'UPDATE', 'DELETE', 'MERGE', or 'TRUNCATE' in ModeSQL.
+	MaskHasDML
+	// MaskHasLoop indicates 'FOR', 'WHILE', 'LOOP', or 'REPEAT' in ModeSQL.
+	MaskHasLoop
+	// MaskHasDeclare indicates a 'DECLARE' identifier in ModeSQL.
+	MaskHasDeclare
+	// MaskHasInfoSchema indicates an 'INFORMATION_SCHEMA' identifier in ModeSQL.
+	MaskHasInfoSchema
+)
+
+// Has reports whether every bit in flags is set in m (always true when flags == 0).
+func (m TokenTriggerMask) Has(flags TokenTriggerMask) bool {
+	return (m & flags) == flags
+}
+
+// HasAny reports whether at least one bit in flags is set in m.
+func (m TokenTriggerMask) HasAny(flags TokenTriggerMask) bool {
+	return (m & flags) != 0
+}
+
 // Scan tokenizes src in a single resilient pass, returning a gapless partition
 // of [0, len(src)] without ever aborting on malformed or unclosed constructs.
 func Scan(src string) []Token {
+	toks, _ := ScanWithFlags(src)
+
+	return toks
+}
+
+// ScanWithFlags tokenizes src like Scan while accumulating lexical trigger
+// flags in a single zero-extra-allocation pass.
+func ScanWithFlags(src string) ([]Token, TokenTriggerMask) {
 	if src == "" {
-		return nil
+		return nil, 0
 	}
 
 	sc := scanner{
@@ -258,7 +369,27 @@ func Scan(src string) []Token {
 	}
 	sc.run()
 
-	return sc.tokens
+	return sc.tokens, sc.flags
+}
+
+// ComputeTriggerMask reconstructs the lexical TokenTriggerMask for a
+// pre-scanned token slice against src without re-tokenizing src.
+func ComputeTriggerMask(src string, tokens []Token) TokenTriggerMask {
+	if len(tokens) == 0 || src == "" {
+		return 0
+	}
+
+	sc := scanner{
+		src:  src,
+		mode: ModeSQL,
+	}
+	for _, tok := range tokens {
+		start := max(0, min(tok.Start, len(src)))
+		end := max(start, min(tok.End, len(src)))
+		sc.recordTokenFlags(tok.Kind, tok.Mode, start, end)
+	}
+
+	return sc.flags
 }
 
 // TokenAt returns the token containing byte offset (Start <= offset < End) and its index.
@@ -300,6 +431,16 @@ func TokenBefore(tokens []Token, offset int) (Token, int, bool) {
 	return Token{}, -1, false
 }
 
+type sqlWordState uint8
+
+const (
+	sqlWordNone sqlWordState = iota
+	sqlWordNot
+	sqlWordAI
+	sqlWordML
+	sqlWordProperty
+)
+
 type scanner struct {
 	src                string
 	pos                int
@@ -309,6 +450,12 @@ type scanner struct {
 	jinjaBracketCounts [3]int
 	sawTagKeyword      bool
 	pendingRaw         bool
+
+	flags              TokenTriggerMask
+	lastSQLWord        sqlWordState
+	lastSQLWasSemi     bool
+	sawNotInSQL        bool
+	legacyBracketDepth int
 }
 
 func (s *scanner) emit(kind TokenKind, mode ScannerMode, start, end int, unclosed bool) {
@@ -319,7 +466,272 @@ func (s *scanner) emit(kind TokenKind, mode ScannerMode, start, end int, unclose
 		End:      end,
 		Unclosed: unclosed,
 	})
+	s.recordTokenFlags(kind, mode, start, end)
 	s.pos = end
+}
+
+func (s *scanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, end int) {
+	if mode != ModeSQL {
+		s.flags |= MaskHasJinja
+		if kind == TokenJinjaComment {
+			s.flags |= MaskHasComment
+			if containsNoqaMarker(s.src[start:end]) {
+				s.flags |= MaskHasNoqa
+			}
+
+			return
+		}
+
+		s.lastSQLWord = sqlWordNone
+		s.lastSQLWasSemi = false
+
+		return
+	}
+
+	switch kind {
+	case TokenWhitespace, TokenNewline:
+		return
+	case TokenComment:
+		s.recordSQLCommentFlags(s.src[start:end])
+
+		return
+	case TokenBacktickIdent:
+		s.flags |= MaskHasBacktick
+	case TokenIdent:
+		s.recordSQLIdentFlags(s.src[start:end])
+
+		return
+	case TokenOperator:
+		s.recordSQLOperatorFlags(s.src[start:end])
+	case TokenPunct:
+		s.recordSQLPunctFlags(s.src[start:end])
+
+		return
+	default:
+	}
+
+	s.lastSQLWord = sqlWordNone
+	s.lastSQLWasSemi = false
+}
+
+func (s *scanner) recordSQLCommentFlags(text string) {
+	s.flags |= MaskHasComment
+	if containsNoqaMarker(text) {
+		s.flags |= MaskHasNoqa
+	}
+
+	if len(text) > 0 && text[0] == '#' {
+		rest := skipHorizSpace(text[1:])
+		if hasWordFoldASCII(rest, "legacysql") {
+			s.flags |= MaskHasLegacySQL
+		} else if hasWordFoldASCII(rest, "standardsql") {
+			s.flags |= MaskHasStandardSQL
+		}
+	}
+}
+
+func (s *scanner) recordSQLOperatorFlags(text string) {
+	if len(text) == 1 {
+		switch text[0] {
+		case '*':
+			s.flags |= MaskHasStar
+		case '/':
+			s.flags |= MaskHasDivide
+		default:
+		}
+
+		return
+	}
+
+	switch text {
+	case "!=", "<>":
+		s.flags |= MaskHasNotEqual
+	case "|>":
+		s.flags |= MaskHasPipe
+	default:
+	}
+}
+
+func (s *scanner) recordSQLPunctFlags(text string) {
+	if len(text) != 1 {
+		s.lastSQLWord = sqlWordNone
+		s.lastSQLWasSemi = false
+
+		return
+	}
+
+	ch := text[0]
+	if ch == ';' {
+		s.flags |= MaskHasSemicolon
+		if s.lastSQLWasSemi {
+			s.flags |= MaskHasConsecutiveSemicolon
+		}
+		s.lastSQLWord = sqlWordNone
+		s.lastSQLWasSemi = true
+
+		return
+	}
+
+	switch ch {
+	case '.':
+		switch s.lastSQLWord {
+		case sqlWordAI:
+			s.flags |= MaskHasAI
+		case sqlWordML:
+			s.flags |= MaskHasML
+		default:
+		}
+	case ',':
+		s.flags |= MaskHasComma
+	case '[':
+		s.legacyBracketDepth++
+	case ']':
+		if s.legacyBracketDepth > 0 {
+			s.legacyBracketDepth--
+		}
+	case ':':
+		if s.legacyBracketDepth > 0 {
+			s.flags |= MaskHasLegacyRef
+		}
+	default:
+	}
+
+	s.lastSQLWord = sqlWordNone
+	s.lastSQLWasSemi = false
+}
+
+func (s *scanner) recordSQLIdentFlags(word string) {
+	s.lastSQLWasSemi = false
+	mask, nextWord := classifySQLIdent(word, s.lastSQLWord, s.flags.Has(MaskHasJinja) && s.sawNotInSQL)
+	s.flags |= mask
+	if nextWord == sqlWordNot {
+		s.sawNotInSQL = true
+	}
+	s.lastSQLWord = nextWord
+}
+
+type sqlIdentTrigger struct {
+	lower string
+	mask  TokenTriggerMask
+}
+
+var sqlIdentTriggersByLen = [19][]sqlIdentTrigger{
+	3: {
+		{lower: "for", mask: MaskHasLoop},
+	},
+	4: {
+		{lower: "case", mask: MaskHasCase},
+		{lower: "cast", mask: MaskHasCast},
+		{lower: "drop", mask: MaskHasDDL},
+		{lower: "join", mask: MaskHasJoin},
+		{lower: "loop", mask: MaskHasLoop},
+		{lower: "null", mask: MaskHasNull},
+		{lower: "over", mask: MaskHasOver},
+		{lower: "with", mask: MaskHasWith},
+	},
+	5: {
+		{lower: "alter", mask: MaskHasDDL},
+		{lower: "count", mask: MaskHasCount},
+		{lower: "group", mask: MaskHasGroup},
+		{lower: "limit", mask: MaskHasLimit},
+		{lower: "merge", mask: MaskHasMerge | MaskHasDML},
+		{lower: "model", mask: MaskHasModel},
+		{lower: "order", mask: MaskHasOrder},
+		{lower: "right", mask: MaskHasRight},
+		{lower: "union", mask: MaskHasSetOp},
+		{lower: "using", mask: MaskHasUsing},
+		{lower: "while", mask: MaskHasLoop},
+	},
+	6: {
+		{lower: "create", mask: MaskHasDDL},
+		{lower: "delete", mask: MaskHasDML},
+		{lower: "except", mask: MaskHasSetOp},
+		{lower: "ifnull", mask: MaskHasIfNull},
+		{lower: "insert", mask: MaskHasDML},
+		{lower: "repeat", mask: MaskHasLoop},
+		{lower: "unnest", mask: MaskHasUnnest},
+		{lower: "update", mask: MaskHasDML},
+	},
+	7: {
+		{lower: "qualify", mask: MaskHasQualify},
+		{lower: "declare", mask: MaskHasDeclare},
+	},
+	8: {
+		{lower: "distinct", mask: MaskHasDistinct},
+		{lower: "rollback", mask: MaskHasRollback},
+		{lower: "truncate", mask: MaskHasDDL | MaskHasDML},
+	},
+	9: {
+		{lower: "intersect", mask: MaskHasSetOp},
+	},
+	11: {
+		{lower: "graph_table", mask: MaskHasGraph},
+		{lower: "table_query", mask: MaskHasLegacyRef},
+	},
+	16: {
+		{lower: "table_date_range", mask: MaskHasLegacyRef},
+	},
+	18: {
+		{lower: "information_schema", mask: MaskHasInfoSchema},
+	},
+}
+
+func classifySQLIdent(word string, prev sqlWordState, sawNotWithJinja bool) (TokenTriggerMask, sqlWordState) {
+	if stateMask, nextWord, handled := classifyStatefulSQLIdent(word, prev, sawNotWithJinja); handled {
+		return stateMask, nextWord
+	}
+
+	if len(word) >= len(sqlIdentTriggersByLen) {
+		return 0, sqlWordNone
+	}
+
+	candidates := sqlIdentTriggersByLen[len(word)]
+	if len(candidates) == 0 {
+		return 0, sqlWordNone
+	}
+
+	first := toLowerASCII(word[0])
+	for _, c := range candidates {
+		if c.lower[0] == first && equalFoldASCII(word, c.lower) {
+			return c.mask, sqlWordNone
+		}
+	}
+
+	return 0, sqlWordNone
+}
+
+func classifyStatefulSQLIdent(word string, prev sqlWordState, sawNotWithJinja bool) (TokenTriggerMask, sqlWordState, bool) {
+	switch len(word) {
+	case 2:
+		if equalFoldASCII(word, "ai") {
+			return 0, sqlWordAI, true
+		}
+		if equalFoldASCII(word, "ml") {
+			return 0, sqlWordML, true
+		}
+		if equalFoldASCII(word, "in") {
+			if prev == sqlWordNot || sawNotWithJinja {
+				return MaskHasNotIn, sqlWordNone, true
+			}
+
+			return 0, sqlWordNone, true
+		}
+	case 3:
+		if equalFoldASCII(word, "not") {
+			return 0, sqlWordNot, true
+		}
+	case 5:
+		if prev == sqlWordProperty && equalFoldASCII(word, "graph") {
+			return MaskHasGraph, sqlWordNone, true
+		}
+	case 8:
+		if equalFoldASCII(word, "property") {
+			return 0, sqlWordProperty, true
+		}
+	default:
+	}
+
+	return 0, sqlWordNone, false
 }
 
 func (s *scanner) run() {
@@ -1053,4 +1465,56 @@ func toLowerASCII(b byte) byte {
 	}
 
 	return b
+}
+
+func equalFoldASCII(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+
+	for i := range len(lower) {
+		if toLowerASCII(s[i]) != lower[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func containsFoldASCII(haystack, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(haystack) < n {
+		return false
+	}
+
+	first := lowerNeedle[0]
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		if toLowerASCII(haystack[i]) == first && equalFoldASCII(haystack[i:i+n], lowerNeedle) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func containsNoqaMarker(text string) bool {
+	return containsFoldASCII(text, "noqa") || containsFoldASCII(text, "bqlint:")
+}
+
+func hasWordFoldASCII(s, lowerWord string) bool {
+	if len(s) < len(lowerWord) || !equalFoldASCII(s[:len(lowerWord)], lowerWord) {
+		return false
+	}
+
+	return len(s) == len(lowerWord) || !isASCIIIdentCont(s[len(lowerWord)])
+}
+
+func skipHorizSpace(s string) string {
+	i := 0
+	for i < len(s) && isHorizSpace(s[i]) {
+		i++
+	}
+
+	return s[i:]
 }
