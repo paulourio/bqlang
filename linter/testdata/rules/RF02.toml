@@ -97,3 +97,36 @@ SELECT a.user_id, price
        items AS b
        ON a.user_id = b.user_id;
 """
+
+[[cases]]
+description = "CAST and SAFE_CAST target type names and typed constructors are not column references"
+kind = "negative"
+input = """
+SELECT o.order_id,
+       CAST(o.amount AS FLOAT64) AS amt,
+       SAFE_CAST(c.customer_id AS STRING) AS cid,
+       CAST(o.amount AS NUMERIC(10, 2)) AS amt2,
+       CAST(o.tags AS ARRAY<STRING>) AS tags,
+       CAST(o.s AS STRUCT<a INT64, b STRING>) AS s,
+       CAST(o.r AS RANGE<DATE>) AS r,
+       CAST(o.d AS STRING COLLATE 'und:ci') AS d,
+       CAST(o.ts AS STRING FORMAT 'YYYY') AS f,
+       ARRAY<INT64>[1, 2] AS arr,
+       STRUCT<x INT64>(1) AS st
+  FROM orders AS o
+       INNER JOIN
+       customers AS c
+       ON c.customer_id = o.customer_id;
+"""
+
+[[cases]]
+description = "Unqualified CAST operand still triggers RF02 while its target type does not"
+kind = "positive"
+expect_count = 1
+input = """
+SELECT CAST(amount AS FLOAT64) AS amt
+  FROM orders AS o
+       INNER JOIN
+       customers AS c
+       ON c.customer_id = o.customer_id;
+"""
