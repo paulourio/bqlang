@@ -255,7 +255,7 @@ func TestParseBranchesPastBudgetNeverAddsErrors(t *testing.T) {
 
 			var got, want []BranchSyntaxError
 			wasm.WithLock(func() {
-				got = parseBranchesLocked(c.SQL, tokens, branches, parserOpts)
+				got, _ = parseBranchesLocked(c.SQL, tokens, branches, parserOpts, nil)
 				for _, br := range branches {
 					if e, ok := oracleParseSingleBranchLocked(c.SQL, tokens, br, parserOpts); ok {
 						want = append(want, e)
@@ -285,7 +285,7 @@ func TestParseBranchesBudgetFavoursSmallStatements(t *testing.T) {
 	branches := syntax.ProjectSQL(src, tokens).Branches
 	var got []BranchSyntaxError
 	wasm.WithLock(func() {
-		got = parseBranchesLocked(src, tokens, branches, parserOpts)
+		got, _ = parseBranchesLocked(src, tokens, branches, parserOpts, nil)
 	})
 
 	var inSmall []int
