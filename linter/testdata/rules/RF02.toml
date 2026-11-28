@@ -130,3 +130,10 @@ SELECT CAST(amount AS FLOAT64) AS amt
        customers AS c
        ON c.customer_id = o.customer_id;
 """
+
+[[cases]]
+description = "Leading UTF-8 BOM parses and keeps diagnostic offsets"
+kind = "positive"
+expect_count = 1
+expect_line = 0
+input = "\uFEFFSELECT a.x, y FROM users AS a INNER JOIN items AS b ON a.user_id = b.user_id;\n"

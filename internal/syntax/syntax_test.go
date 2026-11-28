@@ -1760,3 +1760,26 @@ func TestComputeTriggerMaskParity(t *testing.T) {
 		assert.Equal(t, want, got, "mask parity mismatch for %q", src)
 	}
 }
+
+func TestProjectSQL_LeadingBOM(t *testing.T) {
+	t.Parallel()
+
+	src := syntax.UTF8BOM + "SELECT 1 AS x\n"
+	tokens := syntax.Scan(src)
+	require.NotEmpty(t, tokens)
+	assert.Equal(t, syntax.TokenWhitespace, tokens[0].Kind)
+	assert.Equal(t, 0, tokens[0].Start)
+	assert.Equal(t, len(syntax.UTF8BOM), tokens[0].End)
+
+	proj := syntax.ProjectSQL(src, tokens)
+	assert.Equal(t, "   SELECT 1 AS x\n", proj.SQL)
+	assert.Equal(t, len(src), len(proj.SQL), "BOM blanking must preserve byte offsets")
+
+	orig, ok := proj.OffsetMap.ShadowByteToOrig(strings.Index(proj.SQL, "SELECT"))
+	require.True(t, ok)
+	assert.Equal(t, len(syntax.UTF8BOM), orig)
+
+	// A BOM anywhere but offset 0 is not trivia.
+	mid := "SELECT 1" + syntax.UTF8BOM
+	assert.Contains(t, syntax.ProjectSQL(mid, nil).SQL, syntax.UTF8BOM)
+}
