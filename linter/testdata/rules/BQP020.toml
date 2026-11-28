@@ -1,0 +1,74 @@
+rule = "BQP020"
+
+[[cases]]
+description = "DELETE FROM tbl WHERE TRUE triggers BQP020"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+expect_line = 0
+input = """
+DELETE FROM proj.ds.stg WHERE TRUE;
+"""
+
+[[cases]]
+description = "Aliased, FROM-less, and parenthesized WHERE TRUE deletes trigger BQP020"
+kind = "positive"
+expect_count = 3
+input = """
+DELETE proj.ds.stg AS s WHERE TRUE;
+
+DELETE FROM `proj.ds.stg` WHERE (TRUE);
+
+BEGIN
+  DELETE FROM proj.ds.stg WHERE true;
+END;
+"""
+
+[[cases]]
+description = "Filtered deletes, nested array DML, ASSERT_ROWS_MODIFIED, and TRUNCATE are exempt"
+kind = "negative"
+input = """
+-- DELETE FROM proj.ds.stg WHERE TRUE in a comment is ignored
+DELETE FROM proj.ds.stg WHERE order_dt < '2024-01-01';
+
+DELETE FROM proj.ds.stg WHERE FALSE;
+
+DELETE FROM proj.ds.stg WHERE TRUE ASSERT_ROWS_MODIFIED 10;
+
+UPDATE proj.ds.users
+   SET country = 'BR', (DELETE tags WHERE TRUE)
+ WHERE user_id = 1;
+
+TRUNCATE TABLE proj.ds.stg;
+
+SELECT 'DELETE FROM t WHERE TRUE' AS txt;
+"""
+
+[[cases]]
+description = "Jinja template DELETE WHERE TRUE triggers BQP020"
+kind = "jinja"
+filename = "reset.sql.j2"
+expect_count = 1
+input = """
+DELETE FROM {{ target }} WHERE TRUE;
+"""
+
+[[cases]]
+description = "Pipe query script with DELETE WHERE TRUE triggers BQP020 only on the DELETE"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.stg
+|> WHERE TRUE
+|> AGGREGATE COUNT(*) AS n;
+
+DELETE FROM proj.ds.stg WHERE TRUE;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQP020 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+DELETE FROM proj.ds.stg WHERE TRUE;
+"""

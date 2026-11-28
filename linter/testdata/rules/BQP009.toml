@@ -1,0 +1,162 @@
+rule = "BQP009"
+
+[[cases]]
+description = "Self-join against a MAX GROUP BY subquery of the same table triggers BQP009"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 3
+input = """
+SELECT o.order_id, o.customer_id, o.amount
+  FROM proj.ds.orders AS o
+       INNER JOIN
+       (
+         SELECT customer_id, MAX(order_ts) AS latest_order_ts
+           FROM proj.ds.orders
+          GROUP BY customer_id
+       ) AS m
+       ON  o.customer_id = m.customer_id
+       AND o.order_ts    = m.latest_order_ts;
+"""
+
+[[cases]]
+description = "CTE aggregate joined back with USING, MIN variant, and reversed join order trigger BQP009"
+kind = "positive"
+expect_count = 3
+input = """
+WITH
+  latest AS (
+    SELECT user_id, MAX(event_ts) AS event_ts
+      FROM proj.ds.events
+     GROUP BY user_id
+  )
+SELECT e.event_id
+  FROM proj.ds.events AS e
+       JOIN latest USING (user_id, event_ts);
+
+SELECT e.event_id
+  FROM proj.ds.events AS e
+       JOIN (
+         SELECT user_id, MIN(event_ts) AS first_ts
+           FROM `proj.ds.events`
+          GROUP BY user_id
+       ) AS f
+       ON e.user_id = f.user_id AND f.first_ts = e.event_ts;
+
+SELECT e.event_id
+  FROM (
+         SELECT user_id, MAX(event_ts) AS last_ts
+           FROM ds.events
+          GROUP BY user_id
+       ) AS l
+       JOIN proj.ds.events AS e
+       ON e.user_id = l.user_id AND e.event_ts = l.last_ts;
+"""
+
+[[cases]]
+description = "LEFT JOIN, other table, attached-max, HAVING, QUALIFY form, and shadowed CTE are exempt"
+kind = "negative"
+input = """
+-- MAX(order_ts) self-join mentioned in a comment is ignored
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       LEFT JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.orders
+          GROUP BY customer_id
+       ) AS l
+       ON o.customer_id = l.customer_id AND o.order_ts = l.m;
+
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.stg
+          GROUP BY customer_id
+       ) AS l
+       ON o.customer_id = l.customer_id AND o.order_ts = l.m;
+
+SELECT o.order_id, l.m
+  FROM proj.ds.orders AS o
+       JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.orders
+          GROUP BY customer_id
+       ) AS l
+       ON o.customer_id = l.customer_id;
+
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.orders
+          GROUP BY customer_id
+         HAVING COUNT(*) > 1
+       ) AS l
+       ON o.customer_id = l.customer_id AND o.order_ts = l.m;
+
+ SELECT order_id, customer_id
+   FROM proj.ds.orders
+QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY order_ts DESC) = 1;
+
+WITH
+  latest AS (
+    SELECT customer_id, MAX(order_ts) AS m
+      FROM proj.ds.orders
+     GROUP BY customer_id
+  )
+SELECT (
+         WITH latest AS (SELECT 1 AS customer_id, CURRENT_TIMESTAMP() AS m)
+         SELECT COUNT(*)
+           FROM proj.ds.orders AS o
+                JOIN latest AS l
+                ON o.customer_id = l.customer_id AND o.order_ts = l.m
+       ) AS n
+  FROM latest;
+"""
+
+[[cases]]
+description = "Jinja template self-join dedup triggers BQP009"
+kind = "jinja"
+filename = "latest.sql.j2"
+expect_count = 1
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.orders
+          WHERE order_dt >= '{{ var("start_dt") }}'
+          GROUP BY customer_id
+       ) AS l
+       ON o.customer_id = l.customer_id AND o.order_ts = l.m;
+"""
+
+[[cases]]
+description = "Pipe JOIN against a pipe AGGREGATE of the same table triggers BQP009"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.orders AS o
+|> JOIN (
+     FROM proj.ds.orders
+     |> AGGREGATE MAX(order_ts) AS m GROUP BY customer_id
+   ) AS l
+   ON o.customer_id = l.customer_id AND o.order_ts = l.m
+|> SELECT o.order_id;
+"""
+
+[[cases]]
+description = "DisplayOnly rule BQP009 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       INNER JOIN (
+         SELECT customer_id, MAX(order_ts) AS m
+           FROM proj.ds.orders
+          GROUP BY customer_id
+       ) AS l
+       ON o.customer_id = l.customer_id AND o.order_ts = l.m;
+"""

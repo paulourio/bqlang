@@ -1,0 +1,107 @@
+rule = "BQP012"
+
+[[cases]]
+description = "Unparameterized BIGNUMERIC column in DDL triggers BQP012 when enabled"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+expect_line = 2
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+CREATE TABLE proj.ds.ledger (
+  account_id INT64,
+  entry_amt BIGNUMERIC
+);
+"""
+
+[[cases]]
+description = "BIGNUMERIC casts, BIGDECIMAL aliases, NUMERIC-sized parameters, DECLARE, and nested STRUCT fields trigger BQP012"
+kind = "positive"
+expect_count = 5
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+DECLARE rate BIGNUMERIC(20, 4);
+
+SELECT CAST(entry_amt AS BIGNUMERIC) AS a,
+       SAFE_CAST(entry_amt AS BIGDECIMAL) AS b,
+       CAST(entry_amt AS BIGNUMERIC(29)) AS c,
+       CAST(NULL AS STRUCT<v BIGNUMERIC>) AS d
+  FROM proj.ds.bqp_ledger;
+"""
+
+[[cases]]
+description = "Parameters beyond NUMERIC range, NUMERIC types, BIGNUMERIC literals, and the disabled default are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+-- BIGNUMERIC in a comment is ignored
+CREATE TABLE proj.ds.precise (
+  wide_amt BIGNUMERIC(40, 2),
+  fine_amt BIGNUMERIC(38, 20),
+  plain_amt NUMERIC,
+  label STRING
+);
+
+SELECT CAST(entry_amt AS NUMERIC(20, 2)) AS a,
+       BIGNUMERIC '1.5' AS b,
+       PARSE_BIGNUMERIC('1.5') AS c,
+       'BIGNUMERIC' AS d
+  FROM proj.ds.bqp_ledger;
+"""
+
+[[cases]]
+description = "BQP012 is opt-in and silent by default"
+kind = "negative"
+input = """
+SELECT CAST(entry_amt AS BIGNUMERIC) AS a
+  FROM proj.ds.bqp_ledger;
+"""
+
+[[cases]]
+description = "Jinja template BIGNUMERIC DDL column triggers BQP012"
+kind = "jinja"
+filename = "ddl.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+CREATE TABLE {{ target }} (
+  entry_amt BIGNUMERIC
+);
+"""
+
+[[cases]]
+description = "Pipe SELECT casting to BIGNUMERIC triggers BQP012"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+FROM proj.ds.bqp_ledger
+|> SELECT CAST(entry_amt AS BIGNUMERIC) AS entry_amt;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP012 is deterministic and Fix is a no-op"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQP012"]
+"""
+input = """
+SELECT CAST(entry_amt AS BIGNUMERIC) AS a
+  FROM proj.ds.bqp_ledger;
+"""

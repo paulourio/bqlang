@@ -1,0 +1,106 @@
+rule = "BQP019"
+
+[[cases]]
+description = "CAST wrapping a join key in ON triggers BQP019"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+expect_line = 3
+input = """
+SELECT o.order_id, u.country
+  FROM proj.ds.orders AS o
+       INNER JOIN proj.ds.users AS u
+       ON CAST(o.user_id AS STRING) = u.country;
+"""
+
+[[cases]]
+description = "Functions on both keys, IS NOT DISTINCT FROM, unqualified keys, and MERGE ON trigger BQP019"
+kind = "positive"
+expect_count = 4
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN proj.ds.users AS u
+       ON  LOWER(o.order_status) = LOWER(u.country)
+       AND COALESCE(o.user_id, -1) IS NOT DISTINCT FROM u.user_id;
+
+SELECT order_id
+  FROM proj.ds.orders
+       JOIN proj.ds.items
+       USING (user_id)
+       JOIN proj.ds.feedback
+       ON SAFE_CAST(txt AS INT64) = order_id;
+
+MERGE proj.ds.orders AS t
+USING proj.ds.stg AS s
+   ON CAST(t.order_id AS STRING) = CAST(s.order_id AS STRING)
+ WHEN MATCHED THEN DELETE;
+"""
+
+[[cases]]
+description = "Bare keys, filters, same-table predicates, constants, OR, UNNEST joins, and subqueries are exempt"
+kind = "negative"
+input = """
+-- ON LOWER(a.x) = LOWER(b.x) in a comment is ignored
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN proj.ds.users AS u
+       ON  o.user_id = u.user_id
+       AND LOWER(u.country) = 'br'
+       AND DATE(o.order_ts) = o.order_dt
+       AND o.order_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+       AND (LOWER(o.order_status) = u.country OR o.order_id = 0);
+
+SELECT u.user_id
+  FROM proj.ds.users AS u
+       LEFT JOIN UNNEST(u.tags) AS tag
+       ON LOWER(tag) = u.country;
+
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN proj.ds.users AS u
+       ON o.user_id = (SELECT MAX(s.user_id) FROM proj.ds.stg AS s WHERE s.order_id = o.order_id);
+"""
+
+[[cases]]
+description = "Jinja template function-wrapped join key triggers BQP019"
+kind = "jinja"
+filename = "join.sql.j2"
+expect_count = 1
+input = """
+SELECT o.order_id
+  FROM {{ ref('orders') }} AS o
+       JOIN {{ ref('users') }} AS u
+       ON CAST(o.user_id AS STRING) = u.country;
+"""
+
+[[cases]]
+description = "Pipe JOIN with a function-wrapped key triggers BQP019"
+kind = "pipe"
+expect_count = 1
+input = """
+FROM proj.ds.orders AS o
+|> JOIN proj.ds.users AS u ON LOWER(o.order_status) = u.country
+|> SELECT o.order_id;
+"""
+
+[[cases]]
+description = "Date-part keywords are not column references in same-table predicates"
+kind = "negative"
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN proj.ds.users AS u
+       ON  o.user_id = u.user_id
+       AND DATE_TRUNC(o.order_dt, MONTH) = o.order_dt;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP019 is deterministic and Fix is a no-op"
+kind = "idempotence"
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       JOIN proj.ds.users AS u
+       ON CAST(o.user_id AS STRING) = u.country;
+"""

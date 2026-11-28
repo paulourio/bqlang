@@ -1,0 +1,131 @@
+rule = "BQP011"
+
+[[cases]]
+description = "CAST(SUM(numeric) AS FLOAT64) triggers BQP011 when enabled"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 1
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+SELECT account_id,
+       CAST(SUM(entry_amt) AS FLOAT64).ROUND(2) AS entry_tot_amt
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""
+
+[[cases]]
+description = "Resolved NUMERIC and BIGNUMERIC arguments keep BQP011, including SAFE_CAST and AVG"
+kind = "positive"
+resolve = true
+expect_count = 3
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+SELECT account_id,
+       CAST(SUM(entry_amt) AS FLOAT64) AS a,
+       SAFE_CAST(AVG(entry_amt) AS FLOAT64) AS b,
+       CAST(SUM(big_amt) AS FLOAT64) AS c
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""
+
+[[cases]]
+description = "Resolved INT64 and FLOAT64 arguments suppress BQP011"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+SELECT account_id,
+       CAST(SUM(entry_qty) AS FLOAT64) AS q,
+       CAST(AVG(fx_rate) AS FLOAT64) AS r
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""
+
+[[cases]]
+description = "Early casts, DISTINCT, windows, literal or INT64-cast arguments, other targets, and disabled rule are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+-- CAST(SUM(entry_amt) AS FLOAT64) in a comment is ignored
+SELECT account_id,
+       SUM(CAST(entry_amt AS FLOAT64)) AS a,
+       CAST(SUM(DISTINCT entry_amt) AS FLOAT64) AS b,
+       CAST(SUM(entry_amt) OVER (PARTITION BY account_id) AS FLOAT64) AS c,
+       CAST(SUM(CAST(entry_qty AS INT64)) AS FLOAT64) AS d,
+       CAST(SUM(1) AS FLOAT64) AS e,
+       CAST(SUM(entry_amt) AS STRING) AS f,
+       CAST(MAX(entry_amt) AS FLOAT64) AS g
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""
+
+[[cases]]
+description = "BQP011 is opt-in and silent by default"
+kind = "negative"
+input = """
+SELECT CAST(SUM(entry_amt) AS FLOAT64) AS a
+  FROM proj.ds.bqp_ledger;
+"""
+
+[[cases]]
+description = "Jinja template CAST(SUM(...) AS FLOAT64) triggers BQP011"
+kind = "jinja"
+filename = "ledger.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+SELECT account_id,
+       CAST(SUM(entry_amt) AS FLOAT64) AS entry_tot_amt
+  FROM {{ ref('bqp_ledger') }}
+ GROUP BY account_id;
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE CAST(SUM(...) AS FLOAT64) triggers BQP011 in resolved mode"
+kind = "pipe"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+FROM proj.ds.bqp_ledger
+|> AGGREGATE CAST(SUM(entry_amt) AS FLOAT64) AS entry_tot_amt GROUP BY account_id;
+"""
+
+[[cases]]
+description = "Unsafe fix moves the FLOAT64 cast inside the aggregate and converges"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQP011"]
+"""
+input = """
+SELECT account_id,
+       CAST(SUM(entry_amt) AS FLOAT64).ROUND(2) AS entry_tot_amt
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""
+expected_fixed = """
+SELECT account_id,
+       SUM(CAST(entry_amt AS FLOAT64)).ROUND(2) AS entry_tot_amt
+  FROM proj.ds.bqp_ledger
+ GROUP BY account_id;
+"""

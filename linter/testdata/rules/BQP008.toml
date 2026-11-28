@@ -1,0 +1,263 @@
+rule = "BQP008"
+
+[[cases]]
+description = "Aggregating CTE consumed by two UNION ALL branches triggers BQP008"
+kind = "positive"
+expect_count = 1
+expect_severity = "info"
+expect_line = 1
+input = """
+WITH
+  daily_totals AS (
+    SELECT customer_id, SUM(transaction_amt) AS spend_tot_amt
+      FROM proj.ds.transaction_fact
+     GROUP BY customer_id
+  )
+SELECT a.customer_id, a.spend_tot_amt
+  FROM daily_totals AS a
+ UNION ALL
+SELECT c.customer_id, c.spend_tot_amt
+  FROM daily_totals AS c
+ WHERE c.spend_tot_amt > 5000;
+"""
+
+[[cases]]
+description = "CTE self-join, window, DISTINCT, and a light CTE consumed twice through another CTE"
+kind = "positive"
+expect_count = 3
+input = """
+WITH
+  ranked AS (
+    SELECT user_id, ROW_NUMBER() OVER (PARTITION BY country ORDER BY user_id) AS rn
+      FROM proj.ds.users
+  )
+SELECT a.user_id
+  FROM ranked AS a
+       INNER JOIN ranked AS b
+       ON a.user_id = b.user_id;
+
+WITH
+  countries AS (
+    SELECT DISTINCT country
+      FROM proj.ds.users
+  ),
+  mid AS (
+    SELECT country
+      FROM countries
+  )
+SELECT country FROM mid
+ UNION ALL
+SELECT country FROM mid;
+
+WITH
+  joined AS (
+    SELECT u.user_id, i.item_id
+      FROM proj.ds.users AS u
+           INNER JOIN proj.ds.items AS i
+           ON u.user_id = i.user_id
+  )
+SELECT (SELECT COUNT(*) FROM joined AS j1 WHERE j1.user_id = j.user_id) AS n
+  FROM joined AS j;
+"""
+
+[[cases]]
+description = "Light, single-consumer, shadowed, unused-consumer, share-of-total, view, recursive, and UNNEST-only CTEs are exempt"
+kind = "negative"
+input = """
+-- agg agg agg: comments never count as references
+WITH
+  filtered AS (
+    SELECT user_id
+      FROM proj.ds.users
+     WHERE country = 'BR'
+  )
+SELECT user_id FROM filtered
+ UNION ALL
+SELECT user_id FROM filtered;
+
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  ),
+  unused AS (
+    SELECT country FROM agg
+  )
+SELECT country, n
+  FROM agg;
+
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT a.country,
+       (
+         WITH agg AS (SELECT 1 AS n)
+         SELECT MAX(n) FROM agg
+       ) AS shadowed
+  FROM agg AS a;
+
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  ),
+  totals AS (
+    SELECT SUM(n) AS tot_n
+      FROM agg
+  )
+SELECT a.country, a.n / t.tot_n AS share
+  FROM agg AS a
+       CROSS JOIN totals AS t;
+
+CREATE OR REPLACE VIEW proj.ds.v_country AS
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT country FROM agg
+ UNION ALL
+SELECT country FROM agg;
+
+WITH RECURSIVE
+  seq AS (
+    SELECT 1 AS n
+     UNION ALL
+    SELECT n + 1 FROM seq WHERE n < 10
+  )
+SELECT n FROM seq;
+
+WITH
+  exploded AS (
+    SELECT u.user_id, tag
+      FROM proj.ds.users AS u
+           CROSS JOIN UNNEST(u.tags) AS tag
+  )
+SELECT user_id FROM exploded
+ UNION ALL
+SELECT user_id FROM exploded;
+"""
+
+[[cases]]
+description = "Jinja template with an aggregating CTE consumed twice triggers BQP008"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+input = """
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     WHERE created_dt >= '{{ var("start_dt") }}'
+     GROUP BY country
+  )
+SELECT country FROM agg
+ UNION ALL
+SELECT country FROM agg;
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE CTE consumed by pipe UNION ALL triggers BQP008"
+kind = "pipe"
+expect_count = 1
+input = """
+WITH
+  agg AS (
+    FROM proj.ds.users
+    |> AGGREGATE COUNT(*) AS n GROUP BY country
+  )
+FROM agg
+|> UNION ALL (FROM agg);
+"""
+
+[[cases]]
+description = "Pipe consumer reducing the CTE to one row is exempt"
+kind = "negative"
+input = """
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT a.country, a.n / (FROM agg |> AGGREGATE SUM(n) AS tot_n) AS share
+  FROM agg AS a;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP008 is deterministic and Fix is a no-op"
+kind = "idempotence"
+input = """
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT country FROM agg
+ UNION ALL
+SELECT country FROM agg;
+"""
+
+[[cases]]
+description = "min_consumers raises the consumer threshold"
+kind = "negative"
+config_toml = """
+[lint.rules.bqp008]
+min_consumers = 3
+"""
+input = """
+WITH
+  agg AS (
+    SELECT country, COUNT(*) AS n
+      FROM proj.ds.users
+     GROUP BY country
+  )
+SELECT country FROM agg
+ UNION ALL
+SELECT country FROM agg;
+"""
+
+[[cases]]
+description = "View definitions nested in a script block are exempt"
+kind = "negative"
+input = """
+BEGIN
+  CREATE OR REPLACE VIEW proj.ds.v_country AS
+  WITH
+    agg AS (
+      SELECT country, COUNT(*) AS n
+        FROM proj.ds.users
+       GROUP BY country
+    )
+  SELECT country FROM agg
+   UNION ALL
+  SELECT country FROM agg;
+END;
+"""
+
+[[cases]]
+description = "require_heavy_op = false also reports light CTEs consumed twice"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint.rules.bqp008]
+require_heavy_op = false
+"""
+input = """
+WITH
+  filtered AS (
+    SELECT user_id
+      FROM proj.ds.users
+     WHERE country = 'BR'
+  )
+SELECT user_id FROM filtered
+ UNION ALL
+SELECT user_id FROM filtered;
+"""

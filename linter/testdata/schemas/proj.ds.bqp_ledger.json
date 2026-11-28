@@ -1,0 +1,19 @@
+{
+  "kind": "bigquery#table",
+  "id": "proj:ds.bqp_ledger",
+  "tableReference": {
+    "projectId": "proj",
+    "datasetId": "ds",
+    "tableId": "bqp_ledger"
+  },
+  "type": "TABLE",
+  "schema": {
+    "fields": [
+      {"name": "account_id", "type": "INT64", "mode": "REQUIRED"},
+      {"name": "entry_amt", "type": "NUMERIC", "mode": "NULLABLE"},
+      {"name": "big_amt", "type": "BIGNUMERIC", "mode": "NULLABLE"},
+      {"name": "entry_qty", "type": "INT64", "mode": "NULLABLE"},
+      {"name": "fx_rate", "type": "FLOAT64", "mode": "NULLABLE"}
+    ]
+  }
+}

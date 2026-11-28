@@ -1,0 +1,107 @@
+rule = "BQP013"
+
+[[cases]]
+description = "COUNT(DISTINCT col) triggers BQP013 when enabled"
+kind = "positive"
+expect_count = 1
+expect_severity = "hint"
+expect_line = 1
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+SELECT country,
+       COUNT(DISTINCT user_id) AS user_qty
+  FROM proj.ds.users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "Grouped, HAVING, and scalar-subquery COUNT(DISTINCT ...) each trigger BQP013"
+kind = "positive"
+expect_count = 3
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+SELECT country, COUNT(DISTINCT user_id) AS user_qty
+  FROM proj.ds.users
+ GROUP BY country
+HAVING COUNT(DISTINCT created_dt) > 1;
+
+SELECT (SELECT COUNT(DISTINCT i.item_id) FROM proj.ds.items AS i) AS item_qty;
+"""
+
+[[cases]]
+description = "Windowed, STRUCT, plain COUNT, APPROX, and other DISTINCT aggregates are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+-- COUNT(DISTINCT user_id) in a comment is ignored
+SELECT COUNT(DISTINCT user_id) OVER (PARTITION BY country) AS w,
+       COUNT(DISTINCT STRUCT(user_id, country)) AS s,
+       COUNT(user_id) AS c,
+       COUNT(*) AS n,
+       APPROX_COUNT_DISTINCT(user_id) AS a,
+       SUM(DISTINCT user_id) AS d,
+       'COUNT(DISTINCT x)' AS lit
+  FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "BQP013 is opt-in and silent by default"
+kind = "negative"
+input = """
+SELECT COUNT(DISTINCT user_id) AS user_qty
+  FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "Jinja template COUNT(DISTINCT ...) triggers BQP013"
+kind = "jinja"
+filename = "kpi.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+SELECT COUNT(DISTINCT user_id) AS user_qty
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe AGGREGATE COUNT(DISTINCT ...) triggers BQP013"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+FROM proj.ds.users
+|> AGGREGATE COUNT(DISTINCT user_id) AS user_qty GROUP BY country;
+"""
+
+[[cases]]
+description = "Unsafe fix rewrites COUNT(DISTINCT x) to APPROX_COUNT_DISTINCT(x) and converges"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQP013"]
+"""
+input = """
+SELECT country, COUNT(DISTINCT user_id) AS user_qty
+  FROM proj.ds.users
+ GROUP BY country;
+"""
+expected_fixed = """
+SELECT country, APPROX_COUNT_DISTINCT(user_id) AS user_qty
+  FROM proj.ds.users
+ GROUP BY country;
+"""

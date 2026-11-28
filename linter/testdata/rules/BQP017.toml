@@ -1,0 +1,111 @@
+rule = "BQP017"
+
+[[cases]]
+description = "BOOL leading cluster key triggers BQP017 when enabled"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+expect_line = 4
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+CREATE TABLE proj.ds.customer_dim (
+  active BOOL,
+  customer_id INT64
+)
+CLUSTER BY active, customer_id;
+"""
+
+[[cases]]
+description = "Indicator-named lead, CTAS boolean projection, materialized view, and five cluster columns trigger BQP017"
+kind = "positive"
+expect_count = 4
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+CREATE TABLE proj.ds.a (churn_ind STRING, customer_id INT64)
+CLUSTER BY churn_ind;
+
+CREATE TABLE proj.ds.b
+CLUSTER BY is_big, user_id
+AS SELECT user_id, price > 100 AS is_big FROM proj.ds.items;
+
+CREATE MATERIALIZED VIEW proj.ds.mv
+CLUSTER BY has_tags
+AS SELECT user_id, has_tags FROM proj.ds.user_flags;
+
+CREATE TABLE proj.ds.c (a INT64, b INT64, c INT64, d INT64, e INT64)
+CLUSTER BY a, b, c, d, e;
+"""
+
+[[cases]]
+description = "Selective leading keys, BOOL in a later position, near-miss names, and disabled default are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+-- CLUSTER BY is_active in a comment is ignored
+CREATE TABLE proj.ds.a (customer_id INT64, active BOOL)
+CLUSTER BY customer_id, active;
+
+CREATE TABLE proj.ds.b (hash_key STRING, island STRING, kind STRING)
+CLUSTER BY hash_key, island, kind;
+
+CREATE TABLE proj.ds.c
+CLUSTER BY user_id
+AS SELECT user_id, price > 100 AS is_big FROM proj.ds.items;
+"""
+
+[[cases]]
+description = "BQP017 is opt-in and silent by default"
+kind = "negative"
+input = """
+CREATE TABLE proj.ds.a (active BOOL)
+CLUSTER BY active;
+"""
+
+[[cases]]
+description = "Jinja template BOOL leading cluster key triggers BQP017"
+kind = "jinja"
+filename = "dim.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+CREATE TABLE {{ target }} (active BOOL, customer_id INT64)
+CLUSTER BY active, customer_id;
+"""
+
+[[cases]]
+description = "Pipe CREATE TABLE with an indicator leading cluster key triggers BQP017"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+FROM proj.ds.users
+|> EXTEND country = 'BR' AS is_br
+|> CREATE TABLE proj.ds.user_copy CLUSTER BY is_br, user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQP017 is deterministic and Fix is a no-op"
+kind = "idempotence"
+config_toml = """
+[lint]
+extend_select = ["BQP017"]
+"""
+input = """
+CREATE TABLE proj.ds.a (active BOOL)
+CLUSTER BY active;
+"""
