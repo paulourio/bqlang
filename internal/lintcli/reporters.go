@@ -138,6 +138,10 @@ type ReportData struct {
 	Findings    []Finding
 	Sources     map[string]string
 	Rules       []linter.RuleMeta
+	// BaseDir is the absolute directory relative Finding.File paths resolve
+	// against. SARIF reports it as originalUriBaseIds["%SRCROOT%"]; empty
+	// omits it.
+	BaseDir string
 }
 
 // FileFixSummary captures per-file autofix counts for --show-fixes output.
@@ -350,8 +354,9 @@ type sarifReport struct {
 }
 
 type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
+	Tool               sarifTool                        `json:"tool"`
+	OriginalURIBaseIDs map[string]sarifArtifactLocation `json:"originalUriBaseIds,omitempty"`
+	Results            []sarifResult                    `json:"results"`
 }
 
 type sarifTool struct {
@@ -399,7 +404,8 @@ type sarifPhysicalLocation struct {
 }
 
 type sarifArtifactLocation struct {
-	URI string `json:"uri"`
+	URI       string `json:"uri"`
+	URIBaseID string `json:"uriBaseId,omitempty"`
 }
 
 type sarifRegion struct {
@@ -426,7 +432,7 @@ func writeSARIFFindings(w io.Writer, data ReportData) error {
 			Message: sarifMessage{Text: f.Message},
 			Locations: []sarifLocation{{
 				PhysicalLocation: &sarifPhysicalLocation{
-					ArtifactLocation: sarifArtifactLocation{URI: filepath.ToSlash(f.File)},
+					ArtifactLocation: sarifArtifactURI(f.File),
 					Region: &sarifRegion{
 						StartLine:   max(1, f.Line),
 						StartColumn: max(1, f.Column),
@@ -450,7 +456,8 @@ func writeSARIFFindings(w io.Writer, data ReportData) error {
 					Rules:          rules,
 				},
 			},
-			Results: results,
+			OriginalURIBaseIDs: sarifBaseURIs(data.BaseDir),
+			Results:            results,
 		}},
 	}
 

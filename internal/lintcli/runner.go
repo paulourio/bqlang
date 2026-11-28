@@ -572,6 +572,10 @@ type session struct {
 	warnMu      sync.Mutex
 	warnedRules map[string]bool
 	reqRules    []linter.RuleMeta
+
+	// baseDir is the working directory relative display paths resolve
+	// against ("" when unknown).
+	baseDir string
 }
 
 type fileOutcome struct {
@@ -633,6 +637,9 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 		lintCaches:  make(map[string]*linter.LintCache),
 		warnedRules: make(map[string]bool),
 		reqRules:    collectExplicitRequiredRules(opts.Select, opts.ExtendSelect),
+	}
+	if wd, err := os.Getwd(); err == nil {
+		sess.baseDir = wd
 	}
 	defer sess.closeLintCaches()
 	defer sess.closeStores()
@@ -999,6 +1006,7 @@ func (s *session) reportData(findings []Finding, sources map[string]string) Repo
 		ToolVersion: s.opts.Version,
 		Findings:    findings,
 		Sources:     sources,
+		BaseDir:     s.baseDir,
 	}
 }
 
