@@ -220,6 +220,10 @@ func TestTier3_01_FixFormatAfterFixAutoAndExplicit(t *testing.T) {
 	assert.Contains(t, string(afterAuto), "select   ")
 	assert.Contains(t, strings.ToUpper(string(afterAuto)), "COUNT(*)")
 
+	// format_after_fix reformats statements a fix modified; the auto run above
+	// already fixed COUNT(1), so restore the unformatted input to give the
+	// forced mode a fix to apply.
+	writeFile(t, unfmtPath, "select   count(1) as cnt   from   users\n")
 	resForce := runCLI(t, bin, ws, env.env, "", "--fix", "--format-after-fix", "unformatted.sql")
 	assert.Equal(t, 0, resForce.exitCode, "stderr: %s", resForce.stderr)
 	afterForce, err := os.ReadFile(unfmtPath)
