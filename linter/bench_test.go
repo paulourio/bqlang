@@ -137,3 +137,45 @@ func BenchmarkLinterFix(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkPerRule runs each implemented rule alone on the best-case,
+// typical, and deep-nesting inputs. "_noop" selects only BQP001, which needs
+// --resolve and so does nothing here: it measures the scan, parse, and
+// pipeline cost that every selection pays, so a rule's own cost is its
+// result minus _noop.
+func BenchmarkPerRule(b *testing.B) {
+	codes := []string{"_noop"}
+	for _, m := range linter.Rules() {
+		if m.Implemented {
+			codes = append(codes, m.Code)
+		}
+	}
+
+	var cases []benchdata.Case
+	for _, c := range benchdata.Cases() {
+		switch c.Name {
+		case "small", "typical", "deep150":
+			cases = append(cases, c)
+		}
+	}
+
+	for _, code := range codes {
+		sel := code
+		if code == "_noop" {
+			sel = "BQP001"
+		}
+
+		l := newBenchLinter(b, benchProfile{name: code, config: fmt.Sprintf("[lint]\nselect = [%q]\n", sel)})
+		for _, c := range cases {
+			opts := linter.CheckOptions{Filename: c.Filename}
+			b.Run(code+"/"+c.Name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := l.Check(b.Context(), c.SQL, opts); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
