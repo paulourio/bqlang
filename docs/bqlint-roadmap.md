@@ -505,7 +505,21 @@ The other slowdowns of 8% to 28% are the work of the rules added since M1, of se
 10. **Decoder mismatch from fuzzing:** `FuzzFlatASTDecoderEquivalence` finds the fast and fallback flat-AST decoders disagreeing on `WITH A0 AS((\bSELECT 0)UNION ALL(SELECT 0))SELECT 0`, with a backspace after the parenthesis. It fails the same way at `fc95aa4`.
 11. **SARIF:** reports now embed the absolute working directory in `run.originalUriBaseIds`, which consumers need to resolve `%SRCROOT%`.
 
-### 7.4 Orientation Commands
+### 7.4 Requested by bqui
+
+bqui embeds `bqpls` and the catalog in-process, and its roadmap (`docs/ROADMAP.md` in the bqui repository, 2026-11-28) lists the work below on the bqlang side. Each item says whether it was checked against this branch or is reported by bqui only.
+
+1. **Release for bqui:** bqui pins `bqlang v1.2.0`, so none of this branch reaches it, including the parser-memory fix (`6fa11bf`). Merge `worktree-feat+linter`, tag a release, and bqui bumps together with its `f8f8ae9`, which follows the rename of the custom methods from `bqls/` to `bqpls/`. The merge condition bqui recorded, that `rescanIfDirtyLocked` compute `triggerMask` with `syntax.ScanWithFlags`, already holds (`internal/analysis/engine_lazy.go`).
+2. **Editor memory growth per edit:** §7.3 item 5. bqui runs one editor session for hours, so this is the first fix to ship with the release.
+3. **Completion duplicates the typed prefix:** bqui users see `SEL` plus a selected `SELECT` become `SELSELECT`, intermittently. Checked here: completion items carry no `textEdit`, so the client's own word range decides what the item replaces. Next step: return a `textEdit` whose range covers the typed prefix of the current document version, and test it from bqui's smoke harness.
+4. **Stale schema after a table changes:** hover and completion keep cached metadata, and bqui needs a way to refresh it for one table or the whole catalog. Checked here: the server offers no such command; its commands are `bqpls.applyFixAll`, `bqpls.explainRule`, `bqpls/refreshCost`, `bqpls/statements` and `bqpls/queryCost`. Next step: a command that invalidates one table reference or the catalog and refreshes diagnostics and semantic tokens.
+5. **Lint severity levels:** bqui users ask to choose off, basic or restricted. Named rule sets usable in `select` and `ignore` (`@default`, `@all`, `@ast-only`, `@safe-fix`) were proposed on 2026-11-28 and not built; bqui would map its levels onto them.
+6. **Editor CPU per keystroke (reported by bqui, not re-measured here):** after bqui's first two rounds of fixes, `DocumentSymbols` took 54% of editor CPU. bqui lists caching document symbols per statement, computing document cost once per snapshot, removing a second scan per change, keeping `catalogGen` from invalidating every statement, a cheaper `SuggestTableName`, incremental semantic tokens and diagnostics, and publishing only changed cost and diagnostics (both are O(statements) per keystroke today).
+7. **Catalog miss handling (reported by bqui):** two cases were never measured: disk-cache misses with a real clock, where each missing table is queried again every 5 s, and more than 4,096 distinct missing tables, which clears the miss memo in the middle of a pass.
+8. **Date-dependent catalog test:** bqui saw `TestViewProbeStage3AuthorizedViewBinarySearch7TemporalColumns` fail from 2026-11-27; it passes here on 2026-11-28. The test mixes a fixed 2026-11-26 clock with a store on the real clock and a 24-hour cache TTL, so its outcome depends on the day it runs. Give the store the test clock.
+9. **Settled by this branch:** bqui deferred a bound on the parser's WASM memory as needing an upstream go-googlesql change. The growth came from bqlang's own parser options and `6fa11bf` removed it; bqui's `make vm-profile` after the bump would confirm it there. bqui also deferred a statement-cache key that ignores indentation, because it conflicts with lint rules that read indentation; it stays deferred.
+
+### 7.5 Orientation Commands
 
 ```bash
 git log --oneline master..worktree-feat+linter
