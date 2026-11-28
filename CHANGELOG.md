@@ -15,6 +15,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- Read each node's byte range in the formatter with one parser call instead of five, and skip location nodes by their Go type instead of asking the parser. `bqfmt -l` over 2,440 files takes 18.8 s instead of 24.1 s, and formatting a large script allocates 258,601 times instead of 452,011.
 - Completed functions after `SAFE.` in `bqpls`: the scalar built-ins that accept the prefix, and after `SAFE.NET.` and similar, that namespace's functions. Aggregate, window and table functions are left out, because BigQuery rejects `SAFE.` on them.
 - Recognized every documented BigQuery function as a built-in, adding 115 to the formatter catalog (`AI.*`, `ML.*`, `KLL_QUANTILES.*`, `NET.*`, `OBJ.*`, range, bucketing, compression and others). `bqfmt` now applies `builtin_function_name_style` to them instead of leaving them as written, and the BQI004 and BQI006 idioms treat every `AI.*` call as non-deterministic and `AI.AGG` as an aggregate.
 - Cased `bqpls` completion items like `bqfmt` output: keywords, built-in functions, columns and variables follow the document's style options, names typed inside backticks keep their spelling, and table and dataset names keep their catalog case.

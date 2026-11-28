@@ -5,6 +5,8 @@ package formatter
 import (
 	"math"
 	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/goccy/go-googlesql"
 )
@@ -52,6 +54,45 @@ func nodeByteRange(n googlesql.ASTNode) (start, end int) {
 		return 0, 0
 	}
 
+	if s, e, ok := nodeByteRangeFromString(n); ok {
+		return s, e
+	}
+
+	return nodeByteRangeByFields(n)
+}
+
+// nodeByteRangeFromString reads both offsets from one GetLocationString
+// call, which returns "<file>:<start>-<end>" in bytes. Reading them field by
+// field takes five parser calls, and every parser call runs under the one
+// process-wide WASM lock: node positions were most of bqfmt's time inside
+// it. ok is false when the string does not have that form.
+func nodeByteRangeFromString(n googlesql.ASTNode) (start, end int, ok bool) {
+	loc, err := n.GetLocationString()
+	if err != nil {
+		return 0, 0, false
+	}
+
+	if colon := strings.LastIndexByte(loc, ':'); colon >= 0 {
+		loc = loc[colon+1:]
+	}
+
+	a, b, found := strings.Cut(loc, "-")
+	if !found {
+		return 0, 0, false
+	}
+
+	start, err1 := strconv.Atoi(a)
+	end, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil || start < 0 || end < start {
+		return 0, 0, false
+	}
+
+	return start, end, true
+}
+
+// nodeByteRangeByFields reads n's offsets through Location().Start() and
+// End(): five parser calls. A field that fails to read stays 0.
+func nodeByteRangeByFields(n googlesql.ASTNode) (start, end int) {
 	loc, err := n.Location()
 	if err != nil || loc == nil {
 		return 0, 0

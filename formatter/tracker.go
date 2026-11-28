@@ -27,8 +27,9 @@ func newStartLocationTracker(s string, root googlesql.ASTNode) *locationTracker 
 func (t *locationTracker) initNodePos(root googlesql.ASTNode) {
 	_ = walkAST(root, func(node googlesql.ASTNode) error {
 		// Skip synthetic ASTLocation helper nodes so comment flushing aligns
-		// with semantic AST nodes identically to the classic grammar.
-		if !nodeDefined(node) || nodeKind(node) == googlesql.ASTNodeKindAstLocation {
+		// with semantic AST nodes identically to the classic grammar. The
+		// node's Go type says so without another parser call.
+		if !nodeDefined(node) || isLocationNode(node) {
 			return nil
 		}
 
@@ -40,6 +41,15 @@ func (t *locationTracker) initNodePos(root googlesql.ASTNode) {
 
 	slices.Sort(t.Pos)
 	t.Pos = slices.Compact(t.Pos)
+}
+
+// isLocationNode reports whether n is a synthetic ASTLocation node. The
+// bindings return every node as its concrete Go type, so the type assertion
+// agrees with NodeKind() == ASTNodeKindAstLocation.
+func isLocationNode(n googlesql.ASTNode) bool {
+	_, ok := n.(*googlesql.ASTLocation)
+
+	return ok
 }
 
 // MaybeNextPos returns the start position of the next node after pos, or -1.
