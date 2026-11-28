@@ -621,3 +621,30 @@ func TestExecuteCommandApplyFixAllRequiresApplyEdit(t *testing.T) {
 	require.NotNil(t, resp.Error)
 	assert.Equal(t, lsp.ErrCodeInvalidRequest, resp.Error.Code)
 }
+
+func TestExecuteCommandApplyFixAllUnopenedIsInvalidParams(t *testing.T) {
+	t.Parallel()
+
+	// Argument validation precedes the applyEdit capability check, so a
+	// client without applyEdit still learns that the URI is wrong.
+	for name, caps := range map[string]lsp.ClientCapabilities{
+		"with applyEdit":    modernCaps(),
+		"without applyEdit": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f, _ := newCAFixture(t, caps)
+			resp := f.c.call("workspace/executeCommand", map[string]any{
+				"command":   "bqpls.applyFixAll",
+				"arguments": []any{f.uri},
+			})
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, lsp.ErrCodeInvalidParams, resp.Error.Code)
+
+			resp = f.c.call("workspace/executeCommand", map[string]any{"command": "bqpls.applyFixAll"})
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, lsp.ErrCodeInvalidParams, resp.Error.Code)
+		})
+	}
+}

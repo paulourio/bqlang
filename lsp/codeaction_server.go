@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/paulourio/bqlang/internal/analysis"
@@ -175,6 +176,12 @@ func (s *Server) executeApplyFixAll(ctx context.Context, tr *Transport, args []j
 	uri, ok := commandStringArg(args, "uri")
 	if !ok {
 		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: CommandApplyFixAll + " expects a document URI argument"}
+	}
+
+	// Malformed parameters are reported before the capability check, so a
+	// client learns about a bad URI whatever it advertises.
+	if _, open := s.engine.DocumentText(uri); !open {
+		return nil, mapAnalysisError(fmt.Errorf("%w: %s", analysis.ErrDocumentNotOpen, uri))
 	}
 
 	f := s.features()

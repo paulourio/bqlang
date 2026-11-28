@@ -319,7 +319,7 @@ Resolution always runs the fixer against the current text, so an action created 
 
 | Command | Arguments | Result |
 | :--- | :--- | :--- |
-| `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32600` when the client lacks `workspace.applyEdit`. |
+| `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32602` when the URI argument is missing or names a document that is not open, and otherwise with `-32600` when the client lacks `workspace.applyEdit`. |
 | `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry. Unknown rules and unknown commands fail with `-32602`. |
 
 The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-rows-style`), and legacy aliases case-insensitively:
