@@ -238,14 +238,32 @@ type lspCodeDescription struct {
 	Href string `json:"href"`
 }
 
+// lspByteEdit is one UTF-8 byte replacement [S, E) inside Diagnostic.data.
+type lspByteEdit struct {
+	Start   int    `json:"s"`
+	End     int    `json:"e"`
+	NewText string `json:"t"`
+}
+
+type lspFixData struct {
+	Title         string        `json:"title"`
+	Applicability string        `json:"applicability"`
+	Edits         []lspByteEdit `json:"edits"`
+}
+
+// lspDiagnosticFixData mirrors the DiagnosticFixData wire schema of
+// lsp/PROTOCOL.md section 5.2. This suite was drafted before that schema
+// existed and assumed {uri, version, ruleCode, fixTitle, edits, noqaEdit}
+// with LSP ranges; the shipped payload uses short keys and byte offsets so
+// large documents stay cheap to publish, and it is opaque to clients. Version
+// is the schema version "v" (always 1), DocVersion the document version the
+// offsets refer to, and RuleCode the diagnostic code.
 type lspDiagnosticFixData struct {
-	URI           string        `json:"uri"`
-	Version       int           `json:"version"`
-	RuleCode      string        `json:"ruleCode"`
-	FixTitle      string        `json:"fixTitle,omitempty"`
-	Applicability string        `json:"applicability,omitempty"`
-	Edits         []lspTextEdit `json:"edits,omitempty"`
-	NoqaEdit      *lspTextEdit  `json:"noqaEdit,omitempty"`
+	Version    int          `json:"v"`
+	DocVersion int          `json:"docVersion"`
+	RuleCode   string       `json:"code"`
+	Fixes      []lspFixData `json:"fixes,omitempty"`
+	Noqa       *lspByteEdit `json:"noqa,omitempty"`
 }
 
 type lspDiagnostic317 struct {
@@ -323,7 +341,12 @@ func (c *lspClient) initializeWithLintCaps(t *testing.T, workspaceDir string, in
 		"processId": nil,
 		"rootUri":   rootURI,
 		"capabilities": map[string]any{
+			// applyEdit: LSP 3.17 forbids a server from sending
+			// workspace/applyEdit unless the client advertises it. The client
+			// answers every server request (dispatchIncoming), so it declares
+			// the capability that bqpls.applyFixAll needs.
 			"workspace": map[string]any{
+				"applyEdit":      true,
 				"semanticTokens": map[string]any{"refreshSupport": true},
 				"workspaceEdit":  map[string]any{"documentChanges": true},
 			},
@@ -675,16 +698,22 @@ func TestBqlintHarnessHelpers(t *testing.T) {
 			IsPreferred: true,
 			Disabled:    &lspCodeActionDisabled{Reason: "none"},
 			Command:     &lspCodeActionCommand{Title: "Explain", Command: "bqpls.explainRule", Arguments: []any{"CV04"}},
-			Data:        json.RawMessage(`{"uri":"file:///tmp/test.sql","version":1,"ruleCode":"CV04","fixTitle":"Use COUNT(*)","applicability":"safe"}`),
+			Data:        json.RawMessage(`{"v":1,"docVersion":2,"code":"CV04","fixes":[{"title":"CV04: Use COUNT(*)","applicability":"safe","edits":[{"s":13,"e":14,"t":"*"}]}],"noqa":{"s":26,"e":26,"t":" -- noqa: CV04"}}`),
 		}
 		assert.Equal(t, "none", act.Disabled.Reason)
 		assert.Equal(t, "bqpls.explainRule", act.Command.Command)
 
 		var fixData lspDiagnosticFixData
 		require.NoError(t, json.Unmarshal(act.Data, &fixData))
+		assert.Equal(t, 1, fixData.Version)
+		assert.Equal(t, 2, fixData.DocVersion)
 		assert.Equal(t, "CV04", fixData.RuleCode)
-		assert.Equal(t, "Use COUNT(*)", fixData.FixTitle)
-		assert.Equal(t, "safe", fixData.Applicability)
+		require.Len(t, fixData.Fixes, 1)
+		assert.Equal(t, "CV04: Use COUNT(*)", fixData.Fixes[0].Title)
+		assert.Equal(t, "safe", fixData.Fixes[0].Applicability)
+		assert.Equal(t, lspByteEdit{Start: 13, End: 14, NewText: "*"}, fixData.Fixes[0].Edits[0])
+		require.NotNil(t, fixData.Noqa)
+		assert.Equal(t, " -- noqa: CV04", fixData.Noqa.NewText)
 	})
 
 	t.Run("cache_helpers", func(t *testing.T) {

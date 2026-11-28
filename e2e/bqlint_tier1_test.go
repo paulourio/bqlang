@@ -1729,21 +1729,36 @@ func TestTier1_FA11_LSP317Extensions(t *testing.T) {
 		require.NotEmpty(t, diags)
 
 		var sawST3Tag bool
+		var ruleDiags int
 		for _, d := range diags {
+			// The analyzer also reports "Operands of = cannot be literal NULL"
+			// as a "semantic" diagnostic. Compiler diagnostics have no rule
+			// page and no fix or noqa edit, so they carry neither
+			// codeDescription nor data (as TestTier4_06 also expects).
+			if d.Code == "syntax" || d.Code == "semantic" {
+				assert.Nil(t, d.CodeDescription)
+				assert.Empty(t, d.Data)
+
+				continue
+			}
+
+			ruleDiags++
 			require.NotNil(t, d.CodeDescription)
 			assert.NotEmpty(t, d.CodeDescription.Href)
 			require.NotEmpty(t, d.Data)
 
 			var data lspDiagnosticFixData
 			require.NoError(t, json.Unmarshal(d.Data, &data))
-			assert.NotEmpty(t, data.RuleCode)
+			assert.Equal(t, d.Code, data.RuleCode)
 			assert.Equal(t, 1, data.Version)
+			assert.Equal(t, 1, data.DocVersion)
 
 			if d.Code == "ST03" {
 				assert.Contains(t, d.Tags, diagTagUnnecessary)
 				sawST3Tag = true
 			}
 		}
+		assert.GreaterOrEqual(t, ruleDiags, 3, "expected ST03, CV04, and CV05 rule diagnostics")
 		assert.True(t, sawST3Tag, "expected ST03 diagnostic with Unnecessary tag")
 	})
 
