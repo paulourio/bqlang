@@ -475,7 +475,7 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 		stmt,
 		ss.analyzerOpts,
 		prefixSQL,
-		ss.cat.GoogleSQLCatalog(),
+		ss.catalog().GoogleSQLCatalog(),
 		ss.tf,
 	)
 	if aErr != nil || resOut == nil {

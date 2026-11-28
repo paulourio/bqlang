@@ -48,6 +48,8 @@ type Engine struct {
 	// benchmarks read them to measure work per document change.
 	freshParses   atomic.Uint64
 	freshAnalyses atomic.Uint64
+	// catalogBuilds counts analysis catalogs built by document passes.
+	catalogBuilds atomic.Uint64
 
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
@@ -660,6 +662,15 @@ type scriptState struct {
 	allTempTbls  []TempTableInfo
 	overlayHash  [32]byte
 	probe        map[string]bool
+
+	// catStale is set when the overlay gained variables since cat was
+	// built. A catalog copies the overlay's variables when it is built, so
+	// catalog() rebuilds it before its next use. Rebuilding at every
+	// DECLARE instead made a pass over a script with D cached DECLAREs
+	// build D catalogs of up to D constants each, on every keystroke.
+	catStale bool
+	// catalogBuilds counts catalogs built for this state.
+	catalogBuilds uint64
 }
 
 func newScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*scriptState, error) {
@@ -679,24 +690,30 @@ func newScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOption
 	}
 
 	return &scriptState{
-		store:        store,
-		tf:           tf,
-		overlay:      overlay,
-		analyzerOpts: analyzerOpts,
-		cat:          cat,
-		declaredVars: make(map[string]DeclaredVarInfo),
+		store:         store,
+		tf:            tf,
+		overlay:       overlay,
+		analyzerOpts:  analyzerOpts,
+		cat:           cat,
+		declaredVars:  make(map[string]DeclaredVarInfo),
+		catalogBuilds: 1,
 	}, nil
 }
 
-func (s *scriptState) rebuildCatalog() error {
-	cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay)
-	if err != nil {
-		return err
+// catalog returns the analysis catalog with every variable the overlay
+// holds, rebuilding it first if variables were added since it was built.
+// If the rebuild fails, the previous catalog stays in use.
+func (s *scriptState) catalog() *catalog.Catalog {
+	if s.catStale {
+		s.catStale = false
+		s.catalogBuilds++
+
+		if cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay); err == nil {
+			s.cat = cat
+		}
 	}
 
-	s.cat = cat
-
-	return nil
+	return s.cat
 }
 
 func (s *scriptState) updateOverlayDigest() {
@@ -761,6 +778,9 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
 		entry.endCachePass()
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
+		if ss != nil {
+			e.catalogBuilds.Add(ss.catalogBuilds)
+		}
 	})
 
 	snap := &DocumentSnapshot{
@@ -824,7 +844,9 @@ func ssTables(ss *scriptState) []TempTableInfo {
 }
 
 func collectCatalogStatus(ss *scriptState, stmts []*AnalyzedStatement) (pending, unresolved bool) {
-	if ss != nil && ss.cat != nil {
+	// A stale catalog would be rebuilt before any lookup, and a catalog
+	// that made no lookups has no pending or unresolved tables.
+	if ss != nil && ss.cat != nil && !ss.catStale {
 		pending = ss.cat.HasPendingTables()
 		unresolved = len(ss.cat.UnresolvedRefs()) > 0
 	}
@@ -1126,7 +1148,7 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 	}
 
 	if changedVar {
-		_ = ss.rebuildCatalog()
+		ss.catStale = true
 	}
 }
 
@@ -1336,7 +1358,7 @@ func handleVariableDeclaration(
 
 	if added {
 		ss.updateOverlayDigest()
-		_ = ss.rebuildCatalog()
+		ss.catStale = true
 	}
 }
 
@@ -1414,20 +1436,21 @@ func analyzeSQLStatementWASM(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
-	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
-	beforePending := tableRefKeySet(ss.cat.PendingRefs())
+	cat := ss.catalog()
+	beforeUnresolved := tableRefKeySet(cat.UnresolvedRefs())
+	beforePending := tableRefKeySet(cat.PendingRefs())
 
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
 		stmtSQL,
-		ss.cat.GoogleSQLCatalog(),
+		cat.GoogleSQLCatalog(),
 		ss.tf,
 	)
 
 	stmtRefs := collectStatementTableRefKeys(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	stmtUnresolved := diffOrReferencedRefs(ss.cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
-	stmtPending := diffOrReferencedRefs(ss.cat.PendingRefs(), beforePending, stmtRefs)
+	stmtUnresolved := diffOrReferencedRefs(cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
+	stmtPending := diffOrReferencedRefs(cat.PendingRefs(), beforePending, stmtRefs)
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
 
@@ -1459,7 +1482,7 @@ func analyzeSQLStatementWASM(
 	})
 	res.analyzerOut = out
 	res.analyzerOuts = append(res.analyzerOuts, out)
-	res.catalog = ss.cat
+	res.catalog = cat
 
 	rs, rsErr := out.ResolvedStatement()
 	if rsErr != nil || isNilNode(rs) {
@@ -1468,8 +1491,8 @@ func analyzeSQLStatementWASM(
 
 	res.resolvedStmt = rs
 	res.resolvedStmts = append(res.resolvedStmts, rs)
-	res.resolvedTokens = append(res.resolvedTokens, extractResolvedTokens(stmtSQL, rs, ss.cat)...)
-	if flatResolved, flatErr := sqlir.ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, ss.cat); flatErr == nil && flatResolved != nil {
+	res.resolvedTokens = append(res.resolvedTokens, extractResolvedTokens(stmtSQL, rs, cat)...)
+	if flatResolved, flatErr := sqlir.ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, cat); flatErr == nil && flatResolved != nil {
 		res.flatResolved = append(res.flatResolved, flatResolved)
 		res.scannedTables = append(res.scannedTables, collectScannedTablesFromFlatResolved(flatResolved)...)
 	}
