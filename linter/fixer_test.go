@@ -867,6 +867,42 @@ func TestSafetyInvariantI5CosmeticMerkleVerification(t *testing.T) {
 		assert.Equal(t, "AL09", res.Remaining[0].Code)
 	})
 
+	t.Run("cosmetic fix dropping a flag keyword absent from ExprHashes is quarantined", func(t *testing.T) {
+		t.Parallel()
+
+		// CREATE FUNCTION ... REMOTE without WITH CONNECTION: the REMOTE flag is
+		// not part of the FlatAST hashes, so before ownedKeywordsPreserved a
+		// formatter that dropped it passed I5 as a "cosmetic" edit.
+		l := newTestLinterWithCustomBindings(t, []rules.RuleBinding{{
+			Code: "AL09",
+			CheckLexical: func(ctx *rules.LexicalContext) {
+				if idx := strings.Index(ctx.Source, " REMOTE"); idx >= 0 {
+					ctx.Report(rules.Finding{
+						Code:       "AL09",
+						Span:       syntax.ByteSpan{Start: idx, End: idx + len(" REMOTE")},
+						IsOrigSpan: true,
+						Message:    "lying cosmetic fix",
+						Fixes: []rules.FixSpec{{
+							Description:   "drops REMOTE under Cosmetic=true",
+							Applicability: rules.ApplicabilitySafe,
+							Cosmetic:      true,
+							Edits:         []rules.EditSpec{{Start: idx, End: idx + len(" REMOTE")}},
+						}},
+					})
+				}
+			},
+		}})
+
+		sql := "CREATE FUNCTION ds.f(x FLOAT64) RETURNS FLOAT64 REMOTE;\n"
+		res, err := l.Fix(t.Context(), sql, FixOptions{})
+		require.NoError(t, err)
+		assert.False(t, res.Changed)
+		assert.Equal(t, sql, res.Source)
+		require.Len(t, res.Quarantined, 1)
+		assert.Equal(t, "AL09", res.Quarantined[0].Code)
+		assert.Equal(t, quarantineReasonI5, res.Quarantined[0].Reason)
+	})
+
 	t.Run("valid cosmetic fixes BQL001 JJ01 ST12 preserve ExprHashes", func(t *testing.T) {
 		t.Parallel()
 

@@ -1123,6 +1123,31 @@ OPTIONS (endpoint='https://us-central1-myproject.cloudfunctions.net/multiply')
 """
 
 [[cases]]
+description = "CREATE FUNCTION statement: remote function without connection keeps REMOTE"
+input = """
+CREATE FUNCTION ds.f(x FLOAT64) RETURNS FLOAT64 REMOTE;
+
+CREATE FUNCTION ds.g(x FLOAT64) RETURNS FLOAT64 SQL SECURITY INVOKER REMOTE OPTIONS (endpoint = 'https://example.com/g');
+
+CREATE MODEL ds.m REMOTE OPTIONS (endpoint = 'gemini-pro');
+"""
+formatted = """
+CREATE FUNCTION ds.f(x FLOAT64)
+RETURNS FLOAT64
+REMOTE;
+
+CREATE FUNCTION ds.g(x FLOAT64)
+RETURNS FLOAT64
+SQL SECURITY INVOKER
+REMOTE
+OPTIONS (endpoint='https://example.com/g');
+
+CREATE MODEL ds.m
+REMOTE
+OPTIONS (endpoint='gemini-pro');
+"""
+
+[[cases]]
 description = "CREATE TABLE FUNCTION statement"
 input = """
 CREATE OR REPLACE TABLE FUNCTION mydataset.names_by_year(y INT64)

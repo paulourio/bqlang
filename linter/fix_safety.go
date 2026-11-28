@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/goccy/go-googlesql"
+
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter/rules"
@@ -644,12 +646,106 @@ func cosmeticASTsPreserved(before, after PreparedInput) bool {
 	}
 
 	for i := range beforeASTs {
-		if !sqlir.EqualSubtreeAcross(beforeASTs[i], 0, afterASTs[i], 0) {
+		if !sqlir.EqualSubtreeAcross(beforeASTs[i], 0, afterASTs[i], 0) ||
+			!ownedKeywordsPreserved(beforeASTs[i], afterASTs[i]) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// cosmeticKeywordNoise lists keywords bqfmt may insert, drop, or respell
+// without changing the parsed statement (AS before aliases, MERGE INTO,
+// SELECT ALL, ROW ACCESS POLICY ... FILTER USING, FOR SYSTEM TIME AS OF,
+// LEFT OUTER JOIN, ASC, GENERATED ALWAYS AS). The FlatAST flags already
+// cover the structural ones; this list only keeps ownedKeywordsPreserved
+// from flagging the formatter's canonical spellings.
+var cosmeticKeywordNoise = map[string]struct{}{
+	"ACCESS": {}, "ALL": {}, "ALWAYS": {}, "AS": {}, "ASC": {}, "FILTER": {},
+	"GENERATED": {}, "INNER": {}, "INTO": {}, "OUTER": {}, "SYSTEM": {},
+	"SYSTEM_TIME": {}, "TIME": {},
+}
+
+// ownedKeywordsPreserved reports whether every node of before and after (which
+// EqualSubtreeAcross has already shown to have identical shapes) owns the same
+// multiset of bare words, ignoring cosmeticKeywordNoise and TEMP/TEMPORARY. A
+// node "owns" the identifier-like tokens inside its span that no child covers:
+// for most nodes these are its keywords. FlatAST hashes do not encode every
+// parser flag (for example CREATE FUNCTION ... REMOTE or SQL SECURITY), so this
+// catches a cosmetic edit, such as a formatter printing bug, that silently
+// drops or changes a flag keyword.
+func ownedKeywordsPreserved(before, after *sqlir.FlatAST) bool {
+	b := ownedKeywordCounts(before)
+	a := ownedKeywordCounts(after)
+	if len(b) != len(a) {
+		return false
+	}
+
+	for i := range b {
+		if len(b[i]) != len(a[i]) {
+			return false
+		}
+
+		for w, n := range b[i] {
+			if a[i][w] != n {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func ownedKeywordCounts(ast *sqlir.FlatAST) []map[string]int {
+	if ast == nil || len(ast.Nodes) == 0 {
+		return nil
+	}
+
+	// owner[t] is the deepest node whose span contains token t: preorder
+	// visits parents before children, so children overwrite their parent.
+	owner := make([]uint32, len(ast.Tokens))
+	for i := range owner {
+		owner[i] = sqlir.InvalidNode
+	}
+
+	for id := range ast.Nodes {
+		n := ast.Nodes[id]
+		lo := sort.Search(len(ast.Tokens), func(t int) bool { return ast.Tokens[t].Start >= int(n.Start) })
+		for t := lo; t < len(ast.Tokens) && ast.Tokens[t].End <= int(n.End); t++ {
+			owner[t] = uint32(id)
+		}
+	}
+
+	out := make([]map[string]int, len(ast.Nodes))
+	for t, tok := range ast.Tokens {
+		if owner[t] == sqlir.InvalidNode || tok.Kind != syntax.TokenIdent || ownerIsName(ast, owner[t]) {
+			continue
+		}
+
+		w := strings.ToUpper(tok.Text(ast.SQL))
+		if w == "" || isASCIIDigit(w[0]) || gluedToPrecedingNumber(ast.Tokens, t) {
+			// Digit-leading path components (a.b.2daysago) scan as a number
+			// glued to a word; they are names, not keywords.
+			continue
+		}
+
+		if _, noise := cosmeticKeywordNoise[w]; noise {
+			continue
+		}
+
+		if w == "TEMP" {
+			w = "TEMPORARY"
+		}
+
+		if out[owner[t]] == nil {
+			out[owner[t]] = make(map[string]int)
+		}
+
+		out[owner[t]][w]++
+	}
+
+	return out
 }
 
 func nonEmptyCleanASTs(in PreparedInput) []*sqlir.FlatAST {
@@ -662,6 +758,22 @@ func nonEmptyCleanASTs(in PreparedInput) []*sqlir.FlatAST {
 	}
 
 	return out
+}
+
+// ownerIsName reports whether id is an identifier or path node, whose words
+// are names (compared case-insensitively by the Merkle payload, and freely
+// re-quoted by RF06) rather than keywords.
+func ownerIsName(ast *sqlir.FlatAST, id uint32) bool {
+	switch ast.Kind(id) {
+	case googlesql.ASTNodeKindAstIdentifier, googlesql.ASTNodeKindAstPathExpression:
+		return true
+	default:
+		return false
+	}
+}
+
+func gluedToPrecedingNumber(tokens []syntax.Token, i int) bool {
+	return i > 0 && tokens[i-1].Kind == syntax.TokenNumber && tokens[i-1].End == tokens[i].Start
 }
 
 func splitCosmeticCandidates(cands []fixCandidate) (cosmetic []fixCandidate, allCosmetic bool) {
