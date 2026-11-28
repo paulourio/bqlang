@@ -50,6 +50,8 @@ type Engine struct {
 	freshAnalyses atomic.Uint64
 	// catalogBuilds counts analysis catalogs built by document passes.
 	catalogBuilds atomic.Uint64
+	// symbolWalks counts statement AST walks for document symbols.
+	symbolWalks atomic.Uint64
 
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
@@ -101,6 +103,11 @@ type cachedAST struct {
 	dryRunEligible bool
 	stmtKind       StatementKind
 	astTableRefs   [][]string
+
+	// symbols is the statement's outline, filled by the first
+	// DocumentSymbols request that needs it (see statementSymbolsLocked).
+	symbols     []stmtSymbol
+	symbolsDone bool
 }
 
 type resolvedCacheKey struct {
@@ -194,6 +201,10 @@ type AnalyzedStatement struct {
 	DeclaredVars       []DeclaredVarInfo
 	TempTables         []TempTableInfo
 	HasExprPlaceholder bool
+
+	// astEntry is the AST cache entry the statement came from; it holds
+	// products computed on demand from the statement text alone.
+	astEntry *cachedAST
 }
 
 // BranchAnalysis holds secondary {% elif %} / {% else %} AST tokens and syntax errors.
@@ -921,6 +932,7 @@ func (e *Engine) analyzeStatementsLocked(
 			DryRunEligible: cachedAST.dryRunEligible,
 			StmtKind:       cachedAST.stmtKind,
 			ASTTableRefs:   cachedAST.astTableRefs,
+			astEntry:       cachedAST,
 		}
 
 		if cachedAST.parseErr == nil && !isNilNode(cachedAST.astStmt) {
