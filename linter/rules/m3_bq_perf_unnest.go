@@ -33,7 +33,7 @@ func checkBQP018Node(ctx *ASTContext, nodeIdx uint32) {
 	a := ctx.FlatAST
 	tgt, ok := bqp018TargetAt(a, nodeIdx)
 	if !ok || bqp018NamesReferenced(a, tgt) || bqp018OutputExposesElement(a, tgt) ||
-		(!tgt.scalar && bqp018HasUnattributedRefs(a, tgt)) {
+		(!tgt.scalar && bqp018HasUnattributedRefs(a, tgt)) || bqp018RowsCollapsed(a, tgt) {
 		return
 	}
 
@@ -67,9 +67,42 @@ func checkBQP018Node(ctx *ASTContext, nodeIdx uint32) {
 			"UNNEST %s never referenced, yet the join still %s; remove it, or use ARRAY_LENGTH or EXISTS if counting or filtering is intended",
 			names, effect,
 		),
-		Tags:  []DiagnosticTag{TagUnnecessary},
 		Fixes: fixes,
 	})
+}
+
+// bqp018RowsCollapsed reports whether the query consuming the UNNEST join
+// aggregates or deduplicates its rows. COUNT(*) per parent then counts array
+// elements, and DISTINCT or MIN/MAX keep only the "array is non-empty"
+// filter, so the multiplicity change is the author's intent rather than a
+// silent side effect.
+func bqp018RowsCollapsed(a *sqlir.FlatAST, tgt bqp018Target) bool {
+	if tgt.pipeStage != sqlir.InvalidNode {
+		for sib := a.Nodes[tgt.pipeStage].NextSibling; sib != sqlir.InvalidNode; sib = a.Nodes[sib].NextSibling {
+			switch a.Kind(sib) {
+			case googlesql.ASTNodeKindAstPipeAggregate, googlesql.ASTNodeKindAstPipeDistinct:
+				return true
+			case googlesql.ASTNodeKindAstPipeSelect:
+				sel := a.ChildByKind(sib, googlesql.ASTNodeKindAstSelect)
+
+				return sel != sqlir.InvalidNode && a.Nodes[sel].Flags&sqlir.FlagDistinct != 0
+			default:
+			}
+		}
+
+		return false
+	}
+
+	sel := findAncestorKind(a, tgt.joinID, googlesql.ASTNodeKindAstSelect)
+	if sel == sqlir.InvalidNode {
+		return false
+	}
+
+	if a.Nodes[sel].Flags&sqlir.FlagDistinct != 0 || a.ChildByKind(sel, googlesql.ASTNodeKindAstGroupBy) != sqlir.InvalidNode {
+		return true
+	}
+
+	return selectHasDirectAggregate(a, sel)
 }
 
 func bqp018TargetAt(a *sqlir.FlatAST, nodeIdx uint32) (bqp018Target, bool) {

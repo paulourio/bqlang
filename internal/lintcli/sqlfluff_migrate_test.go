@@ -129,6 +129,8 @@ func TestTranslateSQLFluffRendersLintBlock(t *testing.T) {
 		"AL03": {"allow_scalar": false},
 		"AL06": {"min_alias_length": 3},
 		"CV04": {"prefer_count_1": true},
+		// ST05 is selected through the structure group; CV01 is not.
+		"ST05": {"forbid_subquery_in": "join"},
 	}, m.RuleOptions)
 
 	warnings := strings.Join(m.Warnings, "\n")
@@ -222,6 +224,75 @@ func TestMigrateSQLFluffCLI(t *testing.T) {
 
 	code, _, _ = runBQLint(t, "migrate-sqlfluff")
 	assert.Equal(t, 2, code)
+}
+
+// TestTranslateSQLFluffPinsDivergentDefaults keeps migrated CV01 and ST05
+// on SQLFluff semantics: bqlint defaults to c_style and both, SQLFluff to
+// consistent and join.
+func TestTranslateSQLFluffPinsDivergentDefaults(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		cfg        sqlfluffConfig
+		want       map[string]map[string]any
+		wantRender []string
+	}{
+		{
+			name: "implicit all pins both",
+			cfg:  sqlfluffConfig{"sqlfluff": {"dialect": "bigquery"}},
+			want: map[string]map[string]any{
+				"CV01": {"preferred_not_equal_style": "consistent"},
+				"ST05": {"forbid_subquery_in": "join"},
+			},
+			wantRender: []string{
+				"[lint.rules.cv01]\npreferred_not_equal_style = \"consistent\"\n",
+				"[lint.rules.st05]\nforbid_subquery_in = \"join\"\n",
+				"# Pinned to SQLFluff defaults because bqlint defaults differ",
+			},
+		},
+		{
+			name: "explicit values are kept",
+			cfg: sqlfluffConfig{
+				"sqlfluff":                            {"rules": "CV01, ST05"},
+				"sqlfluff:rules:convention.not_equal": {"preferred_not_equal_style": "ansi"},
+				"sqlfluff:rules:structure.subquery":   {"forbid_subquery_in": "both"},
+			},
+			want: map[string]map[string]any{
+				"CV01": {"preferred_not_equal_style": "ansi"},
+				"ST05": {"forbid_subquery_in": "both"},
+			},
+		},
+		{
+			name: "excluded and unselected rules are not pinned",
+			cfg: sqlfluffConfig{
+				"sqlfluff": {"rules": "CV01, AL01", "exclude_rules": "CV01"},
+			},
+			want: map[string]map[string]any{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := translateSQLFluff(tc.cfg)
+			got := make(map[string]map[string]any)
+			for _, code := range []string{"CV01", "ST05"} {
+				if opts, ok := m.RuleOptions[code]; ok {
+					got[code] = opts
+				}
+			}
+
+			assert.Equal(t, tc.want, got)
+
+			out := renderLintTOML(m, []string{".sqlfluff"})
+			assertLoadsAsBQLangConfig(t, out)
+			for _, frag := range tc.wantRender {
+				assert.Contains(t, out, frag)
+			}
+		})
+	}
 }
 
 func assertLoadsAsBQLangConfig(t *testing.T, lintBlock string) {

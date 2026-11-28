@@ -545,9 +545,13 @@ func (p *projector) run() {
 		case TokenJinjaRawBody:
 			p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
 		default:
-			if p.isBlanking() {
+			switch {
+			case p.isBlanking():
 				p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
-			} else {
+			case tok.Start == 0 && tok.Kind == TokenWhitespace && strings.HasPrefix(p.src, UTF8BOM):
+				// A leading byte order mark becomes equal-length spaces.
+				p.appendBlanked(tok.Start, tok.End, segOneToOne)
+			default:
 				p.appendCopied(tok.Start, tok.End)
 				p.trackStatementState(tok)
 				p.trackBatchState(tok)

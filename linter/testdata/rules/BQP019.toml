@@ -104,3 +104,73 @@ SELECT o.order_id
        JOIN proj.ds.users AS u
        ON CAST(o.user_id AS STRING) = u.country;
 """
+
+[[cases]]
+description = "Wrapped keys of CTEs, derived tables, and unattributable unqualified keys are exempt"
+kind = "negative"
+input = """
+WITH a AS (SELECT 1 AS id, 'x' AS k),
+     b AS (SELECT 1 AS id, 'X' AS k)
+SELECT a.id
+  FROM a
+       INNER JOIN b
+       ON UPPER(a.k) = b.k;
+
+WITH daily AS (
+  SELECT order_dt, SUM(amount) AS revenue
+    FROM proj.ds.orders
+   WHERE order_dt >= '2024-01-01'
+   GROUP BY order_dt
+)
+SELECT cur.order_dt, prev.revenue
+  FROM daily AS cur
+       LEFT JOIN daily AS prev
+       ON prev.order_dt = DATE_SUB(cur.order_dt, INTERVAL 1 DAY);
+
+SELECT s.order_id
+  FROM (SELECT order_id, order_status FROM proj.ds.stg) AS s
+       INNER JOIN proj.ds.orders AS o
+       ON LOWER(s.order_status) = o.order_status;
+
+WITH c AS (SELECT 1 AS id, 'x' AS txt)
+SELECT c.id
+  FROM c
+       INNER JOIN proj.ds.feedback AS f
+       ON SAFE_CAST(txt AS INT64) = f.id;
+"""
+
+[[cases]]
+description = "Wrapped base-table key joined to a CTE triggers BQP019"
+kind = "positive"
+expect_count = 1
+input = """
+WITH s AS (SELECT 'x' AS status)
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       INNER JOIN s
+       ON LOWER(o.order_status) = s.status;
+"""
+
+[[cases]]
+description = "Resolved mode keeps wrapped partition and clustering keys of a resolved table"
+kind = "positive"
+resolve = true
+expect_count = 2
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       INNER JOIN proj.ds.stg AS s
+       ON  CAST(o.order_dt AS STRING) = CAST(s.order_dt AS STRING)
+       AND LOWER(o.order_status) = s.order_status;
+"""
+
+[[cases]]
+description = "Resolved mode suppresses wrapped keys that are neither partition nor clustering columns"
+kind = "negative"
+resolve = true
+input = """
+SELECT o.order_id
+  FROM proj.ds.orders AS o
+       INNER JOIN proj.ds.users AS u
+       ON CAST(o.user_id AS STRING) = u.country;
+"""

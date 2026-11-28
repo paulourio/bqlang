@@ -74,3 +74,45 @@ EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
 END;
 """
+
+[[cases]]
+description = "ROLLBACK guarded by IF @@in_transaction THEN is exempt"
+kind = "negative"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  INSERT INTO orders (order_id) VALUES (1);
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  IF @@in_transaction THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+  IF @@in_transaction = TRUE AND @@error.message IS NOT NULL THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+  RAISE USING MESSAGE = @@error.message;
+END;
+"""
+
+[[cases]]
+description = "ROLLBACK in ELSE, unrelated ELSEIF, or NOT @@in_transaction branches still triggers BQC004"
+kind = "positive"
+expect_count = 3
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  INSERT INTO orders (order_id) VALUES (1);
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  IF @@in_transaction THEN
+    SELECT 1;
+  ELSEIF @@error.message = 'x' THEN
+    ROLLBACK TRANSACTION;
+  ELSE
+    ROLLBACK TRANSACTION;
+  END IF;
+  IF NOT @@in_transaction THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+END;
+"""

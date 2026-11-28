@@ -166,7 +166,7 @@ func checkBQG003Node(ctx *ASTContext, nodeIdx uint32) {
 			continue
 		}
 
-		if kind == googlesql.ASTNodeKindAstGqlReturn {
+		if kind == googlesql.ASTNodeKindAstGqlReturn && !isIntermediateGqlReturn(a, i, nodeIdx) {
 			if sel := a.ChildByKind(i, googlesql.ASTNodeKindAstSelect); sel != sqlir.InvalidNode {
 				if sl := a.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList); sl != sqlir.InvalidNode {
 					checkGraphSelectListForRawElements(ctx, a, sl, elemVars)
@@ -176,6 +176,27 @@ func checkBQG003Node(ctx *ASTContext, nodeIdx uint32) {
 
 		i++
 	}
+}
+
+// isIntermediateGqlReturn reports whether the RETURN at retID ends a linear
+// block that NEXT chains into a later block. Such a RETURN feeds the next
+// block's working table, which may carry graph elements; only the final
+// RETURN becomes GRAPH_TABLE output.
+func isIntermediateGqlReturn(a *sqlir.FlatAST, retID, graphTableID uint32) bool {
+	for cur := a.Nodes[retID].Parent; cur != sqlir.InvalidNode && cur != graphTableID; cur = a.Nodes[cur].Parent {
+		p := a.Nodes[cur].Parent
+		if p == sqlir.InvalidNode {
+			return false
+		}
+
+		if a.Kind(cur) == googlesql.ASTNodeKindAstGqlOperatorList &&
+			a.Kind(p) == googlesql.ASTNodeKindAstGqlOperatorList &&
+			a.Nodes[cur].NextSibling != sqlir.InvalidNode {
+			return true
+		}
+	}
+
+	return false
 }
 
 func collectGraphElementVars(a *sqlir.FlatAST, graphTableID uint32) map[string]struct{} {

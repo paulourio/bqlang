@@ -400,7 +400,18 @@ func collectRF02Range(
 			googlesql.ASTNodeKindAstSystemVariableExpr,
 			googlesql.ASTNodeKindAstHint,
 			googlesql.ASTNodeKindAstOptionsList,
-			googlesql.ASTNodeKindAstTablePathExpression:
+			googlesql.ASTNodeKindAstTablePathExpression,
+			// Type subtrees (CAST/SAFE_CAST targets, typed ARRAY/STRUCT
+			// constructors) hold type names as path expressions; they are
+			// never column references.
+			googlesql.ASTNodeKindAstSimpleType,
+			googlesql.ASTNodeKindAstArrayType,
+			googlesql.ASTNodeKindAstStructType,
+			googlesql.ASTNodeKindAstMapType,
+			googlesql.ASTNodeKindAstRangeType,
+			googlesql.ASTNodeKindAstFunctionType,
+			googlesql.ASTNodeKindAstTemplatedParameterType,
+			googlesql.ASTNodeKindAstTypeParameterList:
 			i = a.Nodes[i].SubtreeEnd
 
 			continue

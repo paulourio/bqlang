@@ -62,3 +62,38 @@ SELECT n
     RETURN n
   );
 """
+
+[[cases]]
+description = "Intermediate RETURN before NEXT may carry graph elements"
+kind = "negative"
+input = """
+GRAPH g
+MATCH (a:Account)-[t:Transfers]->(b:Account)
+LET amt = t.amount
+RETURN a, amt
+NEXT
+FILTER amt > 10
+RETURN a.id AS src, amt;
+
+SELECT src
+  FROM GRAPH_TABLE (
+    g MATCH (a:Account)
+    RETURN a
+    NEXT
+    MATCH (a)-[:Transfers]->(b:Account)
+    RETURN a.id AS src
+  );
+"""
+
+[[cases]]
+description = "Final RETURN after NEXT returning a carried element still triggers BQG003"
+kind = "positive"
+expect_count = 1
+input = """
+GRAPH g
+MATCH (a:Account)-[t:Transfers]->(b:Account)
+RETURN a, t.amount AS amt
+NEXT
+FILTER amt > 10
+RETURN a, amt;
+"""

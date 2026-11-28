@@ -5,7 +5,7 @@ description = "Comma-joined UNNEST alias never referenced triggers BQP018"
 kind = "positive"
 expect_count = 1
 expect_severity = "warning"
-expect_tags = ["unnecessary"]
+expect_tags = []
 expect_line = 2
 input = """
 SELECT u.user_id, u.country
@@ -117,4 +117,40 @@ SELECT u.user_id
 expected_fixed = """
 SELECT u.user_id
   FROM proj.ds.users AS u;
+"""
+
+[[cases]]
+description = "Aggregated or deduplicated queries use the UNNEST row multiplicity on purpose"
+kind = "negative"
+input = """
+SELECT u.user_id, COUNT(*) AS n_tags
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(u.tags) AS tag
+ GROUP BY u.user_id;
+
+SELECT DISTINCT u.user_id
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(u.tags) AS tag;
+
+SELECT COUNT(*) AS n
+  FROM proj.ds.users AS u,
+       UNNEST(u.tags) AS tag;
+
+FROM proj.ds.users AS u
+|> CROSS JOIN UNNEST(u.tags) AS tag
+|> AGGREGATE COUNT(*) AS n GROUP BY u.user_id;
+"""
+
+[[cases]]
+description = "Windowed COUNT and aggregates inside subqueries do not exempt an unused UNNEST"
+kind = "positive"
+expect_count = 2
+input = """
+SELECT u.user_id, COUNT(*) OVER () AS n
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(u.tags) AS tag;
+
+SELECT u.user_id, (SELECT COUNT(*) FROM proj.ds.items) AS n
+  FROM proj.ds.users AS u
+       CROSS JOIN UNNEST(u.tags) AS tag;
 """

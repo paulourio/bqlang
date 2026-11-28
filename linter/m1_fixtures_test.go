@@ -339,6 +339,11 @@ func assertDiagMetadata(t *testing.T, meta linter.RuleMeta, tc *ruleFixtureCase,
 		assert.Equal(t, wantSev, fixtureSeverityLabel(d.Severity), "unexpected severity for %s", meta.Code)
 	}
 
+	if tc.ExpectTags != nil && len(tc.ExpectTags) == 0 {
+		// expect_tags = [] asserts that the diagnostic carries no tags.
+		assert.Empty(t, ruleDiags[0].RuleTags)
+	}
+
 	if len(tc.ExpectTags) > 0 {
 		for _, tagName := range tc.ExpectTags {
 			switch tagName {

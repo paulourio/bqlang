@@ -767,7 +767,18 @@ func (s *scanner) scanSQL() {
 	s.scanSQLSymbol()
 }
 
+// UTF8BOM is the UTF-8 encoded byte order mark. A leading BOM is scanned as
+// whitespace and blanked to spaces by ProjectSQL, so byte offsets stay
+// stable and the parser never sees it.
+const UTF8BOM = "\xEF\xBB\xBF"
+
 func (s *scanner) tryScanTrivia(mode ScannerMode) bool {
+	if s.pos == 0 && strings.HasPrefix(s.src, UTF8BOM) {
+		s.emit(TokenWhitespace, mode, 0, len(UTF8BOM), false)
+
+		return true
+	}
+
 	b := s.src[s.pos]
 	if isHorizSpace(b) {
 		end := s.pos + 1
