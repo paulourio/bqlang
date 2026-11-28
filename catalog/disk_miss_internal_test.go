@@ -1,0 +1,139 @@
+package catalog
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestDiskCacheMissIsQueriedOncePerTTL(t *testing.T) {
+	t.Parallel()
+
+	clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+	s := newDiskOnlyStore(t, t.TempDir(), clock.Now)
+	seedDiskTable(t, s, "present", clock.Now())
+
+	missing := TableRef{Project: "proj", Dataset: "ds", Table: "missing"}
+	for range 100 {
+		_, ok := s.GetTable(missing)
+		require.False(t, ok)
+	}
+
+	assert.Equal(t, uint64(100), s.Stats().GetTableCalls)
+	assert.Equal(t, uint64(1), s.Stats().DiskTableQueries)
+
+	clock.Advance(diskMissTTL + time.Second)
+	_, ok := s.GetTable(missing)
+	require.False(t, ok)
+	assert.Equal(t, uint64(2), s.Stats().DiskTableQueries, "an expired miss is queried again")
+}
+
+func TestDiskCacheMissSeesOtherProcessWriteAfterTTL(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+	reader := newDiskOnlyStore(t, dir, clock.Now)
+	writer := newDiskOnlyStore(t, dir, clock.Now)
+	seedDiskTable(t, writer, "present", clock.Now())
+
+	late := TableRef{Project: "proj", Dataset: "ds", Table: "late"}
+	_, ok := reader.GetTable(late)
+	require.False(t, ok)
+
+	seedDiskTable(t, writer, "late", clock.Now())
+
+	_, ok = reader.GetTable(late)
+	assert.False(t, ok, "a row written by another Store stays hidden within the TTL")
+
+	clock.Advance(diskMissTTL + time.Second)
+	meta, ok := reader.GetTable(late)
+	require.True(t, ok, "the row appears once the miss expires")
+	assert.Equal(t, "late", meta.Ref.Table)
+}
+
+func TestDiskCacheMissClearedByInvalidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		invalidate func(s, writer *Store, now time.Time)
+	}{
+		{
+			name: "ClearNegativeCache",
+			invalidate: func(s, writer *Store, now time.Time) {
+				seedDiskTable(t, writer, "late", now)
+				s.ClearNegativeCache()
+			},
+		},
+		{
+			name: "writeDiskCache",
+			invalidate: func(s, writer *Store, now time.Time) {
+				seedDiskTable(t, writer, "late", now)
+				s.writeDiskCache(&TableMeta{
+					Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "other"},
+					Type:   TableTypeTable,
+					Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
+				}, now)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+			reader := newDiskOnlyStore(t, dir, clock.Now)
+			writer := newDiskOnlyStore(t, dir, clock.Now)
+			seedDiskTable(t, writer, "present", clock.Now())
+
+			late := TableRef{Project: "proj", Dataset: "ds", Table: "late"}
+			_, ok := reader.GetTable(late)
+			require.False(t, ok)
+
+			tc.invalidate(reader, writer, clock.Now())
+
+			_, ok = reader.GetTable(late)
+			assert.True(t, ok, "invalidation makes the new row visible immediately")
+		})
+	}
+}
+
+func TestPutTableClearsDiskMiss(t *testing.T) {
+	t.Parallel()
+
+	clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+	s := newDiskOnlyStore(t, t.TempDir(), clock.Now)
+	seedDiskTable(t, s, "present", clock.Now())
+
+	missing := TableRef{Project: "proj", Dataset: "ds", Table: "missing"}
+	_, ok := s.GetTable(missing)
+	require.False(t, ok)
+
+	s.PutTable(&TableMeta{Ref: missing, Schema: []ColumnMeta{{Name: "id", Type: "INT64"}}})
+	_, ok = s.GetTable(missing)
+	assert.True(t, ok)
+}
