@@ -88,6 +88,7 @@ type Options struct {
 	Unfixable        []string
 	FormatAfterFix   bqconfig.FormatAfterFixMode
 	Diff             bool
+	AddNoqa          bool
 	ShowFixes        bool
 	Statistics       bool
 	NoCache          bool
@@ -265,6 +266,7 @@ type flagValues struct {
 	unfixable        listFlag
 	formatAfterFix   formatAfterFixFlag
 	diff             bool
+	addNoqa          bool
 	showFixes        bool
 	statistics       bool
 	cache            bool
@@ -355,6 +357,7 @@ func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
 	fs.Var(&v.unfixable, "unfixable", "rule codes, slugs, or prefixes excluded from autofix")
 	fs.Var(&v.formatAfterFix, "format-after-fix", "reformat modified statements after autofix (auto|true|false)")
 	fs.BoolVar(&v.diff, "diff", false, "print unified diff of autofixes without modifying files on disk")
+	fs.BoolVar(&v.addNoqa, "add-noqa", false, "baseline files in place by adding noqa suppressions for all current findings")
 	fs.BoolVar(&v.showFixes, "show-fixes", false, "display a summary of applied autofixes")
 	fs.BoolVar(&v.statistics, "statistics", false, "display aggregated diagnostic counts per rule")
 	fs.BoolVar(&v.cache, "cache", true, "enable persistent lint_cache.db caching")
@@ -429,6 +432,18 @@ func buildParsedOptions(
 		return Options{}, 2
 	}
 
+	if v.addNoqa && (v.fix || v.fixOnly || v.diff) {
+		fmt.Fprintf(stderr, "%s: --add-noqa cannot be combined with --fix, --fix-only, or --diff\n", progName)
+
+		return Options{}, 2
+	}
+
+	if v.addNoqa && len(paths) == 0 {
+		fmt.Fprintf(stderr, "%s: --add-noqa requires file or directory paths\n", progName)
+
+		return Options{}, 2
+	}
+
 	var respectGitignorePtr *bool
 	if visited["respect-gitignore"] {
 		val := v.respectGitignore
@@ -458,6 +473,7 @@ func buildParsedOptions(
 		Unfixable:        slices.Clone(v.unfixable.items),
 		FormatAfterFix:   v.formatAfterFix.mode,
 		Diff:             v.diff,
+		AddNoqa:          v.addNoqa,
 		ShowFixes:        v.showFixes,
 		Statistics:       v.statistics,
 		NoCache:          v.noCache,
@@ -617,6 +633,16 @@ func Execute(ctx context.Context, opts Options, stdin io.Reader, stdout, stderr 
 	}
 	defer sess.closeLintCaches()
 	defer sess.closeStores()
+
+	if opts.AddNoqa {
+		if len(opts.Paths) == 0 {
+			fmt.Fprintf(stderr, "%s: --add-noqa requires file or directory paths\n", progName)
+
+			return 2
+		}
+
+		return sess.runAddNoqa(ctx, stdout)
+	}
 
 	if len(opts.Paths) == 0 {
 		return sess.runStdin(ctx, stdin, stdout)
@@ -1367,9 +1393,42 @@ func (s *session) processSingleContent(
 	isStdin bool,
 	src string,
 ) fileOutcome {
-	loaded, err := s.loader.ConfigFor(configTarget, isStdin)
+	prep, err := s.prepareContent(ctx, displayPath, configTarget, isStdin, src)
 	if err != nil {
 		return fileOutcome{err: err}
+	}
+
+	if s.isFixMode() {
+		return s.runFixOnContent(ctx, displayPath, "", 0, src, prep.loaded, prep.resolveMode, prep.store, nil, [32]byte{}, 0, 0, nil, prep.prepared)
+	}
+
+	diags, err := s.checkContent(ctx, prep, src)
+	if err != nil {
+		return fileOutcome{err: err}
+	}
+
+	return s.buildCheckOutcome(displayPath, src, prep.loaded, diags)
+}
+
+// contentPrep holds the per-file configuration, catalog store, and optional
+// resolved IR needed to lint one in-memory source without the lint cache.
+type contentPrep struct {
+	loaded      *bqconfig.LoadedConfig
+	resolveMode bqconfig.ResolveMode
+	store       *catalog.Store
+	checkOpts   linter.CheckOptions
+	prepared    *linter.PreparedInput
+}
+
+func (s *session) prepareContent(
+	ctx context.Context,
+	displayPath, configTarget string,
+	isStdin bool,
+	src string,
+) (contentPrep, error) {
+	loaded, err := s.loader.ConfigFor(configTarget, isStdin)
+	if err != nil {
+		return contentPrep{}, err
 	}
 
 	resolveMode := s.effectiveResolveMode(loaded)
@@ -1379,16 +1438,20 @@ func (s *session) processSingleContent(
 
 	store, lspOpts, err := s.resolveStoreForConfig(loaded, resolveMode)
 	if err != nil {
-		return fileOutcome{err: err}
+		return contentPrep{}, err
 	}
 
-	checkOpts := s.buildCheckOptions(displayPath, loaded, resolveMode, store)
-	var preparedOpt *linter.PreparedInput
+	prep := contentPrep{
+		loaded:      loaded,
+		resolveMode: resolveMode,
+		store:       store,
+		checkOpts:   s.buildCheckOptions(displayPath, loaded, resolveMode, store),
+	}
 
 	if store != nil {
-		parsed, parseErr := s.linter.ParseInput(ctx, src, checkOpts)
+		parsed, parseErr := s.linter.ParseInput(ctx, src, prep.checkOpts)
 		if parseErr != nil {
-			return fileOutcome{err: parseErr}
+			return contentPrep{}, parseErr
 		}
 
 		prewarmBatch(ctx, []*prewarmTarget{{
@@ -1401,28 +1464,21 @@ func (s *session) processSingleContent(
 
 		prepared, analyzeErr := s.linter.AnalyzeParsed(ctx, parsed, store)
 		if analyzeErr != nil {
-			return fileOutcome{err: analyzeErr}
+			return contentPrep{}, analyzeErr
 		}
 
-		preparedOpt = &prepared
+		prep.prepared = &prepared
 	}
 
-	if s.isFixMode() {
-		return s.runFixOnContent(ctx, displayPath, "", 0, src, loaded, resolveMode, store, nil, [32]byte{}, 0, 0, nil, preparedOpt)
+	return prep, nil
+}
+
+func (s *session) checkContent(ctx context.Context, prep contentPrep, src string) ([]linter.Diagnostic, error) {
+	if prep.prepared != nil {
+		return s.linter.CheckPrepared(ctx, *prep.prepared)
 	}
 
-	var diags []linter.Diagnostic
-	if preparedOpt != nil {
-		diags, err = s.linter.CheckPrepared(ctx, *preparedOpt)
-	} else {
-		diags, err = s.linter.Check(ctx, src, checkOpts)
-	}
-
-	if err != nil {
-		return fileOutcome{err: err}
-	}
-
-	return s.buildCheckOutcome(displayPath, src, loaded, diags)
+	return s.linter.Check(ctx, src, prep.checkOpts)
 }
 
 func (s *session) runFixOnContent(
