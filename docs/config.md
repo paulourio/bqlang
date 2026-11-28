@@ -1,0 +1,173 @@
+# Configuration: `bqlang.toml`
+
+Every bqlang tool (`bqfmt`, `bqlint`, `bqpls`) and the bqui desktop app read one configuration format, `bqlang.toml`. A query is governed by the nearest `bqlang.toml` above it, or by your user file when no folder file exists. Each tool reads only the sections it needs. Labels add up across levels, and the strictest `max_bytes_billed` wins.
+
+This document specifies file locations, discovery, the schema, how values combine, caching, and the migration from `.bqfmt.toml`. Package `bqconfig` implements it.
+
+## 1. Core specification
+
+**Files.** Two kinds of file share one schema:
+
+| File | Location | Purpose |
+| :--- | :--- | :--- |
+| Folder file | `bqlang.toml` in any folder (repository, bqui library, workbook) | How the SQL below it is formatted, linted, costed and labelled. Committed with the SQL. |
+| User file | `os.UserConfigDir()/bqlang/bqlang.toml`; on macOS `~/Library/Application Support/bqlang/bqlang.toml`, on Linux `~/.config/bqlang/bqlang.toml` | Your defaults, your labels and limit, and app settings under `[ui]`. |
+
+The environment variable `BQLANG_USER_CONFIG` overrides the user file path. An empty value disables the user file, which tests and CI use for isolation.
+
+**One rule per kind of value.**
+
+| Values | Source |
+| :--- | :--- |
+| `[format]`, `[lint]`, `[cost]` except `max_bytes_billed` | The nearest folder file with its `extends` chain. If no folder file exists, the user file. Unset keys take built-in defaults. |
+| `[labels]`, `[billing_labels.<project>]` | All levels add up; the more specific level wins a key. |
+| `[cost] max_bytes_billed` | The lowest value across the user file and the folder chain. |
+| `[ui]` | The user file only. A `[ui]` table in a folder file produces a warning and is ignored. |
+
+**Invariants.**
+
+1. Two folders with identical `bqlang.toml` chains format and lint identically on every machine for `[format]` and `[lint]`, because the user file never fills gaps in a folder file. bqui, a local `bqfmt` and CI agree.
+2. No folder file can raise the byte limit set in the user file.
+3. Discovery never reads a file owned by another user.
+4. A cached result is reused only while every file and directory it depends on has the same `stat(2)` identity.
+
+**Rejected alternatives.** A key-by-key cascade across all ancestor files made a personal default (say `soft_max_cols = 80`) leak into a repository and break `bqfmt --check` in CI. A `root = true` marker fixed that leak but was opaque to users. Section-level merging surprised users who set one key in a child file and lost the parent's siblings. Explicit `extends` replaces all three.
+
+## 2. Discovery
+
+For a SQL file at path `P`, `bqconfig` checks each directory `D` from `dir(P)` upward for `D/bqlang.toml` and `D/.bqfmt.toml`, and stops at the first directory that has one.
+
+- **Inside the home directory**, the walk covers directories strictly below `$HOME`. The home directory itself is never checked, so the user file is the only personal file.
+- **Outside the home directory**, the walk stops at the mount boundary, where `st_dev` changes, or at `/`. This boundary avoids slow `stat` calls on network mounts.
+- **Ownership.** On Unix a candidate whose `st_uid` differs from `getuid()` is skipped with a warning. The rule follows Git's response to CVE-2022-24765, where a planted file in a shared parent directory influenced other users.
+- **Both names in one directory** is an error: `config /x: both bqlang.toml and .bqfmt.toml exist; keep one`.
+- **Text without a path** (stdin, unsaved buffers, bqui job documents) is resolved as if it were a file in a directory the caller chooses: the working directory for the CLIs, the library root for bqui.
+- **An explicit `-config <path>`** flag replaces discovery for every input file. The user file still supplies labels, limits and `[ui]`.
+
+## 3. Schema
+
+```toml
+extends = "../bqlang.toml"            # optional, relative to this file
+unset = ["labels.client"]             # optional, dotted paths
+
+[format]                              # bqfmt options; see README "bqfmt"
+keyword_style = "UPPER_CASE"
+soft_max_cols = 100
+
+[[format.styles]]                     # optional overlays, first match wins
+name = "dbt"
+include = "models/**/*.sql"           # or: regex = "..."
+[format.styles.options]
+indentation = 4
+
+[lint]                                # bqlint rule selection; see docs/bqlint-roadmap.md
+select = ["DEFAULT"]
+[lint.severity]
+BQP001 = "error"
+
+[cost]
+warn_above = "1 TB"                   # a size, or a dollar amount such as "$5"
+severity = "warning"                  # severity of the over-threshold diagnostic
+price_per_tib = 6.25                  # USD per 2^40 bytes, on-demand
+max_bytes_billed = "50 GB"            # bqui refuses to run above this
+
+[labels]
+team = "growth"
+analysis = "{folder}"
+
+[billing_labels.acme-prod]            # added when the job is billed to acme-prod
+cost_center = "cc-1234"
+
+[ui]                                  # user file only; validated by bqui
+theme = "Solarized"
+```
+
+**Strictness.** Each tool decodes the sections it reads and rejects unknown keys with the file and the dotted key path. Package `bqconfig` reserves every top-level name above, so a `bqfmt` run accepts a file that contains `[ui]`, and a misspelled `[fromat]` is an error in every tool.
+
+**Format styles.** Keys in `[format]` form the base options. Each `[[format.styles]]` entry overlays its `options` on the base for files matching `include` (a doublestar glob) or `regex`, both relative to the file's directory. The first matching style wins; files that match none use the base.
+
+**Sizes and money.** Sizes accept decimal and binary units (`"500 MB"`, `"1.5 TiB"`, `"1024"`). The key `warn_above` takes either a size or a dollar amount with a leading `$`.
+
+## 4. Combining values
+
+**`extends`.** A file may name one parent with a relative or absolute path; `~/` expands to the home directory. The chain is resolved parent first. A cycle, a chain deeper than 8 files, a missing target and a target owned by another user are errors. Within a chain:
+
+- tables merge key by key, so a child that sets one `[format]` key keeps the parent's other keys;
+- arrays and scalars replace;
+- `[lint]` merges through `MergeLintHierarchy`, which rebases the parent's directory-relative `exclude` and `per_file_ignores` globs onto the child's directory.
+
+**`unset`.** Each entry removes a key that less specific levels set, so the built-in default or nothing applies. A file's `unset` applies to the result of its parent chain before the file's own keys, so a file can unset a key and set it again in one place. Valid entries name a known setting (`format.soft_max_cols`), a lint map key (`lint.severity.BQP001`), a label (`labels.client`) or a billing label (`billing_labels.acme-prod.env`). An unknown setting path is an error. Unsetting a label that no level set is a no-op. An `unset` of `cost.max_bytes_billed` removes only the folder chain's value; the user file's limit still applies.
+
+**Labels.** For a job billed to project `B`, the effective labels are built in this order, each step overriding keys of the previous one:
+
+1. `[labels]` from the user file;
+2. `[billing_labels.B]` from the user file, then from the folder chain;
+3. `[labels]` from the folder chain, after the chain's `unset` entries;
+4. `SET @@query_label` statements in the SQL, which BigQuery applies itself.
+
+Label keys must start with a lowercase letter and contain only lowercase letters, digits, `_` and `-`, at most 63 characters. Values follow the same character set and may be empty, since BigQuery treats a key with an empty value as a tag. The placeholder `{folder}` expands to the base name of the query's directory and `{file}` to the query's file name without its SQL suffix. bqconfig lowercases placeholder expansions, replaces other characters with `_` and truncates the result to 63 characters. Any other `{...}` is an error. More than 64 effective labels is an error at run time.
+
+## 5. Caching
+
+The type `bqconfig.Resolver` caches two maps in memory, guarded by one mutex:
+
+| Map | Key → value | Valid while |
+| :--- | :--- | :--- |
+| Directory map | directory → nearest config path, or none | each directory the walk visited keeps its `mtime` |
+| File map | config path → that file merged over its `extends` chain | each file in the chain keeps its `mtime`, `ctime`, size, inode and device |
+
+The user file is one more file-map entry. Combining a folder chain with the user file and a billing project is not cached; it merges two small maps per call.
+
+A directory's `mtime` changes when an entry is created, removed or renamed, which detects a new or deleted `bqlang.toml`. File checks compare every field separately. A single "newest timestamp" summary would miss a file restored to an older copy, because `mtime` can move backwards. The `ctime` field catches `cp -p` and `rsync -t`, which set `mtime` back but cannot set `ctime`.
+
+**Racy entries.** A file whose `mtime` falls within 2 s of the moment it was parsed is marked racy. The next lookup rereads it and compares a SHA-256 of the bytes before trusting the entry, following Git's racy-index rule for coarse timestamps (HFS+ 1 s, FAT 2 s).
+
+Checks run only when a caller asks for a configuration. No goroutine watches the file system. bqui and its in-process `bqpls` share one `Resolver` through `lsp.ServerOptions.Resolver`, so both always see the same configuration and parse each file once.
+
+## 6. Settings that are not in the file
+
+Execution context and implementation knobs stay out of `bqlang.toml`:
+
+| Former `[lsp]` key | Now |
+| :--- | :--- |
+| `default_project`, `default_dataset` | bqui: the billing project picker and query context. CLIs: `-project`, `-dataset`, then gcloud's configured project. |
+| `schema_dirs` | Removed. Table metadata comes only from the catalog cache, which `bqpls` fills from BigQuery. |
+| `bigquery_api_enabled`, `gcloud_path` | Editor client settings and CLI flags. |
+| `cache_dir`, `cache_ttl_seconds`, `project_cache_ttl_seconds` | Editor client settings. bqui exposes "refresh table schemas after". |
+| `cost_estimation_enabled`, `cost_codelens_enabled`, `cost_status_bar_enabled`, `cost_hover_enabled`, `cost_dry_run_debounce_ms`, `diagnostics_enabled` | Editor client settings. |
+| `require_partition_filter_severity`, `missing_partition_filter_severity`, `clustering_filter_severity` | `[lint.severity]` codes `BQP001`, `BQP002`, `BQP003`. |
+| `cost_warning_threshold_bytes`, `cost_warning_threshold_usd`, `cost_diagnostic_severity`, `cost_price_per_tib_usd` | `[cost] warn_above`, `severity`, `price_per_tib`. |
+
+The `bqlint` cache keys `cache`, `cache_dir` and `cache_max_mb` are machine settings as well. They are accepted in the user file during the bqlint M0 transition and become CLI flags afterwards.
+
+## 7. Legacy `.bqfmt.toml`
+
+Package `bqconfig` keeps reading `.bqfmt.toml` in its old layout (top-level options, `[options]`, `[print_options]`, or `default_style` with `[[styles]]`, plus `[lsp]` and `[lint]`) and converts it to the schema above. Every file under `formatter/testdata` must yield identical `PrintOptions` through the conversion. A legacy file produces one deprecation warning naming `bqfmt config migrate`, which rewrites it as `bqlang.toml`. Legacy `[lsp]` keys keep their old effect, except `schema_dirs`, which is ignored with a warning. A `bqlang.toml` that contains `[lsp]` is an error pointing to section 6.
+
+The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced by section 4: the nearest file decides, and inheritance needs `extends`.
+
+## 8. Consumers
+
+- **`bqfmt`** reads `[format]`.
+- **`bqlint`** reads `[lint]` and `[format]` for fixes.
+- **`bqpls`** reads `[format]`, `[lint]` and `[cost]` per document, and its catalog store key covers only what changes catalog contents (online or offline, credentials).
+- **bqui** reads everything: `[format]` for ⇧⌘F and view SQL, `[labels]`, `[billing_labels]` and `max_bytes_billed` for runs, and `[ui]` for the editor, the grid and the theme. ⌘, opens the user file in bqui's editor.
+
+## Appendix A: verification
+
+Tests build directory trees under `t.TempDir()` with an injected home directory and user file.
+
+| Area | Cases |
+| :--- | :--- |
+| Discovery | nearest file wins; walk stops below home; mount boundary; foreign owner skipped; both names error; explicit `-config` |
+| `extends` | key merge; array replace; glob rebasing; cycle; depth 9; missing target |
+| `unset` | inherited key; label; billing label; unknown path; limit stays |
+| Labels | the four-step order; placeholder sanitizing; invalid key; 65 labels |
+| Cache | in-place edit; save by rename; `cp -p` of an older copy; new file in a visited directory; deletion; racy rewrite within 2 s |
+| Legacy | every `formatter/testdata/*.toml` yields identical `PrintOptions`; `[lsp]` severities map to `BQP001`–`BQP003` |
+
+**Pending measurement.** A cold resolve (walk and parse), a warm resolve (checks only) and a SQLite open plus lookup, at depths 5 and 20, decide whether a persistent cache is worth building. Run on an idle host:
+
+```bash
+taskset -c <idle P-core> go test ./bqconfig -run '^$' -bench 'Resolve' -benchmem -count 10 | benchstat -
+```
