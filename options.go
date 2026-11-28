@@ -18,21 +18,41 @@ func Init() error {
 
 // DefaultParserOptions returns ParserOptions configured with BigQuery and
 // modern GoogleSQL language features.
+//
+// The options carry no arena or IdStringPool, so each parse allocates its
+// tree in arenas owned by its ParserOutput, and they are freed with it. See
+// NewArenaFreeParserOptions.
 func DefaultParserOptions() *googlesql.ParserOptions {
 	if err := Init(); err != nil {
 		panic(err)
 	}
 
-	po, err := googlesql.NewParserOptions()
+	po, err := NewArenaFreeParserOptions(DefaultLanguageOptions())
 	if err != nil {
 		panic(fmt.Errorf("DefaultParserOptions: %w", err))
 	}
 
-	if err := po.SetLanguageOptions(DefaultLanguageOptions()); err != nil {
-		panic(fmt.Errorf("DefaultParserOptions: set language options: %w", err))
+	return po
+}
+
+// NewArenaFreeParserOptions returns ParserOptions with a copy of lang and
+// no arena or IdStringPool.
+//
+// googlesql.NewParserOptions creates both eagerly. Every parse made with
+// such options then allocates its tree in the shared arena, which is freed
+// only with the options, so options reused across parses grow the WASM
+// linear memory by the size of every tree ever parsed (about 64 KiB per
+// 150-level nested query) until go-googlesql's 2 GiB limit is reached.
+// Without them, GoogleSQL creates arenas per parse, owned by the
+// ParserOutput. AST handles keep their ParserOutput alive, so the tree
+// stays valid while any node of it is reachable.
+func NewArenaFreeParserOptions(lang *googlesql.LanguageOptions) (*googlesql.ParserOptions, error) {
+	po, err := googlesql.NewParserOptions2(nil, nil, lang)
+	if err != nil {
+		return nil, fmt.Errorf("new parser options: %w", err)
 	}
 
-	return po
+	return po, nil
 }
 
 // DefaultLanguageOptions returns LanguageOptions enabled for BigQuery SQL,

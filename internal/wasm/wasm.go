@@ -104,8 +104,8 @@ func MaybeNudgeGC() {
 
 // NewParserOptions constructs a *googlesql.ParserOptions configured with
 // catalog.DefaultLSPLanguageOptions (or the optional single override in langOpts).
-// ParserOptions.SetLanguageOptions consumes the passed LanguageOptions handle,
-// so callers must not reuse the same pointer across option constructors.
+// The options keep a copy of the LanguageOptions and carry no arena, so a
+// long-lived ParserOptions does not retain the trees it parsed.
 // Acquires the WASM lock internally; must not be called from inside WithLock.
 func NewParserOptions(langOpts ...*googlesql.LanguageOptions) (*googlesql.ParserOptions, error) {
 	if len(langOpts) > 1 {
@@ -127,13 +127,11 @@ func NewParserOptions(langOpts ...*googlesql.LanguageOptions) (*googlesql.Parser
 			lang = catalog.DefaultLSPLanguageOptions()
 		}
 
-		po, err := googlesql.NewParserOptions()
+		// Arena-free, so parses do not accumulate in a shared arena that
+		// lives as long as these options; see bqlang.NewArenaFreeParserOptions.
+		po, err := bqlang.NewArenaFreeParserOptions(lang)
 		if err != nil {
 			return nil, fmt.Errorf("wasm.NewParserOptions: %w", err)
-		}
-
-		if setErr := po.SetLanguageOptions(lang); setErr != nil {
-			return nil, fmt.Errorf("wasm.NewParserOptions set language options: %w", setErr)
 		}
 
 		return po, nil

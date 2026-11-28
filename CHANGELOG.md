@@ -31,6 +31,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- Stopped the parser's WASM memory from growing with every parse: the shared `ParserOptions` held an arena that kept every parsed tree until the process exited, so a long `bqpls` session grew without bound and crashed at go-googlesql's 2 GiB limit. Over 4,000 lint checks of a 150-level nested query, linear memory now levels off at 40 MiB instead of reaching 298 MiB.
 - Returned the cancellation error from a lint check cancelled mid-file instead of the findings gathered so far, which `bqlint` cached as the file's complete result after a Ctrl-C.
 - Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.
 - Kept `lint_cache.db` within `cache_max_mb`: incremental auto-vacuum now takes effect, size excludes free pages, and eviction stops at 85% of the cap instead of emptying the cache on every flush.
