@@ -487,7 +487,7 @@ func checkBQI009Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	app := ApplicabilitySafe
-	if !bqi009ExtendEquivalent(a, nodeIdx) {
+	if !bqi009ExtendEquivalent(a, nodeIdx) || bqi009ResolvedValueTableScan(ctx.FlatResolved) {
 		app = ApplicabilityUnsafe
 	}
 
@@ -539,6 +539,23 @@ func bqi009ExtendEquivalent(a *sqlir.FlatAST, stageID uint32) bool {
 	}
 
 	return true
+}
+
+// bqi009ResolvedValueTableScan reports whether the resolved statement scans a
+// catalog value table, whose SELECT * expands the row's fields where EXTEND
+// keeps the value table.
+func bqi009ResolvedValueTableScan(fr *sqlir.FlatResolved) bool {
+	if fr == nil {
+		return false
+	}
+
+	for _, sc := range fr.TableScans {
+		if sc.IsValueTable {
+			return true
+		}
+	}
+
+	return false
 }
 
 // bqi009PlainInput validates one pipe input element preceding the stage and
@@ -653,8 +670,17 @@ func bqi009ReferencesAny(a *sqlir.FlatAST, id uint32, names map[string]struct{})
 }
 
 // valueTableCTENames returns lowercase names of CTEs whose body may produce a
-// value table (SELECT AS STRUCT / SELECT AS VALUE, or UNNEST sources).
+// value table: SELECT AS STRUCT / SELECT AS VALUE, UNNEST sources, or a
+// reference (FROM, TABLE, pipe passthrough, nested CTE) to another such CTE.
+// Value-table status propagates through CTE indirection, so the set is
+// computed to a fixpoint; the over-approximation only costs Safe fixes.
 func valueTableCTENames(a *sqlir.FlatAST) map[string]struct{} {
+	type cteBody struct {
+		name  string
+		query uint32
+	}
+
+	var bodies []cteBody
 	out := make(map[string]struct{})
 	for i := range a.Nodes {
 		id := uint32(i)
@@ -662,25 +688,75 @@ func valueTableCTENames(a *sqlir.FlatAST) map[string]struct{} {
 			continue
 		}
 
-		var name string
-		isValue := false
+		body := cteBody{query: sqlir.InvalidNode}
 		for c := a.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 			switch a.Kind(c) {
 			case googlesql.ASTNodeKindAstIdentifier:
-				name = strings.ToLower(identValue(a, c))
+				body.name = strings.ToLower(identValue(a, c))
 			case googlesql.ASTNodeKindAstQuery:
-				isValue = subtreeHasAnyKind(a, c,
-					googlesql.ASTNodeKindAstSelectAs, googlesql.ASTNodeKindAstUnnestExpression)
+				body.query = c
 			default:
 			}
 		}
 
-		if isValue && name != "" {
-			out[name] = struct{}{}
+		if body.name == "" || body.query == sqlir.InvalidNode {
+			continue
+		}
+
+		if subtreeHasAnyKind(a, body.query,
+			googlesql.ASTNodeKindAstSelectAs, googlesql.ASTNodeKindAstUnnestExpression) {
+			out[body.name] = struct{}{}
+
+			continue
+		}
+
+		bodies = append(bodies, body)
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for _, b := range bodies {
+			if _, done := out[b.name]; done || !bqi009ReferencesTableName(a, b.query, out) {
+				continue
+			}
+
+			out[b.name] = struct{}{}
+			changed = true
 		}
 	}
 
 	return out
+}
+
+// bqi009ReferencesTableName reports whether a single-part table name under
+// root (a FROM item or a TABLE clause) is one of names.
+func bqi009ReferencesTableName(a *sqlir.FlatAST, root uint32, names map[string]struct{}) bool {
+	if len(names) == 0 {
+		return false
+	}
+
+	end := a.Nodes[root].SubtreeEnd
+	for i := root; i < end; i++ {
+		var pathID uint32
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstTablePathExpression, googlesql.ASTNodeKindAstTableClause:
+			pathID = a.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression)
+		default:
+			continue
+		}
+
+		if pathID == sqlir.InvalidNode {
+			continue
+		}
+
+		if parts := a.PathParts(pathID); len(parts) == 1 {
+			if _, hit := names[strings.ToLower(parts[0])]; hit {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // subtreeHasAnyKind reports whether root's subtree contains a node of kinds.
