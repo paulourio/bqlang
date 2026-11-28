@@ -148,16 +148,19 @@ type OverlayColumn struct {
 }
 
 type overlayTableEntry struct {
-	ref  TableRef
-	meta *TableMeta
+	ref     TableRef
+	meta    *TableMeta
+	version uint64
 }
 
 // ScriptOverlay holds script-scoped DECLARE variables and CREATE [TEMP] TABLE
 // definitions accumulated across prior statements in a BigQuery script.
 type ScriptOverlay struct {
-	tf        *googlesql.TypeFactory
-	variables map[string]*googlesql.SimpleConstant
-	tables    map[string]overlayTableEntry
+	mu          sync.RWMutex
+	tf          *googlesql.TypeFactory
+	variables   map[string]*googlesql.SimpleConstant
+	tables      map[string]overlayTableEntry
+	nextVersion uint64
 }
 
 // NewScriptOverlay creates an empty ScriptOverlay bound to tf (or a new TypeFactory).
@@ -193,9 +196,26 @@ func (o *ScriptOverlay) AddVariable(name string, typeNode googlesql.Googlesql_Ty
 		return fmt.Errorf("ScriptOverlay.AddVariable constant %q: %w", name, err)
 	}
 
+	o.mu.Lock()
 	o.variables[strings.ToLower(name)] = constant
+	o.mu.Unlock()
 
 	return nil
+}
+
+// NewOverlayTableMeta constructs a TableMeta from resolved overlay columns.
+func NewOverlayTableMeta(ref TableRef, cols []OverlayColumn, isTemp bool) *TableMeta {
+	meta := &TableMeta{
+		Ref:    ref,
+		Type:   TableTypeTable,
+		IsTemp: isTemp,
+	}
+
+	for _, col := range cols {
+		meta.Schema = append(meta.Schema, googlesqlTypeToColumnMeta(col.Name, col.Type))
+	}
+
+	return meta
 }
 
 // AddTempTable registers a script-scoped CREATE [TEMP] TABLE using resolved OverlayColumns.
@@ -204,19 +224,16 @@ func (o *ScriptOverlay) AddTempTable(ref TableRef, cols []OverlayColumn) error {
 		return errors.New("ScriptOverlay.AddTempTable: empty table name")
 	}
 
-	meta := &TableMeta{
-		Ref:  ref,
-		Type: TableTypeTable,
-	}
+	meta := NewOverlayTableMeta(ref, cols, true)
 
-	for _, col := range cols {
-		meta.Schema = append(meta.Schema, googlesqlTypeToColumnMeta(col.Name, col.Type))
-	}
-
+	o.mu.Lock()
+	o.nextVersion++
 	o.tables[strings.ToLower(ref.FullName())] = overlayTableEntry{
-		ref:  ref,
-		meta: meta,
+		ref:     ref,
+		meta:    meta,
+		version: o.nextVersion,
 	}
+	o.mu.Unlock()
 
 	return nil
 }
@@ -307,25 +324,43 @@ func (o *ScriptOverlay) AddTableMeta(meta *TableMeta) error {
 	cp := meta.Clone()
 	cp.Normalize(TableRef{})
 
+	o.mu.Lock()
+	o.nextVersion++
 	o.tables[strings.ToLower(cp.Ref.FullName())] = overlayTableEntry{
-		ref:  cp.Ref,
-		meta: cp,
+		ref:     cp.Ref,
+		meta:    cp,
+		version: o.nextVersion,
 	}
+	o.mu.Unlock()
 
 	return nil
 }
 
 func (o *ScriptOverlay) buildConstantsCatalog() (*googlesql.SimpleCatalog, error) {
-	if o == nil || len(o.variables) == 0 {
+	if o == nil {
 		return nil, nil //nolint:nilnil // nil SimpleCatalog indicates no overlay constants to include
 	}
 
-	cat, err := googlesql.NewSimpleCatalog("script_overlay", o.tf)
+	o.mu.RLock()
+	if len(o.variables) == 0 {
+		o.mu.RUnlock()
+
+		return nil, nil //nolint:nilnil // nil SimpleCatalog indicates no overlay constants to include
+	}
+
+	vars := make([]*googlesql.SimpleConstant, 0, len(o.variables))
+	for _, c := range o.variables {
+		vars = append(vars, c)
+	}
+	tf := o.tf
+	o.mu.RUnlock()
+
+	cat, err := googlesql.NewSimpleCatalog("script_overlay", tf)
 	if err != nil {
 		return nil, fmt.Errorf("buildConstantsCatalog: %w", err)
 	}
 
-	for _, c := range o.variables {
+	for _, c := range vars {
 		if err := cat.AddConstant(c); err != nil {
 			return nil, fmt.Errorf("buildConstantsCatalog add constant: %w", err)
 		}
@@ -335,17 +370,25 @@ func (o *ScriptOverlay) buildConstantsCatalog() (*googlesql.SimpleCatalog, error
 }
 
 func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (overlayTableEntry, bool) {
-	if o == nil || len(o.tables) == 0 || len(parts) == 0 {
+	if o == nil || len(parts) == 0 {
 		return overlayTableEntry{}, false
 	}
 
 	rawKey := strings.ToLower(strings.Join(parts, "."))
+	normKey := strings.ToLower(normalizeTableParts(parts, defaultProj, defaultDS).FullName())
+
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	if len(o.tables) == 0 {
+		return overlayTableEntry{}, false
+	}
+
 	if entry, ok := o.tables[rawKey]; ok {
 		return entry, true
 	}
 
-	ref := normalizeTableParts(parts, defaultProj, defaultDS)
-	if entry, ok := o.tables[strings.ToLower(ref.FullName())]; ok {
+	if entry, ok := o.tables[normKey]; ok {
 		return entry, true
 	}
 
@@ -398,6 +441,12 @@ type Catalog struct {
 	keepCats []googlesql.CatalogNode
 }
 
+type cachedOverlayTable struct {
+	tbl     *googlesql.SimpleTable
+	meta    *TableMeta
+	version uint64
+}
+
 // catalogState holds callback-accessible state separately from Catalog.multi and
 // Catalog.keepCats so go-googlesql's global callback table (which pins
 // catalogCallbackAdapter until cbCat's finalizer runs UnregisterCallback) never
@@ -414,6 +463,7 @@ type catalogState struct {
 	tablesByLower    map[string]*TableMeta
 	tablesByID       map[int64]*TableMeta
 	builtTables      map[string]*googlesql.SimpleTable
+	builtOverlay     map[string]cachedOverlayTable
 	keepTables       []*googlesql.SimpleTable
 	keepCols         []*googlesql.SimpleColumn
 	keepFuncs        []*googlesql.Function
@@ -454,6 +504,7 @@ func NewCatalogForAnalysis(store *Store, lang *googlesql.LanguageOptions, overla
 		tablesByLower:    make(map[string]*TableMeta),
 		tablesByID:       make(map[int64]*TableMeta),
 		builtTables:      make(map[string]*googlesql.SimpleTable),
+		builtOverlay:     make(map[string]cachedOverlayTable),
 		unresolved:       make(map[string]TableRef),
 		pending:          make(map[string]TableRef),
 		bqFuncs:          sharedBQFuncSet(),
@@ -766,17 +817,74 @@ func (c *catalogState) recordMiss(ref TableRef) {
 }
 
 func (c *catalogState) materializeOverlayTable(entry overlayTableEntry) (googlesql.TableNode, error) {
-	key := "overlay:" + strings.ToLower(entry.ref.FullName())
+	key := strings.ToLower(entry.ref.FullName())
 
 	c.mu.Lock()
-	if tbl, ok := c.builtTables[key]; ok {
+	if cached, ok := c.builtOverlay[key]; ok && cached.meta == entry.meta && cached.version == entry.version {
 		c.mu.Unlock()
 
-		return tbl, nil
+		return cached.tbl, nil
 	}
 	c.mu.Unlock()
 
-	return c.buildAndCacheSimpleTable(entry.meta, key, false)
+	tbl, cols, id, fullName, err := c.buildSimpleTable(entry.meta, false)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if cached, ok := c.builtOverlay[key]; ok && cached.meta == entry.meta && cached.version == entry.version {
+		return cached.tbl, nil
+	}
+
+	if cached, ok := c.builtOverlay[key]; !ok || entry.version >= cached.version {
+		c.builtOverlay[key] = cachedOverlayTable{
+			tbl:     tbl,
+			meta:    entry.meta,
+			version: entry.version,
+		}
+	}
+
+	c.keepTables = append(c.keepTables, tbl)
+	c.keepCols = append(c.keepCols, cols...)
+
+	if entry.meta != nil {
+		c.tablesByID[id] = entry.meta
+		c.tablesByFullName[fullName] = entry.meta
+		c.tablesByLower[strings.ToLower(fullName)] = entry.meta
+	}
+
+	return tbl, nil
+}
+
+func (c *catalogState) buildSimpleTable(
+	meta *TableMeta,
+	isWildcard bool,
+) (tbl *googlesql.SimpleTable, cols []*googlesql.SimpleColumn, id int64, fullName string, err error) {
+	id = c.nextID.Add(1)
+	fullName = meta.Ref.FullName()
+	shortName := meta.Ref.Table
+	if shortName == "" {
+		shortName = fullName
+	}
+
+	tbl, err = googlesql.NewSimpleTable(shortName, id)
+	if err != nil {
+		return nil, nil, 0, "", fmt.Errorf("NewSimpleTable %q: %w", fullName, err)
+	}
+
+	if nameErr := tbl.SetFullName(fullName); nameErr != nil {
+		return nil, nil, 0, "", fmt.Errorf("SetFullName %q: %w", fullName, nameErr)
+	}
+
+	cols, err = c.populateTableColumns(tbl, fullName, meta, isWildcard)
+	if err != nil {
+		return nil, nil, 0, "", err
+	}
+
+	return tbl, cols, id, fullName, nil
 }
 
 func (c *catalogState) buildAndCacheSimpleTable(
@@ -784,23 +892,7 @@ func (c *catalogState) buildAndCacheSimpleTable(
 	cacheKey string,
 	isWildcard bool,
 ) (*googlesql.SimpleTable, error) {
-	id := c.nextID.Add(1)
-	fullName := meta.Ref.FullName()
-	shortName := meta.Ref.Table
-	if shortName == "" {
-		shortName = fullName
-	}
-
-	tbl, err := googlesql.NewSimpleTable(shortName, id)
-	if err != nil {
-		return nil, fmt.Errorf("NewSimpleTable %q: %w", fullName, err)
-	}
-
-	if nameErr := tbl.SetFullName(fullName); nameErr != nil {
-		return nil, fmt.Errorf("SetFullName %q: %w", fullName, nameErr)
-	}
-
-	cols, err := c.populateTableColumns(tbl, fullName, meta, isWildcard)
+	tbl, cols, id, fullName, err := c.buildSimpleTable(meta, isWildcard)
 	if err != nil {
 		return nil, err
 	}
@@ -961,7 +1053,9 @@ func (c *catalogState) registerBuiltTable(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.builtTables[cacheKey] = tbl
+	if cacheKey != "" {
+		c.builtTables[cacheKey] = tbl
+	}
 	c.keepTables = append(c.keepTables, tbl)
 	c.keepCols = append(c.keepCols, cols...)
 

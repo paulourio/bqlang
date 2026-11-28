@@ -653,7 +653,7 @@ func TestViewProbeStage3AuthorizedViewBinarySearch7TemporalColumns(t *testing.T)
 	}))
 	t.Cleanup(srv.Close)
 
-	fixedNow := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	fixedNow := time.Now().UTC().Truncate(time.Second)
 	cacheDir := t.TempDir()
 	store := newViewProbeTestStore(
 		t,
@@ -699,7 +699,12 @@ func TestViewProbeStage3AuthorizedViewBinarySearch7TemporalColumns(t *testing.T)
 	require.NoError(t, store.Close())
 
 	// Reload from SQLite: persisted with c5 and PartitionProbed = true, no extra dry-runs.
-	store2 := newViewProbeTestStore(t, srv.URL, cacheDir)
+	store2 := newViewProbeTestStore(
+		t,
+		srv.URL,
+		cacheDir,
+		catalog.WithClock(func() time.Time { return fixedNow }),
+	)
 	t.Cleanup(func() { _ = store2.Close() })
 
 	reloaded, ok := store2.GetTable(viewRef)

@@ -2115,3 +2115,171 @@ func TestSQLiteDiskCacheConcurrentMultiStore(t *testing.T) {
 	assert.False(t, incomplete)
 	assert.GreaterOrEqual(t, len(summaries), numStores*(tablesPerStore/2))
 }
+
+func TestScriptOverlayCreateOrReplaceInvalidatesBuiltTable(t *testing.T) {
+	// Not parallel: shares the global go-googlesql WASM runtime with
+	// TestScriptOverlayStructArrayRangeScalarTypesAndRangePartition.
+
+	langOpts := catalog.DefaultLSPLanguageOptions()
+	lspOpts := bqconfig.DefaultLSPOptions()
+	lspOpts.CacheDir = ""
+	lspOpts.DefaultProject = "proj"
+	lspOpts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(lspOpts)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+
+	tf, err := googlesql.NewTypeFactory()
+	require.NoError(t, err)
+	intType, err := tf.GetInt64()
+	require.NoError(t, err)
+	strType, err := tf.GetString()
+	require.NoError(t, err)
+
+	overlay, err := catalog.NewScriptOverlay(tf)
+	require.NoError(t, err)
+
+	cat, err := catalog.NewCatalogForAnalysis(store, langOpts, overlay)
+	require.NoError(t, err)
+
+	parserOpts, err := googlesql.NewParserOptions()
+	require.NoError(t, err)
+	require.NoError(t, parserOpts.SetLanguageOptions(catalog.DefaultLSPLanguageOptions()))
+	analyzerOpts, err := googlesql.NewAnalyzerOptions(langOpts)
+	require.NoError(t, err)
+
+	analyzeAndLookup := func(sql string) (*googlesql.AnalyzerOutput, *catalog.TableMeta, error) {
+		po, pErr := googlesql.ParseStatement(sql, parserOpts)
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		stmt, sErr := po.Statement()
+		if sErr != nil {
+			return nil, nil, sErr
+		}
+		out, aErr := googlesql.AnalyzeStatementFromParserAST(
+			stmt,
+			analyzerOpts,
+			sql,
+			cat.GoogleSQLCatalog(),
+			cat.TypeFactory(),
+		)
+		if aErr != nil {
+			return nil, nil, aErr
+		}
+		res, rErr := out.ResolvedStatement()
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+
+		var found *catalog.TableMeta
+		if wErr := walkResolvedScans(res, func(scan *googlesql.ResolvedTableScan) {
+			tbl, tblErr := scan.Table()
+			require.NoError(t, tblErr)
+			if meta, ok := cat.LookupTable(tbl); ok {
+				found = meta
+			}
+		}); wErr != nil {
+			return nil, nil, wErr
+		}
+
+		return out, found, nil
+	}
+
+	// 1. Non-temp CREATE TABLE -> SELECT -> CREATE OR REPLACE TABLE (AddTableMeta) -> SELECT.
+	mutRef := catalog.TableRef{Project: "proj", Dataset: "ds", Table: "mut_tbl"}
+	require.NoError(t, overlay.AddTableMeta(catalog.NewOverlayTableMeta(
+		mutRef,
+		[]catalog.OverlayColumn{{Name: "a", Type: intType}},
+		false,
+	)))
+
+	out1, meta1, err := analyzeAndLookup("SELECT a FROM ds.mut_tbl")
+	require.NoError(t, err)
+	require.NotNil(t, meta1)
+	assert.False(t, meta1.IsTemp)
+	assert.Len(t, meta1.Schema, 1)
+
+	require.NoError(t, overlay.AddTableMeta(catalog.NewOverlayTableMeta(
+		mutRef,
+		[]catalog.OverlayColumn{
+			{Name: "a", Type: intType},
+			{Name: "b", Type: strType},
+		},
+		false,
+	)))
+
+	out2, meta2, err := analyzeAndLookup("SELECT b FROM ds.mut_tbl")
+	require.NoError(t, err)
+	require.NotNil(t, meta2)
+	assert.False(t, meta2.IsTemp)
+	assert.Len(t, meta2.Schema, 2)
+
+	// 2. Replacing non-temp table with TEMP table (AddTempTable) updates schema & IsTemp,
+	//    while earlier statement's ResolvedTableScan still maps to historical meta1.
+	require.NoError(t, overlay.AddTempTable(
+		mutRef,
+		[]catalog.OverlayColumn{
+			{Name: "a", Type: intType},
+			{Name: "b", Type: strType},
+			{Name: "c", Type: intType},
+		},
+	))
+
+	out3, meta3, err := analyzeAndLookup("SELECT c FROM ds.mut_tbl")
+	require.NoError(t, err)
+	require.NotNil(t, meta3)
+	assert.True(t, meta3.IsTemp)
+	assert.Len(t, meta3.Schema, 3)
+
+	// Verify historical LookupTable handles remain valid for earlier outputs.
+	res1, err := out1.ResolvedStatement()
+	require.NoError(t, err)
+	require.NoError(t, walkResolvedScans(res1, func(scan *googlesql.ResolvedTableScan) {
+		tbl, tblErr := scan.Table()
+		require.NoError(t, tblErr)
+		histMeta, ok := cat.LookupTable(tbl)
+		require.True(t, ok)
+		assert.False(t, histMeta.IsTemp)
+		assert.Len(t, histMeta.Schema, 1)
+	}))
+	res2, err := out2.ResolvedStatement()
+	require.NoError(t, err)
+	require.NoError(t, walkResolvedScans(res2, func(scan *googlesql.ResolvedTableScan) {
+		tbl, tblErr := scan.Table()
+		require.NoError(t, tblErr)
+		histMeta, ok := cat.LookupTable(tbl)
+		require.True(t, ok)
+		assert.False(t, histMeta.IsTemp)
+		assert.Len(t, histMeta.Schema, 2)
+	}))
+	_ = out3
+
+	// 3. Dedicated TEMP table CREATE TEMP TABLE -> SELECT -> CREATE OR REPLACE TEMP TABLE -> SELECT.
+	tmpRef := catalog.TableRef{Project: "proj", Dataset: "ds", Table: "tmp_mut"}
+	require.NoError(t, overlay.AddTempTable(
+		tmpRef,
+		[]catalog.OverlayColumn{{Name: "a", Type: intType}},
+	))
+
+	_, tmpMeta1, err := analyzeAndLookup("SELECT a FROM tmp_mut")
+	require.NoError(t, err)
+	require.NotNil(t, tmpMeta1)
+	assert.True(t, tmpMeta1.IsTemp)
+	assert.Len(t, tmpMeta1.Schema, 1)
+
+	require.NoError(t, overlay.AddTempTable(
+		tmpRef,
+		[]catalog.OverlayColumn{
+			{Name: "a", Type: intType},
+			{Name: "b", Type: strType},
+		},
+	))
+
+	_, tmpMeta2, err := analyzeAndLookup("SELECT b FROM tmp_mut")
+	require.NoError(t, err)
+	require.NotNil(t, tmpMeta2)
+	assert.True(t, tmpMeta2.IsTemp)
+	assert.Len(t, tmpMeta2.Schema, 2)
+}
