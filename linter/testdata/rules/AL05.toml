@@ -95,3 +95,46 @@ input = """
 SELECT 1 AS c
   FROM users AS u;
 """
+
+[[cases]]
+description = "Removing an inner alias whose table name is referenced as a correlated outer range variable is Unsafe"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+input = """
+SELECT user_id,
+       (SELECT COUNT(*) FROM users AS inner_u WHERE users.user_id > 0) AS c
+  FROM users;
+"""
+
+[[cases]]
+description = "Removing an alias inside EXISTS that would capture a correlated reference is Unsafe"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+input = """
+SELECT user_id
+  FROM users
+ WHERE EXISTS (SELECT 1 FROM users AS u2 WHERE users.user_id = 1);
+"""
+
+[[cases]]
+description = "Removing an alias whose implicit name equals a referenced column (row STRUCT shadowing) is Unsafe"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+input = """
+WITH country AS (SELECT country, price FROM items)
+SELECT price, country
+  FROM country AS c;
+"""
+
+[[cases]]
+description = "Removing an alias whose implicit name equals a sibling source's column is Unsafe"
+kind = "idempotence"
+resolve = true
+fix_mode = "unsafe"
+input = """
+SELECT users
+  FROM users AS x, (SELECT 1 AS users);
+"""
