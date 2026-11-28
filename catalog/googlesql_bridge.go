@@ -1226,7 +1226,8 @@ func functionModeAndOptions(upperName string) (googlesql.FunctionEnums_Mode, *go
 	}
 
 	if isBigQueryAnalyticFunc(upperName) {
-		return googlesql.FunctionEnums_ModeAnalytic, &googlesql.FunctionOptions{}
+		// GoogleSQL aborts when an analytic function does not support OVER.
+		return googlesql.FunctionEnums_ModeAnalytic, &googlesql.FunctionOptions{SupportsOverClause: true}
 	}
 
 	return googlesql.FunctionEnums_ModeScalar, &googlesql.FunctionOptions{
@@ -1302,7 +1303,16 @@ func isBigQueryAnalyticFunc(upperName string) bool {
 		"LEAD",
 		"NTH_VALUE",
 		"PERCENTILE_CONT",
-		"PERCENTILE_DISC":
+		"PERCENTILE_DISC",
+		// BigQuery ML preprocessing functions that take an OVER clause.
+		"ML.LABEL_ENCODER",
+		"ML.MAX_ABS_SCALER",
+		"ML.MIN_MAX_SCALER",
+		"ML.MULTI_HOT_ENCODER",
+		"ML.ONE_HOT_ENCODER",
+		"ML.QUANTILE_BUCKETIZE",
+		"ML.ROBUST_SCALER",
+		"ML.STANDARD_SCALER":
 		return true
 	default:
 		return false
@@ -1311,7 +1321,8 @@ func isBigQueryAnalyticFunc(upperName string) bool {
 
 func preservesFirstArgType(upperName string) bool {
 	switch upperName {
-	case "MAX_BY", "MIN_BY", "ANY_VALUE", "MAX", "MIN", "FIRST_VALUE", "LAST_VALUE", "LAG", "LEAD", "NTH_VALUE":
+	case "MAX_BY", "MIN_BY", "ANY_VALUE", "MAX", "MIN", "FIRST_VALUE", "LAST_VALUE", "LAG", "LEAD", "NTH_VALUE",
+		"REGEXP_SUBSTR":
 		return true
 	default:
 		return false
@@ -1364,6 +1375,10 @@ func buildVariadicAny1Signatures(maxArgs int) ([]*googlesql.FunctionSignature, e
 	return sigs, nil
 }
 
+// stubFunctionReturnType returns the result type of a stubbed BigQuery
+// function: an explicit type for the AI functions whose documentation
+// describes the result in prose, the documented type when it names exactly
+// one type (see docReturnType), and STRING otherwise.
 func (c *catalogState) stubFunctionReturnType(upperName string) (googlesql.Googlesql_TypeNode, error) {
 	switch upperName {
 	case "AI.GENERATE_BOOL", "AI.IF", "SEARCH":
@@ -1373,24 +1388,25 @@ func (c *catalogState) stubFunctionReturnType(upperName string) (googlesql.Googl
 	case "AI.GENERATE_DOUBLE", "AI.SCORE", "AI.SIMILARITY":
 		return c.tf.GetDouble()
 	case "AI.GENERATE":
-		strType, err := c.tf.GetString()
-		if err != nil {
-			return nil, err
-		}
-
-		jsonType, err := c.tf.GetJson()
-		if err != nil {
-			return nil, err
-		}
-
-		return c.tf.MakeStructType2([]*googlesql.StructField{
-			{Name: "result", Type_: strType},
-			{Name: "full_response", Type_: jsonType},
-			{Name: "status", Type_: strType},
-		})
-	default:
-		return c.tf.GetString()
+		// https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-generate#output
+		return c.columnTypeToGoogleSQL(ColumnMeta{Type: "STRUCT", Fields: []ColumnMeta{
+			{Name: "result", Type: "STRING"},
+			{Name: "full_response", Type: "JSON"},
+			{Name: "status", Type: "STRING"},
+		}})
+	case "AI.EMBED":
+		// https://cloud.google.com/bigquery/docs/reference/standard-sql/bigqueryml-syntax-ai-embed#output
+		return c.columnTypeToGoogleSQL(ColumnMeta{Type: "STRUCT", Fields: []ColumnMeta{
+			{Name: "result", Type: "FLOAT64", Mode: ModeRepeated},
+			{Name: "status", Type: "STRING"},
+		}})
 	}
+
+	if col, ok := documentedReturnTypes()[upperName]; ok {
+		return c.columnTypeToGoogleSQL(col)
+	}
+
+	return c.tf.GetString()
 }
 
 func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, error) {

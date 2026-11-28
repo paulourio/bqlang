@@ -1009,6 +1009,14 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT * FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, (SELECT 'hi' AS prompt))",
 			"SELECT * FROM ML.PREDICT(MODEL myproj.analytics.my_model, (SELECT prompt FROM myproj.analytics.model_input))",
 			"SELECT JSON_VALUE(ml_generate_text_result, '$.text') FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, TABLE myproj.analytics.model_input)",
+			// Stub result types read from the function documentation.
+			"SELECT name FROM emp WHERE CONTAINS_SUBSTR(name, 'a')",
+			"SELECT ML.STANDARD_SCALER(salary) OVER () * 2, ML.LABEL_ENCODER(name) OVER () + 1 FROM emp",
+			"SELECT ARRAY_LENGTH(TEXT_ANALYZE(name)) FROM emp",
+			"SELECT t.term, t.count + 1 FROM emp, UNNEST(BAG_OF_WORDS(TEXT_ANALYZE(name))) AS t",
+			"SELECT ML.DISTANCE([1.0, 2.0], [3.0, 4.0]) + 1",
+			"SELECT REGEXP_SUBSTR(b'ab', b'a') || b'x', REGEXP_SUBSTR(name, 'a') || 'x' FROM emp",
+			"SELECT ARRAY_LENGTH(AI.EMBED(name).result), AI.EMBED(name).status FROM emp",
 		}
 
 		for _, q := range queries {
@@ -1017,6 +1025,19 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			stmt, stmtErr := out.ResolvedStatement()
 			require.NoError(t, stmtErr)
 			require.NotNil(t, stmt)
+		}
+
+		// Controls: the documented types still reject misuse.
+		for q, want := range map[string]string{
+			"SELECT CONTAINS_SUBSTR(name, 'a') + 1 FROM emp":    "operator +",
+			"SELECT ML.DISTANCE([1.0], [2.0]) || 'x'":           "operator ||",
+			"SELECT REGEXP_SUBSTR(b'ab', b'a') || 'x' FROM emp": "operator ||",
+			"SELECT ML.STANDARD_SCALER(salary) FROM emp":        "OVER",
+			"SELECT totally_unknown_fn(name) + 1 FROM emp":      "function not found",
+		} {
+			_, analyzeErr := analyzeSQL(q)
+			require.Error(t, analyzeErr, "query: %s", q)
+			assert.Contains(t, analyzeErr.Error(), want, "query: %s", q)
 		}
 	})
 

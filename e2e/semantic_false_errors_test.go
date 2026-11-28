@@ -48,6 +48,16 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:  "SELECT * FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id, country FROM users));\n",
 		},
 		{
+			name: "documented_stub_return_types",
+			sql: "SELECT user_id, ML.STANDARD_SCALER(user_id) OVER () * 2\n  FROM users\n" +
+				" WHERE CONTAINS_SUBSTR(country, 'B')\n   AND ARRAY_LENGTH(TEXT_ANALYZE(country)) > 0;\n",
+		},
+		{
+			name:         "control_documented_stub_return_type_misuse",
+			sql:          "SELECT CONTAINS_SUBSTR(country, 'B') + 1 FROM users;\n",
+			wantSemantic: []string{"operator +"},
+		},
+		{
 			name: "temp_function",
 			sql:  "CREATE TEMP FUNCTION sq(x FLOAT64) RETURNS FLOAT64 AS (x * x);\nSELECT sq(1.5) + 1 FROM users;\n",
 		},
