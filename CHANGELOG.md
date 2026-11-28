@@ -18,6 +18,9 @@ All notable changes to `bqlang` are documented in this file.
 - Added LSP code actions: per-diagnostic quick fixes, "Disable CODE for this line", `source.fixAll.bqpls` with `codeAction/resolve`, `ALL`/`DISTINCT` quick fixes for bare set operators, and `workspace/executeCommand` for `bqpls.applyFixAll` and `bqpls.explainRule`. Diagnostics carry `tags`, `codeDescription`, and versioned `data` when the client supports them (`lsp/PROTOCOL.md` §5).
 - Added fix-all commands and fix-on-save to the bundled VS Code (`bqpls.lint.fixOnSave`) and Neovim (`:BqplsFixAll`, `fix_on_save`) clients.
 - Added `bqlint --add-noqa` to baseline existing repositories, `bqlint migrate-sqlfluff` to translate `.sqlfluff` and `pyproject.toml` settings into a `[lint]` block, and `.pre-commit-hooks.yaml` with `bqfmt` and `bqlint` hooks.
+- Added rule sets for lint selectors: `@default`, `@all`, `@ast-only`, `@semantic`, `@fixable` and `@safe-fix`, derived from rule metadata. They work wherever a rule code does (`select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable`, `per_file_ignores`, the client layer and `noqa` comments), so a client can offer lint levels without listing rule codes.
+- Added the `bqpls.refreshTable` and `bqpls.refreshCatalog` commands, which refetch cached table metadata after a schema changes in BigQuery, so hover, completion and diagnostics use the new schema before the cache expires. Neither command waits for the network; `bqpls.refreshTable` fails with an error naming the fetch queue size when the queue is full.
+- Added `catalog.Store.RefreshTable`, `Store.RefreshAll`, `catalog.ParseTableRef`, `catalog.RefreshStats`, and `StoreStats.DiskMissesNotMemoized`.
 
 ### Changed
 
@@ -38,6 +41,14 @@ All notable changes to `bqlang` are documented in this file.
 - Emitted RFC 3986 `artifactLocation.uri` values with `uriBaseId: "%SRCROOT%"` in SARIF reports; `run.originalUriBaseIds` now records the absolute working directory.
 - Keyed GitLab code-quality fingerprints on path, rule code, source-line text, and occurrence index, so unrelated edits above a finding no longer change it. Existing fingerprints change once.
 - Advertised `codeActionProvider: true` instead of `CodeActionOptions` to clients without `codeActionLiteralSupport`.
+- Rejected unknown `@` rule-set names in `[lint]` selectors and in the `bqlint` selector flags, which exit with code 2 and list the known names; a misspelled set used to match no rule. Rule sets are not accepted as `[lint.severity]` keys, and in `noqa` comments `BQL002` reports an unknown name.
+- Stated the resolved column count in `AM04` messages under catalog resolution; the finding stays, since a wildcard's output still changes with the upstream schema.
+- Removed a BigQuery 404 table from the in-memory and disk caches when a fetch returns it.
+- Reduced `bqfmt` allocations for deep nesting: doubling the depth of nested `CASE` expressions, scalar subqueries, array literals or parenthesized `AND`/`OR` now about doubles them (searched `CASE` at depth 150: 281,289 to 103,363). Bytes allocated for nested `CASE` still grow faster than the output.
+- Built each node's `debug_string` in `bqdump` without a parser call per node; output is unchanged.
+- Computed the `bqpls` document outline only for statements that changed since the last request (762,002 to 255 allocations per keystroke on 3,000 statements).
+- Re-analyzed only the statements that could read a table when its metadata arrives or is refreshed, instead of every statement of every open document (3,002 to 3 analyses for one update on 3,000 statements). Statements that miss a table or read a wildcard table still re-run on every update.
+- Split statements with the document's own tokens when a document has no Jinja and no comments, instead of scanning it twice per change.
 
 ### Fixed
 
@@ -57,6 +68,13 @@ All notable changes to `bqlang` are documented in this file.
 - Stopped batched Jinja branch checking from reporting syntax errors in valid branches once its split budget is exhausted.
 - Bounded `schema_dirs` walks, so a directory set to a repository root no longer walks its dependency trees or every file in it. Hidden folders and dependency or build trees (`node_modules`, `vendor`, `target`, `dist`, `build`, `__pycache__`, `site-packages`, `bower_components`) are skipped, and schema files inside them no longer load. A walk stops after 100,000 entries or 8 folder levels and logs a warning. Schema files over 8 MiB are skipped with a warning.
 - Refused configuration files over 1 MiB with an error instead of reading them whole.
+- Stopped `bqpls` statement caches from pinning a full copy of the document for each edited statement, so memory stays flat over long editing sessions.
+- Stopped rebuilding the script analysis catalog after every cached `DECLARE` on each keystroke; a script with 1,000 `DECLARE`s built 1,001 catalogs per edit and now builds 1, and its live heap stays near 55 MB instead of reaching 490 MB.
+- Gave `bqpls` completion items a `textEdit` covering the typed word, so accepting `SELECT` after `SEL` no longer gives `SELSELECT`, including for multi-word keywords such as `ORDER BY`.
+- Flagged `BQN004` class-word mismatches in renames such as `CREATE TABLE t AS SELECT order_ts AS created_dt`.
+- Scanned backspace (0x08) as whitespace in SQL, as GoogleSQL does, so the fast flat-AST decoder keeps the parentheses flag of a query next to one.
+- Kept the first table metadata writes of a `bqpls` or `bqlint` process that opens a new `cache.db` while another converts it to WAL; opening now retries SQLite's busy error within the existing 5 s deadline.
+- Stopped clearing the disk-cache miss memo in the middle of a pass past 4,096 distinct missing tables. Past the limit, new misses are not remembered until older ones expire after 5 s, with one warning naming the limit.
 
 ## [1.2.0] - 2026-11-26
 
