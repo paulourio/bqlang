@@ -623,6 +623,12 @@ func checkRF07(ctx *StmtContext) {
 
 // rf07SelectAliases maps lower-cased explicit SELECT aliases that rename a
 // computed expression (not a same-named column pass-through) to their column.
+//
+// Transform-in-place aliases (UPPER(country) AS country) are included: an
+// unqualified country inside a sibling OVER (...) binds to the raw input
+// column, not to the transformed value the reader sees in the SELECT list,
+// which changes the partitioning for non-injective transforms. Qualifying
+// the reference (u.country) states the intent and silences the finding.
 func rf07SelectAliases(a *sqlir.FlatAST, selID uint32, sources []fromSourceInfo) map[string]uint32 {
 	out := make(map[string]uint32)
 	for _, sa := range a.Scope().SelectAliases(selID) {
@@ -634,34 +640,10 @@ func rf07SelectAliases(a *sqlir.FlatAST, selID uint32, sources []fromSourceInfo)
 			continue
 		}
 
-		if rf07ExprReferencesName(a, sa.ExprNode, sa.LowerAlias) {
-			// Transform-in-place idiom (UPPER(country) AS country): the window
-			// intentionally partitions by the input column of the same name.
-			continue
-		}
-
 		out[sa.LowerAlias] = sa.ColumnNode
 	}
 
 	return out
-}
-
-func rf07ExprReferencesName(a *sqlir.FlatAST, exprID uint32, lowerName string) bool {
-	end := a.Nodes[exprID].SubtreeEnd
-	for i := exprID; i < end; i++ {
-		if a.Kind(i) != googlesql.ASTNodeKindAstPathExpression {
-			continue
-		}
-
-		parts := a.PathParts(i)
-		for _, p := range parts {
-			if strings.EqualFold(p, lowerName) {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 func rf07IsPassThrough(parts []string, alias string, sources []fromSourceInfo) bool {
@@ -701,7 +683,7 @@ func checkRF07Select(ctx *StmtContext, selID uint32) {
 		ctx.Report(Finding{
 			Code:    "RF07",
 			Span:    nodeSpan(a, ref.Node),
-			Message: fmt.Sprintf("window clause references SELECT alias %q, which is not visible there; it binds to an input column or fails", ref.Parts[0]),
+			Message: fmt.Sprintf("window clause references SELECT alias %q, which is not visible there; it binds to an input column or fails (qualify the column to reference the input)", ref.Parts[0]),
 		})
 	}
 }

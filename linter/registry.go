@@ -423,7 +423,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("RF04", "keyword-as-identifier", "Keyword as identifier", "Flags unquoted non-reserved SQL keywords used as identifiers.", CategoryReferences, false, warn, ResolutionNone, ApplicabilityNone, nil),
 		metaEntry("RF05", "special-chars-in-identifier", "Special characters in identifier", "Flags special characters in backticked identifiers outside allowed contexts.", CategoryReferences, true, warn, ResolutionNone, ApplicabilityNone, nil),
 		metaEntry("RF06", "unnecessary-backticks", "Unnecessary backticks", "Flags redundant backtick quoting on simple identifiers.", CategoryReferences, false, warn, ResolutionNone, ApplicabilitySafe, nil),
-		metaEntry("RF07", "window-references-own-alias", "Window references own alias", "Flags window clauses referencing an alias defined in the same SELECT list.", CategoryReferences, true, warn, ResolutionUpgradable, ApplicabilityNone, nil),
+		metaEntry("RF07", "window-references-own-alias", "Window references own alias", "Flags window clauses referencing an alias defined in the same SELECT list.", CategoryReferences, true, errSev, ResolutionUpgradable, ApplicabilityNone, nil),
 
 		metaEntry("ST01", "redundant-else-null", "Redundant ELSE NULL", "Removes redundant ELSE NULL branches in CASE expressions.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil, TagUnnecessary),
 		metaEntry("ST02", "unnecessary-case", "Unnecessary CASE", "Simplifies trivial boolean or null-check CASE expressions.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil),

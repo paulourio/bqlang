@@ -4,7 +4,7 @@ rule = "RF07"
 description = "OVER (PARTITION BY alias) referencing a sibling computed alias triggers RF07"
 kind = "positive"
 expect_count = 1
-expect_severity = "warning"
+expect_severity = "error"
 input = """
 SELECT LOWER(country) AS country_key,
        COUNT(*) OVER (PARTITION BY country_key) AS n
@@ -34,7 +34,22 @@ WINDOW w AS (PARTITION BY country_key ORDER BY user_id);
 """
 
 [[cases]]
-description = "Pass-through and transform-in-place aliases, qualified refs, own alias, QUALIFY, and subquery scopes are exempt"
+description = "Transform-in-place alias shadowing its input column inside OVER triggers RF07"
+kind = "positive"
+resolve = true
+expect_count = 2
+input = """
+SELECT UPPER(country) AS country,
+       COUNT(*) OVER (PARTITION BY country) AS n
+  FROM users;
+
+SELECT CONCAT(country, '_x') AS country,
+       COUNT(*) OVER (PARTITION BY country) AS cnt
+  FROM users;
+"""
+
+[[cases]]
+description = "Pass-through aliases, qualified refs (including qualified transform-in-place), own alias, QUALIFY, and subquery scopes are exempt"
 kind = "negative"
 resolve = true
 input = """
@@ -43,9 +58,9 @@ SELECT u.country AS country,
        COUNT(*) OVER (PARTITION BY country, u.country) AS n
   FROM users AS u;
 
-SELECT UPPER(country) AS country,
-       COUNT(*) OVER (PARTITION BY country) AS n
-  FROM users;
+SELECT UPPER(u.country) AS country,
+       COUNT(*) OVER (PARTITION BY u.country) AS n
+  FROM users AS u;
 
 SELECT SUM(user_id) OVER (PARTITION BY country) AS country
   FROM users;
