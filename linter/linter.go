@@ -150,12 +150,6 @@ type InnerAnalyzeErr struct {
 	PendingRefs        []catalog.TableRef
 }
 
-// BranchSyntaxError captures a parse error discovered inside a secondary Jinja2 branch.
-type BranchSyntaxError struct {
-	OrigOffset int
-	Message    string
-}
-
 // PreparedStatement holds pre-parsed and optionally pre-analyzed IR for one
 // top-level statement in PreparedInput.
 type PreparedStatement struct {
@@ -181,14 +175,18 @@ type PreparedStatement struct {
 // PreparedInput carries pre-extracted syntax and flat IR arenas for
 // lock-free linting via CheckPrepared and FixPrepared.
 type PreparedInput struct {
-	Filename          string
-	Source            string
-	LineIndex         *syntax.LineIndex
-	Tokens            []syntax.Token
-	TriggerMask       syntax.TokenTriggerMask
-	Projected         syntax.ProjectedSQL
-	Statements        []PreparedStatement
-	BranchErrors      []BranchSyntaxError
+	Filename     string
+	Source       string
+	LineIndex    *syntax.LineIndex
+	Tokens       []syntax.Token
+	TriggerMask  syntax.TokenTriggerMask
+	Projected    syntax.ProjectedSQL
+	Statements   []PreparedStatement
+	BranchErrors []BranchSyntaxError
+	// Branches holds the secondary {% elif %} / {% else %} branches of
+	// Projected, parsed for report-only linting. When nil while
+	// Projected.Branches is not empty, CheckPrepared parses them itself.
+	Branches          []PreparedBranch
 	Config            *bqconfig.LoadedConfig
 	Overrides         *bqconfig.LintOverrides
 	ClientLint        *bqconfig.LintOptions
@@ -538,56 +536,6 @@ func parseSingleStatementLocked(
 	}
 
 	return out, stmt, nil
-}
-
-func parseBranchesLocked(
-	src string,
-	tokens []syntax.Token,
-	branches []syntax.BranchSpan,
-	parserOpts *googlesql.ParserOptions,
-) []BranchSyntaxError {
-	if len(branches) == 0 {
-		return nil
-	}
-
-	resolved := syntax.ResolveBranches(src, tokens, branches, func(stmtSQL string) (error, bool) {
-		_, _, err := parseSingleStatementLocked(stmtSQL, parserOpts)
-
-		return err, err == nil
-	})
-
-	var out []BranchSyntaxError
-	for _, res := range resolved {
-		if brErr, ok := branchSyntaxError(res); ok {
-			out = append(out, brErr)
-		}
-	}
-
-	return out
-}
-
-// branchSyntaxError returns the first parse error located inside the branch
-// body among the statements the branch was checked in.
-func branchSyntaxError(res syntax.BranchResolution[error]) (BranchSyntaxError, bool) {
-	br := res.Branch
-	for _, st := range res.Statements {
-		if st.Result == nil {
-			continue
-		}
-
-		line, col, msg := parseGoogleSQLError(st.Result)
-		if line <= 0 || strings.Contains(msg, "__bqpls_expr_") {
-			continue
-		}
-
-		localOff := syntax.NewLineIndex(st.SQL).ByteOffsetFromGoogleSQL(line, col)
-		if origOff, ok := res.Projection.OffsetMap.ShadowByteToOrig(st.Span.Start + localOff); ok &&
-			origOff >= br.BodyStart && origOff < br.BodyEnd {
-			return BranchSyntaxError{OrigOffset: origOff, Message: msg}, true
-		}
-	}
-
-	return BranchSyntaxError{}, false
 }
 
 type resolveScriptState struct {
@@ -1108,6 +1056,7 @@ func (l *Linter) runLintRules(
 		scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
 	}
 
+	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
 	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
 	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
 
@@ -1456,7 +1405,7 @@ func (l *Linter) findingToDiagnostic(
 		sev = bqconfig.SeverityWarning
 	}
 
-	os, oe, _ := mapFindingSpan(input, st, f.Span, f.IsOrigSpan)
+	os, oe := mapFindingSpan(input, st, f.Span, f.IsOrigSpan)
 	r := li.RangeAt(os, oe)
 
 	if noqa.MatchAndMark(m.Code, r.Start.Line) {
@@ -1494,13 +1443,13 @@ func mapFindingSpan(
 	st *PreparedStatement,
 	span syntax.ByteSpan,
 	isOrig bool,
-) (origStart, origEnd int, contiguous bool) {
+) (origStart, origEnd int) {
 	srcLen := len(input.Source)
 	if isOrig || st == nil {
 		os := clampOffset(span.Start, srcLen)
 		oe := clampOffset(max(span.End, os), srcLen)
 
-		return os, oe, true
+		return os, oe
 	}
 
 	sStart := st.ShadowSpan.Start + span.Start
@@ -1508,22 +1457,22 @@ func mapFindingSpan(
 	if input.Projected.OffsetMap != nil {
 		os, oe, ok := input.Projected.OffsetMap.ShadowRangeToOrig(sStart, sEnd)
 		if ok {
-			return os, oe, true
+			return os, oe
 		}
 
 		// Even across non-contiguous Jinja placeholders, use mapped bounds when ordered,
 		// falling back to OrigSpan when mapping degenerates.
 		if oe > os && os >= 0 && oe <= srcLen {
-			return os, oe, false
+			return os, oe
 		}
 	} else if sEnd <= srcLen && sStart >= 0 && sEnd >= sStart {
-		return sStart, sEnd, true
+		return sStart, sEnd
 	}
 
 	os := clampOffset(st.OrigSpan.Start, srcLen)
 	oe := min(os+1, srcLen)
 
-	return os, oe, false
+	return os, oe
 }
 
 func appendCompilerDiagnostics(

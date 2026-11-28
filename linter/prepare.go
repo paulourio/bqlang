@@ -348,7 +348,10 @@ func (l *Linter) parseInputWithMode(
 
 	prepStmts := make([]PreparedStatement, 0, len(spans))
 	parsedStmts := make([]parsedStatement, 0, len(spans))
-	var branchErrs []BranchSyntaxError
+	var (
+		branchErrs []BranchSyntaxError
+		branches   []PreparedBranch
+	)
 
 	wasm.WithLock(func() {
 		for _, sp := range spans {
@@ -358,12 +361,13 @@ func (l *Linter) parseInputWithMode(
 			parsedStmts = append(parsedStmts, parsed)
 		}
 
-		branchErrs = parseBranchesLocked(src, tokens, proj.Branches, parserOpts)
+		branchErrs, branches = parseBranchesLocked(src, tokens, proj.Branches, parserOpts, stmtCache)
 	})
 	wasm.MaybeNudgeGC()
 
 	in.Statements = prepStmts
 	in.BranchErrors = branchErrs
+	in.Branches = branches
 
 	return &ParsedInput{
 		Prepared: in,

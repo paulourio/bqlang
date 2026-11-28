@@ -115,15 +115,15 @@ func compareLinterBranches(t *testing.T, parserOpts *googlesql.ParserOptions, c 
 
 	var (
 		got      []BranchSyntaxError
-		resolved []syntax.BranchResolution[error]
+		resolved []syntax.BranchResolution[StmtArenaEntry]
 		want     []branchErrResult
 	)
 	wasm.WithLock(func() {
-		got = parseBranchesLocked(c.SQL, tokens, branches, parserOpts)
-		resolved = syntax.ResolveBranches(c.SQL, tokens, branches, func(stmtSQL string) (error, bool) {
+		got, _ = parseBranchesLocked(c.SQL, tokens, branches, parserOpts, nil)
+		resolved = syntax.ResolveBranches(c.SQL, tokens, branches, func(stmtSQL string) (StmtArenaEntry, bool) {
 			_, _, err := parseSingleStatementLocked(stmtSQL, parserOpts)
 
-			return err, err == nil
+			return StmtArenaEntry{ParseErr: err}, err == nil
 		})
 		for _, br := range branches {
 			e, ok := oracleParseSingleBranchLocked(c.SQL, tokens, br, parserOpts)
