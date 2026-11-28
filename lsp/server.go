@@ -101,6 +101,7 @@ type queuedMessage struct {
 	msg       RPCMessage
 	kind      MessageKind
 	idKey     string
+	uri       string          // didChange target, for coalescing
 	reqCtx    context.Context //nolint:containedctx // per-request cancellation context created on readLoop
 	reqCancel context.CancelCauseFunc
 	done      chan struct{}
@@ -709,7 +710,7 @@ func (s *Server) routeInboundMessage(
 			return true
 		}
 
-		cmdQueue.Push(queuedMessage{msg: msg, kind: kind})
+		cmdQueue.Push(queuedMessage{msg: msg, kind: kind, uri: didChangeURI(msg)})
 		return false
 
 	case MessageKindRequest:
@@ -842,7 +843,7 @@ func (s *Server) runDispatcher(
 
 		switch item.kind {
 		case MessageKindNotification:
-			s.dispatchNotification(ctx, tr, item.msg)
+			s.dispatchQueuedNotification(ctx, tr, cmdQueue, item)
 		case MessageKindRequest:
 			s.dispatchRequestItem(ctx, tr, item, workerWG, activeCancel)
 		case MessageKindInvalid, MessageKindResponse:

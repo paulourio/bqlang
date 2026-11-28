@@ -641,27 +641,20 @@ func (c *Catalog) HasPendingTables() bool {
 	return slices.ContainsFunc(refs, c.state.store.IsPending)
 }
 
+// sortedRefsFromMap returns the refs of m ordered by full name. Every key of
+// m is its ref's FullName (see recordMiss), so sorting the keys gives that
+// order without rebuilding names per comparison, and keys cannot tie.
 func sortedRefsFromMap(m map[string]TableRef) []TableRef {
-	out := make([]TableRef, 0, len(m))
-	for _, ref := range m {
-		out = append(out, ref)
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
 	}
 
-	slices.SortFunc(out, func(a, b TableRef) int {
-		if cmp := strings.Compare(a.FullName(), b.FullName()); cmp != 0 {
-			return cmp
-		}
-
-		if cmp := strings.Compare(a.Project, b.Project); cmp != 0 {
-			return cmp
-		}
-
-		if cmp := strings.Compare(a.Dataset, b.Dataset); cmp != 0 {
-			return cmp
-		}
-
-		return strings.Compare(a.Table, b.Table)
-	})
+	slices.Sort(keys)
+	out := make([]TableRef, len(keys))
+	for i, key := range keys {
+		out[i] = m[key]
+	}
 
 	return out
 }

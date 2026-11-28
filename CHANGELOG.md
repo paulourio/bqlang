@@ -2,6 +2,23 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Added `(*catalog.Store).Stats`, returning cumulative `GetTable` calls and disk cache table queries as a `catalog.StoreStats`.
+
+### Changed
+
+- Remembered disk cache misses in memory for 5 seconds. Local writes, successful fetches, `PutTable`, and `ClearNegativeCache` forget them at once; rows written by another process become visible within that delay.
+- Read the disk cache without a cancellable context, so lookups no longer start per-query goroutines in `database/sql` and the SQLite driver.
+- Kept a statement cache entry for every live statement instead of at most 256, so one edit in a large document parses and analyzes only the edited statement. Retained memory now grows with the statement count.
+- Coalesced queued `textDocument/didChange` notifications for the same document: superseded versions update the text without publishing diagnostics or cost.
+
+### Fixed
+
+- Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.
+
 ## [1.2.0] - 2026-11-26
 
 ### Added

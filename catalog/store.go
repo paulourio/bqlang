@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
@@ -110,6 +111,7 @@ type Store struct {
 	now                     func() time.Time
 	logger                  *slog.Logger
 	viewProbeThresholdBytes int64
+	getTableCalls           atomic.Uint64
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -131,6 +133,8 @@ type Store struct {
 	pendingPartitionHints map[string]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
+	diskMisses            map[string]diskMiss
+	diskGen               uint64
 	fetchDoneCh           chan struct{}
 	closed                bool
 
@@ -365,6 +369,7 @@ func (s *Store) ClearNegativeCache() {
 	clear(s.dryRunNeg)
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
+	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
 }
 
@@ -419,6 +424,7 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 	}
 
 	s.pruneDryRunMemoryLocked(now)
+	s.pruneDiskMissesLocked(now)
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
@@ -455,6 +461,7 @@ func (s *Store) PutTable(meta *TableMeta) {
 
 	s.mu.Lock()
 	s.putLocked(cp, time.Time{}, true)
+	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
 }
 
@@ -485,6 +492,8 @@ func (s *Store) isMemEntryExpiredLocked(entry cacheEntry, now time.Time) bool {
 // network I/O. On cache miss, if BigQueryAPIEnabled is true, it enqueues an
 // asynchronous fetch and returns (nil, false).
 func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
+	s.getTableCalls.Add(1)
+
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
 	if resolved.Table == "" {
 		return nil, false
@@ -526,8 +535,17 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	meta, fetchedAt, ok := s.disk.getTable(ref, s.now())
+	key := diskMissKey(ref)
+	now := s.now()
+	gen, skip := s.recentDiskMiss(key, now)
+	if skip {
+		return nil, false
+	}
+
+	meta, fetchedAt, ok := s.disk.getTable(ref, now)
 	if !ok {
+		s.recordDiskMiss(key, gen, now)
+
 		return nil, false
 	}
 
@@ -623,6 +641,7 @@ func (s *Store) processFetch(ref TableRef) {
 	case err == nil && meta != nil:
 		delete(s.negCache, key)
 		s.putLocked(meta, now, false)
+		s.invalidateDiskMissesLocked()
 		enriched = s.applyPendingPartitionHintsLocked(now)
 		if cur, ok := s.getFromMemoryLocked(ref, now); ok {
 			probeMeta = cur
@@ -702,6 +721,7 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	case fetchErr == nil && meta != nil:
 		delete(s.negCache, key)
 		s.putLocked(meta, now, false)
+		s.invalidateDiskMissesLocked()
 	case !errors.Is(fetchErr, context.Canceled):
 		s.logger.Warn("bigquery wildcard table fetch failed", slog.String("table", key), slog.Any("error", fetchErr))
 		s.recordNegativeLocked(key)
@@ -1109,6 +1129,7 @@ func (s *Store) writeDiskCache(meta *TableMeta, now time.Time) {
 	}
 
 	s.disk.putTable(meta, now)
+	s.invalidateDiskMisses()
 }
 
 func levenshtein(a, b string) int {

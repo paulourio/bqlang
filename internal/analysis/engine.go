@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	maxStmtCacheEntries     = 256
 	maxIdleStmtCacheEntries = 8
 	maxDeltaHistory         = 4
 )
@@ -45,6 +44,11 @@ type Engine struct {
 	costGen    atomic.Uint64
 	resultSeq  atomic.Uint64
 
+	// freshParses and freshAnalyses count statement cache misses; tests and
+	// benchmarks read them to measure work per document change.
+	freshParses   atomic.Uint64
+	freshAnalyses atomic.Uint64
+
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
 }
@@ -61,11 +65,14 @@ type docEntry struct {
 	tokens      []syntax.Token
 	triggerMask syntax.TokenTriggerMask
 	projected   syntax.ProjectedSQL
+	dirty       bool // text changed since tokens and projected were built
 
 	astCache      map[[32]byte]*cachedAST
 	astOrder      [][32]byte
 	resolvedCache map[resolvedCacheKey]*cachedResolved
 	resolvedOrder []resolvedCacheKey
+	passAST       map[[32]byte]struct{}
+	passResolved  map[resolvedCacheKey]struct{}
 
 	analyzedGen     uint64
 	analyzedCostGen uint64
@@ -147,9 +154,10 @@ type DeclaredVarInfo struct {
 
 // TempTableInfo records a CREATE [TEMP] TABLE schema extracted from a statement.
 type TempTableInfo struct {
-	Ref      catalog.TableRef
-	Meta     *catalog.TableMeta
-	OrigSpan syntax.ByteSpan
+	Ref       catalog.TableRef
+	Meta      *catalog.TableMeta
+	LocalSpan syntax.ByteSpan
+	OrigSpan  syntax.ByteSpan
 }
 
 // AnalyzedStatement holds cached AST and ResolvedAST products for one statement.
@@ -474,22 +482,7 @@ func (e *Engine) ChangeDocument(uri string, version int, changes []syntax.TextCh
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	curText := entry.text
-	curIdx := entry.lineIdx
-	lkg := entry.lkgTokens
-
-	for _, ch := range changes {
-		curText, curIdx, lkg = applySingleChange(curText, curIdx, lkg, ch)
-	}
-
-	entry.version = version
-	entry.text = curText
-	entry.lineIdx = curIdx
-	entry.lkgTokens = lkg
-	entry.tokens, entry.triggerMask = syntax.ScanWithFlags(curText)
-	entry.projected = syntax.ProjectSQL(curText, entry.tokens)
-	entry.snapshot = nil
-
+	entry.applyChangesLocked(version, changes)
 	e.analyzeEntryLocked(entry)
 
 	return nil
@@ -663,6 +656,7 @@ type scriptState struct {
 	allDeclVars  []DeclaredVarInfo
 	allTempTbls  []TempTableInfo
 	overlayHash  [32]byte
+	probe        map[string]bool
 }
 
 func newScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*scriptState, error) {
@@ -739,8 +733,10 @@ func (s *scriptState) updateOverlayDigest() {
 
 func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
+	entry.rescanIfDirtyLocked()
 	proj := entry.projected
 	spans := syntax.SplitStatements(proj.SQL, nil)
+	entry.beginCachePass(len(spans))
 
 	var (
 		ss            *scriptState
@@ -759,6 +755,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
 		branches = e.analyzeBranchesLocked(entry, proj)
+		entry.endCachePass()
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
 	})
 
@@ -869,8 +866,6 @@ func (e *Engine) analyzeStatementsLocked(
 	ss *scriptState,
 ) []*AnalyzedStatement {
 	stmts := make([]*AnalyzedStatement, 0, len(spans))
-	activeAST := make(map[[32]byte]struct{}, len(spans))
-	activeResolved := make(map[resolvedCacheKey]struct{}, len(spans))
 
 	for _, sp := range spans {
 		stmtSQL := proj.SQL[sp.Start:sp.End]
@@ -879,7 +874,6 @@ func (e *Engine) analyzeStatementsLocked(
 		}
 
 		stmtHash := sha256.Sum256([]byte(stmtSQL))
-		activeAST[stmtHash] = struct{}{}
 		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
 
@@ -902,15 +896,12 @@ func (e *Engine) analyzeStatementsLocked(
 
 		if cachedAST.parseErr == nil && !isNilNode(cachedAST.astStmt) {
 			if rKey, cached := e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); cached {
-				activeResolved[rKey] = struct{}{}
+				entry.markResolvedActive(rKey)
 			}
 		}
 
 		stmts = append(stmts, st)
 	}
-
-	entry.astOrder = pruneStmtCacheLocked(entry.astCache, entry.astOrder, activeAST, maxIdleStmtCacheEntries)
-	entry.resolvedOrder = pruneStmtCacheLocked(entry.resolvedCache, entry.resolvedOrder, activeResolved, maxIdleStmtCacheEntries)
 
 	return stmts
 }
@@ -966,10 +957,12 @@ func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
 }
 
 func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte) *cachedAST {
+	entry.markASTActive(stmtHash)
 	if c, ok := entry.astCache[stmtHash]; ok {
 		return c
 	}
 
+	e.freshParses.Add(1)
 	out, astStmt, parseErr := e.parseSingleStatementWASM(stmtSQL)
 	var (
 		errLine, errCol int
@@ -1039,12 +1032,6 @@ func (e *Engine) parseSingleStatementWASM(stmtSQL string) (*googlesql.ParserOutp
 
 func putASTCacheLocked(entry *docEntry, key [32]byte, val *cachedAST) {
 	if _, exists := entry.astCache[key]; !exists {
-		if len(entry.astOrder) >= maxStmtCacheEntries {
-			evict := entry.astOrder[0]
-			entry.astOrder = entry.astOrder[1:]
-			delete(entry.astCache, evict)
-		}
-
 		entry.astOrder = append(entry.astOrder, key)
 	}
 
@@ -1067,9 +1054,10 @@ func (e *Engine) analyzeCachedStatementLocked(
 		defaultDataset: entry.cfg.Options.DefaultDataset,
 	}
 
-	if cached, ok := entry.resolvedCache[key]; ok && !anyUnresolvedNowCached(ss.store, cached.unresolvedRefs) {
+	if cached, ok := entry.resolvedCache[key]; ok && !ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
-		replayOverlayFromCache(ss, cached)
+		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
+		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables)
 
 		return key, true
 	}
@@ -1080,26 +1068,13 @@ func (e *Engine) analyzeCachedStatementLocked(
 		return resolvedCacheKey{}, false
 	}
 
+	e.freshAnalyses.Add(1)
 	res := &cachedResolved{}
 	e.processParsedStatementWASM(st.SQL, om, shadowStart, st.ASTStmt, st.FlatAST, ss, res)
 	putResolvedCacheLocked(entry, key, res)
 	applyCachedResolvedToStmt(st, res)
 
 	return key, true
-}
-
-func anyUnresolvedNowCached(store *catalog.Store, refs []catalog.TableRef) bool {
-	if store == nil || len(refs) == 0 {
-		return false
-	}
-
-	for _, ref := range refs {
-		if _, ok := store.GetTable(ref); ok {
-			return true
-		}
-	}
-
-	return false
 }
 
 func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
@@ -1119,10 +1094,6 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.DeclaredVars = res.declaredVars
 	st.TempTables = res.tempTables
 	st.HasExprPlaceholder = res.hasExprPlaceholder
-}
-
-func replayOverlayFromCache(ss *scriptState, res *cachedResolved) {
-	replayScriptOverlay(ss, res.declaredVars, res.tempTables)
 }
 
 func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo) {
@@ -1156,12 +1127,6 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 
 func putResolvedCacheLocked(entry *docEntry, key resolvedCacheKey, val *cachedResolved) {
 	if _, exists := entry.resolvedCache[key]; !exists {
-		if len(entry.resolvedOrder) >= maxStmtCacheEntries {
-			evict := entry.resolvedOrder[0]
-			entry.resolvedOrder = entry.resolvedOrder[1:]
-			delete(entry.resolvedCache, evict)
-		}
-
 		entry.resolvedOrder = append(entry.resolvedOrder, key)
 	}
 
@@ -1705,15 +1670,16 @@ func registerTempTableFromResolved(
 		}
 	}
 
-	var origSpan syntax.ByteSpan
+	var localSpan, origSpan syntax.ByteSpan
 	if nameNode := ddlTargetNameNode(astStmt); !isNilNode(nameNode) {
 		if ls, le, ok := astNodeByteRange(nameNode); ok {
 			os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
+			localSpan = syntax.ByteSpan{Start: ls, End: le}
 			origSpan = syntax.ByteSpan{Start: os, End: oe}
 		}
 	}
 
-	info := TempTableInfo{Ref: ref, Meta: meta, OrigSpan: origSpan}
+	info := TempTableInfo{Ref: ref, Meta: meta, LocalSpan: localSpan, OrigSpan: origSpan}
 	ss.allTempTbls = append(ss.allTempTbls, info)
 	res.tempTables = append(res.tempTables, info)
 	ss.updateOverlayDigest()
