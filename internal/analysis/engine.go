@@ -775,7 +775,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
 	entry.rescanIfDirtyLocked()
 	proj := entry.projected
-	spans := syntax.SplitStatements(proj.SQL, nil)
+	spans := splitProjectedStatements(proj.SQL, entry.text, entry.tokens)
 	entry.beginCachePass(len(spans))
 
 	var (

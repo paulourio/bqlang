@@ -49,3 +49,15 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 	entry.projected = syntax.ProjectSQL(entry.text, entry.tokens)
 	entry.dirty = false
 }
+
+// splitProjectedStatements splits the projected SQL into statements. When
+// the projection left the text unchanged (no Jinja and no comments), the
+// tokens of the text are the tokens of the projection, so the split reuses
+// them instead of scanning the whole document a second time.
+func splitProjectedStatements(projSQL, text string, tokens []syntax.Token) []syntax.StatementSpan {
+	if projSQL == text {
+		return syntax.SplitStatements(projSQL, tokens)
+	}
+
+	return syntax.SplitStatements(projSQL, nil)
+}
