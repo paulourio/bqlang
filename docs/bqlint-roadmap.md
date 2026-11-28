@@ -450,7 +450,8 @@ Three independent adversarial reviews preceded the final fixes. They found Safe 
 | `BQI006` only, 300-deep call pyramid, allocations | 184,224 | 5,428 |
 | `linter.Fix`, all rules, 150-deep call pyramid, allocations per call | 1,034 | 76,847 (335,631 at `9085779`) |
 | `formatter.Format`, 150-deep call pyramid, allocations per call | 326,088 (memo disabled) | 67,965 |
-| `CacheConfigDigest`, default rules, allocations per file | 821 (at `da407be`) | 15 |
+| `CacheConfigDigest`, default rules, allocations per file | 821 (at `da407be`) | 12 (at `9d5e505`) |
+| `CacheConfigDigest`, `select` and `ignore` lists, allocations per file | 641 (at `4b6807b`) | 35 (at `9d5e505`) |
 | Typical model, default rules, allocations per call | 730 | 648 |
 | Typical model, all rules, allocations per call | 823 | 1,046 |
 
@@ -490,7 +491,7 @@ The other slowdowns of 8% to 28% are the work of the rules added since M1, of se
 
 ### 7.3 Open Work
 
-1. **Remaining per-file cost (M2 follow-up):** under all rules, small and typical inputs run 1.08 to 1.28 times slower than at `e591569` (§7.2). Profile `LinterEndToEnd/all/typical` per rule before adding default-on rules. The §7.2 timings ran beside a guest on the E-cores; rerun them with it stopped before quoting single-digit percentages.
+1. **Remaining per-file cost (M2 follow-up):** under all rules, small and typical inputs run 1.08 to 1.28 times slower than at `e591569` (§7.2). After `9d5e505`, a selection that runs no rule costs the same as at `e591569` on the typical model and 4% to 6% more on the one-line and 150-deep inputs, so the remainder is rule work. Rule resolution still runs once per file: caching the resolved rule table per parsed `bqconfig` chain, plus a per-file `per_file_ignores` adjustment, would remove it. Inline directives filter findings after the rules run and do not affect that table. The §7.2 timings ran beside a guest on the E-cores; rerun them with it stopped before quoting single-digit percentages.
 2. **`go-googlesql` isolate pool (M4):** `Isolate` and `Pool` in the external `go-googlesql` repository, then the multi-core cold-parse benchmarks and the `< 24 MiB` per-isolate RSS check.
 3. **Pre-existing analyzer gaps** that produce `error[semantic]` on valid SQL under `--resolve` and in `bqpls` (unchanged since v1.2.0): `UPDATE ... FROM`, set operations with `BY NAME` or `CORRESPONDING`, temp functions and procedures defined earlier in a script, `FOR rec IN (...)` record fields, and `ML.FORECAST` / `ML.GENERATE_TEXT`. These look like language options or catalog entries in `catalog/googlesql_bridge.go`.
 4. **Known rule limitations:** `BQC008` misses `FLOAT64` column-to-column equality; `AM04` still fires on resolved `SELECT *` over known tables; `BQN004` misses CTAS renames such as `order_ts AS created_dt`; past the branch split budget, error-dense templates report about 30 of their branch syntax errors.
