@@ -109,7 +109,7 @@ func FuzzFlatASTDecoderEquivalence(f *testing.F) {
 			}
 
 			stmtTokens, stmtMask := syntax.ScanWithFlags(stmtSQL)
-			rawDS, flatWalk, ok := parseAndExtractPair(stmtSQL, po, stmtTokens, stmtMask)
+			rawDS, flatWalk, chunked, ok := parseAndExtractPair(stmtSQL, po, stmtTokens, stmtMask)
 			wasm.MaybeNudgeGC()
 			if !ok {
 				continue
@@ -127,19 +127,31 @@ func FuzzFlatASTDecoderEquivalence(f *testing.F) {
 			}
 
 			validateArenaInvariants(t, flatFast)
+
+			for i, flatChunked := range chunked {
+				if !flatChunked.Equal(flatWalk) {
+					t.Fatalf("FlatAST mismatch (chunk depth %d vs fallback) on SQL:\n%s\nDebugString:\n%s",
+						fuzzChunkDepths[i], stmtSQL, rawDS)
+				}
+			}
 		}
 	})
 }
+
+// fuzzChunkDepths are small DebugString chunk depths that force chunk
+// splicing on nearly every fuzz input; production uses sqlir.DebugChunkDepth.
+var fuzzChunkDepths = []int32{1, 2, 5}
 
 func parseAndExtractPair(
 	stmtSQL string,
 	po *googlesql.ParserOptions,
 	tokens []syntax.Token,
 	mask syntax.TokenTriggerMask,
-) (string, *sqlir.FlatAST, bool) {
+) (string, *sqlir.FlatAST, []*sqlir.FlatAST, bool) {
 	type result struct {
 		rawDS    string
 		flatWalk *sqlir.FlatAST
+		chunked  []*sqlir.FlatAST
 		ok       bool
 	}
 
@@ -169,8 +181,19 @@ func parseAndExtractPair(
 			return result{}
 		}
 
-		return result{rawDS: rawDS, flatWalk: flatWalk, ok: true}
+		chunked := make([]*sqlir.FlatAST, 0, len(fuzzChunkDepths))
+		for _, depth := range fuzzChunkDepths {
+			flat, err := sqlir.ExtractFlatASTChunkedLocked(stmtSQL, stmt, tokens, mask, depth)
+			if err != nil {
+				// Surface the error as a mismatch: chunked decoding must accept every
+				// statement the unbounded decoder and the walk accept.
+				flat = &sqlir.FlatAST{SQL: "chunked error: " + err.Error()}
+			}
+			chunked = append(chunked, flat)
+		}
+
+		return result{rawDS: rawDS, flatWalk: flatWalk, chunked: chunked, ok: true}
 	})
 
-	return res.rawDS, res.flatWalk, res.ok
+	return res.rawDS, res.flatWalk, res.chunked, res.ok
 }
