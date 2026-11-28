@@ -46,6 +46,9 @@
 //   - bqpls/statements (request): top-level statement boundaries, kinds, and source slices.
 //   - bqpls/queryCost (server-to-client notification): per-document dry-run / offline cost summary.
 //   - bqpls/refreshCost (request): force a fresh dry-run cost estimate for an open document.
+//   - Diagnostic.data (DiagnosticFixData): versioned quick-fix and noqa edits, sent only to
+//     clients that declare publishDiagnostics.dataSupport.
+//   - source.fixAll.bqpls code actions and the bqpls.applyFixAll / bqpls.explainRule commands.
 //
 // See PROTOCOL.md in this package for full wire schemas and the semantic token legend.
 package lsp
@@ -285,10 +288,53 @@ type CodeLensWorkspaceClientCapabilities struct {
 	RefreshSupport bool `json:"refreshSupport,omitempty"`
 }
 
+// WorkspaceEditClientCapabilities declares client WorkspaceEdit support.
+type WorkspaceEditClientCapabilities struct {
+	DocumentChanges bool `json:"documentChanges,omitempty"`
+}
+
 // WorkspaceClientCapabilities declares workspace-level client capabilities.
 type WorkspaceClientCapabilities struct {
+	ApplyEdit      bool                                       `json:"applyEdit,omitempty"`
+	WorkspaceEdit  *WorkspaceEditClientCapabilities           `json:"workspaceEdit,omitempty"`
 	SemanticTokens *SemanticTokensWorkspaceClientCapabilities `json:"semanticTokens,omitempty"`
 	CodeLens       *CodeLensWorkspaceClientCapabilities       `json:"codeLens,omitempty"`
+}
+
+// DiagnosticTagSupport lists the diagnostic tags a client renders.
+type DiagnosticTagSupport struct {
+	ValueSet []DiagnosticTag `json:"valueSet"`
+}
+
+// PublishDiagnosticsClientCapabilities declares client publishDiagnostics support.
+type PublishDiagnosticsClientCapabilities struct {
+	TagSupport             *DiagnosticTagSupport `json:"tagSupport,omitempty"`
+	VersionSupport         bool                  `json:"versionSupport,omitempty"`
+	CodeDescriptionSupport bool                  `json:"codeDescriptionSupport,omitempty"`
+	DataSupport            bool                  `json:"dataSupport,omitempty"`
+}
+
+// CodeActionKindValueSet lists the code action kinds a client understands.
+type CodeActionKindValueSet struct {
+	ValueSet []string `json:"valueSet"`
+}
+
+// CodeActionLiteralSupport declares that a client accepts CodeAction literals.
+type CodeActionLiteralSupport struct {
+	CodeActionKind CodeActionKindValueSet `json:"codeActionKind"`
+}
+
+// CodeActionResolveSupport lists CodeAction properties a client can resolve lazily.
+type CodeActionResolveSupport struct {
+	Properties []string `json:"properties"`
+}
+
+// CodeActionClientCapabilities declares client textDocument/codeAction support.
+type CodeActionClientCapabilities struct {
+	CodeActionLiteralSupport *CodeActionLiteralSupport `json:"codeActionLiteralSupport,omitempty"`
+	IsPreferredSupport       bool                      `json:"isPreferredSupport,omitempty"`
+	DataSupport              bool                      `json:"dataSupport,omitempty"`
+	ResolveSupport           *CodeActionResolveSupport `json:"resolveSupport,omitempty"`
 }
 
 // DocumentSymbolClientCapabilities declares client document symbol support.
@@ -316,8 +362,10 @@ type SignatureHelpClientCapabilities struct {
 
 // TextDocumentClientCapabilities declares text-document client capabilities.
 type TextDocumentClientCapabilities struct {
-	DocumentSymbol *DocumentSymbolClientCapabilities `json:"documentSymbol,omitempty"`
-	SignatureHelp  *SignatureHelpClientCapabilities  `json:"signatureHelp,omitempty"`
+	DocumentSymbol     *DocumentSymbolClientCapabilities     `json:"documentSymbol,omitempty"`
+	SignatureHelp      *SignatureHelpClientCapabilities      `json:"signatureHelp,omitempty"`
+	PublishDiagnostics *PublishDiagnosticsClientCapabilities `json:"publishDiagnostics,omitempty"`
+	CodeAction         *CodeActionClientCapabilities         `json:"codeAction,omitempty"`
 }
 
 // ClientCapabilities represents LSP 3.17 client capabilities.
@@ -400,13 +448,61 @@ const (
 	SeverityHint        DiagnosticSeverity = 4
 )
 
+// DiagnosticTag matches LSP 3.17 DiagnosticTag values.
+type DiagnosticTag int
+
+// LSP 3.17 diagnostic tag constants.
+const (
+	DiagnosticTagUnnecessary DiagnosticTag = 1
+	DiagnosticTagDeprecated  DiagnosticTag = 2
+)
+
+// CodeDescription links a diagnostic code to its documentation page.
+type CodeDescription struct {
+	Href string `json:"href"`
+}
+
 // Diagnostic represents an LSP 3.17 diagnostic published by the server.
+//
+// Tags, CodeDescription, and Data are only populated when the client
+// advertises the matching textDocument.publishDiagnostics capability.
 type Diagnostic struct {
-	Range    Range              `json:"range"`
-	Severity DiagnosticSeverity `json:"severity,omitempty"`
-	Code     string             `json:"code,omitempty"`
-	Source   string             `json:"source,omitempty"`
-	Message  string             `json:"message"`
+	Range           Range              `json:"range"`
+	Severity        DiagnosticSeverity `json:"severity,omitempty"`
+	Code            string             `json:"code,omitempty"`
+	CodeDescription *CodeDescription   `json:"codeDescription,omitempty"`
+	Source          string             `json:"source,omitempty"`
+	Message         string             `json:"message"`
+	Tags            []DiagnosticTag    `json:"tags,omitempty"`
+	Data            json.RawMessage    `json:"data,omitempty"`
+}
+
+// DiagnosticFixDataVersion is the schema version of DiagnosticFixData.
+const DiagnosticFixDataVersion = 1
+
+// ByteEdit replaces the UTF-8 byte span [Start, End) of one document version with NewText.
+type ByteEdit struct {
+	Start   int    `json:"s"`
+	End     int    `json:"e"`
+	NewText string `json:"t"`
+}
+
+// FixData is one candidate fix carried in DiagnosticFixData.
+type FixData struct {
+	Title         string     `json:"title"`
+	Applicability string     `json:"applicability"`
+	Edits         []ByteEdit `json:"edits"`
+}
+
+// DiagnosticFixData is the payload bqpls stores in Diagnostic.Data. Its byte
+// offsets are only valid against document version DocVersion; any other
+// version makes the server recompute fixes against the current text.
+type DiagnosticFixData struct {
+	Schema     int       `json:"v"`
+	DocVersion int       `json:"docVersion"`
+	Code       string    `json:"code"`
+	Fixes      []FixData `json:"fixes,omitempty"`
+	Noqa       *ByteEdit `json:"noqa,omitempty"`
 }
 
 // SemanticTokensOptions configures semantic token provider capabilities.
@@ -419,6 +515,17 @@ type SemanticTokensOptions struct {
 // CodeLensOptions configures server code lens capabilities.
 type CodeLensOptions struct {
 	ResolveProvider bool `json:"resolveProvider,omitempty"`
+}
+
+// CodeActionOptions configures server code action capabilities.
+type CodeActionOptions struct {
+	CodeActionKinds []string `json:"codeActionKinds,omitempty"`
+	ResolveProvider bool     `json:"resolveProvider,omitempty"`
+}
+
+// ExecuteCommandOptions lists the commands served by workspace/executeCommand.
+type ExecuteCommandOptions struct {
+	Commands []string `json:"commands"`
 }
 
 // ExperimentalCapabilities declares custom server protocol extensions.
@@ -434,8 +541,10 @@ type ServerCapabilities struct {
 	SignatureHelpProvider      *SignatureHelpOptions     `json:"signatureHelpProvider,omitempty"`
 	DefinitionProvider         bool                      `json:"definitionProvider,omitempty"`
 	DocumentSymbolProvider     bool                      `json:"documentSymbolProvider,omitempty"`
+	CodeActionProvider         *CodeActionOptions        `json:"codeActionProvider,omitempty"`
 	CodeLensProvider           *CodeLensOptions          `json:"codeLensProvider,omitempty"`
 	DocumentFormattingProvider bool                      `json:"documentFormattingProvider,omitempty"`
+	ExecuteCommandProvider     *ExecuteCommandOptions    `json:"executeCommandProvider,omitempty"`
 	SemanticTokensProvider     *SemanticTokensOptions    `json:"semanticTokensProvider,omitempty"`
 	Experimental               *ExperimentalCapabilities `json:"experimental,omitempty"`
 }
@@ -611,6 +720,113 @@ type DocumentFormattingParams struct {
 type TextEdit struct {
 	Range   Range  `json:"range"`
 	NewText string `json:"newText"`
+}
+
+// Code action kinds produced by bqpls.
+const (
+	CodeActionKindQuickFix          = "quickfix"
+	CodeActionKindSourceFixAll      = "source.fixAll"
+	CodeActionKindSourceFixAllBQPLS = "source.fixAll.bqpls"
+)
+
+// Commands served by workspace/executeCommand.
+const (
+	CommandApplyFixAll = "bqpls.applyFixAll"
+	CommandExplainRule = "bqpls.explainRule"
+)
+
+// CodeActionContext carries the diagnostics and kind filter of a code action request.
+// Diagnostics stay raw so foreign diagnostics (for example with numeric codes)
+// never fail decoding and can be echoed back verbatim.
+type CodeActionContext struct {
+	Diagnostics []json.RawMessage `json:"diagnostics"`
+	Only        []string          `json:"only,omitempty"`
+	TriggerKind int               `json:"triggerKind,omitempty"`
+}
+
+// CodeActionParams carries parameters for textDocument/codeAction.
+type CodeActionParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Range        Range                  `json:"range"`
+	Context      CodeActionContext      `json:"context"`
+}
+
+// TextDocumentEdit groups edits against one specific document version.
+type TextDocumentEdit struct {
+	TextDocument VersionedTextDocumentIdentifier `json:"textDocument"`
+	Edits        []TextEdit                      `json:"edits"`
+}
+
+// WorkspaceEdit represents changes to many resources. bqpls fills
+// DocumentChanges (version-guarded) when the client supports it and Changes
+// otherwise.
+type WorkspaceEdit struct {
+	Changes         map[string][]TextEdit `json:"changes,omitempty"`
+	DocumentChanges []TextDocumentEdit    `json:"documentChanges,omitempty"`
+}
+
+// Command represents a reference to a server or client command.
+type Command struct {
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Arguments []any  `json:"arguments,omitempty"`
+}
+
+// CodeAction represents an LSP 3.17 code action literal.
+type CodeAction struct {
+	Title       string            `json:"title"`
+	Kind        string            `json:"kind,omitempty"`
+	Diagnostics []json.RawMessage `json:"diagnostics,omitempty"`
+	IsPreferred bool              `json:"isPreferred,omitempty"`
+	Edit        *WorkspaceEdit    `json:"edit,omitempty"`
+	Command     *Command          `json:"command,omitempty"`
+	Data        json.RawMessage   `json:"data,omitempty"`
+}
+
+// CodeActionData is the payload of a deferred source.fixAll.bqpls action,
+// resolved by codeAction/resolve.
+type CodeActionData struct {
+	Schema     int    `json:"v"`
+	Kind       string `json:"kind"`
+	URI        string `json:"uri"`
+	DocVersion int    `json:"docVersion"`
+}
+
+// ExecuteCommandParams carries parameters for workspace/executeCommand.
+type ExecuteCommandParams struct {
+	Command   string            `json:"command"`
+	Arguments []json.RawMessage `json:"arguments,omitempty"`
+}
+
+// ApplyWorkspaceEditParams carries parameters for the server-to-client
+// workspace/applyEdit request.
+type ApplyWorkspaceEditParams struct {
+	Label string        `json:"label,omitempty"`
+	Edit  WorkspaceEdit `json:"edit"`
+}
+
+// ApplyWorkspaceEditResult is the client's reply to workspace/applyEdit.
+type ApplyWorkspaceEditResult struct {
+	Applied       bool   `json:"applied"`
+	FailureReason string `json:"failureReason,omitempty"`
+}
+
+// RuleExplanation is returned by the bqpls.explainRule command.
+type RuleExplanation struct {
+	Code            string          `json:"code"`
+	Slug            string          `json:"slug"`
+	Aliases         []string        `json:"aliases,omitempty"`
+	Name            string          `json:"name"`
+	Description     string          `json:"description"`
+	Category        string          `json:"category"`
+	DefaultSeverity string          `json:"defaultSeverity"`
+	DefaultEnabled  bool            `json:"defaultEnabled"`
+	Resolution      string          `json:"resolution"`
+	Fixability      string          `json:"fixability"`
+	Tags            []DiagnosticTag `json:"tags,omitempty"`
+	DocURL          string          `json:"docUrl,omitempty"`
+	Implemented     bool            `json:"implemented"`
+	Markdown        string          `json:"markdown"`
 }
 
 // SemanticTokensParams carries parameters for textDocument/semanticTokens/full.

@@ -75,6 +75,140 @@ function mapDiagnosticSeverity(severity) {
   }
 }
 
+function mapDiagnosticTags(tags) {
+  if (!Array.isArray(tags)) {
+    return [];
+  }
+  const out = [];
+  for (const tag of tags) {
+    if (tag === 1) {
+      out.push(vscode.DiagnosticTag.Unnecessary);
+    } else if (tag === 2) {
+      out.push(vscode.DiagnosticTag.Deprecated);
+    }
+  }
+  return out;
+}
+
+// Raw LSP diagnostics keyed by the vscode.Diagnostic built from them, so code
+// action requests can echo `data` (versioned fix payloads) back to bqpls.
+const rawDiagnostics = new WeakMap();
+// Raw LSP code actions keyed by the vscode.CodeAction built from them, so
+// resolveCodeAction can send the deferred action back to bqpls.
+const rawCodeActions = new WeakMap();
+
+function convertLspDiagnostic(d) {
+  const diag = new vscode.Diagnostic(fromLspRange(d.range), d.message || '', mapDiagnosticSeverity(d.severity));
+  if (d.source) {
+    diag.source = d.source;
+  }
+  if (d.code !== undefined && d.code !== null && d.code !== '') {
+    if (d.codeDescription && typeof d.codeDescription.href === 'string' && d.codeDescription.href) {
+      diag.code = { value: d.code, target: vscode.Uri.parse(d.codeDescription.href) };
+    } else {
+      diag.code = d.code;
+    }
+  }
+  const tags = mapDiagnosticTags(d.tags);
+  if (tags.length > 0) {
+    diag.tags = tags;
+  }
+  rawDiagnostics.set(diag, d);
+  return diag;
+}
+
+function documentVersionFor(uriStr) {
+  const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uriStr);
+  return doc ? doc.version : undefined;
+}
+
+// Converts an LSP WorkspaceEdit. Version-guarded documentChanges whose version
+// no longer matches the open buffer are dropped, so stale fixes never apply.
+function toWorkspaceEdit(lspEdit) {
+  const we = new vscode.WorkspaceEdit();
+  if (!lspEdit) {
+    return we;
+  }
+  const add = (uriStr, edits) => {
+    const uri = vscode.Uri.parse(uriStr);
+    for (const ed of edits || []) {
+      we.replace(uri, fromLspRange(ed.range), ed.newText || '');
+    }
+  };
+  if (Array.isArray(lspEdit.documentChanges)) {
+    for (const change of lspEdit.documentChanges) {
+      if (!change || !change.textDocument || !Array.isArray(change.edits)) {
+        continue;
+      }
+      const uriStr = change.textDocument.uri;
+      const want = change.textDocument.version;
+      if (Number.isInteger(want) && documentVersionFor(uriStr) !== want) {
+        continue;
+      }
+      add(uriStr, change.edits);
+    }
+  } else if (lspEdit.changes && typeof lspEdit.changes === 'object') {
+    for (const [uriStr, edits] of Object.entries(lspEdit.changes)) {
+      add(uriStr, edits);
+    }
+  }
+  return we;
+}
+
+function textEditsFor(lspEdit, uriStr) {
+  if (!lspEdit) {
+    return [];
+  }
+  let edits = [];
+  if (Array.isArray(lspEdit.documentChanges)) {
+    for (const change of lspEdit.documentChanges) {
+      if (change && change.textDocument && change.textDocument.uri === uriStr) {
+        const want = change.textDocument.version;
+        if (Number.isInteger(want) && documentVersionFor(uriStr) !== want) {
+          return [];
+        }
+        edits = edits.concat(change.edits || []);
+      }
+    }
+  } else if (lspEdit.changes && Array.isArray(lspEdit.changes[uriStr])) {
+    edits = lspEdit.changes[uriStr];
+  }
+  return edits.map((ed) => vscode.TextEdit.replace(fromLspRange(ed.range), ed.newText || ''));
+}
+
+function convertLspCodeAction(item, vscodeDiags) {
+  if (typeof item.command === 'string') {
+    const cmdAction = new vscode.CodeAction(item.title || '', vscode.CodeActionKind.Source);
+    cmdAction.command = {
+      title: item.title || '',
+      command: 'bqpls.fixAll',
+      arguments: Array.isArray(item.arguments) ? item.arguments : []
+    };
+    return cmdAction;
+  }
+  const kind = item.kind ? vscode.CodeActionKind.Empty.append(item.kind) : vscode.CodeActionKind.QuickFix;
+  const action = new vscode.CodeAction(item.title || '', kind);
+  if (item.isPreferred) {
+    action.isPreferred = true;
+  }
+  if (Array.isArray(item.diagnostics) && item.diagnostics.length > 0) {
+    const wanted = new Set(item.diagnostics.map((d) => JSON.stringify(d)));
+    action.diagnostics = vscodeDiags.filter((vd) => wanted.has(JSON.stringify(rawDiagnostics.get(vd))));
+  }
+  if (item.edit) {
+    action.edit = toWorkspaceEdit(item.edit);
+  } else if (item.command && item.command.command === 'bqpls.applyFixAll') {
+    action.command = {
+      title: item.command.title || item.title || '',
+      command: 'bqpls.fixAll',
+      arguments: Array.isArray(item.command.arguments) ? item.command.arguments : []
+    };
+  } else {
+    rawCodeActions.set(action, item);
+  }
+  return action;
+}
+
 function mapCompletionKind(kind) {
   if (typeof kind !== 'number' || kind < 1) {
     return vscode.CompletionItemKind.Text;
@@ -342,6 +476,10 @@ class BqplsClient {
       initializationOptions: readLspSettings(),
       capabilities: {
         workspace: {
+          applyEdit: true,
+          workspaceEdit: {
+            documentChanges: true
+          },
           semanticTokens: {
             refreshSupport: true
           },
@@ -390,7 +528,26 @@ class BqplsClient {
             tokenModifiers: TOKEN_MODIFIERS,
             formats: ['relative']
           },
-          publishDiagnostics: {}
+          publishDiagnostics: {
+            tagSupport: {
+              valueSet: [1, 2]
+            },
+            versionSupport: true,
+            codeDescriptionSupport: true,
+            dataSupport: true
+          },
+          codeAction: {
+            codeActionLiteralSupport: {
+              codeActionKind: {
+                valueSet: ['quickfix', 'source', 'source.fixAll', 'source.fixAll.bqpls']
+              }
+            },
+            isPreferredSupport: true,
+            dataSupport: true,
+            resolveSupport: {
+              properties: ['edit']
+            }
+          }
         }
       }
     };
@@ -499,6 +656,21 @@ class BqplsClient {
       this._writeFrame({ jsonrpc: '2.0', id: msg.id, result: null });
       return;
     }
+    if (msg.method === 'workspace/applyEdit') {
+      const params = msg.params || {};
+      Promise.resolve(vscode.workspace.applyEdit(toWorkspaceEdit(params.edit)))
+        .then((applied) => {
+          this._writeFrame({ jsonrpc: '2.0', id: msg.id, result: { applied: Boolean(applied) } });
+        })
+        .catch((err) => {
+          this._writeFrame({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { applied: false, failureReason: String(err && err.message ? err.message : err) }
+          });
+        });
+      return;
+    }
     this._writeFrame({
       jsonrpc: '2.0',
       id: msg.id,
@@ -521,21 +693,7 @@ class BqplsClient {
       }
       const uri = vscode.Uri.parse(uriStr);
       const list = Array.isArray(msg.params.diagnostics) ? msg.params.diagnostics : [];
-      const converted = list.map((d) => {
-        const diag = new vscode.Diagnostic(
-          fromLspRange(d.range),
-          d.message || '',
-          mapDiagnosticSeverity(d.severity)
-        );
-        if (d.source) {
-          diag.source = d.source;
-        }
-        if (d.code !== undefined && d.code !== null && d.code !== '') {
-          diag.code = d.code;
-        }
-        return diag;
-      });
-      this.diagnostics.set(uri, converted);
+      this.diagnostics.set(uri, list.map(convertLspDiagnostic));
     }
   }
 
@@ -1227,6 +1385,113 @@ function activate(context) {
       if (event && event.textEditor === vscode.window.activeTextEditor) {
         updateCostStatusBar(event.textEditor);
       }
+    })
+  );
+
+  const fixAllKind = vscode.CodeActionKind.SourceFixAll.append('bqpls');
+
+  context.subscriptions.push(
+    vscode.languages.registerCodeActionsProvider(
+      selector,
+      {
+        async provideCodeActions(document, range, codeActionContext, token) {
+          await client.ensureDocumentOpen(document);
+          const ours = (codeActionContext.diagnostics || []).filter((d) => rawDiagnostics.has(d));
+          const params = {
+            textDocument: { uri: document.uri.toString() },
+            range: toLspRange(range),
+            context: {
+              diagnostics: ours.map((d) => rawDiagnostics.get(d)),
+              triggerKind: codeActionContext.triggerKind === vscode.CodeActionTriggerKind.Automatic ? 2 : 1
+            }
+          };
+          if (codeActionContext.only) {
+            params.context.only = [codeActionContext.only.value];
+          }
+          const res = await client.sendRequest('textDocument/codeAction', params, token);
+          if (!Array.isArray(res)) {
+            return [];
+          }
+          return res.filter((item) => item && item.title).map((item) => convertLspCodeAction(item, ours));
+        },
+        async resolveCodeAction(action, token) {
+          const raw = rawCodeActions.get(action);
+          if (!raw) {
+            return action;
+          }
+          const res = await client.sendRequest('codeAction/resolve', raw, token);
+          if (res && res.edit) {
+            action.edit = toWorkspaceEdit(res.edit);
+          }
+          return action;
+        }
+      },
+      {
+        providedCodeActionKinds: [vscode.CodeActionKind.QuickFix, fixAllKind]
+      }
+    )
+  );
+
+  const requestFixAllEdit = async (document, token) => {
+    await client.ensureDocumentOpen(document);
+    const res = await client.sendRequest(
+      'textDocument/codeAction',
+      {
+        textDocument: { uri: document.uri.toString() },
+        range: toLspRange(document.validateRange(new vscode.Range(0, 0, document.lineCount, 0))),
+        context: { diagnostics: [], only: [fixAllKind.value] }
+      },
+      token
+    );
+    if (!Array.isArray(res)) {
+      return null;
+    }
+    let item = res.find((a) => a && a.kind === fixAllKind.value);
+    if (item && !item.edit) {
+      item = await client.sendRequest('codeAction/resolve', item, token);
+    }
+    return item && item.edit ? item.edit : null;
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('bqpls.fixAll', async (targetUri) => {
+      let uriStr = typeof targetUri === 'string' && targetUri ? targetUri : '';
+      const editor = vscode.window.activeTextEditor;
+      if (!uriStr && editor && editor.document.languageId === LANGUAGE_ID) {
+        await client.ensureDocumentOpen(editor.document);
+        uriStr = editor.document.uri.toString();
+      }
+      if (!uriStr) {
+        return;
+      }
+      try {
+        await client.sendRequest('workspace/executeCommand', {
+          command: 'bqpls.applyFixAll',
+          arguments: [uriStr]
+        });
+      } catch (err) {
+        output.appendLine(`Failed to fix all bqlint problems: ${err.message}`);
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.workspace.onWillSaveTextDocument((event) => {
+      if (event.document.languageId !== LANGUAGE_ID) {
+        return;
+      }
+      if (!vscode.workspace.getConfiguration('bqpls', event.document.uri).get('lint.fixOnSave')) {
+        return;
+      }
+      const uriStr = event.document.uri.toString();
+      event.waitUntil(
+        requestFixAllEdit(event.document)
+          .then((edit) => textEditsFor(edit, uriStr))
+          .catch((err) => {
+            output.appendLine(`bqlint fix-on-save failed: ${err.message}`);
+            return [];
+          })
+      );
     })
   );
 
