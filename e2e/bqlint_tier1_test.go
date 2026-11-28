@@ -184,7 +184,12 @@ func TestTier1_FA01_CLIProfiles(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier1SetupResolveSchemas(t, ws)
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\nrequire_partition_filter = true\n")
+		// The legacy [lsp] severity key is require_partition_filter_severity
+		// (roadmap invariant 6); a bare require_partition_filter is not an
+		// [lsp] option and strict config validation rejects it with exit 2.
+		// Raising BQP001 to error keeps the point of the case: even an
+		// error-severity semantic rule must stay silent without --resolve.
+		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\nrequire_partition_filter_severity = \"error\"\n")
 		writeFile(t, filepath.Join(ws, "query.sql"), "SELECT tenant_id FROM events\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "query.sql")
