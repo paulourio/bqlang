@@ -31,6 +31,10 @@ func m3BQPerfRuleBindings() []RuleBinding {
 			},
 		},
 		{
+			Code:      "BQP011",
+			CheckStmt: checkBQP011,
+		},
+		{
 			Code:          "BQP018",
 			ASTKinds:      []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTablePathExpression},
 			RequiredKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstUnnestExpression},
