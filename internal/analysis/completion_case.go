@@ -77,19 +77,7 @@ func relabel(it *CompletionItem, cased string) {
 // identifier: after its opening backtick and before its closing one, or
 // anywhere after the opening backtick of one not closed yet.
 func cursorInBacktick(tokens []syntax.Token, off int) bool {
-	for _, t := range tokens {
-		if t.Start >= off {
-			return false
-		}
+	_, ok := enclosingBacktickToken(tokens, off)
 
-		if t.Kind != syntax.TokenBacktickIdent {
-			continue
-		}
-
-		if off < t.End || (t.Unclosed && off <= t.End) {
-			return true
-		}
-	}
-
-	return false
+	return ok
 }

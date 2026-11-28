@@ -38,15 +38,23 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 		return &CompletionList{IsIncomplete: false, Items: []CompletionItem{}}, nil
 	}
 
+	prefixStart := completionPrefixStart(snap.Text, snap.Tokens, origOff)
+	withEdits := func(list *CompletionList, start int) *CompletionList {
+		return attachCompletionEdits(list, snap.Text, snap.LineIndex, start, origOff)
+	}
+
 	if inJinja, mode := cursorJinjaMode(snap.Tokens, origOff); inJinja {
 		items := completeJinjaMode(snap.Text, snap.Tokens, origOff, mode)
-		return finalizeCompletions(items, false), nil
+		return withEdits(finalizeCompletions(items, false), prefixStart), nil
 	}
 
 	branchSnap, stmtSQL, localOff := completionBranchAndStatementSlice(snap, origOff)
 
 	if tpCtx, isTablePath := detectTablePathContext(stmtSQL, localOff); isTablePath {
-		return completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx), nil
+		list := completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
+		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
+
+		return withEdits(list, start), nil
 	}
 
 	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
@@ -57,7 +65,7 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 	isIncomplete := len(items) == 0 && hasPendingCompletionTables(branchSnap, stmtSQL)
 	items = applyCompletionCase(items, branchSnap.PrintOptions, cursorInBacktick(snap.Tokens, origOff))
 
-	return finalizeCompletions(items, isIncomplete), nil
+	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil
 }
 
 func (e *Engine) runSQLCompletion(

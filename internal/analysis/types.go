@@ -220,11 +220,21 @@ type CompletionItem struct {
 	SortText      string                      `json:"sortText,omitempty"`
 	FilterText    string                      `json:"filterText,omitempty"`
 	InsertText    string                      `json:"insertText,omitempty"`
+	// TextEdit replaces the word typed before the cursor with the item's
+	// text. Engine.Complete sets it on every item it returns.
+	TextEdit *TextEdit `json:"textEdit,omitempty"`
 
 	// qualifier is the namespace of a function item whose label is only the
 	// part after it (PREDICT after "ML."), so the label can be cased as the
 	// qualified name bqfmt sees.
 	qualifier string
+}
+
+// TextEdit replaces Range of the current document version with NewText, as an
+// LSP 3.17 TextEdit.
+type TextEdit struct {
+	Range   syntax.Range `json:"range"`
+	NewText string       `json:"newText"`
 }
 
 // CompletionList holds completion results returned by Complete.

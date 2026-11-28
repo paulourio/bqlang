@@ -1,0 +1,111 @@
+package lsp_test
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/lsp"
+)
+
+type wireCompletionItem struct {
+	Label    string        `json:"label"`
+	TextEdit *lsp.TextEdit `json:"textEdit"`
+}
+
+func completeAt(t *testing.T, c *testClient, uri string, pos lsp.Position) []wireCompletionItem {
+	t.Helper()
+
+	resp := c.call("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	})
+	require.Nil(t, resp.Error)
+
+	var list struct {
+		Items []wireCompletionItem `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Result, &list))
+
+	return list.Items
+}
+
+func wireItem(t *testing.T, items []wireCompletionItem, label string) wireCompletionItem {
+	t.Helper()
+
+	for _, it := range items {
+		if it.Label == label {
+			require.NotNil(t, it.TextEdit, "item %q has no textEdit", label)
+			return it
+		}
+	}
+
+	t.Fatalf("no completion item %q", label)
+
+	return wireCompletionItem{}
+}
+
+// applyWireEdit applies edit to src the way a client applies an accepted
+// completion item.
+func applyWireEdit(src string, edit lsp.TextEdit) string {
+	li := syntax.NewLineIndex(src)
+	start, end := li.ByteRange(syntax.Range{
+		Start: syntax.Position{Line: edit.Range.Start.Line, Character: edit.Range.Start.Character},
+		End:   syntax.Position{Line: edit.Range.End.Line, Character: edit.Range.End.Character},
+	})
+
+	return src[:start] + edit.NewText + src[end:]
+}
+
+// TestServerCompletionTextEditReplacesTypedPrefix plays a client that types a
+// prefix, accepts an item by applying its textEdit, and sends that edit back
+// as didChange. The server's text must match the client's at every step.
+func TestServerCompletionTextEditReplacesTypedPrefix(t *testing.T) {
+	t.Parallel()
+
+	wsDir, cfgPath := setupTestWorkspace(t, "cost_estimation_enabled = false")
+	c := startTestServer(t, lsp.ServerOptions{ConfigPath: cfgPath})
+
+	initResp := c.call("initialize", defaultInitParams(wsDir))
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", struct{}{})
+
+	uri := pathToURI(filepath.Join(wsDir, "typed.sql"))
+	text := "SEL"
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: text},
+	})
+
+	sel := wireItem(t, completeAt(t, c, uri, lsp.Position{Line: 0, Character: 3}), "SELECT")
+	assert.Equal(t, lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 3}}, sel.TextEdit.Range)
+	text = applyWireEdit(text, *sel.TextEdit)
+	require.Equal(t, "SELECT", text)
+
+	editRange := sel.TextEdit.Range
+	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
+		ContentChanges: []lsp.TextDocumentContentChangeEvent{
+			{Range: &editRange, Text: sel.TextEdit.NewText},
+		},
+	})
+
+	// Type a second line ending in a partial column name.
+	appendAt := lsp.Range{Start: lsp.Position{Line: 0, Character: 6}, End: lsp.Position{Line: 0, Character: 6}}
+	typed := " event_date\nFROM events e WHERE e.ten"
+	c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+		TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 3},
+		ContentChanges: []lsp.TextDocumentContentChangeEvent{
+			{Range: &appendAt, Text: typed},
+		},
+	})
+	text += typed
+
+	cursor := lsp.Position{Line: 1, Character: len("FROM events e WHERE e.ten")}
+	col := wireItem(t, completeAt(t, c, uri, cursor), "tenant_id")
+	assert.Equal(t, lsp.Range{Start: lsp.Position{Line: 1, Character: cursor.Character - 3}, End: cursor}, col.TextEdit.Range)
+	assert.Equal(t, "SELECT event_date\nFROM events e WHERE e.tenant_id", applyWireEdit(text, *col.TextEdit))
+}

@@ -367,3 +367,19 @@ The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-
   "markdown": "### CV04 `count-rows-style`: COUNT rows style\n\n..."
 }
 ```
+
+## 6. Completion Text Edits
+
+Every item in a `textDocument/completion` result carries a `textEdit`. Its range covers the word typed before the cursor in the current document version, on the cursor's line, and ends at the cursor. Its `newText` is the item's `insertText` when present and its label otherwise, both already cased by the document's style options, so the client never has to guess which characters to replace. The server sends no `insertReplaceEdit`, so text after the cursor is never replaced.
+
+| Context | Typed word |
+| :--- | :--- |
+| Unquoted name | The identifier characters before the cursor. After `t.` or `ML.` this is the last path segment only. |
+| Table path segment | The segment after the last dot, including characters such as the dash in `my-proj`. |
+| Inside backticks | The text after the opening backtick, or after the last dot of a dotted quoted path. |
+| Jinja expression or tag | The identifier characters before the cursor, as for an unquoted name. |
+| After a blank, dot, or opening backtick | Empty, so the edit inserts at the cursor. |
+
+A label of several words, such as `GROUP BY` or `IS NOT NULL`, extends the range back over its leading words when they appear right before the typed word, separated by spaces or tabs and in any case. Accepting `ORDER BY` after `ORDER B` therefore yields `ORDER BY`, not `ORDER ORDER BY`.
+
+Items set no `filterText`. Clients match the text inside the range against the label, and that text is what the user typed for the label's own words, so a label that starts with it matches.
