@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"sync/atomic"
 
-	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -102,9 +101,18 @@ func (s *session) checkLocally(r checkRequest) checkResponse {
 		return checkResponse{Err: err.Error()}
 	}
 
+	// The parent sends only files it lints without a catalog store, which
+	// includes resolve = "auto" with nothing to resolve against. Making the
+	// same store decision here keeps both sides' check options identical.
 	resolveMode := s.effectiveResolveMode(loaded)
-	if resolveMode != bqconfig.ResolveModeFalse {
-		return checkResponse{Err: "worker cannot lint with --resolve"}
+
+	store, _, err := s.resolveStoreForConfig(loaded, resolveMode)
+	if err != nil {
+		return checkResponse{Err: err.Error()}
+	}
+
+	if store != nil {
+		return checkResponse{Err: "worker cannot lint with a catalog store"}
 	}
 
 	res, err := s.linter.CheckWithMeta(context.Background(), r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))

@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/bqconfig"
 )
 
 // copyLintCorpus copies the e2e lint corpus into a temp dir with its config
@@ -100,6 +102,27 @@ func TestLintWorkersMatchInProcess(t *testing.T) {
 			assert.NotEmpty(t, want.stdout, "the corpus should produce findings")
 		})
 	}
+}
+
+// TestLintWorkersHandleAutoResolveWithoutCatalog covers resolve = "auto"
+// with nothing to resolve against: the parent opens no catalog store and
+// sends the files to workers, which must lint them the same way.
+func TestLintWorkersHandleAutoResolveWithoutCatalog(t *testing.T) {
+	dir := copyLintCorpus(t)
+	require.NoError(t, os.Remove(filepath.Join(dir, ".bqfmt.toml")))
+
+	cfg := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o750))
+	require.NoError(t, os.WriteFile(cfg, []byte("[lint]\nresolve = \"auto\"\n"), 0o600))
+
+	want := runLint(t, dir, "--workers", "1", "--no-cache", "--format", "concise")
+	got := runLint(t, dir, "--workers", "4", "--no-cache", "--format", "concise")
+
+	require.Positive(t, got.started, "the parallel run started no worker")
+	assert.Equal(t, want.code, got.code)
+	assert.Equal(t, want.stderr, got.stderr)
+	assert.Equal(t, want.stdout, got.stdout)
+	assert.NotEmpty(t, want.stdout)
 }
 
 // TestLintWorkersFillTheCache checks that diagnostics from workers go into
