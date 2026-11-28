@@ -12,7 +12,7 @@ import (
 
 // newDiskOnlyStore returns a Store backed by a disk cache in a temporary
 // directory, with the BigQuery API disabled and a fixed clock.
-func newDiskOnlyStore(t *testing.T, cacheDir string, now func() time.Time) *Store {
+func newDiskOnlyStore(t *testing.T, cacheDir string, now func() time.Time, extra ...StoreOption) *Store {
 	t.Helper()
 
 	opts := bqconfig.DefaultLSPOptions()
@@ -21,7 +21,7 @@ func newDiskOnlyStore(t *testing.T, cacheDir string, now func() time.Time) *Stor
 	opts.BigQueryAPIEnabled = false
 	opts.CacheDir = cacheDir
 
-	s, err := NewStore(opts, WithClock(now))
+	s, err := NewStore(opts, append([]StoreOption{WithClock(now)}, extra...)...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 

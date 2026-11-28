@@ -9,11 +9,18 @@ type StoreStats struct {
 	// DiskTableQueries counts single-table SQLite lookups issued against the
 	// persistent disk cache, including those made while matching wildcards.
 	DiskTableQueries uint64
+	// DiskMissesNotMemoized counts disk cache misses left out of the miss
+	// memo because it held its limit of fresh misses. Each one means a
+	// missing table that is queried again on its next lookup.
+	DiskMissesNotMemoized uint64
 }
 
 // Stats returns a snapshot of the Store's cumulative lookup counters.
 func (s *Store) Stats() StoreStats {
-	st := StoreStats{GetTableCalls: s.getTableCalls.Load()}
+	st := StoreStats{
+		GetTableCalls:         s.getTableCalls.Load(),
+		DiskMissesNotMemoized: s.diskMissesNotMemoized.Load(),
+	}
 	if s.disk != nil {
 		st.DiskTableQueries = s.disk.tableQueries.Load()
 	}

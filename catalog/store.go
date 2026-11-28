@@ -115,8 +115,9 @@ type Store struct {
 	getTableCalls           atomic.Uint64
 	// refreshAt is the UnixNano time of the last RefreshAll with the API
 	// enabled (0 if none); metadata fetched before it is refetched on lookup.
-	refreshAt            atomic.Int64
-	fetchQueueFullWarned atomic.Bool
+	refreshAt             atomic.Int64
+	fetchQueueFullWarned  atomic.Bool
+	diskMissesNotMemoized atomic.Uint64
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -138,7 +139,7 @@ type Store struct {
 	pendingPartitionHints map[string]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
-	diskMisses            map[string]diskMiss
+	diskMisses            diskMissMemo
 	diskGen               uint64
 	fetchDoneCh           chan struct{}
 	closed                bool
