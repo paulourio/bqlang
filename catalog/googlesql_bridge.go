@@ -1250,7 +1250,15 @@ func isBigQueryAggregateFunc(upperName string) bool {
 		"HLL_COUNT.MERGE_PARTIAL",
 		"ST_CENTROID_AGG",
 		"ST_UNION_AGG",
-		"AGG":
+		"AGG",
+		"AI.AGG",
+		"KLL_QUANTILES.INIT_FLOAT64",
+		"KLL_QUANTILES.INIT_INT64",
+		"KLL_QUANTILES.MERGE_FLOAT64",
+		"KLL_QUANTILES.MERGE_INT64",
+		"KLL_QUANTILES.MERGE_PARTIAL",
+		"KLL_QUANTILES.MERGE_POINT_FLOAT64",
+		"KLL_QUANTILES.MERGE_POINT_INT64":
 		return true
 	default:
 		return false
@@ -1335,11 +1343,11 @@ func buildVariadicAny1Signatures(maxArgs int) ([]*googlesql.FunctionSignature, e
 
 func (c *catalogState) stubFunctionReturnType(upperName string) (googlesql.Googlesql_TypeNode, error) {
 	switch upperName {
-	case "AI.GENERATE_BOOL", "SEARCH":
+	case "AI.GENERATE_BOOL", "AI.IF", "SEARCH":
 		return c.tf.GetBool()
 	case "AI.GENERATE_INT":
 		return c.tf.GetInt64()
-	case "AI.GENERATE_DOUBLE":
+	case "AI.GENERATE_DOUBLE", "AI.SCORE", "AI.SIMILARITY":
 		return c.tf.GetDouble()
 	case "AI.GENERATE":
 		strType, err := c.tf.GetString()
@@ -1590,28 +1598,14 @@ func isBigQueryTVF(upperName string) bool {
 	}
 }
 
+// buildBigQueryFuncSet returns the functions the analyzer may stub when
+// GoogleSQL does not know them: the formatter's built-in catalog, which
+// covers every documented BigQuery function.
 func buildBigQueryFuncSet() map[string]struct{} {
 	list := formatter.BigQueryBuiltinFunctions()
-	set := make(map[string]struct{}, len(list)+12)
+	set := make(map[string]struct{}, len(list))
 	for _, name := range list {
 		set[strings.ToUpper(name)] = struct{}{}
-	}
-
-	extra := []string{
-		"AI.GENERATE",
-		"AI.GENERATE_TEXT",
-		"AI.GENERATE_BOOL",
-		"AI.GENERATE_INT",
-		"AI.GENERATE_DOUBLE",
-		"NET.FORMAT_IP",
-		"NET.PARSE_IP",
-		"NET.FORMAT_PACKED_IP",
-		"NET.PARSE_PACKED_IP",
-		"NET.IP_IN_NET",
-		"NET.MAKE_NET",
-	}
-	for _, name := range extra {
-		set[name] = struct{}{}
 	}
 
 	return set

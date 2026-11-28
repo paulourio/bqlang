@@ -904,7 +904,8 @@ func isAggregateFunctionName(upperName string) bool {
 		"SUM",
 		"VAR_POP",
 		"VAR_SAMP",
-		"VARIANCE":
+		"VARIANCE",
+		"AI.AGG":
 		return true
 	default:
 		return strings.HasPrefix(upperName, "APPROX_") ||

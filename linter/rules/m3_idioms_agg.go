@@ -460,12 +460,16 @@ func scanGroupByAllExpr(a *sqlir.FlatAST, expr uint32) (hasAgg, hasRef, ok bool)
 	return hasAgg, hasRef, true
 }
 
+// isVolatileFunctionName reports whether a call to upperName may return a
+// different value each time it runs, so it cannot be moved, merged or
+// repeated. Every AI.* function calls a model and is not deterministic.
 func isVolatileFunctionName(upperName string) bool {
-	switch upperName {
-	case "RAND", "GENERATE_UUID", "SAFE.RAND":
+	name := strings.TrimPrefix(upperName, "SAFE.")
+	switch name {
+	case "RAND", "GENERATE_UUID":
 		return true
 	default:
-		return false
+		return strings.HasPrefix(name, "AI.")
 	}
 }
 

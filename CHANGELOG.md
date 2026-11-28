@@ -15,6 +15,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- Recognized every documented BigQuery function as a built-in, adding 115 to the formatter catalog (`AI.*`, `ML.*`, `KLL_QUANTILES.*`, `NET.*`, `OBJ.*`, range, bucketing, compression and others). `bqfmt` now applies `builtin_function_name_style` to them instead of leaving them as written, and the BQI004 and BQI006 idioms treat every `AI.*` call as non-deterministic and `AI.AGG` as an aggregate.
 - Cased `bqpls` completion items like `bqfmt` output: keywords, built-in functions, columns and variables follow the document's style options, names typed inside backticks keep their spelling, and table and dataset names keep their catalog case.
 - Remembered disk cache misses in memory for 5 seconds. Local writes, successful fetches, `PutTable`, and `ClearNegativeCache` forget them at once; rows written by another process become visible within that delay.
 - Read the disk cache without a cancellable context, so lookups no longer start per-query goroutines in `database/sql` and the SQLite driver.
@@ -32,6 +33,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- Stopped reporting "function not found" under `--resolve` and in `bqpls` for documented functions the analyzer lacked, such as `AI.CLASSIFY`, `AI.IF` and `AI.AGG`. `AI.AGG` and the `KLL_QUANTILES` `INIT` and `MERGE` functions analyze as aggregates, `AI.IF` returns `BOOL`, and `AI.SCORE` and `AI.SIMILARITY` return `FLOAT64`.
 - Stopped the parser's WASM memory from growing with every parse: the shared `ParserOptions` held an arena that kept every parsed tree until the process exited, so a long `bqpls` session grew without bound and crashed at go-googlesql's 2 GiB limit. Over 4,000 lint checks of a 150-level nested query, linear memory now levels off at 40 MiB instead of reaching 298 MiB.
 - Returned the cancellation error from a lint check cancelled mid-file instead of the findings gathered so far, which `bqlint` cached as the file's complete result after a Ctrl-C.
 - Recomputed go-to-definition targets of `DECLARE` variables and temp tables when a cached statement moves within the document.

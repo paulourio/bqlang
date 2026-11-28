@@ -990,6 +990,12 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT dept, MAX_BY(name, salary), MIN_BY(name, salary), MAX_BY(salary, name) + 1 FROM emp GROUP BY dept",
 			"SELECT dept, SAFE.MAX_BY(name, salary), SAFE.MIN_BY(name, salary) FROM emp GROUP BY dept",
 			"SELECT dept, MAX_BY(name, salary) OVER (PARTITION BY dept) FROM emp",
+			"SELECT dept, AI.AGG(name, 'Summarize the names') FROM emp GROUP BY dept",
+			"SELECT dept, KLL_QUANTILES.INIT_INT64(salary) FROM emp GROUP BY dept",
+			"SELECT name FROM emp WHERE AI.IF(name, 'Is this a person?')",
+			"SELECT name FROM emp WHERE AI.SCORE(name, 'Rate the name') > 0.5",
+			"SELECT AI.SIMILARITY(name, dept) + 1 FROM emp",
+			"SELECT SAFE.NET.FORMAT_IP(1), SAFE.ABS(salary) FROM emp",
 		}
 
 		for _, q := range queries {
