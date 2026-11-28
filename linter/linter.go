@@ -848,7 +848,7 @@ func analyzeSQLNodeLocked(
 
 	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
 	beforePending := tableRefKeySet(ss.cat.PendingRefs())
-	stubMark := ss.cat.StubTVFMark()
+	mark := ss.cat.Mark()
 
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -864,7 +864,7 @@ func analyzeSQLNodeLocked(
 	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
 	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
 
-	if ss.cat.IsStubTVFSchemaError(stubMark, err) {
+	if ss.cat.IsApproximationError(mark, err) {
 		ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,
@@ -906,6 +906,24 @@ func analyzeSQLNodeLocked(
 	}
 
 	registerTempTableFromOutputLocked(out, ss)
+	registerRoutineFromOutputLocked(out, ss)
+}
+
+// registerRoutineFromOutputLocked makes a function, table function, or
+// procedure that out defines visible to the statements after it.
+func registerRoutineFromOutputLocked(out *googlesql.AnalyzerOutput, ss *resolveScriptState) {
+	if out == nil || ss == nil || ss.overlay == nil {
+		return
+	}
+
+	rs, err := out.ResolvedStatement()
+	if err != nil || isNilNode(rs) {
+		return
+	}
+
+	if r, ok := catalog.RoutineFromResolved(rs); ok {
+		ss.overlay.AddRoutine(r)
+	}
 }
 
 func registerTempTableFromOutputLocked(out *googlesql.AnalyzerOutput, ss *resolveScriptState) {

@@ -48,6 +48,27 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:  "SELECT * FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id, country FROM users));\n",
 		},
 		{
+			name: "temp_function",
+			sql:  "CREATE TEMP FUNCTION sq(x FLOAT64) RETURNS FLOAT64 AS (x * x);\nSELECT sq(1.5) + 1 FROM users;\n",
+		},
+		{
+			name: "templated_temp_function",
+			sql:  "CREATE TEMP FUNCTION echo(x ANY TYPE) AS (x);\nSELECT echo(country) FROM users;\n",
+		},
+		{
+			name: "temp_table_function",
+			sql:  "CREATE TEMP TABLE FUNCTION by_country(c STRING) AS (SELECT user_id FROM users WHERE country = c);\nSELECT user_id + 1 FROM by_country('BR');\n",
+		},
+		{
+			name: "procedure",
+			sql:  "CREATE OR REPLACE PROCEDURE analytics.touch(x INT64)\nBEGIN\n  SELECT x;\nEND;\nCALL analytics.touch(1);\n",
+		},
+		{
+			name:         "control_function_called_before_definition",
+			sql:          "SELECT sq(1.5);\nCREATE TEMP FUNCTION sq(x FLOAT64) AS (x * x);\n",
+			wantSemantic: []string{"function not found: sq"},
+		},
+		{
 			name:         "control_unknown_column",
 			sql:          "SELECT no_such_col FROM users;\n",
 			wantSemantic: []string{"Unrecognized name: no_such_col"},

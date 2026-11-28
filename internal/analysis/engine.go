@@ -141,6 +141,7 @@ type cachedResolved struct {
 	pendingRefs        []catalog.TableRef
 	declaredVars       []DeclaredVarInfo
 	tempTables         []TempTableInfo
+	routines           []catalog.ScriptRoutine
 	hasExprPlaceholder bool
 
 	// analyzedGen is the catalog generation the analysis ran at, and
@@ -251,9 +252,12 @@ type DocumentSnapshot struct {
 	Branches           []BranchAnalysis
 	// lintBranches holds the secondary branches parsed for Branches, in the
 	// form CheckPrepared takes, so linting does not parse them again.
-	lintBranches      []linter.PreparedBranch
-	DeclaredVars      []DeclaredVarInfo
-	TempTables        []TempTableInfo
+	lintBranches []linter.PreparedBranch
+	DeclaredVars []DeclaredVarInfo
+	TempTables   []TempTableInfo
+	// Routines lists the functions, table functions, and procedures the
+	// script defines, in statement order.
+	Routines          []catalog.ScriptRoutine
 	HasPendingTables  bool
 	HasUnresolvedRefs bool
 	AllByteTokens     []ByteSemanticToken
@@ -677,6 +681,7 @@ type scriptState struct {
 	declaredVars map[string]DeclaredVarInfo
 	allDeclVars  []DeclaredVarInfo
 	allTempTbls  []TempTableInfo
+	allRoutines  []catalog.ScriptRoutine
 	overlayHash  [32]byte
 	probe        map[string]bool
 	// catalogChanges tells which cached analyses catalog updates made
@@ -765,8 +770,14 @@ func (s *scriptState) updateOverlayDigest() {
 		h.Write([]byte{0})
 	}
 
+	for _, r := range s.allRoutines {
+		h.Write([]byte("R:"))
+		h.Write([]byte(r.Fingerprint()))
+		h.Write([]byte{0})
+	}
+
 	var countBuf [8]byte
-	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(s.allDeclVars)+len(s.allTempTbls)))
+	binary.LittleEndian.PutUint64(countBuf[:], uint64(len(s.allDeclVars)+len(s.allTempTbls)+len(s.allRoutines)))
 	h.Write(countBuf[:])
 	copy(s.overlayHash[:], h.Sum(nil))
 }
@@ -828,6 +839,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		lintBranches:       lintBranches,
 		DeclaredVars:       ssVars(ss),
 		TempTables:         ssTables(ss),
+		Routines:           ssRoutines(ss),
 		HasPendingTables:   hasPending,
 		HasUnresolvedRefs:  hasUnresolved,
 	}
@@ -862,6 +874,14 @@ func ssTables(ss *scriptState) []TempTableInfo {
 	}
 
 	return append([]TempTableInfo(nil), ss.allTempTbls...)
+}
+
+func ssRoutines(ss *scriptState) []catalog.ScriptRoutine {
+	if ss == nil {
+		return nil
+	}
+
+	return append([]catalog.ScriptRoutine(nil), ss.allRoutines...)
 }
 
 func collectCatalogStatus(ss *scriptState, stmts []*AnalyzedStatement) (pending, unresolved bool) {
@@ -1114,7 +1134,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
-		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables)
+		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables, cached.routines)
 
 		return key, true
 	}
@@ -1155,7 +1175,7 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.HasExprPlaceholder = res.hasExprPlaceholder
 }
 
-func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo) {
+func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo, routines []catalog.ScriptRoutine) {
 	changedVar := false
 	for _, dv := range vars {
 		typNode, err := catalog.AnalyzeType(dv.TypeSQL, ss.analyzerOpts, ss.tf)
@@ -1175,7 +1195,12 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 		}
 	}
 
-	if len(vars) > 0 || len(tables) > 0 {
+	for _, r := range routines {
+		ss.overlay.AddRoutine(r)
+		ss.allRoutines = append(ss.allRoutines, r)
+	}
+
+	if len(vars) > 0 || len(tables) > 0 || len(routines) > 0 {
 		ss.updateOverlayDigest()
 	}
 
@@ -1471,7 +1496,7 @@ func analyzeSQLStatementWASM(
 	cat := ss.catalog()
 	beforeUnresolved := tableRefKeySet(cat.UnresolvedRefs())
 	beforePending := tableRefKeySet(cat.PendingRefs())
-	stubMark := cat.StubTVFMark()
+	mark := cat.Mark()
 
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -1487,7 +1512,7 @@ func analyzeSQLStatementWASM(
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
 
-	if cat.IsStubTVFSchemaError(stubMark, err) {
+	if cat.IsApproximationError(mark, err) {
 		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,
@@ -1539,6 +1564,21 @@ func analyzeSQLStatementWASM(
 		res.scannedTables = append(res.scannedTables, collectScannedTablesFromFlatResolved(flatResolved)...)
 	}
 	registerTempTableFromResolved(om, shadowStart, astStmt, rs, ss, res)
+	registerRoutineFromResolved(rs, ss, res)
+}
+
+// registerRoutineFromResolved makes a function, table function, or procedure
+// that rs defines visible to the statements after it.
+func registerRoutineFromResolved(rs googlesql.ResolvedStatementNode, ss *scriptState, res *cachedResolved) {
+	r, ok := catalog.RoutineFromResolved(rs)
+	if !ok {
+		return
+	}
+
+	ss.overlay.AddRoutine(r)
+	ss.allRoutines = append(ss.allRoutines, r)
+	res.routines = append(res.routines, r)
+	ss.updateOverlayDigest()
 }
 
 func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {

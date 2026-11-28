@@ -162,7 +162,7 @@ func (e *Engine) buildBranchHoverStmtWASM(
 	}
 
 	if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
-		replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables)
+		replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
 		res := &cachedResolved{}
 		e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, nil, ss, res)
 		applyCachedResolvedToStmt(brSt, res)

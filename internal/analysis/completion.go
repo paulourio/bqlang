@@ -469,7 +469,7 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 		return nil
 	}
 
-	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables)
+	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
 
 	resOut, aErr := googlesql.AnalyzeStatementFromParserAST(
 		stmt,

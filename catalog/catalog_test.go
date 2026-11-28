@@ -1027,10 +1027,10 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT predicted_label, prompt FROM ML.PREDICT(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)",
 		}
 		for _, q := range passThrough {
-			mark := cat.StubTVFMark()
+			mark := cat.Mark()
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)
-			assert.True(t, cat.IsStubTVFSchemaError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+			assert.True(t, cat.IsApproximationError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
 		}
 
 		// Controls: the same kind of error without a stub TVF, and a different
@@ -1039,13 +1039,103 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT no_such_column FROM emp",
 			"SELECT 1 + TRUE FROM ML.FORECAST(MODEL myproj.analytics.arima_model)",
 		} {
-			mark := cat.StubTVFMark()
+			mark := cat.Mark()
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)
-			assert.False(t, cat.IsStubTVFSchemaError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+			assert.False(t, cat.IsApproximationError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
 		}
 
-		assert.False(t, cat.IsStubTVFSchemaError(cat.StubTVFMark(), nil))
+		assert.False(t, cat.IsApproximationError(cat.Mark(), nil))
+	})
+
+	t.Run("script-defined functions, table functions, and procedures", func(t *testing.T) {
+		routineOverlay, err := catalog.NewScriptOverlay(tf)
+		require.NoError(t, err)
+
+		routineCat, err := catalog.NewCatalogForAnalysis(store, opts, routineOverlay)
+		require.NoError(t, err)
+
+		analyzeWith := func(sql string) (*googlesql.AnalyzerOutput, error) {
+			po, parseErr := googlesql.ParseStatement(sql, parserOpts)
+			require.NoError(t, parseErr, "parse failed for: %s", sql)
+			stmt, stmtErr := po.Statement()
+			require.NoError(t, stmtErr)
+
+			return googlesql.AnalyzeStatementFromParserAST(stmt, analyzerOpts, sql, routineCat.GoogleSQLCatalog(), routineCat.TypeFactory())
+		}
+
+		// Calls fail until the defining statement registers the routine.
+		_, beforeErr := analyzeWith("SELECT sq(1.5)")
+		require.Error(t, beforeErr)
+		assert.Contains(t, beforeErr.Error(), "function not found: sq")
+
+		definitions := map[string]catalog.RoutineKind{
+			"CREATE TEMP FUNCTION sq(x FLOAT64) RETURNS FLOAT64 AS (x * x)":                                   catalog.RoutineScalarFunction,
+			"CREATE TEMP FUNCTION add_one(x INT64) AS (x + 1)":                                                catalog.RoutineScalarFunction,
+			"CREATE TEMP FUNCTION echo(x ANY TYPE) AS (x)":                                                    catalog.RoutineScalarFunction,
+			"CREATE TEMP AGGREGATE FUNCTION total(x INT64) AS (SUM(x))":                                       catalog.RoutineAggregateFunction,
+			"CREATE TEMP TABLE FUNCTION top_paid(n INT64) AS (SELECT name, salary FROM emp WHERE salary > n)": catalog.RoutineTableFunction,
+			"CREATE TEMP TABLE FUNCTION pick(t ANY TABLE) AS (SELECT * FROM t)":                               catalog.RoutineTableFunction,
+			"CREATE PROCEDURE myproj.analytics.raise_pay(pct FLOAT64, OUT n INT64) BEGIN SELECT pct; END":     catalog.RoutineProcedure,
+		}
+		for sql, kind := range definitions {
+			out, defErr := analyzeWith(sql)
+			require.NoError(t, defErr, "definition: %s", sql)
+			rs, rsErr := out.ResolvedStatement()
+			require.NoError(t, rsErr)
+
+			r, ok := catalog.RoutineFromResolved(rs)
+			require.True(t, ok, "definition: %s", sql)
+			assert.Equal(t, kind, r.Kind, "definition: %s", sql)
+			routineOverlay.AddRoutine(r)
+		}
+
+		for _, q := range []string{
+			"SELECT sq(1.5) + 1, add_one(salary) * 2 FROM emp",
+			"SELECT dept, total(salary) + 1 FROM emp GROUP BY dept",
+			"SELECT name, salary + 1 FROM top_paid(100)",
+			"SELECT dept FROM pick(TABLE emp)",
+			"CALL raise_pay(0.1, @@row_count)",
+			"CALL myproj.analytics.raise_pay(0.1, @@row_count)",
+			"CALL analytics.raise_pay(0.1, @@row_count)",
+		} {
+			_, qErr := analyzeWith(q)
+			require.NoError(t, qErr, "query: %s", q)
+		}
+
+		// Genuine errors against the declared signatures are still reported.
+		for q, want := range map[string]string{
+			"SELECT sq(1.5) || 'x'":            "operator ||",
+			"SELECT add_one(1, 2)":             "No matching signature",
+			"SELECT analytics.add_one(1)":      "function not found: analytics.add_one",
+			"SELECT nope FROM top_paid(100)":   "Unrecognized name: nope",
+			"CALL raise_pay('a', @@row_count)": "No matching signature for procedure",
+		} {
+			mark := routineCat.Mark()
+			_, qErr := analyzeWith(q)
+			require.Error(t, qErr, "query: %s", q)
+			assert.Contains(t, qErr.Error(), want, "query: %s", q)
+			assert.False(t, routineCat.IsApproximationError(mark, qErr), "query: %s", q)
+		}
+
+		// echo has ANY TYPE arguments and no RETURNS clause, so its result
+		// type is a placeholder and errors in statements calling it are
+		// approximations; pick forwards its input schema, so it is a stub TVF.
+		for _, q := range []string{"SELECT echo(1) + 1", "SELECT nope FROM pick(TABLE emp)"} {
+			mark := routineCat.Mark()
+			_, qErr := analyzeWith(q)
+			require.Error(t, qErr, "query: %s", q)
+			assert.True(t, routineCat.IsApproximationError(mark, qErr), "query: %s: %v", q, qErr)
+		}
+
+		// A redefinition replaces the earlier routine and changes its fingerprint.
+		first, _ := routineOverlayRoutine(t, analyzeWith, "CREATE TEMP FUNCTION sq(x FLOAT64) RETURNS FLOAT64 AS (x * x)")
+		second, _ := routineOverlayRoutine(t, analyzeWith, "CREATE TEMP FUNCTION sq(x FLOAT64) RETURNS STRING AS (CAST(x AS STRING))")
+		assert.NotEqual(t, first.Fingerprint(), second.Fingerprint())
+		routineOverlay.AddRoutine(second)
+		_, redefErr := analyzeWith("SELECT sq(1.5) + 1")
+		require.Error(t, redefErr)
+		assert.Contains(t, redefErr.Error(), "operator +")
 	})
 
 	t.Run("Pipe syntax, CREATE TABLE, and INSERT INTO DML", func(t *testing.T) {
@@ -2352,4 +2442,19 @@ func TestScriptOverlayCreateOrReplaceInvalidatesBuiltTable(t *testing.T) {
 	require.NotNil(t, tmpMeta2)
 	assert.True(t, tmpMeta2.IsTemp)
 	assert.Len(t, tmpMeta2.Schema, 2)
+}
+
+func routineOverlayRoutine(
+	t *testing.T,
+	analyze func(string) (*googlesql.AnalyzerOutput, error),
+	sql string,
+) (catalog.ScriptRoutine, bool) {
+	t.Helper()
+
+	out, err := analyze(sql)
+	require.NoError(t, err, "definition: %s", sql)
+	rs, err := out.ResolvedStatement()
+	require.NoError(t, err)
+
+	return catalog.RoutineFromResolved(rs)
 }

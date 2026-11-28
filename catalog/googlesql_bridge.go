@@ -172,6 +172,7 @@ type ScriptOverlay struct {
 	tf          *googlesql.TypeFactory
 	variables   map[string]*googlesql.SimpleConstant
 	tables      map[string]overlayTableEntry
+	routines    []ScriptRoutine
 	nextVersion uint64
 }
 
@@ -469,8 +470,11 @@ type catalogState struct {
 	overlay *ScriptOverlay
 
 	nextID atomic.Int64
-	// stubTVFLookups counts findTVF successes; see IsStubTVFSchemaError.
-	stubTVFLookups atomic.Int64
+	// stubTVFLookups counts table-valued functions with an approximate
+	// output schema, and opaqueFunctionLookups script functions with an
+	// unknown result type; see IsApproximationError.
+	stubTVFLookups        atomic.Int64
+	opaqueFunctionLookups atomic.Int64
 
 	mu               sync.Mutex
 	tablesByFullName map[string]*TableMeta
@@ -481,7 +485,8 @@ type catalogState struct {
 	keepTables       []*googlesql.SimpleTable
 	keepCols         []*googlesql.SimpleColumn
 	keepFuncs        []*googlesql.Function
-	keepTVFs         []*googlesql.FixedOutputSchemaTVF
+	keepTVFs         []any
+	keepProcs        []*googlesql.Procedure
 	keepModels       []*googlesql.SimpleModel
 	unresolved       map[string]TableRef
 	pending          map[string]TableRef
@@ -718,7 +723,7 @@ func (a *catalogCallbackAdapter) FindProcedure(
 	path []string,
 	_ *googlesql.FindOptions,
 ) (*googlesql.Procedure, error) {
-	return nil, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
+	return a.state.findProcedure(path)
 }
 
 func (a *catalogCallbackAdapter) FindPropertyGraph2(
@@ -1169,6 +1174,10 @@ func (c *catalogState) findFunction(path []string) (*googlesql.Function, error) 
 		return nil, errors.New("function not found: empty name")
 	}
 
+	if r, ok := c.overlay.lookupRoutine(RoutineScalarFunction, path, c.store.DefaultProject(), c.store.DefaultDataset()); ok {
+		return c.scriptFunction(path, r)
+	}
+
 	upper := strings.ToUpper(strings.Join(path, "."))
 	if _, ok := c.bqFuncs[upper]; !ok {
 		return nil, fmt.Errorf("function not found: %s", strings.Join(path, "."))
@@ -1389,25 +1398,18 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, errors.New("table-valued function not found: empty name")
 	}
 
+	if r, ok := c.overlay.lookupRoutine(RoutineTableFunction, path, c.store.DefaultProject(), c.store.DefaultDataset()); ok {
+		return c.scriptTVF(path, r)
+	}
+
 	upper := strings.ToUpper(strings.Join(path, "."))
 	if !isBigQueryTVF(upper) {
 		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
 	}
 
-	outCols := stubTVFOutputColumns(upper)
-	schemaCols := make([]*googlesql.TVFSchemaColumn, 0, len(outCols))
-	for _, col := range outCols {
-		colType, err := c.columnTypeToGoogleSQL(col)
-		if err != nil {
-			return nil, fmt.Errorf("TVF %q column %q: %w", upper, col.Name, err)
-		}
-
-		schemaCols = append(schemaCols, &googlesql.TVFSchemaColumn{Name: col.Name, Type_: colType})
-	}
-
-	relSchema, err := googlesql.NewTVFRelation(schemaCols)
+	relSchema, err := c.tvfRelation(stubTVFOutputColumns(upper))
 	if err != nil {
-		return nil, fmt.Errorf("NewTVFRelation %q: %w", upper, err)
+		return nil, fmt.Errorf("TVF %q: %w", upper, err)
 	}
 
 	sigs, err := buildTVFSignatures(upper)
@@ -1420,25 +1422,54 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, fmt.Errorf("NewFixedOutputSchemaTVF3 %q: %w", upper, err)
 	}
 
-	// The finalizer that frees the WASM object belongs to the
-	// FixedOutputSchemaTVF wrapper, not to its embedded TableValuedFunction,
-	// so the wrapper itself must stay reachable while the analyzer and its
-	// output refer to the function.
-	base := tvf.TableValuedFunction
+	c.keepTVF(tvf)
+	c.stubTVFLookups.Add(1)
 
+	return tvf.TableValuedFunction, nil
+}
+
+// keepTVF pins a FixedOutputSchemaTVF or ForwardInputSchemaToOutputSchemaTVF
+// for the life of the catalog. The finalizer that frees the WASM object
+// belongs to that wrapper, not to its embedded TableValuedFunction, so the
+// wrapper itself must stay reachable while the analyzer and its output refer
+// to the function.
+func (c *catalogState) keepTVF(tvf any) {
 	c.mu.Lock()
 	c.keepTVFs = append(c.keepTVFs, tvf)
 	c.mu.Unlock()
+}
 
-	c.stubTVFLookups.Add(1)
+func (c *catalogState) tvfRelation(cols []ColumnMeta) (*googlesql.TVFRelation, error) {
+	schemaCols := make([]*googlesql.TVFSchemaColumn, 0, len(cols))
+	for _, col := range cols {
+		colType, err := c.columnTypeToGoogleSQL(col)
+		if err != nil {
+			return nil, fmt.Errorf("column %q: %w", col.Name, err)
+		}
 
-	return base, nil
+		schemaCols = append(schemaCols, &googlesql.TVFSchemaColumn{Name: col.Name, Type_: colType})
+	}
+
+	relSchema, err := googlesql.NewTVFRelation(schemaCols)
+	if err != nil {
+		return nil, fmt.Errorf("NewTVFRelation: %w", err)
+	}
+
+	return relSchema, nil
+}
+
+func (c *catalogState) findProcedure(path []string) (*googlesql.Procedure, error) {
+	if r, ok := c.overlay.lookupRoutine(RoutineProcedure, path, c.store.DefaultProject(), c.store.DefaultDataset()); ok {
+		return c.scriptProcedure(path, r)
+	}
+
+	return nil, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
 }
 
 // stubTVFOutputColumns returns the fixed output schema of a stubbed BigQuery
 // table-valued function. Most of these functions also pass through the columns
 // of their input table, or add columns that depend on the model, which a fixed
-// schema cannot express; IsStubTVFSchemaError covers the resulting misses.
+// schema cannot express; IsApproximationError covers the resulting misses.
 func stubTVFOutputColumns(upperName string) []ColumnMeta {
 	switch upperName {
 	case "ML.FORECAST":
@@ -1471,26 +1502,50 @@ func stubTVFOutputColumns(upperName string) []ColumnMeta {
 	}
 }
 
-// StubTVFMark returns a mark to pass to IsStubTVFSchemaError after analyzing
-// one statement with this catalog.
-func (c *Catalog) StubTVFMark() int64 {
-	if c == nil || c.state == nil {
-		return 0
-	}
-
-	return c.state.stubTVFLookups.Load()
+// AnalysisMark records how many approximate catalog objects a Catalog has
+// handed out; see IsApproximationError.
+type AnalysisMark struct {
+	stubTVFs        int64
+	opaqueFunctions int64
 }
 
-// IsStubTVFSchemaError reports whether err, returned by analyzing a statement
-// after StubTVFMark returned mark, is a name-resolution error that may come
-// from the approximate output schema of a stubbed table-valued function such
-// as ML.PREDICT or ML.GENERATE_TEXT. Those functions return the columns of
-// their input table and columns that depend on the model, so a valid
-// reference to such a column fails against the fixed stub schema. Callers
-// drop the error rather than report it; the cost is that a misspelled column
-// in the same statement goes unreported.
-func (c *Catalog) IsStubTVFSchemaError(mark int64, err error) bool {
-	if err == nil || c == nil || c.state == nil || c.state.stubTVFLookups.Load() == mark {
+// Mark returns the mark to pass to IsApproximationError after analyzing one
+// statement with this catalog.
+func (c *Catalog) Mark() AnalysisMark {
+	if c == nil || c.state == nil {
+		return AnalysisMark{}
+	}
+
+	return AnalysisMark{
+		stubTVFs:        c.state.stubTVFLookups.Load(),
+		opaqueFunctions: c.state.opaqueFunctionLookups.Load(),
+	}
+}
+
+// IsApproximationError reports whether err, returned by analyzing a statement
+// after Mark returned mark, may be a false error caused by an object the
+// catalog can only approximate. Callers drop such an error rather than report
+// it; the cost is that a genuine error of the same kind in that statement goes
+// unreported. Two cases qualify:
+//
+//   - A name-resolution error in a statement that used a stub table-valued
+//     function such as ML.PREDICT or ML.GENERATE_TEXT. Those functions return
+//     the columns of their input table and columns that depend on the model,
+//     so a valid reference to such a column fails against the stub schema.
+//   - Any error in a statement that called a script function with ANY TYPE
+//     arguments and no RETURNS clause. BigQuery infers its result type at
+//     each call from the body, which GoogleSQL can only do for its own
+//     templated SQL functions, so the catalog declares a placeholder type.
+func (c *Catalog) IsApproximationError(mark AnalysisMark, err error) bool {
+	if err == nil || c == nil || c.state == nil {
+		return false
+	}
+
+	if c.state.opaqueFunctionLookups.Load() != mark.opaqueFunctions {
+		return true
+	}
+
+	if c.state.stubTVFLookups.Load() == mark.stubTVFs {
 		return false
 	}
 
