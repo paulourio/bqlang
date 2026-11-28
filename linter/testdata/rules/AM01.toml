@@ -79,3 +79,46 @@ SELECT DISTINCT country, COUNT(*) AS n
   FROM users
  GROUP BY country;
 """
+
+[[cases]]
+description = "DISTINCT over a strict subset of the GROUP BY keys still merges groups: reported as ambiguous without a fix"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT DISTINCT country
+  FROM users
+ GROUP BY country, user_id;
+"""
+
+[[cases]]
+description = "Window function over grouped rows keeps DISTINCT without a fix"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+SELECT DISTINCT country, COUNT(*) OVER () AS n
+  FROM users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "GROUP BY ordinals, select aliases, and GROUP BY ALL projecting every key keep the removal fix"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT country, UPPER(country) AS cc
+  FROM users
+ GROUP BY 1, cc;
+
+SELECT country, COUNT(*) AS n
+  FROM users
+ GROUP BY ALL;
+"""
+input = """
+SELECT DISTINCT country, UPPER(country) AS cc
+  FROM users
+ GROUP BY 1, cc;
+
+SELECT DISTINCT country, COUNT(*) AS n
+  FROM users
+ GROUP BY ALL;
+"""

@@ -36,9 +36,24 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 
 	distinctTok, found := sfaFindWordToken(a.Tokens, a.SQL, int(a.Nodes[selID].Start), searchEnd, "DISTINCT")
 	span := nodeSpan(a, selID)
-	var fixes []FixSpec
 	if found {
 		span = syntax.ByteSpan{Start: distinctTok.Start, End: distinctTok.End}
+	}
+
+	gbID := a.ChildByKind(selID, googlesql.ASTNodeKindAstGroupBy)
+	if !am01DistinctRedundant(a, listID, gbID) {
+		ctx.Report(Finding{
+			Code: "AM01",
+			Span: span,
+			Message: "SELECT DISTINCT combined with GROUP BY is ambiguous; " +
+				"DISTINCT can still merge groups whose keys are not all selected",
+		})
+
+		return
+	}
+
+	var fixes []FixSpec
+	if found {
 		end := distinctTok.End
 		for i := sfaTokenIndexFrom(a.Tokens, end); i < len(a.Tokens); i++ {
 			tok := a.Tokens[i]
@@ -62,6 +77,54 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 		Message: "SELECT DISTINCT combined with GROUP BY is ambiguous; GROUP BY already yields one row per group",
 		Fixes:   fixes,
 	})
+}
+
+// am01DistinctRedundant reports whether GROUP BY already makes every output
+// row distinct: each grouping key is projected by the select list (ordinal,
+// alias, or identical expression; GROUP BY ALL projects its keys by
+// definition), and no window function recomputes values over the grouped
+// rows. Grouping sets, ROLLUP, CUBE, stars, and unprojected keys leave
+// DISTINCT able to merge groups.
+func am01DistinctRedundant(a *sqlir.FlatAST, listID, gbID uint32) bool {
+	if gbID == sqlir.InvalidNode {
+		return false
+	}
+
+	items := childList(a, listID)
+	for _, col := range items {
+		expr := a.Nodes[col].FirstChild
+		if a.Kind(col) != googlesql.ASTNodeKindAstSelectColumn || expr == sqlir.InvalidNode {
+			return false
+		}
+
+		switch a.Kind(expr) {
+		case googlesql.ASTNodeKindAstStar, googlesql.ASTNodeKindAstStarWithModifiers,
+			googlesql.ASTNodeKindAstDotStar, googlesql.ASTNodeKindAstDotStarWithModifiers:
+			return false
+		default:
+		}
+
+		if subtreeHasAnyKind(a, expr, googlesql.ASTNodeKindAstAnalyticFunctionCall) {
+			return false
+		}
+	}
+
+	keys := childList(a, gbID)
+	if len(keys) == 0 {
+		return false
+	}
+
+	for _, k := range keys {
+		if a.Kind(k) == googlesql.ASTNodeKindAstGroupByAll {
+			continue
+		}
+
+		if _, _, ok := groupingKeySelectIndex(a, k, items); !ok {
+			return false
+		}
+	}
+
+	return true
 }
 
 // --- AM03: mixed explicit and implicit ORDER BY directions ---
