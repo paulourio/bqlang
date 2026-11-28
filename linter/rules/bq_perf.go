@@ -1362,14 +1362,27 @@ func functionCallNameAndArgs(a *sqlir.FlatAST, fnID uint32) (string, []uint32) {
 	var name string
 	switch a.Kind(callee) {
 	case googlesql.ASTNodeKindAstPathExpression:
-		name = strings.ToUpper(strings.Join(a.PathParts(callee), "."))
+		if part, ok := a.SinglePathPart(callee); ok {
+			name = strings.ToUpper(part)
+		} else {
+			name = strings.ToUpper(strings.Join(a.PathParts(callee), "."))
+		}
 	case googlesql.ASTNodeKindAstIdentifier:
 		name = strings.ToUpper(identValue(a, callee))
 	default:
 		return "", nil
 	}
 
-	var args []uint32
+	n := 0
+	for c := a.Nodes[callee].NextSibling; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		n++
+	}
+
+	if n == 0 {
+		return name, nil
+	}
+
+	args := make([]uint32, 0, n)
 	for c := a.Nodes[callee].NextSibling; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		args = append(args, c)
 	}

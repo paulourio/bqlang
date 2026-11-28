@@ -134,8 +134,8 @@ func checkCV02Node(ctx *ASTContext, callID uint32) {
 		return
 	}
 
-	parts := a.PathParts(fnPath)
-	if len(parts) != 1 || !strings.EqualFold(parts[0], "IFNULL") || a.IsQuoted(fnPath) {
+	name, single := a.SinglePathPart(fnPath)
+	if !single || !strings.EqualFold(name, "IFNULL") || a.IsQuoted(fnPath) {
 		return
 	}
 

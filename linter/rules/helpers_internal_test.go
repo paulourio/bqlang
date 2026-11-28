@@ -138,3 +138,77 @@ func TestFindAncestorKindMatchesParentWalk(t *testing.T) {
 
 	require.Positive(t, found)
 }
+
+// TestFunctionCallNameAndArgsMatchesPathParts checks the single-segment
+// shortcut of functionCallNameAndArgs against joining PathParts, on every
+// function call of every fixture statement.
+func TestFunctionCallNameAndArgsMatchesPathParts(t *testing.T) {
+	oracle := func(a *sqlir.FlatAST, fnID uint32) (string, []uint32) {
+		callee := a.Nodes[fnID].FirstChild
+		if callee == sqlir.InvalidNode {
+			return "", nil
+		}
+
+		var name string
+		switch a.Kind(callee) {
+		case googlesql.ASTNodeKindAstPathExpression:
+			name = strings.ToUpper(strings.Join(a.PathParts(callee), "."))
+		case googlesql.ASTNodeKindAstIdentifier:
+			name = strings.ToUpper(identValue(a, callee))
+		default:
+			return "", nil
+		}
+
+		var args []uint32
+		for c := a.Nodes[callee].NextSibling; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+			args = append(args, c)
+		}
+
+		return name, args
+	}
+
+	calls, multi := 0, 0
+	for _, a := range fixtureFlatASTs(t) {
+		for id := range uint32(len(a.Nodes)) {
+			if a.Kind(id) != googlesql.ASTNodeKindAstFunctionCall {
+				continue
+			}
+
+			wantName, wantArgs := oracle(a, id)
+			gotName, gotArgs := functionCallNameAndArgs(a, id)
+			require.Equal(t, wantName, gotName, "node %d in:\n%s", id, a.SQL)
+			require.Equal(t, wantArgs, gotArgs, "node %d in:\n%s", id, a.SQL)
+			calls++
+			if strings.Contains(gotName, ".") {
+				multi++
+			}
+		}
+	}
+
+	require.Greater(t, calls, 500)
+	require.Positive(t, multi)
+}
+
+// TestFunctionCallNameAndArgsAllocatesOnlyArgs pins the allocation cost of
+// functionCallNameAndArgs on a one-segment upper-case name: the argument
+// slice and nothing else.
+func TestFunctionCallNameAndArgsAllocatesOnlyArgs(t *testing.T) {
+	a := parseDupFlatAST(t, benchdata.DeepNesting(10))
+	calls := 0
+	for id := range uint32(len(a.Nodes)) {
+		if a.Kind(id) == googlesql.ASTNodeKindAstFunctionCall {
+			calls++
+		}
+	}
+
+	require.Equal(t, 10, calls)
+
+	allocs := testing.AllocsPerRun(10, func() {
+		for id := range uint32(len(a.Nodes)) {
+			if a.Kind(id) == googlesql.ASTNodeKindAstFunctionCall {
+				_, _ = functionCallNameAndArgs(a, id)
+			}
+		}
+	})
+	require.InDelta(t, float64(calls), allocs, 0.5)
+}

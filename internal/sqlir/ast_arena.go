@@ -240,19 +240,62 @@ func (a *FlatAST) PathParts(pathID uint32) []string {
 	}
 
 	var parts []string
-	a.ForEachChild(pathID, func(cid uint32) bool {
-		if a.Kind(cid) == googlesql.ASTNodeKindAstIdentifier {
-			if name := a.Payload(cid); name != "" {
-				parts = append(parts, name)
-			} else {
-				parts = append(parts, a.Text(cid))
-			}
+	for c := a.Nodes[pathID].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) == googlesql.ASTNodeKindAstIdentifier {
+			parts = append(parts, a.pathPart(c))
 		}
-
-		return true
-	})
+	}
 
 	return parts
+}
+
+// SinglePathPart returns the only segment of a one-part ASTPathExpression,
+// as PathParts would, without allocating. ok is false for any other node
+// or segment count.
+func (a *FlatAST) SinglePathPart(pathID uint32) (part string, ok bool) {
+	if a == nil || a.Kind(pathID) != googlesql.ASTNodeKindAstPathExpression {
+		return "", false
+	}
+
+	n := 0
+	for c := a.Nodes[pathID].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
+			continue
+		}
+
+		if n++; n > 1 {
+			return "", false
+		}
+
+		part = a.pathPart(c)
+	}
+
+	return part, n == 1
+}
+
+// PathPartCount returns len(a.PathParts(pathID)) without allocating.
+func (a *FlatAST) PathPartCount(pathID uint32) int {
+	if a == nil || a.Kind(pathID) != googlesql.ASTNodeKindAstPathExpression {
+		return 0
+	}
+
+	n := 0
+	for c := a.Nodes[pathID].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) == googlesql.ASTNodeKindAstIdentifier {
+			n++
+		}
+	}
+
+	return n
+}
+
+// pathPart returns the canonical text of identifier id within a path.
+func (a *FlatAST) pathPart(id uint32) string {
+	if name := a.Payload(id); name != "" {
+		return name
+	}
+
+	return a.Text(id)
 }
 
 // TablePaths returns the identifier segments of every ASTTablePathExpression

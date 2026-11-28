@@ -207,7 +207,7 @@ func bqi005Edits(a *sqlir.FlatAST, spine []uint32) []EditSpec {
 		fs, fe := exprSpan(a, firstCallArg(a, call))
 		callee := a.Nodes[call].FirstChild
 		nameText := a.Text(callee)
-		if len(a.PathParts(callee)) > 1 {
+		if a.PathPartCount(callee) > 1 {
 			nameText = "(" + nameText + ")"
 		}
 
