@@ -10,6 +10,19 @@ Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt
 
 **Fix.** `safe`: autofix applied by `--fix` and `source.fixAll`. `unsafe`: autofix applied only with `unsafe_fixes = true` (`--unsafe-fixes`). `display_only`: editor quick fix, never batch-applied. `none`: diagnostic only.
 
+## Rule sets
+
+A rule set selects rules by the metadata in the tables below. Its name starts with `@` and works in every rule list: `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable`, the lists in `per_file_ignores`, the matching command-line flags, and `noqa` comments. Rule sets are not keys of `[lint.severity]`. An unknown name is a configuration or command-line error; in a `noqa` comment, `BQL002` reports it. Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`.
+
+| Set | Rules | Members |
+| :--- | ---: | :--- |
+| `@default` | 68 | Rules enabled by default. Same as `DEFAULT`. |
+| `@all` | 108 | Every rule. Same as `ALL`. |
+| `@ast-only` | 80 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
+| `@semantic` | 7 | Rules in the Semantic tier: they run only when catalog resolution is active. |
+| `@fixable` | 65 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
+| `@safe-fix` | 30 | Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply. |
+
 ## aliasing
 
 | Code | Rule | Slug | Default | Severity | Tier | Fix | Status |

@@ -57,6 +57,7 @@ func renderIndex(rules []linter.RuleMeta) []byte {
 	}
 
 	b.WriteString("\n")
+	writePresetSection(&b, rules)
 
 	for _, cat := range categoriesInOrder(rules) {
 		fmt.Fprintf(&b, "\n## %s\n\n", cat)
@@ -100,6 +101,7 @@ func renderRulePage(m linter.RuleMeta, opts, familyOpts []Option) []byte {
 	fmt.Fprintf(&b, "| Resolution tier | %s: %s |\n", tierLabel(m.ResolutionMode), tierDetail(m.ResolutionMode))
 	fmt.Fprintf(&b, "| Fixability | `%s`: %s |\n", m.Fixability, fixDetail(m.Fixability))
 	fmt.Fprintf(&b, "| Tags | %s |\n", codeList(tagNames(m.Tags)))
+	fmt.Fprintf(&b, "| Rule sets | %s |\n", codeList(presetNames(m)))
 
 	b.WriteString("\n## Configuration\n\n")
 	fmt.Fprintf(&b, "Select or ignore this rule with %s, or with the `%s` prefix.\n\n",
@@ -129,6 +131,44 @@ func renderRulePage(m linter.RuleMeta, opts, familyOpts []Option) []byte {
 	}
 
 	return b.Bytes()
+}
+
+// writePresetSection lists the rule sets with their member counts, taken
+// from the same RuleSpec.InPreset that selector matching uses.
+func writePresetSection(b *bytes.Buffer, rules []linter.RuleMeta) {
+	b.WriteString("\n## Rule sets\n\n")
+	b.WriteString("A rule set selects rules by the metadata in the tables below. ")
+	b.WriteString("Its name starts with `@` and works in every rule list: `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable`, ")
+	b.WriteString("the lists in `per_file_ignores`, the matching command-line flags, and `noqa` comments. ")
+	b.WriteString("Rule sets are not keys of `[lint.severity]`. ")
+	b.WriteString("An unknown name is a configuration or command-line error; in a `noqa` comment, `BQL002` reports it. ")
+	b.WriteString("Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`.\n\n")
+	b.WriteString("| Set | Rules | Members |\n| :--- | ---: | :--- |\n")
+
+	for _, p := range bqconfig.RulePresets() {
+		n := 0
+		for _, m := range rules {
+			if m.RuleSpec().InPreset(p) {
+				n++
+			}
+		}
+
+		fmt.Fprintf(b, "| `%s` | %d | %s |\n", p.Name(), n, p.Summary())
+	}
+}
+
+// presetNames lists the rule sets m belongs to.
+func presetNames(m linter.RuleMeta) []string {
+	spec := m.RuleSpec()
+
+	var out []string
+	for _, p := range bqconfig.RulePresets() {
+		if spec.InPreset(p) {
+			out = append(out, p.Name())
+		}
+	}
+
+	return out
 }
 
 func writeOptionTable(b *bytes.Buffer, opts []Option) {

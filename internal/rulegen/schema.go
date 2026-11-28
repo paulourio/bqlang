@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/linter"
 )
 
@@ -14,6 +15,7 @@ type obj = map[string]any
 const (
 	jsonSchemaDraft = "http://json-schema.org/draft-07/schema#"
 	refSelector     = "#/definitions/ruleSelector"
+	refSevSelector  = "#/definitions/severitySelector"
 	refSeverity     = "#/definitions/severity"
 	refRules        = "#/definitions/rules"
 	nonBlank        = `\S`
@@ -24,10 +26,11 @@ const (
 // which other packages own, open.
 func renderLintSchema(in Input, keys []lintKey) ([]byte, error) {
 	defs := obj{
-		"severity":     obj{"type": "string", "enum": severityValues()},
-		"ruleSelector": ruleSelectorSchema(in.Rules),
-		"rules":        rulesTableSchema(in),
-		"lint":         lintTableSchema(keys),
+		"severity":         obj{"type": "string", "enum": severityValues()},
+		"ruleSelector":     ruleSelectorSchema(in.Rules, true),
+		"severitySelector": ruleSelectorSchema(in.Rules, false),
+		"rules":            rulesTableSchema(in),
+		"lint":             lintTableSchema(keys),
 	}
 
 	for code, opts := range in.Options {
@@ -96,7 +99,7 @@ func lintKeySchema(k lintKey) obj {
 	case keySeverityMap:
 		s = obj{
 			"type":                 "object",
-			"propertyNames":        obj{"$ref": refSelector},
+			"propertyNames":        obj{"$ref": refSevSelector},
 			"additionalProperties": obj{"$ref": refSeverity},
 		}
 	case keyPerFileIgnores:
@@ -127,10 +130,20 @@ func lintKeySchema(k lintKey) obj {
 
 // ruleSelectorSchema accepts every selector bqconfig matches: rule codes,
 // domain prefixes, ALL, and DEFAULT in any letter case, plus slugs and
-// aliases. The enum branch drives editor completion.
-func ruleSelectorSchema(rules []linter.RuleMeta) obj {
+// aliases. With presets it also accepts the rule sets, which [lint.severity]
+// keys reject. The enum branch drives editor completion.
+func ruleSelectorSchema(rules []linter.RuleMeta, presets bool) obj {
 	enum := []string{"ALL", "DEFAULT"}
 	enum = append(enum, rulePrefixes(rules)...)
+	desc := "Rule selector: a rule code, slug, or alias, a domain prefix, ALL, or DEFAULT."
+
+	if presets {
+		for _, p := range bqconfig.RulePresets() {
+			enum = append(enum, p.Name())
+		}
+
+		desc = "Rule selector: a rule code, slug, or alias, a domain prefix, a rule set such as @ast-only, ALL, or DEFAULT."
+	}
 
 	alts := make([]string, 0, len(rules)+len(enum))
 	for _, e := range enum {
@@ -144,7 +157,7 @@ func ruleSelectorSchema(rules []linter.RuleMeta) obj {
 
 	return obj{
 		"type":        "string",
-		"description": "Rule selector: a rule code, slug, or alias, a domain prefix, ALL, or DEFAULT.",
+		"description": desc,
 		"anyOf": []any{
 			obj{"enum": enum},
 			obj{"pattern": "^(?:" + strings.Join(alts, "|") + ")$"},

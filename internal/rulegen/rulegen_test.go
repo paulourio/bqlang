@@ -2,6 +2,7 @@ package rulegen
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/linter"
 )
 
@@ -151,6 +153,11 @@ func TestRenderSchemaCoversRegistrySelectors(t *testing.T) {
 					Enum []string `json:"enum"`
 				} `json:"anyOf"`
 			} `json:"ruleSelector"`
+			SeveritySelector struct {
+				AnyOf []struct {
+					Enum []string `json:"enum"`
+				} `json:"anyOf"`
+			} `json:"severitySelector"`
 			Rules struct {
 				Properties map[string]any `json:"properties"`
 			} `json:"rules"`
@@ -168,6 +175,35 @@ func TestRenderSchemaCoversRegistrySelectors(t *testing.T) {
 
 	assert.Contains(t, enum, "DEFAULT")
 	assert.Contains(t, enum, "BQP")
+
+	// Rule sets are selectors in lists but not [lint.severity] keys.
+	sevEnum := schema.Definitions.SeveritySelector.AnyOf[0].Enum
+	for _, p := range bqconfig.RulePresets() {
+		assert.Contains(t, enum, p.Name())
+		assert.NotContains(t, sevEnum, p.Name())
+	}
+
+	assert.Contains(t, sevEnum, "DEFAULT")
+}
+
+// TestRenderIndexListsRuleSets checks the rule set table against the
+// registry, so its counts cannot drift from selector matching.
+func TestRenderIndexListsRuleSets(t *testing.T) {
+	t.Parallel()
+
+	in := realInput(t)
+	files, err := Render(in)
+	require.NoError(t, err)
+
+	index := string(files[path.Join(RulesDocDir, indexName)])
+	for _, p := range bqconfig.RulePresets() {
+		set, ok := linter.ResolveSelector(p.Name())
+		require.True(t, ok)
+		assert.Contains(t, index, fmt.Sprintf("| `%s` | %d | %s |\n", p.Name(), set.Count(), p.Summary()))
+	}
+
+	cv04 := string(files[rulePagePath("CV04")])
+	assert.Contains(t, cv04, "| Rule sets | `@default`, `@all`, `@ast-only`, `@fixable`, `@safe-fix` |\n")
 }
 
 func TestRenderRejectsRegistryOptionDrift(t *testing.T) {
