@@ -2357,7 +2357,7 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQN001", slug: "dataset-naming-layer", schema: new(schemaBQN001())},
 		{code: "BQN002", slug: "table-naming-suffix", schema: new(schemaBQN002())},
 		{code: "BQN003", slug: "column-iso11179-class-word", schema: new(schemaBQN003())},
-		{code: "BQN004", slug: "class-word-type-mismatch"},
+		{code: "BQN004", slug: "class-word-type-mismatch", schema: new(schemaBQN004())},
 		{code: "BQN", schema: new(schemaBQNFamily())},
 		{code: "BQL001", slug: "unused-noqa"},
 		{code: "BQL002", slug: "unknown-noqa-code"},
@@ -3286,6 +3286,27 @@ func schemaBQN003() ruleSchema {
 
 			out := make(RuleOptions)
 			setSliceStrings(out, md, rawKey, "column_class_words", t.ColumnClassWords)
+			setSliceStrings(out, md, rawKey, "exempt_columns", t.ExemptColumns)
+
+			return out, validateBQNRuleOptions(out)
+		},
+		validateMap: validateBQNRuleOptions,
+	}
+}
+
+func schemaBQN004() ruleSchema {
+	type opts struct {
+		ExemptColumns []string `toml:"exempt_columns"`
+	}
+
+	return ruleSchema{
+		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
+			var t opts
+			if err := md.PrimitiveDecode(prim, &t); err != nil {
+				return nil, err
+			}
+
+			out := make(RuleOptions)
 			setSliceStrings(out, md, rawKey, "exempt_columns", t.ExemptColumns)
 
 			return out, validateBQNRuleOptions(out)

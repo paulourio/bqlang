@@ -1,0 +1,130 @@
+rule = "BQN004"
+
+[[cases]]
+description = "Declared DDL types contradicting class words trigger BQN004"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact (
+  order_id INT64,
+  created_dt TIMESTAMP,
+  item_qty FLOAT64,
+  active_ind BOOLEAN,
+  total_amt DECIMAL(18, 2),
+  refund_ind INT64
+);
+"""
+
+[[cases]]
+description = "Statically typed CTAS expressions and ADD COLUMN contradicting class words trigger BQN004"
+kind = "positive"
+expect_count = 3
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE ds.users_dim AS
+SELECT CURRENT_TIMESTAMP() AS load_dt,
+       CAST(user_id AS STRING) AS user_cnt,
+       DATE '2024-01-01' AS snapshot_dt,
+       country AS country_ts
+  FROM proj.ds.users;
+
+ALTER TABLE ds.users_dim ADD COLUMN signup_ts DATE;
+"""
+
+[[cases]]
+description = "Resolved mode confirms a CTAS mismatch with the analyzed output type"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE proj.ds.users_dim AS
+SELECT user_id,
+       TIMESTAMP(created_dt) AS created_dt
+  FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "Matching types, untyped class words, unknown expression types, TEMP tables, and exempt columns are clean"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+
+[lint.rules.bqn004]
+exempt_columns = ["legacy_*"]
+"""
+input = """
+CREATE TABLE ds.orders_fact (
+  order_id STRING,
+  created_dt DATE,
+  created_ts TIMESTAMP,
+  item_qty INT64,
+  churn_p FLOAT64,
+  customer_bk STRING,
+  metric_val FLOAT64,
+  legacy_load_dt TIMESTAMP
+);
+
+CREATE TABLE ds.users_dim AS
+SELECT created_dt AS signup_ts, user_id
+  FROM proj.ds.users;
+
+CREATE TEMP TABLE tmp_orders (created_dt TIMESTAMP);
+"""
+
+[[cases]]
+description = "Jinja templates keep declared-type checks on literal columns"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+{# events model #}
+CREATE TABLE IF NOT EXISTS {{ target }}.events_fact (
+  event_id INT64,
+  event_dt TIMESTAMP,
+  payload_json JSON
+);
+"""
+
+[[cases]]
+description = "Pipe EXTEND with a statically typed mismatch triggers BQN004"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE ds.users_dim AS
+FROM proj.ds.users
+|> EXTEND CAST(created_dt AS DATE) AS signup_dt, CAST(user_id AS STRING) AS signup_ts
+|> SELECT user_id, signup_dt, signup_ts;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQN004 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact (created_dt TIMESTAMP);
+"""

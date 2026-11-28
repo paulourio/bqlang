@@ -1,0 +1,117 @@
+rule = "BQN002"
+
+[[cases]]
+description = "Persistent tables and views without an approved suffix trigger BQN002"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+"""
+input = """
+CREATE TABLE proj.ds.orders (order_id INT64);
+
+CREATE OR REPLACE VIEW ds.orders_summary AS
+SELECT order_id FROM proj.ds.orders;
+
+CREATE MATERIALIZED VIEW ds.mv_orders AS
+SELECT order_id FROM proj.ds.orders;
+
+CREATE TABLE `proj.ds.order_items` COPY proj.ds.items;
+"""
+
+[[cases]]
+description = "Approved suffixes, date shards, TEMP tables, schemas, ALTER, CTEs, and queries are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact (order_id INT64);
+
+CREATE TABLE ds.customer_dim (customer_id INT64);
+
+CREATE TABLE ds.customer_hub (customer_hk BYTES);
+
+CREATE VIEW ds.orders_vw AS SELECT order_id FROM proj.ds.orders_fact;
+
+CREATE MATERIALIZED VIEW ds.orders_mvw AS SELECT order_id FROM proj.ds.orders_fact;
+
+CREATE TABLE ds.events_fact_20240101 (event_id INT64);
+
+CREATE TABLE ds.Churn_PRED (user_id INT64);
+
+CREATE TEMP TABLE tmp_orders AS SELECT 1 AS order_id;
+
+CREATE SCHEMA proj.analytics;
+
+ALTER TABLE ds.orders ADD COLUMN status_cd STRING;
+
+WITH orders AS (SELECT 1 AS order_id)
+SELECT order_id FROM orders;
+"""
+
+[[cases]]
+description = "Custom table_suffixes replace the defaults"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+
+[lint.rules.bqn002]
+table_suffixes = ["stg", "_mart"]
+"""
+input = """
+CREATE TABLE ds.orders_stg (order_id INT64);
+
+CREATE TABLE ds.orders_mart (order_id INT64);
+
+CREATE TABLE ds.orders_fact (order_id INT64);
+"""
+
+[[cases]]
+description = "Jinja templated table names are skipped while literal names are checked"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+"""
+input = """
+CREATE OR REPLACE TABLE ds.{{ model_name }} AS
+SELECT 1 AS order_id;
+
+CREATE OR REPLACE TABLE ds.orders AS
+SELECT {{ col }} AS order_id;
+"""
+
+[[cases]]
+description = "Pipe syntax CTAS into an unsuffixed table triggers BQN002"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+"""
+input = """
+CREATE TABLE ds.active_users AS
+FROM proj.ds.users
+|> WHERE country = 'BR'
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQN002 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQN002"]
+"""
+input = """
+CREATE TABLE proj.ds.orders (order_id INT64);
+"""

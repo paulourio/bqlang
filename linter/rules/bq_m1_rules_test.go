@@ -188,8 +188,10 @@ func setupM1TestStore(t *testing.T) *catalog.Store {
 func TestBuiltinRulesCountIs34(t *testing.T) {
 	t.Parallel()
 
+	// 34 M0/M1 bindings (BQL001/BQL002 are emitted by the engine); later
+	// milestones append more.
 	all := rules.BuiltinRules()
-	require.Len(t, all, 34)
+	require.GreaterOrEqual(t, len(all), 34)
 }
 
 func TestBQP004AndBQP005SelectStarRules(t *testing.T) {

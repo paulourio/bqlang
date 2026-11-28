@@ -1,0 +1,136 @@
+rule = "BQN001"
+
+[[cases]]
+description = "CREATE SCHEMA and DDL dataset qualifiers outside the layer convention trigger BQN001"
+kind = "positive"
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+"""
+input = """
+CREATE SCHEMA proj.marketing;
+
+CREATE TABLE proj.Sales_orders_04_anl.orders_fact (order_id INT64);
+
+CREATE OR REPLACE VIEW sales_orders_09_xyz.orders_vw AS
+SELECT order_id FROM proj.ds.orders;
+"""
+
+[[cases]]
+description = "Conforming datasets, unqualified targets, TEMP tables, CTEs, and queries are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+"""
+input = """
+CREATE SCHEMA IF NOT EXISTS proj.sales_orders_04_anl;
+
+CREATE TABLE sales_orders_01_lnd.orders_fact (order_id INT64);
+
+CREATE MATERIALIZED VIEW proj.ml_churn_05_feat.churn_mvw AS
+SELECT user_id FROM proj.ds.users;
+
+CREATE TABLE orders_fact (order_id INT64);
+
+CREATE TEMP TABLE tmp_orders AS
+SELECT 1 AS order_id;
+
+WITH marketing AS (SELECT 1 AS order_id)
+SELECT order_id FROM marketing;
+
+SELECT user_id FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "BQN001 is off by default"
+kind = "negative"
+input = """
+CREATE SCHEMA proj.marketing;
+"""
+
+[[cases]]
+description = "Shared [lint.rules.bqn] ignore_datasets globs and per-rule allowed_layers are honored"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN"]
+
+[lint.rules.bqn]
+ignore_datasets = ["scratch_*"]
+
+[lint.rules.bqn001]
+allowed_layers = ["bronze", "silver", "gold"]
+"""
+input = """
+CREATE TABLE scratch_dev.orders_fact (order_id INT64);
+
+CREATE TABLE sales_orders_gold.orders_fact (order_id INT64);
+
+CREATE TABLE sales_orders_04_anl.orders_fact (order_id INT64);
+"""
+
+[[cases]]
+description = "Custom dataset_pattern replaces the default layer convention"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+
+[lint.rules.bqn001]
+dataset_pattern = "^dw_[a-z]+$"
+"""
+input = """
+CREATE TABLE dw_sales.orders_fact (order_id INT64);
+
+CREATE TABLE sales_orders_04_anl.orders_fact (order_id INT64);
+"""
+
+[[cases]]
+description = "Jinja templated datasets are skipped while literal datasets inside blocks are checked"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+"""
+input = """
+CREATE OR REPLACE TABLE {{ target_schema }}.orders_fact AS
+SELECT 1 AS order_id;
+
+{% if var('legacy', false) %}
+CREATE OR REPLACE TABLE legacy.orders_fact AS
+SELECT 1 AS order_id;
+{% endif %}
+"""
+
+[[cases]]
+description = "Pipe syntax CTAS into a non-conforming dataset triggers BQN001"
+kind = "pipe"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+"""
+input = """
+CREATE TABLE raw.users_dim AS
+FROM proj.ds.users
+|> SELECT user_id;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQN001 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQN001"]
+"""
+input = """
+CREATE SCHEMA proj.marketing;
+"""

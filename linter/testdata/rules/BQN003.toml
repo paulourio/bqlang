@@ -1,0 +1,117 @@
+rule = "BQN003"
+
+[[cases]]
+description = "DDL, CTAS, and ADD COLUMN columns without an ISO 11179 class word trigger BQN003"
+kind = "positive"
+expect_count = 4
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact (
+  order_id INT64,
+  customer STRING,
+  amount NUMERIC,
+  shipping_address STRUCT<street_nm STRING, zip_cd STRING>,
+  tag_ids ARRAY<STRING>
+);
+
+CREATE TABLE ds.users_dim AS
+SELECT user_id, country AS country_cd, created_dt AS signup
+  FROM proj.ds.users;
+
+ALTER TABLE ds.orders_fact ADD COLUMN status STRING;
+"""
+
+[[cases]]
+description = "Conforming columns, TEMP tables, CTE and query columns, and stars are exempt"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+"""
+input = """
+CREATE TABLE ds.orders_fact (order_id INT64, order_ts TIMESTAMP, total_amt NUMERIC, churn_p FLOAT64);
+
+CREATE TEMP TABLE tmp_orders (customer STRING);
+
+CREATE TABLE ds.users_dim AS
+WITH base AS (SELECT user_id, country FROM proj.ds.users)
+SELECT * FROM base;
+
+SELECT user_id AS customer FROM proj.ds.users;
+"""
+
+[[cases]]
+description = "exempt_columns from [lint.rules.bqn] and [lint.rules.bqn003] are unioned; custom class words apply"
+kind = "positive"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+
+[lint.rules.bqn]
+exempt_columns = ["record_source"]
+
+[lint.rules.bqn003]
+exempt_columns = ["load_*"]
+column_class_words = ["id", "_key"]
+"""
+input = """
+CREATE TABLE ds.orders_sat (
+  order_key BYTES,
+  record_source STRING,
+  load_dts TIMESTAMP,
+  order_id INT64,
+  order_ts TIMESTAMP
+);
+"""
+
+[[cases]]
+description = "Jinja templated column names are skipped while literal names are checked"
+kind = "jinja"
+filename = "model.sql.j2"
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+"""
+input = """
+CREATE OR REPLACE TABLE {{ target }}.orders_fact AS
+SELECT user_id,
+       {{ amount_col }},
+       country
+  FROM {{ ref('users') }};
+"""
+
+[[cases]]
+description = "Pipe RENAME, DROP, EXTEND, and AGGREGATE shape the checked CTAS output"
+kind = "pipe"
+expect_count = 2
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+"""
+input = """
+CREATE TABLE ds.users_agg AS
+FROM proj.ds.users
+|> SELECT user_id AS uid, country, tags
+|> RENAME uid AS user_id
+|> DROP tags
+|> EXTEND 1 AS weight
+|> AGGREGATE COUNT(*) AS user_cnt GROUP BY country, weight;
+"""
+
+[[cases]]
+description = "Diagnostic-only BQN003 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQN003"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact (customer STRING);
+"""
