@@ -728,3 +728,219 @@ diagnostics_enabled = true
 		assert.Equal(t, SeverityError, merged.RequirePartitionFilterSeverity)
 	})
 }
+
+func TestLintCoexistenceAndStrictRejectionAcrossAllLayouts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid lint configurations across all 5 layouts", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name        string
+			toml        string
+			wantKeyword formatter.PrintCase
+			wantResolve ResolveMode
+			wantFormat  FormatAfterFixMode
+			wantAny     bool
+		}{
+			{
+				name:        "standalone lint",
+				toml:        "[lint]\nresolve = \"auto\"\nformat_after_fix = false\nselect = [\"BQP\"]\n",
+				wantKeyword: formatter.UpperCase,
+				wantResolve: ResolveModeAuto,
+				wantFormat:  FormatAfterFixFalse,
+				wantAny:     true,
+			},
+			{
+				name:        "empty lint table sets Section without Any",
+				toml:        "[lint]\n",
+				wantKeyword: formatter.UpperCase,
+				wantResolve: ResolveModeFalse,
+				wantFormat:  FormatAfterFixAuto,
+				wantAny:     false,
+			},
+			{
+				name:        "lint alongside flat options",
+				toml:        "keyword_style = \"LOWER_CASE\"\n[lint]\nenabled = false\nresolve = true\n",
+				wantKeyword: formatter.LowerCase,
+				wantResolve: ResolveModeTrue,
+				wantFormat:  FormatAfterFixAuto,
+				wantAny:     true,
+			},
+			{
+				name:        "lint alongside options section",
+				toml:        "[options]\nkeyword_style = \"LOWER_CASE\"\n[lint]\npreview = true\n",
+				wantKeyword: formatter.LowerCase,
+				wantResolve: ResolveModeFalse,
+				wantFormat:  FormatAfterFixAuto,
+				wantAny:     true,
+			},
+			{
+				name:        "lint alongside print_options section",
+				toml:        "[print_options]\nkeyword_style = \"LOWER_CASE\"\n[lint]\nfail_on = \"ERROR\"\n",
+				wantKeyword: formatter.LowerCase,
+				wantResolve: ResolveModeFalse,
+				wantFormat:  FormatAfterFixAuto,
+				wantAny:     true,
+			},
+			{
+				name: "lint alongside styles and lsp",
+				toml: `
+default_style = "default"
+
+[[styles]]
+name = "default"
+[styles.options]
+keyword_style = "LOWER_CASE"
+
+[lsp]
+default_project = "my-proj"
+
+[lint]
+resolve = false
+format_after_fix = "auto"
+
+[lint.severity]
+require_partition_filter = "Error"
+BQC = "warning"
+
+[lint.per_file_ignores]
+"models/staging/**/*.sql" = ["BQP004"]
+
+[lint.rules.bqn]
+exempt_columns = ["record_source"]
+`,
+				wantKeyword: formatter.LowerCase,
+				wantResolve: ResolveModeFalse,
+				wantFormat:  FormatAfterFixAuto,
+				wantAny:     true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				cfgPath := filepath.Join(dir, ConfigFileName)
+				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
+
+				target := filepath.Join(dir, "q.sql")
+
+				loader, err := NewLoader("")
+				require.NoError(t, err)
+
+				cfg, err := loader.ConfigFor(target, false)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantKeyword, cfg.PrintOptions.KeywordStyle)
+				assert.Equal(t, tc.wantResolve, cfg.Lint.Resolve)
+				assert.Equal(t, tc.wantFormat, cfg.Lint.FormatAfterFix)
+				assert.True(t, cfg.LintDefined.Section)
+				assert.Equal(t, tc.wantAny, cfg.LintDefined.Any())
+
+				explicitLoader, err := NewLoader(cfgPath)
+				require.NoError(t, err)
+
+				ecfg, err := explicitLoader.ConfigFor(target, false)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantResolve, ecfg.Lint.Resolve)
+				assert.Equal(t, tc.wantFormat, ecfg.Lint.FormatAfterFix)
+			})
+		}
+	})
+
+	t.Run("rejects unknown keys inside lint across all builders", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name       string
+			toml       string
+			wantSubstr string
+		}{
+			{
+				name:       "unknown key in standalone lint",
+				toml:       "[lint]\nunknown_lint_key = true\n",
+				wantSubstr: `unknown option "lint.unknown_lint_key"`,
+			},
+			{
+				name:       "unknown key in lint alongside flat options",
+				toml:       "keyword_style = \"LOWER_CASE\"\n[lint]\nunknown_lint_key = true\n",
+				wantSubstr: `unknown option "lint.unknown_lint_key"`,
+			},
+			{
+				name:       "unknown key in lint alongside options section",
+				toml:       "[options]\nindentation = 2\n[lint]\nbad_lint = 1\n",
+				wantSubstr: `unknown option "lint.bad_lint"`,
+			},
+			{
+				name:       "unknown key in lint alongside print_options section",
+				toml:       "[print_options]\nindentation = 2\n[lint]\nbad_lint = 1\n",
+				wantSubstr: `unknown option "lint.bad_lint"`,
+			},
+			{
+				name:       "unknown key in lint alongside styles section",
+				toml:       "[[styles]]\nname = \"s\"\n[lint]\nbad_lint = 1\n",
+				wantSubstr: `unknown option "lint.bad_lint"`,
+			},
+			{
+				name:       "unknown nested table inside lint",
+				toml:       "[lint.bogus]\nx = 1\n",
+				wantSubstr: `unknown option "lint.bogus`,
+			},
+			{
+				name:       "unknown top-level key alongside valid lint",
+				toml:       "stray_key = 1\n[lint]\nenabled = true\n",
+				wantSubstr: `unknown option "stray_key"`,
+			},
+			{
+				name:       "unknown key inside lint.rules.al06 in flat layout",
+				toml:       "indentation = 2\n[lint.rules.al06]\nunknown_sub = 1\n",
+				wantSubstr: `unknown option "lint.rules.al06.unknown_sub"`,
+			},
+			{
+				name:       "non-table lint value",
+				toml:       "lint = \"not-a-table\"\n",
+				wantSubstr: "parse config",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				cfgPath := filepath.Join(dir, ConfigFileName)
+				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
+
+				_, err := NewLoader(cfgPath)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantSubstr)
+			})
+		}
+	})
+
+	t.Run("explicit empty lint cache_dir stays empty while relative resolves against BaseDir", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, ConfigFileName)
+		require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\ncache_dir = \"\"\n"), 0o600))
+
+		loader, err := NewLoader(cfgPath)
+		require.NoError(t, err)
+
+		loaded, err := loader.ConfigFor(filepath.Join(dir, "q.sql"), false)
+		require.NoError(t, err)
+		assert.Empty(t, loaded.Lint.CacheDir)
+
+		relCfg := filepath.Join(dir, "rel.toml")
+		require.NoError(t, os.WriteFile(relCfg, []byte("[lint]\ncache_dir = \".bqlint-cache\"\n"), 0o600))
+
+		relLoader, err := NewLoader(relCfg)
+		require.NoError(t, err)
+
+		relLoaded, err := relLoader.ConfigFor(filepath.Join(dir, "q.sql"), false)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, ".bqlint-cache"), relLoaded.Lint.CacheDir)
+	})
+}

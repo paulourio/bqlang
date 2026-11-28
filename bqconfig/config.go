@@ -475,11 +475,13 @@ func applyDefinedCostLSPOptions(dst, src *LSPOptions, def LSPDefinedFields) {
 	}
 }
 
-// LoadedConfig contains the resolved formatting and LSP options for a target file.
+// LoadedConfig contains the resolved formatting, LSP, and lint options for a target file.
 type LoadedConfig struct {
 	PrintOptions *formatter.PrintOptions
 	LSP          *LSPOptions
 	LSPDefined   LSPDefinedFields
+	Lint         *LintOptions
+	LintDefined  LintDefinedFields
 	BaseDir      string
 	ConfigPath   string
 }
@@ -528,12 +530,14 @@ type cachedConfigFile struct {
 }
 
 type parsedConfig struct {
-	configPath string
-	baseDir    string
-	styles     []compiledStyle
-	fallback   *formatter.PrintOptions
-	lsp        *LSPOptions
-	lspDefined LSPDefinedFields
+	configPath  string
+	baseDir     string
+	styles      []compiledStyle
+	fallback    *formatter.PrintOptions
+	lsp         *LSPOptions
+	lspDefined  LSPDefinedFields
+	lint        *LintOptions
+	lintDefined LintDefinedFields
 }
 
 type compiledStyle struct {
@@ -549,6 +553,7 @@ type rawConfigFile struct {
 	Options      *toml.Primitive `toml:"options"`
 	PrintOptions *toml.Primitive `toml:"print_options"`
 	LSP          *toml.Primitive `toml:"lsp"`
+	Lint         *toml.Primitive `toml:"lint"`
 }
 
 type rawStyleEntry struct {
@@ -622,6 +627,7 @@ func (l *Loader) ConfigFor(filename string, isStdin bool) (*LoadedConfig, error)
 		return &LoadedConfig{
 			PrintOptions: formatter.DefaultPrintOptions(),
 			LSP:          DefaultLSPOptions(),
+			Lint:         DefaultLintOptions(),
 		}, nil
 	}
 
@@ -660,40 +666,38 @@ func resolveFileDir(filename string) string {
 	return filepath.Dir(absPath)
 }
 
+type dirStep struct {
+	dir     string
+	fileCfg *parsedConfig
+}
+
 func (l *Loader) discoverFromDir(startDir string) (*parsedConfig, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	var visited []string
+	var steps []dirStep
+	var baseEffective *parsedConfig
 
 	dir := startDir
 	for {
 		if cfg, ok := l.dirCache[dir]; ok {
-			l.cacheDirs(visited, cfg)
+			baseEffective = cfg
 
-			return cfg, cfg != nil, nil
+			break
 		}
 
-		visited = append(visited, dir)
-
+		var fileCfg *parsedConfig
 		candidate := filepath.Join(dir, ConfigFileName)
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			entry, ok := l.fileCache[candidate]
-			if !ok {
-				parsed, perr := parseConfigFile(candidate)
-				entry = cachedConfigFile{cfg: parsed, err: perr}
-				l.fileCache[candidate] = entry
+			parsed, perr := l.loadCachedConfigFileLocked(candidate)
+			if perr != nil {
+				return nil, false, perr
 			}
 
-			if entry.err != nil {
-				return nil, false, entry.err
-			}
-
-			cCfg := entry.cfg
-			l.cacheDirs(visited, cCfg)
-
-			return cCfg, true, nil
+			fileCfg = parsed
 		}
+
+		steps = append(steps, dirStep{dir: dir, fileCfg: fileCfg})
 
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -703,15 +707,74 @@ func (l *Loader) discoverFromDir(startDir string) (*parsedConfig, bool, error) {
 		dir = parent
 	}
 
-	l.cacheDirs(visited, nil)
+	effective, err := l.foldAndCacheStepsLocked(steps, baseEffective)
+	if err != nil {
+		return nil, false, err
+	}
 
-	return nil, false, nil
+	return effective, effective != nil, nil
 }
 
-func (l *Loader) cacheDirs(dirs []string, cfg *parsedConfig) {
-	for _, d := range dirs {
-		l.dirCache[d] = cfg
+func (l *Loader) loadCachedConfigFileLocked(candidate string) (*parsedConfig, error) {
+	entry, ok := l.fileCache[candidate]
+	if !ok {
+		parsed, err := parseConfigFile(candidate)
+		entry = cachedConfigFile{cfg: parsed, err: err}
+		l.fileCache[candidate] = entry
 	}
+
+	return entry.cfg, entry.err
+}
+
+func (l *Loader) foldAndCacheStepsLocked(steps []dirStep, baseEffective *parsedConfig) (*parsedConfig, error) {
+	cur := baseEffective
+	for _, step := range slices.Backward(steps) {
+		if step.fileCfg != nil {
+			merged, err := mergeAncestorConfig(cur, step.fileCfg)
+			if err != nil {
+				return nil, err
+			}
+
+			cur = merged
+		}
+
+		l.dirCache[step.dir] = cur
+	}
+
+	return cur, nil
+}
+
+func mergeAncestorConfig(parentEffective, child *parsedConfig) (*parsedConfig, error) {
+	if parentEffective == nil {
+		return child, nil
+	}
+
+	mergedLint := MergeLintHierarchy(
+		parentEffective.lint,
+		child.lint,
+		child.lintDefined,
+		parentEffective.baseDir,
+		child.baseDir,
+	)
+
+	if err := mergedLint.Validate(); err != nil {
+		if !errors.Is(err, ErrInvalidLintOption) {
+			return nil, fmt.Errorf("config %s: %w: %w", child.configPath, err, ErrInvalidLintOption)
+		}
+
+		return nil, fmt.Errorf("config %s: %w", child.configPath, err)
+	}
+
+	return &parsedConfig{
+		configPath:  child.configPath,
+		baseDir:     child.baseDir,
+		styles:      child.styles,
+		fallback:    child.fallback,
+		lsp:         child.lsp,
+		lspDefined:  child.lspDefined,
+		lint:        mergedLint,
+		lintDefined: mergeLintDefinedFields(parentEffective.lintDefined, child.lintDefined),
+	}, nil
 }
 
 func (p *parsedConfig) selectConfig(filename string, isStdin bool) *LoadedConfig {
@@ -719,6 +782,8 @@ func (p *parsedConfig) selectConfig(filename string, isStdin bool) *LoadedConfig
 		PrintOptions: p.selectOptions(filename, isStdin),
 		LSP:          cloneLSPOptions(p.lsp),
 		LSPDefined:   p.lspDefined,
+		Lint:         cloneLintOptions(p.lint),
+		LintDefined:  p.lintDefined,
 		BaseDir:      p.baseDir,
 		ConfigPath:   p.configPath,
 	}
@@ -821,37 +886,37 @@ func parseConfigFile(cfgPath string) (*parsedConfig, error) {
 		return nil, cerr
 	}
 
+	lspOpts, lspDef, err := decodeLSPOptions(cfgPath, baseDir, md, raw.LSP)
+	if err != nil {
+		return nil, err
+	}
+
+	lintOpts, lintDef, err := decodeLintOptions(cfgPath, baseDir, md, raw.Lint)
+	if err != nil {
+		return nil, err
+	}
+
 	if hasStyles {
 		if len(raw.Styles) == 0 {
 			return nil, fmt.Errorf("config %s: styles section must define at least one style", cfgPath)
 		}
 
-		lspOpts, lspDef, lerr := decodeLSPOptions(cfgPath, baseDir, md, raw.LSP)
-		if lerr != nil {
-			return nil, lerr
-		}
-
-		return buildMultiStyleConfig(cfgPath, configPath, baseDir, md, &raw, lspOpts, lspDef)
+		return buildMultiStyleConfig(cfgPath, configPath, baseDir, md, &raw, lspOpts, lspDef, lintOpts, lintDef)
 	}
 
 	if raw.DefaultStyle != "" {
 		return nil, fmt.Errorf("config %s: default_style requires a styles section", cfgPath)
 	}
 
-	lspOpts, lspDef, err := decodeLSPOptions(cfgPath, baseDir, md, raw.LSP)
-	if err != nil {
-		return nil, err
-	}
-
 	if raw.Options != nil {
-		return buildSectionConfig(cfgPath, configPath, baseDir, md, *raw.Options, lspOpts, lspDef)
+		return buildSectionConfig(cfgPath, configPath, baseDir, md, *raw.Options, lspOpts, lspDef, lintOpts, lintDef)
 	}
 
 	if raw.PrintOptions != nil {
-		return buildSectionConfig(cfgPath, configPath, baseDir, md, *raw.PrintOptions, lspOpts, lspDef)
+		return buildSectionConfig(cfgPath, configPath, baseDir, md, *raw.PrintOptions, lspOpts, lspDef, lintOpts, lintDef)
 	}
 
-	return buildFlatConfig(cfgPath, configPath, baseDir, content, md, lspOpts, lspDef)
+	return buildFlatConfig(cfgPath, configPath, baseDir, content, md, lspOpts, lspDef, lintOpts, lintDef)
 }
 
 func checkConflictingSections(cfgPath string, hasStyles bool, raw *rawConfigFile) error {
@@ -952,6 +1017,8 @@ func buildSectionConfig(
 	prim toml.Primitive,
 	lspOpts *LSPOptions,
 	lspDef LSPDefinedFields,
+	lintOpts *LintOptions,
+	lintDef LintDefinedFields,
 ) (*parsedConfig, error) {
 	opts := formatter.DefaultPrintOptions()
 
@@ -968,11 +1035,13 @@ func buildSectionConfig(
 	}
 
 	return &parsedConfig{
-		configPath: configPath,
-		baseDir:    baseDir,
-		fallback:   opts,
-		lsp:        lspOpts,
-		lspDefined: lspDef,
+		configPath:  configPath,
+		baseDir:     baseDir,
+		fallback:    opts,
+		lsp:         lspOpts,
+		lspDefined:  lspDef,
+		lint:        lintOpts,
+		lintDefined: lintDef,
 	}, nil
 }
 
@@ -984,6 +1053,8 @@ func buildFlatConfig(
 	md toml.MetaData,
 	lspOpts *LSPOptions,
 	lspDef LSPDefinedFields,
+	lintOpts *LintOptions,
+	lintDef LintDefinedFields,
 ) (*parsedConfig, error) {
 	opts := formatter.DefaultPrintOptions()
 
@@ -993,13 +1064,13 @@ func buildFlatConfig(
 	}
 
 	for _, k := range mdFlat.Undecoded() {
-		if len(k) == 0 || k[0] != "lsp" {
+		if len(k) == 0 || (k[0] != "lsp" && k[0] != "lint") {
 			return nil, fmt.Errorf("config %s: unknown option %q", cfgPath, k.String())
 		}
 	}
 
 	for _, k := range md.Undecoded() {
-		if len(k) > 0 && k[0] == "lsp" {
+		if len(k) > 0 && (k[0] == "lsp" || k[0] == "lint") {
 			return nil, fmt.Errorf("config %s: unknown option %q", cfgPath, k.String())
 		}
 	}
@@ -1009,11 +1080,13 @@ func buildFlatConfig(
 	}
 
 	return &parsedConfig{
-		configPath: configPath,
-		baseDir:    baseDir,
-		fallback:   opts,
-		lsp:        lspOpts,
-		lspDefined: lspDef,
+		configPath:  configPath,
+		baseDir:     baseDir,
+		fallback:    opts,
+		lsp:         lspOpts,
+		lspDefined:  lspDef,
+		lint:        lintOpts,
+		lintDefined: lintDef,
 	}, nil
 }
 
@@ -1025,6 +1098,8 @@ func buildMultiStyleConfig(
 	raw *rawConfigFile,
 	lspOpts *LSPOptions,
 	lspDef LSPDefinedFields,
+	lintOpts *LintOptions,
+	lintDef LintDefinedFields,
 ) (*parsedConfig, error) {
 	styles := make([]compiledStyle, 0, len(raw.Styles))
 	seenNames := make(map[string]struct{}, len(raw.Styles))
@@ -1061,12 +1136,14 @@ func buildMultiStyleConfig(
 	}
 
 	return &parsedConfig{
-		configPath: configPath,
-		baseDir:    baseDir,
-		styles:     styles,
-		fallback:   fallback,
-		lsp:        lspOpts,
-		lspDefined: lspDef,
+		configPath:  configPath,
+		baseDir:     baseDir,
+		styles:      styles,
+		fallback:    fallback,
+		lsp:         lspOpts,
+		lspDefined:  lspDef,
+		lint:        lintOpts,
+		lintDefined: lintDef,
 	}, nil
 }
 
