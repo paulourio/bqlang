@@ -39,6 +39,8 @@ All notable changes to `bqlang` are documented in this file.
 - Kept `REMOTE` on `CREATE FUNCTION ... REMOTE` and `CREATE MODEL ... REMOTE` when no connection is given.
 - Removed default-rule false positives: `RF02` on `CAST` target types, `BQP006` on query parameters such as `@run_date`, `ST11` on joins referenced only in `ORDER BY`, `BQC004` on rollbacks guarded by `IF @@in_transaction`, and `BQG003` on intermediate `RETURN ... NEXT`.
 - Stopped batched Jinja branch checking from reporting syntax errors in valid branches once its split budget is exhausted.
+- Bounded `schema_dirs` walks, so a directory set to a repository root no longer walks its dependency trees or every file in it. Hidden folders and dependency or build trees (`node_modules`, `vendor`, `target`, `dist`, `build`, `__pycache__`, `site-packages`, `bower_components`) are skipped, and schema files inside them no longer load. A walk stops after 100,000 entries or 8 folder levels and logs a warning. Schema files over 8 MiB are skipped with a warning.
+- Refused `bqlang.toml` files over 1 MiB with an error instead of reading them whole.
 
 ## [1.2.0] - 2026-11-26
 

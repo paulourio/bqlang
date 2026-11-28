@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 const (
@@ -1034,26 +1035,30 @@ func (s *Store) loadSchemaDirs() {
 	}
 }
 
+// schemaDirLimits bound a schema_dirs walk: a directory set to a
+// repository root must not walk its dependency trees or every file in it.
+// Schema files sit at most two folders deep (<project>/<dataset>/<table>.json).
+var schemaDirLimits = fsbound.Limits{MaxEntries: 100_000, MaxDepth: 8}
+
+// maxSchemaFileBytes caps one schema file; a 10,000-column table is about
+// 2 MiB of JSON.
+const maxSchemaFileBytes = 8 << 20
+
 func (s *Store) walkSchemaDir(root string) {
-	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			s.logger.Warn("skipping unreadable schema path", slog.String("path", path), slog.Any("error", walkErr))
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-
-			return nil
+	truncated, err := fsbound.Walk(root, schemaDirLimits, func(path string, d fs.DirEntry) error {
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			s.loadSchemaFile(root, path)
 		}
-
-		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
-			return nil
-		}
-
-		s.loadSchemaFile(root, path)
 
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		s.logger.Warn("skipping schema_dir walk failure", slog.String("dir", root), slog.Any("error", err))
+	}
+
+	if truncated {
+		s.logger.Warn("schema_dir walk stopped at its limit; some schema files were not loaded",
+			slog.String("dir", root), slog.Int("max_entries", schemaDirLimits.MaxEntries), slog.Int("max_depth", schemaDirLimits.MaxDepth))
 	}
 }
 
@@ -1070,7 +1075,7 @@ func (s *Store) loadSchemaFile(root, path string) {
 		s.opts.DefaultDataset,
 	)
 
-	data, err := os.ReadFile(path)
+	data, err := fsbound.ReadFile(path, maxSchemaFileBytes)
 	if err != nil {
 		s.logger.Warn("skipping unreadable schema file", slog.String("path", path), slog.Any("error", err))
 
