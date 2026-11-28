@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	maxStmtCacheEntries     = 256
 	maxIdleStmtCacheEntries = 8
 	maxDeltaHistory         = 4
 	wasmGCOpsInterval       = 64
@@ -71,6 +70,8 @@ type docEntry struct {
 	astOrder      [][32]byte
 	resolvedCache map[resolvedCacheKey]*cachedResolved
 	resolvedOrder []resolvedCacheKey
+	passAST       map[[32]byte]struct{}
+	passResolved  map[resolvedCacheKey]struct{}
 
 	analyzedGen     uint64
 	analyzedCostGen uint64
@@ -640,6 +641,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
 	proj := entry.projected
 	spans := syntax.SplitStatements(proj.SQL, nil)
+	entry.beginCachePass(len(spans))
 
 	wasmMu.Lock()
 	ss, err := newScriptState(entry.cfg.Store, e.analyzerOpts)
@@ -649,6 +651,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	}
 	prewarmBrokenStatementTables(entry.cfg.Store, stmts)
 	branches := e.analyzeBranchesLocked(entry, proj)
+	entry.endCachePass()
 	hasPending, hasUnresolved := collectCatalogStatus(ss, stmts)
 	wasmMu.Unlock()
 
@@ -767,8 +770,6 @@ func (e *Engine) analyzeStatementsLocked(
 	ss *scriptState,
 ) []*AnalyzedStatement {
 	stmts := make([]*AnalyzedStatement, 0, len(spans))
-	activeAST := make(map[[32]byte]struct{}, len(spans))
-	activeResolved := make(map[resolvedCacheKey]struct{}, len(spans))
 
 	for _, sp := range spans {
 		stmtSQL := proj.SQL[sp.Start:sp.End]
@@ -777,7 +778,6 @@ func (e *Engine) analyzeStatementsLocked(
 		}
 
 		stmtHash := sha256.Sum256([]byte(stmtSQL))
-		activeAST[stmtHash] = struct{}{}
 		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
 
@@ -799,15 +799,12 @@ func (e *Engine) analyzeStatementsLocked(
 
 		if cachedAST.parseErr == nil && !isNilNode(cachedAST.astStmt) {
 			if rKey, cached := e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); cached {
-				activeResolved[rKey] = struct{}{}
+				entry.markResolvedActive(rKey)
 			}
 		}
 
 		stmts = append(stmts, st)
 	}
-
-	entry.astOrder = pruneStmtCacheLocked(entry.astCache, entry.astOrder, activeAST, maxIdleStmtCacheEntries)
-	entry.resolvedOrder = pruneStmtCacheLocked(entry.resolvedCache, entry.resolvedOrder, activeResolved, maxIdleStmtCacheEntries)
 
 	return stmts
 }
@@ -863,6 +860,7 @@ func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
 }
 
 func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte) *cachedAST {
+	entry.markASTActive(stmtHash)
 	if c, ok := entry.astCache[stmtHash]; ok {
 		return c
 	}
@@ -933,12 +931,6 @@ func (e *Engine) parseSingleStatementWASM(stmtSQL string) (*googlesql.ParserOutp
 
 func putASTCacheLocked(entry *docEntry, key [32]byte, val *cachedAST) {
 	if _, exists := entry.astCache[key]; !exists {
-		if len(entry.astOrder) >= maxStmtCacheEntries {
-			evict := entry.astOrder[0]
-			entry.astOrder = entry.astOrder[1:]
-			delete(entry.astCache, evict)
-		}
-
 		entry.astOrder = append(entry.astOrder, key)
 	}
 
@@ -1034,12 +1026,6 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 
 func putResolvedCacheLocked(entry *docEntry, key resolvedCacheKey, val *cachedResolved) {
 	if _, exists := entry.resolvedCache[key]; !exists {
-		if len(entry.resolvedOrder) >= maxStmtCacheEntries {
-			evict := entry.resolvedOrder[0]
-			entry.resolvedOrder = entry.resolvedOrder[1:]
-			delete(entry.resolvedCache, evict)
-		}
-
 		entry.resolvedOrder = append(entry.resolvedOrder, key)
 	}
 
