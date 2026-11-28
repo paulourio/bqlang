@@ -28,8 +28,8 @@
 // # Client Settings Shape
 //
 // Both initialize.initializationOptions and workspace/didChangeConfiguration
-// settings accept a JSON object with the same keys as the [lsp] table in
-// .bqfmt.toml, in either snake_case (default_project, default_dataset,
+// settings accept a JSON object with the same keys as the [lsp] table of a
+// legacy .bqfmt.toml, in either snake_case (default_project, default_dataset,
 // schema_dirs, bigquery_api_enabled, gcloud_path, cache_dir,
 // cache_ttl_seconds, project_cache_ttl_seconds, diagnostics_enabled,
 // require_partition_filter_severity, missing_partition_filter_severity,

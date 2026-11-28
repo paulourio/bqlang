@@ -346,7 +346,7 @@ func parseLintFlagSet(
 }
 
 func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
-	fs.StringVar(&v.configPath, "config", "", "path to .bqfmt.toml configuration file")
+	fs.StringVar(&v.configPath, "config", "", "path to a configuration file (replaces .bqlang/config.toml discovery)")
 	fs.StringVar(&v.formatRaw, "format", string(FormatText), "output format (text|concise|full|json|sarif|github|gitlab)")
 	fs.StringVar(&v.failOnRaw, "fail-on", string(bqconfig.SeverityWarning), "minimum severity that exits with code 1 (error|warning|info|hint)")
 	fs.StringVar(&v.stdinFilename, "stdin-filename", "", "virtual filename for config discovery and reporting when reading stdin")

@@ -1,17 +1,19 @@
-# Configuration: `bqlang.toml`
+# Configuration: `.bqlang/config.toml`
 
-Every bqlang tool (`bqfmt`, `bqlint`, `bqpls`) and the bqui desktop app read one configuration format, `bqlang.toml`. A query is governed by the nearest `bqlang.toml` above it, or by your user file when no folder file exists. Each tool reads only the sections it needs. Labels add up across levels, and the strictest `max_bytes_billed` wins.
+Every bqlang tool (`bqfmt`, `bqlint`, `bqpls`) and the bqui desktop app read one configuration format, a `config.toml` inside a `bqlang` folder. A query is governed by the nearest `.bqlang/config.toml` above it, or by your user file when no folder file exists. Each tool reads only the sections it needs. Labels add up across levels, and the strictest `max_bytes_billed` wins.
 
 This document specifies file locations, discovery, the schema, how values combine, caching, and the migration from `.bqfmt.toml`. Package `bqconfig` implements it.
 
 ## 1. Core specification
 
-**Files.** Two kinds of file share one schema:
+**Files.** Two kinds of file share one schema and one layout, `bqlang/config.toml`:
 
 | File | Location | Purpose |
 | :--- | :--- | :--- |
-| Folder file | `bqlang.toml` in any folder (repository, bqui library, workbook) | How the SQL below it is formatted, linted, costed and labelled. Committed with the SQL. |
-| User file | `os.UserConfigDir()/bqlang/bqlang.toml`; on macOS `~/Library/Application Support/bqlang/bqlang.toml`, on Linux `~/.config/bqlang/bqlang.toml` | Your defaults, your labels and limit, and app settings under `[ui]`. |
+| Folder file | `.bqlang/config.toml` in any folder (repository, bqui library, workbook) | How the SQL below that folder is formatted, linted, costed and labelled. Committed with the SQL. |
+| User file | `os.UserConfigDir()/bqlang/config.toml`; on macOS `~/Library/Application Support/bqlang/config.toml`, on Linux `~/.config/bqlang/config.toml` | Your defaults, your labels and limit, and app settings under `[ui]`. |
+
+The `.bqlang` folder has room for files that travel with the SQL besides `config.toml`; bqui plans editor snippets under `.bqlang/snippets/`. Keybindings belong to a person and live only in the user folder.
 
 The environment variable `BQLANG_USER_CONFIG` overrides the user file path. An empty value disables the user file, which tests and CI use for isolation.
 
@@ -26,28 +28,30 @@ The environment variable `BQLANG_USER_CONFIG` overrides the user file path. An e
 
 **Invariants.**
 
-1. Two folders with identical `bqlang.toml` chains format and lint identically on every machine for `[format]` and `[lint]`, because the user file never fills gaps in a folder file. bqui, a local `bqfmt` and CI agree.
+1. Two folders with identical `.bqlang/config.toml` chains format and lint identically on every machine for `[format]` and `[lint]`, because the user file never fills gaps in a folder file. bqui, a local `bqfmt` and CI agree.
 2. No folder file can raise the byte limit set in the user file.
 3. Discovery never reads a file owned by another user.
 4. A cached result is reused only while every file and directory it depends on has the same `stat(2)` identity.
+
+**Rejected names.** A plain `bqlang.toml` or `.bq.toml` next to the SQL left no room for snippets without a second name, and `.bq` suggests that Google's `bq` CLI reads the file and enforces its byte limit, which it does not.
 
 **Rejected alternatives.** A key-by-key cascade across all ancestor files made a personal default (say `soft_max_cols = 80`) leak into a repository and break `bqfmt --check` in CI. A `root = true` marker fixed that leak but was opaque to users. Section-level merging surprised users who set one key in a child file and lost the parent's siblings. Explicit `extends` replaces all three.
 
 ## 2. Discovery
 
-For a SQL file at path `P`, `bqconfig` checks each directory `D` from `dir(P)` upward for `D/bqlang.toml` and `D/.bqfmt.toml`, and stops at the first directory that has one.
+For a SQL file at path `P`, `bqconfig` checks each directory `D` from `dir(P)` upward for `D/.bqlang/config.toml` and `D/.bqfmt.toml`, and stops at the first directory that has one. A `.bqlang` folder without `config.toml` (holding only snippets, say) does not stop the walk.
 
-- **Inside the home directory**, the walk covers directories strictly below `$HOME`. The home directory itself is never checked, so the user file is the only personal file.
+- **Inside the home directory**, the walk covers directories strictly below `$HOME`. The home directory itself is never checked, so `~/.bqlang/` is never read and the user file is the only personal file.
 - **Outside the home directory**, the walk stops at the mount boundary, where `st_dev` changes, or at `/`. This boundary avoids slow `stat` calls on network mounts.
 - **Ownership.** On Unix a candidate whose `st_uid` differs from `getuid()` is skipped with a warning. The rule follows Git's response to CVE-2022-24765, where a planted file in a shared parent directory influenced other users.
-- **Both names in one directory** is an error: `config /x: both bqlang.toml and .bqfmt.toml exist; keep one`.
+- **Both files in one directory** is an error: `config /x: both .bqlang/config.toml and .bqfmt.toml exist; keep one`.
 - **Text without a path** (stdin, unsaved buffers, bqui job documents) is resolved as if it were a file in a directory the caller chooses: the working directory for the CLIs, the library root for bqui.
 - **An explicit `-config <path>`** flag replaces discovery for every input file. The user file still supplies labels, limits and `[ui]`.
 
 ## 3. Schema
 
 ```toml
-extends = "../bqlang.toml"            # optional, relative to this file
+extends = ".."                        # optional: a folder, or a file
 unset = ["labels.client"]             # optional, dotted paths
 
 [format]                              # bqfmt options; see README "bqfmt"
@@ -84,13 +88,15 @@ theme = "Solarized"
 
 **Strictness.** Each tool decodes the sections it reads and rejects unknown keys with the file and the dotted key path. Package `bqconfig` reserves every top-level name above, so a `bqfmt` run accepts a file that contains `[ui]`, and a misspelled `[fromat]` is an error in every tool.
 
-**Format styles.** Keys in `[format]` form the base options. Each `[[format.styles]]` entry overlays its `options` on the base for files matching `include` (a doublestar glob) or `regex`, both relative to the file's directory. The first matching style wins; files that match none use the base.
+**Relative paths.** In a folder file, relative paths (`extends`, style globs, `[lint]` globs) resolve against the folder that holds `.bqlang`, the same folder the SQL paths are relative to. In the user file and in an explicit `-config` file they resolve against the file's own directory.
+
+**Format styles.** Keys in `[format]` form the base options. Each `[[format.styles]]` entry overlays its `options` on the base for files matching `include` (a doublestar glob) or `regex`, both relative paths as above. The first matching style wins; files that match none use the base.
 
 **Sizes and money.** Sizes accept decimal and binary units (`"500 MB"`, `"1.5 TiB"`, `"1024"`). The key `warn_above` takes either a size or a dollar amount with a leading `$`.
 
 ## 4. Combining values
 
-**`extends`.** A file may name one parent with a relative or absolute path; `~/` expands to the home directory. The chain is resolved parent first. A cycle, a chain deeper than 8 files, a missing target and a target owned by another user are errors. Within a chain:
+**`extends`.** A file may name one parent with a relative or absolute path; `~/` expands to the home directory. A path that names a folder means that folder's `.bqlang/config.toml` (or `config.toml` when it names a `.bqlang` folder), so `extends = "../shared"` reuses the settings of `../shared`. The chain is resolved parent first. A cycle, a chain deeper than 8 files, a missing target and a target owned by another user are errors. Within a chain:
 
 - tables merge key by key, so a child that sets one `[format]` key keeps the parent's other keys;
 - arrays and scalars replace;
@@ -109,24 +115,24 @@ Label keys must start with a lowercase letter and contain only lowercase letters
 
 ## 5. Caching
 
-The type `bqconfig.Resolver` caches two maps in memory, guarded by one mutex:
+The type `bqconfig.Loader` caches two maps in memory, guarded by one mutex:
 
 | Map | Key → value | Valid while |
 | :--- | :--- | :--- |
-| Directory map | directory → nearest config path, or none | each directory the walk visited keeps its `mtime` |
+| Directory map | directory → its config path, or none | each directory the walk visited, and its `.bqlang` folder when one exists, keeps its stat identity; a `.bqlang` folder appearing or disappearing invalidates the entry |
 | File map | config path → that file merged over its `extends` chain | each file in the chain keeps its `mtime`, `ctime`, size, inode and device |
 
 The user file is one more file-map entry. Combining a folder chain with the user file and a billing project is not cached; it merges two small maps per call.
 
-A directory's `mtime` changes when an entry is created, removed or renamed, which detects a new or deleted `bqlang.toml`. File checks compare every field separately. A single "newest timestamp" summary would miss a file restored to an older copy, because `mtime` can move backwards. The `ctime` field catches `cp -p` and `rsync -t`, which set `mtime` back but cannot set `ctime`.
+A directory's `mtime` changes when an entry is created, removed or renamed, which detects a new or deleted `.bqlang` folder. Creating `config.toml` inside an existing `.bqlang` changes only that folder's `mtime`, which is why the directory map records it too. File checks compare every field separately. A single "newest timestamp" summary would miss a file restored to an older copy, because `mtime` can move backwards. The `ctime` field catches `cp -p` and `rsync -t`, which set `mtime` back but cannot set `ctime`.
 
 **Racy entries.** A file whose `mtime` falls within 2 s of the moment it was parsed is marked racy. The next lookup rereads it and compares a SHA-256 of the bytes before trusting the entry, following Git's racy-index rule for coarse timestamps (HFS+ 1 s, FAT 2 s).
 
-Checks run only when a caller asks for a configuration. No goroutine watches the file system. bqui and its in-process `bqpls` share one `Resolver` through `lsp.ServerOptions.Resolver`, so both always see the same configuration and parse each file once.
+Checks run only when a caller asks for a configuration. No goroutine watches the file system. bqui and its in-process `bqpls` share one `Loader` through `lsp.ServerOptions.Loader`, so both parse each file once.
 
 ## 6. Settings that are not in the file
 
-Execution context and implementation knobs stay out of `bqlang.toml`:
+Execution context and implementation knobs stay out of the configuration file:
 
 | Former `[lsp]` key | Now |
 | :--- | :--- |
@@ -142,7 +148,7 @@ The `bqlint` cache keys `cache`, `cache_dir` and `cache_max_mb` are machine sett
 
 ## 7. Legacy `.bqfmt.toml`
 
-Package `bqconfig` keeps reading `.bqfmt.toml` in its old layout (top-level options, `[options]`, `[print_options]`, or `default_style` with `[[styles]]`, plus `[lsp]` and `[lint]`) and converts it to the schema above. Every file under `formatter/testdata` must yield identical `PrintOptions` through the conversion. A legacy file produces one deprecation warning naming `bqfmt config migrate`, which rewrites it as `bqlang.toml`. Legacy `[lsp]` keys keep their old effect, except `schema_dirs`, which is ignored with a warning. A `bqlang.toml` that contains `[lsp]` is an error pointing to section 6.
+Package `bqconfig` keeps reading `.bqfmt.toml` in its old layout (top-level options, `[options]`, `[print_options]`, or `default_style` with `[[styles]]`, plus `[lsp]` and `[lint]`) and converts it to the schema above. Every file under `formatter/testdata` must yield identical `PrintOptions` through the conversion. A legacy file produces one deprecation warning naming `bqfmt config migrate`, which writes `.bqlang/config.toml` beside it and keeps the old file as `.bqfmt.toml.bak`. Legacy `[lsp]` keys keep their old effect, except `schema_dirs`, which is ignored with a warning. A `config.toml` that contains `[lsp]` is an error pointing to section 6.
 
 The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced by section 4: the nearest file decides, and inheritance needs `extends`.
 
@@ -151,7 +157,7 @@ The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced
 - **`bqfmt`** reads `[format]`.
 - **`bqlint`** reads `[lint]` and `[format]` for fixes.
 - **`bqpls`** reads `[format]`, `[lint]` and `[cost]` per document, and its catalog store key covers only what changes catalog contents (online or offline, credentials).
-- **bqui** reads everything: `[format]` for ⇧⌘F and view SQL, `[labels]`, `[billing_labels]` and `max_bytes_billed` for runs, and `[ui]` for the editor, the grid and the theme. ⌘, opens the user file in bqui's editor.
+- **bqui** reads everything: `[format]` for ⇧⌘F and view SQL, `[labels]`, `[billing_labels]` and `max_bytes_billed` for runs, and `[ui]` for the editor, the grid and the theme. Its Settings window and app menu open the user file in the default editor; edits apply when bqui comes back to the front.
 
 ## Appendix A: verification
 
@@ -159,11 +165,11 @@ Tests build directory trees under `t.TempDir()` with an injected home directory 
 
 | Area | Cases |
 | :--- | :--- |
-| Discovery | nearest file wins; walk stops below home; mount boundary; foreign owner skipped; both names error; explicit `-config` |
-| `extends` | key merge; array replace; glob rebasing; cycle; depth 9; missing target |
+| Discovery | nearest file wins; walk stops below home; mount boundary; foreign owner skipped; both files error; explicit `-config`; `.bqlang` without `config.toml` |
+| `extends` | key merge; array replace; glob rebasing; cycle; depth 9; missing target; folder target |
 | `unset` | inherited key; label; billing label; unknown path; limit stays |
 | Labels | the four-step order; placeholder sanitizing; invalid key; 65 labels |
-| Cache | in-place edit; save by rename; `cp -p` of an older copy; new file in a visited directory; deletion; racy rewrite within 2 s |
+| Cache | in-place edit; save by rename; `cp -p` of an older copy; new file in a visited directory; `config.toml` added to an existing `.bqlang`; deletion; racy rewrite within 2 s |
 | Legacy | every `formatter/testdata/*.toml` yields identical `PrintOptions`; `[lsp]` severities map to `BQP001`–`BQP003` |
 
 **Pending measurement.** A cold resolve (walk and parse), a warm resolve (checks only) and a SQLite open plus lookup, at depths 5 and 20, decide whether a persistent cache is worth building. Run on an idle host:

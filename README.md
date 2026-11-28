@@ -37,7 +37,7 @@ bqfmt -l queries/
 bqfmt -w queries/
 
 # Format with an explicit configuration file
-bqfmt -config bqlang.toml -w queries/
+bqfmt -config shared.toml -w queries/
 ```
 
 When given a directory path, `bqfmt` walks the directory tree (skipping hidden subdirectories and `node_modules`) and processes files ending in `.sql`, `.bql`, `.sql.j2`, `.bql.j2`, `.sql.tpl`, and `.bql.tpl`.
@@ -49,16 +49,17 @@ When given a directory path, `bqfmt` walks the directory tree (skipping hidden s
 | `-d` | Print unified diffs for files whose formatting differs from `bqfmt` output. |
 | `-check` | Exit with code `1` if any file's formatting differs from `bqfmt` output (`0` when clean, `2` on error). |
 | `-config <path>` | Read print options from the specified TOML file. |
-| `-stdin-filename <path>` | Filename used for `bqlang.toml` discovery, style matching, and diagnostics when reading `stdin`. |
+| `-stdin-filename <path>` | Filename used for `.bqlang/config.toml` discovery, style matching, and diagnostics when reading `stdin`. |
 | `-debug` | Write formatter trace diagnostics to `stderr`. |
 | `-version` | Print the `bqfmt` version and exit. |
 
-#### Configuration (`bqlang.toml`)
+#### Configuration (`.bqlang/config.toml`)
 
-Every bqlang tool reads one file, `bqlang.toml`; [docs/config.md](docs/config.md) specifies it. For each SQL file, the nearest `bqlang.toml` in its folder or the folders above it decides formatting, lint and cost. The search stops below your home directory. When no folder file exists, your user file (`~/.config/bqlang/bqlang.toml` on Linux, `~/Library/Application Support/bqlang/bqlang.toml` on macOS) applies. A folder file can inherit another with `extends`:
+Every bqlang tool reads one file, `.bqlang/config.toml`; [docs/config.md](docs/config.md) specifies it. For each SQL file, the nearest `.bqlang/config.toml` in its folder or the folders above it decides formatting, lint and cost. The search stops below your home directory. When no folder file exists, your user file (`~/.config/bqlang/config.toml` on Linux, `~/Library/Application Support/bqlang/config.toml` on macOS) applies. A folder file can inherit another folder's settings with `extends`, and its relative paths resolve from the folder that holds `.bqlang`:
 
 ```toml
-extends = "../bqlang.toml"
+# models/.bqlang/config.toml
+extends = ".."
 
 [format]
 keyword_style = "UPPER_CASE"
@@ -109,7 +110,7 @@ bytes_style = "PREFER_SINGLE_QUOTE"
 string_style = "PREFER_SINGLE_QUOTE"
 ```
 
-Legacy `.bqfmt.toml` files are still read, with a deprecation warning. `bqfmt config migrate [dir]` rewrites one as `bqlang.toml` and keeps the original as `.bqfmt.toml.bak`.
+Legacy `.bqfmt.toml` files are still read, with a deprecation warning. `bqfmt config migrate [dir]` writes `dir/.bqlang/config.toml` from it and keeps the original as `.bqfmt.toml.bak`.
 
 ### `bqpls`
 
@@ -132,7 +133,7 @@ bqpls export -target vscode-dir -o ./dist/vscode
 bqpls export -target nvim -o ./dist/bqpls.nvim
 
 # Start the stdio language server manually with explicit config and debug logging
-bqpls serve -config bqlang.toml -log-file /tmp/bqpls.log -debug
+bqpls serve -config shared.toml -log-file /tmp/bqpls.log -debug
 
 # Print the bqpls version
 bqpls version
@@ -150,7 +151,7 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
 
 #### Editor Settings
 
-`bqpls` reads `[format]`, `[lint]` and `[cost]` from `bqlang.toml`. The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
+`bqpls` reads `[format]`, `[lint]` and `[cost]` from `.bqlang/config.toml`. The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
 
 ```toml
 [lsp]

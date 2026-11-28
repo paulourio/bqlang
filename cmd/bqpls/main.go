@@ -76,7 +76,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	fs := flag.NewFlagSet("bqpls serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	configFlag := fs.String("config", "", "path to .bqfmt.toml configuration file")
+	configFlag := fs.String("config", "", "path to a configuration file (replaces .bqlang/config.toml discovery)")
 	logFileFlag := fs.String("log-file", "", "write server logs to file instead of stderr")
 	debugFlag := fs.Bool("debug", false, "enable debug logging")
 

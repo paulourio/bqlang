@@ -32,6 +32,7 @@ func TestConfigMigrateCommand(t *testing.T) {
 	assert.Contains(t, out.String(), "default_project is an editor setting now")
 	assert.FileExists(t, legacy+".bak")
 	assert.NoFileExists(t, legacy)
+	assert.FileExists(t, bqconfig.FolderConfigPath(dir))
 
 	var after, afterErr bytes.Buffer
 	require.Equal(t, 0, run([]string{sqlPath}, nil, &after, &afterErr))
@@ -39,7 +40,7 @@ func TestConfigMigrateCommand(t *testing.T) {
 	assert.Empty(t, afterErr.String())
 
 	var again bytes.Buffer
-	assert.Equal(t, 1, run([]string{"config", "migrate", dir}, nil, &again, &again), "an existing bqlang.toml is never overwritten")
+	assert.Equal(t, 1, run([]string{"config", "migrate", dir}, nil, &again, &again), "an existing .bqlang/config.toml is never overwritten")
 }
 
 // withoutDeprecation drops the one-time .bqfmt.toml rename warning, which

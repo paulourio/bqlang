@@ -722,20 +722,20 @@ extend_exclude = ["/**/*.sql"]
 		childDir := filepath.Join(root, "tmp")
 		require.NoError(t, os.MkdirAll(childDir, 0o750))
 
-		require.NoError(t, os.WriteFile(filepath.Join(root, FileName), []byte(`
+		require.NoError(t, writeFolderConfig(root, []byte(`
 [lint]
 exclude = ["/tmp/outside/*.sql"]
 
 [lint.per_file_ignores]
 "/**/*.sql" = ["BQP001"]
 "/tmp/outside/*.sql" = ["BQP004"]
-`), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(childDir, FileName), []byte(`
-extends = "../bqlang.toml"
+`)))
+		require.NoError(t, writeFolderConfig(childDir, []byte(`
+extends = "../.bqlang/config.toml"
 
 [lint]
 extend_ignore = ["ST01"]
-`), 0o600))
+`)))
 
 		loader, err := NewLoader("")
 		require.NoError(t, err)
@@ -789,7 +789,7 @@ BQC001 = "warning"
 min_alias_length = 2
 `
 		childCfg := `
-extends = "../bqlang.toml"
+extends = "../.bqlang/config.toml"
 
 [format]
 keyword_style = "LOWER_CASE"
@@ -808,8 +808,8 @@ BQC001 = "error"
 [lint.rules.al06]
 max_alias_length = 20
 `
-		require.NoError(t, os.WriteFile(filepath.Join(root, FileName), []byte(rootCfg), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(modelsDir, FileName), []byte(childCfg), 0o600))
+		require.NoError(t, writeFolderConfig(root, []byte(rootCfg)))
+		require.NoError(t, writeFolderConfig(modelsDir, []byte(childCfg)))
 
 		loader, err := NewLoader("")
 		require.NoError(t, err)
@@ -819,7 +819,7 @@ max_alias_length = 20
 		require.NoError(t, err)
 
 		// extends merges [format] and [cost] key by key.
-		assert.Equal(t, filepath.Join(modelsDir, FileName), loaded.ConfigPath)
+		assert.Equal(t, FolderConfigPath(modelsDir), loaded.ConfigPath)
 		assert.Equal(t, modelsDir, loaded.BaseDir)
 		assert.Equal(t, 4, loaded.PrintOptions.Indentation, "[format] inherits the parent's indentation through extends")
 		assert.Equal(t, formatter.LowerCase, loaded.PrintOptions.KeywordStyle)
@@ -888,16 +888,12 @@ max_alias_length = 20
 		childDir := filepath.Join(root, "sub")
 		require.NoError(t, os.MkdirAll(childDir, 0o750))
 
-		require.NoError(t, os.WriteFile(
-			filepath.Join(root, FileName),
-			[]byte("[lint.rules.al06]\nmin_alias_length = 10\n"),
-			0o600,
-		))
-		require.NoError(t, os.WriteFile(
-			filepath.Join(childDir, FileName),
-			[]byte("extends = \"../bqlang.toml\"\n[lint.rules.al06]\nmax_alias_length = 5\n"),
-			0o600,
-		))
+		require.NoError(t, writeFolderConfig(
+			root,
+			[]byte("[lint.rules.al06]\nmin_alias_length = 10\n")))
+		require.NoError(t, writeFolderConfig(
+			childDir,
+			[]byte("extends = \"..\"\n[lint.rules.al06]\nmax_alias_length = 5\n")))
 
 		loader, err := NewLoader("")
 		require.NoError(t, err)

@@ -19,7 +19,7 @@ func runMigrateSQLFluffSubcommand(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: bqlint migrate-sqlfluff <.sqlfluff|pyproject.toml|dir> ...")
-		fmt.Fprintln(stderr, "Prints a [lint] block for bqlang.toml; later files override earlier ones.")
+		fmt.Fprintln(stderr, "Prints a [lint] block for .bqlang/config.toml; later files override earlier ones.")
 	}
 
 	if err := fs.Parse(args); err != nil {

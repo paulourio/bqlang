@@ -296,9 +296,9 @@ flowchart LR
 
 ---
 
-## 4. `bqlang.toml` `[lint]` Reference Schema
+## 4. `.bqlang/config.toml` `[lint]` Reference Schema
 
-The configuration file is `bqlang.toml` (legacy name `.bqfmt.toml`). The generated JSON Schema for the `[lint]` section is [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json).
+The configuration file is `.bqlang/config.toml` (legacy name `.bqfmt.toml`). The generated JSON Schema for the `[lint]` section is [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json).
 
 ```toml
 default_style = "default"

@@ -159,7 +159,18 @@ func TestIsConfigDocumentAndLoadInitialConfigFallback(t *testing.T) {
 	assert.False(t, srv.isConfigDocument("untitled:foo.sql"))
 	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(customCfg)))
 	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.LegacyFileName))))
+	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(bqconfig.FolderConfigPath(wsDir))))
+	assert.False(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.FileName))),
+		"config.toml outside a .bqlang folder is not configuration")
 	assert.False(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, "query.sql"))))
+
+	userFile := filepath.Join(t.TempDir(), "bqlang", bqconfig.FileName)
+	userLoader, err := bqconfig.NewLoader("", bqconfig.WithUserConfig(userFile))
+	require.NoError(t, err)
+	userSrv, err := NewServer(ServerOptions{Loader: userLoader})
+	require.NoError(t, err)
+	defer func() { _ = userSrv.Close() }()
+	assert.True(t, userSrv.isConfigDocument("file://"+filepath.ToSlash(userFile)), "the user file")
 
 	// loadInitialDefaultConfig warning fallback when loader encounters malformed .bqfmt.toml.
 	badDir := t.TempDir()
@@ -339,7 +350,9 @@ func TestServerUsesInjectedLoader(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, bqconfig.FileName), []byte("[cost]\nwarn_above = \"$3\"\n"), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[cost]\nwarn_above = \"$3\"\n"), 0o600))
 
 	loader, err := bqconfig.NewLoader("", bqconfig.WithUserConfig(""))
 	require.NoError(t, err)
@@ -354,7 +367,7 @@ func TestServerUsesInjectedLoader(t *testing.T) {
 	assert.InDelta(t, 3.0, loaded.LSP.CostWarningThresholdUSD, 0)
 
 	// An edit is visible without didSave invalidation.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, bqconfig.FileName), []byte("[cost]\nwarn_above = \"$7\"\n"), 0o600))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[cost]\nwarn_above = \"$7\"\n"), 0o600))
 
 	loaded = srv.loadRawConfigForURI(t.Context(), "file://"+filepath.ToSlash(filepath.Join(dir, "q.sql")))
 	assert.InDelta(t, 7.0, loaded.LSP.CostWarningThresholdUSD, 0)

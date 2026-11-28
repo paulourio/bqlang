@@ -45,8 +45,8 @@ const (
 // ServerOptions configures a bqpls LSP Server instance.
 type ServerOptions struct {
 	// ConfigPath points to an explicit configuration file. When empty, the
-	// server discovers bqlang.toml (or a legacy .bqfmt.toml) upward from each
-	// document's directory; see docs/config.md.
+	// server discovers .bqlang/config.toml (or a legacy .bqfmt.toml) upward
+	// from each document's directory; see docs/config.md.
 	ConfigPath string
 
 	// Loader, when non-nil, resolves configuration instead of a server-owned
@@ -65,8 +65,8 @@ type ServerOptions struct {
 
 	// Store, when non-nil, is used as the default catalog store instead of
 	// creating one. The server does not Close an injected Store; documents whose
-	// directory resolves to a different .bqfmt.toml may still get their own
-	// server-owned stores.
+	// configuration selects a different catalog (offline, credentials) may
+	// still get their own server-owned stores.
 	Store *catalog.Store
 
 	// TokenProvider, when non-nil, replaces the default ADC→gcloud chain for
@@ -74,7 +74,7 @@ type ServerOptions struct {
 	TokenProvider catalog.TokenProvider
 
 	// DefaultLSPOptions, when non-nil, replaces bqconfig.DefaultLSPOptions()
-	// as the base configuration when no .bqfmt.toml is found.
+	// as the base configuration when no configuration file is found.
 	DefaultLSPOptions *bqconfig.LSPOptions
 }
 
@@ -1371,23 +1371,35 @@ func (s *Server) triggerSemanticRefresh() {
 	}
 }
 
+// isConfigDocument reports whether uri names a file whose change can alter
+// the configuration of open documents: a folder file, a legacy file, the user
+// file or the explicit -config file.
 func (s *Server) isConfigDocument(uri string) bool {
 	fsPath, ok := uriToPath(uri)
 	if !ok {
 		return false
 	}
 
-	if s.opts.ConfigPath != "" {
-		absCfg, err := filepath.Abs(s.opts.ConfigPath)
-		absPath, pathErr := filepath.Abs(fsPath)
-		if err == nil && pathErr == nil && absCfg == absPath {
+	if bqconfig.IsFolderConfigPath(fsPath) || filepath.Base(fsPath) == bqconfig.LegacyFileName {
+		return true
+	}
+
+	absPath, err := filepath.Abs(fsPath)
+	if err != nil {
+		return false
+	}
+
+	for _, p := range []string{s.opts.ConfigPath, s.loader.UserConfigPath()} {
+		if p == "" {
+			continue
+		}
+
+		if abs, err := filepath.Abs(p); err == nil && abs == absPath {
 			return true
 		}
 	}
 
-	base := filepath.Base(fsPath)
-
-	return base == bqconfig.FileName || base == bqconfig.LegacyFileName
+	return false
 }
 
 func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport, raw json.RawMessage) {

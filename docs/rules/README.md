@@ -4,7 +4,7 @@
 
 The registry defines 108 rules. 108 are implemented, and 68 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
 
-Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`). The JSON Schema for that section is [`docs/schemas/bqlang-lint.schema.json`](../schemas/bqlang-lint.schema.json).
+Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt.toml`). The JSON Schema for that section is [`docs/schemas/bqlang-lint.schema.json`](../schemas/bqlang-lint.schema.json).
 
 **Tier.** AST: runs on the parsed AST and needs no catalog. Hybrid: runs on the AST and, when catalog resolution is active, reports a subset of the AST findings. Semantic: runs only when catalog resolution is active (`resolve = true`, or `"auto"` with schemas available).
 

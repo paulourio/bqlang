@@ -35,7 +35,7 @@ func renderIndex(rules []linter.RuleMeta) []byte {
 	fmt.Fprintf(&b, "The registry defines %d rules. %d are implemented, and %d of those are enabled by the default selection (`select = [\"DEFAULT\"]`). ",
 		len(rules), implemented, defaults)
 	fmt.Fprintf(&b, "Rules marked **Not implemented** are reserved codes that produce no diagnostics.\n\n")
-	b.WriteString("Configure rules in the `[lint]` section of `bqlang.toml` (legacy `.bqfmt.toml`). ")
+	b.WriteString("Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt.toml`). ")
 	fmt.Fprintf(&b, "The JSON Schema for that section is [`%s`](../schemas/%s).\n\n", SchemaPath, schemaFileName())
 
 	b.WriteString("**Tier.** ")
