@@ -103,7 +103,12 @@ func BenchmarkLinterJinjaScaling(b *testing.B) {
 // BenchmarkCacheConfigDigest measures the per-file config digest that every
 // warm-cache CLI lookup computes before it can reuse a stored result.
 func BenchmarkCacheConfigDigest(b *testing.B) {
-	for _, p := range benchProfiles[:2] {
+	profiles := []benchProfile{
+		benchProfiles[0],
+		benchProfiles[1],
+		{name: "select_list", config: "[lint]\nselect = [\"AL\", \"BQP001\", \"structure.distinct\"]\nignore = [\"AL05\"]\n"},
+	}
+	for _, p := range profiles {
 		l := newBenchLinter(b, p)
 		b.Run(p.name, func(b *testing.B) {
 			b.ReportAllocs()

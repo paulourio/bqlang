@@ -367,7 +367,7 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 			continue
 		}
 
-		res := bqconfig.ResolveRule(m.RuleSpec(), prec)
+		res := bqconfig.ResolveRule(l.registry.specs[i], prec)
 		sevs[m.ID] = res.Severity
 		switch {
 		case !res.Enabled:

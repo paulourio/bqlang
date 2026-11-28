@@ -175,6 +175,8 @@ type ruleRegistry struct {
 	resolutionRequired RuleSet
 	bindings           [MaxRules]rules.RuleBinding
 	dispatcher         ASTDispatcher
+	// specs holds each rule's prepared bqconfig.RuleSpec, indexed like rules.
+	specs []bqconfig.RuleSpec
 }
 
 var globalRegistry = buildGlobalRegistry()
@@ -278,6 +280,7 @@ func buildGlobalRegistry() *ruleRegistry {
 	defs := canonicalRuleCatalog()
 	reg := &ruleRegistry{
 		rules:    make([]RuleMeta, len(defs)),
+		specs:    make([]bqconfig.RuleSpec, len(defs)),
 		byKey:    make(map[string]RuleID, len(defs)*3),
 		byPrefix: make(map[string]RuleSet, 16),
 	}
@@ -293,6 +296,7 @@ func buildGlobalRegistry() *ruleRegistry {
 		}
 
 		reg.rules[i] = m
+		reg.specs[i] = m.RuleSpec().Prepared()
 		reg.allSet = reg.allSet.With(id)
 		if m.DefaultEnabled {
 			reg.defaultSet = reg.defaultSet.With(id)
