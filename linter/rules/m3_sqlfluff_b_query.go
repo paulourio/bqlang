@@ -389,11 +389,11 @@ func checkST07Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	var fixes []FixSpec
-	if edit, ok := st07Edit(ctx, joinID, nodeIdx); ok {
+	if edits, ok := st07Edits(ctx, joinID, nodeIdx); ok {
 		fixes = []FixSpec{{
 			Description:   "Rewrite USING as explicit ON predicates",
 			Applicability: ApplicabilityUnsafe,
-			Edits:         []EditSpec{edit},
+			Edits:         edits,
 		}}
 	}
 
@@ -405,28 +405,33 @@ func checkST07Node(ctx *ASTContext, nodeIdx uint32) {
 	})
 }
 
-func st07Edit(ctx *ASTContext, joinID, usingID uint32) (EditSpec, bool) {
+// st07Edits rewrites USING into ON predicates qualified by the two sources'
+// aliases. The rewritten text depends on those aliases, so the fix also
+// claims each explicit alias with an identity edit: a concurrent fix that
+// removes or renames the alias (AL05) then overlaps this one and is
+// deferred to the next pass instead of leaving `c.col` without a `c`.
+func st07Edits(ctx *ASTContext, joinID, usingID uint32) ([]EditSpec, bool) {
 	a := ctx.FlatAST
 	if a.Payload(joinID) == "FULL" || a.Nodes[joinID].Flags&sqlir.FlagNatural != 0 {
-		return EditSpec{}, false
+		return nil, false
 	}
 
 	kids := m3bChildren(a, joinID)
 	usingPos := slices.Index(kids, usingID)
 	if len(kids) < 3 || usingPos < 2 {
-		return EditSpec{}, false
+		return nil, false
 	}
 
 	left := st09DirectSourcesOfChild(a, kids[0])
 	right := st09DirectSourcesOfChild(a, kids[usingPos-1])
 	if a.Kind(kids[0]) == googlesql.ASTNodeKindAstJoin || len(left) != 1 || len(right) != 1 ||
 		left[0].alias == "" || right[0].alias == "" || strings.EqualFold(left[0].alias, right[0].alias) {
-		return EditSpec{}, false
+		return nil, false
 	}
 
 	cols := m3bChildren(a, usingID)
 	if len(cols) == 0 || st07UsingColumnsReferencedBare(a, joinID, cols) {
-		return EditSpec{}, false
+		return nil, false
 	}
 
 	l, r := m3bQuoteIdentIfNeeded(left[0].alias), m3bQuoteIdentIfNeeded(right[0].alias)
@@ -439,8 +444,15 @@ func st07Edit(ctx *ASTContext, joinID, usingID uint32) (EditSpec, bool) {
 	text := formatter.FormatKeyword("ON", ctx.PrintOpts) + " " +
 		strings.Join(preds, " "+formatter.FormatKeyword("AND", ctx.PrintOpts)+" ")
 	sp := nodeSpan(a, usingID)
+	edits := make([]EditSpec, 0, 3)
+	for _, side := range []fromSourceInfo{left[0], right[0]} {
+		if aliasID := a.ChildByKind(side.nodeID, googlesql.ASTNodeKindAstAlias); aliasID != sqlir.InvalidNode {
+			asp := nodeSpan(a, aliasID)
+			edits = append(edits, EditSpec{Start: asp.Start, End: asp.End, NewText: ctx.StmtSQL[asp.Start:asp.End]})
+		}
+	}
 
-	return EditSpec{Start: sp.Start, End: sp.End, NewText: text}, true
+	return append(edits, EditSpec{Start: sp.Start, End: sp.End, NewText: text}), true
 }
 
 // st07UsingColumnsReferencedBare reports whether the enclosing SELECT uses a

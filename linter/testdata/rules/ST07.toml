@@ -137,3 +137,26 @@ SELECT u.country, i.price
        items AS i
        USING (user_id);
 """
+
+[[cases]]
+description = "Concurrent AL05 alias removal is deferred past the ON rewrite, so predicates never reference a removed alias"
+kind = "idempotence"
+fix_mode = "unsafe"
+config_toml = """
+[lint]
+extend_select = ["ST07"]
+"""
+expected_fixed = """
+SELECT o.order_id
+  FROM users
+       INNER JOIN
+       orders AS o
+       ON users.user_id = o.user_id;
+"""
+input = """
+SELECT o.order_id
+  FROM users AS c
+       INNER JOIN
+       orders AS o
+       USING (user_id);
+"""
