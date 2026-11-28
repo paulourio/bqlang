@@ -12,6 +12,28 @@ import (
 // failing in one statement, so documents with up to 32 such branches always
 // reach single-branch precision; beyond that, an error-heavy template costs
 // at most this many additional projections and parses.
+//
+// The cap on reported errors is deliberate. The GoogleSQL parser stops at
+// the first error of a statement, so one parse reports at most one error per
+// statement, and a failing member is accepted only from a projection in
+// which no other member's block reaches its statement. Reporting all k
+// failing branches of one n-byte statement therefore takes at least k parses
+// of that statement, Θ(k·n) work: the quadratic cost that batching removes.
+// Any budget that grows with the number of branches brings it back, so the
+// budget is a constant and a document pays at most BranchSplitBudget extra
+// projections and parses. When every branch of one statement fails,
+// bisection spends 2k-2 projections on k members and reports about 30
+// errors; the rest stay masked, never invented, since members left past the
+// budget drop the statements that are not their own.
+//
+// Accepting a member from a failed batch whenever the text before the error
+// is its own would yield more errors per parse, but it is unsound: the error
+// offset does not bound the text the parser read, because it decides on
+// lookahead tokens and grammar actions can report a construct's error at its
+// start after reading past it, possibly into another member's body. Testing
+// members one by one instead of bisecting would roughly double the yield
+// when nearly all fail and cost more when few do; raising this constant has
+// the same constant-factor effect.
 const BranchSplitBudget = 64
 
 // BranchStatement is one statement of a branch projection that overlaps the

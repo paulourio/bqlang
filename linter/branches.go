@@ -37,8 +37,10 @@ type PreparedBranch struct {
 
 // parseBranchesLocked parses every secondary branch with as few projections
 // as syntax.ResolveBranches allows and returns the first syntax error inside
-// each branch body together with the parsed branches. Callers hold the WASM
-// lock.
+// each branch body together with the parsed branches. Once
+// syntax.BranchSplitBudget is spent, an error-dense template reports only
+// part of its branch errors; the budget's doc explains why the cap stays.
+// Callers hold the WASM lock.
 func parseBranchesLocked(
 	src string,
 	tokens []syntax.Token,
