@@ -50,6 +50,7 @@ When given a directory path, `bqfmt` walks the directory tree (skipping hidden s
 | `-check` | Exit with code `1` if any file's formatting differs from `bqfmt` output (`0` when clean, `2` on error). |
 | `-config <path>` | Read print options from the specified TOML file. |
 | `-stdin-filename <path>` | Filename used for `bqlang.toml` discovery, style matching, and diagnostics when reading `stdin`. |
+| `-workers <n>` | Parsers to format files with. `0` (default) uses one per available CPU, up to 8; `1` formats in a single process. Each extra parser is a worker process of about 60 MiB. |
 | `-debug` | Write formatter trace diagnostics to `stderr`. |
 | `-version` | Print the `bqfmt` version and exit. |
 

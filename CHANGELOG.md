@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Added
 
+- Formatted files in parallel in `bqfmt`: go-googlesql serializes every parser call in a process, so `bqfmt` now spreads files over worker processes, each with its own parser, plus its own. `-workers N` sets the count (`0`, the default, picks one per available CPU up to 8; `1` keeps a single process). Over 2,440 files on eight P-cores, `bqfmt -l` takes 1.90 s with 8 parsers instead of 16.7 s with 1. Standard input, single files and `-debug` never start a worker.
 - Added `(*catalog.Store).Stats`, returning cumulative `GetTable` calls and disk cache table queries as a `catalog.StoreStats`.
 - Implemented the remaining 72 lint rules, completing all 108 registry rules: SQLFluff parity (`AL`, `AM`, `BQ01`, `CV`, `RF`, `ST`), GoogleSQL idioms (`BQI001`–`BQI011`), deep BigQuery performance, correctness, ML, and graph checks (`BQP008`–`BQP020`, `BQC005`–`BQC014`, `BQM003`–`BQM005`, `BQG002`, `BQG004`), the opt-in `BQL003` format-drift bridge, and the opt-in naming pack (`BQN001`–`BQN004`). The reference is generated from the registry into `docs/rules/`, with a `[lint]` JSON Schema at `docs/schemas/bqlang-lint.schema.json`.
 - Linted `{% elif %}` and `{% else %}` bodies with AST and statement rules (report-only, no fixes).

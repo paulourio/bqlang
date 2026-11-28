@@ -13,10 +13,11 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 
 	"github.com/paulourio/bqlang"
 	"github.com/paulourio/bqlang/bqconfig"
-	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/workerpool"
 )
 
 var version = "dev"
@@ -31,11 +32,18 @@ type cliRunner struct {
 	cfg           *configLoader
 	fdSem         chan struct{}
 	stdin         io.Reader
+	// pool spreads formatting over this process's parser and worker
+	// processes; nil formats every file here.
+	pool *workerpool.Pool
 }
 
 const maxOpenFiles = 200
 
 func main() {
+	if workerpool.Role() == formatWorkerRole {
+		os.Exit(serveFormatWorker(os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
@@ -59,6 +67,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	)
 	debugFlag := flagSet.Bool("debug", false, "emit formatter debug trace to stderr")
 	versionFlag := flagSet.Bool("version", false, "print bqfmt version and exit")
+	workersFlag := flagSet.Int(
+		"workers",
+		0,
+		fmt.Sprintf("parsers to format files with: 0 picks one per CPU, up to %d; 1 formats in this process only", maxAutoParsers),
+	)
 
 	flagSet.Usage = func() {
 		fmt.Fprintf(stderr, "usage: bqfmt [flags] [path ...]\n       bqfmt config migrate [dir]\n")
@@ -116,12 +129,31 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		stdin:         stdin,
 	}
 
+	// Files given as paths can be formatted in parallel, each worker process
+	// with its own parser; standard input and -debug traces stay here.
+	if paths := flagSet.Args(); len(paths) > 0 && !*debugFlag {
+		if n := workerpool.Size(*workersFlag, maxAutoParsers, runtime.GOMAXPROCS(0)); n > 1 {
+			runner.pool = workerpool.NewWithLocal(formatWorkerRole, n-1, handleFormatRequest)
+
+			defer runner.pool.Close()
+		}
+	}
+
 	maxWeight := (2 << 20) * int64(runtime.GOMAXPROCS(0))
 	seq := newSequencer(maxWeight, stdout, stderr)
 	runner.execute(seq, flagSet.Args())
 
-	return seq.GetExitCode()
+	code := seq.GetExitCode()
+	if runner.pool != nil {
+		workersStarted.Store(int64(runner.pool.Started()))
+	}
+
+	return code
 }
+
+// workersStarted records how many worker processes the last run started, so
+// tests can tell a parallel run from one that formatted everything here.
+var workersStarted atomic.Int64
 
 func versionString() string {
 	if version != "" && version != "dev" {
@@ -296,40 +328,24 @@ func (c *cliRunner) processFile(filename string, info fs.FileInfo, in io.Reader,
 
 	input := string(src)
 
-	var (
-		debugBuf bytes.Buffer
-		fmtOpts  = []formatter.Option{formatter.WithPrintOptions(printOpts)}
-	)
+	var resp formatResponse
 
 	if c.debug {
-		logger := log.New(&debugBuf, "[bqfmt] ", 0)
-		fmtOpts = append(fmtOpts, formatter.WithLogger(logger))
+		var debugBuf bytes.Buffer
+
+		resp = formatChecked(input, printOpts, log.New(&debugBuf, "[bqfmt] ", 0))
+		if debugBuf.Len() > 0 {
+			r.Warnf("%s", debugBuf.String())
+		}
+	} else {
+		resp = c.format(input, printOpts)
 	}
 
-	bqFormatter := formatter.NewBigQueryFormatter(fmtOpts...)
-
-	result, err := bqFormatter.Format(input)
-
-	if debugBuf.Len() > 0 {
-		r.Warnf("%s", debugBuf.String())
+	if err := resp.err(filename); err != nil {
+		return err
 	}
 
-	if err != nil {
-		return fmt.Errorf("%s: cannot format input: %w", filename, err)
-	}
-
-	bqFormatter.Logger = nil
-
-	result2, err := bqFormatter.Format(result)
-	if err != nil {
-		return fmt.Errorf("%s: re-formatting failed: %w", filename, err)
-	}
-
-	if result != result2 {
-		return fmt.Errorf("%s: formatting is not idempotent", filename)
-	}
-
-	return c.emitResult(filename, info, src, input, result, r)
+	return c.emitResult(filename, info, src, input, resp.Result, r)
 }
 
 func (c *cliRunner) emitResult(

@@ -5,10 +5,16 @@ import (
 	"testing"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/workerpool"
 )
 
 // TestMain keeps tests independent of the developer's own bqlang user file.
 func TestMain(m *testing.M) {
+	// Runs that start format workers re-execute this test binary.
+	if workerpool.Role() == formatWorkerRole {
+		os.Exit(serveFormatWorker(os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	_ = os.Setenv(bqconfig.UserConfigEnv, "")
 
 	os.Exit(m.Run())
