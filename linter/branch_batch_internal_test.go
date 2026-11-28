@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -180,4 +181,118 @@ func TestParseBranchesMatchesPerBranchOracle(t *testing.T) {
 		require.NotZero(t, branches)
 		assert.Less(t, float64(masked), 0.02*float64(branches))
 	})
+}
+
+// brokenColumns returns a SELECT of n columns whose {% else %} branches all
+// fail to parse on their own.
+func brokenColumns(n int) string {
+	var b strings.Builder
+	b.WriteString("SELECT\n")
+	for i := range n {
+		if i > 0 {
+			b.WriteString(",\n")
+		}
+		fmt.Fprintf(&b, "  {%% if p%d %%}x%d{%% else %%}x%d +*{%% endif %%} AS a%d", i, i, i, i)
+	}
+	b.WriteString("\nFROM t;\n")
+
+	return b.String()
+}
+
+// Batched, the else of q leaves "1 +" before the else of r, so the parser
+// fails inside r's body although r is valid on its own.
+const neighbourErrorStatement = "SELECT {% if q %}y{% else %}1 +{% endif %} {% if r %}AS w{% else %}AS z{% endif %} FROM u;\n"
+
+// pastBudgetCases exhaust BranchSplitBudget with one statement holding many
+// failing branches, next to statements whose branches are left in batched
+// projections once the budget is spent.
+func pastBudgetCases() []jinjacorpus.Case {
+	var pairs strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&pairs, "SELECT {%% if q%d %%}y{%% else %%}1 +{%% endif %%} {%% if r%d %%}AS w{%% else %%}AS z{%% endif %%} FROM u;\n", i, i)
+	}
+
+	cases := []jinjacorpus.Case{
+		{Name: "neighbour_error_in_valid_body", SQL: brokenColumns(40) + neighbourErrorStatement},
+		{Name: "neighbour_before_dense", SQL: neighbourErrorStatement + brokenColumns(100)},
+		{Name: "dense_then_pairs", SQL: brokenColumns(70) + pairs.String()},
+		{Name: "all_broken_heavy", SQL: jinjacorpus.Heavy(120, allIndices(120)...)},
+	}
+	for seed := range uint64(3) {
+		var parts []string
+		for _, c := range jinjacorpus.Random(seed+40, 12) {
+			parts = append(parts, c.SQL)
+		}
+		cases = append(cases, jinjacorpus.Case{
+			Name: fmt.Sprintf("dense_then_random_%d", seed),
+			SQL:  brokenColumns(70) + strings.Join(parts, ";\n"),
+		})
+	}
+
+	return cases
+}
+
+func allIndices(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+
+	return out
+}
+
+// TestParseBranchesPastBudgetNeverAddsErrors checks with the real parser that
+// once the split budget is spent, batched checking still reports only errors
+// that per-branch checking reports.
+func TestParseBranchesPastBudgetNeverAddsErrors(t *testing.T) {
+	parserOpts := newTestParserOptions(t)
+
+	for _, c := range pastBudgetCases() {
+		t.Run(c.Name, func(t *testing.T) {
+			tokens := syntax.Scan(c.SQL)
+			branches := syntax.ProjectSQL(c.SQL, tokens).Branches
+			require.Greater(t, len(branches), syntax.BranchSplitBudget/2)
+
+			var got, want []BranchSyntaxError
+			wasm.WithLock(func() {
+				got = parseBranchesLocked(c.SQL, tokens, branches, parserOpts)
+				for _, br := range branches {
+					if e, ok := oracleParseSingleBranchLocked(c.SQL, tokens, br, parserOpts); ok {
+						want = append(want, e)
+					}
+				}
+			})
+
+			for _, e := range got {
+				line := strings.Count(c.SQL[:e.OrigOffset], "\n") + 1
+				assert.Contains(t, want, e, "error at line %d is not reported by per-branch checking", line)
+			}
+			t.Logf("branches=%d per-branch errors=%d batched errors=%d", len(branches), len(want), len(got))
+		})
+	}
+}
+
+// TestParseBranchesBudgetFavoursSmallStatements checks that a statement with
+// many failing branches cannot spend the split budget of a small statement
+// whose failing branches need projections of their own.
+func TestParseBranchesBudgetFavoursSmallStatements(t *testing.T) {
+	parserOpts := newTestParserOptions(t)
+	small := "SELECT {% if s %}y{% else %}y +*{% endif %} AS a, {% if u %}z{% else %}z +*{% endif %} AS b FROM u;\n"
+	src := brokenColumns(100) + small
+	smallStart := len(src) - len(small)
+
+	tokens := syntax.Scan(src)
+	branches := syntax.ProjectSQL(src, tokens).Branches
+	var got []BranchSyntaxError
+	wasm.WithLock(func() {
+		got = parseBranchesLocked(src, tokens, branches, parserOpts)
+	})
+
+	var inSmall []int
+	for _, e := range got {
+		if e.OrigOffset >= smallStart {
+			inSmall = append(inSmall, e.OrigOffset-smallStart)
+		}
+	}
+	assert.Equal(t, []int{strings.Index(small, "*"), strings.LastIndex(small, "*")}, inSmall)
 }

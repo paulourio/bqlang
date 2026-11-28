@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -43,6 +44,19 @@ func fakeParse(stmt string) (int, bool) {
 	}
 
 	return -1, true
+}
+
+var placeholderRe = regexp.MustCompile(`__bqpls_expr_\d+__`)
+
+// normalizePlaceholders drops {{ expr }} placeholder numbers, which count the
+// expressions projected before a statement and so differ between a batched
+// projection and a branch's own.
+func normalizePlaceholders(sql string) string {
+	return placeholderRe.ReplaceAllString(sql, "__bqpls_expr__")
+}
+
+func projectedBody(proj ProjectedSQL, br BranchSpan) string {
+	return proj.SQL[proj.OffsetMap.OrigByteToShadow(br.BodyStart):proj.OffsetMap.OrigByteToShadow(br.BodyEnd)]
 }
 
 type fakeBranchResult struct {
@@ -115,8 +129,20 @@ func compareWithOracle(t *testing.T, c jinjacorpus.Case) branchComparison {
 			require.Equal(t, oracleProj.SQL, res.Projection.SQL, "%s branch %d", c.Name, i)
 			require.Equal(t, oracleStmts, res.Statements, "%s branch %d", c.Name, i)
 		} else {
+			oracleSQL := make(map[string]bool, len(oracleStmts))
+			for _, st := range oracleStmts {
+				oracleSQL[normalizePlaceholders(st.SQL)] = true
+			}
 			for _, st := range res.Statements {
-				require.Negative(t, st.Result, "%s branch %d accepted from a failing batch", c.Name, i)
+				if st.Result >= 0 {
+					require.True(t, oracleSQL[normalizePlaceholders(st.SQL)],
+						"%s branch %d accepted a failing batched statement that is not its own: %q", c.Name, i, st.SQL)
+				}
+			}
+			if len(res.Statements) > 0 {
+				require.Equal(t, normalizePlaceholders(projectedBody(oracleProj, br)),
+					normalizePlaceholders(projectedBody(*res.Projection, br)),
+					"%s branch %d: batched body differs from its own projection", c.Name, i)
 			}
 		}
 
