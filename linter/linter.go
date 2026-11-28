@@ -93,6 +93,21 @@ func WithClientConfig(
 	}
 }
 
+// cliOnlyRuleCodes lists rules that only run in batch CLI sessions (bqlint,
+// bqpls check). BQL003 reformats whole files through bqfmt, which is noise in
+// an editor that already formats on save, so bqpls serve never enables it.
+var cliOnlyRuleCodes = map[string]bool{"BQL003": true}
+
+// WithCLIOnlyRules permits CLI-only rules such as BQL003 (format-drift) to be
+// enabled by configuration or selectors. Editor sessions omit it.
+func WithCLIOnlyRules() Option {
+	return func(l *Linter) error {
+		l.cliOnlyRules = true
+
+		return nil
+	}
+}
+
 // WithStmtCache attaches an in-run statement FlatAST deduplication cache to Linter.
 func WithStmtCache(cache *StmtArenaCache) Option {
 	return func(l *Linter) error {
@@ -197,6 +212,7 @@ type Linter struct {
 	clientLSP         *bqconfig.LSPOptions
 	clientLSPDefined  bqconfig.LSPDefinedFields
 	stmtCache         *StmtArenaCache
+	cliOnlyRules      bool
 
 	parserOnce   sync.Once
 	parserOpts   *googlesql.ParserOptions
@@ -350,7 +366,7 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 
 		res := bqconfig.ResolveRule(m.RuleSpec(), prec)
 		sevs[m.ID] = res.Severity
-		if res.Enabled {
+		if res.Enabled && (l.cliOnlyRules || !cliOnlyRuleCodes[m.Code]) {
 			enabled = enabled.With(m.ID)
 		}
 

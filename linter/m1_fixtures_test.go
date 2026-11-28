@@ -566,7 +566,9 @@ func prepareNonResolvedFixtureInput(
 func newFixtureLinter(t *testing.T, store *catalog.Store, resolve bool, configTOML string) *linter.Linter {
 	t.Helper()
 
-	opts := make([]linter.Option, 0, 3)
+	// Fixtures model the bqlint CLI, which permits CLI-only rules (BQL003).
+	opts := make([]linter.Option, 0, 4)
+	opts = append(opts, linter.WithCLIOnlyRules())
 	if resolve {
 		opts = append(opts, linter.WithResolve(bqconfig.ResolveModeTrue), linter.WithStore(store))
 	} else {
