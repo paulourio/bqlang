@@ -878,7 +878,7 @@ func TestEngineDMLTargetPathUnresolvedRefParity(t *testing.T) {
 		"  SELECT id FROM missing_tbl;",
 		"  INSERT INTO missing_tbl (id) VALUES (1);",
 		"  UPDATE missing_tbl SET id = 2 WHERE TRUE;",
-		"  DELETE FROM missing_tbl WHERE TRUE;",
+		"  DELETE FROM missing_tbl WHERE id = 2;",
 		"  MERGE INTO missing_tbl t USING orgs s ON t.id = s.org_id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.org_id);",
 		"  TRUNCATE TABLE missing_tbl;",
 		"  SELECT bad_col FROM orders WHERE order_ts >= TIMESTAMP '2026-01-01';",
