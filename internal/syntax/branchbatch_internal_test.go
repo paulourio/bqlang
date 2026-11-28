@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -43,6 +44,19 @@ func fakeParse(stmt string) (int, bool) {
 	}
 
 	return -1, true
+}
+
+var placeholderRe = regexp.MustCompile(`__bqpls_expr_\d+__`)
+
+// normalizePlaceholders drops {{ expr }} placeholder numbers, which count the
+// expressions projected before a statement and so differ between a batched
+// projection and a branch's own.
+func normalizePlaceholders(sql string) string {
+	return placeholderRe.ReplaceAllString(sql, "__bqpls_expr__")
+}
+
+func projectedBody(proj ProjectedSQL, br BranchSpan) string {
+	return proj.SQL[proj.OffsetMap.OrigByteToShadow(br.BodyStart):proj.OffsetMap.OrigByteToShadow(br.BodyEnd)]
 }
 
 type fakeBranchResult struct {
@@ -117,6 +131,11 @@ func compareWithOracle(t *testing.T, c jinjacorpus.Case) branchComparison {
 		} else {
 			for _, st := range res.Statements {
 				require.Negative(t, st.Result, "%s branch %d accepted from a failing batch", c.Name, i)
+			}
+			if len(res.Statements) > 0 {
+				require.Equal(t, normalizePlaceholders(projectedBody(oracleProj, br)),
+					normalizePlaceholders(projectedBody(*res.Projection, br)),
+					"%s branch %d: batched body differs from its own projection", c.Name, i)
 			}
 		}
 

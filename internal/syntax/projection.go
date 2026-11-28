@@ -248,10 +248,27 @@ func ProjectBranch(src string, tokens []Token, branch BranchSpan) ProjectedSQL {
 // contains it. Targets must not demand different branches of one block (see
 // branchLayers); any single target is valid.
 func project(src string, tokens []Token, targets []BranchSpan) ProjectedSQL {
+	return projectBatch(src, tokens, targets).ProjectedSQL
+}
+
+// batchProjection is a projection of several targets together with what
+// ResolveBranches needs to compare it with each target's own projection.
+type batchProjection struct {
+	ProjectedSQL
+
+	// blocks and selected are the projector's block analysis and per-block
+	// branch choice (see projector.selected).
+	blocks   map[int]*jinjaBlockMeta
+	selected map[int]int
+	// tainted holds the TagStart of every target whose body holds a
+	// {{ expr }} that could not be projected as the target's own projection
+	// projects it (see projector.standaloneExpr).
+	tainted map[int]bool
+}
+
+func projectBatch(src string, tokens []Token, targets []BranchSpan) batchProjection {
 	if src == "" {
-		return ProjectedSQL{
-			OffsetMap: &OffsetMap{},
-		}
+		return batchProjection{ProjectedSQL: ProjectedSQL{OffsetMap: &OffsetMap{}}}
 	}
 	if tokens == nil {
 		tokens = Scan(src)
@@ -264,18 +281,29 @@ func project(src string, tokens []Token, targets []BranchSpan) ProjectedSQL {
 		blocks:   blocks,
 		selected: selectBranches(blocks, targets),
 	}
+	if len(targets) > 1 {
+		p.members = make(map[int]int, len(targets))
+		for _, t := range targets {
+			p.members[t.BlockStart] = t.TagStart
+		}
+	}
 	p.buf.Grow(len(src) + 64)
 	p.run()
 
-	return ProjectedSQL{
-		SQL: p.buf.String(),
-		OffsetMap: &OffsetMap{
-			origLen:   len(src),
-			shadowLen: p.buf.Len(),
-			segments:  p.segments,
+	return batchProjection{
+		ProjectedSQL: ProjectedSQL{
+			SQL: p.buf.String(),
+			OffsetMap: &OffsetMap{
+				origLen:   len(src),
+				shadowLen: p.buf.Len(),
+				segments:  p.segments,
+			},
+			Branches: p.branches,
+			Exprs:    p.exprs,
 		},
-		Branches: p.branches,
-		Exprs:    p.exprs,
+		blocks:   blocks,
+		selected: p.selected,
+		tainted:  p.tainted,
 	}
 }
 
@@ -445,7 +473,11 @@ type projFrame struct {
 	depth       int
 	inSecondary bool
 	blanking    bool
-	openBranch  *BranchSpan
+	// unselected makes the frame project its primary branch whatever the
+	// selection; atLineEndOrComment sets it on the blocks it opens while
+	// simulating a member's own projection.
+	unselected bool
+	openBranch *BranchSpan
 }
 
 type projector struct {
@@ -463,6 +495,23 @@ type projector struct {
 	exprs       []ExprPlaceholder
 	stack       []projFrame
 	inStatement bool
+
+	// The fields below are set only when several targets are projected
+	// together; members maps each target's block start to its TagStart.
+	//
+	// Up to a member's body, the batched text differs from the member's own
+	// projection only inside selected blocks off the member's path, which
+	// have all closed by then. The inStatement and atLineBegin inputs of a
+	// {{ expr }} therefore match the member's own projection unless such a
+	// block closed after the last token that fixes them: stmtDirty and
+	// lineDirty record that a selected block closed since the last token
+	// fixing inStatement, and since the last line break or visible text.
+	// tainted collects members whose body holds an expression those inputs
+	// leave undecided.
+	members   map[int]int
+	stmtDirty bool
+	lineDirty bool
+	tainted   map[int]bool
 }
 
 func isStackBlanking(stack []projFrame) bool {
@@ -501,6 +550,7 @@ func (p *projector) run() {
 			} else {
 				p.appendCopied(tok.Start, tok.End)
 				p.trackStatementState(tok)
+				p.trackBatchState(tok)
 			}
 		}
 	}
@@ -556,21 +606,57 @@ func (p *projector) trackStatementState(tok Token) {
 	p.inStatement = true
 }
 
+// trackBatchState clears the dirty flags of a batched projection after a
+// copied token: a line break or any visible token fixes atLineBegin, and a
+// non-trivia token also fixes inStatement, as in every member's own
+// projection.
+func (p *projector) trackBatchState(tok Token) {
+	if p.members == nil {
+		return
+	}
+	if !tok.IsTrivia() {
+		p.stmtDirty = false
+		p.lineDirty = false
+
+		return
+	}
+	if p.lineDirty && strings.ContainsAny(p.src[tok.Start:tok.End], "\r\n") {
+		p.lineDirty = false
+	}
+}
+
 func (p *projector) handleBlockTag(openIdx int) int {
 	endIdx, kw, _ := readJinjaTagInfo(p.src, p.tokens, openIdx)
 	tagStart := p.tokens[openIdx].Start
 	tagEnd := p.tokens[endIdx].End
 
-	p.stack = p.applyBlockTagToStack(p.stack, openIdx, kw, tagStart, tagEnd, true)
+	before := p.stack
+	p.stack = p.applyBlockTagToStack(p.stack, openIdx, kw, tagStart, tagEnd, true, false)
+	if p.members != nil && len(p.stack) < len(before) {
+		for _, f := range before[len(p.stack):] {
+			if _, ok := p.selected[f.meta.blockStart]; ok {
+				p.stmtDirty = true
+				p.lineDirty = true
+			}
+		}
+	}
 	p.appendBlanked(tagStart, tagEnd, segJinjaBlanked)
 
 	return endIdx
 }
 
-func (p *projector) applyBlockTagToStack(stack []projFrame, openIdx int, kw string, tagStart, tagEnd int, recordBranches bool) []projFrame {
+// applyBlockTagToStack applies one block tag to stack. unselected opens
+// blocks at their primary branch whatever the selection.
+func (p *projector) applyBlockTagToStack(
+	stack []projFrame,
+	openIdx int,
+	kw string,
+	tagStart, tagEnd int,
+	recordBranches, unselected bool,
+) []projFrame {
 	switch kw {
 	case "if", "for", "with", "macro", "call", "filter", "set", "raw":
-		if frame, ok := p.newOpenFrame(openIdx, kw, len(stack)+1); ok {
+		if frame, ok := p.newOpenFrame(openIdx, kw, len(stack)+1, unselected); ok {
 			stack = append(stack, frame)
 		}
 	case "elif", "else":
@@ -584,15 +670,16 @@ func (p *projector) applyBlockTagToStack(stack []projFrame, openIdx int, kw stri
 	return stack
 }
 
-func (p *projector) newOpenFrame(openIdx int, kw string, depth int) (projFrame, bool) {
+func (p *projector) newOpenFrame(openIdx int, kw string, depth int, unselected bool) (projFrame, bool) {
 	meta, ok := p.blocks[openIdx]
 	if !ok {
 		return projFrame{}, false
 	}
 
 	frame := projFrame{
-		meta:  meta,
-		depth: depth,
+		meta:       meta,
+		depth:      depth,
+		unselected: unselected,
 	}
 
 	switch kw {
@@ -601,7 +688,7 @@ func (p *projector) newOpenFrame(openIdx int, kw string, depth int) (projFrame, 
 	case "raw":
 		frame.blanking = true
 	case "if", "for":
-		frame.blanking = p.shouldBlankPrimaryBranch(meta)
+		frame.blanking = !unselected && p.shouldBlankPrimaryBranch(meta)
 	default:
 	}
 
@@ -656,7 +743,7 @@ func (p *projector) switchBranchOnStack(stack []projFrame, kw string, tagStart, 
 			continue
 		}
 		f.inSecondary = true
-		f.blanking = p.shouldBlankSecondaryBranch(f.meta, tagStart)
+		f.blanking = f.unselected || p.shouldBlankSecondaryBranch(f.meta, tagStart)
 		if !recordBranches {
 			break
 		}
@@ -745,7 +832,7 @@ func (p *projector) handleExprTag(openIdx int) int {
 
 	exprIdx := len(p.exprs)
 	name := fmt.Sprintf("__bqpls_expr_%d__", exprIdx)
-	standalone := !p.inStatement && atLineBegin(p.buf.String(), p.buf.Len()) && p.atLineEndOrComment(endIdx)
+	standalone := p.standaloneExpr(endIdx)
 
 	rep := name
 	if standalone {
@@ -785,6 +872,59 @@ func (p *projector) handleExprTag(openIdx int) int {
 	return endIdx
 }
 
+// standaloneExpr reports whether the {{ expr }} ending at token endIdx stands
+// alone on its line outside a statement, so it projects as a SELECT.
+//
+// In a batched projection, an expression inside a member's body is decided
+// as the member's own projection decides it: the lookahead opens blocks at
+// their primary branch, and the member is tainted when a selected block
+// closed after the last token fixing an input the result depends on.
+// Elsewhere the batched decision stands; it only clears the dirty flags when
+// every projection showing the expression makes the same decision.
+func (p *projector) standaloneExpr(endIdx int) bool {
+	if p.members == nil {
+		return !p.inStatement && atLineBegin(p.buf.String(), p.buf.Len()) && p.atLineEndOrCommentIn(endIdx, false)
+	}
+	if !p.stmtDirty && p.inStatement {
+		p.lineDirty = false
+
+		return false
+	}
+
+	member, inBody := p.enclosingMember()
+	lineBegin := atLineBegin(p.buf.String(), p.buf.Len())
+	decided := !p.lineDirty && !lineBegin
+	standalone := false
+	if (!p.inStatement && lineBegin) || !decided {
+		lineEnd, dependent := p.atLineEndOrComment(endIdx, inBody)
+		standalone = !p.inStatement && lineBegin && lineEnd
+		decided = decided || (!dependent && !lineEnd) || (!p.stmtDirty && !p.lineDirty && !dependent)
+	}
+	if inBody && !decided {
+		if p.tainted == nil {
+			p.tainted = make(map[int]bool)
+		}
+		p.tainted[member] = true
+	}
+	p.stmtDirty = !decided
+	p.lineDirty = false
+
+	return standalone
+}
+
+// enclosingMember returns the TagStart of the member whose body the
+// projector is in. Members never nest in each other's bodies, so at most one
+// frame on the stack is a member's block projecting its member branch.
+func (p *projector) enclosingMember() (int, bool) {
+	for _, f := range slices.Backward(p.stack) {
+		if tag, ok := p.members[f.meta.blockStart]; ok && f.inSecondary && !f.blanking {
+			return tag, true
+		}
+	}
+
+	return 0, false
+}
+
 func (p *projector) appendCopied(origStart, origEnd int) {
 	if origStart >= origEnd {
 		return
@@ -803,6 +943,7 @@ func (p *projector) appendBlanked(origStart, origEnd int, kind segmentKind) {
 		b := p.src[i]
 		if b == '\n' || b == '\r' {
 			p.buf.WriteByte(b)
+			p.lineDirty = false
 		} else {
 			p.buf.WriteByte(' ')
 		}
@@ -906,12 +1047,23 @@ func atLineBegin(src string, offset int) bool {
 	return true
 }
 
-func (p *projector) atLineEndOrComment(endIdx int) bool {
+func (p *projector) atLineEndOrCommentIn(endIdx int, unselected bool) bool {
+	atEnd, _ := p.atLineEndOrComment(endIdx, unselected)
+
+	return atEnd
+}
+
+// atLineEndOrComment reports whether only blanked text and comments follow
+// token endIdx on its line. unselected opens the blocks it meets at their
+// primary branch, as a member's own projection does after the member's body;
+// otherwise dependent reports that the scan opened a selected block, so the
+// result may differ in a projection that does not select it.
+func (p *projector) atLineEndOrComment(endIdx int, unselected bool) (atEnd, dependent bool) {
 	simStack := slices.Clone(p.stack)
 	for i := endIdx + 1; i < len(p.tokens); i++ {
 		tok := p.tokens[i]
 		if tok.Kind == TokenNewline {
-			return true
+			return true, dependent
 		}
 		if tok.Kind == TokenWhitespace {
 			continue
@@ -919,25 +1071,38 @@ func (p *projector) atLineEndOrComment(endIdx int) bool {
 		if tok.Kind == TokenJinjaBlockOpen {
 			closedIdx, kw, _ := readJinjaTagInfo(p.src, p.tokens, i)
 			if strings.ContainsAny(p.src[tok.Start:p.tokens[closedIdx].End], "\r\n") {
-				return true
+				return true, dependent
 			}
-			simStack = p.applyBlockTagToStack(simStack, i, kw, tok.Start, p.tokens[closedIdx].End, false)
+			dependent = dependent || (!unselected && p.opensSelectedBlock(i))
+			simStack = p.applyBlockTagToStack(simStack, i, kw, tok.Start, p.tokens[closedIdx].End, false, unselected)
 			i = closedIdx
 
 			continue
 		}
 		if tok.Kind != TokenComment && tok.Kind != TokenJinjaComment && tok.Kind != TokenJinjaRawBody && !isStackBlanking(simStack) {
-			return false
+			return false, dependent
 		}
 		if tok.Kind == TokenJinjaExprOpen {
 			i = findExprCloseIdx(p.tokens, i)
 		}
 		if strings.ContainsAny(p.src[tok.Start:p.tokens[i].End], "\r\n") {
-			return true
+			return true, dependent
 		}
 	}
 
-	return true
+	return true, dependent
+}
+
+// opensSelectedBlock reports whether the block tag at token openIdx opens a
+// block whose primary branch the selection replaces.
+func (p *projector) opensSelectedBlock(openIdx int) bool {
+	meta, ok := p.blocks[openIdx]
+	if !ok {
+		return false
+	}
+	_, sel := p.selected[meta.blockStart]
+
+	return sel
 }
 
 type sqlBlockKind uint8

@@ -29,7 +29,8 @@ type BranchResolution[R any] struct {
 	// is false it also activates other, compatible branches.
 	Projection *ProjectedSQL
 	// Statements lists, in source order, the non-blank statements of
-	// Projection overlapping the branch body.
+	// Projection overlapping the branch body; it is empty for a branch whose
+	// body could not be projected as its own projection projects it.
 	Statements []BranchStatement[R]
 	// Isolated reports that Projection activates only this branch, so it is
 	// byte-identical to ProjectBranch(src, tokens, Branch).
@@ -53,8 +54,12 @@ type BranchResolution[R any] struct {
 // extra projections; once the budget is spent, the remaining branches keep
 // the batched projection their failure was observed in.
 //
-// Layers never activate a branch nested inside another member's body, so
-// each body is projected as ProjectBranch projects it; only the surrounding
+// Layers never activate a branch nested inside another member's body, and
+// an expression in a member's body is projected as the member's own
+// projection projects it; a member whose body holds an expression this
+// cannot be decided for is retried in smaller projections like a failing
+// one, and keeps no statements once the budget is spent. Each body is
+// therefore projected as ProjectBranch projects it; only the surrounding
 // text can differ. Results therefore match per-branch checking except when a
 // batched projection parses cleanly although the branch's isolated
 // projection does not, because another member of the layer completes the
@@ -114,7 +119,8 @@ func (r *branchResolver[R]) resolve(set []int) {
 		targets[i] = r.branches[bi]
 	}
 
-	proj := project(r.src, r.tokens, targets)
+	bp := projectBatch(r.src, r.tokens, targets)
+	proj := &bp.ProjectedSQL
 	spans := SplitStatements(proj.SQL, nil)
 	slots := make([]parsedSlot[R], len(spans))
 	isolated := len(set) == 1
@@ -122,14 +128,18 @@ func (r *branchResolver[R]) resolve(set []int) {
 	var suspects []int
 	for _, bi := range set {
 		br := r.branches[bi]
-		stmts, clean := r.branchStatements(&proj, spans, slots, br)
+		stmts, clean := r.branchStatements(proj, spans, slots, br)
+		tainted := bp.tainted[br.TagStart]
+		if tainted {
+			stmts = nil
+		}
 		r.out[bi] = BranchResolution[R]{
 			Branch:     br,
-			Projection: &proj,
+			Projection: proj,
 			Statements: stmts,
 			Isolated:   isolated,
 		}
-		if !clean && !isolated {
+		if (!clean || tainted) && !isolated {
 			suspects = append(suspects, bi)
 		}
 	}

@@ -140,6 +140,17 @@ func Curated() []Case {
 			SQL:  "{% if flag %}\nSELECT COUNT(1) FROM users\n{% elif other %}\nSELECT COUNT(0) FROM users\n{% else %}\nSELECT 1\n{% endif %}\n",
 		},
 		{
+			// Batched with the first else, the second else's expression
+			// follows a ';' and would project as a standalone SELECT; on its
+			// own it continues "SELECT 1".
+			Name: "standalone_expr_after_selected_block",
+			SQL:  "SELECT 1\n{% if a %}\n{% else %}\n;\n{% endif %}\n{% if b %}\n{% else %}\n{{ x }}\n{% endif %}\n",
+		},
+		{
+			Name: "standalone_expr_before_selected_block",
+			SQL:  "SELECT 1;\n{% if a %}{% else %}{{ x }}{% endif %} {% if b %}{% else %}2{% endif %}\nSELECT 3",
+		},
+		{
 			Name: "expressions_in_branches",
 			SQL:  "SELECT {% if x %}{{ col }}{% else %}{{ other }} + 1{% endif %} AS v FROM {{ ref('t') }} WHERE {% if y %}{{ a }} = 1{% else %}{{ b }} ={% endif %}",
 		},
