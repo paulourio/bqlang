@@ -83,6 +83,7 @@ func m3BQCorrectnessRuleBindings() []RuleBinding {
 			CheckASTNode: checkBQG004LetNode,
 			CheckScript:  checkBQG004Script,
 		},
+		bql003RuleBinding(),
 	}
 }
 
