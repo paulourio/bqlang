@@ -393,23 +393,58 @@ func (idx *SuppressionIndex) UnknownEntries() []NoqaCodeEntry {
 }
 
 // UnusedDirectives returns unused directives/entries along with safe removal
-// edits for M1 BQL001 (`unused-noqa`).
+// edits for M1 BQL001 (`unused-noqa`), assuming every rule could have run.
 func (idx *SuppressionIndex) UnusedDirectives() []UnusedNoqa {
+	return idx.UnusedDirectivesExcept(RuleSet{}, false)
+}
+
+// UnusedDirectivesExcept is UnusedDirectives for a run in which the rules in
+// unverifiable could not report (disabled by configuration, or not runnable
+// in this mode, such as resolution-only rules without a catalog). An entry
+// that selects any of them is treated as possibly used: it is neither
+// reported nor removed, and it keeps its directive alive. When
+// blanketUnverifiable is set, blanket directives and ALL entries are treated
+// the same way, because some enabled rule could not run.
+//
+// Without this, `bqlint --fix` (resolution off by default) removed
+// `-- noqa: BQP001` as unused although bqpls, which resolves, needs it.
+func (idx *SuppressionIndex) UnusedDirectivesExcept(unverifiable RuleSet, blanketUnverifiable bool) []UnusedNoqa {
 	if idx == nil {
 		return nil
 	}
 
 	var out []UnusedNoqa
 	for i := range idx.directives {
-		out = idx.appendUnusedForDirective(out, &idx.directives[i])
+		out = idx.appendUnusedForDirective(out, &idx.directives[i], unverifiable, blanketUnverifiable)
 	}
 
 	return out
 }
 
-func (idx *SuppressionIndex) appendUnusedForDirective(out []UnusedNoqa, d *NoqaDirective) []UnusedNoqa {
+// entryMaybeUsed reports whether e must be kept: it is used, unknown (BQL002
+// owns those), or it selects a rule whose silence proves nothing in this run.
+func entryMaybeUsed(e NoqaCodeEntry, unverifiable RuleSet, blanketUnverifiable bool) bool {
+	if !e.Known || e.Used {
+		return true
+	}
+
+	if e.Selector == "ALL" {
+		return blanketUnverifiable
+	}
+
+	return e.Rules.Intersects(unverifiable)
+}
+
+func (idx *SuppressionIndex) appendUnusedForDirective(
+	out []UnusedNoqa,
+	d *NoqaDirective,
+	unverifiable RuleSet,
+	blanketUnverifiable bool,
+) []UnusedNoqa {
 	if d.Blanket || len(d.Entries) == 0 {
-		if !d.BlanketUsed {
+		// A code-less "noqa:" suppresses nothing, so only a true blanket can be
+		// in use by a rule this run could not execute.
+		if !d.BlanketUsed && (!d.Blanket || !blanketUnverifiable) {
 			out = append(out, UnusedNoqa{
 				Line:       d.Line,
 				Span:       d.CommentSpan,
@@ -423,7 +458,7 @@ func (idx *SuppressionIndex) appendUnusedForDirective(out []UnusedNoqa, d *NoqaD
 
 	lastKept := -1
 	for j, e := range slices.Backward(d.Entries) {
-		if !e.Known || e.Used {
+		if entryMaybeUsed(e, unverifiable, blanketUnverifiable) {
 			lastKept = j
 
 			break
@@ -441,7 +476,7 @@ func (idx *SuppressionIndex) appendUnusedForDirective(out []UnusedNoqa, d *NoqaD
 
 	for j := range d.Entries {
 		e := d.Entries[j]
-		if !e.Known || e.Used {
+		if entryMaybeUsed(e, unverifiable, blanketUnverifiable) {
 			continue
 		}
 
