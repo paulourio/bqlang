@@ -1304,6 +1304,7 @@ func (l *Linter) runStatementRules(
 				ruleOptsFn,
 				func(f rules.Finding) { emit(st, f) },
 			)
+			astCtx.JinjaControlFlow = stmtHasJinjaBlockTag(input, st)
 			l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
 		}
 	}
@@ -1342,6 +1343,29 @@ func (l *Linter) runStatementRules(
 
 		return true
 	})
+}
+
+// stmtHasJinjaBlockTag reports whether st's original span contains a Jinja
+// block tag ({% ... %}), the marker of render-time control flow.
+func stmtHasJinjaBlockTag(input PreparedInput, st *PreparedStatement) bool {
+	if !input.TriggerMask.Has(syntax.MaskHasJinja) || len(input.Tokens) == 0 {
+		return false
+	}
+
+	idx := sort.Search(len(input.Tokens), func(i int) bool {
+		return input.Tokens[i].End > st.OrigSpan.Start
+	})
+	for _, tok := range input.Tokens[idx:] {
+		if tok.Start >= st.OrigSpan.End {
+			break
+		}
+
+		if tok.Kind == syntax.TokenJinjaBlockOpen {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (l *Linter) runScriptRules(

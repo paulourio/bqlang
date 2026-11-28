@@ -112,8 +112,12 @@ type ASTContext struct {
 	FlatResolved *sqlir.FlatResolved
 	PrintOpts    *formatter.PrintOptions
 	RuleOptsFn   func(code string) bqconfig.RuleOptions
-	currentCode  string
-	reportFn     func(Finding)
+	// JinjaControlFlow reports that the statement's original source contains
+	// a Jinja block tag ({% if %}, {% for %}, ...), so clauses may be appended
+	// or removed at render time.
+	JinjaControlFlow bool
+	currentCode      string
+	reportFn         func(Finding)
 }
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.
