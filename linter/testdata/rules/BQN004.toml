@@ -78,10 +78,79 @@ CREATE TABLE ds.orders_fact (
 );
 
 CREATE TABLE ds.users_dim AS
-SELECT created_dt AS signup_ts, user_id
+SELECT created_dt AS signup_dt, user_id AS user_sk, country, tags AS tag_val
   FROM proj.ds.users;
 
+CREATE TABLE ds.orders_fact AS
+SELECT o.order_id AS order_cd,
+       o.amount AS total_amt,
+       o.order_status AS status_ts,
+       o.customer_id AS customer_num
+  FROM proj.ds.orders AS o;
+
 CREATE TEMP TABLE tmp_orders (created_dt TIMESTAMP);
+
+CREATE TEMP TABLE tmp_renamed AS
+SELECT order_ts AS created_dt
+  FROM proj.ds.orders;
+"""
+
+[[cases]]
+description = "CTAS, view column list, and pipe renames across incompatible class words trigger BQN004"
+kind = "positive"
+expect_count = 4
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE ds.orders_fact AS
+SELECT o.order_id,
+       o.order_ts AS created_dt,
+       o.order_dt AS order_date_ts
+  FROM proj.ds.orders AS o;
+
+CREATE VIEW ds.orders_vw (order_id, created_dt) AS
+SELECT order_id, order_ts
+  FROM proj.ds.orders;
+
+CREATE TABLE ds.orders_snap AS
+FROM proj.ds.orders
+|> SELECT order_id, order_ts
+|> RENAME order_ts AS shipped_dt;
+"""
+
+[[cases]]
+description = "Resolved mode confirms a CTAS rename whose analyzed type contradicts the class word"
+kind = "positive"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact AS
+SELECT order_id, order_ts AS created_dt
+  FROM proj.ds.orders;
+"""
+
+[[cases]]
+description = "Resolved mode drops a rename whose misnamed source already has the class word's type"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["BQN004"]
+"""
+input = """
+CREATE TABLE proj.ds.orders_fact AS
+WITH src AS (
+  SELECT order_dt AS odd_ts
+    FROM proj.ds.orders
+)
+SELECT odd_ts AS created_dt
+  FROM src;
 """
 
 [[cases]]

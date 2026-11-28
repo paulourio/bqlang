@@ -128,9 +128,10 @@ func checkBQN003(ctx *ASTContext, nodeIdx uint32) {
 
 // checkBQN004 flags columns whose class word contradicts their type. The AST
 // pass uses declared DDL types and statically evident CTAS expression types;
-// with FlatResolved available, a candidate is kept only when the resolved
-// output type also contradicts the class word, so resolved findings are a
-// subset of AST findings.
+// a column that only renames another (order_ts AS created_dt) is a candidate
+// when no type satisfies both class words. With FlatResolved available, a
+// candidate is kept only when the resolved output type also contradicts the
+// class word, so resolved findings are a subset of AST findings.
 func checkBQN004(ctx *ASTContext, nodeIdx uint32) {
 	if _, ok := persistentDDLTarget(ctx.FlatAST, nodeIdx); !ok {
 		return
@@ -140,32 +141,53 @@ func checkBQN004(ctx *ASTContext, nodeIdx uint32) {
 	resolved := resolvedOutputTypes(ctx)
 
 	for _, col := range persistentDDLColumns(ctx.FlatAST, nodeIdx) {
-		if skipNamingColumn(col, opts) || col.typ == "" {
+		if skipNamingColumn(col, opts) {
 			continue
 		}
 
 		word, types, ok := classWordTypes(col.name)
-		if !ok || slices.Contains(types, col.typ) {
+		if !ok {
 			continue
 		}
 
-		typ := col.typ
+		evidence, mismatch := bqn004Evidence(col, types)
+		if !mismatch {
+			continue
+		}
+
 		if rt, found := resolved[strings.ToLower(col.name)]; found && !col.declared {
 			if slices.Contains(types, rt) {
 				continue
 			}
 
-			typ = rt
+			evidence = "its type is " + rt
 		}
 
 		ctx.Report(Finding{
 			Span: col.span,
 			Message: fmt.Sprintf(
-				"Column %q has class word %q, which expects %s, but its type is %s.",
-				col.name, word, strings.Join(types, " or "), typ,
+				"Column %q has class word %q, which expects %s, but %s.",
+				col.name, word, strings.Join(types, " or "), evidence,
 			),
 		})
 	}
+}
+
+// bqn004Evidence describes the AST type evidence contradicting the expected
+// class-word types: the column's static type or, failing that, the class
+// word of the column it renames when no type satisfies both class words.
+func bqn004Evidence(col ddlColumn, types []string) (string, bool) {
+	if col.typ != "" {
+		return "its type is " + col.typ, !slices.Contains(types, col.typ)
+	}
+
+	srcWord, srcTypes, ok := classWordTypes(col.renamed)
+	if !ok || slices.ContainsFunc(srcTypes, func(t string) bool { return slices.Contains(types, t) }) {
+		return "", false
+	}
+
+	return fmt.Sprintf("it renames %q, whose class word %q implies %s",
+		col.renamed, srcWord, strings.Join(srcTypes, " or ")), true
 }
 
 func skipNamingColumn(col ddlColumn, opts namingOptions) bool {

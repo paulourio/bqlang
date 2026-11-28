@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -38,6 +39,10 @@ type ddlColumn struct {
 	typ      string
 	declared bool   // typ comes from a DDL column definition
 	ref      string // single-identifier column the expression references, if any
+	// renamed is the column this one renames (o.order_ts AS created_dt,
+	// |> RENAME, or a CREATE VIEW column list) when typ is unknown. Its
+	// class word is the AST's only evidence of the column's type.
+	renamed string
 }
 
 var namingDDLKinds = []googlesql.ASTNodeKind{
@@ -193,6 +198,9 @@ func viewColumnList(a *sqlir.FlatAST, list uint32, outputs []ddlColumn) []ddlCol
 	if len(out) == len(outputs) {
 		for i := range out {
 			out[i].typ = outputs[i].typ
+			if out[i].typ == "" {
+				out[i].renamed = cmp.Or(outputs[i].renamed, outputs[i].name)
+			}
 		}
 	}
 
@@ -234,7 +242,9 @@ func queryOutputColumns(a *sqlir.FlatAST, queryID uint32) []ddlColumn {
 }
 
 // inheritTypes carries AST types from the previous pipe stage to columns that
-// merely reference a previous column by name (|> SELECT signup_dt).
+// merely reference a previous column by name (|> SELECT signup_dt). An
+// untyped previous column passes on the column it renamed, so a chain of
+// renames keeps the original source as evidence.
 func inheritTypes(next, prev []ddlColumn) []ddlColumn {
 	for i := range next {
 		if next[i].typ != "" || next[i].ref == "" {
@@ -244,6 +254,9 @@ func inheritTypes(next, prev []ddlColumn) []ddlColumn {
 		for _, p := range prev {
 			if strings.EqualFold(p.name, next[i].ref) {
 				next[i].typ = p.typ
+				if p.typ == "" && p.renamed != "" {
+					next[i].renamed = p.renamed
+				}
 			}
 		}
 	}
@@ -318,7 +331,8 @@ func namedExprColumn(a *sqlir.FlatAST, itemID uint32) (ddlColumn, bool) {
 	}
 
 	ref := ""
-	if parts := a.PathParts(exprID); len(parts) == 1 {
+	parts := a.PathParts(exprID)
+	if len(parts) == 1 {
 		ref = parts[0]
 	}
 
@@ -328,7 +342,12 @@ func namedExprColumn(a *sqlir.FlatAST, itemID uint32) (ddlColumn, bool) {
 			return ddlColumn{}, false
 		}
 
-		return ddlColumn{name: identValue(a, nameID), span: nodeSpan(a, nameID), typ: exprStaticType(a, exprID), ref: ref}, true
+		col := ddlColumn{name: identValue(a, nameID), span: nodeSpan(a, nameID), typ: exprStaticType(a, exprID), ref: ref}
+		if col.typ == "" && len(parts) > 0 {
+			col.renamed = parts[len(parts)-1]
+		}
+
+		return col, true
 	}
 
 	if a.Kind(exprID) != googlesql.ASTNodeKindAstPathExpression {
@@ -369,6 +388,9 @@ func applyPipeRename(a *sqlir.FlatAST, renameID uint32, cols []ddlColumn) []ddlC
 		from := identValue(a, ids[0])
 		for i := range cols {
 			if strings.EqualFold(cols[i].name, from) {
+				if cols[i].typ == "" {
+					cols[i].renamed = cmp.Or(cols[i].renamed, cols[i].name)
+				}
 				cols[i].name, cols[i].span = identValue(a, ids[1]), nodeSpan(a, ids[1])
 			}
 		}
