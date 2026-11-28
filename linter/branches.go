@@ -1,6 +1,7 @@
 package linter
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -33,6 +34,9 @@ type PreparedBranch struct {
 	Branch     syntax.BranchSpan
 	Projected  syntax.ProjectedSQL
 	Statements []PreparedStatement
+	// Masked reports that syntax.BranchSplitBudget ran out before this
+	// branch was checked on its own, so a syntax error in it may be missing.
+	Masked bool
 }
 
 // parseBranchesLocked parses every secondary branch with as few projections
@@ -83,7 +87,7 @@ func parseBranchesLocked(
 func PrepareBranches[R any](resolved []syntax.BranchResolution[R], entry func(R) StmtArenaEntry) []PreparedBranch {
 	prepared := make([]PreparedBranch, 0, len(resolved))
 	for _, res := range resolved {
-		pb := PreparedBranch{Branch: res.Branch, Projected: *res.Projection}
+		pb := PreparedBranch{Branch: res.Branch, Projected: *res.Projection, Masked: res.Masked}
 		for _, st := range res.Statements {
 			pb.Statements = append(pb.Statements, preparedStmtFromEntry(st.SQL, res.Projection.OffsetMap, st.Span, entry(st.Result)))
 		}
@@ -92,6 +96,45 @@ func PrepareBranches[R any](resolved []syntax.BranchResolution[R], entry func(R)
 	}
 
 	return prepared
+}
+
+// appendBranchBudgetNotice reports, as one info diagnostic on the first
+// such branch, the secondary branches whose syntax errors the split budget
+// may have hidden, so an error-dense template does not look fully checked.
+func appendBranchBudgetNotice(
+	out []Diagnostic,
+	input PreparedInput,
+	branches []PreparedBranch,
+	li *syntax.LineIndex,
+) []Diagnostic {
+	masked := 0
+	first := -1
+	for i := range branches {
+		if branches[i].Masked {
+			if first < 0 {
+				first = i
+			}
+			masked++
+		}
+	}
+
+	if masked == 0 {
+		return out
+	}
+
+	os, oe, r := tokenRangeAtOffset(li, input.Tokens, input.Source, branches[first].Branch.TagStart)
+
+	return append(out, Diagnostic{
+		Code:     "syntax",
+		Severity: bqconfig.SeverityInfo,
+		Start:    os,
+		End:      oe,
+		Range:    toLinterRange(r),
+		Message: fmt.Sprintf(
+			"%d of %d Jinja branches were checked only in part, so syntax errors in them may be missing: "+
+				"this file reached the limit of %d extra parses for narrowing down failing branches",
+			masked, len(branches), syntax.BranchSplitBudget),
+	})
 }
 
 // branchSyntaxError returns the first parse error located inside the branch
@@ -160,6 +203,8 @@ func (l *Linter) runBranchRules(
 	if len(branches) == 0 {
 		return out
 	}
+
+	out = appendBranchBudgetNotice(out, input, branches, li)
 
 	type diagKey struct {
 		code       string

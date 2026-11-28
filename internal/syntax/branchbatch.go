@@ -61,6 +61,11 @@ type BranchResolution[R any] struct {
 	// Isolated reports that Projection activates only this branch, so it is
 	// byte-identical to ProjectBranch(src, tokens, Branch).
 	Isolated bool
+	// Masked reports that the split budget ran out before the branch was
+	// narrowed down: Statements leaves out at least one statement whose
+	// result is not the branch's own, so an error in it may be missing.
+	// Without the budget, bisection ends with every such branch isolated.
+	Masked bool
 }
 
 // ResolveBranches checks every secondary branch with as few projections and
@@ -189,6 +194,8 @@ func (r *branchResolver[R]) resolveMember(b *resolvedBatch[R], br BranchSpan) (r
 	tainted := b.bp.tainted[br.TagStart]
 	idxs := r.branchStatements(proj, b.spans, b.slots, br)
 	if tainted && len(idxs) == 0 {
+		res.Masked = true
+
 		return res, -1, false
 	}
 
@@ -204,6 +211,8 @@ func (r *branchResolver[R]) resolveMember(b *resolvedBatch[R], br BranchSpan) (r
 			key, final = i, false
 		}
 	}
+
+	res.Masked = !final
 
 	return res, key, final
 }

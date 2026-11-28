@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/jinjacorpus"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
@@ -295,4 +296,36 @@ func TestParseBranchesBudgetFavoursSmallStatements(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []int{strings.Index(small, "*"), strings.LastIndex(small, "*")}, inSmall)
+}
+
+// TestBranchBudgetNoticeNamesTheLimit checks that a template whose failing
+// branches exceed the split budget gets one info diagnostic naming the
+// limit, and that a template the budget fully covers gets none.
+func TestBranchBudgetNoticeNamesTheLimit(t *testing.T) {
+	l, err := New()
+	require.NoError(t, err)
+
+	notices := func(src string) []Diagnostic {
+		diags, err := l.Check(t.Context(), src, CheckOptions{})
+		require.NoError(t, err)
+
+		var out []Diagnostic
+		for _, d := range diags {
+			if d.Severity == bqconfig.SeverityInfo && strings.Contains(d.Message, "checked only in part") {
+				out = append(out, d)
+			}
+		}
+
+		return out
+	}
+
+	// 16 failing branches need at most 30 extra projections: every branch
+	// is checked on its own and nothing is masked.
+	assert.Empty(t, notices(brokenColumns(16)))
+
+	got := notices(brokenColumns(100))
+	require.Len(t, got, 1)
+	assert.Equal(t, "syntax", got[0].Code)
+	assert.Contains(t, got[0].Message, fmt.Sprintf("limit of %d extra parses", syntax.BranchSplitBudget))
+	assert.Contains(t, got[0].Message, "of 100 Jinja branches")
 }

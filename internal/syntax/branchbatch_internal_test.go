@@ -364,6 +364,15 @@ func TestResolveBranchesSplitBudget(t *testing.T) {
 	}
 	assert.Positive(t, isolated)
 	assert.Less(t, isolated, BranchSplitBudget)
+
+	masked := 0
+	for _, res := range resolved {
+		if res.Masked {
+			masked++
+			assert.False(t, res.Isolated, "an isolated branch is checked in full")
+		}
+	}
+	assert.Positive(t, masked, "past the budget some branches must be reported as masked")
 }
 
 func TestResolveBranchesSmallTemplatesAreExact(t *testing.T) {
@@ -375,5 +384,6 @@ func TestResolveBranchesSmallTemplatesAreExact(t *testing.T) {
 	resolved := ResolveBranches(src, nil, ProjectSQL(src, nil).Branches, fakeParse)
 	for i, res := range resolved {
 		assert.True(t, res.Isolated, "branch %d", i)
+		assert.False(t, res.Masked, "branch %d", i)
 	}
 }
