@@ -65,17 +65,25 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 		dir = rest[0]
 	}
 
-	// The directory is the user's own command-line argument; bqfmt acts on
-	// whatever path it is given, as for formatting with -w.
+	// The directory is the user's own command-line argument; every file
+	// operation goes through an os.Root so it stays inside that directory.
 	legacy := filepath.Join(filepath.Clean(dir), bqconfig.LegacyFileName)
 	target := filepath.Join(filepath.Clean(dir), bqconfig.FileName)
 
-	if _, err := os.Stat(target); err == nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
+
+		return 1
+	}
+	defer root.Close()
+
+	if _, statErr := root.Stat(bqconfig.FileName); statErr == nil {
 		fmt.Fprintf(stderr, "bqfmt: %s already exists; not overwriting it\n", target)
 
 		return 1
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		fmt.Fprintf(stderr, "bqfmt: %v\n", statErr)
 
 		return 1
 	}
@@ -87,14 +95,14 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	if err := os.WriteFile(target, content, 0o644); err != nil { //nolint:gosec // user-supplied directory; a config file meant to be committed
+	if err := root.WriteFile(bqconfig.FileName, content, 0o644); err != nil {
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 
 		return 1
 	}
 
-	if err := os.Rename(legacy, legacy+".bak"); err != nil {
-		_ = os.Remove(target)
+	if err := root.Rename(bqconfig.LegacyFileName, bqconfig.LegacyFileName+".bak"); err != nil {
+		_ = root.Remove(bqconfig.FileName)
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 
 		return 1
