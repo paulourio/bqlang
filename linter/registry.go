@@ -387,7 +387,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		// 46 SQLFluff-compatible rules
 		metaEntry("AL01", "explicit-table-alias", "Explicit table alias", "Enforces explicit AS on table aliases.", CategoryAliasing, false, warn, ResolutionNone, ApplicabilitySafe, nil),
 		metaEntry("AL02", "explicit-column-alias", "Explicit column alias", "Enforces explicit AS on select column aliases.", CategoryAliasing, false, warn, ResolutionNone, ApplicabilitySafe, nil),
-		metaEntry("AL03", "unaliased-expression", "Unaliased expression", "Flags anonymous non-column SELECT expressions.", CategoryAliasing, true, warn, ResolutionNone, ApplicabilityNone, nil),
+		metaEntry("AL03", "unaliased-expression", "Unaliased expression", "Flags anonymous non-column SELECT expressions.", CategoryAliasing, true, bqconfig.SeverityInfo, ResolutionNone, ApplicabilityNone, nil),
 		metaEntry("AL04", "duplicate-table-alias", "Duplicate table alias", "Requires unique exposed table names and aliases per FROM clause.", CategoryAliasing, true, errSev, ResolutionNone, ApplicabilityNone, nil),
 		metaEntry("AL05", "unused-table-alias", "Unused table alias", "Flags table aliases never referenced in the query scope.", CategoryAliasing, true, warn, ResolutionUpgradable, ApplicabilitySafe, nil, TagUnnecessary),
 		metaEntry("AL06", "table-alias-length", "Table alias length", "Enforces configured minimum and maximum table alias lengths.", CategoryAliasing, false, warn, ResolutionNone, ApplicabilityNone, nil),
@@ -399,7 +399,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("AM04", "unknown-column-count", "Unknown column count", "Flags wildcard projections whose output column count cannot be determined.", CategoryAmbiguous, false, warn, ResolutionUpgradable, ApplicabilityDisplayOnly, nil),
 		metaEntry("AM05", "unqualified-join", "Unqualified JOIN", "Requires explicit join type such as INNER JOIN instead of bare JOIN.", CategoryAmbiguous, false, warn, ResolutionNone, ApplicabilitySafe, nil),
 		metaEntry("AM06", "inconsistent-group-order-refs", "Inconsistent GROUP/ORDER references", "Flags mixing ordinal positions and named references in GROUP BY or ORDER BY.", CategoryAmbiguous, true, warn, ResolutionNone, ApplicabilityNone, nil),
-		metaEntry("AM07", "mismatched-set-columns", "Mismatched set-op columns", "Flags set operations with mismatched projection column counts.", CategoryAmbiguous, true, warn, ResolutionUpgradable, ApplicabilityNone, nil),
+		metaEntry("AM07", "mismatched-set-columns", "Mismatched set-op columns", "Flags set operations with mismatched projection column counts.", CategoryAmbiguous, true, errSev, ResolutionUpgradable, ApplicabilityNone, nil),
 		metaEntry("AM08", "implicit-cross-join", "Implicit cross join", "Flags non-UNNEST comma joins and conditionless JOIN clauses.", CategoryAmbiguous, true, warn, ResolutionNone, ApplicabilityUnsafe, nil),
 		metaEntry("AM09", "limit-offset-without-order-by", "LIMIT/OFFSET without ORDER BY", "Flags LIMIT/OFFSET queries lacking a deterministic ORDER BY.", CategoryAmbiguous, true, warn, ResolutionNone, ApplicabilityNone, nil),
 
