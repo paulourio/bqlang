@@ -113,6 +113,10 @@ type Store struct {
 	logger                  *slog.Logger
 	viewProbeThresholdBytes int64
 	getTableCalls           atomic.Uint64
+	// refreshAt is the UnixNano time of the last RefreshAll with the API
+	// enabled (0 if none); metadata fetched before it is refetched on lookup.
+	refreshAt            atomic.Int64
+	fetchQueueFullWarned atomic.Bool
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -502,6 +506,10 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 
 	if entry, ok := s.getEntryFromMemory(resolved); ok {
 		if !entry.static {
+			if s.isStaleFetch(entry.fetchedAt) {
+				s.enqueueFetchIfNeeded(resolved)
+			}
+
 			s.enqueueViewProbeIfNeeded(entry.meta)
 		}
 
@@ -554,14 +562,24 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 	s.putLocked(meta, fetchedAt, false)
 	s.mu.Unlock()
 
+	if s.isStaleFetch(fetchedAt) {
+		s.enqueueFetchIfNeeded(ref)
+	}
+
 	s.enqueueViewProbeIfNeeded(meta)
 
 	return meta, true
 }
 
 func (s *Store) enqueueFetchIfNeeded(ref TableRef) {
+	s.enqueueFetch(ref)
+}
+
+// enqueueFetch queues an asynchronous fetch of ref unless one is pending, the
+// table is in negative backoff, or the queue is full. It never blocks.
+func (s *Store) enqueueFetch(ref TableRef) fetchEnqueueResult {
 	if !s.opts.BigQueryAPIEnabled || !ref.IsComplete() {
-		return
+		return fetchNotNeeded
 	}
 
 	key := ref.FullName()
@@ -571,19 +589,19 @@ func (s *Store) enqueueFetchIfNeeded(ref TableRef) {
 	if s.closed {
 		s.mu.Unlock()
 
-		return
+		return fetchStoreClosed
 	}
 
 	if _, pending := s.pending[key]; pending {
 		s.mu.Unlock()
 
-		return
+		return fetchAlreadyPending
 	}
 
 	if neg, hasNeg := s.negCache[key]; hasNeg && now.Before(neg.retryAt) {
 		s.mu.Unlock()
 
-		return
+		return fetchInBackoff
 	}
 
 	s.pending[key] = struct{}{}
@@ -591,10 +609,16 @@ func (s *Store) enqueueFetchIfNeeded(ref TableRef) {
 
 	select {
 	case s.fetchCh <- ref:
+		s.fetchQueueFullWarned.Store(false)
+
+		return fetchQueued
 	default:
 		s.mu.Lock()
 		delete(s.pending, key)
 		s.mu.Unlock()
+		s.warnFetchQueueFull(ref)
+
+		return fetchQueueFull
 	}
 }
 
@@ -655,6 +679,16 @@ func (s *Store) processFetch(ref TableRef) {
 
 	subs := s.snapshotUpdateSubscribersLocked()
 	closed := s.closed
+	s.mu.Unlock()
+
+	// A table that no longer exists must not keep serving the metadata of an
+	// earlier fetch, which RefreshTable and RefreshAll leave in place until
+	// the refetch completes. Drop it before waiters wake up.
+	if errors.Is(err, ErrTableNotFound) {
+		s.forgetMissingTable(ref)
+	}
+
+	s.mu.Lock()
 	s.broadcastFetchDoneLocked()
 	s.mu.Unlock()
 

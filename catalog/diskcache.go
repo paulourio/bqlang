@@ -927,6 +927,20 @@ func (c *diskCache) putTableList(project, dataset string, tables []TableSummary,
 	c.resetIfCorrupt(db, execErr)
 }
 
+// deleteTable removes the cached row of ref, if the database exists.
+func (c *diskCache) deleteTable(ref TableRef) {
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer cancel()
+
+	c.deleteTableRow(ctx, db, ref)
+}
+
 func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef) {
 	_, _ = db.ExecContext(
 		ctx,

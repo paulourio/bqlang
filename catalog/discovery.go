@@ -231,7 +231,7 @@ func (s *Store) getCachedDatasetList(project string) ([]string, bool) {
 	}
 
 	if s.disk != nil {
-		if datasets, fetchedAt, loaded := s.disk.getDatasetList(project, now); loaded && len(datasets) > 0 {
+		if datasets, fetchedAt, loaded := s.disk.getDatasetList(project, now); loaded && len(datasets) > 0 && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
 			s.datasetLists[key] = datasetListCacheEntry{datasets: datasets, loadedAt: fetchedAt}
 			s.mu.Unlock()
@@ -257,7 +257,7 @@ func (s *Store) getCachedTableList(project, dataset string) ([]TableSummary, boo
 	}
 
 	if s.disk != nil {
-		if tables, fetchedAt, loaded := s.disk.getTableList(project, dataset, now); loaded && len(tables) > 0 {
+		if tables, fetchedAt, loaded := s.disk.getTableList(project, dataset, now); loaded && len(tables) > 0 && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
 			s.tableLists[key] = tableListCacheEntry{tables: tables, loadedAt: fetchedAt}
 			s.mu.Unlock()
