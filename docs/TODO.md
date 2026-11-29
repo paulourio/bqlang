@@ -7,11 +7,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 ## Correctness
 
 - [ ] **`ML.PREDICT` output columns.** Analysis drops an error only when an approximated object can explain it (`catalog.Catalog.IsApproximationError`). Built-in stubs that pass their input through return the columns of their `TABLE` or query argument, and an `ANY TABLE` script function returns the schema its body selects from each call's input. What remains is `ML.PREDICT`'s own `predicted_*` columns: GoogleSQL stops at the first error, so a misspelled name placed after `predicted_label` stays hidden. Typing those columns needs the model: the catalog stubs models (`catalogState.findModel`) and does not fetch them, and `predicted_<label>`'s type depends on the model type (`docs/bigqueryml/bigqueryml-syntax-predict.md`). Done when `ML.PREDICT` types its `predicted_*` columns from fetched model metadata, so the analyzer needs no `predicted_` exemption.
-- [ ] **Analyzer gaps.** Two approximations remain from the analyzer-gap fixes:
-  - the catalog fetches neither routines nor models, so a stored procedure the script does not create gets a stub that takes the call's arguments: the arguments are checked, but a misspelled procedure name, or a wrong argument count or type, is not reported. Fetching routines (`routines.get`) would declare the real signature;
-  - a function whose `CREATE` fails and has no `RETURNS` type is opaque to its callers, since its result type cannot be inferred from a body that does not analyze.
-
-  Done when procedures are checked against fetched signatures, and an opaque function's callers report the errors its placeholder type cannot cause, each with a test per construct.
+- [ ] **Stored procedure signatures.** The catalog fetches neither routines nor models, so a stored procedure the script does not create gets a stub that takes the call's arguments: the arguments are checked, but a misspelled procedure name, or a wrong argument count or type, is not reported. Done when routines are fetched (`routines.get`, through the store's bounded fetch queue like tables) and a `CALL` is checked against the procedure's declared arguments, with a test for each of a missing procedure, a wrong count and a wrong type.
 
 ## Performance
 
@@ -84,5 +80,6 @@ These checks run in the bqui repository after it bumps to `v1.3.0`.
 
 ## Deferred
 
+- **Callers of a function whose `CREATE` fails.** Such a function, without a `RETURNS` type, is opaque to its callers: its result type cannot be inferred from a body that does not analyze. BigQuery rejects the script at that `CREATE`, which is reported, and a caller's errors outside the clauses where the placeholder type can cause them are reported too, as for `ANY TYPE` functions.
 - **Per-statement lint cache.** The LSP engine could key each statement's findings on a hash of its text, so a keystroke re-lints only the edited statement. The gain is small. In `BenchmarkEditorLargeDocument`, statement rules take about 3 of 34 ms per keystroke at 3,000 statements, and all lint work takes about 10 ms. The key would also have to cover the resolved rule table, the catalog generation and the script context (temp tables, declared variables). Whole-file lexical rules, script rules, Jinja branch rules and suppression filtering would still run on every keystroke. A key built from the parsed AST is rejected for three reasons: it needs the parse it would save, it ignores the tokens and comments that lexical rules and `noqa` read, and it leaves cached offsets wrong after whitespace edits.
 - **Statement-cache key that ignores indentation.** bqui deferred this key because it conflicts with lint rules that read indentation.
