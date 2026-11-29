@@ -25,11 +25,23 @@ func BenchmarkInlineCompleteLargeDocument(b *testing.B) {
 		b.Run(fmt.Sprintf("stmts=%d/cursor=partition_filter", n), func(b *testing.B) {
 			benchmarkInlineComplete(b, n, true)
 		})
+		b.Run(fmt.Sprintf("stmts=%d/cursor=group_by", n), func(b *testing.B) {
+			benchmarkInlineCompleteTail(b, n, inlinePerfGroupByTail)
+		})
 	}
 }
 
 func benchmarkInlineComplete(b *testing.B, n int, atEnd bool) {
-	eng, uri, pos := newInlinePerfEngine(b, n, atEnd)
+	tail := ""
+	if atEnd {
+		tail = inlinePerfPartitionTail
+	}
+
+	benchmarkInlineCompleteTail(b, n, tail)
+}
+
+func benchmarkInlineCompleteTail(b *testing.B, n int, tail string) {
+	eng, uri, pos := newInlinePerfEngineWithTail(b, n, tail)
 	ctx := b.Context()
 
 	b.ReportAllocs()
@@ -41,10 +53,31 @@ func benchmarkInlineComplete(b *testing.B, n int, atEnd bool) {
 	}
 }
 
+// Statements appended to perfDocument for the cursor to end: after a FROM
+// on a partitioned table, and after GROUP BY, which analyzes the statement.
+const (
+	inlinePerfPartitionTail = "\nSELECT id\n  FROM bench_part "
+	inlinePerfGroupByTail   = "\nSELECT dt, COUNT(*) AS n\n  FROM bench_part\n GROUP BY "
+)
+
 // newInlinePerfEngine opens perfDocument(n) with the cursor after col_<n/2>,
 // or, with atEnd, after a FROM on a partitioned table appended at its end,
 // and runs one pass and one request.
 func newInlinePerfEngine(tb testing.TB, n int, atEnd bool) (*Engine, string, syntax.Position) {
+	tb.Helper()
+
+	tail := ""
+	if atEnd {
+		tail = inlinePerfPartitionTail
+	}
+
+	return newInlinePerfEngineWithTail(tb, n, tail)
+}
+
+// newInlinePerfEngineWithTail is newInlinePerfEngine with tail appended to
+// the document and the cursor at its end; an empty tail keeps the cursor
+// after col_<n/2>.
+func newInlinePerfEngineWithTail(tb testing.TB, n int, tail string) (*Engine, string, syntax.Position) {
 	tb.Helper()
 
 	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -70,8 +103,8 @@ func newInlinePerfEngine(tb testing.TB, n int, atEnd bool) (*Engine, string, syn
 	text := perfDocument(n, false)
 	off := strings.Index(text, fmt.Sprintf("col_%d,", n/2)) + len(fmt.Sprintf("col_%d", n/2))
 
-	if atEnd {
-		text += "\nSELECT id\n  FROM bench_part "
+	if tail != "" {
+		text += tail
 		off = len(text)
 	}
 
@@ -86,8 +119,8 @@ func newInlinePerfEngine(tb testing.TB, n int, atEnd bool) (*Engine, string, syn
 	got, err := eng.InlineComplete(ctx, uri, pos)
 	require.NoError(tb, err)
 
-	if atEnd {
-		require.NotEmpty(tb, got, "the partition filter path must run")
+	if tail != "" {
+		require.NotEmpty(tb, got, "the suggestion path must run")
 	}
 
 	return eng, uri, pos

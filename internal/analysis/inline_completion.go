@@ -27,14 +27,16 @@ type InlineSuggestion struct {
 // Suggestions appear only at the end of a line.
 //
 // It suggests, in order of preference: a partition filter after
-// FROM <table> on a partitioned table, the closer of an open Jinja block,
-// script block or CASE, and the closing bracket after a complete operand.
+// FROM <table> on a partitioned table, the column lists and join columns
+// the catalog determines (see inline_boilerplate.go), the closer of an
+// open Jinja block, script block or CASE, and the closing bracket after a
+// complete operand.
 func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Position) ([]InlineSuggestion, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +60,14 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 	}
 
 	if s := partitionFilterSuggestions(snap, st, off); s != nil {
+		return s, nil
+	}
+
+	if s := boilerplateSuggestions(snap, st); s != nil {
+		return s, nil
+	}
+
+	if s := e.groupBySuggestions(entry, snap, st, off); s != nil {
 		return s, nil
 	}
 

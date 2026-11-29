@@ -292,10 +292,17 @@ Returns ghost text to insert at the cursor. A wrong suggestion costs the user mo
 | … by ingestion time | `WHERE _PARTITIONDATE = CURRENT_DATE()`, then the same alternatives |
 | … by month or year on a `DATE` column | `WHERE dt >= DATE_TRUNC(CURRENT_DATE(), MONTH)` |
 | `FROM t` that starts a pipe query | the same filters as `\|> WHERE …` |
+| `INSERT [INTO] t (` | `t`'s columns, then `)` |
+| `JOIN u USING (` or `JOIN u ON `, when the tables before the join and `u` share exactly one column name and one table before the join holds it | `col)`, or `t.col = u.col` |
+| `MERGE t USING s ON … WHEN MATCHED … THEN UPDATE SET ` | `col = s.col` for each column both tables have, except the columns the `ON` condition names |
+| `… WHEN NOT MATCHED [BY TARGET] … THEN INSERT `, when `s` has every column of `t` | `(cols) VALUES (s.cols)` |
+| `GROUP BY ` after a `SELECT` with aggregates | the select items that are not aggregated, by alias where an item has one, then `ALL` as the alternative |
 | `CASE … ELSE <value> ` | `END` |
 | a blank line after the last statement of an open `BEGIN`, `IF`, `LOOP`, `WHILE`, `FOR` or `REPEAT` block | `END;`, `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;` or `END REPEAT;` |
 | a blank line in the body of an open `{% if %}`, `{% for %}` or `{% macro %}` | `{% endif %}`, `{% endfor %}` or `{% endmacro %}` |
 | a complete operand inside an open `(` or `[` that holds no subquery | `)` or `]` |
+
+Column lists and join columns need every table the statement names in the catalog cache, as tables, not subqueries or `UNNEST`. Column names that a keyword would take, or that are not plain identifiers, are backticked. `GROUP BY` analyzes the statement with `GROUP BY ALL`, so the analyzer decides which items are aggregates, and a statement that does not analyze, or a select list with `*`, gets nothing.
 
 Partition filters use the UTC day, because a UTC day is exactly one partition, while a local day reads two. Every form above was checked against BigQuery to read exactly the partitions holding matching rows. When `BQC011` is selected, the zone is written out, as in `DATE(ts, 'UTC') = CURRENT_DATE('UTC')`, so the suggestion adds no finding. An alias after the table qualifies the column. Hourly and integer-range partitions, tables missing from the catalog cache, and names a CTE shadows get no filter.
 

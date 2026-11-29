@@ -59,11 +59,10 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## LSP and rule sets
 
-- [ ] **Inline completion, second slice (for bqui ghost text).** `textDocument/inlineCompletion` ships partition filters after `FROM <table>`, closers for open script blocks, `CASE … ELSE` and Jinja blocks, and closing brackets (`lsp/PROTOCOL.md` §3.6). It answers in a median of 1.24 ms on the 3,000-statement editor document (`BenchmarkInlineCompleteLargeDocument`, 10 rounds pinned to an idle P-core). The same ground rules apply to the rest: return nothing unless the parse, the catalog cache or the configuration determines the text, and never add a lint finding. Remaining, in order:
-  1. **Boilerplate the catalog determines.** After `INSERT INTO t (`, the target's column list. After `MERGE … WHEN MATCHED THEN UPDATE SET `, `col = s.col` for each column the target and source share except the `ON` keys. After `WHEN NOT MATCHED THEN INSERT `, the column list and `VALUES (s.…)` when the source has every target column. After `USING (` or `JOIN … ON `, the shared column, only when the two sides share exactly one column name. After `GROUP BY `, the non-aggregated `SELECT` expressions, with `ALL` as the alternative.
-  2. **More partition filters.** An existing `WHERE` without a partition predicate gets `AND …`; joined partitioned tables get one with their alias; tables with `require_partition_filter` come first.
-  3. **`THEN`**, once a condition can be shown complete, so `WHEN x` is not cut short of `WHEN x = 1`.
-  4. **Unique prefixes.** The one column, table, function, struct field, CTE, GQL label or pipe operator that matches a typed prefix. After `FROM` in the final query, the one CTE nothing references yet.
+- [ ] **Inline completion, second slice (for bqui ghost text).** `textDocument/inlineCompletion` ships partition filters after `FROM <table>`, the `INSERT` and `MERGE` column lists, `USING` and `ON` join columns and `GROUP BY` items the catalog determines, closers for open script blocks, `CASE … ELSE` and Jinja blocks, and closing brackets (`lsp/PROTOCOL.md` §3.6). It answers in a median of 1.24 ms on the 3,000-statement editor document (`BenchmarkInlineCompleteLargeDocument`, 10 rounds pinned to an idle P-core). The same ground rules apply to the rest: return nothing unless the parse, the catalog cache or the configuration determines the text, and never add a lint finding. Remaining, in order:
+  1. **More partition filters.** An existing `WHERE` without a partition predicate gets `AND …`; joined partitioned tables get one with their alias; tables with `require_partition_filter` come first.
+  2. **`THEN`**, once a condition can be shown complete, so `WHEN x` is not cut short of `WHEN x = 1`.
+  3. **Unique prefixes.** The one column, table, function, struct field, CTE, GQL label or pipe operator that matches a typed prefix. After `FROM` in the final query, the one CTE nothing references yet.
 
   Done when each kind has a test with a negative control and the benchmark stays within 20 ms.
 
