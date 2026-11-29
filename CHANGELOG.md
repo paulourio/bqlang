@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-11-29
+
 ### Changed
 
 - Linting a Jinja template runs the rules once on a statement that several `{% else %}` or `{% elif %}` branches share, instead of once per branch. Compatible branches are checked together in one projection, so a model with many `{% if %}` blocks parsed its statement once but linted it once per block; each branch now gets the findings inside its own body from that one run. With every rule on, a 200-block template lints in 3.9 ms instead of 14.4 ms with 92% fewer allocations, and lint time grows nearly linearly with the number of blocks.
