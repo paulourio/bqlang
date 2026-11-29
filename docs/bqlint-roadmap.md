@@ -532,6 +532,17 @@ From `df5308a` to `6ae5684`, the 3,000-statement keystroke sequence fell from 87
 
 The rerun of `1bb31a9` against `2d4f042` confirms the plain-keystroke slowdown: `LargeDocument/stmts=3000` is 3.2% slower with `x` inserted (31.62 → 32.64 ms) and 4.1% with a space (31.79 → 33.09 ms), p<0.001 over 30 samples; the quiet rounds give 3.6% and 4.9%. Three findings point at garbage collection. With `GOGC=off` the head is not slower (−9.7% ± 11%, 12 samples). The final forced collection marks the same 89 MB heap in 2.9 ms instead of 2.5 ms, in 3 of 3 runs. A heap profile shows why: `catalogState.recordMiss` keeps about 3,170 more live objects, one `[]string` per missed name in the log's lower-case index, and `TableRef.FullName` about 430 more. That is about 35% more live objects for 0.3% more bytes. Most of the heap is WASM memory, which holds no pointers, so marking cost follows the object count, and a keystroke allocates enough for about one collection. The earlier instruction counts ran with `GOGC=off`, which hides this cost. The index now stores positions (`missLog` in `catalog/googlesql_bridge.go`), which removes about 2,830 of the sampled live objects at `4027a8d`, 11.7% of the total. At `4027a8d` a keystroke allocates 34 MiB instead of 90 MB, so a collection now comes about every third keystroke, which lowers what the fix can save. Its timing is pending: two A/Bs against `4027a8d` ran while other sessions kept a P-core at 100% in every round, with `some avg10` up to 56, and neither result separates the builds.
 
+**Suggestion checks after catalog updates, 2026-11-29 evening.** A profile of `BenchmarkEditorKeystrokeSequence/stmts=3000` put 28.7% of its CPU in the edit distance of "did you mean" suggestions, nearly all of it under `catalog.SuggestionMayChange`. A counter showed the cause: each pass tested every catalog change since a cached statement's analysis against its suggestion targets again, so the tests per operation grew with the number of operations, 476 at 5 operations and 7,601 at 80 on the 100-statement document. The cached result now records the newest generation at which it was found valid (`cachedResolved.validGen`), and the sequence reports `suggestchecks/op`: 2,900 at 3,000 statements, whatever the number of operations (`TestSuggestionChecksStayFlatAcrossUpdates`). After that fix the distance took about 2% of the sequence. It still serves `SuggestTableName`, which compares a missed name with every cached table. The distance now uses Myers' bit-vector algorithm for targets of up to 64 bytes and stops copying candidates to the heap; `TestSuggestDistanceMatchesReference` compares it with `levenshtein` on 20,000 random pairs, and four mutations of the new code each fail a test. These figures do not depend on load:
+
+| Benchmark | Before | After |
+| :--- | ---: | ---: |
+| `SuggestTableName/tables=10000`, allocations | 20,004 (963 KB) | 2 (96 B) |
+| `SuggestionMayChange`, allocations | 6 (2.8 KB) | 0 |
+| `EditorKeystrokeSequence/stmts=3000`, 20 operations, bytes per operation | 205 MB | 56.7 MB |
+| `EditorKeystrokeSequence/stmts=3000`, 20 operations, allocations per operation | 417,466 | 301,454 |
+
+Before the change, one distance took 2.7 µs for a near candidate and 3.2 µs for one sharing the target's prefix (`BenchmarkSuggestDistance`, from a run on a loaded host). The timings after it are pending a quiet host (`docs/TODO.md`).
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
