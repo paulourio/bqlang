@@ -38,7 +38,7 @@ func TestDiskCacheFirstOpenWaitsForWALConversion(t *testing.T) {
 
 	opts := bqconfig.DefaultLSPOptions()
 	opts.CacheTTLSeconds = 3600
-	cache := newDiskCache(dir, buildCacheTTLPolicy(opts), nil)
+	cache := newDiskCache(dir, buildCacheTTLPolicy(opts), nil, nil)
 	t.Cleanup(func() { _ = cache.Close() })
 
 	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)

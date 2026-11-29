@@ -19,6 +19,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- Stamped a newly created `cache.db` with the catalog store's clock instead of the system clock, so the prune interval of a new disk cache is measured on the same clock as every later prune.
 - Removed `BQP020`'s claim that a transaction can block `TRUNCATE TABLE`: BigQuery runs `TRUNCATE TABLE` inside a multi-statement transaction. Corrected the `BQC005` and `BQP017` rule pages to match BigQuery's errors.
 
 ## [1.4.0] - 2026-11-28

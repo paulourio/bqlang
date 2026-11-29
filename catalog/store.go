@@ -202,7 +202,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 	}
 
 	if s.opts.CacheDir != "" {
-		s.disk = newDiskCache(s.opts.CacheDir, s.policy, s.logger)
+		s.disk = newDiskCache(s.opts.CacheDir, s.policy, s.logger, s.now)
 	}
 
 	s.loadSchemaDirs()

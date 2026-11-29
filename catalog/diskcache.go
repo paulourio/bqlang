@@ -170,17 +170,25 @@ type diskCache struct {
 	writes            atomic.Uint64
 	tableQueries      atomic.Uint64
 	lastPruneUnixNano atomic.Int64
+	// now is the owning store's clock, so the prune interval of a new
+	// cache.db is measured on the same clock as every later prune.
+	now func() time.Time
 }
 
-func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger) *diskCache {
+func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now func() time.Time) *diskCache {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
+	}
+
+	if now == nil {
+		now = time.Now
 	}
 
 	return &diskCache{
 		dir:    filepath.Clean(dir),
 		policy: policy,
 		logger: logger,
+		now:    now,
 	}
 }
 
@@ -314,7 +322,7 @@ func (c *diskCache) openAndInitSQLite(dbPath string) (*sql.DB, error) {
 	}
 
 	if createdEmpty {
-		c.lastPruneUnixNano.CompareAndSwap(0, time.Now().UnixNano())
+		c.lastPruneUnixNano.CompareAndSwap(0, c.now().UnixNano())
 	}
 
 	return db, nil
