@@ -490,7 +490,10 @@ type catalogState struct {
 	// tvfInputs holds the TABLE argument columns of the statement being
 	// analyzed; see Catalog.SetTVFInputs.
 	tvfInputs map[string][]ColumnMeta
-	pending   map[string]TableRef
+	// scriptTVFOutputs holds the output schemas of the script table
+	// functions the statement calls; see Catalog.SetScriptTVFOutputs.
+	scriptTVFOutputs map[string][]ColumnMeta
+	pending          map[string]TableRef
 	// missLog lists the keys of unresolved and pending in the order they
 	// were first recorded, so MissedRefs reads only the misses since a
 	// mark. Entries are never removed, so neither are log entries.

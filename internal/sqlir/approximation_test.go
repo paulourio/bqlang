@@ -116,3 +116,35 @@ func TestApproximationContextKnowsAnalyzedQueryArgs(t *testing.T) {
 	assert.True(t, known.InputsKnown)
 	assert.Equal(t, []string{"a", "b"}, known.InputColumns)
 }
+
+// TestScriptTVFOutputsNeedEveryCallToAgree checks that a function gets a
+// schema only when every call of it has a known input and yields the same
+// schema, since the catalog looks the function up by name.
+func TestScriptTVFOutputsNeedEveryCallToAgree(t *testing.T) {
+	t.Parallel()
+
+	tables := func(path []string) ([]catalog.ColumnMeta, bool) {
+		switch strings.Join(path, ".") {
+		case "a":
+			return []catalog.ColumnMeta{{Name: "x", Type: "INT64"}}, true
+		case "b":
+			return []catalog.ColumnMeta{{Name: "y", Type: "STRING"}}, true
+		default:
+			return nil, false
+		}
+	}
+
+	// The output is the input, as for SELECT * FROM t.
+	echo := func(_ []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) { return input, true }
+
+	outputs := func(sql string) map[string][]catalog.ColumnMeta {
+		return sqlir.ScriptTVFOutputs(parseFlatASTs(t, sql)[0], tables, nil, echo)
+	}
+
+	got := outputs("SELECT x FROM f(TABLE a) JOIN f(TABLE a) USING (x)")
+	assert.Equal(t, map[string][]catalog.ColumnMeta{"F": {{Name: "x", Type: "INT64"}}}, got, "two calls that agree")
+
+	assert.Nil(t, outputs("SELECT 1 FROM f(TABLE a), f(TABLE b)"), "two calls with different schemas")
+	assert.Nil(t, outputs("SELECT 1 FROM f(TABLE a), f(TABLE missing)"), "a call whose input is unknown")
+	assert.Nil(t, outputs("SELECT 1 FROM f((SELECT 1 AS z))"), "a query input that did not analyze")
+}

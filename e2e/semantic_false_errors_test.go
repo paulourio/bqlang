@@ -185,6 +185,26 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "CREATE TEMP TABLE FUNCTION by_country(t ANY TABLE) AS (SELECT country, COUNT(*) AS n FROM t GROUP BY country);\nSELECT nn FROM by_country(TABLE users);\n",
 			wantSemantic: []string{"Unrecognized name: nn"},
 		},
+		// A call that passes an ANY TABLE function a known table gets the
+		// schema its body selects from that table, typed.
+		{
+			name: "any_table_function_output_schema",
+			sql: "CREATE OR REPLACE TABLE FUNCTION analytics.pick(t ANY TABLE, k INT64) AS (SELECT user_id * k AS scaled, country FROM t);\n" +
+				"SELECT scaled, country FROM analytics.pick(TABLE users, 2);\n" +
+				"SELECT scaled FROM analytics.pick((SELECT user_id, country FROM users), 3);\n",
+		},
+		{
+			name: "control_input_column_the_body_does_not_select",
+			sql: "CREATE OR REPLACE TABLE FUNCTION analytics.pick(t ANY TABLE, k INT64) AS (SELECT user_id * k AS scaled, country FROM t);\n" +
+				"SELECT user_id FROM analytics.pick(TABLE users, 2);\n",
+			wantSemantic: []string{"Unrecognized name: user_id"},
+		},
+		{
+			name: "control_any_table_function_output_type",
+			sql: "CREATE OR REPLACE TABLE FUNCTION analytics.pick(t ANY TABLE, k INT64) AS (SELECT user_id * k AS scaled, country FROM t);\n" +
+				"SELECT scaled || 'x' FROM analytics.pick(TABLE users, 2);\n",
+			wantSemantic: []string{"operator ||"},
+		},
 		// Stub signatures cannot declare argument names, so a call that
 		// names its arguments is accepted; its arguments are still checked.
 		{

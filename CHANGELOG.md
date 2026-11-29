@@ -14,6 +14,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- Reported columns that an `ANY TABLE` script table function does not return. A call that passes a table, or a query that analyzes on its own, gets the schema the function's body selects from it, with types, so `SELECT user_id FROM ds.pick(TABLE users)` is reported when the body selects only `country`, and `scaled || 'x'` on an `INT64` column is a type error. Before, the function returned its whole input schema plus the names its body selects. A function whose calls yield different schemas, or whose body reads other script objects, keeps the old behavior.
 - Reported misspelled columns read from a query passed to a stub table function, as in `ML.PREDICT(MODEL m, (SELECT …))`. The query analyzes on its own first, with the statement's CTEs, and the stub passes its columns through typed; before, any unknown name in such a statement was taken for a column of the query.
 
 ## [1.6.0] - 2026-11-29

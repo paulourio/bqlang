@@ -962,9 +962,13 @@ func analyzeSQLNodeLocked(
 	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
 		return ss.cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
+	scriptTVFs := sqlir.ScriptTVFOutputs(flatAST, ss.cat.TableColumns, queryArgs, func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) {
+		return ss.cat.ScriptTableFunctionOutput(path, input, ss.analyzerOpts)
+	})
 	mark := ss.cat.Mark()
 
 	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns, queryArgs))
+	ss.cat.SetScriptTVFOutputs(scriptTVFs)
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -973,6 +977,7 @@ func analyzeSQLNodeLocked(
 		ss.tf,
 	)
 	ss.cat.SetTVFInputs(nil)
+	ss.cat.SetScriptTVFOutputs(nil)
 
 	if err != nil && ss.overlay != nil {
 		// A routine whose CREATE fails still declares its signature; later

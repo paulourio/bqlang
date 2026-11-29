@@ -1613,9 +1613,13 @@ func analyzeSQLStatementWASM(
 	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
 		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
+	scriptTVFs := sqlir.ScriptTVFOutputs(flatAST, cat.TableColumns, queryArgs, func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) {
+		return cat.ScriptTableFunctionOutput(path, input, ss.analyzerOpts)
+	})
 	mark := cat.Mark()
 
 	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
+	cat.SetScriptTVFOutputs(scriptTVFs)
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -1624,6 +1628,7 @@ func analyzeSQLStatementWASM(
 		ss.tf,
 	)
 	cat.SetTVFInputs(nil)
+	cat.SetScriptTVFOutputs(nil)
 
 	if err != nil {
 		registerRoutineFromDeclaration(flatAST, ss, res)

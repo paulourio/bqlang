@@ -49,6 +49,9 @@ type ScriptRoutine struct {
 	// selects when Columns is nil and the body text shows them; nil when it
 	// does not, as with SELECT *.
 	BodyColumns []string
+	// Body is the query of a table function whose Columns are nil, for
+	// Catalog.ScriptTableFunctionOutput.
+	Body string
 }
 
 // Fingerprint returns a string that changes whenever the routine's name,
@@ -75,6 +78,10 @@ func (r ScriptRoutine) Fingerprint() string {
 	b.WriteString(")")
 	if r.Returns != nil {
 		b.WriteString(r.Returns.SQLType())
+	}
+
+	if r.Body != "" {
+		b.WriteString("query(" + r.Body + ")")
 	}
 
 	if r.BodyColumns != nil {
@@ -180,6 +187,7 @@ func tableFunctionRoutine(stmt *googlesql.ResolvedCreateTableFunctionStmt) (Scri
 	if len(r.Columns) == 0 {
 		if code, codeErr := stmt.Code(); codeErr == nil {
 			r.BodyColumns = bodySelectNames(code)
+			r.Body = code
 		}
 	}
 
@@ -406,7 +414,16 @@ func (c *catalogState) scriptTVF(path []string, r ScriptRoutine) (*googlesql.Tab
 
 	sigs := []*googlesql.FunctionSignature{sig}
 
-	if len(r.Columns) == 0 && len(r.Args) > 0 && r.Args[0].IsTable {
+	cols := r.Columns
+	if len(cols) == 0 {
+		// The schema ScriptTableFunctionOutput computed for this
+		// statement's calls is exact, so no approximation is recorded.
+		c.mu.Lock()
+		cols = c.scriptTVFOutputs[strings.ToUpper(strings.Join(path, "."))]
+		c.mu.Unlock()
+	}
+
+	if len(cols) == 0 && len(r.Args) > 0 && r.Args[0].IsTable {
 		tvf, fwdErr := googlesql.NewForwardInputSchemaToOutputSchemaTVF2(path, sigs, nil)
 		if fwdErr != nil {
 			return nil, fmt.Errorf("NewForwardInputSchemaToOutputSchemaTVF2 %q: %w", strings.Join(path, "."), fwdErr)
@@ -418,7 +435,6 @@ func (c *catalogState) scriptTVF(path []string, r ScriptRoutine) (*googlesql.Tab
 		return tvf.TableValuedFunction, nil
 	}
 
-	cols := r.Columns
 	if len(cols) == 0 {
 		cols = stubTVFOutputColumns("")
 		c.approx.addTVF(scriptTVFProfile(r, false))

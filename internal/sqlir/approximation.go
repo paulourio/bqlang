@@ -1,6 +1,7 @@
 package sqlir
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -340,6 +341,99 @@ func AnalyzeTVFQueryArgs(a *FlatAST, columns func(sql string) ([]catalog.ColumnM
 	}
 
 	return out
+}
+
+// ScriptTVFOutputs returns, by catalog.ScriptTVFOutputKey, the output
+// schema of each table-valued function in a that output can compute for
+// every one of its calls: output receives the function's path and the
+// columns of the call's first relation argument, a TABLE argument from
+// columns or a query argument from queryArgs. A function with a call whose
+// input is unknown, or whose calls yield different schemas, is left out,
+// since the catalog looks it up by name.
+func ScriptTVFOutputs(
+	a *FlatAST,
+	columns func(path []string) ([]catalog.ColumnMeta, bool),
+	queryArgs QueryArgColumns,
+	output func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool),
+) map[string][]catalog.ColumnMeta {
+	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
+		return nil
+	}
+
+	out := make(map[string][]catalog.ColumnMeta)
+	dropped := make(map[string]bool)
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		name := a.Nodes[id].FirstChild
+		if a.Kind(id) != googlesql.ASTNodeKindAstTvf || name == InvalidNode || a.Kind(name) != googlesql.ASTNodeKindAstPathExpression {
+			continue
+		}
+
+		path := a.PathParts(name)
+		key := catalog.ScriptTVFOutputKey(path)
+		if dropped[key] {
+			continue
+		}
+
+		input, known := firstRelationInput(a, id, columns, queryArgs)
+
+		var cols []catalog.ColumnMeta
+
+		ok := known
+		if ok {
+			cols, ok = output(path, input)
+		}
+
+		if prev, seen := out[key]; !ok || (seen && !sameColumns(prev, cols)) {
+			dropped[key] = true
+			delete(out, key)
+
+			continue
+		}
+
+		out[key] = cols
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	return out
+}
+
+// firstRelationInput returns the columns of the first TABLE or query
+// argument of the TVF call id, and whether they are known.
+func firstRelationInput(a *FlatAST, id uint32, columns func([]string) ([]catalog.ColumnMeta, bool), queryArgs QueryArgColumns) ([]catalog.ColumnMeta, bool) {
+	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
+		c := a.Nodes[arg].FirstChild
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || c == InvalidNode {
+			continue
+		}
+
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstTableClause:
+			path := a.Nodes[c].FirstChild
+			if path == InvalidNode || a.Kind(path) != googlesql.ASTNodeKindAstPathExpression {
+				return nil, false
+			}
+
+			return columns(a.PathParts(path))
+		case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstExpressionSubquery:
+			cols, ok := queryArgs[c]
+
+			return cols, ok
+		default:
+		}
+	}
+
+	return nil, false
+}
+
+func sameColumns(x, y []catalog.ColumnMeta) bool {
+	return slices.EqualFunc(x, y, func(a, b catalog.ColumnMeta) bool {
+		return strings.EqualFold(a.Name, b.Name) && strings.EqualFold(a.Type, b.Type) && a.Mode == b.Mode && sameColumns(a.Fields, b.Fields)
+	})
 }
 
 // tvfQueryArgNodes returns the query nodes of the query arguments of the TVF
