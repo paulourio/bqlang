@@ -48,6 +48,23 @@ func ApproximationContext(
 	return out
 }
 
+// CallArgumentCount returns the number of arguments of a CALL statement,
+// or -1 for any other statement.
+func CallArgumentCount(a *FlatAST) int {
+	if a == nil || len(a.Nodes) == 0 || a.Kind(0) != googlesql.ASTNodeKindAstCallStatement {
+		return -1
+	}
+
+	n := 0
+	for c := a.Nodes[0].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) == googlesql.ASTNodeKindAstTvfArgument {
+			n++
+		}
+	}
+
+	return n
+}
+
 // RetryWithoutStubNames returns the error that analyzing the statement a
 // gives once the names of its named arguments to stubs are blanked, when
 // cat accepts err only because of those names (Catalog.NamedArgumentStubs):

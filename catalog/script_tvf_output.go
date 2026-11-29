@@ -80,3 +80,17 @@ func (c *Catalog) SetScriptTVFOutputs(outputs map[string][]ColumnMeta) {
 func ScriptTVFOutputKey(path []string) string {
 	return strings.ToUpper(strings.Join(path, "."))
 }
+
+// SetCallArguments records the argument count of the CALL statement about
+// to be analyzed, so a stored procedure the catalog cannot look up gets a
+// stub that takes them; pass -1 for any other statement and once the CALL
+// is analyzed.
+func (c *Catalog) SetCallArguments(n int) {
+	if c == nil || c.state == nil {
+		return
+	}
+
+	c.state.mu.Lock()
+	c.state.callArgs = n
+	c.state.mu.Unlock()
+}

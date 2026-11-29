@@ -493,7 +493,10 @@ type catalogState struct {
 	// scriptTVFOutputs holds the output schemas of the script table
 	// functions the statement calls; see Catalog.SetScriptTVFOutputs.
 	scriptTVFOutputs map[string][]ColumnMeta
-	pending          map[string]TableRef
+	// callArgs is the argument count of the CALL being analyzed, or -1;
+	// see Catalog.SetCallArguments.
+	callArgs int
+	pending  map[string]TableRef
 	// missLog lists the keys of unresolved and pending in the order they
 	// were first recorded, so MissedRefs reads only the misses since a
 	// mark. Entries are never removed, so neither are log entries.
@@ -547,6 +550,7 @@ func NewCatalogForAnalysis(store *Store, lang *googlesql.LanguageOptions, overla
 		unresolved:       make(map[string]TableRef),
 		pending:          make(map[string]TableRef),
 		bqFuncs:          sharedBQFuncSet(),
+		callArgs:         -1,
 	}
 
 	c := &Catalog{state: state}
@@ -1612,8 +1616,24 @@ func (c *catalogState) findProcedure(path []string) (*googlesql.Procedure, error
 		return c.scriptProcedure(path, r)
 	}
 
-	if sp, ok := systemProcedures[strings.ToUpper(strings.Join(path, "."))]; ok {
+	upper := strings.ToUpper(strings.Join(path, "."))
+	if sp, ok := systemProcedures[upper]; ok {
 		return c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: make([]RoutineArg, sp.required)})
+	}
+
+	// The catalog does not fetch routines, so a stored procedure the script
+	// does not create would be reported missing at every call. A name with
+	// a dataset, or a bare one when a default dataset is set, outside BQ.,
+	// gets a stub that takes the call's arguments, still checked as
+	// expressions; a misspelled name goes unreported until routines are
+	// fetched.
+	c.mu.Lock()
+	arity := c.callArgs
+	c.mu.Unlock()
+
+	parts := len(normalizePathParts(path))
+	if arity >= 0 && (parts >= 2 || parts == 1 && c.store.DefaultDataset() != "") && !strings.HasPrefix(upper, "BQ.") {
+		return c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: make([]RoutineArg, arity)})
 	}
 
 	return nil, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))

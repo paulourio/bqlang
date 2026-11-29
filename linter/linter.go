@@ -969,6 +969,7 @@ func analyzeSQLNodeLocked(
 
 	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns, queryArgs))
 	ss.cat.SetScriptTVFOutputs(scriptTVFs)
+	ss.cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -985,6 +986,7 @@ func analyzeSQLNodeLocked(
 	})
 	ss.cat.SetTVFInputs(nil)
 	ss.cat.SetScriptTVFOutputs(nil)
+	ss.cat.SetCallArguments(-1)
 
 	if err != nil && ss.overlay != nil {
 		// A routine whose CREATE fails still declares its signature; later

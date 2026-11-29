@@ -251,6 +251,17 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "CALL BQ.JOBS.CANCEL();\n",
 			wantSemantic: []string{"No matching signature for procedure BQ.JOBS.CANCEL"},
 		},
+		// The catalog does not fetch routines, so a stored procedure the
+		// script does not create gets a stub; its arguments are checked.
+		{
+			name: "stored_procedure_call",
+			sql:  "CALL analytics.refresh_daily(DATE '2026-11-29', 3);\nCALL `my-proj.analytics.refresh_all`();\n",
+		},
+		{
+			name:         "control_stored_procedure_argument_error",
+			sql:          "CALL analytics.refresh_daily(DATE '2026-11-29', nope);\n",
+			wantSemantic: []string{"Unrecognized name: nope"},
+		},
 		{
 			name:         "control_unknown_bq_procedure",
 			sql:          "CALL BQ.NO_SUCH_PROCEDURE();\n",

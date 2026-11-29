@@ -1620,6 +1620,7 @@ func analyzeSQLStatementWASM(
 
 	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
 	cat.SetScriptTVFOutputs(scriptTVFs)
+	cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -1636,6 +1637,7 @@ func analyzeSQLStatementWASM(
 	})
 	cat.SetTVFInputs(nil)
 	cat.SetScriptTVFOutputs(nil)
+	cat.SetCallArguments(-1)
 
 	if err != nil {
 		registerRoutineFromDeclaration(flatAST, ss, res)
