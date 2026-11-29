@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-11-29
+
 ### Changed
 
 - `ST05` offers its CTE extraction fix only on a derived table whose own `FROM` clause holds no further derived table. `--fix` extracts nested derived tables innermost first, one per pass, and the fix text no longer grows with the square of the nesting depth.
