@@ -231,7 +231,8 @@ Returns the tables each statement of an open document reads and writes, with the
 - **`statement`** indexes the result of `bqpls/statements`. Statements nested in a `BEGIN … END` block belong to the block's statement. A statement that does not parse contributes no tables.
 - **`meta`** comes from the catalog cache only, so the request never waits on the network. A table that is not cached, including a write target that does not exist yet, has `"meta": null`; the server fetches it in the background, so a later request can return it.
 - **`extraRefs`** are table names found outside the document, such as in a user's instruction. They resolve with the document's default project and dataset and come back in `extra`, in request order.
-- **Bounds**: more than 64 `extraRefs` fail with `-32602` (`InvalidParams`) naming the limit. At most 256 entries come back in `tables`, and each `meta` holds at most 1,000 columns, nested fields included; past either cap the result is cut and `truncated` is `true`, and a cut table also has `"columnsTruncated": true`.
+- **`omitColumns`**: when `true`, every `meta` comes back with `"columns": null` and keeps its type, partitioning, clustering and counts. A client that only lists tables, such as bqui's Workbooks sidebar after each pause in typing, should set it. A server older than v1.7.0 ignores the field and sends the columns.
+- **Bounds**: more than 64 `extraRefs` fail with `-32602` (`InvalidParams`) naming the limit. At most 256 entries come back in `tables`. Columns count with their nested fields: each `meta` holds at most 1,000, and the whole reply at most 20,000 columns and 8 MiB of column names and descriptions. A table appears once per statement that names it, and each appearance counts. The reply budgets are spent in entry order, `tables` first and then `extra`, so once they run out the later entries carry no columns. Past any cap the result is cut and `truncated` is `true`, and a cut table also has `"columnsTruncated": true`. Columns left out by `omitColumns` are not a cut.
 - **Failure mode**: `-32602` when `textDocument.uri` is not open.
 
 **Request parameters:**
@@ -239,7 +240,8 @@ Returns the tables each statement of an open document reads and writes, with the
 ```json
 {
   "textDocument": { "uri": "file:///workspace/query.sql" },
-  "extraRefs": ["analytics.customers"]
+  "extraRefs": ["analytics.customers"],
+  "omitColumns": false
 }
 ```
 

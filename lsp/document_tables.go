@@ -9,9 +9,47 @@ import (
 	"github.com/paulourio/bqlang/internal/analysis"
 )
 
-// maxTableMetaColumns caps the columns, nested fields included, that one
-// table's metadata carries in bqpls/documentTables.
-const maxTableMetaColumns = 1000
+// Bounds on the columns bqpls/documentTables returns, nested fields
+// included. A table appears once per statement that names it, so the reply
+// bounds hold for the whole reply. Each column's name and description bytes
+// count against maxReplyColumnText, which keeps a reply of long schema-file
+// descriptions under a client's frame limit (bqui's is 64 MiB): even if JSON
+// escaping grew that text sixfold, it would stay under 48 MiB.
+const (
+	maxTableMetaColumns = 1000
+	maxReplyColumns     = 20000
+	maxReplyColumnText  = 8 << 20
+)
+
+// columnBudget tracks what is left of the column bounds while a reply is
+// built, in entry order: tables first, then extra.
+type columnBudget struct {
+	reply int // columns left in the reply
+	text  int // name and description bytes left in the reply
+	table int // columns left in the current table
+	cut   bool
+}
+
+func newColumnBudget() *columnBudget {
+	return &columnBudget{reply: maxReplyColumns, text: maxReplyColumnText}
+}
+
+// take charges c to the budget, or reports false and marks the table cut
+// when a bound would be crossed. Once a table is cut it takes no more.
+func (b *columnBudget) take(c catalog.ColumnMeta) bool {
+	n := len(c.Name) + len(c.Description)
+	if b.cut || b.table <= 0 || b.reply <= 0 || b.text < n {
+		b.cut = true
+
+		return false
+	}
+
+	b.table--
+	b.reply--
+	b.text -= n
+
+	return true
+}
 
 func (s *Server) handleDocumentTables(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
 	params, rpcErr := decodeParams[DocumentTablesParams](raw)
@@ -34,8 +72,13 @@ func (s *Server) handleDocumentTables(ctx context.Context, raw json.RawMessage) 
 		Truncated: res.Truncated,
 	}
 
+	budget := newColumnBudget()
+	if params.OmitColumns {
+		budget = nil
+	}
+
 	for _, t := range res.Tables {
-		meta, cut := tableMetaInfo(t.Meta)
+		meta, cut := tableMetaInfo(t.Meta, budget)
 		out.Truncated = out.Truncated || cut
 		out.Tables = append(out.Tables, DocumentTableEntry{
 			Ref: t.Ref.FullName(), Role: string(t.Role), Statement: t.Statement, Meta: meta,
@@ -43,7 +86,7 @@ func (s *Server) handleDocumentTables(ctx context.Context, raw json.RawMessage) 
 	}
 
 	for _, t := range res.Extra {
-		meta, cut := tableMetaInfo(t.Meta)
+		meta, cut := tableMetaInfo(t.Meta, budget)
 		out.Truncated = out.Truncated || cut
 		out.Extra = append(out.Extra, ExtraTableEntry{Ref: t.Ref.FullName(), Meta: meta})
 	}
@@ -52,40 +95,42 @@ func (s *Server) handleDocumentTables(ctx context.Context, raw json.RawMessage) 
 }
 
 // tableMetaInfo projects cached metadata onto the protocol shape and reports
-// whether the column cap cut it.
-func tableMetaInfo(meta *catalog.TableMeta) (*TableMetaInfo, bool) {
+// whether a column bound cut it. A nil budget leaves the columns out, as
+// omitColumns asks.
+func tableMetaInfo(meta *catalog.TableMeta, budget *columnBudget) (*TableMetaInfo, bool) {
 	if meta == nil {
 		return nil, false
 	}
 
-	budget := maxTableMetaColumns
 	info := &TableMetaInfo{
 		Type:                   string(meta.Type),
-		Columns:                tableColumns(meta.Schema, &budget),
 		Clustering:             clusteringFields(meta),
 		RequirePartitionFilter: meta.RequirePartitionFilter || (meta.TimePartitioning != nil && meta.TimePartitioning.RequirePartitionFilter),
 		Partitioning:           partitioningInfo(meta),
 		NumRows:                flexInt(meta.NumRows),
 		NumBytes:               flexInt(meta.NumBytes),
 	}
-	info.ColumnsTruncated = budget < 0
+	if budget == nil {
+		return info, false
+	}
+
+	budget.table, budget.cut = maxTableMetaColumns, false
+	info.Columns = tableColumns(meta.Schema, budget)
+	info.ColumnsTruncated = budget.cut
 
 	return info, info.ColumnsTruncated
 }
 
-// tableColumns converts cols depth first until budget runs out; a negative
-// budget afterwards means some columns were left out.
-func tableColumns(cols []catalog.ColumnMeta, budget *int) []TableColumnInfo {
+// tableColumns converts cols depth first until a bound stops it, which
+// budget.cut then reports.
+func tableColumns(cols []catalog.ColumnMeta, budget *columnBudget) []TableColumnInfo {
 	out := make([]TableColumnInfo, 0, len(cols))
 
 	for _, c := range cols {
-		if *budget <= 0 {
-			*budget = -1
-
+		if !budget.take(c) {
 			break
 		}
 
-		*budget--
 		col := TableColumnInfo{Name: c.Name, Type: c.Type, Mode: string(c.Mode), Description: c.Description}
 		if len(c.Fields) > 0 {
 			col.Fields = tableColumns(c.Fields, budget)

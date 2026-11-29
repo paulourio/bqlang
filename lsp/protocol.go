@@ -626,6 +626,9 @@ type DocumentTablesParams struct {
 	// ExtraRefs are table names found outside the document, such as in a
 	// user's instruction; they resolve with the document's defaults.
 	ExtraRefs []string `json:"extraRefs,omitempty"`
+	// OmitColumns leaves every table's columns out of the reply: meta keeps
+	// its type, partitioning, clustering and counts, and columns is null.
+	OmitColumns bool `json:"omitColumns,omitempty"`
 }
 
 // DocumentTablesResult is the result of bqpls/documentTables.
@@ -633,7 +636,8 @@ type DocumentTablesResult struct {
 	Tables []DocumentTableEntry `json:"tables"`
 	Extra  []ExtraTableEntry    `json:"extra"`
 	// Truncated reports that a bound cut the result: the table list, or the
-	// columns of at least one table.
+	// columns of at least one table, by the per-table cap or the reply's
+	// column or text budget.
 	Truncated bool `json:"truncated"`
 }
 

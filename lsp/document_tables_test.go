@@ -196,3 +196,161 @@ func TestDocumentTablesBounds(t *testing.T) {
 	assert.True(t, byRef["my-proj.analytics.wide_cut"].ColumnsTruncated)
 	assert.True(t, res.Truncated)
 }
+
+func TestDocumentTablesOmitColumns(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	schemaDir := filepath.Join(wsDir, "schemas")
+	require.NoError(t, os.MkdirAll(schemaDir, 0o750))
+	writeTableSchema(t, schemaDir, "orders",
+		`, "timePartitioning": {"type": "DAY", "field": "dt", "requirePartitionFilter": true}, "clustering": {"fields": ["k"]}, "numRows": "12"`,
+		[]string{`{"name": "dt", "type": "DATE"}`, `{"name": "k", "type": "STRING", "description": "key"}`})
+
+	c, uri := startDocumentTablesServer(t, schemaDir, wsDir, "SELECT k FROM orders WHERE dt = CURRENT_DATE();\n")
+
+	call := func(omit bool) (json.RawMessage, lsp.DocumentTablesResult) {
+		resp := c.call("bqpls/documentTables", lsp.DocumentTablesParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri}, ExtraRefs: []string{"orders"}, OmitColumns: omit,
+		})
+		require.Nil(t, resp.Error)
+
+		var out lsp.DocumentTablesResult
+		require.NoError(t, json.Unmarshal(resp.Result, &out))
+		require.Len(t, out.Tables, 1)
+		require.Len(t, out.Extra, 1)
+		require.NotNil(t, out.Tables[0].Meta)
+		require.NotNil(t, out.Extra[0].Meta)
+
+		return resp.Result, out
+	}
+
+	_, full := call(false)
+	assert.Len(t, full.Tables[0].Meta.Columns, 2, "control: columns by default")
+	assert.Len(t, full.Extra[0].Meta.Columns, 2)
+
+	raw, res := call(true)
+	assert.False(t, res.Truncated, "omitted columns are not a cut")
+
+	for _, meta := range []*lsp.TableMetaInfo{res.Tables[0].Meta, res.Extra[0].Meta} {
+		assert.Nil(t, meta.Columns)
+		assert.False(t, meta.ColumnsTruncated)
+		assert.Equal(t, "TABLE", meta.Type)
+		assert.Equal(t, &lsp.TablePartitioningInfo{Kind: "time", Type: "DAY", Field: "dt"}, meta.Partitioning)
+		assert.Equal(t, []string{"k"}, meta.Clustering)
+		assert.True(t, meta.RequirePartitionFilter)
+		require.NotNil(t, meta.NumRows)
+		assert.Equal(t, int64(12), *meta.NumRows)
+	}
+
+	assert.NotContains(t, string(raw), `"key"`, "no column text in the reply")
+	assert.Contains(t, string(raw), `"columns":null`)
+}
+
+// documentTablesForStatements opens a document with one statement per table
+// name and returns its documentTables reply.
+func documentTablesForStatements(t *testing.T, schemaDir string, tables []string) lsp.DocumentTablesResult {
+	t.Helper()
+
+	var doc strings.Builder
+	for _, name := range tables {
+		fmt.Fprintf(&doc, "SELECT 1 AS x FROM %s;\n", name)
+	}
+
+	c, uri := startDocumentTablesServer(t, schemaDir, t.TempDir(), doc.String())
+	res, rpcErr := documentTables(t, c, uri, nil)
+	require.Nil(t, rpcErr)
+	require.Len(t, res.Tables, len(tables))
+
+	for _, e := range res.Tables {
+		require.NotNil(t, e.Meta, e.Ref)
+	}
+
+	return res
+}
+
+func TestDocumentTablesReplyColumnBudget(t *testing.T) {
+	t.Parallel()
+
+	schemaDir := t.TempDir()
+	columns := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf(`{"name": "c%d", "type": "INT64"}`, i)
+		}
+
+		return out
+	}
+	writeTableSchema(t, schemaDir, "wide", "", columns(1000))
+	writeTableSchema(t, schemaDir, "wide999", "", columns(999))
+	writeTableSchema(t, schemaDir, "one", "", columns(1))
+
+	repeat := func(name string, n int) []string { return slices.Repeat([]string{name}, n) }
+
+	t.Run("control at the budget", func(t *testing.T) {
+		t.Parallel()
+
+		// 19 × 1,000 + 999 + 1 = 20,000 columns.
+		res := documentTablesForStatements(t, schemaDir, append(append(repeat("wide", 19), "wide999"), "one"))
+		assert.False(t, res.Truncated)
+
+		last := res.Tables[len(res.Tables)-1].Meta
+		assert.Len(t, last.Columns, 1)
+		assert.False(t, last.ColumnsTruncated)
+	})
+
+	t.Run("one column past it", func(t *testing.T) {
+		t.Parallel()
+
+		// 20 × 1,000 + 1 = 20,001 columns: the last entry is cut.
+		res := documentTablesForStatements(t, schemaDir, append(repeat("wide", 20), "one"))
+		assert.True(t, res.Truncated)
+
+		for _, e := range res.Tables[:20] {
+			assert.Len(t, e.Meta.Columns, 1000)
+			assert.False(t, e.Meta.ColumnsTruncated)
+		}
+
+		last := res.Tables[20].Meta
+		assert.Empty(t, last.Columns)
+		assert.True(t, last.ColumnsTruncated)
+		assert.Equal(t, "TABLE", last.Type, "a cut entry keeps the rest of its metadata")
+	})
+}
+
+func TestDocumentTablesReplyTextBudget(t *testing.T) {
+	t.Parallel()
+
+	// One column whose name and description take 1 MiB, so eight entries
+	// fill the 8 MiB text budget while the column counts stay far from
+	// theirs.
+	schemaDir := t.TempDir()
+	desc := strings.Repeat("d", 1<<20-1)
+	writeTableSchema(t, schemaDir, "described", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, desc)})
+
+	t.Run("control at the budget", func(t *testing.T) {
+		t.Parallel()
+
+		res := documentTablesForStatements(t, schemaDir, slices.Repeat([]string{"described"}, 8))
+		assert.False(t, res.Truncated)
+
+		for _, e := range res.Tables {
+			require.Len(t, e.Meta.Columns, 1)
+			assert.Len(t, e.Meta.Columns[0].Description, len(desc))
+		}
+	})
+
+	t.Run("one entry past it", func(t *testing.T) {
+		t.Parallel()
+
+		res := documentTablesForStatements(t, schemaDir, slices.Repeat([]string{"described"}, 9))
+		assert.True(t, res.Truncated)
+
+		for _, e := range res.Tables[:8] {
+			assert.Len(t, e.Meta.Columns, 1)
+		}
+
+		assert.Empty(t, res.Tables[8].Meta.Columns)
+		assert.True(t, res.Tables[8].Meta.ColumnsTruncated)
+	})
+}
