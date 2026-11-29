@@ -6,12 +6,11 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Correctness
 
-- [ ] **Remaining approximation gaps.** Analysis drops an error only when an approximated object can explain it (`catalog.Catalog.IsApproximationError`), and built-in stubs that pass their input through return the `TABLE` argument's columns. Three gaps remain:
-  - GoogleSQL stops at the first error, so a misspelled name placed after a name only the approximation can explain, such as a `predicted_*` column or an `ANY TABLE` function's computed column, stays hidden;
-  - an `ANY TABLE` function forwards its whole input schema, so a column the input has but the body does not select is accepted;
-  - a query argument to a stub table function, whose columns the AST does not show, still makes any unknown name in the statement an approximation.
+- [ ] **Remaining approximation gaps.** Analysis drops an error only when an approximated object can explain it (`catalog.Catalog.IsApproximationError`). Built-in stubs that pass their input through return the columns of their `TABLE` argument, or of their query argument, which analyzes on its own first. Two gaps remain:
+  - GoogleSQL stops at the first error, so a misspelled name placed after a name only the approximation can explain, such as a `predicted_*` column of `ML.PREDICT`, stays hidden. Typing those columns needs the model: the catalog stubs models (`catalogState.findModel`) and does not fetch them, and `predicted_<label>`'s type depends on the model type (`docs/bigqueryml/bigqueryml-syntax-predict.md`);
+  - an `ANY TABLE` script function forwards its whole input schema, so a column the input has but the body does not select is accepted.
 
-  Done when stub and script table functions build typed output schemas from their input and body, so the analyzer needs no name exemptions.
+  Done when `ML.PREDICT` types its `predicted_*` columns from fetched model metadata, and script table functions build their output schema from their input and body, so the analyzer needs no name exemptions.
 - [ ] **Analyzer gaps.** Four approximations remain from the analyzer-gap fixes:
   - a stub call with named arguments, such as `AI.GENERATE(x, connection_id => ...)`, is accepted because the stub cannot declare argument names, and GoogleSQL stops at that error, so an error in the enclosing expression stays hidden;
   - `BQ.ABORT_SESSION` and `BQ.REFRESH_EXTERNAL_METADATA_CACHE` accept any number of arguments, because go-googlesql cannot declare optional procedure arguments;

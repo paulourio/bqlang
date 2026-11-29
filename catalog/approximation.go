@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/goccy/go-googlesql"
+
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -493,6 +495,59 @@ func (c *Catalog) TableColumnNames(path []string) ([]string, bool) {
 	}
 
 	return out, true
+}
+
+// QueryColumns analyzes sql, a query, with this catalog and returns its
+// output columns, or false when it does not analyze on its own or yields a
+// value table. Analyze a statement's table-valued function arguments with
+// it before taking the statement's Mark, so the misses it records stay out
+// of that statement's.
+func (c *Catalog) QueryColumns(sql string, opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) ([]ColumnMeta, bool) {
+	if c == nil || c.state == nil {
+		return nil, false
+	}
+
+	out, err := googlesql.AnalyzeStatement(sql, opts, c.GoogleSQLCatalog(), tf)
+	if err != nil || out == nil {
+		return nil, false
+	}
+
+	rs, err := out.ResolvedStatement()
+	if err != nil {
+		return nil, false
+	}
+
+	q, ok := rs.(*googlesql.ResolvedQueryStmt)
+	if !ok || q == nil {
+		return nil, false
+	}
+
+	if vt, vtErr := q.IsValueTable(); vtErr != nil || vt {
+		return nil, false
+	}
+
+	cols, err := q.OutputColumnList()
+	if err != nil {
+		return nil, false
+	}
+
+	metas := make([]ColumnMeta, 0, len(cols))
+	for _, oc := range cols {
+		name, _ := oc.Name()
+		col, colErr := oc.Column()
+		if colErr != nil || col == nil {
+			return nil, false
+		}
+
+		typ, typErr := col.Type()
+		if typErr != nil {
+			return nil, false
+		}
+
+		metas = append(metas, googlesqlTypeToColumnMeta(name, typ))
+	}
+
+	return metas, true
 }
 
 // SetTVFInputs records, for the statement about to be analyzed, the columns

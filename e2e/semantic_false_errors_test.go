@@ -137,6 +137,27 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "SELECT user_id, contry, predicted_label FROM ML.PREDICT(MODEL analytics.churn, TABLE users);\n",
 			wantSemantic: []string{"Unrecognized name: contry"},
 		},
+		// A query input analyzes on its own first, so its columns pass
+		// through typed, as a table input's do.
+		{
+			name: "ml_predict_query_input_columns",
+			sql:  "SELECT user_id, predicted_label FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id, country FROM users));\n",
+		},
+		{
+			name:         "control_misspelled_ml_predict_query_input_column",
+			sql:          "SELECT contry FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id, country FROM users));\n",
+			wantSemantic: []string{"Unrecognized name: contry"},
+		},
+		{
+			name:         "control_column_the_query_input_does_not_select",
+			sql:          "SELECT country FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id FROM users));\n",
+			wantSemantic: []string{"Unrecognized name: country"},
+		},
+		{
+			name:         "control_query_input_reading_a_cte",
+			sql:          "WITH u AS (SELECT user_id FROM users)\nSELECT user_idd FROM ML.PREDICT(MODEL analytics.churn, (SELECT user_id FROM u));\n",
+			wantSemantic: []string{"Unrecognized name: user_idd"},
+		},
 		{
 			name:         "control_misspelled_ml_generate_text_input_column",
 			sql:          "SELECT country, ml_generate_text_llm_result, sigup_at\n  FROM ML.GENERATE_TEXT(MODEL analytics.llm, TABLE users, STRUCT(TRUE AS flatten_json_output));\n",

@@ -957,9 +957,14 @@ func analyzeSQLNodeLocked(
 		return nil
 	}
 
+	// Query arguments of table-valued functions analyze first, before the
+	// mark, so their misses are not the statement's.
+	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
+		return ss.cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
+	})
 	mark := ss.cat.Mark()
 
-	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns))
+	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns, queryArgs))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -987,7 +992,7 @@ func analyzeSQLNodeLocked(
 	approxCtx := func() catalog.ApproximationContext {
 		line, col, _ := parseGoogleSQLError(err)
 
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames)
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames, queryArgs)
 	}
 
 	if ss.cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {

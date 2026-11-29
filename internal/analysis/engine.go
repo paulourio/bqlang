@@ -1608,9 +1608,14 @@ func analyzeSQLStatementWASM(
 	res *cachedResolved,
 ) {
 	cat := ss.catalog()
+	// Query arguments of table-valued functions analyze first, before the
+	// mark, so their misses are not the statement's.
+	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
+		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
+	})
 	mark := cat.Mark()
 
-	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns))
+	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -1635,7 +1640,7 @@ func analyzeSQLStatementWASM(
 	approxCtx := func() catalog.ApproximationContext {
 		line, col, _ := parseGoogleSQLError(err)
 
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames)
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
 	}
 
 	if cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {

@@ -12,6 +12,10 @@ All notable changes to `bqlang` are documented in this file.
 - Inline completion (ghost text) writes out boilerplate the catalog determines: the target's columns after `INSERT INTO t (`; the one shared column after `JOIN u USING (` or `JOIN u ON `; `col = S.col` for the shared columns after a `MERGE`'s `WHEN MATCHED THEN UPDATE SET`, leaving out the `ON` keys; the column list and `VALUES (S.…)` after `WHEN NOT MATCHED THEN INSERT` when the source has every target column; and the non-aggregated select items after `GROUP BY`, with `ALL` as the alternative. Which items are aggregated is the analyzer's answer for `GROUP BY ALL`, so aggregates outside the aggregate function list, such as `ST_UNION_AGG`, are left out (`lsp/PROTOCOL.md` §3.6).
 - Completion offers statement keywords. At a statement start (the start of the document, after `;`, or at the start of a script block body, but not after the `THEN` of a `CASE` expression) it lists the statements, such as `CREATE OR REPLACE`, `CREATE TEMP TABLE`, `INSERT INTO`, `MERGE INTO` and `DECLARE`, instead of function names. Inside a `CREATE`, `DROP` or `ALTER` head it offers the next keywords BigQuery accepts there: `OR REPLACE`, `TEMP` or `TEMPORARY` only before `TABLE`, `FUNCTION` and `AGGREGATE FUNCTION`, the object kinds each modifier allows, and `IF NOT EXISTS` or `IF EXISTS`, never `IF NOT EXISTS` after `OR REPLACE`.
 
+### Fixed
+
+- Reported misspelled columns read from a query passed to a stub table function, as in `ML.PREDICT(MODEL m, (SELECT …))`. The query analyzes on its own first, with the statement's CTEs, and the stub passes its columns through typed; before, any unknown name in such a statement was taken for a column of the query.
+
 ## [1.6.0] - 2026-11-29
 
 ### Added

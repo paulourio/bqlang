@@ -12,14 +12,16 @@ import (
 // ApproximationContext describes the statement a in which analysis failed
 // with an error at errLine:errCol (GoogleSQL's 1-based position in stmtSQL),
 // for catalog.Catalog.IsApproximationError. opaque lists the name paths of
-// the opaque script functions the statement called, and columns resolves a
-// table path to its column names.
+// the opaque script functions the statement called, columns resolves a
+// table path to its column names, and queryArgs holds the columns of the
+// query arguments that analyzed on their own.
 func ApproximationContext(
 	a *FlatAST,
 	stmtSQL string,
 	errLine, errCol int,
 	opaque [][]string,
 	columns func(path []string) ([]string, bool),
+	queryArgs QueryArgColumns,
 ) catalog.ApproximationContext {
 	out := catalog.ApproximationContext{InputsKnown: true}
 	if a == nil {
@@ -29,7 +31,7 @@ func ApproximationContext(
 
 	for i := range a.Nodes {
 		if a.Kind(uint32(i)) == googlesql.ASTNodeKindAstTvf {
-			out.InputColumns, out.InputsKnown = tvfInputColumns(a, uint32(i), columns, out.InputColumns, out.InputsKnown)
+			out.InputColumns, out.InputsKnown = tvfInputColumns(a, uint32(i), columns, queryArgs, out.InputColumns, out.InputsKnown)
 		}
 	}
 
@@ -82,42 +84,45 @@ func callPassesNamedArguments(a *FlatAST, call uint32) bool {
 // tvfInputColumns adds the columns of the table arguments of the TVF call id.
 // A query argument, whose columns the AST alone does not show, or a table the
 // catalog does not know, makes the inputs unknown.
-func tvfInputColumns(a *FlatAST, id uint32, columns func([]string) ([]string, bool), acc []string, known bool) ([]string, bool) {
+func tvfInputColumns(a *FlatAST, id uint32, columns func([]string) ([]string, bool), queryArgs QueryArgColumns, acc []string, known bool) ([]string, bool) {
 	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
-		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument {
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || a.Nodes[arg].FirstChild == InvalidNode {
 			continue
 		}
 
-		c := a.Nodes[arg].FirstChild
-		if c == InvalidNode {
-			continue
-		}
-
-		switch a.Kind(c) {
-		case googlesql.ASTNodeKindAstTableClause:
-			path := a.Nodes[c].FirstChild
-			if path == InvalidNode || a.Kind(path) != googlesql.ASTNodeKindAstPathExpression {
-				known = false
-
-				continue
-			}
-
-			cols, ok := columns(a.PathParts(path))
-			if !ok {
-				known = false
-			}
-
-			acc = append(acc, cols...)
-		case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstExpressionSubquery:
-			known = false
-		default:
-			if a.HasKind(googlesql.ASTNodeKindAstQuery) && subtreeHasKind(a, c, googlesql.ASTNodeKindAstQuery) {
-				known = false
-			}
-		}
+		cols, ok := tvfArgColumns(a, a.Nodes[arg].FirstChild, columns, queryArgs)
+		acc = append(acc, cols...)
+		known = known && ok
 	}
 
 	return acc, known
+}
+
+// tvfArgColumns returns the lower-case columns of one TVF argument c, and
+// whether they are known: a TABLE argument's from columns, a query
+// argument's from queryArgs. An argument holding a query that did not
+// analyze makes the input unknown.
+func tvfArgColumns(a *FlatAST, c uint32, columns func([]string) ([]string, bool), queryArgs QueryArgColumns) ([]string, bool) {
+	switch a.Kind(c) {
+	case googlesql.ASTNodeKindAstTableClause:
+		path := a.Nodes[c].FirstChild
+		if path == InvalidNode || a.Kind(path) != googlesql.ASTNodeKindAstPathExpression {
+			return nil, false
+		}
+
+		return columns(a.PathParts(path))
+	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstExpressionSubquery:
+		metas, ok := queryArgs[c]
+
+		names := make([]string, len(metas))
+		for i, col := range metas {
+			names[i] = strings.ToLower(col.Name)
+		}
+
+		return names, ok
+	default:
+		return nil, !a.HasKind(googlesql.ASTNodeKindAstQuery) || !subtreeHasKind(a, c, googlesql.ASTNodeKindAstQuery)
+	}
 }
 
 // opaqueClauseKinds are the clauses whose result an opaque call's placeholder
@@ -218,7 +223,7 @@ func subtreeHasKind(a *FlatAST, root uint32, kind googlesql.ASTNodeKind) bool {
 // the TABLE arguments that the statement passes to table-valued functions,
 // for catalog.Catalog.SetTVFInputs. Arguments the catalog does not know are
 // left out.
-func TVFTableInputs(a *FlatAST, columns func(path []string) ([]catalog.ColumnMeta, bool)) map[string][]catalog.ColumnMeta {
+func TVFTableInputs(a *FlatAST, columns func(path []string) ([]catalog.ColumnMeta, bool), queryArgs QueryArgColumns) map[string][]catalog.ColumnMeta {
 	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
 		return nil
 	}
@@ -233,13 +238,23 @@ func TVFTableInputs(a *FlatAST, columns func(path []string) ([]catalog.ColumnMet
 		}
 
 		key := strings.ToUpper(strings.Join(a.PathParts(name), "."))
+		add := func(cols []catalog.ColumnMeta) {
+			if out == nil {
+				out = make(map[string][]catalog.ColumnMeta)
+			}
+
+			out[key] = appendNewColumns(out[key], cols)
+		}
+
 		for _, path := range tvfTableArgPaths(a, id) {
 			if cols, ok := columns(path); ok {
-				if out == nil {
-					out = make(map[string][]catalog.ColumnMeta)
-				}
+				add(cols)
+			}
+		}
 
-				out[key] = appendNewColumns(out[key], cols)
+		for _, q := range tvfQueryArgNodes(a, id) {
+			if cols, ok := queryArgs[q]; ok {
+				add(cols)
 			}
 		}
 	}
@@ -265,6 +280,120 @@ func tvfTableArgPaths(a *FlatAST, id uint32) [][]string {
 	}
 
 	return out
+}
+
+// QueryArgColumns maps the query node of a table-valued function's query
+// argument to the columns that query outputs, for the arguments that
+// analyzed on their own (see TVFQueryArgs).
+type QueryArgColumns map[uint32][]catalog.ColumnMeta
+
+// TVFQueryArg is a query passed to a table-valued function, as a statement
+// that analyzes it on its own.
+type TVFQueryArg struct {
+	// Node is the argument's query node.
+	Node uint32
+	// SQL is the query, after the WITH entries of the statement that end
+	// before the call, which it may read; BigQuery allows WITH only on the
+	// outermost query, so there is at most one clause.
+	SQL string
+}
+
+// TVFQueryArgs returns the query arguments of the table-valued function
+// calls in a, such as the (SELECT ...) of ML.PREDICT(MODEL m, (SELECT ...)).
+func TVFQueryArgs(a *FlatAST) []TVFQueryArg {
+	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
+		return nil
+	}
+
+	var out []TVFQueryArg
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstTvf {
+			continue
+		}
+
+		for _, q := range tvfQueryArgNodes(a, id) {
+			out = append(out, TVFQueryArg{Node: q, SQL: withEntriesBefore(a, a.Nodes[id].Start) + a.Text(q)})
+		}
+	}
+
+	return out
+}
+
+// AnalyzeTVFQueryArgs returns the columns of each query argument in a that
+// columns, which analyzes one TVFQueryArg.SQL, can resolve.
+func AnalyzeTVFQueryArgs(a *FlatAST, columns func(sql string) ([]catalog.ColumnMeta, bool)) QueryArgColumns {
+	var out QueryArgColumns
+
+	for _, q := range TVFQueryArgs(a) {
+		cols, ok := columns(q.SQL)
+		if !ok {
+			continue
+		}
+
+		if out == nil {
+			out = make(QueryArgColumns)
+		}
+
+		out[q.Node] = cols
+	}
+
+	return out
+}
+
+// tvfQueryArgNodes returns the query nodes of the query arguments of the TVF
+// call id.
+func tvfQueryArgNodes(a *FlatAST, id uint32) []uint32 {
+	var out []uint32
+
+	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
+		c := a.Nodes[arg].FirstChild
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || c == InvalidNode {
+			continue
+		}
+
+		if k := a.Kind(c); k == googlesql.ASTNodeKindAstQuery || k == googlesql.ASTNodeKindAstExpressionSubquery {
+			out = append(out, c)
+		}
+	}
+
+	return out
+}
+
+// withEntriesBefore returns "WITH <entries> " for the WITH clause entries of
+// a that end before off, or "".
+func withEntriesBefore(a *FlatAST, off uint32) string {
+	var (
+		entries   []string
+		recursive bool
+	)
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstWithClause {
+			continue
+		}
+
+		recursive = recursive || strings.HasPrefix(strings.ToUpper(strings.Join(strings.Fields(a.Text(id)), " ")), "WITH RECURSIVE")
+
+		for e := a.Nodes[id].FirstChild; e != InvalidNode; e = a.Nodes[e].NextSibling {
+			if a.Nodes[e].End <= off {
+				entries = append(entries, a.Text(e))
+			}
+		}
+	}
+
+	if len(entries) == 0 {
+		return ""
+	}
+
+	head := "WITH "
+	if recursive {
+		head = "WITH RECURSIVE "
+	}
+
+	return head + strings.Join(entries, ", ") + " "
 }
 
 func appendNewColumns(dst, add []catalog.ColumnMeta) []catalog.ColumnMeta {
