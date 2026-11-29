@@ -125,14 +125,18 @@ func TestSuggestTableNameAllocatesNothingPerTable(t *testing.T) {
 		})
 	}
 
-	// The target, the matcher's two buffers, and the result: a constant, not
-	// one or more per table. Each call is measured alone, because the map
-	// hands out candidates in a new order every time and an average would
-	// hide a buffer that grows with that order.
+	// The target and the result: a constant, not one or more per table. Each
+	// call is measured alone, because the map hands out candidates in a new
+	// order every time and an average would hide a buffer that grows with
+	// that order.
 	parts := []string{"proj", "analytics", "evnets_xa"}
 	for range 50 {
-		require.LessOrEqual(t, testing.AllocsPerRun(1, func() { _ = s.SuggestTableName(parts) }), 4.0)
+		require.LessOrEqual(t, testing.AllocsPerRun(1, func() { _ = s.SuggestTableName(parts) }), 2.0)
 	}
+
+	targets := []string{"analytics.evnets_xa", "proj.analytics.events_b"}
+	ref := TableRef{Project: "proj", Dataset: "analytics", Table: "orders"}
+	require.Zero(t, testing.AllocsPerRun(10, func() { _ = SuggestionMayChange(targets, ref) }), "SuggestionMayChange")
 
 	// A name longer than the buffers still matches.
 	long := "events_" + strings.Repeat("y", 2*suggestBufLen)
@@ -142,4 +146,54 @@ func TestSuggestTableNameAllocatesNothingPerTable(t *testing.T) {
 		Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
 	})
 	require.Equal(t, "proj.analytics."+long, s.SuggestTableName([]string{"proj", "analytics", long[:len(long)-1] + "z"}))
+}
+
+// TestSuggestDistanceMatchesReference compares the matcher's bounded
+// distance with levenshtein on random names from a small alphabet, so near
+// matches are common. Targets run from 0 to 70 bytes, across the 64-byte
+// limit of the bit-vector algorithm, and one matcher serves every target,
+// so a mask left from an earlier target would show. Some candidates hold a
+// non-ASCII letter.
+func TestSuggestDistanceMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(3, 4))
+	word := func(n int) string {
+		const alphabet = "ab_.c"
+
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[rng.IntN(len(alphabet))]
+		}
+
+		return string(b)
+	}
+
+	m := newSuggestMatcher("")
+	for i := range 20_000 {
+		n := rng.IntN(71)
+		switch i % 10 {
+		case 0:
+			n = 64
+		case 1:
+			n = 65
+		}
+
+		target := word(n)
+		cand := word(max(0, n+rng.IntN(13)-6))
+		if rng.IntN(20) == 0 && cand != "" {
+			cand = cand[:len(cand)/2] + "é" + cand[len(cand)/2:]
+		}
+
+		bound := rng.IntN(7)
+		m.setTarget(target)
+		got := m.distance([]byte(cand), bound)
+
+		want := levenshtein(target, cand)
+		if want <= bound {
+			require.Equal(t, want, got, "target %q cand %q bound %d", target, cand, bound)
+		} else {
+			require.Greater(t, got, bound, "target %q cand %q bound %d, distance %d", target, cand, bound, want)
+		}
+	}
 }

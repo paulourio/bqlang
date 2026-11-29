@@ -1089,7 +1089,7 @@ func (s *Store) SuggestTableName(parts []string) string {
 
 		ref := entry.meta.Ref
 		d := m.refDistance(ref, bestDist)
-		if d < bestDist || (d == bestDist && d <= maxSuggestDist && m.fullNameLess(ref, best)) {
+		if d < bestDist || (d == bestDist && d <= maxSuggestDist && fullNameLess(ref, best)) {
 			best, bestDist = ref, d
 		}
 	}

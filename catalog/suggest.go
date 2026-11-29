@@ -46,9 +46,10 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 		return true
 	}
 
-	m := newSuggestMatcher("")
+	var m suggestMatcher
+
 	for _, target := range targets {
-		m.target, m.targetASCII = target, isASCII(target)
+		m.setTarget(target)
 		if m.refDistance(ref, maxSuggestDist) <= maxSuggestDist {
 			return true
 		}
@@ -58,32 +59,42 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 }
 
 // suggestMatcher measures edit distances from one lower-case target to the
-// names of cached tables, reusing its buffers across candidates.
+// names of cached tables. It holds 2 KiB of match masks, so a caller that
+// builds one per call, as SuggestionMayChange does for every cached
+// statement on each catalog update, declares it as a variable rather than
+// allocating it.
 type suggestMatcher struct {
 	target      string
 	targetASCII bool
-	cand        []byte
-	other       []byte
-	prev, curr  []int
+	// peq[c] has bit i set when target[i] is c, for an ASCII target of up to
+	// 64 bytes (see myersDistance).
+	peq        [256]uint64
+	prev, curr []int
 }
 
-// suggestBufLen is the candidate length the matcher's buffers hold without
-// growing. Sizing them up front keeps the allocation count of a suggestion
-// constant: grown on demand, it depended on the order in which candidates
-// of different lengths came out of the cache map.
+// suggestBufLen is the candidate length the stack buffers of refDistance
+// and fullNameLess hold; a longer name moves to the heap. Buffers kept in
+// the matcher instead escaped with it, one allocation per call.
 const suggestBufLen = 128
 
 func newSuggestMatcher(target string) *suggestMatcher {
-	buf := make([]byte, 2*suggestBufLen)
-	ints := make([]int, 2*(suggestBufLen+1))
+	m := &suggestMatcher{}
+	m.setTarget(target)
 
-	return &suggestMatcher{
-		target:      target,
-		targetASCII: isASCII(target),
-		cand:        buf[:0:suggestBufLen],
-		other:       buf[suggestBufLen : suggestBufLen : 2*suggestBufLen],
-		prev:        ints[: 0 : suggestBufLen+1],
-		curr:        ints[suggestBufLen+1 : suggestBufLen+1 : 2*(suggestBufLen+1)],
+	return m
+}
+
+// setTarget makes target the name distances are measured from.
+func (m *suggestMatcher) setTarget(target string) {
+	for i := range min(len(m.target), 64) {
+		m.peq[m.target[i]] = 0
+	}
+
+	m.target, m.targetASCII = target, isASCII(target)
+	if m.targetASCII && len(target) <= 64 {
+		for i := range len(target) {
+			m.peq[target[i]] |= 1 << i
+		}
 	}
 }
 
@@ -91,15 +102,17 @@ func newSuggestMatcher(target string) *suggestMatcher {
 // name, dataset.table and full name of ref, or a value above bound when
 // none is within bound.
 func (m *suggestMatcher) refDistance(ref TableRef, bound int) int {
-	m.cand = appendLower(m.cand[:0], ref.Table)
-	best := m.distance(m.cand, bound)
+	var buf [suggestBufLen]byte
 
-	m.cand = appendFullName(m.cand[:0], ref, true)
-	best = min(best, m.distance(m.cand, min(bound, best-1)))
+	cand := appendLower(buf[:0], ref.Table)
+	best := m.distance(cand, bound)
+
+	cand = appendFullName(buf[:0], ref, true)
+	best = min(best, m.distance(cand, min(bound, best-1)))
 
 	if ref.Dataset != "" {
-		m.cand = appendLower(append(appendLower(m.cand[:0], ref.Dataset), '.'), ref.Table)
-		best = min(best, m.distance(m.cand, min(bound, best-1)))
+		cand = appendLower(append(appendLower(buf[:0], ref.Dataset), '.'), ref.Table)
+		best = min(best, m.distance(cand, min(bound, best-1)))
 	}
 
 	return best
@@ -113,19 +126,71 @@ func (m *suggestMatcher) distance(cand []byte, bound int) int {
 		return bound + 1
 	}
 
-	if !m.targetASCII || !isASCII(string(cand)) {
+	if !m.targetASCII || !isASCIIBytes(cand) {
 		return levenshtein(m.target, strings.ToLower(string(cand)))
 	}
 
-	a, b := m.target, cand
-	if abs(len(a)-len(b)) > bound {
+	if abs(len(m.target)-len(cand)) > bound {
 		return bound + 1
 	}
 
-	if len(a) == 0 {
-		return len(b)
+	switch {
+	case len(m.target) == 0:
+		return len(cand)
+	case len(m.target) <= 64:
+		return m.myersDistance(cand, bound)
+	default:
+		return m.tableDistance(cand, bound)
+	}
+}
+
+// myersDistance is distance for an ASCII target of 1 to 64 bytes, computed
+// with Myers' bit-vector algorithm in the form Hyyrö gives for edit
+// distance ("A bit-vector algorithm for computing Levenshtein and Damerau
+// edit distances", 2003). For the current column of the edit-distance
+// table, bit i of pv is set when row i+1 is one more than row i, and bit i
+// of mv when it is one less, so a few word operations per byte of cand
+// replace a column of cells. score is the value of the last row: the
+// distance from the whole target to the bytes of cand read so far.
+func (m *suggestMatcher) myersDistance(cand []byte, bound int) int {
+	last := uint64(1) << (len(m.target) - 1)
+	pv, mv := ^uint64(0), uint64(0)
+	score := len(m.target)
+
+	for j, c := range cand {
+		eq := m.peq[c]
+		xv := eq | mv
+		xh := (((eq & pv) + pv) ^ pv) | eq
+		ph := mv | ^(xh | pv)
+		mh := pv & xh
+
+		switch {
+		case ph&last != 0:
+			score++
+		case mh&last != 0:
+			score--
+		}
+
+		// Row 0 of the table counts the bytes of cand, so it grows by one.
+		ph = ph<<1 | 1
+		mh <<= 1
+		pv = mh | ^(xv | ph)
+		mv = ph & xv
+
+		// Each byte left can lower the score by at most one.
+		if score-(len(cand)-1-j) > bound {
+			return bound + 1
+		}
 	}
 
+	return score
+}
+
+// tableDistance is distance for a target longer than 64 bytes: the
+// edit-distance table one row at a time, stopping once a whole row exceeds
+// bound.
+func (m *suggestMatcher) tableDistance(cand []byte, bound int) int {
+	a, b := m.target, cand
 	m.prev = growInts(m.prev, len(b)+1)
 	m.curr = growInts(m.curr, len(b)+1)
 	prev, curr := m.prev, m.curr
@@ -160,11 +225,10 @@ func (m *suggestMatcher) distance(cand []byte, bound int) int {
 
 // fullNameLess reports whether a.FullName() sorts before b.FullName(),
 // without building either string.
-func (m *suggestMatcher) fullNameLess(a, b TableRef) bool {
-	m.cand = appendFullName(m.cand[:0], a, false)
-	m.other = appendFullName(m.other[:0], b, false)
+func fullNameLess(a, b TableRef) bool {
+	var bufA, bufB [suggestBufLen]byte
 
-	return string(m.cand) < string(m.other)
+	return string(appendFullName(bufA[:0], a, false)) < string(appendFullName(bufB[:0], b, false))
 }
 
 // appendFullName appends ref.FullName(), lower-cased when lower is set.
@@ -204,6 +268,16 @@ func appendLower(dst []byte, s string) []byte {
 	}
 
 	return dst
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+
+	return true
 }
 
 func isASCII(s string) bool {
