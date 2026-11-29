@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -57,17 +58,89 @@ func extractStatements(snap *DocumentSnapshot) []StatementInfo {
 
 	bounds := statementBounds(snap)
 	out := make([]StatementInfo, 0, len(bounds))
+	kinds := newStatementKindIndex(snap.Statements)
 
 	for _, b := range bounds {
 		start, end := b[0], b[1]
+
+		kind := kinds.kindAt(start, end)
+		if kind == "" {
+			kind = classifyStatementFromTokens(snap.Text, snap.Tokens, start, end)
+		}
+
 		out = append(out, StatementInfo{
 			Range: snap.LineIndex.RangeAt(start, end),
-			Kind:  classifyStatementSpan(snap, start, end),
+			Kind:  kind,
 			Text:  snap.Text[start:end],
 		})
 	}
 
 	return out
+}
+
+// statementKindIndex finds the kind of the analyzed statement that overlaps
+// a span the most, the earliest one among equals. Scanning every statement
+// for every span made bqpls/statements quadratic in the statement count.
+type statementKindIndex struct {
+	// entries holds the statements that parsed with a kind, by start
+	// offset and then document order.
+	entries []statementKindEntry
+	// maxLen is the longest entry, so a lookup can skip the entries that
+	// end before a span starts.
+	maxLen int
+}
+
+type statementKindEntry struct {
+	start, end, order int
+	kind              StatementKind
+}
+
+func newStatementKindIndex(stmts []*AnalyzedStatement) statementKindIndex {
+	idx := statementKindIndex{entries: make([]statementKindEntry, 0, len(stmts))}
+	for i, st := range stmts {
+		if st == nil || st.ParseErr != nil || st.StmtKind == "" {
+			continue
+		}
+
+		idx.entries = append(idx.entries, statementKindEntry{start: st.OrigSpan.Start, end: st.OrigSpan.End, order: i, kind: st.StmtKind})
+		idx.maxLen = max(idx.maxLen, st.OrigSpan.End-st.OrigSpan.Start)
+	}
+
+	slices.SortFunc(idx.entries, func(a, b statementKindEntry) int {
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.order, b.order))
+	})
+
+	return idx
+}
+
+// kindAt returns the kind of the entry with the largest overlap with
+// [start, end), or "" when none overlaps it.
+func (idx statementKindIndex) kindAt(start, end int) StatementKind {
+	var (
+		best      StatementKind
+		bestOv    int
+		bestOrder int
+	)
+
+	for _, e := range idx.window(start, end) {
+		ov := min(end, e.end) - max(start, e.start)
+		if ov > bestOv || (ov == bestOv && ov > 0 && e.order < bestOrder) {
+			best, bestOv, bestOrder = e.kind, ov, e.order
+		}
+	}
+
+	return best
+}
+
+// window returns the entries that may overlap [start, end): those starting
+// before end and at or after start-maxLen, since an entry that starts
+// earlier ends before start.
+func (idx statementKindIndex) window(start, end int) []statementKindEntry {
+	byStart := func(e statementKindEntry, t int) int { return cmp.Compare(e.start, t) }
+	lo, _ := slices.BinarySearchFunc(idx.entries, start-idx.maxLen, byStart)
+	hi, _ := slices.BinarySearchFunc(idx.entries, end, byStart)
+
+	return idx.entries[lo:max(lo, hi)]
 }
 
 // boundsMemo holds a snapshot's statement bounds once computed. Inline
@@ -282,32 +355,6 @@ func stepJinjaBlockStack(stack []string, kw string, hasAssign bool) []string {
 
 		return stack
 	}
-}
-
-func classifyStatementSpan(snap *DocumentSnapshot, start, end int) StatementKind {
-	var (
-		bestKind    StatementKind
-		bestOverlap int
-	)
-
-	for _, st := range snap.Statements {
-		if st == nil || st.ParseErr != nil || st.StmtKind == "" {
-			continue
-		}
-
-		ovStart := max(start, st.OrigSpan.Start)
-		ovEnd := min(end, st.OrigSpan.End)
-		if ovEnd > ovStart && (ovEnd-ovStart) > bestOverlap {
-			bestOverlap = ovEnd - ovStart
-			bestKind = st.StmtKind
-		}
-	}
-
-	if bestKind != "" {
-		return bestKind
-	}
-
-	return classifyStatementFromTokens(snap.Text, snap.Tokens, start, end)
 }
 
 func classifyASTStatement(astStmt googlesql.ASTStatementNode) StatementKind {

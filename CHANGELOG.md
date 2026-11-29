@@ -10,6 +10,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- `bqpls/statements` no longer compares every statement span with every analyzed statement to find its kind, work that grew with the square of the statement count: on a 3,000-statement document, about 9 million comparisons per request. Each span now looks only at the analyzed statements that can overlap it.
 - `bqlint` splits a file without Jinja or comments into statements with the tokens it already scanned, instead of scanning the file a second time, as the language server does since 1.3.0. A check of the typical benchmark model allocates 136 KB instead of 160 KB.
 - Inline completion no longer splits the whole document into statements on every request. A snapshot computes its statement bounds once, and the request finds the cursor's statement by binary search. A partition filter request on a 3,000-statement document allocates 20 times instead of 12,037.
 - "Did you mean" suggestions for a missing table no longer sort and copy the whole cached catalog, nor compute a full edit distance to every cached table. A comparison stops once it cannot beat the best match so far, and ASCII names allocate nothing. Analysis asks for a suggestion at every missed table on every pass, so on a 3,000-statement document over a mostly missing catalog a keystroke allocates 1.33 million times instead of 7.92 million, and 82 MB instead of 417 MB. Suggestions are unchanged; ties still go to the smallest full name.
