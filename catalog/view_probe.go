@@ -252,10 +252,9 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 	}
 
 	if s.disk != nil && !isTempDataset(baseRef.Dataset) && s.ttlForProject(baseRef.Project) > 0 {
+		gen := s.diskGeneration()
 		if meta, fetchedAt, ok := s.disk.getTable(baseRef, s.now()); ok {
-			s.mu.Lock()
-			s.putLocked(meta, fetchedAt, false)
-			s.mu.Unlock()
+			s.cacheDiskRead(meta, fetchedAt, gen)
 
 			return meta, true
 		}

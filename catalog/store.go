@@ -104,12 +104,15 @@ func WithLogger(logger *slog.Logger) StoreOption {
 // GetTable, WaitForTable, DiscoverDatasets, DiscoverTables, PutTable, and
 // Subscribe concurrently.
 type Store struct {
-	opts                    bqconfig.LSPOptions
-	policy                  cacheTTLPolicy
-	rest                    *RestClient
-	restOpts                []RestClientOption
-	disk                    *diskCache
-	now                     func() time.Time
+	opts     bqconfig.LSPOptions
+	policy   cacheTTLPolicy
+	rest     *RestClient
+	restOpts []RestClientOption
+	disk     *diskCache
+	now      func() time.Time
+	// afterDiskRead, when set by a test, runs between a disk read and
+	// cacheDiskRead's memory put, so the test can interleave a removal.
+	afterDiskRead           func(TableRef)
 	logger                  *slog.Logger
 	viewProbeThresholdBytes int64
 	getTableCalls           atomic.Uint64
@@ -559,9 +562,7 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	s.mu.Lock()
-	s.putLocked(meta, fetchedAt, false)
-	s.mu.Unlock()
+	s.cacheDiskRead(meta, fetchedAt, gen)
 
 	if s.isStaleFetch(fetchedAt) {
 		s.enqueueFetchIfNeeded(ref)
@@ -570,6 +571,32 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 	s.enqueueViewProbeIfNeeded(meta)
 
 	return meta, true
+}
+
+// cacheDiskRead puts a row read from the disk cache into memory unless the
+// disk generation moved since gen, taken before the read. A move means a
+// table was removed after a 404, or a newer row written, while the read ran;
+// either way the row read may be gone or outdated, so it stays out of memory.
+// The read's own caller still gets the row, since its lookup began first.
+func (s *Store) cacheDiskRead(meta *TableMeta, fetchedAt time.Time, gen uint64) {
+	if s.afterDiskRead != nil {
+		s.afterDiskRead(meta.Ref)
+	}
+
+	s.mu.Lock()
+	if gen == s.diskGen {
+		s.putLocked(meta, fetchedAt, false)
+	}
+	s.mu.Unlock()
+}
+
+// diskGeneration returns the current disk generation, to take before a disk
+// read that cacheDiskRead will store.
+func (s *Store) diskGeneration() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.diskGen
 }
 
 func (s *Store) enqueueFetchIfNeeded(ref TableRef) {
