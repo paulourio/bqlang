@@ -47,7 +47,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## LSP and rule sets
 
-- [ ] **Lint selection from the LSP client.** The server `bqpls` reads no `select` or `ignore` from `initializationOptions` or `workspace/didChangeConfiguration` (`lsp/client_config.go`). An LSP client can choose rule sets only through `.bqlang/config.toml`. Done when the client settings accept the same selectors as `[lint]`, rule sets included, and `lsp/PROTOCOL.md` documents them.
 - [ ] **Document tables request (for bqui Compose).** bqui's inline AI edit sends the model the schemas of the tables a query uses (bqui `docs/compose.md`). Add the request `bqpls/documentTables`:
 
   ```

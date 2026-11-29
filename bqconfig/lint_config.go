@@ -776,6 +776,12 @@ func normalizeGlobList(src []string) []string {
 	return out
 }
 
+// NormalizeSeverityMap parses severity values and canonicalizes their rule
+// keys as [lint.severity] does, rejecting empty and duplicate keys.
+func NormalizeSeverityMap(raw map[string]string) (map[string]Severity, error) {
+	return normalizeSeverityMap(raw)
+}
+
 func normalizeSeverityMap(raw map[string]string) (map[string]Severity, error) {
 	out := make(map[string]Severity, len(raw))
 	for rawKey, rawSev := range raw {

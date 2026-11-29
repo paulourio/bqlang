@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/paulourio/bqlang/bqconfig"
@@ -338,4 +339,153 @@ func pickFloat64(primary, fallback *float64) (float64, bool) {
 	}
 
 	return 0, false
+}
+
+// Client lint settings are user input, so their lists and map are bounded.
+const (
+	maxClientLintSelectors    = 1024
+	maxClientLintSeverityKeys = 1024
+	maxClientSettingsDepth    = 4
+)
+
+type rawClientSettingsWrapper struct {
+	BQPLS json.RawMessage `json:"bqpls,omitempty"`
+	LSP   json.RawMessage `json:"lsp,omitempty"`
+	Lint  json.RawMessage `json:"lint,omitempty"`
+}
+
+// rawClientLint mirrors the selector keys of the [lint] table. Keys outside
+// it are errors, so a misspelled key does not silently select nothing.
+type rawClientLint struct {
+	Enabled           *bool              `json:"enabled,omitempty"`
+	Select            *[]string          `json:"select,omitempty"`
+	ExtendSelectCamel *[]string          `json:"extendSelect,omitempty"`
+	ExtendSelectSnake *[]string          `json:"extend_select,omitempty"`
+	Ignore            *[]string          `json:"ignore,omitempty"`
+	ExtendIgnoreCamel *[]string          `json:"extendIgnore,omitempty"`
+	ExtendIgnoreSnake *[]string          `json:"extend_ignore,omitempty"`
+	Fixable           *[]string          `json:"fixable,omitempty"`
+	Unfixable         *[]string          `json:"unfixable,omitempty"`
+	Severity          *map[string]string `json:"severity,omitempty"`
+}
+
+// parseClientLintOptions decodes the "lint" object of the client settings,
+// optionally wrapped like the LSP keys in a top-level "bqpls" or "lsp"
+// object. It returns nil options when there is no "lint" object. The keys
+// and values follow the [lint] table: selectors, rule sets and severities
+// are validated the same way.
+func parseClientLintOptions(raw json.RawMessage) (*bqconfig.LintOptions, bqconfig.LintDefinedFields, error) {
+	lintRaw, err := clientLintObject(raw, 0)
+	if err != nil || lintRaw == nil {
+		return nil, bqconfig.LintDefinedFields{}, err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(lintRaw))
+	dec.DisallowUnknownFields()
+
+	var p rawClientLint
+	if err := dec.Decode(&p); err != nil {
+		return nil, bqconfig.LintDefinedFields{}, fmt.Errorf("decode client lint settings: %w", err)
+	}
+
+	opts := bqconfig.DefaultLintOptions()
+	def := bqconfig.LintDefinedFields{Section: true}
+
+	if p.Enabled != nil {
+		opts.Enabled, def.Enabled = *p.Enabled, true
+	}
+
+	lists := []struct {
+		name string
+		val  *[]string
+		dst  *[]string
+		set  *bool
+	}{
+		{"select", p.Select, &opts.Select, &def.Select},
+		{"extend_select", firstList(p.ExtendSelectCamel, p.ExtendSelectSnake), &opts.ExtendSelect, &def.ExtendSelect},
+		{"ignore", p.Ignore, &opts.Ignore, &def.Ignore},
+		{"extend_ignore", firstList(p.ExtendIgnoreCamel, p.ExtendIgnoreSnake), &opts.ExtendIgnore, &def.ExtendIgnore},
+		{"fixable", p.Fixable, &opts.Fixable, &def.Fixable},
+		{"unfixable", p.Unfixable, &opts.Unfixable, &def.Unfixable},
+	}
+
+	for _, l := range lists {
+		if l.val == nil {
+			continue
+		}
+
+		if len(*l.val) > maxClientLintSelectors {
+			return nil, bqconfig.LintDefinedFields{}, fmt.Errorf("client lint.%s has %d entries; the limit is %d",
+				l.name, len(*l.val), maxClientLintSelectors)
+		}
+
+		*l.dst, *l.set = slices.Clone(*l.val), true
+	}
+
+	if p.Severity != nil {
+		if len(*p.Severity) > maxClientLintSeverityKeys {
+			return nil, bqconfig.LintDefinedFields{}, fmt.Errorf("client lint.severity has %d keys; the limit is %d",
+				len(*p.Severity), maxClientLintSeverityKeys)
+		}
+
+		sev, err := bqconfig.NormalizeSeverityMap(*p.Severity)
+		if err != nil {
+			return nil, bqconfig.LintDefinedFields{}, fmt.Errorf("client lint.severity: %w", err)
+		}
+
+		opts.Severity, def.Severity = sev, true
+	}
+
+	if err := opts.Validate(); err != nil {
+		return nil, bqconfig.LintDefinedFields{}, fmt.Errorf("client lint settings: %w", err)
+	}
+
+	return opts, def, nil
+}
+
+// clientLintObject returns the "lint" object of raw, looking inside a
+// top-level "bqpls" or "lsp" wrapper as parseClientLSPOptions does.
+func clientLintObject(raw json.RawMessage, depth int) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+
+	if trimmed[0] != '{' {
+		return nil, errors.New("client settings must be a JSON object")
+	}
+
+	if depth > maxClientSettingsDepth {
+		return nil, fmt.Errorf("client settings nest bqpls or lsp wrappers more than %d deep", maxClientSettingsDepth)
+	}
+
+	var w rawClientSettingsWrapper
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return nil, fmt.Errorf("decode client settings: %w", err)
+	}
+
+	for _, inner := range []json.RawMessage{w.BQPLS, w.LSP} {
+		if t := bytes.TrimSpace(inner); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+			return clientLintObject(inner, depth+1)
+		}
+	}
+
+	lint := bytes.TrimSpace(w.Lint)
+	if len(lint) == 0 || bytes.Equal(lint, []byte("null")) {
+		return nil, nil
+	}
+
+	if lint[0] != '{' {
+		return nil, errors.New("client lint settings must be a JSON object")
+	}
+
+	return lint, nil
+}
+
+func firstList(camel, snake *[]string) *[]string {
+	if camel != nil {
+		return camel
+	}
+
+	return snake
 }

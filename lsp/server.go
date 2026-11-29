@@ -205,6 +205,10 @@ type Server struct {
 	rootDir          string
 	clientLSP        *bqconfig.LSPOptions
 	clientLSPDefined bqconfig.LSPDefinedFields
+	// clientLint holds the client's lint selection; the folder's [lint]
+	// table takes precedence over it (bqconfig.ResolveRule).
+	clientLint        *bqconfig.LintOptions
+	clientLintDefined bqconfig.LintDefinedFields
 
 	stateMu                sync.Mutex
 	lifecycle              serverLifecycleState
@@ -1023,10 +1027,17 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 		s.logger.WarnContext(ctx, "ignoring invalid initializationOptions", slog.Any("error", clientCfgErr))
 	}
 
+	clientLint, clientLintDef, clientLintErr := parseClientLintOptions(params.InitializationOptions)
+	if clientLintErr != nil {
+		s.logger.WarnContext(ctx, "ignoring invalid lint initializationOptions", slog.Any("error", clientLintErr))
+	}
+
 	s.docsMu.Lock()
 	s.rootDir = rootDir
 	s.clientLSP = clientLSP
 	s.clientLSPDefined = clientLSPDef
+	s.clientLint = clientLint
+	s.clientLintDefined = clientLintDef
 	s.docsMu.Unlock()
 
 	refreshSupport := params.Capabilities.Workspace != nil &&
@@ -1511,9 +1522,17 @@ func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport
 		return
 	}
 
+	clientLint, clientLintDef, err := parseClientLintOptions(params.Settings)
+	if err != nil {
+		s.logger.WarnContext(ctx, "ignoring invalid workspace/didChangeConfiguration lint settings", slog.Any("error", err))
+		return
+	}
+
 	s.docsMu.Lock()
 	s.clientLSP = clientLSP
 	s.clientLSPDefined = clientLSPDef
+	s.clientLint = clientLint
+	s.clientLintDefined = clientLintDef
 	s.docsMu.Unlock()
 
 	s.reloadAllOpenDocs(ctx, tr)
@@ -1897,14 +1916,20 @@ func (s *Server) resolveDocConfig(ctx context.Context, rawURI string) (*bqconfig
 	fsPath, _ := uriToPath(rawURI)
 	effClientLSP, effClientLSPDef := s.effectiveClientLSP()
 
+	s.docsMu.RLock()
+	clientLint, clientLintDef := s.clientLint, s.clientLintDefined
+	s.docsMu.RUnlock()
+
 	return loaded, &analysis.DocumentConfig{
-		Store:            store,
-		Options:          loaded.LSP,
-		PrintOptions:     loaded.PrintOptions,
-		FilePath:         fsPath,
-		LoadedConfig:     rawLoaded,
-		ClientLSP:        effClientLSP,
-		ClientLSPDefined: effClientLSPDef,
+		Store:             store,
+		Options:           loaded.LSP,
+		PrintOptions:      loaded.PrintOptions,
+		FilePath:          fsPath,
+		LoadedConfig:      rawLoaded,
+		ClientLSP:         effClientLSP,
+		ClientLSPDefined:  effClientLSPDef,
+		ClientLint:        clientLint,
+		ClientLintDefined: clientLintDef,
 	}
 }
 

@@ -67,6 +67,28 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
 
 Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, and `costDryRunDebounceMs`.
 
+### 2.1 Lint Selection
+
+A `"lint"` object in the same settings selects lint rules the way the `[lint]` table does, so a client can offer lint levels without writing a configuration file. It accepts `enabled`, `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable` and `severity`, with `extendSelect` and `extendIgnore` as the `camelCase` spellings. Selectors take rule codes, slugs, prefixes, `ALL`, `DEFAULT` and rule sets such as `@no-catalog`; `severity` keys take rule codes, prefixes and `ALL`, but not rule sets.
+
+```json
+{
+  "bqpls": {
+    "lint": {
+      "select": ["@no-catalog"],
+      "extendIgnore": ["@fixable"],
+      "severity": {"BQP001": "error"}
+    }
+  }
+}
+```
+
+- **Validation.** Unlike the `[lsp]` keys, an unknown key inside `"lint"` is an error, so a misspelled key does not silently select nothing. Values are validated as in `[lint]`: an unknown rule set, an empty selector, a rule set used as a `severity` key or an invalid severity rejects the whole `"lint"` object.
+- **Invalid settings.** `initialize` logs a warning and starts without client lint settings. `workspace/didChangeConfiguration` logs a warning and keeps the previous client settings, both `[lsp]` keys and `"lint"`.
+- **Replacement.** Each `didChangeConfiguration` replaces the client lint settings, and settings without a `"lint"` object clear them.
+- **Bounds.** Each selector list holds at most 1,024 entries, `severity` at most 1,024 keys, and the `"bqpls"` or `"lsp"` wrappers nest at most 4 deep; past a bound the settings are rejected with an error that names the limit.
+- **Precedence.** Command-line flags, `[lint.per_file_ignores]`, the folder's `[lint]` table, and legacy `[lsp]` severities all override the client's lint settings, which override rule defaults (`bqconfig.ResolveRule`). A team's `.bqlang/config.toml` therefore wins over a user's lint level.
+
 ## 3. Custom Requests and Notifications
 
 ### 3.1 `bqpls/statements` (Client -> Server Request)
