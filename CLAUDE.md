@@ -9,3 +9,14 @@ The language server runs inside editors and inside bqui, so its inputs are whate
 - **Long-lived structures** each need a cap and an eviction or back-pressure rule. That covers caches, watchers, queues, goroutine pools and retry loops.
 - **At the bound**, fail or degrade visibly: return an error that names the limit, or log a warning that says what was left out. Never block a request handler while reaching the bound.
 - **Tests** cross each bound and keep a control just under it, built so that only the bound can make the test pass. The test in `catalog/schemadir_bounds_test.go` uses a valid JSON file padded past the limit, because a corrupt one would be skipped anyway.
+
+## Engine claims
+
+A rule page that states how BigQuery behaves (what a statement does, what it reads or bills) should have a check in `e2e/bqverify_*_test.go`. Those checks run real jobs, so they sit behind the `bigquery_verify` build tag and need a project to bill:
+
+```bash
+BQLANG_VERIFY_PROJECT=<project> go test -count=1 -tags bigquery_verify -timeout 40m ./e2e/...
+```
+
+The run creates one labelled scratch dataset and deletes it at the end, caps each job's billed bytes, and stops before a job whose cap would pass `BQLANG_VERIFY_MAX_BYTES` (20 GB by default). Ask before running it: it bills the named project.
+
