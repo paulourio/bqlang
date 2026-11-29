@@ -340,7 +340,7 @@ func (l *Linter) parseInputWithMode(
 		return nil, err
 	}
 
-	spans := nonBlankStatementSpans(proj.SQL)
+	spans := nonBlankStatementSpans(proj.SQL, src, tokens)
 	stmtCache := l.activeStmtCache(opts)
 	if !keepParserAST && stmtCache != nil && len(proj.Branches) == 0 {
 		if prebuilt, ok := tryPrebuildStatementsFromCache(spans, proj, stmtCache); ok {
@@ -386,8 +386,17 @@ func (l *Linter) parseInputWithMode(
 	}, nil
 }
 
-func nonBlankStatementSpans(projSQL string) []syntax.StatementSpan {
-	all := syntax.SplitStatements(projSQL, nil)
+// nonBlankStatementSpans splits the projected SQL into its non-blank
+// statements. When the projection left the source unchanged (no Jinja and
+// no comments), the source's tokens are the projection's, so the split
+// reuses them instead of scanning the file a second time.
+func nonBlankStatementSpans(projSQL, src string, srcTokens []syntax.Token) []syntax.StatementSpan {
+	var tokens []syntax.Token
+	if projSQL == src {
+		tokens = srcTokens
+	}
+
+	all := syntax.SplitStatements(projSQL, tokens)
 	out := make([]syntax.StatementSpan, 0, len(all))
 
 	for _, sp := range all {
