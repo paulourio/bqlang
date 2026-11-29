@@ -57,8 +57,12 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 		return withEdits(list, start), nil
 	}
 
+	// Note the pending tables before the first run: a fetch that completes
+	// during it is no longer pending afterwards, and the retry must still
+	// see it.
+	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
 	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
-	if len(items) == 0 && waitPendingCompletionTables(ctx, branchSnap, stmtSQL) {
+	if len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
 	}
 
@@ -116,9 +120,11 @@ func hasPendingCompletionTables(snap *DocumentSnapshot, stmtSQL string) bool {
 	return len(pendingCompletionTableRefs(snap, stmtSQL)) > 0
 }
 
-func waitPendingCompletionTables(ctx context.Context, snap *DocumentSnapshot, stmtSQL string) bool {
-	pending := pendingCompletionTableRefs(snap, stmtSQL)
-	if len(pending) == 0 {
+// waitCompletionTables waits, up to completionFetchWaitTimeout in all, for
+// the tables that were pending, and reports whether any of them is now
+// available. A table whose fetch already completed counts at once.
+func waitCompletionTables(ctx context.Context, store *catalog.Store, pending []catalog.TableRef) bool {
+	if len(pending) == 0 || store == nil {
 		return false
 	}
 
@@ -130,7 +136,7 @@ func waitPendingCompletionTables(ctx context.Context, snap *DocumentSnapshot, st
 			break
 		}
 
-		if _, ok := snap.Store.WaitForTable(ctx, ref, rem); ok {
+		if _, ok := store.WaitForTable(ctx, ref, rem); ok {
 			resolvedAny = true
 		}
 	}

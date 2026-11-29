@@ -59,9 +59,12 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 		return nil, nil //nolint:nilnil // offset outside statement SQL
 	}
 
+	// As in Complete, note the pending tables before evaluating, so a fetch
+	// that completes meanwhile still triggers the retry.
+	pending := pendingCompletionTableRefs(snap, st.SQL)
 	h := evalStatementHoverWASM(entry, snap, st, tok, localOff)
 	needsResolved := len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt)
-	if (h == nil || needsResolved) && waitPendingCompletionTables(ctx, snap, st.SQL) {
+	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
 		e.InvalidateCatalog(catalog.TableRef{})
 		return e.retryHoverAfterFetch(uri, pos)
 	}
