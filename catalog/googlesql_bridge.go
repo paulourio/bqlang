@@ -470,11 +470,9 @@ type catalogState struct {
 	overlay *ScriptOverlay
 
 	nextID atomic.Int64
-	// stubTVFLookups counts table-valued functions with an approximate
-	// output schema, and opaqueFunctionLookups script functions with an
-	// unknown result type; see IsApproximationError.
-	stubTVFLookups        atomic.Int64
-	opaqueFunctionLookups atomic.Int64
+	// approx records the approximated table-valued functions and script
+	// functions handed out; see IsApproximationError.
+	approx approximations
 
 	mu               sync.Mutex
 	tablesByFullName map[string]*TableMeta
@@ -489,8 +487,11 @@ type catalogState struct {
 	keepProcs        []*googlesql.Procedure
 	keepModels       []*googlesql.SimpleModel
 	unresolved       map[string]TableRef
-	pending          map[string]TableRef
-	bqFuncs          map[string]struct{}
+	// tvfInputs holds the TABLE argument columns of the statement being
+	// analyzed; see Catalog.SetTVFInputs.
+	tvfInputs map[string][]ColumnMeta
+	pending   map[string]TableRef
+	bqFuncs   map[string]struct{}
 }
 
 // NewCatalogForAnalysis builds a GoogleSQL catalog layer combining optional
@@ -1438,7 +1439,7 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
 	}
 
-	relSchema, err := c.tvfRelation(stubTVFOutputColumns(upper))
+	relSchema, err := c.tvfRelation(c.builtinTVFColumns(upper))
 	if err != nil {
 		return nil, fmt.Errorf("TVF %q: %w", upper, err)
 	}
@@ -1454,7 +1455,7 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 	}
 
 	c.keepTVF(tvf)
-	c.stubTVFLookups.Add(1)
+	c.approx.addTVF(builtinTVFProfile(upper))
 
 	return tvf.TableValuedFunction, nil
 }
@@ -1531,64 +1532,6 @@ func stubTVFOutputColumns(upperName string) []ColumnMeta {
 			{Name: "distance", Type: "FLOAT64"},
 		}
 	}
-}
-
-// AnalysisMark records how many approximate catalog objects a Catalog has
-// handed out; see IsApproximationError.
-type AnalysisMark struct {
-	stubTVFs        int64
-	opaqueFunctions int64
-}
-
-// Mark returns the mark to pass to IsApproximationError after analyzing one
-// statement with this catalog.
-func (c *Catalog) Mark() AnalysisMark {
-	if c == nil || c.state == nil {
-		return AnalysisMark{}
-	}
-
-	return AnalysisMark{
-		stubTVFs:        c.state.stubTVFLookups.Load(),
-		opaqueFunctions: c.state.opaqueFunctionLookups.Load(),
-	}
-}
-
-// IsApproximationError reports whether err, returned by analyzing a statement
-// after Mark returned mark, may be a false error caused by an object the
-// catalog can only approximate. Callers drop such an error rather than report
-// it; the cost is that a genuine error of the same kind in that statement goes
-// unreported. Two cases qualify:
-//
-//   - An unrecognized column or field in a statement that used a stub
-//     table-valued function such as ML.PREDICT or ML.GENERATE_TEXT. Those
-//     functions return the columns of their input table and columns that
-//     depend on the model, so a valid reference to such a column fails
-//     against the stub schema.
-//   - Any error other than an unknown name in a statement that called a
-//     script function with ANY TYPE arguments and no RETURNS clause. BigQuery
-//     infers its result type at each call from the body, which GoogleSQL can
-//     only do for its own templated SQL functions, so the catalog declares a
-//     placeholder type. A wrong placeholder causes type errors; it cannot make
-//     a column, table, function or other object name unknown, so those errors
-//     stay reported.
-func (c *Catalog) IsApproximationError(mark AnalysisMark, err error) bool {
-	if err == nil || c == nil || c.state == nil {
-		return false
-	}
-
-	msg := err.Error()
-	unknownColumn := strings.Contains(msg, "Unrecognized name: ") ||
-		(strings.Contains(msg, "Name ") && strings.Contains(msg, " not found inside "))
-
-	if c.state.stubTVFLookups.Load() != mark.stubTVFs && unknownColumn {
-		return true
-	}
-
-	if c.state.opaqueFunctionLookups.Load() != mark.opaqueFunctions {
-		return !unknownColumn && !strings.Contains(strings.ToLower(msg), "not found: ")
-	}
-
-	return false
 }
 
 func (c *catalogState) findModel(path []string) (googlesql.ModelNode, error) {

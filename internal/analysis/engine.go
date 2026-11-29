@@ -1590,6 +1590,7 @@ func analyzeSQLStatementWASM(
 	beforePending := tableRefKeySet(cat.PendingRefs())
 	mark := cat.Mark()
 
+	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
@@ -1597,6 +1598,7 @@ func analyzeSQLStatementWASM(
 		cat.GoogleSQLCatalog(),
 		ss.tf,
 	)
+	cat.SetTVFInputs(nil)
 
 	stmtRefs := collectStatementTableRefKeys(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	stmtUnresolved := diffOrReferencedRefs(cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
@@ -1604,7 +1606,13 @@ func analyzeSQLStatementWASM(
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
 
-	if cat.IsApproximationError(mark, err) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
+	approxCtx := func() catalog.ApproximationContext {
+		line, col, _ := parseGoogleSQLError(err)
+
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames)
+	}
+
+	if cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
 		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,

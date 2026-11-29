@@ -45,6 +45,10 @@ type ScriptRoutine struct {
 	// Columns is the output schema of a table function; nil when it depends
 	// on the arguments.
 	Columns []ColumnMeta
+	// BodyColumns names, lower-case, the columns a table function's body
+	// selects when Columns is nil and the body text shows them; nil when it
+	// does not, as with SELECT *.
+	BodyColumns []string
 }
 
 // Fingerprint returns a string that changes whenever the routine's name,
@@ -71,6 +75,10 @@ func (r ScriptRoutine) Fingerprint() string {
 	b.WriteString(")")
 	if r.Returns != nil {
 		b.WriteString(r.Returns.SQLType())
+	}
+
+	if r.BodyColumns != nil {
+		b.WriteString("body(" + strings.Join(r.BodyColumns, ",") + ")")
 	}
 
 	for _, col := range r.Columns {
@@ -167,6 +175,12 @@ func tableFunctionRoutine(stmt *googlesql.ResolvedCreateTableFunctionStmt) (Scri
 		}
 
 		r.Columns = append(r.Columns, googlesqlTypeToColumnMeta(colName, t))
+	}
+
+	if len(r.Columns) == 0 {
+		if code, codeErr := stmt.Code(); codeErr == nil {
+			r.BodyColumns = bodySelectNames(code)
+		}
 	}
 
 	return r, true
@@ -341,7 +355,7 @@ func (c *catalogState) scriptFunction(path []string, r ScriptRoutine) (*googlesq
 		}
 
 		result, err = googlesql.NewFunctionArgumentType3(strType, -1)
-		c.opaqueFunctionLookups.Add(1)
+		c.approx.addOpaque(path)
 	}
 
 	if err != nil {
@@ -399,7 +413,7 @@ func (c *catalogState) scriptTVF(path []string, r ScriptRoutine) (*googlesql.Tab
 		}
 
 		c.keepTVF(tvf)
-		c.stubTVFLookups.Add(1)
+		c.approx.addTVF(scriptTVFProfile(r, true))
 
 		return tvf.TableValuedFunction, nil
 	}
@@ -407,7 +421,7 @@ func (c *catalogState) scriptTVF(path []string, r ScriptRoutine) (*googlesql.Tab
 	cols := r.Columns
 	if len(cols) == 0 {
 		cols = stubTVFOutputColumns("")
-		c.stubTVFLookups.Add(1)
+		c.approx.addTVF(scriptTVFProfile(r, false))
 	}
 
 	relSchema, err := c.tvfRelation(cols)

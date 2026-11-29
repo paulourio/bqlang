@@ -6,12 +6,12 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Correctness
 
-- [ ] **Suppressions that hide real errors.** Three analyzer suppressions also swallow genuine mistakes:
-  - a misspelled column goes unreported in a statement that uses a stub table function;
-  - an error other than an unknown name goes unreported in a statement that calls an `ANY TYPE` function without `RETURNS`;
-  - an `ANY TABLE` function without a declared output forwards its input schema, so later column errors are judged against the wrong columns.
+- [ ] **Remaining approximation gaps.** Analysis drops an error only when an approximated object can explain it (`catalog.Catalog.IsApproximationError`), and built-in stubs that pass their input through return the `TABLE` argument's columns. Three gaps remain:
+  - GoogleSQL stops at the first error, so a misspelled name placed after a name only the approximation can explain, such as a `predicted_*` column or an `ANY TABLE` function's computed column, stays hidden;
+  - an `ANY TABLE` function forwards its whole input schema, so a column the input has but the body does not select is accepted;
+  - a query argument to a stub table function, whose columns the AST does not show, still makes any unknown name in the statement an approximation.
 
-  Done when each case reports the real error and a control without the mistake stays clean (`e2e/semantic_false_errors_test.go`).
+  Done when stub and script table functions build typed output schemas from their input and body, so the analyzer needs no name exemptions.
 - [ ] **Analyzer gaps.** These constructs still produce false errors or no types:
   - named arguments to stub functions, such as `AI.GENERATE(x, connection_id => ...)`;
   - `ML.ENTITY_FEATURES_AT_TIME`;

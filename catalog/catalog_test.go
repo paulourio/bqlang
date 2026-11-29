@@ -1056,6 +1056,16 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 	})
 
 	t.Run("stub TVF pass-through columns are reported as stub schema errors", func(t *testing.T) {
+		// The context the analyzer derives from each query's AST: the
+		// columns of the TABLE argument, or unknown inputs for a subquery.
+		inputCols, ok := cat.TableColumnNames([]string{"myproj", "analytics", "model_input"})
+		require.True(t, ok)
+		ctxFor := func(q string) func() catalog.ApproximationContext {
+			return func() catalog.ApproximationContext {
+				return catalog.ApproximationContext{InputColumns: inputCols, InputsKnown: !strings.Contains(q, "(SELECT")}
+			}
+		}
+
 		passThrough := []string{
 			"SELECT prompt, ml_generate_text_llm_result FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, TABLE myproj.analytics.model_input)",
 			"SELECT g.prompt FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, (SELECT 'hi' AS prompt)) AS g",
@@ -1065,22 +1075,43 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			mark := cat.Mark()
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)
-			assert.True(t, cat.IsApproximationError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+			assert.True(t, cat.IsApproximationError(mark, analyzeErr, ctxFor(q)), "query: %s: %v", q, analyzeErr)
 		}
 
-		// Controls: the same kind of error without a stub TVF, and a different
-		// error kind with one, stay reportable.
+		// Controls: the same kind of error without a stub TVF, a different
+		// error kind with one, and names none of the stubs can produce, such
+		// as a misspelled input column, stay reportable.
 		for _, q := range []string{
 			"SELECT no_such_column FROM emp",
 			"SELECT 1 + TRUE FROM ML.FORECAST(MODEL myproj.analytics.arima_model)",
+			"SELECT promt FROM ML.GENERATE_TEXT(MODEL myproj.analytics.llm, TABLE myproj.analytics.model_input)",
+			"SELECT predicted_label, promt FROM ML.PREDICT(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)",
+			"SELECT forecast_valu FROM ML.FORECAST(MODEL myproj.analytics.arima_model)",
 		} {
 			mark := cat.Mark()
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)
-			assert.False(t, cat.IsApproximationError(mark, analyzeErr), "query: %s: %v", q, analyzeErr)
+
+			if strings.Contains(q, "predicted_label, promt") {
+				// predicted_label is the first unknown name, so the analyzer
+				// stops there; only the misspelling after it is real, which
+				// the error does not name. Narrowing keeps this one dropped.
+				assert.True(t, cat.IsApproximationError(mark, analyzeErr, ctxFor(q)), "query: %s: %v", q, analyzeErr)
+
+				continue
+			}
+
+			assert.False(t, cat.IsApproximationError(mark, analyzeErr, ctxFor(q)), "query: %s: %v", q, analyzeErr)
 		}
 
-		assert.False(t, cat.IsApproximationError(cat.Mark(), nil))
+		// An open-ended stub, whose outputs the catalog cannot list, still
+		// drops any unknown name.
+		mark := cat.Mark()
+		_, evalErr := analyzeSQL("SELECT anything FROM ML.EVALUATE(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)")
+		require.Error(t, evalErr)
+		assert.True(t, cat.IsApproximationError(mark, evalErr, ctxFor("")))
+
+		assert.False(t, cat.IsApproximationError(cat.Mark(), nil, ctxFor("")))
 	})
 
 	t.Run("script-defined functions, table functions, and procedures", func(t *testing.T) {
@@ -1097,6 +1128,14 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			require.NoError(t, stmtErr)
 
 			return googlesql.AnalyzeStatementFromParserAST(stmt, analyzerOpts, sql, routineCat.GoogleSQLCatalog(), routineCat.TypeFactory())
+		}
+
+		// besideOpaque stands in for the analyzer's clause check, which
+		// sqlir.ApproximationContext tests against the AST.
+		besideOpaque := func(beside bool) func() catalog.ApproximationContext {
+			return func() catalog.ApproximationContext {
+				return catalog.ApproximationContext{InputsKnown: true, ErrorBesideOpaqueCall: beside}
+			}
 		}
 
 		// Calls fail until the defining statement registers the routine.
@@ -1150,7 +1189,7 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			_, qErr := analyzeWith(q)
 			require.Error(t, qErr, "query: %s", q)
 			assert.Contains(t, qErr.Error(), want, "query: %s", q)
-			assert.False(t, routineCat.IsApproximationError(mark, qErr), "query: %s", q)
+			assert.False(t, routineCat.IsApproximationError(mark, qErr, besideOpaque(false)), "query: %s", q)
 		}
 
 		// echo has ANY TYPE arguments and no RETURNS clause, so its result
@@ -1164,7 +1203,7 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			mark := routineCat.Mark()
 			_, qErr := analyzeWith(q)
 			require.Error(t, qErr, "query: %s", q)
-			assert.True(t, routineCat.IsApproximationError(mark, qErr), "query: %s: %v", q, qErr)
+			assert.True(t, routineCat.IsApproximationError(mark, qErr, besideOpaque(true)), "query: %s: %v", q, qErr)
 		}
 
 		// A placeholder result type cannot make a name unknown, so unknown
@@ -1179,7 +1218,7 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			_, qErr := analyzeWith(q)
 			require.Error(t, qErr, "query: %s", q)
 			assert.Contains(t, qErr.Error(), want, "query: %s", q)
-			assert.False(t, routineCat.IsApproximationError(mark, qErr), "query: %s: %v", q, qErr)
+			assert.False(t, routineCat.IsApproximationError(mark, qErr, besideOpaque(true)), "query: %s: %v", q, qErr)
 		}
 
 		// A redefinition replaces the earlier routine and changes its fingerprint.

@@ -126,6 +126,44 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "SELECT 1 + TRUE FROM ML.FORECAST(MODEL analytics.arima);\n",
 			wantSemantic: []string{"operator +"},
 		},
+		// Stub table functions pass their TABLE input's columns through, so
+		// a valid input column resolves and a misspelled one is reported.
+		{
+			name: "ml_predict_input_and_model_columns",
+			sql:  "SELECT user_id, country, predicted_label FROM ML.PREDICT(MODEL analytics.churn, TABLE users);\n",
+		},
+		{
+			name:         "control_misspelled_ml_predict_input_column",
+			sql:          "SELECT user_id, contry, predicted_label FROM ML.PREDICT(MODEL analytics.churn, TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: contry"},
+		},
+		{
+			name:         "control_misspelled_ml_generate_text_input_column",
+			sql:          "SELECT country, ml_generate_text_llm_result, sigup_at\n  FROM ML.GENERATE_TEXT(MODEL analytics.llm, TABLE users, STRUCT(TRUE AS flatten_json_output));\n",
+			wantSemantic: []string{"Unrecognized name: sigup_at"},
+		},
+		{
+			name:         "control_misspelled_ml_forecast_column",
+			sql:          "SELECT forecast_valu FROM ML.FORECAST(MODEL analytics.arima, STRUCT(7 AS horizon));\n",
+			wantSemantic: []string{"Unrecognized name: forecast_valu"},
+		},
+		// A type error in a clause without the ANY TYPE call is reported.
+		{
+			name:         "control_type_error_beside_any_type_call",
+			sql:          "CREATE TEMP FUNCTION echo(x ANY TYPE) AS (x);\nSELECT 1 + TRUE AS bad, echo(user_id) + 1 AS ok FROM users;\n",
+			wantSemantic: []string{"operator +"},
+		},
+		// An ANY TABLE function forwards its input, and its body names the
+		// columns it adds, so only names neither can produce are reported.
+		{
+			name: "any_table_function_body_columns",
+			sql:  "CREATE TEMP TABLE FUNCTION by_country(t ANY TABLE) AS (SELECT country, COUNT(*) AS n FROM t GROUP BY country);\nSELECT n FROM by_country(TABLE users);\n",
+		},
+		{
+			name:         "control_misspelled_any_table_function_column",
+			sql:          "CREATE TEMP TABLE FUNCTION by_country(t ANY TABLE) AS (SELECT country, COUNT(*) AS n FROM t GROUP BY country);\nSELECT nn FROM by_country(TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: nn"},
+		},
 	}
 }
 
