@@ -271,9 +271,11 @@ type DocumentSnapshot struct {
 	TokensEncoded     []uint32
 	Diagnostics       []Diagnostic
 
-	// cost memoizes documentCost; nil in snapshots built outside the
-	// engine, which then compute it on every call.
-	cost *costMemo
+	// cost memoizes documentCost, and bounds statementBounds; nil in
+	// snapshots built outside the engine, which then compute them on every
+	// call. A copy with the same text and tokens may share bounds.
+	cost   *costMemo
+	bounds *boundsMemo
 }
 
 // NewEngine creates an incremental analysis Engine using defaultStore and defaultOpts.
@@ -831,6 +833,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 
 	snap := &DocumentSnapshot{
 		cost:               &costMemo{},
+		bounds:             &boundsMemo{},
 		URI:                entry.uri,
 		Version:            entry.version,
 		Text:               entry.text,

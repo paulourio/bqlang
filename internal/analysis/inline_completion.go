@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -74,10 +75,11 @@ type inlineStatement struct {
 
 func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
 	start, end := 0, len(snap.Text)
-	for _, b := range statementBounds(snap) {
-		if b[0] <= off {
-			start, end = b[0], b[1]
-		}
+	// The last statement that starts at or before off; bounds are sorted.
+	bounds := statementBounds(snap)
+	i, _ := slices.BinarySearchFunc(bounds, off+1, func(b [2]int, t int) int { return cmp.Compare(b[0], t) })
+	if i > 0 {
+		start, end = bounds[i-1][0], bounds[i-1][1]
 	}
 
 	if end < off && strings.TrimSpace(snap.Text[end:off]) != "" {

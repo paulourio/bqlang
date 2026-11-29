@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/goccy/go-googlesql"
 
@@ -69,13 +70,33 @@ func extractStatements(snap *DocumentSnapshot) []StatementInfo {
 	return out
 }
 
+// boundsMemo holds a snapshot's statement bounds once computed. Inline
+// completion asks for them on every request, and splitting a long document
+// costs more than the rest of the request.
+type boundsMemo struct {
+	once   sync.Once
+	bounds [][2]int
+}
+
 // statementBounds returns the byte bounds of the document's top-level
-// statements, in the order and with the indexes bqpls/statements uses.
+// statements, in the order and with the indexes bqpls/statements uses. The
+// result is shared by every caller with the same snapshot, which must not
+// modify it.
 func statementBounds(snap *DocumentSnapshot) [][2]int {
 	if snap == nil || snap.Text == "" {
 		return nil
 	}
 
+	if m := snap.bounds; m != nil {
+		m.once.Do(func() { m.bounds = computeStatementBounds(snap) })
+
+		return m.bounds
+	}
+
+	return computeStatementBounds(snap)
+}
+
+func computeStatementBounds(snap *DocumentSnapshot) [][2]int {
 	spans := syntax.SplitStatements(snap.Text, snap.Tokens)
 	out := make([][2]int, 0, len(spans))
 
