@@ -8,6 +8,10 @@ All notable changes to `bqlang` are documented in this file.
 
 - Stopped reporting `BQC008` when a column or field, or a cast of one to `FLOAT64`, is compared with zero (`0`, `0.0`, `-0.0`, `0e0`). Zero is exact in IEEE 754 and a stored zero compares equal to it, so division guards such as `IF(d = 0.0, NULL, n / d)` and sentinel checks were false positives. A computed value compared with zero, such as `a - b = 0.0`, is still reported: BigQuery returns `-5.55e-17` for `0.3 - (0.1 + 0.2)`.
 
+### Fixed
+
+- Removed `BQP020`'s claim that a transaction can block `TRUNCATE TABLE`: BigQuery runs `TRUNCATE TABLE` inside a multi-statement transaction. Corrected the `BQC005` and `BQP017` rule pages to match BigQuery's errors.
+
 ## [1.4.0] - 2026-11-28
 
 ### Added

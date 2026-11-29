@@ -1,5 +1,5 @@
 rationale = """
-BigQuery multi-statement transactions accept DML only. A `CREATE TABLE`, `DROP`, `ALTER` or `EXPORT DATA` inside `BEGIN TRANSACTION` fails at run time, often after earlier statements have done work. Temporary tables and functions are allowed. Move persistent DDL before or after the transaction.
+BigQuery rejects DDL inside `BEGIN TRANSACTION` unless it creates or drops a temporary table or function. A `CREATE TABLE`, `ALTER TABLE` or `DROP TABLE` there fails with "DDL statements are not supported in a transaction". The rule also reports `EXPORT DATA` inside a transaction. Move persistent DDL before or after the transaction.
 """
 
 [[examples]]

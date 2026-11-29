@@ -719,7 +719,7 @@ func checkBQP020Node(ctx *ASTContext, nodeIdx uint32) {
 	ctx.Report(Finding{
 		Code:    "BQP020",
 		Span:    nodeSpan(a, nodeIdx),
-		Message: "DELETE ... WHERE TRUE runs a full-table DML job; TRUNCATE TABLE removes every row as a free metadata operation (check its transaction, row-level security, and permission constraints first)",
+		Message: "DELETE ... WHERE TRUE runs a full-table DML job; TRUNCATE TABLE removes every row as a free metadata operation (check its row-level security and permission constraints first)",
 		Fixes:   fixes,
 	})
 }
