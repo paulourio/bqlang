@@ -12,12 +12,11 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   - a query argument to a stub table function, whose columns the AST does not show, still makes any unknown name in the statement an approximation.
 
   Done when stub and script table functions build typed output schemas from their input and body, so the analyzer needs no name exemptions.
-- [ ] **Analyzer gaps.** These constructs still produce false errors or no types:
-  - named arguments to stub functions, such as `AI.GENERATE(x, connection_id => ...)`;
-  - `ML.ENTITY_FEATURES_AT_TIME`;
-  - `ML.EVALUATE(MODEL m)` with no input, where a model-only signature beside the relation signatures crashes the GoogleSQL WASM build;
-  - procedures the script does not define, such as `BQ.*`;
-  - routines whose `CREATE` fails to analyze.
+- [ ] **Analyzer gaps.** Four approximations remain from the analyzer-gap fixes:
+  - a stub call with named arguments, such as `AI.GENERATE(x, connection_id => ...)`, is accepted because the stub cannot declare argument names, and GoogleSQL stops at that error, so an error in the enclosing expression stays hidden;
+  - `BQ.ABORT_SESSION` and `BQ.REFRESH_EXTERNAL_METADATA_CACHE` accept any number of arguments, because go-googlesql cannot declare optional procedure arguments;
+  - persistent procedures that the script does not create are reported as not found, because the catalog fetches tables and models but not routines;
+  - a function whose `CREATE` fails and has no `RETURNS` type is opaque to its callers.
 
   Done when each one analyzes without a false error, with a test per construct.
 

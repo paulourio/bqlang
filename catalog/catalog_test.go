@@ -990,6 +990,15 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			"SELECT KEYS.NEW_KEYSET('AEAD_AES_GCM_256'), AEAD.ENCRYPT(KEYS.NEW_KEYSET('AEAD_AES_GCM_256'), 'secret', '')",
 			"SELECT * FROM ML.PREDICT(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)",
 			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input)",
+			// Every ML.EVALUATE argument shape, beside its (MODEL)-only
+			// signature: an earlier stub faulted the WASM build with it.
+			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model)",
+			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model, STRUCT(0.5 AS threshold))",
+			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model, (SELECT prompt FROM myproj.analytics.model_input))",
+			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model, TABLE myproj.analytics.model_input, STRUCT(0.5 AS threshold))",
+			"SELECT * FROM ML.EVALUATE(MODEL myproj.analytics.my_model, (SELECT prompt FROM myproj.analytics.model_input), STRUCT(0.5 AS threshold, TRUE AS perform_aggregation))",
+			"SELECT * FROM ML.ENTITY_FEATURES_AT_TIME(TABLE myproj.analytics.model_input, TABLE myproj.analytics.model_input)",
+			"SELECT * FROM ML.ENTITY_FEATURES_AT_TIME((SELECT prompt FROM myproj.analytics.model_input), TABLE myproj.analytics.model_input, 1)",
 			"SELECT * FROM AI.GENERATE_TABLE(MODEL myproj.analytics.gen_model, TABLE myproj.analytics.model_input)",
 			"SELECT * FROM AI.GENERATE_TEXT(MODEL myproj.analytics.gen_model, TABLE myproj.analytics.model_input)",
 			"SELECT * FROM AI.GENERATE_TEXT(MODEL myproj.analytics.gen_model, TABLE myproj.analytics.model_input, STRUCT(0.2 AS temperature))",

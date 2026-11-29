@@ -1214,6 +1214,7 @@ func (c *catalogState) findFunction(path []string) (*googlesql.Function, error) 
 	c.mu.Lock()
 	c.keepFuncs = append(c.keepFuncs, fn)
 	c.mu.Unlock()
+	c.approx.addStub(upper)
 
 	return fn, nil
 }
@@ -1456,6 +1457,7 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 
 	c.keepTVF(tvf)
 	c.approx.addTVF(builtinTVFProfile(upper))
+	c.approx.addStub(upper)
 
 	return tvf.TableValuedFunction, nil
 }
@@ -1493,6 +1495,10 @@ func (c *catalogState) tvfRelation(cols []ColumnMeta) (*googlesql.TVFRelation, e
 func (c *catalogState) findProcedure(path []string) (*googlesql.Procedure, error) {
 	if r, ok := c.overlay.lookupRoutine(RoutineProcedure, path, c.store.DefaultProject(), c.store.DefaultDataset()); ok {
 		return c.scriptProcedure(path, r)
+	}
+
+	if sp, ok := systemProcedures[strings.ToUpper(strings.Join(path, "."))]; ok {
+		return c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: make([]RoutineArg, sp.required)})
 	}
 
 	return nil, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
@@ -1635,7 +1641,35 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 				googlesql.SignatureArgumentKindArgTypeRelation,
 			},
 		)
-	case "ML.PREDICT", "ML.EVALUATE", "ML.GENERATE_TEXT", "AI.GENERATE_TABLE", "AI.GENERATE_TEXT":
+	case "ML.ENTITY_FEATURES_AT_TIME":
+		// ML.ENTITY_FEATURES_AT_TIME({TABLE t | (query)}, {TABLE t | (query)}
+		// [, num_rows => INT64] [, ignore_feature_nulls => BOOL]).
+		for extra := 0; extra <= maxStubArity-2; extra++ {
+			pat := []googlesql.SignatureArgumentKind{
+				googlesql.SignatureArgumentKindArgTypeRelation,
+				googlesql.SignatureArgumentKindArgTypeRelation,
+			}
+			for range extra {
+				pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
+			}
+
+			patterns = append(patterns, pat)
+		}
+	case "ML.EVALUATE":
+		// ML.EVALUATE also takes the model alone, evaluating it on its
+		// reserved evaluation data. Unlike the others below it has a
+		// (MODEL)-only signature; the "BigQuery functions, aggregates in
+		// GROUP BY, and TVFs" catalog test runs every argument shape
+		// against it.
+		patterns = append(patterns,
+			[]googlesql.SignatureArgumentKind{googlesql.SignatureArgumentKindArgTypeModel},
+			[]googlesql.SignatureArgumentKind{
+				googlesql.SignatureArgumentKindArgTypeModel,
+				googlesql.SignatureArgumentKindArgStructAny,
+			},
+		)
+		patterns = appendModelRelationPatterns(patterns)
+	case "ML.PREDICT", "ML.GENERATE_TEXT", "AI.GENERATE_TABLE", "AI.GENERATE_TEXT":
 		// (MODEL, STRUCT options) and (MODEL, TABLE or query, ...). The options
 		// argument is ARG_STRUCT_ANY rather than arbitrary: a query in second
 		// position would otherwise also match it as a scalar subquery, and
@@ -1648,18 +1682,7 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 				googlesql.SignatureArgumentKindArgStructAny,
 			},
 		)
-		for extra := 0; extra <= maxStubArity-2; extra++ {
-			pat := make([]googlesql.SignatureArgumentKind, 0, 2+extra)
-			pat = append(pat,
-				googlesql.SignatureArgumentKindArgTypeModel,
-				googlesql.SignatureArgumentKindArgTypeRelation,
-			)
-			for range extra {
-				pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
-			}
-
-			patterns = append(patterns, pat)
-		}
+		patterns = appendModelRelationPatterns(patterns)
 	default:
 		for extra := range maxStubArity {
 			pat := make([]googlesql.SignatureArgumentKind, 0, 1+extra)
@@ -1688,6 +1711,25 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 	}
 
 	return sigs, nil
+}
+
+// appendModelRelationPatterns adds (MODEL, TABLE or query, ...) patterns
+// with up to maxStubArity arguments.
+func appendModelRelationPatterns(patterns [][]googlesql.SignatureArgumentKind) [][]googlesql.SignatureArgumentKind {
+	for extra := 0; extra <= maxStubArity-2; extra++ {
+		pat := make([]googlesql.SignatureArgumentKind, 0, 2+extra)
+		pat = append(pat,
+			googlesql.SignatureArgumentKindArgTypeModel,
+			googlesql.SignatureArgumentKindArgTypeRelation,
+		)
+		for range extra {
+			pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
+		}
+
+		patterns = append(patterns, pat)
+	}
+
+	return patterns
 }
 
 func buildTVFArgs(kinds []googlesql.SignatureArgumentKind) ([]*googlesql.FunctionArgumentType, error) {
@@ -1725,6 +1767,8 @@ func isBigQueryTVF(upperName string) bool {
 	switch upperName {
 	case "ML.PREDICT",
 		"ML.EVALUATE",
+		"ML.ENTITY_FEATURES_AT_TIME",
+		"ML.FEATURES_AT_TIME",
 		"ML.FORECAST",
 		"ML.GENERATE_TEXT",
 		"AI.GENERATE_TABLE",

@@ -468,3 +468,15 @@ func (c *catalogState) scriptProcedure(path []string, r ScriptRoutine) (*googles
 
 	return proc, nil
 }
+
+// DeclaredColumn analyzes the declared SQL type typeSQL into a column named
+// name, for a routine signature read from the parse tree. ok is false when
+// the type does not analyze.
+func DeclaredColumn(name, typeSQL string, opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) (ColumnMeta, bool) {
+	t, err := AnalyzeType(typeSQL, opts, tf)
+	if err != nil || t == nil {
+		return ColumnMeta{}, false
+	}
+
+	return googlesqlTypeToColumnMeta(name, t), true
+}

@@ -37,7 +37,46 @@ func ApproximationContext(
 		out.ErrorBesideOpaqueCall = errorBesideOpaqueCall(a, stmtSQL, errLine, errCol, opaque)
 	}
 
+	if errLine > 0 && a.HasKind(googlesql.ASTNodeKindAstNamedArgument) {
+		off := syntax.NewLineIndex(stmtSQL).ByteOffsetFromGoogleSQL(errLine, errCol)
+		out.ErrorAtNamedArgumentCall = callPassesNamedArguments(a, enclosingCall(a, deepestNodeAt(a, off)))
+	}
+
 	return out
+}
+
+// enclosingCall returns the innermost function or table-valued function
+// call that contains id.
+func enclosingCall(a *FlatAST, id uint32) uint32 {
+	for cur := id; cur != InvalidNode; cur = a.Nodes[cur].Parent {
+		if k := a.Kind(cur); k == googlesql.ASTNodeKindAstFunctionCall || k == googlesql.ASTNodeKindAstTvf {
+			return cur
+		}
+	}
+
+	return InvalidNode
+}
+
+// callPassesNamedArguments reports that the call passes an argument by name,
+// directly or, for a table-valued function, inside a TVF argument.
+func callPassesNamedArguments(a *FlatAST, call uint32) bool {
+	if call == InvalidNode {
+		return false
+	}
+
+	for arg := a.Nodes[call].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
+		switch a.Kind(arg) {
+		case googlesql.ASTNodeKindAstNamedArgument:
+			return true
+		case googlesql.ASTNodeKindAstTvfArgument:
+			if c := a.Nodes[arg].FirstChild; c != InvalidNode && a.Kind(c) == googlesql.ASTNodeKindAstNamedArgument {
+				return true
+			}
+		default:
+		}
+	}
+
+	return false
 }
 
 // tvfInputColumns adds the columns of the table arguments of the TVF call id.

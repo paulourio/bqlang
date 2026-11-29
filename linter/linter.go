@@ -971,6 +971,16 @@ func analyzeSQLNodeLocked(
 	)
 	ss.cat.SetTVFInputs(nil)
 
+	if err != nil && ss.overlay != nil {
+		// A routine whose CREATE fails still declares its signature; later
+		// calls are checked against it instead of failing as not found.
+		if r, ok := sqlir.RoutineFromDeclaration(flatAST, func(name, typeSQL string) (catalog.ColumnMeta, bool) {
+			return catalog.DeclaredColumn(name, typeSQL, ss.analyzerOpts, ss.tf)
+		}); ok {
+			ss.overlay.AddRoutine(r)
+		}
+	}
+
 	stmtRefs := collectStatementTableRefKeysLocked(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	stmtUnresolved := diffRefs(ss.cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
 	stmtPending := diffRefs(ss.cat.PendingRefs(), beforePending, stmtRefs)

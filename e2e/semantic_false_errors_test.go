@@ -164,6 +164,61 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "CREATE TEMP TABLE FUNCTION by_country(t ANY TABLE) AS (SELECT country, COUNT(*) AS n FROM t GROUP BY country);\nSELECT nn FROM by_country(TABLE users);\n",
 			wantSemantic: []string{"Unrecognized name: nn"},
 		},
+		// Stub signatures cannot declare argument names, so a call that
+		// names its arguments is accepted; its arguments are still checked.
+		{
+			name: "named_arguments_to_stub_function",
+			sql:  "SELECT AI.GENERATE(country, connection_id => 'us.conn', endpoint => 'gemini-2.0-flash').result AS r FROM users;\n",
+		},
+		{
+			name:         "control_misspelled_argument_of_named_argument_call",
+			sql:          "SELECT AI.GENERATE(contry, connection_id => 'us.conn').result AS r FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: contry"},
+		},
+		{
+			name: "ml_entity_features_at_time",
+			sql:  "SELECT user_id FROM ML.ENTITY_FEATURES_AT_TIME(TABLE users, TABLE users, num_rows => 1, ignore_feature_nulls => TRUE);\n",
+		},
+		{
+			name: "ml_evaluate_model_only",
+			sql:  "SELECT * FROM ML.EVALUATE(MODEL analytics.churn);\n",
+		},
+		{
+			name: "bq_system_procedures",
+			sql:  "CALL BQ.REFRESH_MATERIALIZED_VIEW('my-proj.analytics.mv');\nCALL BQ.ABORT_SESSION();\nCALL BQ.ABORT_SESSION('session-id');\nCALL BQ.JOBS.CANCEL('my-proj.US.job_1');\n",
+		},
+		{
+			name:         "control_bq_system_procedure_missing_argument",
+			sql:          "CALL BQ.JOBS.CANCEL();\n",
+			wantSemantic: []string{"No matching signature for procedure BQ.JOBS.CANCEL"},
+		},
+		{
+			name:         "control_unknown_bq_procedure",
+			sql:          "CALL BQ.NO_SUCH_PROCEDURE();\n",
+			wantSemantic: []string{"procedure not found: BQ.NO_SUCH_PROCEDURE"},
+		},
+		// A routine whose CREATE fails is reported once; later calls are
+		// checked against its declared signature.
+		{
+			name:         "call_of_routine_whose_create_fails",
+			sql:          "CREATE TEMP FUNCTION f(x INT64) RETURNS INT64 AS (x + missing_col);\nSELECT f(user_id) + 1 AS v FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: missing_col"},
+		},
+		{
+			name:         "control_bad_call_of_routine_whose_create_fails",
+			sql:          "CREATE TEMP FUNCTION f(x INT64) RETURNS INT64 AS (x + missing_col);\nSELECT f('s') AS v FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: missing_col", "No matching signature for function Script:f"},
+		},
+		{
+			name:         "call_of_table_function_whose_create_fails",
+			sql:          "CREATE TEMP TABLE FUNCTION tf(n INT64) RETURNS TABLE<a INT64> AS (SELECT nope AS a);\nSELECT a FROM tf(1);\n",
+			wantSemantic: []string{"Unrecognized name: nope"},
+		},
+		{
+			name:         "control_bad_column_of_table_function_whose_create_fails",
+			sql:          "CREATE TEMP TABLE FUNCTION tf(n INT64) RETURNS TABLE<a INT64> AS (SELECT nope AS a);\nSELECT zz FROM tf(1);\n",
+			wantSemantic: []string{"Unrecognized name: nope", "Unrecognized name: zz"},
+		},
 	}
 }
 

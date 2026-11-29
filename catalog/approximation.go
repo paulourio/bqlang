@@ -73,6 +73,16 @@ type approximations struct {
 	mu     sync.Mutex
 	tvfs   []tvfProfile
 	opaque [][]string
+	// stubs names, upper-case, the stub functions and table-valued
+	// functions handed out, whose signatures accept any argument types but
+	// cannot declare argument names.
+	stubs []string
+}
+
+func (a *approximations) addStub(upperName string) {
+	a.mu.Lock()
+	a.stubs = append(a.stubs, upperName)
+	a.mu.Unlock()
 }
 
 func (a *approximations) addTVF(p tvfProfile) {
@@ -92,6 +102,7 @@ func (a *approximations) addOpaque(path []string) {
 type AnalysisMark struct {
 	tvfs   int
 	opaque int
+	stubs  int
 }
 
 // Mark returns the mark to pass to IsApproximationError after analyzing one
@@ -105,7 +116,7 @@ func (c *Catalog) Mark() AnalysisMark {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	return AnalysisMark{tvfs: len(a.tvfs), opaque: len(a.opaque)}
+	return AnalysisMark{tvfs: len(a.tvfs), opaque: len(a.opaque), stubs: len(a.stubs)}
 }
 
 // OpaqueFunctionsSince returns the name paths of the opaque script functions
@@ -124,6 +135,18 @@ func (c *Catalog) OpaqueFunctionsSince(mark AnalysisMark) [][]string {
 	}
 
 	return append([][]string(nil), a.opaque[mark.opaque:]...)
+}
+
+func (c *Catalog) stubsSince(mark AnalysisMark) []string {
+	a := &c.state.approx
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if mark.stubs >= len(a.stubs) {
+		return nil
+	}
+
+	return append([]string(nil), a.stubs[mark.stubs:]...)
 }
 
 func (c *Catalog) tvfsSince(mark AnalysisMark) []tvfProfile {
@@ -150,6 +173,9 @@ type ApproximationContext struct {
 	// ErrorBesideOpaqueCall reports that the error lies in a clause, such as
 	// a SELECT item or a WHERE clause, that calls an opaque script function.
 	ErrorBesideOpaqueCall bool
+	// ErrorAtNamedArgumentCall reports that the error lies in a function or
+	// table-valued function call that passes named arguments.
+	ErrorAtNamedArgumentCall bool
 }
 
 // IsApproximationError reports whether err, returned by analyzing a statement
@@ -174,6 +200,16 @@ func (c *Catalog) IsApproximationError(mark AnalysisMark, err error, ctx func() 
 
 	msg := err.Error()
 	name, unknownColumn := unknownNameInError(msg)
+
+	if systemProcedureOptionalArgError(msg) {
+		return true
+	}
+
+	if fn, ok := noMatchingSignatureFunction(msg); ok && slices.Contains(c.stubsSince(mark), fn) && ctx().ErrorAtNamedArgumentCall {
+		// Stub signatures cannot declare argument names, so a call that
+		// names its arguments never matches them.
+		return true
+	}
 
 	if tvfs := c.tvfsSince(mark); len(tvfs) > 0 && unknownColumn {
 		return tvfsExplainName(tvfs, name, ctx)
@@ -495,4 +531,71 @@ func (c *catalogState) builtinTVFColumns(upperName string) []ColumnMeta {
 	}
 
 	return out
+}
+
+// systemProcedure describes a BigQuery system procedure by its arguments:
+// the catalog declares the required ones, as ANY, and optional ones cannot
+// be declared through go-googlesql.
+type systemProcedure struct {
+	required int
+	optional bool
+}
+
+// systemProcedures lists BigQuery's system procedures, by upper-case name
+// (https://cloud.google.com/bigquery/docs/reference/system-procedures).
+var systemProcedures = map[string]systemProcedure{
+	"BQ.ABORT_SESSION":                   {required: 0, optional: true},
+	"BQ.JOBS.CANCEL":                     {required: 1},
+	"BQ.CANCEL_INDEX_ALTERATION":         {required: 2},
+	"BQ.REFRESH_EXTERNAL_METADATA_CACHE": {required: 1, optional: true},
+	"BQ.REFRESH_MATERIALIZED_VIEW":       {required: 1},
+	"BQ.SHOW_GRAPH_EXPAND_SCHEMA":        {required: 2},
+}
+
+// systemProcedureOptionalArgError reports a signature mismatch on a system
+// procedure with an optional argument, which the declared signature omits.
+func systemProcedureOptionalArgError(msg string) bool {
+	_, rest, ok := strings.Cut(msg, "No matching signature for procedure ")
+	if !ok {
+		return false
+	}
+
+	sp, known := systemProcedures[strings.ToUpper(leadingPath(rest))]
+
+	return known && sp.optional
+}
+
+// noMatchingSignatureFunction extracts the upper-case function name from a
+// GoogleSQL signature mismatch on a function or table-valued function, as in
+// "No matching signature for function BigQuery:AI.GENERATE" or "No matching
+// signature for table valued function : ML.EVALUATE".
+func noMatchingSignatureFunction(msg string) (string, bool) {
+	for _, lead := range []string{"No matching signature for function ", "No matching signature for table valued function "} {
+		if _, rest, ok := strings.Cut(msg, lead); ok {
+			rest = strings.TrimLeft(rest, ": ")
+			// A function name may carry its group, as in BigQuery:AI.GENERATE.
+			if group := leadingPath(rest); group != "" && strings.HasPrefix(rest[len(group):], ":") {
+				rest = rest[len(group)+1:]
+			}
+
+			if name := leadingPath(rest); name != "" {
+				return strings.ToUpper(name), true
+			}
+		}
+	}
+
+	return "", false
+}
+
+// leadingPath returns the dotted name at the start of s, without a trailing
+// sentence period.
+func leadingPath(s string) string {
+	end := strings.IndexFunc(s, func(r rune) bool {
+		return r != '_' && r != '.' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+	})
+	if end >= 0 {
+		s = s[:end]
+	}
+
+	return strings.TrimRight(s, ".")
 }

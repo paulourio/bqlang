@@ -1600,6 +1600,10 @@ func analyzeSQLStatementWASM(
 	)
 	cat.SetTVFInputs(nil)
 
+	if err != nil {
+		registerRoutineFromDeclaration(flatAST, ss, res)
+	}
+
 	stmtRefs := collectStatementTableRefKeys(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	stmtUnresolved := diffOrReferencedRefs(cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
 	stmtPending := diffOrReferencedRefs(cat.PendingRefs(), beforePending, stmtRefs)
@@ -1671,6 +1675,24 @@ func analyzeSQLStatementWASM(
 // that rs defines visible to the statements after it.
 func registerRoutineFromResolved(rs googlesql.ResolvedStatementNode, ss *scriptState, res *cachedResolved) {
 	r, ok := catalog.RoutineFromResolved(rs)
+	if !ok {
+		return
+	}
+
+	ss.overlay.AddRoutine(r)
+	ss.allRoutines = append(ss.allRoutines, r)
+	res.routines = append(res.routines, r)
+	ss.updateOverlayDigest()
+}
+
+// registerRoutineFromDeclaration makes a routine whose CREATE statement
+// failed to analyze visible to later statements, with the signature the
+// statement declares, so its calls are checked against that signature
+// instead of failing with "function not found".
+func registerRoutineFromDeclaration(flatAST *sqlir.FlatAST, ss *scriptState, res *cachedResolved) {
+	r, ok := sqlir.RoutineFromDeclaration(flatAST, func(name, typeSQL string) (catalog.ColumnMeta, bool) {
+		return catalog.DeclaredColumn(name, typeSQL, ss.analyzerOpts, ss.tf)
+	})
 	if !ok {
 		return
 	}

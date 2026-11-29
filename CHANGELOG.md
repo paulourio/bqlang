@@ -7,6 +7,8 @@ All notable changes to `bqlang` are documented in this file.
 ### Fixed
 
 - Reported real errors that analysis dropped as artefacts of approximated catalog objects. An unknown name in a statement that uses a stub table function such as `ML.PREDICT` or `ML.GENERATE_TEXT`, or an `ANY TABLE` script table function, is dropped only when that function could produce it; built-in stubs that pass their input through now return the `TABLE` argument's columns, so a misspelled input column is reported. A type error in a statement that calls an `ANY TYPE` function without `RETURNS` is dropped only when it lies in the same clause as the call.
+- Removed false semantic errors on named arguments to stub functions and table-valued functions, such as `AI.GENERATE(x, connection_id => 'us.conn')`; on `ML.ENTITY_FEATURES_AT_TIME` and `ML.FEATURES_AT_TIME`; on `ML.EVALUATE(MODEL m)` without input data; and on calls of BigQuery's `BQ.*` system procedures.
+- Stopped reporting a routine whose `CREATE` statement fails to analyze as missing at every call. Later statements check their calls against the signature the statement declares.
 
 ## [1.5.0] - 2026-11-29
 
