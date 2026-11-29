@@ -1,0 +1,26 @@
+rationale = """
+Filtering a window function in GoogleSQL used to need a derived table and an outer `WHERE rn = 1`. `QUALIFY` filters on window results directly, so the query loses a level of nesting and the helper column. The editor offers the rewrite; it is not batch-applied, because it changes the query's structure.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id, country
+  FROM (
+         SELECT user_id,
+                country,
+                ROW_NUMBER() OVER (
+                  PARTITION BY country
+                      ORDER BY signup_at DESC
+                ) AS rn
+           FROM users
+       )
+ WHERE rn = 1
+"""
+good = """
+ SELECT user_id, country
+   FROM users
+QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY country
+              ORDER BY signup_at DESC
+        ) = 1
+"""

@@ -1,0 +1,27 @@
+rationale = """
+An external table reads its files from Cloud Storage, Drive or Sheets on every query. `SELECT *` over it reads and parses every column of every file, and a source that gains a column changes the result. Project the columns you need. The rule needs the catalog to know which tables are external.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT *
+  FROM raw_events
+"""
+good = """
+SELECT event_id, payload
+  FROM raw_events
+"""
+
+[[examples.tables]]
+name = "proj.ds.raw_events"
+json = '''
+{
+  "type": "EXTERNAL",
+  "schema": {"fields": [
+    {"name": "event_id", "type": "STRING"},
+    {"name": "payload", "type": "STRING"},
+    {"name": "received_at", "type": "TIMESTAMP"}
+  ]}
+}
+'''

@@ -1,0 +1,14 @@
+rationale = """
+A wildcard table such as `` `events_*` `` reads every shard that matches the prefix. Without a `_TABLE_SUFFIX` filter, a query over years of daily shards scans all of them. Filter on `_TABLE_SUFFIX` to the dates you need.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`
+"""
+good = """
+SELECT user_id
+  FROM `my-proj.analytics.events_*`
+ WHERE _TABLE_SUFFIX BETWEEN '20260301' AND '20260307'
+"""

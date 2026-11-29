@@ -1,0 +1,13 @@
+rationale = """
+A pyramid such as `ROUND(GREATEST(IFNULL(SAFE_DIVIDE(a, b), 0), 0), 4)` is read inside out. GoogleSQL's chained call syntax, `SAFE_DIVIDE(a, b).IFNULL(0).GREATEST(0).ROUND(4)`, reads in the order the steps run. `min_nesting_depth` and `min_chain_depth` set how deep a pyramid must be before the rule reports it.
+"""
+
+[[examples]]
+bad = """
+SELECT ROUND(GREATEST(IFNULL(SAFE_DIVIDE(revenue, cost), 0.0), 0.0), 4) AS margin
+  FROM metrics
+"""
+good = """
+SELECT SAFE_DIVIDE(revenue, cost).IFNULL(0.0).GREATEST(0.0).ROUND(4) AS margin
+  FROM metrics
+"""

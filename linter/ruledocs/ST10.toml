@@ -1,0 +1,19 @@
+rationale = """
+A predicate that is always true or always false, such as `1 = 1` or `u.user_id = u.user_id`, is usually a typo for a comparison between two different columns. In a `JOIN` it turns the join into a cross join. The forms BigQuery requires, `DELETE ... WHERE TRUE` and `MERGE ... ON FALSE`, are allowed.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, o.amount
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = u.user_id
+"""
+good = """
+SELECT u.user_id, o.amount
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+"""

@@ -1,0 +1,13 @@
+rationale = """
+`amount / qty` raises a division-by-zero error that fails the whole query when one row has `qty = 0`. `SAFE_DIVIDE(amount, qty)` returns `NULL` for that row instead, and `amount / NULLIF(qty, 0)` does the same in standard SQL. Divisions guarded by `IF`, `CASE` or `GREATEST` are not reported. The autofix to `SAFE_DIVIDE` is unsafe because it turns an error into `NULL` results.
+"""
+
+[[examples]]
+bad = """
+SELECT order_id, amount / qty AS unit_price
+  FROM order_lines
+"""
+good = """
+SELECT order_id, SAFE_DIVIDE(amount, qty) AS unit_price
+  FROM order_lines
+"""

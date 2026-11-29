@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Documented every lint rule with a rationale and examples. Each page in `docs/rules/` now explains why the rule exists and shows SQL the rule reports beside SQL it accepts. For rules with an autofix, the page also shows the actual `bqlint --fix` output and whether it needs `--unsafe-fixes`. Semantic examples list the tables they resolve against. The text lives in `linter/ruledocs/<CODE>.toml`. `go generate ./linter/...` lints every example and fails unless the rule reports the bad SQL and accepts the good SQL, so the docs cannot drift from the rules. `bqpls.explainRule` returns the same rationale and examples (`rationale`, `examples`), and `linter.RuleDocs` and `linter.LookupRuleDoc` expose them to embedders.
+
 ### Fixed
 
 - Fixed `BQC004` against BigQuery's actual behavior. A handler `ROLLBACK TRANSACTION` with no open transaction, as after an error before `BEGIN TRANSACTION` or after `COMMIT TRANSACTION`, fails with "There is no active transaction to rollback", and that error replaces the original one. The rule accepted two guards that do not prevent this: an inner `BEGIN ... EXCEPTION` block, which cannot catch that error, and `IF @@in_transaction`, which BigQuery rejects as an unrecognized name. Its unsafe autofix wrote the first of them. The rule now accepts a rollback guarded by a script variable (`IF in_tx THEN ROLLBACK TRANSACTION`), reports the other two, and has no autofix, since the working rewrite declares and sets a variable far from the finding. The rule's message names the guard that works.

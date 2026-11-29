@@ -78,7 +78,7 @@ func renderIndex(rules []linter.RuleMeta) []byte {
 	return b.Bytes()
 }
 
-func renderRulePage(m linter.RuleMeta, opts, familyOpts []Option) []byte {
+func renderRulePage(m linter.RuleMeta, opts, familyOpts []Option, doc RuleDocPage, hasDoc bool) []byte {
 	var b bytes.Buffer
 
 	b.WriteString(generatedNotice)
@@ -101,9 +101,13 @@ func renderRulePage(m linter.RuleMeta, opts, familyOpts []Option) []byte {
 	fmt.Fprintf(&b, "| Resolution tier | %s: %s |\n", tierLabel(m.ResolutionMode), tierDetail(m.ResolutionMode))
 	fmt.Fprintf(&b, "| Fixability | `%s`: %s |\n", m.Fixability, fixDetail(m.Fixability))
 	fmt.Fprintf(&b, "| Tags | %s |\n", codeList(tagNames(m.Tags)))
-	fmt.Fprintf(&b, "| Rule sets | %s |\n", codeList(presetNames(m)))
+	fmt.Fprintf(&b, "| Rule sets | %s |\n\n", codeList(presetNames(m)))
 
-	b.WriteString("\n## Configuration\n\n")
+	if hasDoc {
+		writeDocSections(&b, m, doc)
+	}
+
+	b.WriteString("## Configuration\n\n")
 	fmt.Fprintf(&b, "Select or ignore this rule with %s, or with the `%s` prefix.\n\n",
 		joinOr(quoteAll(selectorSpellings(m))), bqconfig.RulePrefix(m.Code))
 	fmt.Fprintf(&b, "```toml\n[lint]\nextend_select = [%q]\n\n[lint.severity]\n%s = %q\n```\n\n", m.Code, m.Code, m.DefaultSeverity)

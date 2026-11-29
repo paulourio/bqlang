@@ -669,6 +669,14 @@ func explainRule(m linter.RuleMeta) RuleExplanation {
 		DocURL:          m.DocURL,
 		Implemented:     m.Implemented,
 	}
+
+	if doc, ok := linter.LookupRuleDoc(m.Code); ok {
+		exp.Rationale = doc.Rationale
+		for _, ex := range doc.Examples {
+			exp.Examples = append(exp.Examples, RuleExplanationExample{Title: ex.Title, Reported: ex.Bad, Accepted: ex.Good})
+		}
+	}
+
 	exp.Markdown = ruleMarkdown(exp)
 
 	return exp
@@ -704,6 +712,18 @@ func ruleMarkdown(e RuleExplanation) string {
 	fmt.Fprintf(&b, "| Fixability | %s |\n", e.Fixability)
 	if len(e.Aliases) > 0 {
 		fmt.Fprintf(&b, "| Aliases | %s |\n", strings.Join(e.Aliases, ", "))
+	}
+
+	if e.Rationale != "" {
+		fmt.Fprintf(&b, "\n%s\n", e.Rationale)
+	}
+
+	for _, ex := range e.Examples {
+		if ex.Title != "" {
+			fmt.Fprintf(&b, "\n**%s**\n", ex.Title)
+		}
+
+		fmt.Fprintf(&b, "\nReported:\n\n```sql\n%s```\n\nAccepted:\n\n```sql\n%s```\n", ex.Reported, ex.Accepted)
 	}
 
 	fmt.Fprintf(&b, "\nSuppress with `-- noqa: %s`.\n", e.Code)

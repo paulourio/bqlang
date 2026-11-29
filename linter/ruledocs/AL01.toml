@@ -1,0 +1,33 @@
+rationale = """
+An implicit alias, `FROM users u`, reads like a typo or a missing comma, and in a long `FROM` clause it is easy to mistake for another table name. Writing `AS` makes every alias visible at a glance. Teams that prefer implicit aliases can set `aliasing = "implicit"`; the rule then reports `AS` instead.
+"""
+
+[[examples]]
+bad_unformatted = true
+bad = """
+SELECT u.user_id, o.total
+  FROM users u
+  JOIN orders o USING (user_id);
+"""
+good = """
+SELECT u.user_id, o.total
+  FROM users AS u
+       JOIN
+       orders AS o
+       USING (user_id)
+"""
+
+[[examples]]
+title = "Implicit aliasing style"
+config = """
+[lint.rules.AL01]
+aliasing = "implicit"
+"""
+bad = """
+SELECT u.user_id
+  FROM users AS u
+"""
+good_unformatted = true
+good = """
+SELECT u.user_id FROM users u;
+"""

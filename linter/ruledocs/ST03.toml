@@ -1,0 +1,25 @@
+rationale = """
+A CTE that nothing references is dead code: it is not evaluated, but readers still have to work out that it does not matter, and it often marks an unfinished edit. The autofix deletes it; it is unsafe because the CTE may have been meant to be used.
+"""
+
+[[examples]]
+bad = """
+WITH
+  recent AS (
+  SELECT user_id
+    FROM orders
+   WHERE order_date >= '2026-01-01'
+  )
+SELECT user_id
+  FROM users
+"""
+good = """
+WITH
+  recent AS (
+  SELECT user_id
+    FROM orders
+   WHERE order_date >= '2026-01-01'
+  )
+SELECT user_id
+  FROM recent
+"""

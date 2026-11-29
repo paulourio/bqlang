@@ -1,0 +1,19 @@
+rationale = """
+An alias that nothing references is noise, and it often means a column was meant to be qualified with it. The rule counts a reference anywhere in the alias's scope, including `u.*`, `TO_JSON(u)` and selecting the whole row as `u`. The autofix removes the unused alias. It is safe only with resolution, which confirms that no column reference needs the alias; without resolution it needs `--unsafe-fixes`.
+"""
+
+[[examples]]
+bad = """
+SELECT o.order_id, total
+  FROM orders AS o
+       INNER JOIN
+       payments AS p
+       USING (order_id)
+"""
+good = """
+SELECT o.order_id, p.total
+  FROM orders AS o
+       INNER JOIN
+       payments AS p
+       USING (order_id)
+"""

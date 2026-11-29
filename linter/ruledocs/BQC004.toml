@@ -1,0 +1,41 @@
+rationale = """
+An error that happens before `BEGIN TRANSACTION` or after `COMMIT TRANSACTION` still reaches `EXCEPTION WHEN ERROR THEN`. A `ROLLBACK TRANSACTION` there then fails with "There is no active transaction to rollback", and that error replaces the one the handler caught, so the real cause is lost. An inner `BEGIN ... EXCEPTION` block around the rollback does not catch this error, and BigQuery has no `@@in_transaction` variable to test. Keep a `BOOL` variable instead: set it after `BEGIN TRANSACTION`, clear it after `COMMIT TRANSACTION`, roll back only when it is `TRUE`, and re-raise the original error.
+"""
+
+[[examples]]
+bad = """
+BEGIN
+  BEGIN TRANSACTION;
+
+  UPDATE users
+     SET country = 'US'
+   WHERE user_id = 1;
+
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END
+"""
+good = """
+DECLARE in_tx BOOL DEFAULT FALSE;
+
+BEGIN
+  BEGIN TRANSACTION;
+
+  SET in_tx = TRUE;
+
+  UPDATE users
+     SET country = 'US'
+   WHERE user_id = 1;
+
+  COMMIT TRANSACTION;
+
+  SET in_tx = FALSE;
+EXCEPTION WHEN ERROR THEN
+  IF in_tx THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+
+  RAISE USING MESSAGE = @@error.message;
+END;
+"""

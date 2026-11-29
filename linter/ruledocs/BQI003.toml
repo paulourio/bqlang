@@ -1,0 +1,22 @@
+rationale = """
+`MAX(CASE WHEN p THEN 1 ELSE 0 END) = 1` asks whether any row satisfies `p`, and `MIN(...) = 1` whether all do. `LOGICAL_OR(p)` and `LOGICAL_AND(p)` say so directly and return a `BOOL`. The autofix is unsafe because the two forms treat a `NULL` predicate differently.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id
+  FROM orders
+ GROUP BY user_id
+HAVING MAX(
+         CASE
+           WHEN status = 'PAID' THEN 1
+                                ELSE 0
+         END
+       ) = 1
+"""
+good = """
+SELECT user_id
+  FROM orders
+ GROUP BY user_id
+HAVING LOGICAL_OR(status = 'PAID')
+"""

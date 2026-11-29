@@ -1,0 +1,19 @@
+rationale = """
+`UNION`, `INTERSECT` and `EXCEPT` match columns by position, and every input must project the same number of columns. BigQuery rejects the query otherwise, so the rule reports it as an error while you edit. `BY NAME` and `CORRESPONDING` match columns by name and are not checked.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id, country
+  FROM users
+ UNION ALL
+SELECT user_id
+  FROM archived_users
+"""
+good = """
+SELECT user_id, country
+  FROM users
+ UNION ALL
+SELECT user_id, country
+  FROM archived_users
+"""

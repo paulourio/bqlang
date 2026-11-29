@@ -1,0 +1,15 @@
+rationale = """
+`CROSS JOIN UNNEST(u.tags) AS tag` repeats each row once per array element. When `tag` is never referenced, that repetition is the only effect: the query returns duplicated rows and drops rows with empty arrays. Remove the unused `UNNEST`. Queries that aggregate or deduplicate are exempt, since they may count elements on purpose. The autofix is unsafe because the row count changes.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, u.country
+  FROM proj.ds.users AS u
+       CROSS JOIN
+       UNNEST(u.tags) AS tag
+"""
+good = """
+SELECT u.user_id, u.country
+  FROM proj.ds.users AS u
+"""

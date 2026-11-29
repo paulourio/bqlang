@@ -1,0 +1,35 @@
+rationale = """
+Some teams end every query with a CTE named for its result and select it whole, `SELECT * FROM final`, so the final shape lives in one named place and debugging means swapping that one name. The rule enforces the convention: once a query uses `WITH`, its last line must select all columns of the last CTE, with no filtering or ordering outside it.
+"""
+
+[[examples]]
+bad = """
+WITH
+  base AS (
+  SELECT user_id, country
+    FROM users
+  ),
+  final AS (
+  SELECT user_id
+    FROM base
+   WHERE country = 'BR'
+  )
+SELECT user_id
+  FROM final
+ ORDER BY user_id
+"""
+good = """
+WITH
+  base AS (
+  SELECT user_id, country
+    FROM users
+  ),
+  final AS (
+  SELECT user_id
+    FROM base
+   WHERE country = 'BR'
+   ORDER BY user_id
+  )
+SELECT *
+  FROM final
+"""

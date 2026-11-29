@@ -1,0 +1,14 @@
+rationale = """
+A `-- noqa` comment that suppresses nothing is stale: the code it excused was fixed, or the rule changed. Left in place, it would also hide a future, real finding on that line. The autofix removes the stale code from the directive. Codes of rules that need resolution are only checked when resolution is active.
+"""
+
+[[examples]]
+select = ["BQL001", "CV04"]
+bad = """
+SELECT COUNT(*) AS n_users
+  FROM users  -- noqa: CV04
+"""
+good = """
+SELECT COUNT(*) AS n_users
+  FROM users
+"""

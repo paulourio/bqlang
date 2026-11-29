@@ -6,6 +6,7 @@ package rulegen
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,15 +37,19 @@ const GenerateCommand = "go generate ./linter/..."
 // generated file content.
 type Files map[string][]byte
 
-// Input is everything the renderers read: the registry rules and the option
-// schemas of their [lint.rules.<rule>] tables.
+// Input is everything the renderers read: the registry rules, the option
+// schemas of their [lint.rules.<rule>] tables, and the rule docs whose
+// examples were linted.
 type Input struct {
 	Rules   []linter.RuleMeta
 	Options OptionCatalog
+	// Docs maps a rule code to its checked documentation. A rule without an
+	// entry gets a page without rationale and examples.
+	Docs map[string]RuleDocPage
 }
 
-// Generate loads the canonical inputs from the repository at root and renders
-// every artifact.
+// Generate loads the canonical inputs from the repository at root, lints the
+// documented rule examples, and renders every artifact.
 func Generate(root string) (Files, error) {
 	sources, err := readOptionSources(root)
 	if err != nil {
@@ -56,7 +61,14 @@ func Generate(root string) (Files, error) {
 		return nil, err
 	}
 
-	return Render(Input{Rules: linter.Rules(), Options: opts})
+	rules := linter.Rules()
+
+	docs, err := checkRuleDocs(context.Background(), rules)
+	if err != nil {
+		return nil, err
+	}
+
+	return Render(Input{Rules: rules, Options: opts, Docs: docs})
 }
 
 // readOptionSources reads the non-test Go files of package bqconfig.
@@ -101,7 +113,8 @@ func Render(in Input) (Files, error) {
 	files[path.Join(RulesDocDir, indexName)] = renderIndex(in.Rules)
 
 	for _, m := range in.Rules {
-		files[rulePagePath(m.Code)] = renderRulePage(m, in.Options[m.Code], in.Options[familyBQN])
+		doc, hasDoc := in.Docs[m.Code]
+		files[rulePagePath(m.Code)] = renderRulePage(m, in.Options[m.Code], in.Options[familyBQN], doc, hasDoc)
 	}
 
 	schema, err := renderLintSchema(in, keys)

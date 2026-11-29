@@ -1,0 +1,19 @@
+rationale = """
+`BIGNUMERIC` takes 32 bytes per value, twice `NUMERIC`'s 16, and its arithmetic is slower. `NUMERIC` holds 29 digits before the decimal point and 9 after, which covers almost all money and quantities. Use `BIGNUMERIC` only when a value needs more, and give it explicit precision then, such as `BIGNUMERIC(40, 2)`.
+"""
+
+[[examples]]
+bad = """
+CREATE TABLE proj.ds.ledger
+(
+  account_id INT64,
+  amount     BIGNUMERIC
+)
+"""
+good = """
+CREATE TABLE proj.ds.ledger
+(
+  account_id INT64,
+  amount     NUMERIC
+)
+"""

@@ -1,0 +1,37 @@
+rationale = """
+BigQuery multi-statement transactions accept DML only. A `CREATE TABLE`, `DROP`, `ALTER` or `EXPORT DATA` inside `BEGIN TRANSACTION` fails at run time, often after earlier statements have done work. Temporary tables and functions are allowed. Move persistent DDL before or after the transaction.
+"""
+
+[[examples]]
+bad = """
+BEGIN TRANSACTION;
+
+CREATE TABLE ds.daily_totals
+(
+  day   DATE,
+  total NUMERIC
+);
+
+INSERT INTO ds.daily_totals
+SELECT order_date, SUM(amount)
+  FROM ds.orders
+ GROUP BY order_date;
+
+COMMIT TRANSACTION;
+"""
+good = """
+CREATE TABLE ds.daily_totals
+(
+  day   DATE,
+  total NUMERIC
+);
+
+BEGIN TRANSACTION;
+
+INSERT INTO ds.daily_totals
+SELECT order_date, SUM(amount)
+  FROM ds.orders
+ GROUP BY order_date;
+
+COMMIT TRANSACTION;
+"""

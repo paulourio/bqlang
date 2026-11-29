@@ -1,0 +1,27 @@
+rationale = """
+`ELSE CASE ... END` nests a second `CASE` where one would do: its `WHEN` branches can join the outer list, since `CASE` already tests them in order. One flat list of conditions is easier to read and to extend.
+"""
+
+[[examples]]
+bad = """
+SELECT CASE
+         WHEN amount > 1000 THEN
+           'large'
+
+         ELSE
+           CASE
+             WHEN amount > 100 THEN 'medium'
+                               ELSE 'small'
+           END
+
+       END AS size
+  FROM orders
+"""
+good = """
+SELECT CASE
+         WHEN amount > 1000 THEN 'large'
+         WHEN amount >  100 THEN 'medium'
+                            ELSE 'small'
+       END AS size
+  FROM orders
+"""

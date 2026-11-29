@@ -1,0 +1,15 @@
+rationale = """
+`COUNT(1)` and `COUNT(0)` count rows exactly like `COUNT(*)`; BigQuery treats them the same and they cost the same. `COUNT(*)` is the form readers recognize as "count rows", while `COUNT(1)` invites the question whether a column was meant. Set `prefer_count` to `"1"` or `"0"` to standardize on another form.
+"""
+
+[[examples]]
+bad = """
+SELECT country, COUNT(1) AS n_users
+  FROM users
+ GROUP BY country
+"""
+good = """
+SELECT country, COUNT(*) AS n_users
+  FROM users
+ GROUP BY country
+"""

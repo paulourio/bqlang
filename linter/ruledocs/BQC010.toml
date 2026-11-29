@@ -1,0 +1,15 @@
+rationale = """
+`country NOT IN ('US', NULL)` compares every row with `NULL` too, so the predicate is never `TRUE` and the query returns no rows. Remove the `NULL`, and add `OR country IS NULL` if rows with a null value should be kept.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id
+  FROM users
+ WHERE country NOT IN ('US', NULL)
+"""
+good = """
+SELECT user_id
+  FROM users
+ WHERE country NOT IN ('US')
+"""

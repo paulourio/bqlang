@@ -1,0 +1,21 @@
+rationale = """
+Materialized views are refreshed incrementally, so their query must be deterministic and incrementally maintainable. `CURRENT_DATE()`, `RAND()`, `GENERATE_UUID()`, analytic `OVER` windows, and a query-level `ORDER BY` or `LIMIT` make `CREATE MATERIALIZED VIEW` fail. Compute such values in the query that reads the view, or set `allow_non_incremental_definition = true` when a non-incremental view is acceptable.
+"""
+
+[[examples]]
+bad = """
+CREATE MATERIALIZED VIEW ds.daily_sales
+AS
+SELECT order_date,
+       SUM(amount)    AS total,
+       CURRENT_DATE() AS refreshed_on
+  FROM ds.orders
+ GROUP BY order_date
+"""
+good = """
+CREATE MATERIALIZED VIEW ds.daily_sales
+AS
+SELECT order_date, SUM(amount) AS total
+  FROM ds.orders
+ GROUP BY order_date
+"""

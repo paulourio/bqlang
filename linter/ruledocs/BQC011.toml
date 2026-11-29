@@ -1,0 +1,17 @@
+rationale = """
+`CURRENT_DATE()`, `DATE(ts)`, `EXTRACT(HOUR FROM ts)` and `TIMESTAMP_TRUNC(ts, DAY)` use UTC when no time zone is given. A report about "today" or "orders per local day" is then off by hours for users outside UTC, and nothing in the SQL shows it. Pass the time zone explicitly, even when it is `'UTC'`, so the choice is visible.
+"""
+
+[[examples]]
+bad = """
+SELECT DATE(created_at) AS order_day,
+       COUNT(*)         AS n_orders
+  FROM orders
+ GROUP BY order_day
+"""
+good = """
+SELECT DATE(created_at, 'America/Sao_Paulo') AS order_day,
+       COUNT(*)                              AS n_orders
+  FROM orders
+ GROUP BY order_day
+"""

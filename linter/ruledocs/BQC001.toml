@@ -1,0 +1,22 @@
+rationale = """
+`x NOT IN (SELECT y ...)` is `NULL`, not `TRUE`, as soon as the subquery returns one `NULL`, so a single null `user_id` in the subquery makes the whole filter return no rows. `NOT EXISTS` has no such trap. Without resolution every such subquery is reported; with resolution, subqueries over `REQUIRED` columns are not. The autofix rewrites the predicate to `NOT EXISTS`; it is unsafe because it changes the result in exactly the case the rule warns about.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id NOT IN (
+         SELECT o.user_id
+           FROM orders AS o
+       )
+"""
+good = """
+SELECT u.user_id
+  FROM users AS u
+ WHERE NOT EXISTS(
+         SELECT 1
+           FROM orders AS o
+          WHERE o.user_id = u.user_id
+       )
+"""

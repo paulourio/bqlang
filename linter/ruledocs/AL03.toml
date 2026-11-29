@@ -1,0 +1,30 @@
+rationale = """
+BigQuery names an unaliased expression `f0_`, `f1_`, and so on. Those names leak into result sets, saved tables and views, and they change meaning when a column is added before them. Name every computed column. A query whose only column is one expression, such as `SELECT COUNT(*) FROM t`, is allowed unless `allow_scalar = false`.
+"""
+
+[[examples]]
+bad = """
+SELECT country, COUNT(*)
+  FROM users
+ GROUP BY country
+"""
+good = """
+SELECT country, COUNT(*) AS n_users
+  FROM users
+ GROUP BY country
+"""
+
+[[examples]]
+title = "Single expressions"
+config = """
+[lint.rules.AL03]
+allow_scalar = false
+"""
+bad = """
+SELECT COUNT(*)
+  FROM users
+"""
+good = """
+SELECT COUNT(*) AS n_users
+  FROM users
+"""

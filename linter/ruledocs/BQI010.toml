@@ -1,0 +1,15 @@
+rationale = """
+`CAST('2026-03-01' AS DATE)` converts a string at run time. The typed literal `DATE '2026-03-01'` is a constant that is checked when the query is parsed, so a malformed value fails up front. Casts the typed literal cannot express, such as `SAFE_CAST` or `FORMAT`, are left alone.
+"""
+
+[[examples]]
+bad = """
+SELECT order_id
+  FROM orders
+ WHERE order_date >= CAST('2026-03-01' AS DATE)
+"""
+good = """
+SELECT order_id
+  FROM orders
+ WHERE order_date >= DATE '2026-03-01'
+"""

@@ -1,0 +1,33 @@
+rationale = """
+BigQuery may evaluate a CTE once per reference. A CTE that calls `AI.EMBED`, `ML.PREDICT` or another inference function and is referenced twice, as in a self-join, can run the inference twice and pay twice. Materialize the result in a `TEMP` table and read that instead.
+"""
+
+[[examples]]
+bad = """
+WITH
+  emb AS (
+  SELECT item_id,
+         AI.EMBED(description, connection_id => 'us.vertex', endpoint => 'gemini-embedding-001').result AS v
+    FROM ds.items
+   WHERE category = 'books'
+  )
+SELECT a.item_id, b.item_id AS other_id
+  FROM emb AS a
+       INNER JOIN
+       emb AS b
+       ON a.item_id < b.item_id
+"""
+good = """
+CREATE TEMPORARY TABLE emb
+AS
+SELECT item_id,
+       AI.EMBED(description, connection_id => 'us.vertex', endpoint => 'gemini-embedding-001').result AS v
+  FROM ds.items
+ WHERE category = 'books';
+
+SELECT a.item_id, b.item_id AS other_id
+  FROM emb AS a
+       INNER JOIN
+       emb AS b
+       ON a.item_id < b.item_id;
+"""

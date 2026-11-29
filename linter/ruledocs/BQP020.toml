@@ -1,0 +1,12 @@
+rationale = """
+`DELETE FROM t WHERE TRUE` removes every row as DML: it rewrites storage, is billed for the bytes it scans, and counts against DML quotas. `TRUNCATE TABLE t` drops the data as a metadata operation at no query cost. The editor offers the rewrite; it is not batch-applied, because `TRUNCATE` is not allowed inside a multi-statement transaction.
+"""
+
+[[examples]]
+bad = """
+DELETE FROM proj.ds.staging_orders
+ WHERE TRUE
+"""
+good = """
+TRUNCATE TABLE proj.ds.staging_orders
+"""

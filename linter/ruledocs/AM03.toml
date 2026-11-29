@@ -1,0 +1,15 @@
+rationale = """
+In `ORDER BY created_at DESC, user_id` the direction of `user_id` is ascending only by default, and readers often assume `DESC` carries over. When an `ORDER BY` list mixes directions, writing `ASC` on every key that ascends removes the doubt. Lists that use one direction throughout are left alone.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id, created_at
+  FROM users
+ ORDER BY created_at DESC, user_id
+"""
+good = """
+SELECT user_id, created_at
+  FROM users
+ ORDER BY created_at DESC, user_id ASC
+"""

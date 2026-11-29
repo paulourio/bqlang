@@ -1,0 +1,22 @@
+rationale = """
+A window with `ORDER BY` and no frame uses `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. With that frame, rows that tie on the sort key are all included together, so a running `SUM` jumps by the whole group of ties, and `LAST_VALUE` returns the current row's last tie, not the partition's last row. State the frame, usually `ROWS BETWEEN ...`, so the result does not depend on ties.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id,
+       SUM(amount) OVER (
+         PARTITION BY user_id
+             ORDER BY order_date
+       ) AS running_total
+  FROM orders
+"""
+good = """
+SELECT user_id,
+       SUM(amount) OVER (
+         PARTITION BY user_id
+             ORDER BY order_date
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+       ) AS running_total
+  FROM orders
+"""

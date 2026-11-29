@@ -1,0 +1,16 @@
+rationale = """
+`AI.GENERATE`, `AI.EMBED` and the `ML.GENERATE_*` functions call a model once per input row and bill per call. Run over a whole table without a `WHERE` or `LIMIT`, one query can send millions of requests and run up a large bill or hit quota. Bound the input. Writing the result to a `TEMP` table is also accepted, since it signals a deliberate batch.
+"""
+
+[[examples]]
+bad = """
+SELECT review_id,
+       AI.GENERATE(review_text, connection_id => 'us.vertex').result AS summary
+  FROM reviews
+"""
+good = """
+SELECT review_id,
+       AI.GENERATE(review_text, connection_id => 'us.vertex').result AS summary
+  FROM reviews
+ WHERE review_date >= DATE '2026-03-01'
+"""

@@ -1,0 +1,13 @@
+rationale = """
+`bqfmt` owns layout and casing. This rule reports each region where a file differs from `bqfmt`'s output, so a CI job running `bqlint` alone can enforce formatting. The autofix applies `bqfmt`'s output. The rule runs only in the `bqlint` CLI, not in the language server, which formats on request instead.
+"""
+
+[[examples]]
+bad_unformatted = true
+bad = """
+select   user_id   from   users
+"""
+good = """
+SELECT user_id
+  FROM users
+"""

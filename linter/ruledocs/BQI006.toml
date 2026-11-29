@@ -1,0 +1,19 @@
+rationale = """
+A composite subexpression written twice, such as `SUM(amount) - SUM(refunds)`, must be kept in sync by hand. GoogleSQL's inline `WITH(name AS expr, ...)` names it once. Small duplicates are ignored; `min_nodes` sets how large a repeated expression must be.
+"""
+
+[[examples]]
+bad = """
+SELECT merchant_id, SAFE_DIVIDE(
+         (SUM(amount) - SUM(refunds)) - SUM(fees),
+          SUM(amount) - SUM(refunds)
+       ) AS net_margin
+  FROM settlements
+ GROUP BY merchant_id
+"""
+good = """
+SELECT merchant_id,
+       WITH(net AS SUM(amount) - SUM(refunds), SAFE_DIVIDE(net - SUM(fees), net)) AS net_margin
+  FROM settlements
+ GROUP BY merchant_id
+"""

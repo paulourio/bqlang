@@ -1,0 +1,13 @@
+rationale = """
+Non-reserved keywords such as `date`, `value` or `source` are legal identifiers, but `SELECT created_at AS date` reads like a type or a clause, and the word can become reserved in a later dialect version. Choose a descriptive name, or quote the keyword when the name is required. `unquoted_identifiers_policy` narrows the check to aliases or column aliases.
+"""
+
+[[examples]]
+bad = """
+SELECT DATE(created_at) AS date
+  FROM orders AS source
+"""
+good = """
+SELECT DATE(created_at) AS order_date
+  FROM orders AS src
+"""

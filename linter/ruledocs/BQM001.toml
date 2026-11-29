@@ -1,0 +1,37 @@
+rationale = """
+In a BigQuery ML `TRANSFORM` clause, scalers and encoders such as `ML.STANDARD_SCALER` are analytic functions and need `OVER ()`, so that their statistics are computed over the whole training set. Without it, `CREATE MODEL` fails. The autofix adds `OVER ()`.
+"""
+
+[[examples]]
+bad = """
+CREATE OR REPLACE MODEL ds.price_model
+TRANSFORM (
+  ML.STANDARD_SCALER(sqft) AS sqft_scaled,
+  price
+)
+OPTIONS (
+  model_type       = 'LINEAR_REG',
+  input_label_cols = ['price']
+)
+AS
+(
+  SELECT sqft, price
+    FROM ds.listings
+)
+"""
+good = """
+CREATE OR REPLACE MODEL ds.price_model
+TRANSFORM (
+  ML.STANDARD_SCALER(sqft) OVER () AS sqft_scaled,
+  price
+)
+OPTIONS (
+  model_type       = 'LINEAR_REG',
+  input_label_cols = ['price']
+)
+AS
+(
+  SELECT sqft, price
+    FROM ds.listings
+)
+"""

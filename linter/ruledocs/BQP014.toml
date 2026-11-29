@@ -1,0 +1,25 @@
+rationale = """
+An `ORDER BY` without `LIMIT` inside a CTE, subquery, view or table write is not guaranteed to survive: the outer query may return rows in any order. BigQuery still pays for the sort. Sort in the outermost query, or add `LIMIT` when the sort selects the top rows. The autofix removes the `ORDER BY`; it is unsafe because a reader may have relied on it.
+"""
+
+[[examples]]
+bad = """
+WITH
+  sorted AS (
+  SELECT user_id, signup_at
+    FROM users
+   ORDER BY signup_at
+  )
+SELECT user_id
+  FROM sorted
+"""
+good = """
+WITH
+  recent AS (
+  SELECT user_id, signup_at
+    FROM users
+  )
+SELECT user_id
+  FROM recent
+ ORDER BY signup_at
+"""

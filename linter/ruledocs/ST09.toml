@@ -1,0 +1,19 @@
+rationale = """
+Writing join conditions in the order the tables appear, `ON u.user_id = o.user_id` after `FROM users AS u JOIN orders AS o`, lets a reader match each side to its table without looking back. Set `preferred_first_table_in_join_clause = "later"` for the opposite convention.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, o.amount
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON o.user_id = u.user_id
+"""
+good = """
+SELECT u.user_id, o.amount
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+"""

@@ -1,0 +1,30 @@
+rationale = """
+A query over a partitioned table that does not filter on the partition column scans every partition, and BigQuery bills for all of them. On a table with years of daily partitions that can be thousands of times the bytes the query needs. Filter on the partition column with a predicate BigQuery can use for pruning. The rule needs the catalog to know how each table is partitioned.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT COUNT(*) AS n_orders
+  FROM orders
+ WHERE status = 'PAID'
+"""
+good = """
+SELECT COUNT(*) AS n_orders
+  FROM orders
+ WHERE status     =  'PAID'
+   AND order_date >= DATE '2026-03-01'
+"""
+
+[[examples.tables]]
+name = "proj.ds.orders"
+json = '''
+{
+  "timePartitioning": {"type": "DAY", "field": "order_date"},
+  "schema": {"fields": [
+    {"name": "order_id", "type": "INT64", "mode": "REQUIRED"},
+    {"name": "status", "type": "STRING"},
+    {"name": "order_date", "type": "DATE", "mode": "REQUIRED"}
+  ]}
+}
+'''

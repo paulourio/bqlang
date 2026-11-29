@@ -1,0 +1,25 @@
+rationale = """
+Joining a table back to its own `MAX(...)` per key, to keep each customer's latest order, reads the table twice and shuffles it for the join. `QUALIFY ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ... DESC) = 1` reads it once. Unlike the join, it also keeps exactly one row when two orders tie on the timestamp.
+"""
+
+[[examples]]
+bad = """
+SELECT o.order_id, o.customer_id
+  FROM proj.ds.orders AS o
+       INNER JOIN
+       (
+         SELECT customer_id, MAX(order_ts) AS latest_ts
+           FROM proj.ds.orders
+          GROUP BY customer_id
+       ) AS m
+       ON  o.customer_id = m.customer_id
+       AND o.order_ts = m.latest_ts
+"""
+good = """
+ SELECT order_id, customer_id
+   FROM proj.ds.orders
+QUALIFY ROW_NUMBER() OVER (
+          PARTITION BY customer_id
+              ORDER BY order_ts DESC
+        ) = 1
+"""

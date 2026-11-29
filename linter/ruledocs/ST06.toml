@@ -1,0 +1,13 @@
+rationale = """
+Listing wildcards first, then plain columns, then computed expressions makes a `SELECT` list scan predictably: what passes through comes before what is derived. The rule leaves lists alone where column position matters, such as set operations, `GROUP BY` ordinals and `INSERT` sources.
+"""
+
+[[examples]]
+bad = """
+SELECT UPPER(country) AS country_code, user_id
+  FROM users
+"""
+good = """
+SELECT user_id, UPPER(country) AS country_code
+  FROM users
+"""

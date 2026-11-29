@@ -1,0 +1,23 @@
+rationale = """
+A qualifier that names no table or alias in scope, such as `usr.country` when the table is aliased `u`, makes BigQuery reject the query. Without the catalog a qualifier can also be a column of `STRUCT` type, as in `address.city`, so the rule only reports once resolution has ruled that out.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT usr.country
+  FROM users AS u
+"""
+good = """
+SELECT u.country
+  FROM users AS u
+"""
+
+[[examples.tables]]
+name = "proj.ds.users"
+json = '''
+[
+  {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "country", "type": "STRING"}
+]
+'''

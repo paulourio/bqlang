@@ -1,0 +1,16 @@
+rationale = """
+`FROM users AS u, UNNEST(u.tags) AS tag` is an inner cross join: a user whose `tags` array is empty or `NULL` disappears from the result. That is right for some queries and a silent data loss in others. Write `CROSS JOIN UNNEST` when dropping those rows is intended, or `LEFT JOIN UNNEST` to keep them with a `NULL` element.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, tag
+  FROM users AS u,
+       UNNEST(u.tags) AS tag
+"""
+good = """
+SELECT u.user_id, tag
+  FROM users AS u
+       LEFT JOIN
+       UNNEST(u.tags) AS tag
+"""

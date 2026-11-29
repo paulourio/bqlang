@@ -1,0 +1,15 @@
+rationale = """
+BigQuery prunes partitions only when it can map the filter onto the partition column. `FORMAT_DATE('%Y%m', order_date) = '202603'` hides the column inside a function, so every partition is scanned. Compare the column itself with a range. Wrappers BigQuery understands, such as `DATE(ts)` and `TIMESTAMP_TRUNC(ts, DAY)`, are allowed.
+"""
+
+[[examples]]
+bad = """
+SELECT order_id
+  FROM orders
+ WHERE FORMAT_DATE('%Y%m', order_date) = '202603'
+"""
+good = """
+SELECT order_id
+  FROM orders
+ WHERE order_date BETWEEN DATE '2026-03-01' AND DATE '2026-03-31'
+"""

@@ -1,0 +1,15 @@
+rationale = """
+`GROUP BY 1, country` mixes a position with a name. Positions silently change meaning when the `SELECT` list is reordered, while names do not, so a clause that mixes them is half fragile and harder to check against the `SELECT` list. Use one style per clause. Set `group_by_and_order_by_style = "explicit"` to require names everywhere, or `"implicit"` to require positions.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id, country, COUNT(*) AS n_orders
+  FROM orders
+ GROUP BY 1, country
+"""
+good = """
+SELECT user_id, country, COUNT(*) AS n_orders
+  FROM orders
+ GROUP BY user_id, country
+"""

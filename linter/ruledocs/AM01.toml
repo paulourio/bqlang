@@ -1,0 +1,15 @@
+rationale = """
+`GROUP BY` already returns one row per group, so `SELECT DISTINCT` on top of it removes nothing and costs an extra deduplication step. When the `DISTINCT` was meant to deduplicate something else, the query is grouping on the wrong keys. The autofix removes `DISTINCT`; it is unsafe because a reader should confirm which of the two was intended.
+"""
+
+[[examples]]
+bad = """
+SELECT DISTINCT country, COUNT(*) AS n_users
+  FROM users
+ GROUP BY country
+"""
+good = """
+SELECT country, COUNT(*) AS n_users
+  FROM users
+ GROUP BY country
+"""

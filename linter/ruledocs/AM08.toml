@@ -1,0 +1,16 @@
+rationale = """
+`FROM a, b` and a `JOIN` without `ON` or `USING` produce every pairing of rows. That is rarely intended, and on two large tables it multiplies bytes and slot time. Write `CROSS JOIN` when the product is intended, or add the join condition. A comma before `UNNEST` correlates with the row and is allowed.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, i.item_id
+  FROM users AS u,
+       items AS i
+"""
+good = """
+SELECT u.user_id, i.item_id
+  FROM users AS u
+       CROSS JOIN
+       items AS i
+"""

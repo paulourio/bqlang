@@ -1,0 +1,20 @@
+rationale = """
+`FROM a, b WHERE a.id = b.id` is an inner join written as a cross join plus a filter. The join condition sits among ordinary filters, so deleting or editing the `WHERE` clause can silently turn the query into a full cross join. Put the condition in `ON` or `USING`. The autofix is unsafe because it moves predicates between clauses.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, o.order_id
+  FROM users AS u,
+       orders AS o
+ WHERE u.user_id = o.user_id
+   AND u.country = 'BR'
+"""
+good = """
+SELECT u.user_id, o.order_id
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+ WHERE u.country = 'BR'
+"""

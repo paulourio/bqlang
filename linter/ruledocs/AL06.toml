@@ -1,0 +1,23 @@
+rationale = """
+One-letter aliases are quick to type and slow to read in a query that joins many tables; very long aliases defeat the point of aliasing. The rule enforces the bounds a team sets with `min_alias_length` and `max_alias_length`, and reports nothing until at least one is configured.
+"""
+
+[[examples]]
+config = """
+[lint.rules.AL06]
+min_alias_length = 3
+"""
+bad = """
+SELECT u.user_id, o.total
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       USING (user_id)
+"""
+good = """
+SELECT usr.user_id, ord.total
+  FROM users AS usr
+       INNER JOIN
+       orders AS ord
+       USING (user_id)
+"""

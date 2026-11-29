@@ -1,0 +1,13 @@
+rationale = """
+BigQuery stores tables by column and bills for every column a query reads. `SELECT *` on a wide table reads all of them, even when the caller uses three. Name the columns you need, or use `SELECT * EXCEPT (...)` to drop large ones. Wildcards over CTEs and temporary tables are allowed by default (`allow_ctes`, `allow_temp_tables`), and `exempt_tables` excuses small lookup tables.
+"""
+
+[[examples]]
+bad = """
+SELECT *
+  FROM proj.ds.users
+"""
+good = """
+SELECT user_id, country
+  FROM proj.ds.users
+"""

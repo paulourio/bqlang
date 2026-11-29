@@ -1,0 +1,15 @@
+rationale = """
+Parentheses around a whole statement, such as `(SELECT ...);`, change nothing and add a level of nesting to read past. Parentheses that matter are kept: around set-operation branches, and around a query followed by its own `ORDER BY` or `LIMIT`.
+"""
+
+[[examples]]
+bad = """
+(
+  SELECT user_id
+    FROM users
+)
+"""
+good = """
+SELECT user_id
+  FROM users
+"""

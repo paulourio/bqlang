@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/linter"
 	"github.com/paulourio/bqlang/lsp"
 )
 
@@ -615,6 +616,16 @@ func TestExecuteCommandExplainRule(t *testing.T) {
 		assert.Equal(t, "safe", exp.Fixability)
 		assert.Contains(t, exp.Markdown, "### CV04")
 		assert.Contains(t, exp.Markdown, "noqa: CV04")
+
+		// The rationale and examples come from linter/ruledocs/CV04.toml.
+		doc, ok := linter.LookupRuleDoc("CV04")
+		require.True(t, ok)
+		assert.Equal(t, exp.Rationale, doc.Rationale)
+		require.Len(t, exp.Examples, len(doc.Examples))
+		assert.Equal(t, doc.Examples[0].Bad, exp.Examples[0].Reported)
+		assert.Equal(t, doc.Examples[0].Good, exp.Examples[0].Accepted)
+		assert.Contains(t, exp.Markdown, doc.Rationale)
+		assert.Contains(t, exp.Markdown, "```sql\n"+doc.Examples[0].Bad+"```")
 	}
 
 	resp := f.c.call("workspace/executeCommand", map[string]any{

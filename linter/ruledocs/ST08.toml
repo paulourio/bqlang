@@ -1,0 +1,13 @@
+rationale = """
+`SELECT DISTINCT(country), user_id` looks like `DISTINCT` applies to `country` alone, but `DISTINCT` always applies to the whole row; the parentheses only wrap the first column. Dropping them removes the misleading reading.
+"""
+
+[[examples]]
+bad = """
+SELECT DISTINCT (country), user_id
+  FROM users
+"""
+good = """
+SELECT DISTINCT country, user_id
+  FROM users
+"""

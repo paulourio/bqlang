@@ -916,7 +916,18 @@ type RuleExplanation struct {
 	Tags            []DiagnosticTag `json:"tags,omitempty"`
 	DocURL          string          `json:"docUrl,omitempty"`
 	Implemented     bool            `json:"implemented"`
-	Markdown        string          `json:"markdown"`
+	// Rationale and Examples come from the same rule docs as the generated
+	// rule reference (linter/ruledocs).
+	Rationale string                   `json:"rationale,omitempty"`
+	Examples  []RuleExplanationExample `json:"examples,omitempty"`
+	Markdown  string                   `json:"markdown"`
+}
+
+// RuleExplanationExample pairs SQL a rule reports with SQL it accepts.
+type RuleExplanationExample struct {
+	Title    string `json:"title,omitempty"`
+	Reported string `json:"reported"`
+	Accepted string `json:"accepted"`
 }
 
 // SemanticTokensParams carries parameters for textDocument/semanticTokens/full.

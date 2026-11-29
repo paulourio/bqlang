@@ -1,0 +1,14 @@
+rationale = """
+`country AS country` renames a column to its own name. The alias does nothing and makes readers look twice for a rename that is not there. An alias that only changes case, such as `user_id AS USER_ID`, is kept, since it changes the output name.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id AS user_id,
+       country   AS country
+  FROM users AS u
+"""
+good = """
+SELECT u.user_id, country
+  FROM users AS u
+"""

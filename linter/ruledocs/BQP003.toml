@@ -1,0 +1,30 @@
+rationale = """
+Clustering sorts a table's storage by its cluster columns, and BigQuery skips blocks only when a query filters on the leading cluster column. A query that filters on a later cluster column, or none, reads every block. Filter on the leading key when you can. The rule needs the catalog to know each table's clustering.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT event_id
+  FROM page_views
+ WHERE page = '/pricing'
+"""
+good = """
+SELECT event_id
+  FROM page_views
+ WHERE customer_id = 42
+   AND page        = '/pricing'
+"""
+
+[[examples.tables]]
+name = "proj.ds.page_views"
+json = '''
+{
+  "clustering": {"fields": ["customer_id", "page"]},
+  "schema": {"fields": [
+    {"name": "event_id", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "customer_id", "type": "INT64"},
+    {"name": "page", "type": "STRING"}
+  ]}
+}
+'''

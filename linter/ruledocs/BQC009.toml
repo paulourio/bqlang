@@ -1,0 +1,29 @@
+rationale = """
+BigQuery requires `UNION ALL` between the base and recursive terms of a recursive CTE and rejects `UNION DISTINCT`. Use `UNION ALL`, and stop the recursion with a condition in the recursive term.
+"""
+
+[[examples]]
+bad = """
+WITH RECURSIVE
+  r AS (
+  SELECT 1 AS n
+   UNION DISTINCT
+  SELECT n + 1
+    FROM r
+   WHERE n < 5
+  )
+SELECT n
+  FROM r
+"""
+good = """
+WITH RECURSIVE
+  r AS (
+  SELECT 1 AS n
+   UNION ALL
+  SELECT n + 1
+    FROM r
+   WHERE n < 5
+  )
+SELECT n
+  FROM r
+"""

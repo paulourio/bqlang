@@ -1,0 +1,21 @@
+rationale = """
+`GRAPH_TABLE` must return scalar values. Returning a node or edge variable, as in `RETURN n`, is rejected by BigQuery. Return the properties you need, or `ELEMENT_ID(n)` for an identifier. A `RETURN` before `NEXT` may still carry elements to the next statement.
+"""
+
+[[examples]]
+bad = """
+SELECT account
+  FROM GRAPH_TABLE (
+         finance
+         MATCH (n:Account)
+         RETURN n AS account
+       )
+"""
+good = """
+SELECT account_id
+  FROM GRAPH_TABLE (
+         finance
+         MATCH (n:Account)
+         RETURN n.id AS account_id
+       )
+"""

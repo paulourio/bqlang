@@ -1,0 +1,13 @@
+rationale = """
+`IFNULL(a, b)` is `COALESCE(a, b)` limited to two arguments. `COALESCE` is standard SQL, takes any number of fallbacks, and reads the same in every dialect, so one function covers every null fallback. The chained form `(x).IFNULL(y)` is allowed by default, because it reads left to right in long call chains; `ignore_chained_ifnull = false` reports it too.
+"""
+
+[[examples]]
+bad = """
+SELECT IFNULL(country, 'n/a') AS country
+  FROM users
+"""
+good = """
+SELECT COALESCE(country, 'n/a') AS country
+  FROM users
+"""

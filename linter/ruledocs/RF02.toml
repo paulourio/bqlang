@@ -1,0 +1,39 @@
+rationale = """
+In a query over several tables, an unqualified column belongs to whichever table happens to have it. When a column of the same name is later added to another joined table, the query starts failing as ambiguous, or a reader guesses the wrong source. Qualify every column once more than one table is in scope. With resolution, the autofix adds the qualifier of the table that owns the column.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT o.order_id, country
+  FROM orders AS o
+       INNER JOIN
+       users AS u
+       ON u.user_id = o.user_id
+"""
+good = """
+SELECT o.order_id, u.country
+  FROM orders AS o
+       INNER JOIN
+       users AS u
+       ON u.user_id = o.user_id
+"""
+
+[[examples.tables]]
+name = "proj.ds.orders"
+json = '''
+[
+  {"name": "order_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "user_id", "type": "INT64"},
+  {"name": "amount", "type": "NUMERIC"}
+]
+'''
+
+[[examples.tables]]
+name = "proj.ds.users"
+json = '''
+[
+  {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "country", "type": "STRING"}
+]
+'''

@@ -350,7 +350,7 @@ Resolution always runs the fixer against the current text, so an action created 
 | Command | Arguments | Result |
 | :--- | :--- | :--- |
 | `bqpls.applyFixAll` | `[uri]`, `[{"uri": uri}]`, or `[{"textDocument": {"uri": uri}}]` | Sends `workspace/applyEdit` (label `bqlint: fix all`) with the fix-all edit and returns the client's `ApplyWorkspaceEditResult`. Returns `null` without contacting the client when nothing is fixable. Fails with `-32602` when the URI argument is missing or names a document that is not open, and otherwise with `-32600` when the client lacks `workspace.applyEdit`. |
-| `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry. Unknown rules and unknown commands fail with `-32602`. |
+| `bqpls.explainRule` | `[codeOrSlug]` or `[{"code": codeOrSlug}]` | Returns rule metadata from the registry, with the rule's rationale and examples. Unknown rules and unknown commands fail with `-32602`. |
 | `bqpls.refreshTable` | `[ref]`, `[{"table": ref, "uri": uri}]`, or `[{"projectId": p, "datasetId": d, "tableId": t, "uri": uri}]` | Refreshes the cached metadata of one table (Section 5.6) and returns a `RefreshStats` object. `uri` is optional. |
 | `bqpls.refreshCatalog` | `[]`, `[uri]`, or `[{"uri": uri}]` | Refreshes the cached metadata of every table (Section 5.6) and returns a `RefreshStats` object. |
 
@@ -369,6 +369,13 @@ The `bqpls.explainRule` command accepts canonical codes (`CV04`), slugs (`count-
   "fixability": "safe",
   "docUrl": "https://bqlang.dev/rules/cv04",
   "implemented": true,
+  "rationale": "`COUNT(1)` and `COUNT(0)` count rows exactly like `COUNT(*)`; ...",
+  "examples": [
+    {
+      "reported": "SELECT country, COUNT(1) AS n_users\n  FROM users\n GROUP BY country;\n",
+      "accepted": "SELECT country, COUNT(*) AS n_users\n  FROM users\n GROUP BY country;\n"
+    }
+  ],
   "markdown": "### CV04 `count-rows-style`: COUNT rows style\n\n..."
 }
 ```

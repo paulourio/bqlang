@@ -1,0 +1,18 @@
+rationale = """
+Teams often need to keep certain names out of SQL: deprecated tables, scratch prefixes like `tmp_`, or keywords they have chosen not to use. List them in `blocked_words`, which matches whole keywords and identifiers case-insensitively, or in `blocked_regex`. String literals and comments are never matched. The rule reports nothing until one of the two is set.
+"""
+
+[[examples]]
+config = """
+[lint.rules.CV09]
+blocked_words = ["legacy_users"]
+blocked_regex = "^tmp_"
+"""
+bad = """
+SELECT tmp_score
+  FROM legacy_users
+"""
+good = """
+SELECT score
+  FROM users
+"""

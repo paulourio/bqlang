@@ -1,0 +1,25 @@
+rationale = """
+The same `OVER (PARTITION BY ... ORDER BY ...)` repeated on several columns must be edited in every place. A named `WINDOW w AS (...)` clause defines it once. The autofix is unsafe because it moves the window definitions.
+"""
+
+[[examples]]
+bad = """
+SELECT SUM(amount) OVER (
+         PARTITION BY user_id
+             ORDER BY order_date
+       ) AS running_total,
+       AVG(amount) OVER (
+         PARTITION BY user_id
+             ORDER BY order_date
+       ) AS running_avg
+  FROM orders
+"""
+good = """
+SELECT SUM(amount) OVER w AS running_total,
+       AVG(amount) OVER w AS running_avg
+  FROM orders
+WINDOW w AS (
+         PARTITION BY user_id
+             ORDER BY order_date
+       )
+"""

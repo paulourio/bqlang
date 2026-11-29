@@ -1,0 +1,31 @@
+rationale = """
+A table created with `require_partition_filter = true` rejects any query that does not filter on its partition column, so the query fails before it scans anything. The rule reports such a query while you edit. It needs the catalog to know which tables require the filter, and it accepts only filters BigQuery can use for pruning.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT event_id, user_id
+  FROM events
+ WHERE user_id = 42
+"""
+good = """
+SELECT event_id, user_id
+  FROM events
+ WHERE user_id    =  42
+   AND event_date >= DATE '2026-03-01'
+"""
+
+[[examples.tables]]
+name = "proj.ds.events"
+json = '''
+{
+  "timePartitioning": {"type": "DAY", "field": "event_date"},
+  "requirePartitionFilter": true,
+  "schema": {"fields": [
+    {"name": "event_id", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "user_id", "type": "INT64"},
+    {"name": "event_date", "type": "DATE", "mode": "REQUIRED"}
+  ]}
+}
+'''

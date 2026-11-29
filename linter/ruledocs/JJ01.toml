@@ -1,0 +1,20 @@
+rationale = """
+`{{ref('users')}}` and `{{ ref('users') }}` render the same SQL, but a template that mixes both styles is harder to scan and to search. The rule requires exactly one space inside `{{ }}`, `{% %}` and `{# #}`, matching dbt's style guide. Multi-line tags are left as written.
+"""
+
+[[examples]]
+filename = "model.sql.j2"
+bad = """
+SELECT user_id
+  FROM {{ref('users')}}
+{%if only_active%}
+ WHERE active
+{%endif%}
+"""
+good = """
+SELECT user_id
+  FROM {{ ref('users') }}
+{% if only_active %}
+ WHERE active
+{% endif %}
+"""

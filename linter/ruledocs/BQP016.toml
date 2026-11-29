@@ -1,0 +1,22 @@
+rationale = """
+A partitioned table without `require_partition_filter = TRUE` lets any query scan all partitions by accident. Setting the option makes BigQuery reject such queries before they run, which protects every future caller. The autofix adds the option; it is unsafe because existing queries without a partition filter start failing.
+"""
+
+[[examples]]
+bad = """
+CREATE TABLE proj.ds.orders_fact
+(
+  order_id   INT64,
+  order_date DATE
+)
+PARTITION BY order_date
+"""
+good = """
+CREATE TABLE proj.ds.orders_fact
+(
+  order_id   INT64,
+  order_date DATE
+)
+PARTITION BY order_date
+OPTIONS (require_partition_filter=TRUE)
+"""

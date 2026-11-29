@@ -1,0 +1,16 @@
+rationale = """
+GoogleSQL's inline `WITH(x AS expr, ...)` expression binds local names inside a single expression. It avoids repeating a subexpression, but few readers know the syntax, and it is easily confused with a `WITH` clause of CTEs. Teams that prefer plainer SQL can ban it with this rule. CTEs, `WITH OFFSET` and `WITH RECURSIVE` are not affected.
+"""
+
+[[examples]]
+bad = """
+SELECT WITH(email AS LOWER(TRIM(raw_email)), SUBSTR(email, STRPOS(email, '@') + 1)) AS email_domain
+  FROM signups
+"""
+good = """
+SELECT SUBSTR(email, STRPOS(email, '@') + 1) AS email_domain
+  FROM (
+         SELECT LOWER(TRIM(raw_email)) AS email
+           FROM signups
+       )
+"""

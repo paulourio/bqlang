@@ -1,0 +1,16 @@
+rationale = """
+`SELECT UPPER(country) country_code` names a column without `AS`, so a forgotten comma silently turns two columns into one renamed column: `SELECT user_id country` returns `user_id` under the name `country`. Writing `AS` makes each alias deliberate. Set `aliasing = "implicit"` to enforce the opposite style.
+"""
+
+[[examples]]
+bad_unformatted = true
+bad = """
+SELECT user_id id,
+       UPPER(country) country_code
+  FROM users;
+"""
+good = """
+SELECT user_id        AS id,
+       UPPER(country) AS country_code
+  FROM users
+"""

@@ -1,0 +1,23 @@
+rationale = """
+DML inside `FOR`, `WHILE`, `LOOP` or `REPEAT` runs one statement per iteration. Each `UPDATE` or `INSERT` is a separate job that rewrites storage, is billed separately and counts toward DML quotas, so a loop over thousands of rows can take hours. Write one set-based statement instead.
+"""
+
+[[examples]]
+bad = """
+FOR r IN (
+  SELECT user_id
+    FROM inactive_users
+) DO
+  UPDATE orders
+     SET status = 'ARCHIVED'
+   WHERE user_id = r.user_id;
+END FOR
+"""
+good = """
+UPDATE orders
+   SET status = 'ARCHIVED'
+ WHERE user_id IN (
+         SELECT user_id
+           FROM inactive_users
+       )
+"""

@@ -1,0 +1,13 @@
+rationale = """
+Backticks let an identifier contain spaces and punctuation, as in `` `order total` ``, but such names must be quoted forever after and break tools that expect plain names. Use letters, digits and underscores. Project ids with hyphens and wildcard table paths such as `` `my-proj.ds.events_*` `` are allowed.
+"""
+
+[[examples]]
+bad = """
+SELECT SUM(amount) AS `order total`
+  FROM orders
+"""
+good = """
+SELECT SUM(amount) AS order_total
+  FROM orders
+"""

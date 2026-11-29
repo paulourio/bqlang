@@ -1,0 +1,13 @@
+rationale = """
+A `noqa` comment that names an unknown rule, often a typo such as `CV4`, suppresses nothing, so the finding it was meant to silence still appears and the comment misleads readers. Use a registered code, slug or rule set.
+"""
+
+[[examples]]
+bad = """
+SELECT COUNT(1) AS n_users
+  FROM users  -- noqa: CV4
+"""
+good = """
+SELECT COUNT(1) AS n_users
+  FROM users  -- noqa: CV04
+"""

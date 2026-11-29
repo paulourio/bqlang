@@ -1,0 +1,29 @@
+rationale = """
+A subquery in `FROM` or `JOIN` is unnamed and read inside out, while a CTE gives the intermediate result a name and lets the query read top to bottom. The autofix moves the subquery into a CTE; it is unsafe because it changes the statement's layout. `forbid_subquery_in` limits the check to `"from"` or `"join"` positions.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, s.total
+  FROM users AS u
+       INNER JOIN
+       (
+         SELECT user_id, SUM(amount) AS total
+           FROM orders
+          GROUP BY user_id
+       ) AS s
+       ON u.user_id = s.user_id
+"""
+good = """
+WITH
+  spend AS (
+  SELECT user_id, SUM(amount) AS total
+    FROM orders
+   GROUP BY user_id
+  )
+SELECT u.user_id, s.total
+  FROM users AS u
+       INNER JOIN
+       spend AS s
+       ON u.user_id = s.user_id
+"""

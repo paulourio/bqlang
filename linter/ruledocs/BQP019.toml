@@ -1,0 +1,19 @@
+rationale = """
+A join on `CAST(o.user_id AS STRING) = u.user_code` or `LOWER(a.email) = LOWER(b.email)` must compute the function for every row before it can match keys, and keeps BigQuery from using the keys' clustering. Store keys in the form you join on, or normalize them once in an earlier step.
+"""
+
+[[examples]]
+bad = """
+SELECT o.order_id, c.segment
+  FROM proj.ds.orders AS o
+       INNER JOIN
+       proj.ds.customers AS c
+       ON LOWER(o.customer_email) = LOWER(c.email)
+"""
+good = """
+SELECT o.order_id, c.segment
+  FROM proj.ds.orders AS o
+       INNER JOIN
+       proj.ds.customers AS c
+       ON o.customer_email_norm = c.email_norm
+"""

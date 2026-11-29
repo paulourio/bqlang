@@ -1,0 +1,13 @@
+rationale = """
+In pipe syntax, `|> SELECT *, expr AS name` keeps every column and adds one. `|> EXTEND expr AS name` says exactly that, without restating the star. The fix is unsafe when a later step references a range variable, which `SELECT` would end but `EXTEND` keeps.
+"""
+
+[[examples]]
+bad = """
+FROM users
+|> SELECT *, UPPER(country) AS country_code
+"""
+good = """
+FROM users
+|> EXTEND UPPER(country) AS country_code
+"""

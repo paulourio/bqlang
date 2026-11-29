@@ -1,0 +1,19 @@
+rationale = """
+`CAST(SUM(amount) AS FLOAT64)` aggregates `NUMERIC` values, whose partial sums are 16 bytes, or 32 for `BIGNUMERIC`, and narrows only at the end. When approximate precision is enough, casting before aggregating shuffles 8-byte partial sums instead. The autofix moves the cast inside the aggregate; it is unsafe because the result's rounding changes. With resolution, arguments that are already `INT64` or `FLOAT64` are not reported.
+"""
+
+[[examples]]
+bad = """
+SELECT account_id,
+       CAST(SUM(amount) AS FLOAT64) AS total
+  FROM proj.ds.ledger
+ GROUP BY account_id
+"""
+good = """
+SELECT account_id,
+       SUM(
+         CAST(amount AS FLOAT64)
+       ) AS total
+  FROM proj.ds.ledger
+ GROUP BY account_id
+"""

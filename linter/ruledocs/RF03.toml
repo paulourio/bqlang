@@ -1,0 +1,13 @@
+rationale = """
+A single-table query that qualifies some columns and not others, `SELECT u.user_id, country FROM users AS u`, reads as if a second table were involved. Pick one style. The default `single_table_references = "consistent"` follows the first column reference; `"qualified"` and `"unqualified"` require one style everywhere.
+"""
+
+[[examples]]
+bad = """
+SELECT u.user_id, country
+  FROM users AS u
+"""
+good = """
+SELECT u.user_id, u.country
+  FROM users AS u
+"""

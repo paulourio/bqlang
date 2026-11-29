@@ -1,0 +1,15 @@
+rationale = """
+A window's `PARTITION BY` and `ORDER BY` cannot see aliases defined in the same `SELECT` list. `PARTITION BY country_key` then either fails, or, worse, silently binds to an input column of the same name instead of the computed alias. Repeat the expression in the window, or compute it in a subquery or CTE first. `QUALIFY` can reference aliases and is not reported.
+"""
+
+[[examples]]
+bad = """
+SELECT LOWER(country)                           AS country_key,
+       COUNT(*) OVER (PARTITION BY country_key) AS n_users
+  FROM users
+"""
+good = """
+SELECT LOWER(country)                              AS country_key,
+       COUNT(*) OVER (PARTITION BY LOWER(country)) AS n_users
+  FROM users
+"""

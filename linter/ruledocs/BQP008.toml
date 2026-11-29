@@ -1,0 +1,35 @@
+rationale = """
+BigQuery does not promise to evaluate a CTE once. A CTE that aggregates, joins, sorts or deduplicates and is referenced twice may run twice, doubling its slot time and, for on-demand pricing, its bytes. Materialize it in a `TEMP` table when it is expensive. `min_consumers` sets how many references count, and `require_heavy_op = false` reports light CTEs too. View definitions are exempt, since a view cannot create a temporary table.
+"""
+
+[[examples]]
+bad = """
+WITH
+  spend AS (
+  SELECT customer_id, SUM(amount) AS total
+    FROM proj.ds.transactions
+   GROUP BY customer_id
+  )
+SELECT customer_id, total
+  FROM spend
+ WHERE total > 5000
+ UNION ALL
+SELECT customer_id, total
+  FROM spend
+ WHERE total < 10
+"""
+good = """
+CREATE TEMPORARY TABLE spend
+AS
+SELECT customer_id, SUM(amount) AS total
+  FROM proj.ds.transactions
+ GROUP BY customer_id;
+
+SELECT customer_id, total
+  FROM spend
+ WHERE total > 5000
+ UNION ALL
+SELECT customer_id, total
+  FROM spend
+ WHERE total < 10;
+"""

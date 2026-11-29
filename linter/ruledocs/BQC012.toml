@@ -1,0 +1,23 @@
+rationale = """
+`CONCAT` and `||` return `NULL` as soon as any argument is `NULL`, so one missing middle name blanks out the whole full name instead of leaving a gap. The rule needs the catalog to know which columns are `NULLABLE`, so it runs only with resolution. Wrap each nullable argument in `IFNULL` or `COALESCE`, or wrap the whole expression when a `NULL` result is the intended fallback.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT CONCAT(first_name, ' ', middle_name) AS full_name
+  FROM people
+"""
+good = """
+SELECT CONCAT(first_name, ' ', IFNULL(middle_name, '')) AS full_name
+  FROM people
+"""
+
+[[examples.tables]]
+name = "proj.ds.people"
+json = '''
+[
+  {"name": "first_name", "type": "STRING", "mode": "REQUIRED"},
+  {"name": "middle_name", "type": "STRING", "mode": "NULLABLE"}
+]
+'''

@@ -1,0 +1,15 @@
+rationale = """
+`FLOAT64` values are binary approximations: `0.1 + 0.2 = 0.3` is false. Exact equality against a float literal, or grouping by a value cast to `FLOAT64`, therefore depends on rounding noise. Compare within a tolerance chosen for the data's scale, or use `NUMERIC` for exact decimals. With resolution, comparisons the analyzer coerces to `NUMERIC` are not reported.
+"""
+
+[[examples]]
+bad = """
+SELECT reading_id
+  FROM readings
+ WHERE score = 0.3
+"""
+good = """
+SELECT reading_id
+  FROM readings
+ WHERE ABS(score - 0.3) < 1e-9
+"""

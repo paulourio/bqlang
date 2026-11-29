@@ -1,0 +1,14 @@
+rationale = """
+Legacy SQL syntax, such as the `#legacySQL` pragma, `[project:dataset.table]` references and `TABLE_DATE_RANGE`, does not run as GoogleSQL. Migrate to backticked table paths and wildcard tables filtered on `_TABLE_SUFFIX`.
+"""
+
+[[examples]]
+bad_syntax_error = true
+bad = """
+#legacySQL
+SELECT user_id FROM [my-proj:analytics.users];
+"""
+good = """
+SELECT user_id
+  FROM `my-proj.analytics.users`
+"""

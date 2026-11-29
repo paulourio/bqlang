@@ -1,0 +1,16 @@
+rationale = """
+Without `ORDER BY`, BigQuery returns rows in no defined order, so `LIMIT 10 OFFSET 10` can return overlapping or missing rows from one page to the next. Paginate over a deterministic order. A plain `LIMIT` without `OFFSET` is allowed by default, since sampling a few rows is a common use; `require_order_by_without_offset = true` reports it too.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id
+  FROM users
+ LIMIT 10 OFFSET 20
+"""
+good = """
+SELECT user_id
+  FROM users
+ ORDER BY user_id
+ LIMIT 10 OFFSET 20
+"""

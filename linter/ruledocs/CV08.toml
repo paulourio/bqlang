@@ -1,0 +1,19 @@
+rationale = """
+`a RIGHT JOIN b` keeps every row of `b`, the table written second, which runs against the usual left-to-right reading of a `FROM` clause. A `LEFT JOIN` with the tables swapped returns the same rows and keeps the preserved table first. Mixing both directions in one query makes it hard to tell which rows survive.
+"""
+
+[[examples]]
+bad = """
+SELECT o.order_id, u.country
+  FROM users AS u
+       RIGHT JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+"""
+good = """
+SELECT o.order_id, u.country
+  FROM orders AS o
+       LEFT JOIN
+       users AS u
+       ON u.user_id = o.user_id
+"""

@@ -1,0 +1,12 @@
+rationale = """
+`;;` ends a statement and then an empty one. The empty statement does nothing, but some tools that split scripts on semicolons choke on it, and it usually marks a botched edit.
+"""
+
+[[examples]]
+bad_unformatted = true
+bad = """
+SELECT 1 AS x;;
+"""
+good = """
+SELECT 1 AS x
+"""

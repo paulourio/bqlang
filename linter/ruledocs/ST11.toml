@@ -1,0 +1,36 @@
+rationale = """
+An outer join whose table is never read outside its `ON` clause adds nothing to the result except, when the join key repeats, duplicated rows. It is usually left over from a removed column. The rule needs the catalog to know which columns each table has, so unqualified references are attributed correctly.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT u.user_id, u.country
+  FROM users AS u
+       LEFT JOIN
+       orders AS o
+       ON u.user_id = o.user_id
+"""
+good = """
+SELECT u.user_id, u.country
+  FROM users AS u
+"""
+
+[[examples.tables]]
+name = "proj.ds.users"
+json = '''
+[
+  {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "country", "type": "STRING"}
+]
+'''
+
+[[examples.tables]]
+name = "proj.ds.orders"
+json = '''
+[
+  {"name": "order_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "user_id", "type": "INT64"},
+  {"name": "amount", "type": "NUMERIC"}
+]
+'''

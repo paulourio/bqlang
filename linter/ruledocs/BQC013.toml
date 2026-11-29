@@ -1,0 +1,35 @@
+rationale = """
+`INSERT INTO t SELECT ...` without a column list maps values to columns by position. Adding, removing or reordering a column in either the table or the query then writes values into the wrong columns, often without a type error. List the target columns. With resolution, the autofix inserts the table's column list.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+INSERT INTO ds.users_archive
+SELECT user_id, country
+  FROM ds.users
+"""
+good = """
+INSERT INTO ds.users_archive
+  (user_id, country)
+SELECT user_id, country
+  FROM ds.users
+"""
+
+[[examples.tables]]
+name = "proj.ds.users_archive"
+json = '''
+[
+  {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "country", "type": "STRING"}
+]
+'''
+
+[[examples.tables]]
+name = "proj.ds.users"
+json = '''
+[
+  {"name": "user_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "country", "type": "STRING"}
+]
+'''

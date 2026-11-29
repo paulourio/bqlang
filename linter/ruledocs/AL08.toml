@@ -1,0 +1,14 @@
+rationale = """
+BigQuery compares column names without regard to case, so `id` and `ID` in one `SELECT` collide. A plain query does not fail: BigQuery renames the second column to `ID_1`, and a client that reads columns by name gets a name nobody wrote. Writing the same `SELECT` to a table fails with "CREATE TABLE has columns with duplicate name". Give each output column a distinct name.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id  AS id,
+       order_id AS ID
+  FROM orders
+"""
+good = """
+SELECT user_id, order_id
+  FROM orders
+"""

@@ -1,0 +1,15 @@
+rationale = """
+GoogleSQL accepts both `!=` and `<>` for inequality. Mixing them in one code base makes searches and reviews harder for no gain. The default style is `!=`; set `preferred_not_equal_style = "ansi"` for `<>`, or `"consistent"` to follow whichever operator a file uses first.
+"""
+
+[[examples]]
+bad = """
+SELECT user_id
+  FROM users
+ WHERE country <> 'US'
+"""
+good = """
+SELECT user_id
+  FROM users
+ WHERE country != 'US'
+"""

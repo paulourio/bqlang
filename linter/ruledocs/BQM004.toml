@@ -1,0 +1,33 @@
+rationale = """
+Scaling a feature by hand in the `CREATE MODEL` query, such as `(age - 35.0) / 12.0`, bakes the training statistics into the training query only. `ML.PREDICT` then receives raw values unless every caller repeats the same arithmetic. Inside `TRANSFORM`, BigQuery stores the preprocessing with the model and applies it at prediction time.
+"""
+
+[[examples]]
+bad = """
+CREATE MODEL ds.churn
+OPTIONS (
+  model_type       = 'LOGISTIC_REG',
+  input_label_cols = ['churned']
+)
+AS
+(
+  SELECT (age - 35.0) / 12.0 AS age_scaled, churned
+    FROM ds.customers
+)
+"""
+good = """
+CREATE MODEL ds.churn
+TRANSFORM (
+  ML.STANDARD_SCALER(age) OVER () AS age_scaled,
+  churned
+)
+OPTIONS (
+  model_type       = 'LOGISTIC_REG',
+  input_label_cols = ['churned']
+)
+AS
+(
+  SELECT age, churned
+    FROM ds.customers
+)
+"""

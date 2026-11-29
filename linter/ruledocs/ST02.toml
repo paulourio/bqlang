@@ -1,0 +1,16 @@
+rationale = """
+`CASE WHEN cond THEN TRUE ELSE FALSE END` is `COALESCE(cond, FALSE)`, and `CASE WHEN x IS NULL THEN d ELSE x END` is `COALESCE(x, d)`. The shorter forms say the same thing directly. The first is not plain `cond`: when `cond` is `NULL`, the `CASE` returns `FALSE`, so the autofix keeps the `COALESCE`, and you can drop it where `cond` cannot be `NULL`. The null-check shapes are reported only with resolution, which confirms both branches name the same column.
+"""
+
+[[examples]]
+bad = """
+SELECT CASE
+         WHEN amount > 100 THEN TRUE
+                           ELSE FALSE
+       END AS is_large
+  FROM orders
+"""
+good = """
+SELECT COALESCE(amount > 100, FALSE) AS is_large
+  FROM orders
+"""

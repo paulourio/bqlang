@@ -1,0 +1,19 @@
+rationale = """
+Two tables exposed under the same name in one `FROM` clause make every reference to that name ambiguous. BigQuery rejects the query, so the rule reports it as an error before the query is run.
+"""
+
+[[examples]]
+bad = """
+SELECT a.user_id
+  FROM users AS a
+       INNER JOIN
+       items AS a
+       ON a.user_id = a.item_id
+"""
+good = """
+SELECT u.user_id
+  FROM users AS u
+       INNER JOIN
+       items AS i
+       ON u.user_id = i.item_id
+"""

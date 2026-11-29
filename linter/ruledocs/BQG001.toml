@@ -1,0 +1,21 @@
+rationale = """
+A quantifier like `->*` or `->{1, 50}` in a graph query lets the path grow until the graph runs out of edges. On a dense graph the number of paths grows exponentially with the length, so one query can exhaust its slots or time out. Bound every quantifier; `max_quantifier_bound` sets the largest upper bound allowed, 10 by default.
+"""
+
+[[examples]]
+bad = """
+SELECT dst_id
+  FROM GRAPH_TABLE (
+         finance
+         MATCH (a:Account)-[t:Transfers]->*(b:Account)
+         RETURN b.id AS dst_id
+       )
+"""
+good = """
+SELECT dst_id
+  FROM GRAPH_TABLE (
+         finance
+         MATCH ACYCLIC (a:Account)-[t:Transfers]->{1, 4}(b:Account)
+         RETURN b.id AS dst_id
+       )
+"""

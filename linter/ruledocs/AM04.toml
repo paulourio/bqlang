@@ -1,0 +1,19 @@
+rationale = """
+`SELECT *` over a table returns whatever columns the table has when the query runs. Adding a column upstream then changes a view's schema, breaks an `INSERT` that lists positions, or shifts what a downstream job reads. Listing the columns fixes the query's output. Wildcards over a CTE or derived table whose columns are written out are allowed, since their column count is known. With resolution, the editor offers to expand the wildcard into the catalog's columns.
+"""
+
+[[examples]]
+bad = """
+CREATE VIEW ds.active_users
+AS
+SELECT *
+  FROM users
+ WHERE active
+"""
+good = """
+CREATE VIEW ds.active_users
+AS
+SELECT user_id, country, created_at
+  FROM users
+ WHERE active
+"""

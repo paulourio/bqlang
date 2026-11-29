@@ -1,0 +1,17 @@
+rationale = """
+A dataset name that says what it holds and which processing layer it belongs to, such as `sales_orders_04_anl`, tells readers where a table sits in the pipeline without opening its lineage. The default convention is `<domain>_<subdomain>_<layer>`, with layers `01_lnd`, `02_str`, `03_int`, `03_uni`, `04_anl`, `05_fea`, `05_feat`, `06_trn`, `07_inf` and `08_met`. Set `allowed_layers` or a full `dataset_pattern` to use your own, and `ignore_datasets` to exempt scratch datasets. The rule checks the datasets that DDL creates or writes to.
+"""
+
+[[examples]]
+bad = """
+CREATE TABLE proj.marketing.campaign_fact
+(
+  campaign_id INT64
+)
+"""
+good = """
+CREATE TABLE proj.marketing_campaigns_04_anl.campaign_fact
+(
+  campaign_id INT64
+)
+"""

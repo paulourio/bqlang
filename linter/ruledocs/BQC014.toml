@@ -1,0 +1,19 @@
+rationale = """
+A computed `FLOAT64` such as `AVG(amount)` or a ratio carries digits like `12.300000000000001`. Persisted into a table or view, that noise reaches every consumer, makes equality tests and exports unstable, and suggests a precision the data never had. Round persisted outputs to the precision the domain needs. `default_scale`, `amount_scale` and `rate_scale` set the suggested number of decimals.
+"""
+
+[[examples]]
+bad = """
+CREATE OR REPLACE TABLE ds.customer_stats
+AS
+SELECT customer_id, AVG(amount) AS avg_order_amount
+  FROM ds.orders
+ GROUP BY customer_id
+"""
+good = """
+CREATE OR REPLACE TABLE ds.customer_stats
+AS
+SELECT customer_id, ROUND(AVG(amount), 2) AS avg_order_amount
+  FROM ds.orders
+ GROUP BY customer_id
+"""
