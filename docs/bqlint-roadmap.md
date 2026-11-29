@@ -500,7 +500,37 @@ The other slowdowns of 8% to 28% are the work of the rules added since M1, of se
 | `2d4f042`, missed tables read from a log | 2.371 s → 0.771 s, −67.5% (p=0.029) | 29.69 ms → 30.75 ms, +3.6% (p=0.029); +3.1% with a space inserted |
 | `e9f80a5`, cost summary computed once | no change (p=0.34) | no change (p=1.0) |
 
-Two results need context. The sequence's catalog update re-analyzes every statement that missed a table, which `perfDocument` arranges on purpose. Before `2d4f042`, that re-analysis took 2.4 s of the 2.5 s sequence, which hides the outline work that `e590e2a` removed. The same miss dependency limits what `349f3d9` can save on this fixture. The `2d4f042` slowdown on the plain keystroke is not explained: its allocations and bytes per op are unchanged, and with `GOGC=off` it retires the same instructions per keystroke as its parent (380.9–381.0 million against 379.2–381.1 million, counted over all threads). The only difference found is 0.29 MB more live heap out of 89.4 MB. An index that removes 3,000 of the log's small objects cut that by 0.07 MB with no measurable change in instructions, so it was not committed. The rerun is tracked in `docs/TODO.md`.
+Two results need context. The sequence's catalog update re-analyzes every statement that missed a table, which `perfDocument` arranges on purpose. Before `2d4f042`, that re-analysis took 2.4 s of the 2.5 s sequence, which hides the outline work that `e590e2a` removed. The same miss dependency limits what `349f3d9` can save on this fixture. The `2d4f042` slowdown on the plain keystroke is not explained: its allocations and bytes per op are unchanged, and with `GOGC=off` it retires the same instructions per keystroke as its parent (380.9–381.0 million against 379.2–381.1 million, counted over all threads). The only difference found is 0.29 MB more live heap out of 89.4 MB. An index that removes 3,000 of the log's small objects cut that by 0.07 MB with no measurable change in instructions, so it was not committed. The afternoon rerun below confirms the slowdown and traces it to those objects.
+
+**Rule allocation cuts, the profiling pass and the `2d4f042` rerun, 2026-11-29 15:14–15:45.** Ten rounds pinned to CPU 2 ran every build in turn, in alternating order; CPU 3, its SMT sibling, stayed under 10% busy. Other sessions loaded the P-cores in bursts. A round counts as quiet when at most 2 of its 5-second samples had another P-core above 30% busy and `/proc/pressure/cpu` `some avg10` stayed under 2: rounds 1, 7, 8 and 9. The others reached 97% on another P-core and a `some avg10` of 10.4. The figures below cover all ten rounds; the quiet rounds agree in direction. The editor benchmarks ran from the test files of `6ae5684` on every build, so both sides of a pair ran the same benchmark code.
+
+The rule cuts `9223dab`, `25eb277` and `20f743a` were measured together against `4d591c7`. In `BenchmarkPerRule` they cut allocations of 20 cases by 1% or more, up to 29% for `BQI005/deep150` (3,601 to 2,552). The timed set held the 14 rules with such a case and the unchanged controls `_noop` and `AL01`, each on the small, typical and deep150 inputs. None of those 48 cases changed significantly, and the controls stayed within 1%. With all rules on, the cuts change `LinterEndToEnd/all` as follows; no case got slower.
+
+| Input | Allocations per call | Time |
+| :--- | ---: | ---: |
+| small | 199 → 187 | no significant change |
+| typical | 1,044 → 804 | no significant change |
+| script50 | 48,500 → 36,500 | no significant change |
+| deep150 | 6,157 → 3,975 | 1.883 → 1.801 ms, −4.4% (p=0.011) |
+| wide500 | 32,400 → 21,900 | no significant change |
+| jinja200 | 179,600 → 97,400 | 16.86 → 15.53 ms, −7.9% (p<0.001) |
+
+The profiling-pass commits were each measured against their parent, and every row below has p≤0.002 over 10 samples. `161800e`, a `bqlint` change, moved none of these benchmarks.
+
+| Commit | Benchmark | Before | After | Change |
+| :--- | :--- | ---: | ---: | ---: |
+| `2c9e1d2`, disk misses | `EditorKeystrokeSequence/stmts=3000` | 940 ms | 858 ms | −8.8% |
+| `d9edb0e`, table suggestions | `EditorKeystrokeSequence/stmts=3000` | 876 ms | 484 ms | −44.8% |
+| `d9edb0e` | `EditorRequests/complete/stmts=3000` | 6.26 ms | 5.94 ms | −5.2% |
+| `a31e7da`, nearby re-analysis | `EditorKeystrokeSequence/stmts=3000` | 484 ms | 85.2 ms | −82.4% |
+| `dbb834e`, statements split once | `InlineCompleteLargeDocument/stmts=3000/cursor=partition_filter` | 1,272 µs | 101 µs | −92.1% |
+| `54de009`, statement kinds | `EditorRequests/statements/stmts=3000` | 13.08 ms | 555 µs | −95.8% |
+| `6ae5684`, completion spans | `EditorRequests/complete/stmts=3000` | 5.69 ms | 798 µs | −86.0% |
+| `6ae5684` | `EditorRequests/signature_help/stmts=3000` | 4.37 ms | 875 ns | −99.98% |
+
+From `df5308a` to `6ae5684`, the 3,000-statement keystroke sequence fell from 876 ms to 84.1 ms (−90.4%) and the 100-statement one from 9.09 ms to 5.91 ms (−35%). Hover, semantic tokens and document symbols did not change. One row moved with no code change behind it: `semantic_tokens/stmts=3000` ran 17% slower at `6ae5684` than at its parent, with equal bytes and allocations. Run alone, 6 rounds of 2, the two builds took 234.2 µs and 237.6 µs (p=0.59). In the full run it follows the completion benchmarks in the same process, and `6ae5684` changes what those leave on the heap.
+
+The rerun of `1bb31a9` against `2d4f042` confirms the plain-keystroke slowdown: `LargeDocument/stmts=3000` is 3.2% slower with `x` inserted (31.62 → 32.64 ms) and 4.1% with a space (31.79 → 33.09 ms), p<0.001 over 30 samples; the quiet rounds give 3.6% and 4.9%. Three findings point at garbage collection. With `GOGC=off` the head is not slower (−9.7% ± 11%, 12 samples). The final forced collection marks the same 89 MB heap in 2.9 ms instead of 2.5 ms, in 3 of 3 runs. A heap profile shows why: `catalogState.recordMiss` keeps about 3,170 more live objects, one `[]string` per missed name in the log's lower-case index, and `TableRef.FullName` about 430 more. That is about 35% more live objects for 0.3% more bytes. Most of the heap is WASM memory, which holds no pointers, so marking cost follows the object count, and a keystroke allocates enough for about one collection. The earlier instruction counts ran with `GOGC=off`, which hides this cost. The index now stores positions (`missLog` in `catalog/googlesql_bridge.go`), which removes about 2,830 of the sampled live objects at `4027a8d`, 11.7% of the total. At `4027a8d` a keystroke allocates 34 MiB instead of 90 MB, so a collection now comes about every third keystroke, which lowers what the fix can save. Its timing is pending: two A/Bs against `4027a8d` ran while other sessions kept a P-core at 100% in every round, with `some avg10` up to 56, and neither result separates the builds.
 
 ### 7.3 Open Work
 

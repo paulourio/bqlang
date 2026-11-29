@@ -11,29 +11,16 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Performance
 
-- [ ] **Remaining per-file cost under all rules.** Small and typical inputs run 1.08 to 1.28 times slower than at `e591569` (roadmap §7.2). What is left per file is rule work, the cache-key hash, and, with a config file, the loader's stat validation and merge (5 to 10 µs in `BenchmarkCacheConfigDigest`). First measure the rule allocation cuts `9223dab`, `25eb277` and `20f743a`, which have no wall-clock figure yet. Measure on an idle host, before and after:
-
-  ```bash
-  go test -run '^$' -bench BenchmarkPerRule -benchmem -count=10 ./linter/
-  ```
-
-  Done when the measured result is recorded in roadmap §7.2 and any rule that regressed has its own item here.
-
-  A pinned run on 2026-11-29 (CPU 2; 10 interleaved rounds per side, `-benchtime 0.3s`, `9223dab^` against `20f743a`) gave allocation counts but no usable timings. Allocations per op fell 0.53% (geomean) and bytes did not change. The largest cut was `CV02` on `deep150`, from 2,924 to 2,398 allocations (−18%). Timings spread ±20% per benchmark, because another session's tests loaded P-cores 4, 5 and 7, and PSI `some avg10` exceeded 5 at 13 of the 20 rounds. The timing A/B needs a quieter host. A second attempt later that day was stopped before the per-rule rounds, when other sessions saturated every P-core.
 - [ ] **Editor CPU per keystroke.** Two steps remain:
   1. Incremental semantic tokens, about 18% of keystroke CPU in bqui's profile.
   2. Publishing only changed cost and diagnostics. This is a protocol change that bqui should agree to.
 
   The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
 
-  A profiling pass on 2026-11-29 removed whole-document work from per-request paths. The changes and their load-independent figures are recorded in their commits: table suggestions (`d9edb0e`), missed statements re-analyzed only for nearby updates (`a31e7da`, 2,901 to 1 analyses per keystroke of the sequence), disk misses (`2c9e1d2`), inline completion (`dbb834e`), `bqpls/statements` (`54de009`), and completion and signature help (`6ae5684`). Their CPU gains are pending, on an idle P-core, with `BenchmarkEditorRequests` for the request paths:
-
-  ```bash
-  go test -run '^$' -bench 'BenchmarkEditor(KeystrokeSequence|Requests)|BenchmarkInlineCompleteLargeDocument' -count=10 ./internal/analysis/
-  ```
+  The CPU gains of the profiling pass that removed whole-document work from per-request paths (`2c9e1d2` through `6ae5684`) are measured in roadmap §7.2.
 
   Done when each step has an A/B on a pinned idle P-core.
-- [ ] **Plain keystroke slower after `2d4f042`.** In the same A/B, `BenchmarkEditorLargeDocument/stmts=3000` ran 3.1–3.6% slower than at `1bb31a9` (p=0.029 over 4 quiet rounds). Allocations and bytes per op are unchanged, and with `GOGC=off` both builds retire the same instructions per keystroke, so the extra time does not come from more work in the code. The commit adds 0.29 MB of live heap (89.4 MB to 89.7 MB). Done when a rerun with 10 quiet rounds either shows no difference or traces the cost:
+- [ ] **Timing of the miss-log index.** Commit `2d4f042` made `BenchmarkEditorLargeDocument/stmts=3000` 3.2–4.1% slower, from about 3,000 small live objects in the miss log's lower-case index that the garbage collector marks on every cycle (roadmap §7.2). The index now stores positions, which removes about 2,830 sampled live objects. Its timing is pending, because both A/B runs against `4027a8d` were loaded by other sessions. Done when an A/B on a pinned idle P-core, against the commit before the fix, shows the gain or shows no change:
 
   ```bash
   go test -run '^$' -bench 'BenchmarkEditorLargeDocument/stmts=3000' -count=10 ./internal/analysis/
