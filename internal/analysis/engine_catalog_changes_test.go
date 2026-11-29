@@ -176,3 +176,36 @@ func TestCatalogChangeLogBound(t *testing.T) {
 	assert.Equal(t, uint64(n+2), over.reanalyzed(t), "every statement predates the dropped changes")
 	assert.Zero(t, over.reanalyzed(t))
 }
+
+// TestSuggestionChecksStayFlatAcrossUpdates checks that a pass tests each
+// catalog change against a cached statement's suggestion targets once. The
+// statement that misses missing_table keeps its cached analysis through
+// updates too far from its target to change the hint; before the
+// validated generation was recorded, pass k tested all k changes again.
+// A near update afterwards must still re-analyze it.
+func TestSuggestionChecksStayFlatAcrossUpdates(t *testing.T) {
+	t.Parallel()
+
+	const updates = 40
+
+	f := newCatalogChangeFixture(t, 3)
+	viewScriptSnapshot(t, f.eng, catalogChangeURI)
+
+	far := catalog.TableRef{Project: "p", Dataset: "d", Table: "unrelated_far_away"}
+	for k := 1; k <= updates; k++ {
+		f.eng.InvalidateCatalog(far)
+
+		before := f.eng.suggestionChecks.Load()
+		viewScriptSnapshot(t, f.eng, catalogChangeURI)
+		require.Equal(t, uint64(1), f.eng.suggestionChecks.Load()-before, "pass after update %d", k)
+	}
+
+	before := f.eng.suggestionChecks.Load()
+	viewScriptSnapshot(t, f.eng, catalogChangeURI)
+	assert.Zero(t, f.eng.suggestionChecks.Load()-before, "control: a pass without a new change tests none")
+
+	near := catalog.TableRef{Project: "p", Dataset: "d", Table: "missing_tabel"}
+	f.store.PutTable(&catalog.TableMeta{Ref: near, Type: catalog.TableTypeTable, Schema: []catalog.ColumnMeta{{Name: "id", Type: "INT64"}}})
+	f.eng.InvalidateCatalog(near)
+	assert.Equal(t, uint64(2), f.reanalyzed(t), "missing-table and wildcard statements, as a fresh analysis gives")
+}

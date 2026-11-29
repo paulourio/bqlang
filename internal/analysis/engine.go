@@ -58,6 +58,9 @@ type Engine struct {
 	catalogBuilds atomic.Uint64
 	// symbolWalks counts statement AST walks for document symbols.
 	symbolWalks atomic.Uint64
+	// suggestionChecks counts the catalog changes tested against a cached
+	// analysis's suggestion targets (catalogChangeView.stale).
+	suggestionChecks atomic.Uint64
 
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
@@ -150,8 +153,11 @@ type cachedResolved struct {
 	// analyzedGen is the catalog generation the analysis ran at, and
 	// catalogDeps the tables it depends on (see catalogChangeView.stale).
 	// suggestTargets are the names its "did you mean" hints were matched
-	// against; a change near one of them may change a hint.
+	// against; a change near one of them may change a hint. validGen is the
+	// newest generation at which stale found the analysis still valid, so
+	// later checks skip the changes up to it.
 	analyzedGen    uint64
+	validGen       uint64
 	catalogDeps    []string
 	catalogDepsAll bool
 	suggestTargets []string

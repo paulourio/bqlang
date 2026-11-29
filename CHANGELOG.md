@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- After a catalog update, the language server tests each logged change once against the "did you mean" targets of a cached statement that missed a table. It used to test every change since the statement's analysis again on each pass, so the work of a pass grew with the number of updates, up to 1,024 changes per such statement. In the 3,000-statement keystroke benchmark, a pass now makes 2,900 such tests instead of about 2,900 per update made so far, and allocates 56.7 MB per operation instead of 205 MB after 20 operations.
 - The catalog's log of missed tables finds earlier misses by lower-case name through an index of positions, instead of keeping a list of names for each name. The lists made one small live object per missed table, which the garbage collector marks on every cycle. On a 3,000-statement document whose tables all miss, the change removes about 2,800 of those objects; their extra marking work is the likely cause of a keystroke 3.6% to 4.9% slower since 1.5.1.
 
 ## [1.8.0] - 2026-11-29

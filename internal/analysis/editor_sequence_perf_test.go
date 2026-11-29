@@ -82,4 +82,5 @@ func benchmarkEditorKeystrokeSequence(b *testing.B, n int) {
 	ops := float64(b.N)
 	b.ReportMetric(float64(after.store.DiskTableQueries-before.store.DiskTableQueries)/ops, "diskq/op")
 	b.ReportMetric(float64(after.analyses-before.analyses)/ops, "analyzed/op")
+	b.ReportMetric(float64(after.suggestionChecks-before.suggestionChecks)/ops, "suggestchecks/op")
 }

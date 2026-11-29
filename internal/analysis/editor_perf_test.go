@@ -143,6 +143,9 @@ type perfCounters struct {
 	parses     uint64
 	analyses   uint64
 	goroutines uint64
+	// suggestionChecks counts catalog changes tested against suggestion
+	// targets (Engine.suggestionChecks).
+	suggestionChecks uint64
 }
 
 func readPerfCounters(eng *Engine, store *catalog.Store) perfCounters {
@@ -151,6 +154,8 @@ func readPerfCounters(eng *Engine, store *catalog.Store) perfCounters {
 		parses:     eng.freshParses.Load(),
 		analyses:   eng.freshAnalyses.Load(),
 		goroutines: perfReadGoroutinesCreated(),
+
+		suggestionChecks: eng.suggestionChecks.Load(),
 	}
 }
 

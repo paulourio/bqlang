@@ -3,6 +3,7 @@ package analysis
 import (
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/goccy/go-googlesql"
 
@@ -53,6 +54,9 @@ type catalogChangeView struct {
 	latest map[string]uint64
 	// changes holds the logged changes up to gen, oldest first.
 	changes []catalogChange
+	// suggestionChecks counts the changes stale tests against suggestion
+	// targets; it points at the engine's counter.
+	suggestionChecks *atomic.Uint64
 }
 
 // InvalidateCatalog notifies the engine that cached catalog metadata for ref
@@ -91,7 +95,12 @@ func (e *Engine) catalogChangesAt(gen uint64) *catalogChangeView {
 		return v
 	}
 
-	v := &catalogChangeView{gen: gen, floor: e.catalogFloor, latest: make(map[string]uint64, len(e.catalogChanges))}
+	v := &catalogChangeView{
+		gen:              gen,
+		floor:            e.catalogFloor,
+		latest:           make(map[string]uint64, len(e.catalogChanges)),
+		suggestionChecks: &e.suggestionChecks,
+	}
 	for i, ch := range e.catalogChanges {
 		if ch.gen > gen {
 			break
@@ -113,9 +122,24 @@ func (e *Engine) catalogChangesAt(gen uint64) *catalogChangeView {
 }
 
 // stale reports whether a catalog change after res was analyzed may change
-// its result.
+// its result. When it may not, stale records v's generation in res, so a
+// later call tests only the changes after it. Without that record, every
+// pass tested again every change since the analysis, up to
+// maxCatalogChanges per statement that missed a table.
 func (v *catalogChangeView) stale(res *cachedResolved) bool {
-	g := res.analyzedGen
+	if v.staleSince(res, max(res.analyzedGen, res.validGen)) {
+		return true
+	}
+
+	if v != nil {
+		res.validGen = max(res.validGen, v.gen)
+	}
+
+	return false
+}
+
+// staleSince reports whether a change after generation g may change res.
+func (v *catalogChangeView) staleSince(res *cachedResolved, g uint64) bool {
 	switch {
 	case v == nil || g >= v.gen:
 		return false
@@ -133,6 +157,10 @@ func (v *catalogChangeView) stale(res *cachedResolved) bool {
 
 	if len(res.suggestTargets) > 0 {
 		for i := len(v.changes) - 1; i >= 0 && v.changes[i].gen > g; i-- {
+			if v.suggestionChecks != nil {
+				v.suggestionChecks.Add(1)
+			}
+
 			if catalog.SuggestionMayChange(res.suggestTargets, v.changes[i].ref) {
 				return true
 			}
