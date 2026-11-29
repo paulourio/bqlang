@@ -28,6 +28,9 @@ func BenchmarkInlineCompleteLargeDocument(b *testing.B) {
 		b.Run(fmt.Sprintf("stmts=%d/cursor=group_by", n), func(b *testing.B) {
 			benchmarkInlineCompleteTail(b, n, inlinePerfGroupByTail)
 		})
+		b.Run(fmt.Sprintf("stmts=%d/cursor=unique_prefix", n), func(b *testing.B) {
+			benchmarkInlineCompleteTail(b, n, inlinePerfPrefixTail)
+		})
 	}
 }
 
@@ -54,10 +57,12 @@ func benchmarkInlineCompleteTail(b *testing.B, n int, tail string) {
 }
 
 // Statements appended to perfDocument for the cursor to end: after a FROM
-// on a partitioned table, and after GROUP BY, which analyzes the statement.
+// on a partitioned table, after GROUP BY, which analyzes the statement, and
+// in a word only one completion item starts with, which runs completion.
 const (
 	inlinePerfPartitionTail = "\nSELECT id\n  FROM bench_part "
 	inlinePerfGroupByTail   = "\nSELECT dt, COUNT(*) AS n\n  FROM bench_part\n GROUP BY "
+	inlinePerfPrefixTail    = "\nSELECT APPROX_COUNT_DI"
 )
 
 // newInlinePerfEngine opens perfDocument(n) with the cursor after col_<n/2>,

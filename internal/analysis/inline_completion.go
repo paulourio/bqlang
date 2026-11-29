@@ -28,7 +28,9 @@ type InlineSuggestion struct {
 //
 // It suggests, in order of preference: a partition filter after
 // FROM <table> on a partitioned table, the column lists and join columns
-// the catalog determines (see inline_boilerplate.go), the closer of an
+// the catalog determines (see inline_boilerplate.go), the one CTE the
+// final query's FROM has not read yet, the rest of a word that only one
+// completion item starts with (see inline_prefix.go), the closer of an
 // open Jinja block, script block or CASE, and the closing bracket after a
 // complete operand.
 func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Position) ([]InlineSuggestion, error) {
@@ -68,6 +70,14 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 	}
 
 	if s := e.groupBySuggestions(entry, snap, st, off); s != nil {
+		return s, nil
+	}
+
+	if s := unreferencedCTESuggestion(snap, st, off); s != nil {
+		return s, nil
+	}
+
+	if s := e.uniquePrefixSuggestion(ctx, uri, snap, pos, off); s != nil {
 		return s, nil
 	}
 

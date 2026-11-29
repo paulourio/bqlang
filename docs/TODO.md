@@ -59,10 +59,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## LSP and rule sets
 
-- [ ] **Inline completion, second slice (for bqui ghost text).** `textDocument/inlineCompletion` ships partition filters after a `FROM` clause or a `WHERE` condition, the `INSERT` and `MERGE` column lists, `USING` and `ON` join columns and `GROUP BY` items the catalog determines, `THEN` and `DO` after a finished condition, closers for open script blocks, `CASE … ELSE` and Jinja blocks, and closing brackets (`lsp/PROTOCOL.md` §3.6). It answers in a median of 1.24 ms on the 3,000-statement editor document (`BenchmarkInlineCompleteLargeDocument`, 10 rounds pinned to an idle P-core). The same ground rules apply to the rest: return nothing unless the parse, the catalog cache or the configuration determines the text, and never add a lint finding. Remaining, in order:
-  1. **Unique prefixes.** The one column, table, function, struct field, CTE, GQL label or pipe operator that matches a typed prefix. After `FROM` in the final query, the one CTE nothing references yet.
-
-  Done when each kind has a test with a negative control and the benchmark stays within 20 ms.
+- [ ] **Unique table names in inline completion.** Ghost text completes a word that only one completion item starts with, but not a table name after `FROM`: completion lists tables through dataset and table discovery, which may call BigQuery, and inline completion never waits on the network (`Engine.complete` without `wait`). Done when the table candidates come from the catalog cache alone, so a unique cached table name is completed inline, with a test that a name the cache lacks gets nothing and issues no request.
 
 ## Test hygiene
 

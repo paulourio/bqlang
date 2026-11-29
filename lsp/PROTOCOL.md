@@ -302,6 +302,8 @@ Returns ghost text to insert at the cursor. A wrong suggestion costs the user mo
 | `CASE WHEN <condition> `, script `IF` or `ELSEIF <condition> `, once the condition ends with an operand and holds a comparison or a predicate (`IS`, `IN`, `LIKE`, `EXISTS`, `BETWEEN … AND`), or is `TRUE` or `FALSE`; `CASE x WHEN <value> ` | `THEN` |
 | `WHILE <condition> `, under the same rule | `DO` |
 | `CASE … ELSE <value> ` | `END` |
+| `WITH a AS (…), b AS (… a …) SELECT … FROM `, when one CTE is still unread | that CTE's name |
+| a word of two or more characters that only one completion item starts with: a column, function, CTE, struct field, keyword or pipe operator | the rest of the word, in the case it was typed in when that differs from the item's |
 | a blank line after the last statement of an open `BEGIN`, `IF`, `LOOP`, `WHILE`, `FOR` or `REPEAT` block | `END;`, `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;` or `END REPEAT;` |
 | a blank line in the body of an open `{% if %}`, `{% for %}` or `{% macro %}` | `{% endif %}`, `{% endfor %}` or `{% endmacro %}` |
 | a complete operand inside an open `(` or `[` that holds no subquery | `)` or `]` |

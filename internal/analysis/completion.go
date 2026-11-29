@@ -24,6 +24,14 @@ const (
 
 // Complete returns context-aware autocomplete suggestions at pos in uri.
 func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) (*CompletionList, error) {
+	return e.complete(ctx, uri, pos, true)
+}
+
+// complete answers Complete. Without wait it never blocks on the catalog:
+// it neither waits for pending tables nor lists datasets and tables for a
+// table path, and marks the list incomplete instead, as inline completion
+// needs.
+func (e *Engine) complete(ctx context.Context, uri string, pos syntax.Position, wait bool) (*CompletionList, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -58,6 +66,10 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 	}
 
 	if tpCtx, isTablePath := detectTablePathContext(stmtSQL, localOff); isTablePath {
+		if !wait {
+			return &CompletionList{IsIncomplete: true, Items: []CompletionItem{}}, nil
+		}
+
 		list := completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
 		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
 		if len(headItems) > 0 && start == prefixStart {
@@ -72,11 +84,11 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 	// see it.
 	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
 	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
-	if len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
+	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
 	}
 
-	isIncomplete := len(items) == 0 && hasPendingCompletionTables(branchSnap, stmtSQL)
+	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, stmtSQL)
 	// After a whole statement head, such as CREATE TABLE, its optional
 	// keywords join the usual items, since a name may follow instead.
 	items = append(items, headItems...)
