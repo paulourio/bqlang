@@ -20,7 +20,7 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | `@all` | 108 | Every rule. Same as `ALL`. |
 | `@ast-only` | 80 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
 | `@semantic` | 7 | Rules in the Semantic tier: they run only when catalog resolution is active. |
-| `@fixable` | 65 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
+| `@fixable` | 64 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
 | `@safe-fix` | 30 | Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply. |
 
 ## aliasing
@@ -137,7 +137,7 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | [`BQC001`](bqc001.md) | NOT IN with nullable subquery | `not-in-nullable-subquery` | On | `warning` | Hybrid | `unsafe` | Implemented |
 | [`BQC002`](bqc002.md) | Comma UNNEST drops rows | `comma-unnest-drops-rows` | On | `warning` | AST | `unsafe` | Implemented |
 | [`BQC003`](bqc003.md) | MERGE partition purge trap | `merge-partition-purge-trap` | On | `error` | Hybrid | `display_only` | Implemented |
-| [`BQC004`](bqc004.md) | Unshielded ROLLBACK in EXCEPTION | `unshielded-rollback-in-exception` | On | `warning` | AST | `unsafe` | Implemented |
+| [`BQC004`](bqc004.md) | Unshielded ROLLBACK in EXCEPTION | `unshielded-rollback-in-exception` | On | `warning` | AST | `none` | Implemented |
 | [`BQC005`](bqc005.md) | Prohibited statement in transaction | `prohibited-stmt-in-transaction` | On | `error` | AST | `none` | Implemented |
 | [`BQC006`](bqc006.md) | Division without SAFE_DIVIDE | `division-without-safe-divide` | Off | `warning` | Hybrid | `unsafe` | Implemented |
 | [`BQC007`](bqc007.md) | Implicit window frame with ORDER BY | `window-default-range-frame` | On | `info` | AST | `display_only` | Implemented |

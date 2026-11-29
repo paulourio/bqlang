@@ -1,6 +1,10 @@
--- Corrected Form (Absorbs redundant rollback signals gracefully)
+-- Corrected Form (rolls back only while the transaction is open, then re-raises the original error)
+DECLARE in_tx BOOL DEFAULT FALSE;
+
 BEGIN
   BEGIN TRANSACTION;
+
+  SET in_tx = TRUE;
 
   UPDATE `fin_ledger_04_anl.account_dim`
      SET balance_amt = balance_amt - 100
@@ -11,12 +15,12 @@ BEGIN
    WHERE account_id = 'B';
 
   COMMIT TRANSACTION;
+
+  SET in_tx = FALSE;
 EXCEPTION WHEN ERROR THEN
-  BEGIN
+  IF in_tx THEN
     ROLLBACK TRANSACTION;
-  EXCEPTION WHEN ERROR THEN
-    -- Transaction was already cancelled by engine
-  END;
+  END IF;
 
   RAISE;
 END;

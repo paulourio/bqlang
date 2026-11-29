@@ -1,5 +1,12 @@
 rule = "BQC004"
 
+# BigQuery behavior these cases encode, checked against BigQuery on
+# 2026-11-28: a handler ROLLBACK with no active transaction fails with "There
+# is no active transaction to rollback" and that error replaces the original
+# one; an inner BEGIN ... EXCEPTION block does not catch it; @@in_transaction
+# does not exist; a BOOL variable set around the transaction guards the
+# rollback in every position of the error.
+
 [[cases]]
 description = "Bare ROLLBACK TRANSACTION inside EXCEPTION WHEN ERROR THEN triggers BQC004"
 kind = "positive"
@@ -16,8 +23,9 @@ END;
 """
 
 [[cases]]
-description = "ROLLBACK TRANSACTION wrapped inside nested BEGIN EXCEPTION block is exempt"
-kind = "negative"
+description = "An inner BEGIN EXCEPTION block cannot catch the rollback error, so it still triggers BQC004"
+kind = "positive"
+expect_count = 1
 input = """
 BEGIN
   BEGIN TRANSACTION;
@@ -32,7 +40,71 @@ END;
 """
 
 [[cases]]
-description = "Jinja block wrapping unshielded ROLLBACK in EXCEPTION triggers BQC004"
+description = "@@in_transaction is not a BigQuery system variable, so guarding with it still triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  INSERT INTO orders (order_id) VALUES (1);
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  IF @@in_transaction THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+END;
+"""
+
+[[cases]]
+description = "ROLLBACK guarded by a script variable, bare or compared with TRUE, is exempt"
+kind = "negative"
+input = """
+DECLARE in_tx BOOL DEFAULT FALSE;
+BEGIN
+  BEGIN TRANSACTION;
+  SET in_tx = TRUE;
+  INSERT INTO orders (order_id) VALUES (1);
+  COMMIT TRANSACTION;
+  SET in_tx = FALSE;
+EXCEPTION WHEN ERROR THEN
+  IF in_tx THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+  IF in_tx = TRUE AND @@error.message IS NOT NULL THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+  RAISE USING MESSAGE = @@error.message;
+END;
+"""
+
+[[cases]]
+description = "ROLLBACK in ELSE, a system-variable ELSEIF, or a NOT branch still triggers BQC004"
+kind = "positive"
+expect_count = 3
+input = """
+DECLARE in_tx BOOL DEFAULT FALSE;
+BEGIN
+  BEGIN TRANSACTION;
+  SET in_tx = TRUE;
+  INSERT INTO orders (order_id) VALUES (1);
+  COMMIT TRANSACTION;
+  SET in_tx = FALSE;
+EXCEPTION WHEN ERROR THEN
+  IF in_tx THEN
+    SELECT 1;
+  ELSEIF @@error.message = 'x' THEN
+    ROLLBACK TRANSACTION;
+  ELSE
+    ROLLBACK TRANSACTION;
+  END IF;
+  IF NOT in_tx THEN
+    ROLLBACK TRANSACTION;
+  END IF;
+END;
+"""
+
+[[cases]]
+description = "Jinja block wrapping unguarded ROLLBACK in EXCEPTION triggers BQC004"
 kind = "jinja"
 filename = "rollback.sql.j2"
 expect_count = 1
@@ -49,7 +121,7 @@ END;
 """
 
 [[cases]]
-description = "Pipe query in BEGIN TRANSACTION with unshielded ROLLBACK triggers BQC004"
+description = "Pipe query in BEGIN TRANSACTION with unguarded ROLLBACK triggers BQC004"
 kind = "pipe"
 expect_count = 1
 input = """
@@ -62,9 +134,9 @@ END;
 """
 
 [[cases]]
-description = "Unsafe fix wraps ROLLBACK in nested BEGIN EXCEPTION block and second pass is a no-op"
+description = "BQC004 has no autofix, so a fix pass leaves the script unchanged"
 kind = "idempotence"
-fix_mode = "unsafe"
+fix_mode = "none"
 input = """
 BEGIN
   BEGIN TRANSACTION;
@@ -72,47 +144,5 @@ BEGIN
   COMMIT TRANSACTION;
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
-END;
-"""
-
-[[cases]]
-description = "ROLLBACK guarded by IF @@in_transaction THEN is exempt"
-kind = "negative"
-input = """
-BEGIN
-  BEGIN TRANSACTION;
-  INSERT INTO orders (order_id) VALUES (1);
-  COMMIT TRANSACTION;
-EXCEPTION WHEN ERROR THEN
-  IF @@in_transaction THEN
-    ROLLBACK TRANSACTION;
-  END IF;
-  IF @@in_transaction = TRUE AND @@error.message IS NOT NULL THEN
-    ROLLBACK TRANSACTION;
-  END IF;
-  RAISE USING MESSAGE = @@error.message;
-END;
-"""
-
-[[cases]]
-description = "ROLLBACK in ELSE, unrelated ELSEIF, or NOT @@in_transaction branches still triggers BQC004"
-kind = "positive"
-expect_count = 3
-input = """
-BEGIN
-  BEGIN TRANSACTION;
-  INSERT INTO orders (order_id) VALUES (1);
-  COMMIT TRANSACTION;
-EXCEPTION WHEN ERROR THEN
-  IF @@in_transaction THEN
-    SELECT 1;
-  ELSEIF @@error.message = 'x' THEN
-    ROLLBACK TRANSACTION;
-  ELSE
-    ROLLBACK TRANSACTION;
-  END IF;
-  IF NOT @@in_transaction THEN
-    ROLLBACK TRANSACTION;
-  END IF;
 END;
 """

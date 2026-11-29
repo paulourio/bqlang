@@ -437,16 +437,17 @@ func TestBQCorrectnessRules(t *testing.T) {
 		bad := "BEGIN BEGIN TRANSACTION; UPDATE t SET x = 1 WHERE TRUE; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;"
 		f := runSingleRuleOnSQL(t, "BQC004", bad, nil, nil, nil)
 		require.Len(t, f, 1)
-		require.Len(t, f[0].Fixes, 1)
-		assert.Equal(t, rules.ApplicabilityUnsafe, f[0].Fixes[0].Applicability)
-		assert.Contains(t, f[0].Fixes[0].Edits[0].NewText, "EXCEPTION WHEN ERROR THEN")
+		assert.Empty(t, f[0].Fixes, "the working rewrite edits far from the finding, so there is no autofix")
 
-		// Nested BEGIN without EXCEPTION handler is STILL unshielded.
+		// A nested BEGIN, with or without its own handler, does not catch
+		// BigQuery's "no active transaction" error.
 		badNested := "BEGIN BEGIN TRANSACTION; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN BEGIN ROLLBACK TRANSACTION; END; END;"
 		assert.Len(t, runSingleRuleOnSQL(t, "BQC004", badNested, nil, nil, nil), 1)
+		badShield := "BEGIN BEGIN TRANSACTION; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN BEGIN ROLLBACK TRANSACTION; EXCEPTION WHEN ERROR THEN END; END;"
+		assert.Len(t, runSingleRuleOnSQL(t, "BQC004", badShield, nil, nil, nil), 1)
 
-		// Nested BEGIN WITH EXCEPTION handler is shielded.
-		good := "BEGIN BEGIN TRANSACTION; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN BEGIN ROLLBACK TRANSACTION; EXCEPTION WHEN ERROR THEN END; END;"
+		// A script variable set around the transaction guards the rollback.
+		good := "DECLARE in_tx BOOL DEFAULT FALSE; BEGIN BEGIN TRANSACTION; SET in_tx = TRUE; COMMIT TRANSACTION; SET in_tx = FALSE; EXCEPTION WHEN ERROR THEN IF in_tx THEN ROLLBACK TRANSACTION; END IF; END;"
 		assert.Empty(t, runSingleRuleOnSQL(t, "BQC004", good, nil, nil, nil))
 	})
 

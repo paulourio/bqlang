@@ -1,4 +1,4 @@
--- Non-Compliant Form (Throws 400 when transaction already rolled back)
+-- Non-Compliant Form (an error before BEGIN TRANSACTION or after COMMIT makes the ROLLBACK fail and hides the original error)
 BEGIN
   BEGIN TRANSACTION;
 

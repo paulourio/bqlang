@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `BQC004` against BigQuery's actual behavior. A handler `ROLLBACK TRANSACTION` with no open transaction, as after an error before `BEGIN TRANSACTION` or after `COMMIT TRANSACTION`, fails with "There is no active transaction to rollback", and that error replaces the original one. The rule accepted two guards that do not prevent this: an inner `BEGIN ... EXCEPTION` block, which cannot catch that error, and `IF @@in_transaction`, which BigQuery rejects as an unrecognized name. Its unsafe autofix wrote the first of them. The rule now accepts a rollback guarded by a script variable (`IF in_tx THEN ROLLBACK TRANSACTION`), reports the other two, and has no autofix, since the working rewrite declares and sets a variable far from the finding. The rule's message names the guard that works.
+
 ## [1.3.0] - 2026-11-28
 
 ### Added

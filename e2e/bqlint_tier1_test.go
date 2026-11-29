@@ -1290,13 +1290,9 @@ func TestTier1_FA07_AutofixAndFormat(t *testing.T) {
 		ws := t.TempDir()
 
 		cleanSrc := strings.Join([]string{
-			"BEGIN",
-			"  BEGIN TRANSACTION;",
-			"  UPDATE users SET country = 'US' WHERE user_id = 1;",
-			"  COMMIT TRANSACTION;",
-			"EXCEPTION WHEN ERROR THEN",
-			"  ROLLBACK TRANSACTION;",
-			"END;",
+			"SELECT country, COUNT(1) AS n_users",
+			"  FROM users",
+			" GROUP BY country;",
 		}, "\n") + "\n"
 		// Ensure cleanSrc is pre-formatted by bqfmt (reads stdin when no file args are given) so auto triggers.
 		fmtPre := runCLI(t, fmtBin, ws, env.env, cleanSrc)
@@ -2494,7 +2490,7 @@ func TestTier1_All108Rules_PositiveNegative(t *testing.T) {
 		{code: "BQC001", posSQL: "SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM orders)\n", negSQL: "SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM orders WHERE user_id IS NOT NULL)\n", posLine: 1, severity: "warning"},
 		{code: "BQC002", posSQL: "SELECT u.user_id, el FROM users AS u, UNNEST([1, 2]) AS el\n", negSQL: "SELECT u.user_id, el FROM users AS u LEFT JOIN UNNEST([1, 2]) AS el\n", posLine: 1, severity: "warning"},
 		{code: "BQC003", posSQL: "MERGE INTO orders AS t USING stg AS s ON t.order_dt >= DATE '2026-03-01' AND t.order_id = s.order_id WHEN NOT MATCHED BY SOURCE THEN DELETE\n", negSQL: "MERGE INTO orders AS t USING stg AS s ON t.order_id = s.order_id WHEN NOT MATCHED BY SOURCE AND t.order_dt >= DATE '2026-03-01' THEN DELETE\n", posLine: 1, severity: "error"},
-		{code: "BQC004", posSQL: "BEGIN BEGIN TRANSACTION; UPDATE users SET country = 'US' WHERE user_id = 1; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;\n", negSQL: "BEGIN BEGIN TRANSACTION; UPDATE users SET country = 'US' WHERE user_id = 1; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN BEGIN ROLLBACK TRANSACTION; EXCEPTION WHEN ERROR THEN END; END;\n", posLine: 1, severity: "warning"},
+		{code: "BQC004", posSQL: "BEGIN BEGIN TRANSACTION; UPDATE users SET country = 'US' WHERE user_id = 1; COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;\n", negSQL: "DECLARE in_tx BOOL DEFAULT FALSE; BEGIN BEGIN TRANSACTION; SET in_tx = TRUE; UPDATE users SET country = 'US' WHERE user_id = 1; COMMIT TRANSACTION; SET in_tx = FALSE; EXCEPTION WHEN ERROR THEN IF in_tx THEN ROLLBACK TRANSACTION; END IF; RAISE USING MESSAGE = @@error.message; END;\n", posLine: 1, severity: "warning"},
 		{code: "BQC005", posSQL: "BEGIN BEGIN TRANSACTION; CREATE TABLE p.ds.perm (x INT64); COMMIT TRANSACTION; END;\n", negSQL: "BEGIN BEGIN TRANSACTION; CREATE TEMP TABLE tmp (x INT64); COMMIT TRANSACTION; END;\n", posLine: 1, severity: "error"},
 		{code: "BQC006", resolve: true, sel: "BQC006", posSQL: "SELECT a / b AS r FROM metrics\n", negSQL: "SELECT SAFE_DIVIDE(a, b) AS r FROM metrics\n", posLine: 1},
 		{code: "BQC007", posSQL: "SELECT user_id, LAST_VALUE(country) OVER (PARTITION BY user_id ORDER BY signup_at) AS c FROM users\n", negSQL: "SELECT user_id, LAST_VALUE(country) OVER (PARTITION BY user_id ORDER BY signup_at ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c FROM users\n", posLine: 1, severity: "info"},

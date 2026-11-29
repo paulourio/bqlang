@@ -260,8 +260,10 @@ BEGIN
   DECLARE sender_id INT64 DEFAULT 1001;
   DECLARE recipient_id INT64 DEFAULT 2002;
   DECLARE available_balance_amt FLOAT64;
+  DECLARE in_tx BOOL DEFAULT FALSE;
 
   BEGIN TRANSACTION;
+  SET in_tx = TRUE;
 
     -- Query current sender balance within transaction snapshot
     SET available_balance_amt = (
@@ -291,12 +293,13 @@ BEGIN
       (sender_id, recipient_id, ROUND(transfer_amt, 2), CURRENT_TIMESTAMP());
 
   COMMIT TRANSACTION;
+  SET in_tx = FALSE;
 
 EXCEPTION WHEN ERROR THEN
-  BEGIN
+  -- Roll back only while the transaction is open: a ROLLBACK with no open
+  -- transaction fails, and its error would replace the original one.
+  IF in_tx THEN
     ROLLBACK TRANSACTION;
-  EXCEPTION WHEN ERROR THEN
-    -- Safely absorb errors if transaction was already aborted by OCC conflict or earlier rollback
-  END;
+  END IF;
   RAISE USING MESSAGE = CONCAT('Wallet transaction failed with error: ', @@error.message);
 END;

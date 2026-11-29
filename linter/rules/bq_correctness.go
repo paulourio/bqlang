@@ -1,7 +1,6 @@
 package rules
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
@@ -1340,69 +1339,40 @@ func mergeStmtMatchesASTNode(
 
 // --- BQC004: Unshielded ROLLBACK TRANSACTION inside EXCEPTION handler ---
 
+// checkBQC004Node reports ROLLBACK TRANSACTION in an exception handler that
+// can run while no transaction is active. BigQuery then fails the rollback
+// with "There is no active transaction to rollback", and that error replaces
+// the one the handler caught. Neither an inner BEGIN ... EXCEPTION block,
+// which cannot catch that error, nor @@in_transaction, which BigQuery does
+// not define, avoids it. The rule therefore accepts only a rollback guarded
+// by a script variable, as in IF in_tx THEN ROLLBACK TRANSACTION.
+//
+// There is no autofix: the working rewrite declares a variable at the top of
+// the script and sets it around the transaction, edits far from the finding.
 func checkBQC004Node(ctx *ASTContext, nodeIdx uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
 		return
 	}
 
 	a := ctx.FlatAST
-	if !isUnshieldedRollbackInException(a, nodeIdx) {
+	if !isUnguardedRollbackInException(a, nodeIdx) {
 		return
 	}
 
-	rbSpan := nodeSpan(a, nodeIdx)
-	replaceEnd := rbSpan.End
-	if semiTok, ok := firstNonTriviaTokenAfter(a.Tokens, ctx.StmtSQL, rbSpan.End, ";"); ok {
-		replaceEnd = semiTok.End
-	}
-
-	indent := lineIndentAt(ctx.StmtSQL, rbSpan.Start)
-	kwBegin := formatter.FormatKeyword("BEGIN", ctx.PrintOpts)
-	kwRollback := formatter.FormatKeyword("ROLLBACK TRANSACTION", ctx.PrintOpts)
-	kwException := formatter.FormatKeyword("EXCEPTION WHEN ERROR THEN", ctx.PrintOpts)
-	kwEnd := formatter.FormatKeyword("END", ctx.PrintOpts)
-
-	wrapped := fmt.Sprintf(
-		"%s\n%s  %s;\n%s%s\n%s  -- Transaction already rolled back\n%s%s;",
-		kwBegin,
-		indent, kwRollback,
-		indent, kwException,
-		indent,
-		indent, kwEnd,
-	)
-
 	ctx.Report(Finding{
-		Code:    "BQC004",
-		Span:    rbSpan,
-		Message: "ROLLBACK TRANSACTION inside EXCEPTION WHEN ERROR THEN fails with HTTP 400 if BigQuery already auto-aborted the transaction; wrap it in an inner BEGIN ... EXCEPTION WHEN ERROR THEN END block",
-		Fixes: []FixSpec{
-			{
-				Description:   "Wrap ROLLBACK TRANSACTION in nested BEGIN ... EXCEPTION WHEN ERROR THEN block",
-				Applicability: ApplicabilityUnsafe,
-				Edits: []EditSpec{
-					{
-						Start:   rbSpan.Start,
-						End:     replaceEnd,
-						NewText: wrapped,
-					},
-				},
-			},
-		},
+		Code: "BQC004",
+		Span: nodeSpan(a, nodeIdx),
+		Message: "ROLLBACK TRANSACTION in an exception handler fails when no transaction is active, " +
+			"as after an error before BEGIN TRANSACTION or after COMMIT TRANSACTION, and its error replaces the original one; " +
+			"set a BOOL variable after BEGIN TRANSACTION, clear it after COMMIT TRANSACTION, and roll back only IF it is TRUE",
 	})
 }
 
-func isUnshieldedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
+func isUnguardedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
 	for cur := a.Nodes[rbIdx].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
 		switch a.Kind(cur) {
-		case googlesql.ASTNodeKindAstBeginEndBlock:
-			if a.ChildByKind(cur, googlesql.ASTNodeKindAstExceptionHandlerList) != sqlir.InvalidNode {
-				return false
-			}
 		case googlesql.ASTNodeKindAstStatementList:
-			if isInTransactionGuardedBranch(a, cur) {
-				// IF @@in_transaction THEN ROLLBACK ...: the rollback only
-				// runs while a transaction is still open, so it cannot hit
-				// the auto-aborted case.
+			if isVariableGuardedBranch(a, cur) {
 				return false
 			}
 		case googlesql.ASTNodeKindAstExceptionHandler:
@@ -1414,9 +1384,9 @@ func isUnshieldedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
 	return false
 }
 
-// isInTransactionGuardedBranch reports whether listID is the THEN branch of
-// an IF or ELSEIF whose condition requires @@in_transaction to be TRUE.
-func isInTransactionGuardedBranch(a *sqlir.FlatAST, listID uint32) bool {
+// isVariableGuardedBranch reports whether listID is the THEN branch of an IF
+// or ELSEIF whose condition requires a script variable to be TRUE.
+func isVariableGuardedBranch(a *sqlir.FlatAST, listID uint32) bool {
 	owner := a.Nodes[listID].Parent
 	if owner == sqlir.InvalidNode {
 		return false
@@ -1434,23 +1404,15 @@ func isInTransactionGuardedBranch(a *sqlir.FlatAST, listID uint32) bool {
 		return false
 	}
 
-	for _, c := range andConjuncts(a, cond) {
-		if isInTransactionTrue(a, c) {
-			return true
-		}
-	}
-
-	return false
+	return slices.ContainsFunc(andConjuncts(a, cond), func(c uint32) bool { return isVariableTrue(a, c) })
 }
 
-// isInTransactionTrue matches @@in_transaction and @@in_transaction = TRUE.
-func isInTransactionTrue(a *sqlir.FlatAST, exprID uint32) bool {
+// isVariableTrue matches a bare script variable, v, and v = TRUE. In an IF
+// condition a one-part name can only be a variable.
+func isVariableTrue(a *sqlir.FlatAST, exprID uint32) bool {
 	switch a.Kind(exprID) {
-	case googlesql.ASTNodeKindAstSystemVariableExpr:
-		path := a.ChildByKind(exprID, googlesql.ASTNodeKindAstPathExpression)
-		parts := a.PathParts(path)
-
-		return len(parts) == 1 && strings.EqualFold(parts[0], "in_transaction")
+	case googlesql.ASTNodeKindAstPathExpression:
+		return len(a.PathParts(exprID)) == 1
 	case googlesql.ASTNodeKindAstBinaryExpression:
 		if a.Payload(exprID) != "=" {
 			return false
@@ -1461,8 +1423,8 @@ func isInTransactionTrue(a *sqlir.FlatAST, exprID uint32) bool {
 			return false
 		}
 
-		return (isInTransactionTrue(a, lhs) && isBoolLiteral(a, rhs, true)) ||
-			(isInTransactionTrue(a, rhs) && isBoolLiteral(a, lhs, true))
+		return (isVariableTrue(a, lhs) && isBoolLiteral(a, rhs, true)) ||
+			(isVariableTrue(a, rhs) && isBoolLiteral(a, lhs, true))
 	default:
 		return false
 	}

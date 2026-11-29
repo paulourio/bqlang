@@ -268,7 +268,7 @@ func TestTier4_01_BigQueryCorpusCompliantZeroWarnings(t *testing.T) {
 			"compliant/cf_11_left_join_unnest.sql",
 			"compliant/cf_12_dedup_cte_before_join.sql",
 			"compliant/cf_13_set_based_merge.sql",
-			"compliant/cf_14_shielded_nested_rollback.sql",
+			"compliant/cf_14_guarded_rollback.sql",
 			"compliant/cf_15_merge_bounded_purge.sql",
 			"compliant/cf_25_flattened_top_level_ctes.sql",
 			"compliant/cf_26_with_expression_binding.sql",

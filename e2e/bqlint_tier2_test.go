@@ -532,7 +532,7 @@ func TestTier2_FA03_BQPerfCorrectnessBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "shielded.sql"), "BEGIN BEGIN TRANSACTION; CREATE TEMP TABLE tmp (x INT64); COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN BEGIN ROLLBACK TRANSACTION; EXCEPTION WHEN ERROR THEN END; END;\n")
+		writeFile(t, filepath.Join(ws, "shielded.sql"), "DECLARE in_tx BOOL DEFAULT FALSE; BEGIN BEGIN TRANSACTION; SET in_tx = TRUE; CREATE TEMP TABLE tmp (x INT64); COMMIT TRANSACTION; SET in_tx = FALSE; EXCEPTION WHEN ERROR THEN IF in_tx THEN ROLLBACK TRANSACTION; END IF; END;\n")
 		writeFile(t, filepath.Join(ws, "unshielded.sql"), "BEGIN BEGIN TRANSACTION; CREATE TABLE p.ds.perm (x INT64); COMMIT TRANSACTION; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;\n")
 
 		resOK := runCLI(t, bin, ws, env.env, "", "--select", "BQC004,BQC005", "--format", "json", "shielded.sql")

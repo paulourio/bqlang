@@ -191,13 +191,9 @@ func TestTier3_01_FixFormatAfterFixAutoAndExplicit(t *testing.T) {
 	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
 
 	rawClean := strings.Join([]string{
-		"BEGIN",
-		"  BEGIN TRANSACTION;",
-		"  UPDATE users SET country = 'US' WHERE user_id = 1;",
-		"  COMMIT TRANSACTION;",
-		"EXCEPTION WHEN ERROR THEN",
-		"  ROLLBACK TRANSACTION;",
-		"END;",
+		"SELECT country, COUNT(1) AS n_users",
+		"  FROM users",
+		" GROUP BY country;",
 	}, "\n") + "\n"
 	fmtRes := runCLI(t, fmtBin, ws, env.env, rawClean)
 	require.Equal(t, 0, fmtRes.exitCode, "stderr: %s", fmtRes.stderr)
@@ -208,7 +204,7 @@ func TestTier3_01_FixFormatAfterFixAutoAndExplicit(t *testing.T) {
 	assert.Equal(t, 0, resCleanFix.exitCode, "stderr: %s", resCleanFix.stderr)
 	cleanAfter, err := os.ReadFile(cleanPath)
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, strings.Count(string(cleanAfter), "EXCEPTION WHEN ERROR THEN"), 2, "BQC004 must wrap ROLLBACK TRANSACTION in nested BEGIN...EXCEPTION")
+	assert.Contains(t, string(cleanAfter), "COUNT(*)", "CV04 must rewrite COUNT(1)")
 	assert.Equal(t, 0, runCLI(t, fmtBin, ws, env.env, "", "--check", "clean_pre.sql").exitCode)
 
 	unfmtPath := filepath.Join(ws, "unformatted.sql")
@@ -931,7 +927,7 @@ func TestTier3_19_ProceduralScriptResolveAndUnsafeFix(t *testing.T) {
 	after, err := os.ReadFile(qPath)
 	require.NoError(t, err)
 	assert.NotContains(t, string(after), "ELSE NULL")
-	assert.GreaterOrEqual(t, strings.Count(string(after), "EXCEPTION WHEN ERROR THEN"), 2, "BQC004 must wrap ROLLBACK TRANSACTION in nested BEGIN...EXCEPTION")
+	assert.Equal(t, 1, strings.Count(string(after), "EXCEPTION WHEN ERROR THEN"), "BQC004 has no autofix, so the handler is left as written")
 }
 
 // T3-20: --stdin-filename + nested .bqfmt.toml + --diff (and exit 2 with positional arg).
