@@ -51,10 +51,7 @@ formatted = """
 SELECT PARSE_DATE(
          format_string => CONCAT("%", "x"),
          date_string =>
-           CONCAT(
-             CAST(10 + 2 AS STRING),
-             "/25/08"
-           )
+           CONCAT(CAST(10 + 2 AS STRING), "/25/08")
        )
 """
 

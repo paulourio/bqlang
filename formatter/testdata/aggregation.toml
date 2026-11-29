@@ -554,3 +554,61 @@ formatted = """
 FROM order_fact
 |> AGGREGATE ROUND(AVG(SUM(order_amt) GROUP BY order_dt), 2) AS avg_daily_amt GROUP BY region_cd
 """
+
+[[cases]]
+description = "Comparison of an aggregate over a CAST breaks the column list, not the call."
+input = """
+SELECT group_nm, SUM(CAST(metric_rt AS FLOAT64)) = 1.34 AS total FROM `table`
+"""
+formatted = """
+SELECT group_nm,
+       SUM(CAST(metric_rt AS FLOAT64)) = 1.34 AS total
+  FROM `table`
+"""
+
+[[cases]]
+description = "SAFE_CAST to a parameterized scalar type stays inline in an aggregate."
+input = """
+SELECT group_nm, SUM(SAFE_CAST(metric_rt AS NUMERIC(10, 2))) AS total FROM `table`
+"""
+formatted = """
+SELECT group_nm,
+       SUM(SAFE_CAST(metric_rt AS NUMERIC(10, 2))) AS total
+  FROM `table`
+"""
+
+[[cases]]
+description = "CAST to a non-scalar type still breaks the enclosing aggregate."
+input = """
+SELECT group_nm, SUM(CAST(metric_rt AS ARRAY<INT64>)) AS total FROM `table`
+"""
+formatted = """
+SELECT group_nm,
+       SUM(
+         CAST(metric_rt AS ARRAY<INT64>)
+       ) AS total
+  FROM `table`
+"""
+
+[[cases]]
+description = "CAST with a FORMAT clause still breaks the enclosing aggregate."
+input = """
+SELECT group_nm, MAX(CAST(dt AS STRING FORMAT 'YYYY')) AS y FROM `table`
+"""
+formatted = """
+SELECT group_nm,
+       MAX(
+         CAST(dt AS STRING FORMAT 'YYYY')
+       ) AS y
+  FROM `table`
+"""
+
+[[cases]]
+description = "Comparison over an aggregate of a column keeps the select list on one line."
+input = """
+SELECT group_nm, SUM(metric_rt) = 1.34 AS total FROM `table`
+"""
+formatted = """
+SELECT group_nm, SUM(metric_rt) = 1.34 AS total
+  FROM `table`
+"""
