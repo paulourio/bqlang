@@ -558,6 +558,20 @@ The rerun of `1bb31a9` against `2d4f042` confirms the plain-keystroke slowdown: 
 
 The recheck fix's samples do not overlap: the slowest of its 52 is 58.9 ms and the fastest before it 101.7 ms. Its gain grows with the length of a session, since the work it removes grew with each update. The miss-log index removes live objects that made `2d4f042` 3.2–4.1% slower, but at `4027a8d` a keystroke allocates 34 MiB instead of 90 MB, so a collection comes about every third keystroke, and the index no longer changes the keystroke's time measurably. The function `SuggestTableName` falls less than the distance alone because it still walks every cached table and builds three candidate names for each.
 
+**Branch rules once per shared statement, 2026-11-29 19:04–19:07.** The function `syntax.ResolveBranches` checks compatible secondary branches together in one projection, so they share one parsed statement, but `runBranchRules` linted that statement once per branch and kept only the findings inside each branch body: 200 runs of every rule for `benchdata.JinjaHeavy(200)`, which was 69.5% of its CPU. A statement is now linted once per projection (`branchRuns` in `linter/branches.go`), and each branch, in order, gets the findings inside its body. The test `TestBranchRunSharingMatchesPerBranchRuns` compares the output with per-branch runs on fixed and 150 random templates, which hold more than 50 findings in branches that share a projection; it fails when a branch gets no findings from the shared run, or when statements of one projection collapse into one. The A/B ran 15 rounds pinned to CPU 2, with the gate loosened to the limits of the benchmarking rules: SMT sibling under 25% busy, `some avg10` under 5 and at most 3 other P-cores over 30% busy. All 15 rounds stayed quiet, with CPU 3 at most 1% busy and `some avg10` at most 0.01.
+
+| Benchmark | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `LinterEndToEnd/all/jinja200` | 14.41 ms | 3.89 ms | −73.0% |
+| `LinterEndToEnd/all/jinja200`, allocations | 97,385 | 7,436 | −92.4% |
+| `LinterJinjaScaling/n25` | 775 µs | 651 µs | −16.0% |
+| `LinterJinjaScaling/n100` | 3.10 ms | 1.92 ms | −37.9% |
+| `LinterJinjaScaling/n400` | 23.20 ms | 7.29 ms | −68.6% |
+| `LinterEndToEnd/all/typical`, no branches | 567.4 µs | 567.1 µs | no change (p=0.44) |
+| `EditorLargeDocument/jinja/stmts=300/insert=x` | 4.312 ms | 4.315 ms | no change (p=0.43) |
+
+From 25 to 400 blocks, lint time grew 30 times for 16 times the blocks and now grows 11 times. The editor fixture gains nothing because none of its statements is shared by several secondary branches.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
