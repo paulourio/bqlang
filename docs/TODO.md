@@ -47,22 +47,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## LSP and rule sets
 
-- [ ] **Document tables request (for bqui Compose).** bqui's inline AI edit sends the model the schemas of the tables a query uses (bqui `docs/compose.md`). Add the request `bqpls/documentTables`:
-
-  ```
-  bqpls/documentTables {textDocument: {uri}, extraRefs?: [string]}
-    → {tables: [{ref, role: "read" | "write", statement, meta | null}], truncated: bool}
-  ```
-
-  - `read` covers tables and views in `FROM`, `JOIN`, subqueries and table functions; CTE names, temp tables and `UNNEST` aliases are not tables.
-  - `write` covers the targets of `CREATE TABLE … AS`, `INSERT`, `MERGE`, `UPDATE`, `DELETE` and `CREATE VIEW`. A target that does not exist yet comes back with `meta: null`.
-  - A table that a statement both reads and writes, such as a `MERGE` target, an `UPDATE` with a `WHERE`, or `INSERT INTO t SELECT … FROM t`, gets one entry per role.
-  - `statement` is the index into `bqpls/statements`.
-  - `extraRefs` are names bqui found in the user's instruction; they resolve with the document's defaults.
-  - `meta` holds columns with nested fields, types, modes and descriptions, partitioning, clustering, the require-partition-filter flag, table type and size. The response comes from the catalog cache only and never waits on the network; an uncached table returns `meta: null`.
-  - Bounds, per `CLAUDE.md`: at most 64 `extraRefs` (more fail with `InvalidParams` naming the limit), at most 256 entries in `tables`, and at most 1,000 columns per `meta`. Past a bound the response sets `truncated: true` rather than failing.
-
-  Done when the request is advertised as `capabilities.experimental.bqplsDocumentTables`, documented in `lsp/PROTOCOL.md`, and tested for each role, a table read and written by one statement, CTE and temp-table exclusion, uncached tables, `extraRefs`, and each bound with a control just under it, and the work ships in the next release.
 - [ ] **Inline completion (for bqui ghost text).** bqui shows grey suggestions after the cursor (bqui `docs/ghost-text.md`). Implement LSP 3.18 `textDocument/inlineCompletion`. A wrong suggestion costs the user more than none, so the request returns nothing unless the parse, the catalog cache or the configuration determines the text, and it never waits on the network. Suggestions follow the selected lint rules and bqfmt's casing and layout, so accepting one never adds a finding: `AS` per `AL01`, `INNER JOIN` per `AM05`, `GROUP BY ALL` per `BQI004`, names or positions per `AM06`. Half-typed statements go through the error-tolerant scope of `internal/analysis/completion_scope.go`, not a full parse. In order of delivery:
   1. **Closers.** `END` for an open `CASE`; closing `)`, `]` and `>`; `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;`, `END REPEAT;` and `END;` for script blocks; `THEN` after `WHEN` or `IF` conditions; `{% endif %}`, `{% endfor %}` and `{% endmacro %}` for the innermost open Jinja tag.
   2. **Boilerplate the catalog determines.** After `INSERT INTO t (`, the target's column list. After `MERGE … WHEN MATCHED THEN UPDATE SET `, `col = s.col` for each column the target and source share except the `ON` keys. After `WHEN NOT MATCHED THEN INSERT `, the column list and `VALUES (s.…)` when the source has every target column. After `USING (` or `JOIN … ON `, the shared column, only when the two sides share exactly one column name. After `GROUP BY `, the non-aggregated `SELECT` expressions, with `ALL` as the alternative.

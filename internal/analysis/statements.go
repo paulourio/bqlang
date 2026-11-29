@@ -54,24 +54,35 @@ func extractStatements(snap *DocumentSnapshot) []StatementInfo {
 		return []StatementInfo{}
 	}
 
-	spans := syntax.SplitStatements(snap.Text, snap.Tokens)
-	if len(spans) == 0 {
-		return []StatementInfo{}
-	}
+	bounds := statementBounds(snap)
+	out := make([]StatementInfo, 0, len(bounds))
 
-	out := make([]StatementInfo, 0, len(spans))
-	for _, sp := range spans {
-		start, end := trimStatementBounds(snap.Text, snap.Tokens, sp)
-		if start >= end {
-			continue
-		}
-
-		kind := classifyStatementSpan(snap, start, end)
+	for _, b := range bounds {
+		start, end := b[0], b[1]
 		out = append(out, StatementInfo{
 			Range: snap.LineIndex.RangeAt(start, end),
-			Kind:  kind,
+			Kind:  classifyStatementSpan(snap, start, end),
 			Text:  snap.Text[start:end],
 		})
+	}
+
+	return out
+}
+
+// statementBounds returns the byte bounds of the document's top-level
+// statements, in the order and with the indexes bqpls/statements uses.
+func statementBounds(snap *DocumentSnapshot) [][2]int {
+	if snap == nil || snap.Text == "" {
+		return nil
+	}
+
+	spans := syntax.SplitStatements(snap.Text, snap.Tokens)
+	out := make([][2]int, 0, len(spans))
+
+	for _, sp := range spans {
+		if start, end := trimStatementBounds(snap.Text, snap.Tokens, sp); start < end {
+			out = append(out, [2]int{start, end})
+		}
 	}
 
 	return out

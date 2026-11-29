@@ -1097,7 +1097,8 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 				Full:   &SemanticTokensFullOptions{Delta: true},
 			},
 			Experimental: &ExperimentalCapabilities{
-				BQPLSStatements: true,
+				BQPLSStatements:     true,
+				BQPLSDocumentTables: true,
 			},
 		},
 		ServerInfo: &ServerInfo{
@@ -1204,6 +1205,8 @@ func (s *Server) handleFeatureRequest(ctx context.Context, tr *Transport, msg RP
 		return s.handleRefreshCost(ctx, msg.Params)
 	case "bqpls/statements":
 		return s.handleStatements(ctx, msg.Params)
+	case "bqpls/documentTables":
+		return s.handleDocumentTables(ctx, msg.Params)
 	case "textDocument/formatting":
 		return s.handleFormatting(ctx, msg.Params)
 	default:

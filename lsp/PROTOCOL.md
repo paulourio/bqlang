@@ -221,7 +221,62 @@ Cancels any pending debounce timer for `textDocument.uri`, forces an immediate b
 
 Re-resolves the configuration (`.bqlang/config.toml`, the user file, a legacy `.bqfmt.toml`) of every open document, then republishes its diagnostics and cost. Send it after a configuration file may have changed outside the client, for example when an embedding application regains focus. It takes no parameters (`{}` or omitted).
 
-### 3.5 Configuration file watching
+### 3.5 `bqpls/documentTables` (Client -> Server Request)
+
+Returns the tables each statement of an open document reads and writes, with their cached metadata. bqui's Compose sends them to the model, so an AI edit sees the schemas a query uses.
+
+- **Capability**: `capabilities.experimental.bqplsDocumentTables == true`
+- **Reads** are table paths in `FROM`, `JOIN`, subqueries and `TABLE` arguments of table functions. CTE names, temp tables, `UNNEST` and paths that start with a table alias, such as `u.tags`, are not tables. A model in `MODEL m` is not a table either.
+- **Writes** are the targets of `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE TABLE` and the persistent `CREATE TABLE`, `CREATE VIEW` and `CREATE MATERIALIZED VIEW` statements. `UPDATE`, `DELETE` and `MERGE` also read their target, so the target gets one entry per role.
+- **`statement`** indexes the result of `bqpls/statements`. Statements nested in a `BEGIN … END` block belong to the block's statement. A statement that does not parse contributes no tables.
+- **`meta`** comes from the catalog cache only, so the request never waits on the network. A table that is not cached, including a write target that does not exist yet, has `"meta": null`; the server fetches it in the background, so a later request can return it.
+- **`extraRefs`** are table names found outside the document, such as in a user's instruction. They resolve with the document's default project and dataset and come back in `extra`, in request order.
+- **Bounds**: more than 64 `extraRefs` fail with `-32602` (`InvalidParams`) naming the limit. At most 256 entries come back in `tables`, and each `meta` holds at most 1,000 columns, nested fields included; past either cap the result is cut and `truncated` is `true`, and a cut table also has `"columnsTruncated": true`.
+- **Failure mode**: `-32602` when `textDocument.uri` is not open.
+
+**Request parameters:**
+
+```json
+{
+  "textDocument": { "uri": "file:///workspace/query.sql" },
+  "extraRefs": ["analytics.customers"]
+}
+```
+
+**Response payload:**
+
+```json
+{
+  "tables": [
+    {
+      "ref": "my-proj.analytics.orders",
+      "role": "read",
+      "statement": 0,
+      "meta": {
+        "type": "TABLE",
+        "columns": [
+          { "name": "order_id", "type": "INT64", "mode": "REQUIRED", "description": "Order key" },
+          { "name": "items", "type": "RECORD", "mode": "REPEATED", "fields": [{ "name": "sku", "type": "STRING", "mode": "NULLABLE" }] }
+        ],
+        "partitioning": { "kind": "time", "type": "DAY", "field": "order_dt" },
+        "clustering": ["customer_id"],
+        "requirePartitionFilter": true,
+        "numRows": 120000,
+        "numBytes": 52428800
+      }
+    },
+    { "ref": "my-proj.analytics.order_summary", "role": "write", "statement": 1, "meta": null }
+  ],
+  "extra": [
+    { "ref": "my-proj.analytics.customers", "meta": null }
+  ],
+  "truncated": false
+}
+```
+
+`partitioning.kind` is `"time"` for a column partitioned by `DAY`, `HOUR`, `MONTH` or `YEAR`, `"ingestion"` for `_PARTITIONTIME`, with no `field`, and `"range"` for integer-range partitioning.
+
+### 3.6 Configuration file watching
 
 After `initialized`, when the client sets `workspace.didChangeWatchedFiles.dynamicRegistration`, `bqpls` sends `client/registerCapability` for `workspace/didChangeWatchedFiles` with these watchers:
 

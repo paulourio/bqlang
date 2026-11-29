@@ -1,0 +1,198 @@
+package lsp_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/lsp"
+)
+
+func writeTableSchema(t *testing.T, dir, table, extra string, fields []string) {
+	t.Helper()
+
+	body := fmt.Sprintf(`{"tableReference": {"projectId": "my-proj", "datasetId": "analytics", "tableId": %q}, "type": "TABLE"%s,
+		"schema": {"fields": [%s]}}`, table, extra, strings.Join(fields, ","))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "my-proj.analytics."+table+".json"), []byte(body), 0o600))
+}
+
+func startDocumentTablesServer(t *testing.T, schemaDir, wsDir, text string) (*testClient, string) {
+	t.Helper()
+
+	initOpts, err := json.Marshal(map[string]any{
+		"defaultProject": "my-proj", "defaultDataset": "analytics",
+		"schemaDirs": []string{schemaDir}, "bigqueryApiEnabled": false,
+	})
+	require.NoError(t, err)
+
+	c := startTestServer(t, lsp.ServerOptions{})
+	resp := c.call("initialize", lsp.InitializeParams{RootURI: costFileURI(wsDir), InitializationOptions: initOpts})
+	require.Nil(t, resp.Error)
+
+	var init lsp.InitializeResult
+	require.NoError(t, json.Unmarshal(resp.Result, &init))
+	require.NotNil(t, init.Capabilities.Experimental)
+	require.True(t, init.Capabilities.Experimental.BQPLSDocumentTables)
+	c.notify("initialized", map[string]any{})
+
+	uri := costFileURI(filepath.Join(wsDir, "q.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: text},
+	})
+
+	return c, uri
+}
+
+func documentTables(t *testing.T, c *testClient, uri string, extra []string) (lsp.DocumentTablesResult, *lsp.ResponseError) {
+	t.Helper()
+
+	resp := c.call("bqpls/documentTables", lsp.DocumentTablesParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri}, ExtraRefs: extra,
+	})
+	if resp.Error != nil {
+		return lsp.DocumentTablesResult{}, resp.Error
+	}
+
+	var out lsp.DocumentTablesResult
+	require.NoError(t, json.Unmarshal(resp.Result, &out))
+
+	return out, nil
+}
+
+func TestDocumentTablesRolesAndExclusions(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	schemaDir := filepath.Join(wsDir, "schemas")
+	require.NoError(t, os.MkdirAll(schemaDir, 0o750))
+	writeTableSchema(t, schemaDir, "orders", `, "timePartitioning": {"type": "DAY", "field": "order_dt"}, "requirePartitionFilter": true`, []string{
+		`{"name": "order_id", "type": "INT64", "mode": "REQUIRED", "description": "Order key"}`,
+		`{"name": "order_dt", "type": "DATE"}`,
+		`{"name": "customer_id", "type": "STRING"}`,
+		`{"name": "tags", "type": "STRING", "mode": "REPEATED"}`,
+		`{"name": "items", "type": "RECORD", "mode": "REPEATED", "fields": [{"name": "sku", "type": "STRING"}]}`,
+	})
+	writeTableSchema(t, schemaDir, "customers", "", []string{`{"name": "customer_id", "type": "STRING"}`})
+
+	doc := strings.Join([]string{
+		"CREATE TEMP TABLE tmp AS SELECT customer_id FROM customers;",
+		"WITH recent AS (SELECT * FROM orders WHERE order_dt >= '2026-01-01')",
+		"SELECT r.order_id, tag FROM recent AS r INNER JOIN tmp USING (customer_id), UNNEST(r.tags) AS tag, r.items AS item;",
+		"MERGE orders_fact AS t USING orders AS s ON t.order_id = s.order_id WHEN MATCHED THEN DELETE;",
+		"INSERT INTO new_table (a) SELECT order_id FROM orders WHERE order_dt = '2026-01-01';",
+		"SELECT * FROM ML.PREDICT(MODEL m, TABLE customers);",
+	}, "\n") + "\n"
+
+	c, uri := startDocumentTablesServer(t, schemaDir, wsDir, doc)
+	res, rpcErr := documentTables(t, c, uri, []string{"customers", "other_ds.nope"})
+	require.Nil(t, rpcErr)
+	assert.False(t, res.Truncated)
+
+	var got []string
+	for _, e := range res.Tables {
+		got = append(got, fmt.Sprintf("%d %s %s meta=%t", e.Statement, e.Role, e.Ref, e.Meta != nil))
+	}
+
+	assert.ElementsMatch(t, []string{
+		"0 read my-proj.analytics.customers meta=true",
+		"1 read my-proj.analytics.orders meta=true",
+		"2 write my-proj.analytics.orders_fact meta=false",
+		"2 read my-proj.analytics.orders_fact meta=false",
+		"2 read my-proj.analytics.orders meta=true",
+		"3 write my-proj.analytics.new_table meta=false",
+		"3 read my-proj.analytics.orders meta=true",
+		"4 read my-proj.analytics.customers meta=true",
+	}, got, "the temp table, the CTE, UNNEST, the alias path r.items and the model are not tables")
+
+	var orders *lsp.TableMetaInfo
+	for _, e := range res.Tables {
+		if e.Ref == "my-proj.analytics.orders" {
+			orders = e.Meta
+		}
+	}
+
+	require.NotNil(t, orders)
+	assert.Equal(t, &lsp.TablePartitioningInfo{Kind: "time", Type: "DAY", Field: "order_dt"}, orders.Partitioning)
+	assert.True(t, orders.RequirePartitionFilter)
+	require.Len(t, orders.Columns, 5)
+	assert.Equal(t, lsp.TableColumnInfo{Name: "order_id", Type: "INT64", Mode: "REQUIRED", Description: "Order key"}, orders.Columns[0])
+	assert.Equal(t, []lsp.TableColumnInfo{{Name: "sku", Type: "STRING", Mode: "NULLABLE"}}, orders.Columns[4].Fields)
+
+	require.Len(t, res.Extra, 2)
+	assert.Equal(t, "my-proj.analytics.customers", res.Extra[0].Ref)
+	assert.NotNil(t, res.Extra[0].Meta)
+	assert.Equal(t, "my-proj.other_ds.nope", res.Extra[1].Ref)
+	assert.Nil(t, res.Extra[1].Meta)
+}
+
+// TestDocumentTablesBounds crosses each bound with a control just under it.
+func TestDocumentTablesBounds(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	schemaDir := filepath.Join(wsDir, "schemas")
+	require.NoError(t, os.MkdirAll(schemaDir, 0o750))
+
+	columns := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf(`{"name": "c%d", "type": "INT64"}`, i)
+		}
+
+		return out
+	}
+	writeTableSchema(t, schemaDir, "wide_ok", "", columns(1000))
+	writeTableSchema(t, schemaDir, "wide_cut", "", columns(1001))
+
+	tables := func(n int) string {
+		names := make([]string, n)
+		for i := range names {
+			names[i] = fmt.Sprintf("t%d", i)
+		}
+
+		return "SELECT 1 AS x FROM " + strings.Join(names, ", ")
+	}
+
+	doc := tables(256) + ";\n" + tables(1) + " CROSS JOIN wide_ok CROSS JOIN wide_cut;\n"
+	c, uri := startDocumentTablesServer(t, schemaDir, wsDir, doc)
+
+	var extra []string
+	for range 64 {
+		extra = append(extra, "t0")
+	}
+
+	res, rpcErr := documentTables(t, c, uri, extra)
+	require.Nil(t, rpcErr, "64 extra refs is at the limit")
+	require.Len(t, res.Tables, 256, "256 tables in the first statement fill the list")
+	assert.True(t, res.Truncated, "the second statement's tables are cut")
+
+	_, rpcErr = documentTables(t, c, uri, append(slices.Clone(extra), "t0"))
+	require.NotNil(t, rpcErr)
+	assert.Equal(t, lsp.ErrCodeInvalidParams, rpcErr.Code)
+	assert.Contains(t, rpcErr.Message, "the limit is 64")
+
+	// The column cap, apart from the table cap: the second statement alone.
+	c2, uri2 := startDocumentTablesServer(t, schemaDir, t.TempDir(), tables(1)+" CROSS JOIN wide_ok CROSS JOIN wide_cut;\n")
+	res, rpcErr = documentTables(t, c2, uri2, nil)
+	require.Nil(t, rpcErr)
+
+	byRef := map[string]*lsp.TableMetaInfo{}
+	for _, e := range res.Tables {
+		byRef[e.Ref] = e.Meta
+	}
+
+	require.NotNil(t, byRef["my-proj.analytics.wide_ok"])
+	assert.Len(t, byRef["my-proj.analytics.wide_ok"].Columns, 1000)
+	assert.False(t, byRef["my-proj.analytics.wide_ok"].ColumnsTruncated)
+	require.NotNil(t, byRef["my-proj.analytics.wide_cut"])
+	assert.Len(t, byRef["my-proj.analytics.wide_cut"].Columns, 1000)
+	assert.True(t, byRef["my-proj.analytics.wide_cut"].ColumnsTruncated)
+	assert.True(t, res.Truncated)
+}

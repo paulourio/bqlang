@@ -616,7 +616,71 @@ type ExecuteCommandOptions struct {
 
 // ExperimentalCapabilities declares custom server protocol extensions.
 type ExperimentalCapabilities struct {
-	BQPLSStatements bool `json:"bqplsStatements,omitempty"`
+	BQPLSStatements     bool `json:"bqplsStatements,omitempty"`
+	BQPLSDocumentTables bool `json:"bqplsDocumentTables,omitempty"`
+}
+
+// DocumentTablesParams carries parameters for bqpls/documentTables.
+type DocumentTablesParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	// ExtraRefs are table names found outside the document, such as in a
+	// user's instruction; they resolve with the document's defaults.
+	ExtraRefs []string `json:"extraRefs,omitempty"`
+}
+
+// DocumentTablesResult is the result of bqpls/documentTables.
+type DocumentTablesResult struct {
+	Tables []DocumentTableEntry `json:"tables"`
+	Extra  []ExtraTableEntry    `json:"extra"`
+	// Truncated reports that a bound cut the result: the table list, or the
+	// columns of at least one table.
+	Truncated bool `json:"truncated"`
+}
+
+// DocumentTableEntry is one table a statement reads or writes.
+type DocumentTableEntry struct {
+	Ref  string `json:"ref"`
+	Role string `json:"role"`
+	// Statement indexes the result of bqpls/statements.
+	Statement int            `json:"statement"`
+	Meta      *TableMetaInfo `json:"meta"`
+}
+
+// ExtraTableEntry is one table named in DocumentTablesParams.ExtraRefs.
+type ExtraTableEntry struct {
+	Ref  string         `json:"ref"`
+	Meta *TableMetaInfo `json:"meta"`
+}
+
+// TableMetaInfo is a table's cached metadata.
+type TableMetaInfo struct {
+	Type                   string                 `json:"type"`
+	Columns                []TableColumnInfo      `json:"columns"`
+	ColumnsTruncated       bool                   `json:"columnsTruncated,omitempty"`
+	Partitioning           *TablePartitioningInfo `json:"partitioning,omitempty"`
+	Clustering             []string               `json:"clustering,omitempty"`
+	RequirePartitionFilter bool                   `json:"requirePartitionFilter"`
+	NumRows                *int64                 `json:"numRows,omitempty"`
+	NumBytes               *int64                 `json:"numBytes,omitempty"`
+}
+
+// TableColumnInfo is one column; RECORD columns list their fields.
+type TableColumnInfo struct {
+	Name        string            `json:"name"`
+	Type        string            `json:"type"`
+	Mode        string            `json:"mode,omitempty"`
+	Description string            `json:"description,omitempty"`
+	Fields      []TableColumnInfo `json:"fields,omitempty"`
+}
+
+// TablePartitioningInfo describes how a table is partitioned. Kind is
+// "time" (Type is DAY, HOUR, MONTH or YEAR and Field the column),
+// "ingestion" (time partitioning on _PARTITIONTIME, with no Field), or
+// "range" (integer-range partitioning on Field).
+type TablePartitioningInfo struct {
+	Kind  string `json:"kind"`
+	Type  string `json:"type,omitempty"`
+	Field string `json:"field,omitempty"`
 }
 
 // ServerCapabilities declares supported LSP 3.17 capabilities.
