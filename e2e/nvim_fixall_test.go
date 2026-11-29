@@ -39,7 +39,8 @@ func TestNeovimFixAllAndFixOnSave(t *testing.T) {
 	luaScript := fmt.Sprintf(`
 local ok, err = xpcall(function()
   local bqpls = require("bqpls")
-  bqpls.setup({ fix_on_save = true, format_on_save = true })
+  -- A loaded machine can take longer than the 3 s default per request.
+  bqpls.setup({ fix_on_save = true, format_on_save = true, fix_all_timeout_ms = 30000 })
   vim.cmd.edit(vim.fn.fnameescape(%[1]q))
   local bufnr = vim.api.nvim_get_current_buf()
   assert(vim.bo[bufnr].filetype == "bqlang", "filetype " .. vim.bo[bufnr].filetype)

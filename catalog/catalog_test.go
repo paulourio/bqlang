@@ -284,8 +284,9 @@ func TestRestClientFetchListAndSingleflight(t *testing.T) {
 		case "/projects/p1/datasets/d1/tables/denied":
 			w.WriteHeader(http.StatusForbidden)
 		case "/projects/p1/datasets/d1/tables/slow":
-			time.Sleep(150 * time.Millisecond)
-			w.WriteHeader(http.StatusOK)
+			// Answer only once the client gives up, so the timeout fires
+			// however loaded the machine is.
+			<-r.Context().Done()
 		case "/projects/p1/datasets":
 			w.Header().Set("Content-Type", "application/json")
 			if r.URL.Query().Get("pageToken") == "" {
@@ -309,14 +310,20 @@ func TestRestClientFetchListAndSingleflight(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := catalog.NewRestClient(
-		catalog.WithBaseURL(srv.URL),
-		catalog.WithHTTPClient(srv.Client()),
-		catalog.WithTimeout(50*time.Millisecond),
-		catalog.WithTokenProvider(func(context.Context) (string, error) {
-			return "test-token", nil
-		}),
-	)
+	newClient := func(timeout time.Duration) *catalog.RestClient {
+		return catalog.NewRestClient(
+			catalog.WithBaseURL(srv.URL),
+			catalog.WithHTTPClient(srv.Client()),
+			catalog.WithTimeout(timeout),
+			catalog.WithTokenProvider(func(context.Context) (string, error) {
+				return "test-token", nil
+			}),
+		)
+	}
+
+	// The checks below wait on a gate and on each other, so a loaded machine
+	// must not hit the client timeout; only the "slow" check uses a short one.
+	client := newClient(10 * time.Second)
 
 	// Verify singleflight deduplication on concurrent FetchTable calls.
 	const callers = 6
@@ -336,7 +343,9 @@ func TestRestClientFetchListAndSingleflight(t *testing.T) {
 		}(i)
 	}
 
-	time.Sleep(10 * time.Millisecond)
+	// Open the gate only once every caller shares the one request.
+	require.Eventually(t, func() bool { return client.FlightWaiters("table:p1.d1.t1") == callers },
+		10*time.Second, time.Millisecond, "all callers join the in-flight request")
 	close(gate)
 	wg.Wait()
 
@@ -357,7 +366,7 @@ func TestRestClientFetchListAndSingleflight(t *testing.T) {
 	_, err = client.FetchTable(context.Background(), catalog.TableRef{Table: "incomplete"})
 	require.ErrorIs(t, err, catalog.ErrInvalidTableRef)
 
-	_, err = client.FetchTable(context.Background(), catalog.TableRef{Project: "p1", Dataset: "d1", Table: "slow"})
+	_, err = newClient(50*time.Millisecond).FetchTable(context.Background(), catalog.TableRef{Project: "p1", Dataset: "d1", Table: "slow"})
 	require.ErrorIs(t, err, catalog.ErrAPIError)
 
 	// ListDatasets pagination + ListTables.

@@ -57,8 +57,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Cache and test hygiene
 
-- [ ] **`TestNeovimFixAllAndFixOnSave` flake.** The test failed once under load and passed in 920 stress runs. Its `fix_all` request has a 3 s timeout that `setup()` could raise (`e2e/nvim_fixall_test.go`). Done when the timeout is raised and a stress run under load passes.
-- [ ] **`TestRestClientFetchListAndSingleflight` flake.** Under `go test -race ./...` it fails with `context deadline exceeded` at `catalog/catalog_test.go:343`; run alone, at HEAD or with later changes, it passes. Done when its deadline no longer depends on machine load and the full race suite passes repeatedly.
 - [ ] **Disk miss invalidation is coarse.** A local disk write clears every remembered disk miss, as `TestDiskCacheMissClearedByInvalidation` requires. Done when a write clears only the misses it could answer, or the roadmap records why it must clear them all.
 - [ ] **SARIF base URI.** SARIF reports embed the absolute working directory in `run.originalUriBaseIds`, because consumers need it to resolve `%SRCROOT%`. Decide whether users need a way to leave it out, for reports published outside the machine. Done when the decision is recorded in `docs/config.md`.
 
