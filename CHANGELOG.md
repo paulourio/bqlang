@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-11-29
+
 ### Added
 
 - Inline completion finishes a word of two or more characters when only one completion item starts with it, such as a column, function, CTE, struct field or pipe operator, and suggests the one CTE the final query's `FROM` has not read yet. The completion it consults never waits on the catalog: a table name is completed only when the cache holds a fresh listing of every table its path could name, so a name unique among cached tables is unique among all of them.
