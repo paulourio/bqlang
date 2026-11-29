@@ -14,9 +14,16 @@ import (
 // every document, so each table fetch that completed while the user typed
 // re-analyzed whole documents in WASM. The engine now logs which table each
 // update named. A cached analysis stays valid until an update names a table
-// the statement could have looked up. A statement that missed a table
-// depends on every update, because its "did you mean" suggestion is drawn
-// from the whole catalog.
+// the statement could have looked up. A statement that missed a table also
+// depends on updates near the names its "did you mean" hints were matched
+// against, since only a table within the suggestion distance can change a
+// hint (catalog.SuggestionMayChange).
+//
+// A table the store reads from its disk cache into memory joins the
+// suggestion candidates without an update. A hint computed before that read
+// then stays as it was until a nearby update, where a fresh analysis might
+// suggest the new table. That was already so before, whenever no later
+// update came.
 
 // maxCatalogChanges bounds the change log. When it is full, the older half
 // is dropped; a cached analysis older than a dropped change cannot tell
@@ -29,6 +36,7 @@ const maxCatalogChanges = 1024
 type catalogChange struct {
 	gen uint64
 	key string
+	ref catalog.TableRef
 }
 
 // catalogChangeView summarizes the change log up to generation gen. It is
@@ -43,6 +51,8 @@ type catalogChangeView struct {
 	any uint64
 	// latest maps a table key to the newest generation that changed it.
 	latest map[string]uint64
+	// changes holds the logged changes up to gen, oldest first.
+	changes []catalogChange
 }
 
 // InvalidateCatalog notifies the engine that cached catalog metadata for ref
@@ -68,7 +78,7 @@ func (e *Engine) InvalidateCatalog(ref catalog.TableRef) {
 	// Bump the generation while holding the lock, so a view built for a
 	// generation holds every change up to it.
 	gen := e.catalogGen.Add(1)
-	e.catalogChanges = append(e.catalogChanges, catalogChange{gen: gen, key: key})
+	e.catalogChanges = append(e.catalogChanges, catalogChange{gen: gen, key: key, ref: ref})
 }
 
 // catalogChangesAt returns the view of the change log at generation gen,
@@ -82,10 +92,12 @@ func (e *Engine) catalogChangesAt(gen uint64) *catalogChangeView {
 	}
 
 	v := &catalogChangeView{gen: gen, floor: e.catalogFloor, latest: make(map[string]uint64, len(e.catalogChanges))}
-	for _, ch := range e.catalogChanges {
+	for i, ch := range e.catalogChanges {
 		if ch.gen > gen {
 			break
 		}
+
+		v.changes = e.catalogChanges[: i+1 : i+1]
 
 		v.any = ch.gen
 		if ch.key == "" {
@@ -119,7 +131,28 @@ func (v *catalogChangeView) stale(res *cachedResolved) bool {
 		}
 	}
 
+	if len(res.suggestTargets) > 0 {
+		for i := len(v.changes) - 1; i >= 0 && v.changes[i].gen > g; i-- {
+			if catalog.SuggestionMayChange(res.suggestTargets, v.changes[i].ref) {
+				return true
+			}
+		}
+	}
+
 	return false
+}
+
+// dependsOnWholeCatalog reports whether no list of tables can bound what a
+// statement's analysis depends on: it has no flat AST, or it missed a table
+// but logged no suggestion target, so its hint cannot be bounded either.
+func dependsOnWholeCatalog(flat *sqlir.FlatAST, res *cachedResolved) bool {
+	if flat == nil || flat.UsedFallback {
+		return true
+	}
+
+	missed := len(res.unresolvedRefs) > 0 || len(res.pendingRefs) > 0
+
+	return missed && len(res.suggestTargets) == 0
 }
 
 // statementCatalogDeps returns the keys of every table the analysis of a
@@ -128,7 +161,7 @@ func (v *catalogChangeView) stale(res *cachedResolved) bool {
 // prefixes, so a name the analyzer resolves as a table is never missed;
 // paths that name columns only add keys that no update names.
 func statementCatalogDeps(flat *sqlir.FlatAST, res *cachedResolved, defProj, defDS string) (deps []string, all bool) {
-	if flat == nil || flat.UsedFallback || len(res.unresolvedRefs) > 0 || len(res.pendingRefs) > 0 {
+	if dependsOnWholeCatalog(flat, res) {
 		return nil, true
 	}
 

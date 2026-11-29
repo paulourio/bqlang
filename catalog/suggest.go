@@ -1,10 +1,58 @@
 package catalog
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // suggestTarget is the lower-case name SuggestTableName matches parts by.
 func suggestTarget(parts []string) string {
 	return strings.ToLower(strings.Join(parts, "."))
+}
+
+// SuggestTargets returns, sorted and without repeats, the targets of the
+// table suggestions asked for since mark: for each table one statement's
+// analysis missed, the lower-case name SuggestTableName matched. Pass them
+// to SuggestionMayChange to tell whether a catalog change can alter a
+// "did you mean" hint of that analysis.
+func (c *Catalog) SuggestTargets(mark AnalysisMark) []string {
+	if c == nil || c.state == nil {
+		return nil
+	}
+
+	c.state.mu.Lock()
+	var out []string
+	if mark.suggested < len(c.state.suggested) {
+		out = slices.Clone(c.state.suggested[mark.suggested:])
+	}
+	c.state.mu.Unlock()
+
+	slices.Sort(out)
+
+	return slices.Compact(out)
+}
+
+// SuggestionMayChange reports whether adding, changing or removing the
+// cached table ref can change SuggestTableName's answer for any of targets,
+// as SuggestTargets returns them. Only a table within maxSuggestDist edits
+// of a target can become, stop being, or tie with its suggestion. A
+// wildcard ref may stand for any table it matches, so it always may.
+func SuggestionMayChange(targets []string, ref TableRef) bool {
+	if len(targets) == 0 {
+		return false
+	}
+
+	if strings.HasSuffix(ref.Table, "*") {
+		return true
+	}
+
+	for _, target := range targets {
+		if newSuggestMatcher(target).refDistance(ref, maxSuggestDist) <= maxSuggestDist {
+			return true
+		}
+	}
+
+	return false
 }
 
 // suggestMatcher measures edit distances from one lower-case target to the

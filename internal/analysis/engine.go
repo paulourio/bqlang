@@ -149,9 +149,12 @@ type cachedResolved struct {
 
 	// analyzedGen is the catalog generation the analysis ran at, and
 	// catalogDeps the tables it depends on (see catalogChangeView.stale).
+	// suggestTargets are the names its "did you mean" hints were matched
+	// against; a change near one of them may change a hint.
 	analyzedGen    uint64
 	catalogDeps    []string
 	catalogDepsAll bool
+	suggestTargets []string
 }
 
 // InnerAnalyzeResult records per-statement analysis errors and ref resolution
@@ -1612,6 +1615,9 @@ func analyzeSQLStatementWASM(
 	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
+	if targets := cat.SuggestTargets(mark); len(targets) > 0 {
+		res.suggestTargets = slices.Compact(slices.Sorted(slices.Values(append(res.suggestTargets, targets...))))
+	}
 
 	approxCtx := func() catalog.ApproximationContext {
 		line, col, _ := parseGoogleSQLError(err)

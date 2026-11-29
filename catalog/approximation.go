@@ -106,6 +106,8 @@ type AnalysisMark struct {
 	// unresolved and pending index the catalog's miss log; see MissedRefs.
 	unresolved int
 	pending    int
+	// suggested indexes the catalog's suggestion log; see SuggestTargets.
+	suggested int
 }
 
 // Mark returns the mark to pass to IsApproximationError after analyzing one
@@ -117,6 +119,7 @@ func (c *Catalog) Mark() AnalysisMark {
 
 	c.state.mu.Lock()
 	unresolved, pending := len(c.state.missLog.unresolved), len(c.state.missLog.pending)
+	suggested := len(c.state.suggested)
 	c.state.mu.Unlock()
 
 	a := &c.state.approx
@@ -129,6 +132,7 @@ func (c *Catalog) Mark() AnalysisMark {
 		stubs:      len(a.stubs),
 		unresolved: unresolved,
 		pending:    pending,
+		suggested:  suggested,
 	}
 }
 

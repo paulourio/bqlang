@@ -97,9 +97,9 @@ func (f *catalogChangeFixture) reanalyzed(t *testing.T) uint64 {
 
 // TestCatalogUpdateReanalyzesOnlyDependentStatements checks which cached
 // statements a catalog update makes stale: the statements that read the
-// updated table, the statement that missed a table (its suggestion reads
-// the whole catalog) and the wildcard statement. Every pass must equal a
-// fresh analysis.
+// updated table, the wildcard statement, and the statement that missed a
+// table when the update is near enough to change its "did you mean" hint.
+// Every pass must equal a fresh analysis, so a hint left stale fails.
 func TestCatalogUpdateReanalyzesOnlyDependentStatements(t *testing.T) {
 	t.Parallel()
 
@@ -111,9 +111,18 @@ func TestCatalogUpdateReanalyzesOnlyDependentStatements(t *testing.T) {
 	// A schema change of t_3 adds the column statement 3 reads.
 	f.store.PutTable(catalogChangeTableMeta(3, "extra"))
 	f.eng.InvalidateCatalog(catalog.TableRef{Project: "p", Dataset: "d", Table: "t_3"})
-	assert.Equal(t, uint64(3), f.reanalyzed(t), "t_3 reader, missing-table and wildcard statements")
+	assert.Equal(t, uint64(2), f.reanalyzed(t), "t_3 reader and wildcard statements; t_3 is far from missing_table")
 
-	// A table no statement reads.
+	// A table no statement reads, far from every missed name.
+	f.store.PutTable(&catalog.TableMeta{
+		Ref:    catalog.TableRef{Project: "p", Dataset: "d", Table: "orders"},
+		Schema: []catalog.ColumnMeta{{Name: "id", Type: "INT64"}},
+	})
+	f.eng.InvalidateCatalog(catalog.TableRef{Project: "p", Dataset: "d", Table: "orders"})
+	assert.Equal(t, uint64(1), f.reanalyzed(t), "wildcard statement only")
+
+	// A table no statement reads, one edit from missing_table: it becomes
+	// that statement's suggestion.
 	f.store.PutTable(&catalog.TableMeta{
 		Ref:    catalog.TableRef{Project: "p", Dataset: "d", Table: "missing_tablx"},
 		Schema: []catalog.ColumnMeta{{Name: "id", Type: "INT64"}},
@@ -158,7 +167,7 @@ func TestCatalogChangeLogBound(t *testing.T) {
 	under := newCatalogChangeFixture(t, n)
 	fill(under, maxCatalogChanges)
 	assert.Zero(t, under.eng.catalogLogDrops.Load())
-	assert.Equal(t, uint64(3), under.reanalyzed(t), "t_1 reader, missing-table and wildcard statements")
+	assert.Equal(t, uint64(2), under.reanalyzed(t), "t_1 reader and wildcard statements")
 
 	over := newCatalogChangeFixture(t, n)
 	fill(over, maxCatalogChanges+1)

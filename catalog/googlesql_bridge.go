@@ -495,7 +495,11 @@ type catalogState struct {
 	// were first recorded, so MissedRefs reads only the misses since a
 	// mark. Entries are never removed, so neither are log entries.
 	missLog missLog
-	bqFuncs map[string]struct{}
+	// suggested lists, in call order, the lower-case targets of every table
+	// suggestion asked for; see Catalog.SuggestTargets. A catalog serves
+	// one script pass, so the list grows only with the lookups of a pass.
+	suggested []string
+	bqFuncs   map[string]struct{}
 }
 
 // missLog records first misses in order, with a lower-case index for
@@ -773,9 +777,7 @@ func (a *catalogCallbackAdapter) FindTable(path []string, _ *googlesql.FindOptio
 }
 
 func (a *catalogCallbackAdapter) SuggestTable(mistypedPath []string) (string, error) {
-	parts := normalizePathParts(mistypedPath)
-
-	return a.state.store.SuggestTableName(parts), nil
+	return a.state.suggestTable(normalizePathParts(mistypedPath)), nil
 }
 
 func (a *catalogCallbackAdapter) FindFunction(path []string, _ *googlesql.FindOptions) (*googlesql.Function, error) {
@@ -888,9 +890,24 @@ func (c *catalogState) findWildcardTable(ref TableRef, parts []string) (googlesq
 	return c.buildAndCacheSimpleTable(cp, cacheKey, true)
 }
 
+// suggestTable returns the store's suggestion for parts and logs its
+// target, so the analysis that asked can tell which catalog changes may
+// change the answer.
+func (c *catalogState) suggestTable(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+
+	c.mu.Lock()
+	c.suggested = append(c.suggested, suggestTarget(parts))
+	c.mu.Unlock()
+
+	return c.store.SuggestTableName(parts)
+}
+
 func (c *catalogState) tableNotFoundError(parts []string) error {
 	name := strings.Join(parts, ".")
-	if suggestion := c.store.SuggestTableName(parts); suggestion != "" {
+	if suggestion := c.suggestTable(parts); suggestion != "" {
 		return fmt.Errorf("table not found: %s; did you mean %s?", name, suggestion)
 	}
 

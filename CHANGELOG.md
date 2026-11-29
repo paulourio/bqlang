@@ -11,6 +11,7 @@ All notable changes to `bqlang` are documented in this file.
 ### Changed
 
 - "Did you mean" suggestions for a missing table no longer sort and copy the whole cached catalog, nor compute a full edit distance to every cached table. A comparison stops once it cannot beat the best match so far, and ASCII names allocate nothing. Analysis asks for a suggestion at every missed table on every pass, so on a 3,000-statement document over a mostly missing catalog a keystroke allocates 1.33 million times instead of 7.92 million, and 82 MB instead of 417 MB. Suggestions are unchanged; ties still go to the smallest full name.
+- A catalog update no longer re-analyzes every statement that missed a table. Such a statement is analyzed again only when the update names a table it reads, or a table within the "did you mean" distance of a name it missed, which could change its hint. On a 3,000-statement document over a mostly missing catalog, with one catalog update per keystroke, a keystroke analyzes 1 statement instead of 2,901 and allocates 0.52 million times instead of 1.33 million.
 - A table fetch, disk cache write, `PutTable` or `bqpls.refreshTable` now forgets only that table's remembered disk cache miss instead of every miss. Before, each completed fetch made the next analysis pass query SQLite again for every missing table: on a 3,000-statement document with one catalog update per keystroke, 2,900 queries per keystroke, now none. Saving a document and `bqpls.refreshCatalog` still forget every miss.
 
 ## [1.5.1] - 2026-11-29
