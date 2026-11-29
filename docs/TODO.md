@@ -60,6 +60,23 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 - [ ] **Disk miss invalidation is coarse.** A local disk write clears every remembered disk miss, as `TestDiskCacheMissClearedByInvalidation` requires. Done when a write clears only the misses it could answer, or the roadmap records why it must clear them all.
 - [ ] **SARIF base URI.** SARIF reports embed the absolute working directory in `run.originalUriBaseIds`, because consumers need it to resolve `%SRCROOT%`. Decide whether users need a way to leave it out, for reports published outside the machine. Done when the decision is recorded in `docs/config.md`.
 
+## Verification against BigQuery
+
+- [ ] **Keep the BigQuery checks in the repository.** The checks that corrected `BQC004`, `CV05`, `AL08`, `BQP020`, `BQC005` and `BQP017` ran from throwaway scripts outside the repository. Port them to a Go test behind a build tag, as the `bqlint_e2e` suite is. It should create a labelled scratch dataset in a project the caller names, cap each query's billed bytes, judge pruning by the bytes a real job bills, since a dry run reported 0 bytes for a `DELETE` that billed 10 MB, and delete the dataset only when its label matches. Done when `go test -tags bigquery_verify ./e2e/...` reruns every check, so a rule page that states engine behavior can be checked before it ships.
+- [ ] **Rule claims not yet checked against BigQuery.** These claims need data at scale or are statistical:
+  - clustering pruning (`BQP003`, and `BQP017`'s "prunes at most half the table");
+  - `APPROX_COUNT_DISTINCT`'s error of about 1% (`BQP013`);
+  - re-evaluation of a CTE referenced twice (`BQP008`, `BQM003`);
+  - per-row billing of AI and ML inference calls (`BQM002`).
+
+  Done when each claim is confirmed on BigQuery, or its rationale stops making it.
+
+## Pending in the bigquery-googlesql skill
+
+These changes go in the `agydocs` repository, whose examples bqlang's corpus test mirrors.
+
+- [ ] **Concurrent-transaction behavior.** The skill page `references/dml_and_transactions.md` §5.3 says the first transaction to run `COMMIT TRANSACTION` wins. In a run on 2026-11-28, the second of two scripts updating one row was aborted at its `UPDATE`, not at `COMMIT`, with "Transaction is aborted due to concurrent update … Blocking job: …". Done when §5.3 describes what BigQuery does, checked against a run.
+
 ## Pending verification in bqui
 
 These checks run in the bqui repository after it bumps to `v1.3.0`.
