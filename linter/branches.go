@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 	"github.com/paulourio/bqlang/linter/rules"
@@ -206,38 +207,17 @@ func (l *Linter) runBranchRules(
 
 	out = appendBranchBudgetNotice(out, input, branches, li)
 
-	type diagKey struct {
-		code       string
-		start, end int
+	c := branchCollector{l: l, li: li, noqa: noqa, eff: eff, out: out, seen: make(map[branchDiagKey]struct{}, len(out))}
+	for _, d := range out {
+		c.seen[branchDiagKey{d.Code, d.Start, d.End}] = struct{}{}
 	}
 
-	seen := make(map[diagKey]struct{}, len(out))
-	for _, d := range out {
-		seen[diagKey{d.Code, d.Start, d.End}] = struct{}{}
-	}
+	runs := branchRuns{l: l, eff: eff, printOpts: printOpts, ruleOptsFn: ruleOptsFn, found: map[branchRunKey][]rules.Finding{}}
 
 	for bi := range branches {
 		br := &branches[bi]
 		brInput := input
 		brInput.Projected = br.Projected
-
-		emit := func(st *PreparedStatement, f rules.Finding) {
-			os, oe := mapFindingSpan(brInput, st, f.Span, f.IsOrigSpan)
-			if os < br.Branch.BodyStart || oe > br.Branch.BodyEnd {
-				return
-			}
-
-			key := diagKey{f.Code, os, oe}
-			if _, dup := seen[key]; dup {
-				return
-			}
-
-			f.Fixes = nil
-			if d, ok := l.findingToDiagnostic(brInput, li, noqa, eff, st, f); ok {
-				seen[diagKey{d.Code, d.Start, d.End}] = struct{}{}
-				out = append(out, d)
-			}
-		}
 
 		for si := range br.Statements {
 			st := &br.Statements[si]
@@ -245,9 +225,87 @@ func (l *Linter) runBranchRules(
 				continue
 			}
 
-			l.runStatementRules(brInput, eff, st, nil, nil, printOpts, ruleOptsFn, emit)
+			for _, f := range runs.findings(brInput, st) {
+				c.add(brInput, br, st, f)
+			}
 		}
 	}
 
-	return out
+	return c.out
+}
+
+// branchCollector gathers the report-only findings of secondary branches,
+// once each, skipping those the primary pass already reported.
+type branchCollector struct {
+	l    *Linter
+	li   *syntax.LineIndex
+	noqa *SuppressionIndex
+	eff  effectiveConfig
+	out  []Diagnostic
+	seen map[branchDiagKey]struct{}
+}
+
+type branchDiagKey struct {
+	code       string
+	start, end int
+}
+
+// add appends f, a finding on st in brInput's projection, when it lies
+// inside br's body and has not been reported yet.
+func (c *branchCollector) add(brInput PreparedInput, br *PreparedBranch, st *PreparedStatement, f rules.Finding) {
+	os, oe := mapFindingSpan(brInput, st, f.Span, f.IsOrigSpan)
+	if os < br.Branch.BodyStart || oe > br.Branch.BodyEnd {
+		return
+	}
+
+	if _, dup := c.seen[branchDiagKey{f.Code, os, oe}]; dup {
+		return
+	}
+
+	f.Fixes = nil
+	if d, ok := c.l.findingToDiagnostic(brInput, c.li, c.noqa, c.eff, st, f); ok {
+		c.seen[branchDiagKey{d.Code, d.Start, d.End}] = struct{}{}
+		c.out = append(c.out, d)
+	}
+}
+
+// branchRuns lints each statement of the secondary branches once.
+// Compatible branches share one projection, and with it the parsed
+// statements they overlap, so a statement with N such branches would be
+// linted N times, each run keeping only the findings inside its own branch
+// body. Branches differ only in their projection, so the rules give the
+// same findings for the same statement of the same projection; findings
+// returns them for every branch that lists the statement, in branch order.
+type branchRuns struct {
+	l          *Linter
+	eff        effectiveConfig
+	printOpts  *formatter.PrintOptions
+	ruleOptsFn func(string) bqconfig.RuleOptions
+	found      map[branchRunKey][]rules.Finding
+}
+
+// branchRunKey identifies a statement of one projection.
+type branchRunKey struct {
+	om   *syntax.OffsetMap
+	span syntax.ByteSpan
+	flat *sqlir.FlatAST
+}
+
+// findings returns the findings of the rules on st, a statement of
+// brInput.Projected, linting it on its first request.
+func (r *branchRuns) findings(brInput PreparedInput, st *PreparedStatement) []rules.Finding {
+	key := branchRunKey{om: brInput.Projected.OffsetMap, span: st.ShadowSpan, flat: st.FlatAST}
+	if found, done := r.found[key]; done && !r.l.noBranchRunSharing {
+		return found
+	}
+
+	var found []rules.Finding
+
+	r.l.branchStatementRuns.Add(1)
+	r.l.runStatementRules(brInput, r.eff, st, nil, nil, r.printOpts, r.ruleOptsFn, func(_ *PreparedStatement, f rules.Finding) {
+		found = append(found, f)
+	})
+	r.found[key] = found
+
+	return found
 }

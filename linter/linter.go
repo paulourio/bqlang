@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goccy/go-googlesql"
 
@@ -223,6 +224,12 @@ type Linter struct {
 	analyzerOpts *googlesql.AnalyzerOptions
 	sysVarTF     *googlesql.TypeFactory
 	analyzerErr  error
+
+	// branchStatementRuns counts the statements of secondary Jinja branches
+	// that runBranchRules lints, and noBranchRunSharing makes it lint each
+	// one once per branch, as before; tests use both.
+	branchStatementRuns atomic.Uint64
+	noBranchRunSharing  bool
 }
 
 // New constructs a Linter configured with opts.
