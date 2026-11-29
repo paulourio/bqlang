@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `ST05` offers its CTE extraction fix only on a derived table whose own `FROM` clause holds no further derived table. `--fix` extracts nested derived tables innermost first, one per pass, and the fix text no longer grows with the square of the nesting depth.
+
 ### Fixed
 
 - Reported real errors that analysis dropped as artefacts of approximated catalog objects. An unknown name in a statement that uses a stub table function such as `ML.PREDICT` or `ML.GENERATE_TEXT`, or an `ANY TABLE` script table function, is dropped only when that function could produce it; built-in stubs that pass their input through now return the `TABLE` argument's columns, so a misspelled input column is reported. A type error in a statement that calls an `ANY TYPE` function without `RETURNS` is dropped only when it lies in the same clause as the call.

@@ -39,9 +39,7 @@ const ruleScalingLimit = 2.8
 
 // superlinearRules maps "CODE/input" to why that rule may grow faster than
 // linearly on that input.
-var superlinearRules = map[string]string{
-	"ST05/subqueries": "each nested derived table's CTE fix copies its body, so the fix text alone is quadratic in the depth",
-}
+var superlinearRules = map[string]string{}
 
 // noopRuleCode selects BQP001, which needs --resolve and so does nothing
 // here: its cost is the rule phase every selection pays.
@@ -79,6 +77,31 @@ func TestRuleAllocsScaleLinearly(t *testing.T) {
 			runtime.ReadMemStats(&ms)
 
 			return float64(ms.Mallocs - before)
+		},
+	})
+}
+
+// TestRuleBytesScaleLinearly catches a rule that copies text quadratic in
+// its input, such as a fix that copies every nested subquery's body: the
+// copies are one allocation each, and bulk copies retire few instructions,
+// so only the byte count shows them.
+func TestRuleBytesScaleLinearly(t *testing.T) {
+	if testing.Short() {
+		t.Skip("parses large adversarial inputs")
+	}
+
+	var ms runtime.MemStats
+	assertRulesScaleLinearly(t, ruleCostMetric{
+		unit:  "bytes",
+		runs:  1,
+		slack: 16 << 10,
+		measure: func(fn func()) float64 {
+			runtime.ReadMemStats(&ms)
+			before := ms.TotalAlloc
+			fn()
+			runtime.ReadMemStats(&ms)
+
+			return float64(ms.TotalAlloc - before)
 		},
 	})
 }

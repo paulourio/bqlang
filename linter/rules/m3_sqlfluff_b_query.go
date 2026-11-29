@@ -36,6 +36,29 @@ func checkST05Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	var fixes []FixSpec
+	if !st05HasNestedDerivedTable(a, nodeIdx) {
+		fixes = st05Fixes(ctx, nodeIdx)
+	}
+
+	ctx.Report(Finding{
+		Code:    "ST05",
+		Span:    nodeSpan(a, nodeIdx),
+		Message: fmt.Sprintf("derived-table subquery in %s clause; extract it into a named CTE", strings.ToUpper(position)),
+		Fixes:   fixes,
+	})
+}
+
+// st05Fixes returns the CTE extraction fix for the derived table subID.
+//
+// Only a derived table whose own FROM clause holds no further derived table
+// gets one. Every extraction inserts at the root WITH clause, so the fixer
+// applies one per pass anyway, and each fix copies its subquery's body: a fix
+// on every level of N nested derived tables would cost text quadratic in N.
+// Hoisting the innermost first keeps the cost linear, and each later pass
+// finds the next level innermost, so the fixer still extracts them all, in
+// dependency order.
+func st05Fixes(ctx *ASTContext, nodeIdx uint32) []FixSpec {
+	var fixes []FixSpec
 	if edits, ok := st05HoistEdits(ctx, nodeIdx); ok {
 		fixes = []FixSpec{{
 			Description:    "Extract subquery into a CTE",
@@ -45,12 +68,36 @@ func checkST05Node(ctx *ASTContext, nodeIdx uint32) {
 		}}
 	}
 
-	ctx.Report(Finding{
-		Code:    "ST05",
-		Span:    nodeSpan(a, nodeIdx),
-		Message: fmt.Sprintf("derived-table subquery in %s clause; extract it into a named CTE", strings.ToUpper(position)),
-		Fixes:   fixes,
-	})
+	return fixes
+}
+
+// st05HasNestedDerivedTable reports that the FROM clauses of the derived
+// table subID's own SELECTs hold a derived table. The walk stops at nested
+// queries, so its cost is bounded by those FROM clauses, not the depth.
+func st05HasNestedDerivedTable(a *sqlir.FlatAST, subID uint32) bool {
+	q := a.ChildByKind(subID, googlesql.ASTNodeKindAstQuery)
+	if q == sqlir.InvalidNode {
+		return false
+	}
+
+	stack := []uint32{q}
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		for c := a.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+			switch a.Kind(c) {
+			case googlesql.ASTNodeKindAstTableSubquery:
+				return true
+			case googlesql.ASTNodeKindAstSetOperation, googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstFromClause,
+				googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
+				stack = append(stack, c)
+			default:
+			}
+		}
+	}
+
+	return false
 }
 
 func st05Position(a *sqlir.FlatAST, id uint32) string {

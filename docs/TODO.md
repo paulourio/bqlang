@@ -35,7 +35,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   3. Publishing only changed cost and diagnostics. This is a protocol change that bqui should agree to.
 
   Also pending: the wall-clock gain of `e590e2a` and `349f3d9`. The benchmark `BenchmarkEditorLargeDocument` requests no outline and makes no catalog update, so the benchmark needs a variant that adds `DocumentSymbols` and a table update per keystroke. Done when each step has an A/B on a pinned idle P-core.
-- [ ] **`ST05` is quadratic on nested derived tables.** Its CTE fix copies each nested subquery's body, so the fix text alone grows with the square of the depth. It is the only entry in `superlinearRules` (`linter/rule_scaling_internal_test.go`). Done when the fix is built lazily, or the finding takes another shape, and that entry is removed.
 - [ ] **Formatter bytes for nested `CASE`.** Allocations grow linearly with depth, but each level copies its subtree's text, so a searched `CASE` 320 deep allocates 2.0 GB for 1 MB of output. Lazy indentation would remove that copying. Done when bytes allocated grow linearly in `formatter/scaling_test.go`.
 - [ ] **Parser pool follow-ups.**
   - `bqlint --resolve` still lints in one process. Analysis needs the instance that parsed a statement, and it needs the script's temp tables and variables.
