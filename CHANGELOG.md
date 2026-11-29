@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-28
+
 ### Added
 
 - Documented every lint rule with a rationale and examples. Each page in `docs/rules/` now explains why the rule exists and shows SQL the rule reports beside SQL it accepts. For rules with an autofix, the page also shows the actual `bqlint --fix` output and whether it needs `--unsafe-fixes`. Semantic examples list the tables they resolve against. The text lives in `linter/ruledocs/<CODE>.toml`. `go generate ./linter/...` lints every example and fails unless the rule reports the bad SQL and accepts the good SQL, so the docs cannot drift from the rules. `bqpls.explainRule` returns the same rationale and examples (`rationale`, `examples`), and `linter.RuleDocs` and `linter.LookupRuleDoc` expose them to embedders.

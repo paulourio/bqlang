@@ -161,7 +161,7 @@ flowchart LR
 - [x] `BQC001` (`not-in-nullable-subquery`): `x NOT IN (SELECT c ...)` 3VL silent 0-row trap (suppressed on `IS NOT NULL` or resolved `ModeRequired`; `Unsafe` `NOT EXISTS` fix).
 - [x] `BQC002` (`comma-unnest-drops-rows`): `FROM t, UNNEST(t.arr)` silent parent-row drop (`LEFT JOIN UNNEST` vs `CROSS JOIN UNNEST` fixes).
 - [x] `BQC003` (`merge-partition-purge-trap`): `MERGE` with target-only filter in `ON` + unguarded `WHEN NOT MATCHED BY SOURCE THEN DELETE`.
-- [x] `BQC004` (`unshielded-rollback-in-exception`): `ROLLBACK TRANSACTION` inside `EXCEPTION WHEN ERROR THEN` that no script variable guards. Diagnostic only since the rule was checked against BigQuery (`CHANGELOG.md`, Unreleased).
+- [x] `BQC004` (`unshielded-rollback-in-exception`): `ROLLBACK TRANSACTION` inside `EXCEPTION WHEN ERROR THEN` that no script variable guards. Diagnostic only since `v1.4.0`, when the rule was checked against BigQuery.
 - [x] `BQC010` (`not-in-list-with-null`): `x NOT IN ('a', NULL)` constant `UNKNOWN`/0-row trap (`error`).
 - [x] `BQM001` (`ml-scaler-missing-over`): BQML `TRANSFORM` scalers/encoders missing `OVER ()` (`Safe` ` OVER ()` insertion fix).
 - [x] `BQM002` (`unbounded-ai-inference`): `AI.GENERATE*`, `AI.EMBED`, `ML.GENERATE_*` over unfiltered tables.
