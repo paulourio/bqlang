@@ -29,13 +29,20 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   ```
 
   Done when the measured result is recorded in roadmap §7.2 and any rule that regressed has its own item here.
-- [ ] **Editor CPU per keystroke.** Three steps remain:
-  1. Incremental semantic tokens, about 18% of keystroke CPU in bqui's profile.
-  2. Cost computed once per snapshot. This first needs a dry-run generation in `catalog.Store`, because pending dry runs do not bump `costGen`.
-  3. Publishing only changed cost and diagnostics. This is a protocol change that bqui should agree to.
 
-  Also pending: the wall-clock gain of `e590e2a` and `349f3d9`. The benchmark `BenchmarkEditorLargeDocument` requests no outline and makes no catalog update, so the benchmark needs a variant that adds `DocumentSymbols` and a table update per keystroke. Done when each step has an A/B on a pinned idle P-core.
-- [ ] **Formatter bytes for nested `CASE`.** Allocations grow linearly with depth, but each level copies its subtree's text, so a searched `CASE` 320 deep allocates 2.0 GB for 1 MB of output. Lazy indentation would remove that copying. Done when bytes allocated grow linearly in `formatter/scaling_test.go`.
+  A pinned run on 2026-11-29 (CPU 2; 10 interleaved rounds per side, `-benchtime 0.3s`, `9223dab^` against `20f743a`) gave allocation counts but no usable timings. Allocations per op fell 0.53% (geomean) and bytes did not change. The largest cut was `CV02` on `deep150`, from 2,924 to 2,398 allocations (−18%). Timings spread ±20% per benchmark, because another session's tests loaded P-cores 4, 5 and 7, and PSI `some avg10` exceeded 5 at 13 of the 20 rounds. The timing A/B needs a quieter host.
+- [ ] **Editor CPU per keystroke.** Two steps remain:
+  1. Incremental semantic tokens, about 18% of keystroke CPU in bqui's profile.
+  2. Publishing only changed cost and diagnostics. This is a protocol change that bqui should agree to.
+
+  The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. Its load-independent figures are recorded in those commits. The wall-clock gains of `e590e2a`, `349f3d9`, `2d4f042` and `e9f80a5` are pending:
+
+  ```bash
+  go test -run '^$' -bench 'BenchmarkEditor(LargeDocument|KeystrokeSequence)' -count=10 ./internal/analysis/
+  ```
+
+  Done when each step has an A/B on a pinned idle P-core.
+- [ ] **Formatter bytes on deep nesting.** Every nesting level renders its subtree to a string, realigns it with `alignNested`, and prefixes each line with `\v` (`printer.unnestWithDepth`), so each level copies its subtree's indentation as real spaces. The output itself grows with the square of the depth, because each level indents the lines below it; bytes allocated grow with its cube. Doubling the depth from 80 to 160 multiplies output by 3.85 and allocations by 6.8, and bytes allocated per output byte rise from 591 to 1,038 for a searched `CASE`. Scalar subqueries (663 to 1,221) and array literals (698 to 1,272) behave the same, so the fix belongs in the printer, not in `case.go`. Lazy indentation would keep leading padding as a count in `formatterState` and expand it once at the end. Every width computation and string inspection of nested text (57 sites outside `print_literal.go`) would have to read that count. Done when bytes allocated per output byte stay flat as depth doubles, tested in `formatter/scaling_test.go`, with the golden tests unchanged.
 - [ ] **Parser pool follow-ups.**
   - `bqlint --resolve` still lints in one process. Analysis needs the instance that parsed a statement, and it needs the script's temp tables and variables.
   - Past 6 parsers, a cold `bqlint` run gains little, because the parent's walk, cache and output are serial.
