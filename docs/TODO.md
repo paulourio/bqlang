@@ -74,13 +74,13 @@ These changes go in the `agydocs` repository, whose examples bqlang's corpus tes
 ## Requested by bqui
 
 - [ ] **bqui sends `omitColumns`.** v1.7.0 ships the request parameter `omitColumns` of `bqpls/documentTables` and a reply bound of 20,000 columns and 8 MiB of column names and descriptions (`lsp/PROTOCOL.md` §3.5). Done when bqui's Workbooks sidebar sends `omitColumns`.
-- [ ] **Release the Settings window API (v1.8.0).** bqui's Settings window (planned 2026-11-29 in bqui `docs/settings-window.md`) has User, Library and Workbook tabs, one per configuration file, and needs four pieces, all in the unreleased changes (`docs/config.md` §3 and §8):
+- [ ] **bqui adopts the Settings window API.** bqui's Settings window (planned 2026-11-29 in bqui `docs/settings-window.md`) has User, Library and Workbook tabs, one per configuration file, and needs four pieces (`docs/config.md` §3 and §8):
   - `bqconfig.Schema()`, one entry per key with a title, a description, a kind, enum values, a minimum, a default and a combine rule, and `Setting.Validate`, which checks a value through the decoder. The `[lint]` JSON Schema takes its descriptions from it and is unchanged.
   - `Loader.Explain(filename, billingProject)`, the effective value of each key and the file that supplied it.
   - `CheckFile(path, data)`, every problem of one file with its key, line and column.
   - `bqconfig.MaxFileBytes`, the exported 1 MiB limit.
 
-  The tag is public and the Go proxy caches it permanently, so it is created only after the user approves it. Done when v1.8.0 is tagged and bqui's writes use `MaxFileBytes`. A selector that names no rule, such as `select = ["NOPE"]`, passes `Validate` and `CheckFile`, because the decoder does not see the rule registry; `bqlint` reports it at run time.
+  v1.8.0 ships them. Done when bqui's writes use `MaxFileBytes`. A selector that names no rule, such as `select = ["NOPE"]`, passes `Validate` and `CheckFile`, because the decoder does not see the rule registry; `bqlint` reports it at run time.
 
 ## Pending verification in bqui
 
