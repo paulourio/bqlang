@@ -71,6 +71,14 @@ These changes go in the `agydocs` repository, whose examples bqlang's corpus tes
 
 - [ ] **Concurrent-transaction behavior.** The skill page `references/dml_and_transactions.md` §5.3 says the first transaction to run `COMMIT TRANSACTION` wins. In a run on 2026-11-28, the second of two scripts updating one row was aborted at its `UPDATE`, not at `COMMIT`, with "Transaction is aborted due to concurrent update … Blocking job: …". Done when §5.3 describes what BigQuery does, checked against a run.
 
+## Requested by bqui
+
+- [ ] **`bqpls/documentTables` without columns, and a bound on the whole reply.** bqui will call this request after each pause in typing, to list the tables the open query reads and writes in its Workbooks sidebar. That list needs each entry's `ref`, `role`, `statement` and `meta.type`, never its columns. Today every entry carries its table's full column list (up to `maxTableMetaColumns`, 1,000, with descriptions), once per statement that names the table (`lsp/document_tables.go`). The reply is capped per table and at 256 entries (`analysis.MaxDocumentTableEntries`), but nothing caps the total. At 256 entries of 1,000 documented columns it reaches about 280 MB, above the 64 MiB frame limit of bqui's bridge, and a script of 50 statements over 300-column tables already sends about 5 MB per request. Two changes:
+  1. A request parameter `omitColumns` in `DocumentTablesParams`. When it is true, entries keep `meta` without `columns` (type, partitioning, clustering, row and byte counts stay). Compose keeps the current default.
+  2. A total column budget per reply, for example 20,000 columns across all entries. Past it, later entries carry no columns, and `Truncated` and `ColumnsTruncated` say so.
+
+  Done when both ship in a tagged release, with tests for `omitColumns`, for a reply that crosses the total budget, and for a control just under it.
+
 ## Pending verification in bqui
 
 These checks run in the bqui repository after it bumps to `v1.3.0`.
