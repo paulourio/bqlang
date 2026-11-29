@@ -37,6 +37,12 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
   The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
 
+  A profiling pass on 2026-11-29 removed whole-document work from per-request paths. The changes and their load-independent figures are recorded in their commits: table suggestions (`d9edb0e`), missed statements re-analyzed only for nearby updates (`a31e7da`, 2,901 to 1 analyses per keystroke of the sequence), disk misses (`2c9e1d2`), inline completion (`dbb834e`), `bqpls/statements` (`54de009`), and completion and signature help (`6ae5684`). Their CPU gains are pending, on an idle P-core, with `BenchmarkEditorRequests` for the request paths:
+
+  ```bash
+  go test -run '^$' -bench 'BenchmarkEditor(KeystrokeSequence|Requests)|BenchmarkInlineCompleteLargeDocument' -count=10 ./internal/analysis/
+  ```
+
   Done when each step has an A/B on a pinned idle P-core.
 - [ ] **Plain keystroke slower after `2d4f042`.** In the same A/B, `BenchmarkEditorLargeDocument/stmts=3000` ran 3.1–3.6% slower than at `1bb31a9` (p=0.029 over 4 quiet rounds). Allocations and bytes per op are unchanged, and with `GOGC=off` both builds retire the same instructions per keystroke, so the extra time does not come from more work in the code. The commit adds 0.29 MB of live heap (89.4 MB to 89.7 MB). Done when a rerun with 10 quiet rounds either shows no difference or traces the cost:
 
@@ -63,7 +69,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Test hygiene
 
-- [ ] **Intermittent `internal/analysis` failure under `-race`.** On 2026-11-29, `go test -race -count=1 ./internal/analysis/` failed once in 14 runs on a host saturated by other sessions; the 13 others passed, and its output was not kept. Done when a failing run's output names the test and the cause is fixed, or 50 consecutive runs on a quiet host pass:
+- [ ] **Intermittent `internal/analysis` failure under `-race`.** On 2026-11-29, `go test -race -count=1 ./internal/analysis/` failed once in 14 runs on a host saturated by other sessions; the 13 others passed, and its output was not kept. A later full run failed in `TestBacktickQualifiedTableColdAsyncFetchCompletion`, from a race between a background fetch and completion's retry, fixed in `64d6119`; the first failure may have been the same one. Done when a failing run's output names the test and the cause is fixed, or 50 consecutive runs on a quiet host pass:
 
   ```bash
   for i in $(seq 50); do go test -race -count=1 ./internal/analysis/ > run$i.txt 2>&1 || { echo "run $i failed"; break; }; done
