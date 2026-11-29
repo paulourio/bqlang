@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-29
+
 ### Added
 
 - Added LSP 3.18 inline completion (`textDocument/inlineCompletion`) for ghost text: after `FROM` on a partitioned table, a filter on the current UTC day with yesterday and the last 7 days as alternatives; the closer of an open script block, `CASE … ELSE` or Jinja block; and the closing bracket after a complete operand. Each form was checked against BigQuery to read exactly the partitions it names. A request answers in a median of 1.24 ms on a 3,000-statement document (`lsp/PROTOCOL.md` §3.6).
