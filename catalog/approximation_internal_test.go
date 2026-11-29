@@ -47,3 +47,28 @@ func TestUnknownNameInError(t *testing.T) {
 	_, ok := unknownNameInError("No matching signature for operator + [at 1:8]")
 	assert.False(t, ok)
 }
+
+// TestSystemProcedureOptionalArgError accepts a call that uses an optional
+// argument the declared signature omits, and reports one with more
+// arguments than the procedure takes.
+func TestSystemProcedureOptionalArgError(t *testing.T) {
+	t.Parallel()
+
+	msg := func(proc, types string) string {
+		return "No matching signature for procedure " + proc + " for argument types: " + types + ". Supported signature: " + proc + "() [at 1:6]"
+	}
+
+	for _, tc := range []struct {
+		msg  string
+		want bool
+	}{
+		{msg("BQ.ABORT_SESSION", "STRING"), true},
+		{msg("BQ.ABORT_SESSION", "STRING, STRING"), false},
+		{msg("BQ.REFRESH_EXTERNAL_METADATA_CACHE", "STRING, ARRAY<STRING>"), true},
+		{msg("BQ.REFRESH_EXTERNAL_METADATA_CACHE", "STRING, ARRAY<STRING>, STRUCT<a INT64, c STRING>"), false},
+		{msg("BQ.JOBS.CANCEL", "STRING, STRING"), false}, // no optional argument
+		{"No matching signature for function F for argument types: STRING. Supported signature: F()", false},
+	} {
+		assert.Equal(t, tc.want, systemProcedureOptionalArgError(tc.msg), tc.msg)
+	}
+}

@@ -625,7 +625,9 @@ var systemProcedures = map[string]systemProcedure{
 }
 
 // systemProcedureOptionalArgError reports a signature mismatch on a system
-// procedure with an optional argument, which the declared signature omits.
+// procedure with an optional argument, which the declared signature omits:
+// a call with at most one argument more than the required ones. A call with
+// more stays reported.
 func systemProcedureOptionalArgError(msg string) bool {
 	_, rest, ok := strings.Cut(msg, "No matching signature for procedure ")
 	if !ok {
@@ -633,8 +635,43 @@ func systemProcedureOptionalArgError(msg string) bool {
 	}
 
 	sp, known := systemProcedures[strings.ToUpper(leadingPath(rest))]
+	if !known || !sp.optional {
+		return false
+	}
 
-	return known && sp.optional
+	n, ok := argumentTypeCount(rest)
+
+	return ok && n <= sp.required+1
+}
+
+// argumentTypeCount counts the types in GoogleSQL's "for argument types: A,
+// B. Supported signature" text, splitting at commas outside <> and ().
+func argumentTypeCount(msg string) (int, bool) {
+	_, list, ok := strings.Cut(msg, "for argument types: ")
+	if !ok {
+		return 0, false
+	}
+
+	list, _, ok = strings.Cut(list, ". Supported signature")
+	if !ok || strings.TrimSpace(list) == "" {
+		return 0, false
+	}
+
+	n, depth := 1, 0
+	for _, r := range list {
+		switch r {
+		case '<', '(':
+			depth++
+		case '>', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				n++
+			}
+		}
+	}
+
+	return n, true
 }
 
 // noMatchingSignatureFunction extracts the upper-case function name from a

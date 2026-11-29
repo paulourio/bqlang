@@ -226,7 +226,13 @@ func semanticFalseErrorCases() []semanticCase {
 		},
 		{
 			name: "bq_system_procedures",
-			sql:  "CALL BQ.REFRESH_MATERIALIZED_VIEW('my-proj.analytics.mv');\nCALL BQ.ABORT_SESSION();\nCALL BQ.ABORT_SESSION('session-id');\nCALL BQ.JOBS.CANCEL('my-proj.US.job_1');\n",
+			sql: "CALL BQ.REFRESH_MATERIALIZED_VIEW('my-proj.analytics.mv');\nCALL BQ.ABORT_SESSION();\nCALL BQ.ABORT_SESSION('session-id');\nCALL BQ.JOBS.CANCEL('my-proj.US.job_1');\n" +
+				"CALL BQ.REFRESH_EXTERNAL_METADATA_CACHE('my-proj.analytics.ext', ['gs://bucket/d1/*']);\n",
+		},
+		{
+			name:         "control_bq_system_procedure_extra_argument",
+			sql:          "CALL BQ.ABORT_SESSION('session-id', 'extra');\n",
+			wantSemantic: []string{"No matching signature for procedure BQ.ABORT_SESSION"},
 		},
 		{
 			name:         "control_bq_system_procedure_missing_argument",
