@@ -292,6 +292,8 @@ Returns ghost text to insert at the cursor. A wrong suggestion costs the user mo
 | … by ingestion time | `WHERE _PARTITIONDATE = CURRENT_DATE()`, then the same alternatives |
 | … by month or year on a `DATE` column | `WHERE dt >= DATE_TRUNC(CURRENT_DATE(), MONTH)` |
 | `FROM t` that starts a pipe query | the same filters as `\|> WHERE …` |
+| a finished `WHERE` condition after `FROM t` that names no partition column of `t` | the same filters as `AND …` |
+| a `FROM` clause with joins or commas, after its last item or its last finished `ON` or `USING` | `WHERE` with a filter for each partitioned table, qualified by its alias or name and joined by `AND`; tables that require a partition filter come first |
 | `INSERT [INTO] t (` | `t`'s columns, then `)` |
 | `JOIN u USING (` or `JOIN u ON `, when the tables before the join and `u` share exactly one column name and one table before the join holds it | `col)`, or `t.col = u.col` |
 | `MERGE t USING s ON … WHEN MATCHED … THEN UPDATE SET ` | `col = s.col` for each column both tables have, except the columns the `ON` condition names |

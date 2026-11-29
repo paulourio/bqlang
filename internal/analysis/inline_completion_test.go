@@ -61,6 +61,13 @@ func partitionedTable(name, partType, field, fieldType string) *catalog.TableMet
 	return meta
 }
 
+func requiredPartitionTable() *catalog.TableMeta {
+	meta := partitionedTable("required", "DAY", "rdt", "DATE")
+	meta.RequirePartitionFilter = true
+
+	return meta
+}
+
 func newInlineEngine(t *testing.T) (*analysis.Engine, *catalog.Store) {
 	t.Helper()
 
@@ -73,6 +80,7 @@ func newInlineEngine(t *testing.T) (*analysis.Engine, *catalog.Store) {
 		partitionedTable("monthly", "MONTH", "dt", "DATE"),
 		partitionedTable("hourly", "HOUR", "ts", "TIMESTAMP"),
 		partitionedTable("plain", "", "", ""),
+		requiredPartitionTable(),
 	} {
 		store.PutTable(m)
 	}
@@ -106,6 +114,48 @@ func TestInlinePartitionFilters(t *testing.T) {
 		"SELECT id FROM ingested |": {"WHERE _PARTITIONDATE = CURRENT_DATE()", "WHERE _PARTITIONDATE = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)", "WHERE _PARTITIONDATE >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"},
 		"SELECT id FROM monthly |":  {"WHERE dt >= DATE_TRUNC(CURRENT_DATE(), MONTH)"},
 		"FROM events\n|":            {"|> WHERE event_dt = CURRENT_DATE()", "|> WHERE event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)", "|> WHERE event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"},
+
+		// An existing WHERE without a partition predicate.
+		"SELECT id FROM events WHERE id = 1 |": {
+			"AND event_dt = CURRENT_DATE()",
+			"AND event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"AND event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		// A join: the partitioned table, by its alias.
+		"SELECT e.id FROM events e\nJOIN plain p ON e.id = p.id\n|": {
+			"WHERE e.event_dt = CURRENT_DATE()",
+			"WHERE e.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE e.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		// Two partitioned tables, each filtered; unaliased ones by name.
+		"SELECT 1 FROM events JOIN logs USING (id) |": {
+			"WHERE events.event_dt = CURRENT_DATE() AND DATE(logs.ts) = CURRENT_DATE()",
+			"WHERE events.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) AND DATE(logs.ts) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE events.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND DATE(logs.ts) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		"SELECT 1 FROM events e CROSS JOIN plain p |": {
+			"WHERE e.event_dt = CURRENT_DATE()",
+			"WHERE e.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE e.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		// A table that requires a partition filter comes first.
+		"SELECT 1 FROM events e, required r |": {
+			"WHERE r.rdt = CURRENT_DATE() AND e.event_dt = CURRENT_DATE()",
+			"WHERE r.rdt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY) AND e.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE r.rdt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND e.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		// Only the table the WHERE does not filter yet.
+		"SELECT 1 FROM events e JOIN logs l ON e.id = l.id\nWHERE e.event_dt = CURRENT_DATE() |": {
+			"AND DATE(l.ts) = CURRENT_DATE()",
+			"AND DATE(l.ts) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"AND DATE(l.ts) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		// A monthly table keeps its one filter in every alternative.
+		"SELECT 1 FROM monthly m JOIN events e ON m.id = e.id |": {
+			"WHERE m.dt >= DATE_TRUNC(CURRENT_DATE(), MONTH) AND e.event_dt = CURRENT_DATE()",
+			"WHERE m.dt >= DATE_TRUNC(CURRENT_DATE(), MONTH) AND e.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE m.dt >= DATE_TRUNC(CURRENT_DATE(), MONTH) AND e.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
 	}
 
 	for doc, want := range cases {
@@ -131,6 +181,13 @@ func TestInlinePartitionFiltersNegative(t *testing.T) {
 		"SELECT * FROM (SELECT id FROM events |",                   // inside a subquery
 		"WITH events AS (SELECT 1 AS id)\nSELECT id FROM events |", // a CTE shadows the table
 		"SELECT id FROM events WHERE |",                            // not right after FROM
+		"SELECT id FROM events WHERE id = |",                       // the condition is not finished
+		"SELECT id FROM events WHERE event_dt > '2020-01-01' |",    // already filtered on the partition
+		"SELECT id FROM ingested WHERE _PARTITIONTIME IS NULL |",   // already filtered on ingestion time
+		"SELECT 1 FROM events e JOIN plain p |",                    // a JOIN without ON or USING
+		"SELECT 1 FROM events e JOIN plain p ON e.id = |",          // an unfinished ON condition
+		"SELECT id FROM events WHERE id = 1 GROUP BY id |",         // a later clause
+		"SELECT 1 FROM plain JOIN hourly USING (id) |",             // no table with a checked form
 	} {
 		assert.Empty(t, inlineAt(t, eng, cfg, doc), doc)
 	}

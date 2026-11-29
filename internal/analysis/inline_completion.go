@@ -410,34 +410,50 @@ func jinjaCloser(snap *DocumentSnapshot, off int) []InlineSuggestion {
 
 // --- Partition filters ---
 
-// partitionFilterSuggestions suggests a filter on the current UTC day after
-// FROM <table> [[AS] alias] when the table is partitioned. Only the forms
-// checked against BigQuery to read exactly the partitions they name are
-// suggested, so a partition filter never costs more than it says.
+// partitionFilterSuggestions suggests filters on the current UTC day for
+// the partitioned tables a query reads: WHERE ... at the end of its FROM
+// clause, or AND ... at the end of a WHERE condition that filters some of
+// them on no partition column. Only the forms checked against BigQuery to
+// read exactly the partitions they name are suggested, so a partition
+// filter never costs more than it says. Tables that require a partition
+// filter come first.
 func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
-	if !spaceBefore(snap.Text, off) {
+	if !spaceBefore(snap.Text, off) || snap.Store == nil {
 		return nil
 	}
 
-	from, parts, alias, ok := trailingFromTable(snap.Text, st.before)
-	if !ok || snap.Store == nil {
+	r := inlineToks{src: snap.Text, toks: st.before}
+
+	scope, ok := partitionFilterScope(r)
+	if !ok {
 		return nil
 	}
 
-	defProj, defDS := snapshotDefaults(snap)
+	var tables []inlineTable
+	for _, it := range scope.items {
+		if statementDefinesCTE(snap.Text, st.before, it.parts) {
+			continue
+		}
 
-	meta, cached := snap.Store.GetTable(tableRefFromPath(parts, defProj, defDS))
-	if !cached || meta == nil || meta.TimePartitioning == nil || statementDefinesCTE(snap.Text, st.before, parts) {
-		return nil
+		if t, ok := cachedTable(snap, it.parts, it.alias); ok && t.meta.TimePartitioning != nil && !scope.filters(t.meta) {
+			tables = append(tables, t)
+		}
 	}
 
-	preds := partitionPredicates(meta, alias, partitionZoneUTC(snap), snap.PrintOptions)
+	slices.SortStableFunc(tables, func(a, b inlineTable) int {
+		return boolRank(b.meta.RequirePartitionFilter) - boolRank(a.meta.RequirePartitionFilter)
+	})
+
+	preds := combinedPartitionPredicates(snap, tables, len(scope.items) > 1)
 	if len(preds) == 0 {
 		return nil
 	}
 
 	lead := formatter.FormatKeyword("WHERE", snap.PrintOptions) + " "
-	if from == 0 {
+	switch {
+	case scope.where >= 0:
+		lead = formatter.FormatKeyword("AND", snap.PrintOptions) + " "
+	case scope.from == 0:
 		// A query that starts with FROM is pipe syntax.
 		lead = "|> " + lead
 	}
@@ -450,49 +466,221 @@ func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off 
 	return out
 }
 
-// trailingFromTable matches toks ending in FROM <path> [[AS] alias] at the
-// top level of the statement, returning the index of FROM.
-func trailingFromTable(src string, toks []syntax.Token) (from int, parts []string, alias string, ok bool) {
-	word := func(j int) string { return strings.ToUpper(toks[j].Text(src)) }
-	name := func(j int) string { return strings.Trim(toks[j].Text(src), "`") }
-	isName := func(j int) bool {
-		if j < 0 {
-			return false
+func boolRank(b bool) int {
+	if b {
+		return 1
+	}
+
+	return 0
+}
+
+// combinedPartitionPredicates returns the k-th filter of every table joined
+// by AND, for each k up to the most any table has; a table with fewer
+// filters repeats its last. With several FROM items, columns are qualified
+// by alias or table name.
+func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, qualify bool) []string {
+	zone := partitionZoneUTC(snap)
+
+	var per [][]string
+
+	most := 0
+	for _, t := range tables {
+		qual := ""
+		if qualify || t.qual != t.parts[len(t.parts)-1] {
+			qual = t.qual
 		}
 
-		k := toks[j].Kind
+		preds := partitionPredicates(t.meta, qual, zone, snap.PrintOptions)
+		if len(preds) == 0 {
+			continue
+		}
 
-		return k == syntax.TokenBacktickIdent || (k == syntax.TokenIdent && !continuationKeywords[word(j)])
+		per = append(per, preds)
+		most = max(most, len(preds))
 	}
 
-	end := len(toks) - 1
+	out := make([]string, most)
+	for k := range most {
+		parts := make([]string, len(per))
+		for i, preds := range per {
+			parts[i] = preds[min(k, len(preds)-1)]
+		}
 
-	// An alias: "AS alias", or a name right after the path's last name.
-	switch {
-	case isName(end) && end >= 1 && word(end-1) == "AS":
-		alias, end = name(end), end-2
-	case isName(end) && isName(end-1):
-		alias, end = name(end), end-1
+		out[k] = strings.Join(parts, " "+formatter.FormatKeyword("AND", snap.PrintOptions)+" ")
 	}
 
-	if !isName(end) {
-		return 0, nil, "", false
+	return out
+}
+
+// partitionScope is the FROM clause the cursor ends, or the WHERE
+// condition after it.
+type partitionScope struct {
+	from  int // index of FROM
+	where int // index of WHERE, or -1 at the end of the FROM clause
+	items []fromItem
+	r     inlineToks
+	end   int
+}
+
+type fromItem struct {
+	parts []string
+	alias string
+}
+
+// filters reports whether the WHERE condition already names the table's
+// partition column, or its ingestion-time pseudo-column.
+func (s partitionScope) filters(meta *catalog.TableMeta) bool {
+	if s.where < 0 {
+		return false
 	}
 
-	start := end
-	for start >= 2 && toks[start-1].Text(src) == "." && isName(start-2) {
-		start -= 2
+	names := []string{"_PARTITIONDATE", "_PARTITIONTIME"}
+	if f := meta.TimePartitioning.Field; f != "" {
+		names = []string{f}
 	}
 
-	if start < 1 || word(start-1) != "FROM" || openBracketsAt(src, toks[:start-1]) != 0 {
-		return 0, nil, "", false
+	for i := s.where + 1; i < s.end; i++ {
+		for _, n := range names {
+			if strings.EqualFold(strings.Trim(s.r.text(i), "`"), n) {
+				return true
+			}
+		}
 	}
 
-	for j := start; j <= end; j += 2 {
-		parts = append(parts, name(j))
+	return false
+}
+
+// partitionFilterScope finds the last top-level FROM of the statement and
+// checks that the cursor ends its clause, or ends a WHERE condition right
+// after it, with a complete operand.
+func partitionFilterScope(r inlineToks) (partitionScope, bool) {
+	n := len(r.toks)
+	if n < 2 || openBracketsAt(r.src, r.toks) != 0 || !operandEnd(r.src, r.toks, n-1) {
+		return partitionScope{}, false
 	}
 
-	return start - 1, parts, alias, true
+	from := lastTopLevelWord(r, "FROM")
+	if from < 0 {
+		return partitionScope{}, false
+	}
+
+	where, ok := whereAfterFrom(r, from)
+	if !ok {
+		return partitionScope{}, false
+	}
+
+	clauseEnd := n
+	if where >= 0 {
+		clauseEnd = where
+	}
+
+	items, ok := fromClauseItems(r, from, clauseEnd)
+	if !ok || !lastJoinHasCondition(r, from, clauseEnd) {
+		return partitionScope{}, false
+	}
+
+	return partitionScope{from: from, where: where, items: items, r: r, end: n}, true
+}
+
+// lastTopLevelWord returns the index of the last word outside brackets, or
+// -1.
+func lastTopLevelWord(r inlineToks, word string) int {
+	for i := range slices.Backward(r.toks) {
+		if r.word(i) == word && openBracketsAt(r.src, r.toks[:i]) == 0 {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// whereAfterFrom returns the index of the one top-level WHERE after FROM,
+// or -1 for none. It reports false when another clause, a second WHERE or
+// a pipe operator follows the FROM clause.
+func whereAfterFrom(r inlineToks, from int) (int, bool) {
+	where := -1
+	for i := from + 1; i < len(r.toks); i++ {
+		if r.text(i) == "|>" {
+			return -1, false
+		}
+
+		if openBracketsAt(r.src, r.toks[:i]) != 0 {
+			continue
+		}
+
+		switch r.word(i) {
+		case "WHERE":
+			if where >= 0 {
+				return -1, false
+			}
+
+			where = i
+		case "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT":
+			return -1, false
+		}
+	}
+
+	return where, true
+}
+
+// lastJoinHasCondition reports whether the last top-level JOIN of the FROM
+// clause in toks[from+1:end], unless a CROSS JOIN, has its ON or USING: a
+// JOIN without one is not finished.
+func lastJoinHasCondition(r inlineToks, from, end int) bool {
+	join := -1
+	for i := from + 1; i < end; i++ {
+		if r.word(i) == "JOIN" && openBracketsAt(r.src, r.toks[from+1:i]) == 0 {
+			join = i
+		}
+	}
+
+	if join < 0 || r.word(join-1) == "CROSS" {
+		return true
+	}
+
+	for i := join + 1; i < end; i++ {
+		if (r.word(i) == "ON" || r.word(i) == "USING") && openBracketsAt(r.src, r.toks[from+1:i]) == 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+// fromClauseItems reads the table items of the FROM clause in
+// toks[from+1:end]: the paths after FROM, after top-level commas and after
+// JOIN, with their aliases. Subqueries and UNNEST are not tables and are
+// left out; a clause that does not read as items returns false.
+func fromClauseItems(r inlineToks, from, end int) ([]fromItem, bool) {
+	var items []fromItem
+
+	depth := 0
+	for i := from + 1; i < end; {
+		atItem := i == from+1 || (depth == 0 && (r.text(i-1) == "," || r.word(i-1) == "JOIN"))
+		if !atItem || r.text(i) == "(" || r.word(i) == "UNNEST" {
+			switch r.text(i) {
+			case "(", "[":
+				depth++
+			case ")", "]":
+				depth--
+			}
+
+			i++
+
+			continue
+		}
+
+		parts, next, ok := r.path(i)
+		if !ok {
+			return nil, false
+		}
+
+		alias, next := r.alias(next)
+		items = append(items, fromItem{parts: parts, alias: alias})
+		i = next
+	}
+
+	return items, len(items) > 0
 }
 
 func openBracketsAt(src string, toks []syntax.Token) int {
