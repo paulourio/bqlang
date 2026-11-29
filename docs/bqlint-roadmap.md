@@ -505,6 +505,7 @@ Closed in this round, each with a regression test that failed before it:
 - **Nested `CASE` and `AND`/`OR` formatting:** a 500-deep `CASE` formats in 2.83 s instead of 5.72 s, and a 300-deep `AND`/`OR` in 0.74 s instead of 1.62 s (`a247e6a`, `ba6b6c6`); `bqdump` builds debug strings without parser calls, 0.235 s instead of 0.340 s on a 400-statement file (`f467569`). The typical 400-statement `bqfmt` run did not regress (0.987 of base).
 - **Flaky tests:** `cache.db` lost writes when two processes opened a new file at once, because SQLite skips its busy handler during the switch to WAL (`989c8c8`); the shared REST client test had three scheduling races (`c07854c`); the view probe test depended on the date (`3a89803`).
 - **Decoder mismatch from fuzzing:** the scanner now treats backspace as whitespace, as GoogleSQL does (`37a10c3`).
+- **Error-dense Jinja templates (decided, no change):** past `syntax.BranchSplitBudget`, 64 extra parses per document, a template whose branches all fail reports about 30 of its branch syntax errors and one info diagnostic naming the limit (`98cd983`). The budget stays a constant. A budget that grows with the number of branches brings back the quadratic cost that batching removed. Accepting a member of a failed batch whenever the text before the error is its own is unsound, because the parser can read past the error offset into another member's body. Raising the constant, or testing members one by one, changes only a constant factor (`internal/syntax/branchbatch.go`).
 
 ### 7.4 Requested by bqui
 

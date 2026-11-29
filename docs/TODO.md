@@ -71,7 +71,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   4. **Unique prefixes.** The one column, table, function, struct field, CTE, GQL label or pipe operator that matches a typed prefix. After `FROM` in the final query, the one CTE nothing references yet.
 
   Values other than the conventional current day are never guessed. Every partition-filter form above was checked against BigQuery by the bytes real jobs processed, with one row per partition: each UTC form, today, yesterday and the last 7 days included, read exactly the partitions holding matching rows, while `DATE(ts, 'America/Sao_Paulo') = CURRENT_DATE('America/Sao_Paulo')` read two partitions for one local day. Done when each kind has a test with a negative control; a benchmark shows an answer within 20 ms on the 3,000-statement editor document (`BenchmarkEditorLargeDocument`), measured as the median of interleaved rounds pinned to an idle P-core; and `lsp/PROTOCOL.md` documents the capability.
-- [ ] **Error-dense Jinja templates.** Past the branch split budget, a template reports about 30 of its branch syntax errors, and one info diagnostic names the limit (`98cd983`). Decide whether the budget or the reporting should change. Done when the decision is recorded and its test is updated.
 
 ## Cache and test hygiene
 
