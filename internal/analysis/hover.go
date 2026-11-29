@@ -280,6 +280,14 @@ func hoverInStatementWASM(
 		rsList = []googlesql.ResolvedStatementNode{st.ResolvedStmt}
 	}
 
+	if strings.EqualFold(tok.Text(snap.Text), "SELECT") {
+		for _, rs := range rsList {
+			if h := hoverSelectKeyword(snap, st, rs, localOff); h != nil {
+				return h
+			}
+		}
+	}
+
 	for _, rs := range rsList {
 		if h := hoverFromResolvedAST(snap, st, rs, localOff); h != nil {
 			return h
