@@ -957,8 +957,6 @@ func analyzeSQLNodeLocked(
 		return nil
 	}
 
-	beforeUnresolved := tableRefKeySet(ss.cat.UnresolvedRefs())
-	beforePending := tableRefKeySet(ss.cat.PendingRefs())
 	mark := ss.cat.Mark()
 
 	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns))
@@ -982,8 +980,7 @@ func analyzeSQLNodeLocked(
 	}
 
 	stmtRefs := collectStatementTableRefKeysLocked(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	stmtUnresolved := diffRefs(ss.cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
-	stmtPending := diffRefs(ss.cat.PendingRefs(), beforePending, stmtRefs)
+	stmtUnresolved, stmtPending := ss.cat.MissedRefs(mark, stmtRefs)
 	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
 	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
 
@@ -2173,20 +2170,6 @@ func tableRefFromPath(parts []string, defProj, defDS string) catalog.TableRef {
 	default:
 		return catalog.TableRef{}
 	}
-}
-
-func diffRefs(allRefs []catalog.TableRef, beforeSet, stmtRefs map[string]struct{}) []catalog.TableRef {
-	var out []catalog.TableRef
-	for _, ref := range allRefs {
-		key := strings.ToLower(ref.FullName())
-		_, existed := beforeSet[key]
-		_, inStmt := stmtRefs[key]
-		if !existed || inStmt {
-			out = append(out, ref)
-		}
-	}
-
-	return out
 }
 
 func appendUniqueRefs(dst, add []catalog.TableRef) []catalog.TableRef {

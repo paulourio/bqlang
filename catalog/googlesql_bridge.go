@@ -491,7 +491,19 @@ type catalogState struct {
 	// analyzed; see Catalog.SetTVFInputs.
 	tvfInputs map[string][]ColumnMeta
 	pending   map[string]TableRef
-	bqFuncs   map[string]struct{}
+	// missLog lists the keys of unresolved and pending in the order they
+	// were first recorded, so MissedRefs reads only the misses since a
+	// mark. Entries are never removed, so neither are log entries.
+	missLog missLog
+	bqFuncs map[string]struct{}
+}
+
+// missLog records first misses in order, with a lower-case index for
+// MissedRefs' referenced names.
+type missLog struct {
+	unresolved []string
+	pending    []string
+	byLower    map[string][]string
 }
 
 // NewCatalogForAnalysis builds a GoogleSQL catalog layer combining optional
@@ -632,6 +644,74 @@ func (c *Catalog) UnresolvedRefs() []TableRef {
 	defer c.state.mu.Unlock()
 
 	return sortedRefsFromMap(c.state.unresolved)
+}
+
+// MissedRefs returns the table refs that one statement's analysis missed,
+// for an analysis that started at mark: the refs first missed since mark,
+// and earlier misses whose lower-case full names are in referenced, the
+// tables the statement names. Pending refs are those among them whose fetch
+// is still in flight. Both lists are sorted like UnresolvedRefs. The cost
+// is in the refs returned, not in all the misses of the script.
+func (c *Catalog) MissedRefs(mark AnalysisMark, referenced map[string]struct{}) (unresolved, pending []TableRef) {
+	if c == nil || c.state == nil {
+		return nil, nil
+	}
+
+	st := c.state
+
+	st.mu.Lock()
+	unresolvedKeys := missedKeys(st.missLog.unresolved[min(mark.unresolved, len(st.missLog.unresolved)):], st.missLog.byLower, st.unresolved, referenced)
+	pendingKeys := missedKeys(st.missLog.pending[min(mark.pending, len(st.missLog.pending)):], st.missLog.byLower, st.pending, referenced)
+	unresolved = refsForKeys(unresolvedKeys, st.unresolved)
+	pendingAll := refsForKeys(pendingKeys, st.pending)
+	st.mu.Unlock()
+
+	for _, ref := range pendingAll {
+		if st.store.IsPending(ref) {
+			pending = append(pending, ref)
+		}
+	}
+
+	return unresolved, pending
+}
+
+// missedKeys returns, sorted, the keys of set that are in since or whose
+// lower-case form is in referenced.
+func missedKeys(since []string, byLower map[string][]string, set map[string]TableRef, referenced map[string]struct{}) []string {
+	keys := make(map[string]struct{}, len(since))
+	for _, k := range since {
+		keys[k] = struct{}{}
+	}
+
+	for lower := range referenced {
+		for _, k := range byLower[lower] {
+			if _, ok := set[k]; ok {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(keys))
+	for k := range keys {
+		out = append(out, k)
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+func refsForKeys(keys []string, set map[string]TableRef) []TableRef {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	out := make([]TableRef, len(keys))
+	for i, k := range keys {
+		out[i] = set[k]
+	}
+
+	return out
 }
 
 // PendingRefs returns a sorted slice of TableRefs that missed during FindTable
@@ -822,8 +902,23 @@ func (c *catalogState) recordMiss(ref TableRef) {
 	isPending := c.store.IsPending(ref)
 
 	c.mu.Lock()
+	if _, seen := c.unresolved[key]; !seen {
+		c.missLog.unresolved = append(c.missLog.unresolved, key)
+		if c.missLog.byLower == nil {
+			c.missLog.byLower = make(map[string][]string)
+		}
+
+		lower := strings.ToLower(key)
+		c.missLog.byLower[lower] = append(c.missLog.byLower[lower], key)
+	}
+
 	c.unresolved[key] = ref
+
 	if isPending {
+		if _, seen := c.pending[key]; !seen {
+			c.missLog.pending = append(c.missLog.pending, key)
+		}
+
 		c.pending[key] = ref
 	}
 	c.mu.Unlock()

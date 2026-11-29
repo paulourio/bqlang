@@ -103,6 +103,9 @@ type AnalysisMark struct {
 	tvfs   int
 	opaque int
 	stubs  int
+	// unresolved and pending index the catalog's miss log; see MissedRefs.
+	unresolved int
+	pending    int
 }
 
 // Mark returns the mark to pass to IsApproximationError after analyzing one
@@ -112,11 +115,21 @@ func (c *Catalog) Mark() AnalysisMark {
 		return AnalysisMark{}
 	}
 
+	c.state.mu.Lock()
+	unresolved, pending := len(c.state.missLog.unresolved), len(c.state.missLog.pending)
+	c.state.mu.Unlock()
+
 	a := &c.state.approx
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	return AnalysisMark{tvfs: len(a.tvfs), opaque: len(a.opaque), stubs: len(a.stubs)}
+	return AnalysisMark{
+		tvfs:       len(a.tvfs),
+		opaque:     len(a.opaque),
+		stubs:      len(a.stubs),
+		unresolved: unresolved,
+		pending:    pending,
+	}
 }
 
 // OpaqueFunctionsSince returns the name paths of the opaque script functions

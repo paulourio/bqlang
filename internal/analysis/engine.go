@@ -1586,8 +1586,6 @@ func analyzeSQLStatementWASM(
 	res *cachedResolved,
 ) {
 	cat := ss.catalog()
-	beforeUnresolved := tableRefKeySet(cat.UnresolvedRefs())
-	beforePending := tableRefKeySet(cat.PendingRefs())
 	mark := cat.Mark()
 
 	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns))
@@ -1605,8 +1603,7 @@ func analyzeSQLStatementWASM(
 	}
 
 	stmtRefs := collectStatementTableRefKeys(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	stmtUnresolved := diffOrReferencedRefs(cat.UnresolvedRefs(), beforeUnresolved, stmtRefs)
-	stmtPending := diffOrReferencedRefs(cat.PendingRefs(), beforePending, stmtRefs)
+	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
 
@@ -1827,24 +1824,6 @@ func normalizeASTTableParts(parts []string) []string {
 	}
 
 	return split
-}
-
-func diffOrReferencedRefs(
-	allRefs []catalog.TableRef,
-	beforeSet map[string]struct{},
-	stmtRefs map[string]struct{},
-) []catalog.TableRef {
-	var out []catalog.TableRef
-	for _, ref := range allRefs {
-		key := strings.ToLower(ref.FullName())
-		_, existed := beforeSet[key]
-		_, inStmt := stmtRefs[key]
-		if !existed || inStmt {
-			out = append(out, ref)
-		}
-	}
-
-	return out
 }
 
 func appendUniqueTableRefs(dst, add []catalog.TableRef) []catalog.TableRef {
