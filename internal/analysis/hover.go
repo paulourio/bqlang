@@ -62,7 +62,7 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 	// As in Complete, note the pending tables before evaluating, so a fetch
 	// that completes meanwhile still triggers the retry.
 	pending := pendingCompletionTableRefs(snap, st.SQL)
-	h := evalStatementHoverWASM(entry, snap, st, tok, localOff)
+	h := e.evalStatementHoverWASM(entry, snap, st, tok, localOff)
 	needsResolved := len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt)
 	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
 		e.InvalidateCatalog(catalog.TableRef{})
@@ -72,7 +72,7 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 	return h, nil
 }
 
-func evalStatementHoverWASM(
+func (e *Engine) evalStatementHoverWASM(
 	entry *docEntry,
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
@@ -83,8 +83,21 @@ func evalStatementHoverWASM(
 	defer entry.mu.Unlock()
 
 	return wasm.WithLockResult(func() *Hover {
-		return hoverInStatementWASM(snap, st, tok, localOff)
+		return e.hoverInStatementWithPrefixWASM(snap, st, tok, localOff)
 	})
+}
+
+// hoverInStatementWithPrefixWASM tries the rows at a pipe operator or FROM
+// keyword first, which need the engine to analyze a query prefix, then the
+// hovers of hoverInStatementWASM.
+func (e *Engine) hoverInStatementWithPrefixWASM(snap *DocumentSnapshot, st *AnalyzedStatement, tok syntax.Token, localOff int) *Hover {
+	if isQueryPrefixHoverToken(snap.Text, tok) {
+		if h := e.hoverQueryPrefixWASM(snap, st, localOff); h != nil {
+			return h
+		}
+	}
+
+	return hoverInStatementWASM(snap, st, tok, localOff)
 }
 
 func (e *Engine) retryHoverAfterFetch(uri string, pos syntax.Position) (*Hover, error) {
@@ -110,7 +123,7 @@ func (e *Engine) retryHoverAfterFetch(uri string, pos syntax.Position) (*Hover, 
 		return nil, nil //nolint:nilnil // offset outside statement SQL
 	}
 
-	return evalStatementHoverWASM(entry, snap, st, tok, localOff), nil
+	return e.evalStatementHoverWASM(entry, snap, st, tok, localOff), nil
 }
 
 func (e *Engine) hoverInBranchWASM(
@@ -137,7 +150,7 @@ func (e *Engine) hoverInBranchWASM(
 	branchSnap.Projected = brProj
 	brSt := e.buildBranchHoverStmtWASM(snap, brProj, sp)
 
-	return hoverInStatementWASM(&branchSnap, brSt, tok, localOff)
+	return e.hoverInStatementWithPrefixWASM(&branchSnap, brSt, tok, localOff)
 }
 
 func (e *Engine) buildBranchHoverStmtWASM(

@@ -198,6 +198,10 @@ func selectAtKeyword(root googlesql.ASTNode, sql string, off int) (*googlesql.AS
 			return false
 		}
 
+		if s, e, has := astNodeByteRange(n); has && (off < s || off >= e) {
+			return false
+		}
+
 		sel, ok := n.(*googlesql.ASTSelect)
 		if !ok {
 			return true

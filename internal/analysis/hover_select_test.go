@@ -158,15 +158,16 @@ func TestHoverSelectKeywordBoundsWideResults(t *testing.T) {
 }
 
 // TestHoverSelectKeywordLeavesOtherHovers checks the controls: other
-// keywords keep their hover, and a SELECT whose statement does not resolve
-// gets no result card.
+// clause keywords keep their hover, and a SELECT whose statement does not
+// resolve gets no result card. FROM has a card of its own; see
+// TestHoverPipeOperatorsAndFromShowRows.
 func TestHoverSelectKeywordLeavesOtherHovers(t *testing.T) {
 	eng := newShakespeareEngine(t)
 	ctx := context.Background()
 
-	sql := "SELECT word FROM " + shakespeare
-	eng.OpenDocument("file:///from.sql", sql, 1, nil)
-	h, err := eng.Hover(ctx, "file:///from.sql", syntax.NewLineIndex(sql).PositionAt(strings.Index(sql, "FROM")+1))
+	sql := "SELECT word FROM " + shakespeare + " WHERE word_count > 1"
+	eng.OpenDocument("file:///where.sql", sql, 1, nil)
+	h, err := eng.Hover(ctx, "file:///where.sql", syntax.NewLineIndex(sql).PositionAt(strings.Index(sql, "WHERE")+1))
 	require.NoError(t, err)
 	if h != nil {
 		assert.NotContains(t, h.Contents.Value, "per row")

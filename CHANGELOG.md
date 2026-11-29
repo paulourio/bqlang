@@ -7,6 +7,7 @@ All notable changes to `bqlang` are documented in this file.
 ### Added
 
 - Hovering a `SELECT` keyword shows what that `SELECT` produces: its columns and their types, the `STRUCT` of `SELECT AS STRUCT`, or the value type of `SELECT AS VALUE`. When the `SELECT` is the query of a subquery expression, the card leads with the expression's type: `ARRAY<…>` for `ARRAY(SELECT …)`, the scalar type of `(SELECT …)`, and `BOOL` for `EXISTS` and `IN`. A branch of a set operation shows its own columns. Tables list at most 50 columns and count the rest.
+- Hovering a pipe operator (`|>` or its keyword) shows the columns at that point of the pipe, after `EXTEND`, `DROP`, `RENAME`, `JOIN`, `AGGREGATE` and the rest. Hovering a `FROM` keyword shows the columns its clause produces, in pipe queries and in ordinary `SELECT`s. Each card comes from analyzing the query up to that point with the CTEs it can reference, so a clause that only analyzes inside its enclosing query, such as a correlated `UNNEST`, keeps its previous hover.
 - Added `bqlint -sarif-base-uri`, which sets the base that SARIF report paths resolve against: an absolute path, an absolute URI such as the repository's web address, or `none` to leave the working directory out of reports read on another machine (`docs/config.md` §6).
 
 ### Changed
