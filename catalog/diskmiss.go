@@ -112,6 +112,12 @@ func (m *diskMissMemo) grow() {
 	m.ring, m.head = ring, 0
 }
 
+// forget drops the miss for key. Its slot turns stale and leaves the ring
+// when evictExpired reaches it, within diskMissTTL.
+func (m *diskMissMemo) forget(key string) {
+	delete(m.at, key)
+}
+
 func (m *diskMissMemo) reset() {
 	clear(m.at)
 	clear(m.ring)
@@ -161,15 +167,27 @@ func (s *Store) recordDiskMiss(key string, gen uint64, now time.Time) {
 	}
 }
 
-func (s *Store) invalidateDiskMisses() {
-	s.mu.Lock()
-	s.invalidateDiskMissesLocked()
-	s.mu.Unlock()
-}
-
+// invalidateDiskMissesLocked forgets every remembered miss, for a request
+// to recheck every table: RefreshAll, and ClearNegativeCache on save.
 func (s *Store) invalidateDiskMissesLocked() {
 	s.diskGen++
 	s.diskMisses.reset()
+}
+
+func (s *Store) invalidateDiskMissFor(ref TableRef) {
+	s.mu.Lock()
+	s.invalidateDiskMissForLocked(ref)
+	s.mu.Unlock()
+}
+
+// invalidateDiskMissForLocked records a change to the disk row of ref. Only
+// the miss for ref is forgotten: the disk cache is keyed by table, so a row
+// written for one table cannot answer a lookup of another. The generation
+// still moves, so a read or miss in flight, which may predate the change,
+// is not kept.
+func (s *Store) invalidateDiskMissForLocked(ref TableRef) {
+	s.diskGen++
+	s.diskMisses.forget(diskMissKey(ref))
 }
 
 func (s *Store) pruneDiskMissesLocked(now time.Time) {

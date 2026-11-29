@@ -112,7 +112,7 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 	}
 
 	delete(s.negCache, resolved.FullName())
-	s.invalidateDiskMissesLocked()
+	s.invalidateDiskMissForLocked(resolved)
 
 	if !s.opts.BigQueryAPIEnabled {
 		var stats RefreshStats
@@ -218,7 +218,7 @@ func (s *Store) forgetMissingTable(ref TableRef) {
 	if entry, key, ok := s.getEntryFromMemoryLocked(ref, s.now()); ok && !entry.static {
 		s.deleteMemEntryLocked(key)
 	}
-	s.invalidateDiskMissesLocked()
+	s.invalidateDiskMissForLocked(ref)
 	s.mu.Unlock()
 }
 

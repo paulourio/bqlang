@@ -91,7 +91,10 @@ func TestDiskCacheMissMemoIsPerStore(t *testing.T) {
 // forgets every remembered miss, so the next pass queries each missing table
 // again. TestDiskCacheMissClearedByInvalidation relies on this to show rows
 // from other processes at once.
-func TestDiskCacheMissLocalWriteForgetsEveryMiss(t *testing.T) {
+// TestDiskCacheMissLocalWriteForgetsOnlyItsTable checks that a local disk
+// write forgets the miss of the table it wrote, in any letter case, and keeps
+// the other misses, so the next lookups query only that table.
+func TestDiskCacheMissLocalWriteForgetsOnlyItsTable(t *testing.T) {
 	t.Parallel()
 
 	clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
@@ -99,15 +102,22 @@ func TestDiskCacheMissLocalWriteForgetsEveryMiss(t *testing.T) {
 	seedDiskTable(t, s, "present", clock.Now())
 
 	refs := missingRefs(10)
+	written := TableRef{Project: "proj", Dataset: "ds", Table: "written"}
 	assert.Equal(t, uint64(10), lookupPass(t, s, refs))
-	assert.Zero(t, lookupPass(t, s, refs))
+	assert.Equal(t, uint64(1), lookupPass(t, s, []TableRef{written}))
 
+	// The table is written in another letter case than it was looked up.
 	s.writeDiskCache(&TableMeta{
-		Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "fetched"},
+		Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "WRITTEN"},
 		Type:   TableTypeTable,
 		Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
 	}, clock.Now())
-	assert.Equal(t, uint64(10), lookupPass(t, s, refs))
+	assert.Zero(t, lookupPass(t, s, refs), "a write of another table keeps every miss")
+
+	before := s.Stats().DiskTableQueries
+	_, ok := s.GetTable(written)
+	assert.True(t, ok, "a write forgets the miss of its own table, whatever the letter case")
+	assert.Equal(t, uint64(1), s.Stats().DiskTableQueries-before)
 }
 
 // TestDiskCacheMissMemoBound crosses maxDiskMisses within one pass. The

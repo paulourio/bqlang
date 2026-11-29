@@ -59,6 +59,7 @@ func benchmarkEditorKeystrokeSequence(b *testing.B, n int) {
 	}
 
 	version := 1
+	before := readPerfCounters(eng, store)
 	b.ReportAllocs()
 
 	for b.Loop() {
@@ -76,4 +77,9 @@ func benchmarkEditorKeystrokeSequence(b *testing.B, n int) {
 		_, err = eng.DocumentSymbols(ctx, uri)
 		require.NoError(b, err)
 	}
+
+	after := readPerfCounters(eng, store)
+	ops := float64(b.N)
+	b.ReportMetric(float64(after.store.DiskTableQueries-before.store.DiskTableQueries)/ops, "diskq/op")
+	b.ReportMetric(float64(after.analyses-before.analyses)/ops, "analyzed/op")
 }

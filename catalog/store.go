@@ -473,7 +473,7 @@ func (s *Store) PutTable(meta *TableMeta) {
 
 	s.mu.Lock()
 	s.putLocked(cp, time.Time{}, true)
-	s.invalidateDiskMissesLocked()
+	s.invalidateDiskMissForLocked(cp.Ref)
 	s.mu.Unlock()
 }
 
@@ -697,7 +697,7 @@ func (s *Store) processFetch(ref TableRef) {
 	case err == nil && meta != nil:
 		delete(s.negCache, key)
 		s.putLocked(meta, now, false)
-		s.invalidateDiskMissesLocked()
+		s.invalidateDiskMissForLocked(ref)
 		enriched = s.applyPendingPartitionHintsLocked(now)
 		if cur, ok := s.getFromMemoryLocked(ref, now); ok {
 			probeMeta = cur
@@ -787,7 +787,7 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	case fetchErr == nil && meta != nil:
 		delete(s.negCache, key)
 		s.putLocked(meta, now, false)
-		s.invalidateDiskMissesLocked()
+		s.invalidateDiskMissForLocked(wildcardRef)
 	case !errors.Is(fetchErr, context.Canceled):
 		s.logger.Warn("bigquery wildcard table fetch failed", slog.String("table", key), slog.Any("error", fetchErr))
 		s.recordNegativeLocked(key)
@@ -1199,7 +1199,7 @@ func (s *Store) writeDiskCache(meta *TableMeta, now time.Time) {
 	}
 
 	s.disk.putTable(meta, now)
-	s.invalidateDiskMisses()
+	s.invalidateDiskMissFor(meta.Ref)
 }
 
 func levenshtein(a, b string) int {

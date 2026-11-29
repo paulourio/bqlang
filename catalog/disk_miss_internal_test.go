@@ -88,11 +88,25 @@ func TestDiskCacheMissClearedByInvalidation(t *testing.T) {
 			},
 		},
 		{
-			name: "writeDiskCache",
+			name: "RefreshAll",
 			invalidate: func(s, writer *Store, now time.Time) {
 				seedDiskTable(t, writer, "late", now)
+				s.RefreshAll()
+			},
+		},
+		{
+			name: "RefreshTable",
+			invalidate: func(s, writer *Store, now time.Time) {
+				seedDiskTable(t, writer, "late", now)
+				_, err := s.RefreshTable(TableRef{Project: "proj", Dataset: "ds", Table: "late"})
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "writeDiskCache of the table",
+			invalidate: func(s, _ *Store, now time.Time) {
 				s.writeDiskCache(&TableMeta{
-					Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "other"},
+					Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "late"},
 					Type:   TableTypeTable,
 					Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
 				}, now)
@@ -120,6 +134,38 @@ func TestDiskCacheMissClearedByInvalidation(t *testing.T) {
 			assert.True(t, ok, "invalidation makes the new row visible immediately")
 		})
 	}
+}
+
+// TestDiskCacheMissKeptByWriteOfAnotherTable is the control for
+// TestDiskCacheMissClearedByInvalidation: a local write of an unrelated
+// table cannot answer the miss, so another process's row for the missed
+// table appears only when the miss expires.
+func TestDiskCacheMissKeptByWriteOfAnotherTable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+	reader := newDiskOnlyStore(t, dir, clock.Now)
+	writer := newDiskOnlyStore(t, dir, clock.Now)
+	seedDiskTable(t, writer, "present", clock.Now())
+
+	late := TableRef{Project: "proj", Dataset: "ds", Table: "late"}
+	_, ok := reader.GetTable(late)
+	require.False(t, ok)
+
+	seedDiskTable(t, writer, "late", clock.Now())
+	reader.writeDiskCache(&TableMeta{
+		Ref:    TableRef{Project: "proj", Dataset: "ds", Table: "other"},
+		Type:   TableTypeTable,
+		Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
+	}, clock.Now())
+
+	_, ok = reader.GetTable(late)
+	assert.False(t, ok, "the miss outlives a write of another table")
+
+	clock.Advance(diskMissTTL + time.Second)
+	_, ok = reader.GetTable(late)
+	assert.True(t, ok, "the row appears once the miss expires")
 }
 
 func TestPutTableClearsDiskMiss(t *testing.T) {

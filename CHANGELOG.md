@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- A table fetch, disk cache write, `PutTable` or `bqpls.refreshTable` now forgets only that table's remembered disk cache miss instead of every miss. Before, each completed fetch made the next analysis pass query SQLite again for every missing table: on a 3,000-statement document with one catalog update per keystroke, 2,900 queries per keystroke, now none. Saving a document and `bqpls.refreshCatalog` still forget every miss.
+
 ## [1.5.1] - 2026-11-29
 
 ### Changed
