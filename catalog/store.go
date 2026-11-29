@@ -1046,38 +1046,46 @@ func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*Table
 }
 
 // SuggestTableName returns the closest cached table name for mistyped path parts,
-// or an empty string if no reasonable suggestion exists.
+// or an empty string if no reasonable suggestion exists. A table matches by
+// its name, dataset.table or full name, in any letter case, within
+// maxSuggestDist edits; among equally close tables the smallest full name
+// wins.
+//
+// Analysis asks for a suggestion at every missed table on every pass, so
+// the scan reads the cached tables in place, stops each distance once it
+// exceeds the best so far, and allocates nothing for ASCII names.
 func (s *Store) SuggestTableName(parts []string) string {
 	if len(parts) == 0 {
 		return ""
 	}
 
-	target := strings.ToLower(strings.Join(parts, "."))
-	tables := s.ListCachedTables()
+	m := newSuggestMatcher(suggestTarget(parts))
+	now := s.now()
 
-	bestName := ""
-	bestDist := maxSuggestDist + 1
+	var (
+		best     TableRef
+		bestDist = maxSuggestDist + 1
+	)
 
-	for _, meta := range tables {
-		candidates := []string{meta.Ref.Table, meta.Ref.FullName()}
-		if meta.Ref.Dataset != "" {
-			candidates = append(candidates, meta.Ref.Dataset+"."+meta.Ref.Table)
+	s.mu.RLock()
+	for _, entry := range s.mem {
+		if entry.meta == nil || s.isMemEntryExpiredLocked(entry, now) {
+			continue
 		}
 
-		for _, cand := range candidates {
-			d := levenshtein(target, strings.ToLower(cand))
-			if d < bestDist {
-				bestDist = d
-				bestName = meta.Ref.FullName()
-			}
+		ref := entry.meta.Ref
+		d := m.refDistance(ref, bestDist)
+		if d < bestDist || (d == bestDist && d <= maxSuggestDist && m.fullNameLess(ref, best)) {
+			best, bestDist = ref, d
 		}
 	}
+	s.mu.RUnlock()
 
 	if bestDist > maxSuggestDist {
 		return ""
 	}
 
-	return bestName
+	return best.FullName()
 }
 
 func (s *Store) loadSchemaDirs() {
