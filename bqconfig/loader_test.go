@@ -702,7 +702,7 @@ func TestOversizedConfigIsRefused(t *testing.T) {
 		"home/lib/.bqlang/config.toml": "[format]\nindentation = 4\n",
 		"home/lib/q.sql":               "",
 	})
-	require.NoError(t, os.Truncate(filepath.Join(root, "home/lib/.bqlang/config.toml"), maxConfigBytes+1))
+	require.NoError(t, os.Truncate(filepath.Join(root, "home/lib/.bqlang/config.toml"), MaxFileBytes+1))
 
 	_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
 	require.ErrorIs(t, err, fsbound.ErrTooLarge)

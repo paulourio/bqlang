@@ -73,11 +73,18 @@ These changes go in the `agydocs` repository, whose examples bqlang's corpus tes
 
 ## Requested by bqui
 
-- [ ] **Release `omitColumns` and the reply budget of `bqpls/documentTables`.** Both are in the unreleased changes: the request parameter `omitColumns`, and a reply bound of 20,000 columns and 8 MiB of column names and descriptions, past which later entries carry no columns (`lsp/document_tables.go`, `lsp/PROTOCOL.md` §3.5). Done when they ship in a tagged release and bqui sends `omitColumns` from its Workbooks sidebar.
+- [ ] **bqui sends `omitColumns`.** v1.7.0 ships the request parameter `omitColumns` of `bqpls/documentTables` and a reply bound of 20,000 columns and 8 MiB of column names and descriptions (`lsp/PROTOCOL.md` §3.5). Done when bqui's Workbooks sidebar sends `omitColumns`.
+- [ ] **Release the Settings window API (v1.8.0).** bqui's Settings window (planned 2026-11-29 in bqui `docs/settings-window.md`) has User, Library and Workbook tabs, one per configuration file, and needs four pieces, all in the unreleased changes (`docs/config.md` §3 and §8):
+  - `bqconfig.Schema()`, one entry per key with a title, a description, a kind, enum values, a minimum, a default and a combine rule, and `Setting.Validate`, which checks a value through the decoder. The `[lint]` JSON Schema takes its descriptions from it and is unchanged.
+  - `Loader.Explain(filename, billingProject)`, the effective value of each key and the file that supplied it.
+  - `CheckFile(path, data)`, every problem of one file with its key, line and column.
+  - `bqconfig.MaxFileBytes`, the exported 1 MiB limit.
+
+  The tag is public and the Go proxy caches it permanently, so it is created only after the user approves it. Done when v1.8.0 is tagged and bqui's writes use `MaxFileBytes`. A selector that names no rule, such as `select = ["NOPE"]`, passes `Validate` and `CheckFile`, because the decoder does not see the rule registry; `bqlint` reports it at run time.
 
 ## Pending verification in bqui
 
-These checks run in the bqui repository after it bumps to `v1.3.0`.
+These checks run in the bqui repository against a release after `v1.3.0`.
 
 - [ ] **Completion `textEdit`.** bqui's smoke harness has not yet run the typed-prefix fix (`bc7d02b`).
 - [ ] **WASM memory bound.** bqui's `make vm-profile` should confirm that parser memory levels off after `6fa11bf`.

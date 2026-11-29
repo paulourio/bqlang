@@ -245,12 +245,30 @@ func (l *Loader) Invalidate() error {
 // ConfigFor resolves the configuration for filename. With isStdin the text is
 // treated as a file in the working directory.
 func (l *Loader) ConfigFor(filename string, isStdin bool) (*LoadedConfig, error) {
+	r, err := l.resolve(filename, isStdin)
+	if err != nil {
+		return nil, err
+	}
+
+	return r.cfg, nil
+}
+
+// resolved is one resolution of a SQL file's configuration: the composed
+// result and the parsed user file and folder chain it came from.
+type resolved struct {
+	cfg         *LoadedConfig
+	target      string
+	isStdin     bool
+	user, chain *parsedConfig
+}
+
+func (l *Loader) resolve(filename string, isStdin bool) (resolved, error) {
 	target := filename
 
 	if isStdin || filename == "" {
 		wd, err := os.Getwd()
 		if err != nil {
-			return nil, fmt.Errorf("getwd: %w", err)
+			return resolved{}, fmt.Errorf("getwd: %w", err)
 		}
 
 		target = filepath.Join(wd, "stdin.sql")
@@ -265,33 +283,36 @@ func (l *Loader) ConfigFor(filename string, isStdin bool) (*LoadedConfig, error)
 
 	user, _, err := l.userLocked()
 	if err != nil {
-		return nil, err
+		return resolved{}, err
 	}
 
 	var chain *parsedConfig
 
 	if l.explicitPath != "" {
 		if chain, err = l.chainLocked(l.explicitPath, nil); err != nil {
-			return nil, err
+			return resolved{}, err
 		}
 
 		l.explicitCfg = chain
 	} else {
 		found, warn, err := l.discoverLocked(filepath.Dir(target))
 		if err != nil {
-			return nil, err
+			return resolved{}, err
 		}
 
 		warnings = append(warnings, warn...)
 
 		if found != "" {
 			if chain, err = l.chainLocked(found, nil); err != nil {
-				return nil, err
+				return resolved{}, err
 			}
 		}
 	}
 
-	return l.compose(target, isStdin, user, chain, warnings), nil
+	return resolved{
+		cfg:    l.compose(target, isStdin, user, chain, warnings),
+		target: target, isStdin: isStdin, user: user, chain: chain,
+	}, nil
 }
 
 // OptionsFor returns the resolved formatter options for filename.
@@ -580,7 +601,7 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 		}
 
 		if d.racy {
-			data, err := fsbound.ReadFile(d.path, maxConfigBytes)
+			data, err := fsbound.ReadFile(d.path, MaxFileBytes)
 			if err != nil || sha256.Sum256(data) != d.sum {
 				return false
 			}
@@ -592,8 +613,10 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 	return true
 }
 
-// maxConfigBytes caps a configuration file read; real ones are a few KiB.
-const maxConfigBytes = 1 << 20
+// MaxFileBytes caps a configuration file: the loader refuses a larger one,
+// and an app that writes configuration files should refuse to write one.
+// Real files are a few KiB.
+const MaxFileBytes = 1 << 20
 
 func readDep(path string) (fileDep, []byte, error) {
 	dep := fileDep{path: path}
@@ -607,7 +630,7 @@ func readDep(path string) (fileDep, []byte, error) {
 		return dep, nil, fmt.Errorf("config %s: %w", path, err)
 	}
 
-	data, err := fsbound.ReadFile(path, maxConfigBytes)
+	data, err := fsbound.ReadFile(path, MaxFileBytes)
 	if err != nil {
 		return dep, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -615,7 +638,7 @@ func readDep(path string) (fileDep, []byte, error) {
 	// Re-stat after reading so a write racing the read is not cached as clean.
 	if after, err := statPath(path); err == nil && after.id != info.id {
 		info = after
-		data, _ = fsbound.ReadFile(path, maxConfigBytes)
+		data, _ = fsbound.ReadFile(path, MaxFileBytes)
 	}
 
 	dep.id, dep.exists = info.id, true
@@ -647,14 +670,8 @@ func isRacy(id statID, now time.Time) bool {
 }
 
 func (p *parsedConfig) selectOptions(filename string, isStdin bool) *formatter.PrintOptions {
-	if !isStdin && len(p.styles) > 0 {
-		baseName := filepath.Base(filename)
-
-		for _, s := range p.styles {
-			if s.matches(matchPathFor(s.baseDir, filename), baseName) {
-				return clonePrintOptions(s.options)
-			}
-		}
+	if i := p.matchingStyle(filename, isStdin); i >= 0 {
+		return clonePrintOptions(p.styles[i].options)
 	}
 
 	return clonePrintOptions(p.fallback)

@@ -35,35 +35,36 @@ type lintKey struct {
 	Minimum     *int
 }
 
-// lintKeyDocs holds the prose for each [lint] key. Names, types, and defaults
-// come from bqconfig; lintKeys fails when this table and bqconfig.LintOptions
+// lintKeyDocs returns the description and minimum of each [lint] key from
+// bqconfig.Schema, the one source of the settings' prose. Names, types, and
+// defaults come from bqconfig.LintOptions; lintKeys fails when the two
 // disagree, so a new or removed key cannot go undocumented.
-var lintKeyDocs = map[string]struct {
+func lintKeyDocs() map[string]struct {
 	desc    string
 	minimum *int
-}{
-	"enabled":            {desc: "Master switch for bqlint in this configuration scope."},
-	"resolve":            {desc: "Catalog resolution: false (AST only), true (resolve against schemas), or \"auto\" (resolve when a catalog is available)."},
-	"select":             {desc: "Rule selectors to enable. Replaces the inherited selection."},
-	"extend_select":      {desc: "Rule selectors enabled in addition to select."},
-	"ignore":             {desc: "Rule selectors to disable. Replaces the inherited ignore list."},
-	"extend_ignore":      {desc: "Rule selectors disabled in addition to ignore."},
-	"fixable":            {desc: "Rule selectors whose fixes may be applied."},
-	"unfixable":          {desc: "Rule selectors whose fixes are never applied."},
-	"unsafe_fixes":       {desc: "Apply fixes with unsafe applicability."},
-	"format_after_fix":   {desc: "Reformat with bqfmt after applying fixes: true, false, or \"auto\"."},
-	"max_fix_iterations": {desc: "Upper bound on fix passes per file.", minimum: new(1)},
-	"respect_gitignore":  {desc: "Skip files ignored by .gitignore when walking directories."},
-	"exclude":            {desc: "Glob patterns of files to skip. Replaces the inherited list."},
-	"extend_exclude":     {desc: "Glob patterns of files to skip in addition to exclude."},
-	"cache":              {desc: "Enable the on-disk lint cache. Machine setting; see docs/config.md."},
-	"cache_dir":          {desc: "Directory of the on-disk lint cache. Defaults to the OS user cache directory. Machine setting."},
-	"cache_max_mb":       {desc: "Size cap of the on-disk lint cache in MiB. Machine setting.", minimum: new(0)},
-	"fail_on":            {desc: "Lowest severity that makes bqlint exit non-zero."},
-	"preview":            {desc: "Opt in to preview behavior (reserved)."},
-	"severity":           {desc: "Severity override per rule selector (code, slug, alias, prefix, or ALL)."},
-	"per_file_ignores":   {desc: "Glob pattern to rule selectors ignored for matching files."},
-	"rules":              {desc: "Per-rule option tables, keyed by rule code, slug, or alias."},
+} {
+	out := map[string]struct {
+		desc    string
+		minimum *int
+	}{}
+
+	for _, s := range bqconfig.Schema() {
+		name, ok := strings.CutPrefix(s.Path, "lint.")
+		if !ok {
+			continue
+		}
+
+		doc := out[name]
+		doc.desc = s.Description
+
+		if s.Min != nil {
+			doc.minimum = new(int(*s.Min))
+		}
+
+		out[name] = doc
+	}
+
+	return out
 }
 
 // machineDependentDefaults lists keys whose bqconfig default depends on the
@@ -86,6 +87,7 @@ func lintKeys() ([]lintKey, error) {
 	defaults := reflect.ValueOf(bqconfig.DefaultLintOptions()).Elem()
 	seen := make(map[string]bool, typ.NumField())
 	out := make([]lintKey, 0, typ.NumField())
+	docs := lintKeyDocs()
 
 	for i := range typ.NumField() {
 		f := typ.Field(i)
@@ -94,9 +96,9 @@ func lintKeys() ([]lintKey, error) {
 			continue
 		}
 
-		doc, ok := lintKeyDocs[name]
+		doc, ok := docs[name]
 		if !ok {
-			return nil, fmt.Errorf("rulegen: [lint] key %q has no entry in lintKeyDocs", name)
+			return nil, fmt.Errorf("rulegen: [lint] key %q has no entry in bqconfig.Schema", name)
 		}
 
 		kind, err := lintKindOf(name, f.Type)
@@ -122,9 +124,9 @@ func lintKeys() ([]lintKey, error) {
 		})
 	}
 
-	for name := range lintKeyDocs {
+	for name := range docs {
 		if !seen[name] {
-			return nil, fmt.Errorf("rulegen: lintKeyDocs documents %q, which bqconfig.LintOptions does not define", name)
+			return nil, fmt.Errorf("rulegen: bqconfig.Schema documents lint.%s, which bqconfig.LintOptions does not define", name)
 		}
 	}
 

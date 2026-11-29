@@ -94,6 +94,8 @@ theme = "Solarized"
 
 **Rule selectors.** The `[lint]` lists `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable` and `unfixable`, and the lists in `per_file_ignores`, take rule selectors. A selector is a rule code (`BQP001`), a slug, a domain prefix (`BQP`), `ALL`, `DEFAULT`, or a rule set whose name starts with `@`. A rule set holds the rules that share a property in the rule registry, such as needing no table schemas. The [rule reference](rules/README.md#rule-sets) lists each set and its size, and each rule page lists the sets the rule belongs to. A rule set is matched rule by rule like any other selector, so it follows the usual order: `select = ["@ast-only"]` with `ignore = ["@fixable"]` enables the AST-tier rules that have no fix, and `select = ["@no-catalog"]` enables every rule that works without table schemas. The command-line flags `-select`, `-ignore` and their variants accept rule sets too. A rule set cannot be a `[lint.severity]` key, and an unknown `@` name is an error.
 
+**Every key in code.** The function `bqconfig.Schema()` lists each key above with a title, a one-sentence description, its kind (bool, int, float, size, size or money, string, enum, bool or enum, string list, rule selectors, globs, string map, or complex), its enum values, minimum and default, and how levels combine it (nearest file, adding up, strictest, or the file itself). The method `Setting.Validate` checks one value through the decoder's own code and returns the decoder's message without the file name. The tables `[[format.styles]]`, `[lint.severity]`, `[lint.per_file_ignores]`, `[lint.rules.<rule>]` and `[billing_labels.<project>]` are complex and have entries for search only; `[ui]` has none. The `[lint]` descriptions of `docs/schemas/bqlang-lint.schema.json` come from this list. Rule selectors are checked against the rule registry by `bqlint`, not by the decoder, so `Validate` accepts an unknown rule code.
+
 **Sizes and money.** Sizes accept decimal and binary units (`"500 MB"`, `"1.5 TiB"`, `"1024"`). The key `warn_above` takes either a size or a dollar amount with a leading `$`.
 
 ## 4. Combining values
@@ -177,6 +179,10 @@ The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced
 - **`bqlint`** reads `[lint]` and `[format]` for fixes.
 - **`bqpls`** reads `[format]`, `[lint]` and `[cost]` per document, and its catalog store key covers only what changes catalog contents (online or offline, credentials).
 - **bqui** reads everything: `[format]` for ⇧⌘F and view SQL, `[labels]`, `[billing_labels]` and `max_bytes_billed` for runs, and `[ui]` for the editor, the grid and the theme. Its Settings window and app menu open the user file in the default editor; edits apply when bqui comes back to the front.
+- **A settings form** builds its rows from `Schema()`, marks each row's source with `Loader.Explain(filename, billingProject)`, and checks a file before saving it with `CheckFile(path, data)`:
+  - `Explain` resolves like `ConfigFor`, from the same cache, and returns by schema path the effective value and the file that supplied it, `""` for the built-in default. A key decided by a matching `[[format.styles]]` overlay reports the file that set the styles, and `max_bytes_billed` reports the file of the strictest limit, the user file on a tie. Labels are reported per key, as `labels.<key>`, for the given billing project, in the order of section 4.
+  - `CheckFile` runs the strict decode of one file without following `extends` and returns every problem with a message, a dotted key and a 1-based line and column: syntax errors, unknown keys, invalid values, invalid `unset` entries, and, as a warning the loader also only warns about, `[ui]` in a folder file.
+  - An app that writes configuration files refuses one larger than `bqconfig.MaxFileBytes` (1 MiB), as the loader does.
 
 ## Appendix A: verification
 
@@ -191,6 +197,9 @@ Tests build directory trees under `t.TempDir()` with an injected home directory 
 | Cache | in-place edit; save by rename; `cp -p` of an older copy; new file in a visited directory; `config.toml` added to an existing `.bqlang`; deletion; racy rewrite within 2 s |
 | `bqpls` | reload on `bqpls/reloadConfig` and on a watched-file event; no reload for other files; watcher registration only with client support |
 | Legacy | every `formatter/testdata/*.toml` yields identical `PrintOptions`; `[lsp]` severities map to `BQP001`–`BQP003` |
+| Schema | one entry per decoder key and no other; every entry, enum value and minimum decodes; a file of every default decodes to the decoder's defaults |
+| `Explain` | folder file hiding the user file's `[format]`; a key two files up an `extends` chain; an `unset` key; the strictest limit; a billing label over a user label; a style overlay |
+| `CheckFile` | each problem kind at its line; every problem of a file; valid files give none and invalid ones at least one; a file at and past `MaxFileBytes` |
 
 **Pending measurement.** A cold resolve (walk and parse), a warm resolve (checks only) and a SQLite open plus lookup, at depths 5 and 20, decide whether a persistent cache is worth building. Run on an idle host:
 

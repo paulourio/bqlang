@@ -88,6 +88,10 @@ type parsedConfig struct {
 	unsetRaw [][]string // parsed unset paths of this file only
 	warnings []string
 
+	// sources maps the Schema path of each [format], [lint] and [cost] key
+	// set in the chain to the file that set it; see Loader.Explain.
+	sources map[string]string
+
 	// compiled
 	styles   []compiledStyle
 	fallback *formatter.PrintOptions

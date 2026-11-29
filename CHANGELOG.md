@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Package `bqconfig` describes its configuration keys for a settings form. The function `Schema()` lists every key of `[format]`, `[lint]` and `[cost]`, plus `extends`, `unset`, `[labels]` and `[billing_labels]`, with a title, a description, a kind, enum values, a minimum, a default and how levels combine it; `Setting.Validate` checks one value through the decoder and returns its message. The method `Loader.Explain(filename, billingProject)` returns the effective value of each key for a query and the file that supplied it, labels included. The function `CheckFile(path, data)` returns every problem of one file with its key, line and column, and `MaxFileBytes` exports the 1 MiB size limit (`docs/config.md` §3 and §8).
+
 ## [1.7.0] - 2026-11-29
 
 ### Added

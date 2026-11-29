@@ -121,7 +121,10 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 	// still record label removals for the user file's labels.
 	for _, p := range child.unsetRaw {
 		out.applyUnset(p)
+		delete(out.sources, strings.Join(p, "."))
 	}
+
+	out.sources = mergeSources(out.sources, out.maxBytes, child)
 
 	maps.Copy(out.format, child.format)
 
@@ -169,6 +172,62 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 	return out.compileOrSelf(), nil
 }
 
+// mergeSources lays the keys child sets over the sources of its parent
+// chain, after the child's unset entries. The strictest max_bytes_billed
+// keeps its file; a child that repeats the parent's limit takes it over.
+func mergeSources(parent map[string]string, parentMaxBytes int64, child *parsedConfig) map[string]string {
+	out := maps.Clone(parent)
+	if out == nil {
+		out = map[string]string{}
+	}
+
+	for path, file := range child.ownSources() {
+		if path == "cost.max_bytes_billed" && parentMaxBytes != 0 && child.maxBytes > parentMaxBytes {
+			continue
+		}
+
+		out[path] = file
+	}
+
+	return out
+}
+
+// ownSources lists the Schema paths of the [format], [lint] and [cost] keys
+// this file sets itself, before any merge.
+func (c *parsedConfig) ownSources() map[string]string {
+	out := map[string]string{}
+
+	for k := range c.format {
+		out["format."+k] = c.configPath
+	}
+
+	if c.stylesSet {
+		out["format.styles"] = c.configPath
+	}
+
+	defined := reflect.ValueOf(c.lintDefined)
+	for f := range reflect.TypeFor[LintOptions]().Fields() {
+		if d := defined.FieldByName(f.Name); d.IsValid() && d.Bool() {
+			out["lint."+tomlName(f)] = c.configPath
+		}
+	}
+
+	cost := map[string]bool{
+		"cost.warn_above":       c.lspDefined.CostWarningThresholdBytes || c.lspDefined.CostWarningThresholdUSD,
+		"cost.severity":         c.lspDefined.CostDiagnosticSeverity,
+		"cost.price_per_tib":    c.lspDefined.CostPricePerTiBUSD,
+		"cost.max_bytes_billed": c.maxBytes != 0,
+	}
+
+	for path, set := range cost {
+		if set {
+			out[path] = c.configPath
+		}
+	}
+
+	return out
+}
+
 // cloneLayers copies the mergeable fields deeply enough for mergeChild.
 func (c *parsedConfig) cloneLayers() *parsedConfig {
 	return &parsedConfig{
@@ -190,6 +249,7 @@ func (c *parsedConfig) cloneLayers() *parsedConfig {
 		extends:     c.extends,
 		unsetRaw:    c.unsetRaw,
 		warnings:    slices.Clone(c.warnings),
+		sources:     maps.Clone(c.sources),
 	}
 }
 
