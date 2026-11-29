@@ -276,6 +276,15 @@ type DocumentSnapshot struct {
 	// call. A copy with the same text and tokens may share bounds.
 	cost   *costMemo
 	bounds *boundsMemo
+	// split holds the statement spans the analysis pass split Projected.SQL
+	// into; see projectedStatementSpans.
+	split projectedSplit
+}
+
+// projectedSplit is a split of sql into statements.
+type projectedSplit struct {
+	sql   string
+	spans []syntax.StatementSpan
 }
 
 // NewEngine creates an incremental analysis Engine using defaultStore and defaultOpts.
@@ -834,6 +843,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	snap := &DocumentSnapshot{
 		cost:               &costMemo{},
 		bounds:             &boundsMemo{},
+		split:              projectedSplit{sql: proj.SQL, spans: spans},
 		URI:                entry.uri,
 		Version:            entry.version,
 		Text:               entry.text,

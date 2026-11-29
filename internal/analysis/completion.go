@@ -350,9 +350,21 @@ func completionBranchAndStatementSlice(snap *DocumentSnapshot, origOff int) (*Do
 	return snap, stmtSQL, localOff
 }
 
+// projectedStatementSpans returns the statement spans of
+// snap.Projected.SQL. The analysis pass already split that text, so a
+// request reuses its spans; a copy whose Projected is another text, such as
+// a Jinja branch, is split afresh. Callers must not modify the result.
+func projectedStatementSpans(snap *DocumentSnapshot) []syntax.StatementSpan {
+	if snap.split.spans != nil && snap.split.sql == snap.Projected.SQL {
+		return snap.split.spans
+	}
+
+	return syntax.SplitStatements(snap.Projected.SQL, nil)
+}
+
 func completionStatementSlice(snap *DocumentSnapshot, origOff int) (stmtSQL string, localOff int) {
 	shadowOff := snap.Projected.OffsetMap.OrigByteToShadow(origOff)
-	spans := syntax.SplitStatements(snap.Projected.SQL, nil)
+	spans := projectedStatementSpans(snap)
 
 	for i, sp := range spans {
 		endLimit := sp.End
