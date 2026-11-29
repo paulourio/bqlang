@@ -29,6 +29,9 @@ type prewarmItem struct {
 	store   *catalog.Store
 	ref     catalog.TableRef
 	waitAPI bool
+	// model marks the model of an ML.PREDICT call, which analysis types
+	// once the store has it.
+	model bool
 }
 
 func prewarmBatch(ctx context.Context, targets []*prewarmTarget, timeout time.Duration) {
@@ -66,7 +69,11 @@ func prewarmBatch(ctx context.Context, targets []*prewarmTarget, timeout time.Du
 				}
 
 				it := pending[idx]
-				_, _ = it.store.WaitForTable(ctx, it.ref, timeout)
+				if it.model {
+					_, _ = it.store.WaitForModel(ctx, it.ref, timeout)
+				} else {
+					_, _ = it.store.WaitForTable(ctx, it.ref, timeout)
+				}
 			}
 		}()
 	}
@@ -78,6 +85,7 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 	type dedupKey struct {
 		store *catalog.Store
 		ref   string
+		model bool
 	}
 
 	byKey := make(map[dedupKey]int)
@@ -88,15 +96,14 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 			continue
 		}
 
-		refs := t.parsed.TableRefs(t.defProject, t.defDataset)
-		for _, ref := range refs {
-			k := dedupKey{store: t.store, ref: ref.NormalizedKey()}
+		add := func(ref catalog.TableRef, model bool) {
+			k := dedupKey{store: t.store, ref: ref.NormalizedKey(), model: model}
 			if idx, exists := byKey[k]; exists {
 				if t.bigQueryAPI {
 					items[idx].waitAPI = true
 				}
 
-				continue
+				return
 			}
 
 			byKey[k] = len(items)
@@ -104,7 +111,16 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 				store:   t.store,
 				ref:     ref,
 				waitAPI: t.bigQueryAPI,
+				model:   model,
 			})
+		}
+
+		for _, ref := range t.parsed.TableRefs(t.defProject, t.defDataset) {
+			add(ref, false)
+		}
+
+		for _, ref := range t.parsed.ModelRefs(t.defProject, t.defDataset) {
+			add(ref, true)
 		}
 	}
 
@@ -116,7 +132,9 @@ func enqueuePrewarmItems(items []prewarmItem) []prewarmItem {
 
 	for _, it := range items {
 		var ok bool
-		if prefix, isWild := strings.CutSuffix(it.ref.Table, "*"); isWild {
+		if it.model {
+			_, ok = it.store.GetModel(it.ref)
+		} else if prefix, isWild := strings.CutSuffix(it.ref.Table, "*"); isWild {
 			_, ok = it.store.MatchWildcardTable(it.ref.Project, it.ref.Dataset, prefix)
 		} else {
 			_, ok = it.store.GetTable(it.ref)

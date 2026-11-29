@@ -143,16 +143,23 @@ type Store struct {
 	pendingPartitionHints map[string]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
-	diskMisses            diskMissMemo
-	diskGen               uint64
-	fetchDoneCh           chan struct{}
-	closed                bool
+	// models caches models.get metadata for ML.PREDICT; see GetModel. It
+	// holds at most maxCachedModels entries.
+	models               map[string]modelCacheEntry
+	modelPending         map[string]struct{}
+	modelNeg             map[string]negCacheEntry
+	modelCacheFullWarned bool
+	diskMisses           diskMissMemo
+	diskGen              uint64
+	fetchDoneCh          chan struct{}
+	closed               bool
 
 	ctx         context.Context //nolint:containedctx // lifecycle context canceled by Close()
 	cancel      context.CancelFunc
 	fetchCh     chan TableRef
 	dryRunCh    chan dryRunRequestItem
 	viewProbeCh chan TableRef
+	modelCh     chan TableRef
 	wg          sync.WaitGroup
 }
 
@@ -184,12 +191,16 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		pendingPartitionHints:   make(map[string]pendingPartitionHint),
 		viewProbePending:        make(map[string]struct{}),
 		viewProbeNeg:            make(map[string]negCacheEntry),
+		models:                  make(map[string]modelCacheEntry),
+		modelPending:            make(map[string]struct{}),
+		modelNeg:                make(map[string]negCacheEntry),
 		fetchDoneCh:             make(chan struct{}),
 		ctx:                     ctx,
 		cancel:                  cancel,
 		fetchCh:                 make(chan TableRef, fetchQueueSize),
 		dryRunCh:                make(chan dryRunRequestItem, dryRunQueueSize),
 		viewProbeCh:             make(chan TableRef, viewProbeQueueSize),
+		modelCh:                 make(chan TableRef, modelQueueSize),
 	}
 
 	for _, opt := range storeOpts {
@@ -228,6 +239,9 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 
 		s.wg.Add(1)
 		go s.runViewProbeWorker()
+
+		s.wg.Add(1)
+		go s.runModelWorker()
 	}
 
 	return s, nil

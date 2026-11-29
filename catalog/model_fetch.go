@@ -1,0 +1,311 @@
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const (
+	// modelQueueSize bounds the model fetches waiting for the worker; a
+	// lookup past it is not queued and retried at the next lookup.
+	modelQueueSize = 32
+	// maxCachedModels caps the model cache. Expired entries leave first; a
+	// full cache of fresh entries keeps them and caches no new model until
+	// one expires, warning once.
+	maxCachedModels = 512
+)
+
+// ModelMeta is what models.get tells about a BigQuery ML model, as much as
+// ML.PREDICT's output needs.
+type ModelMeta struct {
+	Ref TableRef
+	// ModelType is the API's model type, such as LINEAR_REGRESSION; it
+	// differs from CREATE MODEL's model_type, such as LINEAR_REG.
+	ModelType string
+	// LabelColumns are the columns ML.PREDICT adds, named as it names them
+	// (predicted_<label>) with their output types.
+	LabelColumns []ColumnMeta
+}
+
+type modelCacheEntry struct {
+	meta      *ModelMeta
+	fetchedAt time.Time
+}
+
+// modelJSON is the part of a models.get response that ModelMeta reads.
+type modelJSON struct {
+	ModelType    string `json:"modelType"`
+	LabelColumns []struct {
+		Name string          `json:"name"`
+		Type standardSQLType `json:"type"`
+	} `json:"labelColumns"`
+}
+
+// standardSQLType is the API's StandardSqlDataType.
+type standardSQLType struct {
+	TypeKind         string           `json:"typeKind"`
+	ArrayElementType *standardSQLType `json:"arrayElementType"`
+	StructType       *struct {
+		Fields []struct {
+			Name string          `json:"name"`
+			Type standardSQLType `json:"type"`
+		} `json:"fields"`
+	} `json:"structType"`
+}
+
+func (t standardSQLType) column(name string) ColumnMeta {
+	switch t.TypeKind {
+	case "ARRAY":
+		if t.ArrayElementType == nil {
+			return ColumnMeta{Name: name, Type: "ARRAY", Mode: ModeRepeated}
+		}
+
+		col := t.ArrayElementType.column(name)
+		col.Mode = ModeRepeated
+
+		return col
+	case "STRUCT":
+		col := ColumnMeta{Name: name, Type: "STRUCT"}
+		if t.StructType != nil {
+			for _, f := range t.StructType.Fields {
+				col.Fields = append(col.Fields, f.Type.column(f.Name))
+			}
+		}
+
+		return col
+	default:
+		return ColumnMeta{Name: name, Type: t.TypeKind}
+	}
+}
+
+// DecodeModelJSON reads a models.get response for ref.
+func DecodeModelJSON(data []byte, ref TableRef) (*ModelMeta, error) {
+	var raw modelJSON
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("%w: decode model %s: %w", ErrAPIError, ref.FullName(), err)
+	}
+
+	meta := &ModelMeta{Ref: ref, ModelType: strings.ToUpper(raw.ModelType)}
+	for _, lc := range raw.LabelColumns {
+		meta.LabelColumns = append(meta.LabelColumns, lc.Type.column(lc.Name))
+	}
+
+	return meta, nil
+}
+
+// FetchModel retrieves a model's type and label columns via models.get.
+func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, error) {
+	if !ref.IsComplete() {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTableRef, ref.FullName())
+	}
+
+	val, err := c.doFlight(ctx, "model:"+ref.FullName(), func(flightCtx context.Context) (any, error) {
+		endpoint := fmt.Sprintf(
+			"%sprojects/%s/datasets/%s/models/%s",
+			c.baseURL,
+			url.PathEscape(ref.Project),
+			url.PathEscape(ref.Dataset),
+			url.PathEscape(ref.Table),
+		)
+
+		body, err := c.doGET(flightCtx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+
+		return DecodeModelJSON(body, ref)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	meta, ok := val.(*ModelMeta)
+	if !ok {
+		return nil, fmt.Errorf("%w: unexpected result type %T", ErrAPIError, val)
+	}
+
+	cp := *meta
+	cp.LabelColumns = append([]ColumnMeta(nil), meta.LabelColumns...)
+
+	return &cp, nil
+}
+
+// GetModel returns the cached metadata of the model ref names, resolved
+// against the default project and dataset. On a miss it queues a fetch,
+// when the BigQuery API is enabled, and returns false at once; the update
+// subscribers hear of the model when the fetch completes. It never blocks.
+func (s *Store) GetModel(ref TableRef) (*ModelMeta, bool) {
+	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if !ref.IsComplete() {
+		return nil, false
+	}
+
+	key := strings.ToLower(ref.FullName())
+	now := s.now()
+
+	s.mu.Lock()
+	if e, ok := s.models[key]; ok && !s.modelExpiredLocked(e, now) {
+		s.mu.Unlock()
+
+		return e.meta, true
+	}
+
+	queue := s.opts.BigQueryAPIEnabled && !s.closed
+	if _, pending := s.modelPending[key]; pending {
+		queue = false
+	}
+
+	if neg, ok := s.modelNeg[key]; ok && now.Before(neg.retryAt) {
+		queue = false
+	}
+
+	if queue {
+		s.modelPending[key] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	if !queue {
+		return nil, false
+	}
+
+	select {
+	case s.modelCh <- ref:
+	default:
+		s.mu.Lock()
+		delete(s.modelPending, key)
+		s.mu.Unlock()
+	}
+
+	return nil, false
+}
+
+func (s *Store) modelExpiredLocked(e modelCacheEntry, now time.Time) bool {
+	ttl := s.ttlForProject(e.meta.Ref.Project)
+
+	return ttl > 0 && now.Sub(e.fetchedAt) > ttl
+}
+
+func (s *Store) runModelWorker() {
+	defer s.wg.Done()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case ref := <-s.modelCh:
+			if s.ctx.Err() != nil {
+				return
+			}
+
+			s.processModelFetch(ref)
+		}
+	}
+}
+
+func (s *Store) processModelFetch(ref TableRef) {
+	meta, err := s.rest.FetchModel(s.ctx, ref)
+	key := strings.ToLower(ref.FullName())
+	now := s.now()
+
+	s.mu.Lock()
+	delete(s.modelPending, key)
+
+	stored := false
+
+	switch {
+	case err == nil && meta != nil:
+		delete(s.modelNeg, key)
+		stored = s.putModelLocked(key, meta, now)
+	case !errors.Is(err, context.Canceled):
+		s.logger.Warn("bigquery model metadata fetch failed", slog.String("model", ref.FullName()), slog.Any("error", err))
+
+		entry := s.modelNeg[key]
+		entry.retryAt = now.Add(min(baseNegBackoff<<min(entry.failures, 4), maxNegBackoff))
+		entry.failures++
+		s.modelNeg[key] = entry
+	}
+
+	subs := s.snapshotUpdateSubscribersLocked()
+	closed := s.closed
+	s.broadcastFetchDoneLocked()
+	s.mu.Unlock()
+
+	if stored && !closed && s.ctx.Err() == nil {
+		notifyUpdateSubscribers(subs, ref)
+	}
+}
+
+// WaitForModel returns the model's cached metadata at once if the store has
+// it, or queues a fetch and waits up to maxWait, or until ctx ends, for it to
+// complete, as a CLI does before analysis. It never waits when the BigQuery
+// API is disabled or no fetch is pending.
+func (s *Store) WaitForModel(ctx context.Context, ref TableRef, maxWait time.Duration) (*ModelMeta, bool) {
+	if meta, ok := s.GetModel(ref); ok || maxWait <= 0 {
+		return meta, ok
+	}
+
+	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	key := strings.ToLower(ref.FullName())
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	for {
+		s.mu.RLock()
+		e, cached := s.models[key]
+		_, pending := s.modelPending[key]
+		ch := s.fetchDoneCh
+		closed := s.closed
+		s.mu.RUnlock()
+
+		if cached {
+			return e.meta, true
+		}
+
+		if !pending || closed || ch == nil {
+			return nil, false
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-timer.C:
+			return nil, false
+		case <-ch:
+		}
+	}
+}
+
+// putModelLocked caches meta, dropping expired entries first. A full cache
+// of fresh entries keeps them, caches nothing and warns once until it has
+// room again.
+func (s *Store) putModelLocked(key string, meta *ModelMeta, now time.Time) bool {
+	if _, ok := s.models[key]; !ok && len(s.models) >= maxCachedModels {
+		for k, e := range s.models {
+			if s.modelExpiredLocked(e, now) {
+				delete(s.models, k)
+			}
+		}
+	}
+
+	if _, ok := s.models[key]; !ok && len(s.models) >= maxCachedModels {
+		if !s.modelCacheFullWarned {
+			s.modelCacheFullWarned = true
+			s.logger.Warn("model metadata cache is full; further models are not cached until older ones expire",
+				slog.Int("limit", maxCachedModels), slog.String("model", meta.Ref.FullName()))
+		}
+
+		return false
+	}
+
+	s.modelCacheFullWarned = false
+	s.models[key] = modelCacheEntry{meta: meta, fetchedAt: now}
+
+	return true
+}

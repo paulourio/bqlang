@@ -704,3 +704,59 @@ func TestRunWarnsOnceWhenLintCacheCannotBeSaved(t *testing.T) {
 	assert.Equal(t, 3, strings.Count(stdout.String(), "CV04"))
 	assert.Equal(t, 1, strings.Count(stderr.String(), "lint cache not saved"), stderr.String())
 }
+
+// TestRunPrewarmsPredictModels checks that a resolving CLI run fetches the
+// models its ML.PREDICT calls read before it analyzes, so their output is
+// exact: the misspelling after a predicted column is reported. The model
+// answers late, so a run that did not wait for it would miss the error. A
+// model BigQuery does not have keeps the approximation.
+func TestRunPrewarmsPredictModels(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects/live-proj/datasets/wh/tables/users":
+			_, _ = w.Write([]byte(`{"tableReference": {"projectId": "live-proj", "datasetId": "wh", "tableId": "users"}, "type": "TABLE",
+				"schema": {"fields": [{"name": "user_id", "type": "INT64"}, {"name": "country", "type": "STRING"}]}}`))
+		case "/projects/live-proj/datasets/wh/models/churn":
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"modelReference": {"projectId": "live-proj", "datasetId": "wh", "modelId": "churn"}, "modelType": "LOGISTIC_REGRESSION",
+				"labelColumns": [{"name": "predicted_str_label", "type": {"typeKind": "STRING"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	rest := catalog.NewRestClient(
+		catalog.WithBaseURL(srv.URL),
+		catalog.WithTokenProvider(func(_ context.Context) (string, error) { return "tok", nil }),
+	)
+
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "known.sql"), []byte("SELECT predicted_str_label, contry FROM ML.PREDICT(MODEL wh.churn, TABLE users)\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "unknown.sql"), []byte("SELECT predicted_x, contry FROM ML.PREDICT(MODEL wh.missing, TABLE users)\n"), 0o600))
+
+	var stdout, stderr bytes.Buffer
+	Run(t.Context(), ProfileBQPLS, "dev", []string{
+		"--project", "live-proj", "--dataset", "wh",
+		"--cache-dir", filepath.Join(ws, "cache"),
+		"--bigquery-api", "--select", "semantic", "--format", "json", ws,
+	}, strings.NewReader(""), &stdout, &stderr, catalog.WithRestClient(rest))
+
+	var findings []struct {
+		File    string `json:"file"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &findings), stdout.String()+stderr.String())
+
+	byFile := map[string][]string{}
+	for _, f := range findings {
+		byFile[filepath.Base(f.File)] = append(byFile[filepath.Base(f.File)], f.Message)
+	}
+
+	require.Len(t, byFile["known.sql"], 1, "findings: %v", byFile)
+	assert.Contains(t, byFile["known.sql"][0], "Unrecognized name: contry")
+	assert.Empty(t, byFile["unknown.sql"], "an unknown model keeps the approximation")
+}

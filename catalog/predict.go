@@ -79,8 +79,9 @@ func predictColumns(m predictModel, input []ColumnMeta) []ColumnMeta {
 
 // PredictOutput returns the output columns of ML.PREDICT(MODEL model,
 // input) when the catalog knows the model: one the script trains with
-// CREATE MODEL. It reports false for a model it does not know or whose
-// output it cannot type.
+// CREATE MODEL, or one models.get described (Store.GetModel, which queues
+// a fetch on a miss). It reports false for a model it does not know yet or
+// whose output it cannot type, such as PCA, imported or remote models.
 func (c *Catalog) PredictOutput(model []string, input []ColumnMeta) ([]ColumnMeta, bool) {
 	if c == nil || c.state == nil || len(model) == 0 {
 		return nil, false
@@ -88,17 +89,52 @@ func (c *Catalog) PredictOutput(model []string, input []ColumnMeta) ([]ColumnMet
 
 	st := c.state
 
-	r, ok := st.overlay.lookupRoutine(RoutineModel, model, st.store.DefaultProject(), st.store.DefaultDataset())
-	if !ok {
-		return nil, false
+	var (
+		m  predictModel
+		ok bool
+	)
+
+	if r, script := st.overlay.lookupRoutine(RoutineModel, model, st.store.DefaultProject(), st.store.DefaultDataset()); script {
+		m, ok = predictModelFromScript(r)
+	} else if meta, cached := st.store.GetModel(normalizeTableParts(model, st.store.DefaultProject(), st.store.DefaultDataset())); cached {
+		m, ok = predictModelFromAPI(meta)
 	}
 
-	m, ok := predictModelFromScript(r)
 	if !ok {
 		return nil, false
 	}
 
 	return predictColumns(m, input), true
+}
+
+// API model types, as models.get names them, by the family whose
+// ML.PREDICT output predictColumns builds.
+var (
+	apiRegressionModels = map[string]bool{
+		"LINEAR_REGRESSION": true, "BOOSTED_TREE_REGRESSOR": true, "RANDOM_FOREST_REGRESSOR": true,
+		"DNN_REGRESSOR": true, "DNN_LINEAR_COMBINED_REGRESSOR": true,
+	}
+	apiClassifierModels = map[string]bool{
+		"LOGISTIC_REGRESSION": true, "BOOSTED_TREE_CLASSIFIER": true, "RANDOM_FOREST_CLASSIFIER": true,
+		"DNN_CLASSIFIER": true, "DNN_LINEAR_COMBINED_CLASSIFIER": true,
+	}
+)
+
+// predictModelFromAPI describes a fetched model. models.get names its label
+// columns as ML.PREDICT does, predicted_<label>, with their output types.
+func predictModelFromAPI(meta *ModelMeta) (predictModel, bool) {
+	supervised := len(meta.LabelColumns) == 1 && strings.HasPrefix(strings.ToLower(meta.LabelColumns[0].Name), "predicted_")
+
+	switch {
+	case meta.ModelType == "KMEANS":
+		return predictModel{family: "kmeans"}, true
+	case apiRegressionModels[meta.ModelType] && supervised:
+		return predictModel{family: "regression", predicted: meta.LabelColumns}, true
+	case apiClassifierModels[meta.ModelType] && supervised:
+		return predictModel{family: "classifier", predicted: meta.LabelColumns}, true
+	default:
+		return predictModel{}, false
+	}
 }
 
 // TVFCallOutput returns the exact output of one table-valued function call

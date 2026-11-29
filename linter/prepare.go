@@ -68,6 +68,30 @@ func (p *ParsedInput) TableRefs(defaultProject, defaultDataset string) []catalog
 	return slices.Clone(refs)
 }
 
+// ModelRefs returns the models that the input's ML.PREDICT calls read,
+// resolved against the defaults, so a caller can fetch them before
+// analysis as it does tables.
+func (p *ParsedInput) ModelRefs(defaultProject, defaultDataset string) []catalog.TableRef {
+	if p == nil {
+		return nil
+	}
+
+	var refs []catalog.TableRef
+
+	seen := make(map[string]bool)
+	for _, st := range p.Prepared.Statements {
+		for _, path := range sqlir.PredictModelPaths(st.FlatAST) {
+			ref := catalog.TableRefFromPath(path, defaultProject, defaultDataset)
+			if key := ref.NormalizedKey(); ref.IsComplete() && !seen[key] {
+				seen[key] = true
+				refs = append(refs, ref)
+			}
+		}
+	}
+
+	return refs
+}
+
 // ParseInput performs Stage 1 lexical/Jinja projection and Stage 2 single-pass
 // statement parsing + FlatAST extraction without running catalog analysis.
 func (l *Linter) ParseInput(ctx context.Context, src string, opts CheckOptions) (*ParsedInput, error) {
@@ -164,6 +188,31 @@ func (l *Linter) AnalyzeParsed(
 	return p.Prepared, nil
 }
 
+// tvfTableArgRefs returns the tables passed as TABLE arguments of the
+// table-valued function calls in flat, which the scope index does not list:
+// ML.PREDICT(MODEL m, TABLE t) reads t. Script temp tables are left out.
+func tvfTableArgRefs(flat *sqlir.FlatAST, temps map[string]struct{}, defaultProject, defaultDataset string) []catalog.TableRef {
+	var refs []catalog.TableRef
+
+	for _, path := range sqlir.TVFTableArgPaths(flat) {
+		if len(path) == 1 && containsKey(temps, strings.ToLower(path[0])) {
+			continue
+		}
+
+		if ref := catalog.TableRefFromPath(path, defaultProject, defaultDataset); ref.IsComplete() {
+			refs = append(refs, ref)
+		}
+	}
+
+	return refs
+}
+
+func containsKey[V any](m map[string]V, k string) bool {
+	_, ok := m[k]
+
+	return ok
+}
+
 // CollectPreparedTableRefs extracts sorted unique external catalog.TableRef values
 // from prepared statements in pure Go, excluding CTEs and temp tables.
 func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDataset string) []catalog.TableRef {
@@ -195,6 +244,13 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 
 			seen[normKey] = ref
 			keys = append(keys, normKey)
+		}
+
+		for _, ref := range tvfTableArgRefs(flat, scriptTempTables, defaultProject, defaultDataset) {
+			if normKey := ref.NormalizedKey(); !containsKey(seen, normKey) {
+				seen[normKey] = ref
+				keys = append(keys, normKey)
+			}
 		}
 
 		scriptTempTables = collectCreatedTempTables(scriptTempTables, flat)

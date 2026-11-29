@@ -367,6 +367,26 @@ func TVFTableInputs(a *FlatAST, columns func(path []string) ([]catalog.ColumnMet
 	return out
 }
 
+// TVFTableArgPaths returns the table paths of the TABLE arguments of every
+// table-valued function call in a, such as the users of
+// ML.PREDICT(MODEL m, TABLE users), which the scope index does not list
+// among the statement's table references.
+func TVFTableArgPaths(a *FlatAST) [][]string {
+	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
+		return nil
+	}
+
+	var out [][]string
+
+	for i := range a.Nodes {
+		if a.Kind(uint32(i)) == googlesql.ASTNodeKindAstTvf {
+			out = append(out, tvfTableArgPaths(a, uint32(i))...)
+		}
+	}
+
+	return out
+}
+
 // tvfTableArgPaths returns the table paths of the TABLE arguments of the TVF
 // call id.
 func tvfTableArgPaths(a *FlatAST, id uint32) [][]string {
@@ -514,6 +534,29 @@ func TVFOutputs(
 
 	if len(out) == 0 {
 		return nil
+	}
+
+	return out
+}
+
+// PredictModelPaths returns the MODEL paths of the ML.PREDICT calls in a,
+// whose output is exact once the catalog has the model.
+func PredictModelPaths(a *FlatAST) [][]string {
+	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
+		return nil
+	}
+
+	var out [][]string
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstTvf || callName(a, id) != "ML.PREDICT" {
+			continue
+		}
+
+		if path := tvfModelPath(a, id); path != nil {
+			out = append(out, path)
+		}
 	}
 
 	return out

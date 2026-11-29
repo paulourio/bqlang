@@ -1984,6 +1984,12 @@ func normalizePathParts(path []string) []string {
 	return parts
 }
 
+// TableRefFromPath resolves the name path of a table or model, split at
+// dots inside backticks too, against the default project and dataset.
+func TableRefFromPath(parts []string, defaultProject, defaultDataset string) TableRef {
+	return normalizeTableParts(parts, defaultProject, defaultDataset)
+}
+
 func normalizeTableParts(parts []string, defaultProject, defaultDataset string) TableRef {
 	switch len(parts) {
 	case 1:
