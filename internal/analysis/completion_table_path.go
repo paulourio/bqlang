@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -315,6 +316,18 @@ func completeTablePathContext(
 	stmtSQL string,
 	tpCtx tablePathContext,
 ) *CompletionList {
+	return completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, tableDiscoveryTimeout)
+}
+
+// completeTablePathWithin completes a table path, waiting at most maxWait
+// for dataset and table listings; with 0 it reads the catalog cache only.
+func completeTablePathWithin(
+	ctx context.Context,
+	snap *DocumentSnapshot,
+	stmtSQL string,
+	tpCtx tablePathContext,
+	maxWait time.Duration,
+) *CompletionList {
 	var (
 		items        []CompletionItem
 		isIncomplete bool
@@ -324,11 +337,11 @@ func completeTablePathContext(
 
 	switch len(tpCtx.segs) {
 	case 0:
-		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx.partial)
+		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx.partial, maxWait)
 	case 1:
-		items, isIncomplete = completeAfterOneTableSeg(ctx, snap, defProj, tpCtx.segs[0], tpCtx.partial)
+		items, isIncomplete = completeAfterOneTableSeg(ctx, snap, defProj, tpCtx.segs[0], tpCtx.partial, maxWait)
 	case 2:
-		items, isIncomplete = completeTablesInDataset(ctx, snap, tpCtx.segs[0], tpCtx.segs[1], tpCtx.partial)
+		items, isIncomplete = completeTablesInDataset(ctx, snap, tpCtx.segs[0], tpCtx.segs[1], tpCtx.partial, maxWait)
 	default:
 		return &CompletionList{IsIncomplete: false, Items: []CompletionItem{}}
 	}
@@ -342,10 +355,55 @@ func completeTablePathContext(
 	return finalizeCompletions(items, isIncomplete)
 }
 
+// completeTablePathFromCache completes a table path from the catalog cache
+// alone, for inline completion, which never waits on the network. The list
+// is marked incomplete unless the cache holds a fresh listing of every
+// scope its candidates come from, so a name unique among cached ones is
+// unique among all of them.
+func completeTablePathFromCache(ctx context.Context, snap *DocumentSnapshot, stmtSQL string, tpCtx tablePathContext) *CompletionList {
+	list := completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, 0)
+	list.IsIncomplete = !tablePathListingsCached(ctx, snap, tpCtx)
+
+	return list
+}
+
+// tablePathListingsCached reports whether the cache lists every candidate
+// of a table path: the default project's datasets and the default
+// dataset's tables for a bare name, the tables of a dataset of the default
+// project for dataset.name, and the tables of project.dataset for a full
+// path. A first segment that is also a listed project is ambiguous.
+func tablePathListingsCached(ctx context.Context, snap *DocumentSnapshot, tpCtx tablePathContext) bool {
+	st := snap.Store
+	if st == nil {
+		return false
+	}
+
+	defProj, defDS := storeDefaultProjectDataset(snap)
+
+	switch len(tpCtx.segs) {
+	case 0:
+		return defProj != "" && defDS != "" && st.DatasetListCached(defProj) && st.TableListCached(defProj, defDS)
+	case 1:
+		seg := tpCtx.segs[0]
+		if defProj == "" || !st.DatasetListCached(defProj) || st.DatasetListCached(seg) || !st.TableListCached(defProj, seg) {
+			return false
+		}
+
+		datasets, _ := st.DiscoverDatasetsMatching(ctx, defProj, "", 0)
+
+		return slices.ContainsFunc(datasets, func(ds string) bool { return strings.EqualFold(ds, seg) })
+	case 2:
+		return st.TableListCached(tpCtx.segs[0], tpCtx.segs[1])
+	default:
+		return false
+	}
+}
+
 func completeRootTablePath(
 	ctx context.Context,
 	snap *DocumentSnapshot,
 	stmtSQL, defProj, defDS, partial string,
+	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	var items []CompletionItem
 
@@ -383,7 +441,7 @@ func completeRootTablePath(
 		})
 	}
 
-	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, partial, items)
+	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, partial, items, maxWait)
 
 	for _, tbl := range snap.Store.ListCachedTables() {
 		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
@@ -400,6 +458,7 @@ func appendRootDefaultScopeItems(
 	snap *DocumentSnapshot,
 	defProj, defDS, partial string,
 	items []CompletionItem,
+	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	if defProj == "" {
 		return items, false
@@ -410,7 +469,7 @@ func appendRootDefaultScopeItems(
 		discoverPrefix = ""
 	}
 
-	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, discoverPrefix, tableDiscoveryTimeout)
+	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, discoverPrefix, maxWait)
 	for _, ds := range datasets {
 		items = append(items, CompletionItem{
 			Label:        ds,
@@ -430,7 +489,7 @@ func appendRootDefaultScopeItems(
 		tblPrefix = ""
 	}
 
-	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, tblPrefix, tableDiscoveryTimeout)
+	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, tblPrefix, maxWait)
 	for _, ts := range tbls {
 		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
 	}
@@ -453,6 +512,7 @@ func completeAfterOneTableSeg(
 	ctx context.Context,
 	snap *DocumentSnapshot,
 	defProj, seg0, partial string,
+	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	if snap.Store == nil {
 		return nil, false
@@ -464,7 +524,7 @@ func completeAfterOneTableSeg(
 	)
 
 	// 1. Treat seg0 as a GCP project ID -> list datasets in seg0.
-	datasets, incDS := snap.Store.DiscoverDatasetsMatching(ctx, seg0, partial, tableDiscoveryTimeout)
+	datasets, incDS := snap.Store.DiscoverDatasetsMatching(ctx, seg0, partial, maxWait)
 	isIncomplete = isIncomplete || incDS
 	for _, ds := range datasets {
 		items = append(items, CompletionItem{
@@ -480,7 +540,7 @@ func completeAfterOneTableSeg(
 	// (and live-discover tables if seg0 did not resolve as a project with matching datasets).
 	if defProj != "" {
 		if len(datasets) == 0 || (partial != "" && !hasCompletionItemPrefix(items, partial)) {
-			tbls, incTbl := snap.Store.DiscoverTablesMatching(ctx, defProj, seg0, partial, tableDiscoveryTimeout)
+			tbls, incTbl := snap.Store.DiscoverTablesMatching(ctx, defProj, seg0, partial, maxWait)
 			isIncomplete = isIncomplete || incTbl
 			for _, ts := range tbls {
 				items = append(items, tableSummaryCompletionItem(snap.Store, ts, "1_"))
@@ -499,12 +559,13 @@ func completeTablesInDataset(
 	ctx context.Context,
 	snap *DocumentSnapshot,
 	project, dataset, partial string,
+	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	if snap.Store == nil {
 		return nil, false
 	}
 
-	tables, isIncomplete := snap.Store.DiscoverTablesMatching(ctx, project, dataset, partial, tableDiscoveryTimeout)
+	tables, isIncomplete := snap.Store.DiscoverTablesMatching(ctx, project, dataset, partial, maxWait)
 	items := make([]CompletionItem, 0, len(tables))
 	for _, ts := range tables {
 		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "0_"))

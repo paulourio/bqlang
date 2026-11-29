@@ -57,10 +57,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
   Done when `--resolve` runs in workers, or a measured reason to keep it serial is recorded in the roadmap.
 
-## LSP and rule sets
-
-- [ ] **Unique table names in inline completion.** Ghost text completes a word that only one completion item starts with, but not a table name after `FROM`: completion lists tables through dataset and table discovery, which may call BigQuery, and inline completion never waits on the network (`Engine.complete` without `wait`). Done when the table candidates come from the catalog cache alone, so a unique cached table name is completed inline, with a test that a name the cache lacks gets nothing and issues no request.
-
 ## Test hygiene
 
 - [ ] **Intermittent `internal/analysis` failure under `-race`.** On 2026-11-29, `go test -race -count=1 ./internal/analysis/` failed once in 14 runs on a host saturated by other sessions; the 13 others passed, and its output was not kept. A later full run failed in `TestBacktickQualifiedTableColdAsyncFetchCompletion`, from a race between a background fetch and completion's retry, fixed in `64d6119`; the first failure may have been the same one. Done when a failing run's output names the test and the cause is fixed, or 50 consecutive runs on a quiet host pass:

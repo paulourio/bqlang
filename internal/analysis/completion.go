@@ -28,9 +28,9 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 }
 
 // complete answers Complete. Without wait it never blocks on the catalog:
-// it neither waits for pending tables nor lists datasets and tables for a
-// table path, and marks the list incomplete instead, as inline completion
-// needs.
+// it does not wait for pending tables, and it completes table paths from
+// the catalog cache alone, marking a list incomplete when the cache may
+// lack candidates, as inline completion needs.
 func (e *Engine) complete(ctx context.Context, uri string, pos syntax.Position, wait bool) (*CompletionList, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -66,11 +66,13 @@ func (e *Engine) complete(ctx context.Context, uri string, pos syntax.Position, 
 	}
 
 	if tpCtx, isTablePath := detectTablePathContext(stmtSQL, localOff); isTablePath {
-		if !wait {
-			return &CompletionList{IsIncomplete: true, Items: []CompletionItem{}}, nil
+		var list *CompletionList
+		if wait {
+			list = completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
+		} else {
+			list = completeTablePathFromCache(ctx, branchSnap, stmtSQL, tpCtx)
 		}
 
-		list := completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
 		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
 		if len(headItems) > 0 && start == prefixStart {
 			list.Items = append(list.Items, applyCompletionCase(headItems, branchSnap.PrintOptions, false)...)

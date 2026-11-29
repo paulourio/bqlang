@@ -303,7 +303,7 @@ Returns ghost text to insert at the cursor. A wrong suggestion costs the user mo
 | `WHILE <condition> `, under the same rule | `DO` |
 | `CASE … ELSE <value> ` | `END` |
 | `WITH a AS (…), b AS (… a …) SELECT … FROM `, when one CTE is still unread | that CTE's name |
-| a word of two or more characters that only one completion item starts with: a column, function, CTE, struct field, keyword or pipe operator | the rest of the word, in the case it was typed in when that differs from the item's |
+| a word of two or more characters that only one completion item starts with: a column, function, CTE, struct field, keyword or pipe operator, or a table once the cache lists every table its path could name | the rest of the word, in the case it was typed in when that differs from the item's |
 | a blank line after the last statement of an open `BEGIN`, `IF`, `LOOP`, `WHILE`, `FOR` or `REPEAT` block | `END;`, `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;` or `END REPEAT;` |
 | a blank line in the body of an open `{% if %}`, `{% for %}` or `{% macro %}` | `{% endif %}`, `{% endfor %}` or `{% endmacro %}` |
 | a complete operand inside an open `(` or `[` that holds no subquery | `)` or `]` |

@@ -217,6 +217,22 @@ func (s *Store) diskCachedDatasets(project string) []string {
 	return s.disk.listDatasets(project, s.now())
 }
 
+// DatasetListCached reports whether the store holds a fresh listing of
+// the datasets in project, so the datasets it knows are all of them.
+func (s *Store) DatasetListCached(project string) bool {
+	_, ok := s.getCachedDatasetList(project)
+
+	return ok
+}
+
+// TableListCached reports whether the store holds a fresh listing of the
+// tables in project.dataset, so the tables it knows there are all of them.
+func (s *Store) TableListCached(project, dataset string) bool {
+	_, ok := s.getCachedTableList(project, dataset)
+
+	return ok
+}
+
 func (s *Store) getCachedDatasetList(project string) ([]string, bool) {
 	key := strings.ToLower(project)
 	ttl := s.ttlForProject(project)
