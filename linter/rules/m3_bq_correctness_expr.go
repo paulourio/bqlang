@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -630,6 +631,10 @@ func bqc008CheckComparison(ctx *StmtContext, a *sqlir.FlatAST, id uint32) {
 		return
 	}
 
+	if bqc008ExactZeroTest(a, l, r) {
+		return
+	}
+
 	// TierHybrid: resolution may only drop candidates whose operands the
 	// analyzer coerced to a non-floating-point type.
 	if bqc008ResolvedNotFloat(ctx.Resolved, a, id) {
@@ -654,6 +659,57 @@ func bqc008CheckGroupingItem(ctx *StmtContext, a *sqlir.FlatAST, id uint32) {
 		Span:    nodeSpan(a, expr),
 		Message: "grouping by a FLOAT64 key splits groups on IEEE 754 rounding noise; group by a NUMERIC, ROUNDed, or integer key instead",
 	})
+}
+
+// bqc008ExactZeroTest reports whether the comparison tests a stored value
+// against exact zero: one operand is a zero literal and the other a column or
+// field reference, optionally cast to a floating-point type. Zero is exact in
+// IEEE 754 and a stored zero compares equal to it, so division guards such as
+// IF(d = 0.0, NULL, n / d) and sentinel checks are reliable. A computed
+// operand, as in a - b = 0.0, keeps the finding: 0.3 - (0.1 + 0.2) is
+// -5.55e-17 in BigQuery, not 0.
+func bqc008ExactZeroTest(a *sqlir.FlatAST, l, r uint32) bool {
+	return (bqc008ZeroLiteral(a, l) && bqc008StoredValue(a, r)) ||
+		(bqc008ZeroLiteral(a, r) && bqc008StoredValue(a, l))
+}
+
+// bqc008ZeroLiteral matches 0, 0.0, -0.0, 0e0 and a cast of one of them.
+func bqc008ZeroLiteral(a *sqlir.FlatAST, id uint32) bool {
+	switch a.Kind(id) {
+	case googlesql.ASTNodeKindAstFloatLiteral:
+		f, err := strconv.ParseFloat(strings.TrimSpace(a.Text(id)), 64)
+
+		return err == nil && f == 0
+	case googlesql.ASTNodeKindAstIntLiteral:
+		v, err := strconv.ParseInt(strings.TrimSpace(a.Text(id)), 0, 64)
+
+		return err == nil && v == 0
+	case googlesql.ASTNodeKindAstUnaryExpression:
+		op := a.Payload(id)
+
+		return (op == "-" || op == "+") && bqc008ZeroLiteral(a, a.Nodes[id].FirstChild)
+	case googlesql.ASTNodeKindAstCastExpression:
+		inner, _ := m3cCastTarget(a, id)
+
+		return inner != sqlir.InvalidNode && bqc008ZeroLiteral(a, inner)
+	default:
+		return false
+	}
+}
+
+// bqc008StoredValue matches a column or field reference, optionally cast to
+// FLOAT64 or FLOAT32, whose value is read rather than computed.
+func bqc008StoredValue(a *sqlir.FlatAST, id uint32) bool {
+	switch a.Kind(id) {
+	case googlesql.ASTNodeKindAstPathExpression:
+		return true
+	case googlesql.ASTNodeKindAstCastExpression:
+		inner, typ := m3cCastTarget(a, id)
+
+		return (typ == "FLOAT64" || typ == "FLOAT32") && inner != sqlir.InvalidNode && bqc008StoredValue(a, inner)
+	default:
+		return false
+	}
 }
 
 func bqc008KnownFloat(a *sqlir.FlatAST, id uint32) bool {

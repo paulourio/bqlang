@@ -93,3 +93,30 @@ kind = "idempotence"
 input = """
 SELECT metric_id FROM ds.readings WHERE score = 0.1;
 """
+
+[[cases]]
+description = "Stored values compared with exact zero are exempt, including division guards and casts of a column"
+kind = "negative"
+input = """
+SELECT IF(denom = 0.0, NULL, num / denom) AS ratio,
+       CASE WHEN denom = 0.0 THEN NULL ELSE num / denom END AS ratio_case
+  FROM ds.readings
+ WHERE score != 0.0
+   AND score = -0.0
+   AND 0e0 = r.score
+   AND CAST(raw_val AS FLOAT64) = 0
+   AND score = CAST(0 AS FLOAT64);
+"""
+
+[[cases]]
+description = "Computed values compared with zero, and stored values compared with other float literals, still trigger BQC008"
+kind = "positive"
+expect_count = 4
+input = """
+SELECT metric_id
+  FROM ds.readings
+ WHERE score - baseline = 0.0
+    OR CAST(raw_val - offset_val AS FLOAT64) = 0
+    OR SUM_SCORE(score) = 0.0
+    OR score = 1.0;
+"""
