@@ -35,11 +35,11 @@ func TestCostFormattingHelpers(t *testing.T) {
 	assert.Equal(t, "1,250,000", analysis.FormatRowCount(1250000))
 }
 
-func makeSizedTable(proj, ds, tbl string, numRows, numBytes int64, partitioned bool) *catalog.TableMeta {
+func makeSizedTable(tbl string, numRows, numBytes int64, partitioned bool) *catalog.TableMeta {
 	rows := catalog.FlexInt64(numRows)
 	bytes := catalog.FlexInt64(numBytes)
 	meta := &catalog.TableMeta{
-		Ref:      catalog.TableRef{Project: proj, Dataset: ds, Table: tbl},
+		Ref:      catalog.TableRef{Project: "proj", Dataset: "ds", Table: tbl},
 		Type:     catalog.TableTypeTable,
 		NumRows:  &rows,
 		NumBytes: &bytes,
@@ -73,9 +73,9 @@ func TestOfflineCostCodeLensDiagnosticsAndHover(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	// 1 TiB table => $6.25 full scan (exceeds $5.00 threshold).
-	store.PutTable(makeSizedTable("proj", "ds", "big_events", 5000000, analysis.BytesPerTiB, true))
+	store.PutTable(makeSizedTable("big_events", 5000000, analysis.BytesPerTiB, true))
 	// 1 GiB table => <$0.01 full scan.
-	store.PutTable(makeSizedTable("proj", "ds", "small_users", 1000, 1<<30, false))
+	store.PutTable(makeSizedTable("small_users", 1000, 1<<30, false))
 
 	eng, err := analysis.NewEngine(store, opts)
 	require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestCostSettingsDisableSurfaces(t *testing.T) {
 	store, err := catalog.NewStore(opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
-	store.PutTable(makeSizedTable("proj", "ds", "events", 1000, 1<<30, false))
+	store.PutTable(makeSizedTable("events", 1000, 1<<30, false))
 
 	eng, err := analysis.NewEngine(store, opts)
 	require.NoError(t, err)

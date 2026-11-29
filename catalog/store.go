@@ -139,6 +139,7 @@ type Store struct {
 	dryRunOrder           []string
 	dryRunPending         map[string]struct{}
 	dryRunNeg             map[string]dryRunNegEntry
+	dryRunGen             uint64 // changes to dryRuns, dryRunPending, dryRunNeg; see DryRunVersion
 	pendingPartitionHints map[string]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
@@ -376,6 +377,7 @@ func (s *Store) ClearNegativeCache() {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.dryRunNeg)
+	s.dryRunGen++
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
 	s.invalidateDiskMissesLocked()
@@ -440,6 +442,7 @@ func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
 	for key, neg := range s.dryRunNeg {
 		if !now.Before(neg.retryAt) {
 			delete(s.dryRunNeg, key)
+			s.dryRunGen++
 		}
 	}
 

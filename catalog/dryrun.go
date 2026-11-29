@@ -565,6 +565,58 @@ func readADCProject() string {
 	return strings.TrimSpace(creds.ProjectID)
 }
 
+// DryRunVersion identifies what the dry-run reads (GetDryRun,
+// GetDryRunError, IsDryRunPending) return at one moment, so a result
+// derived from them can be reused while they return the same.
+type DryRunVersion struct {
+	gen     uint64
+	at      time.Time
+	expires time.Time
+}
+
+// DryRunVersion returns the current DryRunVersion. It scans the cached
+// entries for the earliest expiry, at most maxDryRunCacheEntries results and
+// the recent errors.
+func (s *Store) DryRunVersion() DryRunVersion {
+	if s == nil {
+		return DryRunVersion{}
+	}
+
+	now := s.now()
+	v := DryRunVersion{at: now}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	v.gen = s.dryRunGen
+	earliest := func(t time.Time) {
+		if t.After(now) && (v.expires.IsZero() || t.Before(v.expires)) {
+			v.expires = t
+		}
+	}
+
+	for _, e := range s.dryRuns {
+		earliest(e.fetchedAt.Add(dryRunCacheTTL))
+	}
+
+	for _, e := range s.dryRunNeg {
+		earliest(e.retryAt)
+	}
+
+	return v
+}
+
+// Unchanged reports that the dry-run reads return at later what they
+// returned at v: no entry was added, removed, failed or marked pending in
+// between, and none expired.
+func (v DryRunVersion) Unchanged(later DryRunVersion) bool {
+	if v.gen != later.gen || later.at.Before(v.at) {
+		return false
+	}
+
+	return v.expires.IsZero() || later.at.Before(v.expires)
+}
+
 // GetDryRun returns a fresh cached DryRunResult for (project, dataset, querySQL)
 // without blocking on network I/O.
 func (s *Store) GetDryRun(project, dataset, querySQL string) (*DryRunResult, bool) {
@@ -694,6 +746,7 @@ func (s *Store) RequestDryRun(project, dataset, querySQL string, force bool, ref
 	}
 
 	s.dryRunPending[key] = struct{}{}
+	s.dryRunGen++
 	s.mu.Unlock()
 
 	item := dryRunRequestItem{
@@ -710,6 +763,7 @@ func (s *Store) RequestDryRun(project, dataset, querySQL string, force bool, ref
 	default:
 		s.mu.Lock()
 		delete(s.dryRunPending, key)
+		s.dryRunGen++
 		s.mu.Unlock()
 
 		return false
@@ -741,6 +795,7 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 
 	s.mu.Lock()
 	delete(s.dryRunPending, item.key)
+	s.dryRunGen++
 
 	updated := false
 	switch {
@@ -788,6 +843,8 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 }
 
 func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
+	s.dryRunGen++
+
 	if _, exists := s.dryRuns[key]; !exists {
 		if len(s.dryRunOrder) >= maxDryRunCacheEntries {
 			evict := s.dryRunOrder[0]
@@ -805,6 +862,8 @@ func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
 }
 
 func (s *Store) recordDryRunNegativeLocked(key string, now time.Time, err error) {
+	s.dryRunGen++
+
 	entry := s.dryRunNeg[key]
 	shift := min(entry.failures, 4)
 	backoff := min(baseNegBackoff<<shift, maxNegBackoff)

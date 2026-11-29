@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/goccy/go-googlesql"
 
@@ -203,7 +204,41 @@ func (e *Engine) DocumentCost(ctx context.Context, uri string) (*DocumentCostSum
 		return nil, err
 	}
 
-	return computeDocumentCost(snap), nil
+	return snap.documentCost(), nil
+}
+
+// costMemo holds the cost summary of one snapshot. Diagnostics, the
+// bqpls/queryCost notification and code lenses all ask for it, and it
+// depends only on the snapshot and the store's dry-run caches, so it is
+// reused while catalog.DryRunVersion reports those unchanged.
+type costMemo struct {
+	mu      sync.Mutex
+	snap    *DocumentSnapshot
+	version catalog.DryRunVersion
+	summary *DocumentCostSummary
+}
+
+// documentCost returns computeDocumentCost(snap), reusing the memoized
+// summary. The summary is shared, so callers must not modify it.
+func (snap *DocumentSnapshot) documentCost() *DocumentCostSummary {
+	m := snap.cost
+	if m == nil {
+		return computeDocumentCost(snap)
+	}
+
+	v := snap.Store.DryRunVersion()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// A copied snapshot shares the memo, so the memo records whose it is.
+	if m.summary != nil && m.snap == snap && m.version.Unchanged(v) {
+		return m.summary
+	}
+
+	m.snap, m.version, m.summary = snap, v, computeDocumentCost(snap)
+
+	return m.summary
 }
 
 // CodeLenses returns LSP 3.17 CodeLens items displaying estimated query costs
@@ -222,7 +257,7 @@ func (e *Engine) CodeLenses(ctx context.Context, uri string) ([]CodeLens, error)
 		return []CodeLens{}, nil
 	}
 
-	summary := computeDocumentCost(snap)
+	summary := snap.documentCost()
 	if len(summary.Statements) == 0 {
 		return []CodeLens{}, nil
 	}
@@ -964,7 +999,7 @@ func appendCostDiagnostics(out []Diagnostic, snap *DocumentSnapshot) []Diagnosti
 		return out
 	}
 
-	summary := computeDocumentCost(snap)
+	summary := snap.documentCost()
 	for _, st := range summary.Statements {
 		if !st.ExceedsThreshold {
 			continue

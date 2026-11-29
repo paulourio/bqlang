@@ -168,7 +168,10 @@ func TestStoreAsyncDryRunCacheForceAndTTL(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	sqlText := "SELECT id FROM proj.ds.events"
+	empty := store.DryRunVersion()
+	assert.True(t, empty.Unchanged(store.DryRunVersion()), "nothing changed")
 	assert.True(t, store.RequestDryRun("proj", "ds", sqlText, false))
+	assert.False(t, empty.Unchanged(store.DryRunVersion()), "a request marks the query pending")
 
 	select {
 	case <-updatedCh:
@@ -181,9 +184,12 @@ func TestStoreAsyncDryRunCacheForceAndTTL(t *testing.T) {
 	assert.Equal(t, int64(1<<30), res.TotalBytesProcessed)
 	assert.Equal(t, int32(1), calls.Load())
 
-	// Second non-forced request hits cache without calling REST API.
+	// Second non-forced request hits cache without calling REST API, and
+	// leaves the dry-run version unchanged.
+	cached := store.DryRunVersion()
 	assert.False(t, store.RequestDryRun("proj", "ds", sqlText, false))
 	assert.Equal(t, int32(1), calls.Load())
+	assert.True(t, cached.Unchanged(store.DryRunVersion()))
 
 	// Forced request bypasses cache and updates result.
 	assert.True(t, store.RequestDryRun("proj", "ds", sqlText, true))

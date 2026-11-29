@@ -267,6 +267,10 @@ type DocumentSnapshot struct {
 	AbsTokens         []AbsSemanticToken
 	TokensEncoded     []uint32
 	Diagnostics       []Diagnostic
+
+	// cost memoizes documentCost; nil in snapshots built outside the
+	// engine, which then compute it on every call.
+	cost *costMemo
 }
 
 // NewEngine creates an incremental analysis Engine using defaultStore and defaultOpts.
@@ -667,6 +671,7 @@ func (e *Engine) ensureSnapshot(uri string) (*docEntry, *DocumentSnapshot, error
 		e.analyzeEntryLocked(entry)
 	} else if entry.analyzedCostGen != costGen {
 		cp := *entry.snapshot
+		cp.cost = &costMemo{}
 		cp.Diagnostics = e.computeDiagnostics(&cp)
 		entry.snapshot = &cp
 		entry.analyzedCostGen = costGen
@@ -822,6 +827,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	})
 
 	snap := &DocumentSnapshot{
+		cost:               &costMemo{},
 		URI:                entry.uri,
 		Version:            entry.version,
 		Text:               entry.text,
