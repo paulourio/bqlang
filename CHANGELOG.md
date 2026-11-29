@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-29
+
 ### Added
 
 - Hovering a `SELECT` keyword shows what that `SELECT` produces: its columns and their types, the `STRUCT` of `SELECT AS STRUCT`, or the value type of `SELECT AS VALUE`. When the `SELECT` is the query of a subquery expression, the card leads with the expression's type: `ARRAY<…>` for `ARRAY(SELECT …)`, the scalar type of `(SELECT …)`, and `BOOL` for `EXISTS` and `IN`. A branch of a set operation shows its own columns. Tables list at most 50 columns and count the rest.
