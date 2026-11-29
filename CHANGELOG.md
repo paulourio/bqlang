@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Added
 
+- Added the `@no-catalog` rule set: every rule that runs without table schemas, the AST and Hybrid tiers together, so a client can select rules that work without a catalog in one selector. `@ast-only` and `@semantic` keep their meaning.
 - Added `BQC015` (`float64-column-equality`), an opt-in semantic rule that reports exact `=` and `!=` between two `FLOAT64` values whose type only the catalog reveals, such as `a.score = b.score` or `qty = score`. `BQC008` keeps the comparisons whose float type shows in the SQL, so with both selected each comparison is reported once. Literal and parameter operands are exempt. There is no autofix; the message suggests a tolerance built from the operands, or rounded or `NUMERIC` keys inside `JOIN ON`.
 
 ### Changed

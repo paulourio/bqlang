@@ -14,7 +14,7 @@ import (
 var (
 	presetASTFix = RuleSpec{ // AST tier, safe fix, on by default
 		Code: "CV04", Slug: "count-rows-style", DefaultEnabled: true, DefaultSeverity: SeverityWarning,
-		Presets: RulePresetSet(0).With(PresetASTOnly).With(PresetFixable).With(PresetSafeFix),
+		Presets: RulePresetSet(0).With(PresetASTOnly).With(PresetNoCatalog).With(PresetFixable).With(PresetSafeFix),
 	}
 	presetSemantic = RuleSpec{ // Semantic tier, no fix, on by default
 		Code: "BQP001", Slug: SlugRequirePartitionFilter, DefaultEnabled: true, DefaultSeverity: SeverityWarning,
@@ -22,7 +22,7 @@ var (
 	}
 	presetHybridOff = RuleSpec{ // Hybrid tier, unsafe fix, off by default
 		Code: "BQC006", Slug: "division-without-safe-divide", DefaultSeverity: SeverityWarning,
-		Presets: RulePresetSet(0).With(PresetFixable),
+		Presets: RulePresetSet(0).With(PresetNoCatalog).With(PresetFixable),
 	}
 )
 
@@ -57,6 +57,7 @@ func TestRulePresetMembership(t *testing.T) {
 		{PresetAll, [3]bool{true, true, true}},
 		{PresetASTOnly, [3]bool{true, false, false}},
 		{PresetSemantic, [3]bool{false, true, false}},
+		{PresetNoCatalog, [3]bool{true, false, true}},
 		{PresetFixable, [3]bool{true, false, true}},
 		{PresetSafeFix, [3]bool{true, false, false}},
 	}

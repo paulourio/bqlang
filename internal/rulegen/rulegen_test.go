@@ -203,7 +203,7 @@ func TestRenderIndexListsRuleSets(t *testing.T) {
 	}
 
 	cv04 := string(files[rulePagePath("CV04")])
-	assert.Contains(t, cv04, "| Rule sets | `@default`, `@all`, `@ast-only`, `@fixable`, `@safe-fix` |\n")
+	assert.Contains(t, cv04, "| Rule sets | `@default`, `@all`, `@ast-only`, `@no-catalog`, `@fixable`, `@safe-fix` |\n")
 }
 
 func TestRenderRejectsRegistryOptionDrift(t *testing.T) {

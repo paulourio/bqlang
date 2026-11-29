@@ -175,10 +175,11 @@ func (m RuleMeta) presets() bqconfig.RulePresetSet {
 
 	switch m.ResolutionMode {
 	case ResolutionNone:
-		s = s.With(bqconfig.PresetASTOnly)
+		s = s.With(bqconfig.PresetASTOnly).With(bqconfig.PresetNoCatalog)
 	case ResolutionRequired:
 		s = s.With(bqconfig.PresetSemantic)
 	case ResolutionUpgradable:
+		s = s.With(bqconfig.PresetNoCatalog)
 	}
 
 	if m.Fixability != ApplicabilityNone {

@@ -12,7 +12,7 @@ Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt
 
 ## Rule sets
 
-A rule set selects rules by the metadata in the tables below. Its name starts with `@` and works in every rule list: `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable`, the lists in `per_file_ignores`, the matching command-line flags, and `noqa` comments. Rule sets are not keys of `[lint.severity]`. An unknown name is a configuration or command-line error; in a `noqa` comment, `BQL002` reports it. Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`.
+A rule set selects rules by the metadata in the tables below. Its name starts with `@` and works in every rule list: `select`, `extend_select`, `ignore`, `extend_ignore`, `fixable`, `unfixable`, the lists in `per_file_ignores`, the matching command-line flags, and `noqa` comments. Rule sets are not keys of `[lint.severity]`. An unknown name is a configuration or command-line error; in a `noqa` comment, `BQL002` reports it. Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`; `@no-catalog` holds the AST and Hybrid tiers together.
 
 | Set | Rules | Members |
 | :--- | ---: | :--- |
@@ -20,6 +20,7 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | `@all` | 109 | Every rule. Same as `ALL`. |
 | `@ast-only` | 80 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
 | `@semantic` | 8 | Rules in the Semantic tier: they run only when catalog resolution is active. |
+| `@no-catalog` | 101 | Rules that run without table schemas: the AST and Hybrid tiers. Hybrid rules drop some findings when catalog resolution is active. |
 | `@fixable` | 64 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
 | `@safe-fix` | 30 | Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply. |
 

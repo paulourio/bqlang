@@ -146,7 +146,7 @@ func writePresetSection(b *bytes.Buffer, rules []linter.RuleMeta) {
 	b.WriteString("the lists in `per_file_ignores`, the matching command-line flags, and `noqa` comments. ")
 	b.WriteString("Rule sets are not keys of `[lint.severity]`. ")
 	b.WriteString("An unknown name is a configuration or command-line error; in a `noqa` comment, `BQL002` reports it. ")
-	b.WriteString("Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`.\n\n")
+	b.WriteString("Hybrid-tier rules belong to neither `@ast-only` nor `@semantic`; `@no-catalog` holds the AST and Hybrid tiers together.\n\n")
 	b.WriteString("| Set | Rules | Members |\n| :--- | ---: | :--- |\n")
 
 	for _, p := range bqconfig.RulePresets() {

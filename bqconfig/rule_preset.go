@@ -26,6 +26,9 @@ const (
 	// PresetSemantic matches the rules that run only with catalog resolution
 	// (resolution tier Semantic).
 	PresetSemantic
+	// PresetNoCatalog matches the rules that run without catalog
+	// resolution: the AST tier and the Hybrid tier.
+	PresetNoCatalog
 	// PresetFixable matches the rules that offer a fix of any applicability.
 	PresetFixable
 	// PresetSafeFix matches the rules whose fix is safe to apply in batch.
@@ -41,12 +44,13 @@ var rulePresetInfo = [rulePresetCount]struct {
 	name    string
 	summary string
 }{
-	PresetDefault:  {"@default", "Rules enabled by default. Same as `DEFAULT`."},
-	PresetAll:      {"@all", "Every rule. Same as `ALL`."},
-	PresetASTOnly:  {"@ast-only", "Rules in the AST tier: they read only the parsed SQL and need no table schemas."},
-	PresetSemantic: {"@semantic", "Rules in the Semantic tier: they run only when catalog resolution is active."},
-	PresetFixable:  {"@fixable", "Rules that offer a fix: `safe`, `unsafe`, or `display_only`."},
-	PresetSafeFix:  {"@safe-fix", "Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply."},
+	PresetDefault:   {"@default", "Rules enabled by default. Same as `DEFAULT`."},
+	PresetAll:       {"@all", "Every rule. Same as `ALL`."},
+	PresetASTOnly:   {"@ast-only", "Rules in the AST tier: they read only the parsed SQL and need no table schemas."},
+	PresetSemantic:  {"@semantic", "Rules in the Semantic tier: they run only when catalog resolution is active."},
+	PresetNoCatalog: {"@no-catalog", "Rules that run without table schemas: the AST and Hybrid tiers. Hybrid rules drop some findings when catalog resolution is active."},
+	PresetFixable:   {"@fixable", "Rules that offer a fix: `safe`, `unsafe`, or `display_only`."},
+	PresetSafeFix:   {"@safe-fix", "Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply."},
 }
 
 // RulePresets lists every rule set in documentation order.
@@ -121,7 +125,7 @@ func (s RuleSpec) InPreset(p RulePreset) bool {
 		return true
 	case PresetDefault:
 		return s.DefaultEnabled
-	case PresetASTOnly, PresetSemantic, PresetFixable, PresetSafeFix:
+	case PresetASTOnly, PresetSemantic, PresetNoCatalog, PresetFixable, PresetSafeFix:
 		return s.Presets.Has(p)
 	case rulePresetCount:
 	}

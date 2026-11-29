@@ -16,12 +16,13 @@ func TestRulePresetMembershipFollowsRegistry(t *testing.T) {
 	t.Parallel()
 
 	want := map[bqconfig.RulePreset]func(linter.RuleMeta) bool{
-		bqconfig.PresetDefault:  func(m linter.RuleMeta) bool { return m.DefaultEnabled },
-		bqconfig.PresetAll:      func(linter.RuleMeta) bool { return true },
-		bqconfig.PresetASTOnly:  func(m linter.RuleMeta) bool { return m.ResolutionMode == linter.ResolutionNone },
-		bqconfig.PresetSemantic: func(m linter.RuleMeta) bool { return m.ResolutionMode == linter.ResolutionRequired },
-		bqconfig.PresetFixable:  func(m linter.RuleMeta) bool { return m.Fixability != linter.ApplicabilityNone },
-		bqconfig.PresetSafeFix:  func(m linter.RuleMeta) bool { return m.Fixability == linter.ApplicabilitySafe },
+		bqconfig.PresetDefault:   func(m linter.RuleMeta) bool { return m.DefaultEnabled },
+		bqconfig.PresetAll:       func(linter.RuleMeta) bool { return true },
+		bqconfig.PresetASTOnly:   func(m linter.RuleMeta) bool { return m.ResolutionMode == linter.ResolutionNone },
+		bqconfig.PresetSemantic:  func(m linter.RuleMeta) bool { return m.ResolutionMode == linter.ResolutionRequired },
+		bqconfig.PresetNoCatalog: func(m linter.RuleMeta) bool { return m.ResolutionMode != linter.ResolutionRequired },
+		bqconfig.PresetFixable:   func(m linter.RuleMeta) bool { return m.Fixability != linter.ApplicabilityNone },
+		bqconfig.PresetSafeFix:   func(m linter.RuleMeta) bool { return m.Fixability == linter.ApplicabilitySafe },
 	}
 	require.Len(t, want, len(bqconfig.RulePresets()), "every rule set needs a stated meaning here")
 
