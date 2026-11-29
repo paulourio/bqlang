@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `bqfmt` keeps a `CAST` or `SAFE_CAST` to a scalar type on one line inside a call, so `SUM(CAST(x AS FLOAT64))` no longer breaks around its argument. A cast to `ARRAY`, `STRUCT`, `RANGE` or `MAP`, or one with a `FORMAT` clause, still breaks the call. A select column that compares or combines such a call now puts each column on its own line, as the call alone already did.
+
 ## [1.5.1] - 2026-11-29
 
 ### Changed
