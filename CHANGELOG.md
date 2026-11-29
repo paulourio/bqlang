@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The `BQP003` and `BQP008` pages describe what BigQuery did in a test. A filter on a later cluster column alone skips few blocks or none: none behind a leading column with 100,000 values, about 5% behind one with 10. A CTE referenced twice may run twice, which costs slot time, but on-demand pricing bills its table's bytes once per query.
+
 ### Fixed
 
 - `ML.PREDICT` on a model named in backticks with its dataset or project, as in ``MODEL `proj.ds.churn` ``, returns the model's typed columns, and `bqlint` fetches that model before it analyzes. The parser keeps such a name as one identifier with dots in it, so the catalog looked up a model called `proj.ds.churn` in the default dataset.
