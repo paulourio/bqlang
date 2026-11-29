@@ -572,6 +572,20 @@ The recheck fix's samples do not overlap: the slowest of its 52 is 58.9 ms and t
 
 From 25 to 400 blocks, lint time grew 30 times for 16 times the blocks and now grows 11 times. The editor fixture gains nothing because none of its statements is shared by several secondary branches.
 
+**Engine claims checked against BigQuery, 2026-11-29 evening.** The throwaway scripts behind earlier rule corrections are now `TestBigQueryVerify` (`e2e/bqverify_*_test.go`, build tag `bigquery_verify`), which talks to the REST API with the module's own `golang.org/x/oauth2` dependency. One run in `ff-homelab` passed every check, billed 996 MB of its 20 GB budget and deleted its scratch dataset. It covers 56 literal checks; the table checks of `BQP001`, `BQP002`, `BQP006`, `BQC003`, `BQC005`, `BQP020`, `BQP017`, `BQM005`, `BQP007` and `BQC004`, with pruning judged by the bytes real jobs read; the partitions that inline-completion filters read; `ML.PREDICT` output against bqlang's analyzer for five trained models; and the claims below. The new claims ran on four clustered tables of 2,000,000 generated rows each, about 1 GB, reading two narrow columns per query.
+
+| Claim | Measured | Outcome |
+| :--- | :--- | :--- |
+| `BQP003`: a filter on the leading cluster column skips blocks | 5.7% of the bytes read | confirmed |
+| `BQP003`: a filter on a later cluster column alone reads every block | 100% behind a leading column with 100,000 values; 94.6% behind one with 10 | page corrected: "few blocks or none" |
+| `BQP017`: a leading `BOOL` prunes at most half the table | 52.6% read | confirmed |
+| `BQP017`: a leading `BOOL` weakens pruning on the next column | 12.8% read behind the `BOOL`, 5.7% with the column leading | confirmed |
+| `BQP013`: `APPROX_COUNT_DISTINCT` is within about 1% | 0.35%, 0.51% and 1.09% off at 100,000, 1,000,000 and 5,000,000 distinct values | confirmed |
+| `BQP008`, `BQM003`: a CTE referenced twice may run twice | `RAND()` in a CTE differs between two references | confirmed |
+| `BQP008`: running twice doubles on-demand bytes | 16 MB billed with one reference and with two | page corrected: bytes billed once per query |
+
+The `ML.PREDICT` check found a bug: a model named in backticks with its dataset, as in ``MODEL `proj.ds.churn` ``, reached the catalog as one dotted identifier, so the store looked up the wrong model and the output stayed approximated. The function `TableRefFromPath` now splits such names, as its comment already said, which also fixes the CLI's model prewarm. `BQM002`'s per-call billing stays unchecked; it needs a Vertex AI connection (`docs/TODO.md`).
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
@@ -607,5 +621,7 @@ bqui embeds `bqpls` and the catalog in-process, and its roadmap (`docs/ROADMAP.m
 ```bash
 git log --oneline v1.3.0..master
 go test -race -count=1 ./... && go test -count=1 -tags bqlint_e2e ./e2e/...
+# Billed: engine claims against a real project (see CLAUDE.md, "Engine claims").
+BQLANG_VERIFY_PROJECT=<project> go test -count=1 -tags bigquery_verify -timeout 40m ./e2e/...
 GOLANGCI_LINT_CACHE="$(mktemp -d)" golangci-lint run --allow-parallel-runners ./...
 ```

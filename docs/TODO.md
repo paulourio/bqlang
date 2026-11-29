@@ -49,20 +49,13 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Verification against BigQuery
 
-- [ ] **Keep the BigQuery checks in the repository.** The checks that corrected `BQC004`, `CV05`, `AL08`, `BQP020`, `BQC005` and `BQP017` ran from throwaway scripts outside the repository. Port them to a Go test behind a build tag, as the `bqlint_e2e` suite is. It should create a labelled scratch dataset in a project the caller names, cap each query's billed bytes, judge cost by the bytes real jobs process, since a dry run reported 0 bytes for a `DELETE` that processed 2.0 MB and billing has a 10 MB floor, and delete the dataset only when its label matches. Done when `go test -tags bigquery_verify ./e2e/...` reruns every check, so a rule page that states engine behavior can be checked before it ships.
-- [ ] **Rule claims not yet checked against BigQuery.** These claims need data at scale or are statistical:
-  - clustering pruning (`BQP003`, and `BQP017`'s "prunes at most half the table");
-  - `APPROX_COUNT_DISTINCT`'s error of about 1% (`BQP013`);
-  - re-evaluation of a CTE referenced twice (`BQP008`, `BQM003`);
-  - per-row billing of AI and ML inference calls (`BQM002`).
-
-  Done when each claim is confirmed on BigQuery, or its rationale stops making it.
+- [ ] **Per-call billing of AI inference (`BQM002`).** The test `TestBigQueryVerify` (`go test -tags bigquery_verify ./e2e/...`) checks every other engine claim of the rule pages. `BQM002` says that `AI.GENERATE`, `AI.EMBED` and the `ML.GENERATE_*` functions call the model once per input row and bill per call, and its page cites no source. Checking it needs a Vertex AI remote model and a Cloud resource connection, and runs paid model calls. Done when the verification runs it on a few rows, or the page cites Google's pricing documentation for the claim.
 
 ## Pending in the bigquery-googlesql skill
 
 These changes go in the `agydocs` repository, whose examples bqlang's corpus test mirrors.
 
-- [ ] **Concurrent-transaction behavior.** The skill page `references/dml_and_transactions.md` §5.3 says the first transaction to run `COMMIT TRANSACTION` wins. In a run on 2026-11-28, the second of two scripts updating one row was aborted at its `UPDATE`, not at `COMMIT`, with "Transaction is aborted due to concurrent update … Blocking job: …". Done when §5.3 describes what BigQuery does, checked against a run.
+- [ ] **Concurrent-transaction behavior.** The skill page `references/dml_and_transactions.md` §5.3 says the first transaction to run `COMMIT TRANSACTION` wins. In a run on 2026-11-28, the second of two scripts updating one row was aborted at its `UPDATE`, not at `COMMIT`, with "Transaction is aborted due to concurrent update … Blocking job: …". The test `TestBigQueryVerify` checks this on every run ("BQC004: the losing transaction of two is aborted at its UPDATE"), and confirmed it again on 2026-11-29. Done when §5.3 describes what BigQuery does, checked against a run.
 
 ## Requested by bqui
 
