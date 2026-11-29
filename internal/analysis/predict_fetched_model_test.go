@@ -104,4 +104,11 @@ func TestPredictTypesAFetchedModel(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Contains(t, got[0], "Unrecognized name: contry")
 	assert.Empty(t, semantic(valid, validSQL), "the fetched model's columns resolve with their types")
+
+	// A backticked path is one identifier with dots in it, as users often
+	// write a model's full name.
+	quoted := "SELECT predicted_str_label, contry FROM ML.PREDICT(MODEL `my-proj.analytics.churn`, TABLE users)"
+	got = semantic("file:///quoted.sql", quoted)
+	require.Len(t, got, 1, "the backticked model is the fetched one")
+	assert.Contains(t, got[0], "Unrecognized name: contry")
 }

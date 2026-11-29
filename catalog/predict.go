@@ -96,7 +96,7 @@ func (c *Catalog) PredictOutput(model []string, input []ColumnMeta) ([]ColumnMet
 
 	if r, script := st.overlay.lookupRoutine(RoutineModel, model, st.store.DefaultProject(), st.store.DefaultDataset()); script {
 		m, ok = predictModelFromScript(r)
-	} else if meta, cached := st.store.GetModel(normalizeTableParts(model, st.store.DefaultProject(), st.store.DefaultDataset())); cached {
+	} else if meta, cached := st.store.GetModel(TableRefFromPath(model, st.store.DefaultProject(), st.store.DefaultDataset())); cached {
 		m, ok = predictModelFromAPI(meta)
 	}
 

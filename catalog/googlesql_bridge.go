@@ -2008,7 +2008,7 @@ func normalizePathParts(path []string) []string {
 // TableRefFromPath resolves the name path of a table or model, split at
 // dots inside backticks too, against the default project and dataset.
 func TableRefFromPath(parts []string, defaultProject, defaultDataset string) TableRef {
-	return normalizeTableParts(parts, defaultProject, defaultDataset)
+	return normalizeTableParts(normalizePathParts(parts), defaultProject, defaultDataset)
 }
 
 func normalizeTableParts(parts []string, defaultProject, defaultDataset string) TableRef {

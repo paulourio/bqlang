@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `ML.PREDICT` on a model named in backticks with its dataset or project, as in ``MODEL `proj.ds.churn` ``, returns the model's typed columns, and `bqlint` fetches that model before it analyzes. The parser keeps such a name as one identifier with dots in it, so the catalog looked up a model called `proj.ds.churn` in the default dataset.
+
 ## [1.8.1] - 2026-11-29
 
 ### Changed
