@@ -46,8 +46,10 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 		return true
 	}
 
+	m := newSuggestMatcher("")
 	for _, target := range targets {
-		if newSuggestMatcher(target).refDistance(ref, maxSuggestDist) <= maxSuggestDist {
+		m.target, m.targetASCII = target, isASCII(target)
+		if m.refDistance(ref, maxSuggestDist) <= maxSuggestDist {
 			return true
 		}
 	}
@@ -65,8 +67,24 @@ type suggestMatcher struct {
 	prev, curr  []int
 }
 
+// suggestBufLen is the candidate length the matcher's buffers hold without
+// growing. Sizing them up front keeps the allocation count of a suggestion
+// constant: grown on demand, it depended on the order in which candidates
+// of different lengths came out of the cache map.
+const suggestBufLen = 128
+
 func newSuggestMatcher(target string) *suggestMatcher {
-	return &suggestMatcher{target: target, targetASCII: isASCII(target)}
+	buf := make([]byte, 2*suggestBufLen)
+	ints := make([]int, 2*(suggestBufLen+1))
+
+	return &suggestMatcher{
+		target:      target,
+		targetASCII: isASCII(target),
+		cand:        buf[:0:suggestBufLen],
+		other:       buf[suggestBufLen : suggestBufLen : 2*suggestBufLen],
+		prev:        ints[: 0 : suggestBufLen+1],
+		curr:        ints[suggestBufLen+1 : suggestBufLen+1 : 2*(suggestBufLen+1)],
+	}
 }
 
 // refDistance returns the smallest distance from the target to the table

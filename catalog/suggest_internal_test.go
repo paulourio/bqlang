@@ -125,9 +125,21 @@ func TestSuggestTableNameAllocatesNothingPerTable(t *testing.T) {
 		})
 	}
 
+	// The target, the matcher's two buffers, and the result: a constant, not
+	// one or more per table. Each call is measured alone, because the map
+	// hands out candidates in a new order every time and an average would
+	// hide a buffer that grows with that order.
 	parts := []string{"proj", "analytics", "evnets_xa"}
-	allocs := testing.AllocsPerRun(20, func() { _ = s.SuggestTableName(parts) })
-	// The target, the matcher and its buffers, and the result: a constant,
-	// not one or more per table.
-	require.LessOrEqual(t, allocs, 12.0)
+	for range 50 {
+		require.LessOrEqual(t, testing.AllocsPerRun(1, func() { _ = s.SuggestTableName(parts) }), 4.0)
+	}
+
+	// A name longer than the buffers still matches.
+	long := "events_" + strings.Repeat("y", 2*suggestBufLen)
+	s.PutTable(&TableMeta{
+		Ref:    TableRef{Project: "proj", Dataset: "analytics", Table: long},
+		Type:   TableTypeTable,
+		Schema: []ColumnMeta{{Name: "id", Type: "INT64"}},
+	})
+	require.Equal(t, "proj.analytics."+long, s.SuggestTableName([]string{"proj", "analytics", long[:len(long)-1] + "z"}))
 }
