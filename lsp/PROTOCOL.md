@@ -299,6 +299,8 @@ Returns ghost text to insert at the cursor. A wrong suggestion costs the user mo
 | `MERGE t USING s ON … WHEN MATCHED … THEN UPDATE SET ` | `col = s.col` for each column both tables have, except the columns the `ON` condition names |
 | `… WHEN NOT MATCHED [BY TARGET] … THEN INSERT `, when `s` has every column of `t` | `(cols) VALUES (s.cols)` |
 | `GROUP BY ` after a `SELECT` with aggregates | the select items that are not aggregated, by alias where an item has one, then `ALL` as the alternative |
+| `CASE WHEN <condition> `, script `IF` or `ELSEIF <condition> `, once the condition ends with an operand and holds a comparison or a predicate (`IS`, `IN`, `LIKE`, `EXISTS`, `BETWEEN … AND`), or is `TRUE` or `FALSE`; `CASE x WHEN <value> ` | `THEN` |
+| `WHILE <condition> `, under the same rule | `DO` |
 | `CASE … ELSE <value> ` | `END` |
 | a blank line after the last statement of an open `BEGIN`, `IF`, `LOOP`, `WHILE`, `FOR` or `REPEAT` block | `END;`, `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;` or `END REPEAT;` |
 | a blank line in the body of an open `{% if %}`, `{% for %}` or `{% macro %}` | `{% endif %}`, `{% endfor %}` or `{% endmacro %}` |

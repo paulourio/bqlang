@@ -264,3 +264,45 @@ func TestInlineClosers(t *testing.T) {
 		assert.Empty(t, got, doc)
 	}
 }
+
+// TestInlineThenAfterCompleteCondition checks that THEN, or DO after
+// WHILE, follows a condition only once it can be shown complete, so a bare
+// WHEN x is not cut short of WHEN x = 1.
+func TestInlineThenAfterCompleteCondition(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+	cfg := &analysis.DocumentConfig{Store: store}
+
+	for doc, want := range map[string]string{
+		"SELECT CASE WHEN id = 1 |":                       "THEN",
+		"SELECT CASE WHEN id IS NULL |":                   "THEN",
+		"SELECT CASE WHEN id BETWEEN 1 AND 5 |":           "THEN",
+		"SELECT CASE WHEN id IN (1, 2) |":                 "THEN",
+		"SELECT CASE WHEN TRUE |":                         "THEN",
+		"SELECT CASE WHEN id = 1 THEN 'a' WHEN id >= 2 |": "THEN",
+		"SELECT CASE id WHEN 1 |":                         "THEN",
+		"IF x > 1 |":                                      "THEN",
+		"IF x > 1 THEN\n  SELECT 1;\nELSEIF x = 0 |":      "THEN",
+		"WHILE i < 10 |":                                  "DO",
+	} {
+		assert.Equal(t, []string{want}, inlineAt(t, eng, cfg, doc), doc)
+	}
+
+	lower := formatter.DefaultPrintOptions()
+	lower.KeywordStyle = formatter.LowerCase
+	assert.Equal(t, []string{"then"}, inlineAt(t, eng, &analysis.DocumentConfig{Store: store, PrintOptions: lower}, "select case when id = 1 |"))
+
+	for _, doc := range []string{
+		"SELECT CASE WHEN id |",                     // a bare name usually goes on
+		"SELECT CASE WHEN id = |",                   // the comparison is not finished
+		"SELECT CASE WHEN id BETWEEN 1 |",           // BETWEEN without its AND
+		"SELECT CASE WHEN id = 1 THEN |",            // THEN is there
+		"SELECT CASE WHEN STARTS_WITH(name, 'a') |", // a call is not shown complete
+		"SELECT CASE WHEN id = 1|",                  // no space before the cursor
+		"SELECT CASE id |",                          // before the first WHEN
+		"SELECT IF(id = 1 |",                        // the IF function
+	} {
+		assert.NotContains(t, inlineAt(t, eng, cfg, doc), "THEN", doc)
+	}
+}

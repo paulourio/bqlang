@@ -166,6 +166,11 @@ type openBlock struct {
 	hasElse bool
 	// subquery marks a bracket that holds SELECT, FROM or WITH.
 	subquery bool
+	// cond is the index of the first token of a condition that awaits its
+	// THEN (CASE WHEN, IF, ELSEIF) or DO (WHILE), or -1. simple marks a
+	// CASE <value> WHEN, whose WHEN takes a value rather than a condition.
+	cond   int
+	simple bool
 }
 
 // openBlocks returns the blocks and brackets still open at the end of toks,
@@ -204,6 +209,34 @@ func (b *blockScan) top(kind string) *openBlock {
 }
 
 // pop closes the innermost open block of one of kinds.
+// stepCondition tracks the condition a block awaits: WHEN and ELSEIF start
+// one, THEN and DO end it. It reports whether word was one of them.
+func (b *blockScan) stepCondition(word string, i int) bool {
+	switch word {
+	case "WHEN", "ELSEIF":
+		if c := b.topOf("CASE", "IF"); c != nil {
+			c.cond = i + 1
+		}
+	case "THEN", "DO":
+		if c := b.topOf("CASE", "IF", "WHILE"); c != nil {
+			c.cond = -1
+		}
+	default:
+		return false
+	}
+
+	return true
+}
+
+// topOf returns the innermost open block when it is of one of kinds.
+func (b *blockScan) topOf(kinds ...string) *openBlock {
+	if n := len(b.stack); n > 0 && slices.Contains(kinds, b.stack[n-1].kind) {
+		return &b.stack[n-1]
+	}
+
+	return nil
+}
+
 func (b *blockScan) pop(kinds ...string) {
 	for i, blk := range slices.Backward(b.stack) {
 		if slices.Contains(kinds, blk.kind) {
@@ -219,7 +252,7 @@ func (b *blockScan) pop(kinds ...string) {
 func (b *blockScan) stepPunct(i int) bool {
 	switch b.word(i) {
 	case "(", "[":
-		b.stack = append(b.stack, openBlock{kind: b.word(i)})
+		b.stack = append(b.stack, openBlock{kind: b.word(i), cond: -1})
 	case ")":
 		b.pop("(")
 	case "]":
@@ -241,7 +274,8 @@ func (b *blockScan) stepKeyword(i int) {
 
 	switch {
 	case word == "CASE":
-		b.stack = append(b.stack, openBlock{kind: "CASE"})
+		b.stack = append(b.stack, openBlock{kind: "CASE", cond: -1, simple: b.word(i+1) != "WHEN"})
+	case b.stepCondition(word, i):
 	case word == "ELSE":
 		if c := b.top("CASE"); c != nil {
 			c.hasElse = true
@@ -261,9 +295,10 @@ func (b *blockScan) stepKeyword(i int) {
 		}
 	case prev == "END":
 		// The second word of END IF and its siblings.
-	case word == "IF" && b.word(i+1) != "(" && startsStatement,
-		(word == "LOOP" || word == "REPEAT" || word == "WHILE" || word == "FOR") && startsStatement:
-		b.stack = append(b.stack, openBlock{kind: word})
+	case (word == "IF" && b.word(i+1) != "(" || word == "WHILE") && startsStatement:
+		b.stack = append(b.stack, openBlock{kind: word, cond: i + 1})
+	case (word == "LOOP" || word == "REPEAT" || word == "FOR") && startsStatement:
+		b.stack = append(b.stack, openBlock{kind: word, cond: -1})
 	default:
 	}
 }
@@ -314,6 +349,16 @@ func closerSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []In
 	lastText := st.before[last].Text(snap.Text)
 	opts := snap.PrintOptions
 
+	if top.cond >= 0 && top.cond <= last && spaceBefore(snap.Text, off) &&
+		conditionComplete(snap.Text, st.before[top.cond:], top.simple) {
+		kw := "THEN"
+		if top.kind == "WHILE" {
+			kw = "DO"
+		}
+
+		return []InlineSuggestion{{Text: formatter.FormatKeyword(kw, opts)}}
+	}
+
 	switch top.kind {
 	case "(", "[":
 		if top.subquery || !operandEnd(snap.Text, st.before, last) {
@@ -343,6 +388,51 @@ func closerSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []In
 
 		return []InlineSuggestion{{Text: formatKeywords(closer, opts)}}
 	}
+}
+
+// comparisonOperators make a condition a predicate.
+var comparisonOperators = map[string]bool{"=": true, "!=": true, "<>": true, "<": true, ">": true, "<=": true, ">=": true}
+
+// conditionComplete reports whether toks can be a whole condition: it ends
+// with an operand, closes its brackets, and holds a comparison or a
+// predicate (IS, IN, LIKE, EXISTS, BETWEEN ... AND) at its top level, or is
+// TRUE or FALSE. A bare name or call is not enough, since WHEN x usually
+// goes on as WHEN x = 1; the value of a simple CASE needs only to end.
+func conditionComplete(src string, toks []syntax.Token, simple bool) bool {
+	if len(toks) == 0 || !operandEnd(src, toks, len(toks)-1) || openBracketsAt(src, toks) != 0 {
+		return false
+	}
+
+	if simple {
+		return true
+	}
+
+	if len(toks) == 1 {
+		w := strings.ToUpper(toks[0].Text(src))
+
+		return w == "TRUE" || w == "FALSE"
+	}
+
+	predicate, between := false, false
+	for i, t := range toks {
+		if openBracketsAt(src, toks[:i]) != 0 {
+			continue
+		}
+
+		w := strings.ToUpper(t.Text(src))
+		switch {
+		case t.Kind == syntax.TokenOperator && comparisonOperators[w]:
+			predicate = true
+		case w == "IS" || w == "IN" || w == "LIKE" || w == "EXISTS":
+			predicate = true
+		case w == "BETWEEN":
+			between = true
+		case w == "AND" && between:
+			between, predicate = false, true
+		}
+	}
+
+	return predicate && !between
 }
 
 // formatKeywords applies the keyword case to a closer such as "END IF;".
