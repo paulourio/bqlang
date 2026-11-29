@@ -1,0 +1,106 @@
+rule = "BQC015"
+
+[[cases]]
+description = "Resolved FLOAT64 columns compared exactly, including INT64 coerced to FLOAT64, trigger BQC015"
+kind = "positive"
+resolve = true
+expect_count = 3
+expect_severity = "warning"
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+SELECT a.metric_id
+  FROM bqc_metrics AS a
+       INNER JOIN
+       bqc_metrics AS b
+       ON a.score = b.score
+ WHERE a.score <> b.score * 2
+    OR a.qty = b.score;
+"""
+
+[[cases]]
+description = "Literals, casts BQC008 owns, NUMERIC and INT64 comparisons are exempt"
+kind = "negative"
+resolve = true
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+SELECT metric_id
+  FROM bqc_metrics
+ WHERE score = 0
+    OR score = 1.5
+    OR CAST(qty AS FLOAT64) = score
+    OR ratio_num = qty
+    OR qty = metric_id;
+"""
+
+[[cases]]
+description = "Without resolution the semantic rule never runs"
+kind = "negative"
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+SELECT a.metric_id
+  FROM bqc_metrics AS a
+       INNER JOIN
+       bqc_metrics AS b
+       ON a.score = b.score;
+"""
+
+[[cases]]
+description = "Resolved Jinja template joining on a FLOAT64 column triggers BQC015"
+kind = "jinja"
+filename = "join.sql.j2"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+{% if true %}
+SELECT a.metric_id
+  FROM bqc_metrics AS a
+       INNER JOIN
+       bqc_metrics AS b
+       ON a.score = b.score;
+{% endif %}
+"""
+
+[[cases]]
+description = "Resolved pipe WHERE comparing FLOAT64 values triggers BQC015"
+kind = "pipe"
+resolve = true
+expect_count = 1
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+FROM bqc_metrics AS a
+|> WHERE a.score = a.score * 2
+|> SELECT a.metric_id;
+"""
+
+[[cases]]
+description = "BQC015 has no autofix, so a fix pass leaves the query unchanged"
+kind = "idempotence"
+resolve = true
+fix_mode = "none"
+config_toml = """
+[lint]
+extend_select = ["BQC015"]
+"""
+input = """
+SELECT a.metric_id
+  FROM bqc_metrics AS a
+       INNER JOIN
+       bqc_metrics AS b
+       ON a.score = b.score;
+"""

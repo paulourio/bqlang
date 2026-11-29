@@ -301,7 +301,7 @@ func (c *ScriptContext) RuleOptions(code string) bqconfig.RuleOptions {
 
 // BuiltinRules returns all implemented rule bindings in canonical registration order.
 func BuiltinRules() []RuleBinding {
-	out := make([]RuleBinding, 0, 108)
+	out := make([]RuleBinding, 0, 109)
 	out = append(out, bqPerfRuleBindings()...)
 	out = append(out, bqCorrectnessRuleBindings()...)
 	out = append(out, bqMLRuleBindings()...)

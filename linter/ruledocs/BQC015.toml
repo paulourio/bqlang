@@ -1,0 +1,26 @@
+rationale = """
+`FLOAT64` values are binary approximations, so two values computed along different paths rarely compare equal: in BigQuery `0.1 + 0.2 = 0.3` is false. `BQC008` reports comparisons whose float type shows in the SQL, a float literal or a cast. This rule reports the rest, where only the catalog shows that both sides are `FLOAT64`, as in `a.score = b.score`. It needs resolution and is off by default, because two stored copies of the same value do compare equal exactly. There is no autofix: a fixed tolerance is plain equality for large values and too loose for small ones, `+inf = +inf` becomes false, and in `JOIN ON` a tolerance turns an equi-join into a non-equi join. The message suggests a fix built from your operands instead.
+"""
+
+[[examples]]
+resolve = true
+bad = """
+SELECT r.reading_id
+  FROM readings AS r
+ WHERE r.score = r.baseline
+"""
+good = """
+SELECT r.reading_id
+  FROM readings AS r
+ WHERE ABS(r.score - r.baseline) < 1e-8
+"""
+
+[[examples.tables]]
+name = "proj.ds.readings"
+json = '''
+[
+  {"name": "reading_id", "type": "INT64", "mode": "REQUIRED"},
+  {"name": "score", "type": "FLOAT64"},
+  {"name": "baseline", "type": "FLOAT64"}
+]
+'''

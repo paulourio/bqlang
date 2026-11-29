@@ -592,7 +592,7 @@ func TestRunFixDiffFixOnlyShowFixesStatisticsAndPerms(t *testing.T) {
 func TestRunRulesCleanAndLintCacheEndToEnd(t *testing.T) {
 	t.Parallel()
 
-	// rules lists all 108 rules and explains by code, slug, and legacy alias.
+	// rules lists all 109 rules and explains by code, slug, and legacy alias.
 	var listOut, listErr bytes.Buffer
 	assert.Equal(t, 0, Run(t.Context(), ProfileStandalone, "1.0", []string{"rules"}, strings.NewReader(""), &listOut, &listErr))
 	assert.Contains(t, listOut.String(), "BQP001")

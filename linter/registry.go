@@ -209,7 +209,7 @@ type ruleRegistry struct {
 
 var globalRegistry = buildGlobalRegistry()
 
-// Rules returns a copy of all 108 canonical rule metadata entries in registration order.
+// Rules returns a copy of all 109 canonical rule metadata entries in registration order.
 func Rules() []RuleMeta {
 	out := make([]RuleMeta, len(globalRegistry.rules))
 	for i, m := range globalRegistry.rules {
@@ -531,6 +531,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("BQC012", "concat-nullable-arg", "CONCAT with nullable argument", "Flags CONCAT or || over nullable columns without IFNULL.", CategoryBQCorrectness, false, warn, ResolutionRequired, ApplicabilityUnsafe, nil),
 		metaEntry("BQC013", "insert-without-column-list", "INSERT without column list", "Flags INSERT INTO tbl SELECT ... lacking an explicit target column list.", CategoryBQCorrectness, true, warn, ResolutionUpgradable, ApplicabilitySafe, nil),
 		metaEntry("BQC014", "unrounded-float64-output", "Unrounded FLOAT64 output", "Flags transformed FLOAT64 outputs in CTAS/CREATE VIEW lacking ROUND.", CategoryBQCorrectness, false, warn, ResolutionUpgradable, ApplicabilityDisplayOnly, nil),
+		metaEntry("BQC015", "float64-column-equality", "FLOAT64 column equality", "Flags exact equality between FLOAT64 values whose type only the catalog reveals.", CategoryBQCorrectness, false, warn, ResolutionRequired, ApplicabilityNone, nil),
 
 		metaEntry("BQM001", "ml-scaler-missing-over", "BQML scaler missing OVER ()", "Flags BQML TRANSFORM scalers or encoders missing mandatory OVER ().", CategoryBQML, true, errSev, ResolutionNone, ApplicabilitySafe, nil),
 		metaEntry("BQM002", "unbounded-ai-inference", "Unbounded AI/ML inference", "Flags AI.GENERATE*/AI.EMBED/ML.GENERATE_* over unbounded tables.", CategoryBQML, true, errSev, ResolutionUpgradable, ApplicabilityNone, nil),

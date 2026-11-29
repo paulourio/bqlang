@@ -9,7 +9,7 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
-// m3BQCorrectnessRuleBindings returns the BQC005-BQC014, BQM003-BQM005, BQG002, BQG004, and BQL003 rules.
+// m3BQCorrectnessRuleBindings returns the BQC005-BQC015, BQM003-BQM005, BQG002, BQG004, and BQL003 rules.
 func m3BQCorrectnessRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
@@ -30,6 +30,10 @@ func m3BQCorrectnessRuleBindings() []RuleBinding {
 		{
 			Code:      "BQC008",
 			CheckStmt: checkBQC008,
+		},
+		{
+			Code:      "BQC015",
+			CheckStmt: checkBQC015,
 		},
 		{
 			Code:           "BQC009",

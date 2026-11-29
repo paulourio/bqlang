@@ -20,14 +20,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   - routines whose `CREATE` fails to analyze.
 
   Done when each one analyzes without a false error, with a test per construct.
-- [ ] **`BQC008` misses `FLOAT64` column-to-column equality.** In `a.score = b.score` neither operand is a float literal or a `CAST`, so the hybrid rule `BQC008` sees nothing on the AST. Engine invariant 5 (roadmap §2.3) forbids a hybrid rule from adding findings under resolution, so the fix is a new `ResolutionRequired` rule, `BQC015` (`float64-column-equality`), off by default, severity `warning`, `ApplicabilityNone`:
-  - Walk `FlatResolved.FunctionCalls` for `$equal` and `$not_equal` whose operands both have a `FLOAT64` or `FLOAT32` base type after coercion, so `qty = score` counts. Skip calls with a literal operand: `score = 0` is usually a deliberate sentinel check.
-  - Skip comparisons where `bqc008KnownFloat` holds for either AST operand, so `BQC008` and `BQC015` never report the same comparison. Deduplicate across Jinja arenas by start offset, as `BQC012` does.
-  - Offer no autofix. A fixed absolute tolerance is equality for large values and too loose for small ones, `+inf = +inf` turns false, and in `JOIN ON` the rewrite turns an equi-join into a non-equi join and trips `BQP019`. Instead the message suggests a fix built from the user's operands, such as `ABS(a.score - b.score) < 1e-8` with a tolerance that fits the data's scale. Inside `JOIN ON` it suggests rounded or `NUMERIC` keys, with the tolerance as a later filter. Align `BQC008`'s message, which suggests `1e-9`, with the same wording.
-  - Leave `IN` lists, `IS DISTINCT FROM` and `GROUP BY` on a plain `FLOAT64` column for later.
-  - Test with a self-join on `bqc_metrics.score`, plus negatives for literals, `CAST`, `NUMERIC` against `INT64`, and a control without resolution. Also check that `BQC008` and `BQC015` together report each comparison exactly once.
-
-  Done when `BQC015` ships with `linter/ruledocs/BQC015.toml`, whose examples `go generate ./linter/...` verifies, and the rule count moves from 108 to 109 in the registry tests, `e2e/bqlint_tier1_test.go` and the roadmap.
 
 ## Performance
 

@@ -1,6 +1,6 @@
 # `bqlint` and `bqpls` Lint Engineering Roadmap
 
-Package `github.com/paulourio/bqlang/linter` unifies static analysis, SQL linting, and automated code repair across the standalone `bqlint` CLI, `bqpls check` (alias `lint`), and the `bqpls serve` LSP 3.17 language server. Every lexical, syntactic, and catalog-resolved rule executes outside the global `go-googlesql` WebAssembly lock over contiguous, pointer-free Go arenas. This document tracks architectural deliverables, milestone exit gates, and implementation status across all 108 lint rules.
+Package `github.com/paulourio/bqlang/linter` unifies static analysis, SQL linting, and automated code repair across the standalone `bqlint` CLI, `bqpls check` (alias `lint`), and the `bqpls serve` LSP 3.17 language server. Every lexical, syntactic, and catalog-resolved rule executes outside the global `go-googlesql` WebAssembly lock over contiguous, pointer-free Go arenas. This document tracks architectural deliverables, milestone exit gates, and implementation status across all 109 lint rules.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TD
     end
 
     subgraph L2["Layer 2: Public Linter Engine"]
-        LINT["linter (Registry, RuleSet [4]uint64, 108 Rules, Fixer, lint_cache.db)"]
+        LINT["linter (Registry, RuleSet [4]uint64, 109 Rules, Fixer, lint_cache.db)"]
     end
 
     subgraph L3["Layer 3: Incremental LSP, Server & Unified CLIs"]
@@ -353,7 +353,7 @@ exempt_columns = ["record_source"]
 
 The registry in `linter/registry.go` (`canonicalRuleCatalog()`) is the single source for every rule's code, slug, default selection, severity, resolution tier, and fixability. Running `go generate ./linter/...` renders it, together with the `bqconfig` option schemas, into [`docs/rules/README.md`](rules/README.md), one page per rule under `docs/rules/`, and the `[lint]` JSON Schema at [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json). The test `TestGeneratedRuleArtifactsCurrent` fails when those artifacts drift from the registry. This roadmap no longer copies per-rule metadata: earlier per-rule tables diverged from the shipped registry within one milestone.
 
-All 108 registry rules are implemented; 68 are in the default selection.
+All 109 registry rules are implemented; 68 are in the default selection. `BQC015`, added after M4, is the 109th.
 
 ### 5.1 Contract Deviations
 

@@ -4,8 +4,13 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `BQC015` (`float64-column-equality`), an opt-in semantic rule that reports exact `=` and `!=` between two `FLOAT64` values whose type only the catalog reveals, such as `a.score = b.score` or `qty = score`. `BQC008` keeps the comparisons whose float type shows in the SQL, so with both selected each comparison is reported once. Literal and parameter operands are exempt. There is no autofix; the message suggests a tolerance built from the operands, or rounded or `NUMERIC` keys inside `JOIN ON`.
+
 ### Changed
 
+- Reworded `BQC008`'s message to say the tolerance should fit the data's scale, matching `BQC015`.
 - Stopped reporting `BQC008` when a column or field, or a cast of one to `FLOAT64`, is compared with zero (`0`, `0.0`, `-0.0`, `0e0`). Zero is exact in IEEE 754 and a stored zero compares equal to it, so division guards such as `IF(d = 0.0, NULL, n / d)` and sentinel checks were false positives. A computed value compared with zero, such as `a - b = 0.0`, is still reported: BigQuery returns `-5.55e-17` for `0.3 - (0.1 + 0.2)`.
 
 ### Fixed

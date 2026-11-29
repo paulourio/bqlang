@@ -2331,7 +2331,7 @@ func findSeverityKey(sevMap map[string]Severity, target string) (Severity, bool)
 	return "", false
 }
 
-// --- 108-rule + "bqn" family schema registry for [lint.rules.*] ---
+// --- 109-rule + "bqn" family schema registry for [lint.rules.*] ---
 
 type ruleSchema struct {
 	canonicalKey string
@@ -2490,6 +2490,7 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQC012", slug: "concat-nullable-arg"},
 		{code: "BQC013", slug: "insert-without-column-list"},
 		{code: "BQC014", slug: "unrounded-float64-output", schema: new(schemaBQC014())},
+		{code: "BQC015", slug: "float64-column-equality"},
 		{code: "BQM001", slug: "ml-scaler-missing-over"},
 		{code: "BQM002", slug: "unbounded-ai-inference"},
 		{code: "BQM003", slug: "cte-inlined-ai-inference"},

@@ -10,11 +10,11 @@ import (
 	"github.com/paulourio/bqlang/linter"
 )
 
-func TestRegistryAll108RulesAndLookups(t *testing.T) {
+func TestRegistryAllRulesAndLookups(t *testing.T) {
 	t.Parallel()
 
 	all := linter.Rules()
-	require.Len(t, all, 108)
+	require.Len(t, all, 109)
 
 	seenCodes := make(map[string]bool, len(all))
 	seenSlugs := make(map[string]bool, len(all))
@@ -88,7 +88,7 @@ func TestRegistrySelectorsAndPrefixIsolation(t *testing.T) {
 		"RF":  7,
 		"ST":  12,
 		"BQP": 21,
-		"BQC": 14,
+		"BQC": 15,
 		"BQM": 5,
 		"BQG": 4,
 		"BQI": 11,
@@ -102,16 +102,16 @@ func TestRegistrySelectorsAndPrefixIsolation(t *testing.T) {
 		assert.Len(t, matched, wantCount, "prefix %s count", prefix)
 		total += len(matched)
 	}
-	assert.Equal(t, 108, total)
+	assert.Equal(t, 109, total)
 
 	allSet, ok := linter.ResolveSelector("ALL")
 	require.True(t, ok)
-	assert.Equal(t, 108, allSet.Count())
+	assert.Equal(t, 109, allSet.Count())
 
 	defSet, ok := linter.ResolveSelector("DEFAULT")
 	require.True(t, ok)
 	assert.Greater(t, defSet.Count(), 60)
-	assert.Less(t, defSet.Count(), 108)
+	assert.Less(t, defSet.Count(), 109)
 
 	// Opt-in BQN rules must not be in DEFAULT.
 	bqnSet, ok := linter.ResolveSelector("BQN")

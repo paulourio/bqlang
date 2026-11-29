@@ -137,7 +137,7 @@ func tier1SetupResolveSchemas(t *testing.T, ws string) string {
 	return schemaDir
 }
 
-var tier1All108RuleCodes = []string{
+var tier1AllRuleCodes = []string{
 	// AL (8)
 	"AL01", "AL02", "AL03", "AL04", "AL05", "AL06", "AL08", "AL09",
 	// AM (8)
@@ -158,7 +158,7 @@ var tier1All108RuleCodes = []string{
 	"BQP015", "BQP016", "BQP017", "BQP018", "BQP019", "BQP020", "BQP021",
 	// BQC (14)
 	"BQC001", "BQC002", "BQC003", "BQC004", "BQC005", "BQC006", "BQC007",
-	"BQC008", "BQC009", "BQC010", "BQC011", "BQC012", "BQC013", "BQC014",
+	"BQC008", "BQC009", "BQC010", "BQC011", "BQC012", "BQC013", "BQC014", "BQC015",
 	// BQM (5)
 	"BQM001", "BQM002", "BQM003", "BQM004", "BQM005",
 	// BQG (4)
@@ -1447,7 +1447,7 @@ func TestTier1_FA08_LintCacheAndClean(t *testing.T) {
 func TestTier1_FA09_RulesAndStatistics(t *testing.T) {
 	t.Parallel()
 
-	t.Run("bqlint_rules_lists_all_108_rules", func(t *testing.T) {
+	t.Run("bqlint_rules_lists_all_109_rules", func(t *testing.T) {
 		t.Parallel()
 
 		bin := requireBqlint(t)
@@ -1456,7 +1456,7 @@ func TestTier1_FA09_RulesAndStatistics(t *testing.T) {
 
 		res := runCLI(t, bin, ws, env.env, "", "rules")
 		assert.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
-		for _, code := range tier1All108RuleCodes {
+		for _, code := range tier1AllRuleCodes {
 			assert.Contains(t, res.stdout, code, "bqlint rules missing %s", code)
 		}
 	})
@@ -2385,7 +2385,7 @@ func TestTier1_FA15_OfflineResolve(t *testing.T) {
 	})
 }
 
-// --- Complete 108-Rule Positive + Negative Matrix ---
+// --- Complete 109-Rule Positive + Negative Matrix ---
 
 type tier1RuleCase struct {
 	code     string
@@ -2399,7 +2399,7 @@ type tier1RuleCase struct {
 	severity string
 }
 
-func TestTier1_All108Rules_PositiveNegative(t *testing.T) {
+func TestTier1_AllRules_PositiveNegative(t *testing.T) {
 	t.Parallel()
 
 	cases := []tier1RuleCase{
@@ -2501,6 +2501,7 @@ func TestTier1_All108Rules_PositiveNegative(t *testing.T) {
 		{code: "BQC012", resolve: true, sel: "BQC012", posSQL: "SELECT CONCAT('c:', country) AS lbl FROM users\n", negSQL: "SELECT CONCAT('c:', IFNULL(country, '')) AS lbl FROM users\n", posLine: 1},
 		{code: "BQC013", posSQL: "INSERT INTO users SELECT 1, 'US', CURRENT_TIMESTAMP()\n", negSQL: "INSERT INTO users (user_id, country, signup_at) SELECT 1, 'US', CURRENT_TIMESTAMP()\n", posLine: 1, severity: "warning"},
 		{code: "BQC014", resolve: true, sel: "BQC014", posSQL: "CREATE TABLE my_proj.analytics.out_tbl AS SELECT SAFE_DIVIDE(amount, qty) AS r FROM metrics\n", negSQL: "CREATE TABLE my_proj.analytics.out_tbl AS SELECT SAFE_DIVIDE(amount, qty).ROUND(4) AS r FROM metrics\n", posLine: 1},
+		{code: "BQC015", resolve: true, sel: "BQC015", posSQL: "SELECT a FROM metrics WHERE score = amount\n", negSQL: "SELECT a FROM metrics WHERE ABS(score - amount) < 1e-8\n", posLine: 1, severity: "warning"},
 
 		// Family 10: BQM (5)
 		{code: "BQM001", posSQL: "CREATE OR REPLACE MODEL m TRANSFORM (ML.STANDARD_SCALER(x) AS sx, y) OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y']) AS (SELECT x, y FROM t)\n", negSQL: "CREATE OR REPLACE MODEL m TRANSFORM (ML.STANDARD_SCALER(x) OVER () AS sx, y) OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y']) AS (SELECT x, y FROM t)\n", posLine: 1, severity: "error"},
@@ -2540,13 +2541,13 @@ func TestTier1_All108Rules_PositiveNegative(t *testing.T) {
 		{code: "BQL003", sel: "BQL003", posSQL: "select   user_id   from   users\n", negSQL: "SELECT user_id\n  FROM users\n", posLine: 1},
 	}
 
-	require.Len(t, cases, 108, "must cover all 108 rules")
+	require.Len(t, cases, 109, "must cover all 109 rules")
 	seenCodes := make(map[string]bool, len(cases))
 	for _, tc := range cases {
 		assert.False(t, seenCodes[tc.code], "duplicate rule case %s", tc.code)
 		seenCodes[tc.code] = true
 	}
-	for _, expectedCode := range tier1All108RuleCodes {
+	for _, expectedCode := range tier1AllRuleCodes {
 		assert.True(t, seenCodes[expectedCode], "missing rule case %s", expectedCode)
 	}
 

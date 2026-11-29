@@ -644,7 +644,7 @@ func bqc008CheckComparison(ctx *StmtContext, a *sqlir.FlatAST, id uint32) {
 	ctx.Report(Finding{
 		Code:    "BQC008",
 		Span:    nodeSpan(a, id),
-		Message: "exact " + op + " comparison on FLOAT64 is unreliable under IEEE 754 rounding; compare within a tolerance such as ABS(a - b) < 1e-9 or use NUMERIC",
+		Message: "exact " + op + " comparison on FLOAT64 is unreliable under IEEE 754 rounding; compare within a tolerance that fits the data's scale, such as ABS(a - b) < 1e-9, or use NUMERIC",
 	})
 }
 
@@ -761,6 +761,172 @@ func bqc008ResolvedNotFloat(resolved []*sqlir.FlatResolved, a *sqlir.FlatAST, cm
 	})
 
 	return sawArg && !isFloat
+}
+
+// --- BQC015: FLOAT64 column equality (TierSemantic) ---
+
+// bqc015MaxOperandText bounds the operand text quoted in a BQC015 message;
+// longer operands are written as x and y.
+const bqc015MaxOperandText = 40
+
+// checkBQC015 reports exact equality between two FLOAT64 values that only
+// the catalog reveals, as in a.score = b.score. BQC008 owns comparisons
+// whose float type is visible in the AST (a float literal or a cast), so
+// BQC015 skips those, and it skips literal and parameter operands, which are
+// deliberate constants such as score = 0.
+func checkBQC015(ctx *StmtContext) {
+	if ctx == nil || ctx.FlatAST == nil || len(ctx.Resolved) == 0 {
+		return
+	}
+
+	a := ctx.FlatAST
+	if !a.HasKind(googlesql.ASTNodeKindAstBinaryExpression) {
+		return
+	}
+
+	calls := bqc015EqualityCalls(ctx.Resolved)
+	if len(calls) == 0 {
+		return
+	}
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstBinaryExpression {
+			continue
+		}
+
+		op := a.Payload(id)
+		if op != "=" && op != "!=" && op != "<>" {
+			continue
+		}
+
+		l := a.Nodes[id].FirstChild
+		if l == sqlir.InvalidNode || a.Nodes[l].NextSibling == sqlir.InvalidNode {
+			continue
+		}
+
+		r := a.Nodes[l].NextSibling
+		if bqc008KnownFloat(a, l) || bqc008KnownFloat(a, r) {
+			continue
+		}
+
+		sp := nodeSpan(a, id)
+		if c, ok := calls[[2]int{sp.Start, sp.End}]; ok && bqc015FloatOperands(c.fr, c.exprID) {
+			ctx.Report(Finding{Code: "BQC015", Span: sp, Message: bqc015Message(a, id, op, l, r)})
+		}
+	}
+}
+
+type bqc015Call struct {
+	fr     *sqlir.FlatResolved
+	exprID uint32
+}
+
+// bqc015EqualityCalls indexes the resolved = and != calls by source span,
+// first arena first, so each AST comparison is looked up once.
+func bqc015EqualityCalls(resolved []*sqlir.FlatResolved) map[[2]int]bqc015Call {
+	out := make(map[[2]int]bqc015Call)
+	for _, fr := range resolved {
+		if fr == nil {
+			continue
+		}
+
+		for _, fc := range fr.FunctionCalls {
+			switch fr.ExprFunc(fc.ExprID) {
+			case "$equal", "$not_equal":
+			default:
+				continue
+			}
+
+			if uint64(fc.ExprID) >= uint64(len(fr.Exprs)) {
+				continue
+			}
+
+			e := fr.Exprs[fc.ExprID]
+			key := [2]int{int(e.Start), int(e.End)}
+			if _, seen := out[key]; !seen && e.Start < e.End {
+				out[key] = bqc015Call{fr: fr, exprID: fc.ExprID}
+			}
+		}
+	}
+
+	return out
+}
+
+// bqc015FloatOperands reports whether both operands of the call have a
+// floating-point type after coercion and neither is a literal or parameter.
+func bqc015FloatOperands(fr *sqlir.FlatResolved, callID uint32) bool {
+	n, ok := 0, true
+	fr.ForEachExprChild(callID, func(c uint32) bool {
+		n++
+		switch fr.ExprKind(c) {
+		case googlesql.ResolvedNodeKindResolvedLiteral, googlesql.ResolvedNodeKindResolvedParameter:
+			ok = false
+
+			return false
+		default:
+		}
+
+		switch fr.ExprBaseType(c) {
+		case "FLOAT64", "FLOAT32", "DOUBLE", "FLOAT":
+			return true
+		default:
+			ok = false
+
+			return false
+		}
+	})
+
+	return ok && n == 2
+}
+
+func bqc015Message(a *sqlir.FlatAST, cmpID uint32, op string, l, r uint32) string {
+	x, y := bqc015OperandText(a, l), bqc015OperandText(a, r)
+	if x == "" || y == "" {
+		x, y = "x", "y"
+	}
+
+	if bqc015InJoinCondition(a, cmpID) {
+		return fmt.Sprintf("exact %s on FLOAT64 join keys is unreliable under IEEE 754 rounding; "+
+			"join on ROUND(%s, 6) = ROUND(%s, 6) or NUMERIC keys, and add ABS(%s - %s) < 1e-8 as a filter if near matches matter",
+			op, x, y, x, y)
+	}
+
+	cmp := "<"
+	if op != "=" {
+		cmp = ">="
+	}
+
+	return fmt.Sprintf("exact %s between FLOAT64 values is unreliable under IEEE 754 rounding unless both sides are copies of the same stored value; "+
+		"a fix could look like ABS(%s - %s) %s 1e-8, with a tolerance that fits the data's scale",
+		op, x, y, cmp)
+}
+
+// bqc015OperandText returns the operand's source on one line, or "" when it
+// is longer than bqc015MaxOperandText.
+func bqc015OperandText(a *sqlir.FlatAST, id uint32) string {
+	text := strings.Join(strings.Fields(a.Text(id)), " ")
+	if text == "" || len(text) > bqc015MaxOperandText {
+		return ""
+	}
+
+	return text
+}
+
+// bqc015InJoinCondition reports whether the comparison sits in a JOIN's ON
+// clause, where a tolerance would turn an equi-join into a non-equi join.
+func bqc015InJoinCondition(a *sqlir.FlatAST, id uint32) bool {
+	for cur := a.Nodes[id].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstOnClause:
+			return true
+		case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSelect:
+			return false
+		default:
+		}
+	}
+
+	return false
 }
 
 // --- BQC011: Implicit timezone in temporal call ---

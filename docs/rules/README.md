@@ -2,7 +2,7 @@
 
 # bqlint rule reference
 
-The registry defines 108 rules. 108 are implemented, and 68 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
+The registry defines 109 rules. 109 are implemented, and 68 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
 
 Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt.toml`). The JSON Schema for that section is [`docs/schemas/bqlang-lint.schema.json`](../schemas/bqlang-lint.schema.json).
 
@@ -17,9 +17,9 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | Set | Rules | Members |
 | :--- | ---: | :--- |
 | `@default` | 68 | Rules enabled by default. Same as `DEFAULT`. |
-| `@all` | 108 | Every rule. Same as `ALL`. |
+| `@all` | 109 | Every rule. Same as `ALL`. |
 | `@ast-only` | 80 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
-| `@semantic` | 7 | Rules in the Semantic tier: they run only when catalog resolution is active. |
+| `@semantic` | 8 | Rules in the Semantic tier: they run only when catalog resolution is active. |
 | `@fixable` | 64 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
 | `@safe-fix` | 30 | Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply. |
 
@@ -148,6 +148,7 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | [`BQC012`](bqc012.md) | CONCAT with nullable argument | `concat-nullable-arg` | Off | `warning` | Semantic | `unsafe` | Implemented |
 | [`BQC013`](bqc013.md) | INSERT without column list | `insert-without-column-list` | On | `warning` | Hybrid | `safe` | Implemented |
 | [`BQC014`](bqc014.md) | Unrounded FLOAT64 output | `unrounded-float64-output` | Off | `warning` | Hybrid | `display_only` | Implemented |
+| [`BQC015`](bqc015.md) | FLOAT64 column equality | `float64-column-equality` | Off | `warning` | Semantic | `none` | Implemented |
 
 ## bq-ml
 
