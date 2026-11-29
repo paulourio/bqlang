@@ -7,6 +7,8 @@ All notable changes to `bqlang` are documented in this file.
 ### Changed
 
 - `ST05` offers its CTE extraction fix only on a derived table whose own `FROM` clause holds no further derived table. `--fix` extracts nested derived tables innermost first, one per pass, and the fix text no longer grows with the square of the nesting depth.
+- Analysis no longer copies and sorts the script's whole list of missed tables for every statement, work that grew with the square of the script's length when many tables are missing. On 3,000 statements over a mostly missing catalog, a keystroke allocates 418 MB instead of 1,273 MB.
+- The language server computes a document's cost summary once per snapshot instead of once per diagnostics, cost notification and code lens request.
 
 ### Fixed
 
