@@ -1153,6 +1153,58 @@ func SplitStatements(src string, tokens []Token) []StatementSpan {
 	return sp.spans
 }
 
+// StatementHead returns, upper-cased, the words of the statement that
+// covers off, from where it starts to off: none at a statement start, such
+// as the start of src, after a semicolon, or at the start of a script block
+// body (after BEGIN, a script IF's THEN or ELSE, or a loop's DO or LOOP),
+// but not after the THEN of a CASE expression. It reports false when
+// anything other than plain words, such as punctuation, a quoted name or a
+// Jinja tag, lies between the statement start and off. tokens may be nil.
+func StatementHead(src string, tokens []Token, off int) ([]string, bool) {
+	if tokens == nil {
+		tokens = Scan(src)
+	}
+
+	sp := stmtSplitter{
+		src:         src,
+		tokens:      tokens,
+		stmtStart:   -1,
+		atStmtStart: true,
+	}
+
+	headStart := 0
+	for i := 0; i < len(tokens) && tokens[i].Start < off; i++ {
+		if sp.atStmtStart {
+			headStart = i
+		}
+
+		i = sp.step(i)
+	}
+
+	if sp.atStmtStart {
+		return nil, true
+	}
+
+	var words []string
+	for _, tok := range tokens[headStart:] {
+		if tok.Start >= off {
+			break
+		}
+
+		if tok.IsTrivia() {
+			continue
+		}
+
+		if tok.Mode != ModeSQL || tok.Kind != TokenIdent {
+			return nil, false
+		}
+
+		words = append(words, strings.ToUpper(tok.Text(src)))
+	}
+
+	return words, true
+}
+
 type sqlBlockFrame struct {
 	kind        sqlBlockKind
 	sawIn       bool

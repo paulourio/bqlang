@@ -50,9 +50,19 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 
 	branchSnap, stmtSQL, localOff := completionBranchAndStatementSlice(snap, origOff)
 
+	headItems, headOnly, inHead := completeStatementKeywords(stmtSQL, localOff)
+	if inHead && headOnly {
+		headItems = applyCompletionCase(headItems, branchSnap.PrintOptions, false)
+
+		return withEdits(finalizeCompletions(headItems, false), prefixStart), nil
+	}
+
 	if tpCtx, isTablePath := detectTablePathContext(stmtSQL, localOff); isTablePath {
 		list := completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
 		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
+		if len(headItems) > 0 && start == prefixStart {
+			list.Items = append(list.Items, applyCompletionCase(headItems, branchSnap.PrintOptions, false)...)
+		}
 
 		return withEdits(list, start), nil
 	}
@@ -67,6 +77,9 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 	}
 
 	isIncomplete := len(items) == 0 && hasPendingCompletionTables(branchSnap, stmtSQL)
+	// After a whole statement head, such as CREATE TABLE, its optional
+	// keywords join the usual items, since a name may follow instead.
+	items = append(items, headItems...)
 	items = applyCompletionCase(items, branchSnap.PrintOptions, cursorInBacktick(snap.Tokens, origOff))
 
 	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil

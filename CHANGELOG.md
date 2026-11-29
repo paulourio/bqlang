@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Completion offers statement keywords. At a statement start (the start of the document, after `;`, or at the start of a script block body, but not after the `THEN` of a `CASE` expression) it lists the statements, such as `CREATE OR REPLACE`, `CREATE TEMP TABLE`, `INSERT INTO`, `MERGE INTO` and `DECLARE`, instead of function names. Inside a `CREATE`, `DROP` or `ALTER` head it offers the next keywords BigQuery accepts there: `OR REPLACE`, `TEMP` or `TEMPORARY` only before `TABLE`, `FUNCTION` and `AGGREGATE FUNCTION`, the object kinds each modifier allows, and `IF NOT EXISTS` or `IF EXISTS`, never `IF NOT EXISTS` after `OR REPLACE`.
+
 ## [1.6.0] - 2026-11-29
 
 ### Added
