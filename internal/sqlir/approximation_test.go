@@ -117,10 +117,10 @@ func TestApproximationContextKnowsAnalyzedQueryArgs(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, known.InputColumns)
 }
 
-// TestScriptTVFOutputsNeedEveryCallToAgree checks that a function gets a
+// TestTVFOutputsNeedEveryCallToAgree checks that a function gets a
 // schema only when every call of it has a known input and yields the same
 // schema, since the catalog looks the function up by name.
-func TestScriptTVFOutputsNeedEveryCallToAgree(t *testing.T) {
+func TestTVFOutputsNeedEveryCallToAgree(t *testing.T) {
 	t.Parallel()
 
 	tables := func(path []string) ([]catalog.ColumnMeta, bool) {
@@ -135,10 +135,10 @@ func TestScriptTVFOutputsNeedEveryCallToAgree(t *testing.T) {
 	}
 
 	// The output is the input, as for SELECT * FROM t.
-	echo := func(_ []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) { return input, true }
+	echo := func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) { return call.Input, true }
 
 	outputs := func(sql string) map[string][]catalog.ColumnMeta {
-		return sqlir.ScriptTVFOutputs(parseFlatASTs(t, sql)[0], tables, nil, echo)
+		return sqlir.TVFOutputs(parseFlatASTs(t, sql)[0], tables, nil, echo)
 	}
 
 	got := outputs("SELECT x FROM f(TABLE a) JOIN f(TABLE a) USING (x)")

@@ -185,6 +185,35 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "CREATE TEMP TABLE FUNCTION by_country(t ANY TABLE) AS (SELECT country, COUNT(*) AS n FROM t GROUP BY country);\nSELECT nn FROM by_country(TABLE users);\n",
 			wantSemantic: []string{"Unrecognized name: nn"},
 		},
+		// ML.PREDICT on a model the script trains returns the model's columns
+		// with their types, then the input's, so no name gets a pass.
+		{
+			name: "ml_predict_script_models",
+			sql: "CREATE OR REPLACE MODEL analytics.churn2 OPTIONS (model_type = 'LOGISTIC_REG', input_label_cols = ['country']) AS SELECT user_id, country FROM users;\n" +
+				"SELECT predicted_country, predicted_country_probs[OFFSET(0)].prob, user_id FROM ML.PREDICT(MODEL analytics.churn2, TABLE users);\n" +
+				"CREATE OR REPLACE MODEL analytics.seg OPTIONS (model_type = 'KMEANS', num_clusters = 3) AS SELECT user_id FROM users;\n" +
+				"SELECT centroid_id, nearest_centroids_distance[OFFSET(0)].distance FROM ML.PREDICT(MODEL analytics.seg, TABLE users);\n" +
+				"CREATE OR REPLACE MODEL analytics.reg OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['user_id']) AS SELECT user_id, country FROM users;\n" +
+				"SELECT predicted_user_id * 2.0 AS doubled FROM ML.PREDICT(MODEL analytics.reg, (SELECT country FROM users));\n",
+		},
+		{
+			name: "control_misspelling_after_a_predicted_column",
+			sql: "CREATE OR REPLACE MODEL analytics.churn2 OPTIONS (model_type = 'LOGISTIC_REG', input_label_cols = ['country']) AS SELECT user_id, country FROM users;\n" +
+				"SELECT predicted_country, contry FROM ML.PREDICT(MODEL analytics.churn2, TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: contry"},
+		},
+		{
+			name: "control_predicted_column_of_another_label",
+			sql: "CREATE OR REPLACE MODEL analytics.churn2 OPTIONS (model_type = 'LOGISTIC_REG', input_label_cols = ['country']) AS SELECT user_id, country FROM users;\n" +
+				"SELECT predicted_label FROM ML.PREDICT(MODEL analytics.churn2, TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: predicted_label"},
+		},
+		{
+			name: "control_predicted_column_type",
+			sql: "CREATE OR REPLACE MODEL analytics.churn2 OPTIONS (model_type = 'LOGISTIC_REG', input_label_cols = ['country']) AS SELECT user_id, country FROM users;\n" +
+				"SELECT predicted_country + 1 FROM ML.PREDICT(MODEL analytics.churn2, TABLE users);\n",
+			wantSemantic: []string{"operator +"},
+		},
 		// A call that passes an ANY TABLE function a known table gets the
 		// schema its body selects from that table, typed.
 		{

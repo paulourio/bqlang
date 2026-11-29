@@ -1613,13 +1613,13 @@ func analyzeSQLStatementWASM(
 	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
 		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
-	scriptTVFs := sqlir.ScriptTVFOutputs(flatAST, cat.TableColumns, queryArgs, func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) {
-		return cat.ScriptTableFunctionOutput(path, input, ss.analyzerOpts)
+	scriptTVFs := sqlir.TVFOutputs(flatAST, cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
+		return cat.TVFCallOutput(call.Path, call.Model, call.Input, ss.analyzerOpts)
 	})
 	mark := cat.Mark()
 
 	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
-	cat.SetScriptTVFOutputs(scriptTVFs)
+	cat.SetTVFOutputs(scriptTVFs)
 	cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -1636,7 +1636,7 @@ func analyzeSQLStatementWASM(
 		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
 	})
 	cat.SetTVFInputs(nil)
-	cat.SetScriptTVFOutputs(nil)
+	cat.SetTVFOutputs(nil)
 	cat.SetCallArguments(-1)
 
 	if err != nil {

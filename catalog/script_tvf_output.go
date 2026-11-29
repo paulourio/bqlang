@@ -61,23 +61,23 @@ func (c *Catalog) ScriptTableFunctionOutput(path []string, input []ColumnMeta, o
 	return body.QueryColumns(r.Body, opts, st.tf)
 }
 
-// SetScriptTVFOutputs records, for the statement about to be analyzed, the
+// SetTVFOutputs records, for the statement about to be analyzed, the
 // output schema of script table functions that ScriptTableFunctionOutput
 // computed, keyed by upper-case name. Set a function only when every call
 // of it in the statement yields the same schema. Pass nil once the
 // statement is analyzed.
-func (c *Catalog) SetScriptTVFOutputs(outputs map[string][]ColumnMeta) {
+func (c *Catalog) SetTVFOutputs(outputs map[string][]ColumnMeta) {
 	if c == nil || c.state == nil {
 		return
 	}
 
 	c.state.mu.Lock()
-	c.state.scriptTVFOutputs = outputs
+	c.state.tvfOutputs = outputs
 	c.state.mu.Unlock()
 }
 
-// ScriptTVFOutputKey is the key of a function path in SetScriptTVFOutputs.
-func ScriptTVFOutputKey(path []string) string {
+// TVFOutputKey is the key of a function path in SetTVFOutputs.
+func TVFOutputKey(path []string) string {
 	return strings.ToUpper(strings.Join(path, "."))
 }
 

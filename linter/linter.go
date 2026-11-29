@@ -962,13 +962,13 @@ func analyzeSQLNodeLocked(
 	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
 		return ss.cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
-	scriptTVFs := sqlir.ScriptTVFOutputs(flatAST, ss.cat.TableColumns, queryArgs, func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool) {
-		return ss.cat.ScriptTableFunctionOutput(path, input, ss.analyzerOpts)
+	scriptTVFs := sqlir.TVFOutputs(flatAST, ss.cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
+		return ss.cat.TVFCallOutput(call.Path, call.Model, call.Input, ss.analyzerOpts)
 	})
 	mark := ss.cat.Mark()
 
 	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns, queryArgs))
-	ss.cat.SetScriptTVFOutputs(scriptTVFs)
+	ss.cat.SetTVFOutputs(scriptTVFs)
 	ss.cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
@@ -985,7 +985,7 @@ func analyzeSQLNodeLocked(
 		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames, queryArgs)
 	})
 	ss.cat.SetTVFInputs(nil)
-	ss.cat.SetScriptTVFOutputs(nil)
+	ss.cat.SetTVFOutputs(nil)
 	ss.cat.SetCallArguments(-1)
 
 	if err != nil && ss.overlay != nil {

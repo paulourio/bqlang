@@ -447,18 +447,28 @@ func AnalyzeTVFQueryArgs(a *FlatAST, columns func(sql string) ([]catalog.ColumnM
 	return out
 }
 
-// ScriptTVFOutputs returns, by catalog.ScriptTVFOutputKey, the output
-// schema of each table-valued function in a that output can compute for
-// every one of its calls: output receives the function's path and the
-// columns of the call's first relation argument, a TABLE argument from
-// columns or a query argument from queryArgs. A function with a call whose
+// TVFCall is one table-valued function call, as TVFOutputs passes it.
+type TVFCall struct {
+	// Path names the function.
+	Path []string
+	// Model is the path of its MODEL argument, or nil.
+	Model []string
+	// Input holds the columns of its first TABLE or query argument.
+	Input []catalog.ColumnMeta
+}
+
+// TVFOutputs returns, by catalog.TVFOutputKey, the output schema of each
+// table-valued function in a that output can compute exactly for every one
+// of its calls, such as a script function's body or ML.PREDICT on a known
+// model. A call's input comes from a TABLE argument, through columns, or
+// from a query argument, through queryArgs. A function with a call whose
 // input is unknown, or whose calls yield different schemas, is left out,
 // since the catalog looks it up by name.
-func ScriptTVFOutputs(
+func TVFOutputs(
 	a *FlatAST,
 	columns func(path []string) ([]catalog.ColumnMeta, bool),
 	queryArgs QueryArgColumns,
-	output func(path []string, input []catalog.ColumnMeta) ([]catalog.ColumnMeta, bool),
+	output func(call TVFCall) ([]catalog.ColumnMeta, bool),
 ) map[string][]catalog.ColumnMeta {
 	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstTvf) {
 		return nil
@@ -474,19 +484,22 @@ func ScriptTVFOutputs(
 			continue
 		}
 
-		path := a.PathParts(name)
-		key := catalog.ScriptTVFOutputKey(path)
+		call := TVFCall{Path: a.PathParts(name), Model: tvfModelPath(a, id)}
+		key := catalog.TVFOutputKey(call.Path)
 		if dropped[key] {
 			continue
 		}
 
-		input, known := firstRelationInput(a, id, columns, queryArgs)
+		var (
+			cols  []catalog.ColumnMeta
+			known bool
+		)
 
-		var cols []catalog.ColumnMeta
+		call.Input, known = firstRelationInput(a, id, columns, queryArgs)
 
 		ok := known
 		if ok {
-			cols, ok = output(path, input)
+			cols, ok = output(call)
 		}
 
 		if prev, seen := out[key]; !ok || (seen && !sameColumns(prev, cols)) {
@@ -504,6 +517,23 @@ func ScriptTVFOutputs(
 	}
 
 	return out
+}
+
+// tvfModelPath returns the path of the MODEL argument of the TVF call id,
+// or nil.
+func tvfModelPath(a *FlatAST, id uint32) []string {
+	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
+		c := a.Nodes[arg].FirstChild
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || c == InvalidNode || a.Kind(c) != googlesql.ASTNodeKindAstModelClause {
+			continue
+		}
+
+		if path := a.Nodes[c].FirstChild; path != InvalidNode && a.Kind(path) == googlesql.ASTNodeKindAstPathExpression {
+			return a.PathParts(path)
+		}
+	}
+
+	return nil
 }
 
 // firstRelationInput returns the columns of the first TABLE or query

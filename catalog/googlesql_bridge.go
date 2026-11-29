@@ -490,9 +490,9 @@ type catalogState struct {
 	// tvfInputs holds the TABLE argument columns of the statement being
 	// analyzed; see Catalog.SetTVFInputs.
 	tvfInputs map[string][]ColumnMeta
-	// scriptTVFOutputs holds the output schemas of the script table
-	// functions the statement calls; see Catalog.SetScriptTVFOutputs.
-	scriptTVFOutputs map[string][]ColumnMeta
+	// tvfOutputs holds the output schemas of the script table
+	// functions the statement calls; see Catalog.SetTVFOutputs.
+	tvfOutputs map[string][]ColumnMeta
 	// callArgs is the argument count of the CALL being analyzed, or -1;
 	// see Catalog.SetCallArguments.
 	callArgs int
@@ -1559,7 +1559,17 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
 	}
 
-	relSchema, err := c.tvfRelation(c.builtinTVFColumns(upper))
+	// An output computed for this statement's calls, such as ML.PREDICT on
+	// a known model, is exact, so no approximation is recorded for it.
+	c.mu.Lock()
+	cols, exact := c.tvfOutputs[upper]
+	c.mu.Unlock()
+
+	if !exact {
+		cols = c.builtinTVFColumns(upper)
+	}
+
+	relSchema, err := c.tvfRelation(cols)
 	if err != nil {
 		return nil, fmt.Errorf("TVF %q: %w", upper, err)
 	}
@@ -1575,7 +1585,9 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 	}
 
 	c.keepTVF(tvf)
-	c.approx.addTVF(builtinTVFProfile(upper))
+	if !exact {
+		c.approx.addTVF(builtinTVFProfile(upper))
+	}
 	c.approx.addStub(upper)
 
 	return tvf.TableValuedFunction, nil

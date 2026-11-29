@@ -20,6 +20,9 @@ const (
 	RoutineTableFunction
 	// RoutineProcedure comes from CREATE [TEMP] PROCEDURE.
 	RoutineProcedure
+	// RoutineModel comes from CREATE MODEL; its Columns are the label
+	// columns and ModelType the model_type option.
+	RoutineModel
 )
 
 // RoutineArg is one declared argument of a ScriptRoutine.
@@ -52,6 +55,8 @@ type ScriptRoutine struct {
 	// Body is the query of a table function whose Columns are nil, for
 	// Catalog.ScriptTableFunctionOutput.
 	Body string
+	// ModelType is the upper-case model_type of a RoutineModel.
+	ModelType string
 }
 
 // Fingerprint returns a string that changes whenever the routine's name,
@@ -59,7 +64,7 @@ type ScriptRoutine struct {
 func (r ScriptRoutine) Fingerprint() string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%d:%s(", r.Kind, strings.ToLower(strings.Join(r.Name, ".")))
+	fmt.Fprintf(&b, "%d:%s%s(", r.Kind, r.ModelType, strings.ToLower(strings.Join(r.Name, ".")))
 	for i, arg := range r.Args {
 		if i > 0 {
 			b.WriteByte(',')
@@ -116,6 +121,8 @@ func RoutineFromResolved(rs googlesql.ResolvedStatementNode) (ScriptRoutine, boo
 		}
 
 		return ScriptRoutine{Kind: RoutineProcedure, Name: name, Args: routineArgs(sig, names)}, true
+	case *googlesql.ResolvedCreateModelStmt:
+		return modelRoutine(stmt)
 	default:
 		return ScriptRoutine{}, false
 	}
@@ -419,7 +426,7 @@ func (c *catalogState) scriptTVF(path []string, r ScriptRoutine) (*googlesql.Tab
 		// The schema ScriptTableFunctionOutput computed for this
 		// statement's calls is exact, so no approximation is recorded.
 		c.mu.Lock()
-		cols = c.scriptTVFOutputs[strings.ToUpper(strings.Join(path, "."))]
+		cols = c.tvfOutputs[strings.ToUpper(strings.Join(path, "."))]
 		c.mu.Unlock()
 	}
 
