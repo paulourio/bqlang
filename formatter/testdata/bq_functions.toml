@@ -653,10 +653,7 @@ SELECT CORR(y, x) AS results
                 (3.0, 9.0),
                 (4.0, 7.0),
                 (5.0, 1.0),
-                (
-                  7.0,
-                  CAST('Infinity' AS FLOAT64)
-                )
+                (7.0, CAST('Infinity' AS FLOAT64))
               ]);
 
 SELECT CORR(x, y) AS results

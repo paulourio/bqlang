@@ -12,6 +12,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- `bqfmt` keeps a `CAST` or `SAFE_CAST` to a scalar type on one line inside a call, so `SUM(CAST(x AS FLOAT64))` no longer breaks around its argument. A cast to `ARRAY`, `STRUCT`, `RANGE` or `MAP`, or one with a `FORMAT` clause, still breaks the call. A select column that compares or combines such a call now puts each column on its own line, as the call alone already did.
 - Completion and signature help no longer scan and split the whole document on every request; they reuse the statement spans of the last analysis pass. On a 3,000-statement document, a signature help request allocates 128 bytes instead of 11.5 MB, and a completion request 1.0 MB instead of 12.6 MB.
 - `bqpls/statements` no longer compares every statement span with every analyzed statement to find its kind, work that grew with the square of the statement count: on a 3,000-statement document, about 9 million comparisons per request. Each span now looks only at the analyzed statements that can overlap it.
 - `bqlint` splits a file without Jinja or comments into statements with the tokens it already scanned, instead of scanning the file a second time, as the language server does since 1.3.0. A check of the typical benchmark model allocates 136 KB instead of 160 KB.

@@ -70,6 +70,8 @@ func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 		return p.isSimpleExpr2(val)
 	case *googlesql.ASTFunctionCall:
 		return p.isSimpleFunctionCall(b, 4)
+	case *googlesql.ASTCastExpression:
+		return p.isSimpleCast(b)
 	case *googlesql.ASTNamedArgument:
 		expr, _ := b.Expr()
 
@@ -81,6 +83,23 @@ func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 	default:
 		return false
 	}
+}
+
+// isSimpleCast reports whether a CAST or SAFE_CAST converts a simple operand
+// to a scalar type without a FORMAT clause, as in CAST(x AS FLOAT64).
+func (p *printer) isSimpleCast(n *googlesql.ASTCastExpression) bool {
+	expr, _ := n.Expr()
+	typ, _ := n.Type()
+	fc, _ := n.Format()
+
+	return !nodeDefined(fc) && isScalarType(typ) && p.isSimpleExpr2(expr)
+}
+
+// isScalarType reports whether a type names a scalar, with or without type
+// parameters: INT64, STRING(10) and NUMERIC(10, 2) are scalar; ARRAY, STRUCT,
+// RANGE, MAP and function types are not.
+func isScalarType(n googlesql.ASTTypeNode) bool {
+	return nodeDefined(n) && nodeKind(n) == googlesql.ASTNodeKindAstSimpleType
 }
 
 func isSimpleAtomKind(k googlesql.ASTNodeKind) bool {
@@ -124,8 +143,11 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 		return !strings.Contains(p.nodeInput(n), "\n")
 	case googlesql.ASTNodeKindAstBinaryExpression, googlesql.ASTNodeKindAstConcatExpr:
 		parent := nodeParent(n)
+		if nodeDefined(parent) && isBinaryOrConcatKind(nodeKind(parent)) {
+			return false
+		}
 
-		return !nodeDefined(parent) || !isBinaryOrConcatKind(nodeKind(parent))
+		return p.hasSimpleOperands(n)
 	case googlesql.ASTNodeKindAstUnaryExpression:
 		if e, ok := n.(*googlesql.ASTUnaryExpression); ok {
 			op, _ := e.Operand()
@@ -141,6 +163,27 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 	}
 
 	return false
+}
+
+// hasSimpleOperands reports whether every operand of an operator chain is
+// simple. Nested binary, concatenation and unary operators are looked
+// through, so x + y * z is judged by x, y and z alone.
+func (p *printer) hasSimpleOperands(n googlesql.ASTExpressionNode) bool {
+	switch b := n.(type) {
+	case *googlesql.ASTBinaryExpression:
+		lhs, _ := b.Lhs()
+		rhs, _ := b.Rhs()
+
+		return p.hasSimpleOperands(lhs) && p.hasSimpleOperands(rhs)
+	case *googlesql.ASTConcatExpr:
+		return allMatch(selectChildrenOfType[googlesql.ASTExpressionNode](n), p.hasSimpleOperands)
+	case *googlesql.ASTUnaryExpression:
+		op, _ := b.Operand()
+
+		return p.hasSimpleOperands(op)
+	default:
+		return p.isSimpleExpr2(n)
+	}
 }
 
 // simpleCallKey identifies one function call node of the formatted input by
