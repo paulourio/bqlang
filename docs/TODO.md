@@ -7,8 +7,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 ## Correctness
 
 - [ ] **`ML.PREDICT` output columns.** Analysis drops an error only when an approximated object can explain it (`catalog.Catalog.IsApproximationError`). Built-in stubs that pass their input through return the columns of their `TABLE` or query argument, and an `ANY TABLE` script function returns the schema its body selects from each call's input. What remains is `ML.PREDICT`'s own `predicted_*` columns: GoogleSQL stops at the first error, so a misspelled name placed after `predicted_label` stays hidden. Typing those columns needs the model: the catalog stubs models (`catalogState.findModel`) and does not fetch them, and `predicted_<label>`'s type depends on the model type (`docs/bigqueryml/bigqueryml-syntax-predict.md`). Done when `ML.PREDICT` types its `predicted_*` columns from fetched model metadata, so the analyzer needs no `predicted_` exemption.
-- [ ] **Analyzer gaps.** Three approximations remain from the analyzer-gap fixes:
-  - a stub call with named arguments, such as `AI.GENERATE(x, connection_id => ...)`, is accepted because the stub cannot declare argument names, and GoogleSQL stops at that error, so an error in the enclosing expression stays hidden;
+- [ ] **Analyzer gaps.** Two approximations remain from the analyzer-gap fixes:
   - persistent procedures that the script does not create are reported as not found, because the catalog fetches tables and models but not routines;
   - a function whose `CREATE` fails and has no `RETURNS` type is opaque to its callers.
 

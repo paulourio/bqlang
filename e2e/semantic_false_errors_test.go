@@ -216,6 +216,18 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:          "SELECT AI.GENERATE(contry, connection_id => 'us.conn').result AS r FROM users;\n",
 			wantSemantic: []string{"Unrecognized name: contry"},
 		},
+		// The rest of the statement is checked too: the call's names are
+		// blanked and the statement analyzed again.
+		{
+			name:         "control_error_after_named_argument_call",
+			sql:          "SELECT AI.GENERATE(country, connection_id => 'us.conn').result AS r, sigup_at FROM users;\n",
+			wantSemantic: []string{"Unrecognized name: sigup_at"},
+		},
+		{
+			name:         "control_type_error_around_named_argument_call",
+			sql:          "SELECT AI.GENERATE_BOOL(country, connection_id => 'us.conn') + 1 AS r FROM users;\n",
+			wantSemantic: []string{"operator +"},
+		},
 		{
 			name: "ml_entity_features_at_time",
 			sql:  "SELECT user_id FROM ML.ENTITY_FEATURES_AT_TIME(TABLE users, TABLE users, num_rows => 1, ignore_feature_nulls => TRUE);\n",

@@ -241,6 +241,27 @@ func (c *Catalog) IsApproximationError(mark AnalysisMark, err error, ctx func() 
 	return false
 }
 
+// NamedArgumentStubs returns the upper-case names of the stubs used since
+// mark when IsApproximationError accepts err only because a stub cannot
+// declare argument names: err is a signature mismatch on one of them, at a
+// call that names its arguments. GoogleSQL stops at that error, so the rest
+// of the statement is unchecked; sqlir.RetryWithoutStubNames analyzes it
+// again with those names blanked.
+func (c *Catalog) NamedArgumentStubs(mark AnalysisMark, err error, ctx func() ApproximationContext) ([]string, bool) {
+	if err == nil || c == nil || c.state == nil {
+		return nil, false
+	}
+
+	stubs := c.stubsSince(mark)
+
+	fn, ok := noMatchingSignatureFunction(err.Error())
+	if !ok || !slices.Contains(stubs, fn) || !ctx().ErrorAtNamedArgumentCall {
+		return nil, false
+	}
+
+	return stubs, true
+}
+
 func tvfsExplainName(tvfs []tvfProfile, name string, ctx func() ApproximationContext) bool {
 	forwards := false
 	for _, p := range tvfs {

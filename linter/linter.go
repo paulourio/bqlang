@@ -976,6 +976,13 @@ func analyzeSQLNodeLocked(
 		ss.cat.GoogleSQLCatalog(),
 		ss.tf,
 	)
+	// A stub's named arguments stop GoogleSQL before the rest of the
+	// statement; the retry checks that rest.
+	err = sqlir.RetryWithoutStubNames(ss.cat, mark, err, flatAST, ss.analyzerOpts, ss.tf, func(e error) catalog.ApproximationContext {
+		line, col, _ := parseGoogleSQLError(e)
+
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames, queryArgs)
+	})
 	ss.cat.SetTVFInputs(nil)
 	ss.cat.SetScriptTVFOutputs(nil)
 

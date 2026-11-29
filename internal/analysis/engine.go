@@ -1627,6 +1627,13 @@ func analyzeSQLStatementWASM(
 		cat.GoogleSQLCatalog(),
 		ss.tf,
 	)
+	// A stub's named arguments stop GoogleSQL before the rest of the
+	// statement; the retry checks that rest.
+	err = sqlir.RetryWithoutStubNames(cat, mark, err, flatAST, ss.analyzerOpts, ss.tf, func(e error) catalog.ApproximationContext {
+		line, col, _ := parseGoogleSQLError(e)
+
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
+	})
 	cat.SetTVFInputs(nil)
 	cat.SetScriptTVFOutputs(nil)
 

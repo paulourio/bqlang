@@ -148,3 +148,19 @@ func TestScriptTVFOutputsNeedEveryCallToAgree(t *testing.T) {
 	assert.Nil(t, outputs("SELECT 1 FROM f(TABLE a), f(TABLE missing)"), "a call whose input is unknown")
 	assert.Nil(t, outputs("SELECT 1 FROM f((SELECT 1 AS z))"), "a query input that did not analyze")
 }
+
+func TestBlankStubNamedArgumentsKeepsOffsets(t *testing.T) {
+	t.Parallel()
+
+	sql := "SELECT AI.GENERATE(x, connection_id =>\n'c'), F(a => 1) FROM t"
+	a := parseFlatASTs(t, sql)[0]
+
+	got, changed := sqlir.BlankStubNamedArguments(a, []string{"AI.GENERATE"})
+	require.True(t, changed)
+	want := "SELECT AI.GENERATE(x, " + strings.Repeat(" ", len("connection_id =>")) + "\n'c'), F(a => 1) FROM t"
+	assert.Equal(t, want, got, "only the stub's names, newline kept")
+	assert.Len(t, got, len(sql))
+
+	_, changed = sqlir.BlankStubNamedArguments(parseFlatASTs(t, "SELECT F(a => 1) FROM t")[0], []string{"AI.GENERATE"})
+	assert.False(t, changed, "no stub call")
+}

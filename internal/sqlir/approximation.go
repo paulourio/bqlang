@@ -48,6 +48,93 @@ func ApproximationContext(
 	return out
 }
 
+// RetryWithoutStubNames returns the error that analyzing the statement a
+// gives once the names of its named arguments to stubs are blanked, when
+// cat accepts err only because of those names (Catalog.NamedArgumentStubs):
+// stubs take any positional arguments, so a remaining error lies elsewhere
+// in the statement and is real unless the catalog can explain it. The
+// blanks keep every offset, so the error's position holds in a.SQL.
+// Otherwise, and when the retry finds nothing, it returns err.
+func RetryWithoutStubNames(
+	cat *catalog.Catalog,
+	mark catalog.AnalysisMark,
+	err error,
+	a *FlatAST,
+	opts *googlesql.AnalyzerOptions,
+	tf *googlesql.TypeFactory,
+	ctx func(error) catalog.ApproximationContext,
+) error {
+	stubs, ok := cat.NamedArgumentStubs(mark, err, func() catalog.ApproximationContext { return ctx(err) })
+	if !ok {
+		return err
+	}
+
+	blanked, changed := BlankStubNamedArguments(a, stubs)
+	if !changed {
+		return err
+	}
+
+	_, retryErr := googlesql.AnalyzeStatement(blanked, opts, cat.GoogleSQLCatalog(), tf)
+	if retryErr == nil || cat.IsApproximationError(mark, retryErr, func() catalog.ApproximationContext { return ctx(retryErr) }) {
+		return err
+	}
+
+	return retryErr
+}
+
+// BlankStubNamedArguments returns a.SQL with "name =>" replaced by spaces
+// in every named argument of a call to one of stubs, upper-case names, and
+// whether it blanked any.
+func BlankStubNamedArguments(a *FlatAST, stubs []string) (string, bool) {
+	if a == nil || !a.HasKind(googlesql.ASTNodeKindAstNamedArgument) {
+		return "", false
+	}
+
+	sql := []byte(a.SQL)
+	changed := false
+
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstNamedArgument {
+			continue
+		}
+
+		name := a.Nodes[id].FirstChild
+		if name == InvalidNode || a.Nodes[name].NextSibling == InvalidNode {
+			continue
+		}
+
+		if !slices.Contains(stubs, callName(a, enclosingCall(a, a.Nodes[id].Parent))) {
+			continue
+		}
+
+		for j := a.Nodes[id].Start; j < a.Nodes[a.Nodes[name].NextSibling].Start && int(j) < len(sql); j++ {
+			if sql[j] != '\n' {
+				sql[j] = ' '
+			}
+		}
+
+		changed = true
+	}
+
+	return string(sql), changed
+}
+
+// callName returns the upper-case name of the function or table-valued
+// function call id, or "".
+func callName(a *FlatAST, call uint32) string {
+	if call == InvalidNode {
+		return ""
+	}
+
+	name := a.Nodes[call].FirstChild
+	if name == InvalidNode || a.Kind(name) != googlesql.ASTNodeKindAstPathExpression {
+		return ""
+	}
+
+	return strings.ToUpper(strings.Join(a.PathParts(name), "."))
+}
+
 // enclosingCall returns the innermost function or table-valued function
 // call that contains id.
 func enclosingCall(a *FlatAST, id uint32) uint32 {
