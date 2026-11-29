@@ -71,6 +71,7 @@ type Options struct {
 	Version          string
 	ConfigPath       string
 	Format           Format
+	SARIFBaseURI     string // -sarif-base-uri after ParseSARIFBaseURI; empty: the working directory
 	FailOn           bqconfig.Severity
 	FailOnSet        bool
 	StdinFilename    string
@@ -267,6 +268,7 @@ func (f *formatAfterFixFlag) Set(val string) error {
 type flagValues struct {
 	configPath       string
 	formatRaw        string
+	sarifBaseURI     string
 	failOnRaw        string
 	stdinFilename    string
 	resolve          bool
@@ -359,6 +361,8 @@ func parseLintFlagSet(
 func registerLintFlags(fs *flag.FlagSet, profile Profile, v *flagValues) {
 	fs.StringVar(&v.configPath, "config", "", "path to a configuration file (replaces .bqlang/config.toml discovery)")
 	fs.StringVar(&v.formatRaw, "format", string(FormatText), "output format (text|concise|full|json|sarif|github|gitlab)")
+	fs.StringVar(&v.sarifBaseURI, "sarif-base-uri", "",
+		`SARIF %SRCROOT% base: an absolute path or URI, or "none" to leave it out (default: the working directory)`)
 	fs.StringVar(&v.failOnRaw, "fail-on", string(bqconfig.SeverityWarning), "minimum severity that exits with code 1 (error|warning|info|hint)")
 	fs.StringVar(&v.stdinFilename, "stdin-filename", "", "virtual filename for config discovery and reporting when reading stdin")
 	fs.BoolVar(&v.resolve, "resolve", profile == ProfileBQPLS, "enable catalog metadata resolution")
@@ -434,6 +438,13 @@ func buildParsedOptions(
 		return Options{}, 2
 	}
 
+	sarifBaseURI, err := ParseSARIFBaseURI(v.sarifBaseURI)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
+
+		return Options{}, 2
+	}
+
 	paths, err := normalizeCLIPaths(fs.Args(), v.stdinFilename)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
@@ -476,6 +487,7 @@ func buildParsedOptions(
 		Version:          version,
 		ConfigPath:       v.configPath,
 		Format:           format,
+		SARIFBaseURI:     sarifBaseURI,
 		FailOn:           failOn,
 		FailOnSet:        visited["fail-on"],
 		StdinFilename:    v.stdinFilename,
@@ -1062,11 +1074,12 @@ func (s *session) pathExitCode(agg aggregatedPathOutcomes) int {
 
 func (s *session) reportData(findings []Finding, sources map[string]string) ReportData {
 	return ReportData{
-		ToolName:    s.opts.Profile.SourceName(),
-		ToolVersion: s.opts.Version,
-		Findings:    findings,
-		Sources:     sources,
-		BaseDir:     s.baseDir,
+		ToolName:     s.opts.Profile.SourceName(),
+		ToolVersion:  s.opts.Version,
+		Findings:     findings,
+		Sources:      sources,
+		BaseDir:      s.baseDir,
+		SARIFBaseURI: s.opts.SARIFBaseURI,
 	}
 }
 

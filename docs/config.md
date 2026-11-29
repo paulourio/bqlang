@@ -154,6 +154,17 @@ Execution context and implementation knobs stay out of the configuration file:
 
 The `bqlint` cache keys `cache`, `cache_dir` and `cache_max_mb` are machine settings as well. They are accepted in the user file during the bqlint M0 transition and become CLI flags afterwards.
 
+The base of SARIF paths is a flag, not a key, because it depends on where a report is read, not on the repository. A SARIF report gives each file as a path relative to `%SRCROOT%`, and by default defines `%SRCROOT%` in `run.originalUriBaseIds` as the working directory, so a local viewer can open the files. That entry records an absolute local path, such as a home directory, in every report. The flag `-sarif-base-uri <value>` of `bqlint -format sarif` changes it:
+
+| Value | `originalUriBaseIds["%SRCROOT%"]` |
+| :--- | :--- |
+| (unset) | the working directory, as a `file://` URI |
+| `none` | left out; the consumer must supply `%SRCROOT%`, such as the checkout it uploads the report from |
+| an absolute path, such as `/src` | that directory, for a report read where the checkout sits elsewhere (a container) |
+| an absolute URI, such as `https://github.com/org/repo/blob/main/` | that URI, so file links open the repository on the web |
+
+The default stays the working directory, so a viewer on the same machine can open the files without being told where the checkout is. Relative paths, a query or a fragment are rejected; a trailing `/` is added when missing.
+
 ## 7. Legacy `.bqfmt.toml`
 
 Package `bqconfig` keeps reading `.bqfmt.toml` in its old layout (top-level options, `[options]`, `[print_options]`, or `default_style` with `[[styles]]`, plus `[lsp]` and `[lint]`) and converts it to the schema above. Every file under `formatter/testdata` must yield identical `PrintOptions` through the conversion. A legacy file produces one deprecation warning naming `bqfmt config migrate`, which writes `.bqlang/config.toml` beside it and keeps the old file as `.bqfmt.toml.bak`. Legacy `[lsp]` keys keep their old effect, except `schema_dirs`, which is ignored with a warning. A `config.toml` that contains `[lsp]` is an error pointing to section 6.

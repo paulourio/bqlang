@@ -120,3 +120,48 @@ func TestSARIFReportOmitsBaseWhenUnknown(t *testing.T) {
 	assert.NotContains(t, buf.String(), "originalUriBaseIds")
 	assert.Contains(t, buf.String(), `"uriBaseId": "%SRCROOT%"`)
 }
+
+func TestParseSARIFBaseURI(t *testing.T) {
+	t.Parallel()
+
+	abs := filepath.Join(t.TempDir(), "src dir")
+	valid := map[string]string{
+		"":                                "",
+		SARIFBaseURINone:                  SARIFBaseURINone,
+		abs:                               "file://" + encodePathSegments(filepath.ToSlash(abs), true) + "/",
+		"https://example.com/o/r/blob/v1": "https://example.com/o/r/blob/v1/",
+		"file:///work/":                   "file:///work/",
+	}
+	for raw, want := range valid {
+		got, err := ParseSARIFBaseURI(raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+
+	for _, raw := range []string{"relative/dir", "C:/src", "mailto:a@example.com", "https://example.com/?q=1", "https://example.com/#f", "%zz"} {
+		_, err := ParseSARIFBaseURI(raw)
+		assert.Error(t, err, raw)
+	}
+}
+
+func TestSARIFReportBaseURIOverride(t *testing.T) {
+	t.Parallel()
+
+	report := func(base string) string {
+		var buf bytes.Buffer
+		require.NoError(t, WriteReport(&buf, FormatSARIF, ReportData{
+			BaseDir:      t.TempDir(),
+			SARIFBaseURI: base,
+			Findings:     []Finding{{File: "q.sql", Line: 1, Column: 1, Code: "CV04", Message: "m"}},
+		}))
+
+		return buf.String()
+	}
+
+	none := report(SARIFBaseURINone)
+	assert.NotContains(t, none, "originalUriBaseIds")
+	assert.NotContains(t, none, "file://")
+	assert.Contains(t, none, `"uriBaseId": "%SRCROOT%"`, "results stay relative to %SRCROOT%")
+
+	assert.Contains(t, report("https://example.com/o/r/blob/main/"), `"uri": "https://example.com/o/r/blob/main/"`)
+}

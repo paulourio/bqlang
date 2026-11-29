@@ -246,6 +246,8 @@ func TestParseArgsValidationErrorsReturn2(t *testing.T) {
 		{"--fail-on", "fatal"},
 		{"--stdin-filename", "a.sql", "b.sql"},
 		{"--timeout", "0s"},
+		{"--sarif-base-uri", "relative/dir"},
+		{"--sarif-base-uri", "https://example.com/repo/?ref=main"},
 		{"--schema-dir", "   "},
 		{"--exclude", "["},
 		{"version", "extra"},
@@ -255,6 +257,36 @@ func TestParseArgsValidationErrorsReturn2(t *testing.T) {
 		assert.Equal(t, 2, code, "args=%v", args)
 		assert.NotEmpty(t, stderr.String(), "args=%v", args)
 	}
+}
+
+// TestRunSARIFBaseURIFlag checks that -sarif-base-uri none keeps the working
+// directory out of a SARIF report, against the default, which names it.
+func TestRunSARIFBaseURIFlag(t *testing.T) {
+	t.Parallel()
+
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+
+	run := func(extra ...string) string {
+		t.Helper()
+
+		args := append([]string{"--format", "sarif", "--no-cache", "--no-resolve", "--stdin-filename", "q.sql"}, extra...)
+		var stdout, stderr bytes.Buffer
+		Run(t.Context(), ProfileStandalone, "dev", append(args, "-"), strings.NewReader("select 1\n"), &stdout, &stderr)
+		require.NotEmpty(t, stdout.String(), stderr.String())
+
+		return stdout.String()
+	}
+
+	wdURI := filepath.ToSlash(wd)
+	assert.Contains(t, run(), wdURI, "by default the report names the working directory")
+
+	none := run("--sarif-base-uri", "none")
+	assert.NotContains(t, none, wdURI)
+	assert.NotContains(t, none, "originalUriBaseIds")
+
+	assert.Contains(t, run("--sarif-base-uri", "https://example.com/org/repo/blob/main"),
+		`"uri": "https://example.com/org/repo/blob/main/"`)
 }
 
 func TestRunBigQueryAPIPrewarmInsertSelectAndTruncate(t *testing.T) {

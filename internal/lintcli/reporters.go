@@ -140,6 +140,9 @@ type ReportData struct {
 	// against. SARIF reports it as originalUriBaseIds["%SRCROOT%"]; empty
 	// omits it.
 	BaseDir string
+	// SARIFBaseURI, from ParseSARIFBaseURI, replaces BaseDir as SARIF's
+	// %SRCROOT% when set; SARIFBaseURINone leaves %SRCROOT% undefined.
+	SARIFBaseURI string
 }
 
 // FileFixSummary captures per-file autofix counts for --show-fixes output.
@@ -461,7 +464,7 @@ func writeSARIFFindings(w io.Writer, data ReportData) error {
 					Rules:          rules,
 				},
 			},
-			OriginalURIBaseIDs: sarifBaseURIs(data.BaseDir),
+			OriginalURIBaseIDs: sarifBaseURIs(data.BaseDir, data.SARIFBaseURI),
 			Results:            results,
 		}},
 	}

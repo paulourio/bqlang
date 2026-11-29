@@ -1,6 +1,7 @@
 package lintcli
 
 import (
+	"errors"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -28,19 +29,61 @@ func sarifArtifactURI(displayPath string) sarifArtifactLocation {
 	return sarifArtifactLocation{URI: "file://" + encodePathSegments(slashed, true)}
 }
 
-// sarifBaseURIs returns run.originalUriBaseIds mapping %SRCROOT% to baseDir,
-// or nil when baseDir is unknown.
-func sarifBaseURIs(baseDir string) map[string]sarifArtifactLocation {
-	if baseDir == "" || !filepath.IsAbs(baseDir) {
+// SARIFBaseURINone is the -sarif-base-uri value that leaves
+// run.originalUriBaseIds out, so a report names no local directory and its
+// consumer resolves %SRCROOT% itself.
+const SARIFBaseURINone = "none"
+
+var errSARIFBaseURI = errors.New(
+	"-sarif-base-uri must be \"none\", an absolute path, or an absolute URI without query or fragment, such as https://github.com/org/repo/blob/main/")
+
+// ParseSARIFBaseURI validates a -sarif-base-uri value and returns it
+// normalized: "" (use the working directory) and SARIFBaseURINone as given,
+// an absolute path as a file URI, and an absolute URI as given. Paths and
+// URIs gain a trailing slash, which a base URI needs (SARIF 2.1.0 section
+// 3.14.14).
+func ParseSARIFBaseURI(raw string) (string, error) {
+	switch {
+	case raw == "" || raw == SARIFBaseURINone:
+		return raw, nil
+	case filepath.IsAbs(raw):
+		return withTrailingSlash(sarifArtifactURI(raw).URI), nil
+	}
+
+	u, err := url.Parse(raw)
+	// A one-letter scheme is a Windows drive written with forward slashes.
+	if err != nil || len(u.Scheme) < 2 || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", errSARIFBaseURI
+	}
+
+	return withTrailingSlash(raw), nil
+}
+
+// sarifBaseURIs returns run.originalUriBaseIds mapping %SRCROOT% to base, a
+// value ParseSARIFBaseURI returned, or to baseDir when base is empty. It
+// returns nil for SARIFBaseURINone and when neither is known.
+func sarifBaseURIs(baseDir, base string) map[string]sarifArtifactLocation {
+	switch {
+	case base == SARIFBaseURINone:
+		return nil
+	case base != "":
+		return map[string]sarifArtifactLocation{sarifSrcRoot: {URI: base}}
+	case baseDir == "" || !filepath.IsAbs(baseDir):
 		return nil
 	}
 
 	loc := sarifArtifactURI(baseDir)
-	if !strings.HasSuffix(loc.URI, "/") {
-		loc.URI += "/" // a base URI must end with a slash (section 3.14.14)
-	}
+	loc.URI = withTrailingSlash(loc.URI)
 
 	return map[string]sarifArtifactLocation{sarifSrcRoot: loc}
+}
+
+func withTrailingSlash(uri string) string {
+	if strings.HasSuffix(uri, "/") {
+		return uri
+	}
+
+	return uri + "/"
 }
 
 // encodePathSegments percent-encodes each '/'-separated segment of p. A ':'
