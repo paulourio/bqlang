@@ -276,7 +276,30 @@ Returns the tables each statement of an open document reads and writes, with the
 
 `partitioning.kind` is `"time"` for a column partitioned by `DAY`, `HOUR`, `MONTH` or `YEAR`, `"ingestion"` for `_PARTITIONTIME`, with no `field`, and `"range"` for integer-range partitioning.
 
-### 3.6 Configuration file watching
+### 3.6 `textDocument/inlineCompletion` (LSP 3.18 Request)
+
+Returns ghost text to insert at the cursor. A wrong suggestion costs the user more than none, so the server returns an empty `items` list unless the token stream, the catalog cache or the lint configuration determines the text, and it never waits on the network.
+
+- **Capability**: `capabilities.inlineCompletionProvider == true`.
+- **Where**: only at the end of a line, outside comments and strings, and only at the end of a statement: a statement that continues after the cursor gets nothing.
+- **Order**: the first item is the suggestion to show; the others are alternatives the user can cycle through. Items carry `insertText` only and insert at the request position.
+- **Case**: keywords and function names follow the document's bqfmt case options.
+
+| After | Suggestion |
+| :--- | :--- |
+| `FROM t ` where `t` is partitioned by day on a `DATE` column | `WHERE dt = CURRENT_DATE()`, then yesterday and the last 7 days as alternatives |
+| … on a `TIMESTAMP` or `DATETIME` column | `WHERE DATE(ts) = CURRENT_DATE()`, then the same alternatives |
+| … by ingestion time | `WHERE _PARTITIONDATE = CURRENT_DATE()`, then the same alternatives |
+| … by month or year on a `DATE` column | `WHERE dt >= DATE_TRUNC(CURRENT_DATE(), MONTH)` |
+| `FROM t` that starts a pipe query | the same filters as `\|> WHERE …` |
+| `CASE … ELSE <value> ` | `END` |
+| a blank line after the last statement of an open `BEGIN`, `IF`, `LOOP`, `WHILE`, `FOR` or `REPEAT` block | `END;`, `END IF;`, `END LOOP;`, `END WHILE;`, `END FOR;` or `END REPEAT;` |
+| a blank line in the body of an open `{% if %}`, `{% for %}` or `{% macro %}` | `{% endif %}`, `{% endfor %}` or `{% endmacro %}` |
+| a complete operand inside an open `(` or `[` that holds no subquery | `)` or `]` |
+
+Partition filters use the UTC day, because a UTC day is exactly one partition, while a local day reads two. Every form above was checked against BigQuery to read exactly the partitions holding matching rows. When `BQC011` is selected, the zone is written out, as in `DATE(ts, 'UTC') = CURRENT_DATE('UTC')`, so the suggestion adds no finding. An alias after the table qualifies the column. Hourly and integer-range partitions, tables missing from the catalog cache, and names a CTE shadows get no filter.
+
+### 3.7 Configuration file watching
 
 After `initialized`, when the client sets `workspace.didChangeWatchedFiles.dynamicRegistration`, `bqpls` sends `client/registerCapability` for `workspace/didChangeWatchedFiles` with these watchers:
 

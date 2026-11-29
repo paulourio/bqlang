@@ -1075,7 +1075,8 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 				Change:    TextDocumentSyncIncremental,
 				Save:      &SaveOptions{IncludeText: false},
 			},
-			HoverProvider: true,
+			HoverProvider:            true,
+			InlineCompletionProvider: true,
 			CompletionProvider: &CompletionOptions{
 				TriggerCharacters: []string{".", "|", "{", "%", "@", "`"},
 			},
@@ -1193,6 +1194,8 @@ func (s *Server) handleFeatureRequest(ctx context.Context, tr *Transport, msg RP
 		return s.handleHover(ctx, msg.Params)
 	case "textDocument/signatureHelp":
 		return s.handleSignatureHelp(ctx, msg.Params)
+	case "textDocument/inlineCompletion":
+		return s.handleInlineCompletion(ctx, msg.Params)
 	case "textDocument/completion":
 		return s.handleCompletion(ctx, msg.Params)
 	case "textDocument/definition":
@@ -1763,6 +1766,25 @@ func (s *Server) handleCompletion(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	return list, nil
+}
+
+func (s *Server) handleInlineCompletion(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+	params, rpcErr := decodeParams[InlineCompletionParams](raw)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	got, err := s.engine.InlineComplete(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position))
+	if err != nil {
+		return nil, mapAnalysisError(err)
+	}
+
+	out := InlineCompletionList{Items: make([]InlineCompletionItem, 0, len(got))}
+	for _, g := range got {
+		out.Items = append(out.Items, InlineCompletionItem{InsertText: g.Text})
+	}
+
+	return out, nil
 }
 
 func (s *Server) handleDefinition(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {

@@ -1,0 +1,209 @@
+package analysis_test
+
+import (
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/analysis"
+)
+
+var inlineDocSeq atomic.Int64
+
+// inlineAt returns the suggestions for the cursor at the "|" in doc.
+func inlineAt(t *testing.T, eng *analysis.Engine, cfg *analysis.DocumentConfig, doc string) []string {
+	t.Helper()
+
+	idx := strings.Index(doc, "|")
+	require.GreaterOrEqual(t, idx, 0, "doc needs a | cursor")
+
+	text := doc[:idx] + doc[idx+1:]
+	uri := fmt.Sprintf("file:///inline_%d.sql", inlineDocSeq.Add(1))
+	if strings.Contains(doc, "{%") {
+		uri += ".j2"
+	}
+
+	eng.OpenDocument(uri, text, 1, cfg)
+	t.Cleanup(func() { eng.CloseDocument(uri) })
+
+	got, err := eng.InlineComplete(t.Context(), uri, utf16PosAfter(t, text, doc[:idx]))
+	require.NoError(t, err)
+
+	out := make([]string, len(got))
+	for i, s := range got {
+		out[i] = s.Text
+	}
+
+	return out
+}
+
+func partitionedTable(name, partType, field, fieldType string) *catalog.TableMeta {
+	meta := &catalog.TableMeta{
+		Ref:    catalog.TableRef{Project: "my-proj", Dataset: "analytics", Table: name},
+		Type:   catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{{Name: "id", Type: "INT64"}},
+	}
+	if field != "" {
+		meta.Schema = append(meta.Schema, catalog.ColumnMeta{Name: field, Type: fieldType})
+	}
+
+	if partType != "" {
+		meta.TimePartitioning = &catalog.TimePartitioning{Type: partType, Field: field}
+	}
+
+	return meta
+}
+
+func newInlineEngine(t *testing.T) (*analysis.Engine, *catalog.Store) {
+	t.Helper()
+
+	store, eng := newTestStoreAndEngine(t)
+	for _, m := range []*catalog.TableMeta{
+		partitionedTable("events", "DAY", "event_dt", "DATE"),
+		partitionedTable("logs", "DAY", "ts", "TIMESTAMP"),
+		partitionedTable("visits", "DAY", "dtm", "DATETIME"),
+		partitionedTable("ingested", "DAY", "", ""),
+		partitionedTable("monthly", "MONTH", "dt", "DATE"),
+		partitionedTable("hourly", "HOUR", "ts", "TIMESTAMP"),
+		partitionedTable("plain", "", "", ""),
+	} {
+		store.PutTable(m)
+	}
+
+	return eng, store
+}
+
+func TestInlinePartitionFilters(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+	cfg := &analysis.DocumentConfig{Store: store}
+
+	cases := map[string][]string{
+		"SELECT id\n  FROM events |": {
+			"WHERE event_dt = CURRENT_DATE()",
+			"WHERE event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		"SELECT e.id\n  FROM analytics.events AS e\n|": {
+			"WHERE e.event_dt = CURRENT_DATE()",
+			"WHERE e.event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE e.event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		"SELECT l.id FROM logs l |": {
+			"WHERE DATE(l.ts) = CURRENT_DATE()",
+			"WHERE DATE(l.ts) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+			"WHERE DATE(l.ts) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+		},
+		"SELECT id FROM visits |":   {"WHERE DATE(dtm) = CURRENT_DATE()", "WHERE DATE(dtm) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)", "WHERE DATE(dtm) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"},
+		"SELECT id FROM ingested |": {"WHERE _PARTITIONDATE = CURRENT_DATE()", "WHERE _PARTITIONDATE = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)", "WHERE _PARTITIONDATE >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"},
+		"SELECT id FROM monthly |":  {"WHERE dt >= DATE_TRUNC(CURRENT_DATE(), MONTH)"},
+		"FROM events\n|":            {"|> WHERE event_dt = CURRENT_DATE()", "|> WHERE event_dt = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)", "|> WHERE event_dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)"},
+	}
+
+	for doc, want := range cases {
+		assert.Equal(t, want, inlineAt(t, eng, cfg, doc), doc)
+	}
+}
+
+// TestInlinePartitionFiltersNegative lists the shapes that get no filter:
+// each differs from a case above in the one property that rules it out.
+func TestInlinePartitionFiltersNegative(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+	cfg := &analysis.DocumentConfig{Store: store}
+
+	for _, doc := range []string{
+		"SELECT id FROM hourly |",                                  // hourly partitions: no checked form
+		"SELECT id FROM plain |",                                   // not partitioned
+		"SELECT id FROM uncached_table |",                          // not in the catalog cache
+		"SELECT id FROM events|",                                   // still typing the name
+		"SELECT id FROM events | -- note",                          // text after the cursor
+		"SELECT id FROM events |\n WHERE id = 1",                   // the statement continues
+		"SELECT * FROM (SELECT id FROM events |",                   // inside a subquery
+		"WITH events AS (SELECT 1 AS id)\nSELECT id FROM events |", // a CTE shadows the table
+		"SELECT id FROM events WHERE |",                            // not right after FROM
+	} {
+		assert.Empty(t, inlineAt(t, eng, cfg, doc), doc)
+	}
+}
+
+// TestInlinePartitionFiltersFollowConfiguration names UTC when BQC011 is
+// selected and follows the configured keyword and function case.
+func TestInlinePartitionFiltersFollowConfiguration(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+
+	bqc011 := &analysis.DocumentConfig{
+		Store:             store,
+		ClientLint:        &bqconfig.LintOptions{ExtendSelect: []string{"BQC011"}},
+		ClientLintDefined: bqconfig.LintDefinedFields{Section: true, ExtendSelect: true},
+	}
+	got := inlineAt(t, eng, bqc011, "SELECT id FROM logs |")
+	require.NotEmpty(t, got)
+	assert.Equal(t, "WHERE DATE(ts, 'UTC') = CURRENT_DATE('UTC')", got[0])
+	assert.Equal(t, "WHERE event_dt = CURRENT_DATE('UTC')", inlineAt(t, eng, bqc011, "SELECT id FROM events |")[0])
+
+	lower := formatter.DefaultPrintOptions()
+	lower.KeywordStyle = formatter.LowerCase
+	lower.BuiltinFunctionNameStyle = formatter.LowerCase
+	got = inlineAt(t, eng, &analysis.DocumentConfig{Store: store, PrintOptions: lower}, "select id from events |")
+	require.NotEmpty(t, got)
+	assert.Equal(t, "where event_dt = current_date()", got[0])
+}
+
+func TestInlineClosers(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+	cfg := &analysis.DocumentConfig{Store: store}
+
+	cases := map[string]string{
+		"SELECT CASE WHEN id > 1 THEN 'x' ELSE 'y' |": "END",
+		"SELECT COUNT(1|":                              ")",
+		"SELECT id FROM plain WHERE id IN (1, 2|":      ")",
+		"SELECT [1, 2|":                                "]",
+		"BEGIN\n  SELECT 1;\n  |":                      "END;",
+		"IF TRUE THEN\n  SELECT 1;\n|":                 "END IF;",
+		"BEGIN\n  IF TRUE THEN\n    SELECT 1;\n    |":  "END IF;",
+		"WHILE TRUE DO\n  SELECT 1;\n|":                "END WHILE;",
+		"{% if flag %}\nSELECT 1\n|":                   "{% endif %}",
+		"{% for r in rows %}\n  SELECT {{ r }}\n|":     "{% endfor %}",
+		"{% for r in rows %}\n{% if r %}\nSELECT 1\n|": "{% endif %}",
+	}
+
+	for doc, want := range cases {
+		assert.Equal(t, []string{want}, inlineAt(t, eng, cfg, doc), doc)
+	}
+
+	for _, doc := range []string{
+		"SELECT CASE WHEN id > 1 THEN 'x' |",      // more WHEN branches may follow
+		"SELECT CASE WHEN id > 1 THEN 'x' ELSE |", // ELSE needs a value
+		"SELECT COUNT(|",                          // no argument yet
+		"SELECT COUNT(1 +|",                       // the operand is incomplete
+		"SELECT * FROM (SELECT id FROM plain|",    // a subquery may go on
+		"BEGIN\n  |",                              // empty block
+		"BEGIN\n  SELECT 1;\n  SELECT 2|",         // the statement is unfinished
+		"IF(TRUE, 1, 2|",                          // IF() is a function, so ) is right, END IF is not
+		"{% if flag %}\n|",                        // empty Jinja body
+		"BEGIN TRANSACTION;\n|",                   // not a block
+	} {
+		got := inlineAt(t, eng, cfg, doc)
+		if doc == "IF(TRUE, 1, 2|" {
+			assert.Equal(t, []string{")"}, got, doc)
+
+			continue
+		}
+
+		assert.Empty(t, got, doc)
+	}
+}

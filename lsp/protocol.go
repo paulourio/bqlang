@@ -687,6 +687,7 @@ type TablePartitioningInfo struct {
 type ServerCapabilities struct {
 	TextDocumentSync           *TextDocumentSyncOptions  `json:"textDocumentSync,omitempty"`
 	CompletionProvider         *CompletionOptions        `json:"completionProvider,omitempty"`
+	InlineCompletionProvider   bool                      `json:"inlineCompletionProvider,omitempty"`
 	HoverProvider              bool                      `json:"hoverProvider,omitempty"`
 	SignatureHelpProvider      *SignatureHelpOptions     `json:"signatureHelpProvider,omitempty"`
 	DefinitionProvider         bool                      `json:"definitionProvider,omitempty"`
@@ -1033,4 +1034,29 @@ type PublishDiagnosticsParams struct {
 // CancelParams carries parameters for $/cancelRequest.
 type CancelParams struct {
 	ID json.RawMessage `json:"id"`
+}
+
+// InlineCompletionParams carries parameters for the LSP 3.18 request
+// textDocument/inlineCompletion.
+type InlineCompletionParams struct {
+	TextDocument TextDocumentIdentifier  `json:"textDocument"`
+	Position     Position                `json:"position"`
+	Context      InlineCompletionContext `json:"context"`
+}
+
+// InlineCompletionContext says why the client asked: 1 when the user
+// invoked it, 2 when the client asked automatically while the user typed.
+type InlineCompletionContext struct {
+	TriggerKind int `json:"triggerKind"`
+}
+
+// InlineCompletionList is the result of textDocument/inlineCompletion. The
+// first item is the suggestion an editor shows; the rest are alternatives.
+type InlineCompletionList struct {
+	Items []InlineCompletionItem `json:"items"`
+}
+
+// InlineCompletionItem is ghost text inserted at the request position.
+type InlineCompletionItem struct {
+	InsertText string `json:"insertText"`
 }

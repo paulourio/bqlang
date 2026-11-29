@@ -1,0 +1,600 @@
+package analysis
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/linter"
+)
+
+// InlineSuggestion is ghost text to insert at the cursor. The first
+// suggestion of a list is the one an editor shows; the rest are alternatives
+// the user can cycle through.
+type InlineSuggestion struct {
+	Text string
+}
+
+// InlineComplete returns ghost text for the cursor at pos in the open
+// document uri. A wrong suggestion costs the user more than none, so it
+// returns nothing unless the token stream, the catalog cache or the lint
+// configuration determines the text, and it never waits on the network.
+// Suggestions appear only at the end of a line.
+//
+// It suggests, in order of preference: a partition filter after
+// FROM <table> on a partitioned table, the closer of an open Jinja block,
+// script block or CASE, and the closing bracket after a complete operand.
+func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Position) ([]InlineSuggestion, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	_, snap, err := e.ensureSnapshot(uri)
+	if err != nil {
+		return nil, err
+	}
+
+	off := snap.LineIndex.ByteOffset(pos)
+	if off < 0 || off > len(snap.Text) || !restOfLineBlank(snap.Text, off) || isRawOrCommentCursor(snap.Tokens, off) {
+		return nil, nil
+	}
+
+	if inJinja, _ := cursorJinjaMode(snap.Tokens, off); inJinja {
+		return nil, nil
+	}
+
+	if s := jinjaCloser(snap, off); s != nil {
+		return s, nil
+	}
+
+	st := inlineStatementAt(snap, off)
+	if len(st.before) == 0 || st.continues {
+		return nil, nil
+	}
+
+	if s := partitionFilterSuggestions(snap, st, off); s != nil {
+		return s, nil
+	}
+
+	return closerSuggestions(snap, st, off), nil
+}
+
+// inlineStatement is the statement around the cursor, as non-trivia SQL
+// tokens before the cursor.
+type inlineStatement struct {
+	before []syntax.Token
+	// continues reports SQL tokens after the cursor in the same statement,
+	// other than its semicolon: the cursor is in the middle of a statement.
+	continues bool
+}
+
+func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
+	start, end := 0, len(snap.Text)
+	for _, b := range statementBounds(snap) {
+		if b[0] <= off {
+			start, end = b[0], b[1]
+		}
+	}
+
+	if end < off && strings.TrimSpace(snap.Text[end:off]) != "" {
+		// A semicolon or other text ends the statement before the cursor:
+		// a new one has not started yet. Whitespace alone keeps the cursor
+		// in the statement it follows.
+		return inlineStatement{}
+	}
+
+	var st inlineStatement
+	for _, t := range snap.Tokens {
+		if t.IsTrivia() || t.IsJinja() || t.End <= start {
+			continue
+		}
+
+		switch {
+		case t.End <= off:
+			st.before = append(st.before, t)
+		case t.Start >= off && t.Start < end && t.Text(snap.Text) != ";":
+			st.continues = true
+		}
+	}
+
+	return st
+}
+
+func restOfLineBlank(src string, off int) bool {
+	for i := off; i < len(src) && src[i] != '\n'; i++ {
+		if src[i] != ' ' && src[i] != '\t' && src[i] != '\r' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// lineBlankBefore reports whether the cursor's line holds only whitespace
+// before the cursor.
+func lineBlankBefore(src string, off int) bool {
+	for i := off - 1; i >= 0 && src[i] != '\n'; i-- {
+		if src[i] != ' ' && src[i] != '\t' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func spaceBefore(src string, off int) bool {
+	return off > 0 && (src[off-1] == ' ' || src[off-1] == '\t' || src[off-1] == '\n')
+}
+
+// --- Closers ---
+
+// blockKeywords maps an opener to the text that closes it.
+var blockClosers = map[string]string{
+	"BEGIN":  "END;",
+	"IF":     "END IF;",
+	"LOOP":   "END LOOP;",
+	"WHILE":  "END WHILE;",
+	"FOR":    "END FOR;",
+	"REPEAT": "END REPEAT;",
+}
+
+// scriptOpenerAfter lists the tokens after which IF, FOR, WHILE, LOOP and
+// REPEAT start a script statement rather than an expression or a clause.
+var scriptOpenerAfter = map[string]bool{";": true, "BEGIN": true, "THEN": true, "ELSE": true, "DO": true, "LOOP": true, "REPEAT": true}
+
+type openBlock struct {
+	kind string
+	// body counts the semicolons after the opener: completed statements.
+	body int
+	// hasElse marks a CASE whose ELSE branch has started.
+	hasElse bool
+	// subquery marks a bracket that holds SELECT, FROM or WITH.
+	subquery bool
+}
+
+// openBlocks returns the blocks and brackets still open at the end of toks,
+// innermost last.
+func openBlocks(src string, toks []syntax.Token) []openBlock {
+	b := &blockScan{src: src, toks: toks}
+	for i := range toks {
+		if !b.stepPunct(i) {
+			b.stepKeyword(i)
+		}
+	}
+
+	return b.stack
+}
+
+type blockScan struct {
+	src   string
+	toks  []syntax.Token
+	stack []openBlock
+}
+
+func (b *blockScan) word(i int) string {
+	if i < 0 || i >= len(b.toks) {
+		return ""
+	}
+
+	return strings.ToUpper(b.toks[i].Text(b.src))
+}
+
+func (b *blockScan) top(kind string) *openBlock {
+	if n := len(b.stack); n > 0 && b.stack[n-1].kind == kind {
+		return &b.stack[n-1]
+	}
+
+	return nil
+}
+
+// pop closes the innermost open block of one of kinds.
+func (b *blockScan) pop(kinds ...string) {
+	for i, blk := range slices.Backward(b.stack) {
+		if slices.Contains(kinds, blk.kind) {
+			b.stack = b.stack[:i]
+
+			return
+		}
+	}
+}
+
+// stepPunct handles brackets and semicolons, reporting whether toks[i] was
+// one.
+func (b *blockScan) stepPunct(i int) bool {
+	switch b.word(i) {
+	case "(", "[":
+		b.stack = append(b.stack, openBlock{kind: b.word(i)})
+	case ")":
+		b.pop("(")
+	case "]":
+		b.pop("[")
+	case ";":
+		for j := range b.stack {
+			b.stack[j].body++
+		}
+	default:
+		return false
+	}
+
+	return true
+}
+
+func (b *blockScan) stepKeyword(i int) {
+	word, prev := b.word(i), b.word(i-1)
+	startsStatement := i == 0 || scriptOpenerAfter[prev]
+
+	switch {
+	case word == "CASE":
+		b.stack = append(b.stack, openBlock{kind: "CASE"})
+	case word == "ELSE":
+		if c := b.top("CASE"); c != nil {
+			c.hasElse = true
+		}
+	case word == "SELECT" || word == "FROM" || word == "WITH":
+		if p := b.top("("); p != nil {
+			p.subquery = true
+		}
+	case word == "BEGIN" && b.word(i+1) != "TRANSACTION":
+		b.stack = append(b.stack, openBlock{kind: "BEGIN"})
+	case word == "END":
+		switch next := b.word(i + 1); next {
+		case "IF", "LOOP", "WHILE", "FOR", "REPEAT":
+			b.pop(next)
+		default:
+			b.pop("CASE", "BEGIN")
+		}
+	case prev == "END":
+		// The second word of END IF and its siblings.
+	case word == "IF" && b.word(i+1) != "(" && startsStatement,
+		(word == "LOOP" || word == "REPEAT" || word == "WHILE" || word == "FOR") && startsStatement:
+		b.stack = append(b.stack, openBlock{kind: word})
+	default:
+	}
+}
+
+// operandEnd reports whether tok can end an expression: a name, a literal,
+// or a closing bracket. Keywords that expect more do not.
+func operandEnd(src string, toks []syntax.Token, i int) bool {
+	t := toks[i]
+
+	switch t.Kind {
+	case syntax.TokenNumber, syntax.TokenString, syntax.TokenBytes, syntax.TokenBacktickIdent,
+		syntax.TokenParam, syntax.TokenSysVar:
+		return true
+	case syntax.TokenIdent:
+		return !continuationKeywords[strings.ToUpper(t.Text(src))]
+	case syntax.TokenPunct:
+		text := t.Text(src)
+
+		return text == ")" || text == "]"
+	case syntax.TokenOperator:
+		return t.Text(src) == "*" && i > 0 && toks[i-1].Text(src) == "("
+	default:
+		return false
+	}
+}
+
+// continuationKeywords cannot end an expression or a clause.
+var continuationKeywords = map[string]bool{
+	"SELECT": true, "FROM": true, "WHERE": true, "AND": true, "OR": true, "NOT": true, "ON": true, "AS": true,
+	"IN": true, "IS": true, "BY": true, "WHEN": true, "THEN": true, "ELSE": true, "CASE": true, "JOIN": true,
+	"INNER": true, "LEFT": true, "RIGHT": true, "FULL": true, "CROSS": true, "OUTER": true, "USING": true,
+	"GROUP": true, "ORDER": true, "HAVING": true, "QUALIFY": true, "LIMIT": true, "OFFSET": true,
+	"UNION": true, "INTERSECT": true, "EXCEPT": true, "ALL": true, "DISTINCT": true, "LIKE": true,
+	"BETWEEN": true, "OVER": true, "PARTITION": true, "WINDOW": true, "WITH": true, "INTERVAL": true,
+	"CAST": true, "SET": true, "INTO": true, "VALUES": true, "UPDATE": true, "DELETE": true, "INSERT": true,
+	"MERGE": true, "TABLE": true, "DECLARE": true, "DEFAULT": true, "BEGIN": true, "END": true, "IF": true,
+	"RETURN": true, "RETURNS": true, "EXISTS": true, "UNNEST": true, "ESCAPE": true, "AT": true,
+}
+
+func closerSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
+	stack := openBlocks(snap.Text, st.before)
+	if len(stack) == 0 {
+		return nil
+	}
+
+	top := stack[len(stack)-1]
+	last := len(st.before) - 1
+	lastText := st.before[last].Text(snap.Text)
+	opts := snap.PrintOptions
+
+	switch top.kind {
+	case "(", "[":
+		if top.subquery || !operandEnd(snap.Text, st.before, last) {
+			return nil
+		}
+
+		closing := ")"
+		if top.kind == "[" {
+			closing = "]"
+		}
+
+		return []InlineSuggestion{{Text: closing}}
+	case "CASE":
+		// After ELSE <value> the only continuation is END; after THEN, more
+		// WHEN branches may follow.
+		if !top.hasElse || !spaceBefore(snap.Text, off) || !operandEnd(snap.Text, st.before, last) ||
+			strings.EqualFold(lastText, "ELSE") {
+			return nil
+		}
+
+		return []InlineSuggestion{{Text: formatter.FormatKeyword("END", opts)}}
+	default:
+		closer, ok := blockClosers[top.kind]
+		if !ok || top.body == 0 || lastText != ";" || !lineBlankBefore(snap.Text, off) {
+			return nil
+		}
+
+		return []InlineSuggestion{{Text: formatKeywords(closer, opts)}}
+	}
+}
+
+// formatKeywords applies the keyword case to a closer such as "END IF;".
+func formatKeywords(text string, opts *formatter.PrintOptions) string {
+	body, semi := strings.CutSuffix(text, ";")
+	out := formatter.FormatKeyword(body, opts)
+
+	if semi {
+		out += ";"
+	}
+
+	return out
+}
+
+// jinjaCloser suggests the end tag of the innermost open Jinja block on a
+// blank line inside its body.
+func jinjaCloser(snap *DocumentSnapshot, off int) []InlineSuggestion {
+	if !lineBlankBefore(snap.Text, off) {
+		return nil
+	}
+
+	type open struct {
+		tag  string
+		line int
+	}
+
+	var stack []open
+
+	for i, t := range snap.Tokens {
+		if t.Start >= off {
+			break
+		}
+
+		if t.Kind != syntax.TokenJinjaTagKeyword || i == 0 {
+			continue
+		}
+
+		switch tag := strings.ToLower(t.Text(snap.Text)); tag {
+		case "if", "for", "macro":
+			stack = append(stack, open{tag: tag, line: strings.Count(snap.Text[:t.Start], "\n")})
+		case "endif", "endfor", "endmacro":
+			for j, o := range slices.Backward(stack) {
+				if "end"+o.tag == tag {
+					stack = stack[:j]
+
+					break
+				}
+			}
+		default:
+		}
+	}
+
+	if len(stack) == 0 {
+		return nil
+	}
+
+	top := stack[len(stack)-1]
+	if curLine := strings.Count(snap.Text[:off], "\n"); curLine <= top.line+1 {
+		// The body has no line yet.
+		return nil
+	}
+
+	return []InlineSuggestion{{Text: "{% end" + top.tag + " %}"}}
+}
+
+// --- Partition filters ---
+
+// partitionFilterSuggestions suggests a filter on the current UTC day after
+// FROM <table> [[AS] alias] when the table is partitioned. Only the forms
+// checked against BigQuery to read exactly the partitions they name are
+// suggested, so a partition filter never costs more than it says.
+func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
+	if !spaceBefore(snap.Text, off) {
+		return nil
+	}
+
+	from, parts, alias, ok := trailingFromTable(snap.Text, st.before)
+	if !ok || snap.Store == nil {
+		return nil
+	}
+
+	defProj, defDS := snapshotDefaults(snap)
+
+	meta, cached := snap.Store.GetTable(tableRefFromPath(parts, defProj, defDS))
+	if !cached || meta == nil || meta.TimePartitioning == nil || statementDefinesCTE(snap.Text, st.before, parts) {
+		return nil
+	}
+
+	preds := partitionPredicates(meta, alias, partitionZoneUTC(snap), snap.PrintOptions)
+	if len(preds) == 0 {
+		return nil
+	}
+
+	lead := formatter.FormatKeyword("WHERE", snap.PrintOptions) + " "
+	if from == 0 {
+		// A query that starts with FROM is pipe syntax.
+		lead = "|> " + lead
+	}
+
+	out := make([]InlineSuggestion, len(preds))
+	for i, p := range preds {
+		out[i] = InlineSuggestion{Text: lead + p}
+	}
+
+	return out
+}
+
+// trailingFromTable matches toks ending in FROM <path> [[AS] alias] at the
+// top level of the statement, returning the index of FROM.
+func trailingFromTable(src string, toks []syntax.Token) (from int, parts []string, alias string, ok bool) {
+	word := func(j int) string { return strings.ToUpper(toks[j].Text(src)) }
+	name := func(j int) string { return strings.Trim(toks[j].Text(src), "`") }
+	isName := func(j int) bool {
+		if j < 0 {
+			return false
+		}
+
+		k := toks[j].Kind
+
+		return k == syntax.TokenBacktickIdent || (k == syntax.TokenIdent && !continuationKeywords[word(j)])
+	}
+
+	end := len(toks) - 1
+
+	// An alias: "AS alias", or a name right after the path's last name.
+	switch {
+	case isName(end) && end >= 1 && word(end-1) == "AS":
+		alias, end = name(end), end-2
+	case isName(end) && isName(end-1):
+		alias, end = name(end), end-1
+	}
+
+	if !isName(end) {
+		return 0, nil, "", false
+	}
+
+	start := end
+	for start >= 2 && toks[start-1].Text(src) == "." && isName(start-2) {
+		start -= 2
+	}
+
+	if start < 1 || word(start-1) != "FROM" || openBracketsAt(src, toks[:start-1]) != 0 {
+		return 0, nil, "", false
+	}
+
+	for j := start; j <= end; j += 2 {
+		parts = append(parts, name(j))
+	}
+
+	return start - 1, parts, alias, true
+}
+
+func openBracketsAt(src string, toks []syntax.Token) int {
+	depth := 0
+
+	for _, t := range toks {
+		switch t.Text(src) {
+		case "(", "[":
+			depth++
+		case ")", "]":
+			depth--
+		}
+	}
+
+	return depth
+}
+
+// statementDefinesCTE reports a WITH entry named like a one-part path, which
+// would shadow a catalog table of the same name.
+func statementDefinesCTE(src string, toks []syntax.Token, parts []string) bool {
+	if len(parts) != 1 {
+		return false
+	}
+
+	for i := 0; i+2 < len(toks); i++ {
+		if strings.EqualFold(strings.Trim(toks[i].Text(src), "`"), parts[0]) &&
+			strings.EqualFold(toks[i+1].Text(src), "AS") && toks[i+2].Text(src) == "(" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// partitionZoneUTC returns the zone argument when BQC011, which reports an
+// implicit time zone, is selected for the document: the suggestion then
+// names UTC so it adds no finding.
+func partitionZoneUTC(snap *DocumentSnapshot) string {
+	meta, ok := linter.LookupRule("BQC011")
+	if !ok {
+		return ""
+	}
+
+	prec := bqconfig.PrecedenceInput{FilePath: snap.FilePath}
+	if snap.LoadedConfig != nil {
+		prec = snap.LoadedConfig.PrecedenceInput(snap.FilePath)
+	}
+
+	prec.ClientLint, prec.ClientLintDefined = snap.ClientLint, snap.ClientLintDefined
+	if bqconfig.ResolveRule(meta.RuleSpec(), prec).Enabled {
+		return "'UTC'"
+	}
+
+	return ""
+}
+
+// partitionPredicates returns today's, yesterday's and the last 7 days'
+// filters, or one range for monthly and yearly partitions. Hourly and
+// integer-range partitions get none.
+func partitionPredicates(meta *catalog.TableMeta, alias, zone string, opts *formatter.PrintOptions) []string {
+	tp := meta.TimePartitioning
+	fn := func(name string) string { return formatter.FormatFunction(name, opts) }
+	kw := func(word string) string { return formatter.FormatKeyword(word, opts) }
+
+	today := fn("CURRENT_DATE") + "(" + zone + ")"
+	sub := func(days string) string {
+		return fn("DATE_SUB") + "(" + today + ", " + kw("INTERVAL") + " " + days + " " + kw("DAY") + ")"
+	}
+
+	daily := func(lhs string) []string {
+		return []string{lhs + " = " + today, lhs + " = " + sub("1"), lhs + " >= " + sub("7")}
+	}
+
+	if tp.Field == "" {
+		if strings.EqualFold(tp.Type, "DAY") {
+			return daily("_PARTITIONDATE")
+		}
+
+		return nil
+	}
+
+	col := tp.Field
+	if alias != "" {
+		col = alias + "." + col
+	}
+
+	switch partitionColumnType(meta, tp.Field) {
+	case "DATE":
+		switch strings.ToUpper(tp.Type) {
+		case "DAY":
+			return daily(col)
+		case "MONTH", "YEAR":
+			return []string{col + " >= " + fn("DATE_TRUNC") + "(" + today + ", " + kw(strings.ToUpper(tp.Type)) + ")"}
+		}
+	case "TIMESTAMP", "DATETIME":
+		if strings.EqualFold(tp.Type, "DAY") {
+			arg := col
+			if zone != "" {
+				arg += ", " + zone
+			}
+
+			return daily(fn("DATE") + "(" + arg + ")")
+		}
+	}
+
+	return nil
+}
+
+func partitionColumnType(meta *catalog.TableMeta, field string) string {
+	for _, c := range meta.Schema {
+		if strings.EqualFold(c.Name, field) {
+			return strings.ToUpper(c.Type)
+		}
+	}
+
+	return ""
+}
