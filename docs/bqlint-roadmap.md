@@ -491,6 +491,17 @@ The A/B runs exposed two regressions, both now fixed. First, every file resolved
 
 The other slowdowns of 8% to 28% are the work of the rules added since M1, of secondary-branch linting, and, for `DebugStringArena/deep150`, of depth-capped chunk splicing. Before the Jinja fix, the baseline benchmark binary also crashed in repeated `default_resolved/jinja200` runs with `slice bounds out of range` inside go-googlesql, once WASM memory passed 2 GiB. The cause was the parser options: `googlesql.NewParserOptions` creates an arena that every parse allocates into and that lives as long as the options, which each component keeps for the whole process. A 150-deep parse leaked 66.6 KiB. Since `6fa11bf` the options carry no arena, so each parse output owns and frees its tree; over 4,000 checks of that query, linear memory levels off at 40 MiB instead of reaching 298 MiB, with no measurable slowdown (`TestParserOptionsCarryNoArenas`).
 
+**Editor keystroke timings, 2026-11-29.** Each commit was compared with its parent on `BenchmarkEditorLargeDocument` and on the 3,000-statement case of `BenchmarkEditorKeystrokeSequence`, run 5 times per round. The six builds took turns within each round, pinned to CPU 2; CPU 3, its SMT sibling, stayed idle. Seven rounds completed between 06:17 and 06:33. In rounds 1, 3, 4 and 5 every P-core stayed under 20% busy. In rounds 2, 6 and 7 another session's `go vet` and `goblin.test` kept the P-cores 10–46% busy, with `/proc/pressure/cpu` `some avg10` at most 0.9. Round 8 was stopped when Lean proofs and C++ compiles from other sessions saturated every P-core (`some avg10` 22). The table reports the four quiet rounds; the seven-round medians agree with them within about 1%.
+
+| Commit | `KeystrokeSequence/stmts=3000` | `LargeDocument/stmts=3000/insert=x` |
+| :--- | ---: | ---: |
+| `e590e2a`, outline kept per statement | 2.563 s → 2.513 s, no significant change (p=0.34) | no change (p=0.69) |
+| `349f3d9`, re-analysis limited to affected statements | 2.513 s → 2.374 s, −5.5% (p=0.11; −5.1% at p=0.038 over 7 rounds) | no change (p=0.69) |
+| `2d4f042`, missed tables read from a log | 2.371 s → 0.771 s, −67.5% (p=0.029) | 29.69 ms → 30.75 ms, +3.6% (p=0.029); +3.1% with a space inserted |
+| `e9f80a5`, cost summary computed once | no change (p=0.34) | no change (p=1.0) |
+
+Two results need context. The sequence's catalog update re-analyzes every statement that missed a table, which `perfDocument` arranges on purpose. Before `2d4f042`, that re-analysis took 2.4 s of the 2.5 s sequence, which hides the outline work that `e590e2a` removed. The same miss dependency limits what `349f3d9` can save on this fixture. The `2d4f042` slowdown on the plain keystroke is not explained: its allocations and bytes per op are unchanged, and with `GOGC=off` it retires the same instructions per keystroke as its parent (380.9–381.0 million against 379.2–381.1 million, counted over all threads). The only difference found is 0.29 MB more live heap out of 89.4 MB. An index that removes 3,000 of the log's small objects cut that by 0.07 MB with no measurable change in instructions, so it was not committed. The rerun is tracked in `docs/TODO.md`.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
