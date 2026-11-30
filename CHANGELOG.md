@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-11-30
+
 ### Changed
 
 - `bqlint` skips seven more rules on statements where they cannot report: RF02 without a join, BQP007 without `INFORMATION_SCHEMA`, BQP021 without a wildcard table, AL08 and ST06 without a comma, and BQC005 and BQM004 in scripts without `BEGIN` or `CREATE MODEL`. Statement and script rules now also honor the node kinds a rule requires, so BQC013's requirement of an `INSERT` takes effect. The scanner flags `INFORMATION_SCHEMA` and wildcards inside backtick-quoted paths. Findings are unchanged, and with every rule on the rule phase runs 5.7% fewer instructions on the corpus.
