@@ -1450,9 +1450,8 @@ func (s *stmtSplitter) handleSQLIdent(idx int, tok Token) int {
 	}
 
 	// Only the words below change the splitter's state; any other name
-	// folds to "", and the lookup does not allocate, where
-	// strings.ToUpper did for every name with a lower-case letter.
-	upper, _ := foldkey.Upper(splitterWords, tok.Text(s.src))
+	// folds to "", and the lookup neither allocates nor hashes the name.
+	upper, _ := splitterWords.Lookup(tok.Text(s.src))
 	if s.typeAngleDepth > 0 {
 		s.sawTypeCtor = isTypeAngleCtor(upper)
 		s.atStmtStart = false
@@ -1598,18 +1597,11 @@ func (s *stmtSplitter) handleBegin(idx int) {
 	s.atStmtStart = true
 }
 
-// splitterWords maps the words handleSQLIdent acts on to themselves.
-var splitterWords = func() map[string]string {
-	m := map[string]string{}
-	for _, w := range []string{
-		"CREATE", "OR", "REPLACE", "TEMP", "TEMPORARY", "PUBLIC", "PRIVATE", "PROCEDURE", "IN", "BEGIN", "CASE", "IF",
-		"WHILE", "LOOP", "FOR", "REPEAT", "THEN", "ELSE", "DO", "END", "STRUCT", "ARRAY", "RANGE",
-	} {
-		m[w] = w
-	}
-
-	return m
-}()
+// splitterWords holds the words handleSQLIdent acts on.
+var splitterWords = foldkey.NewUpperSet([]string{
+	"CREATE", "OR", "REPLACE", "TEMP", "TEMPORARY", "PUBLIC", "PRIVATE", "PROCEDURE", "IN", "BEGIN", "CASE", "IF",
+	"WHILE", "LOOP", "FOR", "REPEAT", "THEN", "ELSE", "DO", "END", "STRUCT", "ARRAY", "RANGE",
+})
 
 func isTypeAngleCtor(upper string) bool {
 	return upper == "STRUCT" || upper == "ARRAY" || upper == "RANGE"
