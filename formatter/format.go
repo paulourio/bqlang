@@ -130,7 +130,8 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 	erasedInput := extensions.EraseComments(input, comms)
 	f.logDebugInputs(root, inputOriginal, input, erasedInput, elems)
 
-	tracker := newStartLocationTracker(input, root)
+	spans := newNodeSpans()
+	tracker := newStartLocationTracker(input, root, spans)
 	errs := &errorQueue{}
 
 	sentinels := newFormatSentinels(input)
@@ -149,6 +150,7 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 		errs:           errs,
 		simpleCalls:    map[simpleCallKey]bool{},
 		logicalClauses: map[nodeKey]bool{},
+		spans:          spans,
 	}
 
 	p.accept(root, printerData{})

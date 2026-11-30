@@ -25,6 +25,8 @@ type printer struct {
 	// logicalClauses memoizes inLogicalClause per AND/OR node for the same
 	// reason: every level of a nested AND/OR chain asks about its ancestors.
 	logicalClauses map[nodeKey]bool
+	// spans caches each node's byte range for the whole Format.
+	spans *nodeSpans
 }
 
 type printerData struct {
@@ -588,7 +590,7 @@ func (p *printer) moveBefore(n googlesql.ASTNode) {
 		return
 	}
 
-	start, _ := nodeByteRange(n)
+	start, _ := p.spans.of(n)
 	p.fmt.flushCommentsUpTo(start)
 }
 
@@ -597,7 +599,7 @@ func (p *printer) movePast(n googlesql.ASTNode) {
 		return
 	}
 
-	_, end := nodeByteRange(n)
+	_, end := p.spans.of(n)
 	if end > 0 {
 		p.fmt.flushCommentsUpTo(end - 1)
 	}
@@ -612,7 +614,7 @@ func (p *printer) movePastLine(n googlesql.ASTNode) {
 		return
 	}
 
-	_, e := nodeByteRange(n)
+	_, e := p.spans.of(n)
 	newlinePos := p.tracker.Lines.NextLineBreak(e)
 	b := p.tracker.MaybeNextPos(e)
 
@@ -639,12 +641,12 @@ func (p *printer) moveBeforeSuccessorOf(n googlesql.ASTNode) {
 		return
 	}
 
-	_, e := nodeByteRange(n)
+	_, e := p.spans.of(n)
 	maxPos := e
 	parent := nodeParent(n)
 
 	for nodeDefined(parent) && nodeKind(parent) != googlesql.ASTNodeKindAstStatementList {
-		_, maxPos = nodeByteRange(parent)
+		_, maxPos = p.spans.of(parent)
 		parent = nodeParent(parent)
 	}
 
@@ -698,6 +700,7 @@ func (p *printer) nest() *printer {
 		errs:           p.errs,
 		simpleCalls:    p.simpleCalls,
 		logicalClauses: p.logicalClauses,
+		spans:          p.spans,
 	}
 }
 
@@ -911,13 +914,13 @@ func (p *printer) identifierWithCase(s string, c PrintCase) string {
 }
 
 func (p *printer) nodeInput(n googlesql.ASTNode) string {
-	b, e := nodeByteRange(n)
+	b, e := p.spans.of(n)
 
 	return p.viewInput(b, e)
 }
 
 func (p *printer) nodeErasedInput(n googlesql.ASTNode) string {
-	b, e := nodeByteRange(n)
+	b, e := p.spans.of(n)
 
 	return p.viewErasedInput(b, e)
 }
@@ -982,7 +985,7 @@ func (p *printer) inLogicalClause(n googlesql.ASTNode) bool {
 // nested AND/OR expressions walks its ancestors once instead of once per
 // level.
 func (p *printer) cachedInLogicalClause(n googlesql.ASTNode) bool {
-	key, ok := newNodeKey(n)
+	key, ok := newNodeKey(p.spans, n)
 	if !ok || p.logicalClauses == nil {
 		return p.inLogicalClause(n)
 	}
@@ -1004,8 +1007,8 @@ type nodeKey struct {
 }
 
 // newNodeKey returns n's key; ok is false when n has no usable location.
-func newNodeKey(n googlesql.ASTNode) (nodeKey, bool) {
-	start, end := nodeByteRange(n)
+func newNodeKey(spans *nodeSpans, n googlesql.ASTNode) (nodeKey, bool) {
+	start, end := spans.of(n)
 	if end <= start {
 		return nodeKey{}, false
 	}

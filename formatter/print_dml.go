@@ -41,8 +41,8 @@ func (p *printer) visitDeleteStatement(n *googlesql.ASTDeleteStatement, d printe
 
 	pp := p.nest()
 	target, _ := n.TargetPath()
-	begin, _ := nodeByteRange(n)
-	targetBegin, _ := nodeByteRange(target)
+	begin, _ := p.spans.of(n)
+	targetBegin, _ := p.spans.of(target)
 
 	pp.print(pp.keyword("DELETE"))
 
@@ -154,8 +154,8 @@ func (p *printer) visitInsertStatement(n *googlesql.ASTInsertStatement, d printe
 
 	p.moveBefore(n)
 
-	begin, _ := nodeByteRange(n)
-	end, _ := nodeByteRange(target)
+	begin, _ := p.spans.of(n)
+	end, _ := p.spans.of(target)
 
 	p.print(p.keyword("INSERT"))
 	p.printInsertMode(n)
@@ -424,10 +424,10 @@ func (p *printer) visitMergeWhenClause(n *googlesql.ASTMergeWhenClause, d printe
 	case googlesql.ASTMergeWhenClauseEnums_MatchTypeNotMatchedBySource:
 		p.print(p.keyword("NOT MATCHED BY SOURCE"))
 	case googlesql.ASTMergeWhenClauseEnums_MatchTypeNotMatchedByTarget:
-		start, _ := nodeByteRange(n)
-		scanEnd, _ := nodeByteRange(action)
+		start, _ := p.spans.of(n)
+		scanEnd, _ := p.spans.of(action)
 		if nodeDefined(cond) {
-			scanEnd, _ = nodeByteRange(cond)
+			scanEnd, _ = p.spans.of(cond)
 		}
 
 		if containsKeywordToken(p.viewErasedInput(start, scanEnd), "TARGET") {

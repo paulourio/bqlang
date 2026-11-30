@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- `bqfmt` asks the parser for each node's byte range once per run instead of about three times; each ask was a call into the WASM parser. Formatting runs 10% to 11% fewer instructions with 11% fewer allocations.
 - An edit rescans the document's tokens only near the edit. The scan restarts at a SQL token a few bytes before it and rejoins the old tokens once it is back in SQL mode in the unchanged text with the same two tokens before it, which is all the scanner reads, so the tokens equal a full scan's; the trigger mask is still computed over every token. On a 3,000-statement document a keystroke runs 7.4% fewer instructions.
 - The language server rescans an edited document with less work. Projecting a file without Jinja, the common case for a plain `.sql` file, now copies the text with its comments blanked instead of walking every token through the template projector, and a rescan sizes its token slice from the last scan so the slice is allocated once. On a 3,000-statement document a keystroke takes 27.8 ms instead of 30.3 ms and allocates 23% less.
 - The `BQP003` and `BQP008` pages describe what BigQuery did in a test. A filter on a later cluster column alone skips few blocks or none: none behind a leading column with 100,000 values, about 5% behind one with 10. A CTE referenced twice may run twice, which costs slot time, but on-demand pricing bills its table's bytes once per query.

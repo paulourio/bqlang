@@ -131,7 +131,7 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 	q, _ := sel.Qualify()
 	win, _ := sel.WindowClause()
 
-	a, _ := locationRange(w, gb, h, q, win)
+	a, _ := locationRange(p.spans, w, gb, h, q, win)
 
 	if count >= p.fmt.opts.MinJoinsToSeparateInBlocks {
 		p.println("")
@@ -167,7 +167,7 @@ func (p *printer) visitGroupBy(n *googlesql.ASTGroupBy, d printerData) {
 	q, _ := sel.Qualify()
 	win, _ := sel.WindowClause()
 
-	if a, _ := locationRange(h, q, win); a > 0 {
+	if a, _ := locationRange(p.spans, h, q, win); a > 0 {
 		p.moveAt(a)
 	}
 }
@@ -480,13 +480,13 @@ func (p *printer) joinKeyword(n *googlesql.ASTJoin) string {
 
 	lhs, _ := n.Lhs()
 	rhs, _ := n.Rhs()
-	searchStart, _ := nodeByteRange(n)
+	searchStart, _ := p.spans.of(n)
 
 	if nodeDefined(lhs) && nodeKind(lhs) != googlesql.ASTNodeKindAstPipeJoinLhsPlaceholder {
-		_, searchStart = nodeByteRange(lhs)
+		_, searchStart = p.spans.of(lhs)
 	}
 
-	end, _ := nodeByteRange(rhs)
+	end, _ := p.spans.of(rhs)
 
 	if containsKeywordToken(p.viewErasedInput(searchStart, end), "OUTER") {
 		kw.WriteString("OUTER ")
@@ -940,13 +940,13 @@ func (p *printer) queryParenCount(n *googlesql.ASTQuery) int {
 		return 0
 	}
 
-	start, end := nodeByteRange(n)
+	start, end := p.spans.of(n)
 	minStart := 0
 	maxEnd := len(p.erasedInput)
 	parentOwnsOne := false
 
 	if nodeDefined(parent) {
-		minStart, maxEnd = nodeByteRange(parent)
+		minStart, maxEnd = p.spans.of(parent)
 		switch nodeKind(parent) {
 		case googlesql.ASTNodeKindAstTableSubquery,
 			googlesql.ASTNodeKindAstExpressionSubquery,
@@ -1316,8 +1316,8 @@ func (p *printer) shouldPrintSelectListTrailingComma(
 }
 
 func (p *printer) hasTrailingComma(list, lastItem googlesql.ASTNode) bool {
-	_, listEnd := nodeByteRange(list)
-	_, lastEnd := nodeByteRange(lastItem)
+	_, listEnd := p.spans.of(list)
+	_, lastEnd := p.spans.of(lastItem)
 	if lastEnd >= listEnd {
 		return false
 	}
@@ -1670,7 +1670,7 @@ func (p *printer) visitTVF(n *googlesql.ASTTVF, d printerData) {
 		tailNodes = append(tailNodes, op)
 	}
 
-	if b, e := locationRange(tailNodes...); e > 0 {
+	if b, e := locationRange(p.spans, tailNodes...); e > 0 {
 		p.fmt.flushCommentsUpTo(b)
 	} else {
 		p.movePast(n)

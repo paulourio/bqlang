@@ -1638,10 +1638,10 @@ func (p *printer) visitPrimaryKey(n *googlesql.ASTPrimaryKey, d printerData) {
 	p.accept(el, d)
 
 	if enf {
-		_, scanStart := nodeByteRange(el)
-		_, scanEnd := nodeByteRange(n)
+		_, scanStart := p.spans.of(el)
+		_, scanEnd := p.spans.of(n)
 		if nodeDefined(ol) {
-			scanEnd, _ = nodeByteRange(ol)
+			scanEnd, _ = p.spans.of(ol)
 		}
 
 		if containsKeywordToken(p.viewErasedInput(scanStart, scanEnd), "ENFORCED") {

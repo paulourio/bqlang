@@ -198,7 +198,7 @@ func functionCallArgs(n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNod
 // locationRange returns the minimum and maximum parse location range
 // that covers all defined nodes in the arguments. If no defined nodes are
 // passed, [0, 0) is returned.
-func locationRange(nodes ...googlesql.ASTNode) (start, end int) {
+func locationRange(spans *nodeSpans, nodes ...googlesql.ASTNode) (start, end int) {
 	initialized := false
 
 	for _, n := range nodes {
@@ -206,7 +206,7 @@ func locationRange(nodes ...googlesql.ASTNode) (start, end int) {
 			continue
 		}
 
-		s, e := nodeByteRange(n)
+		s, e := spans.of(n)
 
 		if !initialized || s < start {
 			start = s

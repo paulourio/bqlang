@@ -197,7 +197,7 @@ func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
 
-	start, end := nodeByteRange(n)
+	start, end := p.spans.of(n)
 	if end <= start { // location unavailable: do not risk a key collision
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
@@ -330,7 +330,7 @@ func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
 		return false
 	}
 
-	_, e := nodeByteRange(n)
+	_, e := p.spans.of(n)
 	if e > 0 {
 		if lhs, _ := extensions.SplitComments(p.fmt.comments.comments, e-1); len(lhs) > 0 {
 			return false

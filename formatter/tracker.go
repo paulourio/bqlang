@@ -15,16 +15,16 @@ type locationTracker struct {
 }
 
 // newStartLocationTracker returns a location tracker for an input and its AST.
-func newStartLocationTracker(s string, root googlesql.ASTNode) *locationTracker {
+func newStartLocationTracker(s string, root googlesql.ASTNode, spans *nodeSpans) *locationTracker {
 	t := &locationTracker{
 		Lines: NewLineTracker(s),
 	}
-	t.initNodePos(root)
+	t.initNodePos(root, spans)
 
 	return t
 }
 
-func (t *locationTracker) initNodePos(root googlesql.ASTNode) {
+func (t *locationTracker) initNodePos(root googlesql.ASTNode, spans *nodeSpans) {
 	_ = walkAST(root, func(node googlesql.ASTNode) error {
 		// Skip synthetic ASTLocation helper nodes so comment flushing aligns
 		// with semantic AST nodes identically to the classic grammar. The
@@ -33,7 +33,7 @@ func (t *locationTracker) initNodePos(root googlesql.ASTNode) {
 			return nil
 		}
 
-		start, _ := nodeByteRange(node)
+		start, _ := spans.of(node)
 		t.Pos = append(t.Pos, start)
 
 		return nil

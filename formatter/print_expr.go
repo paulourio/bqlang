@@ -460,8 +460,8 @@ func (p *printer) printNotKeywordOp(isNot bool, posKw, negKw, lhsAlign, rhsAlign
 }
 
 func (p *printer) flushCommentsBeforeOperator(prev, next googlesql.ASTNode) {
-	_, b := nodeByteRange(prev)
-	e, _ := nodeByteRange(next)
+	_, b := p.spans.of(prev)
+	e, _ := p.spans.of(next)
 
 	if opPos := strings.IndexFunc(p.viewErasedInput(b, e), isNonSpace); opPos >= 0 {
 		p.fmt.flushCommentsUpTo(b + opPos)
@@ -1160,7 +1160,7 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 	parent := nodeParent(n)
 
 	if p.fmt.opts.TableNameStyle != Unspecified {
-		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(path) {
+		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(p.spans, path) {
 			p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 
 			return
@@ -1171,7 +1171,7 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 }
 
 func (p *printer) rawIdentifier(n *googlesql.ASTIdentifier) string {
-	start, end := nodeByteRange(n)
+	start, end := p.spans.of(n)
 
 	if 0 < start && start < end && end < len(p.input) &&
 		p.input[start] != '`' && p.input[start-1] == '`' && p.input[end] == '`' {
@@ -1186,7 +1186,7 @@ type tableNameHolder interface {
 	TableName() (*googlesql.ASTPathExpression, error)
 }
 
-func isTablePath(path *googlesql.ASTPathExpression) bool {
+func isTablePath(spans *nodeSpans, path *googlesql.ASTPathExpression) bool {
 	parent := nodeParent(path)
 
 	switch stmt := parent.(type) {
@@ -1201,19 +1201,19 @@ func isTablePath(path *googlesql.ASTPathExpression) bool {
 	case *googlesql.ASTCreateRowAccessPolicyStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(path, tbl)
+		return sameNodeSpan(spans, path, tbl)
 	case *googlesql.ASTAlterRowAccessPolicyStatement:
 		tbl, _ := stmt.Path()
 
-		return sameNodeSpan(path, tbl)
+		return sameNodeSpan(spans, path, tbl)
 	case *googlesql.ASTTableClause:
 		tbl, _ := stmt.TablePath()
 
-		return sameNodeSpan(path, tbl)
+		return sameNodeSpan(spans, path, tbl)
 	case *googlesql.ASTGraphElementTable:
 		tbl, _ := stmt.Name()
 
-		return sameNodeSpan(path, tbl)
+		return sameNodeSpan(spans, path, tbl)
 	case *googlesql.ASTRenameStatement:
 		id, _ := stmt.Identifier()
 		if !nodeDefined(id) {
@@ -1226,29 +1226,29 @@ func isTablePath(path *googlesql.ASTPathExpression) bool {
 	case *googlesql.ASTRenameToClause:
 		nn, _ := stmt.NewName()
 
-		return sameNodeSpan(path, nn) && isTableRenameClause(stmt)
+		return sameNodeSpan(spans, path, nn) && isTableRenameClause(stmt)
 	case *googlesql.ASTAlterPrivilegeRestrictionStatement:
 		tbl, _ := stmt.Path()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(path, tbl) && isTableObjectType(ot)
+		return sameNodeSpan(spans, path, tbl) && isTableObjectType(ot)
 	case *googlesql.ASTDropPrivilegeRestrictionStatement:
 		tbl, _ := stmt.NamePath()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(path, tbl) && isTableObjectType(ot)
+		return sameNodeSpan(spans, path, tbl) && isTableObjectType(ot)
 	case *googlesql.ASTGrantStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(path, tbl) && isTablePrivilegeTarget(stmt)
+		return sameNodeSpan(spans, path, tbl) && isTablePrivilegeTarget(stmt)
 	case *googlesql.ASTRevokeStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(path, tbl) && isTablePrivilegeTarget(stmt)
+		return sameNodeSpan(spans, path, tbl) && isTablePrivilegeTarget(stmt)
 	case tableNameHolder:
 		tbl, _ := stmt.TableName()
 
-		return sameNodeSpan(path, tbl)
+		return sameNodeSpan(spans, path, tbl)
 	}
 
 	switch nodeKind(parent) {
@@ -1332,13 +1332,13 @@ func isTablePrivilegeTarget(stmt googlesql.ASTNode) bool {
 	}
 }
 
-func sameNodeSpan(a, b googlesql.ASTNode) bool {
+func sameNodeSpan(spans *nodeSpans, a, b googlesql.ASTNode) bool {
 	if !nodeDefined(a) || !nodeDefined(b) {
 		return false
 	}
 
-	sa, ea := nodeByteRange(a)
-	sb, eb := nodeByteRange(b)
+	sa, ea := spans.of(a)
+	sb, eb := spans.of(b)
 
 	return sa == sb && ea == eb
 }
@@ -1476,7 +1476,7 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 
 	names := selectChildrenOfType[*googlesql.ASTIdentifier](n)
 	sharedSegs := p.sharedSpanPathSegments(names)
-	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(n)
+	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.spans, n)
 
 	for i, name := range names {
 		if i > 0 {
@@ -1517,16 +1517,16 @@ func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool
 // backticks and original casing) instead of letting rawIdentifier repeat the
 // combined span for every child.
 func (p *printer) sharedSpanPathSegments(names []*googlesql.ASTIdentifier) []string {
-	if len(names) < 2 || !sameNodeSpan(names[0], names[1]) {
+	if len(names) < 2 || !sameNodeSpan(p.spans, names[0], names[1]) {
 		return nil
 	}
 
 	sharedCount := 2
-	for sharedCount < len(names) && sameNodeSpan(names[0], names[sharedCount]) {
+	for sharedCount < len(names) && sameNodeSpan(p.spans, names[0], names[sharedCount]) {
 		sharedCount++
 	}
 
-	start, end := nodeByteRange(names[0])
+	start, end := p.spans.of(names[0])
 	if segs := splitPathSegments(p.viewErasedInput(start, end)); len(segs) == sharedCount && !slices.Contains(segs, "") {
 		return segs
 	}
@@ -2135,7 +2135,7 @@ func (p *printer) visitReplaceFieldsExpression(n *googlesql.ASTReplaceFieldsExpr
 }
 
 func (p *printer) hasCommentsInside(n googlesql.ASTNode) bool {
-	_, end := nodeByteRange(n)
+	_, end := p.spans.of(n)
 	if end <= 0 {
 		return false
 	}

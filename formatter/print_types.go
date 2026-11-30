@@ -434,8 +434,8 @@ func (p *printer) flushCommentsBeforeFunctionTypeClose(
 	n *googlesql.ASTFunctionType,
 	retType googlesql.ASTTypeNode,
 ) {
-	_, retEnd := nodeByteRange(retType)
-	_, nEnd := nodeByteRange(n)
+	_, retEnd := p.spans.of(retType)
+	_, nEnd := p.spans.of(n)
 	if retEnd <= 0 || nEnd <= retEnd {
 		return
 	}

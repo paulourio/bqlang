@@ -110,7 +110,7 @@ func (p *printer) printGraphElementTableBody(n *googlesql.ASTGraphElementTable, 
 		p.print(p.toAlignedString(defOpt, d))
 	}
 
-	if lpl, _ := n.LabelPropertiesList(); hasExplicitSourceSpan(lpl) {
+	if lpl, _ := n.LabelPropertiesList(); hasExplicitSourceSpan(p.spans, lpl) {
 		p.println("")
 		p.accept(lpl, d)
 	}
@@ -126,12 +126,12 @@ func (p *printer) printGraphElementTableBody(n *googlesql.ASTGraphElementTable, 
 	}
 }
 
-func hasExplicitSourceSpan(n googlesql.ASTNode) bool {
+func hasExplicitSourceSpan(spans *nodeSpans, n googlesql.ASTNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
 
-	b, e := nodeByteRange(n)
+	b, e := spans.of(n)
 
 	return b < e
 }
@@ -194,7 +194,7 @@ func (p *printer) visitGraphElementLabelAndPropertiesList(
 	printed := 0
 
 	for _, item := range items {
-		if !hasExplicitSourceSpan(item) {
+		if !hasExplicitSourceSpan(p.spans, item) {
 			continue
 		}
 
@@ -224,7 +224,7 @@ func (p *printer) visitGraphElementLabelAndProperties(
 		p.accept(ln, d)
 
 		hasLabelHeader = true
-	case nodeDefined(lo) || !hasExplicitSourceSpan(props) || startsBeforeNode(n, props):
+	case nodeDefined(lo) || !hasExplicitSourceSpan(p.spans, props) || startsBeforeNode(p.spans, n, props):
 		p.print(p.keyword("DEFAULT LABEL"))
 
 		hasLabelHeader = true
@@ -234,7 +234,7 @@ func (p *printer) visitGraphElementLabelAndProperties(
 		p.print(p.toAlignedString(lo, d))
 	}
 
-	if hasExplicitSourceSpan(props) {
+	if hasExplicitSourceSpan(p.spans, props) {
 		if hasLabelHeader {
 			p.println("")
 		}
@@ -243,13 +243,13 @@ func (p *printer) visitGraphElementLabelAndProperties(
 	}
 }
 
-func startsBeforeNode(outer, inner googlesql.ASTNode) bool {
+func startsBeforeNode(spans *nodeSpans, outer, inner googlesql.ASTNode) bool {
 	if !nodeDefined(outer) || !nodeDefined(inner) {
 		return false
 	}
 
-	bOuter, _ := nodeByteRange(outer)
-	bInner, _ := nodeByteRange(inner)
+	bOuter, _ := spans.of(outer)
+	bInner, _ := spans.of(inner)
 
 	return bOuter < bInner
 }
@@ -633,7 +633,7 @@ func (p *printer) visitGqlFilter(n *googlesql.ASTGqlFilter, d printerData) {
 		return
 	}
 
-	if startsBeforeNode(n, cond) {
+	if startsBeforeNode(p.spans, n, cond) {
 		p.printPrefixedBlock(p.keyword("FILTER")+" ", p.toAlignedString(cond, d))
 
 		return
