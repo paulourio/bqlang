@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -23,6 +24,18 @@ type prewarmTarget struct {
 	bigQueryAPI bool
 	defProject  string
 	defDataset  string
+}
+
+// newPrewarmTarget returns the prewarm target of a file parsed for store,
+// which was opened with lspOpts.
+func newPrewarmTarget(parsed *linter.ParsedInput, store *catalog.Store, lspOpts *bqconfig.LSPOptions) *prewarmTarget {
+	return &prewarmTarget{
+		parsed:      parsed,
+		store:       store,
+		bigQueryAPI: lspOpts != nil && lspOpts.BigQueryAPIEnabled,
+		defProject:  store.DefaultProject(),
+		defDataset:  store.DefaultDataset(),
+	}
 }
 
 type prewarmItem struct {

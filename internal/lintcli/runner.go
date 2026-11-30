@@ -608,8 +608,9 @@ func normalizeCLIPaths(args []string, stdinFilename string) ([]string, error) {
 }
 
 type session struct {
-	// pool lints files without --resolve or --fix on this process's parser
-	// and on worker processes; nil lints every file here.
+	// pool lints and fixes files on this process's parser and on worker
+	// processes; files with a catalog store go to it only as poolResolves
+	// allows. nil lints every file here.
 	pool      *workerpool.Pool
 	opts      Options
 	loader    *bqconfig.Loader
@@ -1219,13 +1220,7 @@ func collectChunkPrewarmTargets(items []*chunkWorkItem) ([]int, []*prewarmTarget
 		}
 
 		resolveIndices = append(resolveIndices, idx)
-		resolveTargets = append(resolveTargets, &prewarmTarget{
-			parsed:      item.parsed,
-			store:       item.store,
-			bigQueryAPI: item.lspOpts != nil && item.lspOpts.BigQueryAPIEnabled,
-			defProject:  item.store.DefaultProject(),
-			defDataset:  item.store.DefaultDataset(),
-		})
+		resolveTargets = append(resolveTargets, newPrewarmTarget(item.parsed, item.store, item.lspOpts))
 	}
 
 	return resolveIndices, resolveTargets
@@ -1371,6 +1366,23 @@ func (s *session) dispatchChunkMiss(
 	fixMode bool,
 ) (*chunkWorkItem, fileOutcome, bool) {
 	src := string(rawBytes)
+	if store != nil && s.poolResolves(lspOpts) {
+		if fixMode {
+			outcome := s.runFixOnContent(ctx, entry.Path, entry.AbsPath, perm, src, loaded, resolveMode, store, lintCache, cfgDigest, stat, rawBytes, nil)
+
+			return nil, outcome, true
+		}
+
+		resp := s.resolveFile(ctx, entry.Path, src, false)
+		if resp.Err != "" {
+			return nil, fileOutcome{err: errors.New(resp.Err)}, true
+		}
+
+		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.Diagnostics)
+
+		return nil, s.buildCheckOutcome(entry.Path, src, loaded, resp.Diagnostics), true
+	}
+
 	if store != nil {
 		parsed, parseErr := s.linter.ParseInput(ctx, src, checkOpts)
 		if parseErr != nil {
@@ -1451,19 +1463,31 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 
 	if item.lintCache != nil {
 		refs := item.parsed.TableRefs(item.store.DefaultProject(), item.store.DefaultDataset())
-		schemaHash := linter.ComputeSchemaDigest(ctx, item.store, true, refs, s.opts.FetchTimeout)
-		s.warnLintCache(item.lintCache.Put(
-			item.entry.AbsPath,
-			item.cfgDigest,
-			item.stat,
-			sha256.Sum256(item.rawBytes),
-			schemaHash,
-			refs,
-			diags,
-		))
+		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, diags)
 	}
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
+}
+
+// putResolvedCheck records the diagnostics of a file checked against store
+// in lintCache, keyed by the schemas of the tables refs names.
+func (s *session) putResolvedCheck(
+	ctx context.Context,
+	lintCache *linter.LintCache,
+	entry WalkEntry,
+	cfgDigest [32]byte,
+	stat linter.FileStat,
+	rawBytes []byte,
+	store *catalog.Store,
+	refs []catalog.TableRef,
+	diags []linter.Diagnostic,
+) {
+	if lintCache == nil {
+		return
+	}
+
+	schemaHash := linter.ComputeSchemaDigest(ctx, store, true, refs, s.opts.FetchTimeout)
+	s.warnLintCache(lintCache.Put(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, diags))
 }
 
 func (s *session) processSingleContent(
@@ -1533,13 +1557,7 @@ func (s *session) prepareContent(
 			return contentPrep{}, parseErr
 		}
 
-		prewarmBatch(ctx, []*prewarmTarget{{
-			parsed:      parsed,
-			store:       store,
-			bigQueryAPI: lspOpts != nil && lspOpts.BigQueryAPIEnabled,
-			defProject:  store.DefaultProject(),
-			defDataset:  store.DefaultDataset(),
-		}}, s.opts.FetchTimeout)
+		prewarmBatch(ctx, []*prewarmTarget{newPrewarmTarget(parsed, store, lspOpts)}, s.opts.FetchTimeout)
 
 		prepared, analyzeErr := s.linter.AnalyzeParsed(ctx, parsed, store)
 		if analyzeErr != nil {
@@ -1587,7 +1605,7 @@ func (s *session) runFixOnContent(
 	case store == nil:
 		res, err = s.fixFile(ctx, displayPath, origSrc, fixOpts)
 	default:
-		res, err = s.linter.Fix(ctx, origSrc, fixOpts)
+		res, err = s.resolveFixFile(ctx, displayPath, origSrc)
 	}
 
 	if err != nil {
