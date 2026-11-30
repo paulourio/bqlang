@@ -97,7 +97,12 @@ func buildSQLKeywordSet() map[string]struct{} {
 }
 
 func extractScannerTokens(src string, tokens []syntax.Token) []ByteSemanticToken {
-	userMacros := collectJinjaMacroNames(src, tokens)
+	return classifyScannerTokens(src, tokens, collectJinjaMacroNames(src, tokens))
+}
+
+// classifyScannerTokens is extractScannerTokens with the document's Jinja
+// macro names already collected.
+func classifyScannerTokens(src string, tokens []syntax.Token, userMacros map[string]struct{}) []ByteSemanticToken {
 	out := make([]ByteSemanticToken, 0, len(tokens))
 
 	for i, tok := range tokens {

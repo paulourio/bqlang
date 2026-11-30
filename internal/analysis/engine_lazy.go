@@ -35,6 +35,8 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 		// Bytes before start and after end stay as they were.
 		entry.sameHead = min(entry.sameHead, start)
 		entry.sameTail = min(entry.sameTail, before-end)
+		entry.semHead = min(entry.semHead, start)
+		entry.semTail = min(entry.semTail, before-end)
 	}
 
 	entry.version = version

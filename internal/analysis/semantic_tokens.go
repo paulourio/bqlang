@@ -29,37 +29,50 @@ type AbsSemanticToken struct {
 	Modifiers SemanticTokenModifier
 }
 
-func buildSemanticTokens(snap *DocumentSnapshot, lkgTokens []ByteSemanticToken) {
-	candidates := extractScannerTokens(snap.Text, snap.Tokens)
-	declSet := buildDeclaredVarSet(snap.DeclaredVars)
+// buildSemanticTokens sets the snapshot's semantic tokens and returns the
+// cache the next build splices from. prev is the cache of the previous
+// build, or nil, and head and tail are how many leading and trailing bytes
+// of the text prev was built from the snapshot's text still shares.
+func buildSemanticTokens(
+	snap *DocumentSnapshot,
+	lkgTokens []ByteSemanticToken,
+	prev *semanticTokenCache,
+	head, tail int,
+) *semanticTokenCache {
+	in := collectSemanticInputs(snap, lkgTokens, prev)
 
-	// Each statement's candidates are sorted as they are collected, so
-	// that resolveOverlaps finds sorted runs; see sortCandidates.
-	for _, st := range snap.Statements {
-		start := len(candidates)
-		if st.ParseErr == nil {
-			candidates = appendMappedTokens(candidates, snap, st, st.ParserTokens, declSet)
-			candidates = appendMappedTokens(candidates, snap, st, st.ResolvedTokens, nil)
-		} else {
-			candidates = appendLKGTokensForSpan(candidates, snap.Text, snap.Tokens, lkgTokens, st.OrigSpan)
-		}
-
-		slices.SortStableFunc(candidates[start:], compareCandidates)
+	c, ok := prev.splice(snap, in, head, tail)
+	if !ok {
+		c = fullSemanticTokens(snap, in)
 	}
 
-	start := len(candidates)
-	for _, br := range snap.Branches {
-		candidates = append(candidates, br.OrigTokens...)
-	}
+	snap.AllByteTokens = c.merged
+	snap.AbsTokens = c.abs
+	snap.TokensEncoded = c.encoded
 
-	slices.SortStableFunc(candidates[start:], compareCandidates)
+	return c
+}
+
+// fullSemanticTokens classifies every scanner token and resolves the
+// candidates of the whole document.
+func fullSemanticTokens(snap *DocumentSnapshot, in semanticInputs) *semanticTokenCache {
+	candidates := classifyScannerTokens(snap.Text, snap.Tokens, in.macros)
+	candidates = append(candidates, in.stmt.flat...)
+	candidates = append(candidates, in.branch.flat...)
 
 	merged := resolveOverlaps(candidates)
-	abs := splitByteTokensAcrossLines(snap.LineIndex, merged)
+	abs, absIdx := splitByteTokensAcrossLines(snap.LineIndex, merged)
 
-	snap.AllByteTokens = merged
-	snap.AbsTokens = abs
-	snap.TokensEncoded = encodeRelative(abs)
+	return &semanticTokenCache{
+		inputs:  in,
+		textLen: len(snap.Text),
+		tokens:  snap.Tokens,
+		lines:   snap.LineIndex,
+		merged:  merged,
+		abs:     abs,
+		absIdx:  absIdx,
+		encoded: encodeRelative(abs),
+	}
 }
 
 func buildDeclaredVarSet(vars []DeclaredVarInfo) map[string]struct{} {
@@ -352,21 +365,38 @@ func overlaySingleLevelToken(
 	return out, pIdx
 }
 
-func splitByteTokensAcrossLines(li *syntax.LineIndex, tokens []ByteSemanticToken) []AbsSemanticToken {
+// splitByteTokensAcrossLines splits tokens at line breaks. absIdx[i] is
+// the index in abs of token i's first piece, and absIdx[len(tokens)] is
+// len(abs).
+func splitByteTokensAcrossLines(li *syntax.LineIndex, tokens []ByteSemanticToken) (abs []AbsSemanticToken, absIdx []int) {
 	if li == nil || len(tokens) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// The tokens are in document order, so each lookup steps forward from
-	// the previous token's line instead of searching all lines.
-	out := make([]AbsSemanticToken, 0, len(tokens))
-	line := 0
+	abs = make([]AbsSemanticToken, 0, len(tokens))
+	absIdx = make([]int, 0, len(tokens)+1)
+	abs, absIdx = appendSplitTokens(abs, absIdx, li, tokens, 0)
 
+	return abs, append(absIdx, len(abs))
+}
+
+// appendSplitTokens appends tokens, split at line breaks, to abs, and the
+// index in abs of each token's first piece to absIdx. The tokens are in
+// document order, so each lookup steps forward from the previous token's
+// line, starting at line hint, instead of searching all lines.
+func appendSplitTokens(
+	abs []AbsSemanticToken,
+	absIdx []int,
+	li *syntax.LineIndex,
+	tokens []ByteSemanticToken,
+	hint int,
+) ([]AbsSemanticToken, []int) {
 	for _, tok := range tokens {
-		out, line = appendSplitTokenAcrossLines(out, li, tok, line)
+		absIdx = append(absIdx, len(abs))
+		abs, hint = appendSplitTokenAcrossLines(abs, li, tok, hint)
 	}
 
-	return out
+	return abs, absIdx
 }
 
 // appendSplitTokenAcrossLines appends tok, split at line breaks, and
@@ -446,23 +476,25 @@ func safeUint32(v int) uint32 {
 }
 
 func encodeRelative(abs []AbsSemanticToken) []uint32 {
-	data := make([]uint32, 0, len(abs)*5)
-	prevLine := 0
-	prevChar := 0
+	return encodeRelativeFrom(make([]uint32, 0, len(abs)*5), abs, AbsSemanticToken{})
+}
 
+// encodeRelativeFrom appends abs to data, encoded relative to prev, the
+// last token data encodes.
+func encodeRelativeFrom(data []uint32, abs []AbsSemanticToken, prev AbsSemanticToken) []uint32 {
 	for _, tok := range abs {
-		if tok.Length <= 0 || tok.Line < prevLine {
+		if tok.Length <= 0 || tok.Line < prev.Line {
 			continue
 		}
 
-		deltaLine := tok.Line - prevLine
+		deltaLine := tok.Line - prev.Line
 		deltaChar := tok.StartChar
 		if deltaLine == 0 {
-			if tok.StartChar < prevChar {
+			if tok.StartChar < prev.StartChar {
 				continue
 			}
 
-			deltaChar = tok.StartChar - prevChar
+			deltaChar = tok.StartChar - prev.StartChar
 		}
 
 		data = append(data,
@@ -473,8 +505,7 @@ func encodeRelative(abs []AbsSemanticToken) []uint32 {
 			uint32(tok.Modifiers),
 		)
 
-		prevLine = tok.Line
-		prevChar = tok.StartChar
+		prev = tok
 	}
 
 	return data

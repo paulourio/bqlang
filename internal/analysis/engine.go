@@ -84,6 +84,11 @@ type docEntry struct {
 	// current text still shares with it, so a rescan can start near the
 	// edits (syntax.RescanEdit).
 	scannedLen, sameHead, sameTail int
+	// semCache is the last semantic-token build, and semHead and semTail
+	// how many of the first and last bytes of the text it was built from
+	// the current text still shares, so the next build can splice it.
+	semCache         *semanticTokenCache
+	semHead, semTail int
 
 	astCache      map[[32]byte]*cachedAST
 	astOrder      [][32]byte
@@ -889,7 +894,8 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		HasUnresolvedRefs:  hasUnresolved,
 	}
 
-	buildSemanticTokens(snap, entry.lkgTokens)
+	entry.semCache = buildSemanticTokens(snap, entry.lkgTokens, entry.semCache, entry.semHead, entry.semTail)
+	entry.semHead, entry.semTail = len(entry.text), len(entry.text)
 	snap.Diagnostics = e.computeDiagnostics(snap)
 
 	if len(snap.AllByteTokens) > 0 && allStatementsParsed(stmts) {
