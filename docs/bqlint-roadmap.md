@@ -599,6 +599,19 @@ Bytes per keystroke fell 22.8% on the plain document, 15.2% on the Jinja one, wh
 
 **Incremental rescan, 2026-11-29 21:37–22:31.** The function `syntax.RescanEdit` (`04e75a3`) rescans tokens only near an edit; `perf` counted 368.9 instead of 398.2 million instructions per keystroke on `EditorLargeDocument/stmts=3000`. The A/B against `cf01e07`, its parent, ran 30 rounds pinned to CPU 2 under the loosened gate, while other sessions' builds and this session's own work loaded the host; 13 rounds stayed quiet, and the runner waited 2,670 s for them. Over the quiet rounds a keystroke took 26.84 instead of 28.16 ms (−4.7%) with `x` inserted and 27.68 instead of 29.25 ms (−5.4%) with a space, p<0.001 over 26 samples; all 30 rounds give −6.1% and −4.7%. The Jinja keystroke (−3.0%, p=0.06) and the keystroke sequence (−1.4%, p=0.07) show no significant change; in the sequence, the catalog update and the requests after the edit outweigh the scan.
 
+**Formatter range cache and keyword folding, 2026-11-29 22:50–22:58.** The formatter caches each node's byte range for a run (`5f062be`), and the statement splitter, semantic tokens and `BQG004` fold keywords without allocating (`5abf5b3`). One A/B of `8e28ea4` against `5abf5b3` measured both, since the editor benchmarks do not format and the formatter does not split: 19 rounds pinned to CPU 2 under the loosened gate, 15 of them quiet. Over the quiet rounds:
+
+| Benchmark | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `FormatSmallQuery` | 247.3 µs | 229.3 µs | −7.3% (p=0.003) |
+| `FormatComplexQuery` | 1.597 ms | 1.478 ms | −7.5% (p=0.015) |
+| `FormatLargeScript` | 29.92 ms | 27.56 ms | −7.9% (p=0.010) |
+| `EditorLargeDocument/stmts=3000/insert=x` | 26.21 ms | 25.67 ms | −2.1% (p=0.005) |
+| `EditorLargeDocument/stmts=3000/insert=space` | 27.27 ms | 26.89 ms | −1.4% (p=0.025) |
+| `EditorKeystrokeSequence/stmts=3000` | 52.25 ms | 50.65 ms | −3.1% (p=0.019) |
+
+Allocations fell 10% to 11% for formatting and 16% per keystroke. All 19 rounds give the same direction; the space keystroke (p=0.067) and the sequence (p=0.056) fall just short of significance there. The formatter's time fell less than its instruction count, which fell 10% to 11%.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
