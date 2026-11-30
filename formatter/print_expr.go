@@ -962,11 +962,11 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 		sigOffset = 1
 	}
 
-	elems := countFunctionCallElements(n)
+	mods := readCallModifiers(n)
 	simple := len(callArgs) <= 4 &&
-		elems <= 1 &&
+		mods.count() <= 1 &&
 		p.areSimpleExprs(callArgs) &&
-		!p.hasComplexFunctionModifier(n)
+		!p.hasComplexFunctionModifier(mods)
 
 	pp.printFunctionName(fn, expr, chained)
 	pp.print("(")
@@ -986,7 +986,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 
 	pp2 := pp.nest()
 	pp2.printFunctionCallArgs(callArgs, signature, sigOffset, simple, d)
-	p.printFunctionCallModifiers(pp2, n, simple, len(callArgs) > 0, d)
+	p.printFunctionCallModifiers(pp2, mods, simple, len(callArgs) > 0, d)
 	pp.print(pp2.unnest())
 
 	if !simple {
@@ -1047,29 +1047,22 @@ func (p *printer) printFunctionCallArgs(
 
 func (p *printer) printFunctionCallModifiers(
 	pp2 *printer,
-	n *googlesql.ASTFunctionCall,
+	mods callModifiers,
 	simple, hasArgs bool,
 	d printerData,
 ) {
 	needNewline := hasArgs
 
-	if kw := nullHandlingKeyword(n); kw != "" {
+	if kw := nullHandlingKeyword(mods.nullHandling); kw != "" {
 		emitFunctionModifier(pp2, nil, simple, &needNewline, func(m *printer) {
 			m.print(m.keyword(kw))
 		})
 	}
 
-	we, _ := n.WhereExpr()
-	hm, _ := n.HavingModifier()
-	gb, _ := n.GroupBy()
-	he, _ := n.HavingExpr()
-	cb, _ := n.ClampedBetweenModifier()
-	wr, _ := n.WithReportModifier()
-	ob, _ := n.OrderBy()
-	lo, _ := n.LimitOffset()
+	gb, he := mods.groupBy, mods.having
 
-	p.emitOptionalNodeModifier(pp2, we, simple, &needNewline, d)
-	p.emitOptionalNodeModifier(pp2, hm, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.where, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.havingMod, simple, &needNewline, d)
 
 	if nodeDefined(gb) {
 		emitFunctionModifier(pp2, gb, simple, &needNewline, func(m *printer) {
@@ -1086,14 +1079,13 @@ func (p *printer) printFunctionCallModifiers(
 		})
 	}
 
-	p.emitOptionalNodeModifier(pp2, cb, simple, &needNewline, d)
-	p.emitOptionalNodeModifier(pp2, wr, simple, &needNewline, d)
-	p.emitOptionalNodeModifier(pp2, ob, simple, &needNewline, d)
-	p.emitOptionalNodeModifier(pp2, lo, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.clamped, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.withReport, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.orderBy, simple, &needNewline, d)
+	p.emitOptionalNodeModifier(pp2, mods.limitOffset, simple, &needNewline, d)
 }
 
-func nullHandlingKeyword(n *googlesql.ASTFunctionCall) string {
-	nh, _ := n.NullHandlingModifier()
+func nullHandlingKeyword(nh googlesql.ASTFunctionCallEnums_NullHandlingModifier) string {
 	switch nh {
 	case googlesql.ASTFunctionCallEnums_NullHandlingModifierDefaultNullHandling:
 		return ""

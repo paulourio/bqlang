@@ -216,11 +216,15 @@ func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int
 
 func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
 	args := functionCallArgs(p.tree, n)
+	if len(args) > maxArgs {
+		return false
+	}
 
-	return len(args) <= maxArgs &&
-		countFunctionCallElements(n) <= 1 &&
+	mods := readCallModifiers(n)
+
+	return mods.count() <= 1 &&
 		p.areSimpleExprs2(args) &&
-		!p.hasComplexFunctionModifier(n)
+		!p.hasComplexFunctionModifier(mods)
 }
 
 func isBinaryOrConcatKind(k googlesql.ASTNodeKind) bool {
@@ -515,66 +519,75 @@ func (p *printer) areSimpleExprs2(exprs []googlesql.ASTExpressionNode) bool {
 	return allMatch(exprs, p.isSimpleExpr2)
 }
 
-func countFunctionCallElements(n *googlesql.ASTFunctionCall) int {
+// callModifiers holds the optional parts of a function call that follow
+// its arguments. Each is one parser call to read, and a call is checked for
+// simplicity and then printed, so they are read once for each and passed
+// along.
+type callModifiers struct {
+	nullHandling googlesql.ASTFunctionCallEnums_NullHandlingModifier
+	where        *googlesql.ASTWhereClause
+	havingMod    *googlesql.ASTHavingModifier
+	groupBy      *googlesql.ASTGroupBy
+	having       *googlesql.ASTHaving
+	clamped      *googlesql.ASTClampedBetweenModifier
+	withReport   *googlesql.ASTWithReportModifier
+	orderBy      *googlesql.ASTOrderBy
+	limitOffset  *googlesql.ASTLimitOffset
+}
+
+func readCallModifiers(n *googlesql.ASTFunctionCall) callModifiers {
+	var m callModifiers
+
+	m.nullHandling, _ = n.NullHandlingModifier()
+	m.where, _ = n.WhereExpr()
+	m.havingMod, _ = n.HavingModifier()
+	m.groupBy, _ = n.GroupBy()
+	m.having, _ = n.HavingExpr()
+	m.clamped, _ = n.ClampedBetweenModifier()
+	m.withReport, _ = n.WithReportModifier()
+	m.orderBy, _ = n.OrderBy()
+	m.limitOffset, _ = n.LimitOffset()
+
+	return m
+}
+
+// count returns how many modifiers the call has.
+func (m callModifiers) count() int {
 	elems := 0
 
-	if nh, _ := n.NullHandlingModifier(); nh != googlesql.ASTFunctionCallEnums_NullHandlingModifierDefaultNullHandling {
+	if m.nullHandling != googlesql.ASTFunctionCallEnums_NullHandlingModifierDefaultNullHandling {
 		elems++
 	}
 
-	if hm, _ := n.HavingModifier(); nodeDefined(hm) {
-		elems++
-	}
-
-	if cb, _ := n.ClampedBetweenModifier(); nodeDefined(cb) {
-		elems++
-	}
-
-	if ob, _ := n.OrderBy(); nodeDefined(ob) {
-		elems++
-	}
-
-	if lo, _ := n.LimitOffset(); nodeDefined(lo) {
-		elems++
-	}
-
-	if gb, _ := n.GroupBy(); nodeDefined(gb) {
-		elems++
-	}
-
-	if we, _ := n.WhereExpr(); nodeDefined(we) {
-		elems++
-	}
-
-	if he, _ := n.HavingExpr(); nodeDefined(he) {
-		elems++
-	}
-
-	if wr, _ := n.WithReportModifier(); nodeDefined(wr) {
-		elems++
+	for _, mod := range [...]googlesql.ASTNode{
+		m.havingMod, m.clamped, m.orderBy, m.limitOffset, m.groupBy, m.where, m.having, m.withReport,
+	} {
+		if nodeDefined(mod) {
+			elems++
+		}
 	}
 
 	return elems
 }
 
-func (p *printer) hasComplexFunctionModifier(n *googlesql.ASTFunctionCall) bool {
-	if we, _ := n.WhereExpr(); nodeDefined(we) {
+func (p *printer) hasComplexFunctionModifier(m callModifiers) bool {
+	if we := m.where; nodeDefined(we) {
 		if expr, _ := we.Expression(); !p.isSimpleExpr(expr) {
 			return true
 		}
 	}
 
-	if he, _ := n.HavingExpr(); nodeDefined(he) {
+	if he := m.having; nodeDefined(he) {
 		if expr, _ := he.Expression(); !p.isSimpleExpr(expr) {
 			return true
 		}
 	}
 
-	if gb, _ := n.GroupBy(); nodeDefined(gb) && p.isComplexGroupByModifier(gb) {
+	if gb := m.groupBy; nodeDefined(gb) && p.isComplexGroupByModifier(gb) {
 		return true
 	}
 
-	if wr, _ := n.WithReportModifier(); nodeDefined(wr) {
+	if wr := m.withReport; nodeDefined(wr) {
 		if ol, _ := wr.OptionsList(); nodeDefined(ol) {
 			entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](p.tree, ol)
 			if len(entries) > 1 || !p.isSimpleOptionsList(ol) {
