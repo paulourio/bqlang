@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-11-29
+
 ### Changed
 
 - Splitting semantic tokens at line breaks steps through the lines in order instead of searching all of them for every token, through the new `LineIndex.PositionFrom`. A keystroke on a 3,000-statement document runs 2.5% fewer instructions.
