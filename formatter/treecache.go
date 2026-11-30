@@ -32,7 +32,9 @@ import (
 type treeCache struct {
 	m map[uint64]*nodeFacts
 	// block hands out nodeFacts in batches so the cache does not allocate
-	// once per node.
+	// once per node. Each batch is as large as the cache so far, between
+	// minFactBlock and maxFactBlock, so a short query does not pay for a
+	// large one.
 	block []nodeFacts
 	// kids backs every cached child list; each list is a full slice
 	// expression of it, so appending to kids never changes a stored list.
@@ -58,7 +60,10 @@ const (
 	knowChildren
 )
 
-const factBlockSize = 256
+const (
+	minFactBlock = 16
+	maxFactBlock = 256
+)
 
 func newTreeCache() *treeCache {
 	return &treeCache{m: make(map[uint64]*nodeFacts)}
@@ -80,7 +85,7 @@ func (c *treeCache) facts(n googlesql.ASTNode) *nodeFacts {
 	}
 
 	if len(c.block) == 0 {
-		c.block = make([]nodeFacts, factBlockSize)
+		c.block = make([]nodeFacts, min(max(len(c.m), minFactBlock), maxFactBlock))
 	}
 
 	f := &c.block[0]
