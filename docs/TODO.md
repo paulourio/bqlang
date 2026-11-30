@@ -6,7 +6,14 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Performance
 
-- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` taking 17.8% less time on a pinned idle P-core. One step remains: publishing only changed cost and diagnostics, a protocol change that bqui should agree to.
+- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` taking 17.8% less time on a pinned idle P-core. The benchmark `BenchmarkEditorCorpusDocument` types into the bqlint corpus repeated to 3,042 statements (1.8 MB) whose tables have sizes, so 2,028 statements are priced; there a keystroke took 625 ms until the cost summary stopped walking the token list once per statement (`003d0ad`), and takes 117 to 127 ms since. Of that, 94% is `ChangeDocument`, spent in passes over the whole document:
+  - lint rules, 34%, of which `BQG004` rescanning the whole text is 12%;
+  - the script overlay's replay, 27%, mostly a SHA-256 digest per statement (`updateOverlayDigest`) and routine fingerprints;
+  - semantic tokens, 11%, and splitting the statements again, 8%.
+
+  Publishing only changed cost and diagnostics would be a protocol change that bqui should agree to, and the server side would gain little from it: on that document a full publish is 488 KB of diagnostics and 1.15 MB of cost, which the server encodes in 3.7 ms. Typing a character changes no cost entry and only the diagnostics after it on its line, while a newline moves the range of every later entry, so a delta keyed by position would still resend about half of both. Whether the change pays depends on what parsing and redrawing 1.6 MB per keystroke costs bqui, which bqui should measure before a protocol is designed.
+
+  Done when each whole-document pass above is made incremental or kept with a measured reason, and bqui has reported its cost of a full publish.
 
   The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
 

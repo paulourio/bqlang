@@ -630,6 +630,8 @@ Allocations fell 10% to 11% for formatting and 16% per keystroke. All 19 rounds 
 
 The single-core timings above ran on 2026-11-30 on CPU 10, a P-core whose SMT sibling is offline, with each change against its own parent and all five pairs interleaved in alternating order. A round counted only when no more than a third of its 2-second samples saw the other P-cores' load or CPU pressure above the gate, and 10 such rounds of 2 runs per benchmark gave 20 runs per side for `benchstat`; 7 earlier rounds, during another session's builds, were dropped.
 
+**Quadratic cost summary, 2026-11-30.** The editor benchmarks read tables without sizes, so none of their statements was priced. On the bqlint corpus repeated to 3,042 statements (1.8 MB), with a size added to every schema so that 2,028 statements are priced, `DocumentCost` took 577 ms per keystroke: `statementOrigRange` and `statementHeaderRange` each walked the token list from the document's first token for every priced statement. Scanner tokens are sorted and do not overlap, so a binary search now finds a statement's first token (`003d0ad`, `tokensFrom`), and the summary takes 5.4 ms. A test compares both ranges with the linear walk on 39,568 spans of the corpus files and a Jinja document, including spans that start inside a token, in trivia and past the text, and three wrong searches each fail it. The new `BenchmarkEditorCorpusDocument` (`8465492`) types into that document: on a pinned idle P-core a keystroke takes 126.9 instead of 625.1 ms for a character (−79.7%) and 131.1 instead of 621.5 ms for a newline (−78.9%), medians of 5 interleaved runs, with the same allocations.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).

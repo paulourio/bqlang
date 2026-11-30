@@ -15,6 +15,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Fixed
 
+- The language server priced a document in time quadratic in its length: for each priced statement, the cost summary walked the token list from the start of the document. A keystroke in a 3,000-statement document whose tables have sizes took 625 ms and now takes 127 ms; the summary alone went from 577 ms to 5.4 ms.
 - Semantic tokens no longer depend on where a statement sits in the document. When two tokens of one priority cover the same range with different types, the first one collected now wins; the sort before was unstable on larger documents, so in 400 copies of one `CREATE TEMP TABLE` statement the table name was colored as a class in 394 and as a property in 6.
 - The `ML.PREDICT` function on a PCA model returns `principal_component_<i>` FLOAT64 columns, one per kept component, from `models.get` or from the script's `num_principal_components`. The input columns the model reads are dropped unless the call passes `STRUCT(TRUE AS keep_original_columns)`, as BigQuery does, so a misspelled name after a component, or a feature column the output lacks, is now reported. The `keep_original_columns` setting on any other model type, which BigQuery rejects, keeps the approximation.
 
