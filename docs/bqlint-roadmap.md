@@ -597,6 +597,8 @@ The `ML.PREDICT` check found a bug: a model named in backticks with its dataset,
 
 Bytes per keystroke fell 22.8% on the plain document, 15.2% on the Jinja one, which gains only the sized token slice, and 14.5% on the sequence; the other rows have p<0.001.
 
+**Incremental rescan, 2026-11-29 21:37–22:31.** The function `syntax.RescanEdit` (`04e75a3`) rescans tokens only near an edit; `perf` counted 368.9 instead of 398.2 million instructions per keystroke on `EditorLargeDocument/stmts=3000`. The A/B against `cf01e07`, its parent, ran 30 rounds pinned to CPU 2 under the loosened gate, while other sessions' builds and this session's own work loaded the host; 13 rounds stayed quiet, and the runner waited 2,670 s for them. Over the quiet rounds a keystroke took 26.84 instead of 28.16 ms (−4.7%) with `x` inserted and 27.68 instead of 29.25 ms (−5.4%) with a space, p<0.001 over 26 samples; all 30 rounds give −6.1% and −4.7%. The Jinja keystroke (−3.0%, p=0.06) and the keystroke sequence (−1.4%, p=0.07) show no significant change; in the sequence, the catalog update and the requests after the edit outweigh the scan.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).

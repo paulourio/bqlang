@@ -19,13 +19,12 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   The CPU gains of the profiling pass that removed whole-document work from per-request paths (`2c9e1d2` through `6ae5684`) are measured in roadmap §7.2.
 
   Done when each step has an A/B on a pinned idle P-core.
-- [ ] **Timings pending a quiet host.** Three changes of 2026-11-29 have instruction counts, from `perf stat -e cpu_core/instructions/u` on a pinned P-core, but no timing yet. Done when each has a pinned A/B against the commit before it that shows the gain or no change.
-  - The incremental rescan (`syntax.RescanEdit`): a keystroke on `BenchmarkEditorLargeDocument/stmts=3000` runs 368.9 instead of 398.2 million instructions (−7.4%), and `BenchmarkEditorKeystrokeSequence/stmts=3000` 671.1 instead of 712.9 million. Still whole-document per keystroke on a 280 KB file: the trigger mask (about 6.6 million instructions), the statement split (8.8 million) and the line index (5.1 million).
+- [ ] **Timings pending a quiet host.** Two changes of 2026-11-29 have instruction counts, from `perf stat -e cpu_core/instructions/u` on a pinned P-core, but no timing yet. Done when each has a pinned A/B against the commit before it that shows the gain or no change.
   - Case-folded keyword checks without allocation (`foldkey.Upper` in the statement splitter and semantic tokens, `syntax.ContainsFoldASCII` in `BQG004`): a keystroke on `BenchmarkEditorLargeDocument/stmts=3000` runs 357.8 instead of 368.4 million instructions (−2.9%) and 127,425 instead of 151,426 allocations.
   - The formatter's cache of node ranges (`formatter/nodespans.go`): `BenchmarkFormatLargeScript` runs 391.6 instead of 441.7 million instructions (−11.4%) and `BenchmarkFormatComplexQuery` 19.6 instead of 21.8 million.
 
   ```bash
-  go test -run '^$' -bench 'BenchmarkEditor(LargeDocument|KeystrokeSequence)/(stmts=3000|jinja)' -count=10 ./internal/analysis/
+  go test -run '^$' -bench 'BenchmarkEditor(LargeDocument|KeystrokeSequence)/stmts=3000' -count=10 ./internal/analysis/
   go test -run '^$' -bench 'BenchmarkFormat' -count=10 ./formatter/
   ```
 - [ ] **Cross the WASM boundary less often (to investigate).** Profiles on 2026-11-29 found two places where much of the time goes to moving a parse tree out of the WASM module rather than to parsing it:
