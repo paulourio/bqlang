@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/foldkey"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter/rules"
 )
@@ -204,6 +205,10 @@ type ruleRegistry struct {
 	byPreset   []RuleSet
 	bindings   [MaxRules]rules.RuleBinding
 	dispatcher ASTDispatcher
+	// requiredKinds holds each binding's RequiredKinds as a KindPresent-style
+	// mask for the statement and script passes; the AST pass reads its own
+	// copy in dispatcher.
+	requiredKinds [MaxRules][8]uint64
 	// specs holds each rule's prepared bqconfig.RuleSpec, indexed like rules.
 	specs []bqconfig.RuleSpec
 }
@@ -398,10 +403,19 @@ func (r *ruleRegistry) registerBinding(b rules.RuleBinding) {
 	r.rules[id].Implemented = true
 	r.rules[id].RequiredTokens = uint64(b.RequiredTokens)
 	r.rules[id].RequiredKinds = slices.Clone(b.RequiredKinds)
+	r.requiredKinds[id] = [8]uint64{}
+	sqlir.SetKindMask(&r.requiredKinds[id], b.RequiredKinds...)
 
 	if b.CheckASTNode != nil {
 		r.dispatcher.Register(id, r.rules[id].Code, b.RequiredTokens, b.ASTKinds, b.RequiredKinds, b.CheckASTNode)
 	}
+}
+
+// admits reports whether a statement, or a script, whose lexical triggers
+// are mask and whose node kinds are kindPresent carries every token and node
+// kind that rule id's binding requires.
+func (r *ruleRegistry) admits(id RuleID, mask syntax.TokenTriggerMask, kindPresent *[8]uint64) bool {
+	return mask.Has(r.bindings[id].RequiredTokens) && hasAllKinds(kindPresent, &r.requiredKinds[id])
 }
 
 func (r *ruleRegistry) registerKey(key string, id RuleID) {

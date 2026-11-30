@@ -58,6 +58,13 @@ type Finding struct {
 }
 
 // RuleBinding connects a registered rule code to its pure-Go evaluation handlers.
+//
+// RequiredTokens and RequiredKinds form the rule's pre-filter: the linter
+// skips the rule wherever a required lexical trigger or node kind is absent,
+// so together they must name only facts without which the rule provably
+// reports nothing. AST and statement rules test them per statement, script
+// rules against the union over the script's parsed statements, and lexical
+// rules test RequiredTokens against the whole document.
 type RuleBinding struct {
 	Code           string
 	RequiredTokens syntax.TokenTriggerMask

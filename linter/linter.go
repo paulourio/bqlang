@@ -1561,7 +1561,7 @@ func (l *Linter) runStatementRules(
 			return true
 		}
 
-		if st.FlatAST != nil && !st.FlatAST.TriggerMask.Has(b.RequiredTokens) {
+		if st.FlatAST != nil && !l.registry.admits(id, st.FlatAST.TriggerMask, &st.FlatAST.KindPresent) {
 			return true
 		}
 
@@ -1609,9 +1609,10 @@ func (l *Linter) runScriptRules(
 		active = active.AndNot(l.registry.resolutionRequired)
 	}
 
+	scriptMask, scriptKinds := scriptTriggers(input.Statements)
 	active.ForEach(func(id RuleID) bool {
 		b := &l.registry.bindings[id]
-		if b.CheckScript == nil {
+		if b.CheckScript == nil || !l.registry.admits(id, scriptMask, &scriptKinds) {
 			return true
 		}
 
@@ -1642,6 +1643,27 @@ func (l *Linter) runScriptRules(
 
 		return true
 	})
+}
+
+// scriptTriggers returns the union of the lexical triggers and node kinds of
+// the parsed statements. A script rule sees every statement, so its
+// pre-filter is tested against this union.
+func scriptTriggers(stmts []PreparedStatement) (syntax.TokenTriggerMask, [8]uint64) {
+	var (
+		mask  syntax.TokenTriggerMask
+		kinds [8]uint64
+	)
+
+	for i := range stmts {
+		if a := stmts[i].FlatAST; a != nil {
+			mask |= a.TriggerMask
+			for w := range kinds {
+				kinds[w] |= a.KindPresent[w]
+			}
+		}
+	}
+
+	return mask, kinds
 }
 
 func hasAnyResolved(stmts []PreparedStatement) bool {
