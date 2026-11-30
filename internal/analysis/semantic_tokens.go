@@ -1,10 +1,10 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -180,17 +180,11 @@ func resolveOverlaps(candidates []ByteSemanticToken) []ByteSemanticToken {
 		}
 	}
 
-	sort.Slice(filtered, func(i, j int) bool {
-		if filtered[i].Priority != filtered[j].Priority {
-			return filtered[i].Priority > filtered[j].Priority
-		}
-
-		if filtered[i].Start != filtered[j].Start {
-			return filtered[i].Start < filtered[j].Start
-		}
-
-		return filtered[i].End < filtered[j].End
-	})
+	// slices.SortFunc runs the same pdqsort as sort.Slice without its
+	// reflection-based swaps, which took most of this function's time on a
+	// large document; for equal keys it makes the same moves, so the order
+	// of tied candidates, and with it the result, is unchanged.
+	slices.SortFunc(filtered, compareCandidates)
 
 	var placed []ByteSemanticToken
 	for i := 0; i < len(filtered); {
@@ -206,6 +200,19 @@ func resolveOverlaps(candidates []ByteSemanticToken) []ByteSemanticToken {
 	}
 
 	return placed
+}
+
+// compareCandidates orders candidates by descending priority, then by
+// start and end.
+func compareCandidates(a, b ByteSemanticToken) int {
+	switch {
+	case a.Priority != b.Priority:
+		return cmp.Compare(b.Priority, a.Priority)
+	case a.Start != b.Start:
+		return cmp.Compare(a.Start, b.Start)
+	default:
+		return cmp.Compare(a.End, b.End)
+	}
 }
 
 func mergeSamePrioritySorted(tokens []ByteSemanticToken) []ByteSemanticToken {
@@ -306,17 +313,23 @@ func splitByteTokensAcrossLines(li *syntax.LineIndex, tokens []ByteSemanticToken
 		return nil
 	}
 
+	// The tokens are in document order, so each lookup steps forward from
+	// the previous token's line instead of searching all lines.
 	out := make([]AbsSemanticToken, 0, len(tokens))
+	line := 0
+
 	for _, tok := range tokens {
-		out = appendSplitTokenAcrossLines(out, li, tok)
+		out, line = appendSplitTokenAcrossLines(out, li, tok, line)
 	}
 
 	return out
 }
 
-func appendSplitTokenAcrossLines(out []AbsSemanticToken, li *syntax.LineIndex, tok ByteSemanticToken) []AbsSemanticToken {
-	startPos := li.PositionAt(tok.Start)
-	endPos := li.PositionAt(tok.End)
+// appendSplitTokenAcrossLines appends tok, split at line breaks, and
+// returns the line it starts on, as the next token's hint.
+func appendSplitTokenAcrossLines(out []AbsSemanticToken, li *syntax.LineIndex, tok ByteSemanticToken, hint int) ([]AbsSemanticToken, int) {
+	startPos, startLine := li.PositionFrom(tok.Start, hint)
+	endPos, _ := li.PositionFrom(tok.End, startLine)
 
 	if startPos.Line == endPos.Line {
 		if length := endPos.Character - startPos.Character; length > 0 {
@@ -329,7 +342,7 @@ func appendSplitTokenAcrossLines(out []AbsSemanticToken, li *syntax.LineIndex, t
 			})
 		}
 
-		return out
+		return out, startLine
 	}
 
 	for line := startPos.Line; line <= endPos.Line; line++ {
@@ -338,7 +351,7 @@ func appendSplitTokenAcrossLines(out []AbsSemanticToken, li *syntax.LineIndex, t
 		}
 	}
 
-	return out
+	return out, startLine
 }
 
 func multilineLineSegment(

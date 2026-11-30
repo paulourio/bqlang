@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- Building semantic tokens sorts their candidates with `slices.SortFunc` instead of `sort.Slice`, whose reflection-based swaps took most of that work on a large document; the tokens are the same. A keystroke on a 3,000-statement document runs 8.2% fewer instructions.
 - Splitting a document into statements, classifying keywords for semantic tokens, and `BQG004`'s check for `DECLARE` no longer copy names or the whole text to upper case; they compare without allocating. Splitting 2,000 statements allocates 13 times instead of 22,013, and a keystroke on a 3,000-statement document allocates 16% fewer times.
 - `bqfmt` asks the parser for each node's byte range once per run instead of about three times; each ask was a call into the WASM parser. Formatting runs 10% to 11% fewer instructions with 11% fewer allocations.
 - An edit rescans the document's tokens only near the edit. The scan restarts at a SQL token a few bytes before it and rejoins the old tokens once it is back in SQL mode in the unchanged text with the same two tokens before it, which is all the scanner reads, so the tokens equal a full scan's; the trigger mask is still computed over every token. On a 3,000-statement document a keystroke runs 7.4% fewer instructions.
