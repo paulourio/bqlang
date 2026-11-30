@@ -171,7 +171,7 @@ func bqvAnalyzedColumns(t *testing.T, store *catalog.Store, lang *googlesql.Lang
 			return cat.QueryColumns(q, opts, cat.TypeFactory())
 		})
 		cat.SetTVFOutputs(sqlir.TVFOutputs(flat, cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
-			return cat.TVFCallOutput(call.Path, call.Model, call.Input, opts)
+			return cat.TVFCallOutput(call, opts)
 		}))
 
 		var ok bool

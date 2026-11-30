@@ -31,6 +31,11 @@ type ModelMeta struct {
 	// LabelColumns are the columns ML.PREDICT adds, named as it names them
 	// (predicted_<label>) with their output types.
 	LabelColumns []ColumnMeta
+	// FeatureColumns are the input columns the model reads.
+	FeatureColumns []ColumnMeta
+	// Components is the number of principal components a PCA model kept,
+	// from its last training run; 0 for other models.
+	Components int
 }
 
 type modelCacheEntry struct {
@@ -40,11 +45,19 @@ type modelCacheEntry struct {
 
 // modelJSON is the part of a models.get response that ModelMeta reads.
 type modelJSON struct {
-	ModelType    string `json:"modelType"`
-	LabelColumns []struct {
-		Name string          `json:"name"`
-		Type standardSQLType `json:"type"`
-	} `json:"labelColumns"`
+	ModelType      string            `json:"modelType"`
+	LabelColumns   []modelColumnJSON `json:"labelColumns"`
+	FeatureColumns []modelColumnJSON `json:"featureColumns"`
+	TrainingRuns   []struct {
+		Results []struct {
+			PrincipalComponentInfos []json.RawMessage `json:"principalComponentInfos"`
+		} `json:"results"`
+	} `json:"trainingRuns"`
+}
+
+type modelColumnJSON struct {
+	Name string          `json:"name"`
+	Type standardSQLType `json:"type"`
 }
 
 // standardSQLType is the API's StandardSqlDataType.
@@ -96,10 +109,21 @@ func DecodeModelJSON(data []byte, ref TableRef) (*ModelMeta, error) {
 		meta.LabelColumns = append(meta.LabelColumns, lc.Type.column(lc.Name))
 	}
 
+	for _, fc := range raw.FeatureColumns {
+		meta.FeatureColumns = append(meta.FeatureColumns, fc.Type.column(fc.Name))
+	}
+
+	// The model is the last run's last iteration.
+	if n := len(raw.TrainingRuns); n > 0 {
+		if res := raw.TrainingRuns[n-1].Results; len(res) > 0 {
+			meta.Components = len(res[len(res)-1].PrincipalComponentInfos)
+		}
+	}
+
 	return meta, nil
 }
 
-// FetchModel retrieves a model's type and label columns via models.get.
+// FetchModel retrieves a model's type and columns via models.get.
 func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, error) {
 	if !ref.IsComplete() {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidTableRef, ref.FullName())
@@ -132,6 +156,7 @@ func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, 
 
 	cp := *meta
 	cp.LabelColumns = append([]ColumnMeta(nil), meta.LabelColumns...)
+	cp.FeatureColumns = append([]ColumnMeta(nil), meta.FeatureColumns...)
 
 	return &cp, nil
 }

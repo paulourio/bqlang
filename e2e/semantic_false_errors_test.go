@@ -214,6 +214,26 @@ func semanticFalseErrorCases() []semanticCase {
 				"SELECT predicted_country + 1 FROM ML.PREDICT(MODEL analytics.churn2, TABLE users);\n",
 			wantSemantic: []string{"operator +"},
 		},
+		// A PCA model adds principal_component_<i> columns and drops the
+		// input columns it reads unless the call keeps them.
+		{
+			name: "ml_predict_script_pca",
+			sql: "CREATE OR REPLACE MODEL analytics.emb OPTIONS (model_type = 'PCA', num_principal_components = 2) AS SELECT user_id FROM users;\n" +
+				"SELECT principal_component_1 + principal_component_2 AS s, country FROM ML.PREDICT(MODEL analytics.emb, TABLE users);\n" +
+				"SELECT user_id FROM ML.PREDICT(MODEL analytics.emb, TABLE users, STRUCT(TRUE AS keep_original_columns));\n",
+		},
+		{
+			name: "control_misspelling_after_a_principal_component",
+			sql: "CREATE OR REPLACE MODEL analytics.emb OPTIONS (model_type = 'PCA', num_principal_components = 2) AS SELECT user_id FROM users;\n" +
+				"SELECT principal_component_2, contry FROM ML.PREDICT(MODEL analytics.emb, TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: contry"},
+		},
+		{
+			name: "control_pca_feature_left_out",
+			sql: "CREATE OR REPLACE MODEL analytics.emb OPTIONS (model_type = 'PCA', num_principal_components = 2) AS SELECT user_id FROM users;\n" +
+				"SELECT user_id FROM ML.PREDICT(MODEL analytics.emb, TABLE users);\n",
+			wantSemantic: []string{"Unrecognized name: user_id"},
+		},
 		// A call that passes an ANY TABLE function a known table gets the
 		// schema its body selects from that table, typed.
 		{

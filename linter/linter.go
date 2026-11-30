@@ -970,7 +970,7 @@ func analyzeSQLNodeLocked(
 		return ss.cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
 	scriptTVFs := sqlir.TVFOutputs(flatAST, ss.cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
-		return ss.cat.TVFCallOutput(call.Path, call.Model, call.Input, ss.analyzerOpts)
+		return ss.cat.TVFCallOutput(call, ss.analyzerOpts)
 	})
 	mark := ss.cat.Mark()
 

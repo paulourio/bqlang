@@ -57,6 +57,9 @@ type ScriptRoutine struct {
 	Body string
 	// ModelType is the upper-case model_type of a RoutineModel.
 	ModelType string
+	// Outputs is the num_principal_components of a PCA RoutineModel, whose
+	// Columns are its feature columns; 0 when unknown.
+	Outputs int
 }
 
 // Fingerprint returns a string that changes whenever the routine's name,
@@ -64,7 +67,7 @@ type ScriptRoutine struct {
 func (r ScriptRoutine) Fingerprint() string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%d:%s%s(", r.Kind, r.ModelType, strings.ToLower(strings.Join(r.Name, ".")))
+	fmt.Fprintf(&b, "%d:%s/%d:%s(", r.Kind, r.ModelType, r.Outputs, strings.ToLower(strings.Join(r.Name, ".")))
 	for i, arg := range r.Args {
 		if i > 0 {
 			b.WriteByte(',')

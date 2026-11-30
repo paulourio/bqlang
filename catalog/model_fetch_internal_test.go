@@ -24,6 +24,12 @@ const (
 	logregModelJSON = `{"modelReference": {"projectId": "my-proj", "datasetId": "analytics", "modelId": "churn"}, "modelType": "LOGISTIC_REGRESSION", "labelColumns": [{"name": "predicted_str_label", "type": {"typeKind": "STRING"}}], "featureColumns": [{"name": "x", "type": {"typeKind": "INT64"}}, {"name": "y", "type": {"typeKind": "FLOAT64"}}]}`
 	linregModelJSON = `{"modelReference": {"projectId": "my-proj", "datasetId": "analytics", "modelId": "reg"}, "modelType": "LINEAR_REGRESSION", "labelColumns": [{"name": "predicted_num_label", "type": {"typeKind": "FLOAT64"}}]}`
 	kmeansModelJSON = `{"modelReference": {"projectId": "my-proj", "datasetId": "analytics", "modelId": "seg"}, "modelType": "KMEANS"}`
+	// A PCA model with pca_explained_variance_ratio = 0.9 on x, y and
+	// str_label, which kept 3 components.
+	pcaModelJSON = `{"modelReference": {"projectId": "my-proj", "datasetId": "analytics", "modelId": "emb"}, "modelType": "PCA", "trainingRuns": [{"trainingOptions": {"pcaExplainedVarianceRatio": 0.9, "scaleFeatures": true, "pcaSolver": "FULL"}, "results": [{"index": 0, "durationMs": "2241", "principalComponentInfos": [{"principalComponentId": "0", "explainedVariance": 1.429525676403004, "explainedVarianceRatio": 0.4710936888146265, "cumulativeExplainedVarianceRatio": 0.4710936888146265}, {"principalComponentId": "1", "explainedVariance": 0.9999999999999997, "explainedVarianceRatio": 0.32954545454545453, "cumulativeExplainedVarianceRatio": 0.800639143360081}, {"principalComponentId": "2", "explainedVariance": 0.5172413793103448, "explainedVarianceRatio": 0.1704545454545455, "cumulativeExplainedVarianceRatio": 0.9710936888146265}]}]}], "featureColumns": [{"name": "x", "type": {"typeKind": "INT64"}}, {"name": "y", "type": {"typeKind": "FLOAT64"}}, {"name": "str_label", "type": {"typeKind": "STRING"}}]}`
+	// A PCA model with num_principal_components = 2 and TRANSFORM (x, y * 2
+	// AS y2): its feature columns are the clause's inputs.
+	pcaTransformModelJSON = `{"modelReference": {"projectId": "my-proj", "datasetId": "analytics", "modelId": "emb2"}, "modelType": "PCA", "trainingRuns": [{"trainingOptions": {"numPrincipalComponents": "2", "scaleFeatures": true, "pcaSolver": "FULL"}, "results": [{"index": 0, "durationMs": "2471", "principalComponentInfos": [{"principalComponentId": "0", "explainedVariance": 1, "explainedVarianceRatio": 0.5000000000000001, "cumulativeExplainedVarianceRatio": 0.5000000000000001}, {"principalComponentId": "1", "explainedVariance": 0.9999999999999997, "explainedVarianceRatio": 0.49999999999999994, "cumulativeExplainedVarianceRatio": 1}]}]}], "featureColumns": [{"name": "y", "type": {"typeKind": "FLOAT64"}}, {"name": "x", "type": {"typeKind": "INT64"}}], "transformColumns": [{"name": "x", "type": {"typeKind": "INT64"}, "transformSql": "x"}, {"name": "y2", "type": {"typeKind": "FLOAT64"}, "transformSql": "y * 2"}]}`
 )
 
 func TestDecodeModelJSONFromBigQuery(t *testing.T) {
@@ -32,7 +38,11 @@ func TestDecodeModelJSONFromBigQuery(t *testing.T) {
 	ref := TableRef{Project: "my-proj", Dataset: "analytics", Table: "churn"}
 	meta, err := DecodeModelJSON([]byte(logregModelJSON), ref)
 	require.NoError(t, err)
-	assert.Equal(t, &ModelMeta{Ref: ref, ModelType: "LOGISTIC_REGRESSION", LabelColumns: []ColumnMeta{{Name: "predicted_str_label", Type: "STRING"}}}, meta)
+	assert.Equal(t, &ModelMeta{
+		Ref: ref, ModelType: "LOGISTIC_REGRESSION",
+		LabelColumns:   []ColumnMeta{{Name: "predicted_str_label", Type: "STRING"}},
+		FeatureColumns: []ColumnMeta{{Name: "x", Type: "INT64"}, {Name: "y", Type: "FLOAT64"}},
+	}, meta)
 
 	m, ok := predictModelFromAPI(meta)
 	require.True(t, ok)
@@ -40,13 +50,13 @@ func TestDecodeModelJSONFromBigQuery(t *testing.T) {
 		{Name: "predicted_str_label", Type: "STRING"},
 		{Name: "predicted_str_label_probs", Type: "STRUCT", Mode: ModeRepeated, Fields: []ColumnMeta{{Name: "label", Type: "STRING"}, {Name: "prob", Type: "FLOAT64"}}},
 		{Name: "x", Type: "INT64"},
-	}, predictColumns(m, []ColumnMeta{{Name: "x", Type: "INT64"}}))
+	}, predictColumns(m, []ColumnMeta{{Name: "x", Type: "INT64"}}, false))
 
 	reg, err := DecodeModelJSON([]byte(linregModelJSON), ref)
 	require.NoError(t, err)
 	m, ok = predictModelFromAPI(reg)
 	require.True(t, ok)
-	assert.Equal(t, []ColumnMeta{{Name: "predicted_num_label", Type: "FLOAT64"}}, predictColumns(m, nil))
+	assert.Equal(t, []ColumnMeta{{Name: "predicted_num_label", Type: "FLOAT64"}}, predictColumns(m, nil, false))
 
 	km, err := DecodeModelJSON([]byte(kmeansModelJSON), ref)
 	require.NoError(t, err)
@@ -55,7 +65,38 @@ func TestDecodeModelJSONFromBigQuery(t *testing.T) {
 	assert.Equal(t, "kmeans", m.family)
 
 	_, ok = predictModelFromAPI(&ModelMeta{ModelType: "PCA"})
-	assert.False(t, ok, "a model type whose output is not typed")
+	assert.False(t, ok, "a PCA model with no training results")
+
+	for _, typ := range []string{"AUTOENCODER", "ARIMA_PLUS", "MATRIX_FACTORIZATION", "TENSORFLOW", "ONNX", "XGBOOST"} {
+		_, ok = predictModelFromAPI(&ModelMeta{ModelType: typ, FeatureColumns: []ColumnMeta{{Name: "x", Type: "INT64"}}})
+		assert.False(t, ok, "%s: a model type whose output is not typed", typ)
+	}
+}
+
+// TestPCAPredictColumnsFromBigQuery decodes the models.get responses of PCA
+// models and checks ML.PREDICT's output against the dry-run schemas
+// BigQuery gave on 2026-11-29 for the input (x, y, str_label, passthrough).
+func TestPCAPredictColumnsFromBigQuery(t *testing.T) {
+	t.Parallel()
+
+	input := []ColumnMeta{{Name: "x", Type: "INT64"}, {Name: "y", Type: "FLOAT64"}, {Name: "str_label", Type: "STRING"}, {Name: "passthrough", Type: "STRING"}}
+	pc := func(i string) ColumnMeta { return ColumnMeta{Name: "principal_component_" + i, Type: "FLOAT64"} }
+
+	meta, err := DecodeModelJSON([]byte(pcaModelJSON), TableRef{Project: "my-proj", Dataset: "analytics", Table: "emb"})
+	require.NoError(t, err)
+	assert.Equal(t, 3, meta.Components, "one per principalComponentInfos entry of the last result")
+
+	m, ok := predictModelFromAPI(meta)
+	require.True(t, ok)
+	assert.Equal(t, []ColumnMeta{pc("1"), pc("2"), pc("3"), input[3]}, predictColumns(m, input, false), "the features leave the output")
+	assert.Equal(t, append([]ColumnMeta{pc("1"), pc("2"), pc("3")}, input...), predictColumns(m, input, true), "keep_original_columns keeps them")
+
+	meta, err = DecodeModelJSON([]byte(pcaTransformModelJSON), TableRef{Project: "my-proj", Dataset: "analytics", Table: "emb2"})
+	require.NoError(t, err)
+
+	m, ok = predictModelFromAPI(meta)
+	require.True(t, ok)
+	assert.Equal(t, []ColumnMeta{pc("1"), pc("2"), input[2], input[3]}, predictColumns(m, input, false), "the TRANSFORM inputs leave the output")
 }
 
 // TestModelCacheBound fills the model cache to its limit, then crosses it:

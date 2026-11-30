@@ -1631,7 +1631,7 @@ func analyzeSQLStatementWASM(
 		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
 	scriptTVFs := sqlir.TVFOutputs(flatAST, cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
-		return cat.TVFCallOutput(call.Path, call.Model, call.Input, ss.analyzerOpts)
+		return cat.TVFCallOutput(call, ss.analyzerOpts)
 	})
 	mark := cat.Mark()
 

@@ -149,6 +149,52 @@ func TestTVFOutputsNeedEveryCallToAgree(t *testing.T) {
 	assert.Nil(t, outputs("SELECT 1 FROM f((SELECT 1 AS z))"), "a query input that did not analyze")
 }
 
+// TestTVFOutputsPassTheCallSettings checks the settings a call's
+// STRUCT(value AS name, ...) argument gives, which decide ML.PREDICT's
+// output on a PCA model, and that an argument whose settings the text does
+// not show is reported.
+func TestTVFOutputsPassTheCallSettings(t *testing.T) {
+	t.Parallel()
+
+	tables := func([]string) ([]catalog.ColumnMeta, bool) {
+		return []catalog.ColumnMeta{{Name: "x", Type: "INT64"}}, true
+	}
+
+	settings := func(sql string) (map[string]string, bool) {
+		var (
+			got    map[string]string
+			opaque bool
+		)
+
+		sqlir.TVFOutputs(parseFlatASTs(t, sql)[0], tables, nil, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
+			got, opaque = call.Settings, call.SettingsOpaque
+
+			return call.Input, true
+		})
+
+		return got, opaque
+	}
+
+	got, opaque := settings("SELECT x FROM ML.PREDICT(MODEL m, TABLE t)")
+	assert.Nil(t, got)
+	assert.False(t, opaque, "no settings argument")
+
+	got, opaque = settings("SELECT x FROM ML.PREDICT(MODEL m, TABLE t, STRUCT(TRUE AS Keep_Original_Columns, 0.5 AS threshold))")
+	assert.Equal(t, map[string]string{"keep_original_columns": "TRUE", "threshold": "0.5"}, got, "names lower-cased, values as written")
+	assert.False(t, opaque)
+
+	for _, sql := range []string{
+		"SELECT x FROM ML.PREDICT(MODEL m, TABLE t, STRUCT(TRUE))",
+		"SELECT x FROM ML.PREDICT(MODEL m, TABLE t, STRUCT<keep_original_columns BOOL>(TRUE))",
+		"SELECT x FROM ML.PREDICT(MODEL m, TABLE t, STRUCT(TRUE AS keep_original_columns, FALSE AS keep_original_columns))",
+		"SELECT x FROM ML.PREDICT(MODEL m, TABLE t, (SELECT AS STRUCT TRUE AS keep_original_columns))",
+		"SELECT x FROM ML.PREDICT(MODEL m, TABLE t, @settings)",
+	} {
+		_, opaque = settings(sql)
+		assert.True(t, opaque, sql)
+	}
+}
+
 func TestBlankStubNamedArgumentsKeepsOffsets(t *testing.T) {
 	t.Parallel()
 

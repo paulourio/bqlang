@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"math"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -10,8 +11,10 @@ import (
 // name, its upper-case model_type, and its label columns with the types the
 // training data gives them, so that ML.PREDICT on it can return exact
 // columns. The labels are input_label_cols, or the column named label by
-// default; a model without them, such as KMEANS, has none. Remote models
-// predict whatever their endpoint returns and are not recorded.
+// default; a model without them, such as KMEANS, has none. A PCA model
+// records its feature columns and num_principal_components instead, when
+// it trains without a TRANSFORM clause. Remote models predict whatever
+// their endpoint returns and are not recorded.
 func modelRoutine(stmt *googlesql.ResolvedCreateModelStmt) (ScriptRoutine, bool) {
 	name, err := stmt.NamePath()
 	if err != nil || len(name) == 0 {
@@ -27,7 +30,7 @@ func modelRoutine(stmt *googlesql.ResolvedCreateModelStmt) (ScriptRoutine, bool)
 		return ScriptRoutine{}, false
 	}
 
-	modelType, labels := "", []string(nil)
+	modelType, labels, components := "", []string(nil), 0
 
 	for _, opt := range opts {
 		optName, _ := opt.Name()
@@ -36,6 +39,8 @@ func modelRoutine(stmt *googlesql.ResolvedCreateModelStmt) (ScriptRoutine, bool)
 			modelType = strings.ToUpper(optionString(opt))
 		case "input_label_cols":
 			labels = optionStrings(opt)
+		case "num_principal_components":
+			components = optionInt(opt)
 		}
 	}
 
@@ -44,6 +49,18 @@ func modelRoutine(stmt *googlesql.ResolvedCreateModelStmt) (ScriptRoutine, bool)
 	}
 
 	r := ScriptRoutine{Kind: RoutineModel, Name: name, ModelType: modelType}
+	if modelType == "PCA" {
+		// With a TRANSFORM clause, ML.PREDICT drops the clause's inputs,
+		// which the resolved statement does not list; with
+		// pca_explained_variance_ratio, the component count comes from
+		// training.
+		if out, err := stmt.TransformOutputColumnList(); err == nil && len(out) == 0 && components > 0 {
+			r.Columns, r.Outputs = trainingColumns(stmt), components
+		}
+
+		return r, true
+	}
+
 	if !modelTakesLabel(modelType) {
 		return r, true
 	}
@@ -118,6 +135,36 @@ func optionString(opt *googlesql.ResolvedOption) string {
 	}
 
 	return vals[0]
+}
+
+// optionInt returns an INT64 literal option's value when it is positive and
+// fits in an int32, or 0.
+func optionInt(opt *googlesql.ResolvedOption) int {
+	expr, err := opt.Value()
+	if err != nil {
+		return 0
+	}
+
+	lit, ok := expr.(*googlesql.ResolvedLiteral)
+	if !ok || isTypedNil(lit) {
+		return 0
+	}
+
+	val, err := lit.Value()
+	if err != nil || val == nil {
+		return 0
+	}
+
+	if kind, kindErr := val.TypeKind(); kindErr != nil || kind != googlesql.TypeKindTypeInt64 {
+		return 0
+	}
+
+	n, err := val.Int64Value()
+	if err != nil || n <= 0 || n > math.MaxInt32 {
+		return 0
+	}
+
+	return int(n)
 }
 
 // optionStrings returns the strings of a string or ARRAY<STRING> literal

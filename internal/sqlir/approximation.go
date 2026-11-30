@@ -468,14 +468,7 @@ func AnalyzeTVFQueryArgs(a *FlatAST, columns func(sql string) ([]catalog.ColumnM
 }
 
 // TVFCall is one table-valued function call, as TVFOutputs passes it.
-type TVFCall struct {
-	// Path names the function.
-	Path []string
-	// Model is the path of its MODEL argument, or nil.
-	Model []string
-	// Input holds the columns of its first TABLE or query argument.
-	Input []catalog.ColumnMeta
-}
+type TVFCall = catalog.TVFCall
 
 // TVFOutputs returns, by catalog.TVFOutputKey, the output schema of each
 // table-valued function in a that output can compute exactly for every one
@@ -505,6 +498,7 @@ func TVFOutputs(
 		}
 
 		call := TVFCall{Path: a.PathParts(name), Model: tvfModelPath(a, id)}
+		call.Settings, call.SettingsOpaque = tvfSettings(a, id)
 		key := catalog.TVFOutputKey(call.Path)
 		if dropped[key] {
 			continue
@@ -577,6 +571,76 @@ func tvfModelPath(a *FlatAST, id uint32) []string {
 	}
 
 	return nil
+}
+
+// tvfSettings returns the fields of the STRUCT(value AS name, ...)
+// arguments of the TVF call id, by lower-case name, as the source text of
+// each value, such as ML.PREDICT's STRUCT(TRUE AS keep_original_columns).
+// opaque reports an argument besides the MODEL and the first relation that
+// is not such a STRUCT, whose settings the text does not show.
+func tvfSettings(a *FlatAST, id uint32) (settings map[string]string, opaque bool) {
+	relation := false
+
+	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
+		c := a.Nodes[arg].FirstChild
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || c == InvalidNode {
+			continue
+		}
+
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstModelClause:
+			continue
+		case googlesql.ASTNodeKindAstTableClause, googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstExpressionSubquery:
+			if !relation {
+				relation = true
+
+				continue
+			}
+		case googlesql.ASTNodeKindAstStructConstructorWithKeyword:
+			if structSettings(a, c, &settings) {
+				continue
+			}
+		default:
+		}
+
+		opaque = true
+	}
+
+	return settings, opaque
+}
+
+// structSettings adds the fields of the STRUCT constructor id to *settings
+// and reports whether each field has a name and no field repeats one.
+func structSettings(a *FlatAST, id uint32, settings *map[string]string) bool {
+	for field := range a.Children(id) {
+		if a.Kind(field) != googlesql.ASTNodeKindAstStructConstructorArg {
+			// A STRUCT<...> type ahead of the fields.
+			return false
+		}
+
+		value, alias := a.Nodes[field].FirstChild, a.ChildByKind(field, googlesql.ASTNodeKindAstAlias)
+		if value == InvalidNode || alias == InvalidNode {
+			return false
+		}
+
+		ident := a.Nodes[alias].FirstChild
+		if ident == InvalidNode {
+			return false
+		}
+
+		name := strings.ToLower(a.pathPart(ident))
+		if *settings == nil {
+			*settings = make(map[string]string)
+		}
+
+		if _, dup := (*settings)[name]; dup {
+			return false
+		}
+
+		(*settings)[name] = a.Text(value)
+	}
+
+	return true
 }
 
 // firstRelationInput returns the columns of the first TABLE or query
