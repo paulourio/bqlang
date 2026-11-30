@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -46,6 +47,9 @@ var (
 		"JSON": {}, "UUID": {}, "ANY": {}, "ARRAY": {}, "STRUCT": {}, "RANGE": {}, "MAP": {},
 	}
 	sqlKeywordSet = buildSQLKeywordSet()
+	// sqlKeywords holds the words of sqlKeywordSet for the per-token test
+	// in extractScannerTokens.
+	sqlKeywords = foldkey.NewUpperSet(slices.Collect(maps.Keys(sqlKeywordSet)))
 )
 
 func buildBuiltinFuncSet() map[string]struct{} {
@@ -96,6 +100,49 @@ func buildSQLKeywordSet() map[string]struct{} {
 	return out
 }
 
+// scannerKindClass says how extractScannerTokens classifies a token kind.
+type scannerKindClass struct {
+	typ       SemanticTokenType
+	modifiers SemanticTokenModifier
+	rule      scannerKindRule
+}
+
+type scannerKindRule uint8
+
+const (
+	ruleSkip       scannerKindRule = iota // no semantic token
+	ruleFixed                             // always typ and modifiers
+	ruleSQLIdent                          // a keyword when its text is one
+	ruleJinjaIdent                        // classifyJinjaIdent
+)
+
+// scannerKindClasses holds the class of every token kind; the kinds it
+// leaves out produce no semantic token.
+var scannerKindClasses = func() (t [256]scannerKindClass) {
+	fixed := func(typ SemanticTokenType, mods SemanticTokenModifier, kinds ...syntax.TokenKind) {
+		for _, k := range kinds {
+			t[k] = scannerKindClass{typ: typ, modifiers: mods, rule: ruleFixed}
+		}
+	}
+
+	fixed(TokenComment, 0, syntax.TokenComment, syntax.TokenJinjaComment)
+	fixed(TokenString, 0, syntax.TokenString, syntax.TokenBytes, syntax.TokenJinjaString)
+	fixed(TokenNumber, 0, syntax.TokenNumber, syntax.TokenJinjaNumber)
+	fixed(TokenParameter, 0, syntax.TokenParam)
+	fixed(TokenVariable, ModReadonly|ModDefaultLibrary, syntax.TokenSysVar)
+	fixed(TokenOperator, 0, syntax.TokenOperator, syntax.TokenJinjaOperator)
+	fixed(TokenMacro, 0, syntax.TokenJinjaExprOpen, syntax.TokenJinjaExprClose,
+		syntax.TokenJinjaBlockOpen, syntax.TokenJinjaBlockClose, syntax.TokenJinjaTagKeyword)
+	fixed(TokenKeyword, 0, syntax.TokenJinjaKeyword)
+	t[syntax.TokenIdent] = scannerKindClass{typ: TokenKeyword, rule: ruleSQLIdent}
+	t[syntax.TokenJinjaIdent] = scannerKindClass{rule: ruleJinjaIdent}
+
+	return t
+}()
+
+// extractScannerTokens classifies the scanner tokens of src. It runs on
+// every token of the document after each edit, so it reads each token in
+// place and classifies its kind with one table lookup.
 func extractScannerTokens(src string, tokens []syntax.Token) []ByteSemanticToken {
 	return classifyScannerTokens(src, tokens, collectJinjaMacroNames(src, tokens))
 }
@@ -105,8 +152,8 @@ func extractScannerTokens(src string, tokens []syntax.Token) []ByteSemanticToken
 func classifyScannerTokens(src string, tokens []syntax.Token, userMacros map[string]struct{}) []ByteSemanticToken {
 	out := make([]ByteSemanticToken, 0, len(tokens))
 
-	for i, tok := range tokens {
-		if bt, ok := classifyScannerToken(src, tokens, i, tok, userMacros); ok {
+	for i := range tokens {
+		if bt, ok := classifyScannerToken(src, tokens, i, tokens[i], userMacros); ok {
 			out = append(out, bt)
 		}
 	}
@@ -114,64 +161,50 @@ func classifyScannerTokens(src string, tokens []syntax.Token, userMacros map[str
 	return out
 }
 
-func collectJinjaMacroNames(src string, tokens []syntax.Token) map[string]struct{} {
-	macros := make(map[string]struct{})
-	for i, tok := range tokens {
-		if tok.Kind == syntax.TokenJinjaTagKeyword && tok.Text(src) == "macro" {
-			if next, ok := nextNonTriviaToken(tokens, i+1); ok && next.Kind == syntax.TokenJinjaIdent {
-				macros[next.Text(src)] = struct{}{}
-			}
-		}
-	}
-
-	return macros
-}
-
-func classifyScannerToken(
-	src string,
-	tokens []syntax.Token,
-	idx int,
-	tok syntax.Token,
-	userMacros map[string]struct{},
-) (ByteSemanticToken, bool) {
+// classifyScannerToken returns the semantic token of tok, tokens[i], or
+// false when it has none; the semantic-token splice classifies the tokens
+// of its window one at a time with it.
+func classifyScannerToken(src string, tokens []syntax.Token, i int, tok syntax.Token, userMacros map[string]struct{}) (ByteSemanticToken, bool) {
 	if tok.End <= tok.Start {
 		return ByteSemanticToken{}, false
 	}
 
-	switch tok.Kind {
-	case syntax.TokenComment, syntax.TokenJinjaComment:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenComment, Priority: priorityScanner}, true
-	case syntax.TokenString, syntax.TokenBytes, syntax.TokenJinjaString:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenString, Priority: priorityScanner}, true
-	case syntax.TokenNumber, syntax.TokenJinjaNumber:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenNumber, Priority: priorityScanner}, true
-	case syntax.TokenParam:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenParameter, Priority: priorityScanner}, true
-	case syntax.TokenSysVar:
-		return ByteSemanticToken{
-			Start: tok.Start, End: tok.End, Type: TokenVariable,
-			Modifiers: ModReadonly | ModDefaultLibrary, Priority: priorityScanner,
-		}, true
-	case syntax.TokenOperator, syntax.TokenJinjaOperator:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenOperator, Priority: priorityScanner}, true
-	case syntax.TokenJinjaExprOpen, syntax.TokenJinjaExprClose,
-		syntax.TokenJinjaBlockOpen, syntax.TokenJinjaBlockClose, syntax.TokenJinjaTagKeyword:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenMacro, Priority: priorityScanner}, true
-	case syntax.TokenJinjaKeyword:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenKeyword, Priority: priorityScanner}, true
-	case syntax.TokenJinjaIdent:
-		return classifyJinjaIdent(src, tokens, idx, tok, userMacros), true
-	case syntax.TokenIdent:
-		if tok.Mode == syntax.ModeSQL {
-			if _, ok := foldkey.Upper(sqlKeywordSet, tok.Text(src)); ok {
-				return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenKeyword, Priority: priorityScanner}, true
-			}
+	c := &scannerKindClasses[tok.Kind]
+	switch c.rule {
+	case ruleSkip:
+		return ByteSemanticToken{}, false
+	case ruleSQLIdent:
+		if tok.Mode != syntax.ModeSQL || !sqlKeywords.Has(tok.Text(src)) {
+			return ByteSemanticToken{}, false
+		}
+	case ruleJinjaIdent:
+		return classifyJinjaIdent(src, tokens, i, tok, userMacros), true
+	case ruleFixed:
+	}
+
+	return ByteSemanticToken{
+		Start: tok.Start, End: tok.End, Type: c.typ, Modifiers: c.modifiers, Priority: priorityScanner,
+	}, true
+}
+
+// collectJinjaMacroNames returns the names of the macros src defines, or
+// nil when it defines none.
+func collectJinjaMacroNames(src string, tokens []syntax.Token) map[string]struct{} {
+	var macros map[string]struct{}
+	for i := range tokens {
+		if tokens[i].Kind != syntax.TokenJinjaTagKeyword || tokens[i].Text(src) != "macro" {
+			continue
 		}
 
-		return ByteSemanticToken{}, false
-	default:
-		return ByteSemanticToken{}, false
+		if next, ok := nextNonTriviaToken(tokens, i+1); ok && next.Kind == syntax.TokenJinjaIdent {
+			if macros == nil {
+				macros = make(map[string]struct{})
+			}
+			macros[next.Text(src)] = struct{}{}
+		}
 	}
+
+	return macros
 }
 
 func classifyJinjaIdent(
