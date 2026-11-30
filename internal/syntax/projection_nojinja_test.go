@@ -98,3 +98,25 @@ func FuzzProjectWithoutJinja(f *testing.F) {
 		checkProjectWithoutJinja(t, src)
 	})
 }
+
+// TestSplitStatementsAllocatesPerDocumentNotPerName checks that splitting
+// does not allocate per identifier: names with lower-case letters used to
+// cost a strings.ToUpper copy each, two per statement here.
+func TestSplitStatementsAllocatesPerDocumentNotPerName(t *testing.T) {
+	allocs := func(n int) float64 {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString("select col_" + strings.Repeat("x", i%7) + ", sum(x) as s from t where y > 1 group by 1;\n")
+		}
+
+		src := b.String()
+		toks := Scan(src)
+
+		return testing.AllocsPerRun(5, func() { _ = SplitStatements(src, toks) })
+	}
+
+	small, large := allocs(200), allocs(2000)
+	if large > small+8 {
+		t.Errorf("splitting 2000 statements allocates %.0f times, 200 statements %.0f", large, small)
+	}
+}

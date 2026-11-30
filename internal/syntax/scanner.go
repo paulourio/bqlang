@@ -1520,6 +1520,13 @@ func equalFoldASCII(s, lower string) bool {
 	return true
 }
 
+// ContainsFoldASCII reports whether haystack contains lowerNeedle, a
+// lower-case ASCII string, ignoring ASCII case, without allocating:
+// strings.Contains(strings.ToUpper(s), ...) copies all of s.
+func ContainsFoldASCII(haystack, lowerNeedle string) bool {
+	return containsFoldASCII(haystack, lowerNeedle)
+}
+
 func containsFoldASCII(haystack, lowerNeedle string) bool {
 	n := len(lowerNeedle)
 	if n == 0 || len(haystack) < n {

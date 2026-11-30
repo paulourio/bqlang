@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -157,7 +158,7 @@ func classifyScannerToken(
 		return classifyJinjaIdent(src, tokens, idx, tok, userMacros), true
 	case syntax.TokenIdent:
 		if tok.Mode == syntax.ModeSQL {
-			if _, ok := sqlKeywordSet[strings.ToUpper(tok.Text(src))]; ok {
+			if _, ok := foldkey.Upper(sqlKeywordSet, tok.Text(src)); ok {
 				return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenKeyword, Priority: priorityScanner}, true
 			}
 		}

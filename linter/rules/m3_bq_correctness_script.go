@@ -353,7 +353,7 @@ func (u *bqg004Usage) collectStatement(si int, a *sqlir.FlatAST) {
 }
 
 func checkBQG004Script(ctx *ScriptContext) {
-	if ctx == nil || len(ctx.Statements) == 0 || !strings.Contains(strings.ToUpper(ctx.Source), "DECLARE") {
+	if ctx == nil || len(ctx.Statements) == 0 || !syntax.ContainsFoldASCII(ctx.Source, "declare") {
 		return
 	}
 
