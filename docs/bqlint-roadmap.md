@@ -586,6 +586,17 @@ From 25 to 400 blocks, lint time grew 30 times for 16 times the blocks and now g
 
 The `ML.PREDICT` check found a bug: a model named in backticks with its dataset, as in ``MODEL `proj.ds.churn` ``, reached the catalog as one dotted identifier, so the store looked up the wrong model and the output stayed approximated. The function `TableRefFromPath` now splits such names, as its comment already said, which also fixes the CLI's model prewarm. `BQM002`'s per-call billing stays unchecked; it needs a Vertex AI connection (`docs/TODO.md`).
 
+**Rescan work per keystroke, 2026-11-29 evening.** Counted with `perf stat -e cpu_core/instructions/u` on a pinned P-core, as the slope between 20 and 120 iterations, the projection of a 280 KB file of the repository's SQL took 15.4 million instructions, more than half the scan's 24.9 million, though a file without Jinja only needs its comments blanked. The function `projectWithoutJinja` now returns that result when no token is Jinja, with the single one-to-one segment the projector builds for such text, and the source string itself when there is no comment either; `TestProjectWithoutJinjaMatchesProjector` and `FuzzProjectWithoutJinja` compare it with the projector, offset map included. It runs 2.24 million instructions on that file and 1.39 million on the benchmark document. The scan reserved one token per four bytes, which fits real SQL at 0.19 tokens per byte but not the benchmark document at 0.41, whose token slice grew four times to 11.2 MB; a rescan now reserves the last scan's count and allocates 3.3 MB once. The A/B ran 22 rounds pinned to CPU 2 under the loosened gate, 15 of them quiet; all 22 give the same changes within 1.9 points.
+
+| Benchmark | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| `EditorLargeDocument/stmts=3000/insert=x` | 30.26 ms | 27.76 ms | −8.3% |
+| `EditorLargeDocument/stmts=3000/insert=space` | 31.10 ms | 28.74 ms | −7.6% |
+| `EditorLargeDocument/jinja/stmts=300/insert=x` | 4.56 ms | 4.30 ms | −5.8% (p=0.004) |
+| `EditorKeystrokeSequence/stmts=3000`, 20 operations | 55.8 ms | 53.9 ms | −3.4% (p=0.002) |
+
+Bytes per keystroke fell 22.8% on the plain document, 15.2% on the Jinja one, which gains only the sized token slice, and 14.5% on the sequence; the other rows have p<0.001.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
