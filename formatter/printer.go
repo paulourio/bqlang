@@ -856,7 +856,15 @@ func (p *printer) printCloseParenIfNeededWithDepth(n parenthesizableNode) {
 	}
 }
 
+// isParenNeeded returns whether n prints inside parentheses: it was written
+// with them, or its parent binds tighter than an operator in n. The
+// printer asks for most nodes twice, when it opens the node and when it
+// closes it, so the tree cache keeps the answer.
 func (p *printer) isParenNeeded(n parenthesizableNode) bool {
+	return p.tree.parenNeeded(n)
+}
+
+func computeParenNeeded(tree *treeCache, n parenthesizableNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
@@ -865,7 +873,7 @@ func (p *printer) isParenNeeded(n parenthesizableNode) bool {
 		return true
 	}
 
-	if eval, ok := hasLowerPrecedence(p.tree, p.tree.parent(n), n); ok && eval {
+	if eval, ok := hasLowerPrecedence(tree, tree.parent(n), n); ok && eval {
 		return true
 	}
 
@@ -1056,7 +1064,14 @@ func lowestPrecedenceBelow(tree *treeCache, n googlesql.ASTNode) int {
 	}
 }
 
+// precedenceNum returns how tightly n's operator binds, 1000 for a node
+// without one. A node is asked as itself, as an operand and as a parent,
+// so the tree cache keeps the answer.
 func precedenceNum(tree *treeCache, n googlesql.ASTNode) int {
+	return tree.precedence(n)
+}
+
+func computePrecedence(tree *treeCache, n googlesql.ASTNode) int {
 	if !nodeDefined(n) {
 		return 1000
 	}

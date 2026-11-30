@@ -48,6 +48,8 @@ type nodeFacts struct {
 	parent     googlesql.ASTNode
 	children   []googlesql.ASTNode
 	kind       googlesql.ASTNodeKind
+	precedence int
+	paren      bool
 	known      factMask
 }
 
@@ -58,6 +60,8 @@ const (
 	knowKind
 	knowParent
 	knowChildren
+	knowPrecedence
+	knowParen
 )
 
 const (
@@ -138,6 +142,36 @@ func (c *treeCache) parent(n googlesql.ASTNode) googlesql.ASTNode {
 	}
 
 	return f.parent
+}
+
+// precedence returns computePrecedence(n), computed once per node.
+func (c *treeCache) precedence(n googlesql.ASTNode) int {
+	f := c.facts(n)
+	if f == nil {
+		return computePrecedence(c, n)
+	}
+
+	if f.known&knowPrecedence == 0 {
+		f.precedence = computePrecedence(c, n)
+		f.known |= knowPrecedence
+	}
+
+	return f.precedence
+}
+
+// parenNeeded returns computeParenNeeded(n), computed once per node.
+func (c *treeCache) parenNeeded(n parenthesizableNode) bool {
+	f := c.facts(n)
+	if f == nil {
+		return computeParenNeeded(c, n)
+	}
+
+	if f.known&knowParen == 0 {
+		f.paren = computeParenNeeded(c, n)
+		f.known |= knowParen
+	}
+
+	return f.paren
 }
 
 // numChildren returns how many children n has.

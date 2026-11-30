@@ -101,6 +101,43 @@ func TestTreeCacheAnswersOncePerNode(t *testing.T) {
 	require.Equal(t, googlesql.ASTNodeKindAstStatementList, tree.kind(list))
 }
 
+// TestTreeCacheKeepsOperatorAnswers checks that the precedence and the
+// parentheses decision are stored once per node, whichever wrapper asks.
+func TestTreeCacheKeepsOperatorAnswers(t *testing.T) {
+	root := parseRoot(t, "SELECT (a + 1) * 2, b + c * d;")
+	tree := newTreeCache()
+
+	var sums []*googlesql.ASTBinaryExpression
+
+	_ = (*treeCache)(nil).walk(root, func(n googlesql.ASTNode) error {
+		if b, ok := n.(*googlesql.ASTBinaryExpression); ok {
+			if op, _ := b.Op(); op == googlesql.ASTBinaryExpressionEnums_OpPlus {
+				sums = append(sums, b)
+			}
+		}
+
+		return nil
+	})
+	require.Len(t, sums, 2)
+
+	written, plain := sums[0], sums[1]
+	require.True(t, tree.parenNeeded(written), "(a + 1) is written with parentheses")
+	require.False(t, tree.parenNeeded(plain), "b + c * d needs none")
+	require.Equal(t, 10, tree.precedence(written))
+
+	again, ok := wasmChild(wasmParent(written), 0).(*googlesql.ASTBinaryExpression)
+	require.True(t, ok)
+	require.NotSame(t, written, again)
+
+	f := tree.facts(again)
+	require.NotZero(t, f.known&knowParen)
+	require.NotZero(t, f.known&knowPrecedence)
+	require.True(t, tree.parenNeeded(again))
+	require.Equal(t, 10, tree.precedence(again))
+	require.Equal(t, 12, tree.precedence(wasmParent(written)), "the product")
+	require.False(t, (*treeCache)(nil).parenNeeded(plain), "a nil cache computes")
+}
+
 // opaqueNode wraps a node in a type that holds no address field, as a
 // go-googlesql change could leave every node.
 type opaqueNode struct {
@@ -141,13 +178,13 @@ func TestTreeCacheWithoutAddress(t *testing.T) {
 
 // TestTreeCacheMatchesParser checks, for every node of every formatter
 // fixture and benchmark input, that after one walk the cache knows each
-// node's parent and children without asking again, and that its answers
-// are the parser's.
+// node's parent and children without asking again, and that its answers,
+// including the stored precedence and parentheses, are the uncached ones.
 func TestTreeCacheMatchesParser(t *testing.T) {
 	t.Parallel()
 
 	opts := bqlang.DefaultParserOptions()
-	parsed, nodes := 0, 0
+	parsed, nodes, parens := 0, 0, 0
 
 	for _, in := range fixtureInputs(t) {
 		out, err := googlesql.ParseScript(in, opts, bqlang.DefaultErrorMessageOptions())
@@ -163,7 +200,14 @@ func TestTreeCacheMatchesParser(t *testing.T) {
 		parsed++
 
 		tree := newTreeCache()
-		_ = tree.walk(root, func(googlesql.ASTNode) error { return nil })
+		_ = tree.walk(root, func(n googlesql.ASTNode) error {
+			_ = tree.precedence(n)
+			if pn, ok := n.(parenthesizableNode); ok {
+				_ = tree.parenNeeded(pn)
+			}
+
+			return nil
+		})
 
 		_ = (*treeCache)(nil).walk(root, func(n googlesql.ASTNode) error {
 			nodes++
@@ -187,14 +231,22 @@ func TestTreeCacheMatchesParser(t *testing.T) {
 			ws, we := nodeByteRange(n)
 			s, e := tree.span(n)
 			assert.Equal(t, [2]int{ws, we}, [2]int{s, e}, "span of %T", n)
+			assert.Equal(t, computePrecedence(nil, n), tree.precedence(n), "precedence of %T", n)
+
+			if pn, ok := n.(parenthesizableNode); ok {
+				parens++
+
+				assert.Equal(t, computeParenNeeded(nil, pn), tree.parenNeeded(pn), "parentheses of %T", n)
+			}
 
 			return nil
 		})
 	}
 
-	t.Logf("parsed=%d nodes=%d", parsed, nodes)
+	t.Logf("parsed=%d nodes=%d parenthesizable=%d", parsed, nodes, parens)
 	require.Greater(t, parsed, 500)
 	require.Greater(t, nodes, 50000)
+	require.Greater(t, parens, 10000)
 }
 
 func addressOrZero(n googlesql.ASTNode) uint64 {
