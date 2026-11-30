@@ -655,7 +655,7 @@ func (p *printer) visitOptionsEntry(n *googlesql.ASTOptionsEntry, d printerData)
 		pp.print(key + " \v= " + strings.ReplaceAll(value, "\n", "\n\v"))
 	}
 
-	p.print(pp.String())
+	p.print(pp.encoded())
 }
 
 func (p *printer) visitOrderBy(n *googlesql.ASTOrderBy, d printerData) {
@@ -1178,8 +1178,8 @@ func (p *printer) visitSelect(n *googlesql.ASTSelect, d printerData) {
 
 	k := p.tree.kind(p.tree.parent(n))
 	if k == googlesql.ASTNodeKindAstQuery || k == googlesql.ASTNodeKindAstSetOperation {
-		pp.print(pp2.String())
-		p.print(pp.String())
+		pp.print(pp2.encoded())
+		p.print(pp.encoded())
 	} else {
 		pp.print(pp2.unnest())
 		pp.printCloseParenIfNeeded(n)

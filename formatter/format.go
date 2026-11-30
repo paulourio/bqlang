@@ -65,8 +65,15 @@ const utf8BOM = "\uFEFF"
 // A leading UTF-8 byte order mark is kept out of the parser and restored on
 // the output, so formatting never changes a file's encoding marker.
 func (f *SQLFormatter) Format(input string) (string, error) {
+	return f.format(input, 0)
+}
+
+// format is Format with indent markers for runs of at least indentMinRun
+// spaces (see indent.go); 0 selects the default. Tests lower it to run
+// every case through the markers.
+func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	if body, ok := strings.CutPrefix(input, utf8BOM); ok {
-		out, err := f.Format(body)
+		out, err := f.format(body, indentMinRun)
 		if err != nil {
 			return input, err
 		}
@@ -134,7 +141,7 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 	tracker := newStartLocationTracker(input, root, tree)
 	errs := &errorQueue{}
 
-	sentinels := newFormatSentinels(input)
+	sentinels := newFormatSentinels(input, indentMinRun)
 
 	p := &printer{
 		fmt: &formatterState{
@@ -161,7 +168,7 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 		p.fmt.flushCommentsUpTo(len(input))
 	}
 
-	result := p.unnest()
+	result := sentinels.indent.expand(p.unnest())
 	if p.fmt.opts.AlignTrailingComments {
 		result = alignTrailingComments(result, sentinels.trailingComment)
 	}

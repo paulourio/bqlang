@@ -11,7 +11,7 @@ import (
 type formatterState struct {
 	opts                   *PrintOptions
 	comments               *commentsQueue
-	sentinels              formatSentinels
+	sentinels              *formatSentinels
 	buffer                 strings.Builder
 	formatted              strings.Builder
 	maxLength              int
@@ -20,6 +20,10 @@ type formatterState struct {
 	lastWasSingleCharUnary bool
 	// noFlushInNextFormat disables line flushing in the next call to Format().
 	noFlushInNextFormat bool
+	// bufferMarked and formattedMarked are false while buffer and formatted
+	// hold no indent marker (see indent.go), so that reading their widths
+	// and text skips the search for one.
+	bufferMarked, formattedMarked bool
 }
 
 // Format formats token s into the line buffer, inserting spaces between tokens
@@ -111,6 +115,8 @@ func (p *formatterState) FlushLine() {
 	p.formatted.WriteByte('\n')
 	p.buffer.Reset()
 	p.last = '\n'
+	p.formattedMarked = p.formattedMarked || p.bufferMarked
+	p.bufferMarked = false
 }
 
 func (p *formatterState) flushCommentsUpTo(pos int) {
@@ -215,13 +221,23 @@ func (p *formatterState) writeIndent() {
 	}
 }
 
+// currentLineLen returns the width in bytes of the buffer's last line,
+// reading indent markers as the spaces they stand for.
 func (p *formatterState) currentLineLen() int {
 	buf := p.buffer.String()
 	if idx := strings.LastIndexByte(buf, '\n'); idx >= 0 {
-		return len(buf) - idx - 1
+		buf = buf[idx+1:]
+	}
+
+	if p.bufferMarked {
+		return p.markedWidth(buf)
 	}
 
 	return len(buf)
+}
+
+func (p *formatterState) markedWidth(s string) int {
+	return p.sentinels.indent.width(s)
 }
 
 func (p *formatterState) writeSpace() {
@@ -232,6 +248,23 @@ func (p *formatterState) writeSpace() {
 func (p *formatterState) writeToken(s string) {
 	p.buffer.WriteString(s)
 	p.last, _ = utf8.DecodeLastRuneInString(s)
+
+	// A token shorter than a marker holds none.
+	if len(s) > len(p.sentinels.indent.head) {
+		p.noteMarkers(s)
+	}
+}
+
+func (p *formatterState) noteMarkers(s string) {
+	if !p.sentinels.indent.mayHold(s) {
+		return
+	}
+
+	p.bufferMarked = true
+
+	if p.sentinels.indent.endsWithMarker(s) {
+		p.last = ' '
+	}
 }
 
 func isAlphanum(c byte) bool {

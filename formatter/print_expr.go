@@ -92,7 +92,7 @@ func (p *printer) visitAndExpr(n *googlesql.ASTAndExpr, d printerData) {
 	pp.closeAndParen(n, simple)
 
 	if alignWithClause {
-		p.print(pp.String())
+		p.print(pp.encoded())
 	} else {
 		p.print(pp.unnest())
 	}
@@ -192,7 +192,7 @@ func (p *printer) visitOrExpr(n *googlesql.ASTOrExpr, d printerData) {
 	p1 := p.printOrDisjuncts(disjuncts, simple, inClause, d)
 
 	if paren && simple {
-		p.print(leftAlignNested(p1.String()))
+		p.print(p.leftAlignEncoded(p1.encoded()))
 	} else {
 		p.print(p1.unnestLeft())
 	}
@@ -634,7 +634,7 @@ func (p *printer) visitCaseArgs(target *printer, args []googlesql.ASTExpressionN
 		visitCaseElseArg(pp, args[0], simple, initAlignBinOpBudget, d)
 	}
 
-	target.print(pp.String())
+	target.print(pp.encoded())
 }
 
 func (p *printer) visitCaseWhenPair(
@@ -943,7 +943,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	dRaw.rawIdentifiers = true
 	pp.acceptNestedString(fn, dRaw)
 
-	expr := strings.TrimPrefix(pp.unnest(), "\v")
+	expr := p.fmt.sentinels.indent.expand(strings.TrimPrefix(pp.unnest(), "\v"))
 	signature := lookupFunctionSignature(expr)
 
 	pp = p.nest()
@@ -1131,7 +1131,7 @@ func emitFunctionModifier(
 		*needNewline = true
 		m := pp2.nest()
 		fn(m)
-		pp2.print(alignNested(m.String()))
+		pp2.print(pp2.alignEncoded(m.encoded()))
 
 		return
 	}

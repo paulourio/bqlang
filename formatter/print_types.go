@@ -85,7 +85,7 @@ func (p *printer) visitParameterizedContainerType(
 	}
 
 	pp.accept(collate, d)
-	p.print(pp.String())
+	p.print(pp.encoded())
 }
 
 func (p *printer) visitMapType(n *googlesql.ASTMapType, d printerData) {
@@ -100,7 +100,7 @@ func (p *printer) visitMapType(n *googlesql.ASTMapType, d printerData) {
 	valStr := pp.toString(vt, d)
 	pp.print(pp.keyword("MAP") + "<" + keyStr + ", " + valStr + ">")
 	pp.accept(collate, d)
-	p.print(pp.String())
+	p.print(pp.encoded())
 }
 
 func (p *printer) visitColumnDefinition(n *googlesql.ASTColumnDefinition, d printerData) {
@@ -367,7 +367,7 @@ func (p *printer) visitTVFSchemaColumn(n *googlesql.ASTTVFSchemaColumn, d printe
 
 	pp.accept(name, d)
 	pp.acceptNested(typ, d)
-	p.print(pp.String())
+	p.print(pp.encoded())
 }
 
 func (p *printer) visitTypeParameterList(n *googlesql.ASTTypeParameterList, d printerData) {

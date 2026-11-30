@@ -1985,7 +1985,7 @@ func (p *printer) visitCreateIndexStatement(n *googlesql.ASTCreateIndexStatement
 	}
 
 	onLine.accept(items, d)
-	p.print(alignNested(onLine.String()))
+	p.print(p.alignEncoded(onLine.encoded()))
 
 	p.lnacceptAligned(storing, d)
 	p.lnacceptAligned(pb, d)

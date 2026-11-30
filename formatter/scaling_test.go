@@ -1,6 +1,7 @@
 package formatter_test
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -65,6 +66,52 @@ func TestFormatScalesWithExpressionNesting(t *testing.T) {
 	for name, gen := range cases {
 		t.Run(name, func(t *testing.T) {
 			assertLinearAllocs(t, gen)
+		})
+	}
+}
+
+// bytesPerOutputByte returns the bytes Format allocates per byte of output.
+func bytesPerOutputByte(t *testing.T, bqf *formatter.SQLFormatter, src string) float64 {
+	t.Helper()
+
+	out, err := bqf.Format(src)
+	require.NoError(t, err)
+
+	const runs = 3
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+
+	for range runs {
+		_, _ = bqf.Format(src)
+	}
+
+	runtime.ReadMemStats(&after)
+
+	return float64(after.TotalAlloc-before.TotalAlloc) / runs / float64(len(out))
+}
+
+// TestFormatBytesScaleWithOutput asserts that the bytes Format allocates
+// grow in proportion to its output on deep nesting. Each level indents the
+// lines below it, so the output grows with the square of the depth. When
+// every level copied its subtree's indentation as real spaces, allocations
+// grew with the cube, and doubling the depth from 80 to 160 raised the bytes
+// allocated per output byte by 1.76x to 1.84x.
+func TestFormatBytesScaleWithOutput(t *testing.T) {
+	cases := map[string]func(int) string{
+		"searched case":   nestedSelect("CASE WHEN x = 1 THEN 1 ELSE ", "0", " END"),
+		"scalar subquery": nestedSelect("(SELECT ", "1", ")"),
+		"array literal":   nestedSelect("[1, ", "0", "]"),
+	}
+	for name, gen := range cases {
+		t.Run(name, func(t *testing.T) {
+			bqf := formatter.NewBigQueryFormatter()
+			small := bytesPerOutputByte(t, bqf, gen(80))
+			large := bytesPerOutputByte(t, bqf, gen(160))
+			ratio := large / small
+			t.Logf("bytes per output byte: depth80=%.0f depth160=%.0f ratio=%.2f", small, large, ratio)
+			assert.Less(t, ratio, 1.25, "allocations proportional to output keep the ratio near 1")
 		})
 	}
 }

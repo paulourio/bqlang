@@ -62,7 +62,7 @@ func (p *printer) visitDeleteStatement(n *googlesql.ASTDeleteStatement, d printe
 		pp.visitWhereExprBody(where, d)
 	}
 
-	p.print(alignNested(pp.String()))
+	p.print(p.alignEncoded(pp.encoded()))
 
 	if arm, _ := n.AssertRowsModified(); nodeDefined(arm) {
 		p.printAssertRowsModified(arm, d)
@@ -117,7 +117,7 @@ func (p *printer) visitUpdateStatement(n *googlesql.ASTUpdateStatement, d printe
 		pp.visitWhereExprBody(where, d)
 	}
 
-	p.print(alignNested(pp.String()))
+	p.print(p.alignEncoded(pp.encoded()))
 
 	if arm, _ := n.AssertRowsModified(); nodeDefined(arm) {
 		p.printAssertRowsModified(arm, d)
@@ -270,7 +270,7 @@ func (p *printer) printOnConflictClause(n *googlesql.ASTOnConflictClause, d prin
 		}
 
 		p.println("")
-		p.print(alignNested(pp.String()))
+		p.print(p.alignEncoded(pp.encoded()))
 	case googlesql.ASTOnConflictClauseEnums_ConflictActionNotSet:
 		// Nothing.
 	}
@@ -510,7 +510,7 @@ func (p *printer) visitUpdateItem(n *googlesql.ASTUpdateItem, d printerData) {
 		pp.println("")
 		pp.decDepth()
 		pp.print(")")
-		p.print(alignNested(pp.String()))
+		p.print(p.alignEncoded(pp.encoded()))
 	}
 
 	p.movePast(n)

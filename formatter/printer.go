@@ -55,19 +55,31 @@ type formatSentinels struct {
 	literalLineBreak string
 	trailingComment  string
 	verticalTab      string
+	// indent encodes the leading padding of nested printers' text.
+	indent indentCodec
 }
 
-func newFormatSentinels(input string) formatSentinels {
-	prefix := "\x1e\x1f"
+// sentinelLead is the first byte of every sentinel.
+const sentinelLead = '\x1e'
+
+// newFormatSentinels returns sentinels absent from input. An indentMinRun
+// of 0 selects the default run length for indent markers.
+func newFormatSentinels(input string, indentMinRun int) *formatSentinels {
+	prefix := string(sentinelLead) + "\x1f"
 	for strings.Contains(input, prefix) {
 		prefix += "0"
 	}
 
-	return formatSentinels{
+	if indentMinRun <= 0 {
+		indentMinRun = defaultIndentMinRun(prefix)
+	}
+
+	return &formatSentinels{
 		lineBreak:        prefix + "1",
 		literalLineBreak: prefix + "2",
 		trailingComment:  prefix + "3",
 		verticalTab:      prefix + "4",
+		indent:           newIndentCodec(prefix, indentMinRun),
 	}
 }
 
@@ -580,10 +592,34 @@ func (p *printer) addError(err error) {
 	}
 }
 
+// String returns the printer's text with its indent markers expanded, for
+// code that inspects it.
 func (p *printer) String() string {
+	s := p.encoded()
+	if !p.fmt.formattedMarked {
+		return s
+	}
+
+	return p.fmt.sentinels.indent.expand(s)
+}
+
+// encoded returns the printer's text with its indent markers (see
+// indent.go), for code that only prints it or aligns it with
+// alignEncoded.
+func (p *printer) encoded() string {
 	p.fmt.FlushLine()
 
 	return strings.Trim(p.fmt.formatted.String(), "\n")
+}
+
+// alignEncoded is alignNested on encoded text.
+func (p *printer) alignEncoded(s string) string {
+	return alignTabwriterIndent(s, tabwriter.AlignRight, p.fmt.sentinels.indent)
+}
+
+// leftAlignEncoded is leftAlignNested on encoded text.
+func (p *printer) leftAlignEncoded(s string) string {
+	return alignTabwriterIndent(s, 0, p.fmt.sentinels.indent)
 }
 
 func (p *printer) moveBefore(n googlesql.ASTNode) {
@@ -705,13 +741,15 @@ func (p *printer) nest() *printer {
 	}
 }
 
+// unnest returns the printer's text aligned, with each line opening a cell
+// for the parent to pad. The text is encoded (see indent.go): print it, or
+// expand it before inspecting it.
 func (p *printer) unnest() string {
 	return p.unnestWithDepth(1)
 }
 
 func (p *printer) unnestWithDepth(d int) string {
-	trimmed := p.String()
-	aligned := alignNested(trimmed)
+	aligned := p.alignEncoded(p.encoded())
 	aligned = "\v" + aligned
 	alignment := strings.Repeat("\v", d)
 
@@ -767,7 +805,9 @@ func (p *printer) acceptNested(n googlesql.ASTNode, d printerData) {
 }
 
 func (p *printer) acceptNestedString(n googlesql.ASTNode, d printerData) {
-	p.print(p.toString(n, d))
+	pp := p.nest()
+	pp.accept(n, d)
+	p.print(pp.encoded())
 }
 
 func (p *printer) toString(n googlesql.ASTNode, d printerData) string {
@@ -802,8 +842,9 @@ func (p *printer) toUnnestedString(n googlesql.ASTNode, d printerData) string {
 	return pp.unnest()
 }
 
+// unnestLeft is unnest with cells aligned left; its text is encoded too.
 func (p *printer) unnestLeft() string {
-	aligned := leftAlignNested(p.String())
+	aligned := p.leftAlignEncoded(p.encoded())
 
 	return "\v" + strings.ReplaceAll(aligned, "\n", "\n\v")
 }
@@ -815,7 +856,7 @@ func (p *printer) acceptLeftAligned(n googlesql.ASTNode, d printerData) {
 
 	pp := p.nest()
 	pp.accept(n, d)
-	p.print(leftAlignNested(pp.String()))
+	p.print(p.leftAlignEncoded(pp.encoded()))
 }
 
 func (p *printer) printOpenParenIfNeeded(n parenthesizableNode) {
