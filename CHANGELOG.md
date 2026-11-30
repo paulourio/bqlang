@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-11-30
+
 ### Changed
 
 - `bqfmt` indents the query inside each common table expression by default. `indent_with_entries` now defaults to `true`; set it to `false` to restore the previous layout. The rule reference examples were rewritten to match.
