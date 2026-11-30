@@ -6,11 +6,13 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- The language server rebuilds semantic tokens only around an edit and reuses those of unchanged statements, shifted past it. A keystroke in a 3,000-statement document runs 23% fewer instructions, and one in a 300-statement Jinja document 15% fewer.
 - `bqfmt` calls into the WASM parser 45% less often on a 20-query script. One walk per run records each node's parent, children and kind, each node's precedence and parentheses decision is kept, and a function call's modifiers are read once. Formatting runs about 25% fewer instructions with 36% to 40% fewer allocations, and its output is unchanged.
 - The command `bqlint --resolve` lints and fixes files in worker processes, as the default mode does, when tables come from `schema_dirs` or the disk cache. Each worker opens its own catalog store from the same configuration, and the findings match a single-process run byte for byte. Files whose configuration enables the BigQuery API still lint in the main process, which shares and awaits the fetches. `--workers 1` keeps the whole run in one process.
 
 ### Fixed
 
+- Semantic tokens no longer depend on where a statement sits in the document. When two tokens of one priority cover the same range with different types, the first one collected now wins; the sort before was unstable on larger documents, so in 400 copies of one `CREATE TEMP TABLE` statement the table name was colored as a class in 394 and as a property in 6.
 - The `ML.PREDICT` function on a PCA model returns `principal_component_<i>` FLOAT64 columns, one per kept component, from `models.get` or from the script's `num_principal_components`. The input columns the model reads are dropped unless the call passes `STRUCT(TRUE AS keep_original_columns)`, as BigQuery does, so a misspelled name after a component, or a feature column the output lacks, is now reported. The `keep_original_columns` setting on any other model type, which BigQuery rejects, keeps the approximation.
 
 ## [1.8.2] - 2026-11-29

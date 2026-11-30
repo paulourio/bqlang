@@ -6,9 +6,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Performance
 
-- [ ] **Editor CPU per keystroke.** Two steps remain:
-  1. Incremental semantic tokens, about 18% of keystroke CPU in bqui's profile.
-  2. Publishing only changed cost and diagnostics. This is a protocol change that bqui should agree to.
+- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` running 22.8% fewer instructions; its wall-clock A/B against `60fc834` is pending. One step remains: publishing only changed cost and diagnostics, a protocol change that bqui should agree to.
 
   The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
 
