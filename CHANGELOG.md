@@ -6,6 +6,7 @@ All notable changes to `bqlang` are documented in this file.
 
 ### Changed
 
+- `bqfmt` calls into the WASM parser 45% less often on a 20-query script. One walk per run records each node's parent, children and kind, each node's precedence and parentheses decision is kept, and a function call's modifiers are read once. Formatting runs about 25% fewer instructions with 36% to 40% fewer allocations, and its output is unchanged.
 - The command `bqlint --resolve` lints and fixes files in worker processes, as the default mode does, when tables come from `schema_dirs` or the disk cache. Each worker opens its own catalog store from the same configuration, and the findings match a single-process run byte for byte. Files whose configuration enables the BigQuery API still lint in the main process, which shares and awaits the fetches. `--workers 1` keeps the whole run in one process.
 
 ## [1.8.2] - 2026-11-29
