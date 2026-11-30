@@ -142,6 +142,37 @@ func (li *LineIndex) PositionAt(offset int) Position {
 		return li.lines[i].start > offset
 	})-1, 0)
 
+	return li.positionInLine(lineIdx, offset)
+}
+
+// PositionFrom is PositionAt for offsets visited in increasing order: it
+// steps forward from line hint, the line PositionFrom returned for an
+// earlier offset, instead of searching every line, and returns the
+// offset's line as the next hint. A hint past offset falls back to the
+// search, so any hint gives PositionAt's answer.
+func (li *LineIndex) PositionFrom(offset, hint int) (Position, int) {
+	if li == nil || offset <= 0 {
+		return Position{}, 0
+	}
+
+	offset = min(offset, len(li.src))
+	if hint < 0 || hint >= len(li.lines) || li.lines[hint].start > offset {
+		pos := li.PositionAt(offset)
+
+		return pos, pos.Line
+	}
+
+	lineIdx := hint
+	for lineIdx+1 < len(li.lines) && li.lines[lineIdx+1].start <= offset {
+		lineIdx++
+	}
+
+	return li.positionInLine(lineIdx, offset), lineIdx
+}
+
+// positionInLine returns the position of offset, a byte offset in line
+// lineIdx.
+func (li *LineIndex) positionInLine(lineIdx, offset int) Position {
 	info := li.lines[lineIdx]
 	limit := min(offset, info.end)
 	if !info.nonASCII {
