@@ -143,7 +143,7 @@ func TestComputeTriggerMaskMatchesReferenceOnAnyTokens(t *testing.T) {
 // the start, the end, and across eight-byte boundaries, and needles that
 // start with letters and with other bytes.
 func TestContainsFoldASCIIMatchesReference(t *testing.T) {
-	needles := []string{"declare", "d", "noqa", "bqlint:", "_x", "0x", ":", "q", "zz", "aaaaaaaaa"}
+	needles := []string{"declare", "d", "noqa", "bqlint:", "_x", "0x", ":", "q", "zz", "aaaaaaaaa", "de", "A", "aB", "\xff"}
 	rng := rand.New(rand.NewPCG(5, 6))
 
 	for range 5000 {

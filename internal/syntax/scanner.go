@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -1672,13 +1673,20 @@ func ContainsFoldASCII(haystack, lowerNeedle string) bool {
 
 func containsFoldASCII(haystack, lowerNeedle string) bool {
 	n := len(lowerNeedle)
-	if n == 0 || len(haystack) < n {
+	switch {
+	case n == 0 || len(haystack) < n:
 		return false
+	case n == 1:
+		return containsFoldByte(haystack, lowerNeedle[0])
+	}
+
+	found, i := containsFoldWords(haystack, lowerNeedle)
+	if found {
+		return true
 	}
 
 	first := lowerNeedle[0]
-	limit := len(haystack) - n
-	for i := 0; i <= limit; i++ {
+	for limit := len(haystack) - n; i <= limit; i++ {
 		if toLowerASCII(haystack[i]) == first && equalFoldASCII(haystack[i:i+n], lowerNeedle) {
 			return true
 		}
@@ -1687,8 +1695,130 @@ func containsFoldASCII(haystack, lowerNeedle string) bool {
 	return false
 }
 
+// containsFoldByte is containsFoldASCII for a one-byte needle.
+func containsFoldByte(haystack string, lower byte) bool {
+	switch {
+	case 'A' <= lower && lower <= 'Z':
+		return false // toLowerASCII never returns an upper-case letter
+	case 'a' <= lower && lower <= 'z':
+		return strings.IndexByte(haystack, lower) >= 0 || strings.IndexByte(haystack, lower-caseBit) >= 0
+	default:
+		return strings.IndexByte(haystack, lower) >= 0
+	}
+}
+
+// containsFoldWords looks for lowerNeedle, two or more bytes long, at the
+// offsets of haystack it can test eight at a time. It reports whether it
+// found the needle, and otherwise the first offset it did not test. Only
+// the offsets whose byte matches the needle's first byte and whose next
+// byte matches its second are compared with the needle.
+func containsFoldWords(haystack, lowerNeedle string) (bool, int) {
+	fold0, pattern0 := foldPattern(lowerNeedle[0])
+	fold1, pattern1 := foldPattern(lowerNeedle[1])
+
+	n := len(lowerNeedle)
+	limit := len(haystack) - n // the last offset where a match can start
+	i := 0
+	for ; i+9 <= len(haystack) && i <= limit; i += 8 {
+		m := swarZeroBytes((load64(haystack, i)|fold0)^pattern0) &
+			swarZeroBytes((load64(haystack, i+1)|fold1)^pattern1)
+		for ; m != 0; m &= m - 1 {
+			j := i + bits.TrailingZeros64(m)/8
+			if j <= limit && equalFoldASCII(haystack[j:j+n], lowerNeedle) {
+				return true, 0
+			}
+		}
+	}
+
+	return false, i
+}
+
+// Word-at-a-time constants: one in each byte, the high bit of each byte,
+// and the ASCII case bit of each byte.
+const (
+	swarOnes  uint64 = 0x0101010101010101
+	swarHighs uint64 = 0x8080808080808080
+	swarCase  uint64 = 0x2020202020202020
+)
+
+// caseBit tells the cases of an ASCII letter apart.
+const caseBit = 'a' - 'A'
+
+// foldPattern returns what to OR into a word and the word to XOR it with
+// so that exactly the bytes that equal lower ignoring ASCII case become
+// zero: for a letter, setting the case bit maps only its two cases to it;
+// any other byte matches only itself.
+func foldPattern(lower byte) (fold, pattern uint64) {
+	if 'a' <= lower && lower <= 'z' {
+		fold = swarCase
+	}
+
+	return fold, swarOnes * uint64(lower)
+}
+
+// swarZeroBytes returns the high bit of each zero byte of v, and no other
+// bit: adding 0x7f to the low seven bits of a byte sets its high bit
+// unless they are all zero, without a carry into the next byte.
+func swarZeroBytes(v uint64) uint64 {
+	const low7 = ^swarHighs
+
+	return ^((v&low7 + low7) | v | low7)
+}
+
+// load64 returns the eight bytes of s at i as a little-endian word; the
+// compiler merges the byte loads into one.
+func load64(s string, i int) uint64 {
+	s = s[i : i+8]
+
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
+// containsNoqaMarker reports whether text contains "noqa" or "bqlint:",
+// ignoring ASCII case. Comments are about a quarter of the bytes of a
+// typical text and every SQL comment is searched, so the search makes one
+// pass keyed on the 'q' both markers hold, a letter rare in prose: it
+// finds the 'q' and 'Q' bytes eight at a time, the only bytes that
+// setting the case bit maps to 'q', and checks the bytes around each.
 func containsNoqaMarker(text string) bool {
-	return containsFoldASCII(text, "noqa") || containsFoldASCII(text, "bqlint:")
+	i := 0
+	for ; i+8 <= len(text); i += 8 {
+		for m := swarZeroBytes((load64(text, i) | swarCase) ^ (swarOnes * 'q')); m != 0; m &= m - 1 {
+			if noqaMarkerAround(text, i+bits.TrailingZeros64(m)/8) {
+				return true
+			}
+		}
+	}
+
+	for ; i < len(text); i++ {
+		if text[i]|0x20 == 'q' && noqaMarkerAround(text, i) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// noqaMarkerAround reports whether text[q], a 'q' or 'Q', is the 'q' of a
+// "noqa" or "bqlint:" marker, ignoring ASCII case. It tests the byte
+// before first, which rejects almost every 'q' that is not in a marker.
+func noqaMarkerAround(text string, q int) bool {
+	if q == 0 {
+		return false
+	}
+
+	switch text[q-1] | 0x20 {
+	case 'o':
+		return q >= 2 && hasPrefixFoldASCII(text[q-2:], "noqa")
+	case 'b':
+		return hasPrefixFoldASCII(text[q-1:], "bqlint:")
+	default:
+		return false
+	}
+}
+
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	return len(s) >= len(lowerPrefix) && equalFoldASCII(s[:len(lowerPrefix)], lowerPrefix)
 }
 
 func hasWordFoldASCII(s, lowerWord string) bool {
