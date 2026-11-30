@@ -612,6 +612,8 @@ Bytes per keystroke fell 22.8% on the plain document, 15.2% on the Jinja one, wh
 
 Allocations fell 10% to 11% for formatting and 16% per keystroke. All 19 rounds give the same direction; the space keystroke (p=0.067) and the sequence (p=0.056) fall just short of significance there. The formatter's time fell less than its instruction count, which fell 10% to 11%.
 
+**Semantic-token sort and line walk, 2026-11-29 23:22 to 2026-11-30 00:01.** Semantic tokens sort their candidates with `slices.SortFunc` instead of `sort.Slice` (`1258cd9`) and split at line breaks with `LineIndex.PositionFrom` (`25b6dfa`); `perf` counted 322.1 instead of 359.9 million instructions per keystroke on `EditorLargeDocument/stmts=3000`. The A/B against `3e23968` ran 23 rounds pinned to CPU 2 under the loosened gate while seven agents built and tested in other worktrees; 15 rounds stayed quiet. Over them a keystroke took 24.62 instead of 25.56 ms (−3.7%, p=0.005) with `x` inserted and 25.81 instead of 27.31 ms (−5.5%, p=0.001) with a space, and the keystroke sequence 46.85 instead of 51.33 ms (−8.7%, p<0.001); all 23 rounds give −5.2%, −5.8% and −11.9%. Allocations did not change.
+
 ### 7.3 Open Work
 
 Open work is tracked in [`TODO.md`](TODO.md).
