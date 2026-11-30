@@ -27,7 +27,14 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	lkg := entry.lkgTokens
 
 	for _, ch := range changes {
-		curText, curIdx, lkg = applySingleChange(curText, curIdx, lkg, ch)
+		var start, end int
+
+		before := len(curText)
+		curText, curIdx, lkg, start, end = applySingleChange(curText, curIdx, lkg, ch)
+
+		// Bytes before start and after end stay as they were.
+		entry.sameHead = min(entry.sameHead, start)
+		entry.sameTail = min(entry.sameTail, before-end)
 	}
 
 	entry.version = version
@@ -45,15 +52,27 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 		return
 	}
 
-	// An edit changes the token count little, so the last scan's count,
-	// with some room, sizes the new token slice in one allocation.
-	if n := len(entry.tokens); n > 0 {
-		entry.tokens, entry.triggerMask = syntax.ScanWithFlagsSized(entry.text, n+n/32+64)
-	} else {
-		entry.tokens, entry.triggerMask = syntax.ScanWithFlags(entry.text)
-	}
+	entry.tokens, entry.triggerMask = rescanTokens(entry)
+	entry.scannedLen, entry.sameHead, entry.sameTail = len(entry.text), len(entry.text), len(entry.text)
 	entry.projected = syntax.ProjectSQL(entry.text, entry.tokens)
 	entry.dirty = false
+}
+
+// rescanTokens scans the entry's text: from near the edits when its last
+// tokens and the unchanged head and tail allow it, in full otherwise.
+func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
+	n := len(entry.tokens)
+	if n == 0 {
+		return syntax.ScanWithFlags(entry.text)
+	}
+
+	if toks, ok := syntax.RescanEdit(entry.text, entry.tokens, entry.sameHead, entry.sameTail, len(entry.text)-entry.scannedLen); ok {
+		return toks, syntax.ComputeTriggerMask(entry.text, toks)
+	}
+
+	// An edit changes the token count little, so the last scan's count,
+	// with some room, sizes the new token slice in one allocation.
+	return syntax.ScanWithFlagsSized(entry.text, n+n/32+64)
 }
 
 // splitProjectedStatements splits the projected SQL into statements. When

@@ -747,18 +747,24 @@ func classifyStatefulSQLIdent(word string, prev sqlWordState, sawNotWithJinja bo
 
 func (s *scanner) run() {
 	for s.pos < len(s.src) {
-		switch s.mode {
-		case ModeSQL:
-			s.scanSQL()
-		case ModeJinjaExpr:
-			s.scanJinjaInner(true)
-		case ModeJinjaTag:
-			s.scanJinjaInner(false)
-		case ModeJinjaRaw:
-			s.scanJinjaRaw()
-		case ModeJinjaComment:
-			s.mode = ModeSQL
-		}
+		s.step()
+	}
+}
+
+// step scans the next token in the current mode, or leaves a Jinja comment
+// for SQL mode.
+func (s *scanner) step() {
+	switch s.mode {
+	case ModeSQL:
+		s.scanSQL()
+	case ModeJinjaExpr:
+		s.scanJinjaInner(true)
+	case ModeJinjaTag:
+		s.scanJinjaInner(false)
+	case ModeJinjaRaw:
+		s.scanJinjaRaw()
+	case ModeJinjaComment:
+		s.mode = ModeSQL
 	}
 }
 

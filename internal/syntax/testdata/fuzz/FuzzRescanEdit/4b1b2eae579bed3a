@@ -1,0 +1,5 @@
+go test fuzz v1
+string("00A00000000.0")
+string("$")
+uint16(11)
+byte('\x11')

@@ -79,6 +79,11 @@ type docEntry struct {
 	triggerMask syntax.TokenTriggerMask
 	projected   syntax.ProjectedSQL
 	dirty       bool // text changed since tokens and projected were built
+	// scannedLen is the length of the text tokens were scanned from, and
+	// sameHead and sameTail how many of its first and last bytes the
+	// current text still shares with it, so a rescan can start near the
+	// edits (syntax.RescanEdit).
+	scannedLen, sameHead, sameTail int
 
 	astCache      map[[32]byte]*cachedAST
 	astOrder      [][32]byte
@@ -517,6 +522,9 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 		tokens:             tokens,
 		triggerMask:        mask,
 		projected:          proj,
+		scannedLen:         len(text),
+		sameHead:           len(text),
+		sameTail:           len(text),
 		astCache:           make(map[[32]byte]*cachedAST),
 		resolvedCache:      make(map[resolvedCacheKey]*cachedResolved),
 	}
@@ -546,28 +554,31 @@ func (e *Engine) ChangeDocument(uri string, version int, changes []syntax.TextCh
 	return nil
 }
 
+// applySingleChange applies ch to curText and returns the new text, its
+// line index, the shifted last-known-good tokens, and the byte range
+// [start, end) of curText that ch replaced.
 func applySingleChange(
 	curText string,
 	curIdx *syntax.LineIndex,
 	lkg []ByteSemanticToken,
 	ch syntax.TextChange,
-) (string, *syntax.LineIndex, []ByteSemanticToken) {
+) (next string, idx *syntax.LineIndex, shifted []ByteSemanticToken, start, end int) {
 	if curIdx == nil {
 		curIdx = syntax.NewLineIndex(curText)
 	}
 
 	if ch.Range != nil {
-		start, end := curIdx.ByteRange(*ch.Range)
+		start, end = curIdx.ByteRange(*ch.Range)
 		lkg = shiftByteTokens(lkg, start, end, len(ch.Text))
 		nextText := curText[:start] + ch.Text + curText[end:]
 
-		return nextText, syntax.NewLineIndex(nextText), lkg
+		return nextText, syntax.NewLineIndex(nextText), lkg, start, end
 	}
 
 	editStart, editEnd, insLen := diffReplacementBounds(curText, ch.Text)
 	lkg = shiftByteTokens(lkg, editStart, editEnd, insLen)
 
-	return ch.Text, syntax.NewLineIndex(ch.Text), lkg
+	return ch.Text, syntax.NewLineIndex(ch.Text), lkg, editStart, editEnd
 }
 
 func diffReplacementBounds(oldText, newText string) (editStart, editEnd, insLen int) {
