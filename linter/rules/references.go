@@ -16,8 +16,11 @@ import (
 func referencesRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
-			Code:      "RF02",
-			CheckStmt: checkRF02,
+			// Two sources in one scope need a Join node: comma joins parse
+			// as Join(COMMA) and every pipe JOIN stage holds a Join.
+			Code:          "RF02",
+			RequiredKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstJoin},
+			CheckStmt:     checkRF02,
 		},
 		{
 			Code:           "RF05",

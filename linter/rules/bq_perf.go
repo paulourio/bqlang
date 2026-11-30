@@ -41,8 +41,10 @@ func bqPerfRuleBindings() []RuleBinding {
 			CheckStmt: checkBQP006,
 		},
 		{
-			Code:     "BQP007",
-			ASTKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTablePathExpression},
+			// Every JOBS* view lives under INFORMATION_SCHEMA.
+			Code:           "BQP007",
+			RequiredTokens: syntax.MaskHasInfoSchema,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTablePathExpression},
 			CheckASTNode: func(ctx *ASTContext, nodeIdx uint32) {
 				checkBQP007Node(ctx, nodeIdx)
 			},
@@ -68,8 +70,10 @@ func bqPerfRuleBindings() []RuleBinding {
 			},
 		},
 		{
-			Code:     "BQP021",
-			ASTKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTablePathExpression},
+			// A wildcard table name is backtick-quoted.
+			Code:           "BQP021",
+			RequiredTokens: syntax.MaskHasWildcardTable,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstTablePathExpression},
 			CheckASTNode: func(ctx *ASTContext, nodeIdx uint32) {
 				checkBQP021Node(ctx, nodeIdx)
 			},

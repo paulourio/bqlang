@@ -22,8 +22,10 @@ func aliasingRuleBindings() []RuleBinding {
 			CheckStmt: checkAL05,
 		},
 		{
-			Code:      "AL08",
-			CheckStmt: checkAL08,
+			// A duplicate needs two columns in one SELECT list.
+			Code:           "AL08",
+			RequiredTokens: syntax.MaskHasComma,
+			CheckStmt:      checkAL08,
 		},
 		{
 			Code:     "AL09",

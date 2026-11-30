@@ -59,8 +59,9 @@ func m3SQLFluffBRuleBindings() []RuleBinding {
 			CheckASTNode:   checkST05Node,
 		},
 		{
+			// A misplaced column needs two columns in one SELECT list.
 			Code:           "ST06",
-			RequiredTokens: 0,
+			RequiredTokens: syntax.MaskHasComma,
 			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstSelectList},
 			CheckASTNode:   checkST06Node,
 		},

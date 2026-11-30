@@ -205,3 +205,133 @@ func TestPrefiltersKeepFindings(t *testing.T) {
 
 	assert.Greater(t, total, 2000, "the inputs must exercise the rules")
 }
+
+// TestPrefilterBoundaries lints, for each rule given a pre-filter, an input
+// that holds only the facts the pre-filter requires, and a control without
+// them. The rule must report on the first; on the control the pre-filter
+// must skip the rule.
+func TestPrefilterBoundaries(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		code    string
+		why     string
+		sql     string
+		control string
+	}{
+		{
+			code:    "RF02",
+			why:     "a comma join has no JOIN keyword but parses as Join(COMMA)",
+			sql:     "SELECT a FROM t1 AS x, t2 AS y;\n",
+			control: "SELECT a FROM t1 AS x;\n",
+		},
+		{
+			code:    "RF02",
+			why:     "a pipe JOIN stage holds a Join node",
+			sql:     "FROM t1 AS x\n|> JOIN t2 AS y ON x.id = y.id\n|> SELECT a;\n",
+			control: "FROM t1 AS x\n|> WHERE x.id > 0\n|> SELECT a;\n",
+		},
+		{
+			code:    "BQP007",
+			why:     "INFORMATION_SCHEMA inside a backtick-quoted path",
+			sql:     "SELECT job_id FROM `region-us.INFORMATION_SCHEMA.JOBS`;\n",
+			control: "SELECT job_id FROM `region-us.jobs_mirror.JOBS`;\n",
+		},
+		{
+			code:    "BQP007",
+			why:     "an escape sequence spells INFORMATION_SCHEMA once unescaped",
+			sql:     "SELECT job_id FROM `region-us.INFORMATION\\x5fSCHEMA.JOBS`;\n",
+			control: "SELECT job_id FROM region_us.INFORMATION_SCHEMATA.JOBS;\n",
+		},
+		{
+			code:    "BQP021",
+			why:     "a wildcard table name is backtick-quoted",
+			sql:     "SELECT x FROM `proj.ds.events_*`;\n",
+			control: "SELECT x * 2 FROM `proj.ds.events_2026`;\n",
+		},
+		{
+			code:    "BQP021",
+			why:     "an escape sequence spells '*' once unescaped",
+			sql:     "SELECT x FROM `proj.ds.events_\\x2a`;\n",
+			control: "SELECT x FROM `proj.ds.events`;\n",
+		},
+		{
+			code:    "AL08",
+			why:     "two columns of one SELECT list are separated by a comma",
+			sql:     "SELECT a, a FROM t;\n",
+			control: "SELECT a AS a FROM t;\n",
+		},
+		{
+			code:    "ST06",
+			why:     "two columns of one SELECT list are separated by a comma",
+			sql:     "SELECT a + 1 AS b, c FROM t;\n",
+			control: "SELECT a + 1 AS b FROM t;\n",
+		},
+		{
+			code:    "BQC005",
+			why:     "BEGIN and the DDL are separate statements of the script",
+			sql:     "BEGIN TRANSACTION;\nCREATE TABLE ds.t (x INT64);\nCOMMIT TRANSACTION;\n",
+			control: "CREATE TABLE ds.t (x INT64);\nCOMMIT TRANSACTION;\n",
+		},
+		{
+			code: "BQM004",
+			why:  "the scaled table and the CREATE MODEL are separate statements",
+			sql: "CREATE TABLE ds.scaled AS SELECT ML.STANDARD_SCALER(x) OVER () AS x, y FROM ds.raw;\n" +
+				"CREATE MODEL ds.m OPTIONS (model_type = 'linear_reg', input_label_cols = ['y']) AS SELECT x, y FROM ds.scaled;\n",
+			control: "CREATE TABLE ds.scaled AS SELECT ML.STANDARD_SCALER(x) OVER () AS x, y FROM ds.raw;\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.code+"/"+tc.why, func(t *testing.T) {
+			t.Parallel()
+
+			l := newPrefilterLinter(t, "[lint]\nselect = [\""+tc.code+"\"]\n", nil)
+			id, ok := lookupRuleID(tc.code)
+			require.True(t, ok)
+
+			admitted := func(sql string) bool {
+				parsed, err := l.ParseInput(t.Context(), sql, CheckOptions{Filename: "boundary.sql"})
+				require.NoError(t, err)
+				in, err := l.AnalyzeParsed(t.Context(), parsed, parsed.eff.store)
+				require.NoError(t, err)
+
+				if l.registry.bindings[id].CheckScript != nil {
+					mask, kinds := scriptTriggers(in.Statements)
+
+					return l.registry.admits(id, mask, &kinds)
+				}
+
+				for _, st := range in.Statements {
+					require.NotNil(t, st.FlatAST, "%q must parse", sql)
+					if l.registry.bindings[id].CheckASTNode != nil {
+						if l.registry.dispatcher.PruneStatement(RuleSet{}.With(id), st.FlatAST.TriggerMask, &st.FlatAST.KindPresent).Has(id) {
+							return true
+						}
+					} else if l.registry.admits(id, st.FlatAST.TriggerMask, &st.FlatAST.KindPresent) {
+						return true
+					}
+				}
+
+				return false
+			}
+
+			diags, err := l.Check(t.Context(), tc.sql, CheckOptions{Filename: "boundary.sql"})
+			require.NoError(t, err)
+			assert.NotEmpty(t, filterCode(diags, tc.code), "%s must report: %s", tc.code, tc.why)
+			assert.True(t, admitted(tc.sql), "the pre-filter must admit the input")
+			assert.False(t, admitted(tc.control), "the pre-filter must skip the control")
+		})
+	}
+}
+
+func filterCode(diags []Diagnostic, code string) []Diagnostic {
+	var out []Diagnostic
+	for _, d := range diags {
+		if d.Code == code {
+			out = append(out, d)
+		}
+	}
+
+	return out
+}

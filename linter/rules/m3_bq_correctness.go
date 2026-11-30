@@ -13,8 +13,10 @@ import (
 func m3BQCorrectnessRuleBindings() []RuleBinding {
 	return []RuleBinding{
 		{
-			Code:        "BQC005",
-			CheckScript: checkBQC005,
+			// Only BEGIN [TRANSACTION] opens the transaction it checks.
+			Code:          "BQC005",
+			RequiredKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstBeginStatement},
+			CheckScript:   checkBQC005,
 		},
 		{
 			Code:           "BQC006",
@@ -67,8 +69,10 @@ func m3BQCorrectnessRuleBindings() []RuleBinding {
 			CheckStmt:      checkBQM003,
 		},
 		{
-			Code:        "BQM004",
-			CheckScript: checkBQM004,
+			// Both findings point into a CREATE MODEL statement.
+			Code:          "BQM004",
+			RequiredKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstCreateModelStatement},
+			CheckScript:   checkBQM004,
 		},
 		{
 			Code:           "BQM005",
