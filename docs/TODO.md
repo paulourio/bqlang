@@ -6,7 +6,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Performance
 
-- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` running 22.8% fewer instructions; its wall-clock A/B against `60fc834` is pending. One step remains: publishing only changed cost and diagnostics, a protocol change that bqui should agree to.
+- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` taking 17.8% less time on a pinned idle P-core. One step remains: publishing only changed cost and diagnostics, a protocol change that bqui should agree to.
 
   The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
 
@@ -17,7 +17,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   1. The linter builds its flat tree (`sqlir.ExtractFlatASTLocked`) from the text that `ASTNodeBase.DebugString` writes inside the module. That took 28% of `LinterEndToEnd/all` on the typical, script50 and wide500 inputs, 21% in `DebugString` alone, against 48.5% for the parse.
   2. The formatter asks the module about one node at a time: `GetLocationString` took 17.9% of `BenchmarkFormatComplexQuery` and `BenchmarkFormatLargeScript`, `Child` 16.7% and `Parent` 10.1%, against 20.4% for `ParseScript`. Each call encodes a protobuf request and returns a new Go wrapper, so repeated questions about one node are not cached, and the location tracker (`newStartLocationTracker`) walks every node once more before printing starts.
 
-  The formatter's tree navigation is done: one walk per run records every node's range, kind, parent and children in `treeCache` (`formatter/treecache.go`, keyed by the node's WASM address, which reflection reads from go-googlesql's unexported handle field), and each node's parentheses and precedence decision is kept. On `BenchmarkFormatLargeScript`'s input that took the crossings from 63,320 to 34,590 per run and the instructions from 392 to 293 million, with the golden tests unchanged; its wall-clock A/B is pending. Still open:
+  The formatter's tree navigation is done: one walk per run records every node's range, kind, parent and children in `treeCache` (`formatter/treecache.go`, keyed by the node's WASM address, which reflection reads from go-googlesql's unexported handle field), and each node's parentheses and precedence decision is kept. On `BenchmarkFormatLargeScript`'s input that took the crossings from 63,320 to 34,590 per run and the instructions from 392 to 293 million, with the golden tests unchanged, and the time per run by 22% to 25% on a pinned idle P-core. Still open:
   - for the linter, a compact binary export of the tree in one call, which needs a change in go-googlesql;
   - for the formatter, about one `GetLocationString`, `NumChildren` and `Child` call per node, 1,380 `Parenthesized` calls, about 1,200 `Lhs` and `Rhs` calls that each resolve their type, and the select-list getters; a bulk child-and-location call in go-googlesql would remove most of them.
 
@@ -27,14 +27,13 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   - Add cheap early exits inside BQI006 and BQC011.
   - The test `TestPrefiltersKeepFindings` checks any new filter against a run without filters.
 
-  Done when the naming options are cached and the wall-clock A/B on `BenchmarkLinterEndToEnd/all`, pending because the `small` and `typical` instruction changes are within their spread, is run on an idle P-core.
+  On a pinned idle P-core, `BenchmarkLinterEndToEnd/all` showed no significant time change for these filters, only fewer allocations, so the gain is confined to the rule phase. Done when the naming options are cached and their gain is measured the same way.
 - [ ] **Parser pool follow-ups.** The command `bqlint --resolve` now lints each file in a worker when the BigQuery API is off (roadmap §7.2). What remains:
   - `--resolve` with `bigquery_api_enabled` still lints in the parent, whose store shares and awaits the fetches. Moving it needs the parent to prefetch and hand the fetched tables to the workers, through the disk cache or the request, so that each worker's store answers as the parent's would.
   - Past 6 parsers, a cold `bqlint` run gains little, because the parent's walk, cache and output are serial.
   - In the formatter, most of the time spent inside the parser lock goes to go-googlesql resolving each child node's Go type (`resolveTypeName`). Only an upstream change can remove it.
-  - The wall-clock gain of `--resolve` in workers is unmeasured; the workspace and command are in the roadmap.
 
-  Done when API-enabled `--resolve` runs in workers, or a measured reason to keep it in the parent is recorded in the roadmap, and the wall-clock gain is measured on an idle host.
+  Done when API-enabled `--resolve` runs in workers, or a measured reason to keep it in the parent is recorded in the roadmap.
 
 ## Test hygiene
 
