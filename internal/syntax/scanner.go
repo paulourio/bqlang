@@ -201,32 +201,82 @@ func (t Token) IsJinja() bool {
 	return t.Mode != ModeSQL
 }
 
+// Byte classes of byteClasses. The scanner looks up every byte it reads in
+// one 256-entry table instead of chains of comparisons or byte-keyed maps.
+const (
+	classIdentStart uint8 = 1 << iota // [A-Za-z_]
+	classDigit                        // [0-9]
+	classSQLSpace                     // horizontal whitespace to GoogleSQL
+	classSQLOp                        // a one-byte SQL operator
+	classSQLPunct                     // one-byte SQL punctuation
+	classJinjaOp                      // a one-byte Jinja operator
+	classJinjaPunct                   // one-byte Jinja punctuation
+
+	classIdentCont = classIdentStart | classDigit
+)
+
+var byteClasses = buildByteClasses()
+
+func buildByteClasses() [256]uint8 {
+	var t [256]uint8
+
+	set := func(class uint8, chars string) {
+		for i := range len(chars) {
+			t[chars[i]] |= class
+		}
+	}
+
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] |= classIdentStart
+		t[c-'a'+'A'] |= classIdentStart
+	}
+
+	set(classIdentStart, "_")
+	set(classDigit, "0123456789")
+	set(classSQLSpace, " \t\v\f\b")
+	set(classSQLOp, "+-*/%=<>&|^~!")
+	set(classSQLPunct, "()[]{},.;:?$@")
+	set(classJinjaOp, "|~+-*/%<>=")
+	set(classJinjaPunct, ".,()[]{}:;")
+
+	return t
+}
+
+// isSQLTwoCharOp reports whether a followed by b is a two-byte SQL
+// operator: |> -> => || << >> <> != <= >= += -=.
+func isSQLTwoCharOp(a, b byte) bool {
+	switch a {
+	case '|':
+		return b == '>' || b == '|'
+	case '-':
+		return b == '>' || b == '='
+	case '=':
+		return b == '>'
+	case '!', '+':
+		return b == '='
+	case '<':
+		return b == '<' || b == '>' || b == '='
+	case '>':
+		return b == '>' || b == '='
+	default:
+		return false
+	}
+}
+
+// isJinjaTwoCharOp reports whether a followed by b is a two-byte Jinja
+// operator: == != <= >= ** //.
+func isJinjaTwoCharOp(a, b byte) bool {
+	switch a {
+	case '=', '!', '<', '>':
+		return b == '='
+	case '*', '/':
+		return b == a
+	default:
+		return false
+	}
+}
+
 var (
-	sqlTwoCharOps = map[string]struct{}{
-		"|>": {}, "->": {}, "=>": {}, "||": {},
-		"<<": {}, ">>": {}, "<>": {}, "!=": {},
-		"<=": {}, ">=": {}, "+=": {}, "-=": {},
-	}
-	sqlOneCharOps = map[byte]struct{}{
-		'+': {}, '-': {}, '*': {}, '/': {}, '%': {},
-		'=': {}, '<': {}, '>': {}, '&': {}, '|': {},
-		'^': {}, '~': {}, '!': {},
-	}
-	sqlPunctChars = map[byte]struct{}{
-		'(': {}, ')': {}, '[': {}, ']': {}, '{': {}, '}': {},
-		',': {}, '.': {}, ';': {}, ':': {}, '?': {}, '$': {}, '@': {},
-	}
-	jinjaTwoCharOps = map[string]struct{}{
-		"==": {}, "!=": {}, "<=": {}, ">=": {}, "**": {}, "//": {},
-	}
-	jinjaOneCharOps = map[byte]struct{}{
-		'|': {}, '~': {}, '+': {}, '-': {}, '*': {},
-		'/': {}, '%': {}, '<': {}, '>': {}, '=': {},
-	}
-	jinjaPunctChars = map[byte]struct{}{
-		'.': {}, ',': {}, '(': {}, ')': {}, '[': {},
-		']': {}, '{': {}, '}': {}, ':': {}, ';': {},
-	}
 	jinjaTagKeywords = map[string]struct{}{
 		"if": {}, "elif": {}, "else": {}, "endif": {},
 		"for": {}, "endfor": {}, "set": {}, "endset": {},
@@ -394,7 +444,12 @@ func ComputeTriggerMask(src string, tokens []Token) TokenTriggerMask {
 		src:  src,
 		mode: ModeSQL,
 	}
-	for _, tok := range tokens {
+	for i := range tokens {
+		tok := &tokens[i]
+		if tok.Mode == ModeSQL && (tok.Kind == TokenWhitespace || tok.Kind == TokenNewline) {
+			continue // sets no flag, as in emit
+		}
+
 		start := max(0, min(tok.Start, len(src)))
 		end := max(start, min(tok.End, len(src)))
 		sc.recordTokenFlags(tok.Kind, tok.Mode, start, end)
@@ -477,8 +532,13 @@ func (s *scanner) emit(kind TokenKind, mode ScannerMode, start, end int, unclose
 		End:      end,
 		Unclosed: unclosed,
 	})
-	s.recordTokenFlags(kind, mode, start, end)
 	s.pos = end
+
+	// SQL whitespace sets no flag; skipping the call matters because
+	// about half the tokens of a typical text are whitespace.
+	if mode != ModeSQL || kind != TokenWhitespace && kind != TokenNewline {
+		s.recordTokenFlags(kind, mode, start, end)
+	}
 }
 
 func (s *scanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, end int) {
@@ -687,23 +747,91 @@ var sqlIdentTriggersByLen = [19][]sqlIdentTrigger{
 	},
 }
 
+// wordKeyLen is the longest word that wordKey packs.
+const wordKeyLen = 8
+
+// wordKey packs word, at most wordKeyLen bytes long, into a little-endian
+// word with the ASCII case bit of each byte set. For a key made from
+// lower-case ASCII letters, wordKey(word) == wordKey(letters) exactly when
+// word equals letters ignoring ASCII case: setting the case bit maps only
+// the two cases of a letter to that lower-case letter. Comparing keys
+// costs one comparison per candidate instead of a loop over bytes.
+func wordKey(word string) uint64 {
+	var key uint64
+	for i := range len(word) {
+		key |= uint64(word[i]|0x20) << (8 * i)
+	}
+
+	return key
+}
+
+type sqlIdentKeyTrigger struct {
+	key  uint64
+	mask TokenTriggerMask
+}
+
+// sqlIdentKeysByLen holds the triggers of sqlIdentTriggersByLen up to
+// wordKeyLen bytes long, by wordKey. Every such trigger is made of letters.
+var sqlIdentKeysByLen = buildSQLIdentKeys()
+
+func buildSQLIdentKeys() [wordKeyLen + 1][]sqlIdentKeyTrigger {
+	var out [wordKeyLen + 1][]sqlIdentKeyTrigger
+	for n := range out {
+		for _, t := range sqlIdentTriggersByLen[n] {
+			out[n] = append(out[n], sqlIdentKeyTrigger{key: wordKey(t.lower), mask: t.mask})
+		}
+	}
+
+	return out
+}
+
+var (
+	keyAI       = wordKey("ai")
+	keyML       = wordKey("ml")
+	keyIn       = wordKey("in")
+	keyNot      = wordKey("not")
+	keyGraph    = wordKey("graph")
+	keyProperty = wordKey("property")
+)
+
 func classifySQLIdent(word string, prev sqlWordState, sawNotWithJinja bool) (TokenTriggerMask, sqlWordState) {
-	if stateMask, nextWord, handled := classifyStatefulSQLIdent(word, prev, sawNotWithJinja); handled {
-		return stateMask, nextWord
+	if len(word) > wordKeyLen {
+		return classifyLongSQLIdent(word), sqlWordNone
 	}
 
-	if len(word) >= len(sqlIdentTriggersByLen) {
-		return 0, sqlWordNone
+	key := wordKey(word)
+	switch len(word) {
+	case 2:
+		switch key {
+		case keyAI:
+			return 0, sqlWordAI
+		case keyML:
+			return 0, sqlWordML
+		case keyIn:
+			if prev == sqlWordNot || sawNotWithJinja {
+				return MaskHasNotIn, sqlWordNone
+			}
+
+			return 0, sqlWordNone
+		default:
+		}
+	case 3:
+		if key == keyNot {
+			return 0, sqlWordNot
+		}
+	case 5:
+		if prev == sqlWordProperty && key == keyGraph {
+			return MaskHasGraph, sqlWordNone
+		}
+	case wordKeyLen:
+		if key == keyProperty {
+			return 0, sqlWordProperty
+		}
+	default:
 	}
 
-	candidates := sqlIdentTriggersByLen[len(word)]
-	if len(candidates) == 0 {
-		return 0, sqlWordNone
-	}
-
-	first := toLowerASCII(word[0])
-	for _, c := range candidates {
-		if c.lower[0] == first && equalFoldASCII(word, c.lower) {
+	for _, c := range sqlIdentKeysByLen[len(word)] {
+		if c.key == key {
 			return c.mask, sqlWordNone
 		}
 	}
@@ -711,38 +839,21 @@ func classifySQLIdent(word string, prev sqlWordState, sawNotWithJinja bool) (Tok
 	return 0, sqlWordNone
 }
 
-func classifyStatefulSQLIdent(word string, prev sqlWordState, sawNotWithJinja bool) (TokenTriggerMask, sqlWordState, bool) {
-	switch len(word) {
-	case 2:
-		if equalFoldASCII(word, "ai") {
-			return 0, sqlWordAI, true
-		}
-		if equalFoldASCII(word, "ml") {
-			return 0, sqlWordML, true
-		}
-		if equalFoldASCII(word, "in") {
-			if prev == sqlWordNot || sawNotWithJinja {
-				return MaskHasNotIn, sqlWordNone, true
-			}
-
-			return 0, sqlWordNone, true
-		}
-	case 3:
-		if equalFoldASCII(word, "not") {
-			return 0, sqlWordNot, true
-		}
-	case 5:
-		if prev == sqlWordProperty && equalFoldASCII(word, "graph") {
-			return MaskHasGraph, sqlWordNone, true
-		}
-	case 8:
-		if equalFoldASCII(word, "property") {
-			return 0, sqlWordProperty, true
-		}
-	default:
+// classifyLongSQLIdent returns the mask of word, longer than wordKeyLen
+// bytes; no stateful word is that long.
+func classifyLongSQLIdent(word string) TokenTriggerMask {
+	if len(word) >= len(sqlIdentTriggersByLen) {
+		return 0
 	}
 
-	return 0, sqlWordNone, false
+	first := toLowerASCII(word[0])
+	for _, c := range sqlIdentTriggersByLen[len(word)] {
+		if c.lower[0] == first && equalFoldASCII(word, c.lower) {
+			return c.mask
+		}
+	}
+
+	return 0
 }
 
 func (s *scanner) run() {
@@ -768,16 +879,43 @@ func (s *scanner) step() {
 	}
 }
 
+// scanSQL scans one SQL-mode token. After trivia it dispatches on the
+// first byte, so a token pays only for the checks that byte can start:
+// comments, then Jinja delimiters, then literals, then symbols.
 func (s *scanner) scanSQL() {
 	if s.tryScanTrivia(ModeSQL) {
 		return
 	}
-	if s.tryScanSQLComment() {
+
+	switch s.src[s.pos] {
+	case '#':
+		s.scanSQLLineComment(s.pos + 1)
+
 		return
+	case '-':
+		if hasPrefixAt(s.src, s.pos, "--") {
+			s.scanSQLLineComment(s.pos + 2)
+
+			return
+		}
+	case '/':
+		if hasPrefixAt(s.src, s.pos, "//") {
+			s.scanSQLLineComment(s.pos + 2)
+
+			return
+		}
+		if hasPrefixAt(s.src, s.pos, "/*") {
+			s.scanSQLBlockComment()
+
+			return
+		}
+	case '{':
+		if s.tryScanSQLJinja() {
+			return
+		}
+	default:
 	}
-	if s.tryScanSQLJinja() {
-		return
-	}
+
 	if s.tryScanSQLLiteral() {
 		return
 	}
@@ -790,20 +928,17 @@ func (s *scanner) scanSQL() {
 const UTF8BOM = "\xEF\xBB\xBF"
 
 func (s *scanner) tryScanTrivia(mode ScannerMode) bool {
-	if s.pos == 0 && strings.HasPrefix(s.src, UTF8BOM) {
+	b := s.src[s.pos]
+	if b == UTF8BOM[0] && s.pos == 0 && strings.HasPrefix(s.src, UTF8BOM) {
 		s.emit(TokenWhitespace, mode, 0, len(UTF8BOM), false)
 
 		return true
 	}
 
-	b := s.src[s.pos]
-	isSpace := isHorizSpace
-	if mode == ModeSQL {
-		isSpace = isSQLHorizSpace
-	}
-	if isSpace(b) {
+	sql := mode == ModeSQL
+	if isModeHorizSpace(b, sql) {
 		end := s.pos + 1
-		for end < len(s.src) && isSpace(s.src[end]) {
+		for end < len(s.src) && isModeHorizSpace(s.src[end], sql) {
 			end++
 		}
 		s.emit(TokenWhitespace, mode, s.pos, end, false)
@@ -823,32 +958,41 @@ func (s *scanner) tryScanTrivia(mode ScannerMode) bool {
 	return false
 }
 
-func (s *scanner) tryScanSQLComment() bool {
-	b := s.src[s.pos]
-	if b == '#' || hasPrefixAt(s.src, s.pos, "--") || hasPrefixAt(s.src, s.pos, "//") {
-		end := s.pos + 1
-		if b != '#' {
-			end = s.pos + 2
-		}
-		for end < len(s.src) && s.src[end] != '\r' && s.src[end] != '\n' {
-			end++
-		}
-		s.emit(TokenComment, ModeSQL, s.pos, end, false)
+// isModeHorizSpace is isSQLHorizSpace when sql is set and isHorizSpace
+// otherwise.
+func isModeHorizSpace(b byte, sql bool) bool {
+	return byteClasses[b]&classSQLSpace != 0 && (sql || b != '\b')
+}
 
-		return true
+// scanSQLLineComment emits the comment that starts at s.pos and whose
+// marker ends at from; the comment runs to the next line terminator.
+func (s *scanner) scanSQLLineComment(from int) {
+	s.emit(TokenComment, ModeSQL, s.pos, lineEnd(s.src, from), false)
+}
+
+func (s *scanner) scanSQLBlockComment() {
+	closeIdx := strings.Index(s.src[s.pos+2:], "*/")
+	if closeIdx < 0 {
+		s.emit(TokenComment, ModeSQL, s.pos, len(s.src), true)
+	} else {
+		s.emit(TokenComment, ModeSQL, s.pos, s.pos+2+closeIdx+2, false)
 	}
-	if hasPrefixAt(s.src, s.pos, "/*") {
-		closeIdx := strings.Index(s.src[s.pos+2:], "*/")
-		if closeIdx < 0 {
-			s.emit(TokenComment, ModeSQL, s.pos, len(s.src), true)
-		} else {
-			s.emit(TokenComment, ModeSQL, s.pos, s.pos+2+closeIdx+2, false)
-		}
+}
 
-		return true
+// lineEnd returns the offset of the first '\r' or '\n' at or after from,
+// or len(src). strings.IndexByte compares many bytes per instruction, and
+// only the bytes before the first '\n' can hold an earlier '\r'.
+func lineEnd(src string, from int) int {
+	rest := src[from:]
+	n := strings.IndexByte(rest, '\n')
+	if n < 0 {
+		n = len(rest)
+	}
+	if r := strings.IndexByte(rest[:n], '\r'); r >= 0 {
+		n = r
 	}
 
-	return false
+	return from + n
 }
 
 func (s *scanner) tryScanSQLJinja() bool {
@@ -903,29 +1047,37 @@ func (s *scanner) scanJinjaComment() {
 }
 
 func (s *scanner) tryScanSQLLiteral() bool {
-	if prefixLen, isBytes, ok := matchSQLStringPrefix(s.src, s.pos); ok {
-		s.scanSQLQuoted(prefixLen, isBytes)
-
-		return true
-	}
 	b := s.src[s.pos]
-	if b == '`' {
+	switch b {
+	case '\'', '"', 'r', 'R', 'b', 'B': // the bytes that can start a string
+		if prefixLen, isBytes, ok := matchSQLStringPrefix(s.src, s.pos); ok {
+			s.scanSQLQuoted(prefixLen, isBytes)
+
+			return true
+		}
+	case '`':
 		s.scanSQLBacktick()
 
 		return true
-	}
-	if b == '@' {
+	case '@':
 		s.scanSQLSigil()
 
 		return true
+	case '.':
+		if s.pos+1 < len(s.src) && isDigit(s.src[s.pos+1]) && !s.dotFollowsPathAnchor() {
+			s.scanSQLNumber()
+
+			return true
+		}
+
+		return false
+	default:
 	}
-	if isDigit(b) {
+
+	class := byteClasses[b]
+	if class&classDigit != 0 {
 		if s.followsPathDot() {
-			end := s.pos + 1
-			for end < len(s.src) && isASCIIIdentCont(s.src[end]) {
-				end++
-			}
-			s.emit(TokenIdent, ModeSQL, s.pos, end, false)
+			s.emit(TokenIdent, ModeSQL, s.pos, identEnd(s.src, s.pos+1), false)
 
 			return true
 		}
@@ -933,22 +1085,23 @@ func (s *scanner) tryScanSQLLiteral() bool {
 
 		return true
 	}
-	if b == '.' && s.pos+1 < len(s.src) && isDigit(s.src[s.pos+1]) && !s.dotFollowsPathAnchor() {
-		s.scanSQLNumber()
-
-		return true
-	}
-	if isASCIIIdentStart(b) {
-		end := s.pos + 1
-		for end < len(s.src) && isASCIIIdentCont(s.src[end]) {
-			end++
-		}
-		s.emit(TokenIdent, ModeSQL, s.pos, end, false)
+	if class&classIdentStart != 0 {
+		s.emit(TokenIdent, ModeSQL, s.pos, identEnd(s.src, s.pos+1), false)
 
 		return true
 	}
 
 	return false
+}
+
+// identEnd returns the offset of the first byte at or after from that
+// cannot continue an ASCII identifier, or len(src).
+func identEnd(src string, from int) int {
+	for from < len(src) && isASCIIIdentCont(src[from]) {
+		from++
+	}
+
+	return from
 }
 
 func (s *scanner) followsPathDot() bool {
@@ -1014,11 +1167,7 @@ func (s *scanner) scanSQLBacktick() {
 func (s *scanner) scanSQLSigil() {
 	if s.pos+1 < len(s.src) && s.src[s.pos+1] == '@' {
 		if s.pos+2 < len(s.src) && isASCIIIdentStart(s.src[s.pos+2]) {
-			end := s.pos + 3
-			for end < len(s.src) && isASCIIIdentCont(s.src[end]) {
-				end++
-			}
-			s.emit(TokenSysVar, ModeSQL, s.pos, end, false)
+			s.emit(TokenSysVar, ModeSQL, s.pos, identEnd(s.src, s.pos+3), false)
 
 			return
 		}
@@ -1028,11 +1177,7 @@ func (s *scanner) scanSQLSigil() {
 	}
 
 	if s.pos+1 < len(s.src) && isASCIIIdentStart(s.src[s.pos+1]) {
-		end := s.pos + 2
-		for end < len(s.src) && isASCIIIdentCont(s.src[end]) {
-			end++
-		}
-		s.emit(TokenParam, ModeSQL, s.pos, end, false)
+		s.emit(TokenParam, ModeSQL, s.pos, identEnd(s.src, s.pos+2), false)
 
 		return
 	}
@@ -1067,21 +1212,20 @@ func (s *scanner) scanSQLNumber() {
 }
 
 func (s *scanner) scanSQLSymbol() {
-	if s.pos+2 <= len(s.src) {
-		if _, ok := sqlTwoCharOps[s.src[s.pos:s.pos+2]]; ok {
-			s.emit(TokenOperator, ModeSQL, s.pos, s.pos+2, false)
+	b := s.src[s.pos]
+	if s.pos+1 < len(s.src) && isSQLTwoCharOp(b, s.src[s.pos+1]) {
+		s.emit(TokenOperator, ModeSQL, s.pos, s.pos+2, false)
 
-			return
-		}
+		return
 	}
 
-	b := s.src[s.pos]
-	if _, ok := sqlOneCharOps[b]; ok {
+	class := byteClasses[b]
+	if class&classSQLOp != 0 {
 		s.emit(TokenOperator, ModeSQL, s.pos, s.pos+1, false)
 
 		return
 	}
-	if _, ok := sqlPunctChars[b]; ok {
+	if class&classSQLPunct != 0 {
 		s.emit(TokenPunct, ModeSQL, s.pos, s.pos+1, false)
 
 		return
@@ -1218,21 +1362,20 @@ func (s *scanner) tryScanJinjaIdent() bool {
 }
 
 func (s *scanner) scanJinjaSymbol() {
-	if s.pos+2 <= len(s.src) {
-		if _, ok := jinjaTwoCharOps[s.src[s.pos:s.pos+2]]; ok {
-			s.emit(TokenJinjaOperator, s.mode, s.pos, s.pos+2, false)
+	b := s.src[s.pos]
+	if s.pos+1 < len(s.src) && isJinjaTwoCharOp(b, s.src[s.pos+1]) {
+		s.emit(TokenJinjaOperator, s.mode, s.pos, s.pos+2, false)
 
-			return
-		}
+		return
 	}
 
-	b := s.src[s.pos]
-	if _, ok := jinjaOneCharOps[b]; ok {
+	class := byteClasses[b]
+	if class&classJinjaOp != 0 {
 		s.emit(TokenJinjaOperator, s.mode, s.pos, s.pos+1, false)
 
 		return
 	}
-	if _, ok := jinjaPunctChars[b]; ok {
+	if class&classJinjaPunct != 0 {
 		s.updateJinjaBrackets(b)
 		s.emit(TokenJinjaPunct, s.mode, s.pos, s.pos+1, false)
 
@@ -1491,11 +1634,11 @@ func isHexDigit(b byte) bool {
 }
 
 func isASCIIIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+	return byteClasses[b]&classIdentStart != 0
 }
 
 func isASCIIIdentCont(b byte) bool {
-	return isASCIIIdentStart(b) || isDigit(b)
+	return byteClasses[b]&classIdentCont != 0
 }
 
 func toLowerASCII(b byte) byte {
