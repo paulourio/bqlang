@@ -23,7 +23,7 @@ func (p *printer) visitBytesLiteral(n *googlesql.ASTBytesLiteral, _ printerData)
 		return FormatBytes(raw, p.fmt.opts.BytesStyle)
 	}
 
-	if comps := selectChildrenOfType[*googlesql.ASTBytesLiteralComponent](n); len(comps) > 1 {
+	if comps := selectChildrenOfType[*googlesql.ASTBytesLiteralComponent](p.tree, n); len(comps) > 1 {
 		for _, comp := range comps {
 			p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid bytes literal", formatBytes)
 		}
@@ -139,7 +139,7 @@ func (p *printer) printStringLiteralWith(
 	n *googlesql.ASTStringLiteral,
 	formatFn func(string) (string, error),
 ) {
-	if comps := selectChildrenOfType[*googlesql.ASTStringLiteralComponent](n); len(comps) > 1 {
+	if comps := selectChildrenOfType[*googlesql.ASTStringLiteralComponent](p.tree, n); len(comps) > 1 {
 		for _, comp := range comps {
 			p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid string literal", formatFn)
 		}

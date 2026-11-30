@@ -73,7 +73,7 @@ func (p *printer) visitAlterActionList(n *googlesql.ASTAlterActionList, d printe
 	p.moveBefore(n)
 	p.println("")
 
-	for i, a := range selectChildrenOfType[googlesql.ASTAlterActionNode](n) {
+	for i, a := range selectChildrenOfType[googlesql.ASTAlterActionNode](p.tree, n) {
 		if i > 0 {
 			p.println(",")
 		}
@@ -389,7 +389,7 @@ func (p *printer) visitCloneDataSource(n *googlesql.ASTCloneDataSource, d printe
 	wc, _ := n.WhereClause()
 
 	kw := "CLONE"
-	if nodeKind(nodeParent(n)) == googlesql.ASTNodeKindAstCloneDataSourceList {
+	if p.tree.kind(p.tree.parent(n)) == googlesql.ASTNodeKindAstCloneDataSourceList {
 		kw = ""
 	}
 
@@ -483,7 +483,7 @@ func (p *printer) visitCreateFunctionStatement(n *googlesql.ASTCreateFunctionSta
 	if typ, _ := n.ReturnType(); nodeDefined(typ) {
 		pp.print(pp.keyword("RETURNS"))
 
-		if isSimpleType(typ) {
+		if isSimpleType(p.tree, typ) {
 			pp.accept(typ, d)
 		} else {
 			pp.println("")
@@ -637,7 +637,7 @@ func (p *printer) visitCreateModelStatement(n *googlesql.ASTCreateModelStatement
 		p.println(p.keyword("AS") + " (")
 		p.incDepth()
 
-		for i, aq := range selectChildrenOfType[*googlesql.ASTAliasedQuery](aql) {
+		for i, aq := range selectChildrenOfType[*googlesql.ASTAliasedQuery](p.tree, aql) {
 			if i > 0 {
 				p.println(",")
 			}
@@ -672,7 +672,7 @@ func (p *printer) printInputOutputClause(n *googlesql.ASTInputOutputClause, d pr
 }
 
 func (p *printer) printModelElementList(tel *googlesql.ASTTableElementList, d printerData) {
-	if len(selectChildrenOfType[googlesql.ASTTableElementNode](tel)) == 0 {
+	if len(selectChildrenOfType[googlesql.ASTTableElementNode](p.tree, tel)) == 0 {
 		p.moveBefore(tel)
 		p.print(" ()")
 		p.movePast(tel)
@@ -697,8 +697,8 @@ func (p *printer) visitCreateProcedureStatement(n *googlesql.ASTCreateProcedureS
 	p.accept(name, d)
 
 	if nodeDefined(params) {
-		entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](params)
-		simple := areSimpleFunctionParameters(entries)
+		entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](p.tree, params)
+		simple := areSimpleFunctionParameters(p.tree, entries)
 
 		if simple {
 			p.print(strings.TrimLeft(p.toString(params, d), "\v"))
@@ -943,7 +943,7 @@ func (p *printer) visitCreateViewBase(n googlesql.ASTCreateViewStatementBaseNode
 func (p *printer) visitColumnWithOptionsList(n *googlesql.ASTColumnWithOptionsList, d printerData) {
 	p.moveBefore(n)
 
-	cols := selectChildrenOfType[*googlesql.ASTColumnWithOptions](n)
+	cols := selectChildrenOfType[*googlesql.ASTColumnWithOptions](p.tree, n)
 	simple := len(cols) <= 4 && allMatch(cols, func(c *googlesql.ASTColumnWithOptions) bool {
 		ol, _ := c.OptionsList()
 
@@ -1040,7 +1040,7 @@ func (p *printer) printPrivileges(privs *googlesql.ASTPrivileges, d printerData)
 		return
 	}
 
-	items := selectChildrenOfType[*googlesql.ASTPrivilege](privs)
+	items := selectChildrenOfType[*googlesql.ASTPrivilege](p.tree, privs)
 	for i, item := range items {
 		if i > 0 {
 			p.print(",")
@@ -1055,7 +1055,7 @@ func (p *printer) printPrivileges(privs *googlesql.ASTPrivileges, d printerData)
 			p.moveBefore(paths)
 			p.print("(")
 
-			for j, path := range selectChildrenOfType[*googlesql.ASTPathExpression](paths) {
+			for j, path := range selectChildrenOfType[*googlesql.ASTPathExpression](p.tree, paths) {
 				if j > 0 {
 					p.print(",")
 				}
@@ -1101,7 +1101,7 @@ func (p *printer) printPrivilegeDCL(
 
 	p.print(p.keyword("ON"))
 
-	for _, part := range selectChildrenOfType[*googlesql.ASTIdentifier](n) {
+	for _, part := range selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, n) {
 		p.print(p.rawKeywordIdent(part))
 	}
 
@@ -1175,7 +1175,7 @@ func (p *printer) visitDropFunctionStatement(n *googlesql.ASTDropFunctionStateme
 	p.accept(name, d)
 
 	if nodeDefined(params) {
-		if isSimpleFunctionParameters(params, p.fmt.opts.MaxParamsForSingleLineFunction) {
+		if isSimpleFunctionParameters(p.tree, params, p.fmt.opts.MaxParamsForSingleLineFunction) {
 			p.print(strings.TrimLeft(p.toString(params, d), "\v"))
 		} else {
 			p.lnaccept(params, d)
@@ -1377,7 +1377,7 @@ func (p *printer) visitCheckConstraint(n *googlesql.ASTCheckConstraint, d printe
 	p.moveBefore(n)
 
 	cn, _ := n.ConstraintName()
-	p.printConstraintName(cn, nodeParent(n), d)
+	p.printConstraintName(cn, p.tree.parent(n), d)
 
 	expr, _ := n.Expression()
 
@@ -1402,7 +1402,7 @@ func (p *printer) visitForeignKey(n *googlesql.ASTForeignKey, d printerData) {
 	p.moveBefore(n)
 
 	cn, _ := n.ConstraintName()
-	p.printConstraintName(cn, nodeParent(n), d)
+	p.printConstraintName(cn, p.tree.parent(n), d)
 
 	cl, _ := n.ColumnList()
 	ref, _ := n.Reference()
@@ -1478,7 +1478,7 @@ func (p *printer) visitFunctionDeclaration(n *googlesql.ASTFunctionDeclaration, 
 	name := p.function(p.toString(fnName, d))
 	params := p.toString(fnParams, d)
 
-	if isSimpleFunctionParameters(fnParams, p.fmt.opts.MaxParamsForSingleLineFunction) {
+	if isSimpleFunctionParameters(p.tree, fnParams, p.fmt.opts.MaxParamsForSingleLineFunction) {
 		p.print(name + params)
 	} else {
 		p.println(name)
@@ -1537,12 +1537,12 @@ func (p *printer) visitFunctionParameter(n *googlesql.ASTFunctionParameter, d pr
 }
 
 func (p *printer) visitFunctionParameters(n *googlesql.ASTFunctionParameters, d printerData) {
-	entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](n)
-	simple := isSimpleFunctionParameters(n, p.fmt.opts.MaxParamsForSingleLineFunction)
+	entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](p.tree, n)
+	simple := isSimpleFunctionParameters(p.tree, n, p.fmt.opts.MaxParamsForSingleLineFunction)
 	d.functionParamsSimple = simple
 
-	if parent := nodeParent(n); nodeDefined(parent) {
-		d.procedureParams = nodeKind(parent) == googlesql.ASTNodeKindAstCreateProcedureStatement
+	if parent := p.tree.parent(n); nodeDefined(parent) {
+		d.procedureParams = p.tree.kind(parent) == googlesql.ASTNodeKindAstCreateProcedureStatement
 	}
 
 	pp := p.nest()
@@ -1582,7 +1582,7 @@ func (p *printer) visitFunctionParameters(n *googlesql.ASTFunctionParameters, d 
 func (p *printer) visitGranteeList(n *googlesql.ASTGranteeList, d printerData) {
 	p.moveBefore(n)
 
-	exprs := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	exprs := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	if len(exprs) == 0 {
 		p.movePast(n)
 
@@ -1628,7 +1628,7 @@ func (p *printer) visitPrimaryKey(n *googlesql.ASTPrimaryKey, d printerData) {
 	p.moveBefore(n)
 
 	cn, _ := n.ConstraintName()
-	p.printConstraintName(cn, nodeParent(n), d)
+	p.printConstraintName(cn, p.tree.parent(n), d)
 
 	el, _ := n.ElementList()
 	enf, _ := n.Enforced()
@@ -1638,10 +1638,10 @@ func (p *printer) visitPrimaryKey(n *googlesql.ASTPrimaryKey, d printerData) {
 	p.accept(el, d)
 
 	if enf {
-		_, scanStart := p.spans.of(el)
-		_, scanEnd := p.spans.of(n)
+		_, scanStart := p.tree.span(el)
+		_, scanEnd := p.tree.span(n)
 		if nodeDefined(ol) {
-			scanEnd, _ = p.spans.of(ol)
+			scanEnd, _ = p.tree.span(ol)
 		}
 
 		if containsKeywordToken(p.viewErasedInput(scanStart, scanEnd), "ENFORCED") {
@@ -1658,7 +1658,7 @@ func (p *printer) visitPrimaryKey(n *googlesql.ASTPrimaryKey, d printerData) {
 
 func (p *printer) visitPrimaryKeyElementList(n *googlesql.ASTPrimaryKeyElementList, d printerData) {
 	p.moveBefore(n)
-	elems := selectChildrenOfType[*googlesql.ASTPrimaryKeyElement](n)
+	elems := selectChildrenOfType[*googlesql.ASTPrimaryKeyElement](p.tree, n)
 	printParenList(p, elems, len(elems) <= 4, d)
 	p.movePast(n)
 }
@@ -1802,7 +1802,7 @@ func (p *printer) visitWithConnectionClause(n *googlesql.ASTWithConnectionClause
 	p.moveBefore(n)
 
 	kw := "WITH"
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 
 	if nodeDefined(parent) {
 		switch fn := parent.(type) {
@@ -2111,7 +2111,7 @@ func (p *printer) visitIndexItemList(n *googlesql.ASTIndexItemList, d printerDat
 	p.moveBefore(n)
 	p.print("(")
 
-	items := selectChildrenOfType[*googlesql.ASTOrderingExpression](n)
+	items := selectChildrenOfType[*googlesql.ASTOrderingExpression](p.tree, n)
 	for i, item := range items {
 		if i > 0 {
 			p.print(",")
@@ -2140,7 +2140,7 @@ func (p *printer) visitIndexStoringExpressionList(n *googlesql.ASTIndexStoringEx
 	p.moveBefore(n)
 	p.print(p.keyword("STORING") + " (")
 
-	exprs := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	exprs := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	printNestedWithSep(p, exprs, d, ",")
 
 	p.print(")")
@@ -2150,7 +2150,7 @@ func (p *printer) visitIndexStoringExpressionList(n *googlesql.ASTIndexStoringEx
 func (p *printer) visitIndexUnnestExpressionList(n *googlesql.ASTIndexUnnestExpressionList, d printerData) {
 	p.moveBefore(n)
 
-	for i, ue := range selectChildrenOfType[*googlesql.ASTUnnestExpressionWithOptAliasAndOffset](n) {
+	for i, ue := range selectChildrenOfType[*googlesql.ASTUnnestExpressionWithOptAliasAndOffset](p.tree, n) {
 		if i > 0 {
 			p.println("")
 		}
@@ -2343,7 +2343,7 @@ func (p *printer) visitCloneDataStatement(n *googlesql.ASTCloneDataStatement, d 
 func (p *printer) printCloneDataSourceList(n *googlesql.ASTCloneDataSourceList, d printerData) {
 	p.moveBefore(n)
 
-	for i, src := range selectChildrenOfType[*googlesql.ASTCloneDataSource](n) {
+	for i, src := range selectChildrenOfType[*googlesql.ASTCloneDataSource](p.tree, n) {
 		if i > 0 {
 			p.println("")
 			p.print(p.keyword("UNION ALL"))
@@ -2406,7 +2406,7 @@ func (p *printer) visitAnalyzeStatement(n *googlesql.ASTAnalyzeStatement, d prin
 func (p *printer) visitTableAndColumnInfoList(n *googlesql.ASTTableAndColumnInfoList, d printerData) {
 	p.moveBefore(n)
 
-	entries := selectChildrenOfType[*googlesql.ASTTableAndColumnInfo](n)
+	entries := selectChildrenOfType[*googlesql.ASTTableAndColumnInfo](p.tree, n)
 	for i, entry := range entries {
 		if i > 0 {
 			p.print(",")
@@ -2468,7 +2468,7 @@ func (p *printer) visitDefineTableStatement(n *googlesql.ASTDefineTableStatement
 	p.accept(name, d)
 
 	if nodeDefined(opt) {
-		entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](opt)
+		entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](p.tree, opt)
 		if len(entries) > 1 || !p.isSimpleOptionsList(opt) {
 			p.println("")
 		}

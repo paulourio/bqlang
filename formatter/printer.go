@@ -25,8 +25,9 @@ type printer struct {
 	// logicalClauses memoizes inLogicalClause per AND/OR node for the same
 	// reason: every level of a nested AND/OR chain asks about its ancestors.
 	logicalClauses map[nodeKey]bool
-	// spans caches each node's byte range for the whole Format.
-	spans *nodeSpans
+	// tree caches what the printer asks about each node (range, kind,
+	// parent, children) for the whole Format.
+	tree *treeCache
 }
 
 type printerData struct {
@@ -590,7 +591,7 @@ func (p *printer) moveBefore(n googlesql.ASTNode) {
 		return
 	}
 
-	start, _ := p.spans.of(n)
+	start, _ := p.tree.span(n)
 	p.fmt.flushCommentsUpTo(start)
 }
 
@@ -599,7 +600,7 @@ func (p *printer) movePast(n googlesql.ASTNode) {
 		return
 	}
 
-	_, end := p.spans.of(n)
+	_, end := p.tree.span(n)
 	if end > 0 {
 		p.fmt.flushCommentsUpTo(end - 1)
 	}
@@ -614,13 +615,13 @@ func (p *printer) movePastLine(n googlesql.ASTNode) {
 		return
 	}
 
-	_, e := p.spans.of(n)
+	_, e := p.tree.span(n)
 	newlinePos := p.tracker.Lines.NextLineBreak(e)
 	b := p.tracker.MaybeNextPos(e)
 
 	if b == -1 || newlinePos == -1 {
-		parent := nodeParent(n)
-		if !nodeDefined(parent) || nodeKind(parent) == googlesql.ASTNodeKindAstScript {
+		parent := p.tree.parent(n)
+		if !nodeDefined(parent) || p.tree.kind(parent) == googlesql.ASTNodeKindAstScript {
 			if newlinePos > 0 {
 				p.fmt.flushCommentsUpTo(newlinePos)
 			} else {
@@ -641,13 +642,13 @@ func (p *printer) moveBeforeSuccessorOf(n googlesql.ASTNode) {
 		return
 	}
 
-	_, e := p.spans.of(n)
+	_, e := p.tree.span(n)
 	maxPos := e
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 
-	for nodeDefined(parent) && nodeKind(parent) != googlesql.ASTNodeKindAstStatementList {
-		_, maxPos = p.spans.of(parent)
-		parent = nodeParent(parent)
+	for nodeDefined(parent) && p.tree.kind(parent) != googlesql.ASTNodeKindAstStatementList {
+		_, maxPos = p.tree.span(parent)
+		parent = p.tree.parent(parent)
 	}
 
 	maybeNext := p.tracker.MaybeNextPos(e)
@@ -700,7 +701,7 @@ func (p *printer) nest() *printer {
 		errs:           p.errs,
 		simpleCalls:    p.simpleCalls,
 		logicalClauses: p.logicalClauses,
-		spans:          p.spans,
+		tree:           p.tree,
 	}
 }
 
@@ -864,7 +865,7 @@ func (p *printer) isParenNeeded(n parenthesizableNode) bool {
 		return true
 	}
 
-	if eval, ok := hasLowerPrecedence(nodeParent(n), n); ok && eval {
+	if eval, ok := hasLowerPrecedence(p.tree, p.tree.parent(n), n); ok && eval {
 		return true
 	}
 
@@ -914,13 +915,13 @@ func (p *printer) identifierWithCase(s string, c PrintCase) string {
 }
 
 func (p *printer) nodeInput(n googlesql.ASTNode) string {
-	b, e := p.spans.of(n)
+	b, e := p.tree.span(n)
 
 	return p.viewInput(b, e)
 }
 
 func (p *printer) nodeErasedInput(n googlesql.ASTNode) string {
-	b, e := p.spans.of(n)
+	b, e := p.tree.span(n)
 
 	return p.viewErasedInput(b, e)
 }
@@ -951,10 +952,10 @@ func leftAlignNested(s string) string {
 	return alignTabwriter(s, 0)
 }
 
-func isInsideOfMergeStatement(n googlesql.ASTNode) bool {
-	parent := nodeParent(n)
+func isInsideOfMergeStatement(tree *treeCache, n googlesql.ASTNode) bool {
+	parent := tree.parent(n)
 
-	return nodeDefined(parent) && nodeKind(parent) == googlesql.ASTNodeKindAstMergeStatement
+	return nodeDefined(parent) && tree.kind(parent) == googlesql.ASTNodeKindAstMergeStatement
 }
 
 // inLogicalClause reports whether the AND/OR expression n is the condition
@@ -962,16 +963,16 @@ func isInsideOfMergeStatement(n googlesql.ASTNode) bool {
 // statement, or an ON clause, possibly as an operand of enclosing AND/OR
 // expressions.
 func (p *printer) inLogicalClause(n googlesql.ASTNode) bool {
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 	if !nodeDefined(parent) {
 		return false
 	}
 
-	switch nodeKind(parent) {
+	switch p.tree.kind(parent) {
 	case googlesql.ASTNodeKindAstAndExpr, googlesql.ASTNodeKindAstOrExpr:
 		return p.cachedInLogicalClause(parent)
 	case googlesql.ASTNodeKindAstWhereClause:
-		return nodeKind(nodeParent(parent)) != googlesql.ASTNodeKindAstFunctionCall
+		return p.tree.kind(p.tree.parent(parent)) != googlesql.ASTNodeKindAstFunctionCall
 	case googlesql.ASTNodeKindAstDeleteStatement,
 		googlesql.ASTNodeKindAstUpdateStatement,
 		googlesql.ASTNodeKindAstOnClause:
@@ -985,7 +986,7 @@ func (p *printer) inLogicalClause(n googlesql.ASTNode) bool {
 // nested AND/OR expressions walks its ancestors once instead of once per
 // level.
 func (p *printer) cachedInLogicalClause(n googlesql.ASTNode) bool {
-	key, ok := newNodeKey(p.spans, n)
+	key, ok := newNodeKey(p.tree, n)
 	if !ok || p.logicalClauses == nil {
 		return p.inLogicalClause(n)
 	}
@@ -1007,22 +1008,22 @@ type nodeKey struct {
 }
 
 // newNodeKey returns n's key; ok is false when n has no usable location.
-func newNodeKey(spans *nodeSpans, n googlesql.ASTNode) (nodeKey, bool) {
-	start, end := spans.of(n)
+func newNodeKey(tree *treeCache, n googlesql.ASTNode) (nodeKey, bool) {
+	start, end := tree.span(n)
 	if end <= start {
 		return nodeKey{}, false
 	}
 
-	return nodeKey{kind: nodeKind(n), start: start, end: end}, true
+	return nodeKey{kind: tree.kind(n), start: start, end: end}, true
 }
 
-func hasLowerPrecedence(parent, child googlesql.ASTNode) (eval, ok bool) {
+func hasLowerPrecedence(tree *treeCache, parent, child googlesql.ASTNode) (eval, ok bool) {
 	if !nodeDefined(parent) || !nodeDefined(child) {
 		return false, false
 	}
 
-	p := precedenceNum(parent)
-	c := lowestPrecedenceBelow(child)
+	p := precedenceNum(tree, parent)
+	c := lowestPrecedenceBelow(tree, child)
 
 	eval = p > 0 && c > 0 && p > c
 	ok = p < 1000 && c < 1000
@@ -1030,23 +1031,23 @@ func hasLowerPrecedence(parent, child googlesql.ASTNode) (eval, ok bool) {
 	return eval, ok
 }
 
-func lowestPrecedenceBelow(n googlesql.ASTNode) int {
+func lowestPrecedenceBelow(tree *treeCache, n googlesql.ASTNode) int {
 	switch t := n.(type) {
 	case *googlesql.ASTBinaryExpression:
 		lhsNode, _ := t.Lhs()
 		rhsNode, _ := t.Rhs()
 
-		return min(precedenceNum(n), precedenceNum(lhsNode), precedenceNum(rhsNode))
+		return min(precedenceNum(tree, n), precedenceNum(tree, lhsNode), precedenceNum(tree, rhsNode))
 	case *googlesql.ASTBitwiseShiftExpression:
 		lhsNode, _ := t.Lhs()
 		rhsNode, _ := t.Rhs()
 
-		return min(precedenceNum(n), precedenceNum(lhsNode), precedenceNum(rhsNode))
+		return min(precedenceNum(tree, n), precedenceNum(tree, lhsNode), precedenceNum(tree, rhsNode))
 	case *googlesql.ASTConcatExpr:
-		minPrec := precedenceNum(n)
+		minPrec := precedenceNum(tree, n)
 
-		for _, op := range selectChildrenOfType[googlesql.ASTExpressionNode](t) {
-			minPrec = min(minPrec, precedenceNum(op))
+		for _, op := range selectChildrenOfType[googlesql.ASTExpressionNode](tree, t) {
+			minPrec = min(minPrec, precedenceNum(tree, op))
 		}
 
 		return minPrec
@@ -1055,12 +1056,12 @@ func lowestPrecedenceBelow(n googlesql.ASTNode) int {
 	}
 }
 
-func precedenceNum(n googlesql.ASTNode) int {
+func precedenceNum(tree *treeCache, n googlesql.ASTNode) int {
 	if !nodeDefined(n) {
 		return 1000
 	}
 
-	switch nodeKind(n) {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstDotStar:
 		return 1
 	case googlesql.ASTNodeKindAstOrExpr:

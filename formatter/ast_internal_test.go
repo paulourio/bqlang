@@ -20,6 +20,57 @@ import (
 func TestNodeByteRangeFromStringMatchesFields(t *testing.T) {
 	t.Parallel()
 
+	inputs := fixtureInputs(t)
+
+	opts := bqlang.DefaultParserOptions()
+	parsed, nodes, fallbacks, locations := 0, 0, 0, 0
+
+	for _, in := range inputs {
+		out, err := googlesql.ParseScript(in, opts, bqlang.DefaultErrorMessageOptions())
+		if err != nil {
+			continue // Jinja templates parse only after the formatter's preprocessing.
+		}
+
+		root, err := out.Script()
+		if err != nil || !nodeDefined(root) {
+			continue
+		}
+
+		parsed++
+
+		_ = (*treeCache)(nil).walk(root, func(n googlesql.ASTNode) error {
+			nodes++
+			if isLocationNode(n) {
+				locations++
+			}
+
+			ws, we := nodeByteRangeByFields(n)
+
+			gs, ge, ok := nodeByteRangeFromString(n)
+			if !ok {
+				fallbacks++
+
+				return nil
+			}
+
+			assert.Equal(t, [2]int{ws, we}, [2]int{gs, ge}, "node kind %v", wasmKind(n))
+			assert.Equal(t, wasmKind(n) == googlesql.ASTNodeKindAstLocation, isLocationNode(n), "node kind %v", wasmKind(n))
+
+			return nil
+		})
+	}
+
+	t.Logf("inputs=%d parsed=%d nodes=%d locations=%d fallbacks=%d", len(inputs), parsed, nodes, locations, fallbacks)
+	require.Greater(t, parsed, 500)
+	require.Greater(t, nodes, 50000)
+	require.Positive(t, locations, "no ASTLocation node exercised the type test")
+	assert.Zero(t, fallbacks, "every node should have a parsable location string")
+}
+
+// fixtureInputs returns the input of every formatter fixture and benchmark
+// case.
+func fixtureInputs(t *testing.T) []string {
+	t.Helper()
 	require.NoError(t, bqlang.Init())
 
 	var inputs []string
@@ -46,47 +97,5 @@ func TestNodeByteRangeFromStringMatchesFields(t *testing.T) {
 		inputs = append(inputs, c.SQL)
 	}
 
-	opts := bqlang.DefaultParserOptions()
-	parsed, nodes, fallbacks, locations := 0, 0, 0, 0
-
-	for _, in := range inputs {
-		out, err := googlesql.ParseScript(in, opts, bqlang.DefaultErrorMessageOptions())
-		if err != nil {
-			continue // Jinja templates parse only after the formatter's preprocessing.
-		}
-
-		root, err := out.Script()
-		if err != nil || !nodeDefined(root) {
-			continue
-		}
-
-		parsed++
-
-		_ = walkAST(root, func(n googlesql.ASTNode) error {
-			nodes++
-			if isLocationNode(n) {
-				locations++
-			}
-
-			ws, we := nodeByteRangeByFields(n)
-
-			gs, ge, ok := nodeByteRangeFromString(n)
-			if !ok {
-				fallbacks++
-
-				return nil
-			}
-
-			assert.Equal(t, [2]int{ws, we}, [2]int{gs, ge}, "node kind %v", nodeKind(n))
-			assert.Equal(t, nodeKind(n) == googlesql.ASTNodeKindAstLocation, isLocationNode(n), "node kind %v", nodeKind(n))
-
-			return nil
-		})
-	}
-
-	t.Logf("inputs=%d parsed=%d nodes=%d locations=%d fallbacks=%d", len(inputs), parsed, nodes, locations, fallbacks)
-	require.Greater(t, parsed, 500)
-	require.Greater(t, nodes, 50000)
-	require.Positive(t, locations, "no ASTLocation node exercised the type test")
-	assert.Zero(t, fallbacks, "every node should have a parsable location string")
+	return inputs
 }

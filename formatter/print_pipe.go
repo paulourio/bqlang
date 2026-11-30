@@ -69,7 +69,7 @@ func (p *printer) visitSubpipelineStatement(n *googlesql.ASTSubpipelineStatement
 func (p *printer) visitSubpipeline(n *googlesql.ASTSubpipeline, d printerData) {
 	p.moveBefore(n)
 	paren, _ := n.Parenthesized()
-	ops := selectChildrenOfType[googlesql.ASTPipeOperatorNode](n)
+	ops := selectChildrenOfType[googlesql.ASTPipeOperatorNode](p.tree, n)
 
 	if paren {
 		p.ensureSpaceBeforeParen()
@@ -216,7 +216,7 @@ func (p *printer) printPipeSelectLike(kw string, sel *googlesql.ASTSelect, d pri
 func (p *printer) visitPipeSet(n *googlesql.ASTPipeSet, d printerData) {
 	p.print(p.keyword("SET"))
 
-	items := selectChildrenOfType[*googlesql.ASTPipeSetItem](n)
+	items := selectChildrenOfType[*googlesql.ASTPipeSetItem](p.tree, n)
 	printNestedWithSep(p, items, d, ",")
 }
 
@@ -232,7 +232,7 @@ func (p *printer) visitPipeSetItem(n *googlesql.ASTPipeSetItem, d printerData) {
 func (p *printer) visitPipeRename(n *googlesql.ASTPipeRename, d printerData) {
 	p.print(p.keyword("RENAME"))
 
-	items := selectChildrenOfType[*googlesql.ASTPipeRenameItem](n)
+	items := selectChildrenOfType[*googlesql.ASTPipeRenameItem](p.tree, n)
 	printNestedWithSep(p, items, d, ",")
 }
 
@@ -278,7 +278,7 @@ func (p *printer) visitPipeAggregate(n *googlesql.ASTPipeAggregate, d printerDat
 
 	d.singleLineCols = p.maybeSingleLineColumns(sel)
 
-	if sl, _ := sel.SelectList(); nodeDefined(sl) && nodeNumChildren(sl) > 0 {
+	if sl, _ := sel.SelectList(); nodeDefined(sl) && p.tree.numChildren(sl) > 0 {
 		p.accept(sl, d)
 	}
 
@@ -313,7 +313,7 @@ func (p *printer) visitPipeJoin(n *googlesql.ASTPipeJoin, d printerData) {
 	if uc, _ := j.UsingClause(); nodeDefined(uc) {
 		p.print(p.keyword("USING") + " (")
 
-		keys := selectChildrenOfType[*googlesql.ASTIdentifier](uc)
+		keys := selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, uc)
 		printNestedWithSep(p, keys, d, ",")
 		p.print(")")
 	}
@@ -340,7 +340,7 @@ func (p *printer) visitPipeOrderBy(n *googlesql.ASTPipeOrderBy, d printerData) {
 
 	p.print(p.keyword("BY"))
 
-	exprs := selectChildrenOfType[*googlesql.ASTOrderingExpression](ob)
+	exprs := selectChildrenOfType[*googlesql.ASTOrderingExpression](p.tree, ob)
 	printNestedWithSep(p, exprs, d, ",")
 }
 
@@ -387,7 +387,7 @@ func (p *printer) visitPipeSetOperation(n *googlesql.ASTPipeSetOperation, d prin
 	hdr.printSetOperationHeader(meta, d)
 	p.print(strings.ReplaceAll(hdr.String(), "\v", ""))
 
-	inputs := selectChildrenOfType[googlesql.ASTQueryExpressionNode](n)
+	inputs := selectChildrenOfType[googlesql.ASTQueryExpressionNode](p.tree, n)
 	if len(inputs) == 0 {
 		return
 	}
@@ -424,7 +424,7 @@ func (p *printer) visitPipeAssert(n *googlesql.ASTPipeAssert, d printerData) {
 	p.print(p.keyword("ASSERT"))
 
 	cond, _ := n.Condition()
-	msgs := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	msgs := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 
 	p.accept(cond, d)
 
@@ -450,7 +450,7 @@ func (p *printer) visitPipeWith(n *googlesql.ASTPipeWith, d printerData) {
 
 	p.incDepth()
 
-	for i, e := range selectChildrenOfType[*googlesql.ASTWithClauseEntry](wc) {
+	for i, e := range selectChildrenOfType[*googlesql.ASTWithClauseEntry](p.tree, wc) {
 		if i > 0 {
 			p.println(",")
 		}
@@ -466,7 +466,7 @@ func (p *printer) visitPipeFork(n *googlesql.ASTPipeFork, d printerData) {
 	p.moveBefore(n)
 
 	hint, _ := n.Hint()
-	subs := selectChildrenOfType[*googlesql.ASTSubpipeline](n)
+	subs := selectChildrenOfType[*googlesql.ASTSubpipeline](p.tree, n)
 	p.printPipeSubpipelineBranch("FORK", hint, subs, d)
 
 	p.movePast(n)
@@ -476,7 +476,7 @@ func (p *printer) visitPipeTee(n *googlesql.ASTPipeTee, d printerData) {
 	p.moveBefore(n)
 
 	hint, _ := n.Hint()
-	subs := selectChildrenOfType[*googlesql.ASTSubpipeline](n)
+	subs := selectChildrenOfType[*googlesql.ASTSubpipeline](p.tree, n)
 	p.printPipeSubpipelineBranch("TEE", hint, subs, d)
 
 	p.movePast(n)
@@ -511,7 +511,7 @@ func (p *printer) visitPipeIf(n *googlesql.ASTPipeIf, d printerData) {
 		p.accept(hint, d)
 	}
 
-	for i, c := range selectChildrenOfType[*googlesql.ASTPipeIfCase](n) {
+	for i, c := range selectChildrenOfType[*googlesql.ASTPipeIfCase](p.tree, n) {
 		if i > 0 {
 			p.println("")
 			p.print(p.keyword("ELSEIF"))

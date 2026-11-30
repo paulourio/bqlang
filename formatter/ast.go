@@ -23,7 +23,9 @@ func nodeDefined(n googlesql.ASTNode) bool {
 	return v.Kind() != reflect.Pointer || !v.IsNil()
 }
 
-func nodeKind(n googlesql.ASTNode) googlesql.ASTNodeKind {
+// wasmKind asks the parser for n's kind; the printer goes through
+// treeCache.kind.
+func wasmKind(n googlesql.ASTNode) googlesql.ASTNodeKind {
 	if !nodeDefined(n) {
 		return googlesql.ASTNodeKindKUnknownAstNodeKind
 	}
@@ -36,7 +38,9 @@ func nodeKind(n googlesql.ASTNode) googlesql.ASTNodeKind {
 	return k
 }
 
-func nodeParent(n googlesql.ASTNode) googlesql.ASTNode {
+// wasmParent asks the parser for n's parent; the printer goes through
+// treeCache.parent.
+func wasmParent(n googlesql.ASTNode) googlesql.ASTNode {
 	if !nodeDefined(n) {
 		return nil
 	}
@@ -117,7 +121,9 @@ func nodeByteRangeByFields(n googlesql.ASTNode) (start, end int) {
 	return start, end
 }
 
-func nodeNumChildren(n googlesql.ASTNode) int {
+// wasmNumChildren asks the parser how many children n has; the printer
+// goes through treeCache.numChildren.
+func wasmNumChildren(n googlesql.ASTNode) int {
 	if !nodeDefined(n) {
 		return 0
 	}
@@ -130,7 +136,9 @@ func nodeNumChildren(n googlesql.ASTNode) int {
 	return int(num)
 }
 
-func nodeChild(n googlesql.ASTNode, idx int) googlesql.ASTNode {
+// wasmChild asks the parser for n's idx-th child; the printer goes
+// through treeCache.child.
+func wasmChild(n googlesql.ASTNode, idx int) googlesql.ASTNode {
 	if !nodeDefined(n) || idx < 0 || idx > math.MaxInt32 {
 		return nil
 	}
@@ -144,16 +152,15 @@ func nodeChild(n googlesql.ASTNode, idx int) googlesql.ASTNode {
 }
 
 // selectChildrenOfType extracts all direct children of n matching type T.
-func selectChildrenOfType[T googlesql.ASTNode](n googlesql.ASTNode) []T {
-	num := nodeNumChildren(n)
-	if num == 0 {
+func selectChildrenOfType[T googlesql.ASTNode](tree *treeCache, n googlesql.ASTNode) []T {
+	kids := tree.children(n)
+	if len(kids) == 0 {
 		return nil
 	}
 
-	r := make([]T, 0, num)
+	r := make([]T, 0, len(kids))
 
-	for i := range num {
-		c := nodeChild(n, i)
+	for _, c := range kids {
 		if !nodeDefined(c) {
 			continue
 		}
@@ -168,16 +175,15 @@ func selectChildrenOfType[T googlesql.ASTNode](n googlesql.ASTNode) []T {
 
 // functionCallArgs extracts expression arguments of an ASTFunctionCall,
 // skipping child 0 (which is the function name ASTPathExpression).
-func functionCallArgs(n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNode {
-	num := nodeNumChildren(n)
-	if num <= 1 {
+func functionCallArgs(tree *treeCache, n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNode {
+	kids := tree.children(n)
+	if len(kids) <= 1 {
 		return nil
 	}
 
-	args := make([]googlesql.ASTExpressionNode, 0, num-1)
+	args := make([]googlesql.ASTExpressionNode, 0, len(kids)-1)
 
-	for i := 1; i < num; i++ {
-		c := nodeChild(n, i)
+	for _, c := range kids[1:] {
 		if !nodeDefined(c) {
 			continue
 		}
@@ -198,7 +204,7 @@ func functionCallArgs(n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNod
 // locationRange returns the minimum and maximum parse location range
 // that covers all defined nodes in the arguments. If no defined nodes are
 // passed, [0, 0) is returned.
-func locationRange(spans *nodeSpans, nodes ...googlesql.ASTNode) (start, end int) {
+func locationRange(tree *treeCache, nodes ...googlesql.ASTNode) (start, end int) {
 	initialized := false
 
 	for _, n := range nodes {
@@ -206,7 +212,7 @@ func locationRange(spans *nodeSpans, nodes ...googlesql.ASTNode) (start, end int
 			continue
 		}
 
-		s, e := spans.of(n)
+		s, e := tree.span(n)
 
 		if !initialized || s < start {
 			start = s
@@ -220,23 +226,4 @@ func locationRange(spans *nodeSpans, nodes ...googlesql.ASTNode) (start, end int
 	}
 
 	return start, end
-}
-
-func walkAST(n googlesql.ASTNode, cb func(googlesql.ASTNode) error) error {
-	if !nodeDefined(n) {
-		return nil
-	}
-
-	if err := cb(n); err != nil {
-		return err
-	}
-
-	num := nodeNumChildren(n)
-	for i := range num {
-		if err := walkAST(nodeChild(n, i), cb); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }

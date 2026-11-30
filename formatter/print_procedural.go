@@ -132,7 +132,7 @@ func (p *printer) visitBeginStatement(n *googlesql.ASTBeginStatement, d printerD
 func (p *printer) printTransactionModeList(n *googlesql.ASTTransactionModeList, d printerData) {
 	p.moveBefore(n)
 
-	for i, mode := range selectChildrenOfType[googlesql.ASTTransactionModeNode](n) {
+	for i, mode := range selectChildrenOfType[googlesql.ASTTransactionModeNode](p.tree, n) {
 		if i > 0 {
 			p.print(",")
 		}
@@ -179,7 +179,7 @@ func (p *printer) visitRollbackStatement(n *googlesql.ASTRollbackStatement, _ pr
 }
 
 func (p *printer) visitExceptionHandlerList(n *googlesql.ASTExceptionHandlerList, d printerData) {
-	for _, node := range selectChildrenOfType[*googlesql.ASTExceptionHandler](n) {
+	for _, node := range selectChildrenOfType[*googlesql.ASTExceptionHandler](p.tree, n) {
 		p.accept(node, d)
 	}
 }
@@ -196,7 +196,7 @@ func (p *printer) visitCallStatement(n *googlesql.ASTCallStatement, d printerDat
 	procName, _ := n.ProcedureName()
 	p.accept(procName, d)
 
-	args := selectChildrenOfType[*googlesql.ASTTVFArgument](n)
+	args := selectChildrenOfType[*googlesql.ASTTVFArgument](p.tree, n)
 	simple := len(args) < 4 && p.areSimpleTVFArguments(args)
 
 	pp := p.nest()
@@ -272,7 +272,7 @@ func (p *printer) visitExecuteUsingClause(n *googlesql.ASTExecuteUsingClause, d 
 	p.println(p.keyword("USING"))
 	p.incDepth()
 
-	args := selectChildrenOfType[*googlesql.ASTExecuteUsingArgument](n)
+	args := selectChildrenOfType[*googlesql.ASTExecuteUsingArgument](p.tree, n)
 	for i, a := range args {
 		if i > 0 {
 			p.println(",")
@@ -312,7 +312,7 @@ func (p *printer) visitIfStatement(n *googlesql.ASTIfStatement, d printerData) {
 	if elseifs, _ := n.ElseifClauses(); nodeDefined(elseifs) {
 		p.moveBefore(elseifs)
 
-		for _, e := range selectChildrenOfType[*googlesql.ASTElseifClause](elseifs) {
+		for _, e := range selectChildrenOfType[*googlesql.ASTElseifClause](p.tree, elseifs) {
 			p.moveBefore(e)
 			p.print(p.keyword("ELSEIF"))
 
@@ -353,7 +353,7 @@ func (p *printer) visitCaseStatement(n *googlesql.ASTCaseStatement, d printerDat
 	}
 
 	if whens, _ := n.WhenThenClauses(); nodeDefined(whens) {
-		for _, wt := range selectChildrenOfType[*googlesql.ASTWhenThenClause](whens) {
+		for _, wt := range selectChildrenOfType[*googlesql.ASTWhenThenClause](p.tree, whens) {
 			p.moveBefore(wt)
 			p.print(p.keyword("WHEN"))
 
@@ -455,7 +455,7 @@ func (p *printer) visitForInStatement(n *googlesql.ASTForInStatement, d printerD
 }
 
 func (p *printer) printIndentedBody(body *googlesql.ASTStatementList, nested bool, d printerData) {
-	if !nodeDefined(body) || nodeNumChildren(body) == 0 {
+	if !nodeDefined(body) || p.tree.numChildren(body) == 0 {
 		return
 	}
 

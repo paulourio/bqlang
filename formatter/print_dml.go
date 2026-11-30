@@ -5,7 +5,7 @@ import "github.com/goccy/go-googlesql"
 func (p *printer) visitColumnList(n *googlesql.ASTColumnList, d printerData) {
 	p.moveBefore(n)
 
-	cols := selectChildrenOfType[*googlesql.ASTIdentifier](n)
+	cols := selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, n)
 	simple := len(cols) <= 4
 
 	p.print("(")
@@ -41,8 +41,8 @@ func (p *printer) visitDeleteStatement(n *googlesql.ASTDeleteStatement, d printe
 
 	pp := p.nest()
 	target, _ := n.TargetPath()
-	begin, _ := p.spans.of(n)
-	targetBegin, _ := p.spans.of(target)
+	begin, _ := p.tree.span(n)
+	targetBegin, _ := p.tree.span(target)
 
 	pp.print(pp.keyword("DELETE"))
 
@@ -154,8 +154,8 @@ func (p *printer) visitInsertStatement(n *googlesql.ASTInsertStatement, d printe
 
 	p.moveBefore(n)
 
-	begin, _ := p.spans.of(n)
-	end, _ := p.spans.of(target)
+	begin, _ := p.tree.span(n)
+	end, _ := p.tree.span(target)
 
 	p.print(p.keyword("INSERT"))
 	p.printInsertMode(n)
@@ -281,7 +281,7 @@ func (p *printer) printOnConflictClause(n *googlesql.ASTOnConflictClause, d prin
 func (p *printer) visitInsertValuesRowList(n *googlesql.ASTInsertValuesRowList, d printerData) {
 	p.moveBefore(n)
 
-	rows := selectChildrenOfType[*googlesql.ASTInsertValuesRow](n)
+	rows := selectChildrenOfType[*googlesql.ASTInsertValuesRow](p.tree, n)
 	for i, r := range rows {
 		if i > 0 {
 			p.println(",")
@@ -296,7 +296,7 @@ func (p *printer) visitInsertValuesRowList(n *googlesql.ASTInsertValuesRowList, 
 func (p *printer) visitInsertValuesRow(n *googlesql.ASTInsertValuesRow, d printerData) {
 	p.moveBefore(n)
 
-	values := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	values := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	simple := len(values) <= 4 && p.areSimpleExprs(values)
 
 	printParenList(p, values, simple, d)
@@ -355,7 +355,7 @@ func (p *printer) visitMergeActionInsert(n *googlesql.ASTMergeAction, d printerD
 	cl, _ := n.InsertColumnList()
 	ir, _ := n.InsertRow()
 
-	if !nodeDefined(cl) && nodeDefined(ir) && nodeNumChildren(ir) == 0 {
+	if !nodeDefined(cl) && nodeDefined(ir) && p.tree.numChildren(ir) == 0 {
 		p.println(p.keyword("INSERT ROW"))
 
 		return
@@ -371,7 +371,7 @@ func (p *printer) visitMergeActionInsert(n *googlesql.ASTMergeAction, d printerD
 	}
 
 	if nodeDefined(ir) {
-		if nodeNumChildren(ir) == 0 {
+		if p.tree.numChildren(ir) == 0 {
 			p.moveBefore(ir)
 			p.println(p.keyword("ROW"))
 			p.movePast(ir)
@@ -399,7 +399,7 @@ func (p *printer) visitMergeActionUpdate(n *googlesql.ASTMergeAction, d printerD
 func (p *printer) visitMergeWhenClauseList(n *googlesql.ASTMergeWhenClauseList, d printerData) {
 	p.moveBefore(n)
 
-	for _, c := range selectChildrenOfType[*googlesql.ASTMergeWhenClause](n) {
+	for _, c := range selectChildrenOfType[*googlesql.ASTMergeWhenClause](p.tree, n) {
 		p.println("")
 		p.print(p.keyword("WHEN") + " ")
 		p.acceptNested(c, d)
@@ -424,10 +424,10 @@ func (p *printer) visitMergeWhenClause(n *googlesql.ASTMergeWhenClause, d printe
 	case googlesql.ASTMergeWhenClauseEnums_MatchTypeNotMatchedBySource:
 		p.print(p.keyword("NOT MATCHED BY SOURCE"))
 	case googlesql.ASTMergeWhenClauseEnums_MatchTypeNotMatchedByTarget:
-		start, _ := p.spans.of(n)
-		scanEnd, _ := p.spans.of(action)
+		start, _ := p.tree.span(n)
+		scanEnd, _ := p.tree.span(action)
 		if nodeDefined(cond) {
-			scanEnd, _ = p.spans.of(cond)
+			scanEnd, _ = p.tree.span(cond)
 		}
 
 		if containsKeywordToken(p.viewErasedInput(start, scanEnd), "TARGET") {
@@ -477,7 +477,7 @@ func (p *printer) visitUpdateItemList(n *googlesql.ASTUpdateItemList, d printerD
 	p.moveBefore(n)
 
 	pp := p.nest()
-	items := selectChildrenOfType[*googlesql.ASTUpdateItem](n)
+	items := selectChildrenOfType[*googlesql.ASTUpdateItem](p.tree, n)
 
 	for i, item := range items {
 		if i > 0 {

@@ -79,7 +79,7 @@ func (p *printer) printMatchRecognizeBody(
 }
 
 func (p *printer) printMatchRecognizeDefines(defs *googlesql.ASTSelectList, d printerData) {
-	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](defs)
+	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, defs)
 	if len(cols) == 0 {
 		return
 	}
@@ -186,7 +186,7 @@ func (p *printer) formatRowPattern(n googlesql.ASTRowPatternExpressionNode, d pr
 }
 
 func (p *printer) formatRowPatternOp(n *googlesql.ASTRowPatternOperation, d printerData) string {
-	inputs := selectChildrenOfType[googlesql.ASTRowPatternExpressionNode](n)
+	inputs := selectChildrenOfType[googlesql.ASTRowPatternExpressionNode](p.tree, n)
 	parts := make([]string, 0, len(inputs))
 
 	for _, inp := range inputs {

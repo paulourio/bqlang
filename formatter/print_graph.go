@@ -62,7 +62,7 @@ func (p *printer) printGraphElementTablesClause(
 func (p *printer) visitGraphElementTableList(n *googlesql.ASTGraphElementTableList, d printerData) {
 	p.moveBefore(n)
 
-	tables := selectChildrenOfType[*googlesql.ASTGraphElementTable](n)
+	tables := selectChildrenOfType[*googlesql.ASTGraphElementTable](p.tree, n)
 	for i, tbl := range tables {
 		if i > 0 {
 			p.println(",")
@@ -110,7 +110,7 @@ func (p *printer) printGraphElementTableBody(n *googlesql.ASTGraphElementTable, 
 		p.print(p.toAlignedString(defOpt, d))
 	}
 
-	if lpl, _ := n.LabelPropertiesList(); hasExplicitSourceSpan(p.spans, lpl) {
+	if lpl, _ := n.LabelPropertiesList(); hasExplicitSourceSpan(p.tree, lpl) {
 		p.println("")
 		p.accept(lpl, d)
 	}
@@ -126,12 +126,12 @@ func (p *printer) printGraphElementTableBody(n *googlesql.ASTGraphElementTable, 
 	}
 }
 
-func hasExplicitSourceSpan(spans *nodeSpans, n googlesql.ASTNode) bool {
+func hasExplicitSourceSpan(tree *treeCache, n googlesql.ASTNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
 
-	b, e := spans.of(n)
+	b, e := tree.span(n)
 
 	return b < e
 }
@@ -190,11 +190,11 @@ func (p *printer) visitGraphElementLabelAndPropertiesList(
 	n *googlesql.ASTGraphElementLabelAndPropertiesList,
 	d printerData,
 ) {
-	items := selectChildrenOfType[*googlesql.ASTGraphElementLabelAndProperties](n)
+	items := selectChildrenOfType[*googlesql.ASTGraphElementLabelAndProperties](p.tree, n)
 	printed := 0
 
 	for _, item := range items {
-		if !hasExplicitSourceSpan(p.spans, item) {
+		if !hasExplicitSourceSpan(p.tree, item) {
 			continue
 		}
 
@@ -224,7 +224,7 @@ func (p *printer) visitGraphElementLabelAndProperties(
 		p.accept(ln, d)
 
 		hasLabelHeader = true
-	case nodeDefined(lo) || !hasExplicitSourceSpan(p.spans, props) || startsBeforeNode(p.spans, n, props):
+	case nodeDefined(lo) || !hasExplicitSourceSpan(p.tree, props) || startsBeforeNode(p.tree, n, props):
 		p.print(p.keyword("DEFAULT LABEL"))
 
 		hasLabelHeader = true
@@ -234,7 +234,7 @@ func (p *printer) visitGraphElementLabelAndProperties(
 		p.print(p.toAlignedString(lo, d))
 	}
 
-	if hasExplicitSourceSpan(p.spans, props) {
+	if hasExplicitSourceSpan(p.tree, props) {
 		if hasLabelHeader {
 			p.println("")
 		}
@@ -243,13 +243,13 @@ func (p *printer) visitGraphElementLabelAndProperties(
 	}
 }
 
-func startsBeforeNode(spans *nodeSpans, outer, inner googlesql.ASTNode) bool {
+func startsBeforeNode(tree *treeCache, outer, inner googlesql.ASTNode) bool {
 	if !nodeDefined(outer) || !nodeDefined(inner) {
 		return false
 	}
 
-	bOuter, _ := spans.of(outer)
-	bInner, _ := spans.of(inner)
+	bOuter, _ := tree.span(outer)
+	bInner, _ := tree.span(inner)
 
 	return bOuter < bInner
 }
@@ -277,7 +277,7 @@ func (p *printer) visitGraphProperties(n *googlesql.ASTGraphProperties, d printe
 }
 
 func (p *printer) visitGraphDerivedPropertyList(n *googlesql.ASTGraphDerivedPropertyList, d printerData) {
-	props := selectChildrenOfType[*googlesql.ASTGraphDerivedProperty](n)
+	props := selectChildrenOfType[*googlesql.ASTGraphDerivedProperty](p.tree, n)
 	parts := make([]string, 0, len(props))
 	singleLine := len(props) <= 6
 
@@ -360,7 +360,7 @@ func (p *printer) visitGraphTableQuery(n *googlesql.ASTGraphTableQuery, d printe
 		p.accept(al, d)
 	}
 
-	for _, postOp := range selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](n) {
+	for _, postOp := range selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](p.tree, n) {
 		p.accept(postOp, d)
 	}
 
@@ -406,7 +406,7 @@ func (p *printer) printGqlGraphHeader(ref *googlesql.ASTPathExpression, d printe
 }
 
 func (p *printer) visitGqlOperatorList(n *googlesql.ASTGqlOperatorList, d printerData) {
-	ops := selectChildrenOfType[googlesql.ASTGqlOperatorNode](n)
+	ops := selectChildrenOfType[googlesql.ASTGqlOperatorNode](p.tree, n)
 	if len(ops) == 0 {
 		return
 	}
@@ -438,12 +438,12 @@ func isCompositeOrLinearGqlOp(op googlesql.ASTGqlOperatorNode) bool {
 }
 
 func (p *printer) visitGqlSetOperation(n *googlesql.ASTGqlSetOperation, d printerData) {
-	inputs := selectChildrenOfType[googlesql.ASTGqlOperatorNode](n)
+	inputs := selectChildrenOfType[googlesql.ASTGqlOperatorNode](p.tree, n)
 	metaList, _ := n.Metadata()
 
 	var metas []*googlesql.ASTSetOperationMetadata
 	if nodeDefined(metaList) {
-		metas = selectChildrenOfType[*googlesql.ASTSetOperationMetadata](metaList)
+		metas = selectChildrenOfType[*googlesql.ASTSetOperationMetadata](p.tree, metaList)
 	}
 
 	for i, inp := range inputs {
@@ -478,7 +478,7 @@ func (p *printer) visitGqlMatch(n *googlesql.ASTGqlMatch, d printerData) {
 		return
 	}
 
-	paths := selectChildrenOfType[*googlesql.ASTGraphPathPattern](gp)
+	paths := selectChildrenOfType[*googlesql.ASTGraphPathPattern](p.tree, gp)
 	if len(paths) == 1 {
 		pathStr := p.formatGraphPathPattern(paths[0], d)
 		p.printlnBlock(header + " " + pathStr)
@@ -504,7 +504,7 @@ func (p *printer) visitGqlMatch(n *googlesql.ASTGqlMatch, d printerData) {
 }
 
 func (p *printer) visitGraphPattern(n *googlesql.ASTGraphPattern, d printerData) {
-	paths := selectChildrenOfType[*googlesql.ASTGraphPathPattern](n)
+	paths := selectChildrenOfType[*googlesql.ASTGraphPathPattern](p.tree, n)
 	for i, path := range paths {
 		suffix := ""
 		if i < len(paths)-1 {
@@ -549,7 +549,7 @@ func (p *printer) printGqlProjection(kw string, sel *googlesql.ASTSelect, d prin
 	}
 
 	if sl, _ := sel.SelectList(); nodeDefined(sl) {
-		cols := selectChildrenOfType[*googlesql.ASTSelectColumn](sl)
+		cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, sl)
 		ctx := d
 		ctx.singleLineCols = len(cols) <= 1
 
@@ -592,7 +592,7 @@ func (p *printer) visitGqlLetVariableDefinitionList(
 	n *googlesql.ASTGqlLetVariableDefinitionList,
 	d printerData,
 ) {
-	defs := selectChildrenOfType[*googlesql.ASTGqlLetVariableDefinition](n)
+	defs := selectChildrenOfType[*googlesql.ASTGqlLetVariableDefinition](p.tree, n)
 	if len(defs) == 0 {
 		return
 	}
@@ -633,7 +633,7 @@ func (p *printer) visitGqlFilter(n *googlesql.ASTGqlFilter, d printerData) {
 		return
 	}
 
-	if startsBeforeNode(p.spans, n, cond) {
+	if startsBeforeNode(p.tree, n, cond) {
 		p.printPrefixedBlock(p.keyword("FILTER")+" ", p.toAlignedString(cond, d))
 
 		return
@@ -712,7 +712,7 @@ func (p *printer) formatGqlCallPrefix(base *googlesql.ASTGqlCallBase, d printerD
 }
 
 func (p *printer) visitYieldItemList(n *googlesql.ASTYieldItemList, d printerData) {
-	items := selectChildrenOfType[*googlesql.ASTExpressionWithOptAlias](n)
+	items := selectChildrenOfType[*googlesql.ASTExpressionWithOptAlias](p.tree, n)
 	parts := make([]string, 0, len(items))
 
 	for _, item := range items {
@@ -785,7 +785,7 @@ func (p *printer) formatGraphPathPattern(n *googlesql.ASTGraphPathPattern, d pri
 	}
 
 	core := p.formatGraphPathCore(n, d)
-	paren := isExplicitlyParenthesizedGraphPath(n)
+	paren := isExplicitlyParenthesizedGraphPath(p.tree, n)
 
 	if paren {
 		b.WriteByte('(')
@@ -811,7 +811,7 @@ func (p *printer) formatGraphPathPattern(n *googlesql.ASTGraphPathPattern, d pri
 	return b.String()
 }
 
-func isExplicitlyParenthesizedGraphPath(n *googlesql.ASTGraphPathPattern) bool {
+func isExplicitlyParenthesizedGraphPath(tree *treeCache, n *googlesql.ASTGraphPathPattern) bool {
 	paren, _ := n.Parenthesized()
 	if !paren {
 		return false
@@ -834,7 +834,7 @@ func isExplicitlyParenthesizedGraphPath(n *googlesql.ASTGraphPathPattern) bool {
 	}
 
 	q, _ := n.Quantifier()
-	elems := selectChildrenOfType[googlesql.ASTGraphPathBaseNode](n)
+	elems := selectChildrenOfType[googlesql.ASTGraphPathBaseNode](tree, n)
 
 	if nodeDefined(q) && len(elems) == 1 {
 		if _, isEdge := elems[0].(*googlesql.ASTGraphEdgePattern); isEdge {
@@ -861,7 +861,7 @@ func (p *printer) formatGraphPathCore(n *googlesql.ASTGraphPathPattern, d printe
 		b.WriteString(p.formatGraphPathMode(pm))
 	}
 
-	for _, elem := range selectChildrenOfType[googlesql.ASTGraphPathBaseNode](n) {
+	for _, elem := range selectChildrenOfType[googlesql.ASTGraphPathBaseNode](p.tree, n) {
 		switch e := elem.(type) {
 		case *googlesql.ASTGraphNodePattern:
 			b.WriteString(p.formatGraphNodePattern(e, d))
@@ -1082,7 +1082,7 @@ func (p *printer) formatGraphPropertySpec(
 	n *googlesql.ASTGraphPropertySpecification,
 	d printerData,
 ) string {
-	kvs := selectChildrenOfType[*googlesql.ASTGraphPropertyNameAndValue](n)
+	kvs := selectChildrenOfType[*googlesql.ASTGraphPropertyNameAndValue](p.tree, n)
 	parts := make([]string, 0, len(kvs))
 
 	for _, kv := range kvs {
@@ -1143,7 +1143,7 @@ func (p *printer) formatGraphLabelExpr(n googlesql.ASTGraphLabelExpressionNode, 
 }
 
 func (p *printer) formatGraphLabelOp(n *googlesql.ASTGraphLabelOperation, d printerData) string {
-	inputs := selectChildrenOfType[googlesql.ASTGraphLabelExpressionNode](n)
+	inputs := selectChildrenOfType[googlesql.ASTGraphLabelExpressionNode](p.tree, n)
 	parts := make([]string, 0, len(inputs))
 
 	for _, inp := range inputs {

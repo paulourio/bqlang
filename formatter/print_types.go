@@ -22,7 +22,7 @@ func (p *printer) visitElementTypeColumnSchema(
 	p.moveBefore(n)
 
 	pp := p.nest()
-	simple := isSimpleColumnSchema(n)
+	simple := isSimpleColumnSchema(p.tree, n)
 
 	elem, _ := n.ElementSchema()
 	p2 := pp.nest()
@@ -69,7 +69,7 @@ func (p *printer) visitParameterizedContainerType(
 	pp := p.nest()
 	pp.moveBefore(n)
 
-	simple := isSimpleType(et)
+	simple := isSimpleType(p.tree, et)
 	pp2 := pp.nest()
 	pp2.accept(et, d)
 
@@ -205,10 +205,10 @@ func (p *printer) visitStructColumnSchema(n *googlesql.ASTStructColumnSchema, d 
 	p.moveBefore(n)
 
 	pp := p.nest()
-	simple := isSimpleColumnSchema(n)
+	simple := isSimpleColumnSchema(p.tree, n)
 	p1 := pp.nest()
 
-	fields := selectChildrenOfType[*googlesql.ASTStructColumnField](n)
+	fields := selectChildrenOfType[*googlesql.ASTStructColumnField](p.tree, n)
 	for i, f := range fields {
 		if i > 0 {
 			p1.println(",")
@@ -248,8 +248,8 @@ func (p *printer) visitStructType(n *googlesql.ASTStructType, d printerData) {
 	pp := p.nest()
 	pp.moveBefore(n)
 
-	fields := selectChildrenOfType[*googlesql.ASTStructField](n)
-	simple := areSimpleStructFields(fields)
+	fields := selectChildrenOfType[*googlesql.ASTStructField](p.tree, n)
+	simple := areSimpleStructFields(p.tree, fields)
 	pp2 := pp.nest()
 
 	for i, f := range fields {
@@ -310,8 +310,8 @@ func (p *printer) visitTemplatedParameterType(n *googlesql.ASTTemplatedParameter
 }
 
 func (p *printer) visitTVFSchema(n *googlesql.ASTTVFSchema, d printerData) {
-	cols := selectChildrenOfType[*googlesql.ASTTVFSchemaColumn](n)
-	simple := len(cols) <= 4 && areSimpleTVFSchemaColumns(cols)
+	cols := selectChildrenOfType[*googlesql.ASTTVFSchemaColumn](p.tree, n)
+	simple := len(cols) <= 4 && areSimpleTVFSchemaColumns(p.tree, cols)
 
 	pp := p.nest()
 	pp.moveBefore(n)
@@ -330,8 +330,8 @@ func (p *printer) visitTVFSchema(n *googlesql.ASTTVFSchema, d printerData) {
 		p1.accept(e, d)
 	}
 
-	parent := nodeParent(n)
-	isReturnSchema := nodeDefined(parent) && nodeKind(parent) == googlesql.ASTNodeKindAstCreateTableFunctionStatement
+	parent := p.tree.parent(n)
+	isReturnSchema := nodeDefined(parent) && p.tree.kind(parent) == googlesql.ASTNodeKindAstCreateTableFunctionStatement
 
 	if isReturnSchema {
 		pp.print(pp.keyword("RETURNS"))
@@ -374,7 +374,7 @@ func (p *printer) visitTypeParameterList(n *googlesql.ASTTypeParameterList, d pr
 	p.moveBefore(n)
 	p.print("(")
 
-	params := selectChildrenOfType[googlesql.ASTLeafNode](n)
+	params := selectChildrenOfType[googlesql.ASTLeafNode](p.tree, n)
 	printNestedWithSep(p, params, d, ",")
 	p.print(")")
 }
@@ -387,7 +387,7 @@ func (p *printer) visitFunctionType(n *googlesql.ASTFunctionType, d printerData)
 	tp, _ := n.TypeParameters()
 	collate, _ := n.Collate()
 
-	args := selectChildrenOfType[googlesql.ASTTypeNode](argList)
+	args := selectChildrenOfType[googlesql.ASTTypeNode](p.tree, argList)
 
 	pp := p.nest()
 	argPrinters, argsMultiline := pp.renderFunctionTypeArgs(args, d)
@@ -434,8 +434,8 @@ func (p *printer) flushCommentsBeforeFunctionTypeClose(
 	n *googlesql.ASTFunctionType,
 	retType googlesql.ASTTypeNode,
 ) {
-	_, retEnd := p.spans.of(retType)
-	_, nEnd := p.spans.of(n)
+	_, retEnd := p.tree.span(retType)
+	_, nEnd := p.tree.span(n)
 	if retEnd <= 0 || nEnd <= retEnd {
 		return
 	}

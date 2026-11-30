@@ -8,12 +8,12 @@ import (
 	"github.com/paulourio/bqlang/extensions"
 )
 
-func isSimpleType(n googlesql.ASTTypeNode) bool {
+func isSimpleType(tree *treeCache, n googlesql.ASTTypeNode) bool {
 	if !nodeDefined(n) {
 		return true
 	}
 
-	switch nodeKind(n) {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstArrayType,
 		googlesql.ASTNodeKindAstStructType,
 		googlesql.ASTNodeKindAstRangeType,
@@ -35,7 +35,7 @@ func isSimpleType(n googlesql.ASTTypeNode) bool {
 
 // isSimpleExpr determines whether an expression fits cleanly on a single line.
 func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
-	if !nodeDefined(n) || isSimpleAtomKind(nodeKind(n)) {
+	if !nodeDefined(n) || isSimpleAtomKind(p.tree.kind(n)) {
 		return true
 	}
 
@@ -57,7 +57,7 @@ func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 
 		return p.isSimpleExpr2(lhs) && p.isSimpleExpr(rhs)
 	case *googlesql.ASTConcatExpr:
-		ops := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+		ops := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 
 		return p.areSimpleExprs2(ops)
 	case *googlesql.ASTUnaryExpression:
@@ -92,14 +92,14 @@ func (p *printer) isSimpleCast(n *googlesql.ASTCastExpression) bool {
 	typ, _ := n.Type()
 	fc, _ := n.Format()
 
-	return !nodeDefined(fc) && isScalarType(typ) && p.isSimpleExpr2(expr)
+	return !nodeDefined(fc) && isScalarType(p.tree, typ) && p.isSimpleExpr2(expr)
 }
 
 // isScalarType reports whether a type names a scalar, with or without type
 // parameters: INT64, STRING(10) and NUMERIC(10, 2) are scalar; ARRAY, STRUCT,
 // RANGE, MAP and function types are not.
-func isScalarType(n googlesql.ASTTypeNode) bool {
-	return nodeDefined(n) && nodeKind(n) == googlesql.ASTNodeKindAstSimpleType
+func isScalarType(tree *treeCache, n googlesql.ASTTypeNode) bool {
+	return nodeDefined(n) && tree.kind(n) == googlesql.ASTNodeKindAstSimpleType
 }
 
 func isSimpleAtomKind(k googlesql.ASTNodeKind) bool {
@@ -133,7 +133,7 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 		return true
 	}
 
-	k := nodeKind(n)
+	k := p.tree.kind(n)
 	if isSimpleAtomKind(k) {
 		return true
 	}
@@ -142,8 +142,8 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 	case googlesql.ASTNodeKindAstBytesLiteral, googlesql.ASTNodeKindAstStringLiteral:
 		return !strings.Contains(p.nodeInput(n), "\n")
 	case googlesql.ASTNodeKindAstBinaryExpression, googlesql.ASTNodeKindAstConcatExpr:
-		parent := nodeParent(n)
-		if nodeDefined(parent) && isBinaryOrConcatKind(nodeKind(parent)) {
+		parent := p.tree.parent(n)
+		if nodeDefined(parent) && isBinaryOrConcatKind(p.tree.kind(parent)) {
 			return false
 		}
 
@@ -176,7 +176,7 @@ func (p *printer) hasSimpleOperands(n googlesql.ASTExpressionNode) bool {
 
 		return p.hasSimpleOperands(lhs) && p.hasSimpleOperands(rhs)
 	case *googlesql.ASTConcatExpr:
-		return allMatch(selectChildrenOfType[googlesql.ASTExpressionNode](n), p.hasSimpleOperands)
+		return allMatch(selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n), p.hasSimpleOperands)
 	case *googlesql.ASTUnaryExpression:
 		op, _ := b.Operand()
 
@@ -197,7 +197,7 @@ func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
 
-	start, end := p.spans.of(n)
+	start, end := p.tree.span(n)
 	if end <= start { // location unavailable: do not risk a key collision
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
@@ -215,7 +215,7 @@ func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int
 }
 
 func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
-	args := functionCallArgs(n)
+	args := functionCallArgs(p.tree, n)
 
 	return len(args) <= maxArgs &&
 		countFunctionCallElements(n) <= 1 &&
@@ -228,18 +228,18 @@ func isBinaryOrConcatKind(k googlesql.ASTNodeKind) bool {
 }
 
 func (p *printer) isSimpleAndExpr(n *googlesql.ASTAndExpr) bool {
-	conjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	conjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 	if nodeDefined(parent) {
-		switch nodeKind(parent) {
+		switch p.tree.kind(parent) {
 		case googlesql.ASTNodeKindAstMergeStatement,
 			googlesql.ASTNodeKindAstMergeWhenClause,
 			googlesql.ASTNodeKindAstDeleteStatement,
 			googlesql.ASTNodeKindAstUpdateStatement:
 			return false
 		case googlesql.ASTNodeKindAstWhereClause:
-			if nodeKind(nodeParent(parent)) != googlesql.ASTNodeKindAstFunctionCall {
+			if p.tree.kind(p.tree.parent(parent)) != googlesql.ASTNodeKindAstFunctionCall {
 				return false
 			}
 		default:
@@ -251,11 +251,11 @@ func (p *printer) isSimpleAndExpr(n *googlesql.ASTAndExpr) bool {
 }
 
 func (p *printer) isSimpleOrExpr(n *googlesql.ASTOrExpr) bool {
-	disjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	disjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 	if nodeDefined(parent) {
-		switch nodeKind(parent) {
+		switch p.tree.kind(parent) {
 		case googlesql.ASTNodeKindAstMergeStatement, googlesql.ASTNodeKindAstMergeWhenClause:
 			return false
 		default:
@@ -266,20 +266,20 @@ func (p *printer) isSimpleOrExpr(n *googlesql.ASTOrExpr) bool {
 	return len(disjuncts) <= 4 && p.areSimpleExprs2(disjuncts)
 }
 
-func isSimpleColumnSchema(n googlesql.ASTColumnSchemaNode) bool {
+func isSimpleColumnSchema(tree *treeCache, n googlesql.ASTColumnSchemaNode) bool {
 	if !nodeDefined(n) {
 		return true
 	}
 
-	switch nodeKind(n) {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstArrayColumnSchema,
 		googlesql.ASTNodeKindAstRangeColumnSchema,
 		googlesql.ASTNodeKindAstStructColumnSchema:
-		if nodeNumChildren(n) > 1 {
+		if tree.numChildren(n) > 1 {
 			return false
 		}
 
-		return isSimpleColumnSchema2(nodeChild(n, 0))
+		return isSimpleColumnSchema2(tree, tree.child(n, 0))
 	case googlesql.ASTNodeKindAstInferredTypeColumnSchema, googlesql.ASTNodeKindAstMapColumnSchema:
 		return false
 	case googlesql.ASTNodeKindAstSimpleColumnSchema:
@@ -289,7 +289,7 @@ func isSimpleColumnSchema(n googlesql.ASTColumnSchemaNode) bool {
 	}
 }
 
-func isSimpleColumnSchema2(n googlesql.ASTNode) bool {
+func isSimpleColumnSchema2(tree *treeCache, n googlesql.ASTNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
@@ -305,13 +305,13 @@ func isSimpleColumnSchema2(n googlesql.ASTNode) bool {
 	case *googlesql.ASTStructColumnField:
 		schema, _ := cs.Schema()
 
-		return isSimpleColumnSchema(schema)
+		return isSimpleColumnSchema(tree, schema)
 	case *googlesql.ASTStructColumnSchema:
-		if nodeNumChildren(n) > 1 {
+		if tree.numChildren(n) > 1 {
 			return false
 		}
 
-		return isSimpleColumnSchema2(nodeChild(cs, 0))
+		return isSimpleColumnSchema2(tree, tree.child(cs, 0))
 	default:
 		return false
 	}
@@ -325,12 +325,12 @@ func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
 		return false
 	}
 
-	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](sl)
+	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, sl)
 	if len(cols) > p.fmt.opts.MaxColumnsForSingleLineSelect {
 		return false
 	}
 
-	_, e := p.spans.of(n)
+	_, e := p.tree.span(n)
 	if e > 0 {
 		if lhs, _ := extensions.SplitComments(p.fmt.comments.comments, e-1); len(lhs) > 0 {
 			return false
@@ -346,7 +346,7 @@ func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
 			continue
 		}
 
-		if nodeKind(expr) == googlesql.ASTNodeKindAstFunctionCall {
+		if p.tree.kind(expr) == googlesql.ASTNodeKindAstFunctionCall {
 			functions++
 		}
 
@@ -364,7 +364,7 @@ func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
 
 func (p *printer) areAlignable(exprs []googlesql.ASTExpressionNode) bool {
 	return allMatch(exprs, func(e googlesql.ASTExpressionNode) bool {
-		switch nodeKind(e) {
+		switch p.tree.kind(e) {
 		case googlesql.ASTNodeKindAstBinaryExpression, googlesql.ASTNodeKindAstConcatExpr:
 			return p.isSimpleExpr(e)
 		case googlesql.ASTNodeKindAstUnaryExpression:
@@ -375,7 +375,7 @@ func (p *printer) areAlignable(exprs []googlesql.ASTExpressionNode) bool {
 	})
 }
 
-func isSimpleFunctionParameters(params *googlesql.ASTFunctionParameters, maxParams int) bool {
+func isSimpleFunctionParameters(tree *treeCache, params *googlesql.ASTFunctionParameters, maxParams int) bool {
 	if !nodeDefined(params) {
 		return true
 	}
@@ -384,15 +384,15 @@ func isSimpleFunctionParameters(params *googlesql.ASTFunctionParameters, maxPara
 		maxParams = 2
 	}
 
-	entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](params)
+	entries := selectChildrenOfType[*googlesql.ASTFunctionParameter](tree, params)
 
-	return len(entries) <= maxParams && areSimpleFunctionParameters(entries)
+	return len(entries) <= maxParams && areSimpleFunctionParameters(tree, entries)
 }
 
-func areSimpleFunctionParameters(params []*googlesql.ASTFunctionParameter) bool {
+func areSimpleFunctionParameters(tree *treeCache, params []*googlesql.ASTFunctionParameter) bool {
 	return allMatch(params, func(param *googlesql.ASTFunctionParameter) bool {
 		if typ, _ := param.Type(); nodeDefined(typ) {
-			return isSimpleType(typ)
+			return isSimpleType(tree, typ)
 		}
 
 		tpt, _ := param.TemplatedParameterType()
@@ -401,16 +401,16 @@ func areSimpleFunctionParameters(params []*googlesql.ASTFunctionParameter) bool 
 	})
 }
 
-func areSimpleTVFSchemaColumns(cols []*googlesql.ASTTVFSchemaColumn) bool {
+func areSimpleTVFSchemaColumns(tree *treeCache, cols []*googlesql.ASTTVFSchemaColumn) bool {
 	return allMatch(cols, func(c *googlesql.ASTTVFSchemaColumn) bool {
 		typ, _ := c.Type()
 
-		return isSimpleType(typ)
+		return isSimpleType(tree, typ)
 	})
 }
 
 func (p *printer) isSimpleOptionsList(n *googlesql.ASTOptionsList) bool {
-	entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](n)
+	entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](p.tree, n)
 
 	return allMatch(entries, func(e *googlesql.ASTOptionsEntry) bool {
 		val, _ := e.Value()
@@ -420,7 +420,7 @@ func (p *printer) isSimpleOptionsList(n *googlesql.ASTOptionsList) bool {
 }
 
 func (p *printer) isSimplePivotExpressionList(n *googlesql.ASTPivotExpressionList) bool {
-	exprs := selectChildrenOfType[*googlesql.ASTPivotExpression](n)
+	exprs := selectChildrenOfType[*googlesql.ASTPivotExpression](p.tree, n)
 
 	return allMatch(exprs, func(a *googlesql.ASTPivotExpression) bool {
 		expr, _ := a.Expression()
@@ -435,7 +435,7 @@ func (p *printer) isSimplePivotValueList(n *googlesql.ASTPivotValueList) bool {
 		return true
 	}
 
-	exprs := selectChildrenOfType[*googlesql.ASTPivotValue](n)
+	exprs := selectChildrenOfType[*googlesql.ASTPivotValue](p.tree, n)
 
 	return allMatch(exprs, func(a *googlesql.ASTPivotValue) bool {
 		val, _ := a.Value()
@@ -461,11 +461,11 @@ func (p *printer) areSimpleNewConstructorArgs(args []*googlesql.ASTNewConstructo
 	})
 }
 
-func areSimpleStructFields(fields []*googlesql.ASTStructField) bool {
+func areSimpleStructFields(tree *treeCache, fields []*googlesql.ASTStructField) bool {
 	return allMatch(fields, func(f *googlesql.ASTStructField) bool {
 		typ, _ := f.Type()
 
-		return isSimpleType(typ)
+		return isSimpleType(tree, typ)
 	})
 }
 
@@ -473,8 +473,8 @@ func (p *printer) areSimpleTVFArguments(args []*googlesql.ASTTVFArgument) bool {
 	return allMatch(args, p.isSimpleTVFArgument)
 }
 
-func isSimpleUnpivotInItemList(n *googlesql.ASTUnpivotInItemList) bool {
-	items := selectChildrenOfType[*googlesql.ASTUnpivotInItem](n)
+func isSimpleUnpivotInItemList(tree *treeCache, n *googlesql.ASTUnpivotInItemList) bool {
+	items := selectChildrenOfType[*googlesql.ASTUnpivotInItem](tree, n)
 
 	return allMatch(items, func(item *googlesql.ASTUnpivotInItem) bool {
 		alias, _ := item.Alias()
@@ -576,7 +576,7 @@ func (p *printer) hasComplexFunctionModifier(n *googlesql.ASTFunctionCall) bool 
 
 	if wr, _ := n.WithReportModifier(); nodeDefined(wr) {
 		if ol, _ := wr.OptionsList(); nodeDefined(ol) {
-			entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](ol)
+			entries := selectChildrenOfType[*googlesql.ASTOptionsEntry](p.tree, ol)
 			if len(entries) > 1 || !p.isSimpleOptionsList(ol) {
 				return true
 			}
@@ -587,7 +587,7 @@ func (p *printer) hasComplexFunctionModifier(n *googlesql.ASTFunctionCall) bool 
 }
 
 func (p *printer) isComplexGroupByModifier(gb *googlesql.ASTGroupBy) bool {
-	items := selectChildrenOfType[*googlesql.ASTGroupingItem](gb)
+	items := selectChildrenOfType[*googlesql.ASTGroupingItem](p.tree, gb)
 	if len(items) > 4 {
 		return true
 	}

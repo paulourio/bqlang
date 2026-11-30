@@ -54,10 +54,10 @@ func (p *printer) visitAnalyticFunctionCall(n *googlesql.ASTAnalyticFunctionCall
 }
 
 func (p *printer) visitAndExpr(n *googlesql.ASTAndExpr, d printerData) {
-	conjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	conjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	inClause := p.cachedInLogicalClause(n)
 	alignWithClause := p.fmt.opts.AlignLogicalWithClauses && inClause
-	inMerge := isInsideOfMergeStatement(n)
+	inMerge := isInsideOfMergeStatement(p.tree, n)
 	simple := p.isSimpleAndExpr(n)
 
 	budget := d.alignBinaryOpBudget
@@ -131,7 +131,7 @@ func (p *printer) formatAndConjuncts(
 		switch {
 		case simple:
 			p1.acceptNested(conjunct, ctx)
-		case budget > 0 && isAlignableBinaryConjunct(conjunct):
+		case budget > 0 && isAlignableBinaryConjunct(p.tree, conjunct):
 			p1.accept(conjunct, ctx)
 		default:
 			p1.acceptLeftAligned(conjunct, ctx)
@@ -143,8 +143,8 @@ func (p *printer) formatAndConjuncts(
 	return andLines
 }
 
-func isAlignableBinaryConjunct(n googlesql.ASTExpressionNode) bool {
-	switch nodeKind(n) {
+func isAlignableBinaryConjunct(tree *treeCache, n googlesql.ASTExpressionNode) bool {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstBinaryExpression, googlesql.ASTNodeKindAstConcatExpr:
 		return true
 	default:
@@ -178,7 +178,7 @@ func prefixAlignedAndLines(s string, andLines []int, andTok string) string {
 }
 
 func (p *printer) visitOrExpr(n *googlesql.ASTOrExpr, d printerData) {
-	disjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	disjuncts := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	paren := p.isParenNeeded(n)
 	inClause := !paren && p.cachedInLogicalClause(n)
 	simple := len(disjuncts) < 4 && p.areSimpleExprs(disjuncts)
@@ -243,7 +243,7 @@ func (p *printer) printOrDisjuncts(
 			}
 		}
 
-		if nodeKind(disjunct) == googlesql.ASTNodeKindAstAndExpr {
+		if p.tree.kind(disjunct) == googlesql.ASTNodeKindAstAndExpr {
 			p1.accept(disjunct, d)
 		} else {
 			p1.acceptNested(disjunct, d)
@@ -268,7 +268,7 @@ func (p *printer) visitArrayConstructor(n *googlesql.ASTArrayConstructor, d prin
 		}
 	}
 
-	elems := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	elems := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	simple := p.areSimpleExprs(elems)
 
 	if simple {
@@ -460,8 +460,8 @@ func (p *printer) printNotKeywordOp(isNot bool, posKw, negKw, lhsAlign, rhsAlign
 }
 
 func (p *printer) flushCommentsBeforeOperator(prev, next googlesql.ASTNode) {
-	_, b := p.spans.of(prev)
-	e, _ := p.spans.of(next)
+	_, b := p.tree.span(prev)
+	e, _ := p.tree.span(next)
 
 	if opPos := strings.IndexFunc(p.viewErasedInput(b, e), isNonSpace); opPos >= 0 {
 		p.fmt.flushCommentsUpTo(b + opPos)
@@ -483,7 +483,7 @@ func (p *printer) visitConcatExpr(n *googlesql.ASTConcatExpr, d printerData) {
 		rhsAlign = " \v"
 	}
 
-	operands := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	operands := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 
 	for i, operand := range operands {
 		if i > 0 {
@@ -539,7 +539,7 @@ func (p *printer) visitCaseNoValueExpression(n *googlesql.ASTCaseNoValueExpressi
 		p.incDepth()
 	}
 
-	args := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	args := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	simple := p.areSimpleExprs(args)
 	d.simpleCase = simple
 
@@ -562,7 +562,7 @@ func (p *printer) visitCaseValueExpression(n *googlesql.ASTCaseValueExpression, 
 	p.printOpenParenIfNeededWithDepth(n)
 	p.print(p.keyword("CASE"))
 
-	args := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	args := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	value := args[0]
 	valueSimple := p.isSimpleExpr(value)
 	simple := valueSimple && p.areSimpleExprs(args[1:])
@@ -731,7 +731,7 @@ func visitCaseElseArg(
 
 func (p *printer) onlyBinaryExprOnCaseLHS(args []googlesql.ASTExpressionNode) bool {
 	for i := 0; i < len(args)-1; i += 2 {
-		if !p.isSimpleExpr(args[i]) || nodeKind(args[i]) != googlesql.ASTNodeKindAstBinaryExpression {
+		if !p.isSimpleExpr(args[i]) || p.tree.kind(args[i]) != googlesql.ASTNodeKindAstBinaryExpression {
 			return false
 		}
 	}
@@ -816,7 +816,7 @@ func (p *printer) visitDotStarWithModifiers(n *googlesql.ASTDotStarWithModifiers
 }
 
 func (p *printer) printDotBase(expr googlesql.ASTExpressionNode, d printerData) {
-	needParen := needsInnerParenBeforeDot(expr)
+	needParen := needsInnerParenBeforeDot(p.tree, expr)
 	if needParen {
 		p.print("(")
 	}
@@ -828,12 +828,12 @@ func (p *printer) printDotBase(expr googlesql.ASTExpressionNode, d printerData) 
 	}
 }
 
-func needsInnerParenBeforeDot(n googlesql.ASTExpressionNode) bool {
+func needsInnerParenBeforeDot(tree *treeCache, n googlesql.ASTExpressionNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
 
-	switch nodeKind(n) {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstIntLiteral,
 		googlesql.ASTNodeKindAstFloatLiteral:
 		return true
@@ -949,7 +949,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	pp = p.nest()
 	pp.printOpenParenIfNeeded(n)
 
-	allArgs := functionCallArgs(n)
+	allArgs := functionCallArgs(p.tree, n)
 	chained, _ := n.IsChainedCall()
 	sigOffset := 0
 	callArgs := allArgs
@@ -1006,7 +1006,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 
 func (p *printer) printFunctionName(fn *googlesql.ASTPathExpression, expr string, chained bool) {
 	fnFormatted := p.function(expr)
-	if chained && len(selectChildrenOfType[*googlesql.ASTIdentifier](fn)) > 1 {
+	if chained && len(selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, fn)) > 1 {
 		p.print("(" + fnFormatted + ")")
 
 		return
@@ -1157,10 +1157,10 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 		return
 	}
 
-	parent := nodeParent(n)
+	parent := p.tree.parent(n)
 
 	if p.fmt.opts.TableNameStyle != Unspecified {
-		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(p.spans, path) {
+		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(p.tree, path) {
 			p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 
 			return
@@ -1171,7 +1171,7 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 }
 
 func (p *printer) rawIdentifier(n *googlesql.ASTIdentifier) string {
-	start, end := p.spans.of(n)
+	start, end := p.tree.span(n)
 
 	if 0 < start && start < end && end < len(p.input) &&
 		p.input[start] != '`' && p.input[start-1] == '`' && p.input[end] == '`' {
@@ -1186,8 +1186,8 @@ type tableNameHolder interface {
 	TableName() (*googlesql.ASTPathExpression, error)
 }
 
-func isTablePath(spans *nodeSpans, path *googlesql.ASTPathExpression) bool {
-	parent := nodeParent(path)
+func isTablePath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
+	parent := tree.parent(path)
 
 	switch stmt := parent.(type) {
 	case *googlesql.ASTDropStatement:
@@ -1201,19 +1201,19 @@ func isTablePath(spans *nodeSpans, path *googlesql.ASTPathExpression) bool {
 	case *googlesql.ASTCreateRowAccessPolicyStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(spans, path, tbl)
+		return sameNodeSpan(tree, path, tbl)
 	case *googlesql.ASTAlterRowAccessPolicyStatement:
 		tbl, _ := stmt.Path()
 
-		return sameNodeSpan(spans, path, tbl)
+		return sameNodeSpan(tree, path, tbl)
 	case *googlesql.ASTTableClause:
 		tbl, _ := stmt.TablePath()
 
-		return sameNodeSpan(spans, path, tbl)
+		return sameNodeSpan(tree, path, tbl)
 	case *googlesql.ASTGraphElementTable:
 		tbl, _ := stmt.Name()
 
-		return sameNodeSpan(spans, path, tbl)
+		return sameNodeSpan(tree, path, tbl)
 	case *googlesql.ASTRenameStatement:
 		id, _ := stmt.Identifier()
 		if !nodeDefined(id) {
@@ -1226,32 +1226,32 @@ func isTablePath(spans *nodeSpans, path *googlesql.ASTPathExpression) bool {
 	case *googlesql.ASTRenameToClause:
 		nn, _ := stmt.NewName()
 
-		return sameNodeSpan(spans, path, nn) && isTableRenameClause(stmt)
+		return sameNodeSpan(tree, path, nn) && isTableRenameClause(tree, stmt)
 	case *googlesql.ASTAlterPrivilegeRestrictionStatement:
 		tbl, _ := stmt.Path()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(spans, path, tbl) && isTableObjectType(ot)
+		return sameNodeSpan(tree, path, tbl) && isTableObjectType(ot)
 	case *googlesql.ASTDropPrivilegeRestrictionStatement:
 		tbl, _ := stmt.NamePath()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(spans, path, tbl) && isTableObjectType(ot)
+		return sameNodeSpan(tree, path, tbl) && isTableObjectType(ot)
 	case *googlesql.ASTGrantStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(spans, path, tbl) && isTablePrivilegeTarget(stmt)
+		return sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt)
 	case *googlesql.ASTRevokeStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(spans, path, tbl) && isTablePrivilegeTarget(stmt)
+		return sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt)
 	case tableNameHolder:
 		tbl, _ := stmt.TableName()
 
-		return sameNodeSpan(spans, path, tbl)
+		return sameNodeSpan(tree, path, tbl)
 	}
 
-	switch nodeKind(parent) {
+	switch tree.kind(parent) {
 	case googlesql.ASTNodeKindAstTablePathExpression,
 		googlesql.ASTNodeKindAstCreateTableStatement,
 		googlesql.ASTNodeKindAstCreateViewStatement,
@@ -1282,13 +1282,13 @@ func isTablePath(spans *nodeSpans, path *googlesql.ASTPathExpression) bool {
 	}
 }
 
-func isTableRenameClause(n *googlesql.ASTRenameToClause) bool {
-	parent := nodeParent(n)
-	if nodeKind(parent) == googlesql.ASTNodeKindAstAlterActionList {
-		parent = nodeParent(parent)
+func isTableRenameClause(tree *treeCache, n *googlesql.ASTRenameToClause) bool {
+	parent := tree.parent(n)
+	if tree.kind(parent) == googlesql.ASTNodeKindAstAlterActionList {
+		parent = tree.parent(parent)
 	}
 
-	switch nodeKind(parent) {
+	switch tree.kind(parent) {
 	case googlesql.ASTNodeKindAstAlterTableStatement,
 		googlesql.ASTNodeKindAstAlterViewStatement,
 		googlesql.ASTNodeKindAstAlterMaterializedViewStatement:
@@ -1312,8 +1312,8 @@ func isTableObjectType(ot *googlesql.ASTIdentifier) bool {
 	}
 }
 
-func isTablePrivilegeTarget(stmt googlesql.ASTNode) bool {
-	parts := selectChildrenOfType[*googlesql.ASTIdentifier](stmt)
+func isTablePrivilegeTarget(tree *treeCache, stmt googlesql.ASTNode) bool {
+	parts := selectChildrenOfType[*googlesql.ASTIdentifier](tree, stmt)
 	if len(parts) == 0 {
 		return false
 	}
@@ -1332,13 +1332,13 @@ func isTablePrivilegeTarget(stmt googlesql.ASTNode) bool {
 	}
 }
 
-func sameNodeSpan(spans *nodeSpans, a, b googlesql.ASTNode) bool {
+func sameNodeSpan(tree *treeCache, a, b googlesql.ASTNode) bool {
 	if !nodeDefined(a) || !nodeDefined(b) {
 		return false
 	}
 
-	sa, ea := spans.of(a)
-	sb, eb := spans.of(b)
+	sa, ea := tree.span(a)
+	sb, eb := tree.span(b)
 
 	return sa == sb && ea == eb
 }
@@ -1358,7 +1358,7 @@ func isTableSchemaObjectKind(sok googlesql.SchemaObjectKind) bool {
 
 func (p *printer) visitIdentifierList(n *googlesql.ASTIdentifierList, d printerData) {
 	p.moveBefore(n)
-	ids := selectChildrenOfType[*googlesql.ASTIdentifier](n)
+	ids := selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, n)
 	printNestedWithSep(p, ids, d, ",")
 }
 
@@ -1395,7 +1395,7 @@ func (p *printer) visitInExpression(n *googlesql.ASTInExpression, d printerData)
 
 func (p *printer) visitInList(n *googlesql.ASTInList, d printerData) {
 	p.moveBefore(n)
-	elems := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	elems := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	printParenList(p, elems, p.areSimpleExprs(elems), d)
 }
 
@@ -1474,9 +1474,9 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 	p.moveBefore(n)
 	p.printOpenParenIfNeeded(n)
 
-	names := selectChildrenOfType[*googlesql.ASTIdentifier](n)
+	names := selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, n)
 	sharedSegs := p.sharedSpanPathSegments(names)
-	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.spans, n)
+	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.tree, n)
 
 	for i, name := range names {
 		if i > 0 {
@@ -1517,16 +1517,16 @@ func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool
 // backticks and original casing) instead of letting rawIdentifier repeat the
 // combined span for every child.
 func (p *printer) sharedSpanPathSegments(names []*googlesql.ASTIdentifier) []string {
-	if len(names) < 2 || !sameNodeSpan(p.spans, names[0], names[1]) {
+	if len(names) < 2 || !sameNodeSpan(p.tree, names[0], names[1]) {
 		return nil
 	}
 
 	sharedCount := 2
-	for sharedCount < len(names) && sameNodeSpan(p.spans, names[0], names[sharedCount]) {
+	for sharedCount < len(names) && sameNodeSpan(p.tree, names[0], names[sharedCount]) {
 		sharedCount++
 	}
 
-	start, end := p.spans.of(names[0])
+	start, end := p.tree.span(names[0])
 	if segs := splitPathSegments(p.viewErasedInput(start, end)); len(segs) == sharedCount && !slices.Contains(segs, "") {
 		return segs
 	}
@@ -1579,7 +1579,7 @@ func splitPathSegments(s string) []string {
 func (p *printer) visitPathExpressionList(n *googlesql.ASTPathExpressionList, d printerData) {
 	p.moveBefore(n)
 
-	exprs := selectChildrenOfType[*googlesql.ASTPathExpression](n)
+	exprs := selectChildrenOfType[*googlesql.ASTPathExpression](p.tree, n)
 	parens := len(exprs) > 1
 
 	if parens {
@@ -1610,7 +1610,7 @@ func (p *printer) visitStarModifiers(n *googlesql.ASTStarModifiers, d printerDat
 		p.print(p.keyword("EXCEPT"))
 		p.print("(")
 
-		for i, e := range selectChildrenOfType[*googlesql.ASTIdentifier](el) {
+		for i, e := range selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, el) {
 			if i > 0 {
 				p.print(",")
 			}
@@ -1621,7 +1621,7 @@ func (p *printer) visitStarModifiers(n *googlesql.ASTStarModifiers, d printerDat
 		p.print(")")
 	}
 
-	items := selectChildrenOfType[*googlesql.ASTStarReplaceItem](n)
+	items := selectChildrenOfType[*googlesql.ASTStarReplaceItem](p.tree, n)
 	if len(items) > 0 {
 		p.println("")
 		p.print(p.keyword("REPLACE"))
@@ -1694,7 +1694,7 @@ func (p *printer) visitStructConstructorWithKeyword(n *googlesql.ASTStructConstr
 		p.print(p.keyword("STRUCT") + "(")
 	}
 
-	fields := selectChildrenOfType[*googlesql.ASTStructConstructorArg](n)
+	fields := selectChildrenOfType[*googlesql.ASTStructConstructorArg](p.tree, n)
 	printParenBody(p, fields, p.areSimpleStructConstructorArgs(fields), d)
 	p.print(")")
 	p.printCloseParenIfNeededWithDepth(n)
@@ -1704,7 +1704,7 @@ func (p *printer) visitStructConstructorWithParens(n *googlesql.ASTStructConstru
 	p.moveBefore(n)
 	p.printOpenParenIfNeededWithDepth(n)
 
-	fields := selectChildrenOfType[googlesql.ASTExpressionNode](n)
+	fields := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
 	printParenList(p, fields, p.areSimpleExprs(fields), d)
 	p.printCloseParenIfNeededWithDepth(n)
 }
@@ -1719,7 +1719,7 @@ func (p *printer) visitSystemVariableExpr(n *googlesql.ASTSystemVariableExpr, d 
 	if p.fmt.opts.SystemVariableStyle != Unspecified && nodeDefined(path) {
 		p.moveBefore(path)
 
-		for i, seg := range selectChildrenOfType[*googlesql.ASTIdentifier](path) {
+		for i, seg := range selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, path) {
 			if i > 0 {
 				p.print(".")
 			}
@@ -1737,7 +1737,7 @@ func (p *printer) visitSystemVariableExpr(n *googlesql.ASTSystemVariableExpr, d 
 func (p *printer) visitUnaryExpression(n *googlesql.ASTUnaryExpression, d printerData) {
 	p.moveBefore(n)
 
-	needParen := isUnaryParenNeeded(n)
+	needParen := isUnaryParenNeeded(p.tree, n)
 	if needParen {
 		p.print("(")
 	}
@@ -1778,13 +1778,13 @@ func (p *printer) visitUnaryExpression(n *googlesql.ASTUnaryExpression, d printe
 	p.movePast(n)
 }
 
-func isUnaryParenNeeded(n *googlesql.ASTUnaryExpression) bool {
-	parent := nodeParent(n)
+func isUnaryParenNeeded(tree *treeCache, n *googlesql.ASTUnaryExpression) bool {
+	parent := tree.parent(n)
 	if !nodeDefined(parent) {
 		return false
 	}
 
-	pp := precedenceNum(parent)
+	pp := precedenceNum(tree, parent)
 	cp := precedenceUnaryExpr(n)
 
 	if pp < 1000 && cp > 0 && pp > cp {
@@ -1792,7 +1792,7 @@ func isUnaryParenNeeded(n *googlesql.ASTUnaryExpression) bool {
 	}
 
 	if paren, _ := n.Parenthesized(); paren {
-		switch nodeKind(parent) {
+		switch tree.kind(parent) {
 		case googlesql.ASTNodeKindAstDotIdentifier,
 			googlesql.ASTNodeKindAstDotGeneralizedField,
 			googlesql.ASTNodeKindAstDotStar,
@@ -1811,7 +1811,7 @@ func (p *printer) visitUnnestExpression(n *googlesql.ASTUnnestExpression, d prin
 	p.moveBefore(n)
 	p.print(p.keyword("UNNEST") + "(")
 
-	exprs := selectChildrenOfType[*googlesql.ASTExpressionWithOptAlias](n)
+	exprs := selectChildrenOfType[*googlesql.ASTExpressionWithOptAlias](p.tree, n)
 	for i, e := range exprs {
 		if i > 0 {
 			p.print(",")
@@ -1837,7 +1837,7 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 
 	vars, _ := n.Variables()
 	expr, _ := n.Expression()
-	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](vars)
+	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, vars)
 
 	p.print(p.keyword("WITH") + "(")
 
@@ -1887,7 +1887,7 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 }
 
 func (p *printer) printChainedBase(baseExpr googlesql.ASTExpressionNode, d printerData) {
-	forceParen := needsChainedBaseParens(baseExpr)
+	forceParen := needsChainedBaseParens(p.tree, baseExpr)
 	if forceParen {
 		p.print("(")
 	}
@@ -1899,12 +1899,12 @@ func (p *printer) printChainedBase(baseExpr googlesql.ASTExpressionNode, d print
 	}
 }
 
-func needsChainedBaseParens(n googlesql.ASTExpressionNode) bool {
+func needsChainedBaseParens(tree *treeCache, n googlesql.ASTExpressionNode) bool {
 	if !nodeDefined(n) {
 		return false
 	}
 
-	switch nodeKind(n) {
+	switch tree.kind(n) {
 	case googlesql.ASTNodeKindAstIntLiteral,
 		googlesql.ASTNodeKindAstFloatLiteral,
 		googlesql.ASTNodeKindAstUnaryExpression,
@@ -2080,7 +2080,7 @@ func (p *printer) visitReplaceFieldsExpression(n *googlesql.ASTReplaceFieldsExpr
 	p.moveBefore(n)
 
 	expr, _ := n.Expr()
-	args := selectChildrenOfType[*googlesql.ASTReplaceFieldsArg](n)
+	args := selectChildrenOfType[*googlesql.ASTReplaceFieldsArg](p.tree, n)
 	simple := len(args) <= 3 &&
 		!p.hasCommentsInside(n) &&
 		p.isSimpleExpr(expr) &&
@@ -2135,7 +2135,7 @@ func (p *printer) visitReplaceFieldsExpression(n *googlesql.ASTReplaceFieldsExpr
 }
 
 func (p *printer) hasCommentsInside(n googlesql.ASTNode) bool {
-	_, end := p.spans.of(n)
+	_, end := p.tree.span(n)
 	if end <= 0 {
 		return false
 	}
@@ -2197,7 +2197,7 @@ func (p *printer) visitNewConstructor(n *googlesql.ASTNewConstructor, d printerD
 	pp.accept(typeName, d)
 	p.print(pp.unnest() + "(")
 
-	args := selectChildrenOfType[*googlesql.ASTNewConstructorArg](n)
+	args := selectChildrenOfType[*googlesql.ASTNewConstructorArg](p.tree, n)
 	printParenBody(p, args, p.areSimpleNewConstructorArgs(args), d)
 	p.print(")")
 	p.printCloseParenIfNeededWithDepth(n)

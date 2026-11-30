@@ -14,18 +14,20 @@ type locationTracker struct {
 	Lines *LineTracker
 }
 
-// newStartLocationTracker returns a location tracker for an input and its AST.
-func newStartLocationTracker(s string, root googlesql.ASTNode, spans *nodeSpans) *locationTracker {
+// newStartLocationTracker returns a location tracker for an input and its
+// AST. Its walk visits every node once, which also fills tree with each
+// node's range, children and parent before the printer asks for them.
+func newStartLocationTracker(s string, root googlesql.ASTNode, tree *treeCache) *locationTracker {
 	t := &locationTracker{
 		Lines: NewLineTracker(s),
 	}
-	t.initNodePos(root, spans)
+	t.initNodePos(root, tree)
 
 	return t
 }
 
-func (t *locationTracker) initNodePos(root googlesql.ASTNode, spans *nodeSpans) {
-	_ = walkAST(root, func(node googlesql.ASTNode) error {
+func (t *locationTracker) initNodePos(root googlesql.ASTNode, tree *treeCache) {
+	_ = tree.walk(root, func(node googlesql.ASTNode) error {
 		// Skip synthetic ASTLocation helper nodes so comment flushing aligns
 		// with semantic AST nodes identically to the classic grammar. The
 		// node's Go type says so without another parser call.
@@ -33,7 +35,7 @@ func (t *locationTracker) initNodePos(root googlesql.ASTNode, spans *nodeSpans) 
 			return nil
 		}
 
-		start, _ := spans.of(node)
+		start, _ := tree.span(node)
 		t.Pos = append(t.Pos, start)
 
 		return nil

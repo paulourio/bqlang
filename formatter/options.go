@@ -111,13 +111,13 @@ var (
 	)
 )
 
-func knownOptionKeys(n *googlesql.ASTOptionsList) stringMapSet {
-	parent := nodeParent(n)
+func knownOptionKeys(tree *treeCache, n *googlesql.ASTOptionsList) stringMapSet {
+	parent := tree.parent(n)
 	if !nodeDefined(parent) {
 		return nil
 	}
 
-	switch nodeKind(parent) {
+	switch tree.kind(parent) {
 	case googlesql.ASTNodeKindAstCreateExternalTableStatement:
 		return externalTableOptionKeys
 	case googlesql.ASTNodeKindAstCreateFunctionStatement:
