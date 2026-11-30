@@ -30,12 +30,13 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
   Done when each loop is kept with a pinned A/B that shows its gain, or is dropped.
 - [ ] **Formatter bytes on deep nesting.** Every nesting level renders its subtree to a string, realigns it with `alignNested`, and prefixes each line with `\v` (`printer.unnestWithDepth`), so each level copies its subtree's indentation as real spaces. The output itself grows with the square of the depth, because each level indents the lines below it; bytes allocated grow with its cube. Doubling the depth from 80 to 160 multiplies output by 3.85 and allocations by 6.8, and bytes allocated per output byte rise from 591 to 1,038 for a searched `CASE`. Scalar subqueries (663 to 1,221) and array literals (698 to 1,272) behave the same, so the fix belongs in the printer, not in `case.go`. Lazy indentation would keep leading padding as a count in `formatterState` and expand it once at the end. Every width computation and string inspection of nested text (57 sites outside `print_literal.go`) would have to read that count. Done when bytes allocated per output byte stay flat as depth doubles, tested in `formatter/scaling_test.go`, with the golden tests unchanged.
-- [ ] **Parser pool follow-ups.**
-  - `bqlint --resolve` still lints in one process. Analysis needs the instance that parsed a statement, and it needs the script's temp tables and variables.
+- [ ] **Parser pool follow-ups.** The command `bqlint --resolve` now lints each file in a worker when the BigQuery API is off (roadmap §7.2). What remains:
+  - `--resolve` with `bigquery_api_enabled` still lints in the parent, whose store shares and awaits the fetches. Moving it needs the parent to prefetch and hand the fetched tables to the workers, through the disk cache or the request, so that each worker's store answers as the parent's would.
   - Past 6 parsers, a cold `bqlint` run gains little, because the parent's walk, cache and output are serial.
   - In the formatter, most of the time spent inside the parser lock goes to go-googlesql resolving each child node's Go type (`resolveTypeName`). Only an upstream change can remove it.
+  - The wall-clock gain of `--resolve` in workers is unmeasured; the workspace and command are in the roadmap.
 
-  Done when `--resolve` runs in workers, or a measured reason to keep it serial is recorded in the roadmap.
+  Done when API-enabled `--resolve` runs in workers, or a measured reason to keep it in the parent is recorded in the roadmap, and the wall-clock gain is measured on an idle host.
 
 ## Test hygiene
 

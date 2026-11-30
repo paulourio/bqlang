@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The command `bqlint --resolve` lints and fixes files in worker processes, as the default mode does, when tables come from `schema_dirs` or the disk cache. Each worker opens its own catalog store from the same configuration, and the findings match a single-process run byte for byte. Files whose configuration enables the BigQuery API still lint in the main process, which shares and awaits the fetches. `--workers 1` keeps the whole run in one process.
+
 ## [1.8.2] - 2026-11-29
 
 ### Changed
