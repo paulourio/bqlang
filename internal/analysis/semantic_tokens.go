@@ -33,20 +33,26 @@ func buildSemanticTokens(snap *DocumentSnapshot, lkgTokens []ByteSemanticToken) 
 	candidates := extractScannerTokens(snap.Text, snap.Tokens)
 	declSet := buildDeclaredVarSet(snap.DeclaredVars)
 
+	// Each statement's candidates are sorted as they are collected, so
+	// that resolveOverlaps finds sorted runs; see sortCandidates.
 	for _, st := range snap.Statements {
+		start := len(candidates)
 		if st.ParseErr == nil {
 			candidates = appendMappedTokens(candidates, snap, st, st.ParserTokens, declSet)
 			candidates = appendMappedTokens(candidates, snap, st, st.ResolvedTokens, nil)
-
-			continue
+		} else {
+			candidates = appendLKGTokensForSpan(candidates, snap.Text, snap.Tokens, lkgTokens, st.OrigSpan)
 		}
 
-		candidates = appendLKGTokensForSpan(candidates, snap.Text, snap.Tokens, lkgTokens, st.OrigSpan)
+		slices.SortStableFunc(candidates[start:], compareCandidates)
 	}
 
+	start := len(candidates)
 	for _, br := range snap.Branches {
 		candidates = append(candidates, br.OrigTokens...)
 	}
+
+	slices.SortStableFunc(candidates[start:], compareCandidates)
 
 	merged := resolveOverlaps(candidates)
 	abs := splitByteTokensAcrossLines(snap.LineIndex, merged)
@@ -173,33 +179,71 @@ func shiftByteTokens(tokens []ByteSemanticToken, editStart, editEnd, insLen int)
 }
 
 func resolveOverlaps(candidates []ByteSemanticToken) []ByteSemanticToken {
-	filtered := make([]ByteSemanticToken, 0, len(candidates))
-	for _, c := range candidates {
-		if c.Start >= 0 && c.End > c.Start {
-			filtered = append(filtered, c)
-		}
-	}
-
-	// slices.SortFunc runs the same pdqsort as sort.Slice without its
-	// reflection-based swaps, which took most of this function's time on a
-	// large document; for equal keys it makes the same moves, so the order
-	// of tied candidates, and with it the result, is unchanged.
-	slices.SortFunc(filtered, compareCandidates)
+	sorted := sortCandidates(candidates)
 
 	var placed []ByteSemanticToken
-	for i := 0; i < len(filtered); {
-		prio := filtered[i].Priority
+	for i := 0; i < len(sorted); {
+		prio := sorted[i].Priority
 		j := i + 1
-		for j < len(filtered) && filtered[j].Priority == prio {
+		for j < len(sorted) && sorted[j].Priority == prio {
 			j++
 		}
 
-		level := mergeSamePrioritySorted(filtered[i:j])
+		level := mergeSamePrioritySorted(sorted[i:j])
 		placed = overlayPriorityLevel(placed, level)
 		i = j
 	}
 
 	return placed
+}
+
+// sortCandidates returns the candidates with a non-empty range at a
+// non-negative offset, ordered as compareCandidates orders them, and
+// candidates that compare equal in the order they were given. Equal ranges
+// of one priority merge into the first one's type, so keeping that order
+// makes the result a function of each candidate's own place in the input:
+// an unstable sort let the same statement take different types at
+// different places in a large document, and a build that reuses part of
+// the last result needs the result of a part to be the part's own.
+//
+// The input is mostly sorted runs (the scanner's tokens, and statements'
+// candidates, each sorted when collected), so the candidates are grouped
+// by priority in input order and a group is sorted only when it is out of
+// order.
+func sortCandidates(candidates []ByteSemanticToken) []ByteSemanticToken {
+	// first[p] and next[p] bound priority p's group in out, which holds
+	// the groups by descending priority.
+	var first, next [math.MaxUint8 + 1]int
+
+	for _, c := range candidates {
+		if c.Start >= 0 && c.End > c.Start {
+			next[c.Priority]++
+		}
+	}
+
+	n := 0
+	for p := math.MaxUint8; p >= 0; p-- {
+		count := next[p]
+		first[p], next[p] = n, n
+		n += count
+	}
+
+	out := make([]ByteSemanticToken, n)
+	for _, c := range candidates {
+		if c.Start >= 0 && c.End > c.Start {
+			out[next[c.Priority]] = c
+			next[c.Priority]++
+		}
+	}
+
+	for p := range first {
+		group := out[first[p]:next[p]]
+		if !slices.IsSortedFunc(group, compareCandidates) {
+			slices.SortStableFunc(group, compareCandidates)
+		}
+	}
+
+	return out
 }
 
 // compareCandidates orders candidates by descending priority, then by

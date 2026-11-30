@@ -1,15 +1,17 @@
 package analysis
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 )
 
-// resolveOverlapsSortSlice is resolveOverlaps as it was with sort.Slice,
-// the reference for TestResolveOverlapsMatchesSortSlice.
-func resolveOverlapsSortSlice(candidates []ByteSemanticToken) []ByteSemanticToken {
+// resolveOverlapsStableSort is resolveOverlaps with sort.SliceStable, the
+// reference for TestResolveOverlapsMatchesStableSort.
+func resolveOverlapsStableSort(candidates []ByteSemanticToken) []ByteSemanticToken {
 	filtered := make([]ByteSemanticToken, 0, len(candidates))
 	for _, c := range candidates {
 		if c.Start >= 0 && c.End > c.Start {
@@ -17,7 +19,7 @@ func resolveOverlapsSortSlice(candidates []ByteSemanticToken) []ByteSemanticToke
 		}
 	}
 
-	sort.Slice(filtered, func(i, j int) bool {
+	sort.SliceStable(filtered, func(i, j int) bool {
 		if filtered[i].Priority != filtered[j].Priority {
 			return filtered[i].Priority > filtered[j].Priority
 		}
@@ -44,11 +46,12 @@ func resolveOverlapsSortSlice(candidates []ByteSemanticToken) []ByteSemanticToke
 	return placed
 }
 
-// TestResolveOverlapsMatchesSortSlice compares resolveOverlaps with its
-// sort.Slice form on random candidates full of ties: few priorities, close
-// positions, and different types and modifiers on equal ranges, where an
-// order that differs between the two sorts would change the result.
-func TestResolveOverlapsMatchesSortSlice(t *testing.T) {
+// TestResolveOverlapsMatchesStableSort compares resolveOverlaps with its
+// sort.SliceStable form on random candidates full of ties: few priorities,
+// close positions, and different types and modifiers on equal ranges,
+// where an order of tied candidates other than the input's would change
+// the result. Some inputs are sorted runs, the shape a build passes.
+func TestResolveOverlapsMatchesStableSort(t *testing.T) {
 	t.Parallel()
 
 	rng := rand.New(rand.NewPCG(13, 14))
@@ -66,7 +69,11 @@ func TestResolveOverlapsMatchesSortSlice(t *testing.T) {
 			}
 		}
 
-		want := resolveOverlapsSortSlice(slices.Clone(candidates))
+		if round%2 == 1 {
+			slices.SortStableFunc(candidates, compareCandidates)
+		}
+
+		want := resolveOverlapsStableSort(slices.Clone(candidates))
 		if got := resolveOverlaps(candidates); !slices.Equal(got, want) {
 			t.Fatalf("round %d: results differ\n got: %v\nwant: %v", round, got, want)
 		}
@@ -94,7 +101,52 @@ func TestResolveOverlapsMatchesSortSlice(t *testing.T) {
 		candidates = append(candidates, st.ParserTokens...)
 	}
 
-	if got, want := resolveOverlaps(slices.Clone(candidates)), resolveOverlapsSortSlice(candidates); !slices.Equal(got, want) {
+	if got, want := resolveOverlaps(slices.Clone(candidates)), resolveOverlapsStableSort(candidates); !slices.Equal(got, want) {
 		t.Fatal("results differ on a real document")
+	}
+}
+
+// TestSemanticTokensIndependentOfPosition repeats statements whose parser
+// tokens give one range two types and requires every copy to get the same
+// tokens. With an unstable sort, the type that won depended on where the
+// statement sat in a large document.
+func TestSemanticTokensIndependentOfPosition(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewEngine(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, stmt := range []string{
+		"CREATE TEMP TABLE t (c INT64, d STRUCT<e STRING>);",
+		"WITH a AS (SELECT 1 AS x) SELECT a.x FROM a;",
+	} {
+		const copies = 400
+
+		uri := "untitled:position.sql"
+		eng.OpenDocument(uri, strings.Repeat(stmt+"\n", copies), 1, nil)
+
+		entry, _ := eng.lookupEntry(uri)
+		entry.mu.Lock()
+		snap := entry.snapshot
+		entry.mu.Unlock()
+
+		width := len(stmt) + 1
+		variants := make(map[string]int)
+		for i := range copies {
+			var sig strings.Builder
+			for _, tok := range snap.AllByteTokens {
+				if tok.Start >= i*width && tok.End <= (i+1)*width {
+					fmt.Fprintf(&sig, "%d-%d:%d/%d ", tok.Start-i*width, tok.End-i*width, tok.Type, tok.Modifiers)
+				}
+			}
+
+			variants[sig.String()]++
+		}
+
+		if len(variants) != 1 {
+			t.Errorf("%q: %d different token sets across %d copies: %v", stmt, len(variants), copies, variants)
+		}
 	}
 }
