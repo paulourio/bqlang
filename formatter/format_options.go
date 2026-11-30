@@ -56,7 +56,7 @@ func DefaultPrintOptions() *PrintOptions {
 		Indentation:                    2,
 		IndentCaseWhen:                 true,
 		IndentWithClause:               true,
-		IndentWithEntries:              false,
+		IndentWithEntries:              true,
 		MinJoinsToSeparateInBlocks:     2,
 		MaxColumnsForSingleLineSelect:  4,
 		MaxParamsForSingleLineFunction: 2,

@@ -6,13 +6,13 @@ Some teams end every query with a CTE named for its result and select it whole, 
 bad = """
 WITH
   base AS (
-  SELECT user_id, country
-    FROM users
+    SELECT user_id, country
+      FROM users
   ),
   final AS (
-  SELECT user_id
-    FROM base
-   WHERE country = 'BR'
+    SELECT user_id
+      FROM base
+     WHERE country = 'BR'
   )
 SELECT user_id
   FROM final
@@ -21,14 +21,14 @@ SELECT user_id
 good = """
 WITH
   base AS (
-  SELECT user_id, country
-    FROM users
+    SELECT user_id, country
+      FROM users
   ),
   final AS (
-  SELECT user_id
-    FROM base
-   WHERE country = 'BR'
-   ORDER BY user_id
+    SELECT user_id
+      FROM base
+     WHERE country = 'BR'
+     ORDER BY user_id
   )
 SELECT *
   FROM final

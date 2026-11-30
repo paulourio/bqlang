@@ -17,9 +17,9 @@ SELECT u.user_id, s.total
 good = """
 WITH
   spend AS (
-  SELECT user_id, SUM(amount) AS total
-    FROM orders
-   GROUP BY user_id
+    SELECT user_id, SUM(amount) AS total
+      FROM orders
+     GROUP BY user_id
   )
 SELECT u.user_id, s.total
   FROM users AS u

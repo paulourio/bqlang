@@ -6,9 +6,9 @@ An `ORDER BY` without `LIMIT` inside a CTE, subquery, view or table write is not
 bad = """
 WITH
   sorted AS (
-  SELECT user_id, signup_at
-    FROM users
-   ORDER BY signup_at
+    SELECT user_id, signup_at
+      FROM users
+     ORDER BY signup_at
   )
 SELECT user_id
   FROM sorted
@@ -16,8 +16,8 @@ SELECT user_id
 good = """
 WITH
   recent AS (
-  SELECT user_id, signup_at
-    FROM users
+    SELECT user_id, signup_at
+      FROM users
   )
 SELECT user_id
   FROM recent

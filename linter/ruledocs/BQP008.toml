@@ -6,9 +6,9 @@ BigQuery does not promise to evaluate a CTE once. A CTE that aggregates, joins, 
 bad = """
 WITH
   spend AS (
-  SELECT customer_id, SUM(amount) AS total
-    FROM proj.ds.transactions
-   GROUP BY customer_id
+    SELECT customer_id, SUM(amount) AS total
+      FROM proj.ds.transactions
+     GROUP BY customer_id
   )
 SELECT customer_id, total
   FROM spend

@@ -6,9 +6,9 @@ A CTE that nothing references is dead code: it is not evaluated, but readers sti
 bad = """
 WITH
   recent AS (
-  SELECT user_id
-    FROM orders
-   WHERE order_date >= '2026-01-01'
+    SELECT user_id
+      FROM orders
+     WHERE order_date >= '2026-01-01'
   )
 SELECT user_id
   FROM users
@@ -16,9 +16,9 @@ SELECT user_id
 good = """
 WITH
   recent AS (
-  SELECT user_id
-    FROM orders
-   WHERE order_date >= '2026-01-01'
+    SELECT user_id
+      FROM orders
+     WHERE order_date >= '2026-01-01'
   )
 SELECT user_id
   FROM recent
