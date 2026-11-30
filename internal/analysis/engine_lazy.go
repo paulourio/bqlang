@@ -45,7 +45,13 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 		return
 	}
 
-	entry.tokens, entry.triggerMask = syntax.ScanWithFlags(entry.text)
+	// An edit changes the token count little, so the last scan's count,
+	// with some room, sizes the new token slice in one allocation.
+	if n := len(entry.tokens); n > 0 {
+		entry.tokens, entry.triggerMask = syntax.ScanWithFlagsSized(entry.text, n+n/32+64)
+	} else {
+		entry.tokens, entry.triggerMask = syntax.ScanWithFlags(entry.text)
+	}
 	entry.projected = syntax.ProjectSQL(entry.text, entry.tokens)
 	entry.dirty = false
 }

@@ -359,6 +359,16 @@ func Scan(src string) []Token {
 // ScanWithFlags tokenizes src like Scan while accumulating lexical trigger
 // flags in a single zero-extra-allocation pass.
 func ScanWithFlags(src string) ([]Token, TokenTriggerMask) {
+	return ScanWithFlagsSized(src, len(src)/4+1)
+}
+
+// ScanWithFlagsSized is ScanWithFlags with room for n tokens reserved up
+// front. A caller that rescans an edited text passes about the token count
+// of its last scan, so the token slice is allocated once: the default
+// reserve of one token per four bytes fits typical SQL, about one token per
+// five bytes, but a text of short names and punctuation can hold one per
+// two and a half, and then the slice grows and copies itself twice.
+func ScanWithFlagsSized(src string, n int) ([]Token, TokenTriggerMask) {
 	if src == "" {
 		return nil, 0
 	}
@@ -366,7 +376,7 @@ func ScanWithFlags(src string) ([]Token, TokenTriggerMask) {
 	sc := scanner{
 		src:    src,
 		mode:   ModeSQL,
-		tokens: make([]Token, 0, len(src)/4+1),
+		tokens: make([]Token, 0, max(n, 1)),
 	}
 	sc.run()
 

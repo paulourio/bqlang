@@ -274,6 +274,16 @@ func projectBatch(src string, tokens []Token, targets []BranchSpan) batchProject
 		tokens = Scan(src)
 	}
 
+	if out, ok := projectWithoutJinja(src, tokens, targets); ok {
+		return out
+	}
+
+	return projectBatchFull(src, tokens, targets)
+}
+
+// projectBatchFull is projectBatch without the shortcut for text without
+// Jinja; tests compare the two.
+func projectBatchFull(src string, tokens []Token, targets []BranchSpan) batchProjection {
 	blocks := analyzeJinjaBlocks(src, tokens)
 	p := projector{
 		src:      src,
@@ -2260,4 +2270,75 @@ func (s *stmtSplitter) skipParenGroup(openParenIdx int) (int, bool) {
 	}
 
 	return -1, false
+}
+
+// projectWithoutJinja projects src when its tokens hold no Jinja, the
+// common case for a plain .sql file, which is what projector.run does to
+// such text without walking it: the text with each comment, and a leading
+// byte order mark, blanked to spaces that keep line breaks, mapped one to
+// one. It reports false when a token could change that, so the caller runs
+// the projector. On a 280 KB file the projector ran 15 million
+// instructions per keystroke for this result.
+func projectWithoutJinja(src string, tokens []Token, targets []BranchSpan) (batchProjection, bool) {
+	blank := 0
+	for _, tok := range tokens {
+		if tok.Mode != ModeSQL {
+			return batchProjection{}, false
+		}
+
+		switch tok.Kind {
+		case TokenJinjaBlockOpen, TokenJinjaExprOpen, TokenJinjaComment, TokenJinjaRawBody:
+			return batchProjection{}, false
+		case TokenComment:
+			blank++
+		default:
+		}
+	}
+
+	bom := len(tokens) > 0 && tokens[0].Kind == TokenWhitespace && strings.HasPrefix(src, UTF8BOM)
+
+	sql := src
+	if blank > 0 || bom {
+		var b strings.Builder
+		b.Grow(len(src))
+
+		copied := 0
+		for i, tok := range tokens {
+			if tok.Kind == TokenComment || i == 0 && bom {
+				b.WriteString(src[copied:tok.Start])
+				writeBlanked(&b, src[tok.Start:tok.End])
+				copied = tok.End
+			}
+		}
+
+		b.WriteString(src[copied:])
+		sql = b.String()
+	}
+
+	blocks := map[int]*jinjaBlockMeta{}
+
+	return batchProjection{
+		ProjectedSQL: ProjectedSQL{
+			SQL: sql,
+			OffsetMap: &OffsetMap{
+				origLen:   len(src),
+				shadowLen: len(src),
+				segments:  []offsetSegment{{origEnd: len(src), shadowEnd: len(src), kind: segOneToOne}},
+			},
+		},
+		blocks:   blocks,
+		selected: selectBranches(blocks, targets),
+	}, true
+}
+
+// writeBlanked writes s with every byte but line breaks replaced by a
+// space, as projector.appendBlanked writes it.
+func writeBlanked(b *strings.Builder, s string) {
+	for i := range len(s) {
+		if c := s[i]; c == '\n' || c == '\r' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
 }
