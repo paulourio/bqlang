@@ -1547,12 +1547,48 @@ WHILE x > 0 DO ROLLBACK TRANSACTION; END WHILE;`,
 					syntax.MaskHasDDL |
 					syntax.MaskHasLoop |
 					syntax.MaskHasRollback |
+					syntax.MaskHasInfoSchema |
 					syntax.MaskHasComma,
 			},
 			{
 				name:    "information_schema_unquoted",
 				src:     "SELECT table_name FROM myproj.myds.INFORMATION_SCHEMA.TABLES",
 				wantAll: syntax.MaskHasInfoSchema,
+			},
+			{
+				name:     "information_schema_inside_backtick_path",
+				src:      "SELECT job_id FROM `myproj.region-us.information_schema.JOBS`",
+				wantAll:  syntax.MaskHasInfoSchema | syntax.MaskHasBacktick,
+				wantNone: syntax.MaskHasWildcardTable,
+			},
+			{
+				name:     "information_schema_not_from_string_or_comment",
+				src:      "SELECT 'INFORMATION_SCHEMA' /* INFORMATION_SCHEMA */ FROM `p.d.t`",
+				wantAll:  syntax.MaskHasBacktick,
+				wantNone: syntax.MaskHasInfoSchema | syntax.MaskHasWildcardTable,
+			},
+			{
+				name:     "wildcard_table_backtick",
+				src:      "SELECT x FROM `proj.ds.events_*` WHERE _TABLE_SUFFIX > '1'",
+				wantAll:  syntax.MaskHasWildcardTable | syntax.MaskHasBacktick,
+				wantNone: syntax.MaskHasStar | syntax.MaskHasInfoSchema,
+			},
+			{
+				name:    "backtick_escape_may_spell_either_name",
+				src:     "SELECT x FROM `proj.ds.ev\\x2a`",
+				wantAll: syntax.MaskHasWildcardTable | syntax.MaskHasInfoSchema,
+			},
+			{
+				name:     "backtick_non_ascii_may_fold_to_information_schema",
+				src:      "SELECT x FROM `proj.ds.caf\u00e9`",
+				wantAll:  syntax.MaskHasInfoSchema,
+				wantNone: syntax.MaskHasWildcardTable,
+			},
+			{
+				name:     "star_in_jinja_does_not_mark_wildcard_table",
+				src:      "SELECT {{ '`t_*`' }} FROM t",
+				wantAll:  syntax.MaskHasJinja,
+				wantNone: syntax.MaskHasWildcardTable | syntax.MaskHasBacktick,
 			},
 		}
 

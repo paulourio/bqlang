@@ -128,7 +128,7 @@ func (s *refScanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, e
 
 		return
 	case TokenBacktickIdent:
-		s.flags |= MaskHasBacktick
+		s.flags |= MaskHasBacktick | backtickIdentFlags(s.src[start:end])
 	case TokenIdent:
 		s.recordSQLIdentFlags(s.src[start:end])
 

@@ -385,8 +385,15 @@ const (
 	MaskHasLoop
 	// MaskHasDeclare indicates a 'DECLARE' identifier in ModeSQL.
 	MaskHasDeclare
-	// MaskHasInfoSchema indicates an 'INFORMATION_SCHEMA' identifier in ModeSQL.
+	// MaskHasInfoSchema indicates an 'INFORMATION_SCHEMA' identifier in
+	// ModeSQL, bare or inside a backtick-quoted path. A backtick identifier
+	// with an escape sequence or a non-ASCII byte also sets it, since either
+	// can spell the name once unescaped or Unicode case-folded.
 	MaskHasInfoSchema
+	// MaskHasWildcardTable indicates a backtick-quoted identifier in ModeSQL
+	// that may name a wildcard table: it contains '*' or an escape sequence.
+	// GoogleSQL accepts '*' in a table name only inside backticks.
+	MaskHasWildcardTable
 )
 
 // Has reports whether every bit in flags is set in m (always true when flags == 0).
@@ -568,7 +575,7 @@ func (s *scanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, end 
 
 		return
 	case TokenBacktickIdent:
-		s.flags |= MaskHasBacktick
+		s.flags |= MaskHasBacktick | backtickIdentFlags(s.src[start:end])
 	case TokenIdent:
 		s.recordSQLIdentFlags(s.src[start:end])
 
@@ -600,6 +607,29 @@ func (s *scanner) recordSQLCommentFlags(text string) {
 			s.flags |= MaskHasStandardSQL
 		}
 	}
+}
+
+// backtickIdentFlags returns the triggers that a backtick-quoted identifier
+// sets beyond MaskHasBacktick (see MaskHasInfoSchema, MaskHasWildcardTable).
+func backtickIdentFlags(text string) TokenTriggerMask {
+	var m TokenTriggerMask
+	for i := range len(text) {
+		switch c := text[i]; {
+		case c == '*':
+			m |= MaskHasWildcardTable
+		case c == '\\':
+			return m | MaskHasWildcardTable | MaskHasInfoSchema
+		case c >= utf8.RuneSelf:
+			m |= MaskHasInfoSchema
+		default:
+		}
+	}
+
+	if m&MaskHasInfoSchema == 0 && containsFoldASCII(text, "information_schema") {
+		m |= MaskHasInfoSchema
+	}
+
+	return m
 }
 
 func (s *scanner) recordSQLOperatorFlags(text string) {
