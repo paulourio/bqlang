@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -945,14 +946,19 @@ func checkCostThreshold(opts *bqconfig.LSPOptions, bytes int64, usd float64) (ex
 	return false, ""
 }
 
+// tokensFrom returns the tokens from the first one that ends after start.
+// Scanner tokens are sorted and do not overlap, so their ends never
+// decrease and a binary search finds it; a walk from the first token made
+// pricing every statement of a document quadratic in its length.
+func tokensFrom(tokens []syntax.Token, start int) []syntax.Token {
+	return tokens[sort.Search(len(tokens), func(i int) bool { return tokens[i].End > start }):]
+}
+
 func statementOrigRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.Range {
 	start := max(st.OrigSpan.Start, 0)
 	end := max(st.OrigSpan.End, start)
 
-	for _, tok := range snap.Tokens {
-		if tok.End <= start {
-			continue
-		}
+	for _, tok := range tokensFrom(snap.Tokens, start) {
 		if tok.Start >= end {
 			break
 		}
@@ -970,10 +976,7 @@ func statementHeaderRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.
 	start := max(st.OrigSpan.Start, 0)
 	end := max(st.OrigSpan.End, start)
 
-	for _, tok := range snap.Tokens {
-		if tok.End <= start {
-			continue
-		}
+	for _, tok := range tokensFrom(snap.Tokens, start) {
 		if tok.Start >= end {
 			break
 		}
