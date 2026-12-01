@@ -184,6 +184,11 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.viewProbeNeg)
+	clear(s.models)
+	s.modelCacheFullWarned = false
+	clear(s.modelNeg)
+	clear(s.dryRunNeg)
+	s.dryRunGen++
 	s.invalidateDiskMissesLocked()
 
 	return stats
@@ -198,7 +203,12 @@ func (s *Store) isStaleFetch(fetchedAt time.Time) bool {
 }
 
 func (s *Store) deleteMemEntryLocked(key string) {
-	delete(s.mem, key)
+	if entry, ok := s.mem[key]; ok {
+		if !entry.static && s.memDynamic > 0 {
+			s.memDynamic--
+		}
+		delete(s.mem, key)
+	}
 
 	lower := strings.ToLower(key)
 	if s.memLower[lower] == key {

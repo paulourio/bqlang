@@ -13,131 +13,27 @@ import (
 
 	"github.com/paulourio/bqlang"
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/foldkey"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 const maxStubArity = 8
 
-var lspLanguageFeatures = []googlesql.LanguageFeature{
-	googlesql.LanguageFeatureFeatureAnnotationFramework,
-	googlesql.LanguageFeatureFeatureRangeType,
-	googlesql.LanguageFeatureFeatureV14UuidType,
-	googlesql.LanguageFeatureFeatureEncryption,
-	googlesql.LanguageFeatureFeatureJsonArrayFunctions,
-	googlesql.LanguageFeatureFeatureJsonValueExtractionFunctions,
-	googlesql.LanguageFeatureFeatureJsonLaxValueExtractionFunctions,
-	googlesql.LanguageFeatureFeatureJsonConstructorFunctions,
-	googlesql.LanguageFeatureFeatureJsonMutatorFunctions,
-	googlesql.LanguageFeatureFeatureJsonContainsFunction,
-	googlesql.LanguageFeatureFeatureJsonKeysFunction,
-	googlesql.LanguageFeatureFeatureJsonQueryLax,
-	googlesql.LanguageFeatureFeatureJsonFlattenFunction,
-	googlesql.LanguageFeatureFeatureJsonArrayValueExtractionFunctions,
-	googlesql.LanguageFeatureFeatureJsonMoreValueExtractionFunctions,
-	googlesql.LanguageFeatureFeatureArrayAggregationFunctions,
-	googlesql.LanguageFeatureFeatureArrayFindFunctions,
-	googlesql.LanguageFeatureFeatureArrayZip,
-	googlesql.LanguageFeatureFeatureArrayDistinct,
-	googlesql.LanguageFeatureFeatureArrayGreatestLeast,
-	googlesql.LanguageFeatureFeatureEnableEditDistanceBytes,
-	googlesql.LanguageFeatureFeatureRoundWithRoundingMode,
-	googlesql.LanguageFeatureFeatureCbrtFunctions,
-	googlesql.LanguageFeatureFeatureDateTimeConstructors,
-	googlesql.LanguageFeatureFeatureDateArithmetics,
-	googlesql.LanguageFeatureFeatureAdditionalStringFunctions,
-	googlesql.LanguageFeatureFeatureTimeBucketFunctions,
-	googlesql.LanguageFeatureFeatureNullifzeroZeroifnull,
-	// UPDATE ... FROM, and set operations with BY NAME or CORRESPONDING.
-	// The parser accepts these without the features; the analyzer rejects them.
-	googlesql.LanguageFeatureFeatureDmlUpdateWithJoin,
-	googlesql.LanguageFeatureFeatureV14ByName,
-	googlesql.LanguageFeatureFeatureV14Corresponding,
-	googlesql.LanguageFeatureFeatureV14CorrespondingFull,
-	// PI, TYPEOF, and the KLL_QUANTILES.*_FLOAT64 functions, which would
-	// otherwise resolve to untyped stubs or not at all.
-	googlesql.LanguageFeatureFeaturePiFunctions,
-	googlesql.LanguageFeatureFeatureTypeofFunction,
-	googlesql.LanguageFeatureFeatureKllFloat64PrimaryWithDoubleAlias,
-}
-
-// DefaultLSPLanguageOptions returns LanguageOptions extending
-// bqlang.DefaultLanguageOptions with ANNOTATION_FRAMEWORK, RANGE, UUID,
-// encryption, vector search, UPDATE ... FROM, BY NAME and CORRESPONDING set
-// operations, and extended BigQuery JSON/array/math/date features.
+// DefaultLSPLanguageOptions returns bqlang.DefaultLanguageOptions, which
+// includes all BigQuery SQL, scripting, DDL/DML, Pipe, graph, JSON, array,
+// math, date, RANGE, UUID, and encryption features.
 //
 // Important: googlesql.ParserOptions.SetLanguageOptions moves/consumes the
 // passed *googlesql.LanguageOptions handle. Callers creating both ParserOptions
-// and AnalyzerOptions must construct separate instances (for example, calling
-// DefaultLSPLanguageOptions separately for each) rather than sharing one pointer.
+// and AnalyzerOptions must construct separate instances rather than sharing
+// one pointer.
 func DefaultLSPLanguageOptions() *googlesql.LanguageOptions {
-	lang := bqlang.DefaultLanguageOptions()
-	for _, feat := range lspLanguageFeatures {
-		if err := lang.EnableLanguageFeature(feat); err != nil {
-			panic(fmt.Errorf("DefaultLSPLanguageOptions: enable feature %d: %w", feat, err))
-		}
-	}
-
-	return lang
+	return bqlang.DefaultLanguageOptions()
 }
 
 // RegisterBigQuerySystemVariables registers BigQuery @@system variables on opts.
 func RegisterBigQuerySystemVariables(opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) error {
-	if opts == nil {
-		return errors.New("RegisterBigQuerySystemVariables: nil AnalyzerOptions")
-	}
-
-	if tf == nil {
-		var err error
-		tf, err = googlesql.NewTypeFactory()
-		if err != nil {
-			return fmt.Errorf("RegisterBigQuerySystemVariables: %w", err)
-		}
-	}
-
-	strType, err := tf.GetString()
-	if err != nil {
-		return fmt.Errorf("RegisterBigQuerySystemVariables string type: %w", err)
-	}
-
-	int64Type, err := tf.GetInt64()
-	if err != nil {
-		return fmt.Errorf("RegisterBigQuerySystemVariables int64 type: %w", err)
-	}
-
-	tsType, err := tf.GetTimestamp()
-	if err != nil {
-		return fmt.Errorf("RegisterBigQuerySystemVariables timestamp type: %w", err)
-	}
-
-	vars := []struct {
-		path []string
-		typ  googlesql.Googlesql_TypeNode
-	}{
-		{[]string{"project_id"}, strType},
-		{[]string{"dataset_id"}, strType},
-		{[]string{"time_zone"}, strType},
-		{[]string{"max_bytes_billed"}, int64Type},
-		{[]string{"query_label"}, strType},
-		{[]string{"row_count"}, int64Type},
-		{[]string{"script", "creation_time"}, tsType},
-		{[]string{"script", "bytes_billed"}, int64Type},
-		{[]string{"script", "bytes_processed"}, int64Type},
-		{[]string{"script", "bytes_scanned"}, int64Type},
-		{[]string{"script", "job_id"}, strType},
-		{[]string{"script", "label"}, strType},
-		{[]string{"script", "statement_text"}, strType},
-		{[]string{"error", "message"}, strType},
-		{[]string{"error", "stack_trace"}, strType},
-		{[]string{"error", "statement_text"}, strType},
-		{[]string{"error", "formatted_stack_trace"}, strType},
-	}
-
-	for _, v := range vars {
-		if err := opts.AddSystemVariable(v.path, v.typ); err != nil {
-			return fmt.Errorf("RegisterBigQuerySystemVariables %v: %w", v.path, err)
-		}
-	}
-
-	return nil
+	return wasm.RegisterBigQuerySystemVariables(opts, tf)
 }
 
 // AnalyzeType resolves a GoogleSQL type expression against the shared read-only
@@ -666,7 +562,7 @@ func (c *Catalog) LookupTable(node googlesql.TableNode) (*TableMeta, bool) {
 			return meta, true
 		}
 
-		if meta, ok := st.tablesByLower[strings.ToLower(fullName)]; ok {
+		if meta, ok := foldkey.Lower(st.tablesByLower, fullName); ok {
 			return meta, true
 		}
 	}
@@ -1977,6 +1873,15 @@ func normalizePathParts(path []string) []string {
 		return nil
 	}
 
+	// A 2-segment path whose leading segment encodes `project.dataset`
+	// (e.g., `my-proj.my-ds`.my_table or `example.com:my-proj.my-ds`.my_table)
+	// splits into [project, dataset, table].
+	if len(cleaned) == 2 {
+		if proj, ds, ok := splitLeadingProjectDataset(cleaned[0]); ok {
+			return []string{proj, ds, cleaned[1]}
+		}
+	}
+
 	// Multi-element paths from GoogleSQL (e.g., `example.com:my-proj`.ds.tbl)
 	// already carry distinct identifier segments; preserve dots inside each
 	// segment instead of splitting them.
@@ -2003,6 +1908,28 @@ func normalizePathParts(path []string) []string {
 	}
 
 	return parts
+}
+
+func splitLeadingProjectDataset(seg string) (proj, ds string, ok bool) {
+	if colon := strings.IndexByte(seg, ':'); colon >= 0 {
+		dot := strings.LastIndexByte(seg, '.')
+		if dot <= colon+1 || dot >= len(seg)-1 {
+			return "", "", false
+		}
+
+		return seg[:dot], seg[dot+1:], true
+	}
+
+	if strings.Count(seg, ".") != 1 {
+		return "", "", false
+	}
+
+	proj, ds, ok = strings.Cut(seg, ".")
+	if !ok || proj == "" || ds == "" {
+		return "", "", false
+	}
+
+	return proj, ds, true
 }
 
 // TableRefFromPath resolves the name path of a table or model, split at

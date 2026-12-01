@@ -14,23 +14,34 @@ import (
 	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 const (
-	fetchQueueSize = 128
-	fetchWorkers   = 2
-	baseNegBackoff = 30 * time.Second
-	maxNegBackoff  = 5 * time.Minute
-	dirPerm        = 0o750
-	cacheFilePerm  = 0o600
-	maxSuggestDist = 4
+	fetchQueueSize       = 128
+	fetchWorkers         = 2
+	baseNegBackoff       = 30 * time.Second
+	maxNegBackoff        = 5 * time.Minute
+	dirPerm              = 0o750
+	cacheFilePerm        = 0o600
+	maxSuggestDist       = 4
+	maxMemTables         = 16384
+	maxNegCacheEntries   = 4096
+	maxListCacheEntries  = 4096
+	defaultPruneInterval = 5 * time.Minute
 )
 
 type cacheEntry struct {
 	meta      *TableMeta
 	fetchedAt time.Time
 	static    bool
+	seq       uint64
+}
+
+type memOrderEntry struct {
+	key string
+	seq uint64
 }
 
 type negCacheEntry struct {
@@ -95,6 +106,14 @@ func WithLogger(logger *slog.Logger) StoreOption {
 	}
 }
 
+func withPruneInterval(d time.Duration) StoreOption {
+	return func(s *Store) {
+		if d > 0 {
+			s.pruneInterval = d
+		}
+	}
+}
+
 // Store provides non-blocking access to BigQuery table metadata backed by
 // workspace schema_dirs, an in-memory map, a persistent disk TTL cache, and
 // asynchronous BigQuery REST v2 fetches.
@@ -120,7 +139,10 @@ type Store struct {
 	// enabled (0 if none); metadata fetched before it is refetched on lookup.
 	refreshAt             atomic.Int64
 	fetchQueueFullWarned  atomic.Bool
+	modelQueueFullWarned  atomic.Bool
 	diskMissesNotMemoized atomic.Uint64
+	pruneInterval         time.Duration
+	maxMemTables          int
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -130,6 +152,9 @@ type Store struct {
 	legacyDryRunSubID     uint64
 	mem                   map[string]cacheEntry // exact FullName -> entry
 	memLower              map[string]string     // lowercase FullName -> exact FullName
+	memOrder              []memOrderEntry
+	memDynamic            int
+	memSeq                uint64
 	pending               map[string]struct{}
 	negCache              map[string]negCacheEntry
 	datasetLists          map[string]datasetListCacheEntry
@@ -176,6 +201,8 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		now:                     time.Now,
 		logger:                  slog.New(slog.DiscardHandler),
 		viewProbeThresholdBytes: defaultViewPartitionProbeThresholdBytes,
+		pruneInterval:           defaultPruneInterval,
+		maxMemTables:            maxMemTables,
 		updateSubs:              make(map[uint64]func(TableRef)),
 		dryRunSubs:              make(map[uint64]func()),
 		mem:                     make(map[string]cacheEntry),
@@ -210,8 +237,8 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 	}
 
 	if s.rest == nil {
-		restOpts := make([]RestClientOption, 0, len(s.restOpts)+1)
-		restOpts = append(restOpts, WithGcloudPath(s.opts.GcloudPath))
+		restOpts := make([]RestClientOption, 0, len(s.restOpts)+2)
+		restOpts = append(restOpts, WithGcloudPath(s.opts.GcloudPath), withRestLogger(s.logger))
 		restOpts = append(restOpts, s.restOpts...)
 		s.rest = NewRestClient(restOpts...)
 	}
@@ -221,6 +248,9 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 	}
 
 	s.loadSchemaDirs()
+
+	s.wg.Add(1)
+	go s.runPeriodicPruner()
 
 	if s.opts.BigQueryAPIEnabled {
 		s.wg.Go(func() {
@@ -252,11 +282,7 @@ func cloneLSPOptions(opts *bqconfig.LSPOptions) bqconfig.LSPOptions {
 		return *bqconfig.DefaultLSPOptions()
 	}
 
-	cp := *opts
-	cp.SchemaDirs = slices.Clone(opts.SchemaDirs)
-	cp.ProjectCacheTTLSeconds = bqconfig.NormalizeProjectCacheTTLs(opts.ProjectCacheTTLSeconds)
-
-	return cp
+	return *opts.Clone()
 }
 
 // Subscribe registers fn to run after each async table fetch completes
@@ -374,6 +400,12 @@ func (s *Store) DefaultDataset() string {
 	return s.opts.DefaultDataset
 }
 
+// BigQueryAPIEnabled reports whether live BigQuery REST metadata fetching is
+// enabled on this store.
+func (s *Store) BigQueryAPIEnabled() bool {
+	return s.opts.BigQueryAPIEnabled
+}
+
 // EffectiveCacheTTL returns the effective metadata cache TTL for project,
 // applying any configured per-project TTL extension over CacheTTLSeconds.
 func (s *Store) EffectiveCacheTTL(project string) time.Duration {
@@ -394,8 +426,30 @@ func (s *Store) ClearNegativeCache() {
 	s.dryRunGen++
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
+	clear(s.modelNeg)
 	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
+}
+
+func (s *Store) runPeriodicPruner() {
+	defer s.wg.Done()
+
+	interval := s.pruneInterval
+	if interval <= 0 {
+		interval = defaultPruneInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.PruneExpired()
+		}
+	}
 }
 
 // PruneExpired evicts expired metadata entries from both in-memory maps and the
@@ -414,11 +468,15 @@ func (s *Store) PruneExpired() {
 }
 
 func (s *Store) pruneMemoryLocked(now time.Time) {
+	prunedMem := false
 	for key, entry := range s.mem {
 		if s.isMemEntryExpiredLocked(entry, now) {
-			delete(s.mem, key)
-			delete(s.memLower, strings.ToLower(key))
+			s.deleteMemEntryLocked(key)
+			prunedMem = true
 		}
+	}
+	if prunedMem && len(s.memOrder) > 2*s.memLimit() {
+		s.compactMemOrderLocked()
 	}
 
 	for projLower, entry := range s.datasetLists {
@@ -436,11 +494,7 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 		}
 	}
 
-	for key, neg := range s.negCache {
-		if !now.Before(neg.retryAt) {
-			delete(s.negCache, key)
-		}
-	}
+	pruneExpiredNegMap(s.negCache, now)
 
 	for key, checkedAt := range s.liveRecheckAt {
 		if now.Sub(checkedAt) >= liveListRecheckCooldown {
@@ -448,11 +502,29 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 		}
 	}
 
+	s.pruneModelMemoryLocked(now)
 	s.pruneDryRunMemoryLocked(now)
 	s.pruneDiskMissesLocked(now)
 }
 
+func (s *Store) pruneModelMemoryLocked(now time.Time) {
+	for key, entry := range s.models {
+		if s.modelExpiredLocked(entry, now) {
+			delete(s.models, key)
+		}
+	}
+	if len(s.models) < maxCachedModels {
+		s.modelCacheFullWarned = false
+	}
+
+	pruneExpiredNegMap(s.modelNeg, now)
+}
+
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
+	if s.evictExpiredDryRunsLocked(now) {
+		s.dryRunGen++
+	}
+
 	for key, neg := range s.dryRunNeg {
 		if !now.Before(neg.retryAt) {
 			delete(s.dryRunNeg, key)
@@ -466,11 +538,7 @@ func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
 		}
 	}
 
-	for key, neg := range s.viewProbeNeg {
-		if !now.Before(neg.retryAt) {
-			delete(s.viewProbeNeg, key)
-		}
-	}
+	pruneExpiredNegMap(s.viewProbeNeg, now)
 }
 
 // PutTable stores meta directly into the in-memory cache.
@@ -491,14 +559,106 @@ func (s *Store) PutTable(meta *TableMeta) {
 	s.mu.Unlock()
 }
 
+func (s *Store) memLimit() int {
+	if s.maxMemTables > 0 {
+		return s.maxMemTables
+	}
+
+	return maxMemTables
+}
+
 func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 	key := meta.Ref.FullName()
 	if key == "" {
 		return
 	}
 
-	s.mem[key] = cacheEntry{meta: meta, fetchedAt: fetchedAt, static: static}
+	prev, existed := s.mem[key]
+	wasDynamic := existed && !prev.static
+	limit := s.memLimit()
+
+	if !static && !wasDynamic && s.memDynamic >= limit {
+		s.evictMemForSpaceLocked(s.now())
+	}
+
+	var seq uint64
+	if !static {
+		s.memSeq++
+		seq = s.memSeq
+		if !wasDynamic {
+			s.memDynamic++
+		}
+		s.memOrder = append(s.memOrder, memOrderEntry{key: key, seq: seq})
+		if len(s.memOrder) > 2*limit {
+			s.compactMemOrderLocked()
+		}
+	} else if wasDynamic && s.memDynamic > 0 {
+		s.memDynamic--
+	}
+
+	s.mem[key] = cacheEntry{meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
 	s.memLower[strings.ToLower(key)] = key
+}
+
+func (s *Store) evictMemForSpaceLocked(now time.Time) {
+	limit := s.memLimit()
+
+	for key, entry := range s.mem {
+		if s.isMemEntryExpiredLocked(entry, now) {
+			s.deleteMemEntryLocked(key)
+		}
+	}
+
+	for s.memDynamic >= limit && len(s.memOrder) > 0 {
+		slot := s.memOrder[0]
+		s.memOrder = s.memOrder[1:]
+		if entry, ok := s.mem[slot.key]; ok && !entry.static && entry.seq == slot.seq {
+			s.deleteMemEntryLocked(slot.key)
+		}
+	}
+
+	if s.memDynamic >= limit {
+		s.evictOldestDynamicMemLocked()
+	}
+
+	if cap(s.memOrder) > 4*limit {
+		s.compactMemOrderLocked()
+	}
+}
+
+func (s *Store) evictOldestDynamicMemLocked() {
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for key, entry := range s.mem {
+		if entry.static {
+			continue
+		}
+
+		if !hasVictim || entry.fetchedAt.Before(victimAt) || (entry.fetchedAt.Equal(victimAt) && key < victimKey) {
+			victimKey = key
+			victimAt = entry.fetchedAt
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		s.deleteMemEntryLocked(victimKey)
+	}
+}
+
+func (s *Store) compactMemOrderLocked() {
+	live := make([]memOrderEntry, 0, s.memDynamic)
+	for _, slot := range s.memOrder {
+		if entry, ok := s.mem[slot.key]; ok && !entry.static && entry.seq == slot.seq {
+			live = append(live, slot)
+		}
+	}
+
+	s.memOrder = live
 }
 
 func (s *Store) isMemEntryExpiredLocked(entry cacheEntry, now time.Time) bool {
@@ -768,17 +928,7 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	)
 
 	if err == nil {
-		now := s.now()
-		if len(summaries) > 0 {
-			dsKey := strings.ToLower(wildcardRef.Project + "." + wildcardRef.Dataset)
-			s.mu.Lock()
-			s.tableLists[dsKey] = tableListCacheEntry{tables: summaries, loadedAt: now}
-			s.mu.Unlock()
-
-			if s.disk != nil {
-				s.disk.putTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, now)
-			}
-		}
+		s.cacheWildcardTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, s.now())
 
 		if matchRef, matched := pickWildcardSummaryRef(summaries, prefix); matched {
 			meta, fetchErr = s.rest.FetchTable(s.ctx, matchRef)
@@ -817,6 +967,27 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	}
 }
 
+func (s *Store) cacheWildcardTableList(project, dataset string, summaries []TableSummary, now time.Time) {
+	dsKey := strings.ToLower(project + "." + dataset)
+	s.mu.Lock()
+	if len(summaries) > 0 {
+		s.putTableListLocked(dsKey, summaries, now)
+	} else {
+		delete(s.tableLists, dsKey)
+	}
+	s.mu.Unlock()
+
+	if s.disk == nil {
+		return
+	}
+
+	if len(summaries) > 0 {
+		s.disk.putTableList(project, dataset, summaries, now)
+	} else {
+		s.disk.deleteTableList(project, dataset)
+	}
+}
+
 func pickWildcardSummaryRef(summaries []TableSummary, prefix string) (TableRef, bool) {
 	sorted := slices.Clone(summaries)
 	slices.SortFunc(sorted, func(a, b TableSummary) int {
@@ -840,12 +1011,51 @@ func pickWildcardSummaryRef(summaries []TableSummary, prefix string) (TableRef, 
 }
 
 func (s *Store) recordNegativeLocked(key string) {
-	entry := s.negCache[key]
+	recordNegBackoff(s.negCache, key, s.now())
+}
+
+func recordNegBackoff(m map[string]negCacheEntry, key string, now time.Time) {
+	if _, exists := m[key]; !exists && len(m) >= maxNegCacheEntries {
+		pruneExpiredNegMap(m, now)
+		if len(m) >= maxNegCacheEntries {
+			evictEarliestNegEntry(m)
+		}
+	}
+
+	entry := m[key]
 	shift := min(entry.failures, 4)
 	backoff := min(baseNegBackoff<<shift, maxNegBackoff)
 	entry.failures++
-	entry.retryAt = s.now().Add(backoff)
-	s.negCache[key] = entry
+	entry.retryAt = now.Add(backoff)
+	m[key] = entry
+}
+
+func pruneExpiredNegMap(m map[string]negCacheEntry, now time.Time) {
+	for key, neg := range m {
+		if !now.Before(neg.retryAt) {
+			delete(m, key)
+		}
+	}
+}
+
+func evictEarliestNegEntry(m map[string]negCacheEntry) {
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for k, e := range m {
+		if !hasVictim || e.retryAt.Before(victimAt) || (e.retryAt.Equal(victimAt) && k < victimKey) {
+			victimKey = k
+			victimAt = e.retryAt
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		delete(m, victimKey)
+	}
 }
 
 func (s *Store) broadcastFetchDoneLocked() {
@@ -905,7 +1115,7 @@ func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bo
 		return entry.meta, true
 	}
 
-	if exact, ok := s.memLower[strings.ToLower(key)]; ok {
+	if exact, ok := foldkey.Lower(s.memLower, key); ok {
 		if entry, exists := s.mem[exact]; exists && !s.isMemEntryExpiredLocked(entry, now) {
 			return entry.meta, true
 		}
@@ -1038,13 +1248,18 @@ func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*Table
 		}
 	}
 
-	if s.disk != nil && resolved.Project != "" && resolved.Dataset != "" {
-		if meta, fetchedAt, ok := s.disk.matchWildcardTable(resolved.Project, resolved.Dataset, tablePrefix, s.now()); ok {
-			s.mu.Lock()
-			s.putLocked(meta, fetchedAt, false)
-			s.mu.Unlock()
+	if s.disk != nil && resolved.Project != "" && resolved.Dataset != "" &&
+		!isTempDataset(resolved.Dataset) && s.ttlForProject(resolved.Project) > 0 {
+		now := s.now()
+		gen := s.diskGeneration()
+		if meta, fetchedAt, ok := s.disk.matchWildcardTable(resolved.Project, resolved.Dataset, tablePrefix, now); ok {
+			if s.afterDiskRead != nil {
+				s.afterDiskRead(meta.Ref)
+			}
 
-			return meta, true
+			if s.acceptWildcardDiskMatch(meta, fetchedAt, gen, resolved, tablePrefix, now) {
+				return meta, true
+			}
 		}
 	}
 
@@ -1057,6 +1272,45 @@ func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*Table
 	}
 
 	return nil, false
+}
+
+func (s *Store) acceptWildcardDiskMatch(
+	meta *TableMeta,
+	fetchedAt time.Time,
+	gen uint64,
+	resolved TableRef,
+	tablePrefix string,
+	now time.Time,
+) bool {
+	if s.isStaleFetch(fetchedAt) {
+		return false
+	}
+
+	tableKey := meta.Ref.FullName()
+	wildcardKey := TableRef{
+		Project: resolved.Project,
+		Dataset: resolved.Dataset,
+		Table:   tablePrefix + "*",
+	}.FullName()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if gen != s.diskGen {
+		return false
+	}
+
+	if neg, hasNeg := s.negCache[tableKey]; hasNeg && now.Before(neg.retryAt) {
+		return false
+	}
+
+	if neg, hasNeg := s.negCache[wildcardKey]; hasNeg && now.Before(neg.retryAt) {
+		return false
+	}
+
+	s.putLocked(meta, fetchedAt, false)
+
+	return true
 }
 
 // SuggestTableName returns the closest cached table name for mistyped path parts,

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 const (
@@ -25,6 +26,7 @@ const (
 	dryRunWorkers         = 2
 	dryRunCacheTTL        = 5 * time.Minute
 	maxDryRunCacheEntries = 256
+	maxLocalConfigBytes   = 1 << 20 // 1 MiB cap for local gcloud/ADC config files
 )
 
 // DryRunResult holds byte-processing and query metadata returned by BigQuery jobs.insert (dryRun=true).
@@ -293,9 +295,9 @@ func (c *RestClient) doPOSTOnce(
 	}
 	defer resp.Body.Close()
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, defaultMaxResponseSize))
+	body, readErr := c.readBoundedResponse(resp.Body)
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: read response: %w", ErrAPIError, readErr)
+		return nil, readErr
 	}
 
 	if err := mapDryRunHTTPStatus(resp.StatusCode, body); err != nil {
@@ -489,7 +491,7 @@ func readGcloudConfigProject() string {
 
 	activeName := strings.TrimSpace(os.Getenv("CLOUDSDK_ACTIVE_CONFIG_NAME"))
 	if activeName == "" {
-		raw, err := os.ReadFile(filepath.Join(cfgDir, "active_config"))
+		raw, err := fsbound.ReadFile(filepath.Join(cfgDir, "active_config"), maxLocalConfigBytes)
 		if err == nil {
 			activeName = strings.TrimSpace(string(raw))
 		}
@@ -499,7 +501,7 @@ func readGcloudConfigProject() string {
 	}
 
 	cfgPath := filepath.Join(cfgDir, "configurations", "config_"+activeName)
-	data, err := os.ReadFile(filepath.Clean(cfgPath)) //nolint:gosec // reads standard local gcloud CLI configuration under CLOUDSDK_CONFIG
+	data, err := fsbound.ReadFile(filepath.Clean(cfgPath), maxLocalConfigBytes)
 	if err != nil {
 		return ""
 	}
@@ -545,7 +547,7 @@ func readADCProject() string {
 		credPath = filepath.Join(cfgDir, "application_default_credentials.json")
 	}
 
-	data, err := os.ReadFile(filepath.Clean(credPath)) //nolint:gosec // reads standard GCP ADC file path from GOOGLE_APPLICATION_CREDENTIALS or gcloud dir
+	data, err := fsbound.ReadFile(filepath.Clean(credPath), maxLocalConfigBytes)
 	if err != nil {
 		return ""
 	}
@@ -813,7 +815,7 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 		} else {
 			s.logger.Warn("bigquery dry-run request failed", slog.Any("error", err))
 		}
-		delete(s.dryRuns, item.key)
+		s.deleteDryRunLocked(item.key)
 		s.recordDryRunNegativeLocked(item.key, now, err)
 		updated = true
 	}
@@ -842,11 +844,46 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 	}
 }
 
+func (s *Store) deleteDryRunLocked(key string) {
+	if _, existed := s.dryRuns[key]; !existed {
+		return
+	}
+
+	delete(s.dryRuns, key)
+	s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k string) bool {
+		return k == key
+	})
+}
+
+func (s *Store) evictExpiredDryRunsLocked(now time.Time) bool {
+	pruned := false
+	for key, entry := range s.dryRuns {
+		if now.Sub(entry.fetchedAt) > dryRunCacheTTL {
+			delete(s.dryRuns, key)
+			pruned = true
+		}
+	}
+
+	if pruned {
+		s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k string) bool {
+			_, ok := s.dryRuns[k]
+
+			return !ok
+		})
+	}
+
+	return pruned
+}
+
 func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
 	s.dryRunGen++
 
 	if _, exists := s.dryRuns[key]; !exists {
-		if len(s.dryRunOrder) >= maxDryRunCacheEntries {
+		if len(s.dryRuns) >= maxDryRunCacheEntries {
+			s.evictExpiredDryRunsLocked(now)
+		}
+
+		for len(s.dryRuns) >= maxDryRunCacheEntries && len(s.dryRunOrder) > 0 {
 			evict := s.dryRunOrder[0]
 			s.dryRunOrder = s.dryRunOrder[1:]
 			delete(s.dryRuns, evict)
@@ -864,6 +901,18 @@ func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
 func (s *Store) recordDryRunNegativeLocked(key string, now time.Time, err error) {
 	s.dryRunGen++
 
+	if _, exists := s.dryRunNeg[key]; !exists && len(s.dryRunNeg) >= maxNegCacheEntries {
+		for k, e := range s.dryRunNeg {
+			if !now.Before(e.retryAt) {
+				delete(s.dryRunNeg, k)
+			}
+		}
+
+		if len(s.dryRunNeg) >= maxNegCacheEntries {
+			evictOldestDryRunNeg(s.dryRunNeg)
+		}
+	}
+
 	entry := s.dryRunNeg[key]
 	shift := min(entry.failures, 4)
 	backoff := min(baseNegBackoff<<shift, maxNegBackoff)
@@ -876,6 +925,26 @@ func (s *Store) recordDryRunNegativeLocked(key string, now time.Time, err error)
 		FetchedAt: now,
 	}
 	s.dryRunNeg[key] = entry
+}
+
+func evictOldestDryRunNeg(m map[string]dryRunNegEntry) {
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for k, e := range m {
+		if !hasVictim || e.retryAt.Before(victimAt) || (e.retryAt.Equal(victimAt) && k < victimKey) {
+			victimKey = k
+			victimAt = e.retryAt
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		delete(m, victimKey)
+	}
 }
 
 func cleanDryRunErrorText(err error) string {

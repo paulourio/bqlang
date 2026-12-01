@@ -47,8 +47,13 @@ func builtinTVFProfile(upperName string) tvfProfile {
 
 	switch upperName {
 	case "ML.PREDICT":
-		// Input columns, then predicted_<label> and its _probs struct.
-		return tvfProfile{forwardsInput: true, prefixes: []string{"predicted_"}}
+		// Input columns, then predicted_<label> (and its _probs struct),
+		// PCA principal_component_<n>, or K-means centroid columns.
+		return tvfProfile{
+			forwardsInput: true,
+			columns:       []string{"centroid_id", "nearest_centroids_distance"},
+			prefixes:      []string{"predicted_", "principal_component_"},
+		}
 	case "ML.GENERATE_TEXT":
 		return tvfProfile{forwardsInput: true, columns: names(), prefixes: []string{"ml_generate_text_"}}
 	case "ML.FORECAST":

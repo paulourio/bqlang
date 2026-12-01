@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,7 +20,6 @@ import (
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -119,6 +119,15 @@ func WithGcloudPath(path string) RestClientOption {
 	}
 }
 
+// withRestLogger sets the structured logger used by RestClient for non-fatal warnings.
+func withRestLogger(logger *slog.Logger) RestClientOption {
+	return func(c *RestClient) {
+		if logger != nil {
+			c.logger = logger
+		}
+	}
+}
+
 type restFlight struct {
 	cancel  context.CancelFunc
 	doneCh  chan struct{}
@@ -136,21 +145,26 @@ type RestClient struct {
 	tokenProvider       TokenProvider
 	dryRunTokenProvider TokenProvider
 	customAuth          bool
-	sf                  singleflight.Group
+	logger              *slog.Logger
+	maxListPages        int
+	maxResponseSize     int64
 	flightsMu           sync.Mutex
 	flights             map[string]*restFlight
 	defaultAuth         *defaultTokenCache
 }
 
 // NewRestClient constructs a BigQuery REST v2 client with a 5s timeout,
-// ADC + gcloud auth fallback, and singleflight request deduplication.
+// ADC + gcloud auth fallback, and in-flight request deduplication.
 func NewRestClient(opts ...RestClientOption) *RestClient {
 	c := &RestClient{
-		baseURL:     defaultBigQueryBaseURL,
-		httpClient:  &http.Client{},
-		timeout:     defaultHTTPTimeout,
-		flights:     make(map[string]*restFlight),
-		defaultAuth: &defaultTokenCache{},
+		baseURL:         defaultBigQueryBaseURL,
+		httpClient:      &http.Client{},
+		timeout:         defaultHTTPTimeout,
+		logger:          slog.New(slog.DiscardHandler),
+		maxListPages:    maxListPages,
+		maxResponseSize: defaultMaxResponseSize,
+		flights:         make(map[string]*restFlight),
+		defaultAuth:     &defaultTokenCache{},
 	}
 	c.tokenProvider = c.defaultAuth.Token
 	c.dryRunTokenProvider = c.defaultAuth.DryRunToken
@@ -233,11 +247,29 @@ func (c *RestClient) ListDatasets(ctx context.Context, projectID string) ([]Data
 	return slices.Clone(datasets), nil
 }
 
+func (c *RestClient) listPageLimit() int {
+	if c.maxListPages > 0 {
+		return c.maxListPages
+	}
+
+	return maxListPages
+}
+
+func (c *RestClient) log() *slog.Logger {
+	if c.logger != nil {
+		return c.logger
+	}
+
+	return slog.New(slog.DiscardHandler)
+}
+
 func (c *RestClient) fetchAllDatasets(ctx context.Context, projectID string) ([]DatasetRef, error) {
 	var all []DatasetRef
 	pageToken := ""
+	limit := c.listPageLimit()
+	truncated := false
 
-	for range maxListPages {
+	for pageNum := range limit {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("list datasets context: %w", err)
 		}
@@ -275,6 +307,16 @@ func (c *RestClient) fetchAllDatasets(ctx context.Context, projectID string) ([]
 		}
 
 		pageToken = page.NextPageToken
+		if pageNum == limit-1 {
+			truncated = true
+		}
+	}
+
+	if truncated {
+		c.log().WarnContext(ctx, "bigquery datasets.list truncated at page limit",
+			slog.String("project", projectID),
+			slog.Int("max_pages", limit),
+			slog.Int("datasets_returned", len(all)))
 	}
 
 	return all, nil
@@ -310,8 +352,10 @@ func (c *RestClient) ListTables(ctx context.Context, projectID, datasetID string
 func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID string) ([]TableSummary, error) {
 	var all []TableSummary
 	pageToken := ""
+	limit := c.listPageLimit()
+	truncated := false
 
-	for range maxListPages {
+	for pageNum := range limit {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("list tables context: %w", err)
 		}
@@ -350,6 +394,17 @@ func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID st
 		}
 
 		pageToken = page.NextPageToken
+		if pageNum == limit-1 {
+			truncated = true
+		}
+	}
+
+	if truncated {
+		c.log().WarnContext(ctx, "bigquery tables.list truncated at page limit",
+			slog.String("project", projectID),
+			slog.String("dataset", datasetID),
+			slog.Int("max_pages", limit),
+			slog.Int("tables_returned", len(all)))
 	}
 
 	return all, nil
@@ -397,7 +452,7 @@ func (c *RestClient) acquireFlight(
 	}
 	c.flights[key] = fl
 
-	_ = c.sf.DoChan(key, func() (any, error) {
+	go func() {
 		var (
 			val any
 			err error
@@ -408,9 +463,7 @@ func (c *RestClient) acquireFlight(
 		}()
 
 		val, err = fn(flightCtx)
-
-		return val, err
-	})
+	}()
 
 	return fl
 }
@@ -422,7 +475,6 @@ func (c *RestClient) finishFlight(key string, fl *restFlight, val any, err error
 	fl.done = true
 	if c.flights[key] == fl {
 		delete(c.flights, key)
-		c.sf.Forget(key)
 	}
 	fl.cancel()
 	close(fl.doneCh)
@@ -435,7 +487,6 @@ func (c *RestClient) abandonFlight(key string, fl *restFlight) {
 	if fl.waiters <= 0 && !fl.done {
 		if c.flights[key] == fl {
 			delete(c.flights, key)
-			c.sf.Forget(key)
 		}
 		fl.cancel()
 	}
@@ -497,13 +548,31 @@ func (c *RestClient) doGETOnce(ctx context.Context, endpoint string, tokProvider
 	}
 	defer resp.Body.Close()
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, defaultMaxResponseSize))
+	body, readErr := c.readBoundedResponse(resp.Body)
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: read response: %w", ErrAPIError, readErr)
+		return nil, readErr
 	}
 
 	if err := mapHTTPStatus(resp.StatusCode, body); err != nil {
 		return nil, err
+	}
+
+	return body, nil
+}
+
+func (c *RestClient) readBoundedResponse(r io.Reader) ([]byte, error) {
+	limit := c.maxResponseSize
+	if limit <= 0 {
+		limit = defaultMaxResponseSize
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read response: %w", ErrAPIError, err)
+	}
+
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("%w: response body exceeds limit of %d bytes", ErrAPIError, limit)
 	}
 
 	return body, nil

@@ -442,12 +442,7 @@ func (s *Store) commitViewProbePartition(
 }
 
 func (s *Store) recordViewProbeNegativeLocked(key string, now time.Time) {
-	entry := s.viewProbeNeg[key]
-	shift := min(entry.failures, 4)
-	backoff := min(baseNegBackoff<<shift, maxNegBackoff)
-	entry.failures++
-	entry.retryAt = now.Add(backoff)
-	s.viewProbeNeg[key] = entry
+	recordNegBackoff(s.viewProbeNeg, key, now)
 }
 
 func viewProbeCandidateColumns(schema []ColumnMeta) []ColumnMeta {

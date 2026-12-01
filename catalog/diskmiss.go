@@ -13,8 +13,12 @@ const (
 	// maxDiskMisses caps the miss memo. Expired misses leave it oldest first;
 	// while every slot holds a fresh miss, new misses are not remembered.
 	maxDiskMisses = 4096
-	// minDiskMissRing is the miss memo's initial ring size.
+	// minDiskMissRing is the miss memo's initial ring size. Both minDiskMissRing
+	// and maxDiskMisses must remain powers of two so ring wraparound lowers to
+	// a bitmask instead of integer division.
 	minDiskMissRing = 64
+
+	_ = uint(0) - uint((minDiskMissRing&(minDiskMissRing-1))|(maxDiskMisses&(maxDiskMisses-1)))
 )
 
 // diskMissMemo remembers recent disk cache misses for one Store, holding at
@@ -56,7 +60,11 @@ func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool)
 	delete(m.at, key) // Its slot, if any, turns stale.
 	m.evictExpired(now)
 
-	if m.n == maxDiskMisses {
+	if m.n >= maxDiskMisses {
+		m.compact(now)
+	}
+
+	if len(m.at) >= maxDiskMisses {
 		firstRefusal = !m.full
 		m.full = true
 
@@ -68,10 +76,18 @@ func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool)
 	}
 
 	if m.n == len(m.ring) {
-		m.grow()
+		m.compact(now)
+		if m.n == len(m.ring) {
+			m.grow()
+		}
 	}
 
-	m.ring[(m.head+m.n)%len(m.ring)] = diskMissSlot{key: key, at: now}
+	ring := m.ring
+	if len(ring) == 0 {
+		return false, false
+	}
+
+	ring[(m.head+m.n)&(len(ring)-1)] = diskMissSlot{key: key, at: now}
 	m.n++
 	m.at[key] = now
 	m.full = false
@@ -79,11 +95,58 @@ func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool)
 	return true, false
 }
 
+// compact removes stale (forgotten or superseded) and expired slots anywhere
+// in the ring while preserving oldest-first order of live fresh slots.
+func (m *diskMissMemo) compact(now time.Time) {
+	ring := m.ring
+	if m.n == 0 || len(ring) == 0 {
+		return
+	}
+
+	mask := len(ring) - 1
+	write := 0
+	for i := range m.n {
+		slot := ring[(m.head+i)&mask]
+		at, live := m.at[slot.key]
+		if !live || !at.Equal(slot.at) {
+			continue
+		}
+
+		if now.Sub(at) >= diskMissTTL {
+			delete(m.at, slot.key)
+
+			continue
+		}
+
+		if write != i {
+			ring[(m.head+write)&mask] = slot
+		}
+
+		write++
+	}
+
+	for i := write; i < m.n; i++ {
+		ring[(m.head+i)&mask] = diskMissSlot{}
+	}
+
+	m.n = write
+	if m.n == 0 {
+		m.head = 0
+	}
+}
+
 // evictExpired drops stale and expired slots from the oldest end. Misses are
 // recorded in roughly clock order, so it stops at the first fresh one.
 func (m *diskMissMemo) evictExpired(now time.Time) {
+	ring := m.ring
+	if len(ring) == 0 {
+		return
+	}
+
+	mask := len(ring) - 1
 	for m.n > 0 {
-		slot := m.ring[m.head]
+		h := m.head & mask
+		slot := ring[h]
 		at, live := m.at[slot.key]
 		live = live && at.Equal(slot.at)
 
@@ -95,8 +158,8 @@ func (m *diskMissMemo) evictExpired(now time.Time) {
 			delete(m.at, slot.key)
 		}
 
-		m.ring[m.head] = diskMissSlot{}
-		m.head = (m.head + 1) % len(m.ring)
+		ring[h] = diskMissSlot{}
+		m.head = (h + 1) & mask
 		m.n--
 	}
 }
@@ -104,9 +167,14 @@ func (m *diskMissMemo) evictExpired(now time.Time) {
 // grow doubles the ring, up to maxDiskMisses slots, so a Store with few
 // misses does not hold the full ring.
 func (m *diskMissMemo) grow() {
-	ring := make([]diskMissSlot, min(max(2*len(m.ring), minDiskMissRing), maxDiskMisses))
-	for i := range m.n {
-		ring[i] = m.ring[(m.head+i)%len(m.ring)]
+	old := m.ring
+	ring := make([]diskMissSlot, min(max(2*len(old), minDiskMissRing), maxDiskMisses))
+	if len(old) > 0 {
+		mask := len(old) - 1
+		limit := min(m.n, len(ring))
+		for i := range limit {
+			ring[i] = old[(m.head+i)&mask]
+		}
 	}
 
 	m.ring, m.head = ring, 0

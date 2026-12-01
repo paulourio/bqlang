@@ -97,10 +97,17 @@ func IsUntypedLoopVariableError(err error, names []string) bool {
 		return false
 	}
 
-	msg := err.Error()
+	rest, ok := strings.CutPrefix(err.Error(), "Unrecognized name: ")
+	if !ok {
+		return false
+	}
+
 	for _, name := range names {
-		rest, ok := strings.CutPrefix(msg, "Unrecognized name: "+name)
-		if ok && (rest == "" || !isIdentByte(rest[0])) {
+		if name == "" || len(rest) < len(name) {
+			continue
+		}
+
+		if strings.EqualFold(rest[:len(name)], name) && (len(rest) == len(name) || !isIdentByte(rest[len(name)])) {
 			return true
 		}
 	}

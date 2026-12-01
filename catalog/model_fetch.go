@@ -201,13 +201,23 @@ func (s *Store) GetModel(ref TableRef) (*ModelMeta, bool) {
 
 	select {
 	case s.modelCh <- ref:
+		s.modelQueueFullWarned.Store(false)
 	default:
 		s.mu.Lock()
 		delete(s.modelPending, key)
 		s.mu.Unlock()
+		s.warnModelQueueFull(ref)
 	}
 
 	return nil, false
+}
+
+func (s *Store) warnModelQueueFull(ref TableRef) {
+	if s.modelQueueFullWarned.CompareAndSwap(false, true) {
+		s.logger.LogAttrs(context.Background(), slog.LevelWarn,
+			"bigquery model fetch queue is full; the model is fetched on a later lookup",
+			slog.String("model", ref.FullName()), slog.Int("queue_size", modelQueueSize))
+	}
 }
 
 func (s *Store) modelExpiredLocked(e modelCacheEntry, now time.Time) bool {
@@ -242,18 +252,23 @@ func (s *Store) processModelFetch(ref TableRef) {
 	delete(s.modelPending, key)
 
 	stored := false
+	deleted := false
 
 	switch {
 	case err == nil && meta != nil:
 		delete(s.modelNeg, key)
 		stored = s.putModelLocked(key, meta, now)
 	case !errors.Is(err, context.Canceled):
-		s.logger.Warn("bigquery model metadata fetch failed", slog.String("model", ref.FullName()), slog.Any("error", err))
+		if errors.Is(err, ErrTableNotFound) {
+			if _, existed := s.models[key]; existed {
+				delete(s.models, key)
+				s.modelCacheFullWarned = false
+				deleted = true
+			}
+		}
 
-		entry := s.modelNeg[key]
-		entry.retryAt = now.Add(min(baseNegBackoff<<min(entry.failures, 4), maxNegBackoff))
-		entry.failures++
-		s.modelNeg[key] = entry
+		s.logger.Warn("bigquery model metadata fetch failed", slog.String("model", ref.FullName()), slog.Any("error", err))
+		recordNegBackoff(s.modelNeg, key, now)
 	}
 
 	subs := s.snapshotUpdateSubscribersLocked()
@@ -261,9 +276,22 @@ func (s *Store) processModelFetch(ref TableRef) {
 	s.broadcastFetchDoneLocked()
 	s.mu.Unlock()
 
-	if stored && !closed && s.ctx.Err() == nil {
+	if (stored || deleted) && !closed && s.ctx.Err() == nil {
 		notifyUpdateSubscribers(subs, ref)
 	}
+}
+
+// IsModelPending reports whether an asynchronous fetch for model ref is
+// currently queued or in flight.
+func (s *Store) IsModelPending(ref TableRef) bool {
+	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	key := strings.ToLower(ref.FullName())
+
+	s.mu.RLock()
+	_, ok := s.modelPending[key]
+	s.mu.RUnlock()
+
+	return ok
 }
 
 // WaitForModel returns the model's cached metadata at once if the store has
@@ -282,14 +310,17 @@ func (s *Store) WaitForModel(ctx context.Context, ref TableRef, maxWait time.Dur
 	defer timer.Stop()
 
 	for {
+		now := s.now()
+
 		s.mu.RLock()
 		e, cached := s.models[key]
+		fresh := cached && !s.modelExpiredLocked(e, now)
 		_, pending := s.modelPending[key]
 		ch := s.fetchDoneCh
 		closed := s.closed
 		s.mu.RUnlock()
 
-		if cached {
+		if fresh {
 			return e.meta, true
 		}
 

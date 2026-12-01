@@ -196,7 +196,7 @@ func TestViewProbeStage1RequirePartitionFilterAndDiskCacheNoReprobe(t *testing.T
 
 	mu.Lock()
 	require.Len(t, dryRuns, 1)
-	assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v_req`", dryRuns[0]) //nolint:unqueryvet // verifying exact Stage 1 probe SQL
+	assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v_req`", dryRuns[0])
 	mu.Unlock()
 
 	require.NoError(t, store.Close())
@@ -679,9 +679,9 @@ func TestViewProbeStage3AuthorizedViewBinarySearch7TemporalColumns(t *testing.T)
 	// Stage 1 (1) + Stage 3 initial group probe (1) + ceil(log2(7))=3 halving probes = 5 total.
 	mu.Lock()
 	require.Len(t, dryRuns, 5)
-	assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v_authorized`", dryRuns[0]) //nolint:unqueryvet // verifying exact Stage 1 probe SQL
+	assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v_authorized`", dryRuns[0])
 
-	expectedInit := "SELECT * FROM `proj`.`ds`.`v_authorized` WHERE " + //nolint:unqueryvet // verifying exact Stage 3 group probe SQL
+	expectedInit := "SELECT * FROM `proj`.`ds`.`v_authorized` WHERE " +
 		"`c0` = DATE '2028-06-15' AND " +
 		"`c1` = DATETIME '2028-06-15 00:00:00' AND " +
 		"`c2` = TIMESTAMP '2028-06-15 00:00:00 UTC' AND " +
@@ -1243,10 +1243,10 @@ func TestViewProbeColumnCap32StaticIsolationAndDiskLegacyTrigger(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		require.Len(t, dryRuns, 2)
-		assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v\\`weird`", dryRuns[0]) //nolint:unqueryvet // verifying backtick escaping in Stage 1 SQL
+		assert.Equal(t, "SELECT * FROM `proj`.`ds`.`v\\`weird`", dryRuns[0])
 		assert.Equal(
 			t,
-			"SELECT * FROM `proj`.`ds`.`v\\`weird` WHERE `ev\\`dt\\\\1` = DATE '2028-06-15'", //nolint:unqueryvet // verifying backtick escaping in Stage 3 SQL
+			"SELECT * FROM `proj`.`ds`.`v\\`weird` WHERE `ev\\`dt\\\\1` = DATE '2028-06-15'",
 			dryRuns[1],
 		)
 	})

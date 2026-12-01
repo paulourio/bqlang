@@ -32,6 +32,11 @@ const (
 	sqliteDriverName          = "sqlite"
 	diskCacheOpTimeout        = 5 * time.Second
 	maxCachePayloadBytes      = 32 << 20 // 32 MiB safety cap against corrupt gzip payloads.
+	maxDiskCacheTables        = 50_000
+	maxDiskCacheLists         = 10_000
+	maxDiskCacheBytes         = 256 << 20 // 256 MiB SQLite used-pages cap.
+	diskCacheEvictLowWaterPct = 80
+	diskCacheEvictBatchSize   = 64
 	defaultDisabledPruneFloor = 24 * time.Hour
 	pruneTimeInterval         = 15 * time.Minute
 	pruneWriteInterval        = 64
@@ -164,6 +169,11 @@ type diskCache struct {
 	policy cacheTTLPolicy
 	logger *slog.Logger
 
+	maxTables          int
+	maxLists           int
+	maxBytes           int64
+	pruneWriteInterval uint64
+
 	mu                sync.RWMutex
 	db                *sql.DB
 	closed            bool
@@ -185,10 +195,14 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 	}
 
 	return &diskCache{
-		dir:    filepath.Clean(dir),
-		policy: policy,
-		logger: logger,
-		now:    now,
+		dir:                filepath.Clean(dir),
+		policy:             policy,
+		logger:             logger,
+		maxTables:          maxDiskCacheTables,
+		maxLists:           maxDiskCacheLists,
+		maxBytes:           maxDiskCacheBytes,
+		pruneWriteInterval: pruneWriteInterval,
+		now:                now,
 	}
 }
 
@@ -804,8 +818,14 @@ func decodeCachedDatasets(payload []byte) ([]string, bool) {
 }
 
 func (c *diskCache) putDatasetList(project string, datasets []string, now time.Time) {
+	if project == "" || c.policy.ttlForProject(project) <= 0 {
+		return
+	}
+
 	clean := filterPersistentDatasets(datasets)
-	if project == "" || len(clean) == 0 || c.policy.ttlForProject(project) <= 0 {
+	if len(clean) == 0 {
+		c.deleteDatasetList(project)
+
 		return
 	}
 
@@ -987,6 +1007,45 @@ func (c *diskCache) deleteTable(ref TableRef) {
 	c.deleteTableRow(ctx, db, ref)
 }
 
+func (c *diskCache) deleteDatasetList(project string) {
+	if project == "" {
+		return
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer cancel()
+
+	_, _ = db.ExecContext(ctx, `DELETE FROM dataset_list_cache WHERE project_lower = ?`, strings.ToLower(project))
+}
+
+func (c *diskCache) deleteTableList(project, dataset string) {
+	if project == "" || dataset == "" {
+		return
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer cancel()
+
+	_, _ = db.ExecContext(
+		ctx,
+		`DELETE FROM table_list_cache WHERE project_lower = ? AND dataset_lower = ?`,
+		strings.ToLower(project),
+		strings.ToLower(dataset),
+	)
+}
+
 func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef) {
 	_, _ = db.ExecContext(
 		ctx,
@@ -1008,7 +1067,12 @@ func (c *diskCache) shouldPruneByTime(now time.Time) bool {
 }
 
 func (c *diskCache) maybePruneOnWrite(ctx context.Context, db *sql.DB, now time.Time) {
-	byWrites := c.writes.Add(1)%pruneWriteInterval == 0
+	interval := c.pruneWriteInterval
+	if interval == 0 {
+		interval = pruneWriteInterval
+	}
+
+	byWrites := c.writes.Add(1)%interval == 0
 	byTime := c.shouldPruneByTime(now)
 	if !byWrites && !byTime {
 		return
@@ -1054,6 +1118,8 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 			`DELETE FROM table_list_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
 			baseCutoff,
 		)
+
+		c.enforceCaps(ctx, db)
 
 		return
 	}
@@ -1113,6 +1179,187 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		        )`,
 		baseCutoff,
 	)
+
+	c.enforceCaps(ctx, db)
+}
+
+// enforceCaps bounds row counts and used SQLite bytes by evicting the oldest
+// rows first and returning freed pages via incremental_vacuum.
+func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
+	evicted := c.enforceRowCap(ctx, db, "table_cache", c.maxTables)
+	if c.enforceRowCap(ctx, db, "table_list_cache", c.maxLists) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "dataset_list_cache", c.maxLists) {
+		evicted = true
+	}
+
+	if c.enforceByteCap(ctx, db) {
+		evicted = true
+	}
+
+	if evicted {
+		_, _ = db.ExecContext(ctx, "PRAGMA incremental_vacuum")
+	}
+}
+
+func (c *diskCache) enforceRowCap(ctx context.Context, db *sql.DB, table string, limit int) bool {
+	if limit <= 0 {
+		return false
+	}
+
+	var countQuery, deleteQuery string
+	switch table {
+	case "table_cache":
+		countQuery = `SELECT COUNT(*) FROM table_cache`
+		deleteQuery = `DELETE FROM table_cache WHERE rowid IN (SELECT rowid FROM table_cache ORDER BY fetched_at ASC LIMIT ?)`
+	case "table_list_cache":
+		countQuery = `SELECT COUNT(*) FROM table_list_cache`
+		deleteQuery = `DELETE FROM table_list_cache WHERE rowid IN (SELECT rowid FROM table_list_cache ORDER BY fetched_at ASC LIMIT ?)`
+	case "dataset_list_cache":
+		countQuery = `SELECT COUNT(*) FROM dataset_list_cache`
+		deleteQuery = `DELETE FROM dataset_list_cache WHERE rowid IN (SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?)`
+	default:
+		return false
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, countQuery).Scan(&count); err != nil || count <= limit {
+		return false
+	}
+
+	res, err := db.ExecContext(ctx, deleteQuery, count-limit)
+	if err != nil {
+		return false
+	}
+
+	affected, _ := res.RowsAffected()
+
+	return affected > 0
+}
+
+func (c *diskCache) enforceByteCap(ctx context.Context, db *sql.DB) bool {
+	if c.maxBytes <= 0 {
+		return false
+	}
+
+	used, err := queryDiskCacheUsedBytes(ctx, db)
+	if err != nil || used <= c.maxBytes {
+		return false
+	}
+
+	lowWater := c.maxBytes * diskCacheEvictLowWaterPct / 100
+	evicted := false
+
+	for used > lowWater {
+		table, rowIDs := selectOldestDiskRowIDs(ctx, db, diskCacheEvictBatchSize)
+		if len(rowIDs) == 0 {
+			break
+		}
+
+		deletedAny := false
+		for _, id := range rowIDs {
+			if !deleteDiskRowByID(ctx, db, table, id) {
+				continue
+			}
+
+			deletedAny = true
+			evicted = true
+
+			used, err = queryDiskCacheUsedBytes(ctx, db)
+			if err != nil || used <= lowWater {
+				return evicted
+			}
+		}
+
+		if !deletedAny {
+			break
+		}
+	}
+
+	return evicted
+}
+
+func selectOldestDiskRowIDs(ctx context.Context, db *sql.DB, limit int) (string, []int64) {
+	queries := []struct {
+		table string
+		query string
+	}{
+		{"table_cache", `SELECT rowid FROM table_cache ORDER BY fetched_at ASC LIMIT ?`},
+		{"table_list_cache", `SELECT rowid FROM table_list_cache ORDER BY fetched_at ASC LIMIT ?`},
+		{"dataset_list_cache", `SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?`},
+	}
+
+	for _, item := range queries {
+		if ids := queryOldestDiskRowIDs(ctx, db, item.query, limit); len(ids) > 0 {
+			return item.table, ids
+		}
+	}
+
+	return "", nil
+}
+
+func queryOldestDiskRowIDs(ctx context.Context, db *sql.DB, query string, limit int) []int64 {
+	rows, err := db.QueryContext(ctx, query, limit)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr == nil {
+			ids = append(ids, id)
+		}
+	}
+
+	if rows.Err() != nil {
+		return nil
+	}
+
+	return ids
+}
+
+func deleteDiskRowByID(ctx context.Context, db *sql.DB, table string, rowID int64) bool {
+	var q string
+	switch table {
+	case "table_cache":
+		q = `DELETE FROM table_cache WHERE rowid = ?`
+	case "table_list_cache":
+		q = `DELETE FROM table_list_cache WHERE rowid = ?`
+	case "dataset_list_cache":
+		q = `DELETE FROM dataset_list_cache WHERE rowid = ?`
+	default:
+		return false
+	}
+
+	res, err := db.ExecContext(ctx, q, rowID)
+	if err != nil {
+		return false
+	}
+
+	n, _ := res.RowsAffected()
+
+	return n > 0
+}
+
+func queryDiskCacheUsedBytes(ctx context.Context, db *sql.DB) (int64, error) {
+	var pageCount, freePages, pageSize int64
+	if err := db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
+		return 0, fmt.Errorf("query page_count: %w", err)
+	}
+
+	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&freePages); err != nil {
+		return 0, fmt.Errorf("query freelist_count: %w", err)
+	}
+
+	if err := db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return 0, fmt.Errorf("query page_size: %w", err)
+	}
+
+	return (pageCount - freePages) * pageSize, nil
 }
 
 func sqliteCacheDSN(dbPath string) string {
@@ -1134,6 +1381,7 @@ func sqliteCacheDSN(dbPath string) string {
 		"&_synchronous=NORMAL" +
 		"&_foreign_keys=OFF" +
 		"&_defensive=1" +
+		"&_pragma=auto_vacuum(INCREMENTAL)" +
 		"&_pragma=temp_store(MEMORY)"
 }
 

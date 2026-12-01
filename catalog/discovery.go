@@ -204,9 +204,120 @@ func (s *Store) allowLiveListRecheck(key string) bool {
 		return false
 	}
 
+	if _, exists := s.liveRecheckAt[key]; !exists && len(s.liveRecheckAt) >= maxNegCacheEntries {
+		for k, checkedAt := range s.liveRecheckAt {
+			if now.Sub(checkedAt) >= liveListRecheckCooldown {
+				delete(s.liveRecheckAt, k)
+			}
+		}
+
+		if len(s.liveRecheckAt) >= maxNegCacheEntries {
+			evictOldestTimestamp(s.liveRecheckAt)
+		}
+	}
+
 	s.liveRecheckAt[key] = now
 
 	return true
+}
+
+func evictOldestTimestamp(m map[string]time.Time) {
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for k, at := range m {
+		if !hasVictim || at.Before(victimAt) || (at.Equal(victimAt) && k < victimKey) {
+			victimKey = k
+			victimAt = at
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		delete(m, victimKey)
+	}
+}
+
+func (s *Store) putDatasetListLocked(key string, datasets []string, loadedAt time.Time) {
+	if _, exists := s.datasetLists[key]; !exists && len(s.datasetLists) >= maxListCacheEntries {
+		s.evictDatasetListLocked(s.now())
+	}
+
+	s.datasetLists[key] = datasetListCacheEntry{datasets: datasets, loadedAt: loadedAt}
+}
+
+func (s *Store) evictDatasetListLocked(now time.Time) {
+	for projLower, entry := range s.datasetLists {
+		ttl := s.policy.ttlForProject(projLower)
+		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
+			delete(s.datasetLists, projLower)
+		}
+	}
+
+	if len(s.datasetLists) < maxListCacheEntries {
+		return
+	}
+
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for k, e := range s.datasetLists {
+		if !hasVictim || e.loadedAt.Before(victimAt) || (e.loadedAt.Equal(victimAt) && k < victimKey) {
+			victimKey = k
+			victimAt = e.loadedAt
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		delete(s.datasetLists, victimKey)
+	}
+}
+
+func (s *Store) putTableListLocked(key string, tables []TableSummary, loadedAt time.Time) {
+	if _, exists := s.tableLists[key]; !exists && len(s.tableLists) >= maxListCacheEntries {
+		s.evictTableListLocked(s.now())
+	}
+
+	s.tableLists[key] = tableListCacheEntry{tables: tables, loadedAt: loadedAt}
+}
+
+func (s *Store) evictTableListLocked(now time.Time) {
+	for k, entry := range s.tableLists {
+		projLower, _, _ := strings.Cut(k, ".")
+		ttl := s.policy.ttlForProject(projLower)
+		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
+			delete(s.tableLists, k)
+		}
+	}
+
+	if len(s.tableLists) < maxListCacheEntries {
+		return
+	}
+
+	var (
+		victimKey string
+		victimAt  time.Time
+		hasVictim bool
+	)
+
+	for k, e := range s.tableLists {
+		if !hasVictim || e.loadedAt.Before(victimAt) || (e.loadedAt.Equal(victimAt) && k < victimKey) {
+			victimKey = k
+			victimAt = e.loadedAt
+			hasVictim = true
+		}
+	}
+
+	if hasVictim {
+		delete(s.tableLists, victimKey)
+	}
 }
 
 func (s *Store) diskCachedDatasets(project string) []string {
@@ -249,7 +360,7 @@ func (s *Store) getCachedDatasetList(project string) ([]string, bool) {
 	if s.disk != nil {
 		if datasets, fetchedAt, loaded := s.disk.getDatasetList(project, now); loaded && len(datasets) > 0 && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
-			s.datasetLists[key] = datasetListCacheEntry{datasets: datasets, loadedAt: fetchedAt}
+			s.putDatasetListLocked(key, datasets, fetchedAt)
 			s.mu.Unlock()
 
 			return slices.Clone(datasets), true
@@ -275,7 +386,7 @@ func (s *Store) getCachedTableList(project, dataset string) ([]TableSummary, boo
 	if s.disk != nil {
 		if tables, fetchedAt, loaded := s.disk.getTableList(project, dataset, now); loaded && len(tables) > 0 && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
-			s.tableLists[key] = tableListCacheEntry{tables: tables, loadedAt: fetchedAt}
+			s.putTableListLocked(key, tables, fetchedAt)
 			s.mu.Unlock()
 
 			return slices.Clone(tables), true
@@ -324,14 +435,18 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 	s.mu.Lock()
 	delete(s.negCache, negKey)
 	if len(out) > 0 {
-		s.datasetLists[key] = datasetListCacheEntry{datasets: out, loadedAt: now}
+		s.putDatasetListLocked(key, out, now)
 	} else {
 		delete(s.datasetLists, key)
 	}
 	s.mu.Unlock()
 
-	if s.disk != nil && len(out) > 0 {
-		s.disk.putDatasetList(project, out, now)
+	if s.disk != nil {
+		if len(out) > 0 {
+			s.disk.putDatasetList(project, out, now)
+		} else {
+			s.disk.deleteDatasetList(project)
+		}
 	}
 
 	return slices.Clone(out), false
@@ -368,14 +483,18 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 	s.mu.Lock()
 	delete(s.negCache, negKey)
 	if len(fetched) > 0 {
-		s.tableLists[key] = tableListCacheEntry{tables: fetched, loadedAt: now}
+		s.putTableListLocked(key, fetched, now)
 	} else {
 		delete(s.tableLists, key)
 	}
 	s.mu.Unlock()
 
-	if s.disk != nil && len(fetched) > 0 {
-		s.disk.putTableList(project, dataset, fetched, now)
+	if s.disk != nil {
+		if len(fetched) > 0 {
+			s.disk.putTableList(project, dataset, fetched, now)
+		} else {
+			s.disk.deleteTableList(project, dataset)
+		}
 	}
 
 	return slices.Clone(fetched), false
