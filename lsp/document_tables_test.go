@@ -384,3 +384,33 @@ func TestDocumentTablesReplyTextBudget(t *testing.T) {
 		assert.True(t, res.Tables[9].Meta.ColumnsTruncated)
 	})
 }
+
+func TestDocumentTablesUnparsedStatementFallback(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	schemaDir := filepath.Join(wsDir, "schemas")
+	require.NoError(t, os.MkdirAll(schemaDir, 0o750))
+	writeTableSchema(t, schemaDir, "orders", "", []string{`{"name": "order_id", "type": "INT64"}`})
+	writeTableSchema(t, schemaDir, "customers", "", []string{`{"name": "customer_id", "type": "STRING"}`})
+
+	doc := strings.Join([]string{
+		"SELECT 1;",
+		"WITH cte AS (SELECT order_id FROM orders)",
+		"SELECT CASE WHEN order_id > 0 FROM cte JOIN customers",
+	}, "\n") + "\n"
+
+	c, uri := startDocumentTablesServer(t, schemaDir, wsDir, doc)
+	res, rpcErr := documentTables(t, c, uri, nil)
+	require.Nil(t, rpcErr)
+
+	var got []string
+	for _, e := range res.Tables {
+		got = append(got, fmt.Sprintf("%d %s %s meta=%t", e.Statement, e.Role, e.Ref, e.Meta != nil))
+	}
+
+	assert.ElementsMatch(t, []string{
+		"1 read my-proj.analytics.orders meta=true",
+		"1 read my-proj.analytics.customers meta=true",
+	}, got)
+}
