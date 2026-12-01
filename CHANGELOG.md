@@ -4,6 +4,14 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-01
+
+### Added
+
+- Table-path completion after `FROM`, `JOIN`, `INTO`, `UPDATE`, and `TABLE` now suggests fully-qualified `project.dataset.table` matches across all cached projects and datasets when a bare table name prefix is typed, with `FilterText` prioritized for table-name matching and automatic backtick quoting when required.
+- `catalog.Store.SearchCachedTables` searches non-expired in-memory schemas, cached dataset table listings, and SQLite disk cache entries (backed by an indexed `table_list_entry_cache` table with automatic one-time backfill from existing `table_list_cache` rows and explicit resource bounds).
+- `catalog.Store.PutTableList` allows embedders to seed cached dataset table listings directly into the store and its disk cache.
+
 ## [1.11.0] - 2026-12-01
 
 ### Removed
