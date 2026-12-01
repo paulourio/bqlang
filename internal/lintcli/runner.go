@@ -1126,18 +1126,21 @@ func anyFindingFails(findings []Finding, failOn bqconfig.Severity) bool {
 }
 
 type chunkWorkItem struct {
-	idx         int
-	entry       WalkEntry
-	loaded      *bqconfig.LoadedConfig
-	resolveMode bqconfig.ResolveMode
-	lspOpts     *bqconfig.LSPOptions
-	store       *catalog.Store
-	lintCache   *linter.LintCache
-	cfgDigest   [32]byte
-	stat        linter.FileStat
-	perm        os.FileMode
-	rawBytes    []byte
-	parsed      *linter.ParsedInput
+	idx             int
+	entry           WalkEntry
+	loaded          *bqconfig.LoadedConfig
+	resolveMode     bqconfig.ResolveMode
+	lspOpts         *bqconfig.LSPOptions
+	store           *catalog.Store
+	lintCache       *linter.LintCache
+	cfgDigest       [32]byte
+	stat            linter.FileStat
+	perm            os.FileMode
+	rawBytes        []byte
+	parsed          *linter.ParsedInput
+	tableRefs       []catalog.TableRef
+	modelRefs       []catalog.TableRef
+	usePrefetchPool bool
 }
 
 func (s *session) processFilesChunked(ctx context.Context, files []WalkEntry) []fileOutcome {
@@ -1215,12 +1218,18 @@ func collectChunkPrewarmTargets(items []*chunkWorkItem) ([]int, []*prewarmTarget
 	var resolveIndices []int
 
 	for idx, item := range items {
-		if item == nil || item.parsed == nil || item.store == nil {
+		if item == nil || item.store == nil {
 			continue
 		}
 
-		resolveIndices = append(resolveIndices, idx)
-		resolveTargets = append(resolveTargets, newPrewarmTarget(item.parsed, item.store, item.lspOpts))
+		switch {
+		case item.parsed != nil:
+			resolveIndices = append(resolveIndices, idx)
+			resolveTargets = append(resolveTargets, newPrewarmTarget(item.parsed, item.store, item.lspOpts))
+		case item.usePrefetchPool:
+			resolveIndices = append(resolveIndices, idx)
+			resolveTargets = append(resolveTargets, newPrewarmTargetFromRefs(item.tableRefs, item.modelRefs, item.store, item.lspOpts))
+		}
 	}
 
 	return resolveIndices, resolveTargets
@@ -1383,6 +1392,31 @@ func (s *session) dispatchChunkMiss(
 		return nil, s.buildCheckOutcome(entry.Path, src, loaded, resp.Diagnostics), true
 	}
 
+	if store != nil && s.poolPrefetchResolves(lspOpts) {
+		if resp, ok := s.extractRefsFile(ctx, entry.Path, src); ok {
+			if resp.Err != "" {
+				return nil, fileOutcome{err: errors.New(resp.Err)}, true
+			}
+
+			return &chunkWorkItem{
+				idx:             idx,
+				entry:           entry,
+				loaded:          loaded,
+				resolveMode:     resolveMode,
+				lspOpts:         lspOpts,
+				store:           store,
+				lintCache:       lintCache,
+				cfgDigest:       cfgDigest,
+				stat:            stat,
+				perm:            perm,
+				rawBytes:        rawBytes,
+				tableRefs:       resp.TableRefs,
+				modelRefs:       resp.ModelRefs,
+				usePrefetchPool: true,
+			}, fileOutcome{}, false
+		}
+	}
+
 	if store != nil {
 		parsed, parseErr := s.linter.ParseInput(ctx, src, checkOpts)
 		if parseErr != nil {
@@ -1432,12 +1466,27 @@ func (s *session) dispatchChunkMiss(
 }
 
 func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkItem) fileOutcome {
-	prepared, err := s.linter.AnalyzeParsed(ctx, item.parsed, item.store)
+	src := string(item.rawBytes)
+	if item.usePrefetchPool {
+		if out, handled := s.finishPrefetchedChunkFile(ctx, item, src); handled {
+			return out
+		}
+	}
+
+	parsed := item.parsed
+	if parsed == nil {
+		var parseErr error
+		parsed, parseErr = s.linter.ParseInput(ctx, src, s.buildCheckOptions(item.entry.Path, item.loaded, item.resolveMode, item.store))
+		if parseErr != nil {
+			return fileOutcome{err: parseErr}
+		}
+	}
+
+	prepared, err := s.linter.AnalyzeParsed(ctx, parsed, item.store)
 	if err != nil {
 		return fileOutcome{err: err}
 	}
 
-	src := string(item.rawBytes)
 	if s.isFixMode() {
 		return s.runFixOnContent(
 			ctx,
@@ -1464,12 +1513,52 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 	if item.lintCache != nil && !preparedHasPendingRefs(prepared) {
 		defProj := item.store.DefaultProject()
 		defDS := item.store.DefaultDataset()
-		refs := item.parsed.TableRefs(defProj, defDS)
-		modelRefs := item.parsed.ModelRefs(defProj, defDS)
+		refs := parsed.TableRefs(defProj, defDS)
+		modelRefs := parsed.ModelRefs(defProj, defDS)
 		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, modelRefs, diags)
 	}
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
+}
+
+func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWorkItem, src string) (fileOutcome, bool) {
+	tables, models := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs)
+	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, s.isFixMode(), tables, models)
+	if !ok {
+		return fileOutcome{}, false
+	}
+
+	if resp.Err != "" {
+		return fileOutcome{err: errors.New(resp.Err)}, true
+	}
+
+	if s.isFixMode() {
+		if resp.Fix == nil {
+			return fileOutcome{err: errors.New("worker returned no fix result")}, true
+		}
+
+		resp.Fix.TableRefs = resp.TableRefs
+		resp.Fix.ModelRefs = resp.ModelRefs
+
+		return s.finishFixResult(
+			ctx,
+			item.entry.Path,
+			item.entry.AbsPath,
+			item.perm,
+			src,
+			item.loaded,
+			item.store,
+			item.lintCache,
+			item.cfgDigest,
+			item.stat,
+			item.rawBytes,
+			resp.Fix,
+		), true
+	}
+
+	s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, resp.TableRefs, resp.ModelRefs, resp.Diagnostics)
+
+	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, resp.Diagnostics), true
 }
 
 // putResolvedCheck records the diagnostics of a file checked against store
@@ -1639,6 +1728,22 @@ func (s *session) runFixOnContent(
 		return fileOutcome{err: err}
 	}
 
+	return s.finishFixResult(ctx, displayPath, absPath, perm, origSrc, loaded, store, lintCache, cfgDigest, stat, rawBytes, res)
+}
+
+func (s *session) finishFixResult(
+	ctx context.Context,
+	displayPath, absPath string,
+	perm os.FileMode,
+	origSrc string,
+	loaded *bqconfig.LoadedConfig,
+	store *catalog.Store,
+	lintCache *linter.LintCache,
+	cfgDigest [32]byte,
+	stat linter.FileStat,
+	rawBytes []byte,
+	res *linter.FixResult,
+) fileOutcome {
 	var diffText string
 	if s.opts.Diff && res.Changed {
 		diffText = UnifiedDiff(displayPath, origSrc, res.Source)

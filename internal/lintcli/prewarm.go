@@ -20,6 +20,8 @@ const (
 
 type prewarmTarget struct {
 	parsed      *linter.ParsedInput
+	tableRefs   []catalog.TableRef
+	modelRefs   []catalog.TableRef
 	store       *catalog.Store
 	bigQueryAPI bool
 	defProject  string
@@ -31,6 +33,19 @@ type prewarmTarget struct {
 func newPrewarmTarget(parsed *linter.ParsedInput, store *catalog.Store, lspOpts *bqconfig.LSPOptions) *prewarmTarget {
 	return &prewarmTarget{
 		parsed:      parsed,
+		store:       store,
+		bigQueryAPI: lspOpts != nil && lspOpts.BigQueryAPIEnabled,
+		defProject:  store.DefaultProject(),
+		defDataset:  store.DefaultDataset(),
+	}
+}
+
+// newPrewarmTargetFromRefs returns a prewarm target from table and model refs
+// already extracted on a worker parser.
+func newPrewarmTargetFromRefs(tableRefs, modelRefs []catalog.TableRef, store *catalog.Store, lspOpts *bqconfig.LSPOptions) *prewarmTarget {
+	return &prewarmTarget{
+		tableRefs:   tableRefs,
+		modelRefs:   modelRefs,
 		store:       store,
 		bigQueryAPI: lspOpts != nil && lspOpts.BigQueryAPIEnabled,
 		defProject:  store.DefaultProject(),
@@ -105,7 +120,7 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 	var items []prewarmItem
 
 	for _, t := range targets {
-		if t == nil || t.parsed == nil || t.store == nil {
+		if t == nil || t.store == nil || (t.parsed == nil && len(t.tableRefs) == 0 && len(t.modelRefs) == 0) {
 			continue
 		}
 
@@ -128,11 +143,18 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 			})
 		}
 
-		for _, ref := range t.parsed.TableRefs(t.defProject, t.defDataset) {
+		tableRefs := t.tableRefs
+		modelRefs := t.modelRefs
+		if t.parsed != nil {
+			tableRefs = t.parsed.TableRefs(t.defProject, t.defDataset)
+			modelRefs = t.parsed.ModelRefs(t.defProject, t.defDataset)
+		}
+
+		for _, ref := range tableRefs {
 			add(ref, false)
 		}
 
-		for _, ref := range t.parsed.ModelRefs(t.defProject, t.defDataset) {
+		for _, ref := range modelRefs {
 			add(ref, true)
 		}
 	}

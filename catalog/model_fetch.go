@@ -24,18 +24,18 @@ const (
 // ModelMeta is what models.get tells about a BigQuery ML model, as much as
 // ML.PREDICT's output needs.
 type ModelMeta struct {
-	Ref TableRef
+	Ref TableRef `json:"ref"`
 	// ModelType is the API's model type, such as LINEAR_REGRESSION; it
 	// differs from CREATE MODEL's model_type, such as LINEAR_REG.
-	ModelType string
+	ModelType string `json:"modelType,omitempty"`
 	// LabelColumns are the columns ML.PREDICT adds, named as it names them
 	// (predicted_<label>) with their output types.
-	LabelColumns []ColumnMeta
+	LabelColumns []ColumnMeta `json:"labelColumns,omitempty"`
 	// FeatureColumns are the input columns the model reads.
-	FeatureColumns []ColumnMeta
+	FeatureColumns []ColumnMeta `json:"featureColumns,omitempty"`
 	// Components is the number of principal components a PCA model kept,
 	// from its last training run; 0 for other models.
-	Components int
+	Components int `json:"components,omitempty"`
 }
 
 type modelCacheEntry struct {
@@ -279,6 +279,31 @@ func (s *Store) processModelFetch(ref TableRef) {
 	if (stored || deleted) && !closed && s.ctx.Err() == nil {
 		notifyUpdateSubscribers(subs, ref)
 	}
+}
+
+// PutModel inserts or updates meta in the store's in-memory model cache.
+func (s *Store) PutModel(meta *ModelMeta) {
+	if meta == nil {
+		return
+	}
+
+	ref := meta.Ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if !ref.IsComplete() {
+		return
+	}
+
+	cp := *meta
+	cp.Ref = ref
+	cp.LabelColumns = append([]ColumnMeta(nil), meta.LabelColumns...)
+	cp.FeatureColumns = append([]ColumnMeta(nil), meta.FeatureColumns...)
+
+	key := strings.ToLower(ref.FullName())
+	now := s.now()
+
+	s.mu.Lock()
+	delete(s.modelNeg, key)
+	s.putModelLocked(key, &cp, now)
+	s.mu.Unlock()
 }
 
 // IsModelPending reports whether an asynchronous fetch for model ref is

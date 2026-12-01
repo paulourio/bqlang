@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/paulourio/bqlang/bqconfig"
@@ -27,6 +28,10 @@ const envWorkerArgs = "BQLANG_LINT_WORKER_ARGS"
 // maxAutoParsers caps the number of parsers --workers 0 picks.
 const maxAutoParsers = 8
 
+// maxPrefetchPayloadBytes bounds the JSON request sent to a worker with
+// parent-prefetched catalog metadata; larger files fall back to the parent.
+const maxPrefetchPayloadBytes = 8 << 20
+
 type checkRequest struct {
 	Path   string `json:"path"`
 	Source string `json:"source"`
@@ -39,6 +44,17 @@ type checkRequest struct {
 	// instance that parsed each statement and sees the script's temp
 	// tables and variables.
 	Resolve bool `json:"resolve,omitempty"`
+	// ExtractRefs parses the file on a worker parser and returns only its
+	// external TableRefs and ModelRefs so the parent can prefetch them once
+	// across the whole chunk via BigQuery API.
+	ExtractRefs bool `json:"extractRefs,omitempty"`
+	// Prefetched marks a resolved request whose BigQuery API metadata has
+	// already been fetched by the parent and attached below. Workers open an
+	// offline store and seed it with PrefetchedTables and PrefetchedModels so
+	// they answer lookups identically without dialing BigQuery.
+	Prefetched       bool                 `json:"prefetched,omitempty"`
+	PrefetchedTables []*catalog.TableMeta `json:"prefetchedTables,omitempty"`
+	PrefetchedModels []*catalog.ModelMeta `json:"prefetchedModels,omitempty"`
 }
 
 type checkResponse struct {
@@ -123,6 +139,13 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 	// Making the same store decision here keeps both sides' check options
 	// identical.
 	resolveMode := s.effectiveResolveMode(loaded)
+	if r.ExtractRefs {
+		return s.extractRefsLocally(ctx, r, loaded, resolveMode)
+	}
+
+	if r.Prefetched {
+		return s.resolvePrefetchedLocally(ctx, r, loaded, resolveMode)
+	}
 
 	store, lspOpts, err := s.resolveStoreForConfig(loaded, resolveMode)
 	if err != nil {
@@ -198,6 +221,55 @@ func (s *session) resolveLocally(
 	return checkResponse{Diagnostics: diags, TableRefs: refs, ModelRefs: modelRefs}
 }
 
+func (s *session) extractRefsLocally(
+	ctx context.Context,
+	r checkRequest,
+	loaded *bqconfig.LoadedConfig,
+	resolveMode bqconfig.ResolveMode,
+) checkResponse {
+	lspOpts := cloneLSPOptions(loaded)
+	applyCLILSPOverrides(lspOpts, s.opts)
+
+	parsed, err := s.linter.ParseInput(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
+	if err != nil {
+		return checkResponse{Err: err.Error()}
+	}
+
+	return checkResponse{
+		TableRefs: parsed.TableRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		ModelRefs: parsed.ModelRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+	}
+}
+
+func (s *session) resolvePrefetchedLocally(
+	ctx context.Context,
+	r checkRequest,
+	loaded *bqconfig.LoadedConfig,
+	resolveMode bqconfig.ResolveMode,
+) checkResponse {
+	lspOpts := cloneLSPOptions(loaded)
+	applyCLILSPOverrides(lspOpts, s.opts)
+
+	offlineOpts := lspOpts.Clone()
+	offlineOpts.BigQueryAPIEnabled = false
+	offlineOpts.CacheDir = ""
+
+	store, err := s.getOrCreateStore(offlineOpts)
+	if err != nil {
+		return checkResponse{Err: err.Error()}
+	}
+
+	for _, tm := range r.PrefetchedTables {
+		store.PutTable(tm)
+	}
+
+	for _, mm := range r.PrefetchedModels {
+		store.PutModel(mm)
+	}
+
+	return s.resolveLocally(ctx, r, loaded, resolveMode, store, offlineOpts)
+}
+
 // callPool runs r on whichever parser frees first, this process's or a
 // worker's. It reports false when there is no pool or the pool could not
 // run the request; the caller then does the work here.
@@ -208,6 +280,10 @@ func (s *session) callPool(ctx context.Context, r checkRequest) (checkResponse, 
 
 	req, err := json.Marshal(r)
 	if err != nil {
+		return checkResponse{}, false
+	}
+
+	if r.Prefetched && len(req) > maxPrefetchPayloadBytes {
 		return checkResponse{}, false
 	}
 
@@ -303,6 +379,101 @@ func (s *session) resolveFixFile(ctx context.Context, path, src string) (*linter
 // which workers cannot rebuild.
 func (s *session) poolResolves(lspOpts *bqconfig.LSPOptions) bool {
 	return s.pool != nil && lspOpts != nil && !lspOpts.BigQueryAPIEnabled && len(s.opts.StoreOptions) == 0
+}
+
+// poolPrefetchResolves reports whether API-enabled --resolve files use the
+// worker pool via two-phase parent prefetching: workers extract refs in
+// parallel, the parent fetches and deduplicates tables/models once via its
+// shared BigQuery store, and workers analyze/check/fix with the prefetched
+// metadata seeded into an offline store.
+func (s *session) poolPrefetchResolves(lspOpts *bqconfig.LSPOptions) bool {
+	return s.pool != nil && lspOpts != nil && lspOpts.BigQueryAPIEnabled
+}
+
+func (s *session) extractRefsFile(ctx context.Context, path, src string) (checkResponse, bool) {
+	return s.callPool(ctx, checkRequest{
+		Path:        path,
+		Source:      src,
+		Resolve:     true,
+		ExtractRefs: true,
+	})
+}
+
+func (s *session) resolvePrefetchedFile(
+	ctx context.Context,
+	path, src string,
+	fix bool,
+	tables []*catalog.TableMeta,
+	models []*catalog.ModelMeta,
+) (checkResponse, bool) {
+	return s.callPool(ctx, checkRequest{
+		Path:             path,
+		Source:           src,
+		Fix:              fix,
+		Resolve:          true,
+		Prefetched:       true,
+		PrefetchedTables: tables,
+		PrefetchedModels: models,
+	})
+}
+
+func collectPrefetchedMeta(
+	store *catalog.Store,
+	tableRefs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
+) ([]*catalog.TableMeta, []*catalog.ModelMeta) {
+	if store == nil {
+		return nil, nil
+	}
+
+	var (
+		tables []*catalog.TableMeta
+		models []*catalog.ModelMeta
+	)
+
+	seenTables := make(map[string]struct{}, len(tableRefs))
+	for _, ref := range tableRefs {
+		var (
+			meta *catalog.TableMeta
+			ok   bool
+		)
+
+		if prefix, isWild := strings.CutSuffix(ref.Table, "*"); isWild {
+			meta, ok = store.MatchWildcardTable(ref.Project, ref.Dataset, prefix)
+		} else {
+			meta, ok = store.GetTable(ref)
+		}
+
+		if !ok || meta == nil {
+			continue
+		}
+
+		key := meta.Ref.NormalizedKey()
+		if _, dup := seenTables[key]; dup {
+			continue
+		}
+
+		seenTables[key] = struct{}{}
+		tables = append(tables, meta)
+	}
+
+	seenModels := make(map[string]struct{}, len(modelRefs))
+	for _, ref := range modelRefs {
+		meta, ok := store.GetModel(ref)
+		if !ok || meta == nil {
+			continue
+		}
+
+		key := meta.Ref.NormalizedKey()
+		if _, dup := seenModels[key]; dup {
+			continue
+		}
+
+		seenModels[key] = struct{}{}
+		models = append(models, meta)
+	}
+
+	return tables, models
 }
 
 // startPool creates the pool for a run over paths, when Run supplied the
