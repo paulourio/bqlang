@@ -6,16 +6,13 @@ Items are grouped by area and ordered within each group, most urgent first. Each
 
 ## Performance
 
-- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` taking 17.8% less time on a pinned idle P-core. The benchmark `BenchmarkEditorCorpusDocument` types into the bqlint corpus repeated to 3,042 statements (1.8 MB) whose tables have sizes, so 2,028 statements are priced; there a keystroke took 625 ms until the cost summary stopped walking the token list once per statement (`003d0ad`), and took 117 to 127 ms before v1.11.0. In v1.11.0, `updateOverlayDigest` updates incrementally (−17.5% on `BenchmarkEditorCorpusDocument`) and `BQG004` reuses prepared tokens instead of rescanning the full text (−7.3%). The remaining whole-document passes inside `ChangeDocument` are:
-  - other lint rules beyond `BQG004`;
-  - routine fingerprints during script overlay replay;
-  - semantic tokens and statement splitting.
+- [ ] **Editor CPU per keystroke.** Semantic tokens are now rebuilt only around an edit (`7ed55b8`, `ec72162`; roadmap §7.2), a keystroke on `BenchmarkEditorLargeDocument/stmts=3000/insert=x` taking 17.8% less time on a pinned idle P-core. The benchmark `BenchmarkEditorCorpusDocument` types into the bqlint corpus repeated to 3,042 statements (1.8 MB) whose tables have sizes, so 2,028 statements are priced; there a keystroke took 625 ms until the cost summary stopped walking the token list once per statement (`003d0ad`), and took 117 to 127 ms before v1.11.0. In v1.11.0, `updateOverlayDigest` updates incrementally (−17.5% on `BenchmarkEditorCorpusDocument`) and `BQG004` reuses prepared tokens instead of rescanning the full text (−7.3%). On `feat/todo-self-contained`, `splitProjectedStatements` now reuses scanned tokens for commented non-Jinja SQL (−15.4% `B/op` on `BenchmarkEditorCorpusDocument`), `ScriptRoutine.WithFingerprint` caches routine fingerprints across overlay replays (0 allocs/op on replay), `collectSemanticInputs` skips `collectJinjaMacroNames` when `MaskHasJinja` is absent, and `CV09` returns immediately with empty options; wall-clock A/B timings on a pinned idle P-core remain pending.
 
   Publishing only changed cost and diagnostics would be a protocol change that bqui should agree to, and the server side would gain little from it: on that document a full publish is 488 KB of diagnostics and 1.15 MB of cost, which the server encodes in 3.7 ms. Typing a character changes no cost entry and only the diagnostics after it on its line, while a newline moves the range of every later entry, so a delta keyed by position would still resend about half of both. Whether the change pays depends on what parsing and redrawing 1.6 MB per keystroke costs bqui, which bqui should measure before a protocol is designed.
 
-  Done when each whole-document pass above is made incremental or kept with a measured reason, and bqui has reported its cost of a full publish.
+  Done when each whole-document pass above has its pinned idle P-core A/B (or is kept with a measured reason), and bqui has reported its cost of a full publish.
 
-  The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. Measuring it needs a sequence variant without the catalog update, run on `e590e2a^` and `e590e2a`.
+  The snapshot now computes its cost summary once (`e9f80a5`, keyed by `catalog.DryRunVersion`), and a pass reads only each statement's own missed tables (`2d4f042`). The benchmark `BenchmarkEditorKeystrokeSequence` runs bqui's per-keystroke requests: the edit, a catalog update, diagnostics, cost, code lenses and the outline. The pinned A/B of 2026-11-29 (roadmap §7.2) measured `2d4f042` at −67.5% on that sequence at 3,000 statements, and no significant change for `e590e2a`, `349f3d9` and `e9f80a5`. The outline gain of `e590e2a` stays unmeasured, because the sequence's catalog update re-analyzes every statement that missed a table and that re-analysis dominated the sequence before `2d4f042`. `BenchmarkEditorKeystrokeSequence` now includes a `no-catalog-update` variant ready to run on `e590e2a^` and `e590e2a` once the host is quiet.
 
   The CPU gains of the profiling pass that removed whole-document work from per-request paths (`2c9e1d2` through `6ae5684`) are measured in roadmap §7.2.
 
@@ -29,18 +26,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   - for the formatter, about one `GetLocationString`, `NumChildren` and `Child` call per node, 1,380 `Parenthesized` calls, about 1,200 `Lhs` and `Rhs` calls that each resolve their type, and the select-list getters; a bulk child-and-location call in go-googlesql would remove most of them.
 
   Done when the linter's export and the formatter's remaining getters are each either kept with a pinned A/B, with the golden and corpus tests unchanged, or dropped with its measured reason.
-- [ ] **Pre-filters for rules that have none.** Statement and script rules now honor `RequiredKinds`, and RF02, BQP007, BQP021, AL08, ST06, BQC005 and BQM004 have pre-filters (`3106271`, `9a08da3`, `c6ef7fa`; roadmap §7.2): with every rule on, the rule phase runs 5.7% fewer instructions on the corpus and findings are unchanged. The costliest remaining rules have no sound narrow filter: RF03 and RF04 depend on their options, AL04 also fires on `WITH OFFSET` over one source and on `MERGE` or `UPDATE … FROM`, AM04 needs `*` or a pipe `FROM`, and BQP006, BQC011, BQI002, BQI005 and BQI006 match column names or need two alternative conditions. Next steps:
-  - Cache custom `loadNamingOptions` per configuration: v1.11.0 precomputed the default options for BQN001 to BQN004 and replaced the `_YYYYMMDD` and suffix regexes with direct scans (−70.4% time and −85.2% allocations on persistent DDL rules); caching non-default configurations across calls and measuring on `BenchmarkLinterEndToEnd/all` remain open.
-  - Add cheap early exits inside BQI006 and BQC011.
-  - The test `TestPrefiltersKeepFindings` checks any new filter against a run without filters.
-
-  On a pinned idle P-core, `BenchmarkLinterEndToEnd/all` showed no significant time change for these filters, only fewer allocations, so the gain is confined to the rule phase. Done when the naming options are cached and their gain is measured the same way.
-- [ ] **Parser pool follow-ups.** The command `bqlint --resolve` now lints each file in a worker when the BigQuery API is off (roadmap §7.2). What remains:
-  - `--resolve` with `bigquery_api_enabled` still lints in the parent, whose store shares and awaits the fetches. Moving it needs the parent to prefetch and hand the fetched tables to the workers, through the disk cache or the request, so that each worker's store answers as the parent's would.
-  - Past 6 parsers, a cold `bqlint` run gains little, because the parent's walk, cache and output are serial.
-  - In the formatter, most of the time spent inside the parser lock goes to go-googlesql resolving each child node's Go type (`resolveTypeName`). Only an upstream change can remove it.
-
-  Done when API-enabled `--resolve` runs in workers, or a measured reason to keep it in the parent is recorded in the roadmap.
+- [ ] **Pre-filters for rules that have none.** Statement and script rules now honor `RequiredKinds`, and RF02, BQP007, BQP021, AL08, ST06, BQC005 and BQM004 have pre-filters (`3106271`, `9a08da3`, `c6ef7fa`; roadmap §7.2): with every rule on, the rule phase runs 5.7% fewer instructions on the corpus and findings are unchanged. Custom `loadNamingOptions` configurations are now cached in a bounded 512-entry cache (0 allocs/op on cache hits), and `BQI006` and `BQC011` carry zero-allocation early exits, cutting `BenchmarkLinterEndToEnd/all` allocations by 7.4% to 16.9% while `TestPrefiltersKeepFindings` passes unchanged. Done when a pinned idle P-core A/B on `BenchmarkLinterEndToEnd/all` measures the wall-clock effect.
 
 ## Test hygiene
 
@@ -60,6 +46,7 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   - `bqconfig.MaxFileBytes`, the exported 1 MiB limit.
 
   v1.8.0 ships them. Done when bqui's writes use `MaxFileBytes`. A selector that names no rule, such as `select = ["NOPE"]`, passes `Validate` and `CheckFile`, because the decoder does not see the rule registry; `bqlint` reports it at run time.
+- [ ] **Tables of a statement that does not parse.** `DocumentTables` (`internal/analysis/document_tables.go`) now falls back to scanning tokens after `FROM`, `JOIN`, and `TABLE` (skipping scoped CTEs, script temp tables, TVFs, `EXTRACT`/`TRIM`/`SUBSTRING` `FROM`, and DDL `TABLE` targets) to emit read tables with their statement index when a statement fails to parse (`lsp/PROTOCOL.md` §3.5). Done when bqui drops its client-side scan (`compose.QueryRefs`).
 
 ## Pending verification in bqui
 
@@ -67,10 +54,6 @@ These checks run in the bqui repository against a release after `v1.3.0`.
 
 - [ ] **Completion `textEdit`.** bqui's smoke harness has not yet run the typed-prefix fix (`bc7d02b`).
 - [ ] **WASM memory bound.** bqui's `make vm-profile` should confirm that parser memory levels off after `6fa11bf`.
-
-## Lower priority
-
-- [ ] **Stored procedure signatures.** The catalog fetches tables and models but not routines, so a stored procedure the script does not create gets a stub that takes the call's arguments: the arguments are checked, but a misspelled procedure name, or a wrong argument count or type, is not reported. Done when routines are fetched (`routines.get`, through a bounded fetch queue like the one for models in `catalog/model_fetch.go`) and a `CALL` is checked against the procedure's declared arguments, with a test for each of a missing procedure, a wrong count and a wrong type.
 
 ## Deferred
 

@@ -4,8 +4,17 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `bqpls/documentTables` (`Engine.DocumentTables`) now falls back to token-based extraction after `FROM`, `JOIN`, and `TABLE` for statements that fail to parse, emitting read tables with their statement index while skipping scoped CTEs, script temp tables, TVFs, `EXTRACT`/`TRIM`/`SUBSTRING` `FROM`, and DDL `TABLE` targets.
+- `catalog.Store` now fetches BigQuery stored procedure signatures asynchronously via `routines.get` (`GetRoutine`, `PutRoutine`, `WaitForRoutine`, `IsRoutinePending`, `IsRoutineNotFound`, bounded to a 32-entry queue and 512-entry cache) and validates `CALL` statements against declared parameter counts and types, reporting missing procedures after 404 responses.
+- `catalog.Store.PutModel` allows seeding prefetched ML model metadata into a store's in-memory cache.
+
 ### Changed
 
+- `bqlint --resolve` with `bigquery_api_enabled` now runs analysis, linting, and autofixing in worker processes via two-phase parent prefetching: workers extract table and model refs in parallel, the parent deduplicates and awaits API fetches once per chunk, and workers resolve against offline stores seeded with the prefetched metadata (capped at 8 MiB per request).
+- Cached custom `BQN001`–`BQN004` naming options in a bounded 512-entry cache (`0` allocs/op on cached hits), added zero-allocation early exits in `BQI006` and `BQC011` (−7.4% to −16.9% `allocs/op` across `BenchmarkLinterEndToEnd/all`), and added a fast return in `CV09` when unconfigured.
+- `ChangeDocument` reuses scanned tokens in `splitProjectedStatements` for commented non-Jinja SQL (−15.4% `B/op` per keystroke on `BenchmarkEditorCorpusDocument`), caches `ScriptRoutine.Fingerprint()` across overlay replays, and skips `collectJinjaMacroNames` when `MaskHasJinja` is absent.
 - Updated `BQM002` rule documentation (`docs/rules/bqm002.md`) to cite Google Cloud's BigQuery ML remote model pricing, token-quota, and Generative AI overview pages and clarify dual BigQuery compute plus token-based remote-endpoint billing.
 
 ## [1.12.0] - 2026-12-01
