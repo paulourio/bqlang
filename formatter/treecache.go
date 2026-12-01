@@ -31,6 +31,12 @@ import (
 // without a readable address, asks the parser every time.
 type treeCache struct {
 	m map[uint64]*nodeFacts
+	// lastNode and lastFacts cache the most recent lookup by wrapper identity
+	// so consecutive span/kind/parent/children queries on the same wrapper
+	// skip reflection and the map probe. lastNode is set only after
+	// nodeAddress succeeds, so its dynamic type is always a comparable pointer.
+	lastNode  googlesql.ASTNode
+	lastFacts *nodeFacts
 	// block hands out nodeFacts in batches so the cache does not allocate
 	// once per node. Each batch is as large as the cache so far, between
 	// minFactBlock and maxFactBlock, so a short query does not pay for a
@@ -75,8 +81,12 @@ func newTreeCache() *treeCache {
 
 // facts returns n's entry, creating it, or nil when n is not cacheable.
 func (c *treeCache) facts(n googlesql.ASTNode) *nodeFacts {
-	if c == nil || !nodeDefined(n) {
+	if c == nil || n == nil {
 		return nil
+	}
+
+	if c.lastFacts != nil && n == c.lastNode {
+		return c.lastFacts
 	}
 
 	addr, ok := nodeAddress(n)
@@ -85,16 +95,22 @@ func (c *treeCache) facts(n googlesql.ASTNode) *nodeFacts {
 	}
 
 	if f, hit := c.m[addr]; hit {
+		c.lastNode = n
+		c.lastFacts = f
+
 		return f
 	}
 
-	if len(c.block) == 0 {
-		c.block = make([]nodeFacts, min(max(len(c.m), minFactBlock), maxFactBlock))
+	blk := c.block
+	if len(blk) == 0 {
+		blk = make([]nodeFacts, min(max(len(c.m), minFactBlock), maxFactBlock))
 	}
 
-	f := &c.block[0]
-	c.block = c.block[1:]
+	f := &blk[0]
+	c.block = blk[1:]
 	c.m[addr] = f
+	c.lastNode = n
+	c.lastFacts = f
 
 	return f
 }
@@ -176,20 +192,22 @@ func (c *treeCache) parenNeeded(n parenthesizableNode) bool {
 
 // numChildren returns how many children n has.
 func (c *treeCache) numChildren(n googlesql.ASTNode) int {
-	if c.facts(n) == nil {
+	f := c.facts(n)
+	if f == nil {
 		return wasmNumChildren(n)
 	}
 
-	return len(c.children(n))
+	return len(c.childrenFor(n, f))
 }
 
 // child returns n's idx-th child, or nil when there is none.
 func (c *treeCache) child(n googlesql.ASTNode, idx int) googlesql.ASTNode {
-	if c.facts(n) == nil {
+	f := c.facts(n)
+	if f == nil {
 		return wasmChild(n, idx)
 	}
 
-	kids := c.children(n)
+	kids := c.childrenFor(n, f)
 	if idx < 0 || idx >= len(kids) {
 		return nil
 	}
@@ -213,6 +231,10 @@ func (c *treeCache) children(n googlesql.ASTNode) []googlesql.ASTNode {
 		return kids
 	}
 
+	return c.childrenFor(n, f)
+}
+
+func (c *treeCache) childrenFor(n googlesql.ASTNode, f *nodeFacts) []googlesql.ASTNode {
 	if f.known&knowChildren != 0 {
 		return f.children
 	}
@@ -266,18 +288,24 @@ var addressPaths sync.Map
 // holds no address field, as after a go-googlesql change.
 func nodeAddress(n googlesql.ASTNode) (uint64, bool) {
 	v := reflect.ValueOf(n)
-	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+	if v.Kind() != reflect.Pointer || v.IsNil() {
 		return 0, false
 	}
 
-	path, cached := addressPaths.Load(v.Type())
+	elem := v.Elem()
+	if elem.Kind() != reflect.Struct {
+		return 0, false
+	}
+
+	t := v.Type()
+	path, cached := addressPaths.Load(t)
 	if !cached {
 		var index []int
-		if f, ok := v.Type().Elem().FieldByName("ptr"); ok && f.Type.Kind() == reflect.Uint64 {
+		if f, ok := elem.Type().FieldByName("ptr"); ok && f.Type.Kind() == reflect.Uint64 {
 			index = f.Index
 		}
 
-		path, _ = addressPaths.LoadOrStore(v.Type(), index)
+		path, _ = addressPaths.LoadOrStore(t, index)
 	}
 
 	index, _ := path.([]int)
@@ -285,7 +313,7 @@ func nodeAddress(n googlesql.ASTNode) (uint64, bool) {
 		return 0, false
 	}
 
-	f, err := v.Elem().FieldByIndexErr(index)
+	f, err := elem.FieldByIndexErr(index)
 	if err != nil {
 		return 0, false
 	}
