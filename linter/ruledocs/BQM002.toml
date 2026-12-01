@@ -1,5 +1,5 @@
 rationale = """
-`AI.GENERATE`, `AI.EMBED` and the `ML.GENERATE_*` functions call a model once per input row and bill per call. Run over a whole table without a `WHERE` or `LIMIT`, one query can send millions of requests and run up a large bill or hit quota. Bound the input. Writing the result to a `TEMP` table is also accepted, since it signals a deliberate batch.
+`AI.GENERATE*`, `AI.EMBED` and the `ML.GENERATE_*` functions invoke a model for each input row. Under [BigQuery ML remote model pricing](https://cloud.google.com/bigquery/pricing#bigquery-ml-remote-model-training-inference-and-tuning), queries over remote endpoints incur both BigQuery compute charges and direct model-host charges billed by processed tokens (see [token quotas](https://docs.cloud.google.com/bigquery/docs/control-genai-costs) and the [Generative AI overview](https://docs.cloud.google.com/bigquery/docs/generative-ai-overview#pricing)). Run over a whole table without a `WHERE` or `LIMIT`, one query can send millions of requests and run up a large bill or hit quota. Bound the input. Writing the result to a `TEMP` table is also accepted, since it signals a deliberate batch.
 """
 
 [[examples]]

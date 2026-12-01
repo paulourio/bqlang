@@ -4,6 +4,10 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `BQM002` rule documentation (`docs/rules/bqm002.md`) to cite Google Cloud's BigQuery ML remote model pricing, token-quota, and Generative AI overview pages and clarify dual BigQuery compute plus token-based remote-endpoint billing.
+
 ## [1.12.0] - 2026-12-01
 
 ### Added

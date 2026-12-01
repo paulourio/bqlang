@@ -50,16 +50,6 @@ Items are grouped by area and ordered within each group, most urgent first. Each
   for i in $(seq 50); do go test -race -count=1 ./internal/analysis/ > run$i.txt 2>&1 || { echo "run $i failed"; break; }; done
   ```
 
-## Verification against BigQuery
-
-- [ ] **Per-call billing of AI inference (`BQM002`).** The test `TestBigQueryVerify` (`go test -tags bigquery_verify ./e2e/...`) checks every other engine claim of the rule pages. `BQM002` says that `AI.GENERATE`, `AI.EMBED` and the `ML.GENERATE_*` functions call the model once per input row and bill per call, and its page cites no source. Checking it needs a Vertex AI remote model and a Cloud resource connection, and runs paid model calls. Done when the verification runs it on a few rows, or the page cites Google's pricing documentation for the claim.
-
-## Pending in the bigquery-googlesql skill
-
-These changes go in the `agydocs` repository, whose examples bqlang's corpus test mirrors.
-
-- [ ] **Concurrent-transaction behavior.** The skill page `references/dml_and_transactions.md` §5.3 says the first transaction to run `COMMIT TRANSACTION` wins. In a run on 2026-11-28, the second of two scripts updating one row was aborted at its `UPDATE`, not at `COMMIT`, with "Transaction is aborted due to concurrent update … Blocking job: …". The test `TestBigQueryVerify` checks this on every run ("BQC004: the losing transaction of two is aborted at its UPDATE"), and confirmed it again on 2026-11-29. Done when §5.3 describes what BigQuery does, checked against a run.
-
 ## Requested by bqui
 
 - [ ] **bqui sends `omitColumns`.** v1.7.0 ships the request parameter `omitColumns` of `bqpls/documentTables` and a reply bound of 20,000 columns and 8 MiB of column names and descriptions (`lsp/PROTOCOL.md` §3.5). Done when bqui's Workbooks sidebar sends `omitColumns`.
