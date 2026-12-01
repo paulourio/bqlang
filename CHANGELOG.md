@@ -4,6 +4,29 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-01
+
+### Removed
+
+- Runtime discovery, parsing, and file watching for legacy `.bqfmt.toml` files across `bqconfig`, `bqfmt`, `bqlint`, `bqpls`, and the bundled VS Code and Neovim integrations. Projects now configure formatting, linting, and LSP settings through `.bqlang/config.toml` (and user config). `bqfmt config migrate`, `bqconfig.MigrateLegacy`, and existing exported Go v1 symbols remain available for migration and SemVer compatibility.
+
+### Changed
+
+- The language server updates script overlay digests incrementally (`-17.5%` on `BenchmarkEditorCorpusDocument`) and `BQG004` reuses prepared tokens instead of rescanning the full document (`-7.3%`).
+- `BQN001`–`BQN004` precompute default naming options and scan `_YYYYMMDD` and suffix checks directly instead of compiling regular expressions (`-70.4%` time and `-85.2%` allocations on persistent DDL rules).
+- `catalog.SuggestTableName` prunes candidates by length before running Levenshtein distance (`-28%` to `-35%` time), and `diskMissMemo` uses power-of-2 bitmask probing with `foldkey.Lower` (`-8.0%` on `DiskMissMemoChurn`).
+- `formatter`'s `treeCache` adds a single-entry MRU slot and compact child slicing (`-3.9%` on `FormatComplexQuery` and `FormatLargeScript`), `syntax.Token` shrinks from 32 to 24 bytes (`-11.2%` `B/op` geomean), and `internal/sqlir` uses exact PascalCase debug-name lookup with zero-alloc Merkle hashing (`-82%` to `-95%` decoder allocations; `-25.2%` `allocs/op` geomean).
+- Bundled VS Code and Neovim integrations now write `.bqlang/config.toml`, support `textEdit` completions, align lint settings, and are verified against a Node VM harness.
+
+### Fixed
+
+- Enforced explicit resource bounds across `internal/fsbound` (symlink-safe `O_NOFOLLOW` and size-capped file reads), `catalog` (bounded in-memory/SQLite caches, `diskMissMemo` compaction, periodic pruning, and `dryRunOrder` leak fix), `internal/analysis` (16 MiB document cap, 1,024 pinned WASM handles, 4,096 statement cap), and `lsp` (settings nesting depth 4, `commandQueue` cap 2,048 with O(1) `didChanges` coalescing, 64 concurrent requests, 1,024 warnings, WaitGroup-tracked watchers/timers, and narrowed locks).
+- Hardened runtime safety and portability: fixed `linux/386` integer conversions, worker-pool lifecycle and signal teardown, unified `DefaultLanguageOptions` with BigQuery system variables, and guarded `formatter` WASM GC nudges under the parser lock.
+- Fixed `bqconfig` validation, deep `Clone()` preserving `RuleSourceKey()`, and `lintcli` SARIF URIs and bounded file reads.
+- Fixed `internal/syntax` and `internal/sqlir` edge cases across backtick unescaping, GoogleSQL error parsing, scanner and Jinja branch batching, Merkle hashing sensitivity, graph edge orientation and row-pattern enum decoding, routine signatures, and scan origins.
+- Fixed `linter` and `linter/rules` correctness: exempted partially unresolved procedural blocks and secondary Jinja branches from `BQL001`, extracted per-inner-statement `FlatAST`s inside procedural blocks, populated `scriptTempTables`/`scriptVars` on secondary branches, guarded autofix gluing on numeric dots (`1.` + `e2`) without breaking dotted identifiers (`s1.country`), keyed `lint_cache.db` on `BigQueryAPIEnabled` and `ML.PREDICT` model metadata (skipping cache writes while models are pending), fixed `RF03` quadratic scaling on nested subqueries, bounded compiled rule regex caches at 512, and added positive E2E assertions for all 46 SQLFluff rules and `BQC014` monotonicity.
+- Fixed `catalog` model expiry/404 backoff/refresh pruning, marked ungrounded PCA/k-means `ML.PREDICT` columns approximated, guarded `MatchWildcardTable`, and fixed mixed backticked paths and case-insensitive script loop variables.
+
 ## [1.10.0] - 2026-11-30
 
 ### Changed
