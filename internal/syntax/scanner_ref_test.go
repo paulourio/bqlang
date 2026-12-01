@@ -206,6 +206,9 @@ func (s *refScanner) recordSQLPunctFlags(text string) {
 
 	switch ch {
 	case '.':
+		if s.legacyBracketDepth > 0 {
+			s.flags |= MaskHasLegacyRef
+		}
 		switch s.lastSQLWord {
 		case sqlWordAI:
 			s.flags |= MaskHasAI

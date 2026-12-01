@@ -166,9 +166,9 @@ func (k TokenKind) String() string {
 type Token struct {
 	Kind     TokenKind
 	Mode     ScannerMode
+	Unclosed bool
 	Start    int
 	End      int
-	Unclosed bool
 }
 
 // Len returns the byte length of the token.
@@ -610,15 +610,18 @@ func (s *scanner) recordSQLCommentFlags(text string) {
 }
 
 // backtickIdentFlags returns the triggers that a backtick-quoted identifier
-// sets beyond MaskHasBacktick (see MaskHasInfoSchema, MaskHasWildcardTable).
+// sets beyond MaskHasBacktick (see MaskHasInfoSchema, MaskHasWildcardTable,
+// MaskHasCount, MaskHasML, MaskHasAI, MaskHasLegacyRef).
 func backtickIdentFlags(text string) TokenTriggerMask {
 	var m TokenTriggerMask
+	hasBackslash := false
 	for i := range len(text) {
 		switch c := text[i]; {
 		case c == '*':
 			m |= MaskHasWildcardTable
 		case c == '\\':
-			return m | MaskHasWildcardTable | MaskHasInfoSchema
+			m |= MaskHasWildcardTable | MaskHasInfoSchema
+			hasBackslash = true
 		case c >= utf8.RuneSelf:
 			m |= MaskHasInfoSchema
 		default:
@@ -629,7 +632,48 @@ func backtickIdentFlags(text string) TokenTriggerMask {
 		m |= MaskHasInfoSchema
 	}
 
-	return m
+	return m | backtickKeywordTrigger(text, hasBackslash)
+}
+
+func backtickKeywordTrigger(text string, hasBackslash bool) TokenTriggerMask {
+	if len(text) < 2 || text[0] != '`' || text[len(text)-1] != '`' {
+		return 0
+	}
+
+	inner := text[1 : len(text)-1]
+	if hasBackslash {
+		if unq, ok := UnquoteBacktick(text); ok {
+			inner = unq
+		}
+	}
+
+	switch len(inner) {
+	case 2:
+		switch wordKey(inner) {
+		case keyAI:
+			return MaskHasAI
+		case keyML:
+			return MaskHasML
+		}
+	case 5:
+		if equalFoldASCII(inner, "count") {
+			return MaskHasCount
+		}
+	case 11:
+		if equalFoldASCII(inner, "table_query") {
+			return MaskHasLegacyRef
+		}
+	case 16:
+		if equalFoldASCII(inner, "table_date_range") {
+			return MaskHasLegacyRef
+		}
+	case 23:
+		if equalFoldASCII(inner, "table_date_range_strict") {
+			return MaskHasLegacyRef
+		}
+	}
+
+	return 0
 }
 
 func (s *scanner) recordSQLOperatorFlags(text string) {
@@ -676,6 +720,9 @@ func (s *scanner) recordSQLPunctFlags(text string) {
 
 	switch ch {
 	case '.':
+		if s.legacyBracketDepth > 0 {
+			s.flags |= MaskHasLegacyRef
+		}
 		switch s.lastSQLWord {
 		case sqlWordAI:
 			s.flags |= MaskHasAI
@@ -717,7 +764,7 @@ type sqlIdentTrigger struct {
 	mask  TokenTriggerMask
 }
 
-var sqlIdentTriggersByLen = [19][]sqlIdentTrigger{
+var sqlIdentTriggersByLen = [24][]sqlIdentTrigger{
 	3: {
 		{lower: "for", mask: MaskHasLoop},
 	},
@@ -775,6 +822,9 @@ var sqlIdentTriggersByLen = [19][]sqlIdentTrigger{
 	},
 	18: {
 		{lower: "information_schema", mask: MaskHasInfoSchema},
+	},
+	23: {
+		{lower: "table_date_range_strict", mask: MaskHasLegacyRef},
 	},
 }
 

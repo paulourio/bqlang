@@ -339,9 +339,10 @@ func (r *branchResolver[R]) branchStatements(
 // end of the statement, statement splitting, every {{ expr }} decision and
 // the statement text are the same in both projections.
 type batchCheck struct {
-	src   string
-	spans []StatementSpan
-	om    *OffsetMap
+	src     string
+	projSQL string
+	spans   []StatementSpan
+	om      *OffsetMap
 	// blocks lists the selected blocks by start, parents before children.
 	blocks []selectedBlock
 	// shared lists, in order, the original offsets of the ';' that end a
@@ -355,7 +356,7 @@ type selectedBlock struct {
 }
 
 func (r *branchResolver[R]) newBatchCheck(bp *batchProjection, spans []StatementSpan) *batchCheck {
-	c := &batchCheck{src: r.src, spans: spans, om: bp.OffsetMap}
+	c := &batchCheck{src: r.src, projSQL: bp.SQL, spans: spans, om: bp.OffsetMap}
 
 	for _, m := range bp.blocks {
 		if _, ok := bp.selected[m.blockStart]; ok {
@@ -431,11 +432,43 @@ func (c *batchCheck) ownStatement(br BranchSpan, i int) bool {
 		from = c.shared[j-1]
 	}
 	to := len(c.src)
-	if sp := c.spans[i]; sp.HasSemicolon {
+	if sp := c.spans[i]; sp.HasSemicolon && !stmtUsesForwardLookahead(c.projSQL[sp.Start:sp.End]) {
 		to, _ = c.om.ShadowByteToOrig(sp.End - 1)
 	}
 
 	return !c.offPathBlockIn(br.TagStart, from, to)
+}
+
+// stmtUsesForwardLookahead reports whether stmtSQL contains a scripting
+// keyword whose statement-boundary classification in SplitStatements can
+// inspect tokens past a semicolon (e.g. REPEAT (...) UNTIL ... END REPEAT,
+// IF ... THEN, CASE ... WHEN). When true, an off-path block after sp.End
+// can alter whether SplitStatements splits at sp.End, so ownStatement must
+// inspect blocks through end-of-file before attributing a failure to br.
+func stmtUsesForwardLookahead(stmtSQL string) bool {
+	for _, tok := range Scan(stmtSQL) {
+		if tok.Mode != ModeSQL || tok.Kind != TokenIdent {
+			continue
+		}
+
+		w := stmtSQL[tok.Start:tok.End]
+		switch len(w) {
+		case 2:
+			if equalFoldASCII(w, "if") {
+				return true
+			}
+		case 4:
+			if equalFoldASCII(w, "case") {
+				return true
+			}
+		case 6:
+			if equalFoldASCII(w, "repeat") {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // offPathBlockIn reports whether a selected block not enclosing tag
