@@ -11,7 +11,10 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
-const tableDiscoveryTimeout = 3 * time.Second
+const (
+	tableDiscoveryTimeout   = 3 * time.Second
+	maxRootTableSearchItems = 50
+)
 
 type tablePathContext struct {
 	segs           []string
@@ -337,7 +340,7 @@ func completeTablePathWithin(
 
 	switch len(tpCtx.segs) {
 	case 0:
-		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx.partial, maxWait)
+		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx, maxWait)
 	case 1:
 		items, isIncomplete = completeAfterOneTableSeg(ctx, snap, defProj, tpCtx.segs[0], tpCtx.partial, maxWait)
 	case 2:
@@ -402,7 +405,8 @@ func tablePathListingsCached(ctx context.Context, snap *DocumentSnapshot, tpCtx 
 func completeRootTablePath(
 	ctx context.Context,
 	snap *DocumentSnapshot,
-	stmtSQL, defProj, defDS, partial string,
+	stmtSQL, defProj, defDS string,
+	tpCtx tablePathContext,
 	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	var items []CompletionItem
@@ -441,7 +445,7 @@ func completeRootTablePath(
 		})
 	}
 
-	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, partial, items, maxWait)
+	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, tpCtx.partial, items, maxWait)
 
 	for _, tbl := range snap.Store.ListCachedTables() {
 		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
@@ -450,7 +454,114 @@ func completeRootTablePath(
 		}
 	}
 
-	return items, isIncomplete
+	items, searchIncomplete := appendRootCachedTableSearchItems(snap.Store, tpCtx, items)
+
+	return items, isIncomplete || searchIncomplete
+}
+
+func appendRootCachedTableSearchItems(
+	store *catalog.Store,
+	tpCtx tablePathContext,
+	items []CompletionItem,
+) ([]CompletionItem, bool) {
+	if store == nil {
+		return items, false
+	}
+
+	if tpCtx.partial == "" {
+		// Wait until the user types at least one character before searching
+		// across every cached project and dataset, and mark the list
+		// incomplete so editors re-query as soon as they start typing.
+		return items, true
+	}
+
+	matches := store.SearchCachedTables(tpCtx.partial, maxRootTableSearchItems+1)
+	truncated := len(matches) > maxRootTableSearchItems
+	if truncated {
+		matches = matches[:maxRootTableSearchItems]
+	}
+
+	for i, ts := range matches {
+		if !ts.Ref.IsComplete() {
+			continue
+		}
+
+		items = append(items, qualifiedTableCompletionItem(store, ts, i, tpCtx.insideBacktick))
+	}
+
+	// Single-character queries only match prefixes; mark incomplete so typing
+	// a second character triggers substring search as well.
+	return items, truncated || len(tpCtx.partial) < 2
+}
+
+func qualifiedTableCompletionItem(
+	store *catalog.Store,
+	ts catalog.TableSummary,
+	rankIdx int,
+	insideBacktick bool,
+) CompletionItem {
+	fullName := ts.Ref.FullName()
+	insertText := formatQualifiedTableInsertText(ts.Ref, insideBacktick)
+	filterText := ts.Ref.Table + " " + fullName
+	sortText := fmt.Sprintf("5_%03d_%s", rankIdx, fullName)
+
+	var (
+		doc       *MarkupContent
+		kindLabel = string(ts.Type)
+	)
+
+	if store != nil {
+		for _, meta := range store.ListTables(ts.Ref.Project, ts.Ref.Dataset) {
+			if strings.EqualFold(meta.Ref.Table, ts.Ref.Table) {
+				if meta.Description != "" {
+					doc = &MarkupContent{Kind: "markdown", Value: meta.Description}
+				}
+
+				if meta.Type != "" {
+					kindLabel = string(meta.Type)
+				}
+
+				break
+			}
+		}
+	}
+
+	if doc == nil && ts.FriendlyName != "" {
+		doc = &MarkupContent{Kind: "markdown", Value: ts.FriendlyName}
+	}
+
+	if kindLabel == "" {
+		kindLabel = "TABLE"
+	}
+
+	return CompletionItem{
+		Label:         fullName,
+		LabelDetails:  &CompletionItemLabelDetails{Description: kindLabel},
+		Kind:          CompletionKindClass,
+		Detail:        fmt.Sprintf("%s (%s)", fullName, kindLabel),
+		Documentation: doc,
+		SortText:      sortText,
+		FilterText:    filterText,
+		InsertText:    insertText,
+	}
+}
+
+func formatQualifiedTableInsertText(ref catalog.TableRef, insideBacktick bool) string {
+	fullName := ref.FullName()
+	if insideBacktick || !needsTablePathBackticks(ref) {
+		return fullName
+	}
+
+	escaped := strings.ReplaceAll(fullName, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, "`", "\\`")
+
+	return "`" + escaped + "`"
+}
+
+func needsTablePathBackticks(ref catalog.TableRef) bool {
+	return quoteName(ref.Project) != ref.Project ||
+		quoteName(ref.Dataset) != ref.Dataset ||
+		quoteName(ref.Table) != ref.Table
 }
 
 func appendRootDefaultScopeItems(

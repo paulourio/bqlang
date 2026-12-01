@@ -8,13 +8,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/lsp"
 )
 
 type wireCompletionItem struct {
-	Label    string        `json:"label"`
-	TextEdit *lsp.TextEdit `json:"textEdit"`
+	Label      string        `json:"label"`
+	FilterText string        `json:"filterText"`
+	InsertText string        `json:"insertText"`
+	TextEdit   *lsp.TextEdit `json:"textEdit"`
 }
 
 func completeAt(t *testing.T, c *testClient, uri string, pos lsp.Position) []wireCompletionItem {
@@ -109,4 +112,54 @@ func TestServerCompletionTextEditReplacesTypedPrefix(t *testing.T) {
 	col := wireItem(t, completeAt(t, c, uri, cursor), "tenant_id")
 	assert.Equal(t, lsp.Range{Start: lsp.Position{Line: 1, Character: cursor.Character - 3}, End: cursor}, col.TextEdit.Range)
 	assert.Equal(t, "SELECT event_date\nFROM events e WHERE e.tenant_id", applyWireEdit(text, *col.TextEdit))
+}
+
+func TestServerCompletionCrossProjectCachedTables(t *testing.T) {
+	t.Parallel()
+
+	wsDir, cfgPath, lspOpts := setupTestWorkspace(t)
+	lspOpts.CostEstimationEnabled = false
+	lspOpts.CacheDir = t.TempDir()
+
+	sharedStore, err := catalog.NewStore(lspOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sharedStore.Close() })
+
+	sharedStore.PutTableList("project", "dataset", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "project", Dataset: "dataset", Table: "name"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "project", Dataset: "dataset", Table: "name_another"}, Type: catalog.TableTypeTable},
+	})
+	sharedStore.PutTableList("other-proj", "sales", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "other-proj", Dataset: "sales", Table: "name_sales"}, Type: catalog.TableTypeView},
+	})
+
+	c := startTestServer(t, lsp.ServerOptions{
+		ConfigPath:        cfgPath,
+		DefaultLSPOptions: lspOpts,
+		Store:             sharedStore,
+	})
+
+	initResp := c.call("initialize", defaultInitParams(wsDir))
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", struct{}{})
+
+	uri := pathToURI(filepath.Join(wsDir, "cross_project.sql"))
+	text := "SELECT * FROM name"
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: text},
+	})
+
+	items := completeAt(t, c, uri, lsp.Position{Line: 0, Character: len(text)})
+
+	exact := wireItem(t, items, "project.dataset.name")
+	assert.Equal(t, "name project.dataset.name", exact.FilterText)
+	assert.Equal(t, "SELECT * FROM project.dataset.name", applyWireEdit(text, *exact.TextEdit))
+
+	another := wireItem(t, items, "project.dataset.name_another")
+	assert.Equal(t, "name_another project.dataset.name_another", another.FilterText)
+	assert.Equal(t, "SELECT * FROM project.dataset.name_another", applyWireEdit(text, *another.TextEdit))
+
+	hyphen := wireItem(t, items, "other-proj.sales.name_sales")
+	assert.Equal(t, "name_sales other-proj.sales.name_sales", hyphen.FilterText)
+	assert.Equal(t, "SELECT * FROM `other-proj.sales.name_sales`", applyWireEdit(text, *hyphen.TextEdit))
 }
