@@ -1773,33 +1773,251 @@ func EvaluateScanPredicateStates(fr *FlatResolved) map[uint32]*ScanFilterState {
 		states[sc.ScanID] = NewScanFilterState()
 	}
 
+	refsByEntry := collectWithRefsByEntry(fr)
+	multiRefScans := buildMultiRefCTEScanMap(fr, refsByEntry)
+	multiRefTargets := make(map[uint32]map[SargableTarget]struct{})
+
 	for _, pred := range fr.PredicateRoots {
 		predScope := enclosingSubqueryScan(fr, pred.ExprID)
 		allowedScans := allowedScansForSubqueryScope(fr, predScope)
 		markAnyReferencedScanCols(fr, pred.ExprID, allowedScans, fr.ColOrigins, states)
+
+		joinAllowed, hasJoinConstraint := allowedScansForJoinOnPredicate(fr, pred)
+		if hasJoinConstraint {
+			allowedScans = intersectScanSets(allowedScans, joinAllowed)
+		}
+
 		for tgt := range EvalSargableTargets(fr, pred.ExprID, false, fr.ColOrigins) {
 			if allowedScans != nil && !allowedScans[tgt.ScanID] {
 				continue
 			}
 
-			st, ok := states[tgt.ScanID]
-			if !ok {
+			if entryIdx, isMultiCTE := multiRefScans[tgt.ScanID]; isMultiCTE &&
+				!nodeInsideWithEntry(fr, pred.OwnerNodeIdx, entryIdx) {
+				recordMultiRefCTETarget(fr, pred, entryIdx, refsByEntry[entryIdx], tgt, multiRefTargets)
 				continue
 			}
 
-			if tgt.IsPartition {
-				st.PartSargable = true
-			}
-			if tgt.ClusterRank > 0 {
-				st.ClusterSargable[tgt.ClusterRank] = true
-			}
+			applySargableTarget(states, tgt)
 		}
 	}
+
+	applyIntersectedMultiRefCTETargets(fr, refsByEntry, multiRefTargets, states)
 
 	syncScanMasksFromStates(fr, states)
 	fr.predicatesEvaluated = true
 
 	return states
+}
+
+func applySargableTarget(states map[uint32]*ScanFilterState, tgt SargableTarget) {
+	st, ok := states[tgt.ScanID]
+	if !ok {
+		return
+	}
+
+	if tgt.IsPartition {
+		st.PartSargable = true
+	}
+	if tgt.ClusterRank > 0 {
+		st.ClusterSargable[tgt.ClusterRank] = true
+	}
+}
+
+func allowedScansForJoinOnPredicate(fr *FlatResolved, pred PredicateRootInfo) (map[uint32]bool, bool) {
+	if pred.OwnerKind != googlesql.ResolvedNodeKindResolvedJoinScan {
+		return nil, false
+	}
+
+	var js *JoinScanInfo
+	for i := range fr.JoinScans {
+		if fr.JoinScans[i].NodeIdx == pred.OwnerNodeIdx {
+			js = &fr.JoinScans[i]
+			break
+		}
+	}
+	if js == nil {
+		return nil, false
+	}
+
+	switch js.JoinType {
+	case googlesql.ResolvedJoinScanEnums_JoinTypeInner:
+		return nil, false
+	case googlesql.ResolvedJoinScanEnums_JoinTypeLeft:
+		return scansInSubtree(fr, js.RightScanNode), true
+	case googlesql.ResolvedJoinScanEnums_JoinTypeRight:
+		return scansInSubtree(fr, js.LeftScanNode), true
+	case googlesql.ResolvedJoinScanEnums_JoinTypeFull:
+		return map[uint32]bool{}, true
+	default:
+		return nil, false
+	}
+}
+
+func scansInSubtree(fr *FlatResolved, rootNode uint32) map[uint32]bool {
+	out := make(map[uint32]bool)
+	if rootNode == InvalidNode || uint64(rootNode) >= uint64(len(fr.Exprs)) {
+		return out
+	}
+
+	subEnd := fr.Exprs[rootNode].SubtreeEnd
+	addScansInNodeRange(fr, rootNode, subEnd, out)
+	if len(fr.WithEntries) > 0 && len(fr.WithRefs) > 0 {
+		addSubqueryExclusiveWithScans(fr, rootNode, subEnd, out)
+	}
+
+	return out
+}
+
+func intersectScanSets(a, b map[uint32]bool) map[uint32]bool {
+	if a == nil {
+		return b
+	}
+
+	out := make(map[uint32]bool, len(b))
+	for id := range b {
+		if a[id] {
+			out[id] = true
+		}
+	}
+
+	return out
+}
+
+func buildMultiRefCTEScanMap(fr *FlatResolved, refsByEntry [][]uint32) map[uint32]int {
+	if len(fr.WithEntries) == 0 {
+		return nil
+	}
+
+	out := make(map[uint32]int)
+	for entryIdx, refs := range refsByEntry {
+		if len(refs) <= 1 {
+			continue
+		}
+		weNode := fr.WithEntries[entryIdx].SubqueryNode
+		if weNode == InvalidNode || uint64(weNode) >= uint64(len(fr.Exprs)) {
+			continue
+		}
+		weEnd := fr.Exprs[weNode].SubtreeEnd
+		for _, sc := range fr.TableScans {
+			if sc.NodeIdx != InvalidNode && sc.NodeIdx >= weNode && sc.NodeIdx < weEnd {
+				out[sc.ScanID] = entryIdx
+			}
+		}
+	}
+
+	return out
+}
+
+func nodeInsideWithEntry(fr *FlatResolved, nodeIdx uint32, entryIdx int) bool {
+	if nodeIdx == InvalidNode || entryIdx < 0 || entryIdx >= len(fr.WithEntries) {
+		return false
+	}
+	weNode := fr.WithEntries[entryIdx].SubqueryNode
+	if weNode == InvalidNode || uint64(weNode) >= uint64(len(fr.Exprs)) {
+		return false
+	}
+
+	return nodeIdx >= weNode && nodeIdx < fr.Exprs[weNode].SubtreeEnd
+}
+
+func recordMultiRefCTETarget(
+	fr *FlatResolved,
+	pred PredicateRootInfo,
+	_ int,
+	refs []uint32,
+	tgt SargableTarget,
+	dst map[uint32]map[SargableTarget]struct{},
+) {
+	rangeStart, rangeEnd, ok := predicatePushdownRange(fr, pred)
+	if !ok {
+		return
+	}
+
+	for _, refNode := range refs {
+		if refNode < rangeStart || refNode >= rangeEnd {
+			continue
+		}
+
+		set := dst[refNode]
+		if set == nil {
+			set = make(map[SargableTarget]struct{})
+			dst[refNode] = set
+		}
+
+		set[tgt] = struct{}{}
+	}
+}
+
+func predicatePushdownRange(fr *FlatResolved, pred PredicateRootInfo) (start, end uint32, ok bool) {
+	owner := pred.OwnerNodeIdx
+	if owner == InvalidNode || uint64(owner) >= uint64(len(fr.Exprs)) {
+		return 0, 0, false
+	}
+
+	if pred.OwnerKind != googlesql.ResolvedNodeKindResolvedJoinScan {
+		return owner, fr.Exprs[owner].SubtreeEnd, true
+	}
+
+	for i := range fr.JoinScans {
+		js := &fr.JoinScans[i]
+		if js.NodeIdx != owner {
+			continue
+		}
+
+		return joinPushdownRange(fr, js)
+	}
+
+	return owner, fr.Exprs[owner].SubtreeEnd, true
+}
+
+func joinPushdownRange(fr *FlatResolved, js *JoinScanInfo) (start, end uint32, ok bool) {
+	switch js.JoinType {
+	case googlesql.ResolvedJoinScanEnums_JoinTypeLeft:
+		if js.RightScanNode != InvalidNode && uint64(js.RightScanNode) < uint64(len(fr.Exprs)) {
+			return js.RightScanNode, fr.Exprs[js.RightScanNode].SubtreeEnd, true
+		}
+	case googlesql.ResolvedJoinScanEnums_JoinTypeRight:
+		if js.LeftScanNode != InvalidNode && uint64(js.LeftScanNode) < uint64(len(fr.Exprs)) {
+			return js.LeftScanNode, fr.Exprs[js.LeftScanNode].SubtreeEnd, true
+		}
+	case googlesql.ResolvedJoinScanEnums_JoinTypeFull:
+		return 0, 0, false
+	default:
+	}
+
+	return js.NodeIdx, fr.Exprs[js.NodeIdx].SubtreeEnd, true
+}
+
+func applyIntersectedMultiRefCTETargets(
+	_ *FlatResolved,
+	refsByEntry [][]uint32,
+	multiRefTargets map[uint32]map[SargableTarget]struct{},
+	states map[uint32]*ScanFilterState,
+) {
+	for _, refs := range refsByEntry {
+		if len(refs) <= 1 {
+			continue
+		}
+
+		first := multiRefTargets[refs[0]]
+		if len(first) == 0 {
+			continue
+		}
+
+		for tgt := range first {
+			allCovered := true
+			for _, refNode := range refs[1:] {
+				if _, ok := multiRefTargets[refNode][tgt]; !ok {
+					allCovered = false
+					break
+				}
+			}
+			if allCovered {
+				applySargableTarget(states, tgt)
+			}
+		}
+	}
 }
 
 func enclosingSubqueryScan(fr *FlatResolved, nodeIdx uint32) uint32 {
@@ -2130,6 +2348,9 @@ func EvalSargableTargets(
 		}
 		return nil
 	case googlesql.ResolvedNodeKindResolvedSubqueryExpr:
+		if negated {
+			return nil
+		}
 		if sub, ok := fr.subqueryForExpr(exprID); ok && sub.InExprID != InvalidNode {
 			return targetsFromPrunableExpr(fr, sub.InExprID, colOrigins)
 		}
@@ -2171,27 +2392,109 @@ func evalFunctionSargableTargets(
 			return unionArgTargets(fr, args, true, colOrigins)
 		}
 		return intersectArgTargets(fr, args, false, colOrigins)
-	case "$equal", "$not_equal", "$less", "$less_or_equal",
-		"$greater", "$greater_or_equal", "$is_distinct_from", "$is_not_distinct_from":
+	case "$equal", "$is_not_distinct_from", "range_contains", "range_overlaps":
+		return evalPositiveBinaryTargets(fr, args, negated, colOrigins)
+	case "$not_equal", "$is_distinct_from":
+		return evalPositiveBinaryTargets(fr, args, !negated, colOrigins)
+	case "$less", "$less_or_equal", "$greater", "$greater_or_equal":
 		return evalBinaryComparisonTargets(fr, args, colOrigins)
 	case "$between":
+		if negated {
+			return nil
+		}
+
 		return evalBetweenTargets(fr, args, colOrigins)
 	case "$is_null", "$is_true", "$is_false":
-		return collectArgsPrunableTargets(fr, args, colOrigins)
-	case "range_contains", "range_overlaps":
-		return evalBinaryComparisonTargets(fr, args, colOrigins)
-	case "$in", "$in_array", "$like", "$like_any", "$like_all",
-		"$like_any_array", "$like_all_array", "starts_with":
-		if len(args) > 0 {
-			out := make(map[SargableTarget]struct{})
-			addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), colOrigins)
-
-			return out
+		if negated {
+			return nil
 		}
-		return nil
+
+		return collectArgsPrunableTargets(fr, args, colOrigins)
+	case "$like":
+		return evalLikeTargets(fr, args, negated, colOrigins)
+	case "$in", "$in_array", "$like_any", "$like_all",
+		"$like_any_array", "$like_all_array", "starts_with":
+		if negated || len(args) == 0 {
+			return nil
+		}
+		out := make(map[SargableTarget]struct{})
+		addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), colOrigins)
+
+		return out
 	default:
 		return nil
 	}
+}
+
+func evalPositiveBinaryTargets(
+	fr *FlatResolved,
+	args []uint32,
+	negated bool,
+	colOrigins map[int32][]ColOrigin,
+) map[SargableTarget]struct{} {
+	if negated {
+		return nil
+	}
+
+	return evalBinaryComparisonTargets(fr, args, colOrigins)
+}
+
+func evalLikeTargets(
+	fr *FlatResolved,
+	args []uint32,
+	negated bool,
+	colOrigins map[int32][]ColOrigin,
+) map[SargableTarget]struct{} {
+	if negated || len(args) < 2 || hasLeadingWildcardLikeLiteral(fr, args[1]) {
+		return nil
+	}
+
+	out := make(map[SargableTarget]struct{})
+	addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), colOrigins)
+
+	return out
+}
+
+func hasLeadingWildcardLikeLiteral(fr *FlatResolved, exprID uint32) bool {
+	if fr == nil || exprID == InvalidNode || int(exprID) >= len(fr.Exprs) {
+		return false
+	}
+
+	if fr.ExprKind(exprID) != googlesql.ResolvedNodeKindResolvedLiteral {
+		return false
+	}
+
+	aux := fr.Exprs[exprID].AuxIdx
+	if int(aux) >= len(fr.Literals) {
+		return false
+	}
+
+	lit := fr.Literals[aux]
+	if lit.IsNull {
+		return true
+	}
+
+	s := strings.TrimSpace(lit.SQLLiteral)
+	// Strip optional leading R/r or B/b prefix (e.g. r'%foo', b'%foo').
+	isRaw := false
+	for len(s) > 0 && (s[0] == 'r' || s[0] == 'R' || s[0] == 'b' || s[0] == 'B') {
+		if s[0] == 'r' || s[0] == 'R' {
+			isRaw = true
+		}
+		s = s[1:]
+	}
+	if len(s) < 2 || (s[0] != '\'' && s[0] != '"') || s[len(s)-1] != s[0] {
+		return false
+	}
+
+	inner := s[1 : len(s)-1]
+	if !isRaw {
+		if unq, ok := unescapeGoogleSQL(inner); ok {
+			inner = unq
+		}
+	}
+
+	return len(inner) == 0 || inner[0] == '%' || inner[0] == '_'
 }
 
 func evalBinaryComparisonTargets(

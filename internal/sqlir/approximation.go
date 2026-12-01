@@ -125,7 +125,13 @@ func BlankStubNamedArguments(a *FlatAST, stubs []string) (string, bool) {
 			continue
 		}
 
-		for j := a.Nodes[id].Start; j < a.Nodes[a.Nodes[name].NextSibling].Start && int(j) < len(sql); j++ {
+		val := a.Nodes[name].NextSibling
+		blankEnd := a.Nodes[val].Start
+		if arrowEnd, ok := namedArgArrowEnd(a, a.Nodes[name].End, blankEnd); ok {
+			blankEnd = arrowEnd
+		}
+
+		for j := a.Nodes[id].Start; j < blankEnd && int(j) < len(sql); j++ {
 			if sql[j] != '\n' {
 				sql[j] = ' '
 			}
@@ -135,6 +141,36 @@ func BlankStubNamedArguments(a *FlatAST, stubs []string) (string, bool) {
 	}
 
 	return string(sql), changed
+}
+
+// namedArgArrowEnd returns the byte offset immediately after the "=>" token
+// between nameEnd and valStart so parenthesized values like `horizon => (10)`
+// keep their opening parenthesis intact when blanking the argument name.
+func namedArgArrowEnd(a *FlatAST, nameEnd, valStart uint32) (uint32, bool) {
+	start, end := int(nameEnd), int(valStart)
+	if start >= end || end > len(a.SQL) {
+		return 0, false
+	}
+
+	if len(a.Tokens) > 0 {
+		if _, idx, ok := syntax.TokenAt(a.Tokens, start); ok {
+			for i := idx; i < len(a.Tokens) && a.Tokens[i].Start < end; i++ {
+				tok := a.Tokens[i]
+				if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
+					continue
+				}
+				if tok.Text(a.SQL) == "=>" {
+					return intToUint32(tok.End), true
+				}
+			}
+		}
+	}
+
+	if idx := strings.Index(a.SQL[start:end], "=>"); idx >= 0 {
+		return intToUint32(start + idx + 2), true
+	}
+
+	return 0, false
 }
 
 // callName returns the upper-case name of the function or table-valued
@@ -439,7 +475,7 @@ func TVFQueryArgs(a *FlatAST) []TVFQueryArg {
 		}
 
 		for _, q := range tvfQueryArgNodes(a, id) {
-			out = append(out, TVFQueryArg{Node: q, SQL: withEntriesBefore(a, a.Nodes[id].Start) + a.Text(q)})
+			out = append(out, TVFQueryArg{Node: q, SQL: withEntriesBefore(a, id) + a.Text(q)})
 		}
 	}
 
@@ -696,27 +732,23 @@ func tvfQueryArgNodes(a *FlatAST, id uint32) []uint32 {
 	return out
 }
 
-// withEntriesBefore returns "WITH <entries> " for the WITH clause entries of
-// a that end before off, or "".
-func withEntriesBefore(a *FlatAST, off uint32) string {
+// withEntriesBefore returns "WITH <entries> " for the WITH clause entries in
+// ancestor ASTQuery scopes enclosing nodeID that end before nodeID, or "".
+func withEntriesBefore(a *FlatAST, nodeID uint32) string {
+	if nodeID == InvalidNode || int(nodeID) >= len(a.Nodes) {
+		return ""
+	}
+
+	off := a.Nodes[nodeID].Start
+	ancestorQueries := enclosingQueryAncestors(a, nodeID)
+
 	var (
 		entries   []string
 		recursive bool
 	)
 
-	for i := range a.Nodes {
-		id := uint32(i)
-		if a.Kind(id) != googlesql.ASTNodeKindAstWithClause {
-			continue
-		}
-
-		recursive = recursive || strings.HasPrefix(strings.ToUpper(strings.Join(strings.Fields(a.Text(id)), " ")), "WITH RECURSIVE")
-
-		for e := a.Nodes[id].FirstChild; e != InvalidNode; e = a.Nodes[e].NextSibling {
-			if a.Nodes[e].End <= off {
-				entries = append(entries, a.Text(e))
-			}
-		}
+	for _, qid := range ancestorQueries {
+		entries, recursive = appendQueryWithEntriesBefore(a, qid, off, entries, recursive)
 	}
 
 	if len(entries) == 0 {
@@ -729,6 +761,40 @@ func withEntriesBefore(a *FlatAST, off uint32) string {
 	}
 
 	return head + strings.Join(entries, ", ") + " "
+}
+
+func enclosingQueryAncestors(a *FlatAST, nodeID uint32) []uint32 {
+	var ancestorQueries []uint32
+	for p := a.Nodes[nodeID].Parent; p != InvalidNode; p = a.Nodes[p].Parent {
+		if a.Kind(p) == googlesql.ASTNodeKindAstQuery {
+			ancestorQueries = append(ancestorQueries, p)
+		}
+	}
+
+	slices.Reverse(ancestorQueries)
+
+	return ancestorQueries
+}
+
+func appendQueryWithEntriesBefore(a *FlatAST, qid, off uint32, entries []string, recursive bool) ([]string, bool) {
+	for c := a.Nodes[qid].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
+		if a.Kind(c) != googlesql.ASTNodeKindAstWithClause {
+			continue
+		}
+
+		if !recursive {
+			recursive = (a.Nodes[c].Flags&FlagRecursive) != 0 ||
+				strings.HasPrefix(strings.ToUpper(strings.Join(strings.Fields(a.Text(c)), " ")), "WITH RECURSIVE")
+		}
+
+		for e := a.Nodes[c].FirstChild; e != InvalidNode; e = a.Nodes[e].NextSibling {
+			if a.Nodes[e].End <= off {
+				entries = append(entries, a.Text(e))
+			}
+		}
+	}
+
+	return entries, recursive
 }
 
 func appendNewColumns(dst, add []catalog.ColumnMeta) []catalog.ColumnMeta {

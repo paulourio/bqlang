@@ -381,7 +381,7 @@ func newArenaBuilder(nodeCap int) *arenaBuilder {
 }
 
 func intToUint32(v int) uint32 {
-	if v < 0 || v > math.MaxUint32 {
+	if v < 0 || uint64(v) > math.MaxUint32 {
 		return 0
 	}
 

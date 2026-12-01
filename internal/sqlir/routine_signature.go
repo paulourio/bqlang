@@ -7,6 +7,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // RoutineFromDeclaration reads the routine that a CREATE FUNCTION, CREATE
@@ -151,7 +152,11 @@ func namedTypeChild(a *FlatAST, id uint32) (string, string) {
 	for c := a.Nodes[id].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
 		switch k := a.Kind(c); {
 		case k == googlesql.ASTNodeKindAstIdentifier && name == "":
-			name = strings.Trim(a.Text(c), "`")
+			if p := a.Payload(c); p != "" {
+				name = p
+			} else {
+				name, _ = syntax.UnquoteBacktick(a.Text(c))
+			}
 		case isTypeNode(k) || k == googlesql.ASTNodeKindAstTemplatedParameterType || k == googlesql.ASTNodeKindAstTvfSchema:
 			typ = a.Text(c)
 		default:

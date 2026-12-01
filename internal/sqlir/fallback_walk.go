@@ -8,6 +8,7 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
@@ -88,7 +89,13 @@ func walkNodeRecursive(
 		return err
 	}
 
+	reserved, err := extractWalkNodeReserved(node)
+	if err != nil {
+		return err
+	}
+
 	b.pushNode(kind, flags, start, end, payload, depth)
+	b.nodes[len(b.nodes)-1].Reserved = reserved
 
 	numChildren, err := node.NumChildren()
 	if err != nil {
@@ -126,7 +133,10 @@ func resolveWalkNodeKind(node googlesql.ASTNode) (googlesql.ASTNodeKind, error) 
 			k = googlesql.ASTNodeKindAstFake
 			ok = true
 		} else if trimmed, has := strings.CutPrefix(name, "AST"); has {
-			k, ok = debugNameToKind[strings.ToLower(trimmed)]
+			k, ok = debugNameToKind[trimmed]
+			if !ok {
+				k, ok = foldkey.Lower(debugNameToKind, trimmed)
+			}
 		}
 	}
 
@@ -301,6 +311,8 @@ func extractWalkLeafOrExprPayload(
 		return extractWalkIsNot(v)
 	case *googlesql.ASTLikeExpression:
 		return extractWalkIsNot(v)
+	case *googlesql.ASTGraphIsLabeledPredicate:
+		return extractWalkIsNot(v)
 	case *googlesql.ASTBinaryExpression:
 		op, err := v.GetSQLForOperator()
 		if err != nil {
@@ -373,6 +385,34 @@ func extractWalkIsNot(v interface{ IsNot() (bool, error) }) (uint16, string, boo
 	}
 
 	return 0, "", true, err
+}
+
+func extractWalkNodeReserved(node googlesql.ASTNode) (uint32, error) {
+	switch v := node.(type) {
+	case *googlesql.ASTGraphEdgePattern:
+		ori, err := v.Orientation()
+		if err != nil {
+			return 0, err
+		}
+
+		return uint32(ori), nil //nolint:gosec // enum value is non-negative
+	case *googlesql.ASTRowPatternAnchor:
+		anc, err := v.Anchor()
+		if err != nil {
+			return 0, err
+		}
+
+		return uint32(anc), nil //nolint:gosec // enum value is non-negative
+	case *googlesql.ASTRowPatternOperation:
+		op, err := v.OpType()
+		if err != nil {
+			return 0, err
+		}
+
+		return uint32(op), nil //nolint:gosec // enum value is non-negative
+	default:
+		return 0, nil
+	}
 }
 
 func extractWalkOrderingOrJoinPayload(node googlesql.ASTNode) (uint16, string, bool, error) {

@@ -4,12 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
@@ -26,13 +25,16 @@ var (
 var debugNameToKind map[string]googlesql.ASTNodeKind
 
 func init() {
-	debugNameToKind = make(map[string]googlesql.ASTNodeKind, NumASTNodeKinds)
+	debugNameToKind = make(map[string]googlesql.ASTNodeKind, NumASTNodeKinds*2)
+	debugNameToKind["Fake"] = googlesql.ASTNodeKindAstFake
 	debugNameToKind["fake"] = googlesql.ASTNodeKindAstFake
+	debugNameToKind["ParenthesizedGraphPathPattern"] = googlesql.ASTNodeKindAstGraphPathPattern
 	debugNameToKind["parenthesizedgraphpathpattern"] = googlesql.ASTNodeKindAstGraphPathPattern
 
 	for k := googlesql.ASTNodeKind(2); k <= googlesql.ASTNodeKindKLastAstNodeKind; k++ {
 		name := strings.TrimPrefix(k.String(), "ASTNodeKindAst")
 		if name != "" {
+			debugNameToKind[name] = k
 			debugNameToKind[strings.ToLower(name)] = k
 		}
 	}
@@ -168,7 +170,10 @@ func parseDebugNodeLine(
 		return debugNodeLine{}, 0, fmt.Errorf("%w: invalid or truncated node %q", ErrInvalidDebugString, kindStr)
 	}
 
-	kind, ok := debugNameToKind[strings.ToLower(kindStr)]
+	kind, ok := debugNameToKind[kindStr]
+	if !ok {
+		kind, ok = foldkey.Lower(debugNameToKind, kindStr)
+	}
 	if !ok {
 		return debugNodeLine{}, 0, fmt.Errorf("%w: unknown node kind %q", ErrInvalidDebugString, kindStr)
 	}
@@ -1319,152 +1324,15 @@ func isAllowedPathSegmentToken(kind syntax.TokenKind, text string) bool {
 }
 
 func decodeIdentifierText(s string) (string, bool) {
-	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
-		return unescapeGoogleSQL(s[1 : len(s)-1])
-	}
-
-	return s, true
+	return syntax.UnquoteBacktick(s)
 }
 
-// unescapeGoogleSQL decodes GoogleSQL C-escaped string/identifier contents
-// matching googlesql::CUnescapeInternal in strings.cc.
 func unescapeGoogleSQL(s string) (string, bool) {
-	return unescapeGoogleSQLInternal(s, false)
+	return syntax.UnescapeGoogleSQL(s)
 }
 
-// unescapeGoogleSQLBytes decodes GoogleSQL C-escaped bytes literal contents
-// matching googlesql::CUnescapeInternal(..., /*is_bytes_literal=*/true),
-// writing raw bytes for octal and hex escapes and rejecting \u/\U escapes.
 func unescapeGoogleSQLBytes(s string) (string, bool) {
-	return unescapeGoogleSQLInternal(s, true)
-}
-
-func unescapeGoogleSQLInternal(s string, isBytes bool) (string, bool) {
-	if !strings.ContainsRune(s, '\\') {
-		return s, true
-	}
-
-	var b strings.Builder
-	b.Grow(len(s))
-
-	for i := 0; i < len(s); {
-		if s[i] != '\\' {
-			b.WriteByte(s[i])
-			i++
-			continue
-		}
-
-		next, ok := writeUnescapedSeq(&b, s, i, isBytes)
-		if !ok {
-			return "", false
-		}
-		i = next
-	}
-
-	return b.String(), true
-}
-
-func writeUnescapedSeq(b *strings.Builder, s string, backslashIdx int, isBytes bool) (int, bool) {
-	if backslashIdx+1 >= len(s) {
-		return 0, false
-	}
-
-	esc := s[backslashIdx+1]
-	if simple, ok := simpleUnescapeByte(esc); ok {
-		b.WriteByte(simple)
-		return backslashIdx + 2, true
-	}
-
-	switch esc {
-	case '0', '1', '2', '3':
-		return writeByteOrRuneEscape(b, s, backslashIdx+1, backslashIdx+4, 8, isBytes)
-	case 'x', 'X':
-		return writeByteOrRuneEscape(b, s, backslashIdx+2, backslashIdx+4, 16, isBytes)
-	case 'u':
-		if isBytes {
-			return 0, false
-		}
-		return writeUnicodeEscape(b, s, backslashIdx, 4)
-	case 'U':
-		if isBytes {
-			return 0, false
-		}
-		return writeUnicodeEscape(b, s, backslashIdx, 8)
-	default:
-		return 0, false
-	}
-}
-
-func writeByteOrRuneEscape(
-	b *strings.Builder,
-	s string,
-	start, end, base int,
-	isBytes bool,
-) (int, bool) {
-	if end > len(s) {
-		return 0, false
-	}
-
-	val, err := strconv.ParseUint(s[start:end], base, 8)
-	if err != nil {
-		return 0, false
-	}
-
-	if isBytes {
-		b.WriteByte(byte(val))
-	} else {
-		b.WriteRune(rune(val))
-	}
-
-	return end, true
-}
-
-func simpleUnescapeByte(esc byte) (byte, bool) {
-	switch esc {
-	case 'a':
-		return '\a', true
-	case 'b':
-		return '\b', true
-	case 'f':
-		return '\f', true
-	case 'n':
-		return '\n', true
-	case 'r':
-		return '\r', true
-	case 't':
-		return '\t', true
-	case 'v':
-		return '\v', true
-	case '\\':
-		return '\\', true
-	case '?':
-		return '?', true
-	case '\'':
-		return '\'', true
-	case '"':
-		return '"', true
-	case '`':
-		return '`', true
-	default:
-		return 0, false
-	}
-}
-
-func writeUnicodeEscape(b *strings.Builder, s string, backslashIdx, hexDigits int) (int, bool) {
-	start := backslashIdx + 2
-	end := start + hexDigits
-	if end > len(s) {
-		return 0, false
-	}
-
-	cp, err := strconv.ParseUint(s[start:end], 16, 32)
-	if err != nil || cp > utf8.MaxRune || (cp >= 0xD800 && cp <= 0xDFFF) {
-		return 0, false
-	}
-
-	b.WriteRune(rune(cp))
-
-	return end, true
+	return syntax.UnescapeGoogleSQLBytes(s)
 }
 
 // disambiguateWithTokens resolves information lost in DebugString using the
@@ -1488,6 +1356,14 @@ func disambiguateWithTokens(a *FlatAST) {
 			disambiguateOrderAsc(a, id)
 		case googlesql.ASTNodeKindAstJoin:
 			disambiguateJoinOuter(a, id)
+		case googlesql.ASTNodeKindAstGraphIsLabeledPredicate:
+			disambiguateGraphIsLabeled(a, id)
+		case googlesql.ASTNodeKindAstGraphEdgePattern:
+			disambiguateGraphEdgeOrientation(a, id)
+		case googlesql.ASTNodeKindAstRowPatternAnchor:
+			disambiguateRowPatternAnchor(a, id)
+		case googlesql.ASTNodeKindAstRowPatternOperation:
+			disambiguateRowPatternOperation(a, id)
 		default:
 		}
 
@@ -1536,6 +1412,163 @@ func offsetInAnyChild(a *FlatAST, parent, off uint32) bool {
 	for c := a.Nodes[parent].FirstChild; c != InvalidNode; c = a.Nodes[c].NextSibling {
 		cn := a.Nodes[c]
 		if off >= cn.Start && off < cn.End {
+			return true
+		}
+	}
+
+	return false
+}
+
+func disambiguateGraphIsLabeled(a *FlatAST, id uint32) {
+	if a.UsedFallback || (a.Nodes[id].Flags&FlagIsNot) != 0 {
+		return
+	}
+	n := a.Nodes[id]
+	start, end := int(n.Start), int(n.End)
+	if start >= end || end > len(a.SQL) {
+		return
+	}
+	_, tokIdx, ok := syntax.TokenAt(a.Tokens, start)
+	if !ok {
+		return
+	}
+	for i := tokIdx; i < len(a.Tokens); i++ {
+		tok := a.Tokens[i]
+		if tok.Start >= end {
+			break
+		}
+		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenIdent {
+			continue
+		}
+		if offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+			continue
+		}
+		if strings.EqualFold(tok.Text(a.SQL), "NOT") {
+			a.Nodes[id].Flags |= FlagIsNot
+			return
+		}
+	}
+}
+
+func disambiguateGraphEdgeOrientation(a *FlatAST, id uint32) {
+	if a.UsedFallback || a.Nodes[id].Reserved != 0 {
+		return
+	}
+	n := a.Nodes[id]
+	start, end := int(n.Start), int(n.End)
+	if start >= end || end > len(a.SQL) {
+		return
+	}
+	_, tokIdx, ok := syntax.TokenAt(a.Tokens, start)
+	if !ok {
+		return
+	}
+	for i := tokIdx; i < len(a.Tokens); i++ {
+		tok := a.Tokens[i]
+		if tok.Start >= end {
+			break
+		}
+		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
+			continue
+		}
+		if offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+			continue
+		}
+		txt := tok.Text(a.SQL)
+		if strings.HasPrefix(txt, "<") {
+			a.Nodes[id].Reserved = uint32(googlesql.ASTGraphEdgePatternEnums_EdgeOrientationLeft)
+			return
+		}
+		if strings.HasSuffix(txt, ">") {
+			a.Nodes[id].Reserved = uint32(googlesql.ASTGraphEdgePatternEnums_EdgeOrientationRight)
+			return
+		}
+	}
+	a.Nodes[id].Reserved = uint32(googlesql.ASTGraphEdgePatternEnums_EdgeOrientationAny)
+}
+
+func disambiguateRowPatternAnchor(a *FlatAST, id uint32) {
+	if a.UsedFallback || a.Nodes[id].Reserved != 0 {
+		return
+	}
+	n := a.Nodes[id]
+	start, end := int(n.Start), int(n.End)
+	if start >= end || end > len(a.SQL) {
+		return
+	}
+	idx := nextNonTriviaSQLToken(a.Tokens, start, end)
+	if idx < 0 {
+		return
+	}
+	switch a.Tokens[idx].Text(a.SQL) {
+	case "^":
+		a.Nodes[id].Reserved = uint32(googlesql.ASTRowPatternAnchorEnums_AnchorStart)
+	case "$":
+		a.Nodes[id].Reserved = uint32(googlesql.ASTRowPatternAnchorEnums_AnchorEnd)
+	}
+}
+
+func disambiguateRowPatternOperation(a *FlatAST, id uint32) {
+	if a.UsedFallback || a.Nodes[id].Reserved != 0 {
+		return
+	}
+
+	n := a.Nodes[id]
+	start, end := int(n.Start), int(n.End)
+	if start >= end || end > len(a.SQL) {
+		return
+	}
+
+	if op, ok := rowPatternPrefixOp(a, start, end); ok {
+		a.Nodes[id].Reserved = op
+
+		return
+	}
+
+	if hasTopLevelPipeToken(a, id, start, end) {
+		a.Nodes[id].Reserved = uint32(googlesql.ASTRowPatternOperationEnums_OperationTypeAlternate)
+
+		return
+	}
+
+	a.Nodes[id].Reserved = uint32(googlesql.ASTRowPatternOperationEnums_OperationTypeConcat)
+}
+
+func rowPatternPrefixOp(a *FlatAST, start, end int) (uint32, bool) {
+	firstIdx := nextNonTriviaSQLToken(a.Tokens, start, end)
+	if firstIdx < 0 {
+		return 0, false
+	}
+
+	firstTxt := a.Tokens[firstIdx].Text(a.SQL)
+	if strings.EqualFold(firstTxt, "PERMUTE") {
+		return uint32(googlesql.ASTRowPatternOperationEnums_OperationTypePermute), true
+	}
+
+	if firstTxt == "{" || firstTxt == "{-" {
+		return uint32(googlesql.ASTRowPatternOperationEnums_OperationTypeExclude), true
+	}
+
+	return 0, false
+}
+
+func hasTopLevelPipeToken(a *FlatAST, id uint32, start, end int) bool {
+	_, tokIdx, ok := syntax.TokenAt(a.Tokens, start)
+	if !ok {
+		return false
+	}
+
+	for i := tokIdx; i < len(a.Tokens); i++ {
+		tok := a.Tokens[i]
+		if tok.Start >= end {
+			return false
+		}
+
+		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() || offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+			continue
+		}
+
+		if tok.Text(a.SQL) == "|" {
 			return true
 		}
 	}

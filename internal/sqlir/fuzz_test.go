@@ -138,9 +138,9 @@ func FuzzFlatASTDecoderEquivalence(f *testing.F) {
 	})
 }
 
-// fuzzChunkDepths are small DebugString chunk depths that force chunk
-// splicing on nearly every fuzz input; production uses sqlir.DebugChunkDepth.
-var fuzzChunkDepths = []int32{1, 2, 5}
+// fuzzChunkDepths includes small chunk depths (1, 2, 5) that force chunk
+// splicing on nearly every fuzz input, plus production sqlir.DebugChunkDepth.
+var fuzzChunkDepths = []int32{1, 2, 5, sqlir.DebugChunkDepth}
 
 func parseAndExtractPair(
 	stmtSQL string,
