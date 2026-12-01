@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -526,7 +525,7 @@ func (s compiledStyle) matches(matchPath, baseName string) bool {
 			target = matchPath
 		}
 
-		if matched, err := path.Match(s.include, target); err == nil && matched {
+		if MatchGlob(s.include, target) {
 			return true
 		}
 	}
@@ -534,14 +533,25 @@ func (s compiledStyle) matches(matchPath, baseName string) bool {
 	return false
 }
 
+// Clone returns a deep copy of o, or nil when o is nil.
+func (o *LSPOptions) Clone() *LSPOptions {
+	if o == nil {
+		return nil
+	}
+
+	cp := *o
+	cp.SchemaDirs = slices.Clone(o.SchemaDirs)
+	cp.ProjectCacheTTLSeconds = NormalizeProjectCacheTTLs(o.ProjectCacheTTLSeconds)
+
+	return &cp
+}
+
 func clonePrintOptions(src *formatter.PrintOptions) *formatter.PrintOptions {
 	if src == nil {
 		return formatter.DefaultPrintOptions()
 	}
 
-	cp := *src
-
-	return &cp
+	return src.Clone()
 }
 
 func cloneLSPOptions(src *LSPOptions) *LSPOptions {
@@ -549,11 +559,7 @@ func cloneLSPOptions(src *LSPOptions) *LSPOptions {
 		return DefaultLSPOptions()
 	}
 
-	cp := *src
-	cp.SchemaDirs = slices.Clone(src.SchemaDirs)
-	cp.ProjectCacheTTLSeconds = NormalizeProjectCacheTTLs(src.ProjectCacheTTLSeconds)
-
-	return &cp
+	return src.Clone()
 }
 
 func decodeLSPOptions(

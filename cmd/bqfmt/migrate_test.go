@@ -23,9 +23,11 @@ func TestConfigMigrateCommand(t *testing.T) {
 	sqlPath := filepath.Join(dir, "q.sql")
 	require.NoError(t, os.WriteFile(sqlPath, []byte("SELECT 1\n"), 0o600))
 
+	// Before migration, .bqfmt.toml is ignored at runtime (defaults apply).
 	var before, beforeErr bytes.Buffer
 	require.Equal(t, 0, run([]string{sqlPath}, nil, &before, &beforeErr))
-	assert.Equal(t, 1, strings.Count(beforeErr.String(), "is deprecated"), "warned once")
+	assert.Equal(t, "SELECT 1\n", before.String())
+	assert.Empty(t, beforeErr.String())
 
 	var out, errOut bytes.Buffer
 	require.Equal(t, 0, run([]string{"config", "migrate", dir}, nil, &out, &errOut), errOut.String())
@@ -34,9 +36,10 @@ func TestConfigMigrateCommand(t *testing.T) {
 	assert.NoFileExists(t, legacy)
 	assert.FileExists(t, bqconfig.FolderConfigPath(dir))
 
+	// After migration, .bqlang/config.toml takes effect (lowercase keywords).
 	var after, afterErr bytes.Buffer
 	require.Equal(t, 0, run([]string{sqlPath}, nil, &after, &afterErr))
-	assert.Equal(t, before.String(), after.String(), "migration keeps the formatting")
+	assert.Equal(t, "select 1\n", after.String(), "migrated config applies keyword_style = LOWER_CASE")
 	assert.Empty(t, afterErr.String())
 
 	var again bytes.Buffer

@@ -44,16 +44,20 @@ func setupBqlintWorkspace(t *testing.T) string {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "corp.sales.orders.json"), []byte(ordersSchema), 0o600))
 
-	cfg := `[lsp]
-default_project = "corp"
-default_dataset = "sales"
-schema_dirs = ["./schemas"]
-cache_dir = "` + filepath.ToSlash(filepath.Join(ws, "cache")) + `"
-bigquery_api_enabled = true
-`
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".bqfmt.toml"), []byte(cfg), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(ws)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\ncache_dir = \""+filepath.ToSlash(filepath.Join(ws, "cache"))+"\"\n"), 0o600))
 
 	return ws
+}
+
+func bqlintCatalogArgs(ws string) []string {
+	return []string{
+		"--project", "corp",
+		"--dataset", "sales",
+		"--schema-dir", filepath.Join(ws, "schemas"),
+		"--cache-dir", filepath.Join(ws, "cache"),
+	}
 }
 
 func TestBqlintDefaultResolveFalseZeroCacheDBAndZeroHTTP(t *testing.T) {
@@ -120,11 +124,12 @@ func TestBqlintResolveTrueCheckAliasAndSelectors(t *testing.T) {
 	queryPath := filepath.Join(ws, "q.sql")
 	require.NoError(t, os.WriteFile(queryPath, []byte("SELECT total_amt FROM orders\n"), 0o600))
 
-	// Override bigquery_api_enabled = false via CLI so offline schema_dirs are used cleanly.
+	// Pass catalog flags with --bigquery-api=false so offline schema_dirs are used cleanly.
+	catArgs := bqlintCatalogArgs(ws)
 	var stdout, stderr bytes.Buffer
 	code := run(
 		t.Context(),
-		[]string{"check", "--resolve=true", "--bigquery-api=false", "--format", "json", queryPath},
+		append(append([]string{"check", "--resolve=true", "--bigquery-api=false", "--format", "json"}, catArgs...), queryPath),
 		strings.NewReader(""),
 		&stdout,
 		&stderr,
@@ -143,7 +148,7 @@ func TestBqlintResolveTrueCheckAliasAndSelectors(t *testing.T) {
 	stderr.Reset()
 	code = run(
 		t.Context(),
-		[]string{"--resolve=true", "--bigquery-api=false", "--ignore", "require_partition_filter", "--format", "json", queryPath},
+		append(append([]string{"--resolve=true", "--bigquery-api=false", "--ignore", "require_partition_filter", "--format", "json"}, catArgs...), queryPath),
 		strings.NewReader(""),
 		&stdout,
 		&stderr,
@@ -170,12 +175,13 @@ func TestBqlintStdinGitignoreFormatsAndExitCodes(t *testing.T) {
 	assert.Equal(t, 0, code, stderr.String())
 	assert.Equal(t, "[]\n", stdout.String())
 
-	// Stdin with --stdin-filename + --resolve=true discovers .bqfmt.toml.
+	// Stdin with --stdin-filename + --resolve=true discovers .bqlang/config.toml.
+	catArgs := bqlintCatalogArgs(ws)
 	stdout.Reset()
 	stderr.Reset()
 	code = run(
 		t.Context(),
-		[]string{"--resolve=true", "--bigquery-api=false", "--stdin-filename", filepath.Join(ws, "stdin.sql"), "--format", "text"},
+		append([]string{"--resolve=true", "--bigquery-api=false", "--stdin-filename", filepath.Join(ws, "stdin.sql"), "--format", "text"}, catArgs...),
 		strings.NewReader("SELECT total_amt FROM orders\n"),
 		&stdout,
 		&stderr,
@@ -202,7 +208,7 @@ func TestBqlintStdinGitignoreFormatsAndExitCodes(t *testing.T) {
 	stderr.Reset()
 	code = run(
 		t.Context(),
-		[]string{"--resolve=true", "--bigquery-api=false", "--fail-on", "error", "--stdin-filename", filepath.Join(ws, "stdin.sql")},
+		append([]string{"--resolve=true", "--bigquery-api=false", "--fail-on", "error", "--stdin-filename", filepath.Join(ws, "stdin.sql")}, catArgs...),
 		strings.NewReader("SELECT total_amt FROM orders\n"),
 		&stdout,
 		&stderr,

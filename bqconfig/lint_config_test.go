@@ -161,7 +161,7 @@ func TestResolveAndFormatAfterFixModesTOMLAndJSON(t *testing.T) {
 			assert.Contains(t, err.Error(), ErrInvalidLintOption.Error())
 
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, LegacyFileName)
+			cfgPath := filepath.Join(dir, FileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\n"+tomlStr), 0o600))
 			_, loaderErr := NewLoader(cfgPath)
 			require.ErrorIs(t, loaderErr, ErrInvalidLintOption)
@@ -297,7 +297,7 @@ func TestLintRulesSchemaAllRulesAndValidation(t *testing.T) {
 				}
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, LegacyFileName)
+				cfgPath := filepath.Join(dir, FileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte("[lint.rules."+key+"]\n"), 0o600))
 
 				loader, err := NewLoader(cfgPath)
@@ -318,7 +318,7 @@ func TestLintRulesSchemaAllRulesAndValidation(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, LegacyFileName)
+		cfgPath := filepath.Join(dir, FileName)
 		content := `
 [lint.rules.al06]
 min_alias_length = 2
@@ -456,7 +456,7 @@ match_source = true
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, LegacyFileName)
+				cfgPath := filepath.Join(dir, FileName)
 				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
 
 				_, err := NewLoader(cfgPath)
@@ -588,7 +588,7 @@ func TestAbsoluteGlobPreservationAcrossDecodeMergeAndMatch(t *testing.T) {
 		t.Parallel()
 
 		repoDir := t.TempDir()
-		cfgPath := filepath.Join(repoDir, LegacyFileName)
+		cfgPath := filepath.Join(repoDir, FileName)
 		cfg := `
 [lint]
 exclude = ["/tmp/outside/*.sql", "//var//./log/*.sql/", 'c:\outside\*.sql\']
@@ -659,7 +659,7 @@ extend_exclude = ["/**/*.sql"]
 			"[lint.per_file_ignores]\n'C:/..' = ['BQP001']\n",
 		} {
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, LegacyFileName)
+			cfgPath := filepath.Join(dir, FileName)
 			require.NoError(t, os.WriteFile(cfgPath, []byte(bad), 0o600))
 			_, err := NewLoader(cfgPath)
 			require.ErrorIs(t, err, ErrInvalidLintOption)

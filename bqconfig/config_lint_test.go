@@ -29,26 +29,33 @@ func TestLintSeverityDefaultsValidationAndMerge(t *testing.T) {
 	require.ErrorIs(t, badCluster.Validate(), bqconfig.ErrInvalidLSPOption)
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, ".bqfmt.toml")
+	cfgPath := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
 	tomlText := `
-[lsp]
-missing_partition_filter_severity = "error"
-clustering_filter_severity = "info"
+[lint.severity]
+BQP002 = "error"
+BQP003 = "info"
 `
 	require.NoError(t, os.WriteFile(cfgPath, []byte(tomlText), 0o600))
 
-	loader, err := bqconfig.NewLoader("")
+	loader, err := bqconfig.NewLoader("", bqconfig.WithUserConfig(""))
 	require.NoError(t, err)
 
 	loaded, err := loader.ConfigFor(filepath.Join(dir, "query.sql"), false)
 	require.NoError(t, err)
-	assert.Equal(t, bqconfig.SeverityError, loaded.LSP.MissingPartitionFilterSeverity)
-	assert.Equal(t, bqconfig.SeverityInfo, loaded.LSP.ClusteringFilterSeverity)
-	assert.True(t, loaded.LSPDefined.MissingPartitionFilterSeverity)
-	assert.True(t, loaded.LSPDefined.ClusteringFilterSeverity)
+	assert.Equal(t, bqconfig.SeverityError, loaded.Lint.Severity["BQP002"])
+	assert.Equal(t, bqconfig.SeverityInfo, loaded.Lint.Severity["BQP003"])
+	assert.True(t, loaded.LintDefined.Severity)
 
-	// Client sets clustering_filter_severity = "off" and require_partition_filter_severity = "hint";
-	// file explicitly sets missing_partition_filter_severity = "error" and clustering_filter_severity = "info".
+	// MergeLSPOptions: file-side LSP overrides beat client-side LSP values where defined.
+	fileOpts := bqconfig.DefaultLSPOptions()
+	fileOpts.MissingPartitionFilterSeverity = bqconfig.SeverityError
+	fileOpts.ClusteringFilterSeverity = bqconfig.SeverityInfo
+	fileDef := bqconfig.LSPDefinedFields{
+		MissingPartitionFilterSeverity: true,
+		ClusteringFilterSeverity:       true,
+	}
+
 	clientOpts := bqconfig.DefaultLSPOptions()
 	clientOpts.RequirePartitionFilterSeverity = bqconfig.SeverityHint
 	clientOpts.MissingPartitionFilterSeverity = bqconfig.SeverityOff
@@ -59,7 +66,7 @@ clustering_filter_severity = "info"
 		ClusteringFilterSeverity:       true,
 	}
 
-	merged := bqconfig.MergeLSPOptions(loaded.LSP, loaded.LSPDefined, clientOpts, clientDef)
+	merged := bqconfig.MergeLSPOptions(fileOpts, fileDef, clientOpts, clientDef)
 	assert.Equal(t, bqconfig.SeverityHint, merged.RequirePartitionFilterSeverity)
 	assert.Equal(t, bqconfig.SeverityError, merged.MissingPartitionFilterSeverity)
 	assert.Equal(t, bqconfig.SeverityInfo, merged.ClusteringFilterSeverity)

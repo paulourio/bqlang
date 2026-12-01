@@ -9,7 +9,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/bqconfig"
 )
+
+func writeFolderCfg(t *testing.T, dir, content string) string {
+	t.Helper()
+
+	cfgPath := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0o600))
+
+	return cfgPath
+}
 
 func TestConfigSchemas(t *testing.T) {
 	t.Parallel()
@@ -33,26 +45,20 @@ func TestConfigSchemas(t *testing.T) {
 			want: "SELECT 1 AS a\n",
 		},
 		{
-			name: "flat options",
-			toml: "keyword_style = \"LOWER_CASE\"\n",
+			name: "format table section",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n",
 			sql:  "SELECT 1 AS a",
 			want: "select 1 as a\n",
 		},
 		{
-			name: "options table section",
-			toml: "[options]\nkeyword_style = \"LOWER_CASE\"\n",
-			sql:  "SELECT 1 AS a",
-			want: "select 1 as a\n",
-		},
-		{
-			name: "print_options table section",
-			toml: "[print_options]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n",
+			name: "format table section with indentation",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n",
 			sql:  "SELECT a, b FROM t WHERE a = 1 AND b = 2",
 			want: "select a, b\n  from t\n where a = 1\n   and b = 2\n",
 		},
 		{
-			name: "multi-style without default_style falls back to first style",
-			toml: "[[styles]]\nname = \"first\"\n[styles.options]\nkeyword_style = \"LOWER_CASE\"\n\n[[styles]]\nname = \"second\"\n[styles.options]\nkeyword_style = \"UPPER_CASE\"\n",
+			name: "format styles overlay falls back to base format for stdin",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[[format.styles]]\nname = \"second\"\ninclude = \"*.sql\"\n[format.styles.options]\nkeyword_style = \"UPPER_CASE\"\n",
 			sql:  "SELECT 1 AS a",
 			want: "select 1 as a\n",
 		},
@@ -63,14 +69,13 @@ func TestConfigSchemas(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			cfgPath := filepath.Join(dir, ".bqfmt.toml")
-			require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
+			cfgPath := writeFolderCfg(t, dir, tc.toml)
 
 			var stdout, stderr bytes.Buffer
 
 			code := run([]string{"-config", cfgPath}, strings.NewReader(tc.sql), &stdout, &stderr)
 			require.Equal(t, 0, code, stderr.String())
-			assert.Empty(t, withoutDeprecation(stderr.String()))
+			assert.Empty(t, stderr.String())
 			assert.Equal(t, tc.want, stdout.String())
 		})
 	}
@@ -86,92 +91,62 @@ func TestConfigValidationErrors(t *testing.T) {
 	}{
 		{
 			name:    "malformed toml syntax",
-			toml:    "keyword_style = [unclosed\n",
+			toml:    "[format]\nkeyword_style = [unclosed\n",
 			wantErr: "parse config",
 		},
 		{
-			name:    "unknown key in flat config",
+			name:    "unknown top-level key",
 			toml:    "unknown_option = true\n",
 			wantErr: `unknown option "unknown_option"`,
 		},
 		{
-			name:    "unknown key in options section",
-			toml:    "[options]\nunknown_option = true\n",
-			wantErr: `unknown option "options.unknown_option"`,
+			name:    "unknown key in format section",
+			toml:    "[format]\nunknown_option = true\n",
+			wantErr: `unknown option "format.unknown_option"`,
 		},
 		{
-			name:    "unknown key in print_options section",
-			toml:    "[print_options]\nunknown_option = true\n",
-			wantErr: `unknown option "print_options.unknown_option"`,
+			name:    "legacy options section rejected",
+			toml:    "[options]\nindentation = 2\n",
+			wantErr: "options",
 		},
 		{
-			name:    "unknown top-level key alongside options section",
-			toml:    "stray_key = 1\n[options]\nindentation = 2\n",
-			wantErr: `unknown option "stray_key"`,
+			name:    "legacy print_options section rejected",
+			toml:    "[print_options]\nindentation = 2\n",
+			wantErr: "print_options",
 		},
 		{
-			name:    "unknown field inside styles entry",
-			toml:    "[[styles]]\nname = \"s\"\nunknown_field = \"x\"\n",
-			wantErr: `unknown option "styles.unknown_field"`,
+			name:    "legacy styles section rejected",
+			toml:    "[[styles]]\nname = \"s\"\n",
+			wantErr: "styles",
 		},
 		{
-			name:    "unknown key inside second styles.options entry",
-			toml:    "[[styles]]\nname = \"a\"\n[styles.options]\nindentation = 2\n[[styles]]\nname = \"b\"\n[styles.options]\nbad_opt = 1\n",
-			wantErr: `unknown option "styles.options.bad_opt"`,
+			name:    "unknown field inside format.styles entry",
+			toml:    "[[format.styles]]\nname = \"s\"\nunknown_field = \"x\"\n",
+			wantErr: `unknown option "format.styles.unknown_field"`,
+		},
+		{
+			name:    "unknown key inside second format.styles.options entry",
+			toml:    "[[format.styles]]\nname = \"a\"\n[format.styles.options]\nindentation = 2\n[[format.styles]]\nname = \"b\"\n[format.styles.options]\nbad_opt = 1\n",
+			wantErr: `unknown option "format.styles.options.bad_opt"`,
 		},
 		{
 			name:    "invalid regex in style",
-			toml:    "[[styles]]\nname = \"bad\"\nregex = \"[unclosed\"\n",
+			toml:    "[[format.styles]]\nname = \"bad\"\nregex = \"[unclosed\"\n",
 			wantErr: `style "bad" regex`,
 		},
 		{
 			name:    "invalid include glob in style",
-			toml:    "[[styles]]\nname = \"s\"\ninclude = \"[unclosed\"\n",
+			toml:    "[[format.styles]]\nname = \"s\"\ninclude = \"[unclosed\"\n",
 			wantErr: "syntax error in pattern",
 		},
 		{
-			name:    "conflicting options and print_options",
-			toml:    "[options]\nindentation = 2\n[print_options]\nindentation = 4\n",
-			wantErr: "conflicting configuration sections",
-		},
-		{
-			name:    "conflicting styles and options",
-			toml:    "[[styles]]\nname = \"a\"\n[options]\nindentation = 2\n",
-			wantErr: "conflicting configuration sections",
-		},
-		{
-			name:    "conflicting empty styles and options",
-			toml:    "styles = []\n[options]\nindentation = 2\n",
-			wantErr: "conflicting configuration sections",
-		},
-		{
-			name:    "empty styles array",
-			toml:    "styles = []\n",
-			wantErr: "styles section must define at least one style",
-		},
-		{
-			name:    "duplicate style names",
-			toml:    "default_style = \"dup\"\n[[styles]]\nname = \"dup\"\n[[styles]]\nname = \"dup\"\n",
-			wantErr: `duplicate style name "dup"`,
-		},
-		{
-			name:    "missing default_style target",
-			toml:    "default_style = \"missing\"\n[[styles]]\nname = \"present\"\n",
-			wantErr: `default_style "missing" not found`,
-		},
-		{
-			name:    "orphan default_style without styles",
-			toml:    "default_style = \"custom\"\n[options]\nindentation = 2\n",
-			wantErr: "default_style requires a styles section",
-		},
-		{
 			name:    "negative integer option",
-			toml:    "indentation = -1\n",
+			toml:    "[format]\nindentation = -1\n",
 			wantErr: "invalid print option",
 		},
 		{
 			name:    "invalid enum option in style",
-			toml:    "[[styles]]\nname = \"s\"\n[styles.options]\nkeyword_style = \"BAD\"\n",
+			toml:    "[[format.styles]]\nname = \"s\"\n[format.styles.options]\nkeyword_style = \"BAD\"\n",
 			wantErr: "invalid print option",
 		},
 	}
@@ -226,36 +201,32 @@ func TestConfigStyleMatchingAcrossWorkingDirs(t *testing.T) {
 	require.NoError(t, os.MkdirAll(deepDir, 0o750))
 
 	cfgContent := `
-default_style = "default"
-
-[[styles]]
-name = "mart_regex"
-regex = "^mart/"
-[styles.options]
-keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "staging_path_glob"
-include = "staging/*.sql"
-[styles.options]
-keyword_style = "LOWER_CASE"
-bool_style = "LOWER_CASE"
-
-[[styles]]
-name = "jinja_basename_glob"
-include = "*.sql.j2"
-[styles.options]
-keyword_style = "LOWER_CASE"
-null_style = "LOWER_CASE"
-
-[[styles]]
-name = "default"
-[styles.options]
+[format]
 keyword_style = "UPPER_CASE"
 bool_style = "UPPER_CASE"
 null_style = "UPPER_CASE"
+
+[[format.styles]]
+name = "mart_regex"
+regex = "^mart/"
+[format.styles.options]
+keyword_style = "LOWER_CASE"
+
+[[format.styles]]
+name = "staging_path_glob"
+include = "staging/*.sql"
+[format.styles.options]
+keyword_style = "LOWER_CASE"
+bool_style = "LOWER_CASE"
+
+[[format.styles]]
+name = "jinja_basename_glob"
+include = "*.sql.j2"
+[format.styles.options]
+keyword_style = "LOWER_CASE"
+null_style = "LOWER_CASE"
 `
-	require.NoError(t, os.WriteFile(filepath.Join(repo, ".bqfmt.toml"), []byte(cfgContent), 0o600))
+	writeFolderCfg(t, repo, cfgContent)
 
 	martFile := filepath.Join(martDir, "orders.sql")
 	stagingFile := filepath.Join(stagingDir, "raw.sql")
@@ -304,7 +275,7 @@ null_style = "UPPER_CASE"
 	require.Equal(t, 0, code, stderr.String())
 	assert.Equal(t, "select true, NULL\n", stdout.String())
 
-	// Stdin from mart/ discovers repo/.bqfmt.toml and uses default_style (not file filters).
+	// Stdin from mart/ discovers repo/.bqlang/config.toml and uses base [format] (not file filters).
 	t.Chdir(martDir)
 	stdout.Reset()
 	stderr.Reset()
@@ -337,7 +308,7 @@ null_style = "UPPER_CASE"
 func TestConfigNestedDiscoveryAndExplicitOverride(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nested .bqfmt.toml overrides parent without leaking to sibling", func(t *testing.T) {
+	t.Run("nested .bqlang/config.toml overrides parent without leaking to sibling", func(t *testing.T) {
 		t.Parallel()
 
 		root := t.TempDir()
@@ -346,8 +317,8 @@ func TestConfigNestedDiscoveryAndExplicitOverride(t *testing.T) {
 		require.NoError(t, os.MkdirAll(childDir, 0o750))
 		require.NoError(t, os.MkdirAll(siblingDir, 0o750))
 
-		require.NoError(t, os.WriteFile(filepath.Join(root, ".bqfmt.toml"), []byte("keyword_style = \"LOWER_CASE\"\n"), 0o600))
-		require.NoError(t, os.WriteFile(filepath.Join(root, "child", ".bqfmt.toml"), []byte("keyword_style = \"UPPER_CASE\"\n"), 0o600))
+		writeFolderCfg(t, root, "[format]\nkeyword_style = \"LOWER_CASE\"\n")
+		writeFolderCfg(t, filepath.Join(root, "child"), "[format]\nkeyword_style = \"UPPER_CASE\"\n")
 
 		childFile := filepath.Join(childDir, "a.sql")
 		siblingFile := filepath.Join(siblingDir, "b.sql")
@@ -361,7 +332,7 @@ func TestConfigNestedDiscoveryAndExplicitOverride(t *testing.T) {
 		assert.Equal(t, "SELECT 1\nselect 2\n", stdout.String())
 	})
 
-	t.Run("explicit -config overrides broken local .bqfmt.toml and matches external paths", func(t *testing.T) {
+	t.Run("explicit -config overrides broken local .bqlang/config.toml and matches external paths", func(t *testing.T) {
 		t.Parallel()
 
 		cfgDir := t.TempDir()
@@ -370,22 +341,18 @@ func TestConfigNestedDiscoveryAndExplicitOverride(t *testing.T) {
 		require.NoError(t, os.MkdirAll(subDir, 0o750))
 
 		// Broken local config that must be ignored when -config is set.
-		require.NoError(t, os.WriteFile(filepath.Join(subDir, ".bqfmt.toml"), []byte("broken = [[["), 0o600))
+		writeFolderCfg(t, subDir, "broken = [[[")
 
 		externalCfg := filepath.Join(cfgDir, "shared.toml")
 		require.NoError(t, os.WriteFile(externalCfg, []byte(`
-default_style = "default"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "special"
 regex = "special/[^/]+\\.sql$"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "default"
-[styles.options]
-keyword_style = "UPPER_CASE"
 `), 0o600))
 
 		targetFile := filepath.Join(subDir, "q.sql")
@@ -398,11 +365,11 @@ keyword_style = "UPPER_CASE"
 		assert.Equal(t, "select 1\n", stdout.String())
 	})
 
-	t.Run("broken discovered .bqfmt.toml fails all files in directory cleanly", func(t *testing.T) {
+	t.Run("broken discovered .bqlang/config.toml fails all files in directory cleanly", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, ".bqfmt.toml"), []byte("unknown_key = 42\n"), 0o600))
+		writeFolderCfg(t, dir, "unknown_key = 42\n")
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "a.sql"), []byte("SELECT 1"), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "b.sql"), []byte("SELECT 2"), 0o600))
 
@@ -418,29 +385,25 @@ keyword_style = "UPPER_CASE"
 		t.Parallel()
 
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, ".bqfmt.toml"), []byte(`
-default_style = "fallback"
+		writeFolderCfg(t, dir, `
+[format]
+keyword_style = "UPPER_CASE"
+bool_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "specific"
 regex = "^priority_"
 include = "*.bql"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "catchall"
 include = "*.sql"
-[styles.options]
+[format.styles.options]
 keyword_style = "UPPER_CASE"
 bool_style = "LOWER_CASE"
-
-[[styles]]
-name = "fallback"
-[styles.options]
-keyword_style = "UPPER_CASE"
-bool_style = "UPPER_CASE"
-`), 0o600))
+`)
 
 		prioritySQL := filepath.Join(dir, "priority_one.sql")
 		bqlFile := filepath.Join(dir, "other.bql")

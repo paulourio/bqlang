@@ -17,7 +17,9 @@ func TestWalkTargetsGitignoreExcludeSymlinksAndOrdering(t *testing.T) {
 
 	ws := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(ws, ".gitignore"), []byte("ignored_dir/\n*.gen.sql\n!keep.gen.sql\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".bqfmt.toml"), []byte("[lint]\nexclude = [\"target/**\"]\n"), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(ws)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\nexclude = [\"target/**\"]\n"), 0o600))
 
 	filesToCreate := []string{
 		"b.sql",

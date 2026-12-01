@@ -768,3 +768,226 @@ process.stdout.write(JSON.stringify(sandbox.module.exports._readLspSettings()));
 		"shared-proj":          432000,
 	}, got.ProjectCacheTTLSeconds)
 }
+
+func TestVSCodeExtensionCompletionTextEditConfigSaveAndLintSettings(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping extension.js behavioral contract test")
+	}
+
+	extDir := t.TempDir()
+	require.NoError(t, editors.Export(editors.TargetVSCodeDir, extDir, editors.Options{}))
+
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+
+const extSource = fs.readFileSync(process.argv[1], 'utf8');
+const mockInspected = {
+  'lint.fixOnSave': { globalValue: true },
+  'lint.select': { workspaceValue: ['@no-catalog'] },
+  'lint.severity': { workspaceValue: { BQP001: 'error' } }
+};
+const mockValues = {
+  'lint.fixOnSave': true,
+  'lint.select': ['@no-catalog'],
+  'lint.severity': { BQP001: 'error' }
+};
+
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+}
+class Range {
+  constructor(start, end) { this.start = start; this.end = end; }
+}
+class SnippetString {
+  constructor(value) { this.value = value; this._isSnippet = true; }
+}
+class CompletionItem {
+  constructor(label, kind) { this.label = label; this.kind = kind; }
+}
+class CompletionList {
+  constructor(items, isIncomplete) { this.items = items; this.isIncomplete = isIncomplete; }
+}
+
+let completionProvider = null;
+const vscodeMock = {
+  Position,
+  Range,
+  SnippetString,
+  CompletionItem,
+  CompletionList,
+  CompletionItemKind: { Keyword: 14, Field: 5, Function: 3, Text: 1 },
+  CodeActionKind: {
+    QuickFix: { value: 'quickfix', append: (s) => ({ value: 'quickfix.' + s }) },
+    SourceFixAll: { value: 'source.fixAll', append: (s) => ({ value: 'source.fixAll.' + s }) }
+  },
+  SemanticTokensLegend: function() {},
+  StatusBarAlignment: { Right: 2 },
+  EventEmitter: function() { return { event: () => {}, fire: () => {}, dispose: () => {} }; },
+  window: {
+    createOutputChannel: () => ({ appendLine: () => {}, dispose: () => {} }),
+    createStatusBarItem: () => ({ show: () => {}, hide: () => {}, dispose: () => {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
+    onDidChangeTextEditorSelection: () => ({ dispose: () => {} }),
+    activeTextEditor: null
+  },
+  commands: { registerCommand: () => ({ dispose: () => {} }) },
+  languages: {
+    createDiagnosticCollection: () => ({ set: () => {}, delete: () => {}, clear: () => {}, dispose: () => {} }),
+    registerDocumentSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerDocumentRangeSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerHoverProvider: () => ({ dispose: () => {} }),
+    registerCompletionItemProvider: (_sel, prov) => { completionProvider = prov; return { dispose: () => {} }; },
+    registerDefinitionProvider: () => ({ dispose: () => {} }),
+    registerDocumentSymbolProvider: () => ({ dispose: () => {} }),
+    registerSignatureHelpProvider: () => ({ dispose: () => {} }),
+    registerCodeLensProvider: () => ({ dispose: () => {} }),
+    registerCodeActionsProvider: () => ({ dispose: () => {} }),
+    registerDocumentFormattingEditProvider: () => ({ dispose: () => {} }),
+    registerInlineCompletionItemProvider: () => ({ dispose: () => {} })
+  },
+  workspace: {
+    textDocuments: [],
+    getConfiguration: () => ({
+      inspect: (k) => mockInspected[k],
+      get: (k) => mockValues[k]
+    }),
+    onDidOpenTextDocument: () => ({ dispose: () => {} }),
+    onDidChangeTextDocument: () => ({ dispose: () => {} }),
+    onWillSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidCloseTextDocument: () => ({ dispose: () => {} }),
+    onDidChangeConfiguration: () => ({ dispose: () => {} })
+  }
+};
+
+const sandbox = {
+  require: (mod) => (mod === 'vscode' ? vscodeMock : require(mod)),
+  module: { exports: {} },
+  exports: {},
+  Buffer,
+  process,
+  setTimeout,
+  clearTimeout
+};
+vm.runInNewContext(
+  extSource + '\nmodule.exports._helpers = { readLspSettings, isConfigFileName, activate };',
+  sandbox
+);
+
+const { readLspSettings, isConfigFileName, activate } = sandbox.module.exports._helpers;
+const settings = readLspSettings();
+const configChecks = {
+  folderConfig: isConfigFileName('/repo/.bqlang/config.toml'),
+  userConfig: isConfigFileName('/home/u/.config/bqlang/config.toml'),
+  legacyIgnored: isConfigFileName('/repo/.bqfmt.toml'),
+  otherTomlIgnored: isConfigFileName('/repo/Cargo.toml')
+};
+
+// Patch BqplsClient before activate so it never spawns a child process.
+vm.runInNewContext([
+  "BqplsClient.prototype.ensureStarted = async () => {};",
+  "BqplsClient.prototype.ensureDocumentOpen = async () => {};",
+  "BqplsClient.prototype.sendRequest = async (method) => {",
+  "  if (method === 'textDocument/completion') {",
+  "    return {",
+  "      isIncomplete: false,",
+  "      items: [",
+  "        {",
+  "          label: 'ORDER BY',",
+  "          kind: 14,",
+  "          textEdit: {",
+  "            range: { start: { line: 0, character: 10 }, end: { line: 0, character: 17 } },",
+  "            newText: 'ORDER BY'",
+  "          }",
+  "        },",
+  "        {",
+  "          label: 'COUNT()',",
+  "          kind: 3,",
+  "          insertTextFormat: 2,",
+  "          textEdit: {",
+  "            range: { start: { line: 0, character: 7 }, end: { line: 0, character: 12 } },",
+  "            newText: 'COUNT($1)'",
+  "          }",
+  "        }",
+  "      ]",
+  "    };",
+  "  }",
+  "  return null;",
+  "};"
+].join('\n'), sandbox);
+
+activate({ subscriptions: [] });
+const fakeDoc = { uri: { toString: () => 'file:///q.sql' }, languageId: 'bqlang' };
+
+completionProvider.provideCompletionItems(fakeDoc, new Position(0, 17), null, {}).then((list) => {
+  process.stdout.write(JSON.stringify({
+    settings,
+    configChecks,
+    items: list.items.map((it) => ({
+      label: it.label,
+      range: it.range,
+      insertText: it.insertText
+    }))
+  }));
+  process.exit(0);
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, filepath.Join(extDir, "extension.js"))
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "node execution failed: %s", string(out))
+
+	var got struct {
+		Settings struct {
+			Lint map[string]any `json:"lint"`
+		} `json:"settings"`
+		ConfigChecks struct {
+			FolderConfig     bool `json:"folderConfig"`
+			UserConfig       bool `json:"userConfig"`
+			LegacyIgnored    bool `json:"legacyIgnored"`
+			OtherTomlIgnored bool `json:"otherTomlIgnored"`
+		} `json:"configChecks"`
+		Items []struct {
+			Label string `json:"label"`
+			Range struct {
+				Start struct{ Line, Character int } `json:"start"`
+				End   struct{ Line, Character int } `json:"end"`
+			} `json:"range"`
+			InsertText any `json:"insertText"`
+		} `json:"items"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got), "raw output: %s", string(out))
+
+	// Server lint settings include select and severity, and never leak client-only fixOnSave.
+	assert.Equal(t, []any{"@no-catalog"}, got.Settings.Lint["select"])
+	assert.Equal(t, map[string]any{"BQP001": "error"}, got.Settings.Lint["severity"])
+	assert.NotContains(t, got.Settings.Lint, "fixOnSave")
+
+	// Save hook recognizes .bqlang/config.toml and bqlang/config.toml, ignores .bqfmt.toml.
+	assert.True(t, got.ConfigChecks.FolderConfig)
+	assert.True(t, got.ConfigChecks.UserConfig)
+	assert.False(t, got.ConfigChecks.LegacyIgnored)
+	assert.False(t, got.ConfigChecks.OtherTomlIgnored)
+
+	// Completion mapping preserves textEdit.range and SnippetString for insertTextFormat=2.
+	require.Len(t, got.Items, 2)
+	assert.Equal(t, "ORDER BY", got.Items[0].Label)
+	assert.Equal(t, 10, got.Items[0].Range.Start.Character)
+	assert.Equal(t, 17, got.Items[0].Range.End.Character)
+	assert.Equal(t, "ORDER BY", got.Items[0].InsertText)
+
+	assert.Equal(t, "COUNT()", got.Items[1].Label)
+	assert.Equal(t, 7, got.Items[1].Range.Start.Character)
+	assert.Equal(t, 12, got.Items[1].Range.End.Character)
+	snippet, ok := got.Items[1].InsertText.(map[string]any)
+	require.True(t, ok, "expected SnippetString object, got %T", got.Items[1].InsertText)
+	assert.Equal(t, true, snippet["_isSnippet"])
+	assert.Equal(t, "COUNT($1)", snippet["value"])
+}

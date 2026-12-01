@@ -351,6 +351,48 @@ function readMergedProjectCacheTtls(inspected) {
   return hasAny ? merged : null;
 }
 
+const LINT_SERVER_SETTING_KEYS = [
+  'enabled',
+  'select',
+  'extendSelect',
+  'ignore',
+  'extendIgnore',
+  'fixable',
+  'unfixable',
+  'severity'
+];
+
+function isConfigFileName(fileName) {
+  if (!fileName) {
+    return false;
+  }
+  const base = path.basename(fileName);
+  if (base !== 'config.toml') {
+    return false;
+  }
+  const parent = path.basename(path.dirname(fileName));
+  return parent === '.bqlang' || parent === 'bqlang';
+}
+
+function readLintSettings(cfg) {
+  const lint = {};
+  let hasAny = false;
+  for (const key of LINT_SERVER_SETTING_KEYS) {
+    const fullKey = `lint.${key}`;
+    const inspected = cfg.inspect(fullKey);
+    if (!isExplicitlyConfigured(inspected)) {
+      continue;
+    }
+    const val = cfg.get(fullKey);
+    if (val === undefined || val === null) {
+      continue;
+    }
+    lint[key] = val;
+    hasAny = true;
+  }
+  return hasAny ? lint : null;
+}
+
 function readLspSettings() {
   const cfg = vscode.workspace.getConfiguration('bqpls');
   const settings = {};
@@ -377,6 +419,10 @@ function readLspSettings() {
       continue;
     }
     settings[key] = val;
+  }
+  const lintSettings = readLintSettings(cfg);
+  if (lintSettings) {
+    settings.lint = lintSettings;
   }
   return settings;
 }
@@ -1262,8 +1308,17 @@ function activate(context) {
             } else if (typeof label === 'object') {
               item.filterText = it.label;
             }
-            if (it.insertText) {
-              item.insertText = it.insertText;
+            if (it.textEdit && it.textEdit.range && typeof it.textEdit.newText === 'string') {
+              item.range = fromLspRange(it.textEdit.range);
+              item.insertText =
+                it.insertTextFormat === 2
+                  ? new vscode.SnippetString(it.textEdit.newText)
+                  : it.textEdit.newText;
+            } else if (it.insertText) {
+              item.insertText =
+                it.insertTextFormat === 2
+                  ? new vscode.SnippetString(it.insertText)
+                  : it.insertText;
             }
             return item;
           });
@@ -1540,7 +1595,7 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId === LANGUAGE_ID || path.basename(doc.fileName || '') === '.bqfmt.toml') {
+      if (doc.languageId === LANGUAGE_ID || isConfigFileName(doc.fileName)) {
         client.ensureStarted().then(() => client.didSave(doc)).catch((err) => {
           output.appendLine(`Failed to notify save to bqpls: ${err.message}`);
         });
@@ -1566,7 +1621,10 @@ function activate(context) {
         });
         return;
       }
-      if (LSP_SETTING_KEYS.some((key) => event.affectsConfiguration(`bqpls.${key}`))) {
+      if (
+        LSP_SETTING_KEYS.some((key) => event.affectsConfiguration(`bqpls.${key}`)) ||
+        LINT_SERVER_SETTING_KEYS.some((key) => event.affectsConfiguration(`bqpls.lint.${key}`))
+      ) {
         client.ensureStarted().then(() => {
           client.sendNotification('workspace/didChangeConfiguration', {
             settings: readLspSettings()

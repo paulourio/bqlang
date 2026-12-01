@@ -10,10 +10,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"syscall"
 
+	"github.com/paulourio/bqlang/internal/buildinfo"
 	"github.com/paulourio/bqlang/internal/editors"
 	"github.com/paulourio/bqlang/internal/lintcli"
 	"github.com/paulourio/bqlang/internal/workerpool"
@@ -32,7 +32,10 @@ func main() {
 		os.Exit(lintcli.ServeWorker(lintcli.ProfileBQPLS, versionString(), os.Stdin, os.Stdout, os.Stderr))
 	}
 
-	os.Exit(run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -419,44 +422,5 @@ func resolveExecutablePath() string {
 }
 
 func versionString() string {
-	if version != "" && version != "dev" {
-		return version
-	}
-
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "dev"
-	}
-
-	if info.Main.Version != "" && info.Main.Version != "(devel)" {
-		return info.Main.Version
-	}
-
-	var (
-		rev      string
-		modified bool
-	)
-
-	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			rev = s.Value
-		case "vcs.modified":
-			modified = s.Value == "true"
-		}
-	}
-
-	if rev == "" {
-		return "dev"
-	}
-
-	if len(rev) > 12 {
-		rev = rev[:12]
-	}
-
-	if modified {
-		return "dev+" + rev + "-dirty"
-	}
-
-	return "dev+" + rev
+	return buildinfo.Version(version)
 }

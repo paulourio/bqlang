@@ -39,12 +39,11 @@ The environment variable `BQLANG_USER_CONFIG` overrides the user file path. An e
 
 ## 2. Discovery
 
-For a SQL file at path `P`, `bqconfig` checks each directory `D` from `dir(P)` upward for `D/.bqlang/config.toml` and `D/.bqfmt.toml`, and stops at the first directory that has one. A `.bqlang` folder without `config.toml` (holding only snippets, say) does not stop the walk.
+For a SQL file at path `P`, `bqconfig` checks each directory `D` from `dir(P)` upward for `D/.bqlang/config.toml`, and stops at the first directory that has one. A `.bqlang` folder without `config.toml` (holding only snippets, say) does not stop the walk.
 
 - **Inside the home directory**, the walk covers directories strictly below `$HOME`. The home directory itself is never checked, so `~/.bqlang/` is never read and the user file is the only personal file.
 - **Outside the home directory**, the walk stops at the mount boundary, where `st_dev` changes, or at `/`. This boundary avoids slow `stat` calls on network mounts.
 - **Ownership.** On Unix a candidate whose `st_uid` differs from `getuid()` is skipped with a warning. The rule follows Git's response to CVE-2022-24765, where a planted file in a shared parent directory influenced other users.
-- **Both files in one directory** is an error: `config /x: both .bqlang/config.toml and .bqfmt.toml exist; keep one`.
 - **Text without a path** (stdin, unsaved buffers, bqui job documents) is resolved as if it were a file in a directory the caller chooses: the working directory for the CLIs, the library root for bqui.
 - **An explicit `-config <path>`** flag replaces discovery for every input file. The user file still supplies labels, limits and `[ui]`.
 
@@ -137,7 +136,7 @@ Checks run only when a caller asks for a configuration. No goroutine watches the
 **Open documents in `bqpls`.** `bqpls` resolves a document's configuration when the document opens and keeps it, so a file edited by another program needs a signal. Three signals re-resolve every open document:
 
 1. `textDocument/didSave` of a configuration file open in the client;
-2. `workspace/didChangeWatchedFiles` for a configuration file. When the client supports dynamic registration, `bqpls` registers watchers for `**/.bqlang/config.toml`, `**/.bqfmt.toml`, the user file and the `-config` file after `initialized`;
+2. `workspace/didChangeWatchedFiles` for a configuration file. When the client supports dynamic registration, `bqpls` registers watchers for `**/.bqlang/config.toml`, the user file and the `-config` file after `initialized`;
 3. the `bqpls/reloadConfig` notification, for clients that cannot watch files. bqui sends it whenever it comes to the front.
 
 ## 6. Settings that are not in the file
@@ -147,7 +146,7 @@ Execution context and implementation knobs stay out of the configuration file:
 | Former `[lsp]` key | Now |
 | :--- | :--- |
 | `default_project`, `default_dataset` | bqui: the billing project picker and query context. CLIs: `-project`, `-dataset`, then gcloud's configured project. |
-| `schema_dirs` | Removed. Table metadata comes only from the catalog cache, which `bqpls` fills from BigQuery. |
+| `schema_dirs` | Editor client settings (`bqpls.schemaDirs` / `schema_dirs`) and CLI `-schema-dir` flag. |
 | `bigquery_api_enabled`, `gcloud_path` | Editor client settings and CLI flags. |
 | `cache_dir`, `cache_ttl_seconds`, `project_cache_ttl_seconds` | Editor client settings. bqui exposes "refresh table schemas after". |
 | `cost_estimation_enabled`, `cost_codelens_enabled`, `cost_status_bar_enabled`, `cost_hover_enabled`, `cost_dry_run_debounce_ms`, `diagnostics_enabled` | Editor client settings. |
@@ -167,9 +166,9 @@ The base of SARIF paths is a flag, not a key, because it depends on where a repo
 
 The default stays the working directory, so a viewer on the same machine can open the files without being told where the checkout is. Relative paths, a query or a fragment are rejected; a trailing `/` is added when missing.
 
-## 7. Legacy `.bqfmt.toml`
+## 7. Migrating from `.bqfmt.toml`
 
-Package `bqconfig` keeps reading `.bqfmt.toml` in its old layout (top-level options, `[options]`, `[print_options]`, or `default_style` with `[[styles]]`, plus `[lsp]` and `[lint]`) and converts it to the schema above. Every file under `formatter/testdata` must yield identical `PrintOptions` through the conversion. A legacy file produces one deprecation warning naming `bqfmt config migrate`, which writes `.bqlang/config.toml` beside it and keeps the old file as `.bqfmt.toml.bak`. Legacy `[lsp]` keys keep their old effect, except `schema_dirs`, which is ignored with a warning. A `config.toml` that contains `[lsp]` is an error pointing to section 6.
+Runtime discovery and loading no longer read `.bqfmt.toml`. Existing repositories can convert an old `.bqfmt.toml` in place with `bqfmt config migrate [dir]`, which calls `bqconfig.MigrateLegacy` to write `.bqlang/config.toml` and rename the original to `.bqfmt.toml.bak`. A `config.toml` that contains `[lsp]` is an error pointing to section 6.
 
 The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced by section 4: the nearest file decides, and inheritance needs `extends`.
 
@@ -190,7 +189,7 @@ Tests build directory trees under `t.TempDir()` with an injected home directory 
 
 | Area | Cases |
 | :--- | :--- |
-| Discovery | nearest file wins; walk stops below home; mount boundary; foreign owner skipped; both files error; explicit `-config`; `.bqlang` without `config.toml` |
+| Discovery | nearest file wins; walk stops below home; mount boundary; foreign owner skipped; `.bqfmt.toml` ignored; explicit `-config`; `.bqlang` without `config.toml` |
 | `extends` | key merge; array replace; glob rebasing; cycle; depth 9; missing target; folder target |
 | `unset` | inherited key; label; billing label; unknown path; limit stays |
 | Labels | the four-step order; placeholder sanitizing; invalid key; 65 labels |

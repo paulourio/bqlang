@@ -44,10 +44,11 @@ type checkRequest struct {
 type checkResponse struct {
 	Diagnostics []linter.Diagnostic `json:"diagnostics,omitempty"`
 	Fix         *linter.FixResult   `json:"fix,omitempty"`
-	// TableRefs carries FixResult.TableRefs, which FixResult's own JSON
-	// encoding leaves out, or, for a resolved check, the tables the file
-	// reads, which the parent's lint cache digests.
+	// TableRefs and ModelRefs carry FixResult.{TableRefs,ModelRefs}, which
+	// FixResult's own JSON encoding leaves out, or, for a resolved check, the
+	// tables and ML models the file reads, which the parent's lint cache digests.
 	TableRefs []catalog.TableRef `json:"tableRefs,omitempty"`
+	ModelRefs []catalog.TableRef `json:"modelRefs,omitempty"`
 	Err       string             `json:"err,omitempty"`
 }
 
@@ -143,7 +144,7 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 			return checkResponse{Err: fixErr.Error()}
 		}
 
-		return checkResponse{Fix: res, TableRefs: res.TableRefs}
+		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs}
 	}
 
 	res, err := s.linter.CheckWithMeta(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
@@ -170,7 +171,10 @@ func (s *session) resolveLocally(
 	}
 
 	prewarmBatch(ctx, []*prewarmTarget{newPrewarmTarget(parsed, store, lspOpts)}, s.opts.FetchTimeout)
-	refs := parsed.TableRefs(store.DefaultProject(), store.DefaultDataset())
+	defProj := store.DefaultProject()
+	defDS := store.DefaultDataset()
+	refs := parsed.TableRefs(defProj, defDS)
+	modelRefs := parsed.ModelRefs(defProj, defDS)
 
 	prepared, err := s.linter.AnalyzeParsed(ctx, parsed, store)
 	if err != nil {
@@ -183,7 +187,7 @@ func (s *session) resolveLocally(
 			return checkResponse{Err: fixErr.Error()}
 		}
 
-		return checkResponse{Fix: res, TableRefs: res.TableRefs}
+		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs}
 	}
 
 	diags, err := s.linter.CheckPrepared(ctx, prepared)
@@ -191,7 +195,7 @@ func (s *session) resolveLocally(
 		return checkResponse{Err: err.Error()}
 	}
 
-	return checkResponse{Diagnostics: diags, TableRefs: refs}
+	return checkResponse{Diagnostics: diags, TableRefs: refs, ModelRefs: modelRefs}
 }
 
 // callPool runs r on whichever parser frees first, this process's or a
@@ -252,6 +256,7 @@ func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.
 
 		if resp.Fix != nil {
 			resp.Fix.TableRefs = resp.TableRefs
+			resp.Fix.ModelRefs = resp.ModelRefs
 
 			return resp.Fix, nil
 		}
@@ -284,6 +289,7 @@ func (s *session) resolveFixFile(ctx context.Context, path, src string) (*linter
 	}
 
 	resp.Fix.TableRefs = resp.TableRefs
+	resp.Fix.ModelRefs = resp.ModelRefs
 
 	return resp.Fix, nil
 }

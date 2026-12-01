@@ -498,6 +498,10 @@ func fileValue(v reflect.Value) any {
 // validateSetting decodes a document that holds only value at path, as the
 // file cfgPath, and returns the decoder's error without the file name.
 func validateSetting(cfgPath, path string, value any) error {
+	if value == nil {
+		return &settingError{msg: "value must not be nil"}
+	}
+
 	doc := value
 	for _, seg := range slices.Backward(strings.Split(path, ".")) {
 		doc = map[string]any{seg: doc}

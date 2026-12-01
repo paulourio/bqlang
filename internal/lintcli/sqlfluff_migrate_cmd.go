@@ -8,7 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
+
+const maxSQLFluffConfigBytes = 1 << 20
 
 // runMigrateSQLFluffSubcommand implements `bqlint migrate-sqlfluff PATH...`:
 // it reads SQLFluff configs (.sqlfluff-style INI files, pyproject.toml, or
@@ -122,7 +126,7 @@ func expandSQLFluffPaths(paths []string) ([]string, error) {
 // other file as SQLFluff INI. ok is false for a pyproject.toml without
 // SQLFluff settings.
 func readSQLFluffFile(path string) (sqlfluffConfig, bool, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := fsbound.ReadFile(path, maxSQLFluffConfigBytes)
 	if err != nil {
 		return nil, false, err
 	}

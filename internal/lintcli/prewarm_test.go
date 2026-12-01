@@ -66,8 +66,8 @@ func TestPrewarmBatchConcurrentAndBacktickedRef(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
 
-	sqlA := "CREATE TEMP TABLE tmp AS WITH cte AS (SELECT 1 AS x) SELECT x FROM cte;\nSELECT * FROM t1 JOIN `p2.d2.t2` ON TRUE JOIN tmp ON TRUE;\n" //nolint:unqueryvet // test fixture
-	sqlB := "SELECT * FROM t3;\n"                                                                                                                   //nolint:unqueryvet // test fixture
+	sqlA := "CREATE TEMP TABLE tmp AS WITH cte AS (SELECT 1 AS x) SELECT x FROM cte;\nSELECT * FROM t1 JOIN `p2.d2.t2` ON TRUE JOIN tmp ON TRUE;\n"
+	sqlB := "SELECT * FROM t3;\n"
 
 	pA, err := l.ParseInput(t.Context(), sqlA, linter.CheckOptions{Filename: "a.sql"})
 	require.NoError(t, err)

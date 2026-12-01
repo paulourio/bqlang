@@ -9,6 +9,20 @@ In the `initialize` response, `bqpls` advertises custom request support under `c
 ```json
 {
   "capabilities": {
+    "hoverProvider": true,
+    "inlineCompletionProvider": true,
+    "codeActionProvider": {
+      "codeActionKinds": ["quickfix", "source.fixAll", "source.fixAll.bqpls"],
+      "resolveProvider": true
+    },
+    "executeCommandProvider": {
+      "commands": [
+        "bqpls.applyFixAll",
+        "bqpls.explainRule",
+        "bqpls.refreshTable",
+        "bqpls.refreshCatalog"
+      ]
+    },
     "semanticTokensProvider": {
       "legend": {
         "tokenTypes": [
@@ -25,7 +39,8 @@ In the `initialize` response, `bqpls` advertises custom request support under `c
       "full": { "delta": true }
     },
     "experimental": {
-      "bqplsStatements": true
+      "bqplsStatements": true,
+      "bqplsDocumentTables": true
     }
   }
 }
@@ -33,7 +48,7 @@ In the `initialize` response, `bqpls` advertises custom request support under `c
 
 ## 2. Client Settings (`initializationOptions` and `workspace/didChangeConfiguration`)
 
-Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.settings` accept a JSON object containing the keys of the `[lsp]` table in `.bqfmt.toml`. Keys are accepted in either `snake_case` or `camelCase`, and may optionally be wrapped inside a top-level `"bqpls"` or `"lsp"` object. Unrecognized keys are ignored. Explicit `.bqfmt.toml` values take precedence over client settings, which in turn take precedence over `ServerOptions.DefaultLSPOptions` and built-in defaults.
+Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.settings` accept a JSON object containing editor and catalog settings. Keys are accepted in either `snake_case` or `camelCase`, and may optionally be wrapped inside a top-level `"bqpls"` or `"lsp"` object. Unrecognized keys are ignored. For `[cost]` and `[lint]` settings, explicit `.bqlang/config.toml` values take precedence over client settings, which in turn take precedence over `ServerOptions.DefaultLSPOptions` and built-in defaults.
 
 ```json
 {
@@ -87,7 +102,7 @@ A `"lint"` object in the same settings selects lint rules the way the `[lint]` t
 - **Invalid settings.** `initialize` logs a warning and starts without client lint settings. `workspace/didChangeConfiguration` logs a warning and keeps the previous client settings, both `[lsp]` keys and `"lint"`.
 - **Replacement.** Each `didChangeConfiguration` replaces the client lint settings, and settings without a `"lint"` object clear them.
 - **Bounds.** Each selector list holds at most 1,024 entries, `severity` at most 1,024 keys, and the `"bqpls"` or `"lsp"` wrappers nest at most 4 deep; past a bound the settings are rejected with an error that names the limit.
-- **Precedence.** Command-line flags, `[lint.per_file_ignores]`, the folder's `[lint]` table, and legacy `[lsp]` severities all override the client's lint settings, which override rule defaults (`bqconfig.ResolveRule`). A team's `.bqlang/config.toml` therefore wins over a user's lint level.
+- **Precedence.** Command-line flags, `[lint.per_file_ignores]`, and the folder's `[lint]` table override the client's lint settings, which override rule defaults (`bqconfig.ResolveRule`). A team's `.bqlang/config.toml` therefore wins over a user's lint level.
 
 ## 3. Custom Requests and Notifications
 

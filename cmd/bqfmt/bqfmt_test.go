@@ -101,7 +101,7 @@ func TestBqfmtCLI(t *testing.T) {
 		assert.Empty(t, listAfterOut.String())
 	})
 
-	t.Run("discovers upward .bqfmt.toml with multi-style schema", func(t *testing.T) {
+	t.Run("discovers upward .bqlang/config.toml with format options", func(t *testing.T) {
 		t.Parallel()
 
 		rootDir := t.TempDir()
@@ -109,12 +109,7 @@ func TestBqfmtCLI(t *testing.T) {
 		require.NoError(t, os.MkdirAll(subDir, 0o750))
 
 		cfgContent := `
-default_style = "default"
-
-[[styles]]
-name = "default"
-
-[styles.options]
+[format]
 soft_max_cols = 120
 newline_before_clause = true
 align_logical_with_clauses = true
@@ -144,7 +139,7 @@ query_parameter_style = "AS_IS"
 system_variable_style = "AS_IS"
 function_name_style = "AS_IS"
 `
-		require.NoError(t, os.WriteFile(filepath.Join(rootDir, ".bqfmt.toml"), []byte(cfgContent), 0o600))
+		writeFolderCfg(t, rootDir, cfgContent)
 
 		targetSQL := filepath.Join(subDir, "orders.sql")
 		require.NoError(
@@ -167,21 +162,21 @@ function_name_style = "AS_IS"
 		)
 	})
 
-	t.Run("explicit -config flag with flat options and invalid option error", func(t *testing.T) {
+	t.Run("explicit -config flag with format options and invalid option error", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		flatCfg := filepath.Join(dir, "custom.toml")
-		require.NoError(t, os.WriteFile(flatCfg, []byte("keyword_style = \"LOWER_CASE\"\n"), 0o600))
+		cfgFile := filepath.Join(dir, "custom.toml")
+		require.NoError(t, os.WriteFile(cfgFile, []byte("[format]\nkeyword_style = \"LOWER_CASE\"\n"), 0o600))
 
 		var stdout, stderr bytes.Buffer
 
-		code := run([]string{"-config", flatCfg}, strings.NewReader("SELECT 1 AS a"), &stdout, &stderr)
+		code := run([]string{"-config", cfgFile}, strings.NewReader("SELECT 1 AS a"), &stdout, &stderr)
 		require.Equal(t, 0, code, stderr.String())
 		assert.Equal(t, "select 1 as a\n", stdout.String())
 
 		badCfg := filepath.Join(dir, "bad.toml")
-		require.NoError(t, os.WriteFile(badCfg, []byte("keyword_style = \"NOT_A_CASE\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(badCfg, []byte("[format]\nkeyword_style = \"NOT_A_CASE\"\n"), 0o600))
 
 		stdout.Reset()
 		stderr.Reset()
@@ -190,7 +185,7 @@ function_name_style = "AS_IS"
 		assert.Contains(t, stderr.String(), "invalid print option")
 	})
 
-	t.Run("rejects invalid include glob, conflicting sections, and missing default_style", func(t *testing.T) {
+	t.Run("rejects invalid include glob and legacy top-level sections", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
@@ -202,23 +197,18 @@ function_name_style = "AS_IS"
 		}{
 			{
 				name:    "invalid_glob.toml",
-				toml:    "[[styles]]\nname = \"s\"\ninclude = \"[unclosed\"\n",
+				toml:    "[[format.styles]]\nname = \"s\"\ninclude = \"[unclosed\"\n",
 				wantErr: "syntax error in pattern",
 			},
 			{
-				name:    "conflicting.toml",
-				toml:    "[options]\nindentation = 2\n[print_options]\nindentation = 4\n",
-				wantErr: "conflicting configuration sections",
+				name:    "legacy_options.toml",
+				toml:    "[options]\nindentation = 2\n",
+				wantErr: "options",
 			},
 			{
-				name:    "missing_default.toml",
-				toml:    "default_style = \"missing\"\n[[styles]]\nname = \"present\"\n",
-				wantErr: "default_style \"missing\" not found",
-			},
-			{
-				name:    "orphan_default_style.toml",
-				toml:    "default_style = \"custom\"\n[options]\nindentation = 2\n",
-				wantErr: "default_style requires a styles section",
+				name:    "legacy_lsp.toml",
+				toml:    "[lsp]\ndefault_project = \"p\"\n",
+				wantErr: "[lsp] is not part of config.toml",
 			},
 		}
 
@@ -830,22 +820,16 @@ func TestBqfmtDiffCheckStdinFilenameAndVersion(t *testing.T) {
 		require.NoError(t, os.MkdirAll(martDir, 0o750))
 
 		cfgContent := `
-default_style = "upper"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "lower_mart"
 include = "models/mart/*.sql"
-
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "upper"
-
-[styles.options]
-keyword_style = "UPPER_CASE"
 `
-		require.NoError(t, os.WriteFile(filepath.Join(rootDir, ".bqfmt.toml"), []byte(cfgContent), 0o600))
+		writeFolderCfg(t, rootDir, cfgContent)
 
 		virtualPath := filepath.Join(martDir, "orders.sql")
 
@@ -904,20 +888,16 @@ keyword_style = "UPPER_CASE"
 
 		dir := t.TempDir()
 		cfgContent := `
-default_style = "upper"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "tpl_lower"
 include = "*.sql.tpl"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "upper"
-[styles.options]
-keyword_style = "UPPER_CASE"
 `
-		require.NoError(t, os.WriteFile(filepath.Join(dir, ".bqfmt.toml"), []byte(cfgContent), 0o600))
+		writeFolderCfg(t, dir, cfgContent)
 
 		var stdout, stderr bytes.Buffer
 
@@ -928,11 +908,11 @@ keyword_style = "UPPER_CASE"
 			&stderr,
 		)
 		require.Equal(t, 0, code, stderr.String())
-		assert.Empty(t, withoutDeprecation(stderr.String()))
+		assert.Empty(t, stderr.String())
 		assert.Equal(t, "select 1 as x\n", stdout.String())
 	})
 
-	t.Run("[lsp] section coexists across all layouts and rejects invalid [lsp] options with exit 2", func(t *testing.T) {
+	t.Run("coexisting [lint] and [cost] sections work and reject invalid options with exit 2", func(t *testing.T) {
 		t.Parallel()
 
 		validCases := []struct {
@@ -941,28 +921,18 @@ keyword_style = "UPPER_CASE"
 			want string
 		}{
 			{
-				name: "flat + lsp",
-				toml: "keyword_style = \"LOWER_CASE\"\n[lsp]\ndefault_project = \"proj\"\n",
+				name: "format + lint",
+				toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n[lint]\nselect = [\"DEFAULT\"]\n",
 				want: "select 1 as x\n",
 			},
 			{
-				name: "options + lsp",
-				toml: "[options]\nkeyword_style = \"LOWER_CASE\"\n[lsp]\ndefault_dataset = \"ds\"\n",
+				name: "format + cost",
+				toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n[cost]\nwarn_above = \"1 TB\"\n",
 				want: "select 1 as x\n",
 			},
 			{
-				name: "print_options + lsp",
-				toml: "[print_options]\nkeyword_style = \"LOWER_CASE\"\n[lsp]\nbigquery_api_enabled = true\n",
-				want: "select 1 as x\n",
-			},
-			{
-				name: "styles + lsp",
-				toml: "[[styles]]\nname = \"s\"\n[styles.options]\nkeyword_style = \"LOWER_CASE\"\n[lsp]\ncache_ttl_seconds = 60\n",
-				want: "select 1 as x\n",
-			},
-			{
-				name: "lsp only",
-				toml: "[lsp]\nrequire_partition_filter_severity = \"error\"\n",
+				name: "lint only",
+				toml: "[lint.severity]\nBQP001 = \"error\"\n",
 				want: "SELECT 1 AS x\n",
 			},
 		}
@@ -972,14 +942,13 @@ keyword_style = "UPPER_CASE"
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ".bqfmt.toml")
-				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
+				cfgPath := writeFolderCfg(t, dir, tc.toml)
 
 				var stdout, stderr bytes.Buffer
 
 				code := run([]string{"-config", cfgPath}, strings.NewReader("SELECT 1 AS x"), &stdout, &stderr)
 				require.Equal(t, 0, code, stderr.String())
-				assert.Empty(t, withoutDeprecation(stderr.String()))
+				assert.Empty(t, stderr.String())
 				assert.Equal(t, tc.want, stdout.String())
 			})
 		}
@@ -990,19 +959,19 @@ keyword_style = "UPPER_CASE"
 			wantErr string
 		}{
 			{
-				name:    "unknown lsp key",
-				toml:    "[lsp]\nbad_key = true\n",
-				wantErr: `unknown option "lsp.bad_key"`,
+				name:    "legacy lsp section rejected",
+				toml:    "[lsp]\ndefault_project = \"p\"\n",
+				wantErr: "[lsp] is not part of config.toml",
 			},
 			{
-				name:    "negative cache_ttl_seconds",
-				toml:    "[lsp]\ncache_ttl_seconds = -1\n",
-				wantErr: "invalid lsp option",
+				name:    "invalid cost severity",
+				toml:    "[cost]\nseverity = \"fatal\"\n",
+				wantErr: "severity",
 			},
 			{
-				name:    "invalid severity",
-				toml:    "[lsp]\nrequire_partition_filter_severity = \"fatal\"\n",
-				wantErr: "invalid lsp option",
+				name:    "unknown lint key",
+				toml:    "[lint]\nbad_key = true\n",
+				wantErr: `unknown option "lint.bad_key"`,
 			},
 		}
 
@@ -1011,8 +980,7 @@ keyword_style = "UPPER_CASE"
 				t.Parallel()
 
 				dir := t.TempDir()
-				cfgPath := filepath.Join(dir, ".bqfmt.toml")
-				require.NoError(t, os.WriteFile(cfgPath, []byte(tc.toml), 0o600))
+				cfgPath := writeFolderCfg(t, dir, tc.toml)
 
 				var stdout, stderr bytes.Buffer
 

@@ -881,25 +881,34 @@ func ResolveLintPaths(opts *LintOptions, baseDir string) {
 	}
 }
 
+// Clone returns a deep copy of o, or nil when o is nil.
+func (o *LintOptions) Clone() *LintOptions {
+	if o == nil {
+		return nil
+	}
+
+	cp := *o
+	cp.Select = slices.Clone(o.Select)
+	cp.ExtendSelect = slices.Clone(o.ExtendSelect)
+	cp.Ignore = slices.Clone(o.Ignore)
+	cp.ExtendIgnore = slices.Clone(o.ExtendIgnore)
+	cp.Fixable = slices.Clone(o.Fixable)
+	cp.Unfixable = slices.Clone(o.Unfixable)
+	cp.Exclude = slices.Clone(o.Exclude)
+	cp.ExtendExclude = slices.Clone(o.ExtendExclude)
+	cp.Severity = maps.Clone(o.Severity)
+	cp.PerFileIgnores = clonePerFileIgnores(o.PerFileIgnores)
+	cp.Rules = cloneRulesMap(o.Rules)
+
+	return &cp
+}
+
 func cloneLintOptions(src *LintOptions) *LintOptions {
 	if src == nil {
 		return DefaultLintOptions()
 	}
 
-	cp := *src
-	cp.Select = slices.Clone(src.Select)
-	cp.ExtendSelect = slices.Clone(src.ExtendSelect)
-	cp.Ignore = slices.Clone(src.Ignore)
-	cp.ExtendIgnore = slices.Clone(src.ExtendIgnore)
-	cp.Fixable = slices.Clone(src.Fixable)
-	cp.Unfixable = slices.Clone(src.Unfixable)
-	cp.Exclude = slices.Clone(src.Exclude)
-	cp.ExtendExclude = slices.Clone(src.ExtendExclude)
-	cp.Severity = maps.Clone(src.Severity)
-	cp.PerFileIgnores = clonePerFileIgnores(src.PerFileIgnores)
-	cp.Rules = cloneRulesMap(src.Rules)
-
-	return &cp
+	return src.Clone()
 }
 
 func clonePerFileIgnores(src map[string][]string) map[string][]string {

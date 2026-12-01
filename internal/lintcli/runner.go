@@ -1378,7 +1378,7 @@ func (s *session) dispatchChunkMiss(
 			return nil, fileOutcome{err: errors.New(resp.Err)}, true
 		}
 
-		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.Diagnostics)
+		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.ModelRefs, resp.Diagnostics)
 
 		return nil, s.buildCheckOutcome(entry.Path, src, loaded, resp.Diagnostics), true
 	}
@@ -1461,16 +1461,19 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 		return fileOutcome{err: err}
 	}
 
-	if item.lintCache != nil {
-		refs := item.parsed.TableRefs(item.store.DefaultProject(), item.store.DefaultDataset())
-		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, diags)
+	if item.lintCache != nil && !preparedHasPendingRefs(prepared) {
+		defProj := item.store.DefaultProject()
+		defDS := item.store.DefaultDataset()
+		refs := item.parsed.TableRefs(defProj, defDS)
+		modelRefs := item.parsed.ModelRefs(defProj, defDS)
+		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, modelRefs, diags)
 	}
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
 }
 
 // putResolvedCheck records the diagnostics of a file checked against store
-// in lintCache, keyed by the schemas of the tables refs names.
+// in lintCache, keyed by the schemas of the tables and ML models referenced.
 func (s *session) putResolvedCheck(
 	ctx context.Context,
 	lintCache *linter.LintCache,
@@ -1480,14 +1483,38 @@ func (s *session) putResolvedCheck(
 	rawBytes []byte,
 	store *catalog.Store,
 	refs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
 	diags []linter.Diagnostic,
 ) {
-	if lintCache == nil {
+	if lintCache == nil || hasPendingCatalogRefs(store, refs, modelRefs) {
 		return
 	}
 
-	schemaHash := linter.ComputeSchemaDigest(ctx, store, true, refs, s.opts.FetchTimeout)
-	s.warnLintCache(lintCache.Put(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, diags))
+	schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, true, refs, modelRefs, s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(store, refs, modelRefs) {
+		return
+	}
+
+	s.warnLintCache(lintCache.PutWithModels(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, modelRefs, diags))
+}
+
+func preparedHasPendingRefs(prepared linter.PreparedInput) bool {
+	for i := range prepared.Statements {
+		if len(prepared.Statements[i].PendingRefs) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasPendingCatalogRefs(store *catalog.Store, tableRefs, modelRefs []catalog.TableRef) bool {
+	if store == nil {
+		return false
+	}
+
+	return slices.ContainsFunc(tableRefs, store.IsPending) ||
+		slices.ContainsFunc(modelRefs, store.IsModelPending)
 }
 
 func (s *session) processSingleContent(
@@ -1624,9 +1651,11 @@ func (s *session) runFixOnContent(
 			if lintCache != nil {
 				s.cachePostFix(ctx, displayPath, absPath, res, lintCache, cfgDigest, store)
 			}
-		} else if lintCache != nil && rawBytes != nil {
-			schemaHash := linter.ComputeSchemaDigest(ctx, store, store != nil, res.TableRefs, s.opts.FetchTimeout)
-			s.warnLintCache(lintCache.Put(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.Remaining))
+		} else if lintCache != nil && rawBytes != nil && !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+			schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, store != nil, res.TableRefs, res.ModelRefs, s.opts.FetchTimeout)
+			if !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+				s.warnLintCache(lintCache.PutWithModels(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.ModelRefs, res.Remaining))
+			}
 		}
 	}
 
@@ -1675,15 +1704,24 @@ func (s *session) cachePostFix(
 		return
 	}
 
+	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+		return
+	}
+
 	fixedBytes := []byte(res.Source)
-	schemaHash := linter.ComputeSchemaDigest(ctx, store, store != nil, res.TableRefs, s.opts.FetchTimeout)
-	s.warnLintCache(lintCache.Put(
+	schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, store != nil, res.TableRefs, res.ModelRefs, s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+		return
+	}
+
+	s.warnLintCache(lintCache.PutWithModels(
 		absPath,
 		cfgDigest,
 		linter.FileStatOf(info),
 		sha256.Sum256(fixedBytes),
 		schemaHash,
 		res.TableRefs,
+		res.ModelRefs,
 		res.Remaining,
 	))
 }
@@ -1994,11 +2032,7 @@ func cloneLSPOptions(loaded *bqconfig.LoadedConfig) *bqconfig.LSPOptions {
 		return bqconfig.DefaultLSPOptions()
 	}
 
-	cp := *loaded.LSP
-	cp.SchemaDirs = slices.Clone(loaded.LSP.SchemaDirs)
-	cp.ProjectCacheTTLSeconds = maps.Clone(loaded.LSP.ProjectCacheTTLSeconds)
-
-	return &cp
+	return loaded.LSP.Clone()
 }
 
 func applyCLILSPOverrides(dst *bqconfig.LSPOptions, opts Options) {

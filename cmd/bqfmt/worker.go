@@ -122,13 +122,20 @@ func (c *cliRunner) format(input string, opts *formatter.PrintOptions) formatRes
 		return formatChecked(input, opts, nil)
 	}
 
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	req, err := json.Marshal(formatRequest{Input: input, Options: opts})
 	if err == nil {
-		if b, callErr := c.pool.Call(context.Background(), req); callErr == nil {
+		if b, callErr := c.pool.Call(ctx, req); callErr == nil {
 			var resp formatResponse
 			if json.Unmarshal(b, &resp) == nil {
 				return resp
 			}
+		} else if ctx.Err() != nil {
+			return formatResponse{Stage: stageFormat, Err: ctx.Err().Error()}
 		}
 	}
 

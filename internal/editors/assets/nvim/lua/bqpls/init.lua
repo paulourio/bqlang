@@ -249,7 +249,7 @@ function M.attach(bufnr)
   end
 
   local bufname = vim.api.nvim_buf_get_name(bufnr)
-  local root_dir = vim.fs.root(bufnr, { ".bqfmt.toml", "dbt_project.yml", ".git" })
+  local root_dir = vim.fs.root(bufnr, { ".bqlang", "dbt_project.yml", ".git" })
   if not root_dir or root_dir == "" then
     if bufname ~= "" then
       root_dir = vim.fs.dirname(bufname)

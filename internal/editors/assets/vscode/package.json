@@ -126,6 +126,74 @@
           "scope": "language-overridable",
           "description": "Apply safe bqlint autofixes (source.fixAll.bqpls) before saving. Equivalent to adding \"source.fixAll.bqpls\": \"explicit\" to editor.codeActionsOnSave."
         },
+        "bqpls.lint.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable bqlint diagnostics and code actions. Overridden by [lint].enabled in .bqlang/config.toml."
+        },
+        "bqpls.lint.select": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Lint rule selectors to enable (codes, slugs, prefixes, ALL, DEFAULT, or @rule-sets). Overridden by [lint].select in .bqlang/config.toml."
+        },
+        "bqpls.lint.extendSelect": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional lint rule selectors enabled on top of defaults. Overridden by [lint].extend_select in .bqlang/config.toml."
+        },
+        "bqpls.lint.ignore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Lint rule selectors to disable. Overridden by [lint].ignore in .bqlang/config.toml."
+        },
+        "bqpls.lint.extendIgnore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional lint rule selectors to disable. Overridden by [lint].extend_ignore in .bqlang/config.toml."
+        },
+        "bqpls.lint.fixable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Lint rule selectors allowed to emit autofixes. Overridden by [lint].fixable in .bqlang/config.toml."
+        },
+        "bqpls.lint.unfixable": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Lint rule selectors excluded from autofixes. Overridden by [lint].unfixable in .bqlang/config.toml."
+        },
+        "bqpls.lint.severity": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ]
+          },
+          "default": {},
+          "description": "Per-rule or per-prefix diagnostic severity overrides (rule codes, prefixes, or ALL). Overridden by [lint.severity] in .bqlang/config.toml."
+        },
         "bqpls.trace.server": {
           "type": "string",
           "enum": [
@@ -139,12 +207,12 @@
         "bqpls.defaultProject": {
           "type": "string",
           "default": "",
-          "description": "Default GCP project ID used to qualify 1- or 2-part BigQuery table names. Overridden by [lsp].default_project in .bqfmt.toml."
+          "description": "Default GCP project ID used to qualify 1- or 2-part BigQuery table names."
         },
         "bqpls.defaultDataset": {
           "type": "string",
           "default": "",
-          "description": "Default BigQuery dataset ID used to qualify 1-part table names. Overridden by [lsp].default_dataset in .bqfmt.toml."
+          "description": "Default BigQuery dataset ID used to qualify 1-part table names."
         },
         "bqpls.schemaDirs": {
           "type": "array",
@@ -152,28 +220,28 @@
             "type": "string"
           },
           "default": [],
-          "description": "Directories containing static BigQuery table or schema JSON files. Relative paths resolve from the workspace root. Overridden by [lsp].schema_dirs in .bqfmt.toml."
+          "description": "Directories containing static BigQuery table or schema JSON files. Relative paths resolve from the workspace root."
         },
         "bqpls.bigqueryApiEnabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable asynchronous BigQuery REST v2 metadata fetching for table/column hover and completion (uses ADC / gcloud auth). Overridden by [lsp].bigquery_api_enabled in .bqfmt.toml."
+          "description": "Enable asynchronous BigQuery REST v2 metadata fetching for table/column hover and completion (uses ADC / gcloud auth)."
         },
         "bqpls.gcloudPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the gcloud CLI executable used for BigQuery authentication fallback (supports leading ~/). Leave empty to auto-detect from PATH and standard Google Cloud SDK directories. Overridden by [lsp].gcloud_path in .bqfmt.toml."
+          "description": "Path to the gcloud CLI executable used for BigQuery authentication fallback (supports leading ~/). Leave empty to auto-detect from PATH and standard Google Cloud SDK directories."
         },
         "bqpls.cacheDir": {
           "type": "string",
           "default": "",
-          "description": "Directory for persistent BigQuery metadata disk cache. Leave empty to use the OS user cache directory. Overridden by [lsp].cache_dir in .bqfmt.toml."
+          "description": "Directory for persistent BigQuery metadata disk cache. Leave empty to use the OS user cache directory."
         },
         "bqpls.cacheTtlSeconds": {
           "type": "integer",
           "minimum": 0,
           "default": 86400,
-          "description": "Disk metadata cache TTL in seconds (0 disables default disk cache reads). Overridden by [lsp].cache_ttl_seconds in .bqfmt.toml."
+          "description": "Disk metadata cache TTL in seconds (0 disables default disk cache reads)."
         },
         "bqpls.projectCacheTtlSeconds": {
           "type": "object",
@@ -182,12 +250,12 @@
             "minimum": 0
           },
           "default": {},
-          "description": "Per-project BigQuery metadata cache TTL extensions in seconds (project ID to seconds). Extends bqpls.cacheTtlSeconds and merges additively across User/Workspace settings and [lsp.project_cache_ttl_seconds] in .bqfmt.toml."
+          "description": "Per-project BigQuery metadata cache TTL extensions in seconds (project ID to seconds). Extends bqpls.cacheTtlSeconds and merges additively across User and Workspace settings."
         },
         "bqpls.diagnosticsEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable syntax, semantic, and BigQuery diagnostics. Overridden by [lsp].diagnostics_enabled in .bqfmt.toml."
+          "description": "Enable syntax, semantic, and BigQuery diagnostics."
         },
         "bqpls.requirePartitionFilterSeverity": {
           "type": "string",
@@ -199,7 +267,7 @@
             "off"
           ],
           "default": "warning",
-          "description": "Diagnostic severity when querying a table with requirePartitionFilter without filtering its partition column. Overridden by [lsp].require_partition_filter_severity in .bqfmt.toml."
+          "description": "Diagnostic severity when querying a table with requirePartitionFilter without filtering its partition column. Overridden by [lint.severity].BQP001 in .bqlang/config.toml."
         },
         "bqpls.missingPartitionFilterSeverity": {
           "type": "string",
@@ -211,7 +279,7 @@
             "off"
           ],
           "default": "warning",
-          "description": "Diagnostic severity when querying a partitioned table without a sargable filter on its partition column in WHERE or JOIN. Overridden by [lsp].missing_partition_filter_severity in .bqfmt.toml."
+          "description": "Diagnostic severity when querying a partitioned table without a sargable filter on its partition column in WHERE or JOIN. Overridden by [lint.severity].BQP002 in .bqlang/config.toml."
         },
         "bqpls.clusteringFilterSeverity": {
           "type": "string",
@@ -223,27 +291,27 @@
             "off"
           ],
           "default": "warning",
-          "description": "Diagnostic severity when querying a clustered table without filtering or joining on its leading clustering column. Overridden by [lsp].clustering_filter_severity in .bqfmt.toml."
+          "description": "Diagnostic severity when querying a clustered table without filtering or joining on its leading clustering column. Overridden by [lint.severity].BQP003 in .bqlang/config.toml."
         },
         "bqpls.costEstimationEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable estimated query cost reporting (BigQuery dry-run when bigqueryApiEnabled is true, with offline fallback from cached table sizes). Overridden by [lsp].cost_estimation_enabled in .bqfmt.toml."
+          "description": "Enable estimated query cost reporting (BigQuery dry-run when bigqueryApiEnabled is true, with offline fallback from cached table sizes)."
         },
         "bqpls.costCodeLensEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show estimated query bytes and cost as a CodeLens above each SQL statement. Overridden by [lsp].cost_codelens_enabled in .bqfmt.toml."
+          "description": "Show estimated query bytes and cost as a CodeLens above each SQL statement."
         },
         "bqpls.costStatusBarEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show estimated query bytes and cost in the editor status bar. Overridden by [lsp].cost_status_bar_enabled in .bqfmt.toml."
+          "description": "Show estimated query bytes and cost in the editor status bar."
         },
         "bqpls.costHoverEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show humanized table size and full-table scan cost in table hover cards. Overridden by [lsp].cost_hover_enabled in .bqfmt.toml."
+          "description": "Show humanized table size and full-table scan cost in table hover cards."
         },
         "bqpls.costDiagnosticSeverity": {
           "type": "string",
@@ -255,31 +323,31 @@
             "off"
           ],
           "default": "warning",
-          "description": "Diagnostic severity when a query's estimated scan exceeds a configured cost threshold. Overridden by [lsp].cost_diagnostic_severity in .bqfmt.toml."
+          "description": "Diagnostic severity when a query's estimated scan exceeds a configured cost threshold. Overridden by [cost].severity in .bqlang/config.toml."
         },
         "bqpls.costWarningThresholdBytes": {
           "type": "integer",
           "minimum": 0,
           "default": 0,
-          "description": "Emit a diagnostic when a statement's estimated bytes processed exceeds this limit (0 disables byte threshold). Overridden by [lsp].cost_warning_threshold_bytes in .bqfmt.toml."
+          "description": "Emit a diagnostic when a statement's estimated bytes processed exceeds this limit (0 disables byte threshold). Overridden by [cost].warn_above in .bqlang/config.toml."
         },
         "bqpls.costWarningThresholdUsd": {
           "type": "number",
           "minimum": 0,
           "default": 0,
-          "description": "Emit a diagnostic when a statement's estimated USD cost exceeds this limit (0 disables USD threshold). Overridden by [lsp].cost_warning_threshold_usd in .bqfmt.toml."
+          "description": "Emit a diagnostic when a statement's estimated USD cost exceeds this limit (0 disables USD threshold). Overridden by [cost].warn_above in .bqlang/config.toml."
         },
         "bqpls.costPricePerTibUsd": {
           "type": "number",
           "minimum": 0,
           "default": 6.25,
-          "description": "BigQuery on-demand query price in USD per TiB used for cost calculations. Overridden by [lsp].cost_price_per_tib_usd in .bqfmt.toml."
+          "description": "BigQuery on-demand query price in USD per TiB used for cost calculations. Overridden by [cost].price_per_tib in .bqlang/config.toml."
         },
         "bqpls.costDryRunDebounceMs": {
           "type": "integer",
           "minimum": 0,
           "default": 800,
-          "description": "Debounce delay in milliseconds after edits before triggering an asynchronous BigQuery dry-run (0 = immediate). Overridden by [lsp].cost_dry_run_debounce_ms in .bqfmt.toml."
+          "description": "Debounce delay in milliseconds after edits before triggering an asynchronous BigQuery dry-run (0 = immediate)."
         }
       }
     }

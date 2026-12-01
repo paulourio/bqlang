@@ -52,7 +52,7 @@ func (c *configLoader) optionsFor(filename string, isStdin bool) (*formatter.Pri
 
 // runConfigCommand handles `bqfmt config migrate [dir]`: it writes
 // dir/.bqlang/config.toml from dir/.bqfmt.toml and keeps the old file as
-// .bqfmt.toml.bak, since both files in one directory are an error.
+// .bqfmt.toml.bak.
 func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] != "migrate" || len(args) > 2 {
 		fmt.Fprintln(stderr, "usage: bqfmt config migrate [dir]")

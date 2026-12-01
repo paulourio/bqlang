@@ -1,6 +1,6 @@
 # bqlang: Pure-Go GoogleSQL and BigQuery Tooling
 
-The `bqlang` module provides a deterministic SQL formatter (`bqfmt`), a Language Server and embedded editor installer (`bqpls`), an AST JSON exporter (`bqdump`), and Go library packages for GoogleSQL and BigQuery scripts. The parser runs on [`github.com/goccy/go-googlesql`](https://github.com/goccy/go-googlesql), which compiles the upstream C++ GoogleSQL parser to pure Go ahead of time via `wasm2go`. Building and running `bqlang` requires only a standard Go toolchain without `cgo`, Bazel, or C++ system libraries.
+The `bqlang` module provides a deterministic SQL formatter (`bqfmt`), a static analyzer and autofixer (`bqlint`), a Language Server and embedded editor installer (`bqpls`), an AST JSON exporter (`bqdump`), and Go library packages for GoogleSQL and BigQuery scripts. The parser runs on [`github.com/goccy/go-googlesql`](https://github.com/goccy/go-googlesql), which compiles the upstream C++ GoogleSQL parser to pure Go ahead of time via `wasm2go`. Building and running `bqlang` requires only a standard Go toolchain without `cgo`, Bazel, or C++ system libraries.
 
 Because GoogleSQL discards comments during AST construction and rejects unrendered template tags, `bqlang` pairs the GoogleSQL parser with a dedicated Gocc scanner and parser in `extensions/`. Before parsing SQL, the formatter extracts line comments, block comments, and Jinja2 template constructs in a single pass, substitutes recoverable SQL placeholders for template blocks, aligns tokens through nested `text/tabwriter` cells, and re-injects comments and original template expressions at their tracked source coordinates.
 
@@ -10,6 +10,7 @@ Install the command-line utilities with Go:
 
 ```bash
 go install github.com/paulourio/bqlang/cmd/bqfmt@latest
+go install github.com/paulourio/bqlang/cmd/bqlint@latest
 go install github.com/paulourio/bqlang/cmd/bqpls@latest
 go install github.com/paulourio/bqlang/cmd/bqdump@latest
 ```
@@ -78,10 +79,10 @@ BQP001 = "error"
 warn_above = "1 TB"
 ```
 
-Every `[format]` key is a `bqfmt` option:
+Every `[format]` key is a `bqfmt` option (shown below with its built-in default):
 
 ```toml
-soft_max_cols = 120
+soft_max_cols = 80
 newline_before_clause = true
 align_logical_with_clauses = true
 align_trailing_comments = true
@@ -101,17 +102,40 @@ keyword_style = "UPPER_CASE"
 type_style = "UPPER_CASE"
 bool_style = "UPPER_CASE"
 null_style = "UPPER_CASE"
-pseudo_column_style = "UPPER_CASE"
-table_name_style = "AS_IS"
-query_parameter_style = "AS_IS"
-system_variable_style = "AS_IS"
+pseudo_column_style = ""
+table_name_style = ""
+query_parameter_style = ""
+system_variable_style = ""
 hex_style = "UPPER_CASE"
 numeric_style = "LOWER_CASE"
 bytes_style = "PREFER_SINGLE_QUOTE"
 string_style = "PREFER_SINGLE_QUOTE"
 ```
 
-Legacy `.bqfmt.toml` files are still read, with a deprecation warning. `bqfmt config migrate [dir]` writes `dir/.bqlang/config.toml` from it and keeps the original as `.bqfmt.toml.bak`.
+Leaving `pseudo_column_style`, `table_name_style`, `query_parameter_style`, or `system_variable_style` empty inherits `identifier_style`.
+
+Legacy `.bqfmt.toml` files are not read at runtime. Run `bqfmt config migrate [dir]` to write `dir/.bqlang/config.toml` from an existing `.bqfmt.toml` and back up the original as `.bqfmt.toml.bak`.
+
+### `bqlint`
+
+The `bqlint` CLI runs BigQuery, GoogleSQL, Jinja2, and SQLFluff-compatible lint rules with safe autofixes, persistent caching (`lint_cache.db`), and CI-ready output formats (`text`, `concise`, `full`, `json`, `sarif`, `github`, `gitlab`).
+
+```bash
+# Lint SQL files or directories
+bqlint queries/
+
+# Apply safe autofixes in place and print a summary
+bqlint -fix -show-fixes queries/
+
+# Emit SARIF for CI code scanning
+bqlint -format sarif -sarif-base-uri https://github.com/org/repo/blob/main/ queries/
+
+# Inspect rule documentation or list all rules
+bqlint rules
+bqlint rule BQP001
+```
+
+Key flags include `-config`, `-select`, `-extend-select`, `-ignore`, `-extend-ignore`, `-fix`, `-fix-only`, `-unsafe-fixes`, `-diff`, `-add-noqa`, `-format <text|concise|full|json|sarif|github|gitlab>`, `-sarif-base-uri`, `-fail-on <error|warning|info|hint>`, `-resolve` / `-no-resolve`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `-workers`, and `-no-cache`. Subcommands include `rules`, `rule <code>`, `cache clean`, `migrate-sqlfluff`, and `version`.
 
 ### `bqpls`
 
@@ -145,7 +169,7 @@ bqpls version
 | Subcommand | Flags / Arguments | Description |
 | :--- | :--- | :--- |
 | `serve` (default) | `-config <path>`, `-log-file <path>`, `-debug` | Run the stdio LSP 3.17 server. |
-| `check` (`lint`) | `-config`, `-format <text\|json>`, `-fail-on`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `[path ...]` | Analyze and lint SQL files, directories, or `stdin` (`0` clean, `1` findings, `2` error). |
+| `check` (`lint`) | `-config`, `-format <text\|concise\|full\|json\|sarif\|github\|gitlab>`, `-fail-on`, `-fix`, `-select`, `-ignore`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `[path ...]` | Analyze and lint SQL files, directories, or `stdin` (`0` clean, `1` findings, `2` error). |
 | `install` | `<vscode\|kiro\|nvim\|all>`, `-bin-path <path>` | Install embedded editor extensions and stamp the `bqpls` binary path. |
 | `export` | `-target <vsix\|vscode-dir\|nvim>`, `-o <path>`, `-bin-path <path>` | Write a deterministic `.vsix` archive or directory bundle. |
 | `version` | None | Print the `bqpls` build version and exit. |
@@ -154,44 +178,47 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
 
 #### Editor Settings
 
-`bqpls` reads `[format]`, `[lint]` and `[cost]` from `.bqlang/config.toml`, and re-reads it for open documents when the client reports a change (a save, a watched-file event, or `bqpls/reloadConfig`). The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, other clients as `initializationOptions` or `workspace/didChangeConfiguration` in snake_case. A legacy `.bqfmt.toml` may still hold them in an `[lsp]` table:
+`bqpls` reads `[format]`, `[lint]` and `[cost]` from `.bqlang/config.toml`, and re-reads it for open documents when the client reports a change (a save, a watched-file event, or `bqpls/reloadConfig`). The settings below belong to the editor instead: VS Code takes them as `bqpls.*` settings in camelCase, and other clients pass them in `initializationOptions` or `workspace/didChangeConfiguration` in `snake_case` or `camelCase`:
 
-```toml
-[lsp]
-default_project = "my-gcp-project"
-default_dataset = "analytics"
-schema_dirs = ["./schemas"]
-bigquery_api_enabled = false
-cache_dir = ".bqpls-cache"
-cache_ttl_seconds = 86400
-diagnostics_enabled = true
-require_partition_filter_severity = "warning"
-missing_partition_filter_severity = "warning"
-clustering_filter_severity = "warning"
-cost_estimation_enabled = true
-cost_codelens_enabled = true
-cost_status_bar_enabled = true
-cost_hover_enabled = true
-cost_diagnostic_severity = "warning"
-cost_warning_threshold_bytes = 0
-cost_warning_threshold_usd = 0.0
-cost_price_per_tib_usd = 6.25
-cost_dry_run_debounce_ms = 800
-
-[lsp.project_cache_ttl_seconds]
-"bigquery-public-data" = 2592000
+```json
+{
+  "bqpls": {
+    "default_project": "my-gcp-project",
+    "default_dataset": "analytics",
+    "schema_dirs": ["./schemas"],
+    "bigquery_api_enabled": false,
+    "cache_dir": ".bqpls-cache",
+    "cache_ttl_seconds": 86400,
+    "diagnostics_enabled": true,
+    "require_partition_filter_severity": "warning",
+    "missing_partition_filter_severity": "warning",
+    "clustering_filter_severity": "warning",
+    "cost_estimation_enabled": true,
+    "cost_codelens_enabled": true,
+    "cost_status_bar_enabled": true,
+    "cost_hover_enabled": true,
+    "cost_diagnostic_severity": "warning",
+    "cost_warning_threshold_bytes": 0,
+    "cost_warning_threshold_usd": 0.0,
+    "cost_price_per_tib_usd": 6.25,
+    "cost_dry_run_debounce_ms": 800,
+    "project_cache_ttl_seconds": {
+      "bigquery-public-data": 2592000
+    }
+  }
+}
 ```
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `default_project` | `""` | Default GCP project ID prepended to 1-part and 2-part table names. |
 | `default_dataset` | `""` | Default BigQuery dataset ID prepended to unqualified table names. |
-| `schema_dirs` | `[]` | Local directories of offline table schema JSON files (relative paths resolve from `.bqfmt.toml`). |
+| `schema_dirs` | `[]` | Local directories of offline table schema JSON files (relative paths resolve from the workspace root). |
 | `bigquery_api_enabled` | `false` | Enable non-blocking background metadata fetches and dry-run cost estimates from the BigQuery REST v2 API. |
 | `gcloud_path` | `""` | Explicit path to the `gcloud` executable (supports leading `~/`); auto-detects from `PATH` and standard Google Cloud SDK directories when empty. |
 | `cache_dir` | `<userCacheDir>/bqpls` | Persistent disk cache directory for fetched table metadata. |
 | `cache_ttl_seconds` | `86400` | Default disk metadata cache TTL in seconds (`24h`; `0` disables default disk cache reads). |
-| `project_cache_ttl_seconds` | `{}` | Map of GCP project IDs to extended cache TTLs in seconds; merges additively across VS Code scopes (`bqpls.projectCacheTtlSeconds`) and `.bqfmt.toml`, extending `cache_ttl_seconds`. |
+| `project_cache_ttl_seconds` | `{}` | Map of GCP project IDs to extended cache TTLs in seconds; merges additively across VS Code User and Workspace scopes (`bqpls.projectCacheTtlSeconds`), extending `cache_ttl_seconds`. |
 | `diagnostics_enabled` | `true` | Enable parser, semantic, partition/clustering lint, and cost threshold diagnostics. |
 | `require_partition_filter_severity` | `"warning"` | Diagnostic severity when querying a table with `requirePartitionFilter` without a sargable partition filter (`"error"`, `"warning"`, `"info"`, `"hint"`, or `"off"`). |
 | `missing_partition_filter_severity` | `"warning"` | Diagnostic severity when querying any partitioned table without a sargable filter on its partition column in `WHERE` or `JOIN`. |
@@ -330,7 +357,7 @@ func startEmbeddedLSP(ctx context.Context, logger *slog.Logger) (*lsp.Server, *c
 }
 ```
 
-See [lsp/PROTOCOL.md](lsp/PROTOCOL.md) for the custom LSP extensions (`bqpls/statements`, `bqpls/queryCost`, `bqpls/refreshCost`), client settings schema, and semantic token legend.
+See [lsp/PROTOCOL.md](lsp/PROTOCOL.md) for the custom LSP extensions (`bqpls/statements`, `bqpls/documentTables`, `bqpls/queryCost`, `bqpls/refreshCost`, `bqpls/reloadConfig`, `textDocument/inlineCompletion`), client settings schema, and semantic token legend.
 
 ## Supported SQL and Template Surface
 

@@ -92,18 +92,29 @@ func TestLintWorkersResolveFixMatchesInProcess(t *testing.T) {
 	}
 }
 
-const resolveWorkspaceConfig = `[lint]
+const plainResolveWorkspaceConfig = `[lint]
 resolve = "auto"
-
-[lsp]
-default_project = "corp-prod"
-default_dataset = "retail_sales_04_anl"
-schema_dirs = [%q]
+ignore = ["BQP002"]
 `
 
+const strictResolveWorkspaceConfig = `[lint]
+resolve = "auto"
+
+[lint.severity]
+BQP002 = "error"
+`
+
+func resolveWorkspaceArgs(ws string) []string {
+	return []string{
+		"--project", "corp-prod",
+		"--dataset", "retail_sales_04_anl",
+		"--schema-dir", filepath.Join(ws, "schemas_strict"),
+	}
+}
+
 // writeResolveWorkspace writes files SQL files split between two folders
-// whose configurations resolve against different schema_dirs: plain/ sees
-// order_fact unpartitioned, strict/ sees it partitioned by order_dt. The
+// whose configurations differ: plain/ ignores BQP002 while strict/ raises
+// BQP002 to error severity against the partitioned order_fact schema. The
 // files are scripts with temp tables and variables, queries on missing
 // columns and partition filters, so a worker that loses the script state,
 // the store or the folder's configuration changes the output.
@@ -120,10 +131,14 @@ func writeResolveWorkspace(t *testing.T, files int) string {
 		require.NoError(t, os.WriteFile(filepath.Join(ws, sub, "corp-prod.retail_sales_04_anl.order_fact.json"), b, 0o600))
 	}
 
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".bqfmt.toml"), fmt.Appendf(nil, resolveWorkspaceConfig, "./schemas"), 0o600))
+	rootCfg := bqconfig.FolderConfigPath(ws)
+	require.NoError(t, os.MkdirAll(filepath.Dir(rootCfg), 0o750))
+	require.NoError(t, os.WriteFile(rootCfg, []byte(plainResolveWorkspaceConfig), 0o600))
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, "plain"), 0o750))
-	require.NoError(t, os.MkdirAll(filepath.Join(ws, "strict"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(ws, "strict", ".bqfmt.toml"), fmt.Appendf(nil, resolveWorkspaceConfig, "../schemas_strict"), 0o600))
+	strictDir := filepath.Join(ws, "strict")
+	strictCfg := bqconfig.FolderConfigPath(strictDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(strictCfg), 0o750))
+	require.NoError(t, os.WriteFile(strictCfg, []byte(strictResolveWorkspaceConfig), 0o600))
 
 	for i := range files {
 		var sql string
@@ -135,7 +150,7 @@ func writeResolveWorkspace(t *testing.T, files int) string {
 				"SELECT order_id, customer_id, order_amt FROM order_fact WHERE order_dt >= since_%[1]d;\n"+
 				"SELECT customer_id, SUM(order_amt) AS total, missing_%[1]d FROM recent_%[1]d GROUP BY customer_id;\n", i)
 		case 1:
-			sql = fmt.Sprintf("select * from order_fact where order_amt > %d\n", i) //nolint:unqueryvet // BQP004 fixture
+			sql = fmt.Sprintf("select * from order_fact where order_amt > %d\n", i)
 		case 2:
 			sql = fmt.Sprintf("SELECT order_id, order_dt FROM order_fact WHERE order_dt >= DATE '2024-01-%02d';\n"+
 				"SELECT o.order_id FROM order_fact AS o JOIN missing_table_%d AS m ON o.order_id = m.order_id;\n", i%28+1, i)
@@ -155,8 +170,8 @@ func writeResolveWorkspace(t *testing.T, files int) string {
 }
 
 // TestLintWorkersResolveMultiFolderSchemaDirs lints a workspace of more
-// files than one prewarm batch, under two configurations with their own
-// schema_dirs, on one parser and on four.
+// files than one prewarm batch, under two folder configurations with
+// resolve = "auto" and CLI catalog flags, on one parser and on four.
 func TestLintWorkersResolveMultiFolderSchemaDirs(t *testing.T) {
 	ws := writeResolveWorkspace(t, prewarmBatchFiles+12)
 
@@ -165,7 +180,7 @@ func TestLintWorkersResolveMultiFolderSchemaDirs(t *testing.T) {
 		{"--format", "concise", "--select", "ALL", "--statistics"},
 	} {
 		t.Run(strings.Join(extra, " "), func(t *testing.T) {
-			args := append([]string{"--no-cache"}, extra...)
+			args := append(append([]string{"--no-cache"}, resolveWorkspaceArgs(ws)...), extra...)
 			want := runLint(t, ws, append([]string{"--workers", "1"}, args...)...)
 			got := runLint(t, ws, append([]string{"--workers", "4"}, args...)...)
 
@@ -182,9 +197,9 @@ func TestLintWorkersResolveMultiFolderSchemaDirs(t *testing.T) {
 		one, four := writeResolveWorkspace(t, 24), writeResolveWorkspace(t, 24)
 		before := readTree(t, one)
 
-		args := []string{"--no-cache", "--format", "concise", "--select", "ALL", "--fix", "--show-fixes"}
-		want := runLint(t, one, append([]string{"--workers", "1"}, args...)...)
-		got := runLint(t, four, append([]string{"--workers", "4"}, args...)...)
+		common := []string{"--no-cache", "--format", "concise", "--select", "ALL", "--fix", "--show-fixes"}
+		want := runLint(t, one, append(append([]string{"--workers", "1"}, resolveWorkspaceArgs(one)...), common...)...)
+		got := runLint(t, four, append(append([]string{"--workers", "4"}, resolveWorkspaceArgs(four)...), common...)...)
 
 		require.Positive(t, got.started, "the parallel run started no worker")
 		assert.Equal(t, want.code, got.code)
@@ -202,9 +217,10 @@ func TestLintWorkersResolveMultiFolderSchemaDirs(t *testing.T) {
 func TestLintWorkersResolveCacheFollowsSchemas(t *testing.T) {
 	ws := writeResolveWorkspace(t, 16)
 	cacheDir := t.TempDir()
-	args := []string{"--cache-dir", cacheDir, "--format", "json"}
+	baseArgs := resolveWorkspaceArgs(ws)
+	args := append(append([]string{}, baseArgs...), "--cache-dir", cacheDir, "--format", "json")
 
-	before := runLint(t, ws, "--workers", "1", "--no-cache", "--format", "json")
+	before := runLint(t, ws, append([]string{"--workers", "1", "--no-cache", "--format", "json"}, baseArgs...)...)
 	cold := runLint(t, ws, append([]string{"--workers", "4"}, args...)...)
 	require.Positive(t, cold.started)
 	assert.Equal(t, before.stdout, cold.stdout)
@@ -220,7 +236,7 @@ func TestLintWorkersResolveCacheFollowsSchemas(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(strings.ReplaceAll(string(b), `"customer_id"`, `"buyer_id"`)), 0o600))
 	}
 
-	after := runLint(t, ws, "--workers", "1", "--no-cache", "--format", "json")
+	after := runLint(t, ws, append([]string{"--workers", "1", "--no-cache", "--format", "json"}, baseArgs...)...)
 	require.NotEqual(t, before.stdout, after.stdout, "renaming the column should change the findings")
 
 	changed := runLint(t, ws, append([]string{"--workers", "4"}, args...)...)

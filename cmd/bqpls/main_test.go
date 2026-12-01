@@ -204,8 +204,9 @@ func TestRunServeLifecycleAndLogFile(t *testing.T) {
 	t.Parallel()
 
 	ws := t.TempDir()
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
-	require.NoError(t, os.WriteFile(cfgPath, []byte("[lsp]\nbigquery_api_enabled = false\n"), 0o600))
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[format]\nindentation = 2\n"), 0o600))
 
 	logPath := filepath.Join(ws, "logs", "bqpls.log")
 

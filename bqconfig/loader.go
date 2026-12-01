@@ -20,11 +20,16 @@ import (
 // UserConfigEnv overrides the user file path; an empty value disables it.
 const UserConfigEnv = "BQLANG_USER_CONFIG"
 
-// maxExtendsDepth bounds an extends chain, the file itself included.
-const maxExtendsDepth = 8
+const (
+	// maxExtendsDepth bounds an extends chain, the file itself included.
+	maxExtendsDepth = 8
+	// maxLoaderCacheEntries bounds Loader's in-memory dir and file caches.
+	maxLoaderCacheEntries = 4096
+)
 
-// ErrConfigConflict is returned when one directory holds both
-// .bqlang/config.toml and .bqfmt.toml.
+// ErrConfigConflict is retained for v1 compatibility. Earlier versions
+// returned it when one directory held both .bqlang/config.toml and .bqfmt.toml;
+// .bqfmt.toml is no longer discovered at runtime.
 var ErrConfigConflict = errors.New("conflicting config files")
 
 // LoadedConfig is the resolved configuration for one SQL file.
@@ -94,6 +99,40 @@ func (c *LoadedConfig) RuleSourceKey() any {
 	return c.src
 }
 
+// Clone returns a deep copy of c, or nil when c is nil. If c's Lint and LSP
+// fields still match the composed source, the clone preserves RuleSourceKey.
+func (c *LoadedConfig) Clone() *LoadedConfig {
+	if c == nil {
+		return nil
+	}
+
+	cp := *c
+	if c.PrintOptions != nil {
+		cp.PrintOptions = c.PrintOptions.Clone()
+	}
+
+	if c.LSP != nil {
+		cp.LSP = c.LSP.Clone()
+	}
+
+	if c.Lint != nil {
+		cp.Lint = c.Lint.Clone()
+	}
+
+	cp.Warnings = slices.Clone(c.Warnings)
+	if c.UI != nil {
+		cp.UI = deepMerge(nil, c.UI)
+	}
+
+	if c.src != nil && c.Lint == c.srcLint && c.LSP == c.srcLSP {
+		cp.srcLint, cp.srcLSP = cp.Lint, cp.LSP
+	} else {
+		cp.src, cp.srcLint, cp.srcLSP = nil, nil, nil
+	}
+
+	return &cp
+}
+
 // LoaderOption configures a Loader.
 type LoaderOption func(*Loader)
 
@@ -122,10 +161,19 @@ type Loader struct {
 	userSet      bool
 	uid          int
 
-	dirs  map[string]dirEntry
-	files map[string]*fileEntry
+	dirs            map[string]dirEntry
+	files           map[string]*fileEntry
+	maxCacheEntries int
 	// explicitCfg is kept for callers that inspect the explicit file.
 	explicitCfg *parsedConfig
+}
+
+func (l *Loader) cacheCap() int {
+	if l.maxCacheEntries > 0 {
+		return l.maxCacheEntries
+	}
+
+	return maxLoaderCacheEntries
 }
 
 type dirEntry struct {
@@ -187,7 +235,7 @@ func NewLoader(explicitPath string, opts ...LoaderOption) (*Loader, error) {
 		l.explicitPath = abs
 
 		l.mu.Lock()
-		cfg, err := l.chainLocked(abs, nil)
+		cfg, err := l.chainLocked(abs)
 		l.mu.Unlock()
 
 		if errors.Is(err, fs.ErrNotExist) {
@@ -231,7 +279,7 @@ func (l *Loader) Invalidate() error {
 	clear(l.files)
 
 	if l.explicitPath != "" {
-		cfg, err := l.chainLocked(l.explicitPath, nil)
+		cfg, err := l.chainLocked(l.explicitPath)
 		if err != nil {
 			return err
 		}
@@ -289,7 +337,7 @@ func (l *Loader) resolve(filename string, isStdin bool) (resolved, error) {
 	var chain *parsedConfig
 
 	if l.explicitPath != "" {
-		if chain, err = l.chainLocked(l.explicitPath, nil); err != nil {
+		if chain, err = l.chainLocked(l.explicitPath); err != nil {
 			return resolved{}, err
 		}
 
@@ -303,7 +351,7 @@ func (l *Loader) resolve(filename string, isStdin bool) (resolved, error) {
 		warnings = append(warnings, warn...)
 
 		if found != "" {
-			if chain, err = l.chainLocked(found, nil); err != nil {
+			if chain, err = l.chainLocked(found); err != nil {
 				return resolved{}, err
 			}
 		}
@@ -387,7 +435,7 @@ func (l *Loader) userLocked() (cfg *parsedConfig, ok bool, err error) {
 		return nil, false, nil
 	}
 
-	cfg, err = l.chainLocked(l.userPath, nil)
+	cfg, err = l.chainLocked(l.userPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -474,6 +522,10 @@ func (l *Loader) dirLocked(d string, start fileInfo, inHome bool) (dirEntry, boo
 			entry.sub = sub.id
 		}
 
+		if _, exists := l.dirs[d]; !exists && len(l.dirs) >= l.cacheCap() {
+			clear(l.dirs)
+		}
+
 		l.dirs[d] = entry
 	}
 
@@ -483,71 +535,108 @@ func (l *Loader) dirLocked(d string, start fileInfo, inHome bool) (dirEntry, boo
 func (l *Loader) scanDir(dir string, id statID) dirEntry {
 	entry := dirEntry{id: id}
 
-	var found []string
-
-	for _, path := range []string{FolderConfigPath(dir), filepath.Join(dir, LegacyFileName)} {
-		info, err := statPath(path)
-		if err != nil || info.isDir {
-			continue
-		}
-
-		if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
-			entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", path, info.uid)
-
-			continue
-		}
-
-		found = append(found, path)
+	path := FolderConfigPath(dir)
+	info, err := statPath(path)
+	if err != nil || info.isDir {
+		return entry
 	}
 
-	switch len(found) {
-	case 0:
-	case 1:
-		entry.path = found[0]
-	default:
-		entry.err = fmt.Errorf("config %s: %w: both %s and %s exist; keep one",
-			dir, ErrConfigConflict, filepath.Join(DirName, FileName), LegacyFileName)
+	if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
+		entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", path, info.uid)
+
+		return entry
 	}
+
+	entry.path = path
 
 	return entry
 }
 
 // chainLocked returns path merged over its extends chain, from cache when
-// every file in the chain is unchanged. seen detects cycles.
-func (l *Loader) chainLocked(path string, seen []string) (*parsedConfig, error) {
+// every file in the chain is unchanged.
+func (l *Loader) chainLocked(path string) (*parsedConfig, error) {
+	e, _, err := l.chainEntryLocked(path, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return e.cfg, nil
+}
+
+// chainEntryLocked resolves path's extends chain and returns the fileEntry.
+// ctxErr is true when the error depends on seen (cycle or depth overflow),
+// so callers do not cache that error on intermediate frames.
+func (l *Loader) chainEntryLocked(path string, seen []string) (*fileEntry, bool, error) {
 	if slices.Contains(seen, path) {
-		return nil, fmt.Errorf("config %s: extends cycle: %s", path, strings.Join(append(seen, path), " -> "))
+		return nil, true, fmt.Errorf("config %s: extends cycle: %s", path, strings.Join(append(slices.Clone(seen), path), " -> "))
 	}
 
 	if len(seen) >= maxExtendsDepth {
-		return nil, fmt.Errorf("config %s: extends chain deeper than %d files", path, maxExtendsDepth)
+		return nil, true, fmt.Errorf("config %s: extends chain deeper than %d files", path, maxExtendsDepth)
 	}
 
 	if e, ok := l.files[path]; ok && l.validLocked(e) {
-		return e.cfg, e.err
+		if err := checkCachedChainBounds(path, seen, e.deps); err != nil {
+			return nil, true, err
+		}
+
+		return e, false, e.err
 	}
 
-	e := l.buildLocked(path, append(seen, path))
+	e, ctxErr, err := l.buildLocked(path, append(slices.Clone(seen), path))
+	if ctxErr {
+		return nil, true, err
+	}
+
+	if _, exists := l.files[path]; !exists && len(l.files) >= l.cacheCap() {
+		clear(l.files)
+	}
+
 	l.files[path] = e
 
-	return e.cfg, e.err
+	return e, false, e.err
 }
 
-func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
+func checkCachedChainBounds(path string, seen []string, deps []fileDep) error {
+	for _, d := range deps {
+		if !slices.Contains(seen, d.path) {
+			continue
+		}
+
+		cycle := make([]string, 0, len(seen)+len(deps))
+		cycle = append(cycle, seen...)
+		for _, cd := range deps {
+			cycle = append(cycle, cd.path)
+			if cd.path == d.path {
+				break
+			}
+		}
+
+		return fmt.Errorf("config %s: extends cycle: %s", path, strings.Join(cycle, " -> "))
+	}
+
+	if len(seen)+len(deps) > maxExtendsDepth {
+		return fmt.Errorf("config %s: extends chain deeper than %d files", path, maxExtendsDepth)
+	}
+
+	return nil
+}
+
+func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, error) {
 	dep, data, err := readDep(path)
 	e := &fileEntry{deps: []fileDep{dep}}
 
 	if err != nil {
 		e.err = err
 
-		return e
+		return e, false, err
 	}
 
 	if len(seen) > 1 && dep.exists {
 		if info, serr := statPath(path); serr == nil && info.owned && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
 			e.err = fmt.Errorf("config %s: owned by another user (uid %d); refusing to extend it", path, info.uid)
 
-			return e
+			return e, false, e.err
 		}
 	}
 
@@ -555,7 +644,7 @@ func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
 	if err != nil {
 		e.err = err
 
-		return e
+		return e, false, err
 	}
 
 	var parent *parsedConfig
@@ -563,22 +652,31 @@ func (l *Loader) buildLocked(path string, seen []string) *fileEntry {
 	if cfg.extends != "" {
 		target := extendsTarget(cfg.extends)
 
-		if parent, err = l.chainLocked(target, seen); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				err = fmt.Errorf("config %s: extends %s: file not found", path, target)
-			}
-
-			e.err = err
-
-			return e
+		parentEntry, ctxErr, perr := l.chainEntryLocked(target, seen)
+		if ctxErr {
+			return nil, true, perr
 		}
 
-		e.deps = append(e.deps, l.files[target].deps...)
+		if parentEntry != nil {
+			e.deps = append(e.deps, parentEntry.deps...)
+		}
+
+		if perr != nil {
+			if errors.Is(perr, fs.ErrNotExist) {
+				perr = fmt.Errorf("config %s: extends %s: file not found", path, target)
+			}
+
+			e.err = perr
+
+			return e, false, perr
+		}
+
+		parent = parentEntry.cfg
 	}
 
 	e.cfg, e.err = mergeChild(parent, cfg)
 
-	return e
+	return e, false, e.err
 }
 
 // validLocked reports whether every file an entry depends on is unchanged.
@@ -638,7 +736,10 @@ func readDep(path string) (fileDep, []byte, error) {
 	// Re-stat after reading so a write racing the read is not cached as clean.
 	if after, err := statPath(path); err == nil && after.id != info.id {
 		info = after
-		data, _ = fsbound.ReadFile(path, MaxFileBytes)
+		data, err = fsbound.ReadFile(path, MaxFileBytes)
+		if err != nil {
+			return dep, nil, fmt.Errorf("read config %s: %w", path, err)
+		}
 	}
 
 	dep.id, dep.exists = info.id, true

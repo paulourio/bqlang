@@ -16,8 +16,8 @@ import (
 )
 
 // copyLintCorpus copies the e2e lint corpus into a temp dir with its config
-// under its legacy name .bqfmt.toml, so each file's configuration is
-// discovered from disk.
+// under .bqlang/config.toml (migrating dot_bqfmt.toml when present), so each
+// file's configuration is discovered from disk.
 func copyLintCorpus(t *testing.T) string {
 	t.Helper()
 
@@ -35,7 +35,25 @@ func copyLintCorpus(t *testing.T) string {
 		}
 
 		if rel == "dot_bqfmt.toml" {
-			rel = ".bqfmt.toml"
+			data, readErr := os.ReadFile(p)
+			if readErr != nil {
+				return readErr
+			}
+
+			if _, loadErr := bqconfig.NewLoader(p); loadErr != nil {
+				migrated, _, migErr := bqconfig.MigrateLegacy(p)
+				if migErr != nil {
+					return migErr
+				}
+				data = migrated
+			}
+
+			cfgPath := bqconfig.FolderConfigPath(dst)
+			if mkErr := os.MkdirAll(filepath.Dir(cfgPath), 0o750); mkErr != nil {
+				return mkErr
+			}
+
+			return os.WriteFile(cfgPath, data, 0o600)
 		}
 
 		target := filepath.Join(dst, rel)
@@ -109,7 +127,6 @@ func TestLintWorkersMatchInProcess(t *testing.T) {
 // sends the files to workers, which must lint them the same way.
 func TestLintWorkersHandleAutoResolveWithoutCatalog(t *testing.T) {
 	dir := copyLintCorpus(t)
-	require.NoError(t, os.Remove(filepath.Join(dir, ".bqfmt.toml")))
 
 	cfg := bqconfig.FolderConfigPath(dir)
 	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o750))

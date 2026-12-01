@@ -7,10 +7,8 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,52 +158,19 @@ type rawLegacyFile struct {
 	Lint         *toml.Primitive `toml:"lint"`
 }
 
-// parseAnyFile parses a config.toml or a legacy .bqfmt.toml; any other name
-// is recognized by its layout. data is the file content.
+// legacyOnlyKeys are top-level keys of .bqfmt.toml that config.toml lacks.
+var legacyOnlyKeys = []string{"lsp", "styles", "options", "print_options", "default_style"}
+
+// parseAnyFile parses a bqlang configuration file (.bqlang/config.toml, user
+// config.toml, or an explicit -config / extends file). Legacy .bqfmt.toml
+// files are not supported at runtime; use MigrateLegacy to convert them.
 func parseAnyFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	abs, err := filepath.Abs(cfgPath)
 	if err != nil {
 		abs = cfgPath
 	}
 
-	switch filepath.Base(abs) {
-	case FileName:
-		return parseFile(abs, data)
-	case LegacyFileName:
-		return parseLegacyFile(abs, data)
-	}
-
-	// Explicit -config files and extends targets may have any name; their
-	// layout is recognized by the keys only the legacy layout uses.
-	if isLegacyLayout(data) {
-		return parseLegacyFile(abs, data)
-	}
-
 	return parseFile(abs, data)
-}
-
-// legacyOnlyKeys are top-level keys of .bqfmt.toml that config.toml lacks.
-var legacyOnlyKeys = []string{"lsp", "styles", "options", "print_options", "default_style"}
-
-func isLegacyLayout(data []byte) bool {
-	var top map[string]any
-	if _, err := toml.Decode(string(data), &top); err != nil {
-		return false // parseFile reports the syntax error
-	}
-
-	defaults, _ := defaultKeys()
-
-	for k := range top {
-		if slices.Contains(legacyOnlyKeys, k) {
-			return true
-		}
-
-		if _, ok := defaults[k]; ok {
-			return true // flat legacy formatting option
-		}
-	}
-
-	return false
 }
 
 func newParsedConfig(cfgPath string) *parsedConfig {
@@ -442,7 +407,10 @@ func (c *parsedConfig) setWarnAbove(raw string) error {
 			return fmt.Errorf("warn_above %q: use a size such as \"1 TB\" or dollars such as \"$5\"", s)
 		}
 
-		c.lsp.CostWarningThresholdUSD, c.lspDefined.CostWarningThresholdUSD = v, true
+		c.lsp.CostWarningThresholdUSD = v
+		c.lsp.CostWarningThresholdBytes = 0
+		c.lspDefined.CostWarningThresholdUSD = true
+		c.lspDefined.CostWarningThresholdBytes = true
 
 		return nil
 	}
@@ -452,7 +420,10 @@ func (c *parsedConfig) setWarnAbove(raw string) error {
 		return fmt.Errorf("warn_above %q: %w", s, err)
 	}
 
-	c.lsp.CostWarningThresholdBytes, c.lspDefined.CostWarningThresholdBytes = n, true
+	c.lsp.CostWarningThresholdBytes = n
+	c.lsp.CostWarningThresholdUSD = 0
+	c.lspDefined.CostWarningThresholdBytes = true
+	c.lspDefined.CostWarningThresholdUSD = true
 
 	return nil
 }
@@ -684,7 +655,7 @@ func compileStyleLayer(cfgPath string, md toml.MetaData, entry rawStyleEntry) (s
 	}
 
 	if entry.Include != "" {
-		if _, err := path.Match(entry.Include, ""); err != nil {
+		if err := ValidateGlob(entry.Include); err != nil {
 			return styleLayer{}, fmt.Errorf("config %s style %q include: %w", cfgPath, entry.Name, err)
 		}
 	}

@@ -42,21 +42,18 @@ func setupCheckWorkspace(t *testing.T) string {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "corp.sales.orders.json"), []byte(ordersSchema), 0o600))
 
-	cfg := `[lsp]
-default_project = "corp"
-default_dataset = "sales"
-schema_dirs = ["./schemas"]
-bigquery_api_enabled = false
-`
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".bqfmt.toml"), []byte(cfg), 0o600))
-
 	return ws
+}
+
+func checkCatalogArgs(ws string) []string {
+	return []string{"-project", "corp", "-dataset", "sales", "-schema-dir", filepath.Join(ws, "schemas")}
 }
 
 func TestRunCheckTextJSONDirectoryAndStdin(t *testing.T) {
 	t.Parallel()
 
 	ws := setupCheckWorkspace(t)
+	catArgs := checkCatalogArgs(ws)
 
 	badPath := filepath.Join(ws, "queries", "bad.sql")
 	okPath := filepath.Join(ws, "queries", "ok.sql")
@@ -74,14 +71,14 @@ func TestRunCheckTextJSONDirectoryAndStdin(t *testing.T) {
 
 	// 1. Clean file exits 0.
 	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"check", okPath}, strings.NewReader(""), &stdout, &stderr)
+	code := run(t.Context(), append(append([]string{"check"}, catArgs...), okPath), strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 0, code, stderr.String())
 	assert.Empty(t, stdout.String())
 
 	// 2. Directory walk finds bad.sql, skips .hidden and node_modules, exits 1 on warnings.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(t.Context(), []string{"lint", filepath.Join(ws, "queries")}, strings.NewReader(""), &stdout, &stderr)
+	code = run(t.Context(), append(append([]string{"lint"}, catArgs...), filepath.Join(ws, "queries")), strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 1, code, stderr.String())
 	assert.Contains(t, stdout.String(), "warning[BQP002]")
 	assert.Contains(t, stdout.String(), "warning[BQP003]")
@@ -90,14 +87,14 @@ func TestRunCheckTextJSONDirectoryAndStdin(t *testing.T) {
 	// 3. -fail-on error prints warnings but exits 0 when no error-level diagnostics exist.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(t.Context(), []string{"check", "-fail-on", "error", badPath}, strings.NewReader(""), &stdout, &stderr)
+	code = run(t.Context(), append(append([]string{"check"}, catArgs...), "-fail-on", "error", badPath), strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 0, code, stderr.String())
 	assert.Contains(t, stdout.String(), "warning[BQP002]")
 
 	// 4. -format json produces structured array.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(t.Context(), []string{"check", "-format", "json", badPath}, strings.NewReader(""), &stdout, &stderr)
+	code = run(t.Context(), append(append([]string{"check"}, catArgs...), "-format", "json", badPath), strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 1, code, stderr.String())
 	var findings []lintcli.Finding
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &findings))
@@ -105,13 +102,13 @@ func TestRunCheckTextJSONDirectoryAndStdin(t *testing.T) {
 	assert.Equal(t, badPath, findings[0].File)
 	assert.Equal(t, 1, findings[0].Line)
 
-	// 5. Stdin with -stdin-filename discovers .bqfmt.toml and checks JOIN usage.
+	// 5. Stdin with -stdin-filename checks JOIN/WHERE usage.
 	stdout.Reset()
 	stderr.Reset()
 	stdinSQL := "SELECT total_amt FROM orders WHERE order_dt = DATE '2026-03-01' AND region = 'EU'\n"
 	code = run(
 		t.Context(),
-		[]string{"check", "-stdin-filename", filepath.Join(ws, "stdin.sql")},
+		append(append([]string{"check"}, catArgs...), "-stdin-filename", filepath.Join(ws, "stdin.sql")),
 		strings.NewReader(stdinSQL),
 		&stdout,
 		&stderr,
@@ -130,7 +127,8 @@ func TestRunCheckResolveFalseAndNoResolve(t *testing.T) {
 
 	for _, flagArg := range []string{"--resolve=false", "--no-resolve"} {
 		var stdout, stderr bytes.Buffer
-		code := run(t.Context(), []string{"check", flagArg, "--format", "json", badPath}, strings.NewReader(""), &stdout, &stderr)
+		args := append(append([]string{"check"}, checkCatalogArgs(ws)...), flagArg, "--format", "json", badPath)
+		code := run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
 		assert.Equal(t, 0, code, "flag=%s stderr=%s", flagArg, stderr.String())
 		assert.Equal(t, "[]\n", stdout.String(), "flag=%s", flagArg)
 	}
@@ -162,8 +160,7 @@ func TestRunCheckCLIOverridesAndBigQueryAPIWait(t *testing.T) {
 	)
 
 	ws := t.TempDir()
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
-	require.NoError(t, os.WriteFile(cfgPath, []byte("[lsp]\ncache_dir = \""+filepath.ToSlash(filepath.Join(ws, "cache"))+"\"\n"), 0o600))
+	cacheDir := filepath.Join(ws, "cache")
 
 	sqlPath := filepath.Join(ws, "q.sql")
 	require.NoError(t, os.WriteFile(sqlPath, []byte("SELECT user_id FROM sessions\n"), 0o600))
@@ -171,7 +168,7 @@ func TestRunCheckCLIOverridesAndBigQueryAPIWait(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := runCheck(
 		t.Context(),
-		[]string{"-config", cfgPath, "-project", "live-proj", "-dataset", "warehouse", "-bigquery-api", sqlPath},
+		[]string{"-cache-dir", cacheDir, "-project", "live-proj", "-dataset", "warehouse", "-bigquery-api", sqlPath},
 		strings.NewReader(""),
 		&stdout,
 		&stderr,
@@ -217,7 +214,8 @@ func TestRunCheckM2FixAndSARIFWithDefaultResolveTrue(t *testing.T) {
 
 	// bqpls check --fix --no-cache --format sarif keeps --resolve=true default, fixes CV04, and emits BQP002/BQP003 in SARIF.
 	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"check", "--fix", "--no-cache", "--format", "sarif", qPath}, strings.NewReader(""), &stdout, &stderr)
+	args := append(append([]string{"check"}, checkCatalogArgs(ws)...), "--fix", "--no-cache", "--format", "sarif", qPath)
+	code := run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 1, code, stderr.String())
 	assert.Contains(t, stdout.String(), `"version": "2.1.0"`)
 	assert.Contains(t, stdout.String(), `"BQP002"`)

@@ -32,49 +32,31 @@ func TestCostLSPOptionsTOMLDecodeAndMerge(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, bqconfig.LegacyFileName)
+	cfgPath := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
 	content := `
-[lsp]
-gcloud_path = "~/.gcloudsdk/bin/gcloud"
-cost_estimation_enabled = true
-cost_codelens_enabled = false
-cost_status_bar_enabled = true
-cost_hover_enabled = false
-cost_diagnostic_severity = "error"
-cost_warning_threshold_bytes = 10737418240
-cost_warning_threshold_usd = 2.5
-cost_price_per_tib_usd = 7.5
-cost_dry_run_debounce_ms = 250
+[cost]
+severity = "error"
+warn_above = "$2.5"
+price_per_tib = 7.5
 `
 	require.NoError(t, os.WriteFile(cfgPath, []byte(content), 0o600))
 
-	loader, err := bqconfig.NewLoader(cfgPath)
+	loader, err := bqconfig.NewLoader(cfgPath, bqconfig.WithUserConfig(""))
 	require.NoError(t, err)
 
 	loaded, err := loader.ConfigFor(filepath.Join(dir, "query.sql"), false)
 	require.NoError(t, err)
 
-	assert.Equal(t, "~/.gcloudsdk/bin/gcloud", loaded.LSP.GcloudPath)
-	assert.True(t, loaded.LSPDefined.GcloudPath)
-	assert.True(t, loaded.LSP.CostEstimationEnabled)
-	assert.False(t, loaded.LSP.CostCodeLensEnabled)
-	assert.True(t, loaded.LSP.CostStatusBarEnabled)
-	assert.False(t, loaded.LSP.CostHoverEnabled)
 	assert.Equal(t, bqconfig.SeverityError, loaded.LSP.CostDiagnosticSeverity)
-	assert.Equal(t, int64(10737418240), loaded.LSP.CostWarningThresholdBytes)
+	assert.Equal(t, int64(0), loaded.LSP.CostWarningThresholdBytes)
 	assert.InDelta(t, 2.5, loaded.LSP.CostWarningThresholdUSD, 1e-9)
 	assert.InDelta(t, 7.5, loaded.LSP.CostPricePerTiBUSD, 1e-9)
-	assert.Equal(t, 250, loaded.LSP.CostDryRunDebounceMs)
 
-	assert.True(t, loaded.LSPDefined.CostEstimationEnabled)
-	assert.True(t, loaded.LSPDefined.CostCodeLensEnabled)
-	assert.True(t, loaded.LSPDefined.CostStatusBarEnabled)
-	assert.True(t, loaded.LSPDefined.CostHoverEnabled)
 	assert.True(t, loaded.LSPDefined.CostDiagnosticSeverity)
 	assert.True(t, loaded.LSPDefined.CostWarningThresholdBytes)
 	assert.True(t, loaded.LSPDefined.CostWarningThresholdUSD)
 	assert.True(t, loaded.LSPDefined.CostPricePerTiBUSD)
-	assert.True(t, loaded.LSPDefined.CostDryRunDebounceMs)
 
 	// Client sets cost_codelens_enabled = true and cost_price_per_tib_usd = 9.0,
 	// while file only defines cost_codelens_enabled = false: file wins on codelens, client wins on price.

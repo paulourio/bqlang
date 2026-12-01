@@ -52,9 +52,7 @@ func CheckFile(path string, data []byte) []Problem {
 	keys := keyPositions(string(data))
 	c := checker{path: abs, keys: keys}
 
-	if filepath.Base(abs) == FileName {
-		c.checkTop(doc)
-	}
+	c.checkTop(doc)
 
 	if !c.hasErrors() {
 		if _, err := parseAnyFile(abs, data); err != nil {

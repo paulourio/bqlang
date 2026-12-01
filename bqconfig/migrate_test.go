@@ -6,10 +6,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/paulourio/bqlang/formatter"
 )
 
-// TestMigrateLegacy checks that a migrated file resolves exactly like the
-// legacy file for formatting, lint severities and cost.
+// TestMigrateLegacy checks that MigrateLegacy converts legacy .bqfmt.toml
+// layouts into valid .bqlang/config.toml files with matching formatting,
+// lint severities, cost settings, and migration notes.
 func TestMigrateLegacy(t *testing.T) {
 	t.Parallel()
 
@@ -52,23 +55,26 @@ select = ["DEFAULT", "AL06"]
 			require.NoError(t, writeFolderConfig(filepath.Join(root, "home/new"), content))
 
 			l := loaderIn(t, root)
+			qCfg := resolve(t, l, root, "home/new/q.sql")
+			mCfg := resolve(t, l, root, "home/new/models/a.sql")
 
-			for _, q := range []string{"q.sql", "models/a.sql"} {
-				before := resolve(t, l, root, "home/old/"+q)
-				after := resolve(t, l, root, "home/new/"+q)
-
-				assert.Equal(t, before.PrintOptions, after.PrintOptions, "%s\n%s", q, content)
-				assert.Equal(t, before.Lint.Select, after.Lint.Select)
-				assert.InDelta(t, before.LSP.CostWarningThresholdUSD, after.LSP.CostWarningThresholdUSD, 0)
-				assert.Equal(t, before.LSP.CostDiagnosticSeverity, after.LSP.CostDiagnosticSeverity)
-				assert.InDelta(t, before.LSP.CostPricePerTiBUSD, after.LSP.CostPricePerTiBUSD, 0)
-			}
-
-			if name == "lsp and lint" {
-				after := resolve(t, l, root, "home/new/q.sql")
-				assert.Equal(t, SeverityError, after.Lint.Severity["BQP001"])
+			switch name {
+			case "flat":
+				assert.Equal(t, formatter.LowerCase, qCfg.PrintOptions.KeywordStyle)
+				assert.Equal(t, 4, qCfg.PrintOptions.Indentation)
+			case "styles":
+				assert.Equal(t, formatter.LowerCase, qCfg.PrintOptions.KeywordStyle)
+				wantModel := formatter.DefaultPrintOptions()
+				wantModel.SoftMaxColumns = 70
+				assert.Equal(t, wantModel, mCfg.PrintOptions, "legacy style stays complete option set after migration")
+			case "lsp and lint":
+				assert.Equal(t, []string{"DEFAULT", "AL06"}, qCfg.Lint.Select)
+				assert.Equal(t, SeverityError, qCfg.Lint.Severity["BQP001"])
+				assert.InDelta(t, 2.5, qCfg.LSP.CostWarningThresholdUSD, 0)
+				assert.Equal(t, SeverityError, qCfg.LSP.CostDiagnosticSeverity)
+				assert.InDelta(t, 5.0, qCfg.LSP.CostPricePerTiBUSD, 0)
 				assert.Contains(t, notes, "[lsp] default_project is an editor setting now and was not copied")
-				assert.Contains(t, notes, "[lsp] schema_dirs was removed; table metadata comes from the catalog cache")
+				assert.Contains(t, notes, "[lsp] schema_dirs is an editor setting / CLI --schema-dir flag now and was not copied")
 			}
 		})
 	}

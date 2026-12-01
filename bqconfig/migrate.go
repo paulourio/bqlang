@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
-	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // legacySeverityCodes maps legacy [lsp] severity keys to [lint.severity] codes.
@@ -33,7 +33,7 @@ var editorOnlyLSPKeys = []string{
 // notes list settings that changed place or were dropped. Formatting, lint
 // and cost settings resolve identically before and after.
 func MigrateLegacy(path string) (content []byte, notes []string, err error) {
-	data, err := os.ReadFile(path)
+	data, err := fsbound.ReadFile(path, MaxFileBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -80,7 +80,7 @@ func MigrateLegacy(path string) (content []byte, notes []string, err error) {
 	}
 
 	if _, ok := lsp["schema_dirs"]; ok {
-		notes = append(notes, "[lsp] schema_dirs was removed; table metadata comes from the catalog cache")
+		notes = append(notes, "[lsp] schema_dirs is an editor setting / CLI --schema-dir flag now and was not copied")
 	}
 
 	var buf bytes.Buffer

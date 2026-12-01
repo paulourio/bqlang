@@ -103,16 +103,22 @@ func TestDiscovery(t *testing.T) {
 		assert.Equal(t, 6, cfg.PrintOptions.Indentation)
 	})
 
-	t.Run("both names in one directory is an error", func(t *testing.T) {
+	t.Run("legacy .bqfmt.toml is ignored at runtime", func(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/lib/.bqlang/config.toml": "",
-			"home/lib/.bqfmt.toml":         "",
+			"home/only-legacy/" + LegacyFileName: "indentation = 6\n",
+			"home/both/.bqlang/config.toml":      "[format]\nindentation = 4\n",
+			"home/both/" + LegacyFileName:        "indentation = 6\n",
 		})
-		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/lib/q.sql"), false)
+		l := loaderIn(t, root)
 
-		require.ErrorIs(t, err, ErrConfigConflict)
+		ignored := resolve(t, l, root, "home/only-legacy/q.sql")
+		assert.Empty(t, ignored.ConfigPath)
+		assert.Equal(t, formatter.DefaultPrintOptions().Indentation, ignored.PrintOptions.Indentation)
+
+		both := resolve(t, l, root, "home/both/q.sql")
+		assert.Equal(t, 4, both.PrintOptions.Indentation)
 	})
 
 	t.Run("files owned by another user are skipped with a warning", func(t *testing.T) {
@@ -474,9 +480,9 @@ func TestSchemaStrictness(t *testing.T) {
 	})
 }
 
-// TestLegacyEquivalence checks that every formatter fixture's options give the
-// same PrintOptions as a direct decode, whether written as a legacy flat
-// file, a legacy [print_options] file or a config.toml [format] table.
+// TestFormatFixtureEquivalence checks that every formatter fixture's options
+// give the same PrintOptions when loaded through a config.toml [format] table
+// or converted via MigrateLegacy from legacy flat / [print_options] layouts.
 func TestLegacyEquivalence(t *testing.T) {
 	t.Parallel()
 
@@ -504,49 +510,29 @@ func TestLegacyEquivalence(t *testing.T) {
 			_, err = toml.Decode(body.String(), want)
 			require.NoError(t, err)
 
-			for layout, content := range map[string]string{
-				"home/flat/" + LegacyFileName:          body.String(),
-				"home/legacy/" + LegacyFileName:        "[print_options]\n" + body.String(),
+			// Direct .bqlang/config.toml [format] table.
+			root := tree(t, map[string]string{
 				"home/new/" + DirName + "/" + FileName: "[format]\n" + body.String(),
-			} {
-				root := tree(t, map[string]string{layout: content})
-				got := resolve(t, loaderIn(t, root), root, filepath.Dir(layout)+"/q.sql")
+			})
+			got := resolve(t, loaderIn(t, root), root, "home/new/q.sql")
+			assert.Equal(t, want, got.PrintOptions, "config.toml")
 
-				assert.Equal(t, want, got.PrintOptions, layout)
+			// Legacy layouts converted via MigrateLegacy yield identical PrintOptions.
+			for name, legacyContent := range map[string]string{
+				"flat":          body.String(),
+				"print_options": "[print_options]\n" + body.String(),
+			} {
+				migRoot := tree(t, map[string]string{
+					"home/old/" + LegacyFileName: legacyContent,
+				})
+				migrated, _, migErr := MigrateLegacy(filepath.Join(migRoot, "home/old", LegacyFileName))
+				require.NoError(t, migErr, name)
+				require.NoError(t, writeFolderConfig(filepath.Join(migRoot, "home/mig"), migrated))
+				gotMig := resolve(t, loaderIn(t, migRoot), migRoot, "home/mig/q.sql")
+				assert.Equal(t, want, gotMig.PrintOptions, name)
 			}
 		})
 	}
-
-	t.Run("legacy styles stay complete option sets", func(t *testing.T) {
-		t.Parallel()
-
-		root := tree(t, map[string]string{"home/w/" + LegacyFileName: `
-default_style = "base"
-
-[[styles]]
-name = "base"
-[styles.options]
-keyword_style = "LOWER_CASE"
-indentation = 4
-
-[[styles]]
-name = "models"
-include = "models/*.sql"
-[styles.options]
-soft_max_cols = 70
-`})
-		l := loaderIn(t, root)
-
-		base := resolve(t, l, root, "home/w/q.sql")
-		assert.Equal(t, formatter.LowerCase, base.PrintOptions.KeywordStyle)
-		assert.Equal(t, 4, base.PrintOptions.Indentation)
-		assert.NotEmpty(t, base.Warnings, "legacy files warn about the rename")
-
-		models := resolve(t, l, root, "home/w/models/a.sql")
-		want := formatter.DefaultPrintOptions()
-		want.SoftMaxColumns = 70
-		assert.Equal(t, want, models.PrintOptions, "a legacy style does not inherit the default style's keys")
-	})
 }
 
 func TestCacheValidation(t *testing.T) {
@@ -765,15 +751,16 @@ func TestFolderLayout(t *testing.T) {
 		assert.Contains(t, err.Error(), FolderConfigPath(filepath.Join(root, "home/empty")))
 	})
 
-	t.Run("a folder file and a legacy file in one folder conflict", func(t *testing.T) {
+	t.Run("a folder file coexists with an ignored legacy file", func(t *testing.T) {
 		t.Parallel()
 
 		root := tree(t, map[string]string{
-			"home/w/.bqlang/config.toml": "",
-			"home/w/" + LegacyFileName:   "",
+			"home/w/.bqlang/config.toml": "[format]\nindentation = 4\n",
+			"home/w/" + LegacyFileName:   "indentation = 8\n",
 		})
-		_, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
-		require.ErrorIs(t, err, ErrConfigConflict)
+		cfg, err := loaderIn(t, root).ConfigFor(filepath.Join(root, "home/w/q.sql"), false)
+		require.NoError(t, err)
+		assert.Equal(t, 4, cfg.PrintOptions.Indentation)
 	})
 
 	t.Run("folder config paths", func(t *testing.T) {

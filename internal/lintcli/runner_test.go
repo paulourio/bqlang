@@ -46,16 +46,6 @@ func setupTestSchemaWorkspace(t *testing.T) string {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "corp.sales.orders.json"), []byte(ordersSchema), 0o600))
 
-	cacheDir := filepath.ToSlash(filepath.Join(ws, "cache"))
-	cfg := `[lsp]
-default_project = "corp"
-default_dataset = "sales"
-schema_dirs = ["./schemas"]
-cache_dir = "` + cacheDir + `"
-bigquery_api_enabled = false
-`
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".bqfmt.toml"), []byte(cfg), 0o600))
-
 	return ws
 }
 
@@ -81,9 +71,15 @@ func TestRunZeroCatalogStoreAndCacheDBOnResolveFalse(t *testing.T) {
 	var storeCreates atomic.Int32
 	var stdout, stderr bytes.Buffer
 	code := Execute(t.Context(), Options{
-		Profile: ProfileStandalone,
-		Format:  FormatJSON,
-		Paths:   []string{queryPath},
+		Profile:        ProfileStandalone,
+		Format:         FormatJSON,
+		Project:        "corp",
+		Dataset:        "sales",
+		SchemaDirs:     []string{filepath.Join(ws, "schemas")},
+		CacheDir:       filepath.Join(ws, "cache"),
+		BigQueryAPI:    false,
+		BigQueryAPISet: true,
+		Paths:          []string{queryPath},
 		StoreOptions: []catalog.StoreOption{
 			catalog.WithRestClient(rest),
 		},
@@ -117,7 +113,15 @@ func TestRunProfileBQPLSResolveTrueAndNoResolve(t *testing.T) {
 
 	// ProfileBQPLS defaults to --resolve=true and emits canonical BQP001 and BQP003.
 	var stdout, stderr bytes.Buffer
-	code := Run(t.Context(), ProfileBQPLS, "dev", []string{"--format", "json", queryPath}, strings.NewReader(""), &stdout, &stderr)
+	code := Run(t.Context(), ProfileBQPLS, "dev", []string{
+		"--format", "json",
+		"--project", "corp",
+		"--dataset", "sales",
+		"--schema-dir", filepath.Join(ws, "schemas"),
+		"--cache-dir", filepath.Join(ws, "cache"),
+		"--bigquery-api=false",
+		queryPath,
+	}, strings.NewReader(""), &stdout, &stderr)
 	assert.Equal(t, 1, code, stderr.String())
 
 	var findings []Finding
@@ -132,8 +136,14 @@ func TestRunProfileBQPLSResolveTrueAndNoResolve(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = Execute(t.Context(), Options{
-		Profile: ProfileBQPLS,
-		Format:  FormatJSON,
+		Profile:        ProfileBQPLS,
+		Format:         FormatJSON,
+		Project:        "corp",
+		Dataset:        "sales",
+		SchemaDirs:     []string{filepath.Join(ws, "schemas")},
+		CacheDir:       filepath.Join(ws, "cache"),
+		BigQueryAPI:    false,
+		BigQueryAPISet: true,
 		ResolveOverride: func() *bqconfig.ResolveMode {
 			rm := bqconfig.ResolveModeFalse
 

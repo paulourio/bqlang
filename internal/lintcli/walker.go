@@ -15,7 +15,10 @@ import (
 	"sync"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
+
+const maxGitignoreBytes = 1 << 20
 
 // WalkConfig controls file discovery and ignore filtering.
 type WalkConfig struct {
@@ -551,7 +554,7 @@ func isSubpath(parent, child string) bool {
 }
 
 func parseGitignoreFile(filePath, baseDir string) []gitignoreRule {
-	raw, err := os.ReadFile(filepath.Clean(filePath))
+	raw, err := fsbound.ReadFile(filepath.Clean(filePath), maxGitignoreBytes)
 	if err != nil {
 		return nil
 	}

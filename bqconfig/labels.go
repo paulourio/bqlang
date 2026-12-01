@@ -90,17 +90,17 @@ func (l *Labels) For(billingProject string) (map[string]string, []LabelSource, e
 		return nil, nil, err
 	}
 
+	for k := range l.unset.labels {
+		delete(out, k)
+		delete(src, k)
+	}
+
 	if err := apply(l.unset.filterBilling(billingProject, l.userBilling[billingProject])); err != nil {
 		return nil, nil, err
 	}
 
 	if err := apply(l.chainBill[billingProject]); err != nil {
 		return nil, nil, err
-	}
-
-	for k := range l.unset.labels {
-		delete(out, k)
-		delete(src, k)
 	}
 
 	if err := apply(l.chain); err != nil {

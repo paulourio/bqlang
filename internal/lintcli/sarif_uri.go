@@ -50,13 +50,21 @@ func ParseSARIFBaseURI(raw string) (string, error) {
 		return withTrailingSlash(sarifArtifactURI(raw).URI), nil
 	}
 
-	u, err := url.Parse(raw)
-	// A one-letter scheme is a Windows drive written with forward slashes.
-	if err != nil || len(u.Scheme) < 2 || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
+	if strings.ContainsAny(raw, "?# \t\r\n") {
 		return "", errSARIFBaseURI
 	}
 
-	return withTrailingSlash(raw), nil
+	u, err := url.Parse(raw)
+	// A one-letter scheme is a Windows drive written with forward slashes.
+	if err != nil || len(u.Scheme) < 2 || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", errSARIFBaseURI
+	}
+
+	if (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host == "" {
+		return "", errSARIFBaseURI
+	}
+
+	return withTrailingSlash(u.String()), nil
 }
 
 // sarifBaseURIs returns run.originalUriBaseIds mapping %SRCROOT% to base, a
