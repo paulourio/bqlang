@@ -144,6 +144,7 @@ linters:
           - gosec
           - musttag
           - noctx
+          - unqueryvet
 
 issues:
   max-issues-per-linter: 0
