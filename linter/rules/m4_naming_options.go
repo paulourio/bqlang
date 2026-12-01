@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/paulourio/bqlang/bqconfig"
 )
@@ -33,41 +34,41 @@ var defaultTableSuffixes = []string{
 	"_vw", "_mvw",
 }
 
-// classWordSpec pairs an ISO 11179 class word with the BigQuery type families
-// a column carrying it may have. An empty types list means any type.
+// classWordSpec pairs an ISO 11179 class word suffix with the BigQuery type
+// families a column carrying it may have. An empty types list means any type.
 type classWordSpec struct {
-	word  string
-	types []string
+	suffix string
+	types  []string
 }
 
 // classWordCatalog is the canonical class-word table: BQN003 derives its
 // default suffix list from it and BQN004 its type expectations.
 var classWordCatalog = []classWordSpec{
-	{word: "id", types: []string{"INT64", "STRING", "BYTES", "NUMERIC"}},
-	{word: "sk", types: []string{"INT64", "STRING", "BYTES"}},
-	{word: "bk"},
-	{word: "hk", types: []string{"BYTES", "STRING"}},
-	{word: "hd", types: []string{"BYTES", "STRING"}},
-	{word: "nm", types: []string{"STRING"}},
-	{word: "cd", types: []string{"STRING", "INT64"}},
-	{word: "desc", types: []string{"STRING"}},
-	{word: "txt", types: []string{"STRING"}},
-	{word: "ind", types: []string{"BOOL"}},
-	{word: "dt", types: []string{"DATE"}},
-	{word: "ts", types: []string{"TIMESTAMP"}},
-	{word: "dtm", types: []string{"DATETIME"}},
-	{word: "tm", types: []string{"TIME"}},
-	{word: "amt", types: []string{"NUMERIC", "BIGNUMERIC", "INT64"}},
-	{word: "qty", types: []string{"INT64", "NUMERIC", "BIGNUMERIC"}},
-	{word: "cnt", types: []string{"INT64"}},
-	{word: "num", types: []string{"INT64", "NUMERIC", "BIGNUMERIC", "STRING"}},
-	{word: "val"},
-	{word: "pct", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
-	{word: "p", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
-	{word: "rt", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
-	{word: "json", types: []string{"JSON", "STRING"}},
-	{word: "geo", types: []string{"GEOGRAPHY"}},
-	{word: "emb", types: []string{"ARRAY"}},
+	{suffix: "_id", types: []string{"INT64", "STRING", "BYTES", "NUMERIC"}},
+	{suffix: "_sk", types: []string{"INT64", "STRING", "BYTES"}},
+	{suffix: "_bk"},
+	{suffix: "_hk", types: []string{"BYTES", "STRING"}},
+	{suffix: "_hd", types: []string{"BYTES", "STRING"}},
+	{suffix: "_nm", types: []string{"STRING"}},
+	{suffix: "_cd", types: []string{"STRING", "INT64"}},
+	{suffix: "_desc", types: []string{"STRING"}},
+	{suffix: "_txt", types: []string{"STRING"}},
+	{suffix: "_ind", types: []string{"BOOL"}},
+	{suffix: "_dt", types: []string{"DATE"}},
+	{suffix: "_ts", types: []string{"TIMESTAMP"}},
+	{suffix: "_dtm", types: []string{"DATETIME"}},
+	{suffix: "_tm", types: []string{"TIME"}},
+	{suffix: "_amt", types: []string{"NUMERIC", "BIGNUMERIC", "INT64"}},
+	{suffix: "_qty", types: []string{"INT64", "NUMERIC", "BIGNUMERIC"}},
+	{suffix: "_cnt", types: []string{"INT64"}},
+	{suffix: "_num", types: []string{"INT64", "NUMERIC", "BIGNUMERIC", "STRING"}},
+	{suffix: "_val"},
+	{suffix: "_pct", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
+	{suffix: "_p", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
+	{suffix: "_rt", types: []string{"FLOAT64", "NUMERIC", "BIGNUMERIC"}},
+	{suffix: "_json", types: []string{"JSON", "STRING"}},
+	{suffix: "_geo", types: []string{"GEOGRAPHY"}},
+	{suffix: "_emb", types: []string{"ARRAY"}},
 }
 
 // namingOptions is the effective configuration for one BQN rule after the
@@ -82,18 +83,47 @@ type namingOptions struct {
 	exemptColumns  []string
 }
 
+var defaultNamingOpts = sync.OnceValue(func() namingOptions {
+	return namingOptions{
+		datasetPattern: compileNamingPattern(defaultDatasetPattern(defaultNamingLayers)),
+		customPattern:  false,
+		layers:         defaultNamingLayers,
+		tableSuffixes:  normalizeSuffixes(defaultTableSuffixes),
+		classWords:     defaultClassWords(),
+	}
+})
+
 // loadNamingOptions merges defaults, the [lint.rules.bqn] family table, and
 // the [lint.rules.<code>] table. Definition lists (layers, suffixes, class
 // words, dataset_pattern) take the most specific value; exemption lists
 // (ignore_datasets, exempt_columns) are the union of both tables.
 func loadNamingOptions(get func(code string) bqconfig.RuleOptions, code string) namingOptions {
-	family := get(namingFamilyKey)
-	rule := get(code)
+	var family, rule bqconfig.RuleOptions
+	if get != nil {
+		family = get(namingFamilyKey)
+		rule = get(code)
+	}
+
+	if len(family) == 0 && len(rule) == 0 {
+		return defaultNamingOpts()
+	}
+
+	defaults := defaultNamingOpts()
+	layers := pickStrings(rule, family, "allowed_layers", defaults.layers)
+	tableSuffixes := defaults.tableSuffixes
+	if v, ok := pickCustomStrings(rule, family, "table_suffixes"); ok {
+		tableSuffixes = normalizeSuffixes(v)
+	}
+
+	classWords := defaults.classWords
+	if v, ok := pickCustomStrings(rule, family, "column_class_words"); ok {
+		classWords = normalizeSuffixes(v)
+	}
 
 	opts := namingOptions{
-		layers:         pickStrings(rule, family, "allowed_layers", defaultNamingLayers),
-		tableSuffixes:  normalizeSuffixes(pickStrings(rule, family, "table_suffixes", defaultTableSuffixes)),
-		classWords:     normalizeSuffixes(pickStrings(rule, family, "column_class_words", defaultClassWords())),
+		layers:         layers,
+		tableSuffixes:  tableSuffixes,
+		classWords:     classWords,
 		ignoreDatasets: unionStrings(rule, family, "ignore_datasets"),
 		exemptColumns:  unionStrings(rule, family, "exempt_columns"),
 	}
@@ -102,19 +132,31 @@ func loadNamingOptions(get func(code string) bqconfig.RuleOptions, code string) 
 		opts.datasetPattern, opts.customPattern = compileNamingPattern(pat), true
 	} else if pat, ok = family.String("dataset_pattern"); ok && pat != "" {
 		opts.datasetPattern, opts.customPattern = compileNamingPattern(pat), true
-	}
-
-	if opts.datasetPattern == nil {
+	} else if len(layers) == len(defaults.layers) && &layers[0] == &defaults.layers[0] {
+		opts.datasetPattern, opts.customPattern = defaults.datasetPattern, false
+	} else {
 		opts.datasetPattern, opts.customPattern = compileNamingPattern(defaultDatasetPattern(opts.layers)), false
 	}
 
 	return opts
 }
 
+func pickCustomStrings(rule, family bqconfig.RuleOptions, key string) ([]string, bool) {
+	if v, ok := rule.Strings(key); ok {
+		return v, true
+	}
+
+	if v, ok := family.Strings(key); ok {
+		return v, true
+	}
+
+	return nil, false
+}
+
 func defaultClassWords() []string {
 	out := make([]string, len(classWordCatalog))
 	for i, cw := range classWordCatalog {
-		out[i] = "_" + cw.word
+		out[i] = cw.suffix
 	}
 
 	return out
@@ -133,26 +175,19 @@ func defaultDatasetPattern(layers []string) string {
 	return `^[a-z][a-z0-9]*_[a-z][a-z0-9]*_(` + strings.Join(quoted, "|") + `)$`
 }
 
-var namingPatternCache sync.Map // map[string]*regexp.Regexp
+var (
+	namingPatternCache = newBoundedRegexCache(maxRegexCacheEntries)
+	namingNeverMatchRe = regexp.MustCompile(`$.^`)
+)
 
-// compileNamingPattern compiles pat once per process. bqconfig validates
-// dataset_pattern at load time, so a compile failure here only happens for
-// programmatic options; such a pattern matches nothing rather than panicking.
+// compileNamingPattern compiles pat with a bounded process-wide cache.
+// bqconfig validates dataset_pattern at load time, so a compile failure here
+// only happens for programmatic options; such a pattern matches nothing rather
+// than panicking.
 func compileNamingPattern(pat string) *regexp.Regexp {
-	if cached, ok := namingPatternCache.Load(pat); ok {
-		if re, isRe := cached.(*regexp.Regexp); isRe {
-			return re
-		}
-	}
-
-	re, err := regexp.Compile(pat)
-	if err != nil {
-		re = regexp.MustCompile(`$.^`)
-	}
-
-	namingPatternCache.Store(pat, re)
-
-	return re
+	return namingPatternCache.getOrCompile(pat, func() *regexp.Regexp {
+		return namingNeverMatchRe
+	})
 }
 
 func pickStrings(rule, family bqconfig.RuleOptions, key string, def []string) []string {
@@ -206,6 +241,10 @@ func normalizeSuffixes(in []string) []string {
 // matchesNameList reports whether name equals (case-insensitively) or
 // glob-matches (path.Match syntax) any entry of patterns.
 func matchesNameList(name string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+
 	lower := strings.ToLower(name)
 	for _, p := range patterns {
 		if p == lower {
@@ -220,10 +259,50 @@ func matchesNameList(name string, patterns []string) bool {
 	return false
 }
 
+func isASCIIIdent(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+
+	return true
+}
+
+func hasLowerSuffixFoldASCII(s, lowerSuffix string) bool {
+	if len(s) < len(lowerSuffix) {
+		return false
+	}
+
+	tail := s[len(s)-len(lowerSuffix):]
+	for i := range len(lowerSuffix) {
+		c := tail[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
 // longestSuffix returns the longest entry of suffixes that name ends with.
 func longestSuffix(name string, suffixes []string) string {
-	lower := strings.ToLower(name)
 	best := ""
+	if isASCIIIdent(name) {
+		for _, s := range suffixes {
+			if len(s) > len(best) && hasLowerSuffixFoldASCII(name, s) {
+				best = s
+			}
+		}
+
+		return best
+	}
+
+	lower := strings.ToLower(name)
 	for _, s := range suffixes {
 		if len(s) > len(best) && strings.HasSuffix(lower, s) {
 			best = s
@@ -237,11 +316,20 @@ func longestSuffix(name string, suffixes []string) string {
 // word suffix of column, or ok=false when that class word is untyped or the
 // column carries none.
 func classWordTypes(column string) (word string, types []string, ok bool) {
+	if isASCIIIdent(column) {
+		for _, cw := range classWordCatalog {
+			if len(cw.suffix) > len(word) && hasLowerSuffixFoldASCII(column, cw.suffix) {
+				word, types = cw.suffix, cw.types
+			}
+		}
+
+		return word, types, len(types) > 0
+	}
+
 	lower := strings.ToLower(column)
 	for _, cw := range classWordCatalog {
-		suffix := "_" + cw.word
-		if strings.HasSuffix(lower, suffix) && len(suffix) > len(word) {
-			word, types = suffix, cw.types
+		if len(cw.suffix) > len(word) && strings.HasSuffix(lower, cw.suffix) {
+			word, types = cw.suffix, cw.types
 		}
 	}
 

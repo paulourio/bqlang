@@ -93,8 +93,9 @@ func st11OptionalSide(a *sqlir.FlatAST, joinID uint32) (uint32, string) {
 }
 
 // st11ReferenceScope returns the subtree in which the joined source's alias is
-// visible: the enclosing SELECT, or the whole pipe query for pipe JOINs. The
-// clauses of the query wrapping a SELECT (st11QueryTailClauses) see it too.
+// visible: the enclosing SELECT, or the whole pipe query for pipe JOINs and
+// pipe FROM queries. The clauses of the query wrapping a SELECT
+// (st11QueryTailClauses) see it too.
 func st11ReferenceScope(a *sqlir.FlatAST, joinID uint32) uint32 {
 	parent := a.Nodes[joinID].Parent
 	if parent != sqlir.InvalidNode && a.Kind(parent) == googlesql.ASTNodeKindAstPipeJoin {
@@ -105,6 +106,8 @@ func st11ReferenceScope(a *sqlir.FlatAST, joinID uint32) uint32 {
 		switch a.Kind(cur) {
 		case googlesql.ASTNodeKindAstSelect:
 			return cur
+		case googlesql.ASTNodeKindAstFromQuery:
+			return a.Nodes[cur].Parent
 		case googlesql.ASTNodeKindAstFromClause, googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
 		default:
 			return sqlir.InvalidNode
@@ -169,7 +172,7 @@ func st11SourceReferenced(
 	aliases map[string]struct{},
 ) bool {
 	a := ctx.FlatAST
-	if st11ScopeHasWildcard(a, scope, src.nodeID) {
+	if st11ScopeHasWildcard(a, scope, src.nodeID) || st11PipeOutputsJoinedSource(a, scope, joinID) {
 		return true
 	}
 
@@ -255,7 +258,8 @@ func st11SiblingDerivedTables(a *sqlir.FlatAST, scope uint32) []uint32 {
 
 		owner := findAncestorKind(a, i, googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstQuery,
 			googlesql.ASTNodeKindAstFromQuery, googlesql.ASTNodeKindAstSubpipeline)
-		if owner == scope {
+		if owner == scope ||
+			(owner != sqlir.InvalidNode && a.Kind(owner) == googlesql.ASTNodeKindAstFromQuery && a.Nodes[owner].Parent == scope) {
 			out = append(out, i)
 		}
 
@@ -263,4 +267,30 @@ func st11SiblingDerivedTables(a *sqlir.FlatAST, scope uint32) []uint32 {
 	}
 
 	return out
+}
+
+// st11PipeOutputsJoinedSource reports whether a pipe query containing joinID
+// has no subsequent schema-projecting stage (SELECT, AGGREGATE, or DROP),
+// meaning the joined source's columns flow implicitly into the query output.
+func st11PipeOutputsJoinedSource(a *sqlir.FlatAST, scope, joinID uint32) bool {
+	if a.Kind(scope) == googlesql.ASTNodeKindAstSelect {
+		return false
+	}
+
+	stage := containingChildInContainer(a, scope, joinID)
+	if stage == sqlir.InvalidNode {
+		return false
+	}
+
+	for sib := a.Nodes[stage].NextSibling; sib != sqlir.InvalidNode; sib = a.Nodes[sib].NextSibling {
+		switch a.Kind(sib) {
+		case googlesql.ASTNodeKindAstPipeSelect,
+			googlesql.ASTNodeKindAstPipeAggregate,
+			googlesql.ASTNodeKindAstPipeDrop:
+			return false
+		default:
+		}
+	}
+
+	return true
 }

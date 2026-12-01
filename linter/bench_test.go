@@ -48,7 +48,8 @@ func newBenchLinter(b *testing.B, p benchProfile) *linter.Linter {
 	}
 
 	if p.config != "" {
-		cfgPath := filepath.Join(b.TempDir(), ".bqfmt.toml")
+		cfgPath := bqconfig.FolderConfigPath(b.TempDir())
+		require.NoError(b, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 		require.NoError(b, os.WriteFile(cfgPath, []byte(p.config), 0o600))
 		loader, err := bqconfig.NewLoader(cfgPath)
 		require.NoError(b, err)

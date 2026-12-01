@@ -218,6 +218,7 @@ func (l *Linter) runBranchRules(
 		br := &branches[bi]
 		brInput := input
 		brInput.Projected = br.Projected
+		scriptTempTables, scriptVars := branchScriptContext(input.Statements, br.Branch.BlockStart)
 
 		for si := range br.Statements {
 			st := &br.Statements[si]
@@ -225,13 +226,34 @@ func (l *Linter) runBranchRules(
 				continue
 			}
 
-			for _, f := range runs.findings(brInput, st) {
+			for _, f := range runs.findings(brInput, st, scriptTempTables, scriptVars) {
 				c.add(brInput, br, st, f)
 			}
+
+			scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
+			scriptVars = collectDeclaredVars(scriptVars, st.FlatAST)
 		}
 	}
 
 	return c.out
+}
+
+// branchScriptContext collects temporary tables and declared script variables
+// introduced by primary statements that finish before blockStart, so rules
+// running on secondary Jinja branches see the same script context as primary
+// statements.
+func branchScriptContext(stmts []PreparedStatement, blockStart int) (temps, vars map[string]struct{}) {
+	for i := range stmts {
+		st := &stmts[i]
+		if st.ParseErr != nil || st.FlatAST == nil || st.OrigSpan.End > blockStart {
+			continue
+		}
+
+		temps = collectCreatedTempTables(temps, st.FlatAST)
+		vars = collectDeclaredVars(vars, st.FlatAST)
+	}
+
+	return temps, vars
 }
 
 // branchCollector gathers the report-only findings of secondary branches,
@@ -284,17 +306,30 @@ type branchRuns struct {
 	found      map[branchRunKey][]rules.Finding
 }
 
-// branchRunKey identifies a statement of one projection.
+// branchRunKey identifies a statement of one projection together with the
+// script-level temp-table / variable counts visible to it.
 type branchRunKey struct {
-	om   *syntax.OffsetMap
-	span syntax.ByteSpan
-	flat *sqlir.FlatAST
+	om        *syntax.OffsetMap
+	span      syntax.ByteSpan
+	flat      *sqlir.FlatAST
+	tempCount int
+	varCount  int
 }
 
 // findings returns the findings of the rules on st, a statement of
 // brInput.Projected, linting it on its first request.
-func (r *branchRuns) findings(brInput PreparedInput, st *PreparedStatement) []rules.Finding {
-	key := branchRunKey{om: brInput.Projected.OffsetMap, span: st.ShadowSpan, flat: st.FlatAST}
+func (r *branchRuns) findings(
+	brInput PreparedInput,
+	st *PreparedStatement,
+	scriptTempTables, scriptVars map[string]struct{},
+) []rules.Finding {
+	key := branchRunKey{
+		om:        brInput.Projected.OffsetMap,
+		span:      st.ShadowSpan,
+		flat:      st.FlatAST,
+		tempCount: len(scriptTempTables),
+		varCount:  len(scriptVars),
+	}
 	if found, done := r.found[key]; done && !r.l.noBranchRunSharing {
 		return found
 	}
@@ -302,7 +337,7 @@ func (r *branchRuns) findings(brInput PreparedInput, st *PreparedStatement) []ru
 	var found []rules.Finding
 
 	r.l.branchStatementRuns.Add(1)
-	r.l.runStatementRules(brInput, r.eff, st, nil, nil, r.printOpts, r.ruleOptsFn, func(_ *PreparedStatement, f rules.Finding) {
+	r.l.runStatementRules(brInput, r.eff, st, scriptTempTables, scriptVars, r.printOpts, r.ruleOptsFn, func(_ *PreparedStatement, f rules.Finding) {
 		found = append(found, f)
 	})
 	r.found[key] = found

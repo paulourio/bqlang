@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +23,6 @@ import (
 	"github.com/paulourio/bqlang/internal/wasm"
 	"github.com/paulourio/bqlang/linter/rules"
 )
-
-var googleSQLErrLocRe = regexp.MustCompile(`\[at (\d+):(\d+)\]`)
 
 // Option configures a Linter instance during New.
 type Option func(*Linter) error
@@ -134,10 +130,11 @@ type CheckOptions struct {
 }
 
 // CheckResult holds diagnostics from CheckWithMeta along with unique referenced
-// catalog tables extracted from the parsed statements.
+// catalog tables and ML models extracted from the parsed statements.
 type CheckResult struct {
 	Diagnostics []Diagnostic
 	TableRefs   []catalog.TableRef
+	ModelRefs   []catalog.TableRef
 }
 
 // InnerAnalyzeErr captures a semantic error from an inner statement inside a
@@ -295,14 +292,21 @@ func (l *Linter) CheckWithMeta(ctx context.Context, src string, opts CheckOption
 		return CheckResult{}, err
 	}
 
-	var refs []catalog.TableRef
+	var (
+		refs      []catalog.TableRef
+		modelRefs []catalog.TableRef
+	)
 	if parsed.eff.resolve && parsed.eff.store != nil {
-		refs = CollectPreparedTableRefs(prepared, parsed.eff.store.DefaultProject(), parsed.eff.store.DefaultDataset())
+		defProj := parsed.eff.store.DefaultProject()
+		defDS := parsed.eff.store.DefaultDataset()
+		refs = CollectPreparedTableRefs(prepared, defProj, defDS)
+		modelRefs = CollectPreparedModelRefs(prepared, defProj, defDS)
 	}
 
 	return CheckResult{
 		Diagnostics: diags,
 		TableRefs:   refs,
+		ModelRefs:   modelRefs,
 	}, nil
 }
 
@@ -552,7 +556,7 @@ func parseSingleStatementLocked(
 
 	out, err := googlesql.ParseNextScriptStatement(resume, parserOpts)
 	if err != nil {
-		if !googleSQLErrLocRe.MatchString(err.Error()) {
+		if !syntax.HasGoogleSQLErrorLocation(err) {
 			if _, scriptErr := googlesql.ParseScript(stmtSQL, parserOpts, bqlang.DefaultErrorMessageOptions()); scriptErr != nil {
 				return nil, nil, scriptErr
 			}
@@ -619,6 +623,17 @@ func processResolvedStatementLocked(
 	ss *resolveScriptState,
 	ps *PreparedStatement,
 ) {
+	processStatementLocked(stmtSQL, astStmt, flatAST, false, ss, ps)
+}
+
+func processStatementLocked(
+	stmtSQL string,
+	astStmt googlesql.ASTStatementNode,
+	flatAST *sqlir.FlatAST,
+	isInner bool,
+	ss *resolveScriptState,
+	ps *PreparedStatement,
+) {
 	if isNilNode(astStmt) {
 		return
 	}
@@ -638,7 +653,37 @@ func processResolvedStatementLocked(
 		return
 	}
 
-	_ = analyzeSQLNodeLocked(stmtSQL, astStmt, flatAST, ss, ps)
+	nodeSQL := stmtSQL
+	nodeFlat := flatAST
+	if isInner {
+		nodeSQL, nodeFlat = extractInnerStatementFlatASTLocked(stmtSQL, astStmt, flatAST)
+	}
+
+	_ = analyzeSQLNodeLocked(nodeSQL, astStmt, nodeFlat, ss, ps)
+}
+
+// extractInnerStatementFlatASTLocked masks stmtSQL outside astStmt's byte
+// range (preserving line/column offsets) and extracts a FlatAST rooted at
+// astStmt so CALL argument counts, stub named-argument retries, TVF arguments,
+// and routine declarations operate on the inner statement rather than its
+// enclosing procedural block.
+func extractInnerStatementFlatASTLocked(
+	stmtSQL string,
+	astStmt googlesql.ASTStatementNode,
+	fallback *sqlir.FlatAST,
+) (string, *sqlir.FlatAST) {
+	so, eo, ok := astByteRangeLocked(astStmt)
+	if !ok || eo > len(stmtSQL) {
+		return stmtSQL, fallback
+	}
+
+	innerSQL := syntax.MaskOutside(stmtSQL, so, eo)
+	innerTokens, innerMask := syntax.ScanWithFlags(innerSQL)
+	if extracted, err := sqlir.ExtractFlatASTLocked(innerSQL, astStmt, innerTokens, innerMask); err == nil && extracted != nil {
+		return innerSQL, extracted
+	}
+
+	return innerSQL, fallback
 }
 
 func recurseControlStmtLocked(
@@ -734,7 +779,13 @@ func bindForInVariableLocked(
 		return noop
 	}
 
-	out := analyzeSQLNodeLocked(querySQL, queryStmt, flatAST, ss, ps)
+	queryTokens, queryMask := syntax.ScanWithFlags(querySQL)
+	queryFlat := flatAST
+	if extracted, extractErr := sqlir.ExtractFlatASTLocked(querySQL, queryStmt, queryTokens, queryMask); extractErr == nil && extracted != nil {
+		queryFlat = extracted
+	}
+
+	out := analyzeSQLNodeLocked(querySQL, queryStmt, queryFlat, ss, ps)
 
 	var (
 		recType googlesql.Googlesql_TypeNode
@@ -885,7 +936,7 @@ func walkStmtListLocked(
 
 	walkASTChildrenByKindLocked(sl, func(child googlesql.ASTNode) {
 		if childStmt, ok := child.(googlesql.ASTStatementNode); ok && !isNilNode(childStmt) {
-			processResolvedStatementLocked(stmtSQL, childStmt, flatAST, ss, ps)
+			processStatementLocked(stmtSQL, childStmt, flatAST, true, ss, ps)
 		}
 	})
 }
@@ -1301,7 +1352,15 @@ func (l *Linter) appendNoqaDiagnostics(
 		}
 
 		unverifiable, blanketUnverifiable := l.unverifiableNoqaRules(input, eff)
-		for _, u := range noqa.UnusedDirectivesExcept(unverifiable, blanketUnverifiable) {
+		branchUnverifiable, branchBlanketUnverifiable := l.secondaryBranchUnverifiableNoqaRules(input, eff, unverifiable, blanketUnverifiable)
+		unused := noqa.unusedDirectivesForRun(
+			unverifiable,
+			blanketUnverifiable,
+			input.Projected.Branches,
+			branchUnverifiable,
+			branchBlanketUnverifiable,
+		)
+		for _, u := range unused {
 			os := clampOffset(u.Span.Start, srcLen)
 			oe := clampOffset(max(u.Span.End, os), srcLen)
 			r := li.RangeAt(os, oe)
@@ -1394,15 +1453,59 @@ func (l *Linter) unverifiableNoqaRules(input PreparedInput, eff effectiveConfig)
 	return out, !gated.IsEmpty()
 }
 
+// secondaryBranchUnverifiableNoqaRules adds enabled resolution-only rules to
+// the unverifiable set for directives targeting secondary Jinja branches, whose
+// statements are parsed for report-only linting and never semantically resolved.
+func (l *Linter) secondaryBranchUnverifiableNoqaRules(
+	input PreparedInput,
+	eff effectiveConfig,
+	base RuleSet,
+	baseBlanket bool,
+) (RuleSet, bool) {
+	if len(input.Projected.Branches) == 0 {
+		return base, baseBlanket
+	}
+
+	resEnabled := l.registry.resolutionRequired.And(eff.enabledRules)
+	if resEnabled.IsEmpty() {
+		return base, baseBlanket
+	}
+
+	return base.Or(resEnabled), true
+}
+
 func hasUnresolvedStatement(input PreparedInput) bool {
 	for i := range input.Statements {
 		st := &input.Statements[i]
-		if strings.TrimSpace(st.SQL) != "" && len(st.Resolved) == 0 {
+		if strings.TrimSpace(st.SQL) == "" {
+			continue
+		}
+
+		if len(st.Resolved) == 0 ||
+			st.AnalyzeErr != nil ||
+			len(st.Resolved) < len(st.InnerAnalyzeErrs) ||
+			st.HasExprPlaceholder ||
+			len(st.UnresolvedRefs) > 0 ||
+			len(st.PendingRefs) > 0 {
 			return true
 		}
 	}
 
 	return false
+}
+
+func isProceduralContainerKind(kind googlesql.ASTNodeKind) bool {
+	switch kind {
+	case googlesql.ASTNodeKindAstBeginEndBlock,
+		googlesql.ASTNodeKindAstIfStatement,
+		googlesql.ASTNodeKindAstCaseStatement,
+		googlesql.ASTNodeKindAstWhileStatement,
+		googlesql.ASTNodeKindAstRepeatStatement,
+		googlesql.ASTNodeKindAstForInStatement:
+		return true
+	default:
+		return false
+	}
 }
 
 func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {
@@ -1515,7 +1618,7 @@ func (l *Linter) runStatementRules(
 		)
 		if !stmtActive.IsEmpty() {
 			var primaryResolved *sqlir.FlatResolved
-			if len(st.Resolved) > 0 {
+			if len(st.Resolved) > 0 && !isProceduralContainerKind(st.FlatAST.Kind(0)) {
 				primaryResolved = st.Resolved[0]
 			}
 
@@ -1633,6 +1736,9 @@ func (l *Linter) runScriptRules(
 		scCtx := &rules.ScriptContext{
 			FilePath:    input.Filename,
 			Source:      input.Source,
+			Tokens:      input.Tokens,
+			TriggerMask: input.TriggerMask,
+			OffsetMap:   input.Projected.OffsetMap,
 			Statements:  scriptStmts,
 			PrintOpts:   printOpts,
 			RuleOptsFn:  ruleOptsFn,
@@ -2043,19 +2149,7 @@ func parseErrDetails(err error, line, col int, msg string) (outLine, outCol int,
 }
 
 func parseGoogleSQLError(err error) (line, col int, msg string) {
-	if err == nil {
-		return 0, 0, ""
-	}
-
-	raw := strings.TrimSpace(err.Error())
-	if m := googleSQLErrLocRe.FindStringSubmatchIndex(raw); len(m) >= 6 {
-		line, _ = strconv.Atoi(raw[m[2]:m[3]])
-		col, _ = strconv.Atoi(raw[m[4]:m[5]])
-	}
-
-	firstLine, _, _ := strings.Cut(raw, "\n")
-
-	return line, col, strings.TrimSpace(firstLine)
+	return syntax.ParseGoogleSQLError(err)
 }
 
 func isNilNode(v any) bool {

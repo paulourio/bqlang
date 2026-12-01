@@ -15,6 +15,28 @@ import (
 	"github.com/paulourio/bqlang/linter"
 )
 
+// loadCorpusConfig loads cfgPath directly when it uses the .bqlang/config.toml
+// schema, or migrates legacy .bqfmt.toml syntax into a temp .bqlang/config.toml.
+func loadCorpusConfig(t *testing.T, cfgPath string) *bqconfig.Loader {
+	t.Helper()
+
+	if loader, err := bqconfig.NewLoader(cfgPath); err == nil {
+		return loader
+	}
+
+	migrated, _, err := bqconfig.MigrateLegacy(cfgPath)
+	require.NoError(t, err)
+
+	dst := bqconfig.FolderConfigPath(t.TempDir())
+	require.NoError(t, os.MkdirAll(filepath.Dir(dst), 0o750))
+	require.NoError(t, os.WriteFile(dst, migrated, 0o600))
+
+	loader, err := bqconfig.NewLoader(dst)
+	require.NoError(t, err)
+
+	return loader
+}
+
 func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 	t.Parallel()
 
@@ -34,8 +56,7 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 		require.Len(t, exFiles, 7)
 		sort.Strings(exFiles)
 
-		loader, err := bqconfig.NewLoader(cfgPath)
-		require.NoError(t, err)
+		loader := loadCorpusConfig(t, cfgPath)
 
 		t.Run("resolve_false", func(t *testing.T) {
 			t.Parallel()
@@ -162,15 +183,14 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 		}
 
 		skillCfgPath := filepath.Join(skillDir, "examples", "dot_bqfmt.toml")
-		skillCfgRaw, err := os.ReadFile(skillCfgPath)
-		require.NoError(t, err)
+		loader := loadCorpusConfig(t, skillCfgPath)
+		corpusLoader := loadCorpusConfig(t, cfgPath)
 
-		corpusCfgRaw, err := os.ReadFile(cfgPath)
+		skillOpts, err := loader.OptionsFor("sample.sql", false)
 		require.NoError(t, err)
-		assert.Equal(t, string(corpusCfgRaw), string(skillCfgRaw), "e2e dot_bqfmt.toml drifted from skill examples/dot_bqfmt.toml")
-
-		loader, err := bqconfig.NewLoader(skillCfgPath)
+		corpusOpts, err := corpusLoader.OptionsFor("sample.sql", false)
 		require.NoError(t, err)
+		assert.Equal(t, corpusOpts, skillOpts, "e2e dot_bqfmt.toml print options drifted from skill examples/dot_bqfmt.toml")
 
 		lUnres, err := linter.New(
 			linter.WithResolve(bqconfig.ResolveModeFalse),

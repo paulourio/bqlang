@@ -68,28 +68,55 @@ func (p *ParsedInput) TableRefs(defaultProject, defaultDataset string) []catalog
 	return slices.Clone(refs)
 }
 
-// ModelRefs returns the models that the input's ML.PREDICT calls read,
-// resolved against the defaults, so a caller can fetch them before
-// analysis as it does tables.
+// ModelRefs returns sorted unique BigQuery ML models that the input's
+// ML.PREDICT calls read, resolved against the defaults, so a caller can fetch
+// and cache-digest them before analysis as it does tables.
 func (p *ParsedInput) ModelRefs(defaultProject, defaultDataset string) []catalog.TableRef {
 	if p == nil {
 		return nil
 	}
 
-	var refs []catalog.TableRef
+	return CollectPreparedModelRefs(p.Prepared, defaultProject, defaultDataset)
+}
 
-	seen := make(map[string]bool)
-	for _, st := range p.Prepared.Statements {
+// CollectPreparedModelRefs extracts sorted unique external BigQuery ML model
+// references from ML.PREDICT calls in prepared statements.
+func CollectPreparedModelRefs(prepared PreparedInput, defaultProject, defaultDataset string) []catalog.TableRef {
+	if len(prepared.Statements) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]catalog.TableRef)
+	keys := make([]string, 0)
+	for _, st := range prepared.Statements {
 		for _, path := range sqlir.PredictModelPaths(st.FlatAST) {
 			ref := catalog.TableRefFromPath(path, defaultProject, defaultDataset)
-			if key := ref.NormalizedKey(); ref.IsComplete() && !seen[key] {
-				seen[key] = true
-				refs = append(refs, ref)
+			key := ref.NormalizedKey()
+			if !ref.IsComplete() || key == "" {
+				continue
 			}
+
+			if _, exists := seen[key]; exists {
+				continue
+			}
+
+			seen[key] = ref
+			keys = append(keys, key)
 		}
 	}
 
-	return refs
+	if len(keys) == 0 {
+		return nil
+	}
+
+	slices.Sort(keys)
+
+	out := make([]catalog.TableRef, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, seen[k])
+	}
+
+	return out
 }
 
 // ParseInput performs Stage 1 lexical/Jinja projection and Stage 2 single-pass

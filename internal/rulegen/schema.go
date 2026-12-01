@@ -151,8 +151,10 @@ func ruleSelectorSchema(rules []linter.RuleMeta, presets bool) obj {
 	}
 
 	for _, m := range rules {
-		alts = append(alts, caseInsensitive(m.Code))
-		enum = append(enum, selectorSpellings(m)...)
+		for _, sp := range selectorSpellings(m) {
+			alts = append(alts, caseInsensitive(sp))
+			enum = append(enum, sp)
+		}
 	}
 
 	return obj{
@@ -176,9 +178,8 @@ func rulesTableSchema(in Input) obj {
 		ref := obj{"$ref": "#/definitions/" + optionsDefName(m.Code)}
 		for _, key := range selectorSpellings(m) {
 			props[key] = ref
+			patterns["^"+caseInsensitive(key)+"$"] = ref
 		}
-
-		patterns["^"+caseInsensitive(m.Code)+"$"] = ref
 	}
 
 	if _, ok := in.Options[familyBQN]; ok {

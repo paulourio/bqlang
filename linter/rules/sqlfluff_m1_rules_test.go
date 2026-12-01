@@ -190,7 +190,7 @@ func TestAliasingM1Rules(t *testing.T) {
 		assert.Len(t, runSingleRuleOnSQL(t, "AL08", "SELECT 1 AS dup, 2 AS DUP;", nil, nil, nil), 1)
 		assert.Len(t, runSingleRuleOnSQL(t, "AL08", "SELECT u.user_id, o.user_id FROM users AS u JOIN orders_tbl AS o ON TRUE;", store, nil, nil), 1)
 		assert.Len(t, runSingleRuleOnSQL(t, "AL08", "FROM users |> SELECT 1 AS a, 2 AS A;", nil, nil, nil), 1)
-		assert.Len(t, runSingleRuleOnSQL(t, "AL08", "SELECT * FROM GRAPH_TABLE (g MATCH (n:Account) RETURN n.id AS x, n.id AS X);", nil, nil, nil), 1) //nolint:unqueryvet // SQL test fixture
+		assert.Len(t, runSingleRuleOnSQL(t, "AL08", "SELECT * FROM GRAPH_TABLE (g MATCH (n:Account) RETURN n.id AS x, n.id AS X);", nil, nil, nil), 1)
 
 		for _, okSQL := range []string{
 			"SELECT 1 AS a, 2 AS b;",
@@ -221,12 +221,9 @@ func TestAliasingM1Rules(t *testing.T) {
 		// WITH() expression binding is exempt.
 		assert.Empty(t, runSingleRuleOnSQL(t, "AL09", "SELECT WITH(x AS x, x + 1) AS y;", nil, nil, nil))
 
-		// FlagParenthesized expression preserves closing paren.
-		parenAL09SQL := "SELECT (user_id) AS user_id FROM users;"
-		parenAL09 := runSingleRuleOnSQL(t, "AL09", parenAL09SQL, store, nil, nil)
-		require.Len(t, parenAL09, 1)
-		assert.Equal(t, rules.ApplicabilitySafe, parenAL09[0].Fixes[0].Applicability)
-		validateRewrittenSQLParsesAndAnalyzes(t, parenAL09SQL, parenAL09[0].Fixes[0], store, true)
+		// Parenthesized expressions have no implicit output alias in GoogleSQL,
+		// so (user_id) AS user_id is not a redundant self-alias.
+		assert.Empty(t, runSingleRuleOnSQL(t, "AL09", "SELECT (user_id) AS user_id FROM users;", store, nil, nil))
 	})
 }
 
@@ -277,7 +274,7 @@ func TestAmbiguousAndConventionM1Rules(t *testing.T) {
 
 		assert.Len(t, runSingleRuleOnSQL(t, "AM09", "SELECT user_id FROM users LIMIT 10 OFFSET 5;", nil, nil, nil), 1)
 		assert.Len(t, runSingleRuleOnSQL(t, "AM09", "FROM users |> LIMIT 10 OFFSET 5;", nil, nil, nil), 1)
-		assert.Len(t, runSingleRuleOnSQL(t, "AM09", "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account) RETURN a.id OFFSET 5 LIMIT 10);", nil, nil, nil), 1) //nolint:unqueryvet // SQL test fixture
+		assert.Len(t, runSingleRuleOnSQL(t, "AM09", "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account) RETURN a.id OFFSET 5 LIMIT 10);", nil, nil, nil), 1)
 
 		// Option require_order_by_without_offset flags LIMIT without OFFSET too.
 		assert.Len(t, runSingleRuleOnSQL(t, "AM09", "SELECT user_id FROM users LIMIT 10;", nil, bqconfig.RuleOptions{"require_order_by_without_offset": true}, nil), 1)
@@ -656,7 +653,7 @@ func TestJinjaReferencesAndStructureM1Rules(t *testing.T) {
 		assert.Len(t, runSingleRuleOnSQL(t, "ST03", recSQL, nil, nil, nil), 1)
 
 		// TABLE(cte) counts as a reference.
-		assert.Empty(t, runSingleRuleOnSQL(t, "ST03", "WITH c AS (SELECT 1 AS x) SELECT * FROM ML.PREDICT(MODEL m, TABLE c);", nil, nil, nil)) //nolint:unqueryvet // SQL test fixture
+		assert.Empty(t, runSingleRuleOnSQL(t, "ST03", "WITH c AS (SELECT 1 AS x) SELECT * FROM ML.PREDICT(MODEL m, TABLE c);", nil, nil, nil))
 	})
 
 	t.Run("ST12 consecutive semicolons preserve comments", func(t *testing.T) {

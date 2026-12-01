@@ -202,11 +202,11 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 	t.Run("BQP004 flags persistent SELECT * and attaches DisplayOnly schema fix when resolved", func(t *testing.T) {
 		t.Parallel()
 
-		astFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", nil, nil, nil) //nolint:unqueryvet // SQL test fixture
+		astFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", nil, nil, nil)
 		require.Len(t, astFindings, 1)
 		assert.Empty(t, astFindings[0].Fixes)
 
-		resFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", store, nil, nil) //nolint:unqueryvet // SQL test fixture
+		resFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", store, nil, nil)
 		require.Len(t, resFindings, 1)
 		require.Len(t, resFindings[0].Fixes, 1)
 		assert.Equal(t, rules.ApplicabilityDisplayOnly, resFindings[0].Fixes[0].Applicability)
@@ -241,15 +241,15 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 		t.Parallel()
 
 		assert.NotEmpty(t, runSingleRuleOnSQL(
-			t, "BQP004", "WITH c AS (SELECT 1 AS a) SELECT * FROM c;", //nolint:unqueryvet // SQL test fixture
+			t, "BQP004", "WITH c AS (SELECT 1 AS a) SELECT * FROM c;",
 			nil, bqconfig.RuleOptions{"allow_ctes": false}, nil,
 		))
 		assert.NotEmpty(t, runSingleRuleOnSQL(
-			t, "BQP004", "SELECT * EXCEPT(country) FROM users;", //nolint:unqueryvet // SQL test fixture
+			t, "BQP004", "SELECT * EXCEPT(country) FROM users;",
 			nil, bqconfig.RuleOptions{"allow_select_star_except": false}, nil,
 		))
 		assert.Empty(t, runSingleRuleOnSQL(
-			t, "BQP004", "SELECT * FROM proj.ds.users;", //nolint:unqueryvet // SQL test fixture
+			t, "BQP004", "SELECT * FROM proj.ds.users;",
 			nil, bqconfig.RuleOptions{"exempt_tables": []string{"users"}}, nil,
 		))
 	})
@@ -257,7 +257,7 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 	t.Run("BQP004 yields to BQP005 on EXTERNAL table when resolved", func(t *testing.T) {
 		t.Parallel()
 
-		sql := "SELECT * FROM ext_raw;" //nolint:unqueryvet // SQL test fixture
+		sql := "SELECT * FROM ext_raw;"
 		assert.Len(t, runSingleRuleOnSQL(t, "BQP004", sql, nil, nil, nil), 1)
 		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", sql, store, nil, nil))
 
@@ -482,8 +482,8 @@ func TestBQMLAndGraphRules(t *testing.T) {
 		t.Parallel()
 
 		assert.Len(t, runSingleRuleOnSQL(t, "BQM002", "SELECT id, AI.GENERATE(txt, connection_id => 'us.conn').result FROM feedback;", nil, nil, nil), 1)
-		assert.Len(t, runSingleRuleOnSQL(t, "BQM002", "SELECT * FROM ML.GENERATE_TEXT(MODEL m, TABLE feedback);", nil, nil, nil), 1)             //nolint:unqueryvet // SQL test fixture
-		assert.Len(t, runSingleRuleOnSQL(t, "BQM002", "SELECT * FROM AI.GENERATE_TEXT(MODEL m, (SELECT txt FROM feedback));", nil, nil, nil), 1) //nolint:unqueryvet // SQL test fixture
+		assert.Len(t, runSingleRuleOnSQL(t, "BQM002", "SELECT * FROM ML.GENERATE_TEXT(MODEL m, TABLE feedback);", nil, nil, nil), 1)
+		assert.Len(t, runSingleRuleOnSQL(t, "BQM002", "SELECT * FROM AI.GENERATE_TEXT(MODEL m, (SELECT txt FROM feedback));", nil, nil, nil), 1)
 
 		// Exemptions: WHERE, LIMIT, CREATE TEMP TABLE AS, scalar no-FROM, UNNEST, bounded CTE.
 		for _, okSQL := range []string{
@@ -516,8 +516,8 @@ func TestBQMLAndGraphRules(t *testing.T) {
 		}
 
 		// Bound <= 10 is OK by default; custom bound 3 flags {1, 4}.
-		assert.Empty(t, runSingleRuleOnSQL(t, "BQG001", "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->{1, 10}(b) RETURN a.id);", nil, nil, nil))                                             //nolint:unqueryvet // SQL test fixture
-		assert.Len(t, runSingleRuleOnSQL(t, "BQG001", "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->{1, 4}(b) RETURN a.id);", nil, bqconfig.RuleOptions{"max_quantifier_bound": 3}, nil), 1) //nolint:unqueryvet // SQL test fixture
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQG001", "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->{1, 10}(b) RETURN a.id);", nil, nil, nil))
+		assert.Len(t, runSingleRuleOnSQL(t, "BQG001", "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->{1, 4}(b) RETURN a.id);", nil, bqconfig.RuleOptions{"max_quantifier_bound": 3}, nil), 1)
 	})
 
 	t.Run("BQG003 GQL raw element return", func(t *testing.T) {
@@ -575,11 +575,11 @@ func TestM1BQIteration2Regressions(t *testing.T) {
 	t.Run("Full backticked qualified paths handled in BQP004, BQP007, and exempt_tables", func(t *testing.T) {
 		t.Parallel()
 
-		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES`;", nil, nil, nil))   //nolint:unqueryvet // SQL test fixture
-		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES`;", store, nil, nil)) //nolint:unqueryvet // SQL test fixture
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES`;", nil, nil, nil))
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM `region-us.INFORMATION_SCHEMA.TABLES`;", store, nil, nil))
 		assert.Len(t, runSingleRuleOnSQL(t, "BQP007", "SELECT job_id FROM `region-us.INFORMATION_SCHEMA.JOBS_BY_PROJECT`;", nil, nil, nil), 1)
 		assert.Empty(t, runSingleRuleOnSQL(
-			t, "BQP004", "SELECT * FROM `proj.ds.exempt_ds_tbl`;", //nolint:unqueryvet // SQL test fixture
+			t, "BQP004", "SELECT * FROM `proj.ds.exempt_ds_tbl`;",
 			nil, bqconfig.RuleOptions{"exempt_tables": []string{"ds.exempt_ds_tbl"}}, nil,
 		))
 	})
@@ -700,7 +700,7 @@ func TestM1BQIteration2Regressions(t *testing.T) {
 		} {
 			assert.Empty(t, runSingleRuleOnSQL(t, "BQM002", tmpSQL, nil, nil, scriptTemps), "unexpected BQM002 for temp consumer %s", tmpSQL)
 		}
-		assert.Empty(t, runSingleRuleOnSQL(t, "BQM002", "BEGIN CREATE TEMP TABLE tmp AS SELECT * FROM feedback WHERE id > 0; SELECT AI.GENERATE(txt).result FROM tmp; END;", nil, nil, nil)) //nolint:unqueryvet // SQL test fixture
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQM002", "BEGIN CREATE TEMP TABLE tmp AS SELECT * FROM feedback WHERE id > 0; SELECT AI.GENERATE(txt).result FROM tmp; END;", nil, nil, nil))
 	})
 
 	t.Run("BQG003 flags raw GQL path variables", func(t *testing.T) {
@@ -2219,7 +2219,7 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 	t.Run("BQP005 ASTPipeIf external table tracking", func(t *testing.T) {
 		t.Parallel()
 
-		sql := "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN ext_raw ON TRUE) ELSE (|> JOIN ext_raw ON TRUE) |> SELECT *;" //nolint:unqueryvet // SQL test fixture
+		sql := "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN ext_raw ON TRUE) ELSE (|> JOIN ext_raw ON TRUE) |> SELECT *;"
 		assertAnalyzesCleanly(t, store, sql)
 
 		astBQP4 := runSingleRuleOnSQL(t, "BQP004", sql, nil, nil, nil)

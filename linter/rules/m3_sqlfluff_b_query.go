@@ -158,7 +158,8 @@ func st05HoistEdits(ctx *ASTContext, subID uint32) ([]EditSpec, bool) {
 }
 
 // st05RootQuery returns the statement's root query when subID is reachable
-// from it without crossing expression subqueries or nested WITH clauses.
+// from it without crossing expression subqueries, nested WITH clauses, or
+// pipe WITH stages.
 func st05RootQuery(a *sqlir.FlatAST, subID uint32) (uint32, bool) {
 	if len(a.Nodes) == 0 || a.Kind(0) != googlesql.ASTNodeKindAstQueryStatement {
 		return sqlir.InvalidNode, false
@@ -169,9 +170,18 @@ func st05RootQuery(a *sqlir.FlatAST, subID uint32) (uint32, bool) {
 		return sqlir.InvalidNode, false
 	}
 
+	for sib := a.Nodes[root].FirstChild; sib != sqlir.InvalidNode; sib = a.Nodes[sib].NextSibling {
+		if a.Kind(sib) == googlesql.ASTNodeKindAstPipeWith {
+			return sqlir.InvalidNode, false
+		}
+	}
+
 	for cur := a.Nodes[subID].Parent; cur != root && cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
 		switch a.Kind(cur) {
-		case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstLambda, googlesql.ASTNodeKindAstInExpression:
+		case googlesql.ASTNodeKindAstExpressionSubquery,
+			googlesql.ASTNodeKindAstLambda,
+			googlesql.ASTNodeKindAstInExpression,
+			googlesql.ASTNodeKindAstPipeWith:
 			return sqlir.InvalidNode, false
 		case googlesql.ASTNodeKindAstQuery:
 			if a.ChildByKind(cur, googlesql.ASTNodeKindAstWithClause) != sqlir.InvalidNode {
@@ -192,8 +202,59 @@ func st05NameTaken(a *sqlir.FlatAST, name string) bool {
 	}
 
 	for _, ref := range a.Scope().TableRefs() {
-		if len(ref.Parts) > 0 && strings.EqualFold(pathTail(ref.Parts), name) {
+		if len(ref.Parts) > 0 && strings.EqualFold(pathTail(normalizeTablePathParts(ref.Parts)), name) {
 			return true
+		}
+	}
+
+	for i := range a.Nodes {
+		if a.Kind(uint32(i)) != googlesql.ASTNodeKindAstTableClause {
+			continue
+		}
+
+		if pathID := a.ChildByKind(uint32(i), googlesql.ASTNodeKindAstPathExpression); pathID != sqlir.InvalidNode {
+			if tail := pathTail(normalizeTablePathParts(a.PathParts(pathID))); tail != "" && strings.EqualFold(tail, name) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func st05WithEntryName(a *sqlir.FlatAST, entryID uint32) string {
+	target := entryID
+	if a.Kind(entryID) == googlesql.ASTNodeKindAstWithClauseEntry {
+		if aq := a.ChildByKind(entryID, googlesql.ASTNodeKindAstAliasedQuery); aq != sqlir.InvalidNode {
+			target = aq
+		}
+	}
+
+	if ident := a.ChildByKind(target, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode {
+		return identValue(a, ident)
+	}
+
+	return ""
+}
+
+func st05SubtreeRefsAnyTable(a *sqlir.FlatAST, rootID uint32, names map[string]struct{}) bool {
+	if len(names) == 0 {
+		return false
+	}
+
+	end := a.Nodes[rootID].SubtreeEnd
+	for i := rootID + 1; i < end; i++ {
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstTablePathExpression, googlesql.ASTNodeKindAstTableClause:
+			if pathID := a.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression); pathID != sqlir.InvalidNode {
+				parts := normalizeTablePathParts(a.PathParts(pathID))
+				if len(parts) == 1 {
+					if _, ok := names[strings.ToLower(parts[0])]; ok {
+						return true
+					}
+				}
+			}
+		default:
 		}
 	}
 
@@ -224,18 +285,36 @@ func st05InsertEdit(ctx *ASTContext, rootQuery, subID uint32, cte string) (EditS
 		return EditSpec{}, false
 	}
 
-	for _, e := range entries {
-		if a.Contains(e, subID) {
-			start := int(a.Nodes[e].Start)
-
-			return EditSpec{Start: start, End: start, NewText: cte + ",\n" + m3bColumnIndent(ctx.StmtSQL, start)}, true
+	recursive := a.Nodes[withID].Flags&sqlir.FlagRecursive != 0
+	for idx, e := range entries {
+		if !a.Contains(e, subID) {
+			continue
 		}
+
+		if recursive && st05HasRecursiveForwardRef(a, entries[idx:], subID) {
+			return EditSpec{}, false
+		}
+
+		start := int(a.Nodes[e].Start)
+
+		return EditSpec{Start: start, End: start, NewText: cte + ",\n" + m3bColumnIndent(ctx.StmtSQL, start)}, true
 	}
 
 	last := entries[len(entries)-1]
 	end := int(a.Nodes[last].End)
 
 	return EditSpec{Start: end, End: end, NewText: ",\n" + m3bColumnIndent(ctx.StmtSQL, int(a.Nodes[last].Start)) + cte}, true
+}
+
+func st05HasRecursiveForwardRef(a *sqlir.FlatAST, entries []uint32, subID uint32) bool {
+	laterNames := make(map[string]struct{}, len(entries))
+	for _, later := range entries {
+		if n := st05WithEntryName(a, later); n != "" {
+			laterNames[strings.ToLower(n)] = struct{}{}
+		}
+	}
+
+	return st05SubtreeRefsAnyTable(a, subID, laterNames)
 }
 
 // m3bColumnIndent returns whitespace that aligns a new line with offset off,
@@ -344,10 +423,29 @@ func st06Exempt(a *sqlir.FlatAST, selID uint32) bool {
 		return true
 	}
 
-	gp := a.Nodes[parent].Parent
+	for cur := a.Nodes[parent].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstQuery:
+			if st06QueryIsPositional(a, cur) {
+				return true
+			}
+		case googlesql.ASTNodeKindAstSetOperation,
+			googlesql.ASTNodeKindAstPipeSetOperation,
+			googlesql.ASTNodeKindAstInsertStatement:
+			return true
+		case googlesql.ASTNodeKindAstCreateViewStatement,
+			googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
+			return a.ChildByKind(cur, googlesql.ASTNodeKindAstColumnWithOptionsList) != sqlir.InvalidNode ||
+				a.ChildByKind(cur, googlesql.ASTNodeKindAstColumnList) != sqlir.InvalidNode
+		case googlesql.ASTNodeKindAstCreateTableStatement:
+			return a.ChildByKind(cur, googlesql.ASTNodeKindAstTableElementList) != sqlir.InvalidNode ||
+				a.ChildByKind(cur, googlesql.ASTNodeKindAstColumnList) != sqlir.InvalidNode
+		default:
+			return false
+		}
+	}
 
-	return gp != sqlir.InvalidNode && (a.Kind(gp) == googlesql.ASTNodeKindAstSetOperation ||
-		a.Kind(gp) == googlesql.ASTNodeKindAstPipeSetOperation)
+	return false
 }
 
 func st06QueryIsPositional(a *sqlir.FlatAST, qID uint32) bool {
@@ -355,7 +453,7 @@ func st06QueryIsPositional(a *sqlir.FlatAST, qID uint32) bool {
 		switch a.Kind(c) {
 		case googlesql.ASTNodeKindAstPipeSetOperation, googlesql.ASTNodeKindAstPipeRecursiveUnion:
 			return true
-		case googlesql.ASTNodeKindAstOrderBy:
+		case googlesql.ASTNodeKindAstOrderBy, googlesql.ASTNodeKindAstPipeOrderBy:
 			if st06SubtreeHasOrdinal(a, c) {
 				return true
 			}
@@ -378,13 +476,20 @@ func st06HasOrdinalRefs(a *sqlir.FlatAST, selID uint32) bool {
 
 func st06SubtreeHasOrdinal(a *sqlir.FlatAST, clauseID uint32) bool {
 	for c := a.Nodes[clauseID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		item := c
-		if k := a.Kind(c); k == googlesql.ASTNodeKindAstGroupingItem || k == googlesql.ASTNodeKindAstOrderingExpression {
-			item = a.Nodes[c].FirstChild
-		}
-
-		if item != sqlir.InvalidNode && a.Kind(item) == googlesql.ASTNodeKindAstIntLiteral {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstIntLiteral:
 			return true
+		case googlesql.ASTNodeKindAstGroupingItem,
+			googlesql.ASTNodeKindAstOrderingExpression,
+			googlesql.ASTNodeKindAstRollup,
+			googlesql.ASTNodeKindAstCube,
+			googlesql.ASTNodeKindAstGroupingSetList,
+			googlesql.ASTNodeKindAstGroupingSet,
+			googlesql.ASTNodeKindAstStructConstructorWithParens:
+			if st06SubtreeHasOrdinal(a, c) {
+				return true
+			}
+		default:
 		}
 	}
 

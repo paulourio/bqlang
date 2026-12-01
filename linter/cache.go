@@ -122,18 +122,19 @@ type CacheConfigInput struct {
 	Version string
 	// Build identifies the running build beyond Version (see
 	// buildFingerprint); CacheConfigDigest fills it in.
-	Build          [32]byte
-	Resolve        bool
-	DefaultProject string
-	DefaultDataset string
-	PrintOptions   *formatter.PrintOptions
-	UnsafeFixes    bool
-	FormatAfterFix bqconfig.FormatAfterFixMode
-	MaxFixIters    int
-	EnabledRules   RuleSet
-	FixableRules   RuleSet
-	Severities     [MaxRules]bqconfig.Severity
-	RuleOptions    map[string]bqconfig.RuleOptions
+	Build              [32]byte
+	Resolve            bool
+	DefaultProject     string
+	DefaultDataset     string
+	BigQueryAPIEnabled bool
+	PrintOptions       *formatter.PrintOptions
+	UnsafeFixes        bool
+	FormatAfterFix     bqconfig.FormatAfterFixMode
+	MaxFixIters        int
+	EnabledRules       RuleSet
+	FixableRules       RuleSet
+	Severities         [MaxRules]bqconfig.Severity
+	RuleOptions        map[string]bqconfig.RuleOptions
 }
 
 // ComputeConfigDigest computes a deterministic SHA-256 digest over CacheConfigInput.
@@ -146,6 +147,7 @@ func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 	if in.Resolve {
 		writeHashString(h, in.DefaultProject)
 		writeHashString(h, in.DefaultDataset)
+		writeHashBool(h, in.BigQueryAPIEnabled)
 	}
 
 	writeHashJSON(h, in.PrintOptions)
@@ -213,12 +215,14 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 	var (
 		defProj   string
 		defDS     string
+		bqAPI     bool
 		printOpts *formatter.PrintOptions
 	)
 
 	if eff.resolve && eff.store != nil {
 		defProj = eff.store.DefaultProject()
 		defDS = eff.store.DefaultDataset()
+		bqAPI = eff.store.BigQueryAPIEnabled()
 	}
 
 	if eff.loaded != nil {
@@ -240,19 +244,20 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 	}
 
 	return CacheConfigInput{
-		Version:        version,
-		Build:          buildFingerprint(),
-		Resolve:        eff.resolve,
-		DefaultProject: defProj,
-		DefaultDataset: defDS,
-		PrintOptions:   printOpts,
-		UnsafeFixes:    unsafeFixes,
-		FormatAfterFix: formatAfterFix,
-		MaxFixIters:    maxFixIters,
-		EnabledRules:   eff.enabledRules,
-		FixableRules:   eff.fixableRules,
-		Severities:     eff.severities,
-		RuleOptions:    ruleOpts,
+		Version:            version,
+		Build:              buildFingerprint(),
+		Resolve:            eff.resolve,
+		DefaultProject:     defProj,
+		DefaultDataset:     defDS,
+		BigQueryAPIEnabled: bqAPI,
+		PrintOptions:       printOpts,
+		UnsafeFixes:        unsafeFixes,
+		FormatAfterFix:     formatAfterFix,
+		MaxFixIters:        maxFixIters,
+		EnabledRules:       eff.enabledRules,
+		FixableRules:       eff.fixableRules,
+		Severities:         eff.severities,
+		RuleOptions:        ruleOpts,
 	}
 }
 
@@ -263,6 +268,20 @@ func ComputeSchemaDigest(
 	store *catalog.Store,
 	resolve bool,
 	refs []catalog.TableRef,
+	waitTimeout time.Duration,
+) []byte {
+	return ComputeSchemaDigestWithModels(ctx, store, resolve, refs, nil, waitTimeout)
+}
+
+// ComputeSchemaDigestWithModels computes a deterministic digest over sorted
+// unique catalog table refs and BigQuery ML model refs. When resolve is false
+// or store is nil, it returns an empty non-nil slice ([]byte{}).
+func ComputeSchemaDigestWithModels(
+	ctx context.Context,
+	store *catalog.Store,
+	resolve bool,
+	refs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
 	waitTimeout time.Duration,
 ) []byte {
 	if !resolve || store == nil {
@@ -287,7 +306,52 @@ func ComputeSchemaDigest(
 		hashTableMeta(h, meta)
 	}
 
+	sortedModels := sortUniqueTableRefs(modelRefs)
+	if len(sortedModels) > 0 {
+		writeHashString(h, "models")
+		writeHashInt64(h, int64(len(sortedModels)))
+
+		for _, ref := range sortedModels {
+			writeHashString(h, ref.NormalizedKey())
+
+			meta, ok := lookupModelForSchemaDigest(ctx, store, ref, waitTimeout)
+			if !ok || meta == nil {
+				writeHashString(h, "missing")
+
+				continue
+			}
+
+			writeHashString(h, "present")
+			hashModelMeta(h, meta)
+		}
+	}
+
 	return h.Sum(nil)
+}
+
+func lookupModelForSchemaDigest(
+	ctx context.Context,
+	store *catalog.Store,
+	ref catalog.TableRef,
+	waitTimeout time.Duration,
+) (*catalog.ModelMeta, bool) {
+	if meta, ok := store.GetModel(ref); ok {
+		return meta, true
+	}
+
+	if waitTimeout > 0 && ctx.Err() == nil {
+		return store.WaitForModel(ctx, ref, waitTimeout)
+	}
+
+	return nil, false
+}
+
+func hashModelMeta(h *hashBuf, meta *catalog.ModelMeta) {
+	writeHashString(h, meta.Ref.NormalizedKey())
+	writeHashString(h, meta.ModelType)
+	writeHashInt64(h, int64(meta.Components))
+	hashColumns(h, meta.LabelColumns)
+	hashColumns(h, meta.FeatureColumns)
 }
 
 func sortUniqueTableRefs(refs []catalog.TableRef) []catalog.TableRef {
@@ -630,6 +694,65 @@ func (c *LintCache) Put(
 	tableRefs []catalog.TableRef,
 	diags []Diagnostic,
 ) error {
+	return c.PutWithModels(absPath, configHash, st, contentHash, schemaHash, tableRefs, nil, diags)
+}
+
+type cacheRefsEnvelope struct {
+	Tables []catalog.TableRef `json:"tables,omitempty"`
+	Models []catalog.TableRef `json:"models,omitempty"`
+}
+
+func encodeCacheRefs(tableRefs, modelRefs []catalog.TableRef) ([]byte, error) {
+	sortedTables := sortUniqueTableRefs(tableRefs)
+	sortedModels := sortUniqueTableRefs(modelRefs)
+	if len(sortedModels) > 0 {
+		return json.Marshal(cacheRefsEnvelope{
+			Tables: sortedTables,
+			Models: sortedModels,
+		})
+	}
+
+	if len(sortedTables) == 0 {
+		return nil, nil
+	}
+
+	return json.Marshal(sortedTables)
+}
+
+func decodeCacheRefs(raw []byte) (tables, models []catalog.TableRef, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil, nil
+	}
+
+	if trimmed[0] == '{' {
+		var env cacheRefsEnvelope
+		if err := json.Unmarshal(trimmed, &env); err != nil {
+			return nil, nil, err
+		}
+
+		return env.Tables, env.Models, nil
+	}
+
+	if err := json.Unmarshal(trimmed, &tables); err != nil {
+		return nil, nil, err
+	}
+
+	return tables, nil, nil
+}
+
+// PutWithModels is Put with optional BigQuery ML model references tracked
+// alongside tableRefs for schema-digest invalidation.
+func (c *LintCache) PutWithModels(
+	absPath string,
+	configHash [32]byte,
+	st FileStat,
+	contentHash [32]byte,
+	schemaHash []byte,
+	tableRefs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
+	diags []Diagnostic,
+) error {
 	if c == nil {
 		return nil
 	}
@@ -648,12 +771,9 @@ func (c *LintCache) Put(
 		return err
 	}
 
-	var encodedRefs []byte
-	if len(tableRefs) > 0 {
-		encodedRefs, err = json.Marshal(sortUniqueTableRefs(tableRefs))
-		if err != nil {
-			return fmt.Errorf("marshal lint cache table refs: %w", err)
-		}
+	encodedRefs, err := encodeCacheRefs(tableRefs, modelRefs)
+	if err != nil {
+		return fmt.Errorf("marshal lint cache table refs: %w", err)
 	}
 
 	sh := bytes.Clone(schemaHash)
@@ -790,14 +910,12 @@ func (c *LintCache) validateAndDecodeRow(
 			return nil, false
 		}
 	} else {
-		var refs []catalog.TableRef
-		if len(row.tableRefs) > 0 {
-			if err := json.Unmarshal(row.tableRefs, &refs); err != nil {
-				return nil, false
-			}
+		refs, modelRefs, err := decodeCacheRefs(row.tableRefs)
+		if err != nil {
+			return nil, false
 		}
 
-		curSchema := ComputeSchemaDigest(ctx, store, true, refs, waitTimeout)
+		curSchema := ComputeSchemaDigestWithModels(ctx, store, true, refs, modelRefs, waitTimeout)
 		if !bytes.Equal(curSchema, row.schemaHash) {
 			return nil, false
 		}

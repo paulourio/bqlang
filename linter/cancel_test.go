@@ -38,7 +38,7 @@ func TestCheckNeverReturnsPartialFindingsOnCancel(t *testing.T) {
 	l, err := linter.New()
 	require.NoError(t, err)
 
-	src := strings.Repeat("select * from t where a = null;\n", 6) //nolint:unqueryvet // SQL test fixture
+	src := strings.Repeat("select * from t where a = null;\n", 6)
 	opts := linter.CheckOptions{Filename: "q.sql"}
 
 	full, err := l.Check(context.Background(), src, opts)

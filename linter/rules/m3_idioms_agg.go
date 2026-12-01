@@ -246,10 +246,11 @@ func checkBQI004Node(ctx *ASTContext, nodeIdx uint32) {
 
 	// Ordinals name the select items directly, so GROUP BY ALL infers the
 	// exact same keys. Key expressions are matched structurally and may bind
-	// differently (FROM column vs. select alias); correlated references and
-	// script variables cannot be told apart from columns without resolution.
+	// differently (FROM column vs. select alias); correlated references,
+	// routine parameters, loop variables, and script variables cannot be told
+	// apart from columns without resolution.
 	app := ApplicabilityUnsafe
-	if allOrdinals && !mayHaveCorrelatedRefs(a, sel) && groupedItemsReadFromColumns(ctx, a, items, groupable) {
+	if allOrdinals && !mayHaveCorrelatedRefs(a, sel) && groupedItemsReadFromColumns(ctx, a, sel, items, groupable) {
 		app = ApplicabilitySafe
 	}
 
@@ -297,12 +298,16 @@ func groupingKeysCoverExactly(a *sqlir.FlatAST, keys, items []uint32, groupable 
 }
 
 // groupedItemsReadFromColumns reports whether every select item GROUP BY ALL
-// would infer as a key provably reads a FROM-clause column. GROUP BY ALL skips
-// items built only from constants, script variables, or correlated outer
-// columns, which a GROUP BY ordinal still groups by. With resolution each item
-// must hold a non-correlated resolved column reference; without it, items
-// naming a DECLAREd script variable or a Jinja expression placeholder fail.
-func groupedItemsReadFromColumns(ctx *ASTContext, a *sqlir.FlatAST, items []uint32, groupable []int) bool {
+// would infer as a key provably reads a local FROM-clause column. GROUP BY ALL
+// skips items built only from constants, date-part keywords, type names,
+// routine parameters, script/loop variables, or correlated outer columns,
+// which a GROUP BY ordinal still groups by.
+func groupedItemsReadFromColumns(ctx *ASTContext, a *sqlir.FlatAST, sel uint32, items []uint32, groupable []int) bool {
+	if a.ChildByKind(sel, googlesql.ASTNodeKindAstFromClause) == sqlir.InvalidNode {
+		return false
+	}
+
+	routineAndLoop := collectEnclosingRoutineAndLoopVars(a, sel)
 	for _, gi := range groupable {
 		expr := a.Nodes[items[gi]].FirstChild
 		if ctx.FlatResolved != nil {
@@ -313,7 +318,8 @@ func groupedItemsReadFromColumns(ctx *ASTContext, a *sqlir.FlatAST, items []uint
 			continue
 		}
 
-		if exprMayNameNonColumn(ctx, a, expr) {
+		hasCol, hasNonCol := exprColumnBindingAST(ctx, a, expr, routineAndLoop)
+		if !hasCol || hasNonCol {
 			return false
 		}
 	}
@@ -331,37 +337,146 @@ func resolvedSpanReadsColumn(fr *sqlir.FlatResolved, start, end uint32) bool {
 	return false
 }
 
-// exprMayNameNonColumn reports whether a name under expr may be a script
-// variable or a Jinja placeholder rather than a column.
-func exprMayNameNonColumn(ctx *ASTContext, a *sqlir.FlatAST, expr uint32) bool {
-	end := a.Nodes[expr].SubtreeEnd
-	for i := expr; i < end; i++ {
-		if a.Kind(i) != googlesql.ASTNodeKindAstPathExpression {
-			continue
-		}
+// bqi004DatePartArgIndex returns the 0-based argument index (excluding callee)
+// that holds a bare date-part or normalization-mode keyword for built-in
+// function upperName, or -1 if none.
+func bqi004DatePartArgIndex(upperName string) int {
+	name := strings.TrimPrefix(upperName, "SAFE.")
+	switch name {
+	case "DATE_TRUNC", "DATETIME_TRUNC", "TIME_TRUNC", "TIMESTAMP_TRUNC",
+		"LAST_DAY", "NORMALIZE", "NORMALIZE_AND_CASEFOLD":
+		return 1
+	case "DATE_DIFF", "DATETIME_DIFF", "TIME_DIFF", "TIMESTAMP_DIFF":
+		return 2
+	default:
+		return -1
+	}
+}
 
-		parts := a.PathParts(i)
-		if len(parts) == 0 {
-			continue
-		}
+func bqi004IsTypeNodeKind(k googlesql.ASTNodeKind) bool {
+	switch k {
+	case googlesql.ASTNodeKindAstSimpleType,
+		googlesql.ASTNodeKindAstArrayType,
+		googlesql.ASTNodeKindAstStructType,
+		googlesql.ASTNodeKindAstMapType,
+		googlesql.ASTNodeKindAstRangeType,
+		googlesql.ASTNodeKindAstFunctionType,
+		googlesql.ASTNodeKindAstTemplatedParameterType,
+		googlesql.ASTNodeKindAstTypeParameterList:
+		return true
+	default:
+		return false
+	}
+}
 
-		head := parts[0]
-		if strings.Contains(head, jinjaExprMarker) {
-			return true
-		}
-
-		if _, ok := ctx.ScriptVars[strings.ToLower(head)]; ok {
-			return true
-		}
-
-		if _, ok := a.Scope().LookupDeclaredVar(head, i); ok {
-			return true
-		}
-
-		i = a.Nodes[i].SubtreeEnd - 1
+// exprColumnBindingAST walks expr (excluding type names, callees, and
+// date-part/enum keyword arguments) and reports whether it references at least
+// one candidate local column and whether any name may be a Jinja placeholder,
+// script/block DECLARE variable, routine parameter, or FOR loop variable.
+func exprColumnBindingAST(
+	ctx *ASTContext,
+	a *sqlir.FlatAST,
+	id uint32,
+	routineAndLoop map[string]struct{},
+) (hasCol, hasNonCol bool) {
+	k := a.Kind(id)
+	if bqi004IsTypeNodeKind(k) {
+		return false, false
 	}
 
-	return false
+	switch k {
+	case googlesql.ASTNodeKindAstFunctionCall:
+		return exprCallColumnBindingAST(ctx, a, id, routineAndLoop)
+	case googlesql.ASTNodeKindAstExtractExpression:
+		return exprChildrenColumnBindingAST(ctx, a, nextSiblingOfFirst(a, id), routineAndLoop)
+	case googlesql.ASTNodeKindAstIntervalExpr:
+		if first := a.Nodes[id].FirstChild; first != sqlir.InvalidNode {
+			return exprColumnBindingAST(ctx, a, first, routineAndLoop)
+		}
+
+		return false, false
+	case googlesql.ASTNodeKindAstPathExpression:
+		return exprPathColumnBindingAST(ctx, a, id, routineAndLoop)
+	default:
+		return exprChildrenColumnBindingAST(ctx, a, a.Nodes[id].FirstChild, routineAndLoop)
+	}
+}
+
+func nextSiblingOfFirst(a *sqlir.FlatAST, id uint32) uint32 {
+	first := a.Nodes[id].FirstChild
+	if first == sqlir.InvalidNode {
+		return sqlir.InvalidNode
+	}
+
+	return a.Nodes[first].NextSibling
+}
+
+func exprCallColumnBindingAST(
+	ctx *ASTContext,
+	a *sqlir.FlatAST,
+	id uint32,
+	routineAndLoop map[string]struct{},
+) (hasCol, hasNonCol bool) {
+	name, args := functionCallNameAndArgs(a, id)
+	skipArg := bqi004DatePartArgIndex(name)
+	for argIdx, arg := range args {
+		if argIdx == skipArg {
+			continue
+		}
+
+		cCol, cNon := exprColumnBindingAST(ctx, a, arg, routineAndLoop)
+		hasCol = hasCol || cCol
+		hasNonCol = hasNonCol || cNon
+	}
+
+	return hasCol, hasNonCol
+}
+
+func exprChildrenColumnBindingAST(
+	ctx *ASTContext,
+	a *sqlir.FlatAST,
+	firstChild uint32,
+	routineAndLoop map[string]struct{},
+) (hasCol, hasNonCol bool) {
+	for c := firstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		cCol, cNon := exprColumnBindingAST(ctx, a, c, routineAndLoop)
+		hasCol = hasCol || cCol
+		hasNonCol = hasNonCol || cNon
+	}
+
+	return hasCol, hasNonCol
+}
+
+func exprPathColumnBindingAST(
+	ctx *ASTContext,
+	a *sqlir.FlatAST,
+	id uint32,
+	routineAndLoop map[string]struct{},
+) (hasCol, hasNonCol bool) {
+	parts := a.PathParts(id)
+	if len(parts) == 0 {
+		return false, false
+	}
+
+	head := parts[0]
+	lowerHead := strings.ToLower(head)
+	if strings.Contains(head, jinjaExprMarker) {
+		return false, true
+	}
+
+	if _, ok := ctx.ScriptVars[lowerHead]; ok {
+		return false, true
+	}
+
+	if _, ok := a.Scope().LookupDeclaredVar(head, id); ok {
+		return false, true
+	}
+
+	if _, ok := routineAndLoop[lowerHead]; ok {
+		return false, true
+	}
+
+	return true, false
 }
 
 // mayHaveCorrelatedRefs reports whether sel sits in a scope that can see outer
@@ -424,37 +539,76 @@ func classifyGroupByAllItems(a *sqlir.FlatAST, items []uint32) ([]int, bool) {
 }
 
 // scanGroupByAllExpr walks expr reporting whether it contains an aggregate or
-// window call and whether it references any (non-function) name.
-func scanGroupByAllExpr(a *sqlir.FlatAST, expr uint32) (hasAgg, hasRef, ok bool) {
-	end := a.Nodes[expr].SubtreeEnd
-	for i := expr; i < end; i++ {
-		switch a.Kind(i) {
-		case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstLambda,
-			googlesql.ASTNodeKindAstWithExpression:
-			return false, false, false
-		case googlesql.ASTNodeKindAstAnalyticFunctionCall:
-			hasAgg = true
-		case googlesql.ASTNodeKindAstFunctionCall:
-			name, _ := functionCallNameAndArgs(a, i)
-			switch {
-			case isAggregateFunctionName(name):
-				hasAgg = true
-			case isVolatileFunctionName(name) || !formatter.IsBuiltinFunction(name):
-				return false, false, false
-			default:
-			}
+// window call and whether it references any (non-function, non-type,
+// non-date-part) name.
+func scanGroupByAllExpr(a *sqlir.FlatAST, id uint32) (hasAgg, hasRef, ok bool) {
+	k := a.Kind(id)
+	if bqi004IsTypeNodeKind(k) {
+		return false, false, true
+	}
 
-			// The first child is always the callee path (also for chained
-			// calls); skip it so function names are not counted as refs.
-			if callee := a.Nodes[i].FirstChild; callee != sqlir.InvalidNode &&
-				a.Kind(callee) == googlesql.ASTNodeKindAstPathExpression {
-				i = a.Nodes[callee].SubtreeEnd - 1
-			}
-		case googlesql.ASTNodeKindAstPathExpression:
-			hasRef = true
-			i = a.Nodes[i].SubtreeEnd - 1
-		default:
+	switch k {
+	case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstLambda,
+		googlesql.ASTNodeKindAstWithExpression:
+		return false, false, false
+	case googlesql.ASTNodeKindAstAnalyticFunctionCall:
+		_, cRef, cOK := scanGroupByAllChildren(a, a.Nodes[id].FirstChild)
+
+		return true, cRef, cOK
+	case googlesql.ASTNodeKindAstFunctionCall:
+		return scanGroupByAllCall(a, id)
+	case googlesql.ASTNodeKindAstExtractExpression:
+		return scanGroupByAllChildren(a, nextSiblingOfFirst(a, id))
+	case googlesql.ASTNodeKindAstIntervalExpr:
+		if first := a.Nodes[id].FirstChild; first != sqlir.InvalidNode {
+			return scanGroupByAllExpr(a, first)
 		}
+
+		return false, false, true
+	case googlesql.ASTNodeKindAstPathExpression:
+		return false, true, true
+	default:
+		return scanGroupByAllChildren(a, a.Nodes[id].FirstChild)
+	}
+}
+
+func scanGroupByAllCall(a *sqlir.FlatAST, id uint32) (hasAgg, hasRef, ok bool) {
+	name, args := functionCallNameAndArgs(a, id)
+	switch {
+	case isAggregateFunctionName(name):
+		hasAgg = true
+	case isVolatileFunctionName(name) || !formatter.IsBuiltinFunction(name):
+		return false, false, false
+	default:
+	}
+
+	skipArg := bqi004DatePartArgIndex(name)
+	for argIdx, arg := range args {
+		if argIdx == skipArg {
+			continue
+		}
+
+		cAgg, cRef, cOK := scanGroupByAllExpr(a, arg)
+		if !cOK {
+			return false, false, false
+		}
+
+		hasAgg = hasAgg || cAgg
+		hasRef = hasRef || cRef
+	}
+
+	return hasAgg, hasRef, true
+}
+
+func scanGroupByAllChildren(a *sqlir.FlatAST, firstChild uint32) (hasAgg, hasRef, ok bool) {
+	for c := firstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		cAgg, cRef, cOK := scanGroupByAllExpr(a, c)
+		if !cOK {
+			return false, false, false
+		}
+
+		hasAgg = hasAgg || cAgg
+		hasRef = hasRef || cRef
 	}
 
 	return hasAgg, hasRef, true

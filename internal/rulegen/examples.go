@@ -318,9 +318,7 @@ func bqfmt(sql string) (string, error) {
 		return "", errBqfmtParser
 	}
 
-	out, err := wasm.WithLockErr(func() (string, error) {
-		return formatter.NewBigQueryFormatter(formatter.WithParserOptions(bqfmtParser)).Format(sql)
-	})
+	out, err := formatter.NewBigQueryFormatter(formatter.WithParserOptions(bqfmtParser)).Format(sql)
 	if err != nil {
 		return "", fmt.Errorf("format: %w", err)
 	}

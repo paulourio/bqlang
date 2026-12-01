@@ -8,22 +8,44 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // m3cScriptSpans maps statement-local spans reported by ScriptContext rules to
-// original-source spans, lazily re-projecting Jinja templates when the
-// statement does not map 1:1 onto the original bytes.
+// original-source spans, reusing pre-scanned tokens and OffsetMap from
+// ScriptContext and falling back to lazy projection only when unset.
 type m3cScriptSpans struct {
 	src     string
+	tokens  []syntax.Token
+	mask    syntax.TokenTriggerMask
 	once    bool
 	jinja   bool
 	offsets *syntax.OffsetMap
 }
 
-func newM3CScriptSpans(src string) *m3cScriptSpans {
-	return &m3cScriptSpans{src: src}
+func newM3CScriptSpans(ctx *ScriptContext) *m3cScriptSpans {
+	if ctx == nil {
+		return &m3cScriptSpans{}
+	}
+
+	if ctx.OffsetMap != nil {
+		return &m3cScriptSpans{
+			src:     ctx.Source,
+			tokens:  ctx.Tokens,
+			mask:    ctx.TriggerMask,
+			once:    true,
+			jinja:   true,
+			offsets: ctx.OffsetMap,
+		}
+	}
+
+	return &m3cScriptSpans{
+		src:    ctx.Source,
+		tokens: ctx.Tokens,
+		mask:   ctx.TriggerMask,
+	}
 }
 
 func (m *m3cScriptSpans) init() {
@@ -32,7 +54,14 @@ func (m *m3cScriptSpans) init() {
 	}
 
 	m.once = true
-	tokens, mask := syntax.ScanWithFlags(m.src)
+	tokens := m.tokens
+	mask := m.mask
+	if len(tokens) == 0 && m.src != "" {
+		tokens, mask = syntax.ScanWithFlags(m.src)
+	} else if mask == 0 && len(tokens) > 0 {
+		mask = syntax.ComputeTriggerMask(m.src, tokens)
+	}
+
 	if !mask.Has(syntax.MaskHasJinja) {
 		return
 	}
@@ -126,7 +155,7 @@ func checkBQC005(ctx *ScriptContext) {
 	}
 
 	prohibited := bqc005ProhibitedKinds()
-	spans := newM3CScriptSpans(ctx.Source)
+	spans := newM3CScriptSpans(ctx)
 	state := &bqc005State{
 		tempTables: make(map[string]struct{}),
 		tempFuncs:  make(map[string]struct{}),
@@ -163,6 +192,32 @@ func bqc005Walk(
 			state.inTx = false
 
 			continue
+		case googlesql.ASTNodeKindAstIfStatement:
+			bqc005WalkIf(ctx, spans, st, prohibited, i, state)
+			i = a.Nodes[i].SubtreeEnd - 1
+
+			continue
+		case googlesql.ASTNodeKindAstCaseStatement:
+			bqc005WalkCase(ctx, spans, st, prohibited, i, state)
+			i = a.Nodes[i].SubtreeEnd - 1
+
+			continue
+		case googlesql.ASTNodeKindAstWhileStatement, googlesql.ASTNodeKindAstForInStatement:
+			entryInTx := state.inTx
+			branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
+			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, branch)
+			state.inTx = entryInTx || branch.inTx
+			i = a.Nodes[i].SubtreeEnd - 1
+
+			continue
+		case googlesql.ASTNodeKindAstExceptionHandler:
+			entryInTx := state.inTx
+			branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
+			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, branch)
+			state.inTx = entryInTx
+			i = a.Nodes[i].SubtreeEnd - 1
+
+			continue
 		default:
 		}
 
@@ -191,6 +246,97 @@ func bqc005Walk(
 
 		i = a.Nodes[i].SubtreeEnd - 1
 	}
+}
+
+func bqc005WalkIf(
+	ctx *ScriptContext,
+	spans *m3cScriptSpans,
+	st ScriptStmt,
+	prohibited map[googlesql.ASTNodeKind]string,
+	ifID uint32,
+	state *bqc005State,
+) {
+	a := st.FlatAST
+	entryInTx := state.inTx
+	anyInTx := false
+	directLists := 0
+
+	runBranch := func(listID uint32) {
+		branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
+		bqc005Walk(ctx, spans, st, prohibited, listID+1, a.Nodes[listID].SubtreeEnd, branch)
+		anyInTx = anyInTx || branch.inTx
+	}
+
+	for c := a.Nodes[ifID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstStatementList:
+			directLists++
+			runBranch(c)
+		case googlesql.ASTNodeKindAstElseifClauseList:
+			for ec := a.Nodes[c].FirstChild; ec != sqlir.InvalidNode; ec = a.Nodes[ec].NextSibling {
+				if a.Kind(ec) != googlesql.ASTNodeKindAstElseifClause {
+					continue
+				}
+
+				if listID := a.ChildByKind(ec, googlesql.ASTNodeKindAstStatementList); listID != sqlir.InvalidNode {
+					runBranch(listID)
+				}
+			}
+		default:
+		}
+	}
+
+	hasElse := directLists >= 2
+	if !hasElse {
+		anyInTx = anyInTx || entryInTx
+	}
+
+	state.inTx = anyInTx
+}
+
+func bqc005WalkCase(
+	ctx *ScriptContext,
+	spans *m3cScriptSpans,
+	st ScriptStmt,
+	prohibited map[googlesql.ASTNodeKind]string,
+	caseID uint32,
+	state *bqc005State,
+) {
+	a := st.FlatAST
+	entryInTx := state.inTx
+	anyInTx := false
+	hasElse := false
+
+	runBranch := func(listID uint32) {
+		branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
+		bqc005Walk(ctx, spans, st, prohibited, listID+1, a.Nodes[listID].SubtreeEnd, branch)
+		anyInTx = anyInTx || branch.inTx
+	}
+
+	for c := a.Nodes[caseID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstWhenThenClauseList:
+			for wc := a.Nodes[c].FirstChild; wc != sqlir.InvalidNode; wc = a.Nodes[wc].NextSibling {
+				if a.Kind(wc) != googlesql.ASTNodeKindAstWhenThenClause {
+					continue
+				}
+
+				if listID := a.ChildByKind(wc, googlesql.ASTNodeKindAstStatementList); listID != sqlir.InvalidNode {
+					runBranch(listID)
+				}
+			}
+		case googlesql.ASTNodeKindAstStatementList:
+			hasElse = true
+			runBranch(c)
+		default:
+		}
+	}
+
+	if !hasElse {
+		anyInTx = anyInTx || entryInTx
+	}
+
+	state.inTx = anyInTx
 }
 
 func bqc005Verb(a *sqlir.FlatAST, id uint32, kind googlesql.ASTNodeKind, verb string) string {
@@ -302,10 +448,35 @@ type bqg004Usage struct {
 	hasExecute bool
 }
 
+var bqg004RelevantKinds = func() [8]uint64 {
+	var mask [8]uint64
+	sqlir.SetKindMask(
+		&mask,
+		googlesql.ASTNodeKindAstVariableDeclaration,
+		googlesql.ASTNodeKindAstSingleAssignment,
+		googlesql.ASTNodeKindAstAssignmentFromStruct,
+		googlesql.ASTNodeKindAstExecuteIntoClause,
+		googlesql.ASTNodeKindAstExecuteImmediateStatement,
+	)
+
+	return mask
+}()
+
+func bqg004StatementRelevant(a *sqlir.FlatAST) bool {
+	return ((a.KindPresent[0] & bqg004RelevantKinds[0]) |
+		(a.KindPresent[1] & bqg004RelevantKinds[1]) |
+		(a.KindPresent[2] & bqg004RelevantKinds[2]) |
+		(a.KindPresent[3] & bqg004RelevantKinds[3]) |
+		(a.KindPresent[4] & bqg004RelevantKinds[4]) |
+		(a.KindPresent[5] & bqg004RelevantKinds[5]) |
+		(a.KindPresent[6] & bqg004RelevantKinds[6]) |
+		(a.KindPresent[7] & bqg004RelevantKinds[7])) != 0
+}
+
 func collectBQG004Usage(ctx *ScriptContext) bqg004Usage {
 	u := bqg004Usage{nonUse: make(map[string]int), declCount: make(map[string]int)}
 	for si, st := range ctx.Statements {
-		if st.FlatAST != nil {
+		if st.FlatAST != nil && bqg004StatementRelevant(st.FlatAST) {
 			u.collectStatement(si, st.FlatAST)
 		}
 	}
@@ -313,9 +484,13 @@ func collectBQG004Usage(ctx *ScriptContext) bqg004Usage {
 	return u
 }
 
+func (u *bqg004Usage) countWriteOne(a *sqlir.FlatAST, identID uint32) {
+	u.nonUse[strings.ToLower(identValue(a, identID))]++
+}
+
 func (u *bqg004Usage) countWrites(a *sqlir.FlatAST, idents []uint32) {
 	for _, identID := range idents {
-		u.nonUse[strings.ToLower(identValue(a, identID))]++
+		u.countWriteOne(a, identID)
 	}
 }
 
@@ -332,13 +507,12 @@ func (u *bqg004Usage) collectStatement(si int, a *sqlir.FlatAST) {
 					stmt: si, declNode: id, identNode: identID, lower: lower, name: name, multi: len(idents) > 1,
 				})
 				u.declCount[lower]++
+				u.nonUse[lower]++
 			}
-
-			u.countWrites(a, idents)
 
 		case googlesql.ASTNodeKindAstSingleAssignment:
 			if first := a.Nodes[id].FirstChild; a.Kind(first) == googlesql.ASTNodeKindAstIdentifier {
-				u.countWrites(a, []uint32{first})
+				u.countWriteOne(a, first)
 			}
 
 		case googlesql.ASTNodeKindAstAssignmentFromStruct, googlesql.ASTNodeKindAstExecuteIntoClause:
@@ -352,8 +526,18 @@ func (u *bqg004Usage) collectStatement(si int, a *sqlir.FlatAST) {
 	}
 }
 
+func bqg004HasVariableDecl(stmts []ScriptStmt) bool {
+	for i := range stmts {
+		if a := stmts[i].FlatAST; a != nil && a.HasKind(googlesql.ASTNodeKindAstVariableDeclaration) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func checkBQG004Script(ctx *ScriptContext) {
-	if ctx == nil || len(ctx.Statements) == 0 || !syntax.ContainsFoldASCII(ctx.Source, "declare") {
+	if ctx == nil || len(ctx.Statements) == 0 || !bqg004HasVariableDecl(ctx.Statements) {
 		return
 	}
 
@@ -362,12 +546,16 @@ func checkBQG004Script(ctx *ScriptContext) {
 		return
 	}
 
-	rawCounts, stringLits := bqg004ScanSource(ctx.Source, u.hasExecute)
-	spans := newM3CScriptSpans(ctx.Source)
+	rawCounts, slotByLower, stringLits := bqg004ScanSource(ctx.Source, ctx.Tokens, u.declCount, u.hasExecute)
+	var spans *m3cScriptSpans
 
 	for _, d := range u.decls {
-		if rawCounts[d.lower] > u.nonUse[d.lower] || (u.hasExecute && bqg004MentionedInStrings(stringLits, d.lower)) {
+		if rawCounts[slotByLower[d.lower]] > u.nonUse[d.lower] || (u.hasExecute && bqg004MentionedInStrings(stringLits, d.lower)) {
 			continue
+		}
+
+		if spans == nil {
+			spans = newM3CScriptSpans(ctx)
 		}
 
 		reportBQG004Declare(ctx, spans, u, d)
@@ -416,30 +604,86 @@ func bqg004ListIdents(a *sqlir.FlatAST, listID uint32) []uint32 {
 	return out
 }
 
-// bqg004ScanSource counts identifier tokens per lower-cased name across the
-// original source (SQL and Jinja modes, excluding comments) and, when dynamic
-// SQL is present, collects lower-cased string literal bodies.
-func bqg004ScanSource(src string, collectStrings bool) (map[string]int, []string) {
-	counts := make(map[string]int)
+// bqg004ScanSource counts identifier tokens matching declared variable names
+// across the original source (SQL and Jinja modes, excluding comments) without
+// re-lexing or heap-allocating folded strings per token, and collects
+// lower-cased string literal bodies when dynamic SQL is present.
+func bqg004ScanSource(
+	src string,
+	tokens []syntax.Token,
+	declCount map[string]int,
+	collectStrings bool,
+) ([]int, map[string]int, []string) {
+	slotByLower, minLen, maxLen := bqg004BuildSlots(declCount)
+	counts := make([]int, len(slotByLower))
+	if len(slotByLower) == 0 {
+		return counts, slotByLower, nil
+	}
+
+	if len(tokens) == 0 && src != "" {
+		tokens = syntax.Scan(src)
+	}
+
 	var lits []string
-	for _, tok := range syntax.Scan(src) {
+	srcLen := len(src)
+	for i := range tokens {
+		tok := tokens[i]
+		if tok.Start < 0 || tok.End > srcLen {
+			continue
+		}
+
 		switch tok.Kind {
 		case syntax.TokenIdent:
-			counts[strings.ToLower(tok.Text(src))]++
+			bqg004CountIdent(src[tok.Start:tok.End], slotByLower, minLen, maxLen, counts)
 		case syntax.TokenBacktickIdent:
-			txt := tok.Text(src)
-			if len(txt) >= 2 {
-				counts[strings.ToLower(txt[1:len(txt)-1])]++
-			}
+			bqg004CountBacktickIdent(src[tok.Start:tok.End], slotByLower, minLen, maxLen, counts)
 		case syntax.TokenString:
 			if collectStrings {
-				lits = append(lits, strings.ToLower(tok.Text(src)))
+				lits = append(lits, strings.ToLower(src[tok.Start:tok.End]))
 			}
 		default:
 		}
 	}
 
-	return counts, lits
+	return counts, slotByLower, lits
+}
+
+func bqg004BuildSlots(declCount map[string]int) (slots map[string]int, minLen, maxLen int) {
+	slots = make(map[string]int, len(declCount))
+	minLen = int(^uint(0) >> 1)
+	for lower := range declCount {
+		slots[lower] = len(slots)
+		minLen = min(minLen, len(lower))
+		maxLen = max(maxLen, len(lower))
+	}
+
+	return slots, minLen, maxLen
+}
+
+func bqg004CountIdent(raw string, slots map[string]int, minLen, maxLen int, counts []int) {
+	if len(raw) < minLen || len(raw) > maxLen {
+		return
+	}
+
+	if slot, ok := foldkey.Lower(slots, raw); ok {
+		counts[slot]++
+	}
+}
+
+func bqg004CountBacktickIdent(raw string, slots map[string]int, minLen, maxLen int, counts []int) {
+	if len(raw) < 2 {
+		return
+	}
+
+	if strings.IndexByte(raw, '\\') >= 0 {
+		if unq, ok := syntax.UnquoteBacktick(raw); ok && unq != "" {
+			bqg004CountIdent(unq, slots, minLen, maxLen, counts)
+		}
+
+		return
+	}
+
+	bqg004CountIdent(raw[1:len(raw)-1], slots, minLen, maxLen, counts)
 }
 
 func bqg004MentionedInStrings(lits []string, lower string) bool {
@@ -588,7 +832,7 @@ func checkBQM004(ctx *ScriptContext) {
 		return
 	}
 
-	spans := newM3CScriptSpans(ctx.Source)
+	spans := newM3CScriptSpans(ctx)
 	scaledTables := make(map[string]struct{})
 
 	for _, st := range ctx.Statements {

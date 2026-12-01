@@ -85,10 +85,11 @@ func jinjaCommentDelimiterLens(raw string) (openLen, closeLen int) {
 		return 0, 0
 	}
 
+	rest := raw[openLen:]
 	switch {
-	case strings.HasSuffix(raw, "-#}"), strings.HasSuffix(raw, "+#}"):
+	case strings.HasSuffix(rest, "-#}"), strings.HasSuffix(rest, "+#}"):
 		closeLen = 3
-	case strings.HasSuffix(raw, "#}"):
+	case strings.HasSuffix(rest, "#}"):
 		closeLen = 2
 	default:
 		return 0, 0

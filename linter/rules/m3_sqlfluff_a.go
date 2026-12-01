@@ -445,6 +445,10 @@ func checkAL03Node(ctx *ASTContext, selID uint32) {
 // sfaExprHasImplicitName reports whether GoogleSQL infers an output column name
 // (or expands columns) for the select-list expression exprID.
 func sfaExprHasImplicitName(a *sqlir.FlatAST, exprID uint32) bool {
+	if a.Nodes[exprID].Flags&sqlir.FlagParenthesized != 0 {
+		return false
+	}
+
 	switch a.Kind(exprID) {
 	case googlesql.ASTNodeKindAstPathExpression,
 		googlesql.ASTNodeKindAstIdentifier,

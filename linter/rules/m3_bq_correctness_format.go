@@ -147,10 +147,7 @@ func bql003Format(src string, printOpts *formatter.PrintOptions) (string, bool) 
 		opts = append(opts, formatter.WithPrintOptions(printOpts))
 	}
 
-	formatted, err := wasm.WithLockErr(func() (string, error) {
-		return formatter.NewBigQueryFormatter(opts...).Format(src)
-	})
-	wasm.MaybeNudgeGC()
+	formatted, err := formatter.NewBigQueryFormatter(opts...).Format(src)
 	if err != nil || formatted == "" {
 		return "", false
 	}

@@ -188,12 +188,23 @@ func bqi005Spine(a *sqlir.FlatAST, outer uint32) ([]uint32, uint32) {
 			continue
 		}
 
-		if a.Kind(f) == googlesql.ASTNodeKindAstFunctionCall {
+		if bqi005SafeRoot(a, f) {
 			return spine, f
 		}
 
 		return spine[:len(spine)-1], cur
 	}
+}
+
+// bqi005SafeRoot reports whether function call f renders with a trailing ')'
+// so appending .NEXT() forms a chained call rather than a qualified function
+// name (e.g. paren-less CURRENT_TIMESTAMP -> CURRENT_TIMESTAMP.FN()).
+func bqi005SafeRoot(a *sqlir.FlatAST, f uint32) bool {
+	if a.Kind(f) != googlesql.ASTNodeKindAstFunctionCall {
+		return false
+	}
+
+	return strings.HasSuffix(strings.TrimSpace(a.Text(f)), ")")
 }
 
 // bqi005Edits turns each F(subject, params...) on the spine into

@@ -19,7 +19,8 @@ import (
 func newAllRulesLinter(t *testing.T, dir string) *Linter {
 	t.Helper()
 
-	cfg := filepath.Join(dir, ".bqfmt.toml")
+	cfg := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0o750))
 	require.NoError(t, os.WriteFile(cfg, []byte("[lint]\nselect = [\"ALL\"]\n"), 0o600))
 
 	loader, err := bqconfig.NewLoader(cfg)

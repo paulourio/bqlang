@@ -20,7 +20,8 @@ func TestBQL003FormatDriftIsCLIOnly(t *testing.T) {
 	t.Parallel()
 
 	cfgDir := t.TempDir()
-	cfgPath := filepath.Join(cfgDir, ".bqfmt.toml")
+	cfgPath := bqconfig.FolderConfigPath(cfgDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\nselect = [\"ALL\"]\n"), 0o600))
 
 	newLinter := func(extra ...linter.Option) *linter.Linter {

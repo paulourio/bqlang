@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -146,32 +147,224 @@ func checkBQG003Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	a := ctx.FlatAST
-	elemVars := collectGraphElementVars(a, nodeIdx)
-	if len(elemVars) == 0 {
-		return
-	}
 
 	// 1. Direct COLUMNS(...) select_list child of ASTGraphTableQuery.
 	if colsList := a.ChildByKind(nodeIdx, googlesql.ASTNodeKindAstSelectList); colsList != sqlir.InvalidNode {
-		checkGraphSelectListForRawElements(ctx, a, colsList, elemVars)
+		elemVars := collectGraphElementVars(a, nodeIdx)
+		if len(elemVars) > 0 {
+			checkGraphSelectListForRawElements(ctx, a, colsList, elemVars)
+		}
+
+		return
 	}
 
-	// 2. RETURN ... clauses inside this GRAPH_TABLE (stopping at nested GRAPH_TABLEs).
-	subEnd := a.Nodes[nodeIdx].SubtreeEnd
-	for i := nodeIdx + 1; i < subEnd; {
-		kind := a.Kind(i)
-		if kind == googlesql.ASTNodeKindAstGraphTableQuery {
-			i = a.Nodes[i].SubtreeEnd
+	// 2. GQL query body: walk stages in order so intermediate RETURN / WITH
+	// clauses before NEXT reset element bindings to only the variables carried
+	// forward as raw graph elements.
+	elemVars := make(map[string]struct{})
+	a.ForEachChild(nodeIdx, func(c uint32) bool {
+		if a.Kind(c) == googlesql.ASTNodeKindAstGraphTableQuery {
+			return true
+		}
 
+		elemVars = walkBQG003Stage(ctx, a, c, nodeIdx, elemVars)
+
+		return true
+	})
+}
+
+func walkBQG003Stage(
+	ctx *ASTContext,
+	a *sqlir.FlatAST,
+	id, graphTableID uint32,
+	elemVars map[string]struct{},
+) map[string]struct{} {
+	switch a.Kind(id) {
+	case googlesql.ASTNodeKindAstGraphTableQuery:
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGqlMatch, googlesql.ASTNodeKindAstGraphPattern:
+		collectGraphElementVarsInSubtree(a, id, elemVars)
+
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGraphElementPatternFiller, googlesql.ASTNodeKindAstGraphPathPattern:
+		if ident := a.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode {
+			if name := identValue(a, ident); name != "" {
+				elemVars[strings.ToLower(name)] = struct{}{}
+			}
+		}
+
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGqlLet:
+		applyBQG003Let(a, id, elemVars)
+
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGqlWith:
+		if sl := bqg003SelectList(a, id); sl != sqlir.InvalidNode {
+			return bqg003NextStageElemVars(a, sl, elemVars)
+		}
+
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGqlReturn:
+		sl := bqg003SelectList(a, id)
+		if isIntermediateGqlReturn(a, id, graphTableID) {
+			return bqg003NextStageElemVars(a, sl, elemVars)
+		}
+
+		if sl != sqlir.InvalidNode && len(elemVars) > 0 {
+			checkGraphSelectListForRawElements(ctx, a, sl, elemVars)
+		}
+
+		return elemVars
+
+	case googlesql.ASTNodeKindAstGqlSetOperation:
+		merged := make(map[string]struct{})
+		a.ForEachChild(id, func(c uint32) bool {
+			branchVars := walkBQG003Stage(ctx, a, c, graphTableID, maps.Clone(elemVars))
+			maps.Copy(merged, branchVars)
+
+			return true
+		})
+
+		return merged
+
+	default:
+		cur := elemVars
+		a.ForEachChild(id, func(c uint32) bool {
+			cur = walkBQG003Stage(ctx, a, c, graphTableID, cur)
+
+			return true
+		})
+
+		return cur
+	}
+}
+
+func bqg003SelectList(a *sqlir.FlatAST, clauseID uint32) uint32 {
+	if sel := a.ChildByKind(clauseID, googlesql.ASTNodeKindAstSelect); sel != sqlir.InvalidNode {
+		return a.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList)
+	}
+
+	return a.ChildByKind(clauseID, googlesql.ASTNodeKindAstSelectList)
+}
+
+func applyBQG003Let(a *sqlir.FlatAST, letID uint32, elemVars map[string]struct{}) {
+	subEnd := a.Nodes[letID].SubtreeEnd
+	for i := letID + 1; i < subEnd; i++ {
+		if a.Kind(i) != googlesql.ASTNodeKindAstGqlLetVariableDefinition {
 			continue
 		}
 
-		if kind == googlesql.ASTNodeKindAstGqlReturn && !isIntermediateGqlReturn(a, i, nodeIdx) {
-			if sel := a.ChildByKind(i, googlesql.ASTNodeKindAstSelect); sel != sqlir.InvalidNode {
-				if sl := a.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList); sl != sqlir.InvalidNode {
-					checkGraphSelectListForRawElements(ctx, a, sl, elemVars)
+		varID := a.Nodes[i].FirstChild
+		if varID == sqlir.InvalidNode {
+			continue
+		}
+
+		name := identValue(a, varID)
+		if name == "" {
+			continue
+		}
+
+		lower := strings.ToLower(name)
+		valID := a.Nodes[varID].NextSibling
+		if src := bqg003BareVarName(a, valID); src != "" {
+			if _, isElem := elemVars[strings.ToLower(src)]; isElem {
+				elemVars[lower] = struct{}{}
+
+				continue
+			}
+		}
+
+		delete(elemVars, lower)
+	}
+}
+
+func bqg003NextStageElemVars(a *sqlir.FlatAST, sl uint32, prevVars map[string]struct{}) map[string]struct{} {
+	next := make(map[string]struct{})
+	if sl == sqlir.InvalidNode {
+		return next
+	}
+
+	a.ForEachChild(sl, func(colID uint32) bool {
+		if a.Kind(colID) != googlesql.ASTNodeKindAstSelectColumn {
+			return true
+		}
+
+		exprID := selectColumnExpr(a, colID)
+		if exprID == sqlir.InvalidNode {
+			return true
+		}
+
+		switch a.Kind(exprID) {
+		case googlesql.ASTNodeKindAstStar, googlesql.ASTNodeKindAstStarWithModifiers:
+			maps.Copy(next, prevVars)
+
+			return true
+		default:
+		}
+
+		outName, _ := selectColumnEffectiveNameAndSpan(a, colID)
+		if outName == "" {
+			return true
+		}
+
+		lowerOut := strings.ToLower(outName)
+		if src := bqg003BareVarName(a, exprID); src != "" {
+			if _, isElem := prevVars[strings.ToLower(src)]; isElem {
+				next[lowerOut] = struct{}{}
+
+				return true
+			}
+		}
+
+		delete(next, lowerOut)
+
+		return true
+	})
+
+	return next
+}
+
+func bqg003BareVarName(a *sqlir.FlatAST, exprID uint32) string {
+	if exprID == sqlir.InvalidNode {
+		return ""
+	}
+
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstIdentifier:
+		return identValue(a, exprID)
+	case googlesql.ASTNodeKindAstPathExpression:
+		parts := a.PathParts(exprID)
+		if len(parts) == 1 {
+			return parts[0]
+		}
+	default:
+	}
+
+	return ""
+}
+
+func collectGraphElementVarsInSubtree(a *sqlir.FlatAST, rootID uint32, vars map[string]struct{}) {
+	subEnd := a.Nodes[rootID].SubtreeEnd
+	for i := rootID + 1; i < subEnd; {
+		kind := a.Kind(i)
+		switch kind {
+		case googlesql.ASTNodeKindAstGraphTableQuery:
+			i = a.Nodes[i].SubtreeEnd
+
+			continue
+		case googlesql.ASTNodeKindAstGraphElementPatternFiller,
+			googlesql.ASTNodeKindAstGraphPathPattern:
+			if ident := a.ChildByKind(i, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode {
+				if name := identValue(a, ident); name != "" {
+					vars[strings.ToLower(name)] = struct{}{}
 				}
 			}
+		default:
 		}
 
 		i++

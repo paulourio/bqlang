@@ -2,7 +2,6 @@ package rules
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -71,9 +70,22 @@ func checkBQN001(ctx *ASTContext, nodeIdx uint32) {
 	ctx.Report(Finding{Span: t.dataset.span, Message: msg})
 }
 
-// shardSuffix matches the _YYYYMMDD suffix of date-sharded tables, which is
-// stripped before the BQN002 suffix check.
-var shardSuffix = regexp.MustCompile(`_[0-9]{8}$`)
+// stripDateShardSuffix strips a trailing _YYYYMMDD date-shard suffix without
+// invoking the regex engine.
+func stripDateShardSuffix(name string) string {
+	if len(name) < 9 || name[len(name)-9] != '_' {
+		return name
+	}
+
+	digits := name[len(name)-8:]
+	for i := range 8 {
+		if digits[i] < '0' || digits[i] > '9' {
+			return name
+		}
+	}
+
+	return name[:len(name)-9]
+}
 
 // checkBQN002 flags persistent tables and views whose name lacks an approved
 // modeling suffix.
@@ -84,7 +96,7 @@ func checkBQN002(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	opts := loadNamingOptions(ctx.RuleOptions, "BQN002")
-	name := shardSuffix.ReplaceAllString(t.object.name, "")
+	name := stripDateShardSuffix(t.object.name)
 	if longestSuffix(name, opts.tableSuffixes) != "" {
 		return
 	}

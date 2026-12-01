@@ -30,7 +30,8 @@ func newSFALinter(t *testing.T, store *catalog.Store, cfg string) *linter.Linter
 	}
 
 	if strings.TrimSpace(cfg) != "" {
-		path := filepath.Join(t.TempDir(), ".bqfmt.toml")
+		path := bqconfig.FolderConfigPath(t.TempDir())
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 		require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
 		loader, err := bqconfig.NewLoader(path)
 		require.NoError(t, err)
@@ -110,9 +111,7 @@ func TestSFAFixFormatCommutation(t *testing.T) {
 			res, err := l.Fix(t.Context(), tc.Input, linter.FixOptions{CheckOptions: opts, UnsafeFixes: true})
 			require.NoError(t, err)
 
-			formatted, fmtErr := wasm.WithLockErr(func() (string, error) {
-				return formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(res.Source)
-			})
+			formatted, fmtErr := formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(res.Source)
 			require.NoError(t, fmtErr, "%s case %d: fixed output must format:\n%s", code, i, res.Source)
 
 			after, err := l.Check(t.Context(), formatted, opts)
@@ -235,7 +234,7 @@ func TestSFAAM04ResolvedExpansion(t *testing.T) {
 
 	// Without resolution the same diagnostic carries no expansion.
 	lAST := newSFALinter(t, nil, "[lint]\nextend_select = [\"AM04\"]\n")
-	diags, err := lAST.Check(t.Context(), "SELECT * FROM users;\n", linter.CheckOptions{Filename: "am04.sql"}) //nolint:unqueryvet // SQL test fixture
+	diags, err := lAST.Check(t.Context(), "SELECT * FROM users;\n", linter.CheckOptions{Filename: "am04.sql"})
 	require.NoError(t, err)
 	am04 := sfaCodeDiags(diags, "AM04")
 	require.Len(t, am04, 1)

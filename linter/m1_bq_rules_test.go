@@ -62,7 +62,7 @@ func TestLinterM1CrossStatementTempTablesAndClientLintMerge(t *testing.T) {
 		}
 	})
 
-	t.Run("ClientLint rule options override defaults when no .bqfmt.toml is present", func(t *testing.T) {
+	t.Run("ClientLint rule options override defaults when no .bqlang/config.toml is present", func(t *testing.T) {
 		t.Parallel()
 
 		clientLint := bqconfig.DefaultLintOptions()
@@ -244,8 +244,7 @@ func TestM1LinterIteration2RegressionsAndCompliantCorpus(t *testing.T) {
 		t.Parallel()
 
 		corpusRoot := filepath.Join("..", "e2e", "testdata", "bqlint_corpus")
-		loader, err := bqconfig.NewLoader(filepath.Join(corpusRoot, "dot_bqfmt.toml"))
-		require.NoError(t, err)
+		loader := loadCorpusConfig(t, filepath.Join(corpusRoot, "dot_bqfmt.toml"))
 
 		l, err := linter.New(
 			linter.WithResolve(bqconfig.ResolveModeFalse),
@@ -564,16 +563,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 		t.Parallel()
 
 		corpusRoot := filepath.Join("..", "e2e", "testdata", "bqlint_corpus")
-		cfgBytes, err := os.ReadFile(filepath.Join(corpusRoot, "dot_bqfmt.toml"))
-		require.NoError(t, err)
-
-		tmpDir := t.TempDir()
-		cfgPath := filepath.Join(tmpDir, ".bqfmt.toml")
-		cfgText := strings.Replace(string(cfgBytes), "resolve = false", "resolve = true", 1)
-		require.NoError(t, os.WriteFile(cfgPath, []byte(cfgText), 0o600))
-
-		loader, err := bqconfig.NewLoader(cfgPath)
-		require.NoError(t, err)
+		loader := loadCorpusConfig(t, filepath.Join(corpusRoot, "dot_bqfmt.toml"))
 
 		lspOpts := bqconfig.DefaultLSPOptions()
 		lspOpts.DefaultProject = "corp-prod"
@@ -902,7 +892,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 			}
 		}
 
-		dFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_fix.sql"}) //nolint:unqueryvet // SQL test fixture
+		dFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_fix.sql"})
 		require.NoError(t, cErr)
 		var bqp4 []linter.Diagnostic
 		for _, d := range dFix {
@@ -915,7 +905,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 		assert.Equal(t, linter.ApplicabilityDisplayOnly, bqp4[0].Fixes[0].Applicability)
 		assert.Equal(t, "d.id, d.txt", bqp4[0].Fixes[0].Edits[0].NewText)
 
-		dNoFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_nofix.sql"}) //nolint:unqueryvet // SQL test fixture
+		dNoFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_nofix.sql"})
 		require.NoError(t, cErr)
 		var bqp4NoFix []linter.Diagnostic
 		for _, d := range dNoFix {

@@ -20,7 +20,8 @@ func m3SQLFluffBRuleBindings() []RuleBinding {
 		{
 			Code:           "RF03",
 			RequiredTokens: 0,
-			CheckStmt:      checkRF03,
+			ASTKinds:       []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstSelect},
+			CheckASTNode:   checkRF03Node,
 		},
 		{
 			Code:           "RF04",
@@ -234,10 +235,6 @@ func m3bIsPrimaryExpr(a *sqlir.FlatAST, id uint32) bool {
 // delimited by keywords or commas, so replacing it with an operator expression
 // cannot change how surrounding operators bind.
 func m3bIsDelimitedContext(a *sqlir.FlatAST, id uint32) bool {
-	if a.Nodes[id].Flags&sqlir.FlagParenthesized != 0 {
-		return true
-	}
-
 	parent := a.Nodes[id].Parent
 	if parent == sqlir.InvalidNode {
 		return false

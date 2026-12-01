@@ -93,7 +93,7 @@ func collectDMLTargetSource(a *sqlir.FlatAST, stmtID uint32) (fromSourceInfo, bo
 	first := a.Nodes[stmtID].FirstChild
 	var parts []string
 	if first != sqlir.InvalidNode && a.Kind(first) == googlesql.ASTNodeKindAstPathExpression {
-		parts = a.PathParts(first)
+		parts = normalizeTablePathParts(a.PathParts(first))
 	}
 
 	alias := extractNodeAlias(a, stmtID)
@@ -134,7 +134,7 @@ func collectMergeUsingSources(a *sqlir.FlatAST, mergeID uint32) []fromSourceInfo
 	case googlesql.ASTNodeKindAstTablePathExpression:
 		unnestChild := a.ChildByKind(c, googlesql.ASTNodeKindAstUnnestExpression)
 		pathID := a.ChildByKind(c, googlesql.ASTNodeKindAstPathExpression)
-		parts := a.PathParts(pathID)
+		parts := normalizeTablePathParts(a.PathParts(pathID))
 		alias := extractNodeAlias(a, c)
 		if alias == "" {
 			alias = pathTail(parts)
@@ -153,7 +153,7 @@ func collectMergeUsingSources(a *sqlir.FlatAST, mergeID uint32) []fromSourceInfo
 		return []fromSourceInfo{{nodeID: c, kind: fromSourceUnnest, alias: extractNodeAlias(a, c)}}
 	case googlesql.ASTNodeKindAstTvf:
 		pathID := a.ChildByKind(c, googlesql.ASTNodeKindAstPathExpression)
-		parts := a.PathParts(pathID)
+		parts := normalizeTablePathParts(a.PathParts(pathID))
 		alias := extractNodeAlias(a, c)
 		if alias == "" {
 			alias = pathTail(parts)
@@ -1043,7 +1043,7 @@ func selectColumnEffectiveNameAndSpan(a *sqlir.FlatAST, colID uint32) (string, s
 	}
 
 	exprID := selectColExprNode(a, colID)
-	if exprID == sqlir.InvalidNode {
+	if exprID == sqlir.InvalidNode || a.Nodes[exprID].Flags&sqlir.FlagParenthesized != 0 {
 		return "", syntax.ByteSpan{}
 	}
 
@@ -1060,8 +1060,9 @@ func selectColumnEffectiveNameAndSpan(a *sqlir.FlatAST, colID uint32) (string, s
 }
 
 func al08ResolvedDisprovesDuplicate(ctx *StmtContext, a *sqlir.FlatAST, listID uint32, lowerName string) bool {
-	// Only suppress on the outermost query SELECT list if FlatResolved OutputColumns
-	// proves the output name appears at most once. Never emit new findings in resolved mode.
+	// Only suppress on the outermost query SELECT list when no trailing pipe
+	// stages reshape OutputColumns, if FlatResolved OutputColumns proves the
+	// output name appears at most once. Never emit new findings in resolved mode.
 	parent := a.Nodes[listID].Parent
 	if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstSelect {
 		return false
@@ -1070,6 +1071,12 @@ func al08ResolvedDisprovesDuplicate(ctx *StmtContext, a *sqlir.FlatAST, listID u
 	gp := a.Nodes[parent].Parent
 	if gp == sqlir.InvalidNode || a.Kind(gp) != googlesql.ASTNodeKindAstQuery {
 		return false
+	}
+
+	for sib := a.Nodes[parent].NextSibling; sib != sqlir.InvalidNode; sib = a.Nodes[sib].NextSibling {
+		if isPipeStageKind(a.Kind(sib)) {
+			return false
+		}
 	}
 
 	ggp := a.Nodes[gp].Parent
@@ -1136,7 +1143,7 @@ func checkAL09Node(ctx *ASTContext, colID uint32) {
 	}
 
 	exprID := selectColExprNode(a, colID)
-	if exprID == sqlir.InvalidNode {
+	if exprID == sqlir.InvalidNode || a.Nodes[exprID].Flags&sqlir.FlagParenthesized != 0 {
 		return
 	}
 

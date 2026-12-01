@@ -55,7 +55,7 @@ func TestTableRefsIncludeTVFTableArguments(t *testing.T) {
 	l, err := New()
 	require.NoError(t, err)
 
-	parsed, err := l.ParseInput(t.Context(), "SELECT * FROM ML.PREDICT(MODEL wh.m, TABLE users)\n", CheckOptions{Filename: "x.sql"}) //nolint:unqueryvet // SQL test fixture
+	parsed, err := l.ParseInput(t.Context(), "SELECT * FROM ML.PREDICT(MODEL wh.m, TABLE users)\n", CheckOptions{Filename: "x.sql"})
 	require.NoError(t, err)
 	assert.Equal(t, []catalog.TableRef{{Project: "p", Dataset: "wh", Table: "users"}}, parsed.TableRefs("p", "wh"))
 	assert.Equal(t, []catalog.TableRef{{Project: "p", Dataset: "wh", Table: "m"}}, parsed.ModelRefs("p", "wh"))

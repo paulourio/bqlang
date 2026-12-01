@@ -144,30 +144,7 @@ func tableLayout(t *catalog.TableMeta) string {
 }
 
 // columnType spells a column's type in GoogleSQL: REPEATED fields become
-// ARRAY and RECORD fields STRUCT.
+// ARRAY, RECORD fields STRUCT, and RANGE fields RANGE<T>.
 func columnType(c catalog.ColumnMeta) string {
-	typ := c.Type
-	if typ == "RECORD" || typ == "STRUCT" {
-		fields := make([]string, len(c.Fields))
-		for i, f := range c.Fields {
-			fields[i] = f.Name + " " + columnType(f)
-		}
-
-		typ = "STRUCT<" + strings.Join(fields, ", ") + ">"
-	}
-
-	switch typ {
-	case "INTEGER":
-		typ = "INT64"
-	case "FLOAT":
-		typ = "FLOAT64"
-	case "BOOLEAN":
-		typ = "BOOL"
-	}
-
-	if c.Mode == catalog.ModeRepeated {
-		typ = "ARRAY<" + typ + ">"
-	}
-
-	return typ
+	return c.SQLType()
 }

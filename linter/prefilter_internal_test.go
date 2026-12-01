@@ -135,7 +135,8 @@ func allRulesConfig(t *testing.T, caseConfig string) string {
 func newPrefilterLinter(t *testing.T, config string, store *catalog.Store) *Linter {
 	t.Helper()
 
-	cfgPath := filepath.Join(t.TempDir(), ".bqfmt.toml")
+	cfgPath := bqconfig.FolderConfigPath(t.TempDir())
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 	require.NoError(t, os.WriteFile(cfgPath, []byte(config), 0o600))
 	loader, err := bqconfig.NewLoader(cfgPath)
 	require.NoError(t, err)

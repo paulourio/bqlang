@@ -565,10 +565,10 @@ func TestM12Wave2Regressions(t *testing.T) {
 				wantAll:  "WHERE (country || 'x') IS NULL",
 			},
 			{
-				name:     "AL09 parenthesized expr",
+				name:     "AL09 parenthesized expr preserves explicit alias",
 				sql:      "SELECT (user_id) AS user_id FROM users;\n",
-				wantSafe: "SELECT (user_id) FROM users;",
-				wantAll:  "SELECT (user_id) FROM users;",
+				wantSafe: "SELECT (user_id) AS user_id FROM users;",
+				wantAll:  "SELECT (user_id) AS user_id FROM users;",
 			},
 			{
 				name:     "ST01 ELSE (NULL)",
@@ -1186,7 +1186,7 @@ func TestM12Wave5Regressions(t *testing.T) {
 				name:        "OVER () with parenthesized pass-through (country) AS country and CASE status",
 				sql:         "SELECT COUNT((1)) OVER () AS cnt, (country) AS country, CASE WHEN status = 'ok' THEN 1 END FROM users AS a JOIN orders_tbl AS b USING (user_id);\n",
 				wantRF02Cnt: 2,
-				wantSrc:     "SELECT COUNT(*) OVER () AS cnt, (a.country), CASE WHEN b.status = 'ok' THEN 1 END FROM users AS a JOIN orders_tbl AS b USING (user_id);\n",
+				wantSrc:     "SELECT COUNT(*) OVER () AS cnt, (a.country) AS country, CASE WHEN b.status = 'ok' THEN 1 END FROM users AS a JOIN orders_tbl AS b USING (user_id);\n",
 			},
 			{
 				name:        "Pipe EXTEND ROW_NUMBER() OVER () followed by SELECT pass-through columns",

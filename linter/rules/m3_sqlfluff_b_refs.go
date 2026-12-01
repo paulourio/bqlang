@@ -228,26 +228,37 @@ type rf03Ref struct {
 	name      string
 }
 
-func checkRF03(ctx *StmtContext) {
+type rf03Shadows struct {
+	// nonColumn holds names bound to routine parameters, script DECLARE
+	// variables, FOR loop variables, or explicit SELECT aliases.
+	nonColumn map[string]struct{}
+	// implicitSelect holds implicit SELECT output aliases derived from
+	// expressions other than the bare table column itself (e.g. info.country,
+	// u.info.country, (s).country) which can shadow bare column names in
+	// ORDER BY / GROUP BY / HAVING / QUALIFY.
+	implicitSelect map[string]struct{}
+	// outerAliases holds lower-cased range variable aliases of enclosing
+	// scopes visible to selID.
+	outerAliases map[string]struct{}
+	// hasOuterCorrelated reports that selID sits in a scope that may see
+	// correlated outer columns.
+	hasOuterCorrelated bool
+}
+
+func checkRF03Node(ctx *ASTContext, selID uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
 		return
 	}
 
-	a := ctx.FlatAST
 	policy := "consistent"
 	if v, ok := ctx.RuleOptions("RF03").String("single_table_references"); ok && v != "" {
 		policy = strings.ToLower(v)
 	}
 
-	for i := range a.Nodes {
-		selID := uint32(i)
-		if a.Kind(selID) == googlesql.ASTNodeKindAstSelect {
-			checkRF03Select(ctx, selID, policy)
-		}
-	}
+	checkRF03Select(ctx, selID, policy)
 }
 
-func checkRF03Select(ctx *StmtContext, selID uint32, policy string) {
+func checkRF03Select(ctx *ASTContext, selID uint32, policy string) {
 	a := ctx.FlatAST
 	fromID := a.ChildByKind(selID, googlesql.ASTNodeKindAstFromClause)
 	if fromID == sqlir.InvalidNode || m3bInsideExpressionSubquery(a, selID) {
@@ -261,7 +272,8 @@ func checkRF03Select(ctx *StmtContext, selID uint32, policy string) {
 	}
 
 	src := sources[0]
-	refs := collectRF03Refs(a, selID, src.alias)
+	shadows := collectRF03Shadows(ctx, a, selID, src.alias)
+	refs := collectRF03Refs(a, selID, src.alias, shadows)
 	if len(refs) == 0 {
 		return
 	}
@@ -276,8 +288,8 @@ func checkRF03Select(ctx *StmtContext, selID uint32, policy string) {
 
 	var colNames map[string]struct{}
 	known := false
-	if len(ctx.Resolved) > 0 {
-		colNames, known = m3bSourceColumns(a, ctx.Resolved, src)
+	if ctx.FlatResolved != nil {
+		colNames, known = m3bSourceColumns(a, []*sqlir.FlatResolved{ctx.FlatResolved}, src)
 	}
 
 	for _, r := range refs {
@@ -292,18 +304,151 @@ func checkRF03Select(ctx *StmtContext, selID uint32, policy string) {
 			}
 		}
 
-		reportRF03(ctx, selID, src, r, want, known)
+		reportRF03(ctx, selID, src, r, want, known, shadows)
 	}
 }
 
-func collectRF03Refs(a *sqlir.FlatAST, selID uint32, alias string) []rf03Ref {
-	selectAliases := make(map[string]struct{})
+func collectRF03Shadows(ctx *ASTContext, a *sqlir.FlatAST, selID uint32, srcAlias string) rf03Shadows {
+	sh := rf03Shadows{
+		implicitSelect:     collectRF03ImplicitSelectAliases(a, selID, srcAlias),
+		hasOuterCorrelated: mayHaveCorrelatedRefs(a, selID),
+	}
+
+	addNonCol := func(name string) {
+		if name == "" {
+			return
+		}
+
+		if sh.nonColumn == nil {
+			sh.nonColumn = make(map[string]struct{})
+		}
+
+		sh.nonColumn[name] = struct{}{}
+	}
+
 	for _, sa := range a.Scope().SelectAliases(selID) {
-		if sa.LowerAlias != "" {
-			selectAliases[sa.LowerAlias] = struct{}{}
+		addNonCol(sa.LowerAlias)
+	}
+
+	for name := range ctx.ScriptVars {
+		addNonCol(name)
+	}
+
+	for name := range collectEnclosingRoutineAndLoopVars(a, selID) {
+		addNonCol(name)
+	}
+
+	if sh.hasOuterCorrelated ||
+		a.HasKind(googlesql.ASTNodeKindAstUpdateStatement) ||
+		a.HasKind(googlesql.ASTNodeKindAstDeleteStatement) ||
+		a.HasKind(googlesql.ASTNodeKindAstMergeStatement) {
+		collectRF03OuterAliases(a, selID, &sh)
+	}
+
+	return sh
+}
+
+func collectRF03ImplicitSelectAliases(a *sqlir.FlatAST, selID uint32, srcAlias string) map[string]struct{} {
+	listID := a.ChildByKind(selID, googlesql.ASTNodeKindAstSelectList)
+	if listID == sqlir.InvalidNode {
+		return nil
+	}
+
+	var out map[string]struct{}
+	for colID := a.Nodes[listID].FirstChild; colID != sqlir.InvalidNode; colID = a.Nodes[colID].NextSibling {
+		if a.Kind(colID) != googlesql.ASTNodeKindAstSelectColumn ||
+			a.ChildByKind(colID, googlesql.ASTNodeKindAstAlias) != sqlir.InvalidNode {
+			continue
+		}
+
+		exprID := selectColExprNode(a, colID)
+		if exprID == sqlir.InvalidNode || a.Nodes[exprID].Flags&sqlir.FlagParenthesized != 0 {
+			continue
+		}
+
+		if name := rf03ImplicitShadowName(a, exprID, srcAlias); name != "" {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+
+			out[strings.ToLower(name)] = struct{}{}
 		}
 	}
 
+	return out
+}
+
+func rf03ImplicitShadowName(a *sqlir.FlatAST, exprID uint32, srcAlias string) string {
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstDotIdentifier:
+		return dotIdentifierFieldName(a, exprID)
+	case googlesql.ASTNodeKindAstPathExpression:
+		parts := a.PathParts(exprID)
+		if len(parts) > 2 || (len(parts) == 2 && !strings.EqualFold(parts[0], srcAlias)) {
+			return pathTail(parts)
+		}
+	default:
+	}
+
+	return ""
+}
+
+func collectRF03OuterAliases(a *sqlir.FlatAST, selID uint32, sh *rf03Shadows) {
+	addAlias := func(alias string) {
+		if alias == "" {
+			return
+		}
+
+		if sh.outerAliases == nil {
+			sh.outerAliases = make(map[string]struct{})
+		}
+
+		sh.outerAliases[strings.ToLower(alias)] = struct{}{}
+	}
+	addSources := func(sources []fromSourceInfo) {
+		for _, s := range sources {
+			addAlias(effectiveExposedAlias(a, s))
+		}
+	}
+
+	for cur := a.Nodes[selID].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstFromQuery:
+			if fID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause); fID != sqlir.InvalidNode {
+				addSources(collectFromSources(a, fID))
+			}
+		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement:
+			if target, ok := collectDMLTargetSource(a, cur); ok && target.alias != "" {
+				addAlias(target.alias)
+				sh.hasOuterCorrelated = true
+			}
+		case googlesql.ASTNodeKindAstMergeStatement:
+			if target, ok := collectDMLTargetSource(a, cur); ok && target.alias != "" {
+				addAlias(target.alias)
+			}
+
+			addSources(collectMergeUsingSources(a, cur))
+		default:
+		}
+	}
+}
+
+func rf03RefInAliasableClause(a *sqlir.FlatAST, refNode, selID uint32) bool {
+	for cur := a.Nodes[refNode].Parent; cur != sqlir.InvalidNode && cur != selID; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstGroupBy,
+			googlesql.ASTNodeKindAstHaving,
+			googlesql.ASTNodeKindAstQualify,
+			googlesql.ASTNodeKindAstOrderBy:
+			return true
+		default:
+		}
+	}
+
+	return false
+}
+
+func collectRF03Refs(a *sqlir.FlatAST, selID uint32, alias string, shadows rf03Shadows) []rf03Ref {
 	var out []rf03Ref
 	for _, ref := range rf03ScopeRefs(a, selID) {
 		if a.Kind(ref.Node) != googlesql.ASTNodeKindAstPathExpression || len(ref.Parts) == 0 {
@@ -311,7 +456,8 @@ func collectRF03Refs(a *sqlir.FlatAST, selID uint32, alias string) []rf03Ref {
 		}
 
 		head := ref.Parts[0]
-		if m3bIsOpaqueName(head) || isBoundByLambdaOrWithInSubtree(a, ref.Node, selID, strings.ToLower(head)) ||
+		lowerHead := strings.ToLower(head)
+		if m3bIsOpaqueName(head) || isBoundByLambdaOrWithInSubtree(a, ref.Node, selID, lowerHead) ||
 			hasAncestorKind(a, ref.Node, googlesql.ASTNodeKindAstDotStar, googlesql.ASTNodeKindAstDotStarWithModifiers) {
 			continue
 		}
@@ -324,7 +470,11 @@ func collectRF03Refs(a *sqlir.FlatAST, selID uint32, alias string) []rf03Ref {
 			continue
 		}
 
-		if _, isAlias := selectAliases[strings.ToLower(head)]; isAlias {
+		if _, shadowed := shadows.nonColumn[lowerHead]; shadowed {
+			continue
+		}
+
+		if _, shadowed := shadows.implicitSelect[lowerHead]; shadowed && rf03RefInAliasableClause(a, ref.Node, selID) {
 			continue
 		}
 
@@ -370,10 +520,18 @@ func m3bIsOpaqueName(name string) bool {
 
 func m3bInsideExpressionSubquery(a *sqlir.FlatAST, id uint32) bool {
 	return hasAncestorKind(a, id, googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstInExpression,
-		googlesql.ASTNodeKindAstLambda)
+		googlesql.ASTNodeKindAstQuantifiedComparisonExpression, googlesql.ASTNodeKindAstLambda)
 }
 
-func reportRF03(ctx *StmtContext, selID uint32, src fromSourceInfo, r rf03Ref, want string, resolved bool) {
+func reportRF03(
+	ctx *ASTContext,
+	selID uint32,
+	src fromSourceInfo,
+	r rf03Ref,
+	want string,
+	resolved bool,
+	shadows rf03Shadows,
+) {
 	a := ctx.FlatAST
 	app := ApplicabilityUnsafe
 	if resolved && !r.qualified {
@@ -398,7 +556,7 @@ func reportRF03(ctx *StmtContext, selID uint32, src fromSourceInfo, r rf03Ref, w
 		edit = EditSpec{Start: int(a.Nodes[r.node].Start), End: int(a.Nodes[second].Start), NewText: ""}
 		msg = fmt.Sprintf("column %q should not be qualified in this single-table query", r.name)
 		app = ApplicabilityUnsafe
-		if resolved && rf03UnqualifySafe(a, selID, r, src) {
+		if resolved && rf03UnqualifySafe(a, selID, r, src, shadows) {
 			app = ApplicabilitySafe
 		}
 	}
@@ -417,17 +575,25 @@ func reportRF03(ctx *StmtContext, selID uint32, src fromSourceInfo, r rf03Ref, w
 
 // rf03UnqualifySafe reports whether dropping the qualifier keeps the reference
 // bound to the same column: the bare name must not collide with the table
-// alias itself, a SELECT alias, or a lambda/WITH binding.
-func rf03UnqualifySafe(a *sqlir.FlatAST, selID uint32, r rf03Ref, src fromSourceInfo) bool {
+// alias itself, a SELECT alias (explicit or implicit), routine parameters,
+// script/block DECLARE vars, FOR loop vars, outer correlated scopes, or a
+// lambda/WITH binding.
+func rf03UnqualifySafe(a *sqlir.FlatAST, selID uint32, r rf03Ref, src fromSourceInfo, shadows rf03Shadows) bool {
 	lower := strings.ToLower(r.name)
-	if strings.EqualFold(r.name, src.alias) {
+	if strings.EqualFold(r.name, src.alias) || shadows.hasOuterCorrelated {
 		return false
 	}
 
-	for _, sa := range a.Scope().SelectAliases(selID) {
-		if sa.LowerAlias == lower {
-			return false
-		}
+	if _, shadowed := shadows.nonColumn[lower]; shadowed {
+		return false
+	}
+
+	if _, shadowed := shadows.implicitSelect[lower]; shadowed {
+		return false
+	}
+
+	if _, shadowed := shadows.outerAliases[lower]; shadowed {
+		return false
 	}
 
 	_, declared := a.Scope().LookupDeclaredVar(r.name, r.node)

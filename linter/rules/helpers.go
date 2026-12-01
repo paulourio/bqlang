@@ -32,6 +32,10 @@ func identValue(a *sqlir.FlatAST, id uint32) string {
 
 	txt := a.Text(id)
 	if len(txt) >= 2 && txt[0] == '`' && txt[len(txt)-1] == '`' {
+		if unquoted, ok := syntax.UnquoteBacktick(txt); ok {
+			return unquoted
+		}
+
 		return txt[1 : len(txt)-1]
 	}
 
@@ -44,6 +48,119 @@ func pathTail(parts []string) string {
 	}
 
 	return parts[len(parts)-1]
+}
+
+// normalizeTablePathParts splits a single backticked BigQuery dotted table
+// path (e.g. `proj.ds.users` -> ["proj", "ds", "users"]) so pathTail yields
+// BigQuery's implicit range variable ("users") rather than the full dotted path.
+func normalizeTablePathParts(parts []string) []string {
+	if len(parts) != 1 || !strings.Contains(parts[0], ".") {
+		return parts
+	}
+
+	segs := strings.Split(parts[0], ".")
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+
+	if len(out) == 0 {
+		return parts
+	}
+
+	return out
+}
+
+// collectEnclosingRoutineAndLoopVars returns lower-cased parameter names of
+// enclosing CREATE [TABLE] FUNCTION / CREATE PROCEDURE statements and loop
+// variables of enclosing FOR ... IN / GQL FOR statements visible at nodeID.
+func collectEnclosingRoutineAndLoopVars(a *sqlir.FlatAST, nodeID uint32) map[string]struct{} {
+	if !a.HasKind(googlesql.ASTNodeKindAstCreateFunctionStatement) &&
+		!a.HasKind(googlesql.ASTNodeKindAstCreateTableFunctionStatement) &&
+		!a.HasKind(googlesql.ASTNodeKindAstCreateProcedureStatement) &&
+		!a.HasKind(googlesql.ASTNodeKindAstForInStatement) &&
+		!a.HasKind(googlesql.ASTNodeKindAstGqlFor) {
+		return nil
+	}
+
+	var out map[string]struct{}
+	for cur := a.Nodes[nodeID].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstCreateFunctionStatement,
+			googlesql.ASTNodeKindAstCreateTableFunctionStatement:
+			if decl := a.ChildByKind(cur, googlesql.ASTNodeKindAstFunctionDeclaration); decl != sqlir.InvalidNode {
+				out = addFunctionParamNames(a, a.ChildByKind(decl, googlesql.ASTNodeKindAstFunctionParameters), out)
+			}
+		case googlesql.ASTNodeKindAstCreateProcedureStatement:
+			out = addFunctionParamNames(a, a.ChildByKind(cur, googlesql.ASTNodeKindAstFunctionParameters), out)
+		case googlesql.ASTNodeKindAstForInStatement, googlesql.ASTNodeKindAstGqlFor:
+			out = addEnclosingForLoopVar(a, cur, nodeID, out)
+		default:
+		}
+	}
+
+	return out
+}
+
+func addLowerNameToSet(dst map[string]struct{}, name string) map[string]struct{} {
+	if name == "" {
+		return dst
+	}
+
+	if dst == nil {
+		dst = make(map[string]struct{})
+	}
+
+	dst[strings.ToLower(name)] = struct{}{}
+
+	return dst
+}
+
+func addFunctionParamNames(a *sqlir.FlatAST, paramsID uint32, dst map[string]struct{}) map[string]struct{} {
+	if paramsID == sqlir.InvalidNode || a.Kind(paramsID) != googlesql.ASTNodeKindAstFunctionParameters {
+		return dst
+	}
+
+	for p := a.Nodes[paramsID].FirstChild; p != sqlir.InvalidNode; p = a.Nodes[p].NextSibling {
+		if a.Kind(p) != googlesql.ASTNodeKindAstFunctionParameter {
+			continue
+		}
+
+		if ident := a.ChildByKind(p, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode {
+			dst = addLowerNameToSet(dst, identValue(a, ident))
+		}
+	}
+
+	return dst
+}
+
+func addEnclosingForLoopVar(a *sqlir.FlatAST, loopID, nodeID uint32, dst map[string]struct{}) map[string]struct{} {
+	if a.Kind(loopID) == googlesql.ASTNodeKindAstForInStatement {
+		bodyID := a.ChildByKind(loopID, googlesql.ASTNodeKindAstStatementList)
+		if bodyID == sqlir.InvalidNode || (nodeID != bodyID && !a.Contains(bodyID, nodeID)) {
+			return dst
+		}
+
+		if varID := a.ChildByKind(loopID, googlesql.ASTNodeKindAstIdentifier); varID != sqlir.InvalidNode {
+			return addLowerNameToSet(dst, identValue(a, varID))
+		}
+
+		return dst
+	}
+
+	varID := a.Nodes[loopID].FirstChild
+	if varID == sqlir.InvalidNode {
+		return dst
+	}
+
+	exprID := a.Nodes[varID].NextSibling
+	if exprID != sqlir.InvalidNode && (nodeID == exprID || a.Contains(exprID, nodeID)) {
+		return dst
+	}
+
+	return addLowerNameToSet(dst, identValue(a, varID))
 }
 
 // findAncestorKind returns the nearest proper ancestor of id whose kind is
@@ -310,7 +427,7 @@ func queryExprPipeSources(a *sqlir.FlatAST, c uint32) []fromSourceInfo {
 
 func tableClausePipeSources(a *sqlir.FlatAST, tcID uint32) []fromSourceInfo {
 	if pathID := a.ChildByKind(tcID, googlesql.ASTNodeKindAstPathExpression); pathID != sqlir.InvalidNode {
-		parts := a.PathParts(pathID)
+		parts := normalizeTablePathParts(a.PathParts(pathID))
 
 		return []fromSourceInfo{{
 			nodeID: tcID,
@@ -338,7 +455,7 @@ func pipeCallSources(a *sqlir.FlatAST, callID uint32) []fromSourceInfo {
 
 func tvfPipeSources(a *sqlir.FlatAST, tvfID uint32) []fromSourceInfo {
 	pathID := a.ChildByKind(tvfID, googlesql.ASTNodeKindAstPathExpression)
-	parts := a.PathParts(pathID)
+	parts := normalizeTablePathParts(a.PathParts(pathID))
 	alias := extractNodeAlias(a, tvfID)
 	if alias == "" {
 		alias = pathTail(parts)
@@ -485,7 +602,7 @@ func collectFromSources(a *sqlir.FlatAST, fromID uint32) []fromSourceInfo {
 		case googlesql.ASTNodeKindAstTablePathExpression:
 			unnestChild := a.ChildByKind(i, googlesql.ASTNodeKindAstUnnestExpression)
 			pathID := a.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression)
-			parts := a.PathParts(pathID)
+			parts := normalizeTablePathParts(a.PathParts(pathID))
 			alias := extractNodeAlias(a, i)
 			if alias == "" {
 				alias = pathTail(parts)
@@ -531,7 +648,7 @@ func collectFromSources(a *sqlir.FlatAST, fromID uint32) []fromSourceInfo {
 
 		case googlesql.ASTNodeKindAstTvf:
 			pathID := a.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression)
-			parts := a.PathParts(pathID)
+			parts := normalizeTablePathParts(a.PathParts(pathID))
 			alias := extractNodeAlias(a, i)
 			if alias == "" {
 				alias = pathTail(parts)
@@ -5385,7 +5502,12 @@ func resolveDeleteLineOrSpan(sql string, span syntax.ByteSpan) syntax.ByteSpan {
 		}
 
 		if after == len(sql) || sql[after] == '\n' || sql[after] == '\r' || sql[after] == ';' {
-			return syntax.ByteSpan{Start: lineStart - 1, End: after}
+			delStart := lineStart - 1
+			if delStart > 0 && sql[delStart-1] == '\r' {
+				delStart--
+			}
+
+			return syntax.ByteSpan{Start: delStart, End: after}
 		}
 	}
 

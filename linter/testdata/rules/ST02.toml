@@ -83,12 +83,7 @@ description = "Lowercase keyword style renders the inserted COALESCE and FALSE i
 kind = "idempotence"
 fix_mode = "safe"
 config_toml = """
-default_style = "lower"
-
-[[styles]]
-name = "lower"
-
-[styles.options]
+[format]
 keyword_style = "LOWER_CASE"
 builtin_function_name_style = "LOWER_CASE"
 bool_style = "LOWER_CASE"

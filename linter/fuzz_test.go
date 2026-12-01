@@ -42,8 +42,8 @@ func FuzzLintFixPreservesSyntaxAndFormat(f *testing.F) {
 	require.NoError(f, err)
 	defer func() { _ = lRes.Close() }()
 
-	addTOMLSeeds(f, filepath.Join("..", "formatter", "testdata", "*.toml"))
-	addTOMLSeeds(f, filepath.Join("testdata", "rules", "*.toml"))
+	addTOMLSeeds(f, filepath.Join("..", "formatter", "testdata", "*.toml"), 40)
+	addTOMLSeeds(f, filepath.Join("testdata", "rules", "*.toml"), 60)
 
 	edgeSeeds := []string{
 		"SELECT COUNT(1) FROM users WHERE country = NULL;",
@@ -122,10 +122,7 @@ func FuzzLintFixPreservesSyntaxAndFormat(f *testing.F) {
 			}
 
 			// Check(Format(Fix(s))) commutation & non-oscillation.
-			formatted, fmtErr := wasm.WithLockErr(func() (string, error) {
-				return formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(res.Source)
-			})
-			wasm.MaybeNudgeGC()
+			formatted, fmtErr := formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(res.Source)
 			if fmtErr != nil || strings.TrimSpace(formatted) == "" {
 				continue
 			}
@@ -170,14 +167,19 @@ func FuzzLintFixPreservesSyntaxAndFormat(f *testing.F) {
 	})
 }
 
-func addTOMLSeeds(f *testing.F, pattern string) {
+func addTOMLSeeds(f *testing.F, pattern string, maxSeeds int) {
 	f.Helper()
 
 	files, err := filepath.Glob(pattern)
-	if err != nil {
+	if err != nil || len(files) == 0 || maxSeeds <= 0 {
 		return
 	}
 
+	// Sample a bounded, deterministic cross-section of corpus seeds (spreading
+	// across files first) so baseline gathering finishes quickly and fuzztime
+	// is spent mutating rather than replaying thousands of static test cases.
+	perFile := make([][]string, 0, len(files))
+	seen := make(map[string]struct{}, maxSeeds)
 	for _, path := range files {
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
@@ -189,16 +191,45 @@ func addTOMLSeeds(f *testing.F, pattern string) {
 			continue
 		}
 
+		var fileSeeds []string
 		for _, c := range tf.Cases {
-			if strings.TrimSpace(c.Input) != "" {
-				f.Add(c.Input)
+			for _, candidate := range []string{c.Input, c.ExpectedFixed, c.Formatted} {
+				if strings.TrimSpace(candidate) == "" {
+					continue
+				}
+
+				if _, dup := seen[candidate]; dup {
+					continue
+				}
+
+				seen[candidate] = struct{}{}
+				fileSeeds = append(fileSeeds, candidate)
 			}
-			if strings.TrimSpace(c.Formatted) != "" {
-				f.Add(c.Formatted)
+		}
+
+		if len(fileSeeds) > 0 {
+			perFile = append(perFile, fileSeeds)
+		}
+	}
+
+	added := 0
+	for round := 0; added < maxSeeds; round++ {
+		progressed := false
+		for _, seeds := range perFile {
+			if round >= len(seeds) {
+				continue
 			}
-			if strings.TrimSpace(c.ExpectedFixed) != "" {
-				f.Add(c.ExpectedFixed)
+
+			f.Add(seeds[round])
+			added++
+			progressed = true
+			if added >= maxSeeds {
+				return
 			}
+		}
+
+		if !progressed {
+			return
 		}
 	}
 }

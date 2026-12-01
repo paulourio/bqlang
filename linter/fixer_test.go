@@ -1292,10 +1292,7 @@ func TestFormatAfterFixModesAndNoDeadlock(t *testing.T) {
 
 	formatClean := func(t *testing.T, sql string) string {
 		t.Helper()
-		out, fmtErr := wasm.WithLockErr(func() (string, error) {
-			return formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(sql)
-		})
-		wasm.MaybeNudgeGC()
+		out, fmtErr := formatter.NewBigQueryFormatter(formatter.WithParserOptions(po)).Format(sql)
 		require.NoError(t, fmtErr)
 
 		return out

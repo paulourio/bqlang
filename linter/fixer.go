@@ -16,7 +16,6 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
-	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 // ErrFixCycleDetected is returned by Fix/FixPrepared when autofix iterations
@@ -68,6 +67,7 @@ type FixResult struct {
 	Formatted     bool               `json:"formatted,omitempty"`
 	Converged     bool               `json:"converged,omitempty"`
 	TableRefs     []catalog.TableRef `json:"-"`
+	ModelRefs     []catalog.TableRef `json:"-"`
 }
 
 // Fix applies eligible autofixes to src iteratively until convergence or MaxIterations.
@@ -367,9 +367,15 @@ func (l *Linter) finalizeFixLoop(
 func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
 	skipped := collectSkippedFixes(s.curInput, s.diags, eff.fixableRules, s.quarantinedCodes)
 
-	var refs []catalog.TableRef
+	var (
+		refs      []catalog.TableRef
+		modelRefs []catalog.TableRef
+	)
 	if eff.resolve && eff.store != nil {
-		refs = CollectPreparedTableRefs(s.curInput, eff.store.DefaultProject(), eff.store.DefaultDataset())
+		defProj := eff.store.DefaultProject()
+		defDS := eff.store.DefaultDataset()
+		refs = CollectPreparedTableRefs(s.curInput, defProj, defDS)
+		modelRefs = CollectPreparedModelRefs(s.curInput, defProj, defDS)
 	}
 
 	return &FixResult{
@@ -384,6 +390,7 @@ func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
 		Formatted:     s.formatted,
 		Converged:     s.converged,
 		TableRefs:     refs,
+		ModelRefs:     modelRefs,
 	}
 }
 
@@ -1254,10 +1261,7 @@ func formatSQLWithLinter(
 		opts = append(opts, formatter.WithPrintOptions(printOpts))
 	}
 
-	formatted, err := wasm.WithLockErr(func() (string, error) {
-		return formatter.NewBigQueryFormatter(opts...).Format(sql)
-	})
-	wasm.MaybeNudgeGC()
+	formatted, err := formatter.NewBigQueryFormatter(opts...).Format(sql)
 	if err != nil {
 		return "", fmt.Errorf("linter: format after fix: %w", err)
 	}

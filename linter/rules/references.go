@@ -117,8 +117,9 @@ func checkRF02(ctx *StmtContext) {
 		checkRF02SelectScope(ctx, a, selID, sources, ignoreFilter, subqIgnoreExt)
 	}
 
-	// 2. Pipe pipelines where a stage operates on >= 2 active sources (e.g. FROM a |> JOIN b |> SELECT col).
-	if a.HasKind(googlesql.ASTNodeKindAstPipeJoin) {
+	// 2. Pipe pipelines where a stage operates on >= 2 active sources
+	// (e.g. FROM a |> JOIN b |> SELECT col, or FROM a JOIN b |> SELECT col).
+	if a.HasKind(googlesql.ASTNodeKindAstPipeJoin) || a.HasKind(googlesql.ASTNodeKindAstFromQuery) {
 		checkRF02PipeContainers(ctx, a, ignoreFilter, subqIgnoreExt)
 	}
 }
@@ -200,6 +201,14 @@ func checkRF02SinglePipeContainer(
 
 		recordPipeStageAddedCols(a, c, ck, pipeAddedCols)
 		sources = stepPipeSources(a, c, sources)
+		if ck == googlesql.ASTNodeKindAstFromQuery && len(sources) >= 2 {
+			srcAliases := collectFromSourceAliasSet(a, sources)
+			cands := collectRF02Range(a, c+1, a.Nodes[c].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, false, nil)
+			for _, cand := range cands {
+				emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
+			}
+		}
+
 		if ck == googlesql.ASTNodeKindAstPipeAs || pipeStageResetsAliasScope(ck) {
 			clear(pipeAddedCols)
 		}
@@ -2539,6 +2548,10 @@ func formatQualifierFromSource(a *sqlir.FlatAST, src fromSourceInfo) string {
 	}
 
 	exposed := effectiveExposedAlias(a, src)
+	if _, hasMod := postfixSchemaModifierAlias(a, src.nodeID); !hasMod && len(src.parts) <= 1 && strings.Contains(exposed, ".") {
+		exposed = pathTail(normalizeTablePathParts([]string{exposed}))
+	}
+
 	if exposed == "" || isSimpleIdent(exposed) {
 		return exposed
 	}

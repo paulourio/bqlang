@@ -1477,7 +1477,7 @@
           ]
         },
         {
-          "pattern": "^(?:[Aa][Ll][Ll]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Aa][Ll]|[Aa][Mm]|[Bb][Qq]|[Cc][Vv]|[Jj][Jj]|[Rr][Ff]|[Ss][Tt]|[Bb][Qq][Pp]|[Bb][Qq][Cc]|[Bb][Qq][Mm]|[Bb][Qq][Gg]|[Bb][Qq][Ii]|[Bb][Qq][Nn]|[Bb][Qq][Ll]|@[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|@[Aa][Ll][Ll]|@[Aa][Ss][Tt]-[Oo][Nn][Ll][Yy]|@[Ss][Ee][Mm][Aa][Nn][Tt][Ii][Cc]|@[Nn][Oo]-[Cc][Aa][Tt][Aa][Ll][Oo][Gg]|@[Ff][Ii][Xx][Aa][Bb][Ll][Ee]|@[Ss][Aa][Ff][Ee]-[Ff][Ii][Xx]|[Aa][Ll]01|[Aa][Ll]02|[Aa][Ll]03|[Aa][Ll]04|[Aa][Ll]05|[Aa][Ll]06|[Aa][Ll]08|[Aa][Ll]09|[Aa][Mm]01|[Aa][Mm]03|[Aa][Mm]04|[Aa][Mm]05|[Aa][Mm]06|[Aa][Mm]07|[Aa][Mm]08|[Aa][Mm]09|[Bb][Qq]01|[Cc][Vv]01|[Cc][Vv]02|[Cc][Vv]04|[Cc][Vv]05|[Cc][Vv]07|[Cc][Vv]08|[Cc][Vv]09|[Cc][Vv]12|[Cc][Vv]13|[Jj][Jj]01|[Rr][Ff]01|[Rr][Ff]02|[Rr][Ff]03|[Rr][Ff]04|[Rr][Ff]05|[Rr][Ff]06|[Rr][Ff]07|[Ss][Tt]01|[Ss][Tt]02|[Ss][Tt]03|[Ss][Tt]04|[Ss][Tt]05|[Ss][Tt]06|[Ss][Tt]07|[Ss][Tt]08|[Ss][Tt]09|[Ss][Tt]10|[Ss][Tt]11|[Ss][Tt]12|[Bb][Qq][Pp]001|[Bb][Qq][Pp]002|[Bb][Qq][Pp]003|[Bb][Qq][Pp]004|[Bb][Qq][Pp]005|[Bb][Qq][Pp]006|[Bb][Qq][Pp]007|[Bb][Qq][Pp]008|[Bb][Qq][Pp]009|[Bb][Qq][Pp]010|[Bb][Qq][Pp]011|[Bb][Qq][Pp]012|[Bb][Qq][Pp]013|[Bb][Qq][Pp]014|[Bb][Qq][Pp]015|[Bb][Qq][Pp]016|[Bb][Qq][Pp]017|[Bb][Qq][Pp]018|[Bb][Qq][Pp]019|[Bb][Qq][Pp]020|[Bb][Qq][Pp]021|[Bb][Qq][Cc]001|[Bb][Qq][Cc]002|[Bb][Qq][Cc]003|[Bb][Qq][Cc]004|[Bb][Qq][Cc]005|[Bb][Qq][Cc]006|[Bb][Qq][Cc]007|[Bb][Qq][Cc]008|[Bb][Qq][Cc]009|[Bb][Qq][Cc]010|[Bb][Qq][Cc]011|[Bb][Qq][Cc]012|[Bb][Qq][Cc]013|[Bb][Qq][Cc]014|[Bb][Qq][Cc]015|[Bb][Qq][Mm]001|[Bb][Qq][Mm]002|[Bb][Qq][Mm]003|[Bb][Qq][Mm]004|[Bb][Qq][Mm]005|[Bb][Qq][Gg]001|[Bb][Qq][Gg]002|[Bb][Qq][Gg]003|[Bb][Qq][Gg]004|[Bb][Qq][Ii]001|[Bb][Qq][Ii]002|[Bb][Qq][Ii]003|[Bb][Qq][Ii]004|[Bb][Qq][Ii]005|[Bb][Qq][Ii]006|[Bb][Qq][Ii]007|[Bb][Qq][Ii]008|[Bb][Qq][Ii]009|[Bb][Qq][Ii]010|[Bb][Qq][Ii]011|[Bb][Qq][Nn]001|[Bb][Qq][Nn]002|[Bb][Qq][Nn]003|[Bb][Qq][Nn]004|[Bb][Qq][Ll]001|[Bb][Qq][Ll]002|[Bb][Qq][Ll]003)$"
+          "pattern": "^(?:[Aa][Ll][Ll]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Aa][Ll]|[Aa][Mm]|[Bb][Qq]|[Cc][Vv]|[Jj][Jj]|[Rr][Ff]|[Ss][Tt]|[Bb][Qq][Pp]|[Bb][Qq][Cc]|[Bb][Qq][Mm]|[Bb][Qq][Gg]|[Bb][Qq][Ii]|[Bb][Qq][Nn]|[Bb][Qq][Ll]|@[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|@[Aa][Ll][Ll]|@[Aa][Ss][Tt]-[Oo][Nn][Ll][Yy]|@[Ss][Ee][Mm][Aa][Nn][Tt][Ii][Cc]|@[Nn][Oo]-[Cc][Aa][Tt][Aa][Ll][Oo][Gg]|@[Ff][Ii][Xx][Aa][Bb][Ll][Ee]|@[Ss][Aa][Ff][Ee]-[Ff][Ii][Xx]|[Aa][Ll]01|[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]02|[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]03|[Uu][Nn][Aa][Ll][Ii][Aa][Ss][Ee][Dd]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Aa][Ll]04|[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]05|[Uu][Nn][Uu][Ss][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]06|[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]-[Ll][Ee][Nn][Gg][Tt][Hh]|[Aa][Ll]08|[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]09|[Ss][Ee][Ll][Ff]-[Aa][Ll][Ii][Aa][Ss]-[Cc][Oo][Ll][Uu][Mm][Nn]|[Aa][Mm]01|[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Ww][Ii][Tt][Hh]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]|[Aa][Mm]03|[Aa][Mm][Bb][Ii][Gg][Uu][Oo][Uu][Ss]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]|[Aa][Mm]04|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Cc][Oo][Uu][Nn][Tt]|[Aa][Mm]05|[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Jj][Oo][Ii][Nn]|[Aa][Mm]06|[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Gg][Rr][Oo][Uu][Pp]-[Oo][Rr][Dd][Ee][Rr]-[Rr][Ee][Ff][Ss]|[Aa][Mm]07|[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh][Ee][Dd]-[Ss][Ee][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn][Ss]|[Aa][Mm]08|[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]|[Aa][Mm]09|[Ll][Ii][Mm][Ii][Tt]-[Oo][Ff][Ff][Ss][Ee][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]|[Bb][Qq]01|[Ff][Oo][Rr][Bb][Ii][Dd]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Cc][Vv]01|[Nn][Oo][Tt]-[Ee][Qq][Uu][Aa][Ll]-[Ss][Tt][Yy][Ll][Ee]|[Cc][Vv]02|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Aa][Ll][Ee][Ss][Cc][Ee]|[Cc][Vv]04|[Cc][Oo][Uu][Nn][Tt]-[Rr][Oo][Ww][Ss]-[Ss][Tt][Yy][Ll][Ee]|[Cc][Vv]05|[Nn][Uu][Ll][Ll]-[Cc][Oo][Mm][Pp][Aa][Rr][Ii][Ss][Oo][Nn]|[Cc][Vv]07|[Tt][Oo][Pp]-[Ll][Ee][Vv][Ee][Ll]-[Ss][Tt][Aa][Tt][Ee][Mm][Ee][Nn][Tt]-[Bb][Rr][Aa][Cc][Kk][Ee][Tt][Ss]|[Cc][Vv]08|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Ee][Ff][Tt]-[Jj][Oo][Ii][Nn]|[Cc][Vv]09|[Bb][Ll][Oo][Cc][Kk][Ee][Dd]-[Ww][Oo][Rr][Dd][Ss]|[Cc][Vv]12|[Ww][Hh][Ee][Rr][Ee]-[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]|[Cc][Vv]13|[Ff][Ii][Nn][Aa][Ll]-[Cc][Tt][Ee]-[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]|[Jj][Jj]01|[Jj][Ii][Nn][Jj][Aa]-[Tt][Aa][Gg]-[Pp][Aa][Dd][Dd][Ii][Nn][Gg]|[Rr][Ff]01|[Uu][Nn][Dd][Ee][Ff][Ii][Nn][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]02|[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Mm][Uu][Ll][Tt][Ii]-[Tt][Aa][Bb][Ll][Ee]|[Rr][Ff]03|[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Ss][Ii][Nn][Gg][Ll][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll]|[Rr][Ff]04|[Kk][Ee][Yy][Ww][Oo][Rr][Dd]-[Aa][Ss]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]05|[Ss][Pp][Ee][Cc][Ii][Aa][Ll]-[Cc][Hh][Aa][Rr][Ss]-[Ii][Nn]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]06|[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Bb][Aa][Cc][Kk][Tt][Ii][Cc][Kk][Ss]|[Rr][Ff]07|[Ww][Ii][Nn][Dd][Oo][Ww]-[Rr][Ee][Ff][Ee][Rr][Ee][Nn][Cc][Ee][Ss]-[Oo][Ww][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Ss][Tt]01|[Rr][Ee][Dd][Uu][Nn][Dd][Aa][Nn][Tt]-[Ee][Ll][Ss][Ee]-[Nn][Uu][Ll][Ll]|[Ss][Tt]02|[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Cc][Aa][Ss][Ee]|[Ss][Tt]03|[Uu][Nn][Uu][Ss][Ee][Dd]-[Cc][Tt][Ee]|[Ss][Tt]04|[Nn][Ee][Ss][Tt][Ee][Dd]-[Cc][Aa][Ss][Ee]-[Ii][Nn]-[Ee][Ll][Ss][Ee]|[Ss][Tt]05|[Dd][Ee][Rr][Ii][Vv][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]|[Ss][Tt]06|[Ss][Ee][Ll][Ee][Cc][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Oo][Rr][Dd][Ee][Rr]|[Ss][Tt]07|[Ff][Oo][Rr][Bb][Ii][Dd]-[Uu][Ss][Ii][Nn][Gg]-[Jj][Oo][Ii][Nn]|[Ss][Tt]08|[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Pp][Aa][Rr][Ee][Nn][Tt][Hh][Ee][Ss][Ee][Ss]|[Ss][Tt]09|[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]-[Tt][Aa][Bb][Ll][Ee]-[Oo][Rr][Dd][Ee][Rr]|[Ss][Tt]10|[Cc][Oo][Nn][Ss][Tt][Aa][Nn][Tt]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]|[Ss][Tt]11|[Uu][Nn][Uu][Ss][Ee][Dd]-[Jj][Oo][Ii][Nn]|[Ss][Tt]12|[Cc][Oo][Nn][Ss][Ee][Cc][Uu][Tt][Ii][Vv][Ee]-[Ss][Ee][Mm][Ii][Cc][Oo][Ll][Oo][Nn][Ss]|[Bb][Qq][Pp]001|[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Rr][Ee][Qq][Uu][Ii][Rr][Ee]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]002|[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Mm][Ii][Ss][Ss][Ii][Nn][Gg]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]003|[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]004|[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Pp][Ee][Rr][Ss][Ii][Ss][Tt][Ee][Nn][Tt]|[Bb][Qq][Pp]005|[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]|[Bb][Qq][Pp]006|[Nn][Oo][Nn]-[Ss][Aa][Rr][Gg][Aa][Bb][Ll][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]|[Bb][Qq][Pp]007|[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Ii][Nn][Ff][Oo][Rr][Mm][Aa][Tt][Ii][Oo][Nn]-[Ss][Cc][Hh][Ee][Mm][Aa]|[Bb][Qq][Pp]008|[Mm][Uu][Ll][Tt][Ii]-[Cc][Oo][Nn][Ss][Uu][Mm][Ee][Rr]-[Hh][Ee][Aa][Vv][Yy]-[Cc][Tt][Ee]|[Bb][Qq][Pp]009|[Ss][Ee][Ll][Ff]-[Jj][Oo][Ii][Nn]-[Dd][Ee][Dd][Uu][Pp]|[Bb][Qq][Pp]010|[Uu][Nn][Ff][Ii][Ll][Tt][Ee][Rr][Ee][Dd]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]|[Bb][Qq][Pp]011|[Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Bb][Ee][Ff][Oo][Rr][Ee]-[Ss][Hh][Uu][Ff][Ff][Ll][Ee]|[Bb][Qq][Pp]012|[Bb][Ii][Gg][Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Oo][Vv][Ee][Rr][Uu][Ss][Ee]|[Bb][Qq][Pp]013|[Cc][Oo][Uu][Nn][Tt]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Aa][Pp][Pp][Rr][Oo][Xx]|[Bb][Qq][Pp]014|[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ll][Ii][Mm][Ii][Tt]-[Ii][Nn]-[Ww][Rr][Ii][Tt][Ee]|[Bb][Qq][Pp]015|[Dd][Mm][Ll]-[Ii][Nn]-[Pp][Rr][Oo][Cc][Ee][Dd][Uu][Rr][Aa][Ll]-[Ll][Oo][Oo][Pp]|[Bb][Qq][Pp]016|[Dd][Dd][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]017|[Cc][Ll][Uu][Ss][Tt][Ee][Rr]-[Ll][Oo][Ww]-[Cc][Aa][Rr][Dd][Ii][Nn][Aa][Ll][Ii][Tt][Yy]-[Ll][Ee][Aa][Dd]|[Bb][Qq][Pp]018|[Uu][Nn][Uu][Ss][Ee][Dd]-[Uu][Nn][Nn][Ee][Ss][Tt]|[Bb][Qq][Pp]019|[Ff][Uu][Nn][Cc][Tt][Ii][Oo][Nn]-[Ww][Rr][Aa][Pp][Pp][Ee][Dd]-[Jj][Oo][Ii][Nn]-[Kk][Ee][Yy]|[Bb][Qq][Pp]020|[Dd][Ee][Ll][Ee][Tt][Ee]-[Aa][Ll][Ll]-[Uu][Ss][Ee]-[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Bb][Qq][Pp]021|[Ww][Ii][Ll][Dd][Cc][Aa][Rr][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]|[Bb][Qq][Cc]001|[Nn][Oo][Tt]-[Ii][Nn]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]|[Bb][Qq][Cc]002|[Cc][Oo][Mm][Mm][Aa]-[Uu][Nn][Nn][Ee][Ss][Tt]-[Dd][Rr][Oo][Pp][Ss]-[Rr][Oo][Ww][Ss]|[Bb][Qq][Cc]003|[Mm][Ee][Rr][Gg][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Uu][Rr][Gg][Ee]-[Tt][Rr][Aa][Pp]|[Bb][Qq][Cc]004|[Uu][Nn][Ss][Hh][Ii][Ee][Ll][Dd][Ee][Dd]-[Rr][Oo][Ll][Ll][Bb][Aa][Cc][Kk]-[Ii][Nn]-[Ee][Xx][Cc][Ee][Pp][Tt][Ii][Oo][Nn]|[Bb][Qq][Cc]005|[Pp][Rr][Oo][Hh][Ii][Bb][Ii][Tt][Ee][Dd]-[Ss][Tt][Mm][Tt]-[Ii][Nn]-[Tt][Rr][Aa][Nn][Ss][Aa][Cc][Tt][Ii][Oo][Nn]|[Bb][Qq][Cc]006|[Dd][Ii][Vv][Ii][Ss][Ii][Oo][Nn]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ss][Aa][Ff][Ee]-[Dd][Ii][Vv][Ii][Dd][Ee]|[Bb][Qq][Cc]007|[Ww][Ii][Nn][Dd][Oo][Ww]-[Dd][Ee][Ff][Aa][Uu][Ll][Tt]-[Rr][Aa][Nn][Gg][Ee]-[Ff][Rr][Aa][Mm][Ee]|[Bb][Qq][Cc]008|[Ff][Ll][Oo][Aa][Tt]64-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]|[Bb][Qq][Cc]009|[Rr][Ee][Cc][Uu][Rr][Ss][Ii][Vv][Ee]-[Cc][Tt][Ee]-[Uu][Nn][Ii][Oo][Nn]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]|[Bb][Qq][Cc]010|[Nn][Oo][Tt]-[Ii][Nn]-[Ll][Ii][Ss][Tt]-[Ww][Ii][Tt][Hh]-[Nn][Uu][Ll][Ll]|[Bb][Qq][Cc]011|[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Ii][Mm][Ee][Zz][Oo][Nn][Ee]-[Tt][Ee][Mm][Pp][Oo][Rr][Aa][Ll]|[Bb][Qq][Cc]012|[Cc][Oo][Nn][Cc][Aa][Tt]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Aa][Rr][Gg]|[Bb][Qq][Cc]013|[Ii][Nn][Ss][Ee][Rr][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ll][Ii][Ss][Tt]|[Bb][Qq][Cc]014|[Uu][Nn][Rr][Oo][Uu][Nn][Dd][Ee][Dd]-[Ff][Ll][Oo][Aa][Tt]64-[Oo][Uu][Tt][Pp][Uu][Tt]|[Bb][Qq][Cc]015|[Ff][Ll][Oo][Aa][Tt]64-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]|[Bb][Qq][Mm]001|[Mm][Ll]-[Ss][Cc][Aa][Ll][Ee][Rr]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Oo][Vv][Ee][Rr]|[Bb][Qq][Mm]002|[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]|[Bb][Qq][Mm]003|[Cc][Tt][Ee]-[Ii][Nn][Ll][Ii][Nn][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]|[Bb][Qq][Mm]004|[Mm][Ll]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]-[Ff][Ee][Aa][Tt][Uu][Rr][Ee]-[Tt][Rr][Aa][Nn][Ss][Ff][Oo][Rr][Mm]|[Bb][Qq][Mm]005|[Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd]-[Vv][Ii][Ee][Ww]-[Uu][Nn][Ss][Uu][Pp][Pp][Oo][Rr][Tt][Ee][Dd]|[Bb][Qq][Gg]001|[Gg][Qq][Ll]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Pp][Aa][Tt][Hh]-[Qq][Uu][Aa][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Bb][Qq][Gg]002|[Gg][Qq][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Aa][Cc][Yy][Cc][Ll][Ii][Cc]-[Gg][Uu][Aa][Rr][Dd]|[Bb][Qq][Gg]003|[Gg][Qq][Ll]-[Rr][Aa][Ww]-[Ee][Ll][Ee][Mm][Ee][Nn][Tt]-[Rr][Ee][Tt][Uu][Rr][Nn]|[Bb][Qq][Gg]004|[Gg][Qq][Ll]-[Uu][Nn][Uu][Ss][Ee][Dd]-[Dd][Ee][Cc][Ll][Aa][Rr][Ee]-[Oo][Rr]-[Ll][Ee][Tt]|[Bb][Qq][Ii]001|[Pp][Rr][Ee][Ff][Ee][Rr]-[Qq][Uu][Aa][Ll][Ii][Ff][Yy]|[Bb][Qq][Ii]002|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Uu][Nn][Tt][Ii][Ff]|[Bb][Qq][Ii]003|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Oo][Gg][Ii][Cc][Aa][Ll]-[Aa][Gg][Gg]|[Bb][Qq][Ii]004|[Pp][Rr][Ee][Ff][Ee][Rr]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]-[Aa][Ll][Ll]|[Bb][Qq][Ii]005|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Hh][Aa][Ii][Nn][Ee][Dd]-[Cc][Aa][Ll][Ll][Ss]|[Bb][Qq][Ii]006|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Bb][Qq][Ii]007|[Pp][Rr][Ee][Ff][Ee][Rr]-[Nn][Aa][Mm][Ee][Dd]-[Ww][Ii][Nn][Dd][Oo][Ww]|[Bb][Qq][Ii]008|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ii][Ff]-[Oo][Vv][Ee][Rr]-[Cc][Aa][Ss][Ee]|[Bb][Qq][Ii]009|[Pp][Ii][Pp][Ee]-[Pp][Rr][Ee][Ff][Ee][Rr]-[Ee][Xx][Tt][Ee][Nn][Dd]|[Bb][Qq][Ii]010|[Pp][Rr][Ee][Ff][Ee][Rr]-[Tt][Yy][Pp][Ee][Dd]-[Ll][Ii][Tt][Ee][Rr][Aa][Ll]|[Bb][Qq][Ii]011|[Ll][Ee][Gg][Aa][Cc][Yy]-[Ss][Qq][Ll]-[Ss][Yy][Nn][Tt][Aa][Xx]|[Bb][Qq][Nn]001|[Dd][Aa][Tt][Aa][Ss][Ee][Tt]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ll][Aa][Yy][Ee][Rr]|[Bb][Qq][Nn]002|[Tt][Aa][Bb][Ll][Ee]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ss][Uu][Ff][Ff][Ii][Xx]|[Bb][Qq][Nn]003|[Cc][Oo][Ll][Uu][Mm][Nn]-[Ii][Ss][Oo]11179-[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]|[Bb][Qq][Nn]004|[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]-[Tt][Yy][Pp][Ee]-[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh]|[Bb][Qq][Ll]001|[Uu][Nn][Uu][Ss][Ee][Dd]-[Nn][Oo][Qq][Aa]|[Bb][Qq][Ll]002|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Nn][Oo][Qq][Aa]-[Cc][Oo][Dd][Ee]|[Bb][Qq][Ll]003|[Ff][Oo][Rr][Mm][Aa][Tt]-[Dd][Rr][Ii][Ff][Tt])$"
         }
       ],
       "description": "Rule selector: a rule code, slug, or alias, a domain prefix, a rule set such as @ast-only, ALL, or DEFAULT.",
@@ -1534,6 +1534,15 @@
         },
         "^[Aa][Mm]09$": {
           "$ref": "#/definitions/ruleOptionsAM09"
+        },
+        "^[Aa][Mm][Bb][Ii][Gg][Uu][Oo][Uu][Ss]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsAM03"
+        },
+        "^[Bb][Ii][Gg][Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Oo][Vv][Ee][Rr][Uu][Ss][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP012"
+        },
+        "^[Bb][Ll][Oo][Cc][Kk][Ee][Dd]-[Ww][Oo][Rr][Dd][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsCV09"
         },
         "^[Bb][Qq]01$": {
           "$ref": "#/definitions/ruleOptionsBQ01"
@@ -1730,6 +1739,42 @@
         "^[Bb][Qq][Pp]021$": {
           "$ref": "#/definitions/ruleOptionsBQP021"
         },
+        "^[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]-[Tt][Yy][Pp][Ee]-[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh]$": {
+          "$ref": "#/definitions/ruleOptionsBQN004"
+        },
+        "^[Cc][Ll][Uu][Ss][Tt][Ee][Rr]-[Ll][Oo][Ww]-[Cc][Aa][Rr][Dd][Ii][Nn][Aa][Ll][Ii][Tt][Yy]-[Ll][Ee][Aa][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQP017"
+        },
+        "^[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]-[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "^[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]_[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP003"
+        },
+        "^[Cc][Oo][Ll][Uu][Mm][Nn]-[Ii][Ss][Oo]11179-[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQN003"
+        },
+        "^[Cc][Oo][Mm][Mm][Aa]-[Uu][Nn][Nn][Ee][Ss][Tt]-[Dd][Rr][Oo][Pp][Ss]-[Rr][Oo][Ww][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsBQC002"
+        },
+        "^[Cc][Oo][Nn][Cc][Aa][Tt]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Aa][Rr][Gg]$": {
+          "$ref": "#/definitions/ruleOptionsBQC012"
+        },
+        "^[Cc][Oo][Nn][Ss][Ee][Cc][Uu][Tt][Ii][Vv][Ee]-[Ss][Ee][Mm][Ii][Cc][Oo][Ll][Oo][Nn][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsST12"
+        },
+        "^[Cc][Oo][Nn][Ss][Tt][Aa][Nn][Tt]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsST10"
+        },
+        "^[Cc][Oo][Uu][Nn][Tt]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Aa][Pp][Pp][Rr][Oo][Xx]$": {
+          "$ref": "#/definitions/ruleOptionsBQP013"
+        },
+        "^[Cc][Oo][Uu][Nn][Tt]-[Rr][Oo][Ww][Ss]-[Ss][Tt][Yy][Ll][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsCV04"
+        },
+        "^[Cc][Tt][Ee]-[Ii][Nn][Ll][Ii][Nn][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQM003"
+        },
         "^[Cc][Vv]01$": {
           "$ref": "#/definitions/ruleOptionsCV01"
         },
@@ -1757,8 +1802,206 @@
         "^[Cc][Vv]13$": {
           "$ref": "#/definitions/ruleOptionsCV13"
         },
+        "^[Dd][Aa][Tt][Aa][Ss][Ee][Tt]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ll][Aa][Yy][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQN001"
+        },
+        "^[Dd][Dd][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP016"
+        },
+        "^[Dd][Ee][Ll][Ee][Tt][Ee]-[Aa][Ll][Ll]-[Uu][Ss][Ee]-[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP020"
+        },
+        "^[Dd][Ee][Rr][Ii][Vv][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsST05"
+        },
+        "^[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Pp][Aa][Rr][Ee][Nn][Tt][Hh][Ee][Ss][Ee][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsST08"
+        },
+        "^[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Ww][Ii][Tt][Hh]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsAM01"
+        },
+        "^[Dd][Ii][Vv][Ii][Ss][Ii][Oo][Nn]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ss][Aa][Ff][Ee]-[Dd][Ii][Vv][Ii][Dd][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQC006"
+        },
+        "^[Dd][Mm][Ll]-[Ii][Nn]-[Pp][Rr][Oo][Cc][Ee][Dd][Uu][Rr][Aa][Ll]-[Ll][Oo][Oo][Pp]$": {
+          "$ref": "#/definitions/ruleOptionsBQP015"
+        },
+        "^[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAL08"
+        },
+        "^[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAL04"
+        },
+        "^[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAL02"
+        },
+        "^[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAL01"
+        },
+        "^[Ff][Ii][Nn][Aa][Ll]-[Cc][Tt][Ee]-[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsCV13"
+        },
+        "^[Ff][Ll][Oo][Aa][Tt]64-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsBQC015"
+        },
+        "^[Ff][Ll][Oo][Aa][Tt]64-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsBQC008"
+        },
+        "^[Ff][Oo][Rr][Bb][Ii][Dd]-[Uu][Ss][Ii][Nn][Gg]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsST07"
+        },
+        "^[Ff][Oo][Rr][Bb][Ii][Dd]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQ01"
+        },
+        "^[Ff][Oo][Rr][Mm][Aa][Tt]-[Dd][Rr][Ii][Ff][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQL003"
+        },
+        "^[Ff][Uu][Nn][Cc][Tt][Ii][Oo][Nn]-[Ww][Rr][Aa][Pp][Pp][Ee][Dd]-[Jj][Oo][Ii][Nn]-[Kk][Ee][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsBQP019"
+        },
+        "^[Gg][Qq][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Aa][Cc][Yy][Cc][Ll][Ii][Cc]-[Gg][Uu][Aa][Rr][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQG002"
+        },
+        "^[Gg][Qq][Ll]-[Rr][Aa][Ww]-[Ee][Ll][Ee][Mm][Ee][Nn][Tt]-[Rr][Ee][Tt][Uu][Rr][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQG003"
+        },
+        "^[Gg][Qq][Ll]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Pp][Aa][Tt][Hh]-[Qq][Uu][Aa][Nn][Tt][Ii][Ff][Ii][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQG001"
+        },
+        "^[Gg][Qq][Ll]-[Uu][Nn][Uu][Ss][Ee][Dd]-[Dd][Ee][Cc][Ll][Aa][Rr][Ee]-[Oo][Rr]-[Ll][Ee][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQG004"
+        },
+        "^[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsAM08"
+        },
+        "^[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Ii][Mm][Ee][Zz][Oo][Nn][Ee]-[Tt][Ee][Mm][Pp][Oo][Rr][Aa][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsBQC011"
+        },
+        "^[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Gg][Rr][Oo][Uu][Pp]-[Oo][Rr][Dd][Ee][Rr]-[Rr][Ee][Ff][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAM06"
+        },
+        "^[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Ss][Ii][Nn][Gg][Ll][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsRF03"
+        },
+        "^[Ii][Nn][Ss][Ee][Rr][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ll][Ii][Ss][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQC013"
+        },
+        "^[Jj][Ii][Nn][Jj][Aa]-[Tt][Aa][Gg]-[Pp][Aa][Dd][Dd][Ii][Nn][Gg]$": {
+          "$ref": "#/definitions/ruleOptionsJJ01"
+        },
         "^[Jj][Jj]01$": {
           "$ref": "#/definitions/ruleOptionsJJ01"
+        },
+        "^[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]-[Tt][Aa][Bb][Ll][Ee]-[Oo][Rr][Dd][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsST09"
+        },
+        "^[Kk][Ee][Yy][Ww][Oo][Rr][Dd]-[Aa][Ss]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsRF04"
+        },
+        "^[Ll][Ee][Gg][Aa][Cc][Yy]-[Ss][Qq][Ll]-[Ss][Yy][Nn][Tt][Aa][Xx]$": {
+          "$ref": "#/definitions/ruleOptionsBQI011"
+        },
+        "^[Ll][Ii][Mm][Ii][Tt]-[Oo][Ff][Ff][Ss][Ee][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsAM09"
+        },
+        "^[Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd]-[Vv][Ii][Ee][Ww]-[Uu][Nn][Ss][Uu][Pp][Pp][Oo][Rr][Tt][Ee][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQM005"
+        },
+        "^[Mm][Ee][Rr][Gg][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Uu][Rr][Gg][Ee]-[Tt][Rr][Aa][Pp]$": {
+          "$ref": "#/definitions/ruleOptionsBQC003"
+        },
+        "^[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh][Ee][Dd]-[Ss][Ee][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAM07"
+        },
+        "^[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "^[Mm][Ii][Ss][Ss][Ii][Nn][Gg]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP002"
+        },
+        "^[Mm][Ll]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]-[Ff][Ee][Aa][Tt][Uu][Rr][Ee]-[Tt][Rr][Aa][Nn][Ss][Ff][Oo][Rr][Mm]$": {
+          "$ref": "#/definitions/ruleOptionsBQM004"
+        },
+        "^[Mm][Ll]-[Ss][Cc][Aa][Ll][Ee][Rr]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Oo][Vv][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQM001"
+        },
+        "^[Mm][Uu][Ll][Tt][Ii]-[Cc][Oo][Nn][Ss][Uu][Mm][Ee][Rr]-[Hh][Ee][Aa][Vv][Yy]-[Cc][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP008"
+        },
+        "^[Nn][Ee][Ss][Tt][Ee][Dd]-[Cc][Aa][Ss][Ee]-[Ii][Nn]-[Ee][Ll][Ss][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsST04"
+        },
+        "^[Nn][Oo][Nn]-[Ss][Aa][Rr][Gg][Aa][Bb][Ll][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP006"
+        },
+        "^[Nn][Oo][Tt]-[Ee][Qq][Uu][Aa][Ll]-[Ss][Tt][Yy][Ll][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsCV01"
+        },
+        "^[Nn][Oo][Tt]-[Ii][Nn]-[Ll][Ii][Ss][Tt]-[Ww][Ii][Tt][Hh]-[Nn][Uu][Ll][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsBQC010"
+        },
+        "^[Nn][Oo][Tt]-[Ii][Nn]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsBQC001"
+        },
+        "^[Nn][Uu][Ll][Ll]-[Cc][Oo][Mm][Pp][Aa][Rr][Ii][Ss][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsCV05"
+        },
+        "^[Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Bb][Ee][Ff][Oo][Rr][Ee]-[Ss][Hh][Uu][Ff][Ff][Ll][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP011"
+        },
+        "^[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ll][Ii][Mm][Ii][Tt]-[Ii][Nn]-[Ww][Rr][Ii][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQP014"
+        },
+        "^[Pp][Ii][Pp][Ee]-[Pp][Rr][Ee][Ff][Ee][Rr]-[Ee][Xx][Tt][Ee][Nn][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQI009"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Hh][Aa][Ii][Nn][Ee][Dd]-[Cc][Aa][Ll][Ll][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsBQI005"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Aa][Ll][Ee][Ss][Cc][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsCV02"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Uu][Nn][Tt][Ii][Ff]$": {
+          "$ref": "#/definitions/ruleOptionsBQI002"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]-[Aa][Ll][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsBQI004"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Ii][Ff]-[Oo][Vv][Ee][Rr]-[Cc][Aa][Ss][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQI008"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Ee][Ff][Tt]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsCV08"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Oo][Gg][Ii][Cc][Aa][Ll]-[Aa][Gg][Gg]$": {
+          "$ref": "#/definitions/ruleOptionsBQI003"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Nn][Aa][Mm][Ee][Dd]-[Ww][Ii][Nn][Dd][Oo][Ww]$": {
+          "$ref": "#/definitions/ruleOptionsBQI007"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Qq][Uu][Aa][Ll][Ii][Ff][Yy]$": {
+          "$ref": "#/definitions/ruleOptionsBQI001"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Tt][Yy][Pp][Ee][Dd]-[Ll][Ii][Tt][Ee][Rr][Aa][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsBQI010"
+        },
+        "^[Pp][Rr][Ee][Ff][Ee][Rr]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQI006"
+        },
+        "^[Pp][Rr][Oo][Hh][Ii][Bb][Ii][Tt][Ee][Dd]-[Ss][Tt][Mm][Tt]-[Ii][Nn]-[Tt][Rr][Aa][Nn][Ss][Aa][Cc][Tt][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQC005"
+        },
+        "^[Rr][Ee][Cc][Uu][Rr][Ss][Ii][Vv][Ee]-[Cc][Tt][Ee]-[Uu][Nn][Ii][Oo][Nn]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQC009"
+        },
+        "^[Rr][Ee][Dd][Uu][Nn][Dd][Aa][Nn][Tt]-[Ee][Ll][Ss][Ee]-[Nn][Uu][Ll][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsST01"
+        },
+        "^[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
+        },
+        "^[Rr][Ee][Qq][Uu][Ii][Rr][Ee]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsBQP001"
         },
         "^[Rr][Ff]01$": {
           "$ref": "#/definitions/ruleOptionsRF01"
@@ -1780,6 +2023,24 @@
         },
         "^[Rr][Ff]07$": {
           "$ref": "#/definitions/ruleOptionsRF07"
+        },
+        "^[Ss][Ee][Ll][Ee][Cc][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Oo][Rr][Dd][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsST06"
+        },
+        "^[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]$": {
+          "$ref": "#/definitions/ruleOptionsBQP005"
+        },
+        "^[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Pp][Ee][Rr][Ss][Ii][Ss][Tt][Ee][Nn][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQP004"
+        },
+        "^[Ss][Ee][Ll][Ff]-[Aa][Ll][Ii][Aa][Ss]-[Cc][Oo][Ll][Uu][Mm][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsAL09"
+        },
+        "^[Ss][Ee][Ll][Ff]-[Jj][Oo][Ii][Nn]-[Dd][Ee][Dd][Uu][Pp]$": {
+          "$ref": "#/definitions/ruleOptionsBQP009"
+        },
+        "^[Ss][Pp][Ee][Cc][Ii][Aa][Ll]-[Cc][Hh][Aa][Rr][Ss]-[Ii][Nn]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsRF05"
         },
         "^[Ss][Tt]01$": {
           "$ref": "#/definitions/ruleOptionsST01"
@@ -1816,6 +2077,81 @@
         },
         "^[Ss][Tt]12$": {
           "$ref": "#/definitions/ruleOptionsST12"
+        },
+        "^[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]-[Ll][Ee][Nn][Gg][Tt][Hh]$": {
+          "$ref": "#/definitions/ruleOptionsAL06"
+        },
+        "^[Tt][Aa][Bb][Ll][Ee]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ss][Uu][Ff][Ff][Ii][Xx]$": {
+          "$ref": "#/definitions/ruleOptionsBQN002"
+        },
+        "^[Tt][Oo][Pp]-[Ll][Ee][Vv][Ee][Ll]-[Ss][Tt][Aa][Tt][Ee][Mm][Ee][Nn][Tt]-[Bb][Rr][Aa][Cc][Kk][Ee][Tt][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsCV07"
+        },
+        "^[Uu][Nn][Aa][Ll][Ii][Aa][Ss][Ee][Dd]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsAL03"
+        },
+        "^[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQM002"
+        },
+        "^[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Ii][Nn][Ff][Oo][Rr][Mm][Aa][Tt][Ii][Oo][Nn]-[Ss][Cc][Hh][Ee][Mm][Aa]$": {
+          "$ref": "#/definitions/ruleOptionsBQP007"
+        },
+        "^[Uu][Nn][Dd][Ee][Ff][Ii][Nn][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Rr]$": {
+          "$ref": "#/definitions/ruleOptionsRF01"
+        },
+        "^[Uu][Nn][Ff][Ii][Ll][Tt][Ee][Rr][Ee][Dd]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQP010"
+        },
+        "^[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Cc][Oo][Uu][Nn][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsAM04"
+        },
+        "^[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Nn][Oo][Qq][Aa]-[Cc][Oo][Dd][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQL002"
+        },
+        "^[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Bb][Aa][Cc][Kk][Tt][Ii][Cc][Kk][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsRF06"
+        },
+        "^[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Cc][Aa][Ss][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsST02"
+        },
+        "^[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Mm][Uu][Ll][Tt][Ii]-[Tt][Aa][Bb][Ll][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsRF02"
+        },
+        "^[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsAM05"
+        },
+        "^[Uu][Nn][Rr][Oo][Uu][Nn][Dd][Ee][Dd]-[Ff][Ll][Oo][Aa][Tt]64-[Oo][Uu][Tt][Pp][Uu][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQC014"
+        },
+        "^[Uu][Nn][Ss][Hh][Ii][Ee][Ll][Dd][Ee][Dd]-[Rr][Oo][Ll][Ll][Bb][Aa][Cc][Kk]-[Ii][Nn]-[Ee][Xx][Cc][Ee][Pp][Tt][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsBQC004"
+        },
+        "^[Uu][Nn][Uu][Ss][Ee][Dd]-[Cc][Tt][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsST03"
+        },
+        "^[Uu][Nn][Uu][Ss][Ee][Dd]-[Jj][Oo][Ii][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsST11"
+        },
+        "^[Uu][Nn][Uu][Ss][Ee][Dd]-[Nn][Oo][Qq][Aa]$": {
+          "$ref": "#/definitions/ruleOptionsBQL001"
+        },
+        "^[Uu][Nn][Uu][Ss][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsAL05"
+        },
+        "^[Uu][Nn][Uu][Ss][Ee][Dd]-[Uu][Nn][Nn][Ee][Ss][Tt]$": {
+          "$ref": "#/definitions/ruleOptionsBQP018"
+        },
+        "^[Ww][Hh][Ee][Rr][Ee]-[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]$": {
+          "$ref": "#/definitions/ruleOptionsCV12"
+        },
+        "^[Ww][Ii][Ll][Dd][Cc][Aa][Rr][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]$": {
+          "$ref": "#/definitions/ruleOptionsBQP021"
+        },
+        "^[Ww][Ii][Nn][Dd][Oo][Ww]-[Dd][Ee][Ff][Aa][Uu][Ll][Tt]-[Rr][Aa][Nn][Gg][Ee]-[Ff][Rr][Aa][Mm][Ee]$": {
+          "$ref": "#/definitions/ruleOptionsBQC007"
+        },
+        "^[Ww][Ii][Nn][Dd][Oo][Ww]-[Rr][Ee][Ff][Ee][Rr][Ee][Nn][Cc][Ee][Ss]-[Oo][Ww][Nn]-[Aa][Ll][Ii][Aa][Ss]$": {
+          "$ref": "#/definitions/ruleOptionsRF07"
         }
       },
       "properties": {
@@ -2742,7 +3078,7 @@
           ]
         },
         {
-          "pattern": "^(?:[Aa][Ll][Ll]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Aa][Ll]|[Aa][Mm]|[Bb][Qq]|[Cc][Vv]|[Jj][Jj]|[Rr][Ff]|[Ss][Tt]|[Bb][Qq][Pp]|[Bb][Qq][Cc]|[Bb][Qq][Mm]|[Bb][Qq][Gg]|[Bb][Qq][Ii]|[Bb][Qq][Nn]|[Bb][Qq][Ll]|[Aa][Ll]01|[Aa][Ll]02|[Aa][Ll]03|[Aa][Ll]04|[Aa][Ll]05|[Aa][Ll]06|[Aa][Ll]08|[Aa][Ll]09|[Aa][Mm]01|[Aa][Mm]03|[Aa][Mm]04|[Aa][Mm]05|[Aa][Mm]06|[Aa][Mm]07|[Aa][Mm]08|[Aa][Mm]09|[Bb][Qq]01|[Cc][Vv]01|[Cc][Vv]02|[Cc][Vv]04|[Cc][Vv]05|[Cc][Vv]07|[Cc][Vv]08|[Cc][Vv]09|[Cc][Vv]12|[Cc][Vv]13|[Jj][Jj]01|[Rr][Ff]01|[Rr][Ff]02|[Rr][Ff]03|[Rr][Ff]04|[Rr][Ff]05|[Rr][Ff]06|[Rr][Ff]07|[Ss][Tt]01|[Ss][Tt]02|[Ss][Tt]03|[Ss][Tt]04|[Ss][Tt]05|[Ss][Tt]06|[Ss][Tt]07|[Ss][Tt]08|[Ss][Tt]09|[Ss][Tt]10|[Ss][Tt]11|[Ss][Tt]12|[Bb][Qq][Pp]001|[Bb][Qq][Pp]002|[Bb][Qq][Pp]003|[Bb][Qq][Pp]004|[Bb][Qq][Pp]005|[Bb][Qq][Pp]006|[Bb][Qq][Pp]007|[Bb][Qq][Pp]008|[Bb][Qq][Pp]009|[Bb][Qq][Pp]010|[Bb][Qq][Pp]011|[Bb][Qq][Pp]012|[Bb][Qq][Pp]013|[Bb][Qq][Pp]014|[Bb][Qq][Pp]015|[Bb][Qq][Pp]016|[Bb][Qq][Pp]017|[Bb][Qq][Pp]018|[Bb][Qq][Pp]019|[Bb][Qq][Pp]020|[Bb][Qq][Pp]021|[Bb][Qq][Cc]001|[Bb][Qq][Cc]002|[Bb][Qq][Cc]003|[Bb][Qq][Cc]004|[Bb][Qq][Cc]005|[Bb][Qq][Cc]006|[Bb][Qq][Cc]007|[Bb][Qq][Cc]008|[Bb][Qq][Cc]009|[Bb][Qq][Cc]010|[Bb][Qq][Cc]011|[Bb][Qq][Cc]012|[Bb][Qq][Cc]013|[Bb][Qq][Cc]014|[Bb][Qq][Cc]015|[Bb][Qq][Mm]001|[Bb][Qq][Mm]002|[Bb][Qq][Mm]003|[Bb][Qq][Mm]004|[Bb][Qq][Mm]005|[Bb][Qq][Gg]001|[Bb][Qq][Gg]002|[Bb][Qq][Gg]003|[Bb][Qq][Gg]004|[Bb][Qq][Ii]001|[Bb][Qq][Ii]002|[Bb][Qq][Ii]003|[Bb][Qq][Ii]004|[Bb][Qq][Ii]005|[Bb][Qq][Ii]006|[Bb][Qq][Ii]007|[Bb][Qq][Ii]008|[Bb][Qq][Ii]009|[Bb][Qq][Ii]010|[Bb][Qq][Ii]011|[Bb][Qq][Nn]001|[Bb][Qq][Nn]002|[Bb][Qq][Nn]003|[Bb][Qq][Nn]004|[Bb][Qq][Ll]001|[Bb][Qq][Ll]002|[Bb][Qq][Ll]003)$"
+          "pattern": "^(?:[Aa][Ll][Ll]|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Aa][Ll]|[Aa][Mm]|[Bb][Qq]|[Cc][Vv]|[Jj][Jj]|[Rr][Ff]|[Ss][Tt]|[Bb][Qq][Pp]|[Bb][Qq][Cc]|[Bb][Qq][Mm]|[Bb][Qq][Gg]|[Bb][Qq][Ii]|[Bb][Qq][Nn]|[Bb][Qq][Ll]|[Aa][Ll]01|[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]02|[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]03|[Uu][Nn][Aa][Ll][Ii][Aa][Ss][Ee][Dd]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Aa][Ll]04|[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]05|[Uu][Nn][Uu][Ss][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]06|[Tt][Aa][Bb][Ll][Ee]-[Aa][Ll][Ii][Aa][Ss]-[Ll][Ee][Nn][Gg][Tt][Hh]|[Aa][Ll]08|[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Aa][Ll]09|[Ss][Ee][Ll][Ff]-[Aa][Ll][Ii][Aa][Ss]-[Cc][Oo][Ll][Uu][Mm][Nn]|[Aa][Mm]01|[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Ww][Ii][Tt][Hh]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]|[Aa][Mm]03|[Aa][Mm][Bb][Ii][Gg][Uu][Oo][Uu][Ss]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]|[Aa][Mm]04|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Cc][Oo][Uu][Nn][Tt]|[Aa][Mm]05|[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Jj][Oo][Ii][Nn]|[Aa][Mm]06|[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Gg][Rr][Oo][Uu][Pp]-[Oo][Rr][Dd][Ee][Rr]-[Rr][Ee][Ff][Ss]|[Aa][Mm]07|[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh][Ee][Dd]-[Ss][Ee][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn][Ss]|[Aa][Mm]08|[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]|[Aa][Mm]09|[Ll][Ii][Mm][Ii][Tt]-[Oo][Ff][Ff][Ss][Ee][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]|[Bb][Qq]01|[Ff][Oo][Rr][Bb][Ii][Dd]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Cc][Vv]01|[Nn][Oo][Tt]-[Ee][Qq][Uu][Aa][Ll]-[Ss][Tt][Yy][Ll][Ee]|[Cc][Vv]02|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Aa][Ll][Ee][Ss][Cc][Ee]|[Cc][Vv]04|[Cc][Oo][Uu][Nn][Tt]-[Rr][Oo][Ww][Ss]-[Ss][Tt][Yy][Ll][Ee]|[Cc][Vv]05|[Nn][Uu][Ll][Ll]-[Cc][Oo][Mm][Pp][Aa][Rr][Ii][Ss][Oo][Nn]|[Cc][Vv]07|[Tt][Oo][Pp]-[Ll][Ee][Vv][Ee][Ll]-[Ss][Tt][Aa][Tt][Ee][Mm][Ee][Nn][Tt]-[Bb][Rr][Aa][Cc][Kk][Ee][Tt][Ss]|[Cc][Vv]08|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Ee][Ff][Tt]-[Jj][Oo][Ii][Nn]|[Cc][Vv]09|[Bb][Ll][Oo][Cc][Kk][Ee][Dd]-[Ww][Oo][Rr][Dd][Ss]|[Cc][Vv]12|[Ww][Hh][Ee][Rr][Ee]-[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]|[Cc][Vv]13|[Ff][Ii][Nn][Aa][Ll]-[Cc][Tt][Ee]-[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]|[Jj][Jj]01|[Jj][Ii][Nn][Jj][Aa]-[Tt][Aa][Gg]-[Pp][Aa][Dd][Dd][Ii][Nn][Gg]|[Rr][Ff]01|[Uu][Nn][Dd][Ee][Ff][Ii][Nn][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]02|[Uu][Nn][Qq][Uu][Aa][Ll][Ii][Ff][Ii][Ee][Dd]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Mm][Uu][Ll][Tt][Ii]-[Tt][Aa][Bb][Ll][Ee]|[Rr][Ff]03|[Ii][Nn][Cc][Oo][Nn][Ss][Ii][Ss][Tt][Ee][Nn][Tt]-[Ss][Ii][Nn][Gg][Ll][Ee]-[Tt][Aa][Bb][Ll][Ee]-[Qq][Uu][Aa][Ll]|[Rr][Ff]04|[Kk][Ee][Yy][Ww][Oo][Rr][Dd]-[Aa][Ss]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]05|[Ss][Pp][Ee][Cc][Ii][Aa][Ll]-[Cc][Hh][Aa][Rr][Ss]-[Ii][Nn]-[Ii][Dd][Ee][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Rr][Ff]06|[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Bb][Aa][Cc][Kk][Tt][Ii][Cc][Kk][Ss]|[Rr][Ff]07|[Ww][Ii][Nn][Dd][Oo][Ww]-[Rr][Ee][Ff][Ee][Rr][Ee][Nn][Cc][Ee][Ss]-[Oo][Ww][Nn]-[Aa][Ll][Ii][Aa][Ss]|[Ss][Tt]01|[Rr][Ee][Dd][Uu][Nn][Dd][Aa][Nn][Tt]-[Ee][Ll][Ss][Ee]-[Nn][Uu][Ll][Ll]|[Ss][Tt]02|[Uu][Nn][Nn][Ee][Cc][Ee][Ss][Ss][Aa][Rr][Yy]-[Cc][Aa][Ss][Ee]|[Ss][Tt]03|[Uu][Nn][Uu][Ss][Ee][Dd]-[Cc][Tt][Ee]|[Ss][Tt]04|[Nn][Ee][Ss][Tt][Ee][Dd]-[Cc][Aa][Ss][Ee]-[Ii][Nn]-[Ee][Ll][Ss][Ee]|[Ss][Tt]05|[Dd][Ee][Rr][Ii][Vv][Ee][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]|[Ss][Tt]06|[Ss][Ee][Ll][Ee][Cc][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Oo][Rr][Dd][Ee][Rr]|[Ss][Tt]07|[Ff][Oo][Rr][Bb][Ii][Dd]-[Uu][Ss][Ii][Nn][Gg]-[Jj][Oo][Ii][Nn]|[Ss][Tt]08|[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Pp][Aa][Rr][Ee][Nn][Tt][Hh][Ee][Ss][Ee][Ss]|[Ss][Tt]09|[Jj][Oo][Ii][Nn]-[Cc][Oo][Nn][Dd][Ii][Tt][Ii][Oo][Nn]-[Tt][Aa][Bb][Ll][Ee]-[Oo][Rr][Dd][Ee][Rr]|[Ss][Tt]10|[Cc][Oo][Nn][Ss][Tt][Aa][Nn][Tt]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]|[Ss][Tt]11|[Uu][Nn][Uu][Ss][Ee][Dd]-[Jj][Oo][Ii][Nn]|[Ss][Tt]12|[Cc][Oo][Nn][Ss][Ee][Cc][Uu][Tt][Ii][Vv][Ee]-[Ss][Ee][Mm][Ii][Cc][Oo][Ll][Oo][Nn][Ss]|[Bb][Qq][Pp]001|[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Rr][Ee][Qq][Uu][Ii][Rr][Ee]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]002|[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Mm][Ii][Ss][Ss][Ii][Nn][Gg]_[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]003|[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Cc][Ll][Uu][Ss][Tt][Ee][Rr][Ii][Nn][Gg]_[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]004|[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Pp][Ee][Rr][Ss][Ii][Ss][Tt][Ee][Nn][Tt]|[Bb][Qq][Pp]005|[Ss][Ee][Ll][Ee][Cc][Tt]-[Ss][Tt][Aa][Rr]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]|[Bb][Qq][Pp]006|[Nn][Oo][Nn]-[Ss][Aa][Rr][Gg][Aa][Bb][Ll][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Rr][Ee][Dd][Ii][Cc][Aa][Tt][Ee]|[Bb][Qq][Pp]007|[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Ii][Nn][Ff][Oo][Rr][Mm][Aa][Tt][Ii][Oo][Nn]-[Ss][Cc][Hh][Ee][Mm][Aa]|[Bb][Qq][Pp]008|[Mm][Uu][Ll][Tt][Ii]-[Cc][Oo][Nn][Ss][Uu][Mm][Ee][Rr]-[Hh][Ee][Aa][Vv][Yy]-[Cc][Tt][Ee]|[Bb][Qq][Pp]009|[Ss][Ee][Ll][Ff]-[Jj][Oo][Ii][Nn]-[Dd][Ee][Dd][Uu][Pp]|[Bb][Qq][Pp]010|[Uu][Nn][Ff][Ii][Ll][Tt][Ee][Rr][Ee][Dd]-[Cc][Rr][Oo][Ss][Ss]-[Jj][Oo][Ii][Nn]|[Bb][Qq][Pp]011|[Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Bb][Ee][Ff][Oo][Rr][Ee]-[Ss][Hh][Uu][Ff][Ff][Ll][Ee]|[Bb][Qq][Pp]012|[Bb][Ii][Gg][Nn][Uu][Mm][Ee][Rr][Ii][Cc]-[Oo][Vv][Ee][Rr][Uu][Ss][Ee]|[Bb][Qq][Pp]013|[Cc][Oo][Uu][Nn][Tt]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]-[Aa][Pp][Pp][Rr][Oo][Xx]|[Bb][Qq][Pp]014|[Oo][Rr][Dd][Ee][Rr]-[Bb][Yy]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ll][Ii][Mm][Ii][Tt]-[Ii][Nn]-[Ww][Rr][Ii][Tt][Ee]|[Bb][Qq][Pp]015|[Dd][Mm][Ll]-[Ii][Nn]-[Pp][Rr][Oo][Cc][Ee][Dd][Uu][Rr][Aa][Ll]-[Ll][Oo][Oo][Pp]|[Bb][Qq][Pp]016|[Dd][Dd][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Rr][Ee][Qq][Uu][Ii][Rr][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Ff][Ii][Ll][Tt][Ee][Rr]|[Bb][Qq][Pp]017|[Cc][Ll][Uu][Ss][Tt][Ee][Rr]-[Ll][Oo][Ww]-[Cc][Aa][Rr][Dd][Ii][Nn][Aa][Ll][Ii][Tt][Yy]-[Ll][Ee][Aa][Dd]|[Bb][Qq][Pp]018|[Uu][Nn][Uu][Ss][Ee][Dd]-[Uu][Nn][Nn][Ee][Ss][Tt]|[Bb][Qq][Pp]019|[Ff][Uu][Nn][Cc][Tt][Ii][Oo][Nn]-[Ww][Rr][Aa][Pp][Pp][Ee][Dd]-[Jj][Oo][Ii][Nn]-[Kk][Ee][Yy]|[Bb][Qq][Pp]020|[Dd][Ee][Ll][Ee][Tt][Ee]-[Aa][Ll][Ll]-[Uu][Ss][Ee]-[Tt][Rr][Uu][Nn][Cc][Aa][Tt][Ee]|[Bb][Qq][Pp]021|[Ww][Ii][Ll][Dd][Cc][Aa][Rr][Dd]-[Tt][Aa][Bb][Ll][Ee]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]|[Bb][Qq][Cc]001|[Nn][Oo][Tt]-[Ii][Nn]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Ss][Uu][Bb][Qq][Uu][Ee][Rr][Yy]|[Bb][Qq][Cc]002|[Cc][Oo][Mm][Mm][Aa]-[Uu][Nn][Nn][Ee][Ss][Tt]-[Dd][Rr][Oo][Pp][Ss]-[Rr][Oo][Ww][Ss]|[Bb][Qq][Cc]003|[Mm][Ee][Rr][Gg][Ee]-[Pp][Aa][Rr][Tt][Ii][Tt][Ii][Oo][Nn]-[Pp][Uu][Rr][Gg][Ee]-[Tt][Rr][Aa][Pp]|[Bb][Qq][Cc]004|[Uu][Nn][Ss][Hh][Ii][Ee][Ll][Dd][Ee][Dd]-[Rr][Oo][Ll][Ll][Bb][Aa][Cc][Kk]-[Ii][Nn]-[Ee][Xx][Cc][Ee][Pp][Tt][Ii][Oo][Nn]|[Bb][Qq][Cc]005|[Pp][Rr][Oo][Hh][Ii][Bb][Ii][Tt][Ee][Dd]-[Ss][Tt][Mm][Tt]-[Ii][Nn]-[Tt][Rr][Aa][Nn][Ss][Aa][Cc][Tt][Ii][Oo][Nn]|[Bb][Qq][Cc]006|[Dd][Ii][Vv][Ii][Ss][Ii][Oo][Nn]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Ss][Aa][Ff][Ee]-[Dd][Ii][Vv][Ii][Dd][Ee]|[Bb][Qq][Cc]007|[Ww][Ii][Nn][Dd][Oo][Ww]-[Dd][Ee][Ff][Aa][Uu][Ll][Tt]-[Rr][Aa][Nn][Gg][Ee]-[Ff][Rr][Aa][Mm][Ee]|[Bb][Qq][Cc]008|[Ff][Ll][Oo][Aa][Tt]64-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]|[Bb][Qq][Cc]009|[Rr][Ee][Cc][Uu][Rr][Ss][Ii][Vv][Ee]-[Cc][Tt][Ee]-[Uu][Nn][Ii][Oo][Nn]-[Dd][Ii][Ss][Tt][Ii][Nn][Cc][Tt]|[Bb][Qq][Cc]010|[Nn][Oo][Tt]-[Ii][Nn]-[Ll][Ii][Ss][Tt]-[Ww][Ii][Tt][Hh]-[Nn][Uu][Ll][Ll]|[Bb][Qq][Cc]011|[Ii][Mm][Pp][Ll][Ii][Cc][Ii][Tt]-[Tt][Ii][Mm][Ee][Zz][Oo][Nn][Ee]-[Tt][Ee][Mm][Pp][Oo][Rr][Aa][Ll]|[Bb][Qq][Cc]012|[Cc][Oo][Nn][Cc][Aa][Tt]-[Nn][Uu][Ll][Ll][Aa][Bb][Ll][Ee]-[Aa][Rr][Gg]|[Bb][Qq][Cc]013|[Ii][Nn][Ss][Ee][Rr][Tt]-[Ww][Ii][Tt][Hh][Oo][Uu][Tt]-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ll][Ii][Ss][Tt]|[Bb][Qq][Cc]014|[Uu][Nn][Rr][Oo][Uu][Nn][Dd][Ee][Dd]-[Ff][Ll][Oo][Aa][Tt]64-[Oo][Uu][Tt][Pp][Uu][Tt]|[Bb][Qq][Cc]015|[Ff][Ll][Oo][Aa][Tt]64-[Cc][Oo][Ll][Uu][Mm][Nn]-[Ee][Qq][Uu][Aa][Ll][Ii][Tt][Yy]|[Bb][Qq][Mm]001|[Mm][Ll]-[Ss][Cc][Aa][Ll][Ee][Rr]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Oo][Vv][Ee][Rr]|[Bb][Qq][Mm]002|[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]|[Bb][Qq][Mm]003|[Cc][Tt][Ee]-[Ii][Nn][Ll][Ii][Nn][Ee][Dd]-[Aa][Ii]-[Ii][Nn][Ff][Ee][Rr][Ee][Nn][Cc][Ee]|[Bb][Qq][Mm]004|[Mm][Ll]-[Ee][Xx][Tt][Ee][Rr][Nn][Aa][Ll]-[Ff][Ee][Aa][Tt][Uu][Rr][Ee]-[Tt][Rr][Aa][Nn][Ss][Ff][Oo][Rr][Mm]|[Bb][Qq][Mm]005|[Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd]-[Vv][Ii][Ee][Ww]-[Uu][Nn][Ss][Uu][Pp][Pp][Oo][Rr][Tt][Ee][Dd]|[Bb][Qq][Gg]001|[Gg][Qq][Ll]-[Uu][Nn][Bb][Oo][Uu][Nn][Dd][Ee][Dd]-[Pp][Aa][Tt][Hh]-[Qq][Uu][Aa][Nn][Tt][Ii][Ff][Ii][Ee][Rr]|[Bb][Qq][Gg]002|[Gg][Qq][Ll]-[Mm][Ii][Ss][Ss][Ii][Nn][Gg]-[Aa][Cc][Yy][Cc][Ll][Ii][Cc]-[Gg][Uu][Aa][Rr][Dd]|[Bb][Qq][Gg]003|[Gg][Qq][Ll]-[Rr][Aa][Ww]-[Ee][Ll][Ee][Mm][Ee][Nn][Tt]-[Rr][Ee][Tt][Uu][Rr][Nn]|[Bb][Qq][Gg]004|[Gg][Qq][Ll]-[Uu][Nn][Uu][Ss][Ee][Dd]-[Dd][Ee][Cc][Ll][Aa][Rr][Ee]-[Oo][Rr]-[Ll][Ee][Tt]|[Bb][Qq][Ii]001|[Pp][Rr][Ee][Ff][Ee][Rr]-[Qq][Uu][Aa][Ll][Ii][Ff][Yy]|[Bb][Qq][Ii]002|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Oo][Uu][Nn][Tt][Ii][Ff]|[Bb][Qq][Ii]003|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ll][Oo][Gg][Ii][Cc][Aa][Ll]-[Aa][Gg][Gg]|[Bb][Qq][Ii]004|[Pp][Rr][Ee][Ff][Ee][Rr]-[Gg][Rr][Oo][Uu][Pp]-[Bb][Yy]-[Aa][Ll][Ll]|[Bb][Qq][Ii]005|[Pp][Rr][Ee][Ff][Ee][Rr]-[Cc][Hh][Aa][Ii][Nn][Ee][Dd]-[Cc][Aa][Ll][Ll][Ss]|[Bb][Qq][Ii]006|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ww][Ii][Tt][Hh]-[Ee][Xx][Pp][Rr][Ee][Ss][Ss][Ii][Oo][Nn]|[Bb][Qq][Ii]007|[Pp][Rr][Ee][Ff][Ee][Rr]-[Nn][Aa][Mm][Ee][Dd]-[Ww][Ii][Nn][Dd][Oo][Ww]|[Bb][Qq][Ii]008|[Pp][Rr][Ee][Ff][Ee][Rr]-[Ii][Ff]-[Oo][Vv][Ee][Rr]-[Cc][Aa][Ss][Ee]|[Bb][Qq][Ii]009|[Pp][Ii][Pp][Ee]-[Pp][Rr][Ee][Ff][Ee][Rr]-[Ee][Xx][Tt][Ee][Nn][Dd]|[Bb][Qq][Ii]010|[Pp][Rr][Ee][Ff][Ee][Rr]-[Tt][Yy][Pp][Ee][Dd]-[Ll][Ii][Tt][Ee][Rr][Aa][Ll]|[Bb][Qq][Ii]011|[Ll][Ee][Gg][Aa][Cc][Yy]-[Ss][Qq][Ll]-[Ss][Yy][Nn][Tt][Aa][Xx]|[Bb][Qq][Nn]001|[Dd][Aa][Tt][Aa][Ss][Ee][Tt]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ll][Aa][Yy][Ee][Rr]|[Bb][Qq][Nn]002|[Tt][Aa][Bb][Ll][Ee]-[Nn][Aa][Mm][Ii][Nn][Gg]-[Ss][Uu][Ff][Ff][Ii][Xx]|[Bb][Qq][Nn]003|[Cc][Oo][Ll][Uu][Mm][Nn]-[Ii][Ss][Oo]11179-[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]|[Bb][Qq][Nn]004|[Cc][Ll][Aa][Ss][Ss]-[Ww][Oo][Rr][Dd]-[Tt][Yy][Pp][Ee]-[Mm][Ii][Ss][Mm][Aa][Tt][Cc][Hh]|[Bb][Qq][Ll]001|[Uu][Nn][Uu][Ss][Ee][Dd]-[Nn][Oo][Qq][Aa]|[Bb][Qq][Ll]002|[Uu][Nn][Kk][Nn][Oo][Ww][Nn]-[Nn][Oo][Qq][Aa]-[Cc][Oo][Dd][Ee]|[Bb][Qq][Ll]003|[Ff][Oo][Rr][Mm][Aa][Tt]-[Dd][Rr][Ii][Ff][Tt])$"
         }
       ],
       "description": "Rule selector: a rule code, slug, or alias, a domain prefix, ALL, or DEFAULT.",

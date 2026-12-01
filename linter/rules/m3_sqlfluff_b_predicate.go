@@ -266,7 +266,7 @@ func st09AppendSource(a *sqlir.FlatAST, c uint32, out []fromSourceInfo) []fromSo
 		alias := extractNodeAlias(a, c)
 		if alias == "" && a.Kind(c) != googlesql.ASTNodeKindAstTableSubquery {
 			if pathID := a.ChildByKind(c, googlesql.ASTNodeKindAstPathExpression); pathID != sqlir.InvalidNode {
-				alias = pathTail(a.PathParts(pathID))
+				alias = pathTail(normalizeTablePathParts(a.PathParts(pathID)))
 			}
 		}
 

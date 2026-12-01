@@ -410,16 +410,114 @@ func (idx *SuppressionIndex) UnusedDirectives() []UnusedNoqa {
 // Without this, `bqlint --fix` (resolution off by default) removed
 // `-- noqa: BQP001` as unused although bqpls, which resolves, needs it.
 func (idx *SuppressionIndex) UnusedDirectivesExcept(unverifiable RuleSet, blanketUnverifiable bool) []UnusedNoqa {
+	return idx.unusedDirectivesForRun(unverifiable, blanketUnverifiable, nil, RuleSet{}, false)
+}
+
+func (idx *SuppressionIndex) unusedDirectivesForRun(
+	unverifiable RuleSet,
+	blanketUnverifiable bool,
+	secondaryBranches []syntax.BranchSpan,
+	branchUnverifiable RuleSet,
+	branchBlanketUnverifiable bool,
+) []UnusedNoqa {
 	if idx == nil {
 		return nil
 	}
 
 	var out []UnusedNoqa
 	for i := range idx.directives {
-		out = idx.appendUnusedForDirective(out, &idx.directives[i], unverifiable, blanketUnverifiable)
+		d := &idx.directives[i]
+		dirUnver := unverifiable
+		dirBlanket := blanketUnverifiable
+		if len(secondaryBranches) > 0 && idx.directiveTargetsSecondaryBranch(i, d, secondaryBranches) {
+			dirUnver = branchUnverifiable
+			dirBlanket = branchBlanketUnverifiable
+		}
+
+		out = idx.appendUnusedForDirective(out, d, dirUnver, dirBlanket)
 	}
 
 	return out
+}
+
+func (idx *SuppressionIndex) directiveTargetsSecondaryBranch(
+	dirIdx int,
+	d *NoqaDirective,
+	branches []syntax.BranchSpan,
+) bool {
+	if len(branches) == 0 {
+		return false
+	}
+
+	switch d.Kind {
+	case DirectiveFileIgnore, DirectiveSkip:
+		return true
+	case DirectiveIgnoreNextLine:
+		return idx.linesOverlapBranches(d.TargetStartLine, d.TargetEndLine, branches)
+	case DirectiveDisable:
+		endLine := math.MaxInt
+		for _, r := range idx.ranges {
+			if r.entryDirIdx == dirIdx {
+				if !r.closed {
+					endLine = math.MaxInt
+
+					break
+				}
+
+				if endLine == math.MaxInt || r.endLine > endLine {
+					endLine = r.endLine
+				}
+			}
+		}
+
+		if endLine == math.MaxInt {
+			return idx.linesOverlapBranches(d.Line, idx.lineIdx.LineCount()-1, branches)
+		}
+
+		return idx.linesOverlapBranches(d.Line, endLine, branches)
+	case DirectiveEnable:
+		return idx.commentOrLineOverlapsBranches(d, branches)
+	default:
+		return idx.commentOrLineOverlapsBranches(d, branches)
+	}
+}
+
+func (idx *SuppressionIndex) commentOrLineOverlapsBranches(d *NoqaDirective, branches []syntax.BranchSpan) bool {
+	for _, br := range branches {
+		if d.CommentSpan.Start >= br.TagStart && d.CommentSpan.Start < br.BodyEnd {
+			return true
+		}
+
+		if br.BodyStart < br.BodyEnd && idx.lineIdx != nil {
+			brStart := idx.lineIdx.PositionAt(br.BodyStart).Line
+			brEnd := idx.lineIdx.PositionAt(br.BodyEnd - 1).Line
+			if d.Line >= brStart && d.Line <= brEnd {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func (idx *SuppressionIndex) linesOverlapBranches(startLine, endLine int, branches []syntax.BranchSpan) bool {
+	if idx.lineIdx == nil || endLine < startLine {
+		return false
+	}
+
+	for _, br := range branches {
+		if br.BodyStart >= br.BodyEnd {
+			continue
+		}
+
+		brStart := idx.lineIdx.PositionAt(br.BodyStart).Line
+		brEnd := idx.lineIdx.PositionAt(br.BodyEnd - 1).Line
+		if startLine <= brEnd && brStart <= endLine {
+			return true
+		}
+	}
+
+	return false
 }
 
 // entryMaybeUsed reports whether e must be kept: it is used, unknown (BQL002
@@ -529,7 +627,7 @@ func (idx *SuppressionIndex) buildDirectiveRemoveEdit(d *NoqaDirective) Edit {
 
 	newText := ""
 	if wsStart > 0 && d.CommentSpan.End < len(idx.source) &&
-		wouldGlueBytes(idx.source[wsStart-1], idx.source[d.CommentSpan.End]) {
+		wouldGlueBoundary(leftBoundaryAt(idx.source, wsStart), idx.source[d.CommentSpan.End]) {
 		newText = " "
 	}
 

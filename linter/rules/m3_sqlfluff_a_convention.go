@@ -285,23 +285,61 @@ func checkCV08Node(ctx *ASTContext, joinID uint32) {
 
 // --- CV09: blocked words and patterns ---
 
-var sfaRegexCache sync.Map // pattern -> *regexp.Regexp (nil when invalid)
+const maxRegexCacheEntries = 512
 
-func sfaCompileRegex(pattern string) *regexp.Regexp {
-	if v, ok := sfaRegexCache.Load(pattern); ok {
-		re, _ := v.(*regexp.Regexp)
+type boundedRegexCache struct {
+	mu      sync.RWMutex
+	entries map[string]*regexp.Regexp
+	max     int
+}
+
+func newBoundedRegexCache(maxEntries int) *boundedRegexCache {
+	return &boundedRegexCache{
+		entries: make(map[string]*regexp.Regexp),
+		max:     maxEntries,
+	}
+}
+
+func (c *boundedRegexCache) getOrCompile(pattern string, onErr func() *regexp.Regexp) *regexp.Regexp {
+	c.mu.RLock()
+	if re, ok := c.entries[pattern]; ok {
+		c.mu.RUnlock()
 
 		return re
 	}
 
+	c.mu.RUnlock()
+
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		re = nil
+		if onErr != nil {
+			re = onErr()
+		} else {
+			re = nil
+		}
 	}
 
-	sfaRegexCache.Store(pattern, re)
+	c.mu.Lock()
+	if existing, ok := c.entries[pattern]; ok {
+		c.mu.Unlock()
+
+		return existing
+	}
+
+	if len(c.entries) >= c.max {
+		clear(c.entries)
+	}
+
+	c.entries[pattern] = re
+	c.mu.Unlock()
 
 	return re
+}
+
+var sfaRegexCache = newBoundedRegexCache(maxRegexCacheEntries)
+
+func sfaCompileRegex(pattern string) *regexp.Regexp {
+	return sfaRegexCache.getOrCompile(pattern, nil)
 }
 
 func checkCV09(ctx *LexicalContext) {

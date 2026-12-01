@@ -454,12 +454,104 @@ func crossesOffset(start, end, off int) bool {
 
 // --- Invariant I3: Boundary Token Gluing Guard ---
 
+type leftBoundary struct {
+	hasLeft         bool
+	leftByte        byte
+	inIdent         bool
+	inNumericDigits bool
+	isNumericDot    bool
+}
+
+func leftBoundaryAt(src string, start int) leftBoundary {
+	var lb leftBoundary
+	if start <= 0 || start > len(src) {
+		return lb
+	}
+
+	b := src[start-1]
+	lb.hasLeft = true
+	lb.leftByte = b
+
+	switch {
+	case isASCIIIdentStart(b) || b >= 0x80:
+		lb.inIdent = true
+	case isASCIIDigit(b):
+		i := start - 1
+		for i > 0 && isASCIIDigit(src[i-1]) {
+			i--
+		}
+
+		if i > 0 && (isASCIIIdentStart(src[i-1]) || src[i-1] >= 0x80) {
+			lb.inIdent = true
+		} else {
+			lb.inNumericDigits = true
+		}
+	case b == '.' && start >= 2 && isASCIIDigit(src[start-2]):
+		i := start - 2
+		for i > 0 && isASCIIDigit(src[i-1]) {
+			i--
+		}
+
+		if i == 0 || (!isASCIIIdentStart(src[i-1]) && src[i-1] < 0x80) {
+			lb.isNumericDot = true
+		}
+	}
+
+	return lb
+}
+
+func advanceLeftBoundary(lb leftBoundary, text string) leftBoundary {
+	for i := range len(text) {
+		b := text[i]
+		next := leftBoundary{
+			hasLeft:  true,
+			leftByte: b,
+		}
+
+		switch {
+		case isASCIIIdentStart(b) || b >= 0x80:
+			next.inIdent = true
+		case isASCIIDigit(b):
+			if lb.inIdent {
+				next.inIdent = true
+			} else {
+				next.inNumericDigits = true
+			}
+		case b == '.' && lb.inNumericDigits:
+			next.isNumericDot = true
+		}
+
+		lb = next
+	}
+
+	return lb
+}
+
+func wouldGlueBoundary(lb leftBoundary, rightByte byte) bool {
+	if !lb.hasLeft {
+		return false
+	}
+
+	if wouldGlueBytes(lb.leftByte, rightByte) {
+		return true
+	}
+
+	// Numeric literal ending with '.' followed by an identifier/exponent such
+	// as `1.` + `e2` (`1.e2` = 100.0) or `1.` + `AS`, while preserving
+	// identifier qualifiers like `u.` + `col` and `s1.` + `country`.
+	if lb.isNumericDot && isSQLWordByte(rightByte) {
+		return true
+	}
+
+	return false
+}
+
 func wouldGlueBytes(a, b byte) bool {
 	if isSQLWordByte(a) && isSQLWordByte(b) {
 		return true
 	}
 
-	if (a == 'b' || a == 'B' || a == 'r' || a == 'R') && (b == '\'' || b == '"') {
+	if isQuoteOrBacktickGlue(a, b) {
 		return true
 	}
 
@@ -467,11 +559,19 @@ func wouldGlueBytes(a, b byte) bool {
 		return true
 	}
 
-	if (a == '`' && b == '`') || (a == '`' && isSQLWordByte(b)) || (isSQLWordByte(a) && b == '`') {
+	return isSigilOrJinjaGlue(a, b) || isTwoCharOperatorGlue(a, b)
+}
+
+func isQuoteOrBacktickGlue(a, b byte) bool {
+	if (a == 'b' || a == 'B' || a == 'r' || a == 'R') && (b == '\'' || b == '"') {
 		return true
 	}
 
-	return isSigilOrJinjaGlue(a, b) || isTwoCharOperatorGlue(a, b)
+	if (a == '\'' || a == '"') && (isSQLWordByte(b) || b == '\'' || b == '"') {
+		return true
+	}
+
+	return (a == '`' && b == '`') || (a == '`' && isSQLWordByte(b)) || (isSQLWordByte(a) && b == '`')
 }
 
 func isSigilOrJinjaGlue(a, b byte) bool {
@@ -531,63 +631,54 @@ func reconcileBatchEditsI3(src string, edits []Edit) []Edit {
 	}
 
 	out := make([]Edit, len(edits))
-	var (
-		hasLeft  bool
-		leftByte byte
-	)
+	var lb leftBoundary
 
 	for i, ed := range edits {
 		if i == 0 || ed.Start > edits[i-1].End {
-			hasLeft, leftByte = leftBoundaryByte(src, ed.Start)
+			lb = leftBoundaryAt(src, ed.Start)
 		}
 
 		touchesNext := i+1 < len(edits) && ed.End == edits[i+1].Start
-		out[i], hasLeft, leftByte = reconcileSingleEditI3(src, ed, hasLeft, leftByte, touchesNext)
+		out[i], lb = reconcileSingleEditI3(src, ed, lb, touchesNext)
 	}
 
 	return out
 }
 
-func leftBoundaryByte(src string, start int) (bool, byte) {
-	if start > 0 && start <= len(src) {
-		return true, src[start-1]
-	}
-
-	return false, 0
-}
-
 func reconcileSingleEditI3(
 	src string,
 	ed Edit,
-	hasLeft bool,
-	leftByte byte,
+	lb leftBoundary,
 	touchesNext bool,
-) (Edit, bool, byte) {
+) (Edit, leftBoundary) {
 	if ed.Start < 0 || ed.End < ed.Start || ed.End > len(src) {
-		return ed, false, 0
+		return ed, leftBoundary{}
 	}
 
 	if ed.NewText == "" {
-		if !touchesNext && hasLeft && ed.End < len(src) && wouldGlueBytes(leftByte, src[ed.End]) {
+		if !touchesNext && lb.hasLeft && ed.End < len(src) && wouldGlueBoundary(lb, src[ed.End]) {
 			ed.NewText = " "
-			return ed, true, ' '
+
+			return ed, advanceLeftBoundary(lb, " ")
 		}
 
-		return ed, hasLeft, leftByte
+		return ed, lb
 	}
 
 	text := ed.NewText
-	if hasLeft && wouldGlueBytes(leftByte, text[0]) {
+	if lb.hasLeft && wouldGlueBoundary(lb, text[0]) {
 		text = " " + text
 	}
 
-	if !touchesNext && ed.End < len(src) && wouldGlueBytes(text[len(text)-1], src[ed.End]) {
+	nextLB := advanceLeftBoundary(lb, text)
+	if !touchesNext && ed.End < len(src) && wouldGlueBoundary(nextLB, src[ed.End]) {
 		text += " "
+		nextLB = advanceLeftBoundary(nextLB, " ")
 	}
 
 	ed.NewText = text
 
-	return ed, true, text[len(text)-1]
+	return ed, nextLB
 }
 
 // --- Invariant I4 & I5: Parse-Regression Quarantine & Cosmetic Merkle Verification ---

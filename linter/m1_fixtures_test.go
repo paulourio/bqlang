@@ -582,7 +582,8 @@ func newFixtureLinter(t *testing.T, store *catalog.Store, resolve bool, configTO
 
 	if strings.TrimSpace(configTOML) != "" {
 		cfgDir := t.TempDir()
-		cfgPath := filepath.Join(cfgDir, ".bqfmt.toml")
+		cfgPath := bqconfig.FolderConfigPath(cfgDir)
+		require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 		require.NoError(t, os.WriteFile(cfgPath, []byte(configTOML), 0o600))
 		loader, err := bqconfig.NewLoader(cfgPath)
 		require.NoError(t, err)

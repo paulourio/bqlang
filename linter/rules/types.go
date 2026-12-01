@@ -277,6 +277,9 @@ type ScriptStmt struct {
 type ScriptContext struct {
 	FilePath    string
 	Source      string
+	Tokens      []syntax.Token
+	TriggerMask syntax.TokenTriggerMask
+	OffsetMap   *syntax.OffsetMap
 	Statements  []ScriptStmt
 	PrintOpts   *formatter.PrintOptions
 	RuleOptsFn  func(code string) bqconfig.RuleOptions

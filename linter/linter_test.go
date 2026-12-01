@@ -451,7 +451,8 @@ func TestLinterLoaderErrorPropagated(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, ".bqfmt.toml")
+	cfgPath := bqconfig.FolderConfigPath(dir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint]\nunknown_key = true\n"), 0o600))
 
 	loader, err := bqconfig.NewLoader("")

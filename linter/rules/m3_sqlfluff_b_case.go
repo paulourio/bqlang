@@ -38,7 +38,12 @@ func checkST02Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	start, end := m3bOuterSpan(a, nodeIdx)
-	edit := EditSpec{Start: start, End: end, NewText: m3bWrapIfNeeded(a, nodeIdx, rw.text, rw.primary)}
+	newText := m3bWrapIfNeeded(a, nodeIdx, rw.text, rw.primary)
+	if a.Nodes[nodeIdx].Flags&sqlir.FlagParenthesized != 0 {
+		newText = "(" + rw.text + ")"
+	}
+
+	edit := EditSpec{Start: start, End: end, NewText: newText}
 	app := m3bApplicability(a.Tokens, rw.app, []EditSpec{edit})
 
 	ctx.Report(Finding{
@@ -119,7 +124,7 @@ func st02NullCheckRewrite(ctx *ASTContext, kids []uint32) (st02Rewrite, bool) {
 		return st02Rewrite{}, false
 	}
 
-	if !sqlir.EqualSubtree(a, subject, same) {
+	if !sqlir.EqualSubtree(a, subject, same) || !st02PathFieldCaseMatches(a, subject, same) {
 		return st02Rewrite{}, false
 	}
 
@@ -164,6 +169,39 @@ func st02IsNullSubject(a *sqlir.FlatAST, condID uint32) (subject uint32, isNot, 
 	}
 
 	return lhs, op == "IS NOT" || a.Nodes[condID].Flags&sqlir.FlagIsNot != 0, true
+}
+
+// st02PathFieldCaseMatches verifies that matching multi-part ASTPathExpressions
+// inside two structurally equal subtrees preserve exact case on field segments
+// (parts[1:]), because BigQuery JSON field access (j.Foo vs j.foo) is
+// case-sensitive even though ASTPathExpression identifier folding is not.
+func st02PathFieldCaseMatches(a *sqlir.FlatAST, n1, n2 uint32) bool {
+	if a.Kind(n1) == googlesql.ASTNodeKindAstPathExpression && a.Kind(n2) == googlesql.ASTNodeKindAstPathExpression {
+		p1, p2 := a.PathParts(n1), a.PathParts(n2)
+		if len(p1) != len(p2) {
+			return false
+		}
+
+		for i := 1; i < len(p1); i++ {
+			if p1[i] != p2[i] {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	c1, c2 := a.Nodes[n1].FirstChild, a.Nodes[n2].FirstChild
+	for c1 != sqlir.InvalidNode && c2 != sqlir.InvalidNode {
+		if !st02PathFieldCaseMatches(a, c1, c2) {
+			return false
+		}
+
+		c1 = a.Nodes[c1].NextSibling
+		c2 = a.Nodes[c2].NextSibling
+	}
+
+	return c1 == sqlir.InvalidNode && c2 == sqlir.InvalidNode
 }
 
 // --- ST04: Nested CASE in ELSE -> flatten into the parent CASE ---
