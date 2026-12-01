@@ -13,8 +13,8 @@ All notable changes to `bqlang` are documented in this file.
 ### Changed
 
 - `bqlint --resolve` with `bigquery_api_enabled` now runs analysis, linting, and autofixing in worker processes via two-phase parent prefetching: workers extract table and model refs in parallel, the parent deduplicates and awaits API fetches once per chunk, and workers resolve against offline stores seeded with the prefetched metadata (capped at 8 MiB per request).
-- Cached custom `BQN001`–`BQN004` naming options in a bounded 512-entry cache (`0` allocs/op on cached hits), added zero-allocation early exits in `BQI006` and `BQC011` (−7.4% to −16.9% `allocs/op` across `BenchmarkLinterEndToEnd/all`), and added a fast return in `CV09` when unconfigured.
-- `ChangeDocument` reuses scanned tokens in `splitProjectedStatements` for commented non-Jinja SQL (−15.4% `B/op` per keystroke on `BenchmarkEditorCorpusDocument`), caches `ScriptRoutine.Fingerprint()` across overlay replays, and skips `collectJinjaMacroNames` when `MaskHasJinja` is absent.
+- Cached custom `BQN001`–`BQN004` naming options in a bounded 512-entry cache (`0` allocs/op on cached hits), added zero-allocation early exits in `BQI006` and `BQC011` (−11.41% `allocs/op` geomean across `BenchmarkLinterEndToEnd/all` on a pinned P-core), and added a fast return in `CV09` when unconfigured.
+- `ChangeDocument` reuses scanned tokens in `splitProjectedStatements` for commented non-Jinja SQL (−28.96% on `BenchmarkEditorCorpusDocument/stmts=3000/insert=newline`, −15.41% `B/op` geomean on a pinned P-core), caches `ScriptRoutine.Fingerprint()` across overlay replays, and skips `collectJinjaMacroNames` when `MaskHasJinja` is absent.
 - Updated `BQM002` rule documentation (`docs/rules/bqm002.md`) to cite Google Cloud's BigQuery ML remote model pricing, token-quota, and Generative AI overview pages and clarify dual BigQuery compute plus token-based remote-endpoint billing.
 
 ## [1.12.0] - 2026-12-01
