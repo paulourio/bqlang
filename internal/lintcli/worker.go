@@ -43,7 +43,8 @@ type checkRequest struct {
 	// analyzes and checks the file on one parser, so analysis runs on the
 	// instance that parsed each statement and sees the script's temp
 	// tables and variables.
-	Resolve bool `json:"resolve,omitempty"`
+	Resolve     bool                 `json:"resolve,omitempty"`
+	ResolveMode bqconfig.ResolveMode `json:"resolveMode,omitempty"`
 	// ExtractRefs parses the file on a worker parser and returns only its
 	// external TableRefs and ModelRefs so the parent can prefetch them once
 	// across the whole chunk via BigQuery API.
@@ -139,11 +140,19 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 	// Making the same store decision here keeps both sides' check options
 	// identical.
 	resolveMode := s.effectiveResolveMode(loaded)
+	if r.ResolveMode != "" {
+		resolveMode = r.ResolveMode
+	}
+
 	if r.ExtractRefs {
 		return s.extractRefsLocally(ctx, r, loaded, resolveMode)
 	}
 
 	if r.Prefetched {
+		if resolveMode == bqconfig.ResolveModeFalse {
+			resolveMode = bqconfig.ResolveModeTrue
+		}
+
 		return s.resolvePrefetchedLocally(ctx, r, loaded, resolveMode)
 	}
 
@@ -390,11 +399,12 @@ func (s *session) poolPrefetchResolves(lspOpts *bqconfig.LSPOptions) bool {
 	return s.pool != nil && lspOpts != nil && lspOpts.BigQueryAPIEnabled
 }
 
-func (s *session) extractRefsFile(ctx context.Context, path, src string) (checkResponse, bool) {
+func (s *session) extractRefsFile(ctx context.Context, path, src string, resolveMode bqconfig.ResolveMode) (checkResponse, bool) {
 	return s.callPool(ctx, checkRequest{
 		Path:        path,
 		Source:      src,
 		Resolve:     true,
+		ResolveMode: resolveMode,
 		ExtractRefs: true,
 	})
 }
@@ -402,6 +412,7 @@ func (s *session) extractRefsFile(ctx context.Context, path, src string) (checkR
 func (s *session) resolvePrefetchedFile(
 	ctx context.Context,
 	path, src string,
+	resolveMode bqconfig.ResolveMode,
 	fix bool,
 	tables []*catalog.TableMeta,
 	models []*catalog.ModelMeta,
@@ -411,6 +422,7 @@ func (s *session) resolvePrefetchedFile(
 		Source:           src,
 		Fix:              fix,
 		Resolve:          true,
+		ResolveMode:      resolveMode,
 		Prefetched:       true,
 		PrefetchedTables: tables,
 		PrefetchedModels: models,

@@ -1393,7 +1393,7 @@ func (s *session) dispatchChunkMiss(
 	}
 
 	if store != nil && s.poolPrefetchResolves(lspOpts) {
-		if resp, ok := s.extractRefsFile(ctx, entry.Path, src); ok {
+		if resp, ok := s.extractRefsFile(ctx, entry.Path, src, resolveMode); ok {
 			if resp.Err != "" {
 				return nil, fileOutcome{err: errors.New(resp.Err)}, true
 			}
@@ -1523,7 +1523,7 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 
 func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWorkItem, src string) (fileOutcome, bool) {
 	tables, models := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs)
-	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, s.isFixMode(), tables, models)
+	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, item.resolveMode, s.isFixMode(), tables, models)
 	if !ok {
 		return fileOutcome{}, false
 	}
