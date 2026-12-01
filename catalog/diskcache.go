@@ -64,6 +64,8 @@ CREATE INDEX IF NOT EXISTS idx_table_cache_proj_ds
 	ON table_cache (project_lower, dataset_lower);
 CREATE INDEX IF NOT EXISTS idx_table_cache_fetched
 	ON table_cache (fetched_at);
+CREATE INDEX IF NOT EXISTS idx_table_cache_table
+	ON table_cache (table_lower);
 
 CREATE TABLE IF NOT EXISTS dataset_list_cache (
 	project_lower TEXT PRIMARY KEY,
@@ -81,6 +83,23 @@ CREATE TABLE IF NOT EXISTS table_list_cache (
 	fetched_at    INTEGER NOT NULL,
 	PRIMARY KEY (project_lower, dataset_lower)
 );
+
+CREATE TABLE IF NOT EXISTS table_list_entry_cache (
+	project_lower TEXT NOT NULL,
+	dataset_lower TEXT NOT NULL,
+	table_lower   TEXT NOT NULL,
+	project       TEXT NOT NULL,
+	dataset       TEXT NOT NULL,
+	table_name    TEXT NOT NULL,
+	table_type    TEXT NOT NULL DEFAULT '',
+	friendly_name TEXT NOT NULL DEFAULT '',
+	fetched_at    INTEGER NOT NULL,
+	PRIMARY KEY (project_lower, dataset_lower, table_lower)
+);
+CREATE INDEX IF NOT EXISTS idx_table_list_entry_table
+	ON table_list_entry_cache (table_lower);
+CREATE INDEX IF NOT EXISTS idx_table_list_entry_fetched
+	ON table_list_entry_cache (fetched_at);
 `
 
 var errDiskCacheClosed = errors.New("disk cache closed")
@@ -171,6 +190,7 @@ type diskCache struct {
 
 	maxTables          int
 	maxLists           int
+	maxIndexedTables   int
 	maxBytes           int64
 	pruneWriteInterval uint64
 
@@ -200,6 +220,7 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 		logger:             logger,
 		maxTables:          maxDiskCacheTables,
 		maxLists:           maxDiskCacheLists,
+		maxIndexedTables:   maxIndexedTablesPerDataset,
 		maxBytes:           maxDiskCacheBytes,
 		pruneWriteInterval: pruneWriteInterval,
 		now:                now,
@@ -333,6 +354,12 @@ func (c *diskCache) openAndInitSQLite(dbPath string) (*sql.DB, error) {
 		_ = db.Close()
 
 		return nil, fmt.Errorf("init sqlite cache schema: %w", err)
+	}
+
+	if err := c.ensureTableListEntryBackfill(ctx, db); err != nil {
+		_ = db.Close()
+
+		return nil, fmt.Errorf("backfill table list entry cache: %w", err)
 	}
 
 	if createdEmpty {
@@ -964,24 +991,7 @@ func (c *diskCache) putTableList(project, dataset string, tables []TableSummary,
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	defer cancel()
 
-	_, execErr := db.ExecContext(
-		ctx,
-		`INSERT INTO table_list_cache (
-			project_lower, dataset_lower, project, dataset, payload, fetched_at
-		) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
-			project    = excluded.project,
-			dataset    = excluded.dataset,
-			payload    = excluded.payload,
-			fetched_at = excluded.fetched_at`,
-		strings.ToLower(project),
-		strings.ToLower(dataset),
-		project,
-		dataset,
-		payload,
-		now.UnixNano(),
-	)
-
+	execErr := c.writeTableListTx(ctx, db, project, dataset, tables, payload, now.UnixNano())
 	if execErr == nil {
 		c.maybePruneOnWrite(ctx, db, now)
 		release()
@@ -1038,21 +1048,41 @@ func (c *diskCache) deleteTableList(project, dataset string) {
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	defer cancel()
 
+	projLower := strings.ToLower(project)
+	dsLower := strings.ToLower(dataset)
+
 	_, _ = db.ExecContext(
 		ctx,
 		`DELETE FROM table_list_cache WHERE project_lower = ? AND dataset_lower = ?`,
-		strings.ToLower(project),
-		strings.ToLower(dataset),
+		projLower,
+		dsLower,
+	)
+	_, _ = db.ExecContext(
+		ctx,
+		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
+		projLower,
+		dsLower,
 	)
 }
 
 func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef) {
+	projLower := strings.ToLower(ref.Project)
+	dsLower := strings.ToLower(ref.Dataset)
+	tblLower := strings.ToLower(ref.Table)
+
 	_, _ = db.ExecContext(
 		ctx,
 		`DELETE FROM table_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
-		strings.ToLower(ref.Project),
-		strings.ToLower(ref.Dataset),
-		strings.ToLower(ref.Table),
+		projLower,
+		dsLower,
+		tblLower,
+	)
+	_, _ = db.ExecContext(
+		ctx,
+		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
+		projLower,
+		dsLower,
+		tblLower,
 	)
 }
 
@@ -1118,6 +1148,11 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 			`DELETE FROM table_list_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
 			baseCutoff,
 		)
+		_, _ = db.ExecContext(
+			ctx,
+			`DELETE FROM table_list_entry_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
+			baseCutoff,
+		)
 
 		c.enforceCaps(ctx, db)
 
@@ -1179,6 +1214,16 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		        )`,
 		baseCutoff,
 	)
+	_, _ = db.ExecContext(
+		ctx,
+		`DELETE FROM table_list_entry_cache
+		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
+		     OR fetched_at < COALESCE(
+		          (SELECT cutoff_ns FROM _prune_projects p WHERE p.project_lower = table_list_entry_cache.project_lower),
+		          ?
+		        )`,
+		baseCutoff,
+	)
 
 	c.enforceCaps(ctx, db)
 }
@@ -1235,6 +1280,17 @@ func (c *diskCache) enforceRowCap(ctx context.Context, db *sql.DB, table string,
 	}
 
 	affected, _ := res.RowsAffected()
+	if affected > 0 && table == "table_list_cache" {
+		_, _ = db.ExecContext(
+			ctx,
+			`DELETE FROM table_list_entry_cache
+			  WHERE NOT EXISTS (
+			      SELECT 1 FROM table_list_cache t
+			       WHERE t.project_lower = table_list_entry_cache.project_lower
+			         AND t.dataset_lower = table_list_entry_cache.dataset_lower
+			  )`,
+		)
+	}
 
 	return affected > 0
 }
@@ -1323,11 +1379,21 @@ func queryOldestDiskRowIDs(ctx context.Context, db *sql.DB, query string, limit 
 }
 
 func deleteDiskRowByID(ctx context.Context, db *sql.DB, table string, rowID int64) bool {
-	var q string
+	var (
+		q         string
+		projLower string
+		dsLower   string
+		hasDS     bool
+	)
+
 	switch table {
 	case "table_cache":
 		q = `DELETE FROM table_cache WHERE rowid = ?`
 	case "table_list_cache":
+		if db.QueryRowContext(ctx, `SELECT project_lower, dataset_lower FROM table_list_cache WHERE rowid = ?`, rowID).Scan(&projLower, &dsLower) == nil {
+			hasDS = true
+		}
+
 		q = `DELETE FROM table_list_cache WHERE rowid = ?`
 	case "dataset_list_cache":
 		q = `DELETE FROM dataset_list_cache WHERE rowid = ?`
@@ -1341,6 +1407,14 @@ func deleteDiskRowByID(ctx context.Context, db *sql.DB, table string, rowID int6
 	}
 
 	n, _ := res.RowsAffected()
+	if n > 0 && hasDS {
+		_, _ = db.ExecContext(
+			ctx,
+			`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
+			projLower,
+			dsLower,
+		)
+	}
 
 	return n > 0
 }
