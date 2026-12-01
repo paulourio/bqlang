@@ -75,6 +75,17 @@ func DefaultPrintOptions() *PrintOptions {
 	}
 }
 
+// Clone returns a copy of p, or nil when p is nil.
+func (p *PrintOptions) Clone() *PrintOptions {
+	if p == nil {
+		return nil
+	}
+
+	cp := *p
+
+	return &cp
+}
+
 // FunctionCatalog selects a dialect catalog of built-in functions and argument casing rules.
 type FunctionCatalog string
 

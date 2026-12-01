@@ -11,6 +11,7 @@ import (
 
 	"github.com/paulourio/bqlang"
 	"github.com/paulourio/bqlang/extensions"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 var defaultParserOptions = sync.OnceValue(bqlang.DefaultParserOptions)
@@ -112,64 +113,16 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	placeholders := newTemplatePlaceholders()
 	inputOriginal := input
 	input = placeholders.ApplyAll(input, elems, comms)
-
-	parserOpts := f.ParserOptions
-	if parserOpts == nil {
-		parserOpts = defaultParserOptions()
-	}
-
-	parsed, err := googlesql.ParseScript(
-		input,
-		parserOpts,
-		bqlang.DefaultErrorMessageOptions(),
-	)
-	if err != nil {
-		f.errorf("Failed to ParseScript: %v", err)
-
-		return "", fmt.Errorf("Format: ParseScript: %w", err)
-	}
-
-	root, err := parsed.Script()
-	if err != nil {
-		return "", fmt.Errorf("Format: Script: %w", err)
-	}
-
-	erasedInput := extensions.EraseComments(input, comms)
-	f.logDebugInputs(root, inputOriginal, input, erasedInput, elems)
-
-	tree := newTreeCache()
-	tracker := newStartLocationTracker(input, root, tree)
-	errs := &errorQueue{}
-
 	sentinels := newFormatSentinels(input, indentMinRun)
 
-	p := &printer{
-		fmt: &formatterState{
-			opts:      opts,
-			comments:  &commentsQueue{comms},
-			sentinels: sentinels,
-			maxLength: opts.SoftMaxColumns,
-		},
-		input:          input,
-		erasedInput:    erasedInput,
-		tracker:        tracker,
-		logger:         f.Logger,
-		errs:           errs,
-		simpleCalls:    map[simpleCallKey]bool{},
-		logicalClauses: map[nodeKey]bool{},
-		tree:           tree,
+	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels)
+	wasm.MaybeNudgeGC()
+	if err != nil {
+		return "", err
 	}
 
-	p.accept(root, printerData{})
-	p.fmt.FlushLine()
-
-	if len(p.fmt.comments.comments) > 0 {
-		p.println("")
-		p.fmt.flushCommentsUpTo(len(input))
-	}
-
-	result := sentinels.indent.expand(p.unnest())
-	if p.fmt.opts.AlignTrailingComments {
+	result := sentinels.indent.expand(rawPrinted)
+	if opts.AlignTrailingComments {
 		result = alignTrailingComments(result, sentinels.trailingComment)
 	}
 
@@ -195,7 +148,85 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		f.logf("```\n%s\n```\n\n", reverted)
 	}
 
-	return reverted, errs.err
+	return reverted, printErr
+}
+
+// parseAndPrint holds the process-wide WASM lock across ParseScript and AST
+// traversal so external Format callers stay synchronized with embedded bqpls.
+func (f *SQLFormatter) parseAndPrint(
+	inputOriginal, input string,
+	comms []*extensions.Comment,
+	elems []*extensions.TemplateElement,
+	opts *PrintOptions,
+	sentinels *formatSentinels,
+) (printed string, printErr, fatalErr error) {
+	var out string
+	var pErr error
+
+	_, err := wasm.WithLockErr(func() (struct{}, error) {
+		parserOpts := f.ParserOptions
+		if parserOpts == nil {
+			parserOpts = defaultParserOptions()
+		}
+
+		parsed, parseErr := googlesql.ParseScript(
+			input,
+			parserOpts,
+			bqlang.DefaultErrorMessageOptions(),
+		)
+		if parseErr != nil {
+			f.errorf("Failed to ParseScript: %v", parseErr)
+
+			return struct{}{}, fmt.Errorf("Format: ParseScript: %w", parseErr)
+		}
+
+		root, scriptErr := parsed.Script()
+		if scriptErr != nil {
+			return struct{}{}, fmt.Errorf("Format: Script: %w", scriptErr)
+		}
+
+		erasedInput := extensions.EraseComments(input, comms)
+		f.logDebugInputs(root, inputOriginal, input, erasedInput, elems)
+
+		tree := newTreeCache()
+		tracker := newStartLocationTracker(input, root, tree)
+		errs := &errorQueue{}
+
+		p := &printer{
+			fmt: &formatterState{
+				opts:      opts,
+				comments:  &commentsQueue{comms},
+				sentinels: sentinels,
+				maxLength: opts.SoftMaxColumns,
+			},
+			input:          input,
+			erasedInput:    erasedInput,
+			tracker:        tracker,
+			logger:         f.Logger,
+			errs:           errs,
+			simpleCalls:    map[simpleCallKey]bool{},
+			logicalClauses: map[nodeKey]bool{},
+			tree:           tree,
+		}
+
+		p.accept(root, printerData{})
+		p.fmt.FlushLine()
+
+		if len(p.fmt.comments.comments) > 0 {
+			p.println("")
+			p.fmt.flushCommentsUpTo(len(input))
+		}
+
+		out = p.unnest()
+		pErr = errs.err
+
+		return struct{}{}, nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+
+	return out, pErr, nil
 }
 
 func (f *SQLFormatter) logDebugInputs(
