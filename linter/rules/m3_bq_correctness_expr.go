@@ -969,13 +969,19 @@ func bqc011CheckCall(ctx *ASTContext, a *sqlir.FlatAST, id uint32) {
 	}
 
 	name := m3cCallName(a, id)
+	switch name {
+	case "CURRENT_DATE", "CURRENT_DATETIME", "CURRENT_TIME",
+		"DATE", "DATETIME", "TIME", "TIMESTAMP_TRUNC":
+	default:
+		return
+	}
+
 	args := m3cCallArgs(a, id)
-	sp := nodeSpan(a, id)
-	tz := bqc011TZLiteral(ctx)
 
 	var (
 		msg  string
 		edit EditSpec
+		sp   syntax.ByteSpan
 	)
 
 	switch name {
@@ -984,6 +990,8 @@ func bqc011CheckCall(ctx *ASTContext, a *sqlir.FlatAST, id uint32) {
 			return
 		}
 
+		sp = nodeSpan(a, id)
+		tz := bqc011TZLiteral(ctx)
 		msg = name + " without a time zone argument evaluates in UTC; pass the business time zone explicitly"
 		if sp.End > sp.Start && a.SQL[sp.End-1] == ')' {
 			edit = EditSpec{Start: sp.End - 1, End: sp.End - 1, NewText: tz}
@@ -996,21 +1004,20 @@ func bqc011CheckCall(ctx *ASTContext, a *sqlir.FlatAST, id uint32) {
 			return
 		}
 
+		sp = nodeSpan(a, id)
 		msg = name + "(timestamp) without a time zone argument converts in UTC; pass the business time zone explicitly"
 		argSp := m3cParenSpan(a, args[0])
-		edit = EditSpec{Start: argSp.End, End: argSp.End, NewText: ", " + tz}
+		edit = EditSpec{Start: argSp.End, End: argSp.End, NewText: ", " + bqc011TZLiteral(ctx)}
 
 	case "TIMESTAMP_TRUNC":
 		if len(args) != 2 || !bqc011TruncPartNeedsTZ(a, args[1]) {
 			return
 		}
 
+		sp = nodeSpan(a, id)
 		msg = "TIMESTAMP_TRUNC to a date granularity without a time zone argument truncates at UTC boundaries; pass the business time zone explicitly"
 		argSp := m3cParenSpan(a, args[1])
-		edit = EditSpec{Start: argSp.End, End: argSp.End, NewText: ", " + tz}
-
-	default:
-		return
+		edit = EditSpec{Start: argSp.End, End: argSp.End, NewText: ", " + bqc011TZLiteral(ctx)}
 	}
 
 	ctx.Report(Finding{
@@ -1042,18 +1049,17 @@ func bqc011TruncPartNeedsTZ(a *sqlir.FlatAST, partID uint32) bool {
 }
 
 func bqc011CheckExtract(ctx *ASTContext, a *sqlir.FlatAST, id uint32) {
-	var kids []uint32
-	a.ForEachChild(id, func(c uint32) bool {
-		kids = append(kids, c)
-
-		return true
-	})
-
-	if len(kids) != 2 {
+	first := a.Nodes[id].FirstChild
+	if first == sqlir.InvalidNode {
 		return
 	}
 
-	part := strings.ToUpper(strings.TrimSpace(a.Text(kids[0])))
+	second := a.Nodes[first].NextSibling
+	if second == sqlir.InvalidNode || a.Nodes[second].NextSibling != sqlir.InvalidNode {
+		return
+	}
+
+	part := strings.ToUpper(strings.TrimSpace(a.Text(first)))
 	if p := strings.IndexByte(part, '('); p >= 0 {
 		part = strings.TrimSpace(part[:p])
 	}
@@ -1064,11 +1070,11 @@ func bqc011CheckExtract(ctx *ASTContext, a *sqlir.FlatAST, id uint32) {
 	default:
 	}
 
-	if !bqc011LooksTimestamp(a, kids[1]) {
+	if !bqc011LooksTimestamp(a, second) {
 		return
 	}
 
-	argSp := m3cParenSpan(a, kids[1])
+	argSp := m3cParenSpan(a, second)
 	ctx.Report(Finding{
 		Code:    "BQC011",
 		Span:    nodeSpan(a, id),

@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"path"
 	"regexp"
 	"slices"
@@ -93,6 +95,127 @@ var defaultNamingOpts = sync.OnceValue(func() namingOptions {
 	}
 })
 
+const maxNamingOptionsCacheEntries = 512
+
+type boundedNamingOptionsCache struct {
+	mu      sync.RWMutex
+	maxSize int
+	entries map[[32]byte]namingOptions
+}
+
+func newBoundedNamingOptionsCache(maxSize int) *boundedNamingOptionsCache {
+	return &boundedNamingOptionsCache{
+		maxSize: maxSize,
+		entries: make(map[[32]byte]namingOptions),
+	}
+}
+
+func (c *boundedNamingOptionsCache) get(key [32]byte) (namingOptions, bool) {
+	c.mu.RLock()
+	v, ok := c.entries[key]
+	c.mu.RUnlock()
+
+	return v, ok
+}
+
+func (c *boundedNamingOptionsCache) put(key [32]byte, val namingOptions) {
+	c.mu.Lock()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxSize {
+		clear(c.entries)
+	}
+
+	c.entries[key] = val
+	c.mu.Unlock()
+}
+
+func (c *boundedNamingOptionsCache) len() int {
+	c.mu.RLock()
+	n := len(c.entries)
+	c.mu.RUnlock()
+
+	return n
+}
+
+func (c *boundedNamingOptionsCache) reset() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+var namingOptsCache = newBoundedNamingOptionsCache(maxNamingOptionsCacheEntries)
+
+var namingOptionStringListKeys = [...]string{
+	"allowed_layers",
+	"table_suffixes",
+	"column_class_words",
+	"ignore_datasets",
+	"exempt_columns",
+}
+
+func namingOptionsCacheKey(family, rule bqconfig.RuleOptions) [32]byte {
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
+
+	buf = appendNamingRuleOptions(buf, 'F', family)
+	buf = appendNamingRuleOptions(buf, 'R', rule)
+
+	return sha256.Sum256(buf)
+}
+
+func appendNamingRuleOptions(buf []byte, tag byte, opts bqconfig.RuleOptions) []byte {
+	buf = append(buf, tag)
+	if len(opts) == 0 {
+		return append(buf, 0)
+	}
+
+	buf = append(buf, 1)
+	if pat, ok := opts.String("dataset_pattern"); ok && pat != "" {
+		buf = append(buf, 'P')
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(pat)))
+		buf = append(buf, pat...)
+	} else {
+		buf = append(buf, '-')
+	}
+
+	for _, key := range namingOptionStringListKeys {
+		buf = appendNamingStringSlice(buf, opts[key])
+	}
+
+	return buf
+}
+
+func appendNamingStringSlice(buf []byte, raw any) []byte {
+	switch typed := raw.(type) {
+	case []string:
+		buf = append(buf, '[')
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(typed)))
+		for _, s := range typed {
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(len(s)))
+			buf = append(buf, s...)
+		}
+
+		return buf
+	case []any:
+		for _, elem := range typed {
+			if _, ok := elem.(string); !ok {
+				return append(buf, '-')
+			}
+		}
+
+		buf = append(buf, '[')
+		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(typed)))
+		for _, elem := range typed {
+			s, _ := elem.(string)
+			buf = binary.LittleEndian.AppendUint64(buf, uint64(len(s)))
+			buf = append(buf, s...)
+		}
+
+		return buf
+	default:
+		return append(buf, '-')
+	}
+}
+
 // loadNamingOptions merges defaults, the [lint.rules.bqn] family table, and
 // the [lint.rules.<code>] table. Definition lists (layers, suffixes, class
 // words, dataset_pattern) take the most specific value; exemption lists
@@ -108,6 +231,18 @@ func loadNamingOptions(get func(code string) bqconfig.RuleOptions, code string) 
 		return defaultNamingOpts()
 	}
 
+	cacheKey := namingOptionsCacheKey(family, rule)
+	if cached, ok := namingOptsCache.get(cacheKey); ok {
+		return cached
+	}
+
+	opts := computeNamingOptions(family, rule)
+	namingOptsCache.put(cacheKey, opts)
+
+	return opts
+}
+
+func computeNamingOptions(family, rule bqconfig.RuleOptions) namingOptions {
 	defaults := defaultNamingOpts()
 	layers := pickStrings(rule, family, "allowed_layers", defaults.layers)
 	tableSuffixes := defaults.tableSuffixes

@@ -46,13 +46,28 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
+	// Any two equal subexpressions strictly inside root are disjoint (a strict
+	// descendant has fewer nodes than its ancestor). Since min_nodes >= 2,
+	// root needs at least 2*2+1 = 5 nodes before reading options.
+	end := a.Nodes[root].SubtreeEnd
+	if int(end-root) < 5 {
+		return
+	}
+
 	minNodes := bqi006DefaultMinNodes
 	if v, ok := ctx.RuleOptions("BQI006").Int("min_nodes"); ok && v >= 2 {
 		minNodes = v
 	}
 
+	if int(end-root) < 2*minNodes+1 {
+		return
+	}
+
+	if !bqi006MayHaveDuplicateHash(a, root, end, minNodes) {
+		return
+	}
+
 	// Lambdas and nested WITH() scopes make textual hoisting unsound.
-	end := a.Nodes[root].SubtreeEnd
 	for i := root; i < end; i++ {
 		switch a.Kind(i) {
 		case googlesql.ASTNodeKindAstLambda, googlesql.ASTNodeKindAstWithExpression,
@@ -112,6 +127,36 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 			Edits:         []EditSpec{{Start: rootStart, End: rootEnd, NewText: newText}},
 		}},
 	})
+}
+
+// bqi006MayHaveDuplicateHash performs a zero-allocation early check for whether
+// root's descendants contain at least two candidate subtrees (size >= minNodes)
+// with the same structural hash. When more than 32 candidate subtrees exist, it
+// conservatively returns true so the full hash-map pass handles them.
+func bqi006MayHaveDuplicateHash(a *sqlir.FlatAST, root, end uint32, minNodes int) bool {
+	var seen [32]uint64
+	n := 0
+	for i := root + 1; i < end; i++ {
+		if int(a.Nodes[i].SubtreeEnd-i) < minNodes {
+			continue
+		}
+
+		h := a.ExprHashes[i]
+		for j := range n {
+			if seen[j] == h {
+				return true
+			}
+		}
+
+		if n == len(seen) {
+			return true
+		}
+
+		seen[n] = h
+		n++
+	}
+
+	return false
 }
 
 // bqi006Classify computes, for every node of root's subtree (indexed by
