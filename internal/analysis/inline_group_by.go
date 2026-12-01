@@ -19,7 +19,7 @@ func (e *Engine) groupBySuggestions(entry *docEntry, snap *DocumentSnapshot, st 
 	r := inlineToks{src: snap.Text, toks: st.before}
 
 	n := len(r.toks)
-	if n < 4 || r.word(n-2) != "GROUP" || r.word(n-1) != "BY" || snap.Store == nil {
+	if n < 4 || r.word(n-2) != "GROUP" || r.word(n-1) != "BY" || !spaceBefore(snap.Text, off) || snap.Store == nil {
 		return nil
 	}
 

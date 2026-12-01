@@ -269,7 +269,7 @@ func TestServerEmbedOptionsTokenProviderAndDefaultLSPOptions(t *testing.T) {
 	require.Nil(t, initResp.Error)
 	c.notify("initialized", map[string]any{})
 
-	// Open a file in a directory with NO .bqfmt.toml — should inherit prefOpts and custom TokenProvider.
+	// Open a file in a directory with NO .bqlang/config.toml — should inherit prefOpts and custom TokenProvider.
 	wsDir := t.TempDir()
 	sqlURI := pathToURI(filepath.Join(wsDir, "q.sql"))
 	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
@@ -288,10 +288,11 @@ func TestServerEmbedOptionsTokenProviderAndDefaultLSPOptions(t *testing.T) {
 		return ok1 && ok2 && v1 == "Bearer custom-embedded-bearer" && v2 == "Bearer custom-embedded-bearer"
 	}, 5*time.Second, 25*time.Millisecond)
 
-	// Verify .bqfmt.toml in a subdirectory still overrides DefaultLSPOptions.
+	// Verify .bqlang/config.toml in a subdirectory still layers over DefaultLSPOptions.
 	subDir := filepath.Join(wsDir, "override")
-	require.NoError(t, os.MkdirAll(subDir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(subDir, ".bqfmt.toml"), []byte("[lsp]\nbigquery_api_enabled = false\n"), 0o600))
+	subCfg := bqconfig.FolderConfigPath(subDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(subCfg), 0o750))
+	require.NoError(t, os.WriteFile(subCfg, []byte("[cost]\nwarn_above = \"$5\"\n"), 0o600))
 	overrideURI := pathToURI(filepath.Join(subDir, "local.sql"))
 	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
 		TextDocument: lsp.TextDocumentItem{

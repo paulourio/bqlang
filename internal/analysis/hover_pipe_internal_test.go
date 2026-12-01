@@ -70,6 +70,8 @@ func TestHoverPipeOperatorsAndFromShowRows(t *testing.T) {
 		{"CTE reading an earlier CTE", "WITH c AS (SELECT 1 AS k), d AS (FROM c |> EXTEND k + 1 AS z) SELECT * FROM d", "|> EXTEND", "|> EXTEND", []string{"k INT64", "z INT64"}},
 		{"pipe after a query with WITH", "WITH c AS (SELECT a FROM t) SELECT * FROM c |> EXTEND a + 1 AS y", "|> EXTEND", "|> EXTEND", []string{"a INT64", "y INT64"}},
 		{"pipe in a table subquery", "SELECT x FROM (FROM t |> EXTEND a + 1 AS x)", "|> EXTEND", "|> EXTEND", []string{"a INT64", "b STRING", "arr ARRAY<INT64>", "x INT64"}},
+		{"pipe in a CTE with triple-quoted string", "WITH c AS (FROM t |> EXTEND '''a)b''' AS s |> WHERE a > 0) SELECT * FROM c", "|> WHERE", "|> WHERE", []string{"a INT64", "b STRING", "arr ARRAY<INT64>", "s STRING"}},
+		{"pipe in a CTE with raw string", `WITH c AS (FROM t |> EXTEND r'a)b\\' AS s |> WHERE a > 0) SELECT * FROM c`, "|> WHERE", "|> WHERE", []string{"a INT64", "b STRING", "arr ARRAY<INT64>", "s STRING"}},
 	}
 
 	for i, tc := range cases {
@@ -142,13 +144,21 @@ func TestWrapsInParens(t *testing.T) {
 	t.Parallel()
 
 	for sql, want := range map[string]bool{
-		"(FROM t |> WHERE x)":             true,
-		"(FROM t) |> WHERE (x)":           false,
-		"(SELECT ')' AS p)":               true,
-		"(SELECT 1 -- )\n)":               true,
-		"(SELECT 1 /* ) */)":              true,
-		"(SELECT 1) UNION ALL (SELECT 2)": false,
-		"FROM t":                          false,
+		"(FROM t |> WHERE x)":                     true,
+		"(FROM t) |> WHERE (x)":                   false,
+		"(SELECT ')' AS p)":                       true,
+		"(SELECT '''a)b''' AS p)":                 true,
+		`(SELECT """a)b""" AS p)`:                 true,
+		`(SELECT r'a)b\\' AS p)`:                  true,
+		`(SELECT rb"a)b\\" AS p)`:                 true,
+		"(SELECT 1 # )\n)":                        true,
+		"(SELECT 1 -- )\n)":                       true,
+		"(SELECT 1 /* ) */)":                      true,
+		"(SELECT 1 /* unclosed)":                  false,
+		"(SELECT 1 {# ) #})":                      true,
+		"(SELECT 1 {% if ')' %} + 2 {% endif %})": true,
+		"(SELECT 1) UNION ALL (SELECT 2)":         false,
+		"FROM t":                                  false,
 	} {
 		assert.Equal(t, want, wrapsInParens(sql, 0, len(sql)), sql)
 	}

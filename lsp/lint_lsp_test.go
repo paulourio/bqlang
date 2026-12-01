@@ -231,20 +231,14 @@ func TestLSPLintConfigPrecedencePerFileIgnoresAndDidSaveReload(t *testing.T) {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "my-proj.analytics.orders.json"), []byte(tableJSON), 0o600))
 
-	cfgPath := filepath.Join(wsDir, bqconfig.LegacyFileName)
+	cfgPath := bqconfig.FolderConfigPath(wsDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 	initialCfg := `
-[lsp]
-default_project = "my-proj"
-default_dataset = "analytics"
-schema_dirs = ["schemas"]
-bigquery_api_enabled = false
-require_partition_filter_severity = "warning"
-clustering_filter_severity = "error"
-
 [lint]
 enabled = true
 
 [lint.severity]
+BQP001 = "warning"
 BQP003 = "hint"
 
 [lint.per_file_ignores]
@@ -253,14 +247,18 @@ BQP003 = "hint"
 	require.NoError(t, os.WriteFile(cfgPath, []byte(initialCfg), 0o600))
 
 	defaultOpts := bqconfig.DefaultLSPOptions()
-	defaultOpts.RequirePartitionFilterSeverity = bqconfig.SeverityInfo // overridden by [lsp] warning
-	defaultOpts.ClusteringFilterSeverity = bqconfig.SeverityInfo
+	defaultOpts.DefaultProject = "my-proj"
+	defaultOpts.DefaultDataset = "analytics"
+	defaultOpts.SchemaDirs = []string{schemaDir}
+	defaultOpts.BigQueryAPIEnabled = false
+	defaultOpts.RequirePartitionFilterSeverity = bqconfig.SeverityInfo // overridden by [lint.severity] warning
+	defaultOpts.ClusteringFilterSeverity = bqconfig.SeverityError      // overridden by [lint.severity] hint
 
 	c := startTestServer(t, lsp.ServerOptions{
 		DefaultLSPOptions: defaultOpts,
 	})
 	initOpts, err := json.Marshal(map[string]any{
-		"requirePartitionFilterSeverity": "error", // overridden by [lsp] warning
+		"requirePartitionFilterSeverity": "error", // overridden by [lint.severity] BQP001 = "warning"
 	})
 	require.NoError(t, err)
 
@@ -271,7 +269,7 @@ BQP003 = "hint"
 	require.Nil(t, initResp.Error)
 	c.notify("initialized", map[string]any{})
 
-	// 1. models/q.sql gets BQP001 at warning (from [lsp]) and BQP003 at hint (from [lint.severity]).
+	// 1. models/q.sql gets BQP001 at warning and BQP003 at hint (both from [lint.severity]).
 	modelURI := costFileURI(filepath.Join(modelsDir, "q.sql"))
 	curModel := c.diagCount(modelURI)
 	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
@@ -310,7 +308,7 @@ BQP003 = "hint"
 	assert.Equal(t, "BQP003", dt.Diagnostics[0].Code)
 	assert.Equal(t, lsp.SeverityHint, dt.Diagnostics[0].Severity)
 
-	// 3. Updating .bqfmt.toml to [lint] enabled = false and sending didSave suppresses BQP001-BQP003 while keeping semantic.
+	// 3. Updating .bqlang/config.toml to [lint] enabled = false and sending didSave suppresses BQP001-BQP003 while keeping semantic.
 	disabledCfg := strings.Replace(initialCfg, "enabled = true", "enabled = false", 1)
 	require.NoError(t, os.WriteFile(cfgPath, []byte(disabledCfg), 0o600))
 

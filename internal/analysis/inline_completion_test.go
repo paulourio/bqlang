@@ -209,6 +209,21 @@ func TestInlinePartitionFiltersFollowConfiguration(t *testing.T) {
 	require.NotEmpty(t, got)
 	assert.Equal(t, "WHERE DATE(ts, 'UTC') = CURRENT_DATE('UTC')", got[0])
 	assert.Equal(t, "WHERE event_dt = CURRENT_DATE('UTC')", inlineAt(t, eng, bqc011, "SELECT id FROM events |")[0])
+	// DATETIME takes 1 argument in DATE(datetime_expr); never pass 'UTC'.
+	dtGot := inlineAt(t, eng, bqc011, "SELECT id FROM visits |")
+	require.NotEmpty(t, dtGot)
+	assert.Equal(t, "WHERE DATE(dtm) = CURRENT_DATE('UTC')", dtGot[0])
+
+	// Verify the emitted DATETIME suggestion analyzes with zero errors.
+	const dtURI = "file:///inline_datetime_bqc011.sql"
+	require.NoError(t, eng.OpenDocument(dtURI, "SELECT id FROM visits "+dtGot[0], 1, bqc011))
+	t.Cleanup(func() { eng.CloseDocument(dtURI) })
+	dtDiags, err := eng.Diagnostics(t.Context(), dtURI)
+	require.NoError(t, err)
+	for _, d := range dtDiags {
+		assert.NotEqual(t, analysis.DiagCodeSemantic, d.Code, "DATETIME suggestion must analyze cleanly: %s", d.Message)
+		assert.NotEqual(t, analysis.DiagCodeSyntax, d.Code, "DATETIME suggestion must parse cleanly: %s", d.Message)
+	}
 
 	lower := formatter.DefaultPrintOptions()
 	lower.KeywordStyle = formatter.LowerCase
@@ -305,4 +320,26 @@ func TestInlineThenAfterCompleteCondition(t *testing.T) {
 	} {
 		assert.NotContains(t, inlineAt(t, eng, cfg, doc), "THEN", doc)
 	}
+}
+
+func TestInlineSuppressesStringsAndUnclosedTokens(t *testing.T) {
+	t.Parallel()
+
+	eng, store := newInlineEngine(t)
+	cfg := &analysis.DocumentConfig{Store: store}
+
+	for _, doc := range []string{
+		"SELECT ('unclosed string|",    // inside unclosed single-quoted string
+		"SELECT (\"unclosed double|",   // inside unclosed double-quoted string
+		"SELECT (b'unclosed bytes|",    // inside unclosed bytes literal
+		"SELECT ('''unclosed triple|",  // inside unclosed triple-quoted string
+		"SELECT ('''line1|\nline2''')", // inside closed multiline triple-quoted string
+		"SELECT ('unclosed\n|",         // after unclosed string on prior line
+		"SELECT (`unclosed_ident|",     // inside unclosed backtick identifier
+	} {
+		assert.Empty(t, inlineAt(t, eng, cfg, doc), doc)
+	}
+
+	// Control: after a closed string literal, closing paren still fires.
+	assert.Equal(t, []string{")"}, inlineAt(t, eng, cfg, "SELECT ('closed'|"))
 }

@@ -13,12 +13,48 @@ func (entry *docEntry) beginCachePass(sizeHint int) {
 }
 
 // endCachePass drops idle entries beyond maxIdleStmtCacheEntries, oldest
-// first, and stops tracking.
-func (entry *docEntry) endCachePass() {
+// first, releases WASM handles beyond maxPinnedWASM, and stops tracking.
+func (entry *docEntry) endCachePass(maxPinnedWASM int) {
 	entry.astOrder = pruneStmtCacheLocked(entry.astCache, entry.astOrder, entry.passAST, maxIdleStmtCacheEntries)
 	entry.resolvedOrder = pruneStmtCacheLocked(entry.resolvedCache, entry.resolvedOrder, entry.passResolved, maxIdleStmtCacheEntries)
+	capPinnedWASMHandles(entry.astCache, entry.astOrder, maxPinnedWASM)
+	capPinnedWASMHandles(entry.resolvedCache, entry.resolvedOrder, maxPinnedWASM)
 	entry.passAST = nil
 	entry.passResolved = nil
+}
+
+type wasmReleaser interface {
+	hasWASM() bool
+	releaseWASM()
+}
+
+func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K, maxPinned int) {
+	if maxPinned < 0 {
+		maxPinned = 0
+	}
+
+	pinned := 0
+	for _, k := range order {
+		if v, ok := cache[k]; ok && v.hasWASM() {
+			pinned++
+		}
+	}
+
+	if pinned <= maxPinned {
+		return
+	}
+
+	toRelease := pinned - maxPinned
+	for _, k := range order {
+		if toRelease <= 0 {
+			break
+		}
+
+		if v, ok := cache[k]; ok && v.hasWASM() {
+			v.releaseWASM()
+			toRelease--
+		}
+	}
 }
 
 // markASTActive records that the pass used the AST entry for key. Outside a

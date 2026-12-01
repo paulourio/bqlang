@@ -17,6 +17,10 @@ import (
 // ErrDocumentNotOpen is returned when an analysis query targets an unopened URI.
 var ErrDocumentNotOpen = errors.New("document not open")
 
+// ErrDocumentTooLarge is returned when opening or editing a document would
+// exceed MaxDocumentBytes.
+var ErrDocumentTooLarge = errors.New("document exceeds maximum size")
+
 // SemanticTokenType indexes into SemanticTokensLegend.TokenTypes.
 type SemanticTokenType uint32
 
@@ -130,6 +134,7 @@ const (
 	DiagCodeMissingPartitionFilter = bqconfig.RuleCodeBQP002
 	DiagCodeClusteringFilter       = bqconfig.RuleCodeBQP003
 	DiagCodeEstimatedCost          = "estimated_cost"
+	DiagCodeStatementLimit         = "document_statement_limit"
 )
 
 // Diagnostic represents a syntax, semantic, cost, or lint diagnostic.

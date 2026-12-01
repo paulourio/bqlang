@@ -76,68 +76,33 @@ func followedByPipes(sel *googlesql.ASTSelect) bool {
 }
 
 // wrapsInParens reports whether sql[s:e] is "(...)" with the first "("
-// closed by the last ")". Quoted text and comments are skipped.
+// closed by the last ")". Quoted text, comments, and Jinja blocks are
+// tokenized by syntax.Scan so triple-quoted strings, raw strings, and
+// comments do not confuse bracket matching.
 func wrapsInParens(sql string, s, e int) bool {
 	if e-s < 2 || sql[s] != '(' || sql[e-1] != ')' {
 		return false
 	}
 
+	sub := sql[s:e]
 	depth := 0
-	for i := s; i < e; i++ {
-		next, ok := skipNonCode(sql, i, e)
-		if !ok {
-			return false
-		}
-
-		if next != i {
-			i = next
-
+	for _, tok := range syntax.Scan(sub) {
+		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenPunct {
 			continue
 		}
 
-		switch sql[i] {
-		case '(':
+		switch tok.Text(sub) {
+		case "(":
 			depth++
-		case ')':
+		case ")":
 			depth--
 			if depth == 0 {
-				return i == e-1
+				return tok.Start == len(sub)-1
 			}
 		}
 	}
 
 	return false
-}
-
-// skipNonCode returns the index of the last byte of the string literal or
-// comment that starts at i, or i when none does. It reports false for a
-// block comment left open before e.
-func skipNonCode(sql string, i, e int) (int, bool) {
-	switch c := sql[i]; {
-	case c == '\'' || c == '"' || c == '`':
-		for j := i + 1; j < e; j++ {
-			switch sql[j] {
-			case '\\':
-				j++
-			case c:
-				return j, true
-			}
-		}
-
-		return e, true
-	case c == '#' || (c == '-' && i+1 < e && sql[i+1] == '-'):
-		if nl := strings.IndexByte(sql[i:e], '\n'); nl >= 0 {
-			return i + nl, true
-		}
-
-		return e, true
-	case c == '/' && i+1 < e && sql[i+1] == '*':
-		end := strings.Index(sql[i+2:e], "*/")
-
-		return i + 2 + end + 1, end >= 0
-	default:
-		return i, true
-	}
 }
 
 // pipeOperatorAt returns the pipe operator whose "|>" or first keyword

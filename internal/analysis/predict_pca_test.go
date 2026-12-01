@@ -124,17 +124,17 @@ func TestPredictTypesAScriptPCAModel(t *testing.T) {
 		{"a feature kept", train + "SELECT user_id FROM ML.PREDICT(MODEL analytics.emb3, (SELECT user_id, country FROM users), STRUCT(TRUE AS keep_original_columns));", ""},
 		// ML.PREDICT drops a TRANSFORM clause's inputs, which the resolved
 		// statement does not list, and training decides the component count
-		// of a variance ratio, so these stay approximated and let a
-		// predicted_* name pass.
+		// of a variance ratio, so these stay approximated and let
+		// principal_component_* names pass.
 		{
 			"a TRANSFORM clause",
 			"CREATE OR REPLACE MODEL analytics.emb4 TRANSFORM (user_id) OPTIONS (model_type = 'PCA', num_principal_components = 2) AS SELECT user_id FROM users;\n" +
-				"SELECT predicted_x FROM ML.PREDICT(MODEL analytics.emb4, TABLE users);", "",
+				"SELECT principal_component_1 FROM ML.PREDICT(MODEL analytics.emb4, TABLE users);", "",
 		},
 		{
 			"a variance ratio",
 			"CREATE OR REPLACE MODEL analytics.emb5 OPTIONS (model_type = 'PCA', pca_explained_variance_ratio = 0.9) AS SELECT user_id FROM users;\n" +
-				"SELECT predicted_x FROM ML.PREDICT(MODEL analytics.emb5, TABLE users);", "",
+				"SELECT principal_component_1 FROM ML.PREDICT(MODEL analytics.emb5, TABLE users);", "",
 		},
 		{"control: a typed model", train + "SELECT predicted_x FROM ML.PREDICT(MODEL analytics.emb3, TABLE users);", "Unrecognized name: predicted_x"},
 	} {

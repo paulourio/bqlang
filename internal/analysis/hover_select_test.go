@@ -143,7 +143,7 @@ func TestHoverSelectKeywordBoundsWideResults(t *testing.T) {
 		cols[i] = fmt.Sprintf("1 AS c%02d", i)
 	}
 
-	sql := "WITH w AS (SELECT " + strings.Join(cols, ", ") + ") SELECT * FROM w" //nolint:unqueryvet // SQL test fixture: SELECT * is the case under test
+	sql := "WITH w AS (SELECT " + strings.Join(cols, ", ") + ") SELECT * FROM w"
 	uri := "file:///select_hover_wide.sql"
 	eng.OpenDocument(uri, sql, 1, nil)
 

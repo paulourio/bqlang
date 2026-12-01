@@ -67,8 +67,9 @@ func applyWireEdit(src string, edit lsp.TextEdit) string {
 func TestServerCompletionTextEditReplacesTypedPrefix(t *testing.T) {
 	t.Parallel()
 
-	wsDir, cfgPath := setupTestWorkspace(t, "cost_estimation_enabled = false")
-	c := startTestServer(t, lsp.ServerOptions{ConfigPath: cfgPath})
+	wsDir, cfgPath, lspOpts := setupTestWorkspace(t)
+	lspOpts.CostEstimationEnabled = false
+	c := startTestServer(t, lsp.ServerOptions{ConfigPath: cfgPath, DefaultLSPOptions: lspOpts})
 
 	initResp := c.call("initialize", defaultInitParams(wsDir))
 	require.Nil(t, initResp.Error)

@@ -1156,7 +1156,8 @@ func TestEngineDefaultOptsAndClientLSPPrecedence(t *testing.T) {
 		require.NoError(t, err)
 
 		dir := t.TempDir()
-		lintOnlyPath := filepath.Join(dir, bqconfig.LegacyFileName)
+		lintOnlyPath := bqconfig.FolderConfigPath(dir)
+		require.NoError(t, os.MkdirAll(filepath.Dir(lintOnlyPath), 0o750))
 		require.NoError(t, os.WriteFile(lintOnlyPath, []byte("[lint]\nenabled = true\n"), 0o600))
 		loader, err := bqconfig.NewLoader(lintOnlyPath)
 		require.NoError(t, err)
@@ -1165,7 +1166,7 @@ func TestEngineDefaultOptsAndClientLSPPrecedence(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, lintOnlyCfg.LSPDefined.Any())
 
-		// Without [lsp] or ClientLSP, Engine defaultOpts (SeverityError) applies.
+		// Without [lint.severity] or ClientLSP, Engine defaultOpts (SeverityError) applies.
 		reqURI := "file://" + filepath.ToSlash(filepath.Join(dir, "req.sql"))
 		eng.OpenDocument(reqURI, "SELECT order_id FROM req_orders", 1, &analysis.DocumentConfig{
 			FilePath:     sqlPath,
@@ -1190,7 +1191,7 @@ func TestEngineDefaultOptsAndClientLSPPrecedence(t *testing.T) {
 		assert.Equal(t, analysis.DiagCodeClusteringFilter, telDiags[1].Code)
 		assert.Equal(t, analysis.SeverityError, telDiags[1].Severity)
 
-		// ClientLSP overrides Engine defaultOpts when LoadedConfig has no [lsp] section.
+		// ClientLSP overrides Engine defaultOpts when LoadedConfig has no severity override.
 		clientLSP := &bqconfig.LSPOptions{
 			MissingPartitionFilterSeverity: bqconfig.SeverityHint,
 		}
@@ -1211,20 +1212,20 @@ func TestEngineDefaultOptsAndClientLSPPrecedence(t *testing.T) {
 		assert.Equal(t, analysis.DiagCodeClusteringFilter, clientDiags[1].Code)
 		assert.Equal(t, analysis.SeverityError, clientDiags[1].Severity)
 
-		// Explicit [lsp] in .bqfmt.toml overrides both ClientLSP and Engine defaultOpts.
-		lspOverridePath := filepath.Join(dir, "override.toml")
-		require.NoError(t, os.WriteFile(lspOverridePath, []byte(
-			"[lint]\nenabled = true\n\n[lsp]\nmissing_partition_filter_severity = \"info\"\n",
+		// Explicit [lint.severity] in .bqlang/config.toml overrides both ClientLSP and Engine defaultOpts.
+		severityOverridePath := filepath.Join(dir, "override.toml")
+		require.NoError(t, os.WriteFile(severityOverridePath, []byte(
+			"[lint]\nenabled = true\n\n[lint.severity]\nBQP002 = \"info\"\n",
 		), 0o600))
-		overrideLoader, err := bqconfig.NewLoader(lspOverridePath)
+		overrideLoader, err := bqconfig.NewLoader(severityOverridePath)
 		require.NoError(t, err)
-		withLSPCfg, err := overrideLoader.ConfigFor(sqlPath, false)
+		withSeverityCfg, err := overrideLoader.ConfigFor(sqlPath, false)
 		require.NoError(t, err)
-		require.True(t, withLSPCfg.LSPDefined.MissingPartitionFilterSeverity)
+		require.True(t, withSeverityCfg.LintDefined.Severity)
 
 		require.NoError(t, eng.UpdateDocumentConfig(telURI, &analysis.DocumentConfig{
 			FilePath:         sqlPath,
-			LoadedConfig:     withLSPCfg,
+			LoadedConfig:     withSeverityCfg,
 			ClientLSP:        clientLSP,
 			ClientLSPDefined: clientLSPDef,
 		}))
@@ -1361,7 +1362,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("CREATE TEMP TABLE preserves IsTemp=true across didChange cache replay", func(t *testing.T) {
 		t.Parallel()
 
-		line2 := "SELECT * FROM tmp_orders;" //nolint:unqueryvet // SQL test fixture
+		line2 := "SELECT * FROM tmp_orders;"
 		sql := strings.Join([]string{
 			"CREATE TEMP TABLE tmp_orders AS SELECT order_id FROM orders WHERE order_ts >= TIMESTAMP '2026-01-01';",
 			line2,
@@ -1390,7 +1391,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("persistent CREATE TABLE is not marked IsTemp and emits BQP004 on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		line2 := "SELECT * FROM proj.ds.perm_tbl;" //nolint:unqueryvet // SQL test fixture
+		line2 := "SELECT * FROM proj.ds.perm_tbl;"
 		sql := strings.Join([]string{
 			"CREATE TABLE proj.ds.perm_tbl (id INT64, txt STRING);",
 			line2,
@@ -1418,7 +1419,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("CREATE TABLE then CREATE OR REPLACE TABLE updates overlay schema on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		lastLine := "SELECT * FROM ds.mut_tbl;" //nolint:unqueryvet // SQL test fixture
+		lastLine := "SELECT * FROM ds.mut_tbl;"
 		sql := strings.Join([]string{
 			"CREATE TABLE ds.mut_tbl (a INT64);",
 			"SELECT a FROM ds.mut_tbl;",
@@ -1451,7 +1452,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("CREATE TEMP TABLE then CREATE OR REPLACE TEMP TABLE updates overlay schema and exempts BQP004 on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		lastLine := "SELECT * FROM tmp_mut;" //nolint:unqueryvet // SQL test fixture
+		lastLine := "SELECT * FROM tmp_mut;"
 		sql := strings.Join([]string{
 			"CREATE TEMP TABLE tmp_mut (a INT64);",
 			"SELECT a FROM tmp_mut;",
@@ -1485,8 +1486,8 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 		t.Parallel()
 
 		line1 := "CREATE TABLE ds.flip_tbl (a INT64);"
-		line2 := "SELECT * FROM ds.flip_tbl;" //nolint:unqueryvet // SQL test fixture
-		newLine2 := "SELECT * FROM flip_tbl;" //nolint:unqueryvet // SQL test fixture
+		line2 := "SELECT * FROM ds.flip_tbl;"
+		newLine2 := "SELECT * FROM flip_tbl;"
 		sql := strings.Join([]string{
 			line1,
 			line2,

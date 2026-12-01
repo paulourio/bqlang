@@ -150,7 +150,7 @@ func TestIsConfigDocumentAndLoadInitialConfigFallback(t *testing.T) {
 
 	wsDir := t.TempDir()
 	customCfg := filepath.Join(wsDir, "custom.toml")
-	require.NoError(t, os.WriteFile(customCfg, []byte("[lsp]\n"), 0o600))
+	require.NoError(t, os.WriteFile(customCfg, []byte("[format]\n"), 0o600))
 
 	srv, err := NewServer(ServerOptions{ConfigPath: customCfg})
 	require.NoError(t, err)
@@ -158,7 +158,8 @@ func TestIsConfigDocumentAndLoadInitialConfigFallback(t *testing.T) {
 
 	assert.False(t, srv.isConfigDocument("untitled:foo.sql"))
 	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(customCfg)))
-	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.LegacyFileName))))
+	assert.False(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.LegacyFileName))),
+		"legacy .bqfmt.toml is not a config document")
 	assert.True(t, srv.isConfigDocument("file://"+filepath.ToSlash(bqconfig.FolderConfigPath(wsDir))))
 	assert.False(t, srv.isConfigDocument("file://"+filepath.ToSlash(filepath.Join(wsDir, bqconfig.FileName))),
 		"config.toml outside a .bqlang folder is not configuration")
@@ -172,9 +173,11 @@ func TestIsConfigDocumentAndLoadInitialConfigFallback(t *testing.T) {
 	defer func() { _ = userSrv.Close() }()
 	assert.True(t, userSrv.isConfigDocument("file://"+filepath.ToSlash(userFile)), "the user file")
 
-	// loadInitialDefaultConfig warning fallback when loader encounters malformed .bqfmt.toml.
+	// loadInitialDefaultConfig warning fallback when loader encounters malformed .bqlang/config.toml.
 	badDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(badDir, bqconfig.LegacyFileName), []byte("[lsp\nbad = ???"), 0o600))
+	badCfg := bqconfig.FolderConfigPath(badDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(badCfg), 0o750))
+	require.NoError(t, os.WriteFile(badCfg, []byte("[format\nbad = ???"), 0o600))
 	loader, lErr := bqconfig.NewLoader("")
 	require.NoError(t, lErr)
 	cfg := loadInitialDefaultConfig(loader, slog.New(slog.DiscardHandler))
@@ -250,11 +253,13 @@ func TestTransportChunkedPayloadAndClosedSendRequest(t *testing.T) {
 	require.ErrorIs(t, timeoutErr, context.DeadlineExceeded)
 }
 
-func TestInjectedStoreNotBypassedByCWDBqfmtToml(t *testing.T) {
+func TestInjectedStoreNotBypassedByCWDConfigToml(t *testing.T) {
 	cwdDir := t.TempDir()
+	cwdCfg := bqconfig.FolderConfigPath(cwdDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cwdCfg), 0o750))
 	require.NoError(t, os.WriteFile(
-		filepath.Join(cwdDir, bqconfig.LegacyFileName),
-		[]byte("[lsp]\ndefault_project = \"cwd-proj\"\ndefault_dataset = \"cwd-ds\"\n"),
+		cwdCfg,
+		[]byte("[cost]\nwarn_above = \"$1\"\n"),
 		0o600,
 	))
 	t.Chdir(cwdDir)
@@ -280,7 +285,7 @@ func TestInjectedStoreNotBypassedByCWDBqfmtToml(t *testing.T) {
 	assert.Equal(t, "pref-proj", loaded.LSP.DefaultProject)
 	assert.Same(t, shared, docCfg.Store)
 
-	// File outside cwd with no .bqfmt.toml must also reuse the injected Store.
+	// File outside cwd with no .bqlang/config.toml must also reuse the injected Store.
 	otherDir := t.TempDir()
 	fileLoaded, fileCfg := srv.resolveDocConfig(t.Context(), "file://"+filepath.ToSlash(filepath.Join(otherDir, "q.sql")))
 	assert.Equal(t, "pref-proj", fileLoaded.LSP.DefaultProject)

@@ -3,10 +3,8 @@ package lsp_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/lsp"
 )
@@ -87,21 +86,17 @@ func startRefreshFixture(t *testing.T) *refreshFixture {
 	)
 
 	wsDir := t.TempDir()
-	cfgPath := filepath.Join(wsDir, ".bqfmt.toml")
-	cfg := fmt.Sprintf(`
-[lsp]
-default_project = "my-proj"
-default_dataset = "analytics"
-cache_dir = %q
-bigquery_api_enabled = true
-cost_estimation_enabled = false
-diagnostics_enabled = true
-`, filepath.ToSlash(filepath.Join(wsDir, ".cache")))
-	require.NoError(t, os.WriteFile(cfgPath, []byte(cfg), 0o600))
+	defaultOpts := bqconfig.DefaultLSPOptions()
+	defaultOpts.DefaultProject = "my-proj"
+	defaultOpts.DefaultDataset = "analytics"
+	defaultOpts.CacheDir = filepath.Join(wsDir, ".cache")
+	defaultOpts.BigQueryAPIEnabled = true
+	defaultOpts.CostEstimationEnabled = false
+	defaultOpts.DiagnosticsEnabled = true
 
 	c := startTestServer(t, lsp.ServerOptions{
-		ConfigPath:   cfgPath,
-		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(rest)},
+		DefaultLSPOptions: defaultOpts,
+		StoreOptions:      []catalog.StoreOption{catalog.WithRestClient(rest)},
 	})
 	initResp := c.call("initialize", defaultInitParams(wsDir))
 	require.Nil(t, initResp.Error)

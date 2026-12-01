@@ -87,6 +87,10 @@ func TestInlineBoilerplateFromCatalog(t *testing.T) {
 		{"GROUP BY with only aggregates", "SELECT COUNT(*) FROM orders GROUP BY |", nil},
 		{"GROUP BY with a star", "SELECT *, COUNT(*) OVER () FROM orders GROUP BY |", nil},
 		{"GROUP BY over a missing table", "SELECT x, COUNT(*) FROM missing_t GROUP BY |", nil},
+		// Triggers without a trailing space must not fire and glue keywords.
+		{"ON without trailing space", "SELECT * FROM orders o\nJOIN customers c ON|", nil},
+		{"MERGE UPDATE SET without trailing space", "MERGE orders T USING staging_orders S ON T.id = S.id\nWHEN MATCHED THEN UPDATE SET|", nil},
+		{"MERGE INSERT without trailing space", "MERGE INTO orders AS T USING staging_orders AS S ON T.id = S.id\nWHEN NOT MATCHED THEN INSERT|", nil},
 	}
 
 	for _, tc := range cases {
@@ -99,4 +103,10 @@ func TestInlineBoilerplateFromCatalog(t *testing.T) {
 
 		assert.Equal(t, tc.want, got, tc.name)
 	}
+
+	// GROUP BY without a trailing space must never trigger groupBySuggestions
+	// (uniquePrefixSuggestion may still offer a prefix completion for "BY").
+	gotNoSpaceGroupBy := inlineAt(t, eng, nil, "SELECT customer_id, COUNT(*) FROM orders GROUP BY|")
+	assert.NotContains(t, gotNoSpaceGroupBy, "customer_id")
+	assert.NotContains(t, gotNoSpaceGroupBy, "ALL")
 }

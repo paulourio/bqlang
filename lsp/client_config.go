@@ -66,28 +66,17 @@ type rawClientLSPSettings struct {
 // parseClientLSPOptions decodes editor/extension LSP settings from initialize
 // initializationOptions or workspace/didChangeConfiguration.settings.
 // Both camelCase and snake_case keys are accepted, optionally wrapped in a
-// top-level "bqpls" or "lsp" object. Unrelated keys are ignored.
+// top-level "bqpls" or "lsp" object (nested at most maxClientSettingsDepth
+// deep). Unrelated keys are ignored.
 func parseClientLSPOptions(raw json.RawMessage, rootDir string) (*bqconfig.LSPOptions, bqconfig.LSPDefinedFields, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, bqconfig.LSPDefinedFields{}, nil
-	}
-
-	if trimmed[0] != '{' {
-		return nil, bqconfig.LSPDefinedFields{}, errors.New("client settings must be a JSON object")
+	unwrapped, err := unwrapClientSettings(raw)
+	if err != nil || len(unwrapped) == 0 {
+		return nil, bqconfig.LSPDefinedFields{}, err
 	}
 
 	var payload rawClientLSPSettings
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
+	if err := json.Unmarshal(unwrapped, &payload); err != nil {
 		return nil, bqconfig.LSPDefinedFields{}, fmt.Errorf("decode client settings: %w", err)
-	}
-
-	if len(bytes.TrimSpace(payload.BQPLS)) > 0 && !bytes.Equal(bytes.TrimSpace(payload.BQPLS), []byte("null")) {
-		return parseClientLSPOptions(payload.BQPLS, rootDir)
-	}
-
-	if len(bytes.TrimSpace(payload.LSP)) > 0 && !bytes.Equal(bytes.TrimSpace(payload.LSP), []byte("null")) {
-		return parseClientLSPOptions(payload.LSP, rootDir)
 	}
 
 	opts := bqconfig.DefaultLSPOptions()
@@ -375,7 +364,7 @@ type rawClientLint struct {
 // and values follow the [lint] table: selectors, rule sets and severities
 // are validated the same way.
 func parseClientLintOptions(raw json.RawMessage) (*bqconfig.LintOptions, bqconfig.LintDefinedFields, error) {
-	lintRaw, err := clientLintObject(raw, 0)
+	lintRaw, err := clientLintObject(raw)
 	if err != nil || lintRaw == nil {
 		return nil, bqconfig.LintDefinedFields{}, err
 	}
@@ -443,31 +432,56 @@ func parseClientLintOptions(raw json.RawMessage) (*bqconfig.LintOptions, bqconfi
 	return opts, def, nil
 }
 
+// unwrapClientSettings strips up to maxClientSettingsDepth nested "bqpls" or
+// "lsp" wrapper objects from raw and returns the innermost JSON object.
+func unwrapClientSettings(raw json.RawMessage) (json.RawMessage, error) {
+	cur := raw
+	for depth := 0; ; depth++ {
+		trimmed := bytes.TrimSpace(cur)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil
+		}
+
+		if trimmed[0] != '{' {
+			return nil, errors.New("client settings must be a JSON object")
+		}
+
+		if depth > maxClientSettingsDepth {
+			return nil, fmt.Errorf("client settings nest bqpls or lsp wrappers more than %d deep", maxClientSettingsDepth)
+		}
+
+		var w rawClientSettingsWrapper
+		if err := json.Unmarshal(trimmed, &w); err != nil {
+			return nil, fmt.Errorf("decode client settings: %w", err)
+		}
+
+		var next json.RawMessage
+		for _, inner := range []json.RawMessage{w.BQPLS, w.LSP} {
+			if t := bytes.TrimSpace(inner); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+				next = inner
+				break
+			}
+		}
+
+		if next == nil {
+			return trimmed, nil
+		}
+
+		cur = next
+	}
+}
+
 // clientLintObject returns the "lint" object of raw, looking inside a
 // top-level "bqpls" or "lsp" wrapper as parseClientLSPOptions does.
-func clientLintObject(raw json.RawMessage, depth int) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, nil
-	}
-
-	if trimmed[0] != '{' {
-		return nil, errors.New("client settings must be a JSON object")
-	}
-
-	if depth > maxClientSettingsDepth {
-		return nil, fmt.Errorf("client settings nest bqpls or lsp wrappers more than %d deep", maxClientSettingsDepth)
+func clientLintObject(raw json.RawMessage) (json.RawMessage, error) {
+	unwrapped, err := unwrapClientSettings(raw)
+	if err != nil || len(unwrapped) == 0 {
+		return nil, err
 	}
 
 	var w rawClientSettingsWrapper
-	if err := json.Unmarshal(trimmed, &w); err != nil {
+	if err := json.Unmarshal(unwrapped, &w); err != nil {
 		return nil, fmt.Errorf("decode client settings: %w", err)
-	}
-
-	for _, inner := range []json.RawMessage{w.BQPLS, w.LSP} {
-		if t := bytes.TrimSpace(inner); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
-			return clientLintObject(inner, depth+1)
-		}
 	}
 
 	lint := bytes.TrimSpace(w.Lint)

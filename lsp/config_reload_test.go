@@ -140,8 +140,8 @@ func TestConfigWatchersRegistered(t *testing.T) {
 	}
 
 	assert.Contains(t, globs, `"**/.bqlang/config.toml"`)
-	assert.Contains(t, globs, `"**/.bqfmt.toml"`)
-	assert.Len(t, globs, 3, "plus a relative pattern for the user file")
+	assert.NotContains(t, globs, `"**/.bqfmt.toml"`)
+	assert.Len(t, globs, 2, "plus a relative pattern for the user file")
 }
 
 func TestConfigWatchersNotRegisteredWithoutClientSupport(t *testing.T) {

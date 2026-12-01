@@ -115,4 +115,21 @@ func TestParseClientLintOptionsBounds(t *testing.T) {
 	_, _, err = parseClientLintOptions(json.RawMessage(nested(maxClientSettingsDepth + 1)))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("more than %d deep", maxClientSettingsDepth))
+
+	// parseClientLSPOptions enforces the same 4-level wrapper depth limit for both bqpls and lsp.
+	for _, wrapper := range []string{"bqpls", "lsp"} {
+		nestedLSP := func(depth int) string {
+			return strings.Repeat(`{"`+wrapper+`": `, depth) + `{"defaultProject": "my-proj"}` + strings.Repeat(`}`, depth)
+		}
+
+		lspOpts, lspDef, lspErr := parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth)), "")
+		require.NoError(t, lspErr, "%s control at depth %d", wrapper, maxClientSettingsDepth)
+		require.NotNil(t, lspOpts)
+		assert.True(t, lspDef.DefaultProject)
+		assert.Equal(t, "my-proj", lspOpts.DefaultProject)
+
+		_, _, lspErr = parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth+1)), "")
+		require.Error(t, lspErr, "%s over depth %d must fail", wrapper, maxClientSettingsDepth)
+		assert.Contains(t, lspErr.Error(), fmt.Sprintf("more than %d deep", maxClientSettingsDepth))
+	}
 }

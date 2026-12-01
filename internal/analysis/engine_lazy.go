@@ -13,38 +13,54 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 	}
 
 	entry.mu.Lock()
-	entry.applyChangesLocked(version, changes)
+	err := entry.applyChangesLocked(version, changes, e.maxDocumentBytes())
 	entry.mu.Unlock()
 
-	return nil
+	return err
 }
 
 // applyChangesLocked updates the text, line index and last-known-good tokens,
 // and drops the snapshot. Scanning and projection wait for the next analysis.
-func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChange) {
+// If any change would push the document past maxBytes, entry is left untouched.
+func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChange, maxBytes int) error {
 	curText := entry.text
 	curIdx := entry.lineIdx
 	lkg := entry.lkgTokens
+	sameHead := entry.sameHead
+	sameTail := entry.sameTail
+	semHead := entry.semHead
+	semTail := entry.semTail
 
 	for _, ch := range changes {
-		var start, end int
+		if maxBytes > 0 {
+			if nextLen := changeResultLen(curText, curIdx, ch); nextLen > maxBytes {
+				return documentTooLargeError(nextLen, maxBytes)
+			}
+		}
 
+		var start, end int
 		before := len(curText)
 		curText, curIdx, lkg, start, end = applySingleChange(curText, curIdx, lkg, ch)
 
 		// Bytes before start and after end stay as they were.
-		entry.sameHead = min(entry.sameHead, start)
-		entry.sameTail = min(entry.sameTail, before-end)
-		entry.semHead = min(entry.semHead, start)
-		entry.semTail = min(entry.semTail, before-end)
+		sameHead = min(sameHead, start)
+		sameTail = min(sameTail, before-end)
+		semHead = min(semHead, start)
+		semTail = min(semTail, before-end)
 	}
 
+	entry.sameHead = sameHead
+	entry.sameTail = sameTail
+	entry.semHead = semHead
+	entry.semTail = semTail
 	entry.version = version
 	entry.text = curText
 	entry.lineIdx = curIdx
 	entry.lkgTokens = lkg
 	entry.dirty = true
 	entry.snapshot = nil
+
+	return nil
 }
 
 // rescanIfDirtyLocked rebuilds tokens and the projected SQL after text

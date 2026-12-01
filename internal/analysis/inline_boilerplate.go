@@ -144,10 +144,10 @@ func quoteName(name string) string {
 
 // boilerplateSuggestions returns the column list or join column the
 // statement before the cursor calls for, or nil.
-func boilerplateSuggestions(snap *DocumentSnapshot, st inlineStatement) []InlineSuggestion {
+func boilerplateSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
 	r := inlineToks{src: snap.Text, toks: st.before}
-	for _, fn := range []func(*DocumentSnapshot, inlineToks) string{insertColumnList, joinColumn, mergeAction} {
-		if text := fn(snap, r); text != "" {
+	for _, fn := range []func(*DocumentSnapshot, inlineToks, int) string{insertColumnList, joinColumn, mergeAction} {
+		if text := fn(snap, r, off); text != "" {
 			return []InlineSuggestion{{Text: text}}
 		}
 	}
@@ -156,7 +156,7 @@ func boilerplateSuggestions(snap *DocumentSnapshot, st inlineStatement) []Inline
 }
 
 // insertColumnList completes INSERT [INTO] t ( with t's columns.
-func insertColumnList(snap *DocumentSnapshot, r inlineToks) string {
+func insertColumnList(snap *DocumentSnapshot, r inlineToks, _ int) string {
 	n := len(r.toks)
 	if n < 3 || r.word(0) != "INSERT" || r.text(n-1) != "(" {
 		return ""
@@ -188,11 +188,11 @@ func insertColumnList(snap *DocumentSnapshot, r inlineToks) string {
 // joinColumn completes JOIN u USING ( and JOIN u ON with the one column
 // the tables before the join and u share, when exactly one table before it
 // has that column.
-func joinColumn(snap *DocumentSnapshot, r inlineToks) string {
+func joinColumn(snap *DocumentSnapshot, r inlineToks, off int) string {
 	n := len(r.toks)
 
 	usingParen := n >= 2 && r.word(n-2) == "USING" && r.text(n-1) == "("
-	on := r.word(n-1) == "ON"
+	on := r.word(n-1) == "ON" && spaceBefore(snap.Text, off)
 	if !usingParen && !on {
 		return ""
 	}
@@ -331,9 +331,9 @@ func joinedLast(r inlineToks, from, tail int) bool {
 // col = S.col for the columns target and source share, except those the ON
 // condition names, and WHEN NOT MATCHED ... THEN INSERT with the target's
 // columns and VALUES from the source when it has them all.
-func mergeAction(snap *DocumentSnapshot, r inlineToks) string {
+func mergeAction(snap *DocumentSnapshot, r inlineToks, off int) string {
 	n := len(r.toks)
-	if n < 8 || r.word(0) != "MERGE" {
+	if n < 8 || r.word(0) != "MERGE" || !spaceBefore(snap.Text, off) {
 		return ""
 	}
 

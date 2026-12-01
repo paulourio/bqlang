@@ -32,10 +32,14 @@ func (s *Server) triggerCostRefresh() {
 
 func (s *Server) refreshOpenDocCosts(ctx context.Context, tr *Transport, cmdQueue *commandQueue) {
 	done := make(chan struct{})
-	if !cmdQueue.Push(queuedMessage{
+	if res := cmdQueue.Push(queuedMessage{
 		itemKind: queueItemCostRefresh,
 		done:     done,
-	}) {
+	}); res != queuePushed {
+		if res == queueFull {
+			s.logger.WarnContext(ctx, "dropping cost refresh: command queue full", slog.Int("limit", cmdQueue.maxLen))
+		}
+
 		return
 	}
 
@@ -233,11 +237,17 @@ func (s *Server) scheduleDryRun(uri string, immediate bool) {
 	}
 
 	if prev, exists := s.dryRunTimers[uri]; exists {
-		prev.Stop()
+		delete(s.dryRunTimers, uri)
+		if prev.Stop() {
+			s.dryRunTimersWG.Done()
+		}
 	}
 
+	s.dryRunTimersWG.Add(1)
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
+		defer s.dryRunTimersWG.Done()
+
 		s.dryRunTimersMu.Lock()
 		if s.dryRunTimers[uri] == timer {
 			delete(s.dryRunTimers, uri)
@@ -245,9 +255,11 @@ func (s *Server) scheduleDryRun(uri string, immediate bool) {
 		closed := s.dryRunTimersClosed
 		s.dryRunTimersMu.Unlock()
 
-		if !closed {
-			s.triggerDryRunForURI(uri, false)
+		if closed || s.isClosed() {
+			return
 		}
+
+		s.triggerDryRunForURI(uri, false)
 	})
 	s.dryRunTimers[uri] = timer
 	s.dryRunTimersMu.Unlock()
@@ -256,8 +268,10 @@ func (s *Server) scheduleDryRun(uri string, immediate bool) {
 func (s *Server) cancelDryRunTimer(uri string) {
 	s.dryRunTimersMu.Lock()
 	if timer, exists := s.dryRunTimers[uri]; exists {
-		timer.Stop()
 		delete(s.dryRunTimers, uri)
+		if timer.Stop() {
+			s.dryRunTimersWG.Done()
+		}
 	}
 	s.dryRunTimersMu.Unlock()
 }
@@ -266,8 +280,10 @@ func (s *Server) cancelAllDryRunTimers() {
 	s.dryRunTimersMu.Lock()
 	s.dryRunTimersClosed = true
 	for uri, timer := range s.dryRunTimers {
-		timer.Stop()
 		delete(s.dryRunTimers, uri)
+		if timer.Stop() {
+			s.dryRunTimersWG.Done()
+		}
 	}
 	s.dryRunTimersMu.Unlock()
 }

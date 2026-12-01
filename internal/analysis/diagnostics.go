@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -68,6 +69,18 @@ func (e *Engine) computeDiagnostics(snap *DocumentSnapshot) []Diagnostic {
 
 	out := fromLinterDiagnostics(lintDiags)
 	out = appendCostDiagnostics(out, snap)
+	if snap.StatementsTruncated {
+		out = append(out, Diagnostic{
+			Range:    snap.LineIndex.RangeAt(snap.TruncatedSpan.Start, snap.TruncatedSpan.End),
+			Severity: SeverityWarning,
+			Code:     DiagCodeStatementLimit,
+			Source:   "bqpls",
+			Message: fmt.Sprintf(
+				"statement analysis truncated at limit of %d statements; remaining statements were not analyzed",
+				e.maxParsedStatements(),
+			),
+		})
+	}
 	sortDiagnostics(out)
 
 	return out

@@ -228,9 +228,7 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 
 		switch a.Kind(id) {
 		case googlesql.ASTNodeKindAstTableClause:
-			if p := firstChildPath(a, id); p != nil && !isTempPath(scope, temps, p) {
-				out = append(out, statementTable{parts: p, role: TableRoleRead})
-			}
+			out = appendTableClauseRead(out, a, scope, temps, id)
 		case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement:
 			out = appendWriteTarget(out, a, scope, temps, id, false)
 		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
@@ -258,6 +256,21 @@ func isTargetStatement(k googlesql.ASTNodeKind) bool {
 	default:
 		return false
 	}
+}
+
+func appendTableClauseRead(out []statementTable, a *sqlir.FlatAST, scope *sqlir.ScopeIndex, temps map[string]struct{}, id uint32) []statementTable {
+	p := firstChildPath(a, id)
+	if p == nil || isTempPath(scope, temps, p) {
+		return out
+	}
+
+	if len(p) == 1 {
+		if _, isCTE := scope.LookupCTE(p[0], id); isCTE {
+			return out
+		}
+	}
+
+	return append(out, statementTable{parts: p, role: TableRoleRead})
 }
 
 func appendWriteTarget(out []statementTable, a *sqlir.FlatAST, scope *sqlir.ScopeIndex, temps map[string]struct{}, stmt uint32, reads bool) []statementTable {

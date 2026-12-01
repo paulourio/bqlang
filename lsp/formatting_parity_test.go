@@ -37,7 +37,7 @@ type paritySuiteCase struct {
 
 // TestFormattingParityWithBqfmt guarantees that bqpls textDocument/formatting
 // produces byte-for-byte identical output to bqfmt across every formatter
-// testdata suite and its .bqfmt.toml print_options configuration.
+// testdata suite and its .bqlang/config.toml [format] configuration.
 func TestFormattingParityWithBqfmt(t *testing.T) {
 	t.Parallel()
 
@@ -63,21 +63,24 @@ func TestFormattingParityWithBqfmt(t *testing.T) {
 			require.NotEmpty(t, suite.Cases)
 
 			ws := t.TempDir()
-			cfgPath := filepath.Join(ws, ".bqfmt.toml")
+			cfgPath := bqconfig.FolderConfigPath(ws)
+			require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 
 			var buf bytes.Buffer
 			if suite.Setup != nil && len(suite.Setup.PrintOptions) > 0 {
 				enc := toml.NewEncoder(&buf)
-				require.NoError(t, enc.Encode(suite.Setup.PrintOptions))
+				require.NoError(t, enc.Encode(map[string]any{"format": suite.Setup.PrintOptions}))
 			}
 
-			buf.WriteString("\n[lsp]\nbigquery_api_enabled = false\ndiagnostics_enabled = false\n")
 			require.NoError(t, os.WriteFile(cfgPath, buf.Bytes(), 0o600))
 
 			loader, loadErr := bqconfig.NewLoader("")
 			require.NoError(t, loadErr)
 
-			c := startTestServer(t, lsp.ServerOptions{})
+			lspOpts := bqconfig.DefaultLSPOptions()
+			lspOpts.BigQueryAPIEnabled = false
+			lspOpts.DiagnosticsEnabled = false
+			c := startTestServer(t, lsp.ServerOptions{DefaultLSPOptions: lspOpts})
 			initResp := c.call("initialize", lsp.InitializeParams{
 				RootURI: pathToURI(ws),
 			})

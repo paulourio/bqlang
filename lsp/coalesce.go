@@ -36,15 +36,10 @@ func (q *commandQueue) hasPendingDidChange(uri string) bool {
 	}
 
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	pending := q.didChanges[uri] > 0
+	q.mu.Unlock()
 
-	for i := range q.items {
-		if q.items[i].uri == uri {
-			return true
-		}
-	}
-
-	return false
+	return pending
 }
 
 // dispatchQueuedNotification handles one queued notification. A didChange

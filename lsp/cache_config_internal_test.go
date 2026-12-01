@@ -3,7 +3,6 @@ package lsp
 import (
 	"encoding/json"
 	"net/url"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -50,21 +49,18 @@ func TestClientAndTOMLProjectCacheTTLAdditiveResolution(t *testing.T) {
 		require.ErrorIs(t, errEmpty, bqconfig.ErrInvalidLSPOption)
 	})
 
-	t.Run("Server resolveDocConfig extends VS Code project TTLs with .bqfmt.toml project TTLs", func(t *testing.T) {
+	t.Run("Server resolveDocConfig extends DefaultLSPOptions project TTLs with initializationOptions project TTLs", func(t *testing.T) {
 		t.Parallel()
 
 		wsDir := t.TempDir()
-		cfgPath := filepath.Join(wsDir, bqconfig.LegacyFileName)
-		require.NoError(t, os.WriteFile(cfgPath, []byte(`
-[lsp]
-default_project = "repo-proj"
+		defaultOpts := bqconfig.DefaultLSPOptions()
+		defaultOpts.DefaultProject = "repo-proj"
+		defaultOpts.ProjectCacheTTLSeconds = map[string]int{
+			"repo-proj":   604800,
+			"shared-proj": 86400,
+		}
 
-[lsp.project_cache_ttl_seconds]
-"repo-proj" = 604800
-"shared-proj" = 86400
-`), 0o600))
-
-		srv, err := NewServer(ServerOptions{})
+		srv, err := NewServer(ServerOptions{DefaultLSPOptions: defaultOpts})
 		require.NoError(t, err)
 		defer func() { _ = srv.Close() }()
 
@@ -90,8 +86,8 @@ default_project = "repo-proj"
 		require.NotNil(t, docCfg.Store)
 
 		assert.Equal(t, 30*24*time.Hour, docCfg.Store.EffectiveCacheTTL("bigquery-public-data"), "VS Code project TTL preserved")
-		assert.Equal(t, 7*24*time.Hour, docCfg.Store.EffectiveCacheTTL("repo-proj"), ".bqfmt.toml project TTL applied")
-		assert.Equal(t, 3*24*time.Hour, docCfg.Store.EffectiveCacheTTL("shared-proj"), "max TTL wins across VS Code and .bqfmt.toml")
+		assert.Equal(t, 7*24*time.Hour, docCfg.Store.EffectiveCacheTTL("repo-proj"), "DefaultLSPOptions project TTL applied")
+		assert.Equal(t, 3*24*time.Hour, docCfg.Store.EffectiveCacheTTL("shared-proj"), "max TTL wins across DefaultLSPOptions and initializationOptions")
 		assert.Equal(t, 24*time.Hour, docCfg.Store.EffectiveCacheTTL("unlisted-proj"), "default 24h TTL preserved for unlisted projects")
 
 		// Deterministic storeCacheKey differentiates distinct project TTL maps while matching identical maps regardless of input order.

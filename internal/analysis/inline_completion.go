@@ -44,7 +44,8 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 	}
 
 	off := snap.LineIndex.ByteOffset(pos)
-	if off < 0 || off > len(snap.Text) || !restOfLineBlank(snap.Text, off) || isRawOrCommentCursor(snap.Tokens, off) {
+	if off < 0 || off > len(snap.Text) || !restOfLineBlank(snap.Text, off) ||
+		isRawOrCommentCursor(snap.Tokens, off) || isStringOrUnclosedCursor(snap.Tokens, off) {
 		return nil, nil
 	}
 
@@ -65,7 +66,7 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 		return s, nil
 	}
 
-	if s := boilerplateSuggestions(snap, st); s != nil {
+	if s := boilerplateSuggestions(snap, st, off); s != nil {
 		return s, nil
 	}
 
@@ -150,6 +151,30 @@ func lineBlankBefore(src string, off int) bool {
 
 func spaceBefore(src string, off int) bool {
 	return off > 0 && (src[off-1] == ' ' || src[off-1] == '\t' || src[off-1] == '\n')
+}
+
+func isStringLiteralToken(tok syntax.Token) bool {
+	return tok.Kind == syntax.TokenString ||
+		tok.Kind == syntax.TokenBytes ||
+		tok.Kind == syntax.TokenJinjaString
+}
+
+// isStringOrUnclosedCursor reports whether off lies inside a string/bytes
+// literal or inside/at the end of an unclosed token.
+func isStringOrUnclosedCursor(tokens []syntax.Token, off int) bool {
+	if tokAt, _, hasAt := syntax.TokenAt(tokens, off); hasAt {
+		if tokAt.Unclosed || (isStringLiteralToken(tokAt) && tokAt.Start < off) {
+			return true
+		}
+	}
+
+	if tokPrev, hasPrev := tokenAtPrev(tokens, off); hasPrev {
+		if tokPrev.Unclosed || (isStringLiteralToken(tokPrev) && off < tokPrev.End) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // --- Closers ---
@@ -317,6 +342,9 @@ func (b *blockScan) stepKeyword(i int) {
 // or a closing bracket. Keywords that expect more do not.
 func operandEnd(src string, toks []syntax.Token, i int) bool {
 	t := toks[i]
+	if t.Unclosed {
+		return false
+	}
 
 	switch t.Kind {
 	case syntax.TokenNumber, syntax.TokenString, syntax.TokenBytes, syntax.TokenBacktickIdent,
@@ -875,7 +903,7 @@ func partitionPredicates(meta *catalog.TableMeta, alias, zone string, opts *form
 		case "MONTH", "YEAR":
 			return []string{col + " >= " + fn("DATE_TRUNC") + "(" + today + ", " + kw(strings.ToUpper(tp.Type)) + ")"}
 		}
-	case "TIMESTAMP", "DATETIME":
+	case "TIMESTAMP":
 		if strings.EqualFold(tp.Type, "DAY") {
 			arg := col
 			if zone != "" {
@@ -883,6 +911,10 @@ func partitionPredicates(meta *catalog.TableMeta, alias, zone string, opts *form
 			}
 
 			return daily(fn("DATE") + "(" + arg + ")")
+		}
+	case "DATETIME":
+		if strings.EqualFold(tp.Type, "DAY") {
+			return daily(fn("DATE") + "(" + col + ")")
 		}
 	}
 

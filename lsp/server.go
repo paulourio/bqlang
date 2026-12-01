@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -23,13 +22,15 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
-	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 const (
 	serverName            = "bqpls"
 	defaultServerVersion  = "dev"
 	semanticRefreshPeriod = 5 * time.Second
+	maxCommandQueueLen    = 2048
+	maxConcurrentRequests = 64
+	maxWarnedEntries      = 1024
 )
 
 var errCancelledByClient = errors.New("request cancelled by client")
@@ -45,7 +46,7 @@ const (
 // ServerOptions configures a bqpls LSP Server instance.
 type ServerOptions struct {
 	// ConfigPath points to an explicit configuration file. When empty, the
-	// server discovers .bqlang/config.toml (or a legacy .bqfmt.toml) upward
+	// server discovers .bqlang/config.toml upward from each document's directory.
 	// from each document's directory; see docs/config.md.
 	ConfigPath string
 
@@ -113,51 +114,95 @@ type queuedMessage struct {
 	done      chan struct{}
 }
 
+type queuePushResult uint8
+
+const (
+	queuePushed queuePushResult = iota
+	queueClosed
+	queueFull
+)
+
 type commandQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []queuedMessage
-	closed bool
+	mu         sync.Mutex
+	cond       *sync.Cond
+	items      []queuedMessage
+	head       int
+	maxLen     int
+	didChanges map[string]int
+	closed     bool
 }
 
 func newCommandQueue() *commandQueue {
-	q := &commandQueue{}
+	return newBoundedCommandQueue(maxCommandQueueLen)
+}
+
+func newBoundedCommandQueue(maxLen int) *commandQueue {
+	if maxLen <= 0 {
+		maxLen = maxCommandQueueLen
+	}
+
+	q := &commandQueue{
+		maxLen:     maxLen,
+		didChanges: make(map[string]int),
+	}
 	q.cond = sync.NewCond(&q.mu)
 
 	return q
 }
 
-func (q *commandQueue) Push(item queuedMessage) bool {
+func (q *commandQueue) Push(item queuedMessage) queuePushResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	if q.closed {
-		return false
+		return queueClosed
+	}
+
+	if len(q.items)-q.head >= q.maxLen {
+		return queueFull
 	}
 
 	q.items = append(q.items, item)
+	if item.uri != "" {
+		q.didChanges[item.uri]++
+	}
 	q.cond.Signal()
 
-	return true
+	return queuePushed
 }
 
 func (q *commandQueue) Pop() (queuedMessage, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	for len(q.items) == 0 && !q.closed {
+	for len(q.items)-q.head == 0 && !q.closed {
 		q.cond.Wait()
 	}
 
-	if len(q.items) == 0 {
+	if len(q.items)-q.head == 0 {
 		return queuedMessage{}, false
 	}
 
-	item := q.items[0]
-	q.items[0] = queuedMessage{}
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
+	item := q.items[q.head]
+	q.items[q.head] = queuedMessage{}
+	q.head++
+
+	if item.uri != "" {
+		if q.didChanges[item.uri] <= 1 {
+			delete(q.didChanges, item.uri)
+		} else {
+			q.didChanges[item.uri]--
+		}
+	}
+
+	if q.head == len(q.items) {
 		q.items = nil
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.items) {
+		n := copy(q.items, q.items[q.head:])
+		clear(q.items[n:])
+		q.items = q.items[:n]
+		q.head = 0
 	}
 
 	return item, true
@@ -173,12 +218,19 @@ func (q *commandQueue) Close() {
 func (q *commandQueue) DrainAndClose() []queuedMessage {
 	q.mu.Lock()
 	q.closed = true
-	rem := q.items
+	rem := q.items[q.head:]
 	q.items = nil
+	q.head = 0
+	clear(q.didChanges)
 	q.cond.Broadcast()
 	q.mu.Unlock()
 
 	return rem
+}
+
+type storeCreateCall struct {
+	done  chan struct{}
+	store *catalog.Store
 }
 
 // Server implements a concurrent JSON-RPC 2.0 / LSP 3.17 language server for BigQuery SQL and Jinja2/dbt.
@@ -191,12 +243,13 @@ type Server struct {
 	warned            map[string]bool
 	engine            *analysis.Engine
 
-	storesMu     sync.Mutex
-	stores       map[string]*catalog.Store
-	ownedStores  []*catalog.Store
-	storeUnsubs  map[*catalog.Store][]func()
-	defaultStore *catalog.Store
-	storesClosed bool
+	storesMu      sync.Mutex
+	stores        map[string]*catalog.Store
+	storeCreating map[string]*storeCreateCall
+	ownedStores   []*catalog.Store
+	storeUnsubs   map[*catalog.Store][]func()
+	defaultStore  *catalog.Store
+	storesClosed  bool
 
 	diagMu           sync.Mutex
 	costMu           sync.Mutex
@@ -223,6 +276,7 @@ type Server struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]inflightEntry
+	reqSem     chan struct{}
 
 	refreshCh     chan struct{}
 	costRefreshCh chan struct{}
@@ -230,6 +284,12 @@ type Server struct {
 	dryRunTimersMu     sync.Mutex
 	dryRunTimers       map[string]*time.Timer
 	dryRunTimersClosed bool
+	dryRunTimersWG     sync.WaitGroup
+
+	watchRegMu     sync.Mutex
+	watchRegClosed bool
+	watchRegCancel []context.CancelFunc
+	watchRegWG     sync.WaitGroup
 
 	serveMu     sync.Mutex
 	serveCancel context.CancelFunc
@@ -275,9 +335,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		logger:            logger,
 		loader:            loader,
 		stores:            make(map[string]*catalog.Store),
+		storeCreating:     make(map[string]*storeCreateCall),
 		storeUnsubs:       make(map[*catalog.Store][]func()),
 		docs:              make(map[string]*openDocState),
 		inflight:          make(map[string]inflightEntry),
+		reqSem:            make(chan struct{}, maxConcurrentRequests),
 		refreshCh:         make(chan struct{}, 1),
 		costRefreshCh:     make(chan struct{}, 1),
 		dryRunTimers:      make(map[string]*time.Timer),
@@ -312,29 +374,15 @@ func cloneLSPOptions(opts *bqconfig.LSPOptions) *bqconfig.LSPOptions {
 		return bqconfig.DefaultLSPOptions()
 	}
 
-	cp := *opts
-	cp.SchemaDirs = slices.Clone(opts.SchemaDirs)
-	cp.ProjectCacheTTLSeconds = bqconfig.NormalizeProjectCacheTTLs(opts.ProjectCacheTTLSeconds)
-
-	return &cp
+	return opts.Clone()
 }
 
 func (s *Server) baseLSPOptions() *bqconfig.LSPOptions {
 	if s.defaultLSPOptions != nil {
-		return cloneLSPOptions(s.defaultLSPOptions)
+		return s.defaultLSPOptions.Clone()
 	}
 
 	return bqconfig.DefaultLSPOptions()
-}
-
-func clonePrintOptions(opts *formatter.PrintOptions) *formatter.PrintOptions {
-	if opts == nil {
-		return formatter.DefaultPrintOptions()
-	}
-
-	cp := *opts
-
-	return &cp
 }
 
 func (s *Server) loadInitialDefaultConfig() *bqconfig.LoadedConfig {
@@ -456,6 +504,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		dispatchWG.Wait()
 		workerWG.Wait()
 		refreshWG.Wait()
+		s.waitBackgroundTasks()
 		_ = s.closeOwnedStores()
 
 		if !s.shutdownReceived.Load() {
@@ -475,6 +524,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	serveCancel()
 	tr.FailPending(ErrTransportClosed)
 	refreshWG.Wait()
+	s.waitBackgroundTasks()
 	_ = s.closeOwnedStores()
 
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
@@ -518,7 +568,24 @@ func (s *Server) Close() error {
 		cancel()
 	}
 
+	s.waitBackgroundTasks()
+
 	return s.closeOwnedStores()
+}
+
+func (s *Server) waitBackgroundTasks() {
+	s.watchRegMu.Lock()
+	s.watchRegClosed = true
+	cancels := s.watchRegCancel
+	s.watchRegCancel = nil
+	s.watchRegMu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	s.watchRegWG.Wait()
+	s.dryRunTimersWG.Wait()
 }
 
 func (s *Server) closeOwnedStores() error {
@@ -601,10 +668,14 @@ func (s *Server) runRefreshWorker(
 
 func (s *Server) refreshOpenDocuments(ctx context.Context, tr *Transport, cmdQueue *commandQueue) {
 	done := make(chan struct{})
-	if !cmdQueue.Push(queuedMessage{
+	if res := cmdQueue.Push(queuedMessage{
 		itemKind: queueItemRefresh,
 		done:     done,
-	}) {
+	}); res != queuePushed {
+		if res == queueFull {
+			s.logger.WarnContext(ctx, "dropping diagnostics refresh: command queue full", slog.Int("limit", cmdQueue.maxLen))
+		}
+
 		return
 	}
 
@@ -728,24 +799,18 @@ func (s *Server) routeInboundMessage(
 			return true
 		}
 
-		cmdQueue.Push(queuedMessage{msg: msg, kind: kind, uri: didChangeURI(msg)})
+		if res := cmdQueue.Push(queuedMessage{msg: msg, kind: kind, uri: didChangeURI(msg)}); res == queueFull {
+			s.logger.WarnContext(
+				ctx,
+				"dropping inbound notification: command queue full",
+				slog.String("method", msg.Method),
+				slog.Int("limit", cmdQueue.maxLen),
+			)
+		}
 		return false
 
 	case MessageKindRequest:
-		idKey, _ := ClassifyAndNormalizeID(msg.ID)
-		reqCtx, reqCancel := context.WithCancelCause(ctx)
-		s.registerInflight(idKey, reqCancel)
-
-		if !cmdQueue.Push(queuedMessage{
-			msg:       msg,
-			kind:      kind,
-			idKey:     idKey,
-			reqCtx:    reqCtx,
-			reqCancel: reqCancel,
-		}) {
-			s.unregisterInflight(idKey)
-			reqCancel(nil)
-		}
+		s.enqueueRequest(ctx, tr, cmdQueue, msg, kind)
 		return false
 
 	case MessageKindInvalid:
@@ -753,6 +818,45 @@ func (s *Server) routeInboundMessage(
 	}
 
 	return false
+}
+
+func (s *Server) enqueueRequest(
+	ctx context.Context,
+	tr *Transport,
+	cmdQueue *commandQueue,
+	msg RPCMessage,
+	kind MessageKind,
+) {
+	idKey, _ := ClassifyAndNormalizeID(msg.ID)
+	reqCtx, reqCancel := context.WithCancelCause(ctx)
+	s.registerInflight(idKey, reqCancel)
+
+	res := cmdQueue.Push(queuedMessage{
+		msg:       msg,
+		kind:      kind,
+		idKey:     idKey,
+		reqCtx:    reqCtx,
+		reqCancel: reqCancel,
+	})
+	if res == queuePushed {
+		return
+	}
+
+	s.unregisterInflight(idKey)
+	reqCancel(nil)
+
+	if res == queueFull {
+		s.logger.WarnContext(
+			ctx,
+			"rejecting inbound request: command queue full",
+			slog.String("method", msg.Method),
+			slog.Int("limit", cmdQueue.maxLen),
+		)
+		s.sendRequestReply(ctx, tr, msg.ID, nil, &ResponseError{
+			Code:    ErrCodeInternalError,
+			Message: fmt.Sprintf("server command queue full (limit %d)", cmdQueue.maxLen),
+		})
+	}
 }
 
 func errorReplyID(raw json.RawMessage) json.RawMessage {
@@ -928,27 +1032,67 @@ func (s *Server) dispatchRequestItem(
 		s.finishSyncRequest(tr, item, res, rpcErr)
 
 	default:
-		workerWG.Go(func() {
-			defer s.unregisterInflight(item.idKey)
-			defer item.reqCancel(nil)
+		s.dispatchFeatureRequest(ctx, tr, item, workerWG)
+	}
+}
 
-			if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
-				s.sendCancelledError(ctx, tr, item.msg.ID)
-				return
-			}
+func (s *Server) dispatchFeatureRequest(
+	ctx context.Context,
+	tr *Transport,
+	item queuedMessage,
+	workerWG *sync.WaitGroup,
+) {
+	if !s.acquireReqSlot(ctx, tr, item) {
+		return
+	}
 
-			res, rpcErr := s.handleFeatureRequest(item.reqCtx, tr, item.msg)
-			if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
-				s.sendCancelledError(ctx, tr, item.msg.ID)
-				return
-			}
+	workerWG.Go(func() {
+		if s.reqSem != nil {
+			defer func() { <-s.reqSem }()
+		}
+		defer s.unregisterInflight(item.idKey)
+		defer item.reqCancel(nil)
 
-			if ctx.Err() != nil {
-				return
-			}
+		if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
+			s.sendCancelledError(ctx, tr, item.msg.ID)
+			return
+		}
 
-			s.sendRequestReply(ctx, tr, item.msg.ID, res, rpcErr)
-		})
+		res, rpcErr := s.handleFeatureRequest(item.reqCtx, tr, item.msg)
+		if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
+			s.sendCancelledError(ctx, tr, item.msg.ID)
+			return
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		s.sendRequestReply(ctx, tr, item.msg.ID, res, rpcErr)
+	})
+}
+
+func (s *Server) acquireReqSlot(ctx context.Context, tr *Transport, item queuedMessage) bool {
+	if s.reqSem == nil {
+		return true
+	}
+
+	select {
+	case s.reqSem <- struct{}{}:
+		return true
+	case <-item.reqCtx.Done():
+		s.unregisterInflight(item.idKey)
+		item.reqCancel(nil)
+		if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
+			s.sendCancelledError(ctx, tr, item.msg.ID)
+		}
+
+		return false
+	case <-ctx.Done():
+		s.unregisterInflight(item.idKey)
+		item.reqCancel(nil)
+
+		return false
 	}
 }
 
@@ -1232,6 +1376,12 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 	storeKey := storeCacheKey(loaded.LSP)
 	cKey := costConfigKey(loaded.LSP)
 
+	if err := s.engine.OpenDocument(uri, params.TextDocument.Text, params.TextDocument.Version, docCfg); err != nil {
+		s.logger.WarnContext(ctx, "didOpen failed", slog.String("uri", uri), slog.Any("error", err))
+		s.pruneUnusedOwnedStores()
+		return
+	}
+
 	s.docsMu.Lock()
 	s.docs[uri] = &openDocState{
 		uri:                  uri,
@@ -1245,7 +1395,6 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 	}
 	s.docsMu.Unlock()
 
-	s.engine.OpenDocument(uri, params.TextDocument.Text, params.TextDocument.Version, docCfg)
 	s.publishDocDiagnostics(ctx, tr, uri)
 	s.scheduleDryRun(uri, true)
 	s.publishDocCost(ctx, tr, uri)
@@ -1410,7 +1559,7 @@ func (s *Server) isConfigDocument(uri string) bool {
 		return false
 	}
 
-	if bqconfig.IsFolderConfigPath(fsPath) || filepath.Base(fsPath) == bqconfig.LegacyFileName {
+	if bqconfig.IsFolderConfigPath(fsPath) {
 		return true
 	}
 
@@ -1446,7 +1595,6 @@ const configWatchRegistrationID = "bqpls-config-watch"
 func (s *Server) configWatchers() []FileSystemWatcher {
 	watchers := []FileSystemWatcher{
 		{GlobPattern: "**/" + bqconfig.DirName + "/" + bqconfig.FileName},
-		{GlobPattern: "**/" + bqconfig.LegacyFileName},
 	}
 
 	for _, p := range []string{s.loader.UserConfigPath(), s.opts.ConfigPath} {
@@ -1475,9 +1623,10 @@ func (s *Server) configWatchers() []FileSystemWatcher {
 
 // registerConfigWatchers asks the client to report configuration file
 // changes made outside it (another editor, git checkout). The request runs on
-// its own goroutine: the dispatcher must not wait for the client's reply.
+// its own goroutine tracked by watchRegWG: the dispatcher must not wait for
+// the client's reply, and Close/Serve teardown waits for it cleanly.
 func (s *Server) registerConfigWatchers(ctx context.Context, tr *Transport) {
-	if !s.watchSupport.Load() {
+	if !s.watchSupport.Load() || ctx.Err() != nil {
 		return
 	}
 
@@ -1487,11 +1636,28 @@ func (s *Server) registerConfigWatchers(ctx context.Context, tr *Transport) {
 		RegisterOptions: DidChangeWatchedFilesRegistrationOptions{Watchers: s.configWatchers()},
 	}}}
 
+	regCtx, cancel := context.WithTimeout(ctx, semanticRefreshPeriod)
+
+	s.watchRegMu.Lock()
+	if s.watchRegClosed {
+		s.watchRegMu.Unlock()
+		cancel()
+
+		return
+	}
+	s.watchRegCancel = append(s.watchRegCancel, cancel)
+	s.watchRegWG.Add(1)
+	s.watchRegMu.Unlock()
+
 	go func() {
-		regCtx, cancel := context.WithTimeout(ctx, semanticRefreshPeriod)
+		defer s.watchRegWG.Done()
 		defer cancel()
 
-		if _, err := tr.SendRequest(regCtx, "client/registerCapability", params); err != nil && ctx.Err() == nil {
+		if regCtx.Err() != nil || s.isClosed() {
+			return
+		}
+
+		if _, err := tr.SendRequest(regCtx, "client/registerCapability", params); err != nil && ctx.Err() == nil && !s.isClosed() {
 			s.logger.DebugContext(ctx, "config watcher registration failed", slog.Any("error", err))
 		}
 	}()
@@ -1555,8 +1721,6 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 	s.cancelDryRunTimer(uri)
 
 	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-
 	s.docsMu.Lock()
 	wasPublished := false
 	if doc, exists := s.docs[uri]; exists {
@@ -1566,6 +1730,8 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 	s.docsMu.Unlock()
 
 	s.engine.CloseDocument(uri)
+	s.diagMu.Unlock()
+
 	s.pruneUnusedOwnedStores()
 
 	if err := tr.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
@@ -1581,9 +1747,6 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 }
 
 func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri string) {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-
 	version, diagEnabled, ok := s.readDocDiagState(uri)
 	if !ok {
 		return
@@ -1603,7 +1766,10 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 		diags = toLSPDiagnostics(state.Diagnostics, state.Version, s.features())
 	}
 
-	if !s.isDocDiagStateCurrent(uri, version, diagEnabled) {
+	s.diagMu.Lock()
+	current := s.isDocDiagStateCurrent(uri, version, diagEnabled)
+	s.diagMu.Unlock()
+	if !current {
 		return
 	}
 
@@ -1871,12 +2037,9 @@ func (s *Server) handleFormatting(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	loaded, _ := s.resolveDocConfig(ctx, uri)
-	formatted, err := wasm.WithLockErr(func() (string, error) {
-		return formatter.NewBigQueryFormatter(
-			formatter.WithPrintOptions(loaded.PrintOptions),
-		).Format(text)
-	})
-	wasm.MaybeNudgeGC()
+	formatted, err := formatter.NewBigQueryFormatter(
+		formatter.WithPrintOptions(loaded.PrintOptions),
+	).Format(text)
 	if err != nil {
 		s.logger.DebugContext(ctx, "formatting skipped due to syntax or print error", slog.String("uri", uri), slog.Any("error", err))
 		return []TextEdit{}, nil
@@ -1972,10 +2135,16 @@ func (s *Server) logConfigWarnings(ctx context.Context, warnings []string) {
 	}
 
 	for _, w := range warnings {
-		if !s.warned[w] {
-			s.warned[w] = true
-			s.logger.WarnContext(ctx, "configuration", slog.String("warning", w))
+		if s.warned[w] {
+			continue
 		}
+
+		if len(s.warned) >= maxWarnedEntries {
+			clear(s.warned)
+		}
+
+		s.warned[w] = true
+		s.logger.WarnContext(ctx, "configuration", slog.String("warning", w))
 	}
 }
 
@@ -2067,85 +2236,7 @@ func (s *Server) effectiveClientLSP() (*bqconfig.LSPOptions, bqconfig.LSPDefined
 }
 
 func cloneLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
-	if cfg == nil {
-		return nil
-	}
-
-	cp := *cfg
-	if cfg.PrintOptions != nil {
-		cp.PrintOptions = clonePrintOptions(cfg.PrintOptions)
-	}
-	if cfg.LSP != nil {
-		cp.LSP = cloneLSPOptions(cfg.LSP)
-	}
-	if cfg.Lint != nil {
-		cp.Lint = cloneLintOptions(cfg.Lint)
-	}
-
-	return &cp
-}
-
-func cloneLintOptions(opts *bqconfig.LintOptions) *bqconfig.LintOptions {
-	if opts == nil {
-		return nil
-	}
-
-	cp := *opts
-	cp.Select = slices.Clone(opts.Select)
-	cp.ExtendSelect = slices.Clone(opts.ExtendSelect)
-	cp.Ignore = slices.Clone(opts.Ignore)
-	cp.ExtendIgnore = slices.Clone(opts.ExtendIgnore)
-	cp.Fixable = slices.Clone(opts.Fixable)
-	cp.Unfixable = slices.Clone(opts.Unfixable)
-	cp.Exclude = slices.Clone(opts.Exclude)
-	cp.ExtendExclude = slices.Clone(opts.ExtendExclude)
-	cp.Severity = maps.Clone(opts.Severity)
-	cp.PerFileIgnores = cloneStringSliceMap(opts.PerFileIgnores)
-	cp.Rules = cloneRuleOptionsMap(opts.Rules)
-
-	return &cp
-}
-
-func cloneStringSliceMap(src map[string][]string) map[string][]string {
-	if src == nil {
-		return nil
-	}
-
-	out := make(map[string][]string, len(src))
-	for k, v := range src {
-		out[k] = slices.Clone(v)
-	}
-
-	return out
-}
-
-func cloneRuleOptionsMap(src map[string]bqconfig.RuleOptions) map[string]bqconfig.RuleOptions {
-	if src == nil {
-		return nil
-	}
-
-	out := make(map[string]bqconfig.RuleOptions, len(src))
-	for k, v := range src {
-		if v == nil {
-			out[k] = nil
-			continue
-		}
-
-		ro := make(bqconfig.RuleOptions, len(v))
-		for rk, rv := range v {
-			switch s := rv.(type) {
-			case []string:
-				ro[rk] = slices.Clone(s)
-			case []any:
-				ro[rk] = slices.Clone(s)
-			default:
-				ro[rk] = rv
-			}
-		}
-		out[k] = ro
-	}
-
-	return out
+	return cfg.Clone()
 }
 
 func (s *Server) normalizeLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
@@ -2182,26 +2273,72 @@ func (s *Server) getOrCreateStore(ctx context.Context, lspOpts *bqconfig.LSPOpti
 	key := storeCacheKey(lspOpts)
 
 	s.storesMu.Lock()
-	defer s.storesMu.Unlock()
-
 	if st, ok := s.stores[key]; ok {
+		s.storesMu.Unlock()
+
 		return st
 	}
 
 	if s.storesClosed {
+		s.storesMu.Unlock()
+
 		return s.defaultStore
 	}
 
+	if call, pending := s.storeCreating[key]; pending {
+		s.storesMu.Unlock()
+		<-call.done
+
+		return call.store
+	}
+
+	if s.storeCreating == nil {
+		s.storeCreating = make(map[string]*storeCreateCall)
+	}
+
+	call := &storeCreateCall{done: make(chan struct{})}
+	s.storeCreating[key] = call
+	s.storesMu.Unlock()
+
+	st := s.createStoreUnlocked(ctx, key, lspOpts)
+
+	s.storesMu.Lock()
+	call.store = st
+	delete(s.storeCreating, key)
+	close(call.done)
+	s.storesMu.Unlock()
+
+	return st
+}
+
+func (s *Server) createStoreUnlocked(ctx context.Context, key string, lspOpts *bqconfig.LSPOptions) *catalog.Store {
 	storeOpts := s.buildStoreOptions()
 	st, err := catalog.NewStore(lspOpts, storeOpts...)
 	if err != nil {
 		s.logger.WarnContext(ctx, "failed to create catalog store for document; using default store", slog.Any("error", err))
+
 		return s.defaultStore
+	}
+
+	s.storesMu.Lock()
+	if s.storesClosed {
+		s.storesMu.Unlock()
+		_ = st.Close()
+
+		return s.defaultStore
+	}
+
+	if existing, ok := s.stores[key]; ok {
+		s.storesMu.Unlock()
+		_ = st.Close()
+
+		return existing
 	}
 
 	s.stores[key] = st
 	s.ownedStores = append(s.ownedStores, st)
 	s.subscribeStoreLocked(st)
+	s.storesMu.Unlock()
 
 	return st
 }

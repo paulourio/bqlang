@@ -353,4 +353,34 @@ func TestDocumentTablesReplyTextBudget(t *testing.T) {
 		assert.Empty(t, res.Tables[8].Meta.Columns)
 		assert.True(t, res.Tables[8].Meta.ColumnsTruncated)
 	})
+
+	t.Run("residual bytes after cut do not leak into later small table", func(t *testing.T) {
+		t.Parallel()
+
+		// 7 × 1 MiB + 1 × (1 MiB - 100 bytes) leaves 100 residual bytes; the next
+		// described table (1 MiB) exhausts the 8 MiB budget and sets replyCut,
+		// so a following tiny table (column "x", 1 byte) must still get zero columns.
+		localDir := t.TempDir()
+		desc1M := strings.Repeat("d", 1<<20-1)
+		descAlmost1M := strings.Repeat("d", 1<<20-101)
+		writeTableSchema(t, localDir, "big", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, desc1M)})
+		writeTableSchema(t, localDir, "almost", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, descAlmost1M)})
+		writeTableSchema(t, localDir, "tiny", "", []string{`{"name": "x", "type": "INT64"}`})
+
+		tables := append(slices.Repeat([]string{"big"}, 7), "almost", "big", "tiny")
+		res := documentTablesForStatements(t, localDir, tables)
+		assert.True(t, res.Truncated)
+
+		// First 8 tables fit completely.
+		for i := range 8 {
+			assert.Len(t, res.Tables[i].Meta.Columns, 1, "table %d", i)
+			assert.False(t, res.Tables[i].Meta.ColumnsTruncated, "table %d", i)
+		}
+
+		// Table 8 (9th) triggers replyCut; Table 9 ("tiny") must NOT sneak columns past the cut.
+		assert.Empty(t, res.Tables[8].Meta.Columns)
+		assert.True(t, res.Tables[8].Meta.ColumnsTruncated)
+		assert.Empty(t, res.Tables[9].Meta.Columns, "later small table must emit zero columns after reply budget cut")
+		assert.True(t, res.Tables[9].Meta.ColumnsTruncated)
+	})
 }

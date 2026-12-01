@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
@@ -300,7 +301,7 @@ func pathToURI(path string) string {
 	return u.String()
 }
 
-func setupTestWorkspace(t *testing.T, extraLSPConfig string) (wsDir, cfgPath string) {
+func setupTestWorkspace(t *testing.T) (wsDir, cfgPath string, lspOpts *bqconfig.LSPOptions) {
 	t.Helper()
 	wsDir = t.TempDir()
 	schemaDir := filepath.Join(wsDir, "schemas")
@@ -322,24 +323,27 @@ func setupTestWorkspace(t *testing.T, extraLSPConfig string) (wsDir, cfgPath str
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "my-proj.analytics.events.json"), []byte(tableJSON), 0o600))
 
-	cfg := fmt.Sprintf(`
+	cfg := `[format]
 keyword_style = "UPPER_CASE"
 indentation = 2
 
-[lsp]
-default_project = "my-proj"
-default_dataset = "analytics"
-schema_dirs = [%q]
-cache_dir = %q
-bigquery_api_enabled = false
-diagnostics_enabled = true
-require_partition_filter_severity = "warning"
-%s
-`, filepath.ToSlash(schemaDir), filepath.ToSlash(filepath.Join(wsDir, ".cache")), extraLSPConfig)
-
-	cfgPath = filepath.Join(wsDir, ".bqfmt.toml")
+[lint.severity]
+BQP001 = "warning"
+`
+	cfgPath = bqconfig.FolderConfigPath(wsDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
 	require.NoError(t, os.WriteFile(cfgPath, []byte(cfg), 0o600))
-	return wsDir, cfgPath
+
+	lspOpts = bqconfig.DefaultLSPOptions()
+	lspOpts.DefaultProject = "my-proj"
+	lspOpts.DefaultDataset = "analytics"
+	lspOpts.SchemaDirs = []string{schemaDir}
+	lspOpts.CacheDir = filepath.Join(wsDir, ".cache")
+	lspOpts.BigQueryAPIEnabled = false
+	lspOpts.DiagnosticsEnabled = true
+	lspOpts.RequirePartitionFilterSeverity = bqconfig.SeverityWarning
+
+	return wsDir, cfgPath, lspOpts
 }
 
 func defaultInitParams(wsDir string) lsp.InitializeParams {
@@ -363,8 +367,8 @@ func defaultInitParams(wsDir string) lsp.InitializeParams {
 func TestServerLifecycleAndFeatures(t *testing.T) {
 	t.Parallel()
 
-	wsDir, cfgPath := setupTestWorkspace(t, "")
-	c := startTestServer(t, lsp.ServerOptions{Version: "test-1.0"})
+	wsDir, cfgPath, lspOpts := setupTestWorkspace(t)
+	c := startTestServer(t, lsp.ServerOptions{Version: "test-1.0", DefaultLSPOptions: lspOpts})
 
 	// 1. Pre-initialize request -> -32002 (server stays alive).
 	preInit := c.call("textDocument/hover", lsp.HoverParams{})
@@ -632,17 +636,23 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 	require.Nil(t, brokenFmt.Error)
 	assert.Equal(t, "[]", strings.TrimSpace(string(brokenFmt.Result)))
 
-	// 11. didSave .bqfmt.toml reload: turn diagnostics_enabled = false, trigger refresh.
-	updatedCfg := strings.ReplaceAll(mustReadFile(t, cfgPath), "diagnostics_enabled = true", "diagnostics_enabled = false")
+	// 11. didSave .bqlang/config.toml reload triggers refresh; didChangeConfiguration disables diagnostics.
+	updatedCfg := strings.ReplaceAll(mustReadFile(t, cfgPath), "indentation = 2", "indentation = 4")
 	require.NoError(t, os.WriteFile(cfgPath, []byte(updatedCfg), 0o600))
 	curBroken := c.diagCount(brokenURI)
 	c.notify("textDocument/didSave", lsp.DidSaveTextDocumentParams{
 		TextDocument: lsp.TextDocumentIdentifier{URI: pathToURI(cfgPath)},
 	})
-	clearedDiag := c.waitDiagnostics(brokenURI, curBroken)
-	assert.Empty(t, clearedDiag.Diagnostics)
+	_ = c.waitDiagnostics(brokenURI, curBroken)
 	refreshReq := c.waitSemanticTokensRefresh()
 	assert.Equal(t, "workspace/semanticTokens/refresh", refreshReq.Method)
+
+	curBroken = c.diagCount(brokenURI)
+	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{
+		Settings: json.RawMessage(`{"diagnosticsEnabled": false}`),
+	})
+	clearedDiag := c.waitDiagnostics(brokenURI, curBroken)
+	assert.Empty(t, clearedDiag.Diagnostics)
 
 	// 12. didClose clears diagnostics.
 	curClose := c.diagCount(sqlURI)
@@ -676,8 +686,8 @@ func TestServerLifecycleAndFeatures(t *testing.T) {
 func TestServerCancelRequest(t *testing.T) {
 	t.Parallel()
 
-	wsDir, _ := setupTestWorkspace(t, "")
-	c := startTestServer(t, lsp.ServerOptions{Version: "test-1.0"})
+	wsDir, _, lspOpts := setupTestWorkspace(t)
+	c := startTestServer(t, lsp.ServerOptions{Version: "test-1.0", DefaultLSPOptions: lspOpts})
 
 	initResp := c.call("initialize", defaultInitParams(wsDir))
 	require.Nil(t, initResp.Error)
@@ -759,21 +769,21 @@ func TestServerAsyncCatalogUpdateRefresh(t *testing.T) {
 	)
 
 	wsDir := t.TempDir()
-	cfgPath := filepath.Join(wsDir, ".bqfmt.toml")
-	cfg := fmt.Sprintf(`
-[lsp]
-default_project = "my-proj"
-default_dataset = "analytics"
-cache_dir = %q
-bigquery_api_enabled = true
-diagnostics_enabled = true
-require_partition_filter_severity = "warning"
-`, filepath.ToSlash(filepath.Join(wsDir, ".cache")))
-	require.NoError(t, os.WriteFile(cfgPath, []byte(cfg), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(wsDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[lint.severity]\nBQP001 = \"warning\"\n"), 0o600))
+
+	defaultOpts := bqconfig.DefaultLSPOptions()
+	defaultOpts.DefaultProject = "my-proj"
+	defaultOpts.DefaultDataset = "analytics"
+	defaultOpts.CacheDir = filepath.Join(wsDir, ".cache")
+	defaultOpts.BigQueryAPIEnabled = true
+	defaultOpts.DiagnosticsEnabled = true
 
 	c := startTestServer(t, lsp.ServerOptions{
-		ConfigPath:   cfgPath,
-		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(restClient)},
+		ConfigPath:        cfgPath,
+		DefaultLSPOptions: defaultOpts,
+		StoreOptions:      []catalog.StoreOption{catalog.WithRestClient(restClient)},
 	})
 
 	initResp := c.call("initialize", defaultInitParams(wsDir))
@@ -839,7 +849,9 @@ func TestServerMalformedConfigFallback(t *testing.T) {
 	t.Parallel()
 
 	wsDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(wsDir, ".bqfmt.toml"), []byte("[lsp\nbad_toml = ???"), 0o600))
+	cfgPath := bqconfig.FolderConfigPath(wsDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o750))
+	require.NoError(t, os.WriteFile(cfgPath, []byte("[format\nbad_toml = ???"), 0o600))
 
 	c := startTestServer(t, lsp.ServerOptions{})
 	initResp := c.call("initialize", defaultInitParams(wsDir))
@@ -922,16 +934,15 @@ func TestServerRefreshDoesNotPublishAfterDidCloseOrDidChange(t *testing.T) {
 		catalog.WithTokenProvider(func(context.Context) (string, error) { return "tok", nil }),
 	)
 	wsDir := t.TempDir()
-	cfgPath := filepath.Join(wsDir, ".bqfmt.toml")
-	cfgText := fmt.Sprintf(
-		"[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\ncache_dir = %q\nbigquery_api_enabled = true\n",
-		filepath.ToSlash(filepath.Join(wsDir, ".cache")),
-	)
-	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgText), 0o600))
+	defaultOpts := bqconfig.DefaultLSPOptions()
+	defaultOpts.DefaultProject = "my-proj"
+	defaultOpts.DefaultDataset = "analytics"
+	defaultOpts.CacheDir = filepath.Join(wsDir, ".cache")
+	defaultOpts.BigQueryAPIEnabled = true
 
 	c := startTestServer(t, lsp.ServerOptions{
-		ConfigPath:   cfgPath,
-		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(restClient)},
+		DefaultLSPOptions: defaultOpts,
+		StoreOptions:      []catalog.StoreOption{catalog.WithRestClient(restClient)},
 	})
 	require.Nil(t, c.call("initialize", defaultInitParams(wsDir)).Error)
 	c.notify("initialized", struct{}{})
@@ -1019,13 +1030,14 @@ func TestServerRefreshDoesNotPublishAfterDidCloseOrDidChange(t *testing.T) {
 func TestServerErrorMappingDidSaveTextSyncAndMissingParams(t *testing.T) {
 	t.Parallel()
 
-	wsDir, _ := setupTestWorkspace(t, "")
+	wsDir, _, lspOpts := setupTestWorkspace(t)
 	customCfgPath := filepath.Join(wsDir, "custom-bqpls.toml")
-	require.NoError(t, os.WriteFile(customCfgPath, []byte("[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\""+filepath.ToSlash(filepath.Join(wsDir, "schemas"))+"\"]\ndiagnostics_enabled = true\n"), 0o600))
+	require.NoError(t, os.WriteFile(customCfgPath, []byte("[format]\nindentation = 2\n"), 0o600))
 
 	c := startTestServer(t, lsp.ServerOptions{
-		ConfigPath: customCfgPath,
-		Version:    "test-1.0",
+		ConfigPath:        customCfgPath,
+		DefaultLSPOptions: lspOpts,
+		Version:           "test-1.0",
 	})
 	require.Nil(t, c.call("initialize", defaultInitParams(wsDir)).Error)
 	c.notify("initialized", struct{}{})
@@ -1230,7 +1242,7 @@ func TestServerExtensionSettingsAndConfigFilePrecedence(t *testing.T) {
 	fileTableJSON := `{
 		"tableReference": {"projectId": "file-proj", "datasetId": "ext_ds", "tableId": "orders"},
 		"type": "TABLE",
-		"description": "Orders from bqfmt.toml override",
+		"description": "Orders from updated extension settings",
 		"schema": {"fields": [
 			{"name": "order_date", "type": "DATE", "mode": "REQUIRED"},
 			{"name": "file_only_col", "type": "STRING", "mode": "NULLABLE"}
@@ -1238,7 +1250,7 @@ func TestServerExtensionSettingsAndConfigFilePrecedence(t *testing.T) {
 	}`
 	require.NoError(t, os.WriteFile(filepath.Join(fileSchemaDir, "file-proj.ext_ds.orders.json"), []byte(fileTableJSON), 0o600))
 
-	// Case 1: No .bqfmt.toml -> extension initializationOptions drive schema resolution and hover.
+	// Case 1: No .bqlang/config.toml -> extension initializationOptions drive schema resolution and hover.
 	c := startTestServer(t, lsp.ServerOptions{})
 	initOpts, err := json.Marshal(map[string]any{
 		"defaultProject":                 "ext-proj",
@@ -1278,34 +1290,49 @@ func TestServerExtensionSettingsAndConfigFilePrecedence(t *testing.T) {
 	require.NoError(t, json.Unmarshal(hoverResp.Result, &h))
 	assert.Contains(t, h.Contents.Value, "Orders from extension settings")
 
-	// Case 2: Subdirectory with .bqfmt.toml overrides default_project & schema_dirs while inheriting default_dataset.
+	// Case 2: Subdirectory with .bqlang/config.toml overrides BQP001 severity while inheriting extension catalog settings.
 	subDir := filepath.Join(wsDir, "with_cfg")
-	require.NoError(t, os.MkdirAll(subDir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(subDir, ".bqfmt.toml"), []byte(fmt.Sprintf(`
-[lsp]
-default_project = "file-proj"
-schema_dirs = [%q]
-`, fileSchemaDir)), 0o600))
+	subCfg := bqconfig.FolderConfigPath(subDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(subCfg), 0o750))
+	require.NoError(t, os.WriteFile(subCfg, []byte("[lint.severity]\nBQP001 = \"warning\"\n"), 0o600))
 
 	uriWithCfg := pathToURI(filepath.Join(subDir, "q.sql"))
-	sqlSub := "SELECT file_only_col FROM orders"
 	curSub := c.diagCount(uriWithCfg)
 	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
-		TextDocument: lsp.TextDocumentItem{URI: uriWithCfg, LanguageID: "bqlang", Version: 1, Text: sqlSub},
+		TextDocument: lsp.TextDocumentItem{URI: uriWithCfg, LanguageID: "bqlang", Version: 1, Text: sql},
+	})
+	diagSub := c.waitDiagnostics(uriWithCfg, curSub)
+	require.NotEmpty(t, diagSub.Diagnostics)
+	assert.Equal(t, "BQP001", diagSub.Diagnostics[0].Code)
+	assert.Equal(t, lsp.SeverityWarning, diagSub.Diagnostics[0].Severity)
+
+	// Case 3: Live workspace/didChangeConfiguration updates catalog settings (defaultProject & schemaDirs) and disables diagnostics.
+	switchedSettings, err := json.Marshal(map[string]any{
+		"bqpls": map[string]any{
+			"defaultProject":     "file-proj",
+			"defaultDataset":     "ext_ds",
+			"schemaDirs":         []string{fileSchemaDir},
+			"diagnosticsEnabled": true,
+		},
+	})
+	require.NoError(t, err)
+
+	curSub = c.diagCount(uriWithCfg)
+	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{
+		Settings: switchedSettings,
 	})
 	_ = c.waitDiagnostics(uriWithCfg, curSub)
 
 	hoverSubResp := c.call("textDocument/hover", lsp.HoverParams{
 		TextDocument: lsp.TextDocumentIdentifier{URI: uriWithCfg},
-		Position:     lsp.Position{Line: 0, Character: strings.Index(sqlSub, "orders")},
+		Position:     lsp.Position{Line: 0, Character: strings.Index(sql, "orders")},
 	})
 	require.Nil(t, hoverSubResp.Error)
 	var hSub analysis.Hover
 	require.NoError(t, json.Unmarshal(hoverSubResp.Result, &hSub))
-	assert.Contains(t, hSub.Contents.Value, "Orders from bqfmt.toml override")
+	assert.Contains(t, hSub.Contents.Value, "Orders from updated extension settings")
 	assert.Contains(t, hSub.Contents.Value, "file-proj.ext_ds.orders")
 
-	// Case 3: Live workspace/didChangeConfiguration disables diagnostics for the doc without .bqfmt.toml.
 	updatedSettings, err := json.Marshal(map[string]any{
 		"bqpls": map[string]any{
 			"defaultProject":     "ext-proj",
@@ -1320,8 +1347,21 @@ schema_dirs = [%q]
 	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{
 		Settings: updatedSettings,
 	})
-	diagCleared := c.waitDiagnostics(uriNoCfg, cur)
-	assert.Empty(t, diagCleared.Diagnostics, "live didChangeConfiguration should disable diagnostics")
+	// Wait until diagnostics clear; an in-flight semantic refresh queued by the
+	// preceding didChangeConfiguration may publish one more stale diagnostic batch
+	// before updatedSettings is processed.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		diagCleared := c.waitDiagnostics(uriNoCfg, cur)
+		if len(diagCleared.Diagnostics) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			assert.Empty(t, diagCleared.Diagnostics, "live didChangeConfiguration should disable diagnostics")
+			break
+		}
+		cur = c.diagCount(uriNoCfg)
+	}
 }
 
 func TestConcurrentFormattingAndAnalysisRace(t *testing.T) {

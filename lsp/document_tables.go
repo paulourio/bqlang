@@ -24,10 +24,11 @@ const (
 // columnBudget tracks what is left of the column bounds while a reply is
 // built, in entry order: tables first, then extra.
 type columnBudget struct {
-	reply int // columns left in the reply
-	text  int // name and description bytes left in the reply
-	table int // columns left in the current table
-	cut   bool
+	reply    int  // columns left in the reply
+	text     int  // name and description bytes left in the reply
+	table    int  // columns left in the current table
+	cut      bool // current table was cut
+	replyCut bool // reply-wide bound was reached; all later tables take zero columns
 }
 
 func newColumnBudget() *columnBudget {
@@ -35,11 +36,25 @@ func newColumnBudget() *columnBudget {
 }
 
 // take charges c to the budget, or reports false and marks the table cut
-// when a bound would be crossed. Once a table is cut it takes no more.
+// when a bound would be crossed. Once a table is cut it takes no more;
+// once a reply-wide bound is crossed, no later table takes any column either.
 func (b *columnBudget) take(c catalog.ColumnMeta) bool {
-	n := len(c.Name) + len(c.Description)
-	if b.cut || b.table <= 0 || b.reply <= 0 || b.text < n {
+	if b.replyCut {
 		b.cut = true
+
+		return false
+	}
+
+	if b.cut || b.table <= 0 {
+		b.cut = true
+
+		return false
+	}
+
+	n := len(c.Name) + len(c.Description)
+	if b.reply <= 0 || b.text < n {
+		b.cut = true
+		b.replyCut = true
 
 		return false
 	}

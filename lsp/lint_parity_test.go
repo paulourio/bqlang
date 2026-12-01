@@ -3,7 +3,6 @@ package lsp_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/lintcli"
 	"github.com/paulourio/bqlang/lsp"
 )
@@ -38,20 +38,13 @@ func TestCLIAndLSPByteIdenticalJSONParity(t *testing.T) {
 
 	writeParitySchemas(t, schemaDir)
 
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
-	cfgContent := fmt.Sprintf(`[lsp]
-default_project = "proj"
-default_dataset = "ds"
-schema_dirs = ["./schemas"]
-cache_dir = %q
-bigquery_api_enabled = false
-
-[lint]
+	cfgPath := bqconfig.FolderConfigPath(ws)
+	cfgContent := `[lint]
 
 [lint.severity]
 CV05 = "error"
 BQP003 = "info"
-`, filepath.ToSlash(cacheDir))
+`
 	writeParityFile(t, cfgPath, cfgContent)
 
 	type parityCase struct {
@@ -196,12 +189,27 @@ BQP003 = "info"
 		},
 	}
 
-	c := startTestServer(t, lsp.ServerOptions{})
+	lspOpts := bqconfig.DefaultLSPOptions()
+	lspOpts.DefaultProject = "proj"
+	lspOpts.DefaultDataset = "ds"
+	lspOpts.SchemaDirs = []string{schemaDir}
+	lspOpts.CacheDir = cacheDir
+	lspOpts.BigQueryAPIEnabled = false
+
+	c := startTestServer(t, lsp.ServerOptions{DefaultLSPOptions: lspOpts})
 	initResp := c.call("initialize", lsp.InitializeParams{
 		RootURI: pathToURI(ws),
 	})
 	require.Nil(t, initResp.Error)
 	c.notify("initialized", map[string]any{})
+
+	catalogFlags := []string{
+		"--project", "proj",
+		"--dataset", "ds",
+		"--schema-dir", schemaDir,
+		"--cache-dir", cacheDir,
+		"--bigquery-api=false",
+	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,11 +220,12 @@ BQP003 = "info"
 
 			// 1. bqlint --resolve=true --format=json
 			var bqlintOut, bqlintErr bytes.Buffer
+			bqlintArgs := append(append([]string{"--config", cfgPath, "--resolve=true", "--format", "json"}, catalogFlags...), filePath)
 			bqlintCode := lintcli.Run(
 				t.Context(),
 				lintcli.ProfileStandalone,
 				"test",
-				[]string{"--config", cfgPath, "--resolve=true", "--format", "json", filePath},
+				bqlintArgs,
 				strings.NewReader(""),
 				&bqlintOut,
 				&bqlintErr,
@@ -228,11 +237,12 @@ BQP003 = "info"
 
 			// 2. bqpls check --format=json (--resolve=true default)
 			var checkOut, checkErr bytes.Buffer
+			checkArgs := append(append([]string{"--config", cfgPath, "--format", "json"}, catalogFlags...), filePath)
 			checkCode := lintcli.Run(
 				t.Context(),
 				lintcli.ProfileBQPLS,
 				"test",
-				[]string{"--config", cfgPath, "--format", "json", filePath},
+				checkArgs,
 				strings.NewReader(""),
 				&checkOut,
 				&checkErr,
