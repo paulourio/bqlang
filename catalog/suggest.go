@@ -98,21 +98,66 @@ func (m *suggestMatcher) setTarget(target string) {
 	}
 }
 
+// canImprove reports whether a candidate of candBytes bytes can possibly
+// achieve edit distance <= bound when m.target is ASCII. Since each UTF-8 rune
+// is 1..4 bytes, candBytes < len(target)-bound cannot reach even with 1-byte
+// runes, and candBytes > 4*(len(target)+bound) cannot reach even with 4-byte
+// runes; for intermediate lengths above len(target)+bound, asciiCand confirms
+// 1-byte runes.
+func (m *suggestMatcher) canImprove(candBytes, bound int, asciiCand func() bool) bool {
+	if bound < 0 {
+		return false
+	}
+
+	if !m.targetASCII {
+		return true
+	}
+
+	tLen := len(m.target)
+	if candBytes < tLen-bound {
+		return false
+	}
+
+	if candBytes <= tLen+bound {
+		return true
+	}
+
+	if candBytes > 4*(tLen+bound) {
+		return false
+	}
+
+	return !asciiCand()
+}
+
 // refDistance returns the smallest distance from the target to the table
 // name, dataset.table and full name of ref, or a value above bound when
 // none is within bound.
 func (m *suggestMatcher) refDistance(ref TableRef, bound int) int {
 	var buf [suggestBufLen]byte
 
-	cand := appendLower(buf[:0], ref.Table)
-	best := m.distance(cand, bound)
+	best := bound + 1
+	if m.canImprove(len(ref.Table), bound, func() bool { return isASCII(ref.Table) }) {
+		cand := appendLower(buf[:0], ref.Table)
+		best = m.distance(cand, bound)
+	}
 
-	cand = appendFullName(buf[:0], ref, true)
-	best = min(best, m.distance(cand, min(bound, best-1)))
+	curBound := min(bound, best-1)
+	if m.canImprove(fullNameLen(ref), curBound, func() bool {
+		return isASCII(ref.Table) && isASCII(ref.Dataset) && isASCII(ref.Project)
+	}) {
+		cand := appendFullName(buf[:0], ref, true)
+		best = min(best, m.distance(cand, curBound))
+	}
 
 	if ref.Dataset != "" {
-		cand = appendLower(append(appendLower(buf[:0], ref.Dataset), '.'), ref.Table)
-		best = min(best, m.distance(cand, min(bound, best-1)))
+		curBound = min(bound, best-1)
+		dsTblLen := len(ref.Dataset) + 1 + len(ref.Table)
+		if m.canImprove(dsTblLen, curBound, func() bool {
+			return isASCII(ref.Table) && isASCII(ref.Dataset)
+		}) {
+			cand := appendSep2(buf[:0], ref.Dataset, ref.Table, true)
+			best = min(best, m.distance(cand, curBound))
+		}
 	}
 
 	return best
@@ -231,41 +276,108 @@ func fullNameLess(a, b TableRef) bool {
 	return string(appendFullName(bufA[:0], a, false)) < string(appendFullName(bufB[:0], b, false))
 }
 
-// appendFullName appends ref.FullName(), lower-cased when lower is set.
-func appendFullName(dst []byte, ref TableRef, lower bool) []byte {
-	add := func(dst []byte, s string) []byte {
-		if lower {
-			return appendLower(dst, s)
-		}
-
-		return append(dst, s...)
-	}
-
+func fullNameLen(ref TableRef) int {
 	switch {
 	case ref.Project != "" && ref.Dataset != "" && ref.Table != "":
-		dst = append(add(append(add(dst, ref.Project), '.'), ref.Dataset), '.')
-
-		return add(dst, ref.Table)
+		return len(ref.Project) + 1 + len(ref.Dataset) + 1 + len(ref.Table)
 	case ref.Dataset != "" && ref.Table != "":
-		return add(append(add(dst, ref.Dataset), '.'), ref.Table)
+		return len(ref.Dataset) + 1 + len(ref.Table)
 	case ref.Project != "" && ref.Dataset != "":
-		return add(append(add(dst, ref.Project), '.'), ref.Dataset)
+		return len(ref.Project) + 1 + len(ref.Dataset)
 	default:
-		return add(dst, ref.Table)
+		return len(ref.Table)
 	}
 }
 
-// appendLower appends s with ASCII letters lower-cased. Other bytes are
-// copied as they are; distance compares such names through strings.ToLower.
-func appendLower(dst []byte, s string) []byte {
+func ensureSliceLen(dst []byte, need int) []byte {
+	if need <= cap(dst) {
+		return dst[:need]
+	}
+
+	out := make([]byte, need)
+	copy(out, dst)
+
+	return out
+}
+
+func putSegment(out []byte, s string, lower bool) {
+	if !lower {
+		copy(out, s)
+
+		return
+	}
+
+	_ = out[len(s)-1]
 	for i := range len(s) {
 		c := s[i]
 		if 'A' <= c && c <= 'Z' {
 			c += 'a' - 'A'
 		}
 
-		dst = append(dst, c)
+		out[i] = c
 	}
+}
+
+func appendSep2(dst []byte, a, b string, lower bool) []byte {
+	base := len(dst)
+	total := len(a) + 1 + len(b)
+	dst = ensureSliceLen(dst, base+total)
+	out := dst[base : base+total]
+	if len(a) > 0 {
+		putSegment(out[:len(a)], a, lower)
+	}
+
+	out[len(a)] = '.'
+	if len(b) > 0 {
+		putSegment(out[len(a)+1:], b, lower)
+	}
+
+	return dst
+}
+
+// appendFullName appends ref.FullName(), lower-cased when lower is set.
+func appendFullName(dst []byte, ref TableRef, lower bool) []byte {
+	switch {
+	case ref.Project != "" && ref.Dataset != "" && ref.Table != "":
+		base := len(dst)
+		pLen, dLen, tLen := len(ref.Project), len(ref.Dataset), len(ref.Table)
+		total := pLen + 1 + dLen + 1 + tLen
+		dst = ensureSliceLen(dst, base+total)
+		out := dst[base : base+total]
+		putSegment(out[:pLen], ref.Project, lower)
+		out[pLen] = '.'
+		putSegment(out[pLen+1:pLen+1+dLen], ref.Dataset, lower)
+		out[pLen+1+dLen] = '.'
+		putSegment(out[pLen+1+dLen+1:], ref.Table, lower)
+
+		return dst
+	case ref.Dataset != "" && ref.Table != "":
+		return appendSep2(dst, ref.Dataset, ref.Table, lower)
+	case ref.Project != "" && ref.Dataset != "":
+		return appendSep2(dst, ref.Project, ref.Dataset, lower)
+	default:
+		if lower {
+			return appendLower(dst, ref.Table)
+		}
+
+		base := len(dst)
+		dst = ensureSliceLen(dst, base+len(ref.Table))
+		copy(dst[base:], ref.Table)
+
+		return dst
+	}
+}
+
+// appendLower appends s with ASCII letters lower-cased. Other bytes are
+// copied as they are; distance compares such names through strings.ToLower.
+func appendLower(dst []byte, s string) []byte {
+	if len(s) == 0 {
+		return dst
+	}
+
+	base := len(dst)
+	dst = ensureSliceLen(dst, base+len(s))
+	putSegment(dst[base:base+len(s)], s, true)
 
 	return dst
 }
