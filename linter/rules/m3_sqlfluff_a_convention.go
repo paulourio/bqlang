@@ -348,6 +348,10 @@ func checkCV09(ctx *LexicalContext) {
 	}
 
 	opts := ctx.RuleOptions("CV09")
+	if len(opts) == 0 {
+		return
+	}
+
 	words, _ := opts.Strings("blocked_words")
 	blocked := make(map[string]string, len(words))
 	for _, w := range words {

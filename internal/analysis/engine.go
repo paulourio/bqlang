@@ -899,7 +899,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
 	entry.rescanIfDirtyLocked()
 	proj := entry.projected
-	spans := splitProjectedStatements(proj.SQL, entry.text, entry.tokens)
+	spans := splitProjectedStatements(proj.SQL, entry.text, entry.tokens, entry.triggerMask)
 	entry.beginCachePass(len(spans))
 
 	var (
@@ -1856,6 +1856,7 @@ func registerRoutineFromResolved(rs googlesql.ResolvedStatementNode, ss *scriptS
 		return
 	}
 
+	r = r.WithFingerprint()
 	ss.overlay.AddRoutine(r)
 	ss.allRoutines = append(ss.allRoutines, r)
 	res.routines = append(res.routines, r)
@@ -1874,6 +1875,7 @@ func registerRoutineFromDeclaration(flatAST *sqlir.FlatAST, ss *scriptState, res
 		return
 	}
 
+	r = r.WithFingerprint()
 	ss.overlay.AddRoutine(r)
 	ss.allRoutines = append(ss.allRoutines, r)
 	res.routines = append(res.routines, r)

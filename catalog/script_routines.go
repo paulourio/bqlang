@@ -60,11 +60,32 @@ type ScriptRoutine struct {
 	// Outputs is the num_principal_components of a PCA RoutineModel, whose
 	// Columns are its feature columns; 0 when unknown.
 	Outputs int
+
+	// fingerprint caches Fingerprint() once the routine is finalized via
+	// WithFingerprint, avoiding repeated string assembly during script overlay
+	// replay on every keystroke.
+	fingerprint string
+}
+
+// WithFingerprint returns a copy of r with its Fingerprint precomputed and
+// cached so repeated overlay-digest updates do not rebuild the string.
+func (r ScriptRoutine) WithFingerprint() ScriptRoutine {
+	r.fingerprint = r.computeFingerprint()
+
+	return r
 }
 
 // Fingerprint returns a string that changes whenever the routine's name,
 // kind, or signature does.
 func (r ScriptRoutine) Fingerprint() string {
+	if r.fingerprint != "" {
+		return r.fingerprint
+	}
+
+	return r.computeFingerprint()
+}
+
+func (r ScriptRoutine) computeFingerprint() string {
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "%d:%s/%d:%s(", r.Kind, r.ModelType, r.Outputs, strings.ToLower(strings.Join(r.Name, ".")))

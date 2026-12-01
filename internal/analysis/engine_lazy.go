@@ -94,11 +94,11 @@ func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
 }
 
 // splitProjectedStatements splits the projected SQL into statements. When
-// the projection left the text unchanged (no Jinja and no comments), the
-// tokens of the text are the tokens of the projection, so the split reuses
-// them instead of scanning the whole document a second time.
-func splitProjectedStatements(projSQL, text string, tokens []syntax.Token) []syntax.StatementSpan {
-	if projSQL == text {
+// the document contains no Jinja (so projection either kept the text verbatim
+// or blanked comments/BOM in place without moving any non-trivia token), the
+// split reuses tokens instead of scanning the whole document a second time.
+func splitProjectedStatements(projSQL, text string, tokens []syntax.Token, mask syntax.TokenTriggerMask) []syntax.StatementSpan {
+	if projSQL == text || (!mask.Has(syntax.MaskHasJinja) && len(projSQL) == len(text)) {
 		return syntax.SplitStatements(projSQL, tokens)
 	}
 

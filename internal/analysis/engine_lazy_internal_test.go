@@ -24,24 +24,30 @@ func TestSplitProjectedStatementsReusesDocumentTokens(t *testing.T) {
 	}
 
 	for name, text := range docs {
-		tokens := syntax.Scan(text)
+		tokens, mask := syntax.ScanWithFlags(text)
 		proj := syntax.ProjectSQL(text, tokens)
 		want := syntax.SplitStatements(proj.SQL, nil)
 		require.NotEmpty(t, want, name)
-		assert.Equal(t, want, splitProjectedStatements(proj.SQL, text, tokens), name)
+		assert.Equal(t, want, splitProjectedStatements(proj.SQL, text, tokens, mask), name)
 	}
 
-	text := docs["plain"]
-	tokens := syntax.Scan(text)
-	proj := syntax.ProjectSQL(text, tokens)
-	require.Equal(t, text, proj.SQL, "a document without comments or Jinja projects to itself")
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{name: "plain", text: docs["plain"]},
+		{name: "commented", text: "-- header comment\n" + docs["plain"]},
+	} {
+		tokens, mask := syntax.ScanWithFlags(tc.text)
+		proj := syntax.ProjectSQL(tc.text, tokens)
 
-	// The tokens of the whole document are the large allocation a second
-	// scan makes; the spans are the same either way.
-	scanning := allocatedBytes(func() { _ = syntax.SplitStatements(proj.SQL, nil) })
-	reusing := allocatedBytes(func() { _ = splitProjectedStatements(proj.SQL, text, tokens) })
-	t.Logf("bytes allocated per split: %d scanning, %d reusing tokens", scanning, reusing)
-	assert.Less(t, reusing, scanning/2)
+		// The tokens of the whole document are the large allocation a second
+		// scan makes; the spans are the same either way.
+		scanning := allocatedBytes(func() { _ = syntax.SplitStatements(proj.SQL, nil) })
+		reusing := allocatedBytes(func() { _ = splitProjectedStatements(proj.SQL, tc.text, tokens, mask) })
+		t.Logf("%s bytes allocated per split: %d scanning, %d reusing tokens", tc.name, scanning, reusing)
+		assert.Less(t, reusing, scanning/2, tc.name)
+	}
 }
 
 // allocatedBytes returns the bytes fn allocates per call, averaged over a

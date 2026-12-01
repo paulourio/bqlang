@@ -20,12 +20,15 @@ import (
 func BenchmarkEditorKeystrokeSequence(b *testing.B) {
 	for _, n := range []int{100, 3000} {
 		b.Run(fmt.Sprintf("stmts=%d", n), func(b *testing.B) {
-			benchmarkEditorKeystrokeSequence(b, n)
+			benchmarkEditorKeystrokeSequence(b, n, true)
+		})
+		b.Run(fmt.Sprintf("stmts=%d/no-catalog-update", n), func(b *testing.B) {
+			benchmarkEditorKeystrokeSequence(b, n, false)
 		})
 	}
 }
 
-func benchmarkEditorKeystrokeSequence(b *testing.B, n int) {
+func benchmarkEditorKeystrokeSequence(b *testing.B, n int, withCatalogUpdate bool) {
 	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
 	now := func() time.Time { return fixed }
 	cacheDir := b.TempDir()
@@ -65,8 +68,10 @@ func benchmarkEditorKeystrokeSequence(b *testing.B, n int) {
 	for b.Loop() {
 		version++
 		require.NoError(b, eng.ChangeDocument(uri, version, change))
-		store.PutTable(meta)
-		eng.InvalidateCatalog(unrelated)
+		if withCatalogUpdate {
+			store.PutTable(meta)
+			eng.InvalidateCatalog(unrelated)
+		}
 
 		_, err = eng.Diagnostics(ctx, uri)
 		require.NoError(b, err)

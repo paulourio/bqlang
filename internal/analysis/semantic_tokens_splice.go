@@ -87,8 +87,13 @@ func collectSemanticInputs(snap *DocumentSnapshot, lkgTokens []ByteSemanticToken
 		sizeHint = len(prev.inputs.stmt.flat) + len(prev.inputs.stmt.flat)/32 + 64
 	}
 
+	var macros map[string]struct{}
+	if snap.TriggerMask.Has(syntax.MaskHasJinja) {
+		macros = collectJinjaMacroNames(snap.Text, snap.Tokens)
+	}
+
 	in := semanticInputs{
-		macros: collectJinjaMacroNames(snap.Text, snap.Tokens),
+		macros: macros,
 		stmt: chunkList{
 			flat:   make([]ByteSemanticToken, 0, sizeHint),
 			ends:   make([]int, 0, len(snap.Statements)),
