@@ -27,11 +27,11 @@ const (
 
 // RoutineArg is one declared argument of a ScriptRoutine.
 type RoutineArg struct {
-	Name string
+	Name string `json:"name,omitempty"`
 	// Type is the declared type; nil for ANY TYPE and for table arguments.
-	Type *ColumnMeta
+	Type *ColumnMeta `json:"type,omitempty"`
 	// IsTable marks an ANY TABLE or TABLE<...> argument of a table function.
-	IsTable bool
+	IsTable bool `json:"isTable,omitempty"`
 }
 
 // ScriptRoutine is a function, table function, or procedure that an earlier

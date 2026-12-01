@@ -137,12 +137,13 @@ type Store struct {
 	getTableCalls           atomic.Uint64
 	// refreshAt is the UnixNano time of the last RefreshAll with the API
 	// enabled (0 if none); metadata fetched before it is refetched on lookup.
-	refreshAt             atomic.Int64
-	fetchQueueFullWarned  atomic.Bool
-	modelQueueFullWarned  atomic.Bool
-	diskMissesNotMemoized atomic.Uint64
-	pruneInterval         time.Duration
-	maxMemTables          int
+	refreshAt              atomic.Int64
+	fetchQueueFullWarned   atomic.Bool
+	modelQueueFullWarned   atomic.Bool
+	routineQueueFullWarned atomic.Bool
+	diskMissesNotMemoized  atomic.Uint64
+	pruneInterval          time.Duration
+	maxMemTables           int
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -174,10 +175,17 @@ type Store struct {
 	modelPending         map[string]struct{}
 	modelNeg             map[string]negCacheEntry
 	modelCacheFullWarned bool
-	diskMisses           diskMissMemo
-	diskGen              uint64
-	fetchDoneCh          chan struct{}
-	closed               bool
+	// routines caches routines.get metadata for stored procedure CALL
+	// validation; see GetRoutine. It holds at most maxCachedRoutines entries.
+	routines               map[string]routineCacheEntry
+	routinePending         map[string]struct{}
+	routineNeg             map[string]negCacheEntry
+	routineNotFound        map[string]time.Time
+	routineCacheFullWarned bool
+	diskMisses             diskMissMemo
+	diskGen                uint64
+	fetchDoneCh            chan struct{}
+	closed                 bool
 
 	ctx         context.Context //nolint:containedctx // lifecycle context canceled by Close()
 	cancel      context.CancelFunc
@@ -185,6 +193,7 @@ type Store struct {
 	dryRunCh    chan dryRunRequestItem
 	viewProbeCh chan TableRef
 	modelCh     chan TableRef
+	routineCh   chan TableRef
 	wg          sync.WaitGroup
 }
 
@@ -221,6 +230,10 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		models:                  make(map[string]modelCacheEntry),
 		modelPending:            make(map[string]struct{}),
 		modelNeg:                make(map[string]negCacheEntry),
+		routines:                make(map[string]routineCacheEntry),
+		routinePending:          make(map[string]struct{}),
+		routineNeg:              make(map[string]negCacheEntry),
+		routineNotFound:         make(map[string]time.Time),
 		fetchDoneCh:             make(chan struct{}),
 		ctx:                     ctx,
 		cancel:                  cancel,
@@ -228,6 +241,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		dryRunCh:                make(chan dryRunRequestItem, dryRunQueueSize),
 		viewProbeCh:             make(chan TableRef, viewProbeQueueSize),
 		modelCh:                 make(chan TableRef, modelQueueSize),
+		routineCh:               make(chan TableRef, routineQueueSize),
 	}
 
 	for _, opt := range storeOpts {
@@ -272,6 +286,9 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 
 		s.wg.Add(1)
 		go s.runModelWorker()
+
+		s.wg.Add(1)
+		go s.runRoutineWorker()
 	}
 
 	return s, nil
@@ -427,6 +444,8 @@ func (s *Store) ClearNegativeCache() {
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
 	clear(s.modelNeg)
+	clear(s.routineNeg)
+	clear(s.routineNotFound)
 	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
 }
@@ -518,6 +537,22 @@ func (s *Store) pruneModelMemoryLocked(now time.Time) {
 	}
 
 	pruneExpiredNegMap(s.modelNeg, now)
+
+	for key, entry := range s.routines {
+		if s.routineExpiredLocked(entry, now) {
+			delete(s.routines, key)
+		}
+	}
+	if len(s.routines) < maxCachedRoutines {
+		s.routineCacheFullWarned = false
+	}
+
+	pruneExpiredNegMap(s.routineNeg, now)
+	for key, retryAt := range s.routineNotFound {
+		if !now.Before(retryAt) {
+			delete(s.routineNotFound, key)
+		}
+	}
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {

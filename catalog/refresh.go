@@ -187,6 +187,10 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.models)
 	s.modelCacheFullWarned = false
 	clear(s.modelNeg)
+	clear(s.routines)
+	s.routineCacheFullWarned = false
+	clear(s.routineNeg)
+	clear(s.routineNotFound)
 	clear(s.dryRunNeg)
 	s.dryRunGen++
 	s.invalidateDiskMissesLocked()

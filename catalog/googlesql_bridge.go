@@ -846,7 +846,7 @@ func (c *catalogState) tableNotFoundError(parts []string) error {
 
 func (c *catalogState) recordMiss(ref TableRef) {
 	key := ref.FullName()
-	isPending := c.store.IsPending(ref)
+	isPending := c.store.IsPending(ref) || c.store.IsRoutinePending(ref)
 
 	c.mu.Lock()
 	if _, seen := c.unresolved[key]; !seen {
@@ -1550,22 +1550,59 @@ func (c *catalogState) findProcedure(path []string) (*googlesql.Procedure, error
 		return c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: make([]RoutineArg, sp.required)})
 	}
 
-	// The catalog does not fetch routines, so a stored procedure the script
-	// does not create would be reported missing at every call. A name with
-	// a dataset, or a bare one when a default dataset is set, outside BQ.,
-	// gets a stub that takes the call's arguments, still checked as
-	// expressions; a misspelled name goes unreported until routines are
-	// fetched.
+	norm := normalizePathParts(path)
+	if proc, handled, err := c.lookupStoredProcedure(path, norm, upper); handled {
+		return proc, err
+	}
+
+	// When the BigQuery API is disabled and no routine was loaded, or while an
+	// asynchronous routines.get fetch is still in flight or transiently failed,
+	// a stored procedure outside BQ. gets a stub matching the call's arity so
+	// argument expressions are still checked without flashing false errors.
 	c.mu.Lock()
 	arity := c.callArgs
 	c.mu.Unlock()
 
-	parts := len(normalizePathParts(path))
-	if arity >= 0 && (parts >= 2 || parts == 1 && c.store.DefaultDataset() != "") && !strings.HasPrefix(upper, "BQ.") {
+	if arity >= 0 && (len(norm) >= 2 || len(norm) == 1 && c.store.DefaultDataset() != "") && !strings.HasPrefix(upper, "BQ.") {
 		return c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: make([]RoutineArg, arity)})
 	}
 
 	return nil, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
+}
+
+func (c *catalogState) lookupStoredProcedure(path, norm []string, upper string) (*googlesql.Procedure, bool, error) {
+	if len(norm) == 0 || len(norm) > 3 || strings.HasPrefix(upper, "BQ.") {
+		return nil, false, nil
+	}
+
+	if len(norm) == 1 && c.store.DefaultDataset() == "" {
+		return nil, false, nil
+	}
+
+	ref := TableRefFromPath(norm, c.store.DefaultProject(), c.store.DefaultDataset())
+	if !ref.IsComplete() {
+		return nil, false, nil
+	}
+
+	if meta, ok := c.store.GetRoutine(ref); ok {
+		if meta.RoutineType == "" || meta.RoutineType == "PROCEDURE" {
+			proc, err := c.scriptProcedure(path, ScriptRoutine{Kind: RoutineProcedure, Name: path, Args: meta.Args})
+
+			return proc, true, err
+		}
+
+		return nil, true, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
+	}
+
+	if c.store.IsRoutineNotFound(ref) {
+		return nil, true, fmt.Errorf("procedure not found: %s", strings.Join(path, "."))
+	}
+
+	if c.store.IsRoutinePending(ref) {
+		c.recordMiss(ref)
+	}
+
+	return nil, false, nil
 }
 
 // stubTVFOutputColumns returns the fixed output schema of a stubbed BigQuery
