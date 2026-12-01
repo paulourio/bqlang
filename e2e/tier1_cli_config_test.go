@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// --- F1: bqfmt CLI & .bqfmt.toml Suffix/Style Discovery ---
+// --- F1: bqfmt CLI & .bqlang/config.toml Suffix/Style Discovery ---
 
 func TestT1_F1_AllSixSuffixesDirectoryWalk(t *testing.T) {
 	t.Parallel()
@@ -67,7 +67,7 @@ func TestT1_F1_UpwardDiscovery(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "keyword_style = \"LOWER_CASE\"\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\n")
 
 	queryPath := filepath.Join(ws, "sub", "deep", "q.sql")
 	writeFile(t, queryPath, "SELECT 1 AS a FROM t\n")
@@ -86,27 +86,23 @@ func TestT1_F1_MultiStyleRegexAndInclude(t *testing.T) {
 	ws := t.TempDir()
 
 	cfg := `
-default_style = "default"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "models"
 regex = "^models/.*"
-[styles.options]
+[format.styles.options]
 indentation = 4
 keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "templates"
 include = "*.sql.tpl"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "default"
-[styles.options]
-keyword_style = "UPPER_CASE"
 `
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), cfg)
 
 	modelSQL := filepath.Join(ws, "models", "mart.sql")
 	tplSQL := filepath.Join(ws, "templates", "mart.sql.tpl")
@@ -131,20 +127,16 @@ func TestT1_F1_StdinWithStdinFilename(t *testing.T) {
 	ws := t.TempDir()
 
 	cfg := `
-default_style = "default"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "models"
 regex = "^models/.*"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
-
-[[styles]]
-name = "default"
-[styles.options]
-keyword_style = "UPPER_CASE"
 `
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), cfg)
 
 	res := runCLI(t, bin, ws, env.env, "SELECT 1 AS a\n", "-stdin-filename", filepath.Join(ws, "models", "q.sql"))
 	require.Equal(t, 0, res.exitCode, res.stderr)
@@ -179,7 +171,7 @@ func TestT1_F1_CheckDiffAndVersionFlags(t *testing.T) {
 	assert.Equal(t, 0, checkPass.exitCode)
 }
 
-// --- F2: .bqfmt.toml [lsp] Options & Validation ---
+// --- F2: .bqlang/config.toml & LSP Initialization Options Validation ---
 
 func TestT1_F2_LSPCoexistsWithAllFourLayouts(t *testing.T) {
 	t.Parallel()
@@ -187,39 +179,75 @@ func TestT1_F2_LSPCoexistsWithAllFourLayouts(t *testing.T) {
 	bin := requireBqfmt(t)
 	env := newIsolatedEnv(t)
 
-	layouts := []struct {
+	modernLayouts := []struct {
 		name string
 		toml string
 	}{
 		{
-			name: "flat",
-			toml: "keyword_style = \"LOWER_CASE\"\n\n[lsp]\ndefault_project = \"p\"\n",
+			name: "format_only",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n",
 		},
 		{
-			name: "options",
-			toml: "[options]\nkeyword_style = \"LOWER_CASE\"\n\n[lsp]\ndefault_project = \"p\"\n",
+			name: "format_and_lint",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[lint]\nignore = [\"BQP004\"]\n",
 		},
 		{
-			name: "print_options",
-			toml: "[print_options]\nkeyword_style = \"LOWER_CASE\"\n\n[lsp]\ndefault_project = \"p\"\n",
+			name: "format_and_cost",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[cost]\nwarn_above = \"1 TB\"\n",
 		},
 		{
-			name: "styles",
-			toml: "[[styles]]\nname = \"s\"\n[styles.options]\nkeyword_style = \"LOWER_CASE\"\n\n[lsp]\ndefault_project = \"p\"\n",
+			name: "format_styles_and_lint",
+			toml: "[[format.styles]]\nname = \"s\"\ninclude = \"*\"\n[format.styles.options]\nkeyword_style = \"LOWER_CASE\"\n\n[lint]\nignore = [\"BQP004\"]\n",
 		},
 	}
 
-	for _, tc := range layouts {
+	for _, tc := range modernLayouts {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			ws := t.TempDir()
-			cfgPath := filepath.Join(ws, ".bqfmt.toml")
+			cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
+			writeFile(t, cfgPath, tc.toml)
+
+			res := runCLI(t, bin, ws, env.env, "SELECT 1 AS a\n", "-config", cfgPath, "-stdin-filename", filepath.Join(ws, "q.sql"))
+			require.Equal(t, 0, res.exitCode, res.stderr)
+			assert.Equal(t, "select 1 as a\n", res.stdout)
+		})
+	}
+
+	legacyLayouts := []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "legacy_lsp",
+			toml: "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[lsp]\ndefault_project = \"p\"\n",
+		},
+		{
+			name: "legacy_options",
+			toml: "[options]\nkeyword_style = \"LOWER_CASE\"\n",
+		},
+		{
+			name: "legacy_print_options",
+			toml: "[print_options]\nkeyword_style = \"LOWER_CASE\"\n",
+		},
+		{
+			name: "legacy_styles",
+			toml: "[[styles]]\nname = \"s\"\n[styles.options]\nkeyword_style = \"LOWER_CASE\"\n",
+		},
+	}
+
+	for _, tc := range legacyLayouts {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := t.TempDir()
+			cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 			writeFile(t, cfgPath, tc.toml)
 
 			res := runCLI(t, bin, ws, env.env, "SELECT 1 AS a\n", "-config", cfgPath)
-			require.Equal(t, 0, res.exitCode, res.stderr)
-			assert.Equal(t, "select 1 as a\n", res.stdout)
+			assert.Equal(t, 2, res.exitCode)
+			assert.NotEmpty(t, strings.TrimSpace(res.stderr))
 		})
 	}
 }
@@ -229,7 +257,7 @@ func TestT1_F2_LSPDefaultValuesWhenOmitted(t *testing.T) {
 
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "keyword_style = \"UPPER_CASE\"\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"UPPER_CASE\"\n")
 
 	client := startLSP(t, ws, env.env)
 	client.initialize(t, ws)
@@ -239,7 +267,7 @@ func TestT1_F2_LSPDefaultValuesWhenOmitted(t *testing.T) {
 	client.didOpen(t, uri, "bqlang", "SELECT FROM WHERE", 1)
 
 	_, ev := client.waitDiagnostics(t, uri, cur, 10*time.Second)
-	assert.NotEmpty(t, ev.Diagnostics, "diagnostics_enabled should default to true when [lsp] is omitted")
+	assert.NotEmpty(t, ev.Diagnostics, "diagnostics_enabled should default to true when initializationOptions is omitted")
 }
 
 func TestT1_F2_LSPDefaultProjectAndDataset(t *testing.T) {
@@ -249,7 +277,7 @@ func TestT1_F2_LSPDefaultProjectAndDataset(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	for i, query := range []string{
 		"SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'",
@@ -273,7 +301,7 @@ func TestT1_F2_LSPSchemaDirsRelativeResolution(t *testing.T) {
 	otherCWD := t.TempDir()
 
 	client := startLSP(t, otherCWD, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "q.sql"))
 	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01'"
@@ -298,17 +326,16 @@ func TestT1_F2_LSPConfigDiscoveryInBqpls(t *testing.T) {
 	subEvents.TableReference.DatasetID = "sub_ds"
 	writeSchemaTableJSON(t, filepath.Join(schemaDir, "sub-proj.sub_ds.events.json"), subEvents)
 
-	cfg := `
-[lsp]
-default_project = "sub-proj"
-default_dataset = "sub_ds"
-schema_dirs = ["./schemas"]
-bigquery_api_enabled = false
-`
-	writeFile(t, filepath.Join(subWS, ".bqfmt.toml"), cfg)
+	cfg := "[format]\nkeyword_style = \"LOWER_CASE\"\n"
+	writeFile(t, filepath.Join(subWS, ".bqlang", "config.toml"), cfg)
 
 	client := startLSP(t, parentWS, env.env)
-	client.initialize(t, parentWS)
+	client.initialize(t, parentWS, map[string]any{
+		"default_project":      "sub-proj",
+		"default_dataset":      "sub_ds",
+		"schema_dirs":          []string{"./project_sub/schemas"},
+		"bigquery_api_enabled": false,
+	})
 
 	uri := pathToURI(t, filepath.Join(subWS, "models", "q.sql"))
 	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'"
@@ -317,6 +344,11 @@ bigquery_api_enabled = false
 
 	_, ev := client.waitDiagnostics(t, uri, cur, 10*time.Second)
 	assert.Empty(t, ev.Diagnostics)
+
+	edits, rpcErr := client.formatting(t, uri, 2, true)
+	require.Nil(t, rpcErr)
+	formatted := applyTextEdits(sql, edits)
+	assert.Contains(t, formatted, "select tenant_id")
 }
 
 // --- F3: bqpls CLI Subcommands & Errors ---

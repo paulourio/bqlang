@@ -1,13 +1,8 @@
-# Production bqfmt Configuration File (.bqfmt.toml)
-# Place this file in your project root or repository parent directory.
-# The bqfmt tool searches upward from the target file to locate this file.
+# Production bqlang Configuration File (.bqlang/config.toml)
+# Place this file in .bqlang/config.toml at your project root or parent directory.
+# The bqfmt and bqlint tools search upward from the target file to locate this file.
 
-default_style = "default"
-
-[[styles]]
-name = "default"
-
-[styles.options]
+[format]
 # Soft character boundary for wrapping lines.
 soft_max_cols = 120
 

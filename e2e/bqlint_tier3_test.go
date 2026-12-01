@@ -188,7 +188,7 @@ func TestTier3_01_FixFormatAfterFixAutoAndExplicit(t *testing.T) {
 	fmtBin := requireBqfmt(t)
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
 
 	rawClean := strings.Join([]string{
 		"SELECT country, COUNT(1) AS n_users",
@@ -235,7 +235,7 @@ func TestTier3_02_FixFormatAfterFixAutoWithJinja(t *testing.T) {
 	fmtBin := requireBqfmt(t)
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
 
 	rawSrc := strings.Join([]string{
 		"SELECT COUNT(1) AS cnt, user_id AS user_id, {{ metric_expr }} AS m",
@@ -279,7 +279,7 @@ func TestTier3_03_FixUnsafeUnfixableAndI1Comment(t *testing.T) {
 	bin := requireBqlint(t)
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nunfixable = [\"ST03\"]\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nunfixable = [\"ST03\"]\n")
 	qPath := filepath.Join(ws, "q.sql")
 	writeFile(t, qPath, "WITH dead AS (SELECT 1 AS x) SELECT COUNT(1) AS cnt, CASE WHEN user_id > 0 THEN 1 ELSE /* keep */ NULL END AS flg FROM users WHERE country = NULL\n")
 
@@ -312,7 +312,7 @@ func TestTier3_04_DiffShowFixesStatisticsFixOnly(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 	qPath := filepath.Join(ws, "q.sql")
-	orig := "SELECT * FROM users WHERE user_id = (SELECT COUNT(1) AS cnt FROM orders) AND country = NULL;\n\nSELECT * FROM orders;\n" //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	orig := "SELECT * FROM users WHERE user_id = (SELECT COUNT(1) AS cnt FROM orders) AND country = NULL;\n\nSELECT * FROM orders;\n"
 	writeFile(t, qPath, orig)
 
 	resDiff := runCLI(t, bin, ws, env.env, "", "--diff", "--unsafe-fixes", "q.sql")
@@ -347,7 +347,7 @@ func TestTier3_04_DiffShowFixesStatisticsFixOnly(t *testing.T) {
 	assert.Contains(t, string(afterFixOnly), "COUNT(*)")
 }
 
-// T3-05: --resolve=true + 5-level precedence (CLI > per_file_ignores > [lint.severity] > [lsp] > default).
+// T3-05: --resolve=true + precedence (CLI > per_file_ignores > [lint.severity] > default).
 func TestTier3_05_ResolveTrueFiveLevelPrecedence(t *testing.T) {
 	t.Parallel()
 
@@ -356,25 +356,18 @@ func TestTier3_05_ResolveTrueFiveLevelPrecedence(t *testing.T) {
 	ws := t.TempDir()
 	tier3SetupSchemas(t, ws)
 	cfg := strings.Join([]string{
-		"[lsp]",
-		"default_project = \"my-proj\"",
-		"default_dataset = \"analytics\"",
-		"schema_dirs = [\"./schemas\"]",
-		"bigquery_api_enabled = false",
-		"missing_partition_filter_severity = \"info\"",
-		"clustering_filter_severity = \"error\"",
-		"",
 		"[lint.severity]",
 		"BQP002 = \"error\"",
+		"BQP003 = \"error\"",
 		"",
 		"[lint.per_file_ignores]",
 		"\"staging/**/*.sql\" = [\"BQP003\"]",
 	}, "\n") + "\n"
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), cfg)
 	writeFile(t, filepath.Join(ws, "staging", "q.sql"), "SELECT order_id FROM orders\n")
 	writeFile(t, filepath.Join(ws, "prod", "q.sql"), "SELECT order_id FROM orders\n")
 
-	resBase := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--format", "json", "staging/q.sql", "prod/q.sql")
+	resBase := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "staging/q.sql", "prod/q.sql")
 	assert.Equal(t, 1, resBase.exitCode, "stderr: %s", resBase.stderr)
 	baseFindings := parseJSONFindings(t, resBase.stdout)
 
@@ -397,12 +390,12 @@ func TestTier3_05_ResolveTrueFiveLevelPrecedence(t *testing.T) {
 	assert.Equal(t, 1, prodBQP3Err)
 
 	// CLI --ignore overrides [lint.severity] while preserving per_file_ignores on BQP003.
-	resIgnore := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--ignore", "BQP002", "--format", "json", "staging/q.sql")
+	resIgnore := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--ignore", "BQP002", "--format", "json", "staging/q.sql")
 	assert.Equal(t, 0, resIgnore.exitCode, "stderr: %s", resIgnore.stderr)
 	assert.Empty(t, parseJSONFindings(t, resIgnore.stdout))
 
 	// CLI --select BQP003 overrides per_file_ignores independently.
-	resSelect := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--select", "BQP003", "--format", "json", "staging/q.sql")
+	resSelect := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--select", "BQP003", "--format", "json", "staging/q.sql")
 	assert.Equal(t, 1, resSelect.exitCode, "stderr: %s", resSelect.stderr)
 	cliFindings := parseJSONFindings(t, resSelect.stdout)
 	assert.False(t, tier3HasCode(cliFindings, "BQP002"))
@@ -418,14 +411,13 @@ func TestTier3_06_CrossSurfaceJSONParity(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 	tier3SetupSchemas(t, ws)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	sql := "SELECT tenant_id AS tenant_id, COUNT(1) AS cnt FROM events WHERE event_type NOT IN ('a', NULL) GROUP BY tenant_id\n"
 	qPath := filepath.Join(ws, "q.sql")
 	writeFile(t, qPath, sql)
 
-	resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--format", "json", "q.sql")
-	resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--format", "json", "q.sql")
+	resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "q.sql")
+	resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "q.sql")
 	assert.Equal(t, 1, resLint.exitCode, "stderr: %s", resLint.stderr)
 	assert.Equal(t, 1, resCheck.exitCode, "stderr: %s", resCheck.stderr)
 
@@ -442,7 +434,7 @@ func TestTier3_06_CrossSurfaceJSONParity(t *testing.T) {
 
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
-	client.initializeWithLintCaps(t, ws, nil)
+	client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 	uri := pathToURI(t, qPath)
 	cursor := client.diagCursor()
 	client.didOpen(t, uri, "bqlang", sql, 1)
@@ -452,7 +444,7 @@ func TestTier3_06_CrossSurfaceJSONParity(t *testing.T) {
 	assert.Equal(t, normLint, normLSP)
 }
 
-// T3-07: lint_cache.db warm hit + .bqfmt.toml config change invalidation + bqlint clean.
+// T3-07: lint_cache.db warm hit + .bqlang/config.toml config change invalidation + bqlint clean.
 func TestTier3_07_LintCacheConfigInvalidationAndClean(t *testing.T) {
 	t.Parallel()
 
@@ -460,7 +452,7 @@ func TestTier3_07_LintCacheConfigInvalidationAndClean(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 	cacheDir := filepath.Join(ws, "cache")
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 	writeDiskCacheTable(t, cacheDir, standardEventsSchema(), time.Now())
 	writeFile(t, cfgPath, "[lint]\nignore = []\n")
 	writeFile(t, filepath.Join(ws, "q.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
@@ -547,7 +539,7 @@ func TestTier3_09_AddNoqaCleanManualFixBQL001Cleanup(t *testing.T) {
 	assert.NotContains(t, string(finalBytes), "noqa")
 }
 
-// T3-10: migrate-sqlfluff -> generated .bqfmt.toml -> bqlint execution.
+// T3-10: migrate-sqlfluff -> generated .bqlang/config.toml -> bqlint execution.
 func TestTier3_10_MigrateSQLFluffToBqlintExecution(t *testing.T) {
 	t.Parallel()
 
@@ -567,7 +559,7 @@ func TestTier3_10_MigrateSQLFluffToBqlintExecution(t *testing.T) {
 	resMig := runCLI(t, bin, ws, env.env, "", "migrate-sqlfluff", ".sqlfluff")
 	assert.Equal(t, 0, resMig.exitCode, "stderr: %s", resMig.stderr)
 
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 	writeFile(t, cfgPath, resMig.stdout)
 	writeFile(t, filepath.Join(ws, "q.sql"), "SELECT user_id FROM users WHERE country <> 'US' LIMIT 5 OFFSET 1\n")
 
@@ -587,7 +579,7 @@ func TestTier3_11_PipeSyntaxCTEWithResolveAndFix(t *testing.T) {
 	ws := t.TempDir()
 	tier3SetupSchemas(t, ws)
 	qPath := filepath.Join(ws, "pipe.sql")
-	sql := "WITH c AS (SELECT order_id, order_dt, tenant_id FROM orders) FROM c |> WHERE order_dt = DATE '2026-03-01' AND tenant_id = 't1' |> SELECT *, order_id + 1 AS next_id\n" //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	sql := "WITH c AS (SELECT order_id, order_dt, tenant_id FROM orders) FROM c |> WHERE order_dt = DATE '2026-03-01' AND tenant_id = 't1' |> SELECT *, order_id + 1 AS next_id\n"
 	writeFile(t, qPath, sql)
 
 	resCheck := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--fail-on", "info", "--schema-dir", "./schemas", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "pipe.sql")
@@ -632,7 +624,7 @@ func TestTier3_12_GQLGraphTableNoqaRangeAndFix(t *testing.T) {
 	assert.Contains(t, string(after), "a.tier IS NULL")
 }
 
-// T3-13: .gitignore + [lint].extend_exclude + CLI --exclude + --respect-gitignore=false + per_file_ignores + nested .bqfmt.toml.
+// T3-13: .gitignore + [lint].extend_exclude + CLI --exclude + --respect-gitignore=false + per_file_ignores + nested .bqlang/config.toml.
 func TestTier3_13_GitignoreExcludePerFileIgnoresAndNestedConfig(t *testing.T) {
 	t.Parallel()
 
@@ -640,12 +632,12 @@ func TestTier3_13_GitignoreExcludePerFileIgnoresAndNestedConfig(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 	writeFile(t, filepath.Join(ws, ".gitignore"), "git_ign/\n")
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nextend_exclude = [\"vendor/**\"]\n\n[lint.per_file_ignores]\n\"git_ign/*.sql\" = [\"BQP004\"]\n")
-	writeFile(t, filepath.Join(ws, "sub", ".bqfmt.toml"), "[lint]\nignore = [\"CV04\"]\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nextend_exclude = [\"vendor/**\"]\n\n[lint.per_file_ignores]\n\"git_ign/*.sql\" = [\"BQP004\"]\n")
+	writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint]\nignore = [\"CV04\"]\n")
 
 	writeFile(t, filepath.Join(ws, "vendor", "v.sql"), "SELECT COUNT(1) AS c FROM users\n")
 	writeFile(t, filepath.Join(ws, "cli_skip", "c.sql"), "SELECT COUNT(1) AS c FROM users\n")
-	writeFile(t, filepath.Join(ws, "git_ign", "g.sql"), "SELECT * FROM users WHERE country = NULL\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	writeFile(t, filepath.Join(ws, "git_ign", "g.sql"), "SELECT * FROM users WHERE country = NULL\n")
 	writeFile(t, filepath.Join(ws, "sub", "s.sql"), "SELECT COUNT(1) AS c FROM users\n")
 
 	res := runCLI(t, bin, ws, env.env, "", "--respect-gitignore=false", "--exclude", "cli_skip/**", "--format", "json", ".")
@@ -718,7 +710,7 @@ func TestTier3_15_PartialCatalogResolveWithJinjaFallback(t *testing.T) {
 	tier3SetupSchemas(t, ws)
 
 	writeFile(t, filepath.Join(ws, "known_part.sql"), "SELECT order_id FROM orders\n")
-	writeFile(t, filepath.Join(ws, "mixed.sql.j2"), "SELECT * FROM {{ ref('orders') }} WHERE country = NULL\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	writeFile(t, filepath.Join(ws, "mixed.sql.j2"), "SELECT * FROM {{ ref('orders') }} WHERE country = NULL\n")
 
 	res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./schemas", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "known_part.sql", "mixed.sql.j2")
 	assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -787,7 +779,7 @@ func TestTier3_17_RulesExplainCustomOptionsAndBQNPack(t *testing.T) {
 		"[lint.rules.bqp004]",
 		"exempt_tables = [\"my_proj.analytics.users\"]",
 	}, "\n") + "\n"
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), cfg)
 	writeFile(t, filepath.Join(ws, "q.sql"), strings.Join([]string{
 		"CREATE TABLE p.ecom_sales_04_anl.order_fact (order_id INT64, legacy_col STRING);",
 		"SELECT * FROM my_proj.analytics.users;",
@@ -812,7 +804,7 @@ func TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig(t *testing.T)
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-	client.initializeWithLintCaps(t, ws, nil)
+	client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 	sql := "select count(1) as cnt, tenant_id as tenant_id from events group by tenant_id\n"
 	uri := pathToURI(t, filepath.Join(ws, "q.sql"))
 	cursor := client.diagCursor()
@@ -855,9 +847,9 @@ func TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig(t *testing.T)
 	curOff := client.diagCursor()
 	client.notify(t, "workspace/didChangeConfiguration", map[string]any{
 		"settings": map[string]any{
-			"bqpls": map[string]any{
+			"bqpls": standardLSPInitOptions(map[string]any{
 				"require_partition_filter_severity": "off",
-			},
+			}),
 		},
 	})
 	hasBQP001 := func(diags []lspDiagnostic317, severity int) bool {
@@ -880,9 +872,9 @@ func TestTier3_18_LSPCodeActionResolveFormattingAndDidChangeConfig(t *testing.T)
 	curErr := client.diagCursor()
 	client.notify(t, "workspace/didChangeConfiguration", map[string]any{
 		"settings": map[string]any{
-			"bqpls": map[string]any{
+			"bqpls": standardLSPInitOptions(map[string]any{
 				"require_partition_filter_severity": "error",
-			},
+			}),
 		},
 	})
 	diagsErr := client.waitDiagnostics317Until(t, uri, curErr, 10*time.Second, func(d []lspDiagnostic317) bool {
@@ -930,18 +922,18 @@ func TestTier3_19_ProceduralScriptResolveAndUnsafeFix(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(string(after), "EXCEPTION WHEN ERROR THEN"), "BQC004 has no autofix, so the handler is left as written")
 }
 
-// T3-20: --stdin-filename + nested .bqfmt.toml + --diff (and exit 2 with positional arg).
+// T3-20: --stdin-filename + nested .bqlang/config.toml + --diff (and exit 2 with positional arg).
 func TestTier3_20_StdinFilenameNestedConfigAndDiff(t *testing.T) {
 	t.Parallel()
 
 	bin := requireBqlint(t)
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nignore = []\n")
-	writeFile(t, filepath.Join(ws, "sub", ".bqfmt.toml"), "[lint]\nignore = [\"BQP004\"]\n\n[lint.per_file_ignores]\n\"special/*.sql\" = [\"CV05\"]\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nignore = []\n")
+	writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "[lint]\nignore = [\"BQP004\"]\n\n[lint.per_file_ignores]\n\"special/*.sql\" = [\"CV05\"]\n")
 	writeFile(t, filepath.Join(ws, "real.sql"), "SELECT 1 AS ok\n")
 
-	sql := "SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n" //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	sql := "SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n"
 	resJSON := runCLI(t, bin, ws, env.env, sql, "--stdin-filename", "sub/special/q.sql", "--format", "json")
 	assert.Equal(t, 1, resJSON.exitCode, "stderr: %s", resJSON.stderr)
 	findings := parseJSONFindings(t, resJSON.stdout)
@@ -996,7 +988,7 @@ func TestTier3_22_LSPStaleDataExecuteCommandAndFormatting(t *testing.T) {
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-	client.initializeWithLintCaps(t, ws, nil)
+	client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 
 	explainRaw, explainErr := client.executeCommand(t, "bqpls.explainRule", "CV04")
 	require.Nil(t, explainErr)

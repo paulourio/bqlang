@@ -378,17 +378,17 @@ func TestSemanticFalseErrorsAcrossSurfaces(t *testing.T) {
 	for _, tc := range cases {
 		file := tc.name + ".sql"
 
-		resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--select", "semantic", "--format", "json", file)
+		resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--select", "semantic", "--format", "json", file)
 		assertMessages(t, "bqlint --resolve", tc, semanticMessages(parseJSONFindings(t, resLint.stdout)))
 
-		resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--format", "json", file)
+		resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", file)
 		assertMessages(t, "bqpls check", tc, semanticMessages(parseJSONFindings(t, resCheck.stdout)))
 	}
 
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-	client.initializeWithLintCaps(t, ws, nil)
+	client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 	for _, tc := range cases {
 		uri := pathToURI(t, filepath.Join(ws, tc.name+".sql"))
 		cursor := client.diagCursor()

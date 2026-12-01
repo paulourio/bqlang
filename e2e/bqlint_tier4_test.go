@@ -555,7 +555,7 @@ func TestTier4_03_CIPipelineAutofixAndReporters(t *testing.T) {
 		fmtBin := requireBqfmt(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nformat_after_fix = \"auto\"\n")
 
 		fmtRes := runCLI(t, fmtBin, ws, env.env, "SELECT COUNT(1) AS cnt, user_id AS user_id FROM users\n")
 		require.Equal(t, 0, fmtRes.exitCode, "stderr: %s", fmtRes.stderr)
@@ -704,7 +704,7 @@ func TestTier4_04_MultiDialectWorkspaceAndNamingPack(t *testing.T) {
 	writeFile(t, filepath.Join(ws, "vendor", "ignored.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 	writeFile(t, filepath.Join(ws, "ignored_gen", "drop.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 	writeFile(t, filepath.Join(ws, "ignored_gen", "keep.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
-	writeFile(t, filepath.Join(ws, "staging", "stg_orders.sql"), "SELECT * FROM orders\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+	writeFile(t, filepath.Join(ws, "staging", "stg_orders.sql"), "SELECT * FROM orders\n")
 	writeFile(t, filepath.Join(ws, "sub", "child_ok.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 	writeFile(t, filepath.Join(ws, "sub", "child_bad.sql"), "CREATE TABLE p.ecom_sales_04_anl.orders_bad (order_id INT64);\n")
 
@@ -721,7 +721,7 @@ func TestTier4_04_MultiDialectWorkspaceAndNamingPack(t *testing.T) {
 		"|> WHERE country = NULL",
 		"|> SELECT *, UPPER(country) AS c_up",
 	}, "\n")+"\n")
-	writeFile(t, filepath.Join(ws, "graph", "network.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account)-[e:Transfers]->*(b:Account) WHERE a.tier = NULL RETURN a)\n") //nolint:unqueryvet // GQL fixture exercising GRAPH_TABLE wildcard projection
+	writeFile(t, filepath.Join(ws, "graph", "network.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH (a:Account)-[e:Transfers]->*(b:Account) WHERE a.tier = NULL RETURN a)\n")
 	writeFile(t, filepath.Join(ws, "ml", "train_model.sql"), strings.Join([]string{
 		"CREATE OR REPLACE MODEL my_proj.ecom_sales_06_trn.churn_mdl",
 		"TRANSFORM (",
@@ -817,8 +817,8 @@ func TestTier4_05_CrossSurfaceJSONParity(t *testing.T) {
 	qPath := filepath.Join(ws, "q.sql")
 	writeFile(t, qPath, sql)
 
-	resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--format", "json", "q.sql")
-	resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--format", "json", "q.sql")
+	resLint := runCLI(t, lintBin, ws, env.env, "", "--resolve=true", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "q.sql")
+	resCheck := runCLI(t, plsBin, ws, env.env, "", "check", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "q.sql")
 	assert.Equal(t, 1, resLint.exitCode, "stderr: %s", resLint.stderr)
 	assert.Equal(t, 1, resCheck.exitCode, "stderr: %s", resCheck.stderr)
 
@@ -836,7 +836,7 @@ func TestTier4_05_CrossSurfaceJSONParity(t *testing.T) {
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-	client.initializeWithLintCaps(t, ws, nil)
+	client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 	uri := pathToURI(t, qPath)
 	cursor := client.diagCursor()
 	client.didOpen(t, uri, "bqlang", sql, 1)
@@ -855,7 +855,7 @@ func TestTier4_06_LSP317FullEditingLifecycle(t *testing.T) {
 	client := startLSP(t, ws, env.env)
 	defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-	initRes := client.initializeWithLintCaps(t, ws, nil)
+	initRes := client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 	caps, ok := initRes["capabilities"].(map[string]any)
 	require.True(t, ok, "capabilities object required")
 	caProvider, ok := caps["codeActionProvider"].(map[string]any)
@@ -1072,7 +1072,7 @@ func TestTier4_07_WarmColdLintCacheAndSchemaEvolution(t *testing.T) {
 	assert.True(t, catalogCacheExists(cacheDir))
 }
 
-// T4-8: Legacy onboarding workflow (migrate-sqlfluff -> .bqfmt.toml -> --add-noqa -> clean exit 0).
+// T4-8: Legacy onboarding workflow (migrate-sqlfluff -> .bqlang/config.toml -> --add-noqa -> clean exit 0).
 func TestTier4_08_LegacyOnboardingWorkflow(t *testing.T) {
 	t.Parallel()
 
@@ -1094,7 +1094,7 @@ func TestTier4_08_LegacyOnboardingWorkflow(t *testing.T) {
 	assert.Contains(t, resMig.stdout, "[lint]")
 	assert.Contains(t, resMig.stdout, "AM09")
 
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 	writeFile(t, cfgPath, resMig.stdout)
 
 	legacyPath := filepath.Join(ws, "legacy.sql")

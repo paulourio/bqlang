@@ -833,7 +833,7 @@ func (c *lspClient) cancelRequest(t *testing.T, id any) {
 	c.notify(t, "$/cancelRequest", map[string]any{"id": id})
 }
 
-func (c *lspClient) initialize(t *testing.T, workspaceDir string) map[string]any {
+func (c *lspClient) initialize(t *testing.T, workspaceDir string, initOpts ...map[string]any) map[string]any {
 	t.Helper()
 
 	rootURI := ""
@@ -876,6 +876,9 @@ func (c *lspClient) initialize(t *testing.T, workspaceDir string) map[string]any
 				},
 			},
 		},
+	}
+	if len(initOpts) > 0 && initOpts[0] != nil {
+		params["initializationOptions"] = initOpts[0]
 	}
 
 	raw := c.call(t, "initialize", params)
@@ -1904,7 +1907,21 @@ func writeDiskCacheTable(t *testing.T, cacheDir string, spec schemaTableSpec, fe
 	require.NoError(t, err)
 }
 
-func setupStandardWorkspace(t *testing.T, extraLSP string) (string, string) {
+func standardLSPInitOptions(overrides ...map[string]any) map[string]any {
+	opts := map[string]any{
+		"default_project":      "my-proj",
+		"default_dataset":      "analytics",
+		"schema_dirs":          []string{"./schemas"},
+		"bigquery_api_enabled": false,
+	}
+	for _, ov := range overrides {
+		maps.Copy(opts, ov)
+	}
+
+	return opts
+}
+
+func setupStandardWorkspace(t *testing.T, extraConfig string) (string, string) {
 	t.Helper()
 
 	ws := t.TempDir()
@@ -1912,8 +1929,11 @@ func setupStandardWorkspace(t *testing.T, extraLSP string) (string, string) {
 	writeSchemaTableJSON(t, filepath.Join(schemaDir, "my-proj.analytics.events.json"), standardEventsSchema())
 	writeSchemaTableJSON(t, filepath.Join(schemaDir, "my-proj.analytics.users.json"), usersSchema())
 
-	cfgContent := "keyword_style = \"UPPER_CASE\"\nindentation = 2\n\n[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n" + extraLSP
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
+	cfgContent := "[format]\nkeyword_style = \"UPPER_CASE\"\nindentation = 2\n"
+	if extraConfig != "" {
+		cfgContent += "\n" + extraConfig
+	}
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 	writeFile(t, cfgPath, cfgContent)
 
 	return ws, cfgPath

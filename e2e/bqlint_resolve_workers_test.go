@@ -57,6 +57,8 @@ func TestBqlintResolveWorkersMatchSerial(t *testing.T) {
 			}
 
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
 				env := newIsolatedEnv(t)
 				args := append([]string{
 					"--resolve=true", "--schema-dir", "./schemas", "--project", "corp-prod",

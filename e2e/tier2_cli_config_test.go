@@ -143,12 +143,18 @@ func TestT2_F2_UnknownLSPKeyRejected(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 
-	cfg := filepath.Join(ws, ".bqfmt.toml")
+	cfg := filepath.Join(ws, ".bqlang", "config.toml")
 	writeFile(t, cfg, "[lsp]\nbad_key = true\n")
 
 	res := runCLI(t, bin, ws, env.env, "SELECT 1\n", "-config", cfg)
 	assert.Equal(t, 2, res.exitCode)
-	assert.Contains(t, res.stderr, `unknown option "lsp.bad_key"`)
+	assert.Contains(t, res.stderr, "[lsp] is not part of config.toml")
+
+	cfgBadFmt := filepath.Join(ws, "bad_fmt.toml")
+	writeFile(t, cfgBadFmt, "[format]\nbad_key = true\n")
+	resBadFmt := runCLI(t, bin, ws, env.env, "SELECT 1\n", "-config", cfgBadFmt)
+	assert.Equal(t, 2, resBadFmt.exitCode)
+	assert.Contains(t, resBadFmt.stderr, `unknown option "format.bad_key"`)
 }
 
 func TestT2_F2_NegativeCacheTTLRejected(t *testing.T) {
@@ -158,8 +164,8 @@ func TestT2_F2_NegativeCacheTTLRejected(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 
-	cfg := filepath.Join(ws, ".bqfmt.toml")
-	writeFile(t, cfg, "[lsp]\ncache_ttl_seconds = -5\n")
+	cfg := filepath.Join(ws, ".bqlang", "config.toml")
+	writeFile(t, cfg, "[lint]\ncache_max_mb = -5\n")
 
 	res := runCLI(t, bin, ws, env.env, "SELECT 1\n", "-config", cfg)
 	assert.Equal(t, 2, res.exitCode)
@@ -178,12 +184,14 @@ func TestT2_F2_ZeroCacheTTLDisablesDiskReuse(t *testing.T) {
 	cached.TableReference.TableID = "zero_ttl_tbl"
 	writeDiskCacheTable(t, cacheDir, cached, time.Now())
 
-	cfg := fmt.Sprintf("[lsp]\ndefault_project = %q\ndefault_dataset = %q\nbigquery_api_enabled = false\ncache_dir = %q\ncache_ttl_seconds = 0\n",
-		"my-proj", "analytics", filepath.ToSlash(cacheDir))
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
-
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, map[string]any{
+		"default_project":      "my-proj",
+		"default_dataset":      "analytics",
+		"bigquery_api_enabled": false,
+		"cache_dir":            filepath.ToSlash(cacheDir),
+		"cache_ttl_seconds":    0,
+	})
 
 	sql := "SELECT country FROM zero_ttl_tbl"
 	uri := pathToURI(t, filepath.Join(ws, "zero_ttl.sql"))
@@ -205,8 +213,8 @@ func TestT2_F2_InvalidPartitionSeverityRejected(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 
-	cfg := filepath.Join(ws, ".bqfmt.toml")
-	writeFile(t, cfg, "[lsp]\nrequire_partition_filter_severity = \"critical\"\n")
+	cfg := filepath.Join(ws, ".bqlang", "config.toml")
+	writeFile(t, cfg, "[lint.severity]\nBQP001 = \"critical\"\n")
 
 	res := runCLI(t, bin, ws, env.env, "SELECT 1\n", "-config", cfg)
 	assert.Equal(t, 2, res.exitCode)
@@ -218,7 +226,7 @@ func TestT2_F2_MalformedLSPConfigFallbackInBqpls(t *testing.T) {
 
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\nbad_key = [unclosed\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nbad_key = [unclosed\n")
 
 	client := startLSP(t, ws, env.env)
 	client.initialize(t, ws)
@@ -307,20 +315,28 @@ func TestT2_F3_ServeWithExplicitConfigAndLogFile(t *testing.T) {
 	customEvents.TableReference.DatasetID = "custom_ds"
 	writeSchemaTableJSON(t, filepath.Join(schemaDir, "custom-proj.custom_ds.events.json"), customEvents)
 
-	customCfg := filepath.Join(t.TempDir(), "custom.bqfmt.toml")
-	writeFile(t, customCfg, fmt.Sprintf("[lsp]\ndefault_project = %q\ndefault_dataset = %q\nschema_dirs = [%q]\nbigquery_api_enabled = false\n",
-		"custom-proj", "custom_ds", schemaDir))
+	customCfg := filepath.Join(t.TempDir(), "custom.toml")
+	writeFile(t, customCfg, "[format]\nkeyword_style = \"LOWER_CASE\"\n")
 
 	logPath := filepath.Join(t.TempDir(), "bqpls.log")
 	client := startLSP(t, ws, env.env, "-config", customCfg, "-log-file", logPath, "-debug")
-	client.initialize(t, ws)
+	client.initialize(t, ws, map[string]any{
+		"default_project":      "custom-proj",
+		"default_dataset":      "custom_ds",
+		"schema_dirs":          []string{schemaDir},
+		"bigquery_api_enabled": false,
+	})
 
 	uri := pathToURI(t, filepath.Join(ws, "custom.sql"))
+	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'"
 	cur := client.diagCursor()
-	client.didOpen(t, uri, "bqlang", "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'", 1)
+	client.didOpen(t, uri, "bqlang", sql, 1)
 
 	_, ev := client.waitDiagnostics(t, uri, cur, 10*time.Second)
 	assert.Empty(t, ev.Diagnostics)
+	edits, rpcErr := client.formatting(t, uri, 2, true)
+	require.Nil(t, rpcErr)
+	assert.Contains(t, applyTextEdits(sql, edits), "select tenant_id")
 	assert.Equal(t, 0, client.shutdownAndExit(t))
 
 	logData, err := os.ReadFile(logPath)

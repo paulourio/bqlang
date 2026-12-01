@@ -3,7 +3,6 @@ package e2e_test
 import (
 	"encoding/json"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -88,14 +87,6 @@ func TestE2E_LintMissingPartitionAndClusteringLSPAndCLI(t *testing.T) {
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.orders.json"), ordersSpec)
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.tenants.json"), tenantsSpec)
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.file_downloads.json"), downloadsSpec)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), strings.Join([]string{
-		"[lsp]",
-		"default_project = \"my-proj\"",
-		"default_dataset = \"analytics\"",
-		"schema_dirs = [\"./schemas\"]",
-		"bigquery_api_enabled = false",
-		"",
-	}, "\n"))
 
 	badFile := filepath.Join(ws, "queries", "unfiltered.sql")
 	joinOKFile := filepath.Join(ws, "queries", "join_ok.sql")
@@ -113,18 +104,18 @@ func TestE2E_LintMissingPartitionAndClusteringLSPAndCLI(t *testing.T) {
 	)
 
 	// 1. CLI check on clean files returns exit 0.
-	resOK := runCLI(t, bqpls, ws, env.env, "", "check", joinOKFile, pypiOKFile)
+	resOK := runCLI(t, bqpls, ws, env.env, "", "check", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", joinOKFile, pypiOKFile)
 	assert.Equal(t, 0, resOK.exitCode, resOK.stderr)
 	assert.Empty(t, resOK.stdout)
 
 	// 2. CLI check on directory finds unfiltered.sql and returns exit 1 with both lint codes.
-	resText := runCLI(t, bqpls, ws, env.env, "", "check", filepath.Join(ws, "queries"))
+	resText := runCLI(t, bqpls, ws, env.env, "", "check", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", filepath.Join(ws, "queries"))
 	assert.Equal(t, 1, resText.exitCode, resText.stderr)
 	assert.Contains(t, resText.stdout, "warning[BQP002]")
 	assert.Contains(t, resText.stdout, "warning[BQP003]")
 
 	// 3. CLI lint -format json returns structured JSON diagnostics.
-	resJSON := runCLI(t, bqpls, ws, env.env, "", "lint", "-format", "json", badFile)
+	resJSON := runCLI(t, bqpls, ws, env.env, "", "lint", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "-format", "json", badFile)
 	assert.Equal(t, 1, resJSON.exitCode, resJSON.stderr)
 	var parsed []map[string]any
 	require.NoError(t, json.Unmarshal([]byte(resJSON.stdout), &parsed))
@@ -132,7 +123,7 @@ func TestE2E_LintMissingPartitionAndClusteringLSPAndCLI(t *testing.T) {
 
 	// 4. LSP server integration emits both warnings on didOpen and clears them when fixed.
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, badFile)
 	cur := client.diagCursor()

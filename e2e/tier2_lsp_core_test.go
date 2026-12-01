@@ -22,7 +22,7 @@ func TestT2_F4_MalformedFramingAndInvalidJSON(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	curNull := client.nullErrCursor()
 	badBody := `{invalid!`
@@ -69,7 +69,7 @@ func TestT2_F4_SequentialMultiChangeInOneNotification(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "multi_change.sql"))
 	initial := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01'"
@@ -111,7 +111,7 @@ func TestT2_F4_CancelRequestAndUnknownCancelID(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	var lines []string
 	for i := range 80 {
@@ -169,7 +169,7 @@ func TestT2_F4_OutOfBoundsPositionClamping(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "empty_oob.sql"))
 	client.didOpen(t, uri, "bqlang", "", 1)
@@ -197,7 +197,7 @@ func TestT2_F5_EmptyAndWhitespaceOnlyDocumentTokens(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	for i, src := range []string{"", "   \n\n  \t "} {
 		uri := pathToURI(t, filepath.Join(ws, fmt.Sprintf("ws_%d.sql", i)))
@@ -219,7 +219,7 @@ func TestT2_F5_UnclosedStringsCommentsAndJinjaTags(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	cases := []string{
 		"SELECT 'unclosed string",
@@ -245,7 +245,7 @@ func TestT2_F5_MultiLineCommentAndTripleQuotedSplit(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "/* line1\nline2\nline3 */\nSELECT '''a\nb\nc''' AS s"
 	uri := pathToURI(t, filepath.Join(ws, "multiline.sql"))
@@ -275,7 +275,7 @@ func TestT2_F5_LKGRetentionAndShiftingOnSyntaxError(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	validSQL := "SELECT event_date, tenant_id\nFROM events\nWHERE event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "lkg.sql"))
@@ -324,7 +324,7 @@ func TestT2_F5_StalePreviousResultIdAndNoOpDelta(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "stale_delta.sql"))
 	client.didOpen(t, uri, "bqlang", "SELECT event_date FROM events WHERE event_date = '2026-01-01'", 1)
@@ -359,7 +359,7 @@ func TestT2_F6_CaseInsensitiveAndBacktickedIdentifiers(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT EVENT_DATE, TENANT_ID FROM `MY-PROJ.Analytics.Events` WHERE EVENT_DATE = '2026-01-01' AND TENANT_ID = 't1'"
 	uri := pathToURI(t, filepath.Join(ws, "case.sql"))
@@ -383,10 +383,9 @@ func TestT2_F6_IngestionTimePartitioningPseudoCols(t *testing.T) {
 		RequirePartitionFilter: true,
 	}
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.ing_only.json"), ing)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT _PARTITIONTIME, _PARTITIONDATE, tenant_id FROM ing_only WHERE _PARTITIONDATE = '2026-01-01' AND tenant_id = 't1'"
 	uri := pathToURI(t, filepath.Join(ws, "ing.sql"))
@@ -418,12 +417,14 @@ func TestT2_F6_ExpiredDiskCacheEvicted(t *testing.T) {
 	expired.TableReference.TableID = "expired_tbl"
 	writeDiskCacheTable(t, cacheDir, expired, time.Now().Add(-2*time.Hour))
 
-	cfg := fmt.Sprintf("[lsp]\ndefault_project = %q\ndefault_dataset = %q\nbigquery_api_enabled = false\ncache_dir = %q\ncache_ttl_seconds = 60\n",
-		"my-proj", "analytics", filepath.ToSlash(cacheDir))
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), cfg)
-
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, map[string]any{
+		"default_project":      "my-proj",
+		"default_dataset":      "analytics",
+		"bigquery_api_enabled": false,
+		"cache_dir":            filepath.ToSlash(cacheDir),
+		"cache_ttl_seconds":    60,
+	})
 
 	sql := "SELECT country FROM expired_tbl"
 	uri := pathToURI(t, filepath.Join(ws, "expired.sql"))
@@ -448,10 +449,13 @@ func TestT2_F6_OfflineBigQueryAPINonBlocking(t *testing.T) {
 
 	env := newIsolatedEnv(t, "PATH="+binDir+":/usr/bin:/bin")
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"p\"\ndefault_dataset = \"d\"\nbigquery_api_enabled = true\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, map[string]any{
+		"default_project":      "p",
+		"default_dataset":      "d",
+		"bigquery_api_enabled": true,
+	})
 
 	start := time.Now()
 	uri := pathToURI(t, filepath.Join(ws, "offline_api.sql"))
@@ -471,7 +475,7 @@ func TestT2_F6_CorruptSchemaJSONResilience(t *testing.T) {
 	writeFile(t, filepath.Join(ws, "schemas", "my-proj.analytics.corrupt.json"), `{not valid json`)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1'"
 	uri := pathToURI(t, filepath.Join(ws, "resilient.sql"))
@@ -488,10 +492,10 @@ func TestT2_F7_DiagnosticsDisabledToggle(t *testing.T) {
 	t.Parallel()
 
 	env := newIsolatedEnv(t)
-	ws, _ := setupStandardWorkspace(t, "diagnostics_enabled = false\n")
+	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions(map[string]any{"diagnostics_enabled": false}))
 
 	uri := pathToURI(t, filepath.Join(ws, "no_diag.sql"))
 	cur := client.diagCursor()
@@ -527,10 +531,11 @@ func TestT2_F7_UncachedTableSuppressionWhenAPIEnabled(t *testing.T) {
 
 	env := newIsolatedEnv(t, "PATH=/usr/bin:/bin")
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\nbigquery_api_enabled = true\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, map[string]any{
+		"bigquery_api_enabled": true,
+	})
 
 	uri1 := pathToURI(t, filepath.Join(ws, "uncached.sql"))
 	cur := client.diagCursor()
@@ -551,7 +556,7 @@ func TestT2_F7_SecondaryJinjaElifElseNoDuplicateErrors(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"SELECT tenant_id FROM events",
@@ -595,10 +600,9 @@ func TestT2_F7_RangePartitioningFilterCheck(t *testing.T) {
 		},
 	}
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.bucketed.json"), ranged)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "range.sql"))
 	cur := client.diagCursor()
@@ -620,7 +624,7 @@ func TestT2_F7_PartitionedInsideSubqueryOrAlias(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT e.tenant_id FROM (SELECT event_date, tenant_id FROM events WHERE event_date = '2026-01-01' AND tenant_id = 't1') e"
 	uri := pathToURI(t, filepath.Join(ws, "subq.sql"))

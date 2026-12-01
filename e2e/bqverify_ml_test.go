@@ -128,7 +128,7 @@ func bqvCheckMLPredict(t *testing.T, e *bqvEnv) {
 		ref := catalog.TableRef{Project: e.c.project, Dataset: e.ds.ID, Table: m.name}
 		for _, settings := range m.settings {
 			t.Run("ML.PREDICT columns: "+m.name+settings, func(t *testing.T) {
-				sql := fmt.Sprintf("SELECT * FROM ML.PREDICT(MODEL %s, %s%s)", e.table(m.name), bqvPredictInput, settings) //nolint:unqueryvet // the check compares ML.PREDICT's whole output
+				sql := fmt.Sprintf("SELECT * FROM ML.PREDICT(MODEL %s, %s%s)", e.table(m.name), bqvPredictInput, settings)
 
 				dry := e.run(t, sql, bqvRun{Dry: true})
 				if dry.Err != "" {
@@ -175,7 +175,7 @@ AS SELECT TIMESTAMP_ADD(TIMESTAMP '2024-01-01', INTERVAL d DAY) AS ts, d * 1.5 +
 		{"arima", "", "ARIMA model is unsupported in ml.predict"},
 	} {
 		t.Run("ML.PREDICT rejects: "+c.model+c.settings, func(t *testing.T) {
-			sql := fmt.Sprintf("SELECT * FROM ML.PREDICT(MODEL %s, %s%s)", e.table(c.model), bqvPredictInput, c.settings) //nolint:unqueryvet // the check runs ML.PREDICT's whole output
+			sql := fmt.Sprintf("SELECT * FROM ML.PREDICT(MODEL %s, %s%s)", e.table(c.model), bqvPredictInput, c.settings)
 
 			if dry := e.run(t, sql, bqvRun{Dry: true}); !strings.Contains(dry.Err, c.want) {
 				t.Errorf("dry run error %q, want one that says %q", dry.Err, c.want)

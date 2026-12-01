@@ -18,7 +18,7 @@ func TestT1_F8_TableHoverCard(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "hover_tbl.sql"))
@@ -41,7 +41,7 @@ func TestT1_F8_PartitionAndClusterColumnHover(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.event_date, u.tenant_id FROM events u WHERE u.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "hover_col.sql"))
@@ -67,7 +67,7 @@ func TestT1_F8_NestedStructFieldHover(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.user_ctx.user_id FROM events u WHERE u.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "hover_struct.sql"))
@@ -87,7 +87,7 @@ func TestT1_F8_CTEAndScriptVariableHover(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"DECLARE x INT64 DEFAULT 1;",
@@ -115,7 +115,7 @@ func TestT1_F8_BuiltinFunctionAndEmptyWhitespaceHover(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT DATE_TRUNC(event_date, DAY)    FROM events WHERE event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "hover_fn.sql"))
@@ -140,7 +140,7 @@ func TestT1_F9_QualifiedAliasAndNestedStructCompletion(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql1 := "SELECT u. FROM events u"
 	uri1 := pathToURI(t, filepath.Join(ws, "comp_alias.sql"))
@@ -168,7 +168,7 @@ func TestT1_F9_BrokenSQLPhantomCursorCompletion(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT , tenant_id FROM events"
 	uri := pathToURI(t, filepath.Join(ws, "comp_broken.sql"))
@@ -186,7 +186,7 @@ func TestT1_F9_TablePathAndCTECompletion(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "WITH cte_orders AS (SELECT 1 AS order_id) SELECT order_id FROM "
 	uri := pathToURI(t, filepath.Join(ws, "comp_from.sql"))
@@ -204,7 +204,7 @@ func TestT1_F9_PipeOperatorAndIncomingColumns(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	// GoogleSQL pipe syntax requires `|>` before `WHERE` after a standalone FROM query.
 	sql := "FROM events |> WHERE event_date = '2026-01-01' |> "
@@ -227,7 +227,7 @@ func TestT1_F9_JinjaAndDbtCompletion(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sqlExpr := "{% macro my_mac() %}{% endmacro %}\n{% set my_var = 1 %}\nSELECT 1 FROM {{  }}"
 	uri1 := pathToURI(t, filepath.Join(ws, "comp_jinja.sql.j2"))
@@ -256,7 +256,7 @@ func TestT1_F10_CTEDefinition(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "WITH my_cte AS (\n  SELECT 1 AS id\n)\nSELECT id FROM my_cte"
 	uri := pathToURI(t, filepath.Join(ws, "def_cte.sql"))
@@ -275,7 +275,7 @@ func TestT1_F10_TableAliasDefinition(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.event_date\nFROM events u\nWHERE u.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "def_alias.sql"))
@@ -294,7 +294,7 @@ func TestT1_F10_DeclareAndTempTableDefinition(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"DECLARE v_dt DATE DEFAULT DATE '2026-01-01';",
@@ -320,7 +320,7 @@ func TestT1_F10_JinjaMacroAndSetDefinition(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"{% macro render_filters() %}event_date >= '2026-01-01'{% endmacro %}",
@@ -346,7 +346,7 @@ func TestT1_F10_DocumentSymbolsOutline(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"{% macro helper_macro() %}1{% endmacro %}",
@@ -385,7 +385,7 @@ func TestT1_F11_BasicSQLFormattingMatchesBqfmt(t *testing.T) {
 	require.Equal(t, 0, cliRes.exitCode, cliRes.stderr)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, sqlPath)
 	client.didOpen(t, uri, "bqlang", rawSQL, 1)
@@ -400,7 +400,7 @@ func TestT1_F11_FormattingHonorsBqfmtTomlStyles(t *testing.T) {
 
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "keyword_style = \"LOWER_CASE\"\nindentation = 4\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\nindentation = 4\n")
 
 	rawSQL := "WITH c AS (SELECT 1 AS x) SELECT x FROM c\n"
 	sqlPath := filepath.Join(ws, "styled.sql")
@@ -435,7 +435,7 @@ func TestT1_F11_FormattingJinjaTemplate(t *testing.T) {
 	require.Equal(t, 0, cliRes.exitCode, cliRes.stderr)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, sqlPath)
 	client.didOpen(t, uri, "bqlang", rawSQL, 1)
@@ -456,7 +456,7 @@ func TestT1_F11_AlreadyFormattedReturnsEmptyEdits(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	formattedSQL := "SELECT 1 AS a\n"
 	uri := pathToURI(t, filepath.Join(ws, "clean.sql"))
@@ -482,7 +482,7 @@ func TestT1_F11_UTF16EditRanges(t *testing.T) {
 	require.Equal(t, 0, cliRes.exitCode, cliRes.stderr)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, sqlPath)
 	client.didOpen(t, uri, "bqlang", rawSQL, 1)
@@ -520,7 +520,7 @@ func TestT1_F12_SignatureHelpAndRichFunctionDocs(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	initRes := client.initialize(t, ws)
+	initRes := client.initialize(t, ws, standardLSPInitOptions())
 	caps, _ := initRes["capabilities"].(map[string]any)
 	require.NotNil(t, caps["signatureHelpProvider"], "bqpls must advertise signatureHelpProvider")
 

@@ -18,7 +18,7 @@ func TestT2_F8_HoverDeeplyNestedRepeatedStruct(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.user_ctx.tags FROM events u WHERE u.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "hover_rep.sql"))
@@ -39,10 +39,9 @@ func TestT2_F8_HoverTableWithNoDescriptionOrPartitioning(t *testing.T) {
 	writeBqShowSchemaArrayJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.events_min.json"), []schemaFieldSpec{
 		{Name: "id", Type: "INT64", Mode: "REQUIRED"},
 	})
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT id FROM events_min"
 	uri := pathToURI(t, filepath.Join(ws, "hover_min.sql"))
@@ -65,10 +64,9 @@ func TestT2_F8_HoverIngestionTimePseudoColumns(t *testing.T) {
 	ing.TableReference.TableID = "ing_hover"
 	ing.TimePartitioning = &schemaTimePartitioning{Type: "DAY"}
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.ing_hover.json"), ing)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT _PARTITIONTIME, _PARTITIONDATE FROM ing_hover"
 	uri := pathToURI(t, filepath.Join(ws, "hover_pseudo.sql"))
@@ -92,7 +90,7 @@ func TestT2_F8_HoverOnJinjaTagAndCommentReturnsNull(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "{# j comment #}\n-- sql comment\nSELECT 1 FROM {{ ref('x') }}"
 	uri := pathToURI(t, filepath.Join(ws, "hover_cmt.sql.j2"))
@@ -119,10 +117,9 @@ func TestT2_F8_HoverOnWildcardTableAndSuffix(t *testing.T) {
 	shard.ID = "my-proj:analytics.events_20260101"
 	shard.TableReference.TableID = "events_20260101"
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.events_20260101.json"), shard)
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT _TABLE_SUFFIX FROM `my-proj.analytics.events_*`"
 	uri := pathToURI(t, filepath.Join(ws, "hover_wild.sql"))
@@ -148,7 +145,7 @@ func TestT2_F9_CompletionUnclosedSubqueryParens(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u. FROM (SELECT event_date, tenant_id FROM events u"
 	uri := pathToURI(t, filepath.Join(ws, "comp_unclosed_paren.sql"))
@@ -166,7 +163,7 @@ func TestT2_F9_CompletionUnclosedStringEarlierInFile(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT 'unclosed;\nSELECT u. FROM events u"
 	uri := pathToURI(t, filepath.Join(ws, "comp_unclosed_str.sql"))
@@ -193,7 +190,7 @@ func TestT2_F9_CompletionFunctionPositionalUnits(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT DATE_TRUNC(event_date, "
 	uri := pathToURI(t, filepath.Join(ws, "comp_units.sql"))
@@ -212,7 +209,7 @@ func TestT2_F9_CompletionPipeAfterExtendAndRename(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	// GoogleSQL pipe syntax requires `|>` before `WHERE` after a standalone FROM query.
 	sql := "FROM events |> WHERE event_date = '2026-01-01' |> EXTEND 1 AS extra_col |> "
@@ -231,7 +228,7 @@ func TestT2_F9_CompletionInsideJinjaRawBlock(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "{% raw %} SELECT {{ not_jinja }} {% endraw %}"
 	uri := pathToURI(t, filepath.Join(ws, "comp_raw.sql.j2"))
@@ -251,7 +248,7 @@ func TestT2_F10_DefinitionOnExternalTableReturnsEmpty(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT tenant_id FROM events WHERE event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "def_ext.sql"))
@@ -268,7 +265,7 @@ func TestT2_F10_DefinitionShadowedAliasInSubquery(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"SELECT u.country",
@@ -293,7 +290,7 @@ func TestT2_F10_DocumentSymbolsOnBrokenSQL(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"CREATE TEMP TABLE good_tmp AS SELECT 1 AS id;",
@@ -313,7 +310,7 @@ func TestT2_F10_DocumentSymbolsEmptyAndCommentOnly(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	for i, src := range []string{"", "-- comment only\n"} {
 		uri := pathToURI(t, filepath.Join(ws, "sym_empty_"+string(rune('a'+i))+".sql"))
@@ -332,7 +329,7 @@ func TestT2_F10_DefinitionWithUTF16SurrogatePrefix(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT '😀'; WITH cte AS (SELECT 1 AS id) SELECT id FROM cte"
 	uri := pathToURI(t, filepath.Join(ws, "def_utf16.sql"))
@@ -352,7 +349,7 @@ func TestT2_F11_FormattingSyntaxErrorGraceful(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "fmt_err.sql"))
 	client.didOpen(t, uri, "bqlang", "SELECT FROM WHERE", 1)
@@ -375,7 +372,7 @@ func TestT2_F11_FormattingEmptyDocument(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "fmt_empty.sql"))
 	client.didOpen(t, uri, "bqlang", "", 1)
@@ -392,7 +389,7 @@ func TestT2_F11_FormattingCRLFLineEndings(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	rawSQL := "select   1   as   a\r\n"
 	uri := pathToURI(t, filepath.Join(ws, "fmt_crlf.sql"))
@@ -408,13 +405,13 @@ func TestT2_F11_FormattingRespectsTabSizeOrBqfmtConfig(t *testing.T) {
 
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
-	writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "indentation = 4\n")
+	writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nindentation = 4\n")
 
 	rawSQL := "begin select 1; end;\n"
 	uri := pathToURI(t, filepath.Join(ws, "fmt_tab.sql"))
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, nil)
 	client.didOpen(t, uri, "bqlang", rawSQL, 1)
 
 	edits, rpcErr := client.formatting(t, uri, 2, true)
@@ -429,7 +426,7 @@ func TestT2_F11_FormattingPipeAndProceduralScript(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	rawSQL := "begin declare x int64 default 1; from events |> where x = 1; end;\n"
 	uri := pathToURI(t, filepath.Join(ws, "fmt_script.sql"))

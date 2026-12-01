@@ -21,7 +21,7 @@ func TestT4_W1_BigQueryAnalyticsWorkload(t *testing.T) {
 	ws, cfgPath := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	initialSQL := strings.Join([]string{
 		"WITH recent_events AS (",
@@ -148,7 +148,7 @@ func TestT4_W2_DbtIncrementalJinjaPipeline(t *testing.T) {
 	fctText := string(formattedFct)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, fctPath)
 	cur := client.diagCursor()
@@ -194,7 +194,7 @@ func TestT4_W3_ProceduralScriptWorkload(t *testing.T) {
 	ws, cfgPath := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	script := strings.Join([]string{
 		"DECLARE target_date DATE DEFAULT DATE '2026-01-01';",
@@ -257,7 +257,7 @@ func TestT4_W4_PipeSyntaxWorkflow(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	pipeSQL := strings.Join([]string{
 		"FROM events",
@@ -325,6 +325,14 @@ func TestT4_W5_HeadlessNeovimRealSmokeTest(t *testing.T) {
 	luaScript := fmt.Sprintf(`
 local ok, err = xpcall(function()
   vim.cmd("syntax on")
+  require("bqpls").setup({
+    init_options = {
+      default_project = "my-proj",
+      default_dataset = "analytics",
+      schema_dirs = { "./schemas" },
+      bigquery_api_enabled = false,
+    },
+  })
 
   -- 1. Open pure .sql file and verify syntax + LSP attach + semantic tokens + hover
   vim.cmd.edit(vim.fn.fnameescape(%q))

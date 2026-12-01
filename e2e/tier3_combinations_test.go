@@ -19,7 +19,7 @@ func TestT3_F2_F6_LSPConfigToSchemaDirsAndDefaultQual(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.country, e.tenant_id FROM users u JOIN events e ON u.user_id = e.user_ctx.user_id AND u.country = e.tenant_id WHERE e.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "qual.sql"))
@@ -46,10 +46,10 @@ func TestT3_F2_F7_RequirePartitionSeverityAndToggle(t *testing.T) {
 			t.Parallel()
 
 			env := newIsolatedEnv(t)
-			ws, _ := setupStandardWorkspace(t, "require_partition_filter_severity = \""+tc.sev+"\"\nclustering_filter_severity = \"off\"\n")
+			ws, _ := setupStandardWorkspace(t, "[lint.severity]\nBQP001 = \""+tc.sev+"\"\nBQP003 = \"off\"\n")
 
 			client := startLSP(t, ws, env.env)
-			client.initialize(t, ws)
+			client.initialize(t, ws, standardLSPInitOptions())
 
 			uri := pathToURI(t, filepath.Join(ws, "sev_pair.sql"))
 			cur := client.diagCursor()
@@ -73,7 +73,7 @@ func TestT3_F4_F5_IncrementalDidChangePlusDeltaSplicing(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "delta_chain.sql"))
 	sql1 := "SELECT event_date, tenant_id FROM events"
@@ -137,7 +137,7 @@ func TestT3_F4_F7_IncrementalFixClearsDiagnostics(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, filepath.Join(ws, "fix_diag.sql"))
 	sql1 := "SELECT tenant_id FROM events"
@@ -172,7 +172,7 @@ func TestT3_F5_F6_WildcardAndStructModifiers(t *testing.T) {
 	writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.events_20260101.json"), shard)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT _TABLE_SUFFIX, u.event_date, u.tenant_id, u.user_ctx.user_id FROM `my-proj.analytics.events_*` u"
 	uri := pathToURI(t, filepath.Join(ws, "wild_struct.sql"))
@@ -202,7 +202,7 @@ func TestT3_F6_F8_SchemaDirsMetadataInHover(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT u.event_date, u.tenant_id, u.user_ctx.tags FROM events u WHERE u.event_date = '2026-01-01'"
 	uri := pathToURI(t, filepath.Join(ws, "schema_hover.sql"))
@@ -226,7 +226,7 @@ func TestT3_F6_F9_SchemaDirsMetadataInCompletion(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql1 := "SELECT u. FROM events u"
 	uri1 := pathToURI(t, filepath.Join(ws, "schema_comp1.sql"))
@@ -256,7 +256,7 @@ func TestT3_F7_F11_FormatFixesLayoutPreservingDiagnostics(t *testing.T) {
 	require.Equal(t, 0, cliRes.exitCode, cliRes.stderr)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	uri := pathToURI(t, sqlPath)
 	cur := client.diagCursor()
@@ -283,7 +283,7 @@ func TestT3_F4_F9_UTF16SurrogateBeforeCompletionDot(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "SELECT '😀', u. FROM events u"
 	uri := pathToURI(t, filepath.Join(ws, "utf16_comp.sql"))
@@ -302,21 +302,17 @@ func TestT3_F1_F11_BqfmtCLIAndLSPFormattingParity(t *testing.T) {
 	ws := t.TempDir()
 
 	cfg := `
-default_style = "default"
+[format]
+keyword_style = "UPPER_CASE"
 
-[[styles]]
+[[format.styles]]
 name = "jinja"
 include = "*.sql.j2"
-[styles.options]
+[format.styles.options]
 keyword_style = "LOWER_CASE"
 indentation = 4
-
-[[styles]]
-name = "default"
-[styles.options]
-keyword_style = "UPPER_CASE"
 `
-	cfgPath := filepath.Join(ws, ".bqfmt.toml")
+	cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 	writeFile(t, cfgPath, cfg)
 
 	rawSQL := "SELECT a, b FROM {{ ref('orders') }} WHERE a = 1 AND b = 2\n"
@@ -327,7 +323,7 @@ keyword_style = "UPPER_CASE"
 	require.Equal(t, 0, cliRes.exitCode, cliRes.stderr)
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, nil)
 
 	uri := pathToURI(t, sqlPath)
 	client.didOpen(t, uri, "bqlang", rawSQL, 1)
@@ -344,7 +340,7 @@ func TestT3_F5_F10_JinjaMacroHighlightAndGoToDef(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := strings.Join([]string{
 		"{% macro active_filter() %}event_date >= '2026-01-01'{% endmacro %}",
@@ -377,7 +373,7 @@ func TestT3_F9_F10_CTEDefinitionAndCompletionTogether(t *testing.T) {
 	ws, _ := setupStandardWorkspace(t, "")
 
 	client := startLSP(t, ws, env.env)
-	client.initialize(t, ws)
+	client.initialize(t, ws, standardLSPInitOptions())
 
 	sql := "WITH daily AS (\n  SELECT event_date, COUNT(*) AS n FROM events WHERE event_date = '2026-01-01' GROUP BY 1\n)\nSELECT d. FROM daily d"
 	uri := pathToURI(t, filepath.Join(ws, "cte_combo.sql"))

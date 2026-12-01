@@ -328,7 +328,6 @@ type lspCodeAction struct {
 	Data        json.RawMessage        `json:"data,omitempty"`
 }
 
-//nolint:unparam // initOpts allows tests with and without custom initializationOptions
 func (c *lspClient) initializeWithLintCaps(t *testing.T, workspaceDir string, initOpts any) map[string]any {
 	t.Helper()
 
@@ -779,7 +778,7 @@ func TestBqlintHarnessHelpers(t *testing.T) {
 		dir := corpusDir(t)
 		cfgBytes, err := os.ReadFile(filepath.Join(dir, "dot_bqfmt.toml"))
 		require.NoError(t, err)
-		assert.Contains(t, string(cfgBytes), "default_style")
+		assert.Contains(t, string(cfgBytes), "[format]")
 
 		antiPatterns := loadCorpusFiles(t, "anti_patterns")
 		compliant := loadCorpusFiles(t, "compliant")

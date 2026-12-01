@@ -275,10 +275,9 @@ func TestTier2_FA01_CLIProfilesAndInputBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		tier2SetupResolveSchemas(t, ws)
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./schemas\"]\nbigquery_api_enabled = false\n")
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT tenant_id FROM events\n")
 
-		resPls := runCLI(t, plsBin, ws, env.env, "", "check", "--resolve=false", "--format", "json", "q.sql")
+		resPls := runCLI(t, plsBin, ws, env.env, "", "check", "--resolve=false", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./schemas", "--format", "json", "q.sql")
 		assert.Equal(t, 0, resPls.exitCode, "stderr: %s", resPls.stderr)
 		assert.Empty(t, parseJSONFindings(t, resPls.stdout))
 		tier2AssertNoCacheDB(t, filepath.Dir(env.home), ws)
@@ -391,7 +390,7 @@ func TestTier2_FA02_SQLFluffBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint.rules.al06]\nmin_alias_length = 2\nmax_alias_length = 4\n\n[lint.rules.cv01]\npreferred_not_equal_style = \"ansi\"\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.rules.al06]\nmin_alias_length = 2\nmax_alias_length = 4\n\n[lint.rules.cv01]\npreferred_not_equal_style = \"ansi\"\n")
 		sql := strings.Join([]string{
 			"SELECT a.user_id FROM users AS a WHERE a.country != 'US';",
 			"SELECT us.user_id FROM users AS us WHERE us.country <> 'US';",
@@ -577,8 +576,8 @@ func TestTier2_FA04_MLGraphIdiomNamingMetaBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "ok10.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 10}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n")  //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "bad11.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 11}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "ok10.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 10}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n")
+		writeFile(t, filepath.Join(ws, "bad11.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 11}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n")
 
 		resOK := runCLI(t, bin, ws, env.env, "", "--select", "BQG", "--format", "json", "ok10.sql")
 		assert.Equal(t, 0, resOK.exitCode, "stderr: %s", resOK.stderr)
@@ -588,8 +587,8 @@ func TestTier2_FA04_MLGraphIdiomNamingMetaBoundaries(t *testing.T) {
 		assert.Equal(t, 1, resBad.exitCode, "stderr: %s", resBad.stderr)
 		assert.True(t, tier2HasCode(parseJSONFindings(t, resBad.stdout), "BQG001"))
 
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint.rules.bqg001]\nmax_quantifier_bound = 3\n")
-		writeFile(t, filepath.Join(ws, "four.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 4}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.rules.bqg001]\nmax_quantifier_bound = 3\n")
+		writeFile(t, filepath.Join(ws, "four.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 4}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS id)\n")
 		resCustom := runCLI(t, bin, ws, env.env, "", "--select", "BQG001", "--format", "json", "four.sql")
 		assert.Equal(t, 1, resCustom.exitCode, "stderr: %s", resCustom.stderr)
 		assert.True(t, tier2HasCode(parseJSONFindings(t, resCustom.stdout), "BQG001"))
@@ -624,7 +623,7 @@ func TestTier2_FA04_MLGraphIdiomNamingMetaBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint.rules.bqn]\nexempt_columns = [\"legacy_col\"]\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.rules.bqn]\nexempt_columns = [\"legacy_col\"]\n")
 		writeFile(t, filepath.Join(ws, "good_bqn.sql"), "CREATE SCHEMA p.ecom_sales_04_anl;\nCREATE TABLE p.ecom_sales_04_anl.order_fact (order_id INT64, legacy_col STRING, created_dt DATE);\n")
 		writeFile(t, filepath.Join(ws, "bad_bqn.sql"), "CREATE TABLE p.ecom_sales_04_anl.order_fact (order_id INT64, bad_col STRING);\n")
 
@@ -695,10 +694,10 @@ func TestTier2_FA05_ConfigValidationBoundaries(t *testing.T) {
 
 		badConfigs := map[string]string{
 			"flat_top.toml":        "bogus_top = true\n",
-			"flat_lsp.toml":        "[lsp]\nbogus_lsp = true\n",
-			"section_lint.toml":    "[options]\nkeyword_style = \"UPPER_CASE\"\n\n[lint]\ntypo_key = 1\n",
-			"multi_lint.toml":      "default_style = \"d\"\n\n[[styles]]\nname = \"d\"\n\n[lint]\ntypo_key = 1\n",
-			"section_top_bad.toml": "stray_key = 1\n\n[options]\nkeyword_style = \"UPPER_CASE\"\n",
+			"legacy_lsp.toml":      "[lsp]\nbogus_lsp = true\n",
+			"section_lint.toml":    "[format]\nkeyword_style = \"UPPER_CASE\"\n\n[lint]\ntypo_key = 1\n",
+			"multi_lint.toml":      "[[format.styles]]\nname = \"d\"\ninclude = \"*\"\n\n[lint]\ntypo_key = 1\n",
+			"section_top_bad.toml": "stray_key = 1\n\n[format]\nkeyword_style = \"UPPER_CASE\"\n",
 		}
 		for name, body := range badConfigs {
 			cfg := filepath.Join(ws, name)
@@ -896,8 +895,8 @@ func TestTier2_FA06_SuppressionBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "fmt_skip.sql"), "-- bqfmt: skip\nSELECT * FROM users WHERE country = NULL\n")   //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "lint_skip.sql"), "-- bqlint: skip\nSELECT * FROM users WHERE country = NULL\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "fmt_skip.sql"), "-- bqfmt: skip\nSELECT * FROM users WHERE country = NULL\n")
+		writeFile(t, filepath.Join(ws, "lint_skip.sql"), "-- bqlint: skip\nSELECT * FROM users WHERE country = NULL\n")
 
 		resFmt := runCLI(t, bin, ws, env.env, "", "--format", "json", "fmt_skip.sql")
 		assert.Equal(t, 1, resFmt.exitCode, "stderr: %s", resFmt.stderr)
@@ -1027,7 +1026,7 @@ func TestTier2_FA07_AutofixSafetyBoundaries(t *testing.T) {
 		fmtBin := requireBqfmt(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "keyword_style = \"LOWER_CASE\"\nbuiltin_function_name_style = \"LOWER_CASE\"\n\n[lint]\nextend_select = [\"AL01\", \"AM05\"]\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\nbuiltin_function_name_style = \"LOWER_CASE\"\n\n[lint]\nextend_select = [\"AL01\", \"AM05\"]\n")
 		qPath := filepath.Join(ws, "i5.sql")
 		writeFile(t, qPath, "select a.user_id from users a join orders b on a.user_id = b.user_id\n")
 
@@ -1074,7 +1073,7 @@ func TestTier2_FA07_AutofixSafetyBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nmax_fix_iterations = 1\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nmax_fix_iterations = 1\n")
 		qPath := filepath.Join(ws, "iter.sql")
 		// The bound needs a fix chain where pass 2 depends on pass 1. Nested
 		// ST04 + ST01 does not qualify: their edits are disjoint, so the
@@ -1091,7 +1090,7 @@ func TestTier2_FA07_AutofixSafetyBoundaries(t *testing.T) {
 		assert.NotContains(t, string(afterBound), "b AS")
 		assert.Contains(t, string(afterBound), "WITH a AS")
 
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nmax_fix_iterations = 32\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nmax_fix_iterations = 32\n")
 		writeFile(t, qPath, orig)
 		resUnbound := runCLI(t, bin, ws, env.env, "", "--fix", "--unsafe-fixes", "iter.sql")
 		assert.Equal(t, 0, resUnbound.exitCode, "stderr: %s", resUnbound.stderr)
@@ -1193,7 +1192,7 @@ func TestTier2_FA08_LintCacheAndCleanBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		cacheDir := filepath.Join(ws, "cache")
-		cfgPath := filepath.Join(ws, ".bqfmt.toml")
+		cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 		writeFile(t, cfgPath, "[lint]\nignore = []\n")
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 
@@ -1238,7 +1237,7 @@ func TestTier2_FA08_LintCacheAndCleanBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		cacheDir := filepath.Join(ws, "cache")
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), fmt.Sprintf("[lint]\ncache = false\ncache_dir = %q\n", cacheDir))
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), fmt.Sprintf("[lint]\ncache = false\ncache_dir = %q\n", cacheDir))
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "q.sql")
@@ -1253,7 +1252,7 @@ func TestTier2_FA08_LintCacheAndCleanBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		cacheDir := filepath.Join(ws, "cache")
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), fmt.Sprintf("[lint]\ncache = true\ncache_dir = %q\n", cacheDir))
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), fmt.Sprintf("[lint]\ncache = true\ncache_dir = %q\n", cacheDir))
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT COUNT(1) AS cnt FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--no-cache", "--format", "json", "q.sql")
@@ -1314,7 +1313,7 @@ func TestTier2_FA09_RulesAndStatisticsBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "stats.sql")
-		writeFile(t, qPath, "SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, qPath, "SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--fix", "--statistics", "stats.sql")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -1517,7 +1516,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initialize(t, ws)
+		client.initialize(t, ws, standardLSPInitOptions())
 		uri := pathToURI(t, filepath.Join(ws, "q.sql"))
 		cursor := client.diagCursor()
 		client.didOpen(t, uri, "bqlang", "SELECT COUNT(1) AS cnt FROM users\n", 1)
@@ -1538,7 +1537,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 		sql := "SELECT COUNT(1) AS cnt FROM users\n"
 		uri := pathToURI(t, filepath.Join(ws, "q.sql"))
 		cursor := client.diagCursor()
@@ -1583,7 +1582,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 		sqlV1 := "SELECT COUNT(1) AS cnt FROM users\n"
 		uri := pathToURI(t, filepath.Join(ws, "q.sql"))
 		cursor := client.diagCursor()
@@ -1633,7 +1632,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 
 		_, errNoArgs := client.executeCommand(t, "bqpls.explainRule")
 		require.NotNil(t, errNoArgs)
@@ -1669,7 +1668,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 		rng := lspRange{Start: lspPosition{Line: 0, Character: 0}, End: lspPosition{Line: 0, Character: 10}}
 
 		unopenedURI := pathToURI(t, filepath.Join(ws, "unopened.sql"))
@@ -1700,7 +1699,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 		uri := pathToURI(t, filepath.Join(ws, "cancel.sql"))
 		var lines []string
 		for i := range 60 {
@@ -1743,7 +1742,7 @@ func TestTier2_FA11_LSP317Boundaries(t *testing.T) {
 		client := startLSP(t, ws, env.env)
 		defer func() { assert.Equal(t, 0, client.shutdownAndExit(t)) }()
 
-		client.initializeWithLintCaps(t, ws, nil)
+		client.initializeWithLintCaps(t, ws, standardLSPInitOptions())
 		sql := "SELECT 1 AS a\nUNION\nSELECT 2 AS a\n"
 		uri := pathToURI(t, filepath.Join(ws, "union.sql"))
 		cursor := client.diagCursor()
@@ -1799,7 +1798,7 @@ func TestTier2_FA12_OnboardingBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "q.sql")
-		writeFile(t, qPath, "SELECT * FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, qPath, "SELECT * FROM users\n")
 
 		res1 := runCLI(t, bin, ws, env.env, "", "--add-noqa", "q.sql")
 		assert.Equal(t, 0, res1.exitCode, "stderr: %s", res1.stderr)
@@ -1885,7 +1884,7 @@ func TestTier2_FA12_OnboardingBoundaries(t *testing.T) {
 		assert.Contains(t, resMig.stdout, "[lint.rules.al06]")
 		assert.Contains(t, resMig.stdout, "min_alias_length = 2")
 
-		cfgPath := filepath.Join(ws, ".bqfmt.toml")
+		cfgPath := filepath.Join(ws, ".bqlang", "config.toml")
 		writeFile(t, cfgPath, resMig.stdout)
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT a.user_id FROM users AS a LIMIT 5 OFFSET 1\n")
 
@@ -2001,8 +2000,8 @@ func TestTier2_FA13_MultiDialectSyntaxBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "gql_clean.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 3}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS src_id, b.id AS dst_id)\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "gql_edge.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 3}(b:Account) WHERE IS_ACYCLIC(p) RETURN e)\n")                               //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "gql_clean.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 3}(b:Account) WHERE IS_ACYCLIC(p) RETURN a.id AS src_id, b.id AS dst_id)\n")
+		writeFile(t, filepath.Join(ws, "gql_edge.sql"), "SELECT * FROM GRAPH_TABLE (g MATCH p = (a:Account)-[e:Tr]->{1, 3}(b:Account) WHERE IS_ACYCLIC(p) RETURN e)\n")
 
 		resClean := runCLI(t, bin, ws, env.env, "", "--format", "json", "gql_clean.sql")
 		assert.Equal(t, 0, resClean.exitCode, "stderr: %s", resClean.stderr)
@@ -2053,9 +2052,9 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[format]\nkeyword_style = \"LOWER_CASE\"\n\n[lint]\nignore = [\"BQP004\"]\n")
 		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[format]\nkeyword_style = \"UPPER_CASE\"\n\n[lint]\nextend_ignore = [\"CV04\"]\n")
 		rootFile := filepath.Join(ws, "root.sql")
-		writeFile(t, rootFile, "SELECT *, COUNT(1) AS cnt FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, rootFile, "SELECT *, COUNT(1) AS cnt FROM users\n")
 		subFile := filepath.Join(ws, "sub", "child.sql")
-		writeFile(t, subFile, "select *, count(1) as cnt from users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, subFile, "select *, count(1) as cnt from users\n")
 
 		resLint := runCLI(t, bin, ws, env.env, "", "--format", "json", "root.sql", "sub/child.sql")
 		assert.Equal(t, 1, resLint.exitCode, "stderr: %s", resLint.stderr)
@@ -2126,8 +2125,8 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		// section 4); the implicit ancestor cascade was replaced (section 7).
 		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.per_file_ignores]\n\"sub/ign/*.sql\" = [\"BQP004\"]\n\"other/*.sql\" = [\"BQP004\"]\n")
 		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint]\nunsafe_fixes = false\n")
-		writeFile(t, filepath.Join(ws, "sub", "ign", "a.sql"), "SELECT * FROM users\n")    //nolint:unqueryvet // SQL test fixture exercising SELECT *
-		writeFile(t, filepath.Join(ws, "sub", "active", "b.sql"), "SELECT * FROM users\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "sub", "ign", "a.sql"), "SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "sub", "active", "b.sql"), "SELECT * FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "sub")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -2149,7 +2148,7 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, ".gitignore"), "gen/\n")
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lint]\nrespect_gitignore = false\n")
+		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nrespect_gitignore = false\n")
 		writeFile(t, filepath.Join(ws, "gen", "a.bql"), "SELECT COUNT(1) AS c FROM users\n")
 		writeFile(t, filepath.Join(ws, "gen", "b.bql.tpl"), "SELECT COUNT(1) AS c FROM {{ ref('users') }}\n")
 		writeFile(t, filepath.Join(ws, "gen", "notes.txt"), "SELECT COUNT(1) AS c FROM users\n")
@@ -2183,10 +2182,9 @@ func TestTier2_FA15_OfflineResolveBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, ".bqfmt.toml"), "[lsp]\ndefault_project = \"my-proj\"\ndefault_dataset = \"analytics\"\nschema_dirs = [\"./nonexistent_schemas\"]\nbigquery_api_enabled = false\n")
 		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT COUNT(1) AS cnt FROM events\n")
 
-		res := runCLI(t, bin, ws, env.env, "", "--resolve=false", "--format", "json", "q.sql")
+		res := runCLI(t, bin, ws, env.env, "", "--resolve=false", "--project", "my-proj", "--dataset", "analytics", "--schema-dir", "./nonexistent_schemas", "--format", "json", "q.sql")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
 		findings := parseJSONFindings(t, res.stdout)
 		assert.True(t, tier2HasCode(findings, "CV04"))
@@ -2200,7 +2198,7 @@ func TestTier2_FA15_OfflineResolveBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM unknown_tbl WHERE country = NULL\n") //nolint:unqueryvet // SQL test fixture exercising SELECT *
+		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM unknown_tbl WHERE country = NULL\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./does_not_exist", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "q.sql")
 		assert.Equal(t, 1, res.exitCode, "nonexistent schema-dir must not exit 2; stderr=%s", res.stderr)
