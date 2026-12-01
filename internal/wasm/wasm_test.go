@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang"
-	"github.com/paulourio/bqlang/catalog"
 )
 
 func TestWithLockSerialization(t *testing.T) {
@@ -261,7 +260,7 @@ func TestNewAnalyzerOptions(t *testing.T) {
 		}
 
 		if addErr := cat.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
-			LanguageOptions: catalog.DefaultLSPLanguageOptions(),
+			LanguageOptions: bqlang.DefaultLanguageOptions(),
 		}); addErr != nil {
 			return nil, addErr
 		}

@@ -34,7 +34,7 @@ const EnvRole = "BQLANG_WORKER_ROLE"
 
 // maxFrame bounds one request or response, so a corrupt length prefix cannot
 // make either side allocate without limit.
-const maxFrame = 1 << 30
+const maxFrame = 64 << 20
 
 // ErrUnavailable reports that no worker could be started; the caller should
 // do the work in-process.
@@ -66,6 +66,7 @@ type Pool struct {
 	waiters []chan *worker
 	closed  bool
 	broken  bool
+	spawns  sync.WaitGroup
 }
 
 // New returns a pool of at most maxWorkers workers for role. With
@@ -124,7 +125,32 @@ func (p *Pool) Call(ctx context.Context, req []byte) ([]byte, error) {
 		return resp, nil
 	}
 
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = w.in.Close()
+
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+	})
 	resp, err := w.roundTrip(req)
+	if !stopCancel() {
+		<-cancelDone
+		w.kill()
+		p.release(nil)
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			return nil, fmt.Errorf("workerpool: %s worker: %w", p.role, err)
+		}
+
+		return resp, nil
+	}
+
 	if err != nil {
 		w.kill()
 		p.release(nil)
@@ -170,6 +196,7 @@ func (p *Pool) acquire(ctx context.Context) (*worker, error) {
 			p.mu.Lock()
 			p.live--
 			p.broken = true
+			p.wakeDeadlockedWaitersLocked()
 			p.mu.Unlock()
 
 			return nil, ErrUnavailable
@@ -226,56 +253,75 @@ func (p *Pool) wait(ctx context.Context, ch chan *worker) (*worker, error) {
 	}
 }
 
+// wakeDeadlockedWaitersLocked wakes every waiting caller with nil when no
+// slot (local or worker) can ever become available again.
+func (p *Pool) wakeDeadlockedWaitersLocked() {
+	if p.localW != nil || p.live > 0 || (!p.broken && !p.closed) {
+		return
+	}
+
+	for _, ch := range p.waiters {
+		ch <- nil
+	}
+
+	p.waiters = nil
+}
+
 // release returns w to the pool, or records that a worker died when w is nil.
 func (p *Pool) release(w *worker) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	if w != nil && w.local {
 		if len(p.waiters) > 0 && !p.closed {
 			ch := p.waiters[0]
 			p.waiters = p.waiters[1:]
 			ch <- w
+			p.mu.Unlock()
 
 			return
 		}
 
 		p.localIdle = true
+		p.mu.Unlock()
 
 		return
 	}
 
 	if w == nil {
 		p.live--
-		// A waiter can take the freed slot: start a replacement for it.
+		// A waiter can take the freed slot: start a replacement and hand it
+		// back through release so cancellation or Close never orphans a child.
 		if len(p.waiters) > 0 && !p.closed && !p.broken {
-			ch := p.waiters[0]
-			p.waiters = p.waiters[1:]
 			p.live++
 			p.started++
-
-			go func() {
+			p.spawns.Go(func() {
 				nw, err := startWorker(p.exe, p.role, p.env)
 				if err != nil {
 					p.mu.Lock()
 					p.live--
 					p.broken = true
+					p.wakeDeadlockedWaitersLocked()
 					p.mu.Unlock()
-
-					ch <- nil
 
 					return
 				}
 
-				ch <- nw
-			}()
+				p.release(nw)
+			})
+			p.mu.Unlock()
+
+			return
 		}
+
+		p.wakeDeadlockedWaitersLocked()
+		p.mu.Unlock()
 
 		return
 	}
 
 	if p.closed {
 		p.live--
+		p.mu.Unlock()
 		w.stop()
 
 		return
@@ -285,11 +331,13 @@ func (p *Pool) release(w *worker) {
 		ch := p.waiters[0]
 		p.waiters = p.waiters[1:]
 		ch <- w
+		p.mu.Unlock()
 
 		return
 	}
 
 	p.idle = append(p.idle, w)
+	p.mu.Unlock()
 }
 
 // Close stops the idle workers and makes later calls return ErrUnavailable;
@@ -311,6 +359,8 @@ func (p *Pool) Close() {
 	for _, w := range idle {
 		w.stop()
 	}
+
+	p.spawns.Wait()
 }
 
 type worker struct {

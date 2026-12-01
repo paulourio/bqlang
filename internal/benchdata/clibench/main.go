@@ -170,9 +170,9 @@ func measure(ctx context.Context, bin string, args []string, cpus string) (sampl
 	}
 
 	// Maxrss is KiB on Linux and the BSDs, bytes on macOS.
-	rss := ru.Maxrss * 1024
+	rss := int64(ru.Maxrss) * 1024 //nolint:unconvert // Maxrss is int32 on 32-bit targets (linux/386)
 	if runtime.GOOS == "darwin" {
-		rss = ru.Maxrss
+		rss = int64(ru.Maxrss) //nolint:unconvert // Maxrss is int32 on 32-bit targets (linux/386)
 	}
 
 	return sample{wall: wall, maxRSSB: rss, exit: exit}, nil

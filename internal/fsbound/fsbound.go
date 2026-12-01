@@ -57,6 +57,11 @@ func SkipDir(name string) bool {
 //   - A missing root yields no files and no error. An error from fn ends
 //     the walk and is returned.
 func Walk(root string, lim Limits, fn func(path string, d fs.DirEntry) error) (truncated bool, err error) {
+	root = filepath.Clean(root)
+	if info, lerr := os.Lstat(root); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return false, nil
+	}
+
 	w := walker{root: root, lim: lim, fn: fn}
 	err = filepath.WalkDir(root, w.visit)
 
@@ -144,7 +149,7 @@ func depth(root, path string) int {
 // device or pipe, fails with ErrTooLarge or an error naming its kind,
 // without reading it.
 func ReadFile(path string, limit int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openNonBlocking(path)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +183,7 @@ func ReadFile(path string, limit int64) ([]byte, error) {
 
 // ReadHead reads at most n bytes from the start of a regular file.
 func ReadHead(path string, n int) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openNonBlocking(path)
 	if err != nil {
 		return nil, err
 	}

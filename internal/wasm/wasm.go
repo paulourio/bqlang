@@ -12,7 +12,6 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang"
-	"github.com/paulourio/bqlang/catalog"
 )
 
 // DefaultGCOpsInterval is the number of WASM operations between non-blocking
@@ -124,7 +123,7 @@ func NewParserOptions(langOpts ...*googlesql.LanguageOptions) (*googlesql.Parser
 	return WithLockErr(func() (*googlesql.ParserOptions, error) {
 		lang := override
 		if lang == nil {
-			lang = catalog.DefaultLSPLanguageOptions()
+			lang = bqlang.DefaultLanguageOptions()
 		}
 
 		// Arena-free, so parses do not accumulate in a shared arena that
@@ -172,7 +171,7 @@ func NewAnalyzerOptions(langOpts ...*googlesql.LanguageOptions) (*googlesql.Anal
 
 		lang := override
 		if lang == nil {
-			lang = catalog.DefaultLSPLanguageOptions()
+			lang = bqlang.DefaultLanguageOptions()
 		}
 
 		ao, aoErr := googlesql.NewAnalyzerOptions(lang)
@@ -214,8 +213,69 @@ func configureAnalyzerOptions(ao *googlesql.AnalyzerOptions, tf *googlesql.TypeF
 		return fmt.Errorf("wasm.NewAnalyzerOptions parameter mode: %w", err)
 	}
 
-	if err := catalog.RegisterBigQuerySystemVariables(ao, tf); err != nil {
+	if err := RegisterBigQuerySystemVariables(ao, tf); err != nil {
 		return fmt.Errorf("wasm.NewAnalyzerOptions system variables: %w", err)
+	}
+
+	return nil
+}
+
+// RegisterBigQuerySystemVariables registers BigQuery @@system variables on opts.
+func RegisterBigQuerySystemVariables(opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) error {
+	if opts == nil {
+		return errors.New("RegisterBigQuerySystemVariables: nil AnalyzerOptions")
+	}
+
+	if tf == nil {
+		var err error
+		tf, err = googlesql.NewTypeFactory()
+		if err != nil {
+			return fmt.Errorf("RegisterBigQuerySystemVariables: %w", err)
+		}
+	}
+
+	strType, err := tf.GetString()
+	if err != nil {
+		return fmt.Errorf("RegisterBigQuerySystemVariables string type: %w", err)
+	}
+
+	int64Type, err := tf.GetInt64()
+	if err != nil {
+		return fmt.Errorf("RegisterBigQuerySystemVariables int64 type: %w", err)
+	}
+
+	tsType, err := tf.GetTimestamp()
+	if err != nil {
+		return fmt.Errorf("RegisterBigQuerySystemVariables timestamp type: %w", err)
+	}
+
+	vars := []struct {
+		path []string
+		typ  googlesql.Googlesql_TypeNode
+	}{
+		{[]string{"project_id"}, strType},
+		{[]string{"dataset_id"}, strType},
+		{[]string{"time_zone"}, strType},
+		{[]string{"max_bytes_billed"}, int64Type},
+		{[]string{"query_label"}, strType},
+		{[]string{"row_count"}, int64Type},
+		{[]string{"script", "creation_time"}, tsType},
+		{[]string{"script", "bytes_billed"}, int64Type},
+		{[]string{"script", "bytes_processed"}, int64Type},
+		{[]string{"script", "bytes_scanned"}, int64Type},
+		{[]string{"script", "job_id"}, strType},
+		{[]string{"script", "label"}, strType},
+		{[]string{"script", "statement_text"}, strType},
+		{[]string{"error", "message"}, strType},
+		{[]string{"error", "stack_trace"}, strType},
+		{[]string{"error", "statement_text"}, strType},
+		{[]string{"error", "formatted_stack_trace"}, strType},
+	}
+
+	for _, v := range vars {
+		if err := opts.AddSystemVariable(v.path, v.typ); err != nil {
+			return fmt.Errorf("RegisterBigQuerySystemVariables %v: %w", v.path, err)
+		}
 	}
 
 	return nil
