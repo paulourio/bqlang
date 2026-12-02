@@ -509,7 +509,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("ST11", "unused-join", "Unused JOIN", "Flags outer joins whose columns are never referenced.", CategoryStructure, true, warn, ResolutionRequired, ApplicabilityNone, nil, TagUnnecessary),
 		metaEntry("ST12", "consecutive-semicolons", "Consecutive semicolons", "Flags redundant consecutive semicolons creating empty statements.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil, TagUnnecessary),
 
-		// 62 BigQuery-native and meta rules
+		// 63 BigQuery-native and meta rules
 		metaEntry("BQP001", bqconfig.SlugRequirePartitionFilter, "Require partition filter", "Scanned table requires a sargable filter on its partition column.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugRequirePartitionFilter}),
 		metaEntry("BQP002", bqconfig.SlugMissingPartitionFilter, "Missing partition filter", "Partitioned table scanned without a sargable partition filter.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugMissingPartitionFilter}),
 		metaEntry("BQP003", bqconfig.SlugClusteringFilter, "Clustering filter", "Clustered table scanned without a sargable filter on its leading cluster key.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugClusteringFilter}),
