@@ -139,7 +139,7 @@ func TestWaitForModelRefetchesExpiredAnd404EvictsAndRefreshAllClears(t *testing.
 	// RefreshAll must clear s.models, s.modelNeg, and s.dryRunNeg.
 	s.mu.Lock()
 	recordNegBackoff(s.modelNeg, "my-proj.analytics.missing", clock.Now())
-	s.recordDryRunNegativeLocked("dr-key", clock.Now(), errors.New("boom"))
+	s.recordDryRunNegativeLocked(dryRunDigest("p", "d", "dr-key"), clock.Now(), errors.New("boom"))
 	s.mu.Unlock()
 
 	s.RefreshAll()
@@ -520,30 +520,31 @@ func TestDryRunOrderNoOrphanLeakOnErrorAndPrune(t *testing.T) {
 
 	s.mu.Lock()
 	for i := range maxDryRunCacheEntries {
-		s.putDryRunLocked(fmt.Sprintf("k%d", i), &DryRunResult{TotalBytesProcessed: int64(i)}, clock.Now())
+		s.putDryRunLocked(dryRunDigest("p", "d", fmt.Sprintf("k%d", i)), &DryRunResult{TotalBytesProcessed: int64(i)}, clock.Now())
 	}
 	assert.Len(t, s.dryRuns, maxDryRunCacheEntries)
 	assert.Len(t, s.dryRunOrder, maxDryRunCacheEntries)
 
 	// Delete half (as happens on dry-run failure) and re-insert them: no orphans or duplicates.
 	for i := range maxDryRunCacheEntries / 2 {
-		s.deleteDryRunLocked(fmt.Sprintf("k%d", i))
+		s.deleteDryRunLocked(dryRunDigest("p", "d", fmt.Sprintf("k%d", i)))
 	}
 	assert.Len(t, s.dryRuns, maxDryRunCacheEntries/2)
 	assert.Len(t, s.dryRunOrder, maxDryRunCacheEntries/2)
 
 	for i := range maxDryRunCacheEntries / 2 {
-		s.putDryRunLocked(fmt.Sprintf("k%d", i), &DryRunResult{TotalBytesProcessed: int64(i + 1000)}, clock.Now())
+		s.putDryRunLocked(dryRunDigest("p", "d", fmt.Sprintf("k%d", i)), &DryRunResult{TotalBytesProcessed: int64(i + 1000)}, clock.Now())
 	}
 	assert.Len(t, s.dryRuns, maxDryRunCacheEntries)
 	assert.Len(t, s.dryRunOrder, maxDryRunCacheEntries)
 
 	// One past cap evicts oldest live entry (k128) and keeps order synchronized.
-	s.putDryRunLocked("overflow", &DryRunResult{TotalBytesProcessed: 999}, clock.Now())
+	overflowKey := dryRunDigest("p", "d", "overflow")
+	s.putDryRunLocked(overflowKey, &DryRunResult{TotalBytesProcessed: 999}, clock.Now())
 	assert.Len(t, s.dryRuns, maxDryRunCacheEntries)
 	assert.Len(t, s.dryRunOrder, maxDryRunCacheEntries)
-	assert.NotContains(t, s.dryRuns, fmt.Sprintf("k%d", maxDryRunCacheEntries/2))
-	assert.Contains(t, s.dryRuns, "overflow")
+	assert.NotContains(t, s.dryRuns, dryRunDigest("p", "d", fmt.Sprintf("k%d", maxDryRunCacheEntries/2)))
+	assert.Contains(t, s.dryRuns, overflowKey)
 	s.mu.Unlock()
 
 	// Advancing past TTL and calling PruneExpired clears both maps and dryRunOrder.
@@ -600,7 +601,7 @@ func TestStoreMemoryAndNegativeCacheBounds(t *testing.T) {
 		recordNegBackoff(s.negCache, k, clock.Now())
 		recordNegBackoff(s.modelNeg, k, clock.Now())
 		recordNegBackoff(s.viewProbeNeg, k, clock.Now())
-		s.recordDryRunNegativeLocked(k, clock.Now(), errors.New("fail"))
+		s.recordDryRunNegativeLocked(dryRunDigest("p", "d", k), clock.Now(), errors.New("fail"))
 	}
 	assert.Len(t, s.negCache, maxNegCacheEntries)
 	assert.Len(t, s.modelNeg, maxNegCacheEntries)
@@ -645,8 +646,8 @@ func TestStorePeriodicPrunerRunsAndClosesCleanly(t *testing.T) {
 	s.putModelLocked("p.d.m", &ModelMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "m"}}, t0, false)
 	recordNegBackoff(s.negCache, "p.d.neg", t0)
 	recordNegBackoff(s.modelNeg, "p.d.mneg", t0)
-	s.putDryRunLocked("dr1", &DryRunResult{TotalBytesProcessed: 42}, t0)
-	s.recordDryRunNegativeLocked("drneg", t0, errors.New("err"))
+	s.putDryRunLocked(dryRunDigest("p", "d", "dr1"), &DryRunResult{TotalBytesProcessed: 42}, t0)
+	s.recordDryRunNegativeLocked(dryRunDigest("p", "d", "drneg"), t0, errors.New("err"))
 	s.mu.Unlock()
 
 	clock.Advance(10 * time.Minute)

@@ -33,6 +33,7 @@ const (
 )
 
 type cacheEntry struct {
+	key       string
 	meta      *TableMeta
 	fetchedAt time.Time
 	static    bool
@@ -142,6 +143,10 @@ type Store struct {
 	modelQueueFullWarned   atomic.Bool
 	routineQueueFullWarned atomic.Bool
 	diskMissesNotMemoized  atomic.Uint64
+	costGen                atomic.Uint64
+	dryRunEntries          atomic.Int64
+	dryRunNegEntries       atomic.Int64
+	dryRunPendingEntries   atomic.Int64
 	pruneInterval          time.Duration
 	maxMemTables           int
 
@@ -161,12 +166,12 @@ type Store struct {
 	datasetLists          map[string]datasetListCacheEntry
 	tableLists            map[string]tableListCacheEntry
 	liveRecheckAt         map[string]time.Time
-	dryRuns               map[string]dryRunCacheEntry
-	dryRunOrder           []string
-	dryRunPending         map[string]struct{}
-	dryRunNeg             map[string]dryRunNegEntry
+	dryRuns               map[dryRunKey]dryRunCacheEntry
+	dryRunOrder           []dryRunKey
+	dryRunPending         map[dryRunKey]struct{}
+	dryRunNeg             map[dryRunKey]dryRunNegEntry
 	dryRunGen             uint64 // changes to dryRuns, dryRunPending, dryRunNeg; see DryRunVersion
-	pendingPartitionHints map[string]pendingPartitionHint
+	pendingPartitionHints map[dryRunKey]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
 	// models caches models.get metadata for ML.PREDICT; see GetModel. It
@@ -221,10 +226,10 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		datasetLists:            make(map[string]datasetListCacheEntry),
 		tableLists:              make(map[string]tableListCacheEntry),
 		liveRecheckAt:           make(map[string]time.Time),
-		dryRuns:                 make(map[string]dryRunCacheEntry),
-		dryRunPending:           make(map[string]struct{}),
-		dryRunNeg:               make(map[string]dryRunNegEntry),
-		pendingPartitionHints:   make(map[string]pendingPartitionHint),
+		dryRuns:                 make(map[dryRunKey]dryRunCacheEntry),
+		dryRunPending:           make(map[dryRunKey]struct{}),
+		dryRunNeg:               make(map[dryRunKey]dryRunNegEntry),
+		pendingPartitionHints:   make(map[dryRunKey]pendingPartitionHint),
 		viewProbePending:        make(map[string]struct{}),
 		viewProbeNeg:            make(map[string]negCacheEntry),
 		models:                  make(map[string]modelCacheEntry),
@@ -433,6 +438,17 @@ func (s *Store) ttlForProject(project string) time.Duration {
 	return s.policy.ttlForProject(project)
 }
 
+// CostGeneration returns a monotonically increasing counter bumped whenever
+// table metadata, table sizes/partitioning, or dry-run caches/pending/error
+// entries mutate in this Store.
+func (s *Store) CostGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+
+	return s.costGen.Load()
+}
+
 // ClearNegativeCache clears transient in-memory negative lookup backoffs so
 // newly created external BigQuery datasets and tables can be rechecked immediately.
 func (s *Store) ClearNegativeCache() {
@@ -440,7 +456,7 @@ func (s *Store) ClearNegativeCache() {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.dryRunNeg)
-	s.dryRunGen++
+	s.bumpDryRunGenLocked()
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
 	clear(s.modelNeg)
@@ -556,15 +572,17 @@ func (s *Store) pruneModelMemoryLocked(now time.Time) {
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
-	if s.evictExpiredDryRunsLocked(now) {
-		s.dryRunGen++
-	}
+	changed := s.evictExpiredDryRunsLocked(now)
 
 	for key, neg := range s.dryRunNeg {
 		if !now.Before(neg.retryAt) {
 			delete(s.dryRunNeg, key)
-			s.dryRunGen++
+			changed = true
 		}
+	}
+
+	if changed {
+		s.bumpDryRunGenLocked()
 	}
 
 	for key, hint := range s.pendingPartitionHints {
@@ -631,8 +649,9 @@ func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 		s.memDynamic--
 	}
 
-	s.mem[key] = cacheEntry{meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
+	s.mem[key] = cacheEntry{key: key, meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
 	s.memLower[strings.ToLower(key)] = key
+	s.costGen.Add(1)
 }
 
 func (s *Store) evictMemForSpaceLocked(now time.Time) {
@@ -741,6 +760,26 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 	return nil, false
 }
 
+// PeekTable resolves ref from the in-memory cache only, without consulting the
+// disk cache, incrementing GetTable counters, or enqueuing async REST fetches.
+func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
+	if s == nil {
+		return nil, false
+	}
+
+	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if resolved.Table == "" {
+		return nil, false
+	}
+
+	entry, ok := s.getEntryFromMemory(resolved)
+	if !ok {
+		return nil, false
+	}
+
+	return entry.meta, true
+}
+
 func (s *Store) getEntryFromMemory(ref TableRef) (cacheEntry, bool) {
 	now := s.now()
 
@@ -760,16 +799,15 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	key := diskMissKey(ref)
 	now := s.now()
-	gen, skip := s.recentDiskMiss(key, now)
+	gen, skip := s.recentDiskMissRef(ref, now)
 	if skip {
 		return nil, false
 	}
 
 	meta, fetchedAt, ok := s.disk.getTable(ref, now)
 	if !ok {
-		s.recordDiskMiss(key, gen, now)
+		s.recordDiskMiss(diskMissKey(ref), gen, now)
 
 		return nil, false
 	}
@@ -1220,19 +1258,73 @@ func (s *Store) matchWildcardMemory(project, dataset, tablePrefix string) (*Tabl
 	return nil, false
 }
 
-func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
-	key := ref.FullName()
-	if entry, ok := s.mem[key]; ok && !s.isMemEntryExpiredLocked(entry, now) {
-		return entry.meta, true
-	}
+const tableRefStackBufLen = 256
 
-	if exact, ok := foldkey.Lower(s.memLower, key); ok {
-		if entry, exists := s.mem[exact]; exists && !s.isMemEntryExpiredLocked(entry, now) {
-			return entry.meta, true
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
 		}
 	}
 
-	return nil, false
+	return true
+}
+
+func (s *Store) lookupLiveMemLocked(key string, now time.Time) (cacheEntry, bool) {
+	entry, ok := s.mem[key]
+	if !ok || s.isMemEntryExpiredLocked(entry, now) {
+		return cacheEntry{}, false
+	}
+
+	return entry, true
+}
+
+func (s *Store) getEntryFromMemoryLocked(ref TableRef, now time.Time) (cacheEntry, string, bool) {
+	n := fullNameLen(ref)
+	if n == 0 {
+		return cacheEntry{}, "", false
+	}
+
+	if n <= tableRefStackBufLen {
+		var buf [tableRefStackBufLen]byte
+		exactBuf := appendFullName(buf[:0], ref, false)
+		if entry, ok := s.lookupLiveMemLocked(string(exactBuf), now); ok {
+			return entry, entry.key, true
+		}
+
+		if isASCIIString(ref.Project) && isASCIIString(ref.Dataset) && isASCIIString(ref.Table) {
+			lowerBuf := appendFullName(buf[:0], ref, true)
+			if exact, ok := s.memLower[string(lowerBuf)]; ok {
+				if entry, live := s.lookupLiveMemLocked(exact, now); live {
+					return entry, exact, true
+				}
+			}
+
+			return cacheEntry{}, "", false
+		}
+	}
+
+	key := ref.FullName()
+	if entry, ok := s.lookupLiveMemLocked(key, now); ok {
+		return entry, key, true
+	}
+
+	if exact, ok := foldkey.Lower(s.memLower, key); ok {
+		if entry, live := s.lookupLiveMemLocked(exact, now); live {
+			return entry, exact, true
+		}
+	}
+
+	return cacheEntry{}, "", false
+}
+
+func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
+	entry, _, ok := s.getEntryFromMemoryLocked(ref, now)
+	if !ok {
+		return nil, false
+	}
+
+	return entry.meta, true
 }
 
 // IsPending reports whether an asynchronous fetch for ref is currently queued or in flight.

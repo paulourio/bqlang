@@ -334,7 +334,7 @@ func applyIngestionInferredPartition(meta *TableMeta) bool {
 }
 
 func (s *Store) applyRequiredPartitionFilterHintLocked(
-	key string,
+	key dryRunKey,
 	info RequiredPartitionFilterError,
 	referencedRefs []TableRef,
 	now time.Time,
@@ -386,7 +386,7 @@ func (s *Store) applyPendingPartitionHintsLocked(now time.Time) []enrichedTableU
 		return nil
 	}
 
-	keys := make([]string, 0, len(s.pendingPartitionHints))
+	keys := make([]dryRunKey, 0, len(s.pendingPartitionHints))
 	for k, hint := range s.pendingPartitionHints {
 		if now.Sub(hint.recordedAt) > dryRunCacheTTL {
 			delete(s.pendingPartitionHints, k)
@@ -410,18 +410,22 @@ func (s *Store) applyPendingPartitionHintsLocked(now time.Time) []enrichedTableU
 	return updates
 }
 
-func (s *Store) storePendingPartitionHintLocked(key string, hint pendingPartitionHint) {
+func (s *Store) storePendingPartitionHintLocked(key dryRunKey, hint pendingPartitionHint) {
 	if _, exists := s.pendingPartitionHints[key]; !exists && len(s.pendingPartitionHints) >= maxPendingPartitionHints {
-		var oldestKey string
-		var oldestAt time.Time
+		var (
+			oldestKey dryRunKey
+			oldestAt  time.Time
+			hasOldest bool
+		)
 		for k, v := range s.pendingPartitionHints {
-			if oldestKey == "" || v.recordedAt.Before(oldestAt) {
+			if !hasOldest || v.recordedAt.Before(oldestAt) {
 				oldestKey = k
 				oldestAt = v.recordedAt
+				hasOldest = true
 			}
 		}
 
-		if oldestKey != "" {
+		if hasOldest {
 			delete(s.pendingPartitionHints, oldestKey)
 		}
 	}
@@ -604,29 +608,11 @@ func (s *Store) enrichTableInMemoryLocked(
 	entry.meta = cloned
 	s.mem[exactKey] = entry
 	s.memLower[strings.ToLower(exactKey)] = exactKey
+	s.costGen.Add(1)
 
 	return enrichedTableUpdate{
 		meta:      cloned,
 		fetchedAt: entry.fetchedAt,
 		static:    entry.static,
 	}, true
-}
-
-func (s *Store) getEntryFromMemoryLocked(ref TableRef, now time.Time) (cacheEntry, string, bool) {
-	key := ref.FullName()
-	if key == "" {
-		return cacheEntry{}, "", false
-	}
-
-	if entry, ok := s.mem[key]; ok && !s.isMemEntryExpiredLocked(entry, now) {
-		return entry, key, true
-	}
-
-	if exact, ok := s.memLower[strings.ToLower(key)]; ok {
-		if entry, exists := s.mem[exact]; exists && !s.isMemEntryExpiredLocked(entry, now) {
-			return entry, exact, true
-		}
-	}
-
-	return cacheEntry{}, "", false
 }
