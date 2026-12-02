@@ -172,7 +172,7 @@ Published asynchronously when a document opens, changes, saves, closes, or finis
   "totalEstimatedCostUsd": 0.006103515625,
   "formattedBytes": "1.00 GiB",
   "formattedCost": "$0.01",
-  "summary": "1.00 GiB ($0.01)",
+  "summary": "Est. 1.00 GiB ($0.01)",
   "source": "dry_run",
   "exceedsThreshold": false,
   "statements": [
@@ -187,22 +187,11 @@ Published asynchronously when a document opens, changes, saves, closes, or finis
       "estimatedCostUsd": 0.006103515625,
       "formattedBytes": "1.00 GiB",
       "formattedCost": "$0.01",
-      "label": "1.00 GiB ($0.01)",
+      "label": "Est. 1.00 GiB ($0.01)",
       "source": "dry_run",
-      "accuracy": "exact",
+      "accuracy": "EXACT",
       "statementType": "SELECT",
-      "cacheHit": false,
-      "partitionFiltered": true,
-      "exceedsThreshold": false,
-      "referencedTables": [
-        {
-          "table": "proj.ds.orders",
-          "numBytes": 1073741824,
-          "hasNumBytes": true,
-          "partitioned": true,
-          "partitionFiltered": true
-        }
-      ]
+      "exceedsThreshold": false
     }
   ]
 }
@@ -210,10 +199,13 @@ Published asynchronously when a document opens, changes, saves, closes, or finis
 
 | Field | Values / Notes |
 | :--- | :--- |
-| `status` | `""` (empty), `"ok"`, `"error"`, `"pending"`, or `"unavailable"`. |
-| `source` | `"dry_run"` (BigQuery `jobs.insert` dry-run) or `"offline"` (table-size upper bound from cached `numBytes`). |
+| `status` | `"ok"`, `"error"`, `"pending"`, or `"unavailable"`; omitted when empty (for example, on clearing notifications). |
+| `source` | `"dry_run"` (BigQuery `jobs.insert` dry-run) or `"offline"` (table-size upper bound from cached `numBytes`); omitted when empty. |
 | `errors` | Optional array of `{ "line"?: int, "column"?: int, "source": string, "message": string }` when `status == "error"`. |
 | `errorCount`, `errorMessage` | Summary count and primary message when `status == "error"`. |
+| `statements[].accuracy` | Optional BigQuery accuracy string (`"EXACT"`, `"LOWER_BOUND"`, `"UPPER_BOUND"`); `"offline"` estimates set `"UPPER_BOUND"`. |
+| `statements[].cacheHit` | Present and `true` only when a dry-run reports a query cache hit (omitted when `false`). |
+| `statements[].partitionFiltered`, `statements[].referencedTables` | Populated on `"offline"` estimates from cached table metadata (`referencedTables` holds `{ "table", "numBytes", "hasNumBytes", "partitioned"?, "partitionFiltered"? }` entries); omitted when empty or false. |
 | `statements[].thresholdReason` | Optional explanation present when `exceedsThreshold == true`. |
 
 When a document closes or status-bar reporting is disabled, `bqpls` emits a clearing notification with `"enabled": false` and `"statements": []`.
@@ -234,7 +226,7 @@ Cancels any pending debounce timer for `textDocument.uri`, forces an immediate b
 
 ### 3.4 `bqpls/reloadConfig` (Client -> Server Notification)
 
-Re-resolves the configuration (`.bqlang/config.toml`, the user file, a legacy `.bqfmt.toml`) of every open document, then republishes its diagnostics and cost. Send it after a configuration file may have changed outside the client, for example when an embedding application regains focus. It takes no parameters (`{}` or omitted).
+Re-resolves the configuration (`.bqlang/config.toml`, the user file, and the explicit `-config` file when set) of every open document, then republishes its diagnostics and cost. Send it after a configuration file may have changed outside the client, for example when an embedding application regains focus. It takes no parameters (`{}` or omitted).
 
 ### 3.5 `bqpls/documentTables` (Client -> Server Request)
 
@@ -245,7 +237,7 @@ Returns the tables each statement of an open document reads and writes, with the
 - **Writes** are the targets of `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE TABLE` and the persistent `CREATE TABLE`, `CREATE VIEW` and `CREATE MATERIALIZED VIEW` statements. `UPDATE`, `DELETE` and `MERGE` also read their target, so the target gets one entry per role.
 - **`statement`** indexes the result of `bqpls/statements`. Statements nested in a `BEGIN … END` block belong to the block's statement. When a statement does not parse, a token-based fallback lists its read tables after `FROM`, `JOIN` and `TABLE`, skipping temp tables and CTE names declared earlier in the same statement.
 - **`meta`** comes from the catalog cache only, so the request never waits on the network. A table that is not cached, including a write target that does not exist yet, has `"meta": null`; the server fetches it in the background, so a later request can return it.
-- **`extraRefs`** are table names found outside the document, such as in a user's instruction. They resolve with the document's default project and dataset and come back in `extra`, in request order.
+- **`extraRefs`** are table names found outside the document, such as in a user's instruction. Valid references resolve with the document's default project and dataset and come back in `extra`, in request order; malformed entries that cannot be parsed as a table reference are skipped.
 - **`omitColumns`**: when `true`, every `meta` comes back with `"columns": null` and keeps its type, partitioning, clustering and counts. A client that only lists tables, such as bqui's Workbooks sidebar after each pause in typing, should set it. A server older than v1.7.0 ignores the field and sends the columns.
 - **Bounds**: more than 64 `extraRefs` fail with `-32602` (`InvalidParams`) naming the limit. At most 256 entries come back in `tables`. Columns count with their nested fields: each `meta` holds at most 1,000, and the whole reply at most 20,000 columns and 8 MiB of column names and descriptions. A table appears once per statement that names it, and each appearance counts. The reply budgets are spent in entry order, `tables` first and then `extra`, so once they run out the later entries carry no columns. Past any cap the result is cut and `truncated` is `true`, and a cut table also has `"columnsTruncated": true`. Columns left out by `omitColumns` are not a cut.
 - **Failure mode**: `-32602` when `textDocument.uri` is not open.
@@ -336,7 +328,6 @@ After `initialized`, when the client sets `workspace.didChangeWatchedFiles.dynam
 | Watcher | Covers |
 | :--- | :--- |
 | `**/.bqlang/config.toml` | folder files |
-| `**/.bqfmt.toml` | legacy files |
 | the user file, and the `-config` file when set | a `RelativePattern` when the client sets `relativePatternSupport`, otherwise the absolute path |
 
 A `workspace/didChangeWatchedFiles` event that names any configuration file has the same effect as `bqpls/reloadConfig`; events for other files are ignored.
@@ -554,4 +545,4 @@ Every item in a `textDocument/completion` result carries a `textEdit`. Its range
 
 A label of several words, such as `GROUP BY` or `IS NOT NULL`, extends the range back over its leading words when they appear right before the typed word, separated by spaces or tabs and in any case. Accepting `ORDER BY` after `ORDER B` therefore yields `ORDER BY`, not `ORDER ORDER BY`.
 
-Items set no `filterText`. Clients match the text inside the range against the label, and that text is what the user typed for the label's own words, so a label that starts with it matches.
+Most items omit `filterText` so clients match the text inside the edit range against `label`. Root-scope cached table suggestions set `filterText` to `"<table> <project>.<dataset>.<table>"` so editors match both the bare table name at index 0 and the qualified table path.
