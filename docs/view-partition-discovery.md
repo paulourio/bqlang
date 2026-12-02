@@ -2,7 +2,7 @@
 
 BigQuery's `tables.get` REST v2 endpoint omits `timePartitioning`, `rangePartitioning`, and `requirePartitionFilter` on `VIEW` resources. Because view metadata omits physical layout fields, static catalog fetches cannot detect partition columns or required partition filters on views, including authorized views over restricted datasets.
 
-The `bqpls` language server resolves this gap by combining passive dry-run error inspection with an active three-stage background probe pipeline in `internal/catalog`. Every view probes at most once per SQLite cache TTL, runs strictly sequentially on one dedicated background worker, and propagates discovered partition metadata to LSP diagnostics, semantic tokens, hover cards, and completions.
+The `bqpls` language server resolves this gap by combining passive dry-run error inspection with an active three-stage background probe pipeline in `catalog/`. Every view probes at most once per SQLite cache TTL, runs strictly sequentially on one dedicated background worker, and propagates discovered partition metadata to LSP diagnostics, semantic tokens, hover cards, and completions.
 
 ## Problem Statement
 
@@ -11,20 +11,20 @@ When `bqpls` fetches a physical `TABLE` via `GET /bigquery/v2/projects/{projectI
 - **Direct views over partitioned tables**: The caller holds read access to the view and its base table, yet `tables.get` on the view omits the base table's partitioning fields.
 - **Authorized views over restricted datasets**: The caller can query the view, while `tables.get` on the underlying base table returns HTTP `403 Forbidden` or `404 Not Found`.
 
-Without view partition metadata, the analysis engine cannot emit `require_partition_filter` or `missing_partition_filter` diagnostics on unfiltered view queries, attach the `@lsp.mod.partitioned` semantic token modifier, or mark partition columns with `[PARTITION]` badges in hovers and completions.
+Without view partition metadata, the analysis engine cannot emit `BQP001` (`require_partition_filter`) or `BQP002` (`missing_partition_filter`) diagnostics on unfiltered view queries, attach the `@lsp.mod.partitioned` semantic token modifier, or mark partition columns with `[PARTITION]` badges in hovers and completions.
 
 ## Architecture Overview
 
-Package `internal/catalog` pairs two complementary discovery paths inside `Store`:
+Package `catalog/` pairs two complementary discovery paths inside `Store`:
 
-1. **Passive dry-run rejection inspection (`internal/catalog/partition_hint.go`, `internal/catalog/dryrun.go`)**:
+1. **Passive dry-run rejection inspection (`catalog/partition_hint.go`, `catalog/dryrun.go`)**:
    - Whenever an interactive cost dry-run (`Store.processDryRun`) fails with HTTP `400` (`ErrDryRunRejected`), `ParseRequiredPartitionFilterError` parses BigQuery's rejection message (`Cannot query over table '...' without a filter over column(s) '...' that can be used for partition elimination`) to extract the rejected table reference and required column list.
    - `applyRequiredPartitionFilterHintLocked` enriches the named table in memory if loaded. When the user query referenced a view rather than the named underlying table, `selectViewPartitionCandidateLocked` maps the concrete partition column back to the queried `VIEW` entry, and `disambiguateViewCandidates` breaks multi-view ties by scanning `ViewDefinition.Query` for the rejected base table reference.
    - If any referenced table or view is still loading on a cold cache (`anyRefPendingLocked`), `Store` buffers the hint in `pendingPartitionHints` (capped at `64` entries with a 5-minute TTL matching `dryRunCacheTTL`). Once `processFetch` loads the missing schema, `applyPendingPartitionHintsLocked` replays the buffered hint, sets `RequirePartitionFilter = true` and `PartitionProbed = true`, writes the updated `TableMeta` to SQLite `cache.db`, and invokes `onUpdate`.
    - Passive inspection reacts only after a failing user query hits `require_partition_filter = true`. It cannot discover optional partition columns (`require_partition_filter = false`) or enrich views before the first failure.
 
-2. **Active three-stage sequential pipeline (`internal/catalog/view_probe.go`, `internal/catalog/store.go`)**:
-   - Runs automatically whenever `bigquery_api_enabled = true` (`LSPOptions.BigQueryAPIEnabled`) and `Store.EffectiveBillingProject()` resolves a non-empty billing project (`default_project`, `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT` / `CLOUDSDK_CORE_PROJECT`, active `gcloud` CLI `[core] project`, or ADC `quota_project_id` / `project_id`). No extra `.bqfmt.toml` or editor flags are required.
+2. **Active three-stage sequential pipeline (`catalog/view_probe.go`, `catalog/store.go`)**:
+   - Runs automatically whenever `bigquery_api_enabled = true` (`LSPOptions.BigQueryAPIEnabled`) and `Store.EffectiveBillingProject()` resolves a non-empty billing project (`default_project`, `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT` / `CLOUDSDK_CORE_PROJECT`, active `gcloud` CLI `[core] project`, or ADC `quota_project_id` / `project_id`). No extra `.bqlang/config.toml` or editor flags are required.
    - `enqueueViewProbeIfNeeded` queues a view when `processFetch`, `tryLoadDiskCache`, or a non-static `GetTable` memory hit resolves a `TableTypeView` with `EffectivePartitioning() == nil` and `!meta.PartitionProbed` (driving retries once `viewProbeNeg` backoff expires or after `ClearNegativeCache()`). Static offline schemas loaded from `schema_dirs` or `PutTable` never trigger network probes.
    - A single dedicated worker (`runViewProbeWorker`, reading from `viewProbeCh` and tracked by `Store.ctx` and `Store.wg`) executes all three stages strictly in sequence. Isolating view discovery from the two interactive `dryRunCh` cost workers and two `fetchCh` metadata workers ensures live CodeLens and status-bar dry-runs never wait behind multi-step view probes.
    - `viewProbePending` deduplicates queued or active view keys, while `viewProbeNeg` enforces exponential retry backoff (`30s` base up to `5m` max) after transient errors or mid-probe table growth. The `pruneDryRunMemoryLocked` routine evicts expired `viewProbeNeg` entries, and `Store.ClearNegativeCache()` clears them on demand.
@@ -184,11 +184,11 @@ Struct `TableMeta` carries `PartitionProbed bool` (`json:"partitionProbed,omitem
 
 ### LSP Surface Updates
 
-When passive enrichment or active probing updates a view's partition metadata, `Store` invokes `onUpdate(viewRef)` (`Server.onCatalogUpdate` in `internal/lsp/server.go`). The language server re-analyzes open documents, publishes updated `textDocument/publishDiagnostics`, refreshes CodeLenses, and sends `workspace/semanticTokens/refresh`.
+When passive enrichment or active probing updates a view's partition metadata, `Store` invokes `onUpdate(viewRef)` (`Server.onCatalogUpdate` in `lsp/server.go`). The language server re-analyzes open documents, publishes updated `textDocument/publishDiagnostics`, refreshes CodeLenses, and sends `workspace/semanticTokens/refresh`.
 
 All four editor surfaces update automatically from the same cached `TableMeta`:
 
-- **Diagnostics (`internal/analysis/diagnostics.go`)**: Unfiltered scans against views discovered with `RequirePartitionFilter = true` (Stage 1 or passive dry-run error) emit `require_partition_filter` (configured by `require_partition_filter_severity`). Unfiltered scans against views discovered with `RequirePartitionFilter = false` (Stage 2 or Stage 3) emit `missing_partition_filter` (configured by `missing_partition_filter_severity`).
+- **Diagnostics (`internal/analysis/diagnostics.go`, `linter/rules/bq_perf.go`)**: Unfiltered scans against views discovered with `RequirePartitionFilter = true` (Stage 1 or passive dry-run error) emit `BQP001` (`require_partition_filter`, configured via `[lint.severity].BQP001` or `require_partition_filter_severity`). Unfiltered scans against views discovered with `RequirePartitionFilter = false` (Stage 2 or Stage 3) emit `BQP002` (`missing_partition_filter`, configured via `[lint.severity].BQP002` or `missing_partition_filter_severity`).
 - **Semantic Tokens (`internal/analysis/types.go`, `internal/analysis/semantic_tokens.go`)**: Partition columns receive the `partitioned` modifier (`ModPartitioned`), mapped to `@lsp.mod.partitioned` (`@lsp.mod.partitioned.bqlang`) in Neovim and `property.partitioned` / `variable.partitioned` in VS Code and Kiro.
 - **Hover Cards (`internal/analysis/hover.go`)**: View hover cards display `**Partitioned by:**` (appending `require_partition_filter = true` when required), and column hovers plus schema tables display the `[PARTITION]` attribute badge.
 - **Completions (`internal/analysis/completion_scope.go`)**: Discovered partition columns display the `[PARTITION]` tag in `detail` and `labelDetails.description` and sort ahead of clustered and ordinary columns (`0_` sort prefix).

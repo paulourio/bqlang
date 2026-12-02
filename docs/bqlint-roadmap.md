@@ -13,7 +13,7 @@ Package `github.com/paulourio/bqlang/linter` unifies static analysis, SQL lintin
 | **M1: 20/80 Core Pack** | Highest-ROI BigQuery cost, safety, ML, GQL, and SQL hygiene rules | Rule test harness, Jinja/Pipe/GQL/BQML fixture suites, LSP diagnostic parity | `+33` new (`36` cumulative: `19` BQ-native + `2` Meta + `15` SQLFluff) | Completed |
 | **M2: Fix, Cache & LSP** | Multi-pass `--fix`, `lint_cache.db`, `--resolve` batch prewarm, CodeActions | `linter/fixer.go`, `fix_safety.go`, `lint_cache.db`, SARIF/GH, VS Code/Kiro/Neovim clients | `36` cumulative (autofix + 1-click IDE actions wired end to end) | Completed (M2.1–M2.3; A/B in §7.2) |
 | **M3: Full Parity & Idioms** | Complete SQLFluff BigQuery parity, GoogleSQL idioms (`BQI*`), deep BQ checks | Monotone hybrid ladder tests, chained-call parenthesizer, generated rule docs | `+68` new (`104` cumulative: `31` SQLFluff + `37` BQ-native/idiom/meta) | Completed (all 68 rules; exit gate passed) |
-| **M4: Naming & Scale-Out** | Opt-in ISO 11179/Kimball naming (`BQN*`), parser pool, migration CLI | `--add-noqa`, `migrate-sqlfluff`, `.pre-commit-hooks.yaml`, `internal/workerpool` | `+4` new (`108` total: `46` SQLFluff + `62` BQ-native/meta) | Completed (parser pool as worker processes, §3 M4) |
+| **M4: Naming & Scale-Out** | Opt-in ISO 11179/Kimball naming (`BQN*`), parser pool, migration CLI | `--add-noqa`, `migrate-sqlfluff`, `.pre-commit-hooks.yaml`, `internal/workerpool` | `+4` new (`108` at M4; `109` total with post-M4 `BQC015`: `46` SQLFluff + `63` BQ-native/meta) | Completed (parser pool as worker processes, §3 M4) |
 
 ---
 
@@ -31,7 +31,7 @@ flowchart TD
 
     subgraph L1["Layer 1: Config, Catalog & Pure-Go Flat IR"]
         FMT["formatter (SQLFormatter, PrintOptions, ApplyCase)"]
-        CFG["bqconfig (.bqfmt.toml: styles, [lsp], [lint])"]
+        CFG["bqconfig (.bqlang/config.toml: [format], [lint], [cost], [labels])"]
         CAT["catalog (Store, TableMeta, ScriptOverlay, cache.db WAL)"]
         IR["internal/sqlir (FlatAST, FlatResolved, ExprHashes, ScanOrigins)"]
     end
@@ -98,7 +98,7 @@ flowchart LR
    - `I5`: Cosmetic fixes must preserve normalized statement Merkle hashes (`ExprHashes`).
    - `I6`: Suppression comments (`-- noqa`, `{# noqa #}`, `-- bqlint: ignore-next-line`) are respected during both reporting and autofix passes.
 5. **Opt-In Resolution Monotonicity (`--resolve`):** CLI `bqlint` defaults to `--resolve=false` (zero `catalog.Store` or `cache.db` I/O). Enabling `--resolve` (or running inside `bqpls serve` / `bqpls check`) activates `catalog.Store` (`schema_dirs` + `cache.db` WAL + optional `--bigquery-api`) and obeys $\text{locations}(\text{resolved}) \subseteq \text{locations}(\text{ast})$ on all `TierHybrid` rules while unlocking `TierSemantic` rules and `Safe` schema-backed autofixes.
-6. **Backward Compatibility & Canonical Cutover:** `bqpls check|lint` retains `--resolve=true` by default and preserves `[lsp]` severity keys whenever `[lint]` is absent from `.bqfmt.toml`, while emitting canonical diagnostic codes (`BQP001`–`BQP003`) and accepting legacy slugs (`require_partition_filter`, `missing_partition_filter`, `clustering_filter`) in config, CLI selectors, and `noqa` directives.
+6. **Backward Compatibility & Canonical Cutover:** `bqpls check|lint` retains `--resolve=true` by default, emits canonical diagnostic codes (`BQP001`–`BQP003`), and accepts legacy slugs (`require_partition_filter`, `missing_partition_filter`, `clustering_filter`) in `.bqlang/config.toml`, CLI selectors, and `noqa` directives. Legacy `.bqfmt.toml` files are migrated via `bqfmt config migrate`.
 
 ---
 
@@ -270,11 +270,11 @@ flowchart LR
 
 #### M3 Exit Gate
 - [x] Monotonicity suite verifies `locations(resolved) <= locations(ast)` across every `TierHybrid` rule.
-- [x] `go generate ./linter/...` emits Markdown documentation, JSON Schema for `.bqfmt.toml`, VS Code `package.json` rule enums, and SARIF rule descriptors from one canonical registry, gated by a staleness unit test.
+- [x] `go generate ./linter/...` emits Markdown documentation (`docs/rules/`) and the `[lint]` JSON Schema for `.bqlang/config.toml` (`docs/schemas/bqlang-lint.schema.json`) from one canonical registry, gated by `TestGeneratedRuleArtifactsCurrent`.
 
 ---
 
-### Milestone M4: Enterprise Naming Governance, WASM Isolate Pool & Migration Tooling (`108` Total Active Rules)
+### Milestone M4: Enterprise Naming Governance, WASM Isolate Pool & Migration Tooling (`108` at M4; `109` Total with `BQC015`)
 **Goal:** Ship configurable ISO 11179 / Kimball / Data Vault 2.0 naming governance, legacy codebase onboarding helpers, and linear multi-core cold-parse scaling.
 
 #### Work Items
@@ -285,7 +285,7 @@ flowchart LR
   - [x] `BQN004` (`class-word-type-mismatch`): column suffix vs BigQuery type consistency (`created_dt TIMESTAMP`, `item_qty FLOAT64`).
 - [x] **Onboarding & Ecosystem Tooling:**
   - [x] `bqlint --add-noqa [path ...]` to baseline existing repositories cleanly.
-  - [x] `bqlint migrate-sqlfluff <path-to-.sqlfluff>` emitting a translated `[lint]` block for `.bqfmt.toml`.
+  - [x] `bqlint migrate-sqlfluff <path-to-.sqlfluff>` emitting a translated `[lint]` block for `.bqlang/config.toml`.
   - [x] `.pre-commit-hooks.yaml` defining `bqfmt` and `bqlint` hooks.
 - [x] **Parser pool (worker processes, not in-process isolates):**
   - [x] `internal/workerpool` re-executes the running binary as worker processes, each with its own `go-googlesql` parser, and counts the command's own parser as a slot it prefers while idle. Workers start only when a request finds no slot idle, so a single file, standard input and a fully cached run start none.
@@ -293,40 +293,41 @@ flowchart LR
   - [x] Decision: the planned `Isolate` / `Pool` inside `go-googlesql` would have needed instance-aware bindings, and those are generated upstream (`goccy/googlesql-wasm`) around one process-global module. Worker processes needed no upstream change. In-process isolates stay an option if the editor ever needs parallel parsing.
 
 #### M4 Exit Gate
-- [x] All 108 rules (`46` SQLFluff + `62` BigQuery-native/meta) implemented, documented, and passing `go test -race ./...` and `golangci-lint`.
+- [x] All 108 M4 rules (`46` SQLFluff + `62` BigQuery-native/meta; `109` total with post-M4 `BQC015`, `63` BigQuery-native/meta) implemented, documented, and passing `go test -race ./...` and `golangci-lint`.
 - [x] Quiescence-gated multi-core cold-parse benchmarks verify throughput scaling. Over 2,440 unique files on one logical CPU per physical P-core, with 8 parsers instead of 1, a cold `bqlint` run takes 0.463 s instead of 2.014 s and `bqfmt -l` 1.90 s instead of 16.72 s (medians of 3 rounds). The planned `< 24 MiB` per isolate does not apply to processes: a parser instance alone reserves 43.5 MiB. A measured worker holds 34 MiB PSS for `bqlint` and 62 MiB for `bqfmt`.
 
 ---
 
 ## 4. `.bqlang/config.toml` `[lint]` Reference Schema
 
-The configuration file is `.bqlang/config.toml` (legacy name `.bqfmt.toml`). The generated JSON Schema for the `[lint]` section is [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json).
+The configuration file is `.bqlang/config.toml` (migrated from legacy `.bqfmt.toml` via `bqfmt config migrate`). The generated JSON Schema for the `[lint]` section is [`docs/schemas/bqlang-lint.schema.json`](schemas/bqlang-lint.schema.json).
 
 ```toml
-default_style = "default"
-
-[[styles]]
-name = "default"
-
-[styles.options]
+[format]
 soft_max_cols = 120
 keyword_style = "UPPER_CASE"
 builtin_function_name_style = "UPPER_CASE"
 type_style = "UPPER_CASE"
 string_style = "PREFER_SINGLE_QUOTE"
 
-[lsp]
-default_project = "my-gcp-project"
-default_dataset = "analytics"
-schema_dirs = ["./schemas"]
-bigquery_api_enabled = false
+[[format.styles]]
+name = "dbt"
+include = "models/**/*.sql"
+[format.styles.options]
+indentation = 4
+
+[cost]
+warn_above = "1 TB"
+severity = "warning"
+price_per_tib = 6.25
 
 [lint]
 enabled = true
 resolve = false                      # CLI bqlint default: false | true | "auto"
-select = ["DEFAULT"]                 # "DEFAULT", "ALL", domain ("BQP", "BQC", "CV"), code, or slug
+select = ["DEFAULT"]                 # "DEFAULT", "ALL", "@rule-set", domain ("BQP", "BQC", "CV"), code, or slug
 extend_select = ["BQI"]
 ignore = []
+extend_ignore = []
 fixable = ["ALL"]
 unfixable = ["ST03"]
 unsafe_fixes = false
@@ -334,6 +335,12 @@ format_after_fix = "auto"            # "auto" | true | false
 max_fix_iterations = 32
 respect_gitignore = true
 exclude = ["target/**", "dbt_packages/**"]
+extend_exclude = []
+cache = true
+cache_dir = ""                       # empty uses <userCacheDir>/bqlint
+cache_max_mb = 256
+fail_on = "warning"                  # "error" | "warning" | "info" | "hint"
+preview = false
 
 [lint.severity]
 BQP001 = "error"

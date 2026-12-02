@@ -4,6 +4,13 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Neovim `lua/bqpls/init.lua` now sets `vim.g.loaded_bqpls = 1` and merges options inside `M.setup(opts)` so `plugin/bqpls.lua` no longer wipes user `init.lua` settings.
+- VS Code `extension.js` now guards process listeners against stale `stop()`/`restart()` races, awaits process exit with cleared timers, clears `resultIds` on exit/error, deduplicates `didOpen`, guards `sendNotification` on `initialized`, escapes untrusted tooltip errors via `appendText`, stamps `clientInfo.version`, and registers `InlineCompletionItemProvider` and a `**/.bqlang/config.toml` `FileSystemWatcher`.
+- VS Code `package.json` now defaults `bqpls.lint.select` to `["DEFAULT"]` and `bqpls.lint.fixable` to `["ALL"]`, and `internal/editors/installer.go` prunes stale `paulourio.bqlang-*` directories on headless upgrades and writes `extensions.json` atomically with valid `file:///` URIs.
+- Fixed CLI subcommands, flag lists, `.bqlang/config.toml` `[lint]` reference examples, package paths, and rule documentation across `README.md`, `docs/bqlint-roadmap.md`, `docs/config.md`, `docs/view-partition-discovery.md`, `docs/TODO.md`, `linter/ruledocs/CV09.toml`, and `docs/rules/cv09.md`.
+
 ## [1.13.2] - 2026-12-02
 
 ### Fixed
@@ -52,7 +59,7 @@ All notable changes to `bqlang` are documented in this file.
 - `BQN001`–`BQN004` precompute default naming options and scan `_YYYYMMDD` and suffix checks directly instead of compiling regular expressions (`-70.4%` time and `-85.2%` allocations on persistent DDL rules).
 - `catalog.SuggestTableName` prunes candidates by length before running Levenshtein distance (`-28%` to `-35%` time), and `diskMissMemo` uses power-of-2 bitmask probing with `foldkey.Lower` (`-8.0%` on `DiskMissMemoChurn`).
 - `formatter`'s `treeCache` adds a single-entry MRU slot and compact child slicing (`-3.9%` on `FormatComplexQuery` and `FormatLargeScript`), `syntax.Token` shrinks from 32 to 24 bytes (`-11.2%` `B/op` geomean), and `internal/sqlir` uses exact PascalCase debug-name lookup with zero-alloc Merkle hashing (`-82%` to `-95%` decoder allocations; `-25.2%` `allocs/op` geomean).
-- Bundled VS Code and Neovim integrations now write `.bqlang/config.toml`, support `textEdit` completions, align lint settings, and are verified against a Node VM harness.
+- Bundled VS Code and Neovim integrations now detect and reload `.bqlang/config.toml`, support `textEdit` completions, align lint settings, and are verified against a Node VM harness.
 
 ### Fixed
 
