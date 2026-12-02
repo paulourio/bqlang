@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -38,6 +39,13 @@ func MigrateLegacy(path string) (content []byte, notes []string, err error) {
 		return nil, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 
+	return MigrateLegacyBytes(path, data)
+}
+
+// MigrateLegacyBytes converts raw .bqfmt.toml bytes (labeled with path for
+// diagnostics) to .bqlang/config.toml content. Callers that open the file
+// through an os.Root use this so the file is never reopened via a host path.
+func MigrateLegacyBytes(path string, data []byte) (content []byte, notes []string, err error) {
 	cfg, err := parseLegacyFile(path, data)
 	if err != nil {
 		return nil, nil, err
@@ -198,7 +206,16 @@ func migratedSeverities(lint, lsp map[string]any, notes []string) (map[string]an
 		}
 
 		code := legacySeverityCodes[key]
-		if _, set := sev[code]; set {
+		alreadySet := false
+		for existingKey := range sev {
+			if CanonicalRuleCode(existingKey) == code {
+				alreadySet = true
+
+				break
+			}
+		}
+
+		if alreadySet {
 			notes = append(notes, fmt.Sprintf("[lsp] %s dropped: [lint.severity] %s already set", key, code))
 
 			continue
@@ -219,15 +236,17 @@ func migratedCost(lsp map[string]any) (map[string]any, []string) {
 	bytesV, hasBytes := lsp["cost_warning_threshold_bytes"]
 	usdV, hasUSD := lsp["cost_warning_threshold_usd"]
 
+	bytesInt, bytesPos := toPositiveInt64(bytesV)
+
 	switch {
 	case hasUSD && toFloat(usdV) > 0:
 		cost["warn_above"] = "$" + strconv.FormatFloat(toFloat(usdV), 'f', -1, 64)
 
-		if hasBytes && toFloat(bytesV) > 0 {
+		if hasBytes && bytesPos {
 			notes = append(notes, "[lsp] cost_warning_threshold_bytes dropped: [cost] warn_above takes one threshold, the USD one was kept")
 		}
-	case hasBytes && toFloat(bytesV) > 0:
-		cost["warn_above"] = strconv.FormatFloat(toFloat(bytesV), 'f', -1, 64)
+	case hasBytes && bytesPos:
+		cost["warn_above"] = FormatBytes(bytesInt)
 	}
 
 	if v, ok := lsp["cost_diagnostic_severity"]; ok {
@@ -239,6 +258,19 @@ func migratedCost(lsp map[string]any) (map[string]any, []string) {
 	}
 
 	return cost, notes
+}
+
+func toPositiveInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, n > 0
+	case float64:
+		if n > 0 && n <= math.MaxInt64 {
+			return int64(n), true
+		}
+	}
+
+	return 0, false
 }
 
 func toFloat(v any) float64 {

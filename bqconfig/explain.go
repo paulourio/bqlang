@@ -99,7 +99,13 @@ func explainFormat(out map[string]Explained, sql *parsedConfig, sources map[stri
 func explainFields(out map[string]Explained, prefix string, v reflect.Value, sources map[string]string) {
 	for i, f := range reflect.VisibleFields(v.Type()) {
 		if name := tomlName(f); name != "" {
-			out[prefix+name] = Explained{Value: fileValue(v.Field(i)), Source: sources[prefix+name]}
+			val := fileValue(v.Field(i))
+			src := sources[prefix+name]
+			if val == nil {
+				src = ""
+			}
+
+			out[prefix+name] = Explained{Value: val, Source: src}
 		}
 	}
 }

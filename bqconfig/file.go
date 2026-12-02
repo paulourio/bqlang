@@ -368,11 +368,12 @@ func (c *parsedConfig) applyCost(cost rawCost) error {
 	}
 
 	if cost.Severity != nil {
-		if !cost.Severity.IsValid() {
+		sev, err := ParseSeverity(string(*cost.Severity))
+		if err != nil {
 			return fmt.Errorf("severity %q: use error, warning, info, hint or off", *cost.Severity)
 		}
 
-		c.lsp.CostDiagnosticSeverity = *cost.Severity
+		c.lsp.CostDiagnosticSeverity = sev
 		c.lspDefined.CostDiagnosticSeverity = true
 	}
 

@@ -65,8 +65,25 @@ func validateUnsetLint(p []string) error {
 		return errors.New("use lint.<option>")
 	}
 
-	if slices.Contains(lintMapFields, p[1]) {
-		return nil
+	switch p[1] {
+	case "severity":
+		if len(p) == 2 || len(p) == 3 {
+			return nil
+		}
+
+		return errors.New("use lint.severity or lint.severity.<rule>")
+	case "per_file_ignores":
+		if len(p) == 2 || len(p) == 3 {
+			return nil
+		}
+
+		return errors.New("use lint.per_file_ignores or lint.per_file_ignores.<glob>")
+	case "rules":
+		if len(p) >= 2 && len(p) <= 4 {
+			return nil
+		}
+
+		return errors.New("use lint.rules, lint.rules.<rule>, or lint.rules.<rule>.<option>")
 	}
 
 	if len(p) != 2 || !hasTOMLField(reflect.TypeFor[LintOptions](), p[1]) {
@@ -107,11 +124,13 @@ func validateUnsetBilling(p []string) error {
 // invalid pair (min_alias_length above max_alias_length).
 func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 	out := newParsedConfig(child.configPath)
-	parentBase := child.baseDir
 
 	if parent != nil {
 		out = parent.cloneLayers()
-		parentBase = parent.baseDir
+		// Rebase parent's directory-relative lint globs into child.baseDir
+		// before applying child's unset entries so per_file_ignores unsets
+		// match child-relative globs.
+		out.lint = rebaseLintOptions(out.lint, parent.baseDir, child.baseDir)
 	}
 
 	out.configPath, out.baseDir, out.legacy = child.configPath, child.baseDir, child.legacy
@@ -134,8 +153,23 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 
 	out.lsp = MergeLSPOptionsOver(out.lsp, child.lsp, child.lspDefined, nil, LSPDefinedFields{})
 	out.lspDefined = orDefined(out.lspDefined, child.lspDefined)
-	out.lint = MergeLintHierarchy(out.lint, child.lint, child.lintDefined, parentBase, child.baseDir)
+	out.lint = MergeLintOptionsOver(out.lint, child.lint, child.lintDefined, nil, LintDefinedFields{})
 	out.lintDefined = mergeLintDefinedFields(out.lintDefined, child.lintDefined)
+	if child.lintDefined.Select && !child.lintDefined.ExtendSelect {
+		out.lintDefined.ExtendSelect = false
+		delete(out.sources, "lint.extend_select")
+	}
+
+	if child.lintDefined.Ignore && !child.lintDefined.ExtendIgnore {
+		out.lintDefined.ExtendIgnore = false
+		delete(out.sources, "lint.extend_ignore")
+	}
+
+	if child.lintDefined.Exclude && !child.lintDefined.ExtendExclude {
+		out.lintDefined.ExtendExclude = false
+		delete(out.sources, "lint.extend_exclude")
+	}
+
 	out.maxBytes = minLimit(out.maxBytes, child.maxBytes)
 
 	for k, v := range child.labels.values {
@@ -331,21 +365,7 @@ func (c *parsedConfig) unsetCost(key string) {
 // [lint] table such as lint.severity.BQP001.
 func (c *parsedConfig) unsetLint(p []string) {
 	if slices.Contains(lintMapFields, p[0]) && len(p) > 1 {
-		switch p[0] {
-		case "severity":
-			delete(c.lint.Severity, p[1])
-			delete(c.lint.Severity, CanonicalRuleCode(p[1]))
-		case "per_file_ignores":
-			delete(c.lint.PerFileIgnores, p[1])
-		case "rules":
-			if len(p) == 2 {
-				delete(c.lint.Rules, p[1])
-			} else if rule, ok := c.lint.Rules[p[1]]; ok {
-				rule = maps.Clone(rule)
-				delete(rule, p[2])
-				c.lint.Rules[p[1]] = rule
-			}
-		}
+		c.unsetLintMapEntry(p[0], p[1:])
 
 		return
 	}
@@ -365,6 +385,58 @@ func (c *parsedConfig) unsetLint(p []string) {
 		if f := defined.FieldByName(t.Field(i).Name); f.IsValid() && f.Kind() == reflect.Bool {
 			f.SetBool(false)
 		}
+	}
+}
+
+func (c *parsedConfig) unsetLintMapEntry(field string, args []string) {
+	switch field {
+	case "severity":
+		delete(c.lint.Severity, args[0])
+		delete(c.lint.Severity, CanonicalRuleCode(args[0]))
+		if len(c.lint.Severity) == 0 {
+			c.lint.Severity = nil
+			c.lintDefined.Severity = false
+			delete(c.sources, "lint.severity")
+		}
+	case "per_file_ignores":
+		delete(c.lint.PerFileIgnores, args[0])
+		delete(c.lint.PerFileIgnores, normalizeGlobPattern(args[0]))
+		if len(c.lint.PerFileIgnores) == 0 {
+			c.lint.PerFileIgnores = nil
+			c.lintDefined.PerFileIgnores = false
+			delete(c.sources, "lint.per_file_ignores")
+		}
+	case "rules":
+		c.unsetLintRuleEntry(args)
+	}
+}
+
+func (c *parsedConfig) unsetLintRuleEntry(args []string) {
+	ruleKey := normalizeRuleConfigKey(args[0])
+	if len(args) == 1 {
+		delete(c.lint.Rules, args[0])
+		delete(c.lint.Rules, ruleKey)
+	} else {
+		for _, k := range []string{args[0], ruleKey} {
+			rule, ok := c.lint.Rules[k]
+			if !ok {
+				continue
+			}
+
+			rule = maps.Clone(rule)
+			delete(rule, args[1])
+			if len(rule) == 0 {
+				delete(c.lint.Rules, k)
+			} else {
+				c.lint.Rules[k] = rule
+			}
+		}
+	}
+
+	if len(c.lint.Rules) == 0 {
+		c.lint.Rules = nil
+		c.lintDefined.Rules = false
+		delete(c.sources, "lint.rules")
 	}
 }
 
@@ -510,6 +582,19 @@ func ParseBytes(s string) (int64, error) {
 
 			break
 		}
+	}
+
+	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if iv < 0 {
+			return 0, errors.New("use a size such as \"10 GB\"")
+		}
+
+		intScale := int64(scale)
+		if intScale > 0 && iv > math.MaxInt64/intScale {
+			return 0, errors.New("size is too large")
+		}
+
+		return iv * intScale, nil
 	}
 
 	v, err := strconv.ParseFloat(s, 64)
