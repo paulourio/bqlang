@@ -138,3 +138,129 @@ func FuzzRescanEdit(f *testing.F) {
 		checkRescan(t, orig, orig[:pos]+insert+orig[end:], rand.New(rand.NewPCG(uint64(at), uint64(cut))))
 	})
 }
+
+func TestRescanEditAtStartAndNoOpReuse(t *testing.T) {
+	t.Parallel()
+
+	var b strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&b, "SELECT col_%d, 'str_%d' FROM `proj.ds.t_%d` WHERE x > %d; -- note\n", i, i, i, i)
+	}
+
+	orig := b.String()
+	old := Scan(orig)
+
+	// Insert near byte 0 (prefix < rescanLookahead -> k == 0) must still sync early.
+	editedStart := orig[:3] + "X" + orig[3:]
+	p, s := commonAffixes(orig, editedStart)
+	got, scanned, ok := rescanEdit(editedStart, old, p, s, 1)
+	if !ok {
+		t.Fatal("edit at byte 3 returned ok=false")
+	}
+	if want := Scan(editedStart); !slices.Equal(got, want) {
+		t.Fatal("edit at byte 3 differs from full scan")
+	}
+	if scanned > 10 {
+		t.Fatalf("edit at byte 3 scanned %d tokens, want <= 10", scanned)
+	}
+
+	// Same-length edit that preserves token boundaries reuses old slice directly.
+	before, after, found := strings.Cut(orig, "col_250")
+	if !found {
+		t.Fatal("marker col_250 not found")
+	}
+	editedSame := before + "col_999" + after
+	p2, s2 := commonAffixes(orig, editedSame)
+	gotSame, _, ok := rescanEdit(editedSame, old, p2, s2, 0)
+	if !ok {
+		t.Fatal("same-length edit returned ok=false")
+	}
+	if want := Scan(editedSame); !slices.Equal(gotSame, want) {
+		t.Fatal("same-length edit differs from full scan")
+	}
+	if len(gotSame) > 0 && &gotSame[0] != &old[0] {
+		t.Fatal("same-length token-preserving edit should reuse old token slice")
+	}
+}
+
+func TestLineIndexEditMatchesNewLineIndex(t *testing.T) {
+	t.Parallel()
+
+	var b strings.Builder
+	for i := range 600 {
+		switch i % 5 {
+		case 0:
+			fmt.Fprintf(&b, "SELECT col_%d, 'é😀' FROM t_%d;\r\n", i, i)
+		case 1:
+			fmt.Fprintf(&b, "SELECT %d;\r", i)
+		default:
+			fmt.Fprintf(&b, "SELECT a_%d + b_%d FROM tbl_%d;\n", i, i, i)
+		}
+	}
+
+	orig := b.String()
+	origIdx := NewLineIndex(orig)
+	origSnapLine260 := origIdx.LineStart(260)
+	origSnapCount := origIdx.LineCount()
+
+	edits := []string{"", "x", "abc", "\n", "\r", "\r\n", "a\nb\rc\r\nd", "😀\n🎉", "   "}
+	rng := rand.New(rand.NewPCG(42, 99))
+
+	cur := orig
+	curIdx := origIdx
+	for step := range 400 {
+		start := rng.IntN(len(cur) + 1)
+		// Bias some edits right onto chunk boundaries (line 256, 512).
+		if step%7 == 0 && curIdx.LineCount() > lineChunkTarget {
+			start = curIdx.LineStart(lineChunkTarget)
+			if start > 0 && step%14 == 0 {
+				start--
+			}
+		}
+		end := min(len(cur), start+rng.IntN(40))
+		ins := edits[rng.IntN(len(edits))]
+
+		next := cur[:start] + ins + cur[end:]
+		nextIdx := curIdx.Edit(next, start, end, len(ins))
+		want := NewLineIndex(next)
+
+		if nextIdx.LineCount() != want.LineCount() {
+			t.Fatalf("step %d: LineCount=%d, want %d", step, nextIdx.LineCount(), want.LineCount())
+		}
+
+		// Verify every line start/end and sample PositionAt/PositionFrom/ByteOffset.
+		for line := range want.LineCount() {
+			if nextIdx.LineStart(line) != want.LineStart(line) || nextIdx.LineEnd(line) != want.LineEnd(line) {
+				t.Fatalf("step %d line %d: got [%d,%d), want [%d,%d)",
+					step, line, nextIdx.LineStart(line), nextIdx.LineEnd(line), want.LineStart(line), want.LineEnd(line))
+			}
+		}
+
+		hint := 0
+		for off := 0; off <= len(next); off += max(1, len(next)/37) {
+			gotPos := nextIdx.PositionAt(off)
+			wantPos := want.PositionAt(off)
+			if gotPos != wantPos {
+				t.Fatalf("step %d off %d: PositionAt=%v, want %v", step, off, gotPos, wantPos)
+			}
+
+			var fromPos Position
+			fromPos, hint = nextIdx.PositionFrom(off, hint)
+			if fromPos != wantPos {
+				t.Fatalf("step %d off %d: PositionFrom=%v, want %v", step, off, fromPos, wantPos)
+			}
+
+			if nextIdx.ByteOffset(wantPos) != want.ByteOffset(wantPos) {
+				t.Fatalf("step %d pos %v: ByteOffset=%d, want %d", step, wantPos, nextIdx.ByteOffset(wantPos), want.ByteOffset(wantPos))
+			}
+		}
+
+		cur = next
+		curIdx = nextIdx
+	}
+
+	// Original snapshot LineIndex must remain untouched across all edits.
+	if origIdx.LineCount() != origSnapCount || origIdx.LineStart(260) != origSnapLine260 {
+		t.Fatal("original LineIndex was mutated by Edit")
+	}
+}
