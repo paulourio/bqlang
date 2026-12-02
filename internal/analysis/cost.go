@@ -1502,8 +1502,15 @@ func parseFullNameTableRef(fullName string) catalog.TableRef {
 	}
 }
 
-func isOverlayTableRef(temps []TempTableInfo, ref catalog.TableRef) bool {
+// isOverlayTableRefBefore reports whether ref is defined by an overlay table
+// whose declaration begins before stmtEnd (matching SQL execution order so
+// trailing CREATE [OR REPLACE] [TEMP] TABLE statements neither suppress
+// Store.PeekTable refreshes nor poison stmtCostCache for earlier statements).
+func isOverlayTableRefBefore(temps []TempTableInfo, stmtEnd int, ref catalog.TableRef) bool {
 	for i := range temps {
+		if stmtEnd > 0 && temps[i].OrigSpan.Start >= stmtEnd {
+			continue
+		}
 		if tableRefEqualFold(temps[i].Ref, ref) {
 			return true
 		}
@@ -1550,7 +1557,7 @@ func (d *tableRefDeduper) add(ref catalog.TableRef) bool {
 	return true
 }
 
-func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) []TableCostBreakdown {
+func refreshScannedTables(snap *DocumentSnapshot, stmtEnd int, scanned []TableCostBreakdown) []TableCostBreakdown {
 	out := slices.Clone(scanned)
 	if snap.Store == nil {
 		return out
@@ -1558,7 +1565,7 @@ func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) 
 
 	for i := range out {
 		ref := parseFullNameTableRef(out[i].Table)
-		if len(snap.TempTables) > 0 && isOverlayTableRef(snap.TempTables, ref) {
+		if len(snap.TempTables) > 0 && isOverlayTableRefBefore(snap.TempTables, stmtEnd, ref) {
 			continue
 		}
 		meta, ok := snap.Store.PeekTable(ref)
@@ -1581,7 +1588,7 @@ func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) 
 
 func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, defProj, defDS string) []TableCostBreakdown {
 	if len(st.ScannedTables) > 0 {
-		return refreshScannedTables(snap, st.ScannedTables)
+		return refreshScannedTables(snap, st.OrigSpan.End, st.ScannedTables)
 	}
 
 	if snap.Store == nil || len(st.ASTTableRefs) == 0 {

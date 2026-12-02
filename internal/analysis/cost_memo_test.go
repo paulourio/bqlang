@@ -695,3 +695,72 @@ func BenchmarkDocumentCost3000Corpus(b *testing.B) {
 		}
 	})
 }
+
+// TestCostMemoTrailingOverlayDoesNotSuppressRefreshOrPoisonCache verifies
+// MAJOR-01: a trailing CREATE OR REPLACE TABLE on the same table ref must not
+// suppress Store.PutTable byte-count refreshes on earlier statements or poison
+// stmtCostCache after the trailing DDL statement is deleted.
+func TestCostMemoTrailingOverlayDoesNotSuppressRefreshOrPoisonCache(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = ""
+	opts.BigQueryAPIEnabled = false
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	const (
+		twoGiB   = int64(2) << 30
+		eightGiB = int64(8) << 30
+	)
+	store.PutTable(makeMemoSizedTable("base_tbl", 1000, twoGiB, false))
+
+	warmEng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	const uri = "file:///cost/trailing_overlay.sql"
+	docWithTrailing := "SELECT id FROM proj.ds.base_tbl;\nCREATE OR REPLACE TABLE proj.ds.base_tbl (id INT64);\n"
+	require.NoError(t, warmEng.OpenDocument(uri, docWithTrailing, 1, &DocumentConfig{Store: store, Options: opts}))
+
+	ctx := t.Context()
+	costBefore, err := warmEng.DocumentCost(ctx, uri)
+	require.NoError(t, err)
+	require.Len(t, costBefore.Statements, 1)
+	assert.Equal(t, twoGiB, costBefore.TotalBytesProcessed)
+
+	// Background catalog refresh updates table size without InvalidateCatalog.
+	store.PutTable(makeMemoSizedTable("base_tbl", 4000, eightGiB, false))
+
+	costAfterPut, err := warmEng.DocumentCost(ctx, uri)
+	require.NoError(t, err)
+	require.Len(t, costAfterPut.Statements, 1)
+	assert.Equal(t, eightGiB, costAfterPut.TotalBytesProcessed, "trailing overlay must not suppress catalog byte refresh on earlier SELECT")
+
+	// Parity with a fresh cold engine on v1.
+	coldEng1, err := NewEngine(store, opts)
+	require.NoError(t, err)
+	require.NoError(t, coldEng1.OpenDocument(uri, docWithTrailing, 1, &DocumentConfig{Store: store, Options: opts}))
+	coldCost1, err := coldEng1.DocumentCost(ctx, uri)
+	require.NoError(t, err)
+	assert.Equal(t, coldCost1.TotalBytesProcessed, costAfterPut.TotalBytesProcessed)
+
+	// Delete the trailing CREATE OR REPLACE TABLE; cached entry must still report 8 GiB.
+	docWithoutTrailing := "SELECT id FROM proj.ds.base_tbl;\n"
+	require.NoError(t, warmEng.ChangeDocument(uri, 2, []syntax.TextChange{{Text: docWithoutTrailing}}))
+
+	costAfterDelete, err := warmEng.DocumentCost(ctx, uri)
+	require.NoError(t, err)
+	require.Len(t, costAfterDelete.Statements, 1)
+	assert.Equal(t, eightGiB, costAfterDelete.TotalBytesProcessed, "deleting trailing overlay must not read poisoned cache entry")
+
+	coldEng2, err := NewEngine(store, opts)
+	require.NoError(t, err)
+	require.NoError(t, coldEng2.OpenDocument(uri, docWithoutTrailing, 2, &DocumentConfig{Store: store, Options: opts}))
+	coldCost2, err := coldEng2.DocumentCost(ctx, uri)
+	require.NoError(t, err)
+	assert.Equal(t, coldCost2.TotalBytesProcessed, costAfterDelete.TotalBytesProcessed)
+}
