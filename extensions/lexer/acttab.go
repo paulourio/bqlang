@@ -353,15 +353,15 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S83
-		Accept: 2,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S84
-		Accept: 56,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S85
-		Accept: 2,
+		Accept: 56,
 		Ignore: "",
 	},
 	ActionRow{ // S86
@@ -373,11 +373,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S88
-		Accept: 45,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S89
-		Accept: 2,
+		Accept: 45,
 		Ignore: "",
 	},
 	ActionRow{ // S90
@@ -389,35 +389,35 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S92
-		Accept: 0,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S93
-		Accept: 61,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S94
-		Accept: 64,
+		Accept: 61,
 		Ignore: "",
 	},
 	ActionRow{ // S95
-		Accept: 20,
+		Accept: 64,
 		Ignore: "",
 	},
 	ActionRow{ // S96
-		Accept: 30,
+		Accept: 20,
 		Ignore: "",
 	},
 	ActionRow{ // S97
-		Accept: 63,
+		Accept: 30,
 		Ignore: "",
 	},
 	ActionRow{ // S98
-		Accept: 4,
+		Accept: 63,
 		Ignore: "",
 	},
 	ActionRow{ // S99
-		Accept: 0,
+		Accept: 4,
 		Ignore: "",
 	},
 	ActionRow{ // S100
@@ -429,11 +429,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S102
-		Accept: 4,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S103
-		Accept: 0,
+		Accept: 4,
 		Ignore: "",
 	},
 	ActionRow{ // S104
@@ -445,11 +445,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S106
-		Accept: 59,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S107
-		Accept: 0,
+		Accept: 59,
 		Ignore: "",
 	},
 	ActionRow{ // S108
@@ -457,15 +457,15 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S109
-		Accept: 59,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S110
-		Accept: 6,
+		Accept: 59,
 		Ignore: "",
 	},
 	ActionRow{ // S111
-		Accept: 0,
+		Accept: 6,
 		Ignore: "",
 	},
 	ActionRow{ // S112
@@ -473,11 +473,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S113
-		Accept: 6,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S114
-		Accept: 5,
+		Accept: 6,
 		Ignore: "",
 	},
 	ActionRow{ // S115
@@ -485,15 +485,15 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S116
-		Accept: 0,
+		Accept: 5,
 		Ignore: "",
 	},
 	ActionRow{ // S117
-		Accept: 3,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S118
-		Accept: 0,
+		Accept: 3,
 		Ignore: "",
 	},
 	ActionRow{ // S119
@@ -513,11 +513,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S123
-		Accept: 3,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S124
-		Accept: 0,
+		Accept: 3,
 		Ignore: "",
 	},
 	ActionRow{ // S125
@@ -533,7 +533,7 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S128
-		Accept: 2,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S129
@@ -549,23 +549,23 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S132
-		Accept: 46,
-		Ignore: "",
-	},
-	ActionRow{ // S133
 		Accept: 2,
 		Ignore: "",
 	},
+	ActionRow{ // S133
+		Accept: 46,
+		Ignore: "",
+	},
 	ActionRow{ // S134
-		Accept: 57,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S135
-		Accept: 50,
+		Accept: 57,
 		Ignore: "",
 	},
 	ActionRow{ // S136
-		Accept: 0,
+		Accept: 50,
 		Ignore: "",
 	},
 	ActionRow{ // S137
@@ -577,15 +577,15 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S139
-		Accept: 61,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S140
-		Accept: 64,
+		Accept: 61,
 		Ignore: "",
 	},
 	ActionRow{ // S141
-		Accept: 0,
+		Accept: 64,
 		Ignore: "",
 	},
 	ActionRow{ // S142
@@ -637,27 +637,27 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S154
-		Accept: 6,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S155
-		Accept: 59,
-		Ignore: "",
-	},
-	ActionRow{ // S156
-		Accept: 0,
-		Ignore: "",
-	},
-	ActionRow{ // S157
 		Accept: 6,
 		Ignore: "",
 	},
+	ActionRow{ // S156
+		Accept: 59,
+		Ignore: "",
+	},
+	ActionRow{ // S157
+		Accept: 0,
+		Ignore: "",
+	},
 	ActionRow{ // S158
-		Accept: 3,
+		Accept: 6,
 		Ignore: "",
 	},
 	ActionRow{ // S159
-		Accept: 0,
+		Accept: 3,
 		Ignore: "",
 	},
 	ActionRow{ // S160
@@ -669,11 +669,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S162
-		Accept: 3,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S163
-		Accept: 0,
+		Accept: 3,
 		Ignore: "",
 	},
 	ActionRow{ // S164
@@ -685,19 +685,19 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S166
-		Accept: 54,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S167
-		Accept: 48,
+		Accept: 54,
 		Ignore: "",
 	},
 	ActionRow{ // S168
-		Accept: 44,
+		Accept: 48,
 		Ignore: "",
 	},
 	ActionRow{ // S169
-		Accept: 2,
+		Accept: 44,
 		Ignore: "",
 	},
 	ActionRow{ // S170
@@ -725,11 +725,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S176
-		Accept: 62,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S177
-		Accept: 0,
+		Accept: 62,
 		Ignore: "",
 	},
 	ActionRow{ // S178
@@ -805,7 +805,7 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S196
-		Accept: 2,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S197
@@ -813,11 +813,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S198
-		Accept: 49,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S199
-		Accept: 2,
+		Accept: 49,
 		Ignore: "",
 	},
 	ActionRow{ // S200
@@ -829,11 +829,11 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S202
-		Accept: 52,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S203
-		Accept: 4,
+		Accept: 52,
 		Ignore: "",
 	},
 	ActionRow{ // S204
@@ -841,7 +841,7 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S205
-		Accept: 0,
+		Accept: 4,
 		Ignore: "",
 	},
 	ActionRow{ // S206
@@ -865,27 +865,27 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S211
-		Accept: 2,
+		Accept: 0,
 		Ignore: "",
 	},
 	ActionRow{ // S212
-		Accept: 47,
-		Ignore: "",
-	},
-	ActionRow{ // S213
 		Accept: 2,
 		Ignore: "",
 	},
+	ActionRow{ // S213
+		Accept: 47,
+		Ignore: "",
+	},
 	ActionRow{ // S214
-		Accept: 58,
+		Accept: 2,
 		Ignore: "",
 	},
 	ActionRow{ // S215
-		Accept: 51,
+		Accept: 58,
 		Ignore: "",
 	},
 	ActionRow{ // S216
-		Accept: 3,
+		Accept: 51,
 		Ignore: "",
 	},
 	ActionRow{ // S217
@@ -893,14 +893,18 @@ var ActTab = ActionTable{
 		Ignore: "",
 	},
 	ActionRow{ // S218
-		Accept: 55,
+		Accept: 3,
 		Ignore: "",
 	},
 	ActionRow{ // S219
-		Accept: 2,
+		Accept: 55,
 		Ignore: "",
 	},
 	ActionRow{ // S220
+		Accept: 2,
+		Ignore: "",
+	},
+	ActionRow{ // S221
 		Accept: 53,
 		Ignore: "",
 	},

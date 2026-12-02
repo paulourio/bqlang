@@ -13,10 +13,16 @@ var TransTab = TransitionTable{
 	// S0
 	func(r rune) int {
 		switch {
+		case r == 8: // ['\b','\b']
+			return 1
 		case r == 9: // ['\t','\t']
 			return 1
 		case r == 10: // ['\n','\n']
 			return 2
+		case r == 11: // ['\v','\v']
+			return 1
+		case r == 12: // ['\f','\f']
+			return 1
 		case r == 13: // ['\r','\r']
 			return 1
 		case r == 32: // [' ',' ']
@@ -177,9 +183,7 @@ var TransTab = TransitionTable{
 			return 50
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 51
 		}
 		return NoState
@@ -239,9 +243,7 @@ var TransTab = TransitionTable{
 			return 58
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 59
 		}
 		return NoState
@@ -499,6 +501,8 @@ var TransTab = TransitionTable{
 			return 82
 		case 97 <= r && r <= 127: // ['a',\u007f]
 			return 80
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 83
 		}
 		return NoState
 	},
@@ -514,7 +518,7 @@ var TransTab = TransitionTable{
 		case r == 95: // ['_','_']
 			return 27
 		case r == 97: // ['a','a']
-			return 83
+			return 84
 		case 98 <= r && r <= 122: // ['b','z']
 			return 27
 		}
@@ -534,7 +538,7 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 110: // ['a','n']
 			return 27
 		case r == 111: // ['o','o']
-			return 84
+			return 85
 		case 112 <= r && r <= 122: // ['p','z']
 			return 27
 		}
@@ -554,11 +558,11 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 107: // ['a','k']
 			return 27
 		case r == 108: // ['l','l']
-			return 85
+			return 86
 		case r == 109: // ['m','m']
 			return 27
 		case r == 110: // ['n','n']
-			return 86
+			return 87
 		case 111 <= r && r <= 122: // ['o','z']
 			return 27
 		}
@@ -578,7 +582,7 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 110: // ['a','n']
 			return 27
 		case r == 111: // ['o','o']
-			return 87
+			return 88
 		case 112 <= r && r <= 122: // ['p','z']
 			return 27
 		}
@@ -598,7 +602,7 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 101: // ['a','e']
 			return 27
 		case r == 102: // ['f','f']
-			return 88
+			return 89
 		case 103 <= r && r <= 122: // ['g','z']
 			return 27
 		}
@@ -616,7 +620,7 @@ var TransTab = TransitionTable{
 		case r == 95: // ['_','_']
 			return 27
 		case r == 97: // ['a','a']
-			return 89
+			return 90
 		case 98 <= r && r <= 122: // ['b','z']
 			return 27
 		}
@@ -642,7 +646,7 @@ var TransTab = TransitionTable{
 		case r == 95: // ['_','_']
 			return 27
 		case r == 97: // ['a','a']
-			return 90
+			return 91
 		case r == 98: // ['b','b']
 			return 79
 		case 99 <= r && r <= 122: // ['c','z']
@@ -664,7 +668,7 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 100: // ['a','d']
 			return 27
 		case r == 101: // ['e','e']
-			return 91
+			return 92
 		case 102 <= r && r <= 122: // ['f','z']
 			return 27
 		}
@@ -674,11 +678,11 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 35: // ['#','#']
-			return 92
-		case r == 37: // ['%','%']
 			return 93
-		case r == 123: // ['{','{']
+		case r == 37: // ['%','%']
 			return 94
+		case r == 123: // ['{','{']
+			return 95
 		}
 		return NoState
 	},
@@ -686,9 +690,9 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 62: // ['>','>']
-			return 95
-		case r == 124: // ['|','|']
 			return 96
+		case r == 124: // ['|','|']
+			return 97
 		}
 		return NoState
 	},
@@ -696,7 +700,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 125: // ['}','}']
-			return 97
+			return 98
 		}
 		return NoState
 	},
@@ -720,7 +724,7 @@ var TransTab = TransitionTable{
 		case 11 <= r && r <= 33: // ['\v','!']
 			return 47
 		case r == 34: // ['"','"']
-			return 98
+			return 99
 		case 35 <= r && r <= 38: // ['#','&']
 			return 47
 		case r == 39: // [''',''']
@@ -731,9 +735,7 @@ var TransTab = TransitionTable{
 			return 50
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 51
 		}
 		return NoState
@@ -742,7 +744,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 34: // ['"','"']
-			return 99
+			return 100
 		}
 		return NoState
 	},
@@ -754,7 +756,7 @@ var TransTab = TransitionTable{
 		case 11 <= r && r <= 33: // ['\v','!']
 			return 47
 		case r == 34: // ['"','"']
-			return 98
+			return 99
 		case 35 <= r && r <= 38: // ['#','&']
 			return 47
 		case r == 39: // [''',''']
@@ -765,9 +767,7 @@ var TransTab = TransitionTable{
 			return 50
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 51
 		}
 		return NoState
@@ -776,27 +776,27 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 100
+			return 101
 		case r == 10: // ['\n','\n']
-			return 101
+			return 102
 		case 11 <= r && r <= 12: // ['\v','\f']
-			return 100
+			return 101
 		case r == 13: // ['\r','\r']
-			return 100
+			return 101
 		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 100
+			return 101
 		case r == 34: // ['"','"']
-			return 101
+			return 102
 		case 35 <= r && r <= 38: // ['#','&']
-			return 100
+			return 101
 		case r == 39: // [''',''']
-			return 101
+			return 102
 		case 40 <= r && r <= 91: // ['(','[']
-			return 100
-		case r == 92: // ['\','\']
 			return 101
+		case r == 92: // ['\','\']
+			return 102
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 100
+			return 101
 		}
 		return NoState
 	},
@@ -808,7 +808,7 @@ var TransTab = TransitionTable{
 		case 11 <= r && r <= 33: // ['\v','!']
 			return 47
 		case r == 34: // ['"','"']
-			return 98
+			return 99
 		case 35 <= r && r <= 38: // ['#','&']
 			return 47
 		case r == 39: // [''',''']
@@ -819,9 +819,7 @@ var TransTab = TransitionTable{
 			return 50
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 51
 		}
 		return NoState
@@ -866,16 +864,14 @@ var TransTab = TransitionTable{
 		case 35 <= r && r <= 38: // ['#','&']
 			return 55
 		case r == 39: // [''',''']
-			return 102
+			return 103
 		case 40 <= r && r <= 91: // ['(','[']
 			return 55
 		case r == 92: // ['\','\']
 			return 58
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 59
 		}
 		return NoState
@@ -892,16 +888,14 @@ var TransTab = TransitionTable{
 		case 35 <= r && r <= 38: // ['#','&']
 			return 55
 		case r == 39: // [''',''']
-			return 102
+			return 103
 		case 40 <= r && r <= 91: // ['(','[']
 			return 55
 		case r == 92: // ['\','\']
 			return 58
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 59
 		}
 		return NoState
@@ -910,7 +904,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 39: // [''',''']
-			return 103
+			return 104
 		}
 		return NoState
 	},
@@ -918,27 +912,27 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 104
+			return 105
 		case r == 10: // ['\n','\n']
-			return 105
+			return 106
 		case 11 <= r && r <= 12: // ['\v','\f']
-			return 104
+			return 105
 		case r == 13: // ['\r','\r']
-			return 104
+			return 105
 		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 104
+			return 105
 		case r == 34: // ['"','"']
-			return 105
+			return 106
 		case 35 <= r && r <= 38: // ['#','&']
-			return 104
+			return 105
 		case r == 39: // [''',''']
-			return 105
+			return 106
 		case 40 <= r && r <= 91: // ['(','[']
-			return 104
-		case r == 92: // ['\','\']
 			return 105
+		case r == 92: // ['\','\']
+			return 106
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 104
+			return 105
 		}
 		return NoState
 	},
@@ -954,16 +948,14 @@ var TransTab = TransitionTable{
 		case 35 <= r && r <= 38: // ['#','&']
 			return 55
 		case r == 39: // [''',''']
-			return 102
+			return 103
 		case 40 <= r && r <= 91: // ['(','[']
 			return 55
 		case r == 92: // ['\','\']
 			return 58
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 59
 		}
 		return NoState
@@ -980,15 +972,15 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 106
+			return 107
 		case r == 10: // ['\n','\n']
 			return 53
 		case 11 <= r && r <= 127: // ['\v',\u007f]
-			return 106
+			return 107
 		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 106
+			return 107
 		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 106
+			return 107
 		}
 		return NoState
 	},
@@ -1002,7 +994,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 125: // ['}','}']
-			return 97
+			return 98
 		}
 		return NoState
 	},
@@ -1012,9 +1004,9 @@ var TransTab = TransitionTable{
 		case 48 <= r && r <= 57: // ['0','9']
 			return 64
 		case r == 69: // ['E','E']
-			return 107
+			return 108
 		case r == 101: // ['e','e']
-			return 107
+			return 108
 		}
 		return NoState
 	},
@@ -1022,7 +1014,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 42: // ['*','*']
-			return 108
+			return 109
 		default:
 			return 65
 		}
@@ -1031,15 +1023,15 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 109
+			return 110
 		case r == 10: // ['\n','\n']
 			return 53
 		case 11 <= r && r <= 127: // ['\v',\u007f]
-			return 109
+			return 110
 		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 109
+			return 110
 		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 109
+			return 110
 		}
 		return NoState
 	},
@@ -1047,11 +1039,11 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 48 <= r && r <= 57: // ['0','9']
-			return 110
+			return 111
 		case r == 69: // ['E','E']
-			return 111
+			return 112
 		case r == 101: // ['e','e']
-			return 111
+			return 112
 		}
 		return NoState
 	},
@@ -1059,11 +1051,11 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case r == 43: // ['+','+']
-			return 112
-		case r == 45: // ['-','-']
-			return 112
-		case 48 <= r && r <= 57: // ['0','9']
 			return 113
+		case r == 45: // ['-','-']
+			return 113
+		case 48 <= r && r <= 57: // ['0','9']
+			return 114
 		}
 		return NoState
 	},
@@ -1071,11 +1063,11 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 48 <= r && r <= 57: // ['0','9']
-			return 114
+			return 115
 		case 65 <= r && r <= 70: // ['A','F']
-			return 115
+			return 116
 		case 97 <= r && r <= 102: // ['a','f']
-			return 115
+			return 116
 		}
 		return NoState
 	},
@@ -1135,25 +1127,23 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 116
-		case r == 34: // ['"','"']
 			return 117
-		case 35 <= r && r <= 38: // ['#','&']
-			return 116
-		case r == 39: // [''',''']
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 117
+		case r == 34: // ['"','"']
 			return 118
-		case 40 <= r && r <= 91: // ['(','[']
-			return 116
-		case r == 92: // ['\','\']
+		case 35 <= r && r <= 38: // ['#','&']
+			return 117
+		case r == 39: // [''',''']
 			return 119
+		case 40 <= r && r <= 91: // ['(','[']
+			return 117
+		case r == 92: // ['\','\']
+			return 120
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 121
 		}
 		return NoState
 	},
@@ -1161,25 +1151,23 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
-		case r == 34: // ['"','"']
 			return 122
-		case 35 <= r && r <= 38: // ['#','&']
-			return 121
-		case r == 39: // [''',''']
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
 			return 123
-		case 40 <= r && r <= 91: // ['(','[']
-			return 121
-		case r == 92: // ['\','\']
+		case 35 <= r && r <= 38: // ['#','&']
+			return 122
+		case r == 39: // [''',''']
 			return 124
+		case 40 <= r && r <= 91: // ['(','[']
+			return 122
+		case r == 92: // ['\','\']
+			return 125
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
 		}
 		return NoState
 	},
@@ -1218,6 +1206,8 @@ var TransTab = TransitionTable{
 			return 82
 		case 97 <= r && r <= 127: // ['a',\u007f]
 			return 80
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 83
 		}
 		return NoState
 	},
@@ -1225,27 +1215,27 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 126
+			return 127
 		case r == 10: // ['\n','\n']
-			return 127
+			return 128
 		case 11 <= r && r <= 12: // ['\v','\f']
-			return 126
+			return 127
 		case r == 13: // ['\r','\r']
-			return 126
+			return 127
 		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 126
+			return 127
 		case r == 34: // ['"','"']
-			return 127
+			return 128
 		case 35 <= r && r <= 38: // ['#','&']
-			return 126
+			return 127
 		case r == 39: // [''',''']
-			return 127
+			return 128
 		case 40 <= r && r <= 91: // ['(','[']
-			return 126
-		case r == 92: // ['\','\']
 			return 127
+		case r == 92: // ['\','\']
+			return 128
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 126
+			return 127
 		}
 		return NoState
 	},
@@ -1258,20 +1248,20 @@ var TransTab = TransitionTable{
 	// S83
 	func(r rune) int {
 		switch {
-		case r == 46: // ['.','.']
-			return 76
-		case 48 <= r && r <= 57: // ['0','9']
-			return 76
-		case 65 <= r && r <= 90: // ['A','Z']
-			return 27
-		case r == 95: // ['_','_']
-			return 27
-		case 97 <= r && r <= 107: // ['a','k']
-			return 27
-		case r == 108: // ['l','l']
-			return 128
-		case 109 <= r && r <= 122: // ['m','z']
-			return 27
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 80
+		case 11 <= r && r <= 91: // ['\v','[']
+			return 80
+		case r == 92: // ['\','\']
+			return 81
+		case 93 <= r && r <= 95: // [']','_']
+			return 80
+		case r == 96: // ['`','`']
+			return 82
+		case 97 <= r && r <= 127: // ['a',\u007f]
+			return 80
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 83
 		}
 		return NoState
 	},
@@ -1286,7 +1276,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 107: // ['a','k']
+			return 27
+		case r == 108: // ['l','l']
+			return 129
+		case 109 <= r && r <= 122: // ['m','z']
 			return 27
 		}
 		return NoState
@@ -1302,15 +1296,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 104: // ['a','h']
-			return 27
-		case r == 105: // ['i','i']
-			return 129
-		case 106 <= r && r <= 114: // ['j','r']
-			return 27
-		case r == 115: // ['s','s']
-			return 130
-		case 116 <= r && r <= 122: // ['t','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -1326,11 +1312,15 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 99: // ['a','c']
+		case 97 <= r && r <= 104: // ['a','h']
 			return 27
-		case r == 100: // ['d','d']
+		case r == 105: // ['i','i']
+			return 130
+		case 106 <= r && r <= 114: // ['j','r']
+			return 27
+		case r == 115: // ['s','s']
 			return 131
-		case 101 <= r && r <= 122: // ['e','z']
+		case 116 <= r && r <= 122: // ['t','z']
 			return 27
 		}
 		return NoState
@@ -1346,11 +1336,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 113: // ['a','q']
+		case 97 <= r && r <= 99: // ['a','c']
 			return 27
-		case r == 114: // ['r','r']
+		case r == 100: // ['d','d']
 			return 132
-		case 115 <= r && r <= 122: // ['s','z']
+		case 101 <= r && r <= 122: // ['e','z']
 			return 27
 		}
 		return NoState
@@ -1366,7 +1356,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 113: // ['a','q']
+			return 27
+		case r == 114: // ['r','r']
+			return 133
+		case 115 <= r && r <= 122: // ['s','z']
 			return 27
 		}
 		return NoState
@@ -1382,11 +1376,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 98: // ['a','b']
-			return 27
-		case r == 99: // ['c','c']
-			return 133
-		case 100 <= r && r <= 122: // ['d','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -1402,11 +1392,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 118: // ['a','v']
+		case 97 <= r && r <= 98: // ['a','b']
 			return 27
-		case r == 119: // ['w','w']
+		case r == 99: // ['c','c']
 			return 134
-		case 120 <= r && r <= 122: // ['x','z']
+		case 100 <= r && r <= 122: // ['d','z']
 			return 27
 		}
 		return NoState
@@ -1422,11 +1412,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 115: // ['a','s']
+		case 97 <= r && r <= 118: // ['a','v']
 			return 27
-		case r == 116: // ['t','t']
+		case r == 119: // ['w','w']
 			return 135
-		case 117 <= r && r <= 122: // ['u','z']
+		case 120 <= r && r <= 122: // ['x','z']
 			return 27
 		}
 		return NoState
@@ -1434,21 +1424,33 @@ var TransTab = TransitionTable{
 	// S92
 	func(r rune) int {
 		switch {
-		case r == 35: // ['#','#']
+		case r == 46: // ['.','.']
+			return 76
+		case 48 <= r && r <= 57: // ['0','9']
+			return 76
+		case 65 <= r && r <= 90: // ['A','Z']
+			return 27
+		case r == 95: // ['_','_']
+			return 27
+		case 97 <= r && r <= 115: // ['a','s']
+			return 27
+		case r == 116: // ['t','t']
 			return 136
-		case r == 45: // ['-','-']
-			return 137
-		default:
-			return 138
+		case 117 <= r && r <= 122: // ['u','z']
+			return 27
 		}
+		return NoState
 	},
 	// S93
 	func(r rune) int {
 		switch {
+		case r == 35: // ['#','#']
+			return 137
 		case r == 45: // ['-','-']
+			return 138
+		default:
 			return 139
 		}
-		return NoState
 	},
 	// S94
 	func(r rune) int {
@@ -1461,6 +1463,8 @@ var TransTab = TransitionTable{
 	// S95
 	func(r rune) int {
 		switch {
+		case r == 45: // ['-','-']
+			return 141
 		}
 		return NoState
 	},
@@ -1485,28 +1489,6 @@ var TransTab = TransitionTable{
 	// S99
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
 		}
 		return NoState
 	},
@@ -1514,25 +1496,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 47
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
 		case 11 <= r && r <= 33: // ['\v','!']
-			return 47
+			return 142
 		case r == 34: // ['"','"']
-			return 98
+			return 144
 		case 35 <= r && r <= 38: // ['#','&']
-			return 47
+			return 142
 		case r == 39: // [''',''']
-			return 49
+			return 145
 		case 40 <= r && r <= 91: // ['(','[']
-			return 47
+			return 142
 		case r == 92: // ['\','\']
-			return 50
+			return 146
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 51
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
 		}
 		return NoState
 	},
@@ -1544,7 +1526,7 @@ var TransTab = TransitionTable{
 		case 11 <= r && r <= 33: // ['\v','!']
 			return 47
 		case r == 34: // ['"','"']
-			return 98
+			return 99
 		case 35 <= r && r <= 38: // ['#','&']
 			return 47
 		case r == 39: // [''',''']
@@ -1555,9 +1537,7 @@ var TransTab = TransitionTable{
 			return 50
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 47
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 51
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 51
 		}
 		return NoState
@@ -1565,34 +1545,30 @@ var TransTab = TransitionTable{
 	// S102
 	func(r rune) int {
 		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 47
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 47
+		case r == 34: // ['"','"']
+			return 99
+		case 35 <= r && r <= 38: // ['#','&']
+			return 47
+		case r == 39: // [''',''']
+			return 49
+		case 40 <= r && r <= 91: // ['(','[']
+			return 47
+		case r == 92: // ['\','\']
+			return 50
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 47
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 51
 		}
 		return NoState
 	},
 	// S103
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
 		}
 		return NoState
 	},
@@ -1600,25 +1576,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 55
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
 		case 11 <= r && r <= 33: // ['\v','!']
-			return 55
+			return 148
 		case r == 34: // ['"','"']
-			return 56
+			return 150
 		case 35 <= r && r <= 38: // ['#','&']
-			return 55
+			return 148
 		case r == 39: // [''',''']
-			return 102
+			return 151
 		case 40 <= r && r <= 91: // ['(','[']
-			return 55
+			return 148
 		case r == 92: // ['\','\']
-			return 58
+			return 152
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 59
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
 		}
 		return NoState
 	},
@@ -1634,16 +1610,14 @@ var TransTab = TransitionTable{
 		case 35 <= r && r <= 38: // ['#','&']
 			return 55
 		case r == 39: // [''',''']
-			return 102
+			return 103
 		case 40 <= r && r <= 91: // ['(','[']
 			return 55
 		case r == 92: // ['\','\']
 			return 58
 		case 93 <= r && r <= 127: // [']',\u007f]
 			return 55
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 59
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 59
 		}
 		return NoState
@@ -1652,86 +1626,102 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 106
-		case r == 10: // ['\n','\n']
-			return 53
-		case 11 <= r && r <= 127: // ['\v',\u007f]
-			return 106
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 106
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 106
+			return 55
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 55
+		case r == 34: // ['"','"']
+			return 56
+		case 35 <= r && r <= 38: // ['#','&']
+			return 55
+		case r == 39: // [''',''']
+			return 103
+		case 40 <= r && r <= 91: // ['(','[']
+			return 55
+		case r == 92: // ['\','\']
+			return 58
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 55
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 59
 		}
 		return NoState
 	},
 	// S107
 	func(r rune) int {
 		switch {
-		case r == 43: // ['+','+']
-			return 153
-		case r == 45: // ['-','-']
-			return 153
-		case 48 <= r && r <= 57: // ['0','9']
-			return 154
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 107
+		case r == 10: // ['\n','\n']
+			return 53
+		case 11 <= r && r <= 127: // ['\v',\u007f]
+			return 107
+		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
+			return 107
+		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+			return 107
 		}
 		return NoState
 	},
 	// S108
 	func(r rune) int {
 		switch {
-		case r == 42: // ['*','*']
-			return 108
-		case r == 47: // ['/','/']
+		case r == 43: // ['+','+']
+			return 154
+		case r == 45: // ['-','-']
+			return 154
+		case 48 <= r && r <= 57: // ['0','9']
 			return 155
-		default:
-			return 65
 		}
+		return NoState
 	},
 	// S109
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
+		case r == 42: // ['*','*']
 			return 109
-		case r == 10: // ['\n','\n']
-			return 53
-		case 11 <= r && r <= 127: // ['\v',\u007f]
-			return 109
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 109
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 109
+		case r == 47: // ['/','/']
+			return 156
+		default:
+			return 65
 		}
-		return NoState
 	},
 	// S110
 	func(r rune) int {
 		switch {
-		case 48 <= r && r <= 57: // ['0','9']
+		case 1 <= r && r <= 9: // [\u0001,'\t']
 			return 110
-		case r == 69: // ['E','E']
-			return 111
-		case r == 101: // ['e','e']
-			return 111
+		case r == 10: // ['\n','\n']
+			return 53
+		case 11 <= r && r <= 127: // ['\v',\u007f]
+			return 110
+		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
+			return 110
+		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
+			return 110
 		}
 		return NoState
 	},
 	// S111
 	func(r rune) int {
 		switch {
-		case r == 43: // ['+','+']
-			return 156
-		case r == 45: // ['-','-']
-			return 156
 		case 48 <= r && r <= 57: // ['0','9']
-			return 157
+			return 111
+		case r == 69: // ['E','E']
+			return 112
+		case r == 101: // ['e','e']
+			return 112
 		}
 		return NoState
 	},
 	// S112
 	func(r rune) int {
 		switch {
+		case r == 43: // ['+','+']
+			return 157
+		case r == 45: // ['-','-']
+			return 157
 		case 48 <= r && r <= 57: // ['0','9']
-			return 113
+			return 158
 		}
 		return NoState
 	},
@@ -1739,7 +1729,7 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 48 <= r && r <= 57: // ['0','9']
-			return 113
+			return 114
 		}
 		return NoState
 	},
@@ -1748,10 +1738,6 @@ var TransTab = TransitionTable{
 		switch {
 		case 48 <= r && r <= 57: // ['0','9']
 			return 114
-		case 65 <= r && r <= 70: // ['A','F']
-			return 115
-		case 97 <= r && r <= 102: // ['a','f']
-			return 115
 		}
 		return NoState
 	},
@@ -1759,71 +1745,55 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 48 <= r && r <= 57: // ['0','9']
-			return 114
+			return 115
 		case 65 <= r && r <= 70: // ['A','F']
-			return 115
+			return 116
 		case 97 <= r && r <= 102: // ['a','f']
-			return 115
+			return 116
 		}
 		return NoState
 	},
 	// S116
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
+		case 48 <= r && r <= 57: // ['0','9']
+			return 115
+		case 65 <= r && r <= 70: // ['A','F']
 			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
+		case 97 <= r && r <= 102: // ['a','f']
 			return 116
-		case r == 34: // ['"','"']
-			return 158
-		case 35 <= r && r <= 38: // ['#','&']
-			return 116
-		case r == 39: // [''',''']
-			return 118
-		case 40 <= r && r <= 91: // ['(','[']
-			return 116
-		case r == 92: // ['\','\']
-			return 119
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
 		}
 		return NoState
 	},
 	// S117
 	func(r rune) int {
 		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 117
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 117
 		case r == 34: // ['"','"']
 			return 159
+		case 35 <= r && r <= 38: // ['#','&']
+			return 117
+		case r == 39: // [''',''']
+			return 119
+		case 40 <= r && r <= 91: // ['(','[']
+			return 117
+		case r == 92: // ['\','\']
+			return 120
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 121
 		}
 		return NoState
 	},
 	// S118
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 116
 		case r == 34: // ['"','"']
-			return 158
-		case 35 <= r && r <= 38: // ['#','&']
-			return 116
-		case r == 39: // [''',''']
-			return 118
-		case 40 <= r && r <= 91: // ['(','[']
-			return 116
-		case r == 92: // ['\','\']
-			return 119
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
+			return 160
 		}
 		return NoState
 	},
@@ -1831,27 +1801,23 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 160
-		case r == 10: // ['\n','\n']
-			return 161
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 160
-		case r == 13: // ['\r','\r']
-			return 160
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 160
+			return 117
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 117
 		case r == 34: // ['"','"']
-			return 161
+			return 159
 		case 35 <= r && r <= 38: // ['#','&']
-			return 160
+			return 117
 		case r == 39: // [''',''']
-			return 161
+			return 119
 		case 40 <= r && r <= 91: // ['(','[']
-			return 160
+			return 117
 		case r == 92: // ['\','\']
-			return 161
+			return 120
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 160
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 121
 		}
 		return NoState
 	},
@@ -1859,25 +1825,27 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 116
+			return 161
+		case r == 10: // ['\n','\n']
+			return 162
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 161
+		case r == 13: // ['\r','\r']
+			return 161
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 161
 		case r == 34: // ['"','"']
-			return 158
+			return 162
 		case 35 <= r && r <= 38: // ['#','&']
-			return 116
+			return 161
 		case r == 39: // [''',''']
-			return 118
+			return 162
 		case 40 <= r && r <= 91: // ['(','[']
-			return 116
+			return 161
 		case r == 92: // ['\','\']
-			return 119
+			return 162
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
+			return 161
 		}
 		return NoState
 	},
@@ -1885,25 +1853,23 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
+			return 117
 		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
+			return 117
 		case r == 34: // ['"','"']
-			return 122
+			return 159
 		case 35 <= r && r <= 38: // ['#','&']
-			return 121
+			return 117
 		case r == 39: // [''',''']
-			return 162
+			return 119
 		case 40 <= r && r <= 91: // ['(','[']
-			return 121
+			return 117
 		case r == 92: // ['\','\']
-			return 124
+			return 120
 		case 93 <= r && r <= 127: // [']',\u007f]
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
 		}
 		return NoState
 	},
@@ -1911,60 +1877,54 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
-		case r == 34: // ['"','"']
 			return 122
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
+			return 123
 		case 35 <= r && r <= 38: // ['#','&']
-			return 121
+			return 122
 		case r == 39: // [''',''']
-			return 162
+			return 163
 		case 40 <= r && r <= 91: // ['(','[']
-			return 121
+			return 122
 		case r == 92: // ['\','\']
-			return 124
+			return 125
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
 		}
 		return NoState
 	},
 	// S123
 	func(r rune) int {
 		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 122
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
+			return 123
+		case 35 <= r && r <= 38: // ['#','&']
+			return 122
 		case r == 39: // [''',''']
 			return 163
+		case 40 <= r && r <= 91: // ['(','[']
+			return 122
+		case r == 92: // ['\','\']
+			return 125
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
 		}
 		return NoState
 	},
 	// S124
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 164
-		case r == 10: // ['\n','\n']
-			return 165
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 164
-		case r == 13: // ['\r','\r']
-			return 164
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 164
-		case r == 34: // ['"','"']
-			return 165
-		case 35 <= r && r <= 38: // ['#','&']
-			return 164
 		case r == 39: // [''',''']
-			return 165
-		case 40 <= r && r <= 91: // ['(','[']
-			return 164
-		case r == 92: // ['\','\']
-			return 165
-		case 93 <= r && r <= 127: // [']',\u007f]
 			return 164
 		}
 		return NoState
@@ -1973,25 +1933,27 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
+			return 165
+		case r == 10: // ['\n','\n']
+			return 166
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 165
+		case r == 13: // ['\r','\r']
+			return 165
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 165
 		case r == 34: // ['"','"']
-			return 122
+			return 166
 		case 35 <= r && r <= 38: // ['#','&']
-			return 121
+			return 165
 		case r == 39: // [''',''']
-			return 162
+			return 166
 		case 40 <= r && r <= 91: // ['(','[']
-			return 121
+			return 165
 		case r == 92: // ['\','\']
-			return 124
+			return 166
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
+			return 165
 		}
 		return NoState
 	},
@@ -1999,17 +1961,23 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 80
-		case 11 <= r && r <= 91: // ['\v','[']
-			return 80
+			return 122
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
+			return 123
+		case 35 <= r && r <= 38: // ['#','&']
+			return 122
+		case r == 39: // [''',''']
+			return 163
+		case 40 <= r && r <= 91: // ['(','[']
+			return 122
 		case r == 92: // ['\','\']
-			return 81
-		case 93 <= r && r <= 95: // [']','_']
-			return 80
-		case r == 96: // ['`','`']
-			return 82
-		case 97 <= r && r <= 127: // ['a',\u007f]
-			return 80
+			return 125
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
 		}
 		return NoState
 	},
@@ -2028,26 +1996,28 @@ var TransTab = TransitionTable{
 			return 82
 		case 97 <= r && r <= 127: // ['a',\u007f]
 			return 80
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 83
 		}
 		return NoState
 	},
 	// S128
 	func(r rune) int {
 		switch {
-		case r == 46: // ['.','.']
-			return 76
-		case 48 <= r && r <= 57: // ['0','9']
-			return 76
-		case 65 <= r && r <= 90: // ['A','Z']
-			return 27
-		case r == 95: // ['_','_']
-			return 27
-		case 97 <= r && r <= 107: // ['a','k']
-			return 27
-		case r == 108: // ['l','l']
-			return 166
-		case 109 <= r && r <= 122: // ['m','z']
-			return 27
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 80
+		case 11 <= r && r <= 91: // ['\v','[']
+			return 80
+		case r == 92: // ['\','\']
+			return 81
+		case 93 <= r && r <= 95: // [']','_']
+			return 80
+		case r == 96: // ['`','`']
+			return 82
+		case 97 <= r && r <= 127: // ['a',\u007f]
+			return 80
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 83
 		}
 		return NoState
 	},
@@ -2062,11 +2032,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 101: // ['a','e']
+		case 97 <= r && r <= 107: // ['a','k']
 			return 27
-		case r == 102: // ['f','f']
+		case r == 108: // ['l','l']
 			return 167
-		case 103 <= r && r <= 122: // ['g','z']
+		case 109 <= r && r <= 122: // ['m','z']
 			return 27
 		}
 		return NoState
@@ -2082,11 +2052,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 100: // ['a','d']
+		case 97 <= r && r <= 101: // ['a','e']
 			return 27
-		case r == 101: // ['e','e']
+		case r == 102: // ['f','f']
 			return 168
-		case 102 <= r && r <= 122: // ['f','z']
+		case 103 <= r && r <= 122: // ['g','z']
 			return 27
 		}
 		return NoState
@@ -2102,29 +2072,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 98: // ['a','b']
+		case 97 <= r && r <= 100: // ['a','d']
 			return 27
-		case r == 99: // ['c','c']
+		case r == 101: // ['e','e']
 			return 169
-		case 100 <= r && r <= 101: // ['d','e']
-			return 27
-		case r == 102: // ['f','f']
-			return 170
-		case 103 <= r && r <= 104: // ['g','h']
-			return 27
-		case r == 105: // ['i','i']
-			return 171
-		case 106 <= r && r <= 108: // ['j','l']
-			return 27
-		case r == 109: // ['m','m']
-			return 172
-		case 110 <= r && r <= 113: // ['n','q']
-			return 27
-		case r == 114: // ['r','r']
-			return 173
-		case r == 115: // ['s','s']
-			return 174
-		case 116 <= r && r <= 122: // ['t','z']
+		case 102 <= r && r <= 122: // ['f','z']
 			return 27
 		}
 		return NoState
@@ -2140,7 +2092,29 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 98: // ['a','b']
+			return 27
+		case r == 99: // ['c','c']
+			return 170
+		case 100 <= r && r <= 101: // ['d','e']
+			return 27
+		case r == 102: // ['f','f']
+			return 171
+		case 103 <= r && r <= 104: // ['g','h']
+			return 27
+		case r == 105: // ['i','i']
+			return 172
+		case 106 <= r && r <= 108: // ['j','l']
+			return 27
+		case r == 109: // ['m','m']
+			return 173
+		case 110 <= r && r <= 113: // ['n','q']
+			return 27
+		case r == 114: // ['r','r']
+			return 174
+		case r == 115: // ['s','s']
+			return 175
+		case 116 <= r && r <= 122: // ['t','z']
 			return 27
 		}
 		return NoState
@@ -2156,11 +2130,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 113: // ['a','q']
-			return 27
-		case r == 114: // ['r','r']
-			return 175
-		case 115 <= r && r <= 122: // ['s','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -2176,7 +2146,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 113: // ['a','q']
+			return 27
+		case r == 114: // ['r','r']
+			return 176
+		case 115 <= r && r <= 122: // ['s','z']
 			return 27
 		}
 		return NoState
@@ -2200,594 +2174,6 @@ var TransTab = TransitionTable{
 	// S136
 	func(r rune) int {
 		switch {
-		case r == 125: // ['}','}']
-			return 176
-		}
-		return NoState
-	},
-	// S137
-	func(r rune) int {
-		switch {
-		case r == 35: // ['#','#']
-			return 136
-		case r == 45: // ['-','-']
-			return 177
-		default:
-			return 138
-		}
-	},
-	// S138
-	func(r rune) int {
-		switch {
-		case r == 35: // ['#','#']
-			return 136
-		case r == 45: // ['-','-']
-			return 177
-		default:
-			return 138
-		}
-	},
-	// S139
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S140
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S141
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S142
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S143
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 178
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S144
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S145
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 179
-		case r == 10: // ['\n','\n']
-			return 180
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 179
-		case r == 13: // ['\r','\r']
-			return 179
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 179
-		case r == 34: // ['"','"']
-			return 180
-		case 35 <= r && r <= 38: // ['#','&']
-			return 179
-		case r == 39: // [''',''']
-			return 180
-		case 40 <= r && r <= 91: // ['(','[']
-			return 179
-		case r == 92: // ['\','\']
-			return 180
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 179
-		}
-		return NoState
-	},
-	// S146
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S147
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S148
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S149
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S150
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 181
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S151
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 182
-		case r == 10: // ['\n','\n']
-			return 183
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 182
-		case r == 13: // ['\r','\r']
-			return 182
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 182
-		case r == 34: // ['"','"']
-			return 183
-		case 35 <= r && r <= 38: // ['#','&']
-			return 182
-		case r == 39: // [''',''']
-			return 183
-		case 40 <= r && r <= 91: // ['(','[']
-			return 182
-		case r == 92: // ['\','\']
-			return 183
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 182
-		}
-		return NoState
-	},
-	// S152
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S153
-	func(r rune) int {
-		switch {
-		case 48 <= r && r <= 57: // ['0','9']
-			return 154
-		}
-		return NoState
-	},
-	// S154
-	func(r rune) int {
-		switch {
-		case 48 <= r && r <= 57: // ['0','9']
-			return 154
-		}
-		return NoState
-	},
-	// S155
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S156
-	func(r rune) int {
-		switch {
-		case 48 <= r && r <= 57: // ['0','9']
-			return 157
-		}
-		return NoState
-	},
-	// S157
-	func(r rune) int {
-		switch {
-		case 48 <= r && r <= 57: // ['0','9']
-			return 157
-		}
-		return NoState
-	},
-	// S158
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S159
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S160
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 116
-		case r == 34: // ['"','"']
-			return 158
-		case 35 <= r && r <= 38: // ['#','&']
-			return 116
-		case r == 39: // [''',''']
-			return 118
-		case 40 <= r && r <= 91: // ['(','[']
-			return 116
-		case r == 92: // ['\','\']
-			return 119
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
-		}
-		return NoState
-	},
-	// S161
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 116
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 116
-		case r == 34: // ['"','"']
-			return 158
-		case 35 <= r && r <= 38: // ['#','&']
-			return 116
-		case r == 39: // [''',''']
-			return 118
-		case 40 <= r && r <= 91: // ['(','[']
-			return 116
-		case r == 92: // ['\','\']
-			return 119
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 116
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 120
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 120
-		}
-		return NoState
-	},
-	// S162
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S163
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S164
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
-		case r == 34: // ['"','"']
-			return 122
-		case 35 <= r && r <= 38: // ['#','&']
-			return 121
-		case r == 39: // [''',''']
-			return 162
-		case 40 <= r && r <= 91: // ['(','[']
-			return 121
-		case r == 92: // ['\','\']
-			return 124
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
-		}
-		return NoState
-	},
-	// S165
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 121
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 121
-		case r == 34: // ['"','"']
-			return 122
-		case 35 <= r && r <= 38: // ['#','&']
-			return 121
-		case r == 39: // [''',''']
-			return 162
-		case 40 <= r && r <= 91: // ['(','[']
-			return 121
-		case r == 92: // ['\','\']
-			return 124
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 121
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 125
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 125
-		}
-		return NoState
-	},
-	// S166
-	func(r rune) int {
-		switch {
 		case r == 46: // ['.','.']
 			return 76
 		case 48 <= r && r <= 57: // ['0','9']
@@ -2798,6 +2184,562 @@ var TransTab = TransitionTable{
 			return 27
 		case 97 <= r && r <= 122: // ['a','z']
 			return 27
+		}
+		return NoState
+	},
+	// S137
+	func(r rune) int {
+		switch {
+		case r == 125: // ['}','}']
+			return 177
+		}
+		return NoState
+	},
+	// S138
+	func(r rune) int {
+		switch {
+		case r == 35: // ['#','#']
+			return 137
+		case r == 45: // ['-','-']
+			return 178
+		default:
+			return 139
+		}
+	},
+	// S139
+	func(r rune) int {
+		switch {
+		case r == 35: // ['#','#']
+			return 137
+		case r == 45: // ['-','-']
+			return 178
+		default:
+			return 139
+		}
+	},
+	// S140
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S141
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S142
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S143
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S144
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 179
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S145
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S146
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 180
+		case r == 10: // ['\n','\n']
+			return 181
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 180
+		case r == 13: // ['\r','\r']
+			return 180
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 180
+		case r == 34: // ['"','"']
+			return 181
+		case 35 <= r && r <= 38: // ['#','&']
+			return 180
+		case r == 39: // [''',''']
+			return 181
+		case 40 <= r && r <= 91: // ['(','[']
+			return 180
+		case r == 92: // ['\','\']
+			return 181
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 180
+		}
+		return NoState
+	},
+	// S147
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S148
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S149
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S150
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S151
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 182
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S152
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 183
+		case r == 10: // ['\n','\n']
+			return 184
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 183
+		case r == 13: // ['\r','\r']
+			return 183
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 183
+		case r == 34: // ['"','"']
+			return 184
+		case 35 <= r && r <= 38: // ['#','&']
+			return 183
+		case r == 39: // [''',''']
+			return 184
+		case 40 <= r && r <= 91: // ['(','[']
+			return 183
+		case r == 92: // ['\','\']
+			return 184
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 183
+		}
+		return NoState
+	},
+	// S153
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S154
+	func(r rune) int {
+		switch {
+		case 48 <= r && r <= 57: // ['0','9']
+			return 155
+		}
+		return NoState
+	},
+	// S155
+	func(r rune) int {
+		switch {
+		case 48 <= r && r <= 57: // ['0','9']
+			return 155
+		}
+		return NoState
+	},
+	// S156
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S157
+	func(r rune) int {
+		switch {
+		case 48 <= r && r <= 57: // ['0','9']
+			return 158
+		}
+		return NoState
+	},
+	// S158
+	func(r rune) int {
+		switch {
+		case 48 <= r && r <= 57: // ['0','9']
+			return 158
+		}
+		return NoState
+	},
+	// S159
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S160
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 187
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S161
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 117
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 117
+		case r == 34: // ['"','"']
+			return 159
+		case 35 <= r && r <= 38: // ['#','&']
+			return 117
+		case r == 39: // [''',''']
+			return 119
+		case 40 <= r && r <= 91: // ['(','[']
+			return 117
+		case r == 92: // ['\','\']
+			return 120
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 121
+		}
+		return NoState
+	},
+	// S162
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 117
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 117
+		case r == 34: // ['"','"']
+			return 159
+		case 35 <= r && r <= 38: // ['#','&']
+			return 117
+		case r == 39: // [''',''']
+			return 119
+		case 40 <= r && r <= 91: // ['(','[']
+			return 117
+		case r == 92: // ['\','\']
+			return 120
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 117
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 121
+		}
+		return NoState
+	},
+	// S163
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S164
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
+		}
+		return NoState
+	},
+	// S165
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 122
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
+			return 123
+		case 35 <= r && r <= 38: // ['#','&']
+			return 122
+		case r == 39: // [''',''']
+			return 163
+		case 40 <= r && r <= 91: // ['(','[']
+			return 122
+		case r == 92: // ['\','\']
+			return 125
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
+		}
+		return NoState
+	},
+	// S166
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 122
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 122
+		case r == 34: // ['"','"']
+			return 123
+		case 35 <= r && r <= 38: // ['#','&']
+			return 122
+		case r == 39: // [''',''']
+			return 163
+		case 40 <= r && r <= 91: // ['(','[']
+			return 122
+		case r == 92: // ['\','\']
+			return 125
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 122
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 126
 		}
 		return NoState
 	},
@@ -2844,9 +2786,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case r == 97: // ['a','a']
-			return 196
-		case 98 <= r && r <= 122: // ['b','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -2862,11 +2802,9 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 110: // ['a','n']
-			return 27
-		case r == 111: // ['o','o']
+		case r == 97: // ['a','a']
 			return 197
-		case 112 <= r && r <= 122: // ['p','z']
+		case 98 <= r && r <= 122: // ['b','z']
 			return 27
 		}
 		return NoState
@@ -2882,11 +2820,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 101: // ['a','e']
+		case 97 <= r && r <= 110: // ['a','n']
 			return 27
-		case r == 102: // ['f','f']
+		case r == 111: // ['o','o']
 			return 198
-		case 103 <= r && r <= 122: // ['g','z']
+		case 112 <= r && r <= 122: // ['p','z']
 			return 27
 		}
 		return NoState
@@ -2902,9 +2840,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case r == 97: // ['a','a']
+		case 97 <= r && r <= 101: // ['a','e']
+			return 27
+		case r == 102: // ['f','f']
 			return 199
-		case 98 <= r && r <= 122: // ['b','z']
+		case 103 <= r && r <= 122: // ['g','z']
 			return 27
 		}
 		return NoState
@@ -2938,11 +2878,9 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 100: // ['a','d']
-			return 27
-		case r == 101: // ['e','e']
+		case r == 97: // ['a','a']
 			return 201
-		case 102 <= r && r <= 122: // ['f','z']
+		case 98 <= r && r <= 122: // ['b','z']
 			return 27
 		}
 		return NoState
@@ -2958,534 +2896,16 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 110: // ['a','n']
+		case 97 <= r && r <= 100: // ['a','d']
 			return 27
-		case r == 111: // ['o','o']
+		case r == 101: // ['e','e']
 			return 202
-		case 112 <= r && r <= 122: // ['p','z']
+		case 102 <= r && r <= 122: // ['f','z']
 			return 27
 		}
 		return NoState
 	},
 	// S176
-	func(r rune) int {
-		switch {
-		}
-		return NoState
-	},
-	// S177
-	func(r rune) int {
-		switch {
-		case r == 35: // ['#','#']
-			return 136
-		}
-		return NoState
-	},
-	// S178
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 203
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S179
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S180
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 141
-		case r == 10: // ['\n','\n']
-			return 142
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 141
-		case r == 34: // ['"','"']
-			return 143
-		case 35 <= r && r <= 38: // ['#','&']
-			return 141
-		case r == 39: // [''',''']
-			return 144
-		case 40 <= r && r <= 91: // ['(','[']
-			return 141
-		case r == 92: // ['\','\']
-			return 145
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 141
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 146
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 146
-		}
-		return NoState
-	},
-	// S181
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 204
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S182
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S183
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 147
-		case r == 10: // ['\n','\n']
-			return 148
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 147
-		case r == 34: // ['"','"']
-			return 149
-		case 35 <= r && r <= 38: // ['#','&']
-			return 147
-		case r == 39: // [''',''']
-			return 150
-		case 40 <= r && r <= 91: // ['(','[']
-			return 147
-		case r == 92: // ['\','\']
-			return 151
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 147
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 152
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 152
-		}
-		return NoState
-	},
-	// S184
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S185
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S186
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 205
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S187
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S188
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 206
-		case r == 10: // ['\n','\n']
-			return 207
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 206
-		case r == 13: // ['\r','\r']
-			return 206
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 206
-		case r == 34: // ['"','"']
-			return 207
-		case 35 <= r && r <= 38: // ['#','&']
-			return 206
-		case r == 39: // [''',''']
-			return 207
-		case 40 <= r && r <= 91: // ['(','[']
-			return 206
-		case r == 92: // ['\','\']
-			return 207
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 206
-		}
-		return NoState
-	},
-	// S189
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
-		}
-		return NoState
-	},
-	// S190
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S191
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S192
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S193
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 208
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S194
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 209
-		case r == 10: // ['\n','\n']
-			return 210
-		case 11 <= r && r <= 12: // ['\v','\f']
-			return 209
-		case r == 13: // ['\r','\r']
-			return 209
-		case 14 <= r && r <= 33: // [\u000e,'!']
-			return 209
-		case r == 34: // ['"','"']
-			return 210
-		case 35 <= r && r <= 38: // ['#','&']
-			return 209
-		case r == 39: // [''',''']
-			return 210
-		case 40 <= r && r <= 91: // ['(','[']
-			return 209
-		case r == 92: // ['\','\']
-			return 210
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 209
-		}
-		return NoState
-	},
-	// S195
-	func(r rune) int {
-		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
-			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
-			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
-			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
-			return 194
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
-		}
-		return NoState
-	},
-	// S196
 	func(r rune) int {
 		switch {
 		case r == 46: // ['.','.']
@@ -3496,12 +2916,498 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 107: // ['a','k']
+		case 97 <= r && r <= 110: // ['a','n']
 			return 27
-		case r == 108: // ['l','l']
+		case r == 111: // ['o','o']
+			return 203
+		case 112 <= r && r <= 122: // ['p','z']
+			return 27
+		}
+		return NoState
+	},
+	// S177
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S178
+	func(r rune) int {
+		switch {
+		case r == 35: // ['#','#']
+			return 137
+		}
+		return NoState
+	},
+	// S179
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 204
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S180
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S181
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 142
+		case r == 10: // ['\n','\n']
+			return 143
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 142
+		case r == 34: // ['"','"']
+			return 144
+		case 35 <= r && r <= 38: // ['#','&']
+			return 142
+		case r == 39: // [''',''']
+			return 145
+		case 40 <= r && r <= 91: // ['(','[']
+			return 142
+		case r == 92: // ['\','\']
+			return 146
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 142
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 147
+		}
+		return NoState
+	},
+	// S182
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 205
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S183
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S184
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 148
+		case r == 10: // ['\n','\n']
+			return 149
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 148
+		case r == 34: // ['"','"']
+			return 150
+		case 35 <= r && r <= 38: // ['#','&']
+			return 148
+		case r == 39: // [''',''']
+			return 151
+		case 40 <= r && r <= 91: // ['(','[']
+			return 148
+		case r == 92: // ['\','\']
+			return 152
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 148
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 153
+		}
+		return NoState
+	},
+	// S185
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 187
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S186
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 187
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S187
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 206
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S188
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 187
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S189
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 207
+		case r == 10: // ['\n','\n']
+			return 208
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 207
+		case r == 13: // ['\r','\r']
+			return 207
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 207
+		case r == 34: // ['"','"']
+			return 208
+		case 35 <= r && r <= 38: // ['#','&']
+			return 207
+		case r == 39: // [''',''']
+			return 208
+		case 40 <= r && r <= 91: // ['(','[']
+			return 207
+		case r == 92: // ['\','\']
+			return 208
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 207
+		}
+		return NoState
+	},
+	// S190
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 185
+		case r == 10: // ['\n','\n']
+			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 187
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
+			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
+		}
+		return NoState
+	},
+	// S191
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
+		}
+		return NoState
+	},
+	// S192
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
+		}
+		return NoState
+	},
+	// S193
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
+		}
+		return NoState
+	},
+	// S194
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 209
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
+		}
+		return NoState
+	},
+	// S195
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 210
+		case r == 10: // ['\n','\n']
 			return 211
-		case 109 <= r && r <= 122: // ['m','z']
-			return 27
+		case 11 <= r && r <= 12: // ['\v','\f']
+			return 210
+		case r == 13: // ['\r','\r']
+			return 210
+		case 14 <= r && r <= 33: // [\u000e,'!']
+			return 210
+		case r == 34: // ['"','"']
+			return 211
+		case 35 <= r && r <= 38: // ['#','&']
+			return 210
+		case r == 39: // [''',''']
+			return 211
+		case 40 <= r && r <= 91: // ['(','[']
+			return 210
+		case r == 92: // ['\','\']
+			return 211
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 210
+		}
+		return NoState
+	},
+	// S196
+	func(r rune) int {
+		switch {
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
 		}
 		return NoState
 	},
@@ -3516,11 +3422,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 113: // ['a','q']
+		case 97 <= r && r <= 107: // ['a','k']
 			return 27
-		case r == 114: // ['r','r']
+		case r == 108: // ['l','l']
 			return 212
-		case 115 <= r && r <= 122: // ['s','z']
+		case 109 <= r && r <= 122: // ['m','z']
 			return 27
 		}
 		return NoState
@@ -3536,7 +3442,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 113: // ['a','q']
+			return 27
+		case r == 114: // ['r','r']
+			return 213
+		case 115 <= r && r <= 122: // ['s','z']
 			return 27
 		}
 		return NoState
@@ -3552,11 +3462,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 98: // ['a','b']
-			return 27
-		case r == 99: // ['c','c']
-			return 213
-		case 100 <= r && r <= 122: // ['d','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -3572,11 +3478,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 118: // ['a','v']
+		case 97 <= r && r <= 98: // ['a','b']
 			return 27
-		case r == 119: // ['w','w']
+		case r == 99: // ['c','c']
 			return 214
-		case 120 <= r && r <= 122: // ['x','z']
+		case 100 <= r && r <= 122: // ['d','z']
 			return 27
 		}
 		return NoState
@@ -3592,11 +3498,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 115: // ['a','s']
+		case 97 <= r && r <= 118: // ['a','v']
 			return 27
-		case r == 116: // ['t','t']
+		case r == 119: // ['w','w']
 			return 215
-		case 117 <= r && r <= 122: // ['u','z']
+		case 120 <= r && r <= 122: // ['x','z']
 			return 27
 		}
 		return NoState
@@ -3612,7 +3518,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 115: // ['a','s']
+			return 27
+		case r == 116: // ['t','t']
+			return 216
+		case 117 <= r && r <= 122: // ['u','z']
 			return 27
 		}
 		return NoState
@@ -3620,6 +3530,16 @@ var TransTab = TransitionTable{
 	// S203
 	func(r rune) int {
 		switch {
+		case r == 46: // ['.','.']
+			return 76
+		case 48 <= r && r <= 57: // ['0','9']
+			return 76
+		case 65 <= r && r <= 90: // ['A','Z']
+			return 27
+		case r == 95: // ['_','_']
+			return 27
+		case 97 <= r && r <= 122: // ['a','z']
+			return 27
 		}
 		return NoState
 	},
@@ -3632,28 +3552,6 @@ var TransTab = TransitionTable{
 	// S205
 	func(r rune) int {
 		switch {
-		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
-			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
-			return 216
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
-			return 188
-		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
 		}
 		return NoState
 	},
@@ -3661,27 +3559,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
 			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
+		case r == 10: // ['\n','\n']
 			return 186
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
+			return 217
 		case 35 <= r && r <= 38: // ['#','&']
-			return 184
+			return 185
 		case r == 39: // [''',''']
-			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
 			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
 		}
 		return NoState
 	},
@@ -3689,27 +3585,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 184
-		case r == 10: // ['\n','\n']
 			return 185
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 184
-		case r == 34: // ['"','"']
+		case r == 10: // ['\n','\n']
 			return 186
-		case 35 <= r && r <= 38: // ['#','&']
-			return 184
-		case r == 39: // [''',''']
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 185
+		case r == 34: // ['"','"']
 			return 187
-		case 40 <= r && r <= 91: // ['(','[']
-			return 184
-		case r == 92: // ['\','\']
+		case 35 <= r && r <= 38: // ['#','&']
+			return 185
+		case r == 39: // [''',''']
 			return 188
+		case 40 <= r && r <= 91: // ['(','[']
+			return 185
+		case r == 92: // ['\','\']
+			return 189
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 184
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 189
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 189
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 190
 		}
 		return NoState
 	},
@@ -3717,27 +3611,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
+			return 185
 		case r == 10: // ['\n','\n']
-			return 191
+			return 186
 		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
+			return 185
 		case r == 34: // ['"','"']
-			return 192
+			return 187
 		case 35 <= r && r <= 38: // ['#','&']
-			return 190
+			return 185
 		case r == 39: // [''',''']
-			return 217
+			return 188
 		case 40 <= r && r <= 91: // ['(','[']
-			return 190
+			return 185
 		case r == 92: // ['\','\']
-			return 194
+			return 189
 		case 93 <= r && r <= 127: // [']',\u007f]
+			return 185
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
 			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
 		}
 		return NoState
 	},
@@ -3745,27 +3637,25 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
 			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
+		case r == 10: // ['\n','\n']
 			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
 			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 218
 		case 40 <= r && r <= 91: // ['(','[']
-			return 190
+			return 191
 		case r == 92: // ['\','\']
-			return 194
+			return 195
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
 		}
 		return NoState
 	},
@@ -3773,47 +3663,51 @@ var TransTab = TransitionTable{
 	func(r rune) int {
 		switch {
 		case 1 <= r && r <= 9: // [\u0001,'\t']
-			return 190
-		case r == 10: // ['\n','\n']
 			return 191
-		case 11 <= r && r <= 33: // ['\v','!']
-			return 190
-		case r == 34: // ['"','"']
+		case r == 10: // ['\n','\n']
 			return 192
-		case 35 <= r && r <= 38: // ['#','&']
-			return 190
-		case r == 39: // [''',''']
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
 			return 193
-		case 40 <= r && r <= 91: // ['(','[']
-			return 190
-		case r == 92: // ['\','\']
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
 			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
 		case 93 <= r && r <= 127: // [']',\u007f]
-			return 190
-		case 128 <= r && r <= 65532: // [\u0080,\ufffc]
-			return 195
-		case 65534 <= r && r <= 1114111: // [\ufffe,\U0010ffff]
-			return 195
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
 		}
 		return NoState
 	},
 	// S211
 	func(r rune) int {
 		switch {
-		case r == 46: // ['.','.']
-			return 76
-		case 48 <= r && r <= 57: // ['0','9']
-			return 76
-		case 65 <= r && r <= 90: // ['A','Z']
-			return 27
-		case r == 95: // ['_','_']
-			return 27
-		case 97 <= r && r <= 107: // ['a','k']
-			return 27
-		case r == 108: // ['l','l']
-			return 218
-		case 109 <= r && r <= 122: // ['m','z']
-			return 27
+		case 1 <= r && r <= 9: // [\u0001,'\t']
+			return 191
+		case r == 10: // ['\n','\n']
+			return 192
+		case 11 <= r && r <= 33: // ['\v','!']
+			return 191
+		case r == 34: // ['"','"']
+			return 193
+		case 35 <= r && r <= 38: // ['#','&']
+			return 191
+		case r == 39: // [''',''']
+			return 194
+		case 40 <= r && r <= 91: // ['(','[']
+			return 191
+		case r == 92: // ['\','\']
+			return 195
+		case 93 <= r && r <= 127: // [']',\u007f]
+			return 191
+		case 128 <= r && r <= 1114111: // [\u0080,\U0010ffff]
+			return 196
 		}
 		return NoState
 	},
@@ -3828,7 +3722,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 107: // ['a','k']
+			return 27
+		case r == 108: // ['l','l']
+			return 219
+		case 109 <= r && r <= 122: // ['m','z']
 			return 27
 		}
 		return NoState
@@ -3844,11 +3742,7 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 113: // ['a','q']
-			return 27
-		case r == 114: // ['r','r']
-			return 219
-		case 115 <= r && r <= 122: // ['s','z']
+		case 97 <= r && r <= 122: // ['a','z']
 			return 27
 		}
 		return NoState
@@ -3864,7 +3758,11 @@ var TransTab = TransitionTable{
 			return 27
 		case r == 95: // ['_','_']
 			return 27
-		case 97 <= r && r <= 122: // ['a','z']
+		case 97 <= r && r <= 113: // ['a','q']
+			return 27
+		case r == 114: // ['r','r']
+			return 220
+		case 115 <= r && r <= 122: // ['s','z']
 			return 27
 		}
 		return NoState
@@ -3888,6 +3786,16 @@ var TransTab = TransitionTable{
 	// S216
 	func(r rune) int {
 		switch {
+		case r == 46: // ['.','.']
+			return 76
+		case 48 <= r && r <= 57: // ['0','9']
+			return 76
+		case 65 <= r && r <= 90: // ['A','Z']
+			return 27
+		case r == 95: // ['_','_']
+			return 27
+		case 97 <= r && r <= 122: // ['a','z']
+			return 27
 		}
 		return NoState
 	},
@@ -3898,6 +3806,12 @@ var TransTab = TransitionTable{
 		return NoState
 	},
 	// S218
+	func(r rune) int {
+		switch {
+		}
+		return NoState
+	},
+	// S219
 	func(r rune) int {
 		switch {
 		case r == 46: // ['.','.']
@@ -3913,7 +3827,7 @@ var TransTab = TransitionTable{
 		}
 		return NoState
 	},
-	// S219
+	// S220
 	func(r rune) int {
 		switch {
 		case r == 46: // ['.','.']
@@ -3927,13 +3841,13 @@ var TransTab = TransitionTable{
 		case 97 <= r && r <= 110: // ['a','n']
 			return 27
 		case r == 111: // ['o','o']
-			return 220
+			return 221
 		case 112 <= r && r <= 122: // ['p','z']
 			return 27
 		}
 		return NoState
 	},
-	// S220
+	// S221
 	func(r rune) int {
 		switch {
 		case r == 46: // ['.','.']

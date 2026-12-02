@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	numProductions = 187
-	numStates      = 548
-	numSymbols     = 110
+	numProductions = 189
+	numStates      = 609
+	numSymbols     = 111
 )
 
 // Stack
