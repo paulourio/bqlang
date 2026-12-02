@@ -429,13 +429,22 @@ func tvfTableArgPaths(a *FlatAST, id uint32) [][]string {
 	var out [][]string
 
 	for arg := a.Nodes[id].FirstChild; arg != InvalidNode; arg = a.Nodes[arg].NextSibling {
-		clause := a.Nodes[arg].FirstChild
-		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument || clause == InvalidNode ||
-			a.Kind(clause) != googlesql.ASTNodeKindAstTableClause {
+		if a.Kind(arg) != googlesql.ASTNodeKindAstTvfArgument {
 			continue
 		}
 
-		if path := a.Nodes[clause].FirstChild; path != InvalidNode && a.Kind(path) == googlesql.ASTNodeKindAstPathExpression {
+		clause := a.ChildByKind(arg, googlesql.ASTNodeKindAstTableClause)
+		if clause == InvalidNode {
+			if named := a.ChildByKind(arg, googlesql.ASTNodeKindAstNamedArgument); named != InvalidNode {
+				clause = a.ChildByKind(named, googlesql.ASTNodeKindAstTableClause)
+			}
+		}
+
+		if clause == InvalidNode {
+			continue
+		}
+
+		if path := a.ChildByKind(clause, googlesql.ASTNodeKindAstPathExpression); path != InvalidNode {
 			out = append(out, a.PathParts(path))
 		}
 	}

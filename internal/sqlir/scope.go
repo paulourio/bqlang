@@ -398,6 +398,13 @@ func (s *ScopeIndex) indexNode(id uint32, kind googlesql.ASTNodeKind) {
 		googlesql.ASTNodeKindAstInsertStatement,
 		googlesql.ASTNodeKindAstTruncateStatement:
 		s.indexDMLTarget(id)
+	case googlesql.ASTNodeKindAstTableClause,
+		googlesql.ASTNodeKindAstPipeInsert,
+		googlesql.ASTNodeKindAstAlterTableStatement,
+		googlesql.ASTNodeKindAstCloneDataSource,
+		googlesql.ASTNodeKindAstCopyDataSource,
+		googlesql.ASTNodeKindAstGraphElementTable:
+		s.indexTablePathChild(id)
 	default:
 	}
 }
@@ -514,6 +521,28 @@ func (s *ScopeIndex) indexUnnestOptAlias(id uint32) {
 	})
 
 	s.indexWithOffsetAlias(scopeNode, id, withOffID)
+}
+
+func (s *ScopeIndex) indexTablePathChild(id uint32) {
+	pathID := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == InvalidNode {
+		return
+	}
+
+	parts := s.pathParts(pathID)
+	if len(parts) == 0 {
+		return
+	}
+
+	n := s.ast.Nodes[pathID]
+	s.tableRefs = append(s.tableRefs, TableRefEntry{
+		Node:      id,
+		PathNode:  pathID,
+		ScopeNode: enclosingTableScope(s.ast, id),
+		Parts:     parts,
+		Start:     n.Start,
+		End:       n.End,
+	})
 }
 
 func (s *ScopeIndex) indexDMLTarget(id uint32) {
