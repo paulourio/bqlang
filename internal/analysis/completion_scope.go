@@ -17,6 +17,7 @@ func completeFromPhantomNode(
 	astStmt googlesql.ASTStatementNode,
 	cursorID *googlesql.ASTIdentifier,
 	_ string,
+	origOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
 	parent := astParent(cursorID)
@@ -42,7 +43,7 @@ func completeFromPhantomNode(
 		}
 	}
 
-	return completeGeneralScope(snap, astStmt, cursorID, pipeCols)
+	return completeGeneralScope(snap, astStmt, cursorID, origOff, pipeCols)
 }
 
 func pathSegmentsBeforeCursor(pe *googlesql.ASTPathExpression) []string {
@@ -862,6 +863,7 @@ func completeGeneralScope(
 	snap *DocumentSnapshot,
 	astStmt googlesql.ASTNode,
 	cursorID *googlesql.ASTIdentifier,
+	origOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
 	var items []CompletionItem
@@ -912,7 +914,7 @@ func completeGeneralScope(
 		}
 	}
 
-	items = append(items, completeVariablesAndFunctions(snap)...)
+	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
 
 	return items

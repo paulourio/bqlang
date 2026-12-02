@@ -1201,14 +1201,12 @@ func hoverFromParserAST(
 
 	word := tok.Text(snap.Text)
 	if word != "" {
-		for _, dv := range snap.DeclaredVars {
-			if strings.EqualFold(dv.Name, word) {
-				return makeHoverAtLocalSpan(
-					snap, st,
-					fmt.Sprintf("```sql\nDECLARE %s %s\n```", dv.Name, dv.TypeName),
-					localOff, localOff,
-				)
-			}
+		if dv, ok := lookupDeclaredVarAt(snap.DeclaredVars, word, tok.Start); ok {
+			return makeHoverAtLocalSpan(
+				snap, st,
+				fmt.Sprintf("```sql\nDECLARE %s %s\n```", dv.Name, dv.TypeName),
+				localOff, localOff,
+			)
 		}
 	}
 
