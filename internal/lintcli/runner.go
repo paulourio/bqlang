@@ -19,6 +19,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/fsbound"
 	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/linter"
 )
@@ -1096,7 +1097,7 @@ func (s *session) writeAuxSummaries(w io.Writer, outcomes []fileOutcome, finding
 	if s.opts.ShowFixes && len(outcomes) > 0 {
 		summaries := make([]FileFixSummary, 0, len(outcomes))
 		for _, out := range outcomes {
-			if out.err == nil && len(out.fixSummary.AppliedByRule) > 0 {
+			if out.err == nil && out.changed && len(out.fixSummary.AppliedByRule) > 0 {
 				summaries = append(summaries, out.fixSummary)
 			}
 		}
@@ -1140,6 +1141,7 @@ type chunkWorkItem struct {
 	parsed          *linter.ParsedInput
 	tableRefs       []catalog.TableRef
 	modelRefs       []catalog.TableRef
+	routineRefs     []catalog.TableRef
 	usePrefetchPool bool
 }
 
@@ -1228,7 +1230,7 @@ func collectChunkPrewarmTargets(items []*chunkWorkItem) ([]int, []*prewarmTarget
 			resolveTargets = append(resolveTargets, newPrewarmTarget(item.parsed, item.store, item.lspOpts))
 		case item.usePrefetchPool:
 			resolveIndices = append(resolveIndices, idx)
-			resolveTargets = append(resolveTargets, newPrewarmTargetFromRefs(item.tableRefs, item.modelRefs, item.store, item.lspOpts))
+			resolveTargets = append(resolveTargets, newPrewarmTargetFromRefs(item.tableRefs, item.modelRefs, item.routineRefs, item.store, item.lspOpts))
 		}
 	}
 
@@ -1387,7 +1389,7 @@ func (s *session) dispatchChunkMiss(
 			return nil, fileOutcome{err: errors.New(resp.Err)}, true
 		}
 
-		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.ModelRefs, resp.Diagnostics)
+		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.ModelRefs, resp.RoutineRefs, resp.Diagnostics)
 
 		return nil, s.buildCheckOutcome(entry.Path, src, loaded, resp.Diagnostics), true
 	}
@@ -1412,6 +1414,7 @@ func (s *session) dispatchChunkMiss(
 				rawBytes:        rawBytes,
 				tableRefs:       resp.TableRefs,
 				modelRefs:       resp.ModelRefs,
+				routineRefs:     resp.RoutineRefs,
 				usePrefetchPool: true,
 			}, fileOutcome{}, false
 		}
@@ -1515,15 +1518,16 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 		defDS := item.store.DefaultDataset()
 		refs := parsed.TableRefs(defProj, defDS)
 		modelRefs := parsed.ModelRefs(defProj, defDS)
-		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, modelRefs, diags)
+		routineRefs := parsed.RoutineRefs(defProj, defDS)
+		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, modelRefs, routineRefs, diags)
 	}
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
 }
 
 func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWorkItem, src string) (fileOutcome, bool) {
-	tables, models := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs)
-	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, item.resolveMode, s.isFixMode(), tables, models)
+	tables, models, routines, notFoundRoutines := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs, item.routineRefs)
+	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, item.resolveMode, s.isFixMode(), tables, models, routines, notFoundRoutines)
 	if !ok {
 		return fileOutcome{}, false
 	}
@@ -1539,6 +1543,7 @@ func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWork
 
 		resp.Fix.TableRefs = resp.TableRefs
 		resp.Fix.ModelRefs = resp.ModelRefs
+		resp.Fix.RoutineRefs = resp.RoutineRefs
 
 		return s.finishFixResult(
 			ctx,
@@ -1556,13 +1561,13 @@ func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWork
 		), true
 	}
 
-	s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, resp.TableRefs, resp.ModelRefs, resp.Diagnostics)
+	s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, resp.TableRefs, resp.ModelRefs, resp.RoutineRefs, resp.Diagnostics)
 
 	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, resp.Diagnostics), true
 }
 
 // putResolvedCheck records the diagnostics of a file checked against store
-// in lintCache, keyed by the schemas of the tables and ML models referenced.
+// in lintCache, keyed by the schemas of the tables, ML models, and routines referenced.
 func (s *session) putResolvedCheck(
 	ctx context.Context,
 	lintCache *linter.LintCache,
@@ -1573,18 +1578,19 @@ func (s *session) putResolvedCheck(
 	store *catalog.Store,
 	refs []catalog.TableRef,
 	modelRefs []catalog.TableRef,
+	routineRefs []catalog.TableRef,
 	diags []linter.Diagnostic,
 ) {
-	if lintCache == nil || hasPendingCatalogRefs(store, refs, modelRefs) {
+	if lintCache == nil || hasPendingCatalogRefs(store, refs, modelRefs, routineRefs) {
 		return
 	}
 
-	schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, true, refs, modelRefs, s.opts.FetchTimeout)
-	if hasPendingCatalogRefs(store, refs, modelRefs) {
+	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, true, refs, modelRefs, routineRefs, s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(store, refs, modelRefs, routineRefs) {
 		return
 	}
 
-	s.warnLintCache(lintCache.PutWithModels(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, modelRefs, diags))
+	s.warnLintCache(lintCache.PutWithCatalog(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, modelRefs, routineRefs, diags))
 }
 
 func preparedHasPendingRefs(prepared linter.PreparedInput) bool {
@@ -1597,13 +1603,14 @@ func preparedHasPendingRefs(prepared linter.PreparedInput) bool {
 	return false
 }
 
-func hasPendingCatalogRefs(store *catalog.Store, tableRefs, modelRefs []catalog.TableRef) bool {
+func hasPendingCatalogRefs(store *catalog.Store, tableRefs, modelRefs, routineRefs []catalog.TableRef) bool {
 	if store == nil {
 		return false
 	}
 
 	return slices.ContainsFunc(tableRefs, store.IsPending) ||
-		slices.ContainsFunc(modelRefs, store.IsModelPending)
+		slices.ContainsFunc(modelRefs, store.IsModelPending) ||
+		slices.ContainsFunc(routineRefs, store.IsRoutinePending)
 }
 
 func (s *session) processSingleContent(
@@ -1756,10 +1763,10 @@ func (s *session) finishFixResult(
 			if lintCache != nil {
 				s.cachePostFix(ctx, displayPath, absPath, res, lintCache, cfgDigest, store)
 			}
-		} else if lintCache != nil && rawBytes != nil && !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
-			schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, store != nil, res.TableRefs, res.ModelRefs, s.opts.FetchTimeout)
-			if !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
-				s.warnLintCache(lintCache.PutWithModels(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.ModelRefs, res.Remaining))
+		} else if lintCache != nil && rawBytes != nil && !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+			schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, s.opts.FetchTimeout)
+			if !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+				s.warnLintCache(lintCache.PutWithCatalog(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.ModelRefs, res.RoutineRefs, res.Remaining))
 			}
 		}
 	}
@@ -1809,17 +1816,17 @@ func (s *session) cachePostFix(
 		return
 	}
 
-	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
 		return
 	}
 
 	fixedBytes := []byte(res.Source)
-	schemaHash := linter.ComputeSchemaDigestWithModels(ctx, store, store != nil, res.TableRefs, res.ModelRefs, s.opts.FetchTimeout)
-	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs) {
+	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
 		return
 	}
 
-	s.warnLintCache(lintCache.PutWithModels(
+	s.warnLintCache(lintCache.PutWithCatalog(
 		absPath,
 		cfgDigest,
 		linter.FileStatOf(info),
@@ -1827,6 +1834,7 @@ func (s *session) cachePostFix(
 		schemaHash,
 		res.TableRefs,
 		res.ModelRefs,
+		res.RoutineRefs,
 		res.Remaining,
 	))
 }
@@ -2023,47 +2031,29 @@ func fileStatMeta(entry WalkEntry) (stat linter.FileStat, perm os.FileMode, err 
 	return linter.FileStatOf(info), info.Mode().Perm(), nil
 }
 
+// maxBoundedFileBytes caps a single SQL source file read by the CLI.
+const maxBoundedFileBytes int64 = 64 << 20
+
 func readBoundedFile(entry WalkEntry, fdSem chan struct{}) ([]byte, error) {
+	return readBoundedFileLimit(entry, fdSem, maxBoundedFileBytes)
+}
+
+func readBoundedFileLimit(entry WalkEntry, fdSem chan struct{}, limit int64) ([]byte, error) {
 	fdSem <- struct{}{}
-
-	f, err := os.Open(entry.Path)
-	if err != nil {
-		<-fdSem
-
-		return nil, fmt.Errorf("open %s: %w", entry.Path, err)
-	}
-
 	defer func() {
-		_ = f.Close()
-
 		<-fdSem
 	}()
 
-	size := -1
-	if entry.Info != nil && entry.Info.Mode().IsRegular() && int64(int(entry.Info.Size())) == entry.Info.Size() {
-		size = int(entry.Info.Size())
+	raw, err := fsbound.ReadFile(entry.Path, limit)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", entry.Path, err)
 	}
 
-	if size+1 <= 0 {
-		raw, readErr := io.ReadAll(f)
-		if readErr != nil {
-			return nil, fmt.Errorf("read %s: %w", entry.Path, readErr)
-		}
-
-		return raw, nil
+	if entry.Info != nil && entry.Info.Mode().IsRegular() && int64(len(raw)) != entry.Info.Size() {
+		return nil, fmt.Errorf("size of %s changed during reading (expected %d, got %d bytes)", entry.Path, entry.Info.Size(), len(raw))
 	}
 
-	buf := make([]byte, size+1)
-	n, readErr := io.ReadFull(f, buf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return nil, fmt.Errorf("read %s: %w", entry.Path, readErr)
-	}
-
-	if n != size {
-		return nil, fmt.Errorf("size of %s changed during reading (expected %d, got %d bytes)", entry.Path, size, n)
-	}
-
-	return buf[:n], nil
+	return raw, nil
 }
 
 func (s *session) effectiveResolveMode(loaded *bqconfig.LoadedConfig) bqconfig.ResolveMode {
