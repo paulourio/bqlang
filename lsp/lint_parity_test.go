@@ -187,6 +187,43 @@ BQP003 = "info"
 				"semantic": 1,
 			},
 		},
+		{
+			name:     "begin_end_and_exception_declare_scoping",
+			filename: "begin_end_exception_scope.sql",
+			sql: strings.Join([]string{
+				"BEGIN",
+				"  DECLARE x STRING DEFAULT 'hi';",
+				"  SELECT x;",
+				"EXCEPTION WHEN ERROR THEN",
+				"  SELECT x;",
+				"  DECLARE e_var INT64 DEFAULT 1;",
+				"  SELECT e_var;",
+				"END;",
+				"SELECT x;",
+				"SELECT e_var;",
+			}, "\n") + "\n",
+			wantCodes: []string{"semantic"},
+			wantCodeCounts: map[string]int{
+				"semantic": 3,
+			},
+		},
+		{
+			name:     "alter_table_add_and_drop_column_overlay",
+			filename: "alter_table_overlay.sql",
+			sql: strings.Join([]string{
+				"ALTER TABLE ds.users ADD COLUMN new_col STRING;",
+				"SELECT user_id, new_col FROM ds.users;",
+				"ALTER TABLE ds.users DROP COLUMN country;",
+				"SELECT country FROM ds.users;",
+				"CREATE TEMP TABLE tmp_alt AS SELECT 1 AS a;",
+				"ALTER TABLE tmp_alt ADD COLUMN b STRING;",
+				"SELECT a, b FROM tmp_alt;",
+			}, "\n") + "\n",
+			wantCodes: []string{"semantic"},
+			wantCodeCounts: map[string]int{
+				"semantic": 1,
+			},
+		},
 	}
 
 	lspOpts := bqconfig.DefaultLSPOptions()

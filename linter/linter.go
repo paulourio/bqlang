@@ -588,6 +588,30 @@ type resolveScriptState struct {
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
 	loopUntyped []string
+	// blockScopes tracks per-block BindVariable unbind callbacks for
+	// BEGIN ... END bodies and EXCEPTION WHEN ERROR THEN handlers.
+	blockScopes [][]func()
+}
+
+func (s *resolveScriptState) pushBlockScope() {
+	s.blockScopes = append(s.blockScopes, nil)
+}
+
+func (s *resolveScriptState) popBlockScope() {
+	if len(s.blockScopes) == 0 {
+		return
+	}
+
+	frame := s.blockScopes[len(s.blockScopes)-1]
+	s.blockScopes = s.blockScopes[:len(s.blockScopes)-1]
+
+	for _, unbind := range slices.Backward(frame) {
+		unbind()
+	}
+
+	if len(frame) > 0 {
+		s.rebuildCatalog()
+	}
 }
 
 func newResolveScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*resolveScriptState, error) {
@@ -856,7 +880,9 @@ func walkBeginEndLocked(
 	ps *PreparedStatement,
 ) {
 	sl, _ := blk.StatementListNode()
+	ss.pushBlockScope()
 	walkStmtListLocked(stmtSQL, sl, flatAST, ss, ps)
+	ss.popBlockScope()
 
 	hl, _ := blk.HandlerList()
 	if isNilNode(hl) {
@@ -866,7 +892,9 @@ func walkBeginEndLocked(
 	walkASTChildrenByKindLocked(hl, func(child googlesql.ASTNode) {
 		if h, ok := child.(*googlesql.ASTExceptionHandler); ok && !isNilNode(h) {
 			hsl, _ := h.StatementList()
+			ss.pushBlockScope()
 			walkStmtListLocked(stmtSQL, hsl, flatAST, ss, ps)
+			ss.popBlockScope()
 		}
 	})
 }
@@ -962,6 +990,7 @@ func registerDeclaredVarsLocked(stmtSQL string, decl *googlesql.ASTVariableDecla
 		return
 	}
 
+	inBlock := len(ss.blockScopes) > 0
 	added := false
 	walkASTChildrenByKindLocked(varList, func(child googlesql.ASTNode) {
 		id, ok := child.(*googlesql.ASTIdentifier)
@@ -970,7 +999,13 @@ func registerDeclaredVarsLocked(stmtSQL string, decl *googlesql.ASTVariableDecla
 		}
 
 		if name, nErr := id.GetAsString(); nErr == nil && name != "" {
-			if ss.overlay.AddVariable(name, resolvedType) == nil {
+			if inBlock {
+				if unbind, bindErr := ss.overlay.BindVariable(name, resolvedType); bindErr == nil {
+					top := len(ss.blockScopes) - 1
+					ss.blockScopes[top] = append(ss.blockScopes[top], unbind)
+					added = true
+				}
+			} else if ss.overlay.AddVariable(name, resolvedType) == nil {
 				added = true
 			}
 		}

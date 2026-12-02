@@ -826,6 +826,7 @@ type scriptState struct {
 	allDeclVars      []DeclaredVarInfo
 	topLevelDeclVars uint64
 	blockScopes      []blockScopeFrame
+	overlayTables    map[string]*catalog.TableMeta
 	allTempTbls      []TempTableInfo
 	allRoutines      []catalog.ScriptRoutine
 	varHash          [32]byte
@@ -1452,6 +1453,10 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 	for _, tt := range tables {
 		if tt.Meta != nil {
 			_ = ss.overlay.AddTableMeta(tt.Meta)
+			if ss.overlayTables == nil {
+				ss.overlayTables = make(map[string]*catalog.TableMeta)
+			}
+			ss.overlayTables[tt.Ref.NormalizedKey()] = tt.Meta
 			ss.allTempTbls = append(ss.allTempTbls, tt)
 		}
 	}
@@ -1673,17 +1678,27 @@ func (e *Engine) walkBeginEndBlock(
 	res *cachedResolved,
 ) {
 	bs, be, hasSpan := astNodeByteRange(blk)
-	origEnd := 0
-	if hasSpan {
-		_, origEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+be)
+	hl, _ := blk.HandlerList()
+
+	bodyEnd := be
+	bodyHasSpan := hasSpan
+	if !isNilNode(hl) {
+		if hs, _, hasHSpan := astNodeByteRange(hl); hasHSpan && (!bodyHasSpan || hs < bodyEnd) {
+			bodyEnd = hs
+			bodyHasSpan = true
+		}
 	}
-	ss.pushBlockScope(be, origEnd)
-	defer ss.popBlockScope()
+
+	bodyOrigEnd := 0
+	if bodyHasSpan {
+		_, bodyOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+bodyEnd)
+	}
 
 	sl, _ := blk.StatementListNode()
+	ss.pushBlockScope(bodyEnd, bodyOrigEnd)
 	e.walkStatementList(stmtSQL, om, shadowStart, sl, ss, res)
+	ss.popBlockScope()
 
-	hl, _ := blk.HandlerList()
 	if isNilNode(hl) {
 		return
 	}
@@ -1691,8 +1706,19 @@ func (e *Engine) walkBeginEndBlock(
 	n := astNumChildren(hl)
 	for i := range n {
 		if h, ok := astChild(hl, i).(*googlesql.ASTExceptionHandler); ok && !isNilNode(h) {
+			hLocalEnd := be
+			hOrigEnd := 0
+			if hs, he, hasHSpan := astNodeByteRange(h); hasHSpan {
+				hLocalEnd = he
+				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+hs, shadowStart+he)
+			} else if hasSpan {
+				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+be)
+			}
+
 			hsl, _ := h.StatementList()
+			ss.pushBlockScope(hLocalEnd, hOrigEnd)
 			e.walkStatementList(stmtSQL, om, shadowStart, hsl, ss, res)
+			ss.popBlockScope()
 		}
 	}
 }
@@ -2209,6 +2235,11 @@ func registerTempTableFromResolved(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
+	if alterStmt, ok := rs.(*googlesql.ResolvedAlterTableStmt); ok && !isNilNode(alterStmt) {
+		applyAlterTableToOverlay(alterStmt, ss, res)
+		return
+	}
+
 	namePath, cols, isTemp, isReplace, ok := extractCreateTableColumns(rs)
 	if !ok {
 		return
@@ -2235,6 +2266,11 @@ func registerTempTableFromResolved(
 		}
 	}
 
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+	ss.overlayTables[ref.NormalizedKey()] = meta
+
 	var localSpan, origSpan syntax.ByteSpan
 	if nameNode := ddlTargetNameNode(astStmt); !isNilNode(nameNode) {
 		if ls, le, ok := astNodeByteRange(nameNode); ok {
@@ -2248,6 +2284,100 @@ func registerTempTableFromResolved(
 	ss.allTempTbls = append(ss.allTempTbls, info)
 	res.tempTables = append(res.tempTables, info)
 	ss.updateOverlayDigest()
+}
+
+func applyAlterTableToOverlay(
+	stmt *googlesql.ResolvedAlterTableStmt,
+	ss *scriptState,
+	res *cachedResolved,
+) {
+	namePath, _ := stmt.NamePath()
+	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	if ref.Table == "" {
+		return
+	}
+
+	key := ref.NormalizedKey()
+	base := ss.overlayTables[key]
+	if base == nil {
+		if tm, ok := ss.store.GetTable(ref); ok {
+			base = tm
+		}
+	}
+	if base == nil {
+		return
+	}
+
+	actions, err := stmt.AlterActionList()
+	if err != nil || len(actions) == 0 {
+		return
+	}
+
+	cols := slices.Clone(base.Schema)
+	changed := false
+	for _, act := range actions {
+		var ok bool
+		cols, ok = applyAlterColumnAction(ref, cols, act)
+		if ok {
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+
+	updated := *base
+	updated.Schema = cols
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+	ss.overlayTables[key] = &updated
+	if err := ss.overlay.AddTableMeta(&updated); err != nil {
+		return
+	}
+
+	info := TempTableInfo{Ref: ref, Meta: &updated}
+	ss.allTempTbls = append(ss.allTempTbls, info)
+	res.tempTables = append(res.tempTables, info)
+	ss.updateOverlayDigest()
+}
+
+func applyAlterColumnAction(
+	ref catalog.TableRef,
+	cols []catalog.ColumnMeta,
+	act googlesql.ResolvedAlterActionNode,
+) ([]catalog.ColumnMeta, bool) {
+	switch a := act.(type) {
+	case *googlesql.ResolvedAddColumnAction:
+		cd, err := a.ColumnDefinition()
+		if err != nil || isNilNode(cd) {
+			return cols, false
+		}
+		nm, _ := cd.Name()
+		tp, _ := cd.Type()
+		if nm == "" || slices.ContainsFunc(cols, func(c catalog.ColumnMeta) bool {
+			return strings.EqualFold(c.Name, nm)
+		}) {
+			return cols, false
+		}
+		addedMeta := catalog.NewOverlayTableMeta(ref, []catalog.OverlayColumn{{Name: nm, Type: tp}}, false)
+		if len(addedMeta.Schema) == 0 {
+			return cols, false
+		}
+		return append(cols, addedMeta.Schema[0]), true
+	case *googlesql.ResolvedDropColumnAction:
+		nm, _ := a.Name()
+		if nm == "" {
+			return cols, false
+		}
+		prevLen := len(cols)
+		cols = slices.DeleteFunc(cols, func(c catalog.ColumnMeta) bool {
+			return strings.EqualFold(c.Name, nm)
+		})
+		return cols, len(cols) != prevLen
+	default:
+		return cols, false
+	}
 }
 
 func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {

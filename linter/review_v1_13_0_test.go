@@ -3,6 +3,7 @@ package linter_test
 import (
 	"crypto/sha256"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -158,7 +159,7 @@ func TestReviewMAJ13CreateOrReplaceTableUpdatesOverlay(t *testing.T) {
 		DefaultDataset: "ds",
 	})
 	require.NoError(t, err)
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 
 	// Seed the old schema in Store with only old_col.
 	store.PutTable(&catalog.TableMeta{
@@ -219,4 +220,82 @@ func TestReviewMinor09NestedJinjaBranchContext(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Empty(t, diags, "nested secondary branch should see enclosing secondary branch temp table")
+}
+
+func TestReviewMAJ04BeginEndAndExceptionDeclareScoping(t *testing.T) {
+	t.Parallel()
+
+	store, err := catalog.NewStore(&bqconfig.LSPOptions{
+		DefaultProject: "proj",
+		DefaultDataset: "ds",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	l, err := linter.New()
+	require.NoError(t, err)
+
+	resolveTrue := bqconfig.ResolveModeTrue
+
+	cases := []struct {
+		name      string
+		sql       string
+		wantLines []int
+	}{
+		{
+			name: "block DECLARE does not leak after END",
+			sql: "BEGIN\n" +
+				"  DECLARE x STRING DEFAULT 'hi';\n" +
+				"  SELECT x;\n" +
+				"END;\n" +
+				"SELECT x;\n",
+			wantLines: []int{4},
+		},
+		{
+			name: "BEGIN body DECLARE does not leak into EXCEPTION handler",
+			sql: "BEGIN\n" +
+				"  DECLARE x STRING DEFAULT 'hi';\n" +
+				"EXCEPTION WHEN ERROR THEN\n" +
+				"  SELECT x;\n" +
+				"END;\n",
+			wantLines: []int{3},
+		},
+		{
+			name: "EXCEPTION handler DECLARE does not leak after END",
+			sql: "BEGIN\n" +
+				"  SELECT 1;\n" +
+				"EXCEPTION WHEN ERROR THEN\n" +
+				"  DECLARE e_var STRING DEFAULT 'err';\n" +
+				"  SELECT e_var;\n" +
+				"END;\n" +
+				"SELECT e_var;\n",
+			wantLines: []int{6},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			res, checkErr := l.CheckWithMeta(t.Context(), tc.sql, linter.CheckOptions{
+				Filename: "block_scope.sql",
+				Resolve:  &resolveTrue,
+				Store:    store,
+				Overrides: &bqconfig.LintOverrides{
+					Select:        []string{"semantic"},
+					SelectDefined: true,
+				},
+			})
+			require.NoError(t, checkErr)
+
+			var gotLines []int
+			for _, d := range res.Diagnostics {
+				if strings.Contains(d.Message, "Unrecognized name:") {
+					gotLines = append(gotLines, d.Range.Start.Line)
+				}
+			}
+
+			assert.Equal(t, tc.wantLines, gotLines, "diagnostics=%+v", res.Diagnostics)
+		})
+	}
 }
