@@ -2209,7 +2209,7 @@ func registerTempTableFromResolved(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
-	namePath, cols, isTemp, ok := extractCreateTableColumns(rs)
+	namePath, cols, isTemp, isReplace, ok := extractCreateTableColumns(rs)
 	if !ok {
 		return
 	}
@@ -2225,8 +2225,10 @@ func registerTempTableFromResolved(
 			return
 		}
 	} else {
-		if _, exists := ss.store.GetTable(ref); exists {
-			return
+		if !isReplace {
+			if _, exists := ss.store.GetTable(ref); exists {
+				return
+			}
 		}
 		if err := ss.overlay.AddTableMeta(meta); err != nil {
 			return
@@ -2248,11 +2250,13 @@ func registerTempTableFromResolved(
 	ss.updateOverlayDigest()
 }
 
-func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, ok bool) {
+func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {
 	switch stmt := rs.(type) {
 	case *googlesql.ResolvedCreateTableAsSelectStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		outCols, _ := stmt.OutputColumnList()
 		for _, oc := range outCols {
@@ -2267,10 +2271,12 @@ func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []s
 			}
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	case *googlesql.ResolvedCreateTableStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		colDefs, _ := stmt.ColumnDefinitionList()
 		for _, cd := range colDefs {
@@ -2282,9 +2288,9 @@ func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []s
 			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	default:
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
 }
 
