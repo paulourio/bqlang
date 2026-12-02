@@ -67,6 +67,7 @@ type TableCostBreakdown struct {
 	HasNumBytes       bool   `json:"hasNumBytes"`
 	Partitioned       bool   `json:"partitioned,omitempty"`
 	PartitionFiltered bool   `json:"partitionFiltered,omitempty"`
+	fromOverlay       bool
 }
 
 // StatementCostEstimate holds the estimated bytes processed and USD cost for one statement.
@@ -1502,23 +1503,6 @@ func parseFullNameTableRef(fullName string) catalog.TableRef {
 	}
 }
 
-// isOverlayTableRefBefore reports whether ref is defined by an overlay table
-// whose declaration begins before stmtEnd (matching SQL execution order so
-// trailing CREATE [OR REPLACE] [TEMP] TABLE statements neither suppress
-// Store.PeekTable refreshes nor poison stmtCostCache for earlier statements).
-func isOverlayTableRefBefore(temps []TempTableInfo, stmtEnd int, ref catalog.TableRef) bool {
-	for i := range temps {
-		if stmtEnd > 0 && temps[i].OrigSpan.Start >= stmtEnd {
-			continue
-		}
-		if tableRefEqualFold(temps[i].Ref, ref) {
-			return true
-		}
-	}
-
-	return false
-}
-
 const smallTableRefDedupCap = 8
 
 type tableRefDeduper struct {
@@ -1557,17 +1541,17 @@ func (d *tableRefDeduper) add(ref catalog.TableRef) bool {
 	return true
 }
 
-func refreshScannedTables(snap *DocumentSnapshot, stmtEnd int, scanned []TableCostBreakdown) []TableCostBreakdown {
+func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) []TableCostBreakdown {
 	out := slices.Clone(scanned)
 	if snap.Store == nil {
 		return out
 	}
 
 	for i := range out {
-		ref := parseFullNameTableRef(out[i].Table)
-		if len(snap.TempTables) > 0 && isOverlayTableRefBefore(snap.TempTables, stmtEnd, ref) {
+		if out[i].fromOverlay {
 			continue
 		}
+		ref := parseFullNameTableRef(out[i].Table)
 		meta, ok := snap.Store.PeekTable(ref)
 		if !ok || meta == nil {
 			continue
@@ -1588,7 +1572,7 @@ func refreshScannedTables(snap *DocumentSnapshot, stmtEnd int, scanned []TableCo
 
 func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, defProj, defDS string) []TableCostBreakdown {
 	if len(st.ScannedTables) > 0 {
-		return refreshScannedTables(snap, st.OrigSpan.End, st.ScannedTables)
+		return refreshScannedTables(snap, st.ScannedTables)
 	}
 
 	if snap.Store == nil || len(st.ASTTableRefs) == 0 {
@@ -1915,6 +1899,7 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 			Table:             meta.Ref.FullName(),
 			Partitioned:       meta.EffectivePartitioning() != nil,
 			PartitionFiltered: filteredScans[sc.ScanID],
+			fromOverlay:       meta.IsOverlay,
 		}
 		if meta.NumBytes != nil {
 			entry.NumBytes = meta.NumBytes.Int64()
@@ -1947,6 +1932,7 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 			Table:             fullName,
 			Partitioned:       meta.EffectivePartitioning() != nil,
 			PartitionFiltered: filteredScans[sc.ScanID],
+			fromOverlay:       meta.IsOverlay,
 		}
 		if meta.NumBytes != nil {
 			entry.NumBytes = meta.NumBytes.Int64()

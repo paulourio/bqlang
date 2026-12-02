@@ -2943,9 +2943,10 @@ func extractTableRefsFromTokensWithTemps(sql, defProj, defDS string, temps map[s
 
 func buildTempTableMeta(ref catalog.TableRef, cols []catalog.OverlayColumn, isTemp bool) *catalog.TableMeta {
 	meta := &catalog.TableMeta{
-		Ref:    ref,
-		Type:   catalog.TableTypeTable,
-		IsTemp: isTemp,
+		Ref:       ref,
+		Type:      catalog.TableTypeTable,
+		IsTemp:    isTemp,
+		IsOverlay: true,
 	}
 
 	for _, col := range cols {

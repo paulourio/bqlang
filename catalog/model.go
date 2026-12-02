@@ -356,6 +356,7 @@ type TableMeta struct {
 	MaterializedView       *MaterializedViewDefinition `json:"materializedView,omitempty"`
 	ExternalDataConfig     *ExternalDataConfiguration  `json:"externalDataConfiguration,omitempty"`
 	IsTemp                 bool                        `json:"-"`
+	IsOverlay              bool                        `json:"-"`
 }
 
 type tableWire struct {

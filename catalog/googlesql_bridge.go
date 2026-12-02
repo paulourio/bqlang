@@ -115,9 +115,10 @@ func (o *ScriptOverlay) AddVariable(name string, typeNode googlesql.Googlesql_Ty
 // NewOverlayTableMeta constructs a TableMeta from resolved overlay columns.
 func NewOverlayTableMeta(ref TableRef, cols []OverlayColumn, isTemp bool) *TableMeta {
 	meta := &TableMeta{
-		Ref:    ref,
-		Type:   TableTypeTable,
-		IsTemp: isTemp,
+		Ref:       ref,
+		Type:      TableTypeTable,
+		IsTemp:    isTemp,
+		IsOverlay: true,
 	}
 
 	for _, col := range cols {
