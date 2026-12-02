@@ -423,6 +423,7 @@ func (s *Store) commitViewProbePartition(
 			entry.meta = cloned
 			s.mem[exactKey] = entry
 			s.memLower[strings.ToLower(exactKey)] = exactKey
+			s.costGen.Add(1)
 			diskMeta = cloned
 			diskFetchedAt = entry.fetchedAt
 		}

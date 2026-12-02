@@ -53,6 +53,24 @@ func (m *diskMissMemo) fresh(key string, now time.Time) bool {
 	return ok && now.Sub(at) < diskMissTTL
 }
 
+func (m *diskMissMemo) freshRef(ref TableRef, now time.Time) bool {
+	if len(m.at) == 0 {
+		return false
+	}
+
+	n := fullNameLen(ref)
+	if n > 0 && n <= tableRefStackBufLen &&
+		isASCIIString(ref.Project) && isASCIIString(ref.Dataset) && isASCIIString(ref.Table) {
+		var buf [tableRefStackBufLen]byte
+		lowerBuf := appendFullName(buf[:0], ref, true)
+		at, ok := m.at[string(lowerBuf)]
+
+		return ok && now.Sub(at) < diskMissTTL
+	}
+
+	return m.fresh(diskMissKey(ref), now)
+}
+
 // add records a miss for key at now. It reports whether the miss was
 // recorded and, when it was not, whether this is the first refusal since the
 // memo was last able to record one.
@@ -196,13 +214,13 @@ func diskMissKey(ref TableRef) string {
 	return strings.ToLower(ref.FullName())
 }
 
-// recentDiskMiss reports the current disk generation and whether a fresh miss
-// for key is remembered, in which case the SQLite query can be skipped.
-func (s *Store) recentDiskMiss(key string, now time.Time) (gen uint64, skip bool) {
+// recentDiskMissRef reports the current disk generation and whether a fresh miss
+// for ref is remembered, without allocating a string key for ASCII TableRefs.
+func (s *Store) recentDiskMissRef(ref TableRef, now time.Time) (gen uint64, skip bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return s.diskGen, s.diskMisses.fresh(key, now)
+	return s.diskGen, s.diskMisses.freshRef(ref, now)
 }
 
 // recordDiskMiss remembers a miss observed by a lookup that started at gen. A
@@ -239,6 +257,7 @@ func (s *Store) recordDiskMiss(key string, gen uint64, now time.Time) {
 // to recheck every table: RefreshAll, and ClearNegativeCache on save.
 func (s *Store) invalidateDiskMissesLocked() {
 	s.diskGen++
+	s.costGen.Add(1)
 	s.diskMisses.reset()
 }
 
@@ -255,6 +274,7 @@ func (s *Store) invalidateDiskMissFor(ref TableRef) {
 // is not kept.
 func (s *Store) invalidateDiskMissForLocked(ref TableRef) {
 	s.diskGen++
+	s.costGen.Add(1)
 	s.diskMisses.forget(diskMissKey(ref))
 }
 

@@ -200,7 +200,7 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.routineNeg)
 	clear(s.routineNotFound)
 	clear(s.dryRunNeg)
-	s.dryRunGen++
+	s.bumpDryRunGenLocked()
 	s.invalidateDiskMissesLocked()
 
 	return stats
@@ -220,6 +220,7 @@ func (s *Store) deleteMemEntryLocked(key string) {
 			s.memDynamic--
 		}
 		delete(s.mem, key)
+		s.costGen.Add(1)
 	}
 
 	lower := strings.ToLower(key)
