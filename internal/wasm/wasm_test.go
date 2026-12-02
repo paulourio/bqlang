@@ -3,18 +3,17 @@ package wasm
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/goccy/go-googlesql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/paulourio/bqlang"
 )
 
 func TestWithLockSerialization(t *testing.T) {
@@ -119,7 +118,7 @@ func TestNewParserOptions(t *testing.T) {
 	require.NotNil(t, po2)
 	assert.NotSame(t, po1, po2)
 
-	// Default uses catalog.DefaultLSPLanguageOptions (e.g. RANGE<DATE>, UUID).
+	// Default uses DefaultLanguageOptions (e.g. RANGE<DATE>, UUID).
 	stmt, err := WithLockErr(func() (googlesql.ASTStatementNode, error) {
 		parsed, parseErr := googlesql.ParseStatement(
 			"CREATE TABLE t (id UUID, r RANGE<DATE>)",
@@ -135,14 +134,14 @@ func TestNewParserOptions(t *testing.T) {
 	require.NotNil(t, stmt)
 
 	// Single override is accepted.
-	lang1 := WithLockResult(bqlang.DefaultLanguageOptions)
+	lang1 := WithLockResult(DefaultLanguageOptions)
 	customPO, err := NewParserOptions(lang1)
 	require.NoError(t, err)
 	require.NotNil(t, customPO)
 
 	// More than one override returns ErrTooManyLanguageOptions.
-	langA := WithLockResult(bqlang.DefaultLanguageOptions)
-	langB := WithLockResult(bqlang.DefaultLanguageOptions)
+	langA := WithLockResult(DefaultLanguageOptions)
+	langB := WithLockResult(DefaultLanguageOptions)
 	_, err = NewParserOptions(langA, langB)
 	require.ErrorIs(t, err, ErrTooManyLanguageOptions)
 }
@@ -159,8 +158,8 @@ func TestParserOptionsCarryNoArenas(t *testing.T) {
 	require.NoError(t, err)
 
 	for name, opts := range map[string]*googlesql.ParserOptions{
-		"wasm.NewParserOptions":       po,
-		"bqlang.DefaultParserOptions": WithLockResult(bqlang.DefaultParserOptions),
+		"wasm.NewParserOptions":     po,
+		"wasm.DefaultParserOptions": WithLockResult(DefaultParserOptions),
 	} {
 		arenas, err := WithLockErr(opts.AllArenasAreInitialized)
 		require.NoError(t, err)
@@ -203,10 +202,11 @@ func TestParsedTreeOutlivesDroppedOutput(t *testing.T) {
 		_, _ = parseStatementAndDump(t, po, fmt.Sprintf("SELECT %d AS a, '%s' AS b FROM u%d", i, strings.Repeat("z", i), i))
 	}
 
-	runtime.GC()
-	runtime.GC()
+	Reclaim()
 
-	got, err := WithLockErr(func() (string, error) { return stmt.(interface{ DebugString(int32) (string, error) }).DebugString(0) })
+	got, err := WithLockErr(func() (string, error) {
+		return stmt.(interface{ DebugString(int32) (string, error) }).DebugString(0)
+	})
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 }
@@ -260,7 +260,7 @@ func TestNewAnalyzerOptions(t *testing.T) {
 		}
 
 		if addErr := cat.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
-			LanguageOptions: bqlang.DefaultLanguageOptions(),
+			LanguageOptions: DefaultLanguageOptions(),
 		}); addErr != nil {
 			return nil, addErr
 		}
@@ -271,27 +271,480 @@ func TestNewAnalyzerOptions(t *testing.T) {
 	require.NotNil(t, out)
 
 	// Single override is accepted.
-	lang1 := WithLockResult(bqlang.DefaultLanguageOptions)
+	lang1 := WithLockResult(DefaultLanguageOptions)
 	customAO, customTF, err := NewAnalyzerOptions(lang1)
 	require.NoError(t, err)
 	require.NotNil(t, customAO)
 	require.NotNil(t, customTF)
 
 	// More than one override returns ErrTooManyLanguageOptions.
-	langA := WithLockResult(bqlang.DefaultLanguageOptions)
-	langB := WithLockResult(bqlang.DefaultLanguageOptions)
+	langA := WithLockResult(DefaultLanguageOptions)
+	langB := WithLockResult(DefaultLanguageOptions)
 	_, _, err = NewAnalyzerOptions(langA, langB)
 	require.ErrorIs(t, err, ErrTooManyLanguageOptions)
 }
 
-func TestMaybeNudgeGC(t *testing.T) {
-	before := ops.Load()
+func TestMaybeNudgeGCAndByteReclaim(t *testing.T) {
+	Reclaim()
+
+	beforeOps := ops.Load()
+	beforeReclaims := reclaimCount.Load()
+
 	for range DefaultGCOpsInterval {
 		MaybeNudgeGC()
 	}
 
-	assert.Equal(t, before+DefaultGCOpsInterval, ops.Load())
-	require.Eventually(t, func() bool {
-		return !gcPending.Load()
-	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, beforeOps+DefaultGCOpsInterval, ops.Load())
+	assert.GreaterOrEqual(t, reclaimCount.Load(), beforeReclaims+1)
+
+	// Byte-budgeted reclamation triggers on large single-call work without
+	// waiting for DefaultGCOpsInterval calls.
+	beforeReclaims = reclaimCount.Load()
+	MaybeReclaim(DefaultReclaimBytes)
+	assert.GreaterOrEqual(t, reclaimCount.Load(), beforeReclaims+1)
+}
+
+func TestLockedParseHelpers(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, Init())
+
+	var scriptStmts int
+	err := ParseScriptLocked("DECLARE x INT64 DEFAULT 1; SELECT x;", func(out *googlesql.ParserOutput) error {
+		script, sErr := out.Script()
+		if sErr != nil {
+			return sErr
+		}
+
+		sl, listErr := script.StatementListNode()
+		if listErr != nil {
+			return listErr
+		}
+
+		n, numErr := sl.NumChildren()
+		if numErr != nil {
+			return numErr
+		}
+
+		scriptStmts = int(n)
+
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, scriptStmts)
+
+	// Nil callback is safe.
+	require.NoError(t, ParseScriptLocked("SELECT 1;", nil))
+	require.NoError(t, ParseStatementLocked("SELECT 1", nil))
+
+	// Callback error propagates.
+	errBoom := errors.New("callback boom")
+	require.ErrorIs(t, ParseStatementLocked("SELECT 1", func(*googlesql.ParserOutput) error {
+		return errBoom
+	}), errBoom)
+
+	// Too many LanguageOptions returns ErrTooManyLanguageOptions.
+	langA := WithLockResult(DefaultLanguageOptions)
+	langB := WithLockResult(DefaultLanguageOptions)
+	require.ErrorIs(t, ParseScriptLocked("SELECT 1;", nil, langA, langB), ErrTooManyLanguageOptions)
+	require.ErrorIs(t, ParseStatementLocked("SELECT 1", nil, langA, langB), ErrTooManyLanguageOptions)
+
+	// Nil resume returns ErrNilParseResumeLocation.
+	require.ErrorIs(t, ParseNextStatementLocked(nil, nil), ErrNilParseResumeLocation)
+	require.ErrorIs(t, ParseNextScriptStatementLocked(nil, nil), ErrNilParseResumeLocation)
+
+	// ParseNextScriptStatementLocked iterates through procedural + query statements.
+	const multiSQL = "DECLARE x INT64 DEFAULT 1; SELECT x; SELECT 2;"
+	resume, err := WithLockErr(func() (*googlesql.ParseResumeLocation, error) {
+		return googlesql.NewParseResumeLocationFromString(multiSQL)
+	})
+	require.NoError(t, err)
+
+	seen := 0
+	for {
+		pos, posErr := WithLockErr(resume.BytePosition)
+		require.NoError(t, posErr)
+		if int(pos) >= len(multiSQL) {
+			break
+		}
+
+		require.NoError(t, ParseNextScriptStatementLocked(resume, func(out *googlesql.ParserOutput) error {
+			require.NotNil(t, out)
+			stmt, sErr := out.Statement()
+			require.NoError(t, sErr)
+			require.NotNil(t, stmt)
+			seen++
+
+			return nil
+		}))
+	}
+	assert.Equal(t, 3, seen)
+}
+
+type linearMemoryReport struct {
+	reserveBytes int64
+	growBytes    int64
+	growAllocs   int64
+}
+
+// measureWASMLinearMemory reads Go's runtime memory profile after forcing a
+// full GC + finalizer drain to report the live bytes allocated by
+// googlesqlwasm2go.NewWithWASIReserve (initial 43.52 MiB reserve) and
+// googlesqlwasm2go/base.MemoryGrow (0 when linear memory stays within the
+// initial reserve, >= 87.03 MiB if linear memory doubled).
+func measureWASMLinearMemory() linearMemoryReport {
+	Reclaim()
+
+	var recs []runtime.MemProfileRecord
+	n, _ := runtime.MemProfile(nil, false)
+	for {
+		recs = make([]runtime.MemProfileRecord, n+64)
+		var ok bool
+		n, ok = runtime.MemProfile(recs, false)
+		if ok {
+			recs = recs[:n]
+
+			break
+		}
+	}
+
+	var rep linearMemoryReport
+	for i := range recs {
+		r := &recs[i]
+		frames := runtime.CallersFrames(r.Stack())
+		for {
+			f, more := frames.Next()
+			if strings.Contains(f.Function, "NewWithWASIReserve") {
+				rep.reserveBytes += r.InUseBytes()
+
+				break
+			}
+
+			if strings.Contains(f.Function, "base.MemoryGrow") {
+				rep.growBytes += r.InUseBytes()
+				rep.growAllocs += r.AllocObjects
+
+				break
+			}
+
+			if !more {
+				break
+			}
+		}
+	}
+
+	return rep
+}
+
+const (
+	wasmMemSubprocEnv = "BQLANG_WASM_MEM_SUBPROC"
+	// initialReserveMinBytes verifies runtime.MemProfile actually observes
+	// googlesqlwasm2go's 45,629,440-byte (43.52 MiB) initial reservation so
+	// growBytes == 0 assertions can never pass vacuously.
+	initialReserveMinBytes = 45_000_000
+
+	complexQueryTemplate = `
+-- Monthly revenue cohort breakdown
+with raw_orders as (
+  select o.order_id, o.customer_id, date_trunc(o.created_at, month) as order_month,
+         sum(oi.quantity * oi.unit_price) as gross_amount,
+         countif(oi.discount_amount > 0) as discounted_items
+  from sales.orders as o
+  inner join sales.order_items as oi on o.order_id = oi.order_id
+  left join sales.customers as c on o.customer_id = c.customer_id and c.is_active = true
+  where o.status in ('PAID', 'SHIPPED') and o.created_at >= timestamp('2025-01-01')
+  group by all
+),
+ranked as (
+  select order_id, customer_id, order_month, gross_amount, discounted_items,
+         row_number() over (partition by customer_id order by order_month desc) as rn,
+         case when gross_amount >= 1000 then 'enterprise' when gross_amount >= 200 then 'mid' else 'smb' end as tier
+  from raw_orders
+)
+select order_month, tier, count(distinct customer_id) as customers, sum(gross_amount) as revenue
+from ranked
+where rn <= 12
+group by 1, 2
+qualify rank() over (partition by order_month order by revenue desc) <= 5
+order by order_month desc, revenue desc
+`
+)
+
+func buildComplexScript(stmts int) string {
+	var b strings.Builder
+	b.Grow(stmts * (len(complexQueryTemplate) + 4))
+	for range stmts {
+		b.WriteString(complexQueryTemplate)
+		b.WriteString(";\n")
+	}
+
+	return b.String()
+}
+
+func buildSimpleScript(stmts int) string {
+	var b strings.Builder
+	for i := range stmts {
+		fmt.Fprintf(&b,
+			"SELECT a_%d, SUM(b_%d) AS total_%d, COUNT(*) AS cnt FROM `proj.ds.tbl_%d` WHERE dt >= DATE '2026-01-01' GROUP BY a_%d HAVING total_%d > %d;\n",
+			i, i, i, i%20, i, i, i,
+		)
+	}
+
+	return b.String()
+}
+
+func runIsolatedWASMMemorySubproc(t *testing.T, testName string) {
+	t.Helper()
+
+	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^"+testName+"$")
+	cmd.Env = append(os.Environ(), wasmMemSubprocEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "subprocess %s failed:\n%s", testName, string(out))
+	t.Log(strings.TrimSpace(string(out)))
+}
+
+// TestWASMLinearMemoryBound_UnreclaimedNegativeControl verifies that the
+// profiler reliably detects base.MemoryGrow when ParseScript is called in a
+// tight loop without reclamation, proving the positive bound tests cannot pass
+// vacuously.
+func TestWASMLinearMemoryBound_UnreclaimedNegativeControl(t *testing.T) {
+	if os.Getenv(wasmMemSubprocEnv) != "1" {
+		t.Parallel()
+		runIsolatedWASMMemorySubproc(t, "TestWASMLinearMemoryBound_UnreclaimedNegativeControl")
+
+		return
+	}
+
+	require.NoError(t, Init())
+	po, err := NewParserOptions()
+	require.NoError(t, err)
+
+	script := buildSimpleScript(120)
+	errOpts := DefaultErrorMessageOptions()
+	// Hold outputs only for the loop duration? No — even dropping outputs
+	// immediately without MaybeReclaim lets C++ arenas outpace Go's GC and
+	// trigger permanent base.MemoryGrow doubling to 87.03 MiB.
+	for range 60 {
+		out, parseErr := WithLockErr(func() (*googlesql.ParserOutput, error) {
+			return googlesql.ParseScript(script, po, errOpts)
+		})
+		require.NoError(t, parseErr)
+		require.NotNil(t, out)
+	}
+
+	rep := measureWASMLinearMemory()
+	t.Logf("Unreclaimed control (60x ParseScript(120)): reserve=%.2f MiB grow=%.2f MiB (allocs=%d)",
+		float64(rep.reserveBytes)/(1<<20), float64(rep.growBytes)/(1<<20), rep.growAllocs)
+	assert.Positive(t, rep.growBytes, "expected unreclaimed ParseScript loop to trigger base.MemoryGrow")
+}
+
+// TestWASMLinearMemoryBound_ParseScript200x120 verifies that 200 consecutive
+// ParseScriptLocked calls on a 120-statement (~3,000-line, ~133 KiB) BigQuery
+// script stay strictly within googlesqlwasm2go's initial 43.52 MiB linear
+// memory reserve without triggering base.MemoryGrow (87.03 MiB / 174.06 MiB).
+func TestWASMLinearMemoryBound_ParseScript200x120(t *testing.T) {
+	if os.Getenv(wasmMemSubprocEnv) != "1" {
+		t.Parallel()
+		runIsolatedWASMMemorySubproc(t, "TestWASMLinearMemoryBound_ParseScript200x120")
+
+		return
+	}
+
+	require.NoError(t, Init())
+	script := buildComplexScript(120)
+
+	for range 200 {
+		var stmtCount int
+		err := ParseScriptLocked(script, func(out *googlesql.ParserOutput) error {
+			sc, sErr := out.Script()
+			if sErr != nil {
+				return sErr
+			}
+
+			sl, lErr := sc.StatementListNode()
+			if lErr != nil {
+				return lErr
+			}
+
+			n, nErr := sl.NumChildren()
+			if nErr != nil {
+				return nErr
+			}
+
+			stmtCount = int(n)
+
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 120, stmtCount)
+	}
+
+	rep := measureWASMLinearMemory()
+	t.Logf("ParseScriptLocked(120 complex stmts) x 200: reserve=%.2f MiB grow=%.2f MiB (allocs=%d)",
+		float64(rep.reserveBytes)/(1<<20), float64(rep.growBytes)/(1<<20), rep.growAllocs)
+	assert.GreaterOrEqual(t, rep.reserveBytes, int64(initialReserveMinBytes))
+	assert.Zero(t, rep.growBytes, "WASM linear memory doubled past initial 43.52 MiB reserve")
+}
+
+// TestWASMLinearMemoryBound_3000StmtsParseAndAnalyze verifies that streaming
+// 3,000 statements through ParseNextScriptStatementLocked and analyzing 3,000
+// statements with MaybeReclaim stays strictly inside the initial 43.52 MiB
+// linear memory reserve.
+func TestWASMLinearMemoryBound_3000StmtsParseAndAnalyze(t *testing.T) {
+	if os.Getenv(wasmMemSubprocEnv) != "1" {
+		t.Parallel()
+		runIsolatedWASMMemorySubproc(t, "TestWASMLinearMemoryBound_3000StmtsParseAndAnalyze")
+
+		return
+	}
+
+	require.NoError(t, Init())
+	script := buildSimpleScript(3000)
+
+	resume, err := WithLockErr(func() (*googlesql.ParseResumeLocation, error) {
+		return googlesql.NewParseResumeLocationFromString(script)
+	})
+	require.NoError(t, err)
+
+	parsed := 0
+	for {
+		pos, posErr := WithLockErr(resume.BytePosition)
+		require.NoError(t, posErr)
+		if int(pos) >= len(script) {
+			break
+		}
+
+		require.NoError(t, ParseNextScriptStatementLocked(resume, func(out *googlesql.ParserOutput) error {
+			stmt, sErr := out.Statement()
+			if sErr != nil {
+				return sErr
+			}
+			if stmt == nil {
+				return errors.New("nil statement")
+			}
+			parsed++
+
+			return nil
+		}))
+	}
+	require.Equal(t, 3000, parsed)
+
+	ao, tf, err := NewAnalyzerOptions()
+	require.NoError(t, err)
+
+	cat, err := WithLockErr(func() (*googlesql.SimpleCatalog, error) {
+		c, cErr := googlesql.NewSimpleCatalog("bound_cat", tf)
+		if cErr != nil {
+			return nil, cErr
+		}
+
+		if addErr := c.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
+			LanguageOptions: DefaultLanguageOptions(),
+		}); addErr != nil {
+			return nil, addErr
+		}
+
+		return c, nil
+	})
+	require.NoError(t, err)
+
+	for i := range 3000 {
+		sql := fmt.Sprintf("SELECT %d AS a, %d + 1 AS b, CAST(%d AS STRING) AS s", i, i, i)
+		_, aErr := WithLockErr(func() (struct{}, error) {
+			out, analyzeErr := googlesql.AnalyzeStatement(sql, ao, cat, tf)
+			if analyzeErr != nil {
+				return struct{}{}, analyzeErr
+			}
+
+			_, rErr := out.ResolvedStatement()
+
+			return struct{}{}, rErr
+		})
+		require.NoError(t, aErr)
+		MaybeReclaim(len(sql))
+	}
+
+	rep := measureWASMLinearMemory()
+	t.Logf("3000 ParseNextScriptStatementLocked + 3000 AnalyzeStatement: reserve=%.2f MiB grow=%.2f MiB (allocs=%d)",
+		float64(rep.reserveBytes)/(1<<20), float64(rep.growBytes)/(1<<20), rep.growAllocs)
+	assert.GreaterOrEqual(t, rep.reserveBytes, int64(initialReserveMinBytes))
+	assert.Zero(t, rep.growBytes, "WASM linear memory doubled past initial 43.52 MiB reserve")
+}
+
+// TestWASMLinearMemoryBound_60DocumentSwitches verifies that switching across
+// 60 distinct 120-statement documents (parsing each document and analyzing its
+// statements with MaybeReclaim) stays inside the initial 43.52 MiB reserve.
+func TestWASMLinearMemoryBound_60DocumentSwitches(t *testing.T) {
+	if os.Getenv(wasmMemSubprocEnv) != "1" {
+		t.Parallel()
+		runIsolatedWASMMemorySubproc(t, "TestWASMLinearMemoryBound_60DocumentSwitches")
+
+		return
+	}
+
+	require.NoError(t, Init())
+	ao, tf, err := NewAnalyzerOptions()
+	require.NoError(t, err)
+
+	cat, err := WithLockErr(func() (*googlesql.SimpleCatalog, error) {
+		c, cErr := googlesql.NewSimpleCatalog("switch_cat", tf)
+		if cErr != nil {
+			return nil, cErr
+		}
+
+		if addErr := c.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
+			LanguageOptions: DefaultLanguageOptions(),
+		}); addErr != nil {
+			return nil, addErr
+		}
+
+		return c, nil
+	})
+	require.NoError(t, err)
+
+	baseDoc := buildSimpleScript(120)
+	for doc := range 60 {
+		sql := fmt.Sprintf("-- workbook %d\n%s", doc, baseDoc)
+		require.NoError(t, ParseScriptLocked(sql, func(out *googlesql.ParserOutput) error {
+			sc, sErr := out.Script()
+			if sErr != nil {
+				return sErr
+			}
+			sl, lErr := sc.StatementListNode()
+			if lErr != nil {
+				return lErr
+			}
+			n, nErr := sl.NumChildren()
+			if nErr != nil {
+				return nErr
+			}
+			if n != 120 {
+				return fmt.Errorf("got %d stmts, want 120", n)
+			}
+
+			return nil
+		}))
+
+		// Also analyze several statements per document switch.
+		for s := range 10 {
+			stmtSQL := fmt.Sprintf("SELECT %d AS doc_id, %d AS stmt_id, @@project_id AS proj", doc, s)
+			_, aErr := WithLockErr(func() (struct{}, error) {
+				out, err := googlesql.AnalyzeStatement(stmtSQL, ao, cat, tf)
+				if err != nil {
+					return struct{}{}, err
+				}
+				_, rErr := out.ResolvedStatement()
+
+				return struct{}{}, rErr
+			})
+			require.NoError(t, aErr)
+			MaybeReclaim(len(stmtSQL))
+		}
+	}
+
+	rep := measureWASMLinearMemory()
+	t.Logf("60 document switches (120 stmts each + 600 analyzes): reserve=%.2f MiB grow=%.2f MiB (allocs=%d)",
+		float64(rep.reserveBytes)/(1<<20), float64(rep.growBytes)/(1<<20), rep.growAllocs)
+	assert.GreaterOrEqual(t, rep.reserveBytes, int64(initialReserveMinBytes))
+	assert.Zero(t, rep.growBytes, "WASM linear memory doubled past initial 43.52 MiB reserve")
 }

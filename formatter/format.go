@@ -118,7 +118,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	sentinels := newFormatSentinels(input, indentMinRun)
 
 	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels)
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(input))
 	if err != nil {
 		return "", err
 	}
