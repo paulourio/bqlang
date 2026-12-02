@@ -140,3 +140,175 @@ func TestScriptCatalogBuiltOncePerUse(t *testing.T) {
 	assert.Contains(t, view.TempTables, "p.d.tmp")
 	assert.Contains(t, view.AnalyzeErrs[len(view.AnalyzeErrs)-1], "nope")
 }
+
+func TestBeginEndDeclareDoesNotLeakToOuterStatementsOrTokens(t *testing.T) {
+	t.Parallel()
+
+	eng := newScriptCatalogTestEngine(t)
+
+	t.Run("block-scoped DECLARE unbound after END", func(t *testing.T) {
+		t.Parallel()
+
+		const uri = "untitled:begin_end_scope.sql"
+		const sql = "BEGIN\n  DECLARE x STRING DEFAULT 'hi';\n  SELECT x;\nEND;\nSELECT x;\n"
+		require.NoError(t, eng.OpenDocument(uri, sql, 1, nil))
+
+		diags, err := eng.Diagnostics(t.Context(), uri)
+		require.NoError(t, err)
+		require.NotEmpty(t, diags, "SELECT x after END must report unrecognized name")
+
+		foundUnrecognized := false
+		for _, d := range diags {
+			if strings.Contains(d.Message, "Unrecognized name: x") && d.Range.Start.Line == 4 {
+				foundUnrecognized = true
+			}
+		}
+		assert.True(t, foundUnrecognized, "expected Unrecognized name: x on line 4, got %+v", diags)
+
+		// Semantic tokens: x inside BEGIN...END (line 2) is TokenVariable;
+		// x after END (line 4) must NOT be reclassified as TokenVariable.
+		s, snapErr := eng.Snapshot(uri)
+		require.NoError(t, snapErr)
+		snap := s.snap
+
+		var innerXType, outerXType SemanticTokenType
+		var foundInner, foundOuter bool
+		for _, tok := range snap.AllByteTokens {
+			if snap.Text[tok.Start:tok.End] != "x" {
+				continue
+			}
+			line := snap.LineIndex.PositionAt(tok.Start).Line
+			switch line {
+			case 2:
+				innerXType = tok.Type
+				foundInner = true
+			case 4:
+				outerXType = tok.Type
+				foundOuter = true
+			}
+		}
+		require.True(t, foundInner, "expected semantic token for inner x")
+		require.True(t, foundOuter, "expected semantic token for outer x")
+		assert.Equal(t, TokenVariable, innerXType)
+		assert.NotEqual(t, TokenVariable, outerXType)
+	})
+
+	t.Run("top-level DECLARE does not leak to earlier statement tokens", func(t *testing.T) {
+		t.Parallel()
+
+		const uri = "untitled:earlier_stmt_scope.sql"
+		const sql = "SELECT y;\nDECLARE y STRING DEFAULT 'a';\nSELECT y;\n"
+		require.NoError(t, eng.OpenDocument(uri, sql, 1, nil))
+
+		s, snapErr := eng.Snapshot(uri)
+		require.NoError(t, snapErr)
+		snap := s.snap
+
+		var beforeYType, afterYType SemanticTokenType
+		var foundBefore, foundAfter bool
+		for _, tok := range snap.AllByteTokens {
+			if snap.Text[tok.Start:tok.End] != "y" {
+				continue
+			}
+			line := snap.LineIndex.PositionAt(tok.Start).Line
+			switch line {
+			case 0:
+				beforeYType = tok.Type
+				foundBefore = true
+			case 2:
+				afterYType = tok.Type
+				foundAfter = true
+			}
+		}
+		require.True(t, foundBefore)
+		require.True(t, foundAfter)
+		assert.NotEqual(t, TokenVariable, beforeYType)
+		assert.Equal(t, TokenVariable, afterYType)
+	})
+}
+
+func TestPreparedLintInputsStablePointersAcrossEdits(t *testing.T) {
+	t.Parallel()
+
+	eng := newScriptCatalogTestEngine(t)
+	const uri = "untitled:rule_table_cache_stable.sql"
+	require.NoError(t, eng.OpenDocument(uri, "SELECT 1;", 1, nil))
+
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cfg1 := resolvedPreparedConfig(s1.snap)
+	lsp1, _ := preparedClientLSP(s1.snap)
+	cfg1b := resolvedPreparedConfig(s1.snap)
+	lsp1b, _ := preparedClientLSP(s1.snap)
+	assert.Same(t, cfg1, cfg1b, "repeated resolvedPreparedConfig must return canonical pointer")
+	assert.Same(t, lsp1, lsp1b, "repeated preparedClientLSP must return canonical pointer")
+
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{Text: "SELECT 2;"}}))
+	s2, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cfg2 := resolvedPreparedConfig(s2.snap)
+	lsp2, _ := preparedClientLSP(s2.snap)
+	assert.Same(t, cfg1, cfg2, "resolvedPreparedConfig must stay stable across edits")
+	assert.Same(t, lsp1, lsp2, "preparedClientLSP must stay stable across edits")
+}
+
+func TestExtractTableRefsFromTokensSkipsBogusRefs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "skips UNNEST, CTE, EXTRACT, IS DISTINCT FROM, and trailing dot",
+			sql:  "WITH cte AS (SELECT 1) SELECT EXTRACT(DAY FROM ts) FROM cte JOIN UNNEST(arr) JOIN real_tbl WHERE a IS NOT DISTINCT FROM b.c AND EXISTS (SELECT * FROM ds.)",
+			want: []string{"p.d.real_tbl"},
+		},
+		{
+			name: "handles numbered project ID",
+			sql:  "SELECT * FROM acme-analytics-419203.raw.events WHERE",
+			want: []string{"acme-analytics-419203.raw.events"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			refs := extractTableRefsFromTokens(tc.sql, "p", "d")
+			got := make([]string, 0, len(refs))
+			for _, r := range refs {
+				got = append(got, r.Project+"."+r.Dataset+"."+r.Table)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDocumentSymbolsServesCachedSymbolsWhenASTUnpinned(t *testing.T) {
+	t.Parallel()
+
+	eng := newScriptCatalogTestEngine(t)
+	const uri = "untitled:unpinned_symbols.sql"
+	require.NoError(t, eng.OpenDocument(uri, "CREATE TEMP TABLE my_tmp AS SELECT 1;", 1, nil))
+
+	syms1, err := eng.DocumentSymbols(t.Context(), uri)
+	require.NoError(t, err)
+	require.NotEmpty(t, syms1)
+
+	// Simulate an unpinned ASTStmt past maxPinnedWASMHandles while astEntry.symbolsDone is true.
+	s, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, s.snap.Statements, 1)
+	require.NotNil(t, s.snap.Statements[0].astEntry)
+	require.True(t, s.snap.Statements[0].astEntry.symbolsDone)
+
+	origAST := s.snap.Statements[0].ASTStmt
+	s.snap.Statements[0].ASTStmt = nil
+	t.Cleanup(func() { s.snap.Statements[0].ASTStmt = origAST })
+
+	syms2, err := s.DocumentSymbols(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, syms1, syms2)
+}

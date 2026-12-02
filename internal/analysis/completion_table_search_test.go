@@ -275,3 +275,79 @@ func TestRootTableCompletionSearchCapAndIsIncomplete(t *testing.T) {
 	assert.Equal(t, 50, countQualified(listOver))
 	assert.True(t, listOver.IsIncomplete)
 }
+
+func TestCompletionNumberedAndDigitLeadingProjectIDs(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = false
+	opts.DefaultProject = "def-proj"
+	opts.DefaultDataset = "def_ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "acme-analytics-419203", Dataset: "raw", Table: "events"},
+		Type: catalog.TableTypeTable,
+	})
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "corp-2a", Dataset: "raw", Table: "orders"},
+		Type: catalog.TableTypeTable,
+	})
+
+	eng, err := analysis.NewEngine(store, opts)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		sql       string
+		wantLabel string
+	}{
+		{
+			name:      "numbered project trailing dot lists datasets",
+			sql:       "SELECT * FROM acme-analytics-419203.",
+			wantLabel: "raw",
+		},
+		{
+			name:      "numbered project partial dataset",
+			sql:       "SELECT * FROM acme-analytics-419203.ra",
+			wantLabel: "raw",
+		},
+		{
+			name:      "numbered project dataset trailing dot lists tables",
+			sql:       "SELECT * FROM acme-analytics-419203.raw.",
+			wantLabel: "events",
+		},
+		{
+			name:      "digit-leading hyphenated project trailing dot lists datasets",
+			sql:       "SELECT * FROM corp-2a.",
+			wantLabel: "raw",
+		},
+		{
+			name:      "digit-leading hyphenated project dataset trailing dot lists tables",
+			sql:       "SELECT * FROM corp-2a.raw.",
+			wantLabel: "orders",
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			uri := fmt.Sprintf("file:///maj01_comp_%d.sql", i)
+			require.NoError(t, eng.OpenDocument(uri, tc.sql, 1, nil))
+
+			list, compErr := eng.Complete(t.Context(), uri, syntax.Position{Line: 0, Character: len(tc.sql)})
+			require.NoError(t, compErr)
+			require.NotNil(t, list)
+
+			var labels []string
+			for _, it := range list.Items {
+				labels = append(labels, it.Label)
+			}
+			assert.Contains(t, labels, tc.wantLabel)
+		})
+	}
+}

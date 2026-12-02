@@ -8,25 +8,56 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
-const methodDidChange = "textDocument/didChange"
+const (
+	methodDidOpen   = "textDocument/didOpen"
+	methodDidChange = "textDocument/didChange"
+	methodDidClose  = "textDocument/didClose"
+	methodDidSave   = "textDocument/didSave"
+)
 
-// didChangeURI returns the document URI of a didChange notification, or ""
-// for any other message.
-func didChangeURI(msg RPCMessage) string {
+func isDocumentSyncNotification(method string) bool {
+	switch method {
+	case methodDidOpen, methodDidChange, methodDidClose, methodDidSave:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseDidChangeNotification decodes a textDocument/didChange notification's
+// URI and params for queue coalescing. Non-didChange messages or malformed
+// payloads return ("", nil), allowing malformed didChange notifications to
+// fall through to handleDidChange's normal warning path.
+func parseDidChangeNotification(msg RPCMessage) (string, *DidChangeTextDocumentParams) {
 	if msg.Method != methodDidChange {
-		return ""
+		return "", nil
 	}
 
-	var params struct {
-		TextDocument struct {
-			URI string `json:"uri"`
-		} `json:"textDocument"`
-	}
+	var params DidChangeTextDocumentParams
 	if err := json.Unmarshal(msg.Params, &params); err != nil {
-		return ""
+		return "", nil
 	}
 
-	return params.TextDocument.URI
+	return params.TextDocument.URI, &params
+}
+
+// mergeDidChangeParams appends next's incremental edits onto dst and advances
+// dst's version. If next contains a full-document replacement (Range == nil),
+// all preceding edits are superseded and discarded.
+func mergeDidChangeParams(dst, next *DidChangeTextDocumentParams) {
+	lastFull := -1
+	for i, ch := range next.ContentChanges {
+		if ch.Range == nil {
+			lastFull = i
+		}
+	}
+
+	if lastFull >= 0 {
+		dst.ContentChanges = append([]TextDocumentContentChangeEvent(nil), next.ContentChanges[lastFull:]...)
+	} else {
+		dst.ContentChanges = append(dst.ContentChanges, next.ContentChanges...)
+	}
+	dst.TextDocument.Version = next.TextDocument.Version
 }
 
 // hasPendingDidChange reports whether a didChange for uri is still queued.
@@ -50,6 +81,18 @@ func (q *commandQueue) hasPendingDidChange(uri string) bool {
 // takes the normal path, so the client still gets results for the newest
 // version. Messages keep their order.
 func (s *Server) dispatchQueuedNotification(ctx context.Context, tr *Transport, q *commandQueue, item queuedMessage) {
+	if item.didChange != nil {
+		if s.currentState() != stateInitialized {
+			return
+		}
+		if item.uri != "" && q.hasPendingDidChange(item.uri) {
+			s.applySupersededDidChangeParams(ctx, item.didChange)
+			return
+		}
+		s.handleDidChangeParams(ctx, tr, item.didChange)
+		return
+	}
+
 	if item.uri != "" && s.currentState() == stateInitialized && q.hasPendingDidChange(item.uri) {
 		s.applySupersededDidChange(ctx, item.msg.Params)
 
@@ -67,6 +110,10 @@ func (s *Server) applySupersededDidChange(ctx context.Context, raw json.RawMessa
 		return
 	}
 
+	s.applySupersededDidChangeParams(ctx, &params)
+}
+
+func (s *Server) applySupersededDidChangeParams(ctx context.Context, params *DidChangeTextDocumentParams) {
 	uri := params.TextDocument.URI
 	changes := make([]syntax.TextChange, 0, len(params.ContentChanges))
 	for _, ch := range params.ContentChanges {

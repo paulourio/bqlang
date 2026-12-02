@@ -185,3 +185,120 @@ func TestDocumentTablesUnparsedRespectsEntryBound(t *testing.T) {
 	assert.True(t, res.Truncated)
 	assert.Len(t, res.Tables, analysis.MaxDocumentTableEntries)
 }
+
+func TestDocumentTablesMAJ01AndMAJ02Regressions(t *testing.T) {
+	t.Parallel()
+
+	eng := newDocTablesEngine(t, "orders")
+
+	tests := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "MAJ-01 numbered hyphenated GCP project ID",
+			sql:  "SELECT * FROM acme-analytics-419203.raw.events WHERE",
+			want: []string{
+				"0 read acme-analytics-419203.raw.events meta=false",
+			},
+		},
+		{
+			name: "MAJ-01 digit-leading hyphenated project segment",
+			sql:  "SELECT * FROM corp-2a.raw.events WHERE",
+			want: []string{
+				"0 read corp-2a.raw.events meta=false",
+			},
+		},
+		{
+			name: "MAJ-02 trailing dot before EOF",
+			sql:  "SELECT * FROM my_ds.",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 trailing dot before WHERE",
+			sql:  "SELECT * FROM my_ds. WHERE x = 1",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 trailing dot after numbered project ID",
+			sql:  "SELECT * FROM acme-analytics-419203.",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 IS NOT DISTINCT FROM does not emit bogus table",
+			sql:  "SELECT * FROM orders o WHERE o.id IS NOT DISTINCT FROM expected.status AND",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+		{
+			name: "MAJ-02 IS DISTINCT FROM does not emit bogus table",
+			sql:  "SELECT * FROM orders o WHERE o.id IS DISTINCT FROM expected.status AND",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+		{
+			name: "MAJ-02 CTE with column list",
+			sql:  "WITH cte(a, b) AS (SELECT 1, 2), cte2 AS (SELECT * FROM cte) SELECT * FROM cte2 WHERE",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 CTE with unclosed column list paren",
+			sql:  "WITH cte(a, b",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 ON TABLE DDL excluded",
+			sql:  "GRANT `roles/bigquery.dataViewer` ON TABLE ds.t TO 'user:a@example.com' WHERE",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 CREATE SEARCH INDEX ON TABLE excluded",
+			sql:  "CREATE SEARCH INDEX idx ON TABLE ds.t(ALL COLUMNS) WHERE",
+			want: nil,
+		},
+		{
+			name: "MAJ-02 CREATE TEMP TABLE self-source read",
+			sql:  "CREATE TEMP TABLE orders AS SELECT * FROM orders;",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+		{
+			name: "MAJ-02 statement before CREATE TEMP TABLE still reads catalog table",
+			sql:  "SELECT * FROM orders; CREATE TEMP TABLE orders AS SELECT 1; SELECT * FROM orders;",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+		{
+			name: "MAJ-02 unparsed CREATE TEMP TABLE suppresses subsequent read",
+			sql:  "CREATE TEMP TABLE tmp_stage AS SELECT * FROM orders WHERE; SELECT * FROM tmp_stage;",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+		{
+			name: "MAJ-02 BEGIN END CREATE TEMP TABLE self-read then temp read",
+			sql:  "BEGIN CREATE TEMP TABLE orders AS SELECT * FROM orders; SELECT * FROM orders; END;",
+			want: []string{
+				"0 read my-proj.analytics.orders meta=true",
+			},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			uri := fmt.Sprintf("file:///maj01_02_%d.sql", i)
+			require.NoError(t, eng.OpenDocument(uri, tc.sql, 1, nil))
+
+			res, err := eng.DocumentTables(t.Context(), uri, nil)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, formatDocTables(res))
+		})
+	}
+}

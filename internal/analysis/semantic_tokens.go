@@ -75,17 +75,45 @@ func fullSemanticTokens(snap *DocumentSnapshot, in semanticInputs) *semanticToke
 	}
 }
 
-func buildDeclaredVarSet(vars []DeclaredVarInfo) map[string]struct{} {
+func buildDeclaredVarScopes(vars []DeclaredVarInfo, textLen int) map[string][]syntax.ByteSpan {
 	if len(vars) == 0 {
 		return nil
 	}
 
-	out := make(map[string]struct{}, len(vars))
+	out := make(map[string][]syntax.ByteSpan, len(vars))
 	for _, v := range vars {
-		out[strings.ToLower(v.Name)] = struct{}{}
+		start := v.OrigSpan.Start
+		end := textLen
+		if v.BlockScoped {
+			end = v.ScopeSpan.End
+		}
+		if end <= start {
+			continue
+		}
+		lower := strings.ToLower(v.Name)
+		out[lower] = append(out[lower], syntax.ByteSpan{Start: start, End: end})
 	}
 
 	return out
+}
+
+func isDeclaredVarInScope(scopes map[string][]syntax.ByteSpan, name string, offset int) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+
+	spans, ok := scopes[strings.ToLower(name)]
+	if !ok {
+		return false
+	}
+
+	for _, sp := range spans {
+		if offset >= sp.Start && offset < sp.End {
+			return true
+		}
+	}
+
+	return false
 }
 
 func appendMappedTokens(
@@ -93,7 +121,7 @@ func appendMappedTokens(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	srcTokens []ByteSemanticToken,
-	declSet map[string]struct{},
+	declScopes map[string][]syntax.ByteSpan,
 ) []ByteSemanticToken {
 	for _, tok := range srcTokens {
 		sStart := st.ShadowSpan.Start + tok.Start
@@ -111,10 +139,8 @@ func appendMappedTokens(
 		mapped.Start = os
 		mapped.End = oe
 
-		if mapped.Type == TokenProperty && len(declSet) > 0 {
-			if _, isVar := declSet[strings.ToLower(snap.Text[os:oe])]; isVar {
-				mapped.Type = TokenVariable
-			}
+		if mapped.Type == TokenProperty && isDeclaredVarInScope(declScopes, snap.Text[os:oe], os) {
+			mapped.Type = TokenVariable
 		}
 
 		dst = append(dst, mapped)

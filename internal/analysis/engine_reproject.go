@@ -20,6 +20,10 @@ func reprojectDeclarations(
 		for i, dv := range vars {
 			os, oe := shadowSpanToBestOrig(om, shadowStart+dv.LocalStart, shadowStart+dv.LocalEnd)
 			dv.OrigSpan = syntax.ByteSpan{Start: os, End: oe}
+			if dv.BlockScoped && dv.LocalScopeEnd > dv.LocalStart {
+				_, scopeEnd := shadowSpanToBestOrig(om, shadowStart+dv.LocalStart, shadowStart+dv.LocalScopeEnd)
+				dv.ScopeSpan = syntax.ByteSpan{Start: os, End: scopeEnd}
+			}
 			outVars[i] = dv
 		}
 	}

@@ -198,6 +198,10 @@ func buildBranchSyntaxErrors(branches []BranchAnalysis) []linter.BranchSyntaxErr
 }
 
 func resolvedPreparedConfig(snap *DocumentSnapshot) *bqconfig.LoadedConfig {
+	if snap.preparedConfig != nil {
+		return snap.preparedConfig
+	}
+
 	if snap.LoadedConfig != nil {
 		return snap.LoadedConfig
 	}
@@ -218,6 +222,10 @@ func resolvedPreparedConfig(snap *DocumentSnapshot) *bqconfig.LoadedConfig {
 func preparedClientLSP(snap *DocumentSnapshot) (*bqconfig.LSPOptions, bqconfig.LSPDefinedFields) {
 	if snap == nil {
 		return nil, bqconfig.LSPDefinedFields{}
+	}
+
+	if snap.preparedConfig != nil || snap.preparedClientLSP != nil {
+		return snap.preparedClientLSP, snap.preparedClientLSPDef
 	}
 
 	if (snap.HasExplicitOptions && snap.LoadedConfig == nil) || snap.DefaultOptions == nil {

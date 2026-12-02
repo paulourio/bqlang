@@ -147,7 +147,7 @@ func documentStatementTables(
 	var out DocumentTablesResult
 
 	starts := statementStarts(snap)
-	temps := scriptTempTables(snap.Statements)
+	temps := make(map[string]struct{})
 	seen := make(map[string]struct{})
 
 	for _, st := range snap.Statements {
@@ -159,8 +159,10 @@ func documentStatementTables(
 		switch {
 		case st.FlatAST != nil:
 			tables = statementTables(st.FlatAST, temps)
+			addFlatASTTempTables(st.FlatAST, temps)
 		case st.SQL != "":
 			tables = statementTablesFromTokens(st.SQL, temps)
+			addUnparsedTempTables(st.SQL, temps)
 		default:
 			continue
 		}
@@ -233,12 +235,18 @@ type statementTable struct {
 	role  TableRole
 }
 
+type localTempTable struct {
+	name       string
+	subtreeEnd uint32
+}
+
 // statementTables classifies the table paths of one statement's AST. Nested
 // statements, such as those inside a BEGIN ... END block, are classified too.
 func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTable {
 	var out []statementTable
 
 	scope := a.Scope()
+	localTemps := collectLocalTempTables(a)
 
 	// The scope's table refs include statement targets. Their roles come
 	// from the statement kind below, so they are skipped here.
@@ -253,7 +261,7 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 
 	for _, tr := range scope.TableRefs() {
 		_, isTarget := targets[tr.PathNode]
-		if !isTarget && isDocumentTableRead(scope, tr, temps) {
+		if !isTarget && isDocumentTableRead(scope, tr, temps, localTemps) {
 			out = append(out, statementTable{parts: tr.Parts, role: TableRoleRead})
 		}
 	}
@@ -263,16 +271,16 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 
 		switch a.Kind(id) {
 		case googlesql.ASTNodeKindAstTableClause:
-			out = appendTableClauseRead(out, a, scope, temps, id)
+			out = appendTableClauseRead(out, a, scope, temps, localTemps, id)
 		case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement:
-			out = appendWriteTarget(out, a, scope, temps, id, false)
+			out = appendWriteTarget(out, a, temps, localTemps, id, false)
 		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
 			googlesql.ASTNodeKindAstMergeStatement:
-			out = appendWriteTarget(out, a, scope, temps, id, true)
+			out = appendWriteTarget(out, a, temps, localTemps, id, true)
 		case googlesql.ASTNodeKindAstCreateTableStatement, googlesql.ASTNodeKindAstCreateViewStatement,
 			googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
 			if a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
-				out = appendWriteTarget(out, a, scope, temps, id, false)
+				out = appendWriteTarget(out, a, temps, localTemps, id, false)
 			}
 		default:
 		}
@@ -293,9 +301,16 @@ func isTargetStatement(k googlesql.ASTNodeKind) bool {
 	}
 }
 
-func appendTableClauseRead(out []statementTable, a *sqlir.FlatAST, scope *sqlir.ScopeIndex, temps map[string]struct{}, id uint32) []statementTable {
+func appendTableClauseRead(
+	out []statementTable,
+	a *sqlir.FlatAST,
+	scope *sqlir.ScopeIndex,
+	temps map[string]struct{},
+	localTemps []localTempTable,
+	id uint32,
+) []statementTable {
 	p := firstChildPath(a, id)
-	if p == nil || isTempPath(scope, temps, p) {
+	if p == nil || isTempPathAt(temps, localTemps, p, id) {
 		return out
 	}
 
@@ -308,9 +323,16 @@ func appendTableClauseRead(out []statementTable, a *sqlir.FlatAST, scope *sqlir.
 	return append(out, statementTable{parts: p, role: TableRoleRead})
 }
 
-func appendWriteTarget(out []statementTable, a *sqlir.FlatAST, scope *sqlir.ScopeIndex, temps map[string]struct{}, stmt uint32, reads bool) []statementTable {
+func appendWriteTarget(
+	out []statementTable,
+	a *sqlir.FlatAST,
+	temps map[string]struct{},
+	localTemps []localTempTable,
+	stmt uint32,
+	reads bool,
+) []statementTable {
 	p := firstChildPath(a, stmt)
-	if p == nil || isTempPath(scope, temps, p) {
+	if p == nil || isTempPathAt(temps, localTemps, p, stmt) {
 		return out
 	}
 
@@ -334,8 +356,13 @@ func firstChildPath(a *sqlir.FlatAST, id uint32) []string {
 // isDocumentTableRead rejects the table paths that name no catalog table: a
 // CTE, a temp table, and a path starting with a table alias in scope, such
 // as the correlated array path u.tags.
-func isDocumentTableRead(scope *sqlir.ScopeIndex, tr sqlir.TableRefEntry, temps map[string]struct{}) bool {
-	if len(tr.Parts) == 0 || isTempPath(scope, temps, tr.Parts) {
+func isDocumentTableRead(
+	scope *sqlir.ScopeIndex,
+	tr sqlir.TableRefEntry,
+	temps map[string]struct{},
+	localTemps []localTempTable,
+) bool {
+	if len(tr.Parts) == 0 || isTempPathAt(temps, localTemps, tr.Parts, tr.Node) {
 		return false
 	}
 
@@ -354,12 +381,11 @@ func isDocumentTableRead(scope *sqlir.ScopeIndex, tr sqlir.TableRefEntry, temps 
 	return true
 }
 
-func isTempPath(scope *sqlir.ScopeIndex, temps map[string]struct{}, parts []string) bool {
-	if scope != nil && scope.IsTempTable(parts) {
-		return true
+func isTempPathAt(temps map[string]struct{}, localTemps []localTempTable, parts []string, nodeID uint32) bool {
+	if len(parts) == 0 {
+		return false
 	}
 
-	name := strings.ToLower(parts[len(parts)-1])
 	switch {
 	case len(parts) == 1:
 	case len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION"):
@@ -367,35 +393,102 @@ func isTempPath(scope *sqlir.ScopeIndex, temps map[string]struct{}, parts []stri
 		return false
 	}
 
-	_, ok := temps[name]
+	name := strings.ToLower(parts[len(parts)-1])
+	if _, ok := temps[name]; ok {
+		return true
+	}
 
-	return ok
+	for _, lt := range localTemps {
+		if lt.name == name && nodeID >= lt.subtreeEnd {
+			return true
+		}
+	}
+
+	return false
 }
 
-// scriptTempTables collects the names of the temp tables any statement of
-// the script creates, so later statements do not report them as tables.
-func scriptTempTables(stmts []*AnalyzedStatement) map[string]struct{} {
-	out := make(map[string]struct{})
+func collectLocalTempTables(a *sqlir.FlatAST) []localTempTable {
+	var out []localTempTable
 
-	for _, st := range stmts {
-		if st == nil || st.FlatAST == nil {
+	for i := range a.Nodes {
+		id := uint32(i)
+		if a.Kind(id) != googlesql.ASTNodeKindAstCreateTableStatement || a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
 			continue
 		}
 
-		a := st.FlatAST
-		for i := range a.Nodes {
-			id := uint32(i)
-			if a.Kind(id) != googlesql.ASTNodeKindAstCreateTableStatement || a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
-				continue
-			}
-
-			if p := firstChildPath(a, id); len(p) > 0 {
-				out[strings.ToLower(p[len(p)-1])] = struct{}{}
-			}
+		if p := firstChildPath(a, id); len(p) > 0 {
+			out = append(out, localTempTable{
+				name:       strings.ToLower(p[len(p)-1]),
+				subtreeEnd: a.Nodes[id].SubtreeEnd,
+			})
 		}
 	}
 
 	return out
+}
+
+func addFlatASTTempTables(a *sqlir.FlatAST, temps map[string]struct{}) {
+	for _, lt := range collectLocalTempTables(a) {
+		temps[lt.name] = struct{}{}
+	}
+}
+
+// addUnparsedTempTables scans an unparsed statement for CREATE [OR REPLACE]
+// (TEMP|TEMPORARY) TABLE [IF NOT EXISTS] <name> and records the temp table
+// name so subsequent statements do not report it as a catalog table.
+func addUnparsedTempTables(sql string, temps map[string]struct{}) {
+	nonTrivia := collectNonTriviaTokens(syntax.Scan(sql))
+	for i := 0; i < len(nonTrivia); i++ {
+		name, nextIdx, ok := matchCreateTempTableName(sql, nonTrivia, i)
+		if !ok {
+			continue
+		}
+
+		temps[name] = struct{}{}
+		if nextIdx > i {
+			i = nextIdx - 1
+		}
+	}
+}
+
+func isTokenKeyword(sql string, nonTrivia []syntax.Token, idx int, kw string) bool {
+	return idx < len(nonTrivia) &&
+		nonTrivia[idx].Kind == syntax.TokenIdent &&
+		strings.EqualFold(nonTrivia[idx].Text(sql), kw)
+}
+
+func matchCreateTempTableName(sql string, nonTrivia []syntax.Token, i int) (string, int, bool) {
+	if !isTokenKeyword(sql, nonTrivia, i, "CREATE") {
+		return "", i, false
+	}
+
+	j := i + 1
+	if isTokenKeyword(sql, nonTrivia, j, "OR") && isTokenKeyword(sql, nonTrivia, j+1, "REPLACE") {
+		j += 2
+	}
+
+	if !isTokenKeyword(sql, nonTrivia, j, "TEMP") && !isTokenKeyword(sql, nonTrivia, j, "TEMPORARY") {
+		return "", i, false
+	}
+	j++
+
+	if !isTokenKeyword(sql, nonTrivia, j, "TABLE") {
+		return "", i, false
+	}
+	j++
+
+	if isTokenKeyword(sql, nonTrivia, j, "IF") &&
+		isTokenKeyword(sql, nonTrivia, j+1, "NOT") &&
+		isTokenKeyword(sql, nonTrivia, j+2, "EXISTS") {
+		j += 3
+	}
+
+	parts, nextIdx, _ := readTablePathFromTokens(sql, nonTrivia, j)
+	if len(parts) == 1 || (len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION")) {
+		return strings.ToLower(parts[len(parts)-1]), nextIdx, true
+	}
+
+	return "", nextIdx, false
 }
 
 type withParseState uint8
@@ -403,6 +496,7 @@ type withParseState uint8
 const (
 	withNone withParseState = iota
 	withExpectName
+	withExpectColList
 	withAfterBody
 	withExpectComma
 )
@@ -511,14 +605,17 @@ func (s *tokenTableScanner) stepCloseParen(i int) {
 		s.parenFunc = s.parenFunc[:len(s.parenFunc)-1]
 	}
 
-	if s.withState[s.depth] != withAfterBody {
+	switch s.withState[s.depth] {
+	case withExpectColList:
+		s.withState[s.depth] = withAfterBody
 		return
-	}
-
-	if i+1 < len(s.nonTrivia) && s.nonTrivia[i+1].Kind == syntax.TokenPunct && s.nonTrivia[i+1].Text(s.sql) == "," {
-		s.withState[s.depth] = withExpectComma
-	} else {
-		delete(s.withState, s.depth)
+	case withAfterBody:
+		if i+1 < len(s.nonTrivia) && s.nonTrivia[i+1].Kind == syntax.TokenPunct && s.nonTrivia[i+1].Text(s.sql) == "," {
+			s.withState[s.depth] = withExpectComma
+		} else {
+			delete(s.withState, s.depth)
+		}
+	case withNone, withExpectName, withExpectComma:
 	}
 }
 
@@ -527,11 +624,17 @@ func (s *tokenTableScanner) stepWithExpectName(i int, tok syntax.Token) bool {
 		return true
 	}
 
-	if cteName, ok := tokenIdentValue(s.sql, tok); ok && s.isCTEHeader(i) {
-		s.ctes = append(s.ctes, scopedCTE{name: strings.ToLower(cteName), depth: s.depth})
-		s.withState[s.depth] = withAfterBody
+	if cteName, ok := tokenIdentValue(s.sql, tok); ok {
+		if isCTE, hasColList := s.isCTEHeader(i); isCTE {
+			s.ctes = append(s.ctes, scopedCTE{name: strings.ToLower(cteName), depth: s.depth})
+			if hasColList {
+				s.withState[s.depth] = withExpectColList
+			} else {
+				s.withState[s.depth] = withAfterBody
+			}
 
-		return true
+			return true
+		}
 	}
 
 	delete(s.withState, s.depth)
@@ -539,10 +642,40 @@ func (s *tokenTableScanner) stepWithExpectName(i int, tok syntax.Token) bool {
 	return false
 }
 
-func (s *tokenTableScanner) isCTEHeader(i int) bool {
-	return i+2 < len(s.nonTrivia) &&
-		s.nonTrivia[i+1].Kind == syntax.TokenIdent && strings.EqualFold(s.nonTrivia[i+1].Text(s.sql), "AS") &&
-		s.nonTrivia[i+2].Kind == syntax.TokenPunct && s.nonTrivia[i+2].Text(s.sql) == "("
+func (s *tokenTableScanner) isCTEHeader(i int) (ok, hasColList bool) {
+	j := i + 1
+	if j >= len(s.nonTrivia) {
+		return false, false
+	}
+
+	if s.nonTrivia[j].Kind == syntax.TokenPunct && s.nonTrivia[j].Text(s.sql) == "(" {
+		depth := 1
+		j++
+		for j < len(s.nonTrivia) && depth > 0 {
+			if s.nonTrivia[j].Kind == syntax.TokenPunct {
+				switch s.nonTrivia[j].Text(s.sql) {
+				case "(":
+					depth++
+				case ")":
+					depth--
+				}
+			}
+			j++
+		}
+		if depth != 0 {
+			return false, false
+		}
+		hasColList = true
+	}
+
+	if j+1 >= len(s.nonTrivia) {
+		return false, false
+	}
+
+	isAS := s.nonTrivia[j].Kind == syntax.TokenIdent && strings.EqualFold(s.nonTrivia[j].Text(s.sql), "AS")
+	isOpen := s.nonTrivia[j+1].Kind == syntax.TokenPunct && s.nonTrivia[j+1].Text(s.sql) == "("
+
+	return isAS && isOpen, hasColList
 }
 
 func (s *tokenTableScanner) recordTableAt(start int) {
@@ -560,7 +693,7 @@ func (s *tokenTableScanner) recordTableAt(start int) {
 		return
 	}
 
-	if isTempPath(nil, s.temps, parts) {
+	if isTempPathAt(s.temps, nil, parts, 0) {
 		return
 	}
 
@@ -596,13 +729,17 @@ func isReadTableIntroducer(sql string, nonTrivia []syntax.Token, i int, kw strin
 			}
 		}
 
+		if isDistinctFromKeyword(sql, nonTrivia, i) {
+			return false
+		}
+
 		return true
 	case "JOIN":
 		return true
 	case "TABLE":
 		if i > 0 && nonTrivia[i-1].Kind == syntax.TokenIdent {
 			switch strings.ToUpper(nonTrivia[i-1].Text(sql)) {
-			case "CREATE", "REPLACE", "TEMP", "TEMPORARY", "EXTERNAL", "SNAPSHOT", "CLONE", "DROP", "ALTER", "TRUNCATE", "UNDROP":
+			case "CREATE", "REPLACE", "TEMP", "TEMPORARY", "EXTERNAL", "SNAPSHOT", "CLONE", "DROP", "ALTER", "TRUNCATE", "UNDROP", "ON":
 				return false
 			}
 		}
@@ -618,6 +755,20 @@ func isReadTableIntroducer(sql string, nonTrivia []syntax.Token, i int, kw strin
 	default:
 		return false
 	}
+}
+
+func isDistinctFromKeyword(sql string, nonTrivia []syntax.Token, fromIdx int) bool {
+	if fromIdx < 2 || nonTrivia[fromIdx-1].Kind != syntax.TokenIdent || !strings.EqualFold(nonTrivia[fromIdx-1].Text(sql), "DISTINCT") {
+		return false
+	}
+
+	if nonTrivia[fromIdx-2].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[fromIdx-2].Text(sql), "IS") {
+		return true
+	}
+
+	return fromIdx >= 3 &&
+		nonTrivia[fromIdx-2].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[fromIdx-2].Text(sql), "NOT") &&
+		nonTrivia[fromIdx-3].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[fromIdx-3].Text(sql), "IS")
 }
 
 func tokenIdentValue(sql string, tok syntax.Token) (string, bool) {
@@ -639,17 +790,25 @@ func tokenIdentValue(sql string, tok syntax.Token) (string, bool) {
 // readTablePathFromTokens reads a dotted BigQuery table path starting at start,
 // supporting backtick-quoted multi-part names (`proj.ds.tbl`), separately
 // quoted segments (`proj`.`ds`.`tbl`), and contiguous unquoted hyphenated
-// project IDs (my-proj.ds.tbl).
+// project IDs (my-proj.ds.tbl, acme-analytics-419203.raw.events, corp-2a.raw.events).
+// Incomplete paths with a trailing dot (e.g. FROM my_ds. or FROM my_ds. WHERE x = 1)
+// return nil.
 func readTablePathFromTokens(sql string, nonTrivia []syntax.Token, start int) (parts []string, next int, firstQuoted bool) {
 	idx := start
+	afterDot := false
+
 	for idx < len(nonTrivia) {
-		segParts, nextIdx, quoted, ok := readTablePathSegment(sql, nonTrivia, idx)
+		segParts, nextIdx, quoted, endedWithDot, ok := readTablePathSegment(sql, nonTrivia, idx)
 		if !ok {
-			if idx == start {
+			if idx == start || afterDot {
 				return nil, start, false
 			}
 
 			return parts, idx, firstQuoted
+		}
+
+		if afterDot && !quoted && len(segParts) == 1 && isNonTableKeyword(segParts[0]) {
+			return nil, start, false
 		}
 
 		if idx == start {
@@ -659,55 +818,101 @@ func readTablePathFromTokens(sql string, nonTrivia []syntax.Token, start int) (p
 		parts = append(parts, segParts...)
 		idx = nextIdx
 
+		if endedWithDot {
+			afterDot = true
+			continue
+		}
+
 		if idx < len(nonTrivia) && nonTrivia[idx].Kind == syntax.TokenPunct && nonTrivia[idx].Text(sql) == "." {
 			idx++
+			afterDot = true
 
 			continue
 		}
 
+		afterDot = false
 		break
+	}
+
+	if afterDot {
+		return nil, start, false
 	}
 
 	return parts, idx, firstQuoted
 }
 
-func readTablePathSegment(sql string, nonTrivia []syntax.Token, idx int) (parts []string, next int, quoted, ok bool) {
+func readTablePathSegment(sql string, nonTrivia []syntax.Token, idx int) (parts []string, next int, quoted, endedWithDot, ok bool) {
 	tok := nonTrivia[idx]
 	switch tok.Kind {
 	case syntax.TokenBacktickIdent:
 		inner, valid := tokenIdentValue(sql, tok)
 		if !valid || inner == "" {
-			return nil, idx, false, false
+			return nil, idx, false, false, false
 		}
 
-		return strings.Split(inner, "."), idx + 1, true, true
+		return strings.Split(inner, "."), idx + 1, true, false, true
 	case syntax.TokenIdent:
-		seg, nextIdx := readHyphenatedIdent(sql, nonTrivia, idx)
+		segParts, nextIdx, dotEnd := readHyphenatedIdent(sql, nonTrivia, idx)
 
-		return []string{seg}, nextIdx, false, true
+		return segParts, nextIdx, false, dotEnd, true
 	default:
-		return nil, idx, false, false
+		return nil, idx, false, false, false
 	}
 }
 
-func readHyphenatedIdent(sql string, nonTrivia []syntax.Token, idx int) (string, int) {
+func readHyphenatedIdent(sql string, nonTrivia []syntax.Token, idx int) (parts []string, nextIdx int, endedWithDot bool) {
 	end := nonTrivia[idx].End
-	nextIdx := idx + 1
+	nextIdx = idx + 1
 	if !hasContiguousHyphenTail(sql, nonTrivia, nextIdx, end) {
-		return nonTrivia[idx].Text(sql), nextIdx
+		return []string{nonTrivia[idx].Text(sql)}, nextIdx, false
 	}
 
 	var b strings.Builder
 	b.WriteString(nonTrivia[idx].Text(sql))
 
 	for hasContiguousHyphenTail(sql, nonTrivia, nextIdx, end) {
-		b.WriteByte('-')
-		b.WriteString(nonTrivia[nextIdx+1].Text(sql))
-		end = nonTrivia[nextIdx+1].End
+		tail := nonTrivia[nextIdx+1]
+		tailText := tail.Text(sql)
+		end = tail.End
 		nextIdx += 2
+
+		b.WriteByte('-')
+
+		// scanSQLNumber consumes a trailing '.' (e.g. "419203." in
+		// acme-analytics-419203.raw.events) or an interior '.' (e.g. "419203.2026").
+		if tail.Kind == syntax.TokenNumber {
+			if before, rest, hasDot := strings.Cut(tailText, "."); hasDot {
+				b.WriteString(before)
+				if rest == "" {
+					return []string{b.String()}, nextIdx, true
+				}
+
+				firstSeg := b.String()
+				var second strings.Builder
+				second.WriteString(rest)
+				if nextIdx < len(nonTrivia) && nonTrivia[nextIdx].Kind == syntax.TokenIdent && nonTrivia[nextIdx].Start == end {
+					second.WriteString(nonTrivia[nextIdx].Text(sql))
+					nextIdx++
+				}
+
+				return []string{firstSeg, second.String()}, nextIdx, false
+			}
+		}
+
+		b.WriteString(tailText)
+
+		// Digit-leading segments like "corp-2a" scan as TokenNumber("2") + contiguous TokenIdent("a").
+		if tail.Kind == syntax.TokenNumber &&
+			nextIdx < len(nonTrivia) &&
+			nonTrivia[nextIdx].Kind == syntax.TokenIdent &&
+			nonTrivia[nextIdx].Start == end {
+			b.WriteString(nonTrivia[nextIdx].Text(sql))
+			end = nonTrivia[nextIdx].End
+			nextIdx++
+		}
 	}
 
-	return b.String(), nextIdx
+	return []string{b.String()}, nextIdx, false
 }
 
 func hasContiguousHyphenTail(sql string, nonTrivia []syntax.Token, idx, prevEnd int) bool {

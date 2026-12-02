@@ -104,6 +104,8 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
 	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
 	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
+		snap = s.refreshSnapshotAfterTableFetch(pending)
+		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
 		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
 	}
 
@@ -114,6 +116,22 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	items = applyCompletionCase(items, branchSnap.PrintOptions, cursorInBacktick(snap.Tokens, origOff))
 
 	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil
+}
+
+func (s *Snapshot) refreshSnapshotAfterTableFetch(pending []catalog.TableRef) *DocumentSnapshot {
+	for _, ref := range pending {
+		s.engine.InvalidateCatalog(ref)
+	}
+
+	s.entry.mu.Lock()
+	defer s.entry.mu.Unlock()
+
+	curEntry, open := s.engine.lookupEntry(s.snap.URI)
+	if open && curEntry == s.entry && s.entry.version == s.snap.Version && s.entry.text == s.snap.Text && s.entry.cfg.Store == s.snap.Store {
+		return s.engine.ensureEntrySnapshotLocked(s.entry)
+	}
+
+	return s.snap
 }
 
 func (e *Engine) runSQLCompletion(
