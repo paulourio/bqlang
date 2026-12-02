@@ -492,3 +492,98 @@ func TestEngineRetainedCacheBudgetAcross60DocumentSwitches(t *testing.T) {
 		liveWith60Open, liveAfterCloseAll, retainedBy60Docs, tracked, budgetBytes)
 	assert.Less(t, retainedBy60Docs, int64(maxRetainedLive), "60 document switches exceeded live retained heap bound")
 }
+
+// TestEngineIntegrationHooksCostMemoCarryAndEviction verifies that:
+//   - per-statement costMemo caches carry forward across ChangeDocument and
+//     InvalidateCost (ensureEntrySnapshotLocked),
+//   - LRU hibernation clears the evicted document's stmtCostCache while keeping
+//     previously pinned snapshots readable (CRIT-03), and
+//   - CloseDocument clears the document's cost cache and flushes the linter's
+//     statement cache when the last document closes.
+func TestEngineIntegrationHooksCostMemoCarryAndEviction(t *testing.T) {
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = ""
+	opts.BigQueryAPIEnabled = false
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	numBytes := catalog.FlexInt64(1024 * 1024)
+	store.PutTable(&catalog.TableMeta{
+		Ref:      catalog.TableRef{Project: "proj", Dataset: "ds", Table: "orders"},
+		NumBytes: &numBytes,
+		Schema:   []catalog.ColumnMeta{{Name: "id", Type: "INT64"}},
+	})
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	const uriA = "file:///hooks/a.sql"
+	const uriB = "file:///hooks/b.sql"
+
+	require.NoError(t, eng.OpenDocument(uriA, "SELECT id FROM orders;\nSELECT id + 1 FROM orders;", 1, nil))
+	cost1, err := eng.DocumentCost(ctx, uriA)
+	require.NoError(t, err)
+	require.Len(t, cost1.Statements, 2)
+
+	snap1, err := eng.Snapshot(uriA)
+	require.NoError(t, err)
+	cache1 := snap1.snap.cost.stmts
+	require.NotNil(t, cache1)
+	cache1.mu.Lock()
+	entries1 := len(cache1.entries)
+	cache1.mu.Unlock()
+	require.Equal(t, 2, entries1)
+
+	// ChangeDocument must carry forward the same bounded stmtCostCache.
+	pos := syntax.Position{Line: 1, Character: len("SELECT id + 1 FROM orders")}
+	require.NoError(t, eng.ChangeDocument(uriA, 2, []syntax.TextChange{
+		{Range: &syntax.Range{Start: pos, End: pos}, Text: " "},
+	}))
+	snap2, err := eng.Snapshot(uriA)
+	require.NoError(t, err)
+	assert.Same(t, cache1, snap2.snap.cost.stmts, "ChangeDocument must carry stmtCostCache forward")
+
+	// InvalidateCost (ensureEntrySnapshotLocked) must also carry stmtCostCache forward.
+	eng.InvalidateCost()
+	snap3, err := eng.Snapshot(uriA)
+	require.NoError(t, err)
+	assert.Same(t, cache1, snap3.snap.cost.stmts, "InvalidateCost must carry stmtCostCache forward")
+
+	// Trigger LRU hibernation of uriA by opening a second doc under a tiny budget.
+	eng.SetMaxRetainedCacheBytes(1)
+	require.NoError(t, eng.OpenDocument(uriB, "SELECT id FROM orders;", 1, nil))
+
+	cache1.mu.Lock()
+	entriesAfterHibernate := len(cache1.entries)
+	cache1.mu.Unlock()
+	assert.Equal(t, 0, entriesAfterHibernate, "hibernation must clear evicted document stmtCostCache")
+
+	// CRIT-03: pinned snap3 remains valid and readable after hibernation cleared cache1.
+	pinnedCost, err := snap3.DocumentCost(ctx)
+	require.NoError(t, err)
+	require.Len(t, pinnedCost.Statements, 2)
+	assert.Equal(t, cost1.TotalBytesProcessed, pinnedCost.TotalBytesProcessed)
+
+	// Close remaining docs: cost cache of uriB is cleared and retained bytes drop to 0.
+	costB, err := eng.DocumentCost(ctx, uriB)
+	require.NoError(t, err)
+	require.Len(t, costB.Statements, 1)
+	snapB, err := eng.Snapshot(uriB)
+	require.NoError(t, err)
+	cacheB := snapB.snap.cost.stmts
+	require.NotNil(t, cacheB)
+
+	eng.CloseDocument(uriA)
+	eng.CloseDocument(uriB)
+	assert.Equal(t, int64(0), eng.RetainedCacheBytes())
+
+	cacheB.mu.Lock()
+	entriesAfterClose := len(cacheB.entries)
+	cacheB.mu.Unlock()
+	assert.Equal(t, 0, entriesAfterClose, "CloseDocument must clear stmtCostCache")
+}

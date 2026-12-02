@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -103,7 +104,7 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	symbols = append(symbols, collectJinjaDocSymbols(snap)...)
 
 	for _, st := range snap.Statements {
-		if st.ParseErr == nil && (!isNilNode(st.ASTStmt) || (st.astEntry != nil && st.astEntry.symbolsDone)) {
+		if st.ParseErr == nil && (!isNilNode(st.ASTStmt) || (st.astEntry != nil && (st.astEntry.symbolsDone || st.astEntry.parsedOK))) {
 			symbols = append(symbols, placeStmtSymbols(snap, st, e.statementSymbolsLocked(st))...)
 		}
 	}
@@ -116,7 +117,9 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 }
 
 // statementSymbolsLocked returns the outline of st, walking its AST only
-// the first time its AST cache entry is asked. The caller holds entry.mu,
+// the first time its AST cache entry is asked. When st's WASM parse handle was
+// unpinned to honor maxPinnedWASMHandlesPerDoc, it re-parses st.SQL ephemerally
+// and reclaims the C++ arena outside the WASM lock. The caller holds entry.mu,
 // which guards the cache entry.
 func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
 	c := st.astEntry
@@ -126,10 +129,27 @@ func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
 
 	e.symbolWalks.Add(1)
 
-	var syms []stmtSymbol
+	var (
+		syms      []stmtSymbol
+		reparsed  bool
+		reparseSz int
+	)
 	wasm.WithLock(func() {
-		syms = collectStmtSymbols(st.ASTStmt)
+		astStmt := st.ASTStmt
+		var tmpOut *googlesql.ParserOutput
+		if isNilNode(astStmt) {
+			tmpOut, astStmt, _ = e.parseSingleStatementWASM(st.SQL)
+			reparsed = true
+			reparseSz = len(st.SQL)
+		}
+		if !isNilNode(astStmt) {
+			syms = collectStmtSymbols(astStmt)
+		}
+		runtime.KeepAlive(tmpOut)
 	})
+	if reparsed {
+		wasm.MaybeReclaim(reparseSz)
+	}
 
 	if c != nil {
 		c.symbols = syms

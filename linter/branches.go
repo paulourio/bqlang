@@ -59,7 +59,10 @@ func parseBranchesLocked(
 	}
 
 	resolved := syntax.ResolveBranches(src, tokens, branches, func(stmtSQL string) (StmtArenaEntry, bool) {
-		ps, _ := parseStmtWithCacheLocked(stmtSQL, nil, syntax.StatementSpan{}, parserOpts, cache, false)
+		ps, _, didParse := parseStmtWithCacheLocked(stmtSQL, nil, syntax.StatementSpan{}, parserOpts, cache, false)
+		if didParse {
+			wasm.MaybeReclaim(len(stmtSQL))
+		}
 		entry := StmtArenaEntry{
 			FlatAST:      ps.FlatAST,
 			ParseErr:     ps.ParseErr,
@@ -185,7 +188,7 @@ func (l *Linter) preparedBranches(input PreparedInput) []PreparedBranch {
 	wasm.WithLock(func() {
 		_, branches = parseBranchesLocked(input.Source, tokens, input.Projected.Branches, parserOpts, l.stmtCache)
 	})
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(input.Source))
 
 	return branches
 }

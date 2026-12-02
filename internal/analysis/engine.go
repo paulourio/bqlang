@@ -41,8 +41,13 @@ const (
 
 	maxIdleStmtCacheEntries    = 8
 	maxDeltaHistory            = 4
-	maxPinnedWASMHandlesPerDoc = 1024
-	maxParsedStatementsPerDoc  = 4096
+	maxPinnedWASMHandlesPerDoc = 64
+	// maxPinnedWASMSQLBytesPerDoc caps the total SQL text bytes whose C++/WASM
+	// ParserOutput+AnalyzerOutput pairs stay pinned per document (~2-3 MiB of
+	// C++ arena heap at 30-50x expansion), keeping live handles well inside
+	// googlesqlwasm2go's ~8.7 MiB initial linear memory reserve headroom.
+	maxPinnedWASMSQLBytesPerDoc = 64 << 10
+	maxParsedStatementsPerDoc   = 4096
 )
 
 func documentTooLargeError(size, limit int) error {
@@ -191,17 +196,22 @@ func (e *Engine) enforceRetainedCacheBudget(activeURI string) {
 		return cmp.Compare(a.seq, b.seq)
 	})
 
+	var releasedWASMBytes int
 	for _, cand := range cands {
 		if e.totalRetainedBytes.Load() <= budget {
-			return
+			break
 		}
 
 		cand.entry.mu.Lock()
 		if !cand.entry.closed && cand.entry.retainedBytes > 0 {
-			cand.entry.hibernateLocked(false)
+			releasedWASMBytes += cand.entry.hibernateLocked(false)
 			e.setEntryRetainedBytesLocked(cand.entry, 0)
 		}
 		cand.entry.mu.Unlock()
+	}
+
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
 	}
 }
 
@@ -268,6 +278,7 @@ type docEntry struct {
 
 	analyzedGen     uint64
 	analyzedCostGen uint64
+	costCache       *costMemo
 	snapshot        *DocumentSnapshot
 	lkgSnap         *DocumentSnapshot
 	lkgEdits        []lkgEdit
@@ -302,6 +313,7 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 		total += int64(len(entry.snapshot.Branches)) * 96
 		total += int64(len(entry.snapshot.lintBranches)) * 128
 	}
+	total += entry.costCache.estimatedBytes()
 	for _, dh := range entry.deltaHistory {
 		total += int64(cap(dh.paged.pages)) * 32
 	}
@@ -314,13 +326,33 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 // re-analyzed on next access. Previously published DocumentSnapshots are never
 // mutated (CRIT-03). When keepDeltaHistory is true (used by CloseDocument),
 // deltaHistory stays readable for any in-flight *Snapshot holding entry and is
-// reclaimed by GC as soon as those snapshots finish.
-func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) {
+// reclaimed by GC as soon as those snapshots finish. It returns an estimate of
+// released WASM-backed SQL bytes so callers can schedule reclamation outside
+// entry.mu.
+func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
+	releasedWASMBytes := 0
 	for _, c := range entry.astCache {
+		if c.hasWASM() {
+			releasedWASMBytes += max(len(c.sql), 256)
+		}
 		c.releaseWASM()
 	}
 	for _, r := range entry.resolvedCache {
+		if r.hasWASM() {
+			releasedWASMBytes += 512
+		}
 		r.releaseWASM()
+	}
+
+	if entry.costCache != nil {
+		entry.costCache.clear()
+		entry.costCache = nil
+	}
+	if entry.snapshot != nil && entry.snapshot.cost != nil {
+		entry.snapshot.cost.clear()
+	}
+	if entry.lkgSnap != nil && entry.lkgSnap.cost != nil {
+		entry.lkgSnap.cost.clear()
 	}
 
 	entry.lineIdx = nil
@@ -348,6 +380,8 @@ func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) {
 	if !keepDeltaHistory {
 		entry.deltaHistory = nil
 	}
+
+	return releasedWASMBytes
 }
 
 type tokenDeltaEntry struct {
@@ -895,9 +929,12 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 	if prev != nil {
 		prev.mu.Lock()
 		prev.closed = true
-		prev.hibernateLocked(true)
+		releasedWASMBytes := prev.hibernateLocked(true)
 		e.setEntryRetainedBytesLocked(prev, 0)
 		prev.mu.Unlock()
+		if releasedWASMBytes > 0 {
+			wasm.MaybeReclaim(releasedWASMBytes)
+		}
 	}
 
 	e.enforceRetainedCacheBudget(uri)
@@ -1000,17 +1037,32 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	entry.preparedConfig = norm.preparedConfig
 	entry.preparedClientLSP = norm.preparedClientLSP
 	entry.preparedClientLSPDef = norm.preparedClientLSPDef
+	releasedWASMBytes := 0
 	for _, r := range entry.resolvedCache {
+		if r.hasWASM() {
+			releasedWASMBytes += 512
+		}
 		r.releaseWASM()
 	}
 	clear(entry.resolvedCache)
 	entry.resolvedOrder = nil
 	entry.resolvedCacheBytes = 0
+	if entry.costCache != nil {
+		entry.costCache.clear()
+		entry.costCache = nil
+	}
+	if entry.snapshot != nil && entry.snapshot.cost != nil {
+		entry.snapshot.cost.clear()
+	}
 	entry.snapshot = nil
 	entry.semCache = nil
 
 	e.analyzeEntryLocked(entry)
 	entry.mu.Unlock()
+
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
+	}
 
 	e.enforceRetainedCacheBudget(uri)
 
@@ -1022,14 +1074,23 @@ func (e *Engine) CloseDocument(uri string) {
 	e.docsMu.Lock()
 	entry := e.docs[uri]
 	delete(e.docs, uri)
+	noDocsLeft := len(e.docs) == 0
 	e.docsMu.Unlock()
 
+	var releasedWASMBytes int
 	if entry != nil {
 		entry.mu.Lock()
 		entry.closed = true
-		entry.hibernateLocked(true)
+		releasedWASMBytes = entry.hibernateLocked(true)
 		e.setEntryRetainedBytesLocked(entry, 0)
 		entry.mu.Unlock()
+	}
+
+	if noDocsLeft && e.linter != nil {
+		e.linter.ClearStatementCache()
+	}
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
 	}
 }
 
@@ -1122,7 +1183,8 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 		e.analyzeEntryLocked(entry)
 	} else if entry.analyzedCostGen != costGen {
 		cp := *entry.snapshot
-		cp.cost = &costMemo{}
+		cp.cost = newCostMemo(entry.costCache)
+		entry.costCache = cp.cost
 		cp.Diagnostics = e.computeDiagnostics(&cp)
 		entry.snapshot = &cp
 		entry.analyzedCostGen = costGen
@@ -1329,14 +1391,15 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	entry.beginCachePass(len(spans))
 
 	var (
-		ss            *scriptState
-		stmts         []*AnalyzedStatement
-		truncated     bool
-		truncatedSpan syntax.ByteSpan
-		branches      []BranchAnalysis
-		lintBranches  []linter.PreparedBranch
-		hasPending    bool
-		hasUnresolved bool
+		ss             *scriptState
+		stmts          []*AnalyzedStatement
+		truncated      bool
+		truncatedSpan  syntax.ByteSpan
+		branches       []BranchAnalysis
+		lintBranches   []linter.PreparedBranch
+		hasPending     bool
+		hasUnresolved  bool
+		freshWASMBytes int
 	)
 
 	maxPinned := e.maxPinnedWASMHandles()
@@ -1348,11 +1411,11 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		stmts = make([]*AnalyzedStatement, 0, min(len(spans), maxStmts))
 		if err == nil {
 			ss.catalogChanges = e.catalogChangesAt(gen)
-			stmts, truncated, truncatedSpan = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
+			stmts, truncated, truncatedSpan, freshWASMBytes = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
 		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
-		entry.endCachePass(maxPinned)
+		freshWASMBytes += entry.endCachePass(maxPinned)
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
 		if ss != nil {
 			e.catalogBuilds.Add(ss.catalogBuilds)
@@ -1368,8 +1431,11 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		}
 	}
 
+	cost := newCostMemo(entry.costCache)
+	entry.costCache = cost
+
 	snap := &DocumentSnapshot{
-		cost:                 &costMemo{},
+		cost:                 cost,
 		bounds:               &boundsMemo{},
 		split:                projectedSplit{sql: proj.SQL, spans: spans},
 		URI:                  entry.uri,
@@ -1429,7 +1495,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	entry.snapshot = snap
 	e.refreshEntryRetainedBytesLocked(entry)
 
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(freshWASMBytes)
 }
 
 func ssVars(ss *scriptState) []DeclaredVarInfo {
@@ -1508,12 +1574,14 @@ func (e *Engine) analyzeStatementsLocked(
 	ss *scriptState,
 	maxStmts int,
 	maxPinned int,
-) (stmts []*AnalyzedStatement, truncated bool, truncatedSpan syntax.ByteSpan) {
+) (stmts []*AnalyzedStatement, truncated bool, truncatedSpan syntax.ByteSpan, freshWASMBytes int) {
 	capStmts := min(len(spans), maxStmts)
 	stmts = make([]*AnalyzedStatement, 0, capStmts)
 	stmtSlab := make([]AnalyzedStatement, capStmts)
 	hasher := sha256.New()
 	var hashScratch [1024]byte
+	enforceSQLByteCap := e.maxPinnedWASM <= 0
+	pinnedSQLBytes := 0
 
 	for _, sp := range spans {
 		stmtSQL := proj.SQL[sp.Start:sp.End]
@@ -1523,11 +1591,13 @@ func (e *Engine) analyzeStatementsLocked(
 
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
 		if len(stmts) >= maxStmts {
-			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}
+			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}, freshWASMBytes
 		}
 
 		stmtHash := sha256String(hasher, stmtSQL, hashScratch[:])
+		prevParses := e.freshParses.Load()
 		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
+		freshParse := e.freshParses.Load() != prevParses
 
 		// SQL takes the cache entry's copy of the same text, not stmtSQL:
 		// resolved results derive strings from it and outlive this pass.
@@ -1554,29 +1624,63 @@ func (e *Engine) analyzeStatementsLocked(
 			cachedRes *cachedResolved
 			hasRes    bool
 		)
+		prevAnalyses := e.freshAnalyses.Load()
 		if cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt)) {
 			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); hasRes {
 				entry.markResolvedActive(cachedRes)
 			}
 		}
+		freshAnalyze := e.freshAnalyses.Load() != prevAnalyses
 
-		if len(stmts) >= maxPinned {
-			// Retain lightweight pure-Go IR/tokens/diagnostics, but release
-			// C++/WASM handles immediately so large files stay bounded in WASM RAM.
-			cachedAST.releaseWASM()
-			if hasRes {
-				cachedRes.releaseWASM()
-			}
-			st.ASTStmt = nil
-			st.ResolvedStmt = nil
-			st.ResolvedStmts = nil
-			st.Catalog = nil
-		}
+		releaseHandles := len(stmts) >= maxPinned ||
+			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
+		deltaPinned, deltaFresh := manageStmtWASMHandlesLocked(
+			st, cachedAST, cachedRes, hasRes, len(stmtSQL), releaseHandles, freshParse || freshAnalyze,
+		)
+		pinnedSQLBytes += deltaPinned
+		freshWASMBytes += deltaFresh
 
 		stmts = append(stmts, st)
 	}
 
-	return stmts, false, syntax.ByteSpan{}
+	return stmts, false, syntax.ByteSpan{}, freshWASMBytes
+}
+
+func manageStmtWASMHandlesLocked(
+	st *AnalyzedStatement,
+	ast *cachedAST,
+	res *cachedResolved,
+	hasRes bool,
+	stmtLen int,
+	releaseHandles bool,
+	didFreshWASM bool,
+) (pinnedDelta, freshDelta int) {
+	if releaseHandles {
+		// Retain lightweight pure-Go IR/tokens/diagnostics, but release
+		// C++/WASM handles immediately so large files stay bounded in WASM RAM.
+		ast.releaseWASM()
+		if hasRes {
+			res.releaseWASM()
+		}
+		st.ASTStmt = nil
+		st.ResolvedStmt = nil
+		st.ResolvedStmts = nil
+		st.Catalog = nil
+		if didFreshWASM {
+			wasm.MaybeReclaim(stmtLen)
+		}
+
+		return 0, 0
+	}
+
+	if ast.hasWASM() || (hasRes && res.hasWASM()) {
+		pinnedDelta = stmtLen
+	}
+	if didFreshWASM {
+		freshDelta = stmtLen
+	}
+
+	return pinnedDelta, freshDelta
 }
 
 func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {

@@ -360,10 +360,11 @@ func (l *Linter) AnalyzeParsed(
 			runtime.KeepAlive(st.out)
 			st.out = nil
 			st.astStmt = nil
+			wasm.MaybeReclaim(len(st.sql))
 		}
 	})
-	wasm.MaybeNudgeGC()
 	p.Release()
+	wasm.MaybeReclaim(len(p.Prepared.Source))
 
 	return p.Prepared, nil
 }
@@ -618,14 +619,17 @@ func (l *Linter) parseInputWithMode(
 	wasm.WithLock(func() {
 		for _, sp := range spans {
 			stmtSQL := proj.SQL[sp.Start:sp.End]
-			prep, parsed := parseStmtWithCacheLocked(stmtSQL, proj.OffsetMap, sp, parserOpts, stmtCache, keepParserAST)
+			prep, parsed, didParse := parseStmtWithCacheLocked(stmtSQL, proj.OffsetMap, sp, parserOpts, stmtCache, keepParserAST)
 			prepStmts = append(prepStmts, prep)
 			parsedStmts = append(parsedStmts, parsed)
+			if !keepParserAST && didParse {
+				wasm.MaybeReclaim(len(stmtSQL))
+			}
 		}
 
 		branchErrs, branches = parseBranchesLocked(src, tokens, proj.Branches, parserOpts, stmtCache)
 	})
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(src))
 
 	in.Statements = prepStmts
 	in.BranchErrors = branchErrs
@@ -707,7 +711,7 @@ func parseStmtWithCacheLocked(
 	parserOpts *googlesql.ParserOptions,
 	cache *StmtArenaCache,
 	keepParserAST bool,
-) (PreparedStatement, parsedStatement) {
+) (PreparedStatement, parsedStatement, bool) {
 	var (
 		key       [32]byte
 		entry     StmtArenaEntry
@@ -719,7 +723,7 @@ func parseStmtWithCacheLocked(
 		key = StmtCacheKey(stmtSQL, defaultStmtOptsKey)
 		entry, cacheHit = cache.Get(key)
 		if cacheHit && (!keepParserAST || entry.ParseErr != nil || entry.FlatAST == nil) {
-			return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}
+			return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}, false
 		}
 	}
 
@@ -738,11 +742,11 @@ func parseStmtWithCacheLocked(
 			}
 		}
 
-		return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}
+		return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}, true
 	}
 
 	if isNilNode(astStmt) {
-		return preparedStmtFromEntry(stmtSQL, om, sp, StmtArenaEntry{}), parsedStatement{sql: stmtSQL}
+		return preparedStmtFromEntry(stmtSQL, om, sp, StmtArenaEntry{}), parsedStatement{sql: stmtSQL}, true
 	}
 
 	if !cacheHit {
@@ -760,14 +764,14 @@ func parseStmtWithCacheLocked(
 	if !keepParserAST {
 		runtime.KeepAlive(out)
 
-		return ps, parsedStatement{sql: stmtSQL}
+		return ps, parsedStatement{sql: stmtSQL}, true
 	}
 
 	return ps, parsedStatement{
 		sql:     stmtSQL,
 		out:     out,
 		astStmt: astStmt,
-	}
+	}, true
 }
 
 func hasPendingASTStmts(stmts []parsedStatement) bool {

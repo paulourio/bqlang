@@ -21,24 +21,39 @@ func (entry *docEntry) beginCachePass(_ int) {
 
 // endCachePass drops idle entries beyond maxIdleStmtCacheEntries or
 // maxIdleStmtCacheBytesPerDoc (oldest first) and releases WASM handles beyond
-// maxPinnedWASM.
-func (entry *docEntry) endCachePass(maxPinnedWASM int) {
-	entry.astOrder, entry.astCacheBytes = pruneStmtCacheByPassLocked(
+// maxPinnedWASM. It returns an estimate of released WASM-backed SQL bytes so
+// callers can schedule reclamation outside the WASM lock.
+func (entry *docEntry) endCachePass(maxPinnedWASM int) int {
+	var releasedWASM int
+	entry.astOrder, entry.astCacheBytes, releasedWASM = pruneStmtCacheByPassLocked(
 		entry.astCache,
 		entry.astOrder,
 		entry.passSeq,
 		maxIdleStmtCacheEntries,
 		maxIdleStmtCacheBytesPerDoc,
 	)
-	entry.resolvedOrder, entry.resolvedCacheBytes = pruneStmtCacheByPassLocked(
+	var releasedRes int
+	entry.resolvedOrder, entry.resolvedCacheBytes, releasedRes = pruneStmtCacheByPassLocked(
 		entry.resolvedCache,
 		entry.resolvedOrder,
 		entry.passSeq,
 		maxIdleStmtCacheEntries,
 		maxIdleStmtCacheBytesPerDoc,
 	)
-	capPinnedWASMHandles(entry.astCache, entry.astOrder, maxPinnedWASM)
-	capPinnedWASMHandles(entry.resolvedCache, entry.resolvedOrder, maxPinnedWASM)
+	releasedWASM += releasedRes
+	releasedWASM += capPinnedWASMHandles(entry.astCache, entry.astOrder, maxPinnedWASM)
+	releasedWASM += capPinnedWASMHandles(entry.resolvedCache, entry.resolvedOrder, maxPinnedWASM)
+
+	return releasedWASM
+}
+
+func releaseWASMIfPresent(v wasmReleaser) int {
+	if !v.hasWASM() {
+		return 0
+	}
+	v.releaseWASM()
+
+	return 512
 }
 
 func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
@@ -47,9 +62,9 @@ func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
 	curPass uint64,
 	maxIdle int,
 	maxIdleBytes int64,
-) ([]K, int64) {
+) ([]K, int64, int) {
 	if len(order) == 0 {
-		return order, 0
+		return order, 0, 0
 	}
 
 	idleCount := 0
@@ -69,12 +84,13 @@ func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
 			}
 		}
 
-		return order, totalBytes
+		return order, totalBytes, 0
 	}
 
 	// Compact order in place to avoid allocating a fresh order slice on every
 	// single-keystroke prune, shrinking only when capacity is >2x length.
 	w := 0
+	releasedWASM := 0
 	for _, k := range order {
 		v, ok := cache[k]
 		if !ok {
@@ -83,7 +99,7 @@ func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
 
 		isIdle := v.lastUsedPass() != curPass
 		if isIdle && (idleCount > maxIdle || idleBytes > maxIdleBytes) {
-			v.releaseWASM()
+			releasedWASM += releaseWASMIfPresent(v)
 			delete(cache, k)
 			idleCount--
 			idleBytes -= int64(v.estimatedBytes())
@@ -104,7 +120,7 @@ func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
 		order = shrunk
 	}
 
-	return order, totalBytes
+	return order, totalBytes, releasedWASM
 }
 
 type wasmReleaser interface {
@@ -112,7 +128,7 @@ type wasmReleaser interface {
 	releaseWASM()
 }
 
-func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K, maxPinned int) {
+func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K, maxPinned int) int {
 	if maxPinned < 0 {
 		maxPinned = 0
 	}
@@ -125,9 +141,10 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 	}
 
 	if pinned <= maxPinned {
-		return
+		return 0
 	}
 
+	released := 0
 	toRelease := pinned - maxPinned
 	for _, k := range order {
 		if toRelease <= 0 {
@@ -136,9 +153,12 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 
 		if v, ok := cache[k]; ok && v.hasWASM() {
 			v.releaseWASM()
+			released += 512
 			toRelease--
 		}
 	}
+
+	return released
 }
 
 // markASTActive records that the current pass used c.

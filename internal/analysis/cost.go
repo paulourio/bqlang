@@ -403,6 +403,18 @@ func (c *stmtCostCache) clear() {
 	c.mu.Unlock()
 }
 
+func (c *stmtCostCache) estimatedBytes() int64 {
+	if c == nil {
+		return 0
+	}
+
+	c.mu.Lock()
+	n := int64(c.approxBytes) + int64(cap(c.order))*160
+	c.mu.Unlock()
+
+	return n
+}
+
 func approxStmtCostEntryBytes(key stmtCostKey, val cachedStmtCost) int {
 	n := 256
 	n += len(key.billingProject) + len(key.defaultProject) + len(key.defaultDataset) + len(key.dryRunDataset)
@@ -473,6 +485,22 @@ func (m *costMemo) clear() {
 	if cache != nil {
 		cache.clear()
 	}
+}
+
+func (m *costMemo) estimatedBytes() int64 {
+	if m == nil {
+		return 0
+	}
+
+	m.mu.Lock()
+	cache := m.stmts
+	var summaryBytes int64
+	if m.summary != nil {
+		summaryBytes = int64(len(m.summary.Statements)) * 256
+	}
+	m.mu.Unlock()
+
+	return summaryBytes + cache.estimatedBytes()
 }
 
 // documentCost returns computeDocumentCost(snap), reusing the memoized
