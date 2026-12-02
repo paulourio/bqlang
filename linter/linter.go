@@ -130,11 +130,12 @@ type CheckOptions struct {
 }
 
 // CheckResult holds diagnostics from CheckWithMeta along with unique referenced
-// catalog tables and ML models extracted from the parsed statements.
+// catalog tables, ML models, and stored procedures extracted from the parsed statements.
 type CheckResult struct {
 	Diagnostics []Diagnostic
 	TableRefs   []catalog.TableRef
 	ModelRefs   []catalog.TableRef
+	RoutineRefs []catalog.TableRef
 }
 
 // InnerAnalyzeErr captures a semantic error from an inner statement inside a
@@ -293,20 +294,23 @@ func (l *Linter) CheckWithMeta(ctx context.Context, src string, opts CheckOption
 	}
 
 	var (
-		refs      []catalog.TableRef
-		modelRefs []catalog.TableRef
+		refs        []catalog.TableRef
+		modelRefs   []catalog.TableRef
+		routineRefs []catalog.TableRef
 	)
 	if parsed.eff.resolve && parsed.eff.store != nil {
 		defProj := parsed.eff.store.DefaultProject()
 		defDS := parsed.eff.store.DefaultDataset()
 		refs = CollectPreparedTableRefs(prepared, defProj, defDS)
 		modelRefs = CollectPreparedModelRefs(prepared, defProj, defDS)
+		routineRefs = CollectPreparedRoutineRefs(prepared, defProj, defDS)
 	}
 
 	return CheckResult{
 		Diagnostics: diags,
 		TableRefs:   refs,
 		ModelRefs:   modelRefs,
+		RoutineRefs: routineRefs,
 	}, nil
 }
 
@@ -574,12 +578,13 @@ func parseSingleStatementLocked(
 }
 
 type resolveScriptState struct {
-	store        *catalog.Store
-	tf           *googlesql.TypeFactory
-	overlay      *catalog.ScriptOverlay
-	analyzerOpts *googlesql.AnalyzerOptions
-	parserOpts   *googlesql.ParserOptions
-	cat          *catalog.Catalog
+	store         *catalog.Store
+	tf            *googlesql.TypeFactory
+	overlay       *catalog.ScriptOverlay
+	overlayTables map[string]*catalog.TableMeta
+	analyzerOpts  *googlesql.AnalyzerOptions
+	parserOpts    *googlesql.ParserOptions
+	cat           *catalog.Catalog
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
 	loopUntyped []string
@@ -1141,36 +1146,156 @@ func registerTempTableFromOutputLocked(out *googlesql.AnalyzerOutput, ss *resolv
 		return
 	}
 
-	namePath, cols, isTemp, ok := extractResolvedCreateTableLocked(rs)
+	if alterStmt, isAlter := rs.(*googlesql.ResolvedAlterTableStmt); isAlter {
+		applyAlterTableToOverlayLocked(alterStmt, ss)
+
+		return
+	}
+
+	namePath, cols, isTemp, isReplace, ok := extractResolvedCreateTableLocked(rs)
 	if !ok {
 		return
 	}
 
-	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	ref := catalog.TableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	if ref.Table == "" {
 		return
 	}
 
 	if isTemp {
 		_ = ss.overlay.AddTempTable(ref, cols)
+		if ss.overlayTables == nil {
+			ss.overlayTables = make(map[string]*catalog.TableMeta)
+		}
+
+		ss.overlayTables[ref.NormalizedKey()] = catalog.NewOverlayTableMeta(ref, cols, true)
 
 		return
 	}
 
-	if _, exists := ss.store.GetTable(ref); exists {
+	if !isReplace {
+		if _, exists := ss.store.GetTable(ref); exists {
+			return
+		}
+	}
+
+	meta := catalog.NewOverlayTableMeta(ref, cols, false)
+	_ = ss.overlay.AddTableMeta(meta)
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+
+	ss.overlayTables[ref.NormalizedKey()] = meta
+}
+
+func applyAlterTableToOverlayLocked(stmt *googlesql.ResolvedAlterTableStmt, ss *resolveScriptState) {
+	namePath, _ := stmt.NamePath()
+	ref := catalog.TableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	if ref.Table == "" {
 		return
 	}
 
-	_ = ss.overlay.AddTableMeta(catalog.NewOverlayTableMeta(ref, cols, false))
+	key := ref.NormalizedKey()
+	base := ss.overlayTables[key]
+	if base == nil {
+		if tm, ok := ss.store.GetTable(ref); ok {
+			base = tm
+		}
+	}
+
+	if base == nil {
+		return
+	}
+
+	actions, err := stmt.AlterActionList()
+	if err != nil || len(actions) == 0 {
+		return
+	}
+
+	cols := slices.Clone(base.Schema)
+	changed := false
+	for _, act := range actions {
+		var ok bool
+		cols, ok = applyAlterColumnActionLocked(ref, cols, act)
+		if ok {
+			changed = true
+		}
+	}
+
+	if !changed {
+		return
+	}
+
+	updated := *base
+	updated.Schema = cols
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+
+	ss.overlayTables[key] = &updated
+	_ = ss.overlay.AddTableMeta(&updated)
+}
+
+func applyAlterColumnActionLocked(
+	ref catalog.TableRef,
+	cols []catalog.ColumnMeta,
+	act googlesql.ResolvedAlterActionNode,
+) ([]catalog.ColumnMeta, bool) {
+	switch a := act.(type) {
+	case *googlesql.ResolvedAddColumnAction:
+		return applyAddColumnActionLocked(ref, cols, a)
+	case *googlesql.ResolvedDropColumnAction:
+		nm, _ := a.Name()
+		if nm == "" {
+			return cols, false
+		}
+
+		prevLen := len(cols)
+		cols = slices.DeleteFunc(cols, func(c catalog.ColumnMeta) bool {
+			return strings.EqualFold(c.Name, nm)
+		})
+
+		return cols, len(cols) != prevLen
+	default:
+		return cols, false
+	}
+}
+
+func applyAddColumnActionLocked(
+	ref catalog.TableRef,
+	cols []catalog.ColumnMeta,
+	a *googlesql.ResolvedAddColumnAction,
+) ([]catalog.ColumnMeta, bool) {
+	cd, err := a.ColumnDefinition()
+	if err != nil || isNilNode(cd) {
+		return cols, false
+	}
+
+	nm, _ := cd.Name()
+	tp, _ := cd.Type()
+	if nm == "" || slices.ContainsFunc(cols, func(c catalog.ColumnMeta) bool {
+		return strings.EqualFold(c.Name, nm)
+	}) {
+		return cols, false
+	}
+
+	addedMeta := catalog.NewOverlayTableMeta(ref, []catalog.OverlayColumn{{Name: nm, Type: tp}}, false)
+	if len(addedMeta.Schema) == 0 {
+		return cols, false
+	}
+
+	return append(cols, addedMeta.Schema[0]), true
 }
 
 func extractResolvedCreateTableLocked(
 	rs googlesql.ResolvedStatementNode,
-) (namePath []string, cols []catalog.OverlayColumn, isTemp, ok bool) {
+) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {
 	switch stmt := rs.(type) {
 	case *googlesql.ResolvedCreateTableAsSelectStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		outCols, _ := stmt.OutputColumnList()
 		for _, oc := range outCols {
@@ -1186,10 +1311,12 @@ func extractResolvedCreateTableLocked(
 			}
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	case *googlesql.ResolvedCreateTableStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		colDefs, _ := stmt.ColumnDefinitionList()
 		for _, cd := range colDefs {
@@ -1202,9 +1329,9 @@ func extractResolvedCreateTableLocked(
 			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	default:
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
 }
 
@@ -2188,7 +2315,7 @@ func collectStatementTableRefKeysLocked(astStmt googlesql.ASTNode, defProj, defD
 		}
 
 		parts, _ := pe.ToIdentifierVector()
-		ref := tableRefFromPath(parts, defProj, defDS)
+		ref := catalog.TableRefFromPath(parts, defProj, defDS)
 		if ref.Table != "" {
 			keys[strings.ToLower(ref.FullName())] = struct{}{}
 		}
@@ -2273,44 +2400,6 @@ func walkASTNodesLocked(node googlesql.ASTNode, fn func(googlesql.ASTNode) bool)
 		if childErr == nil && !isNilNode(child) {
 			walkASTNodesLocked(child, fn)
 		}
-	}
-}
-
-func tableRefFromPath(parts []string, defProj, defDS string) catalog.TableRef {
-	cleaned := make([]string, 0, len(parts))
-	for _, raw := range parts {
-		if seg := strings.Trim(raw, "`"); seg != "" {
-			cleaned = append(cleaned, seg)
-		}
-	}
-
-	if len(cleaned) == 1 {
-		var split []string
-		for seg := range strings.SplitSeq(cleaned[0], ".") {
-			if seg = strings.Trim(seg, "`"); seg != "" {
-				split = append(split, seg)
-			}
-		}
-		cleaned = split
-	}
-
-	if len(cleaned) > 3 {
-		cleaned = []string{
-			strings.Join(cleaned[:len(cleaned)-2], "."),
-			cleaned[len(cleaned)-2],
-			cleaned[len(cleaned)-1],
-		}
-	}
-
-	switch len(cleaned) {
-	case 1:
-		return catalog.TableRef{Project: defProj, Dataset: defDS, Table: cleaned[0]}
-	case 2:
-		return catalog.TableRef{Project: defProj, Dataset: cleaned[0], Table: cleaned[1]}
-	case 3:
-		return catalog.TableRef{Project: cleaned[0], Dataset: cleaned[1], Table: cleaned[2]}
-	default:
-		return catalog.TableRef{}
 	}
 }
 

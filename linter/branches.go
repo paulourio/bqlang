@@ -2,6 +2,7 @@ package linter
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -218,7 +219,7 @@ func (l *Linter) runBranchRules(
 		br := &branches[bi]
 		brInput := input
 		brInput.Projected = br.Projected
-		scriptTempTables, scriptVars := branchScriptContext(input.Statements, br.Branch.BlockStart)
+		scriptTempTables, scriptVars := branchScriptContext(input.Statements, branches, br)
 
 		for si := range br.Statements {
 			st := &br.Statements[si]
@@ -239,13 +240,59 @@ func (l *Linter) runBranchRules(
 }
 
 // branchScriptContext collects temporary tables and declared script variables
-// introduced by primary statements that finish before blockStart, so rules
-// running on secondary Jinja branches see the same script context as primary
-// statements.
-func branchScriptContext(stmts []PreparedStatement, blockStart int) (temps, vars map[string]struct{}) {
+// visible at the start of br. For a top-level secondary branch, this is the
+// primary statements finishing before br.Branch.BlockStart. For a nested
+// secondary branch enclosed inside one or more outer secondary branches,
+// primary statements are cut off at the outermost enclosing block's BlockStart
+// (preventing primary-branch definitions inside outer {% if %} blocks from
+// bleeding in) and each enclosing secondary branch contributes statements
+// inside its own body before the next inner block's BlockStart.
+func branchScriptContext(stmts []PreparedStatement, branches []PreparedBranch, br *PreparedBranch) (temps, vars map[string]struct{}) {
+	enclosing := enclosingSecondaryBranches(branches, br)
+
+	primaryCutoff := br.Branch.BlockStart
+	if len(enclosing) > 0 {
+		primaryCutoff = enclosing[0].Branch.BlockStart
+	}
+
+	temps, vars = collectBranchContextRange(temps, vars, stmts, 0, primaryCutoff)
+
+	for ei, enc := range enclosing {
+		nextCutoff := br.Branch.BlockStart
+		if ei+1 < len(enclosing) {
+			nextCutoff = enclosing[ei+1].Branch.BlockStart
+		}
+
+		temps, vars = collectBranchContextRange(temps, vars, enc.Statements, enc.Branch.BodyStart, nextCutoff)
+	}
+
+	return temps, vars
+}
+
+func enclosingSecondaryBranches(branches []PreparedBranch, br *PreparedBranch) []*PreparedBranch {
+	var enclosing []*PreparedBranch
+	for i := range branches {
+		cand := &branches[i]
+		if cand != br && cand.Branch.BodyStart <= br.Branch.BlockStart && br.Branch.BlockEnd <= cand.Branch.BodyEnd {
+			enclosing = append(enclosing, cand)
+		}
+	}
+
+	slices.SortFunc(enclosing, func(a, b *PreparedBranch) int {
+		return a.Branch.BlockStart - b.Branch.BlockStart
+	})
+
+	return enclosing
+}
+
+func collectBranchContextRange(
+	temps, vars map[string]struct{},
+	stmts []PreparedStatement,
+	minStart, maxEnd int,
+) (map[string]struct{}, map[string]struct{}) {
 	for i := range stmts {
 		st := &stmts[i]
-		if st.ParseErr != nil || st.FlatAST == nil || st.OrigSpan.End > blockStart {
+		if st.ParseErr != nil || st.FlatAST == nil || st.OrigSpan.Start < minStart || st.OrigSpan.End > maxEnd {
 			continue
 		}
 
@@ -307,13 +354,28 @@ type branchRuns struct {
 }
 
 // branchRunKey identifies a statement of one projection together with the
-// script-level temp-table / variable counts visible to it.
+// exact set of script-level temp-table and variable names visible to it.
 type branchRunKey struct {
-	om        *syntax.OffsetMap
-	span      syntax.ByteSpan
-	flat      *sqlir.FlatAST
-	tempCount int
-	varCount  int
+	om      *syntax.OffsetMap
+	span    syntax.ByteSpan
+	flat    *sqlir.FlatAST
+	tempKey string
+	varKey  string
+}
+
+func branchNameSetKey(m map[string]struct{}) string {
+	if len(m) == 0 {
+		return ""
+	}
+
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+
+	slices.Sort(names)
+
+	return strings.Join(names, "\x00")
 }
 
 // findings returns the findings of the rules on st, a statement of
@@ -324,11 +386,11 @@ func (r *branchRuns) findings(
 	scriptTempTables, scriptVars map[string]struct{},
 ) []rules.Finding {
 	key := branchRunKey{
-		om:        brInput.Projected.OffsetMap,
-		span:      st.ShadowSpan,
-		flat:      st.FlatAST,
-		tempCount: len(scriptTempTables),
-		varCount:  len(scriptVars),
+		om:      brInput.Projected.OffsetMap,
+		span:    st.ShadowSpan,
+		flat:    st.FlatAST,
+		tempKey: branchNameSetKey(scriptTempTables),
+		varKey:  branchNameSetKey(scriptVars),
 	}
 	if found, done := r.found[key]; done && !r.l.noBranchRunSharing {
 		return found

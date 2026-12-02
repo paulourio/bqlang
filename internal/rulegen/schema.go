@@ -129,20 +129,23 @@ func lintKeySchema(k lintKey) obj {
 }
 
 // ruleSelectorSchema accepts every selector bqconfig matches: rule codes,
-// domain prefixes, ALL, and DEFAULT in any letter case, plus slugs and
-// aliases. With presets it also accepts the rule sets, which [lint.severity]
+// domain prefixes, and ALL in any letter case, plus slugs and aliases. With
+// presets it also accepts DEFAULT and the rule sets, which [lint.severity]
 // keys reject. The enum branch drives editor completion.
 func ruleSelectorSchema(rules []linter.RuleMeta, presets bool) obj {
-	enum := []string{"ALL", "DEFAULT"}
-	enum = append(enum, rulePrefixes(rules)...)
-	desc := "Rule selector: a rule code, slug, or alias, a domain prefix, ALL, or DEFAULT."
+	enum := []string{"ALL"}
+	desc := "Rule selector: a rule code, slug, or alias, a domain prefix, or ALL."
 
 	if presets {
+		enum = append(enum, "DEFAULT")
+		enum = append(enum, rulePrefixes(rules)...)
 		for _, p := range bqconfig.RulePresets() {
 			enum = append(enum, p.Name())
 		}
 
 		desc = "Rule selector: a rule code, slug, or alias, a domain prefix, a rule set such as @ast-only, ALL, or DEFAULT."
+	} else {
+		enum = append(enum, rulePrefixes(rules)...)
 	}
 
 	alts := make([]string, 0, len(rules)+len(enum))

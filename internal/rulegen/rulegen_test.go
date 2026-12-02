@@ -183,7 +183,8 @@ func TestRenderSchemaCoversRegistrySelectors(t *testing.T) {
 		assert.NotContains(t, sevEnum, p.Name())
 	}
 
-	assert.Contains(t, sevEnum, "DEFAULT")
+	assert.NotContains(t, sevEnum, "DEFAULT")
+	assert.Contains(t, sevEnum, "ALL")
 }
 
 // TestRenderIndexListsRuleSets checks the rule set table against the
