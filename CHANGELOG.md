@@ -4,6 +4,12 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-02
+
+### Fixed
+
+- Root table-path completion (`FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`) no longer emits bare `table` or `dataset.table` items that outrank qualified suggestions for cached tables outside `(default_project, default_dataset)`. Foreign-scope cached tables now display the concise table name as `label` with the full `project.dataset.table` in `detail` and `labelDetails.description`, insert the full qualified table ID (backtick-quoted when needed) via `insertText`/`textEdit`, and deduplicate by `(label, insertText)` so identically named tables across different projects or datasets remain distinct.
+
 ## [1.13.1] - 2026-12-02
 
 ### Fixed
