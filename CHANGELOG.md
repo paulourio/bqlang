@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-02
+
 ### Fixed
 
 - `bqpls` now answers document-scoped requests against the text present when each request arrives rather than concurrent state modified by later `textDocument/didChange` or `textDocument/didClose` notifications. `runDispatcher` runs `prepareFeatureRequest` synchronously to capture an immutable `*analysis.Snapshot` (`Engine.Snapshot`) or `analysis.TextSnapshot` (`Engine.TextSnapshot`) before spawning worker goroutines for semantic tokens, hover, completion, signature help, inline completion, definition, document symbols, code lens, code actions, formatting, `bqpls/statements`, `bqpls/documentTables`, `bqpls/refreshCost`, and `bqpls.applyFixAll`. Post-fetch `Hover` retries re-analyze in place against the captured snapshot if the document changes or closes mid-wait, `bqpls/refreshCost` cancels debounce timers and enqueues dry runs synchronously on dispatch so workers cannot cancel a later edit's timer, and unversioned `bqpls.applyFixAll` checks the current document version before sending `workspace/applyEdit`.
