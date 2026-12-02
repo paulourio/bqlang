@@ -347,8 +347,7 @@ func (p *printer) visitBinaryExpression(n *googlesql.ASTBinaryExpression, d prin
 		rhsAlign = " \v"
 	}
 
-	lhs, _ := n.Lhs()
-	rhs, _ := n.Rhs()
+	lhs, rhs := p.tree.binaryOperands(n)
 
 	if lhsAlign != "" {
 		p.acceptLeftAligned(lhs, d)
@@ -373,14 +372,15 @@ func (p *printer) visitBinaryExpression(n *googlesql.ASTBinaryExpression, d prin
 }
 
 func (p *printer) printBinaryOp(n *googlesql.ASTBinaryExpression, lhsAlign, rhsAlign string) {
-	op, _ := n.Op()
-	isNot, _ := n.IsNot()
+	op := p.tree.binaryOp(n)
 
 	if sym := binaryOpSymbol(op); sym != "" {
 		p.print(lhsAlign + sym + rhsAlign)
 
 		return
 	}
+
+	isNot, _ := n.IsNot()
 
 	switch op {
 	case googlesql.ASTBinaryExpressionEnums_OpNotSet:
@@ -460,6 +460,10 @@ func (p *printer) printNotKeywordOp(isNot bool, posKw, negKw, lhsAlign, rhsAlign
 }
 
 func (p *printer) flushCommentsBeforeOperator(prev, next googlesql.ASTNode) {
+	if !p.hasComments() {
+		return
+	}
+
 	_, b := p.tree.span(prev)
 	e, _ := p.tree.span(next)
 
@@ -514,8 +518,7 @@ func (p *printer) visitConcatExpr(n *googlesql.ASTConcatExpr, d printerData) {
 func (p *printer) visitBitwiseShiftExpression(n *googlesql.ASTBitwiseShiftExpression, d printerData) {
 	p.moveBefore(n)
 	p.printOpenParenIfNeeded(n)
-	lhs, _ := n.Lhs()
-	rhs, _ := n.Rhs()
+	lhs, rhs := p.tree.bitwiseShiftOperands(n)
 	isLeft, _ := n.IsLeftShift()
 
 	p.accept(lhs, d)
@@ -950,7 +953,8 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	pp.printOpenParenIfNeeded(n)
 
 	allArgs := functionCallArgs(p.tree, n)
-	chained, _ := n.IsChainedCall()
+	callInfo := p.tree.funcCallInfo(n)
+	chained := callInfo.chained
 	sigOffset := 0
 	callArgs := allArgs
 
@@ -962,7 +966,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 		sigOffset = 1
 	}
 
-	mods := readCallModifiers(n)
+	mods := callInfo.mods
 	simple := len(callArgs) <= 4 &&
 		mods.count() <= 1 &&
 		p.areSimpleExprs(callArgs) &&
@@ -976,7 +980,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 		pp.incDepth()
 	}
 
-	if distinct, _ := n.Distinct(); distinct {
+	if callInfo.distinct {
 		pp.print(pp.keyword("DISTINCT"))
 
 		if !simple {
@@ -1149,9 +1153,8 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 		return
 	}
 
-	parent := p.tree.parent(n)
-
 	if p.fmt.opts.TableNameStyle != Unspecified {
+		parent := p.tree.parent(n)
 		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(p.tree, path) {
 			p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 
@@ -1464,11 +1467,37 @@ func (p *printer) visitParameterExpr(n *googlesql.ASTParameterExpr, d printerDat
 
 func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerData) {
 	p.moveBefore(n)
+
+	if !p.hasComments() {
+		// Pre-populate span before printOpenParenIfNeeded so isParenthesized
+		// can skip its WASM call when no '(' precedes the path; tryPrintSimplePath
+		// uses this exact span immediately after.
+		start, end := p.tree.span(n)
+		p.printOpenParenIfNeeded(n)
+
+		tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.tree, n)
+		if p.tryPrintSimplePathSpan(start, end, tablePath, d.rawIdentifiers) {
+			p.printCloseParenIfNeeded(n)
+
+			return
+		}
+
+		p.printPathNames(n, tablePath, d)
+		p.printCloseParenIfNeeded(n)
+
+		return
+	}
+
 	p.printOpenParenIfNeeded(n)
 
-	names := selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, n)
-	sharedSegs := p.sharedSpanPathSegments(names)
 	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.tree, n)
+	p.printPathNames(n, tablePath, d)
+	p.printCloseParenIfNeeded(n)
+}
+
+func (p *printer) printPathNames(n *googlesql.ASTPathExpression, tablePath bool, d printerData) {
+	names := pathIdentifiers(p.tree, n)
+	sharedSegs := p.sharedSpanPathSegments(names)
 
 	for i, name := range names {
 		if i > 0 {
@@ -1482,8 +1511,97 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 			p.accept(name, d)
 		}
 	}
+}
 
-	p.printCloseParenIfNeeded(n)
+// tryPrintSimplePathSpan prints a comment-free, unquoted ASCII path directly
+// from its byte span instead of fetching each ASTIdentifier child individually.
+func (p *printer) tryPrintSimplePathSpan(start, end int, tablePath, rawIdentifiers bool) bool {
+	if start < 0 || start >= end || end > len(p.input) {
+		return false
+	}
+
+	if (start > 0 && p.input[start-1] == '`') || (end < len(p.input) && p.input[end] == '`') {
+		return false
+	}
+
+	raw := p.input[start:end]
+	if !isSimpleDottedPath(raw) {
+		return false
+	}
+
+	segStart := 0
+	for i := range len(raw) {
+		if raw[i] == '.' {
+			if segStart > 0 {
+				p.print(".")
+			}
+
+			p.printPathIdentifier(raw[segStart:i], tablePath, rawIdentifiers)
+			segStart = i + 1
+		}
+	}
+
+	if segStart > 0 {
+		p.print(".")
+	}
+
+	p.printPathIdentifier(raw[segStart:], tablePath, rawIdentifiers)
+
+	return true
+}
+
+func isSimpleDottedPath(s string) bool {
+	if s == "" || s[0] == '.' || s[len(s)-1] == '.' {
+		return false
+	}
+
+	prevDot := false
+	for i := range len(s) {
+		ch := s[i]
+		if ch == '.' {
+			if prevDot {
+				return false
+			}
+
+			prevDot = true
+
+			continue
+		}
+
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			prevDot = false
+
+			continue
+		}
+
+		return false
+	}
+
+	return true
+}
+
+func pathIdentifiers(tree *treeCache, n *googlesql.ASTPathExpression) []*googlesql.ASTIdentifier {
+	if f := tree.facts(n); f != nil && f.known&knowChildren != 0 {
+		return selectChildrenOfType[*googlesql.ASTIdentifier](tree, n)
+	}
+
+	num, err := n.NumNames()
+	if err != nil || num <= 0 {
+		return nil
+	}
+
+	names := make([]*googlesql.ASTIdentifier, 0, num)
+	for i := range num {
+		id, nerr := n.Name(i)
+		if nerr != nil || !nodeDefined(id) {
+			continue
+		}
+
+		names = append(names, id)
+		tree.setParent(id, n)
+	}
+
+	return names
 }
 
 func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool) {

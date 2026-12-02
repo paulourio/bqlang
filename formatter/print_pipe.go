@@ -187,7 +187,7 @@ func (p *printer) printPipeSelectLike(kw string, sel *googlesql.ASTSelect, d pri
 		p.accept(sa, d)
 	}
 
-	d.singleLineCols = p.maybeSingleLineColumns(sel)
+	d.singleLineCols = p.maybeSingleLineColumns(sel, sl)
 
 	if nodeDefined(sl) {
 		p.accept(sl, d)
@@ -276,9 +276,10 @@ func (p *printer) visitPipeAggregate(n *googlesql.ASTPipeAggregate, d printerDat
 		p.accept(wm, d)
 	}
 
-	d.singleLineCols = p.maybeSingleLineColumns(sel)
+	sl, _ := sel.SelectList()
+	d.singleLineCols = p.maybeSingleLineColumns(sel, sl)
 
-	if sl, _ := sel.SelectList(); nodeDefined(sl) && p.tree.numChildren(sl) > 0 {
+	if nodeDefined(sl) && len(p.tree.selectColumns(sl)) > 0 {
 		p.accept(sl, d)
 	}
 

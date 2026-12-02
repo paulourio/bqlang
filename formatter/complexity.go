@@ -52,8 +52,7 @@ func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 
 		return p.isSimpleExpr(lhs) && p.isSimpleExpr(rhs)
 	case *googlesql.ASTBinaryExpression:
-		lhs, _ := b.Lhs()
-		rhs, _ := b.Rhs()
+		lhs, rhs := p.tree.binaryOperands(b)
 
 		return p.isSimpleExpr2(lhs) && p.isSimpleExpr(rhs)
 	case *googlesql.ASTConcatExpr:
@@ -171,8 +170,7 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 func (p *printer) hasSimpleOperands(n googlesql.ASTExpressionNode) bool {
 	switch b := n.(type) {
 	case *googlesql.ASTBinaryExpression:
-		lhs, _ := b.Lhs()
-		rhs, _ := b.Rhs()
+		lhs, rhs := p.tree.binaryOperands(b)
 
 		return p.hasSimpleOperands(lhs) && p.hasSimpleOperands(rhs)
 	case *googlesql.ASTConcatExpr:
@@ -186,30 +184,34 @@ func (p *printer) hasSimpleOperands(n googlesql.ASTExpressionNode) bool {
 	}
 }
 
-// simpleCallKey identifies one function call node of the formatted input by
-// its byte range; no two distinct call nodes share both offsets.
-type simpleCallKey struct {
-	start, end, maxArgs int
-}
-
 func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
-	if p.simpleCalls == nil {
+	f := p.tree.facts(n)
+	if f == nil {
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
 
-	start, end := p.tree.span(n)
-	if end <= start { // location unavailable: do not risk a key collision
+	var knowBit factMask
+	var valBit factFlags
+
+	switch maxArgs {
+	case 2:
+		knowBit, valBit = knowSimpleCall2, flagSimpleCall2
+	case 4:
+		knowBit, valBit = knowSimpleCall4, flagSimpleCall4
+	default:
 		return p.computeSimpleFunctionCall(n, maxArgs)
 	}
 
-	key := simpleCallKey{start: start, end: end, maxArgs: maxArgs}
-
-	if v, ok := p.simpleCalls[key]; ok {
-		return v
+	if f.known&knowBit != 0 {
+		return f.flags&valBit != 0
 	}
 
 	v := p.computeSimpleFunctionCall(n, maxArgs)
-	p.simpleCalls[key] = v
+	if v {
+		f.flags |= valBit
+	}
+
+	f.known |= knowBit
 
 	return v
 }
@@ -220,7 +222,7 @@ func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArg
 		return false
 	}
 
-	mods := readCallModifiers(n)
+	mods := p.tree.funcCallInfo(n).mods
 
 	return mods.count() <= 1 &&
 		p.areSimpleExprs2(args) &&
@@ -323,21 +325,22 @@ func isSimpleColumnSchema2(tree *treeCache, n googlesql.ASTNode) bool {
 
 // maybeSingleLineColumns inspects a SELECT to determine whether its columns may
 // be rendered on a single line.
-func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
-	sl, err := n.SelectList()
-	if err != nil || !nodeDefined(sl) {
+func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect, sl *googlesql.ASTSelectList) bool {
+	if !nodeDefined(sl) {
 		return false
 	}
 
-	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, sl)
+	cols := p.tree.selectColumns(sl)
 	if len(cols) > p.fmt.opts.MaxColumnsForSingleLineSelect {
 		return false
 	}
 
-	_, e := p.tree.span(n)
-	if e > 0 {
-		if lhs, _ := extensions.SplitComments(p.fmt.comments.comments, e-1); len(lhs) > 0 {
-			return false
+	if p.hasComments() {
+		_, e := p.tree.span(n)
+		if e > 0 {
+			if lhs, _ := extensions.SplitComments(p.fmt.comments.comments, e-1); len(lhs) > 0 {
+				return false
+			}
 		}
 	}
 
@@ -345,20 +348,20 @@ func (p *printer) maybeSingleLineColumns(n *googlesql.ASTSelect) bool {
 	aliases := 0
 
 	for _, c := range cols {
-		expr, _ := c.Expression()
-		if !nodeDefined(expr) {
+		parts := p.tree.selectColumnParts(c)
+		if !nodeDefined(parts.expr) {
 			continue
 		}
 
-		if p.tree.kind(expr) == googlesql.ASTNodeKindAstFunctionCall {
+		if p.tree.kind(parts.expr) == googlesql.ASTNodeKindAstFunctionCall {
 			functions++
 		}
 
-		if alias, _ := c.Alias(); nodeDefined(alias) {
+		if nodeDefined(parts.alias) {
 			aliases++
 		}
 
-		if functions > 1 || aliases > 1 || !p.isSimpleExpr2(expr) {
+		if functions > 1 || aliases > 1 || !p.isSimpleExpr2(parts.expr) {
 			return false
 		}
 	}

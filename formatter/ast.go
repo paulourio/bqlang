@@ -176,29 +176,7 @@ func selectChildrenOfType[T googlesql.ASTNode](tree *treeCache, n googlesql.ASTN
 // functionCallArgs extracts expression arguments of an ASTFunctionCall,
 // skipping child 0 (which is the function name ASTPathExpression).
 func functionCallArgs(tree *treeCache, n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNode {
-	kids := tree.children(n)
-	if len(kids) <= 1 {
-		return nil
-	}
-
-	args := make([]googlesql.ASTExpressionNode, 0, len(kids)-1)
-
-	for _, c := range kids[1:] {
-		if !nodeDefined(c) {
-			continue
-		}
-
-		isExpr, err := c.IsExpression()
-		if err != nil || !isExpr {
-			continue
-		}
-
-		if expr, ok := c.(googlesql.ASTExpressionNode); ok {
-			args = append(args, expr)
-		}
-	}
-
-	return args
+	return tree.funcCallArgs(n)
 }
 
 // locationRange returns the minimum and maximum parse location range

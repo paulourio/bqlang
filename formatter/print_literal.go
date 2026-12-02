@@ -23,12 +23,14 @@ func (p *printer) visitBytesLiteral(n *googlesql.ASTBytesLiteral, _ printerData)
 		return FormatBytes(raw, p.fmt.opts.BytesStyle)
 	}
 
-	if comps := selectChildrenOfType[*googlesql.ASTBytesLiteralComponent](p.tree, n); len(comps) > 1 {
-		for _, comp := range comps {
-			p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid bytes literal", formatBytes)
-		}
+	if num, err := n.NumChildren(); err == nil && num > 1 {
+		if comps := selectChildrenOfType[*googlesql.ASTBytesLiteralComponent](p.tree, n); len(comps) > 1 {
+			for _, comp := range comps {
+				p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid bytes literal", formatBytes)
+			}
 
-		return
+			return
+		}
 	}
 
 	p.printFormattedLiteral(n, p.nodeInput(n), "invalid bytes literal", formatBytes)
@@ -139,12 +141,14 @@ func (p *printer) printStringLiteralWith(
 	n *googlesql.ASTStringLiteral,
 	formatFn func(string) (string, error),
 ) {
-	if comps := selectChildrenOfType[*googlesql.ASTStringLiteralComponent](p.tree, n); len(comps) > 1 {
-		for _, comp := range comps {
-			p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid string literal", formatFn)
-		}
+	if num, err := n.NumChildren(); err == nil && num > 1 {
+		if comps := selectChildrenOfType[*googlesql.ASTStringLiteralComponent](p.tree, n); len(comps) > 1 {
+			for _, comp := range comps {
+				p.printFormattedLiteral(comp, p.nodeInput(comp), "invalid string literal", formatFn)
+			}
 
-		return
+			return
+		}
 	}
 
 	p.printFormattedLiteral(n, p.nodeInput(n), "invalid string literal", formatFn)

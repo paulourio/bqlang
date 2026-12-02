@@ -50,6 +50,28 @@ select date_trunc(created_at, day) as event_day,
 {% if include_test %} OR is_test = TRUE {% endif %}
  group by all
 `
+	benchHeavilyCommentedQuery = `
+-- Cohort query with inline and trailing comments on every clause
+with raw_orders as (
+  select o.order_id, -- primary key
+         o.customer_id, -- customer reference
+         date_trunc(o.created_at, month) as order_month, -- rollup grain
+         sum(oi.quantity * oi.unit_price) as gross_amount, -- gross revenue
+         countif(oi.discount_amount > 0) as discounted_items -- discounted line count
+  from sales.orders as o -- orders fact table
+  inner join sales.order_items as oi on o.order_id = oi.order_id -- line items
+  left join sales.customers as c on o.customer_id = c.customer_id and c.is_active = true -- active only
+  where o.status in ('PAID', 'SHIPPED') -- settled statuses
+    and o.created_at >= timestamp('2025-01-01') -- cutoff
+  group by all -- group all non-aggregates
+)
+select order_month, -- month
+       count(distinct customer_id) as customers, -- unique buyers
+       sum(gross_amount) as revenue -- total revenue
+from raw_orders
+group by 1 -- month ordinal
+order by order_month desc -- newest first
+`
 )
 
 func buildLargeBenchScript(repeats int) string {
@@ -125,6 +147,22 @@ func BenchmarkFormatLargeScript(b *testing.B) {
 
 	for b.Loop() {
 		if _, err := formatter.Format(script, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFormatHeavilyCommentedQuery(b *testing.B) {
+	opts := formatter.DefaultPrintOptions()
+	if _, err := formatter.Format(benchHeavilyCommentedQuery, opts); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, err := formatter.Format(benchHeavilyCommentedQuery, opts); err != nil {
 			b.Fatal(err)
 		}
 	}

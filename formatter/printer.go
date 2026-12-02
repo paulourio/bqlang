@@ -18,15 +18,13 @@ type printer struct {
 	tracker     *locationTracker
 	logger      *log.Logger
 	errs        *errorQueue
-	// simpleCalls memoizes isSimpleFunctionCall across nested printers.
-	// The check recurses through nested call arguments, so without the memo
-	// every level of f(g(h(...))) re-walks the whole chain below it.
-	simpleCalls map[simpleCallKey]bool
-	// logicalClauses memoizes inLogicalClause per AND/OR node for the same
-	// reason: every level of a nested AND/OR chain asks about its ancestors.
-	logicalClauses map[nodeKey]bool
+	// subtreeCommentLimit, when positive, is an upper bound on any byte offset
+	// flushed by move* inside the current subtree (for example, the line break
+	// ending a statement). When the next queued comment starts past it, move*
+	// calls inside the subtree cannot flush anything and return immediately.
+	subtreeCommentLimit int
 	// tree caches what the printer asks about each node (range, kind,
-	// parent, children) for the whole Format.
+	// parent, children, operands, memoized decisions) for the whole Format.
 	tree *treeCache
 }
 
@@ -622,8 +620,19 @@ func (p *printer) leftAlignEncoded(s string) string {
 	return alignTabwriterIndent(s, 0, p.fmt.sentinels.indent)
 }
 
+// hasComments reports whether any un-flushed comment could fall within the
+// current subtree.
+func (p *printer) hasComments() bool {
+	comms := p.fmt.comments.comments
+	if len(comms) == 0 {
+		return false
+	}
+
+	return p.subtreeCommentLimit == 0 || comms[0].Start <= p.subtreeCommentLimit
+}
+
 func (p *printer) moveBefore(n googlesql.ASTNode) {
-	if !nodeDefined(n) {
+	if !p.hasComments() || !nodeDefined(n) {
 		return
 	}
 
@@ -632,7 +641,7 @@ func (p *printer) moveBefore(n googlesql.ASTNode) {
 }
 
 func (p *printer) movePast(n googlesql.ASTNode) {
-	if !nodeDefined(n) {
+	if !p.hasComments() || !nodeDefined(n) {
 		return
 	}
 
@@ -643,16 +652,24 @@ func (p *printer) movePast(n googlesql.ASTNode) {
 }
 
 func (p *printer) moveAt(pos int) {
+	if !p.hasComments() {
+		return
+	}
+
 	p.fmt.flushCommentsUpTo(pos)
 }
 
 func (p *printer) movePastLine(n googlesql.ASTNode) {
-	if !nodeDefined(n) {
+	if !p.hasComments() || !nodeDefined(n) {
 		return
 	}
 
 	_, e := p.tree.span(n)
 	newlinePos := p.tracker.Lines.NextLineBreak(e)
+	if newlinePos > 0 && p.fmt.comments.comments[0].Start > newlinePos {
+		return
+	}
+
 	b := p.tracker.MaybeNextPos(e)
 
 	if b == -1 || newlinePos == -1 {
@@ -674,7 +691,7 @@ func (p *printer) movePastLine(n googlesql.ASTNode) {
 }
 
 func (p *printer) moveBeforeSuccessorOf(n googlesql.ASTNode) {
-	if !nodeDefined(n) {
+	if !p.hasComments() || !nodeDefined(n) {
 		return
 	}
 
@@ -685,6 +702,10 @@ func (p *printer) moveBeforeSuccessorOf(n googlesql.ASTNode) {
 	for nodeDefined(parent) && p.tree.kind(parent) != googlesql.ASTNodeKindAstStatementList {
 		_, maxPos = p.tree.span(parent)
 		parent = p.tree.parent(parent)
+	}
+
+	if p.fmt.comments.comments[0].Start >= maxPos {
+		return
 	}
 
 	maybeNext := p.tracker.MaybeNextPos(e)
@@ -730,14 +751,13 @@ func (p *printer) nest() *printer {
 			sentinels: p.fmt.sentinels,
 			maxLength: capacity,
 		},
-		input:          p.input,
-		erasedInput:    p.erasedInput,
-		tracker:        p.tracker,
-		logger:         p.logger,
-		errs:           p.errs,
-		simpleCalls:    p.simpleCalls,
-		logicalClauses: p.logicalClauses,
-		tree:           p.tree,
+		input:               p.input,
+		erasedInput:         p.erasedInput,
+		tracker:             p.tracker,
+		logger:              p.logger,
+		errs:                p.errs,
+		subtreeCommentLimit: p.subtreeCommentLimit,
+		tree:                p.tree,
 	}
 }
 
@@ -863,7 +883,7 @@ func (p *printer) printOpenParenIfNeeded(n parenthesizableNode) {
 	if p.isParenNeeded(n) {
 		p.print("(")
 
-		if isQE, _ := n.IsQueryExpression(); isQE {
+		if _, isQE := n.(googlesql.ASTQueryExpressionNode); isQE {
 			p.println("")
 			p.incDepth()
 		}
@@ -872,7 +892,7 @@ func (p *printer) printOpenParenIfNeeded(n parenthesizableNode) {
 
 func (p *printer) printCloseParenIfNeeded(n parenthesizableNode) {
 	if p.isParenNeeded(n) {
-		if isQE, _ := n.IsQueryExpression(); isQE {
+		if _, isQE := n.(googlesql.ASTQueryExpressionNode); isQE {
 			p.println("")
 			p.decDepth()
 		}
@@ -910,12 +930,19 @@ func computeParenNeeded(tree *treeCache, n parenthesizableNode) bool {
 		return false
 	}
 
-	if paren, _ := n.Parenthesized(); paren {
+	if tree.isParenthesized(n) {
 		return true
 	}
 
-	if eval, ok := hasLowerPrecedence(tree, tree.parent(n), n); ok && eval {
-		return true
+	// Only binary, bitwise-shift, and concat expressions can have an operator
+	// precedence below their parent; skip the parent lookup for all other nodes.
+	switch n.(type) {
+	case *googlesql.ASTBinaryExpression,
+		*googlesql.ASTBitwiseShiftExpression,
+		*googlesql.ASTConcatExpr:
+		if eval, ok := hasLowerPrecedence(tree, tree.parent(n), n); ok && eval {
+			return true
+		}
 	}
 
 	return false
@@ -1031,39 +1058,27 @@ func (p *printer) inLogicalClause(n googlesql.ASTNode) bool {
 	}
 }
 
-// cachedInLogicalClause is inLogicalClause memoized per node, so a chain of
-// nested AND/OR expressions walks its ancestors once instead of once per
-// level.
+// cachedInLogicalClause is inLogicalClause memoized per node in treeCache, so
+// a chain of nested AND/OR expressions walks its ancestors once instead of
+// once per level without needing a span lookup.
 func (p *printer) cachedInLogicalClause(n googlesql.ASTNode) bool {
-	key, ok := newNodeKey(p.tree, n)
-	if !ok || p.logicalClauses == nil {
+	f := p.tree.facts(n)
+	if f == nil {
 		return p.inLogicalClause(n)
 	}
 
-	if v, found := p.logicalClauses[key]; found {
-		return v
+	if f.known&knowLogicalClause != 0 {
+		return f.flags&flagLogicalClause != 0
 	}
 
 	v := p.inLogicalClause(n)
-	p.logicalClauses[key] = v
-
-	return v
-}
-
-// nodeKey identifies one node of the formatted input by kind and byte range.
-type nodeKey struct {
-	kind       googlesql.ASTNodeKind
-	start, end int
-}
-
-// newNodeKey returns n's key; ok is false when n has no usable location.
-func newNodeKey(tree *treeCache, n googlesql.ASTNode) (nodeKey, bool) {
-	start, end := tree.span(n)
-	if end <= start {
-		return nodeKey{}, false
+	if v {
+		f.flags |= flagLogicalClause
 	}
 
-	return nodeKey{kind: tree.kind(n), start: start, end: end}, true
+	f.known |= knowLogicalClause
+
+	return v
 }
 
 func hasLowerPrecedence(tree *treeCache, parent, child googlesql.ASTNode) (eval, ok bool) {
@@ -1083,13 +1098,11 @@ func hasLowerPrecedence(tree *treeCache, parent, child googlesql.ASTNode) (eval,
 func lowestPrecedenceBelow(tree *treeCache, n googlesql.ASTNode) int {
 	switch t := n.(type) {
 	case *googlesql.ASTBinaryExpression:
-		lhsNode, _ := t.Lhs()
-		rhsNode, _ := t.Rhs()
+		lhsNode, rhsNode := tree.binaryOperands(t)
 
 		return min(precedenceNum(tree, n), precedenceNum(tree, lhsNode), precedenceNum(tree, rhsNode))
 	case *googlesql.ASTBitwiseShiftExpression:
-		lhsNode, _ := t.Lhs()
-		rhsNode, _ := t.Rhs()
+		lhsNode, rhsNode := tree.bitwiseShiftOperands(t)
 
 		return min(precedenceNum(tree, n), precedenceNum(tree, lhsNode), precedenceNum(tree, rhsNode))
 	case *googlesql.ASTConcatExpr:
@@ -1130,7 +1143,7 @@ func computePrecedence(tree *treeCache, n googlesql.ASTNode) int {
 		}
 	case googlesql.ASTNodeKindAstBinaryExpression:
 		if b, ok := n.(*googlesql.ASTBinaryExpression); ok {
-			return precedenceBinExpr(b)
+			return precedenceBinExpr(tree, b)
 		}
 	case googlesql.ASTNodeKindAstBitwiseShiftExpression:
 		return 9
@@ -1148,8 +1161,8 @@ func computePrecedence(tree *treeCache, n googlesql.ASTNode) int {
 	return 1000
 }
 
-func precedenceBinExpr(n *googlesql.ASTBinaryExpression) int {
-	op, _ := n.Op()
+func precedenceBinExpr(tree *treeCache, n *googlesql.ASTBinaryExpression) int {
+	op := tree.binaryOp(n)
 
 	switch op {
 	case googlesql.ASTBinaryExpressionEnums_OpNotSet:

@@ -112,6 +112,7 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 
 	p.moveBefore(n)
 	expr, _ := n.TableExpression()
+	p.tree.setParent(expr, n)
 
 	if p.tree.kind(expr) == googlesql.ASTNodeKindAstJoin {
 		count = countJoins(p.tree, expr)
@@ -120,35 +121,37 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 
 	p.accept(expr, d)
 
+	if !p.hasComments() && count < p.fmt.opts.MinJoinsToSeparateInBlocks {
+		return
+	}
+
 	sel, ok := p.tree.parent(n).(*googlesql.ASTSelect)
 	if !ok {
 		return
 	}
 
-	w, _ := sel.WhereClause()
-	gb, _ := sel.GroupBy()
-	h, _ := sel.Having()
-	q, _ := sel.Qualify()
-	win, _ := sel.WindowClause()
-
-	a, _ := locationRange(p.tree, w, gb, h, q, win)
+	clauses := p.tree.getSelectClauses(sel)
 
 	if count >= p.fmt.opts.MinJoinsToSeparateInBlocks {
 		p.println("")
 
-		if nodeDefined(w) {
+		if nodeDefined(clauses.where) {
 			p.printBlankLine()
 		}
 	}
 
-	if a > 0 {
-		p.moveAt(a)
+	if p.hasComments() {
+		if a, _ := locationRange(p.tree, clauses.where, clauses.group, clauses.having, clauses.qual, clauses.window); a > 0 {
+			p.moveAt(a)
+		}
 	}
 }
 
 func countJoins(tree *treeCache, n googlesql.ASTNode) int {
-	if tree.kind(n) == googlesql.ASTNodeKindAstJoin {
-		return 1 + countJoins(tree, tree.child(n, 0))
+	if j, ok := n.(*googlesql.ASTJoin); ok && nodeDefined(j) {
+		lhs, _ := tree.joinOperands(j)
+
+		return 1 + countJoins(tree, lhs)
 	}
 
 	return 0
@@ -158,16 +161,18 @@ func (p *printer) visitGroupBy(n *googlesql.ASTGroupBy, d printerData) {
 	p.moveBefore(n)
 	p.visitGroupByItems(n, d)
 
+	if !p.hasComments() {
+		return
+	}
+
 	sel, ok := p.tree.parent(n).(*googlesql.ASTSelect)
 	if !ok {
 		return
 	}
 
-	h, _ := sel.Having()
-	q, _ := sel.Qualify()
-	win, _ := sel.WindowClause()
+	clauses := p.tree.getSelectClauses(sel)
 
-	if a, _ := locationRange(p.tree, h, q, win); a > 0 {
+	if a, _ := locationRange(p.tree, clauses.having, clauses.qual, clauses.window); a > 0 {
 		p.moveAt(a)
 	}
 }
@@ -189,9 +194,41 @@ func (p *printer) visitGroupByItems(n *googlesql.ASTGroupBy, d printerData) {
 	p.print(p.keyword("BY"))
 
 	pp := p.nest()
-	items := selectChildrenOfType[*googlesql.ASTGroupingItem](p.tree, n)
+	items := groupByItems(p.tree, n, nodeDefined(hint))
 	printNestedWithSep(pp, items, d, ",")
 	p.print(pp.unnest())
+}
+
+func groupByItems(tree *treeCache, n *googlesql.ASTGroupBy, hasHint bool) []*googlesql.ASTGroupingItem {
+	if f := tree.facts(n); f != nil && f.known&knowChildren != 0 {
+		return selectChildrenOfType[*googlesql.ASTGroupingItem](tree, n)
+	}
+
+	num, err := n.NumChildren()
+	if err != nil {
+		return nil
+	}
+
+	if hasHint {
+		num--
+	}
+
+	if num <= 0 {
+		return nil
+	}
+
+	items := make([]*googlesql.ASTGroupingItem, 0, num)
+	for i := range num {
+		item, ierr := n.GroupingItems(i)
+		if ierr != nil || !nodeDefined(item) {
+			continue
+		}
+
+		items = append(items, item)
+		tree.setParent(item, n)
+	}
+
+	return items
 }
 
 func (p *printer) visitGroupingItem(n *googlesql.ASTGroupingItem, d printerData) {
@@ -388,12 +425,12 @@ func (p *printer) visitHaving(n *googlesql.ASTHaving, d printerData) {
 func (p *printer) visitJoin(n *googlesql.ASTJoin, d printerData) {
 	count := d.joinCount
 
-	lhs, _ := n.Lhs()
-	rhs, _ := n.Rhs()
+	lhs, rhs := p.tree.joinOperands(n)
 	hint, _ := n.Hint()
 	oc, _ := n.OnClause()
 	uc, _ := n.UsingClause()
 	jt, _ := n.JoinType()
+	p.tree.setParent(oc, n)
 
 	pp := p.nest()
 	pp.accept(lhs, d)
@@ -412,10 +449,12 @@ func (p *printer) visitJoin(n *googlesql.ASTJoin, d printerData) {
 			pp.println("")
 		}
 
-		if jl, _ := n.JoinLocation(); nodeDefined(jl) {
-			pp.moveBefore(jl)
-		} else {
-			pp.moveBefore(n)
+		if pp.hasComments() {
+			if jl, _ := n.JoinLocation(); nodeDefined(jl) {
+				pp.moveBefore(jl)
+			} else {
+				pp.moveBefore(n)
+			}
 		}
 
 		pp.println("\v")
@@ -576,6 +615,7 @@ func (p *printer) visitNullOrder(n *googlesql.ASTNullOrder, _ printerData) {
 
 func (p *printer) visitOnClause(n *googlesql.ASTOnClause, d printerData) {
 	expr, _ := n.Expression()
+	p.tree.setParent(expr, n)
 	p1 := p.nest()
 	p1.printClause(p1.keyword("ON"))
 	p1.moveBefore(n)
@@ -668,7 +708,7 @@ func (p *printer) visitOrderBy(n *googlesql.ASTOrderBy, d printerData) {
 	}
 
 	hint, _ := n.Hint()
-	exprs := selectChildrenOfType[*googlesql.ASTOrderingExpression](p.tree, n)
+	exprs := orderByExpressions(p.tree, n, nodeDefined(hint))
 
 	p1 := p.nest()
 	p1.accept(hint, d)
@@ -677,6 +717,38 @@ func (p *printer) visitOrderBy(n *googlesql.ASTOrderBy, d printerData) {
 	printNestedWithSep(p1, exprs, d, ",")
 	p1.moveBeforeSuccessorOf(n)
 	p.print(p1.unnest())
+}
+
+func orderByExpressions(tree *treeCache, n *googlesql.ASTOrderBy, hasHint bool) []*googlesql.ASTOrderingExpression {
+	if f := tree.facts(n); f != nil && f.known&knowChildren != 0 {
+		return selectChildrenOfType[*googlesql.ASTOrderingExpression](tree, n)
+	}
+
+	num, err := n.NumChildren()
+	if err != nil {
+		return nil
+	}
+
+	if hasHint {
+		num--
+	}
+
+	if num <= 0 {
+		return nil
+	}
+
+	exprs := make([]*googlesql.ASTOrderingExpression, 0, num)
+	for i := range num {
+		expr, eerr := n.OrderingExpressions(i)
+		if eerr != nil || !nodeDefined(expr) {
+			continue
+		}
+
+		exprs = append(exprs, expr)
+		tree.setParent(expr, n)
+	}
+
+	return exprs
 }
 
 func (p *printer) visitOrderingExpression(n *googlesql.ASTOrderingExpression, d printerData) {
@@ -871,7 +943,22 @@ func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
 	qe, _ := n.QueryExpr()
 	ob, _ := n.OrderBy()
 	lo, _ := n.LimitOffset()
-	pipes := selectChildrenOfType[googlesql.ASTPipeOperatorNode](p.tree, n)
+	p.tree.setParent(wc, n)
+	p.tree.setParent(qe, n)
+	p.tree.setParent(ob, n)
+	p.tree.setParent(lo, n)
+
+	var pipes []googlesql.ASTPipeOperatorNode
+	knownChildren := 0
+	for _, ch := range [...]googlesql.ASTNode{wc, qe, ob, lo} {
+		if nodeDefined(ch) {
+			knownChildren++
+		}
+	}
+
+	if num, err := n.NumChildren(); err == nil && int(num) > knownChildren {
+		pipes = selectChildrenOfType[googlesql.ASTPipeOperatorNode](p.tree, n)
+	}
 	parens := p.queryParenCount(n)
 
 	p.moveBefore(n)
@@ -1020,6 +1107,7 @@ func withInsideWith(tree *treeCache, n *googlesql.ASTQuery) bool {
 func (p *printer) visitQueryStatement(n *googlesql.ASTQueryStatement, d printerData) {
 	p.moveBefore(n)
 	q, _ := n.Query()
+	p.tree.setParent(q, n)
 	p1 := p.nest()
 	p1.accept(q, d)
 	p.print(p1.unnest())
@@ -1084,6 +1172,15 @@ func (p *printer) visitSampleSuffix(n *googlesql.ASTSampleSuffix, d printerData)
 }
 
 func (p *printer) visitScript(n *googlesql.ASTScript, d printerData) {
+	sl, err := n.StatementListNode()
+	if err == nil && nodeDefined(sl) {
+		p.tree.setParent(sl, n)
+		p.moveBefore(sl)
+		p.accept(sl, d)
+
+		return
+	}
+
 	num := p.tree.numChildren(n)
 	for i := range num {
 		c := p.tree.child(n, i)
@@ -1113,11 +1210,26 @@ func (p *printer) visitSelect(n *googlesql.ASTSelect, d printerData) {
 	q, _ := n.Qualify()
 	win, _ := n.WindowClause()
 
+	p.tree.setParent(sl, n)
+	p.tree.setParent(fc, n)
+	p.tree.setParent(w, n)
+	p.tree.setParent(gb, n)
+	p.tree.setParent(h, n)
+	p.tree.setParent(q, n)
+	p.tree.setParent(win, n)
+	p.tree.setSelectClauses(n, selectClauses{
+		where:  w,
+		group:  gb,
+		having: h,
+		qual:   q,
+		window: win,
+	})
+
 	pp3 := pp2.nest()
 	pp3.accept(hint, d)
 	pp3.accept(wm, d)
 
-	singleLine := p.maybeSingleLineColumns(n)
+	singleLine := p.maybeSingleLineColumns(n, sl)
 	d.singleLineCols = singleLine
 
 	if distinct {
@@ -1245,17 +1357,16 @@ func (p *printer) visitSelectAs(n *googlesql.ASTSelectAs, d printerData) {
 }
 
 func (p *printer) visitSelectColumn(n *googlesql.ASTSelectColumn, d printerData) {
-	expr, _ := n.Expression()
-	alias, _ := n.Alias()
+	parts := p.tree.selectColumnParts(n)
 	order, _ := n.GroupingItemOrder()
 
 	pp := p.nest()
-	pp.accept(expr, d)
+	pp.accept(parts.expr, d)
 	p.print(pp.unnest())
 
-	if nodeDefined(alias) {
+	if nodeDefined(parts.alias) {
 		pp = p.nest()
-		pp.accept(alias, d)
+		pp.accept(parts.alias, d)
 		p.print(pp.unnest())
 	}
 
@@ -1267,7 +1378,7 @@ func (p *printer) visitSelectColumn(n *googlesql.ASTSelectColumn, d printerData)
 func (p *printer) visitSelectList(n *googlesql.ASTSelectList, d printerData) {
 	pp := p.nest()
 	singleLine := d.singleLineCols
-	cols := selectChildrenOfType[*googlesql.ASTSelectColumn](p.tree, n)
+	cols := p.tree.selectColumns(n)
 
 	var prev googlesql.ASTNode
 
@@ -1492,7 +1603,7 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 			}
 		}
 
-		p.acceptNested(c, d)
+		p.acceptStatementNested(c, d)
 		p.movePast(c)
 		prev = c
 	}
@@ -1509,6 +1620,21 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 	}
 
 	p.movePastLine(n)
+}
+
+func (p *printer) acceptStatementNested(stmt googlesql.ASTNode, d printerData) {
+	pp := p.nest()
+
+	if p.hasComments() {
+		_, stmtEnd := p.tree.span(stmt)
+		if lineEnd := p.tracker.Lines.NextLineBreak(stmtEnd); lineEnd > 0 &&
+			(pp.subtreeCommentLimit == 0 || lineEnd < pp.subtreeCommentLimit) {
+			pp.subtreeCommentLimit = lineEnd
+		}
+	}
+
+	pp.accept(stmt, d)
+	p.print(pp.unnest())
 }
 
 func canGroupStatements(last, curr googlesql.ASTNodeKind) bool {
@@ -1564,7 +1690,21 @@ func (p *printer) visitTablePathExpression(n *googlesql.ASTTablePathExpression, 
 	alias, _ := n.Alias()
 	wo, _ := n.WithOffset()
 	fst, _ := n.ForSystemTime()
-	postOps := selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](p.tree, n)
+
+	p.tree.setParent(pe, n)
+	p.tree.setParent(alias, n)
+
+	var postOps []googlesql.ASTPostfixTableOperatorNode
+	knownChildren := 0
+	for _, ch := range [...]googlesql.ASTNode{pe, ue, hint, alias, wo, fst} {
+		if nodeDefined(ch) {
+			knownChildren++
+		}
+	}
+
+	if num, err := n.NumChildren(); err == nil && int(num) > knownChildren {
+		postOps = selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](p.tree, n)
+	}
 
 	p.accept(pe, d)
 	p.accept(ue, d)
@@ -1587,7 +1727,21 @@ func (p *printer) visitTableSubquery(n *googlesql.ASTTableSubquery, d printerDat
 
 	sub, _ := n.Subquery()
 	alias, _ := n.Alias()
-	postOps := selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](p.tree, n)
+
+	p.tree.setParent(sub, n)
+	p.tree.setParent(alias, n)
+
+	var postOps []googlesql.ASTPostfixTableOperatorNode
+	knownChildren := 0
+	for _, ch := range [...]googlesql.ASTNode{sub, alias} {
+		if nodeDefined(ch) {
+			knownChildren++
+		}
+	}
+
+	if num, err := n.NumChildren(); err == nil && int(num) > knownChildren {
+		postOps = selectChildrenOfType[googlesql.ASTPostfixTableOperatorNode](p.tree, n)
+	}
 
 	p.println("(")
 	p.incDepth()
@@ -1802,6 +1956,7 @@ func (p *printer) visitWhereClause(n *googlesql.ASTWhereClause, d printerData) {
 	p.print(p.keyword("WHERE"))
 
 	e, _ := n.Expression()
+	p.tree.setParent(e, n)
 	if p.tree.kind(p.tree.parent(n)) == googlesql.ASTNodeKindAstFunctionCall {
 		p.acceptNested(e, d)
 
@@ -1963,7 +2118,7 @@ func (p *printer) visitWithClause(n *googlesql.ASTWithClause, d printerData) {
 		p.incDepth()
 	}
 
-	for i, e := range selectChildrenOfType[*googlesql.ASTWithClauseEntry](p.tree, n) {
+	for i, e := range withClauseEntries(p.tree, n) {
 		if i > 0 {
 			p.println(",")
 		}
@@ -1980,10 +2135,35 @@ func (p *printer) visitWithClause(n *googlesql.ASTWithClause, d printerData) {
 	p.movePast(n)
 }
 
+func withClauseEntries(tree *treeCache, n *googlesql.ASTWithClause) []*googlesql.ASTWithClauseEntry {
+	if f := tree.facts(n); f != nil && f.known&knowChildren != 0 {
+		return selectChildrenOfType[*googlesql.ASTWithClauseEntry](tree, n)
+	}
+
+	num, err := n.NumChildren()
+	if err != nil || num <= 0 {
+		return nil
+	}
+
+	entries := make([]*googlesql.ASTWithClauseEntry, 0, num)
+	for i := range num {
+		entry, eerr := n.Entries(i)
+		if eerr != nil || !nodeDefined(entry) {
+			continue
+		}
+
+		entries = append(entries, entry)
+		tree.setParent(entry, n)
+	}
+
+	return entries
+}
+
 func (p *printer) visitWithClauseEntry(n *googlesql.ASTWithClauseEntry, d printerData) {
 	p.moveBefore(n)
 
 	if aq, _ := n.AliasedQuery(); nodeDefined(aq) {
+		p.tree.setParent(aq, n)
 		p.visitAliasedQuery(aq, d)
 	}
 
@@ -1994,6 +2174,7 @@ func (p *printer) visitAliasedQuery(n *googlesql.ASTAliasedQuery, d printerData)
 	p.moveBefore(n)
 	alias, _ := n.Alias()
 	q, _ := n.Query()
+	p.tree.setParent(q, n)
 
 	p.accept(alias, d)
 	p.println(p.keyword("AS") + " (")

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang"
+	"github.com/paulourio/bqlang/extensions"
 )
 
 func parseRoot(t *testing.T, sql string) googlesql.ASTNode {
@@ -200,7 +201,10 @@ func TestTreeCacheMatchesParser(t *testing.T) {
 		parsed++
 
 		tree := newTreeCache()
+		comms, _, _ := extensions.ExtractAll(in)
+		tree.erasedInput = extensions.EraseComments(in, comms)
 		_ = tree.walk(root, func(n googlesql.ASTNode) error {
+			_, _ = tree.span(n)
 			_ = tree.precedence(n)
 			if pn, ok := n.(parenthesizableNode); ok {
 				_ = tree.parenNeeded(pn)
@@ -253,4 +257,46 @@ func addressOrZero(n googlesql.ASTNode) uint64 {
 	addr, _ := nodeAddress(n)
 
 	return addr
+}
+
+// TestLocationTrackerDebugStringMatchesWalk checks that the 1-RPC DebugString
+// start-position extractor agrees exactly with a full AST walk across all
+// formatter fixtures (and falls back cleanly on multi-line literal payloads).
+func TestLocationTrackerDebugStringMatchesWalk(t *testing.T) {
+	t.Parallel()
+
+	opts := bqlang.DefaultParserOptions()
+	parsed, debugHits, fallbacks := 0, 0, 0
+
+	for _, in := range fixtureInputs(t) {
+		out, err := googlesql.ParseScript(in, opts, bqlang.DefaultErrorMessageOptions())
+		if err != nil {
+			continue
+		}
+
+		root, err := out.Script()
+		if err != nil || !nodeDefined(root) {
+			continue
+		}
+
+		parsed++
+
+		want := &locationTracker{Lines: NewLineTracker(in)}
+		want.initNodePosByWalk(root, newTreeCache())
+
+		if got, ok := nodeStartPositionsFromDebugString(root, len(in)); ok {
+			debugHits++
+			require.Equal(t, want.Pos, got, "DebugString positions diverged on input:\n%s", in)
+		} else {
+			fallbacks++
+		}
+
+		lazy := newStartLocationTracker(in, root, newTreeCache())
+		lazy.ensurePos()
+		require.Equal(t, want.Pos, lazy.Pos, "lazy tracker diverged on input:\n%s", in)
+	}
+
+	t.Logf("parsed=%d debugHits=%d fallbacks=%d", parsed, debugHits, fallbacks)
+	require.Greater(t, parsed, 500)
+	require.Greater(t, debugHits, 500)
 }

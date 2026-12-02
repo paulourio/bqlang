@@ -189,6 +189,7 @@ func (f *SQLFormatter) parseAndPrint(
 		f.logDebugInputs(root, inputOriginal, input, erasedInput, elems)
 
 		tree := newTreeCache()
+		tree.erasedInput = erasedInput
 		tracker := newStartLocationTracker(input, root, tree)
 		errs := &errorQueue{}
 
@@ -199,14 +200,12 @@ func (f *SQLFormatter) parseAndPrint(
 				sentinels: sentinels,
 				maxLength: opts.SoftMaxColumns,
 			},
-			input:          input,
-			erasedInput:    erasedInput,
-			tracker:        tracker,
-			logger:         f.Logger,
-			errs:           errs,
-			simpleCalls:    map[simpleCallKey]bool{},
-			logicalClauses: map[nodeKey]bool{},
-			tree:           tree,
+			input:       input,
+			erasedInput: erasedInput,
+			tracker:     tracker,
+			logger:      f.Logger,
+			errs:        errs,
+			tree:        tree,
 		}
 
 		p.accept(root, printerData{})
