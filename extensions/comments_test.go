@@ -80,6 +80,85 @@ func TestCommentEdgeCasesAndExtractAll(t *testing.T) {
 	require.Len(t, elems, 2)
 }
 
+func TestExtractAllRegressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CRIT-01 non-ASCII backtick identifiers and formfeed/vtab/bs whitespace", func(t *testing.T) {
+		t.Parallel()
+
+		input := "-- Header comment\nSELECT `café` FROM `proj.ds.tbl` -- inline note\n"
+		comms, elems, err := extensions.ExtractAll(input)
+		require.NoError(t, err)
+		require.Empty(t, elems)
+		require.Len(t, comms, 2)
+		assert.Equal(t, "-- Header comment\n", comms[0].Image)
+		assert.Equal(t, "-- inline note\n", comms[1].Image)
+
+		wsInput := "SELECT\f\v\b1 -- note\n"
+		wsComms, _, err := extensions.ExtractAll(wsInput)
+		require.NoError(t, err)
+		require.Len(t, wsComms, 1)
+		assert.Equal(t, "-- note\n", wsComms[0].Image)
+	})
+
+	t.Run("MAJ-11 indented standalone Jinja tag AtLineBegin", func(t *testing.T) {
+		t.Parallel()
+
+		input := "BEGIN\n  {% set cutoff = '2025-01-01' %}\n  SELECT 1;\nEND;\n"
+		_, elems, err := extensions.ExtractAll(input)
+		require.NoError(t, err)
+		require.Len(t, elems, 1)
+		assert.True(t, elems[0].AtLineBegin())
+		assert.True(t, elems[0].AtLineEnd())
+	})
+
+	t.Run("MAJ-11 Jinja floor division is not lexed as SQL comment", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []string{
+			"SELECT {{ 10 // 3 }} FROM t",
+			"{% set x = 10 // 3 %}\nSELECT {{ x }}",
+			"SELECT 1 {% if a // b == 1 %} + 2 {% endif %}",
+		}
+		for _, tc := range cases {
+			comms, elems, err := extensions.ExtractAll(tc)
+			require.NoError(t, err, "input: %s", tc)
+			assert.Empty(t, comms, "input: %s", tc)
+			assert.NotEmpty(t, elems, "input: %s", tc)
+		}
+	})
+
+	t.Run("MAJ-11 raw block parsed as opaque text", func(t *testing.T) {
+		t.Parallel()
+
+		input := "{% raw %}{% if literal_jinja %}{% endraw %}"
+		comms, elems, err := extensions.ExtractAll(input)
+		require.NoError(t, err)
+		assert.Empty(t, comms)
+		require.Len(t, elems, 1)
+		assert.Equal(t, input, elems[0].Image)
+
+		multi := "{% raw %}{{ unclosed -- not comment {% endraw %} SELECT 1 {%- raw -%} 'unclosed {%- endraw -%}"
+		comms, elems, err = extensions.ExtractAll(multi)
+		require.NoError(t, err)
+		assert.Empty(t, comms)
+		require.Len(t, elems, 2)
+		assert.Equal(t, "{% raw %}{{ unclosed -- not comment {% endraw %}", elems[0].Image)
+		assert.Equal(t, "{%- raw -%} 'unclosed {%- endraw -%}", elems[1].Image)
+	})
+
+	t.Run("Minor 11b keyword args in block-set filters", func(t *testing.T) {
+		t.Parallel()
+
+		input := "{% set q | replace(old='a', new='b') %}\n  SELECT 1\n{% endset %}\nSELECT 2;"
+		_, elems, err := extensions.ExtractAll(input)
+		require.NoError(t, err)
+		require.Len(t, elems, 1)
+		assert.True(t, strings.HasPrefix(elems[0].Image, "{% set q | replace(old='a', new='b') %}"))
+		assert.True(t, strings.HasSuffix(elems[0].Image, "{% endset %}"))
+	})
+}
+
 type TestDataFile struct {
 	Cases []*Case `toml:"cases"`
 }

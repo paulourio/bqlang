@@ -31,7 +31,11 @@ func UnescapeGoogleSQLBytes(s string) (string, bool) {
 }
 
 func unescapeGoogleSQLInternal(s string, isBytes bool) (string, bool) {
-	if !strings.ContainsRune(s, '\\') {
+	if !isBytes && !utf8.ValidString(s) {
+		return "", false
+	}
+
+	if !strings.ContainsAny(s, "\\\r") {
 		return s, true
 	}
 
@@ -40,8 +44,16 @@ func unescapeGoogleSQLInternal(s string, isBytes bool) (string, bool) {
 
 	for i := 0; i < len(s); {
 		if s[i] != '\\' {
-			b.WriteByte(s[i])
-			i++
+			if s[i] != '\r' {
+				b.WriteByte(s[i])
+				i++
+			} else {
+				b.WriteByte('\n')
+				i++
+				if i < len(s) && s[i] == '\n' {
+					i++
+				}
+			}
 
 			continue
 		}

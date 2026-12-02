@@ -335,6 +335,7 @@ func (p *printer) visitIfStatement(n *googlesql.ASTIfStatement, d printerData) {
 		p.movePast(e)
 	}
 
+	p.flushBodyTailComments(n)
 	p.print(p.keyword("END IF"))
 }
 
@@ -372,12 +373,13 @@ func (p *printer) visitCaseStatement(n *googlesql.ASTCaseStatement, d printerDat
 		p.printIndentedBody(el, true, d)
 	}
 
+	p.flushBodyTailComments(n)
+
 	if p.fmt.opts.IndentCaseWhen {
 		p.decDepth()
 	}
 
 	p.print(p.keyword("END CASE"))
-	p.movePast(n)
 }
 
 func (p *printer) visitWhileStatement(n *googlesql.ASTWhileStatement, d printerData) {
@@ -394,16 +396,16 @@ func (p *printer) visitWhileStatement(n *googlesql.ASTWhileStatement, d printerD
 		p.accept(cond, d)
 		p.println(p.keyword("DO"))
 		p.printIndentedBody(body, false, d)
+		p.flushBodyTailComments(n)
 		p.print(p.keyword("END WHILE"))
 		p.printTrailingLabelIfPresent(n, label, "WHILE", d)
 	} else {
 		p.println(p.keyword("LOOP"))
 		p.printIndentedBody(body, false, d)
+		p.flushBodyTailComments(n)
 		p.print(p.keyword("END LOOP"))
 		p.printTrailingLabelIfPresent(n, label, "LOOP", d)
 	}
-
-	p.movePast(n)
 }
 
 func (p *printer) visitRepeatStatement(n *googlesql.ASTRepeatStatement, d printerData) {
@@ -417,6 +419,7 @@ func (p *printer) visitRepeatStatement(n *googlesql.ASTRepeatStatement, d printe
 	p.printIndentedBody(body, false, d)
 
 	if until, _ := n.UntilClause(); nodeDefined(until) {
+		p.moveBefore(until)
 		cond, _ := until.Condition()
 
 		p.print(p.keyword("UNTIL"))
@@ -424,9 +427,9 @@ func (p *printer) visitRepeatStatement(n *googlesql.ASTRepeatStatement, d printe
 		p.println("")
 	}
 
+	p.flushBodyTailComments(n)
 	p.print(p.keyword("END REPEAT"))
 	p.printTrailingLabelIfPresent(n, label, "REPEAT", d)
-	p.movePast(n)
 }
 
 func (p *printer) visitForInStatement(n *googlesql.ASTForInStatement, d printerData) {
@@ -449,9 +452,25 @@ func (p *printer) visitForInStatement(n *googlesql.ASTForInStatement, d printerD
 	p.println(") " + p.keyword("DO"))
 	p.printIndentedBody(body, false, d)
 
+	p.flushBodyTailComments(n)
 	p.print(p.keyword("END FOR"))
 	p.printTrailingLabelIfPresent(n, label, "FOR", d)
+}
+
+func (p *printer) flushBodyTailComments(n googlesql.ASTNode) {
+	if !p.hasComments() || !nodeDefined(n) {
+		return
+	}
+
+	_, end := p.tree.span(n)
+	if end <= 0 || p.fmt.comments.comments[0].Start >= end {
+		return
+	}
+
+	p.incDepth()
 	p.movePast(n)
+	p.println("")
+	p.decDepth()
 }
 
 func (p *printer) printIndentedBody(body *googlesql.ASTStatementList, nested bool, d printerData) {

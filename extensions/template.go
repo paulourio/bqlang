@@ -2,6 +2,7 @@ package extensions
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/paulourio/bqlang/extensions/ast"
 )
@@ -68,7 +69,7 @@ func NewTemplateElement(
 	return c
 }
 
-// AtLineBegin reports whether the element starts at column 0 of its line.
+// AtLineBegin reports whether only horizontal whitespace precedes the element on its line.
 func (t *TemplateElement) AtLineBegin() bool {
 	return t.atLineBegin
 }
@@ -79,5 +80,12 @@ func (t *TemplateElement) AtLineEnd() bool {
 }
 
 func computeBeginsLine(input string, start int) bool {
-	return start <= 0 || (start <= len(input) && input[start-1] == '\n')
+	start = max(0, min(start, len(input)))
+	i := start
+
+	for i > 0 && input[i-1] != '\n' {
+		i--
+	}
+
+	return strings.TrimSpace(input[i:start]) == ""
 }

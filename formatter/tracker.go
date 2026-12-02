@@ -169,6 +169,34 @@ func parseDebugLineStart(trimmed string, inputLen int) (start int, isLoc, ok boo
 		return 0, false, false
 	}
 
+	header := trimmed[:spanOpen]
+	nameEnd := 0
+	for nameEnd < len(header) && isDebugNodeNameByte(header[nameEnd]) {
+		nameEnd++
+	}
+	if nameEnd == 0 {
+		return 0, false, false
+	}
+
+	nodeName := header[:nameEnd]
+	rest := header[nameEnd:]
+	if rest != "" {
+		// Multi-line leaf payloads (triple-quoted StringLiteralComponent /
+		// BytesLiteralComponent and MacroBody) embed raw newlines directly in
+		// DebugString(), so interior lines ending in " [s-e]" could otherwise
+		// spoof AST nodes. Fall back to initNodePosByWalk whenever any such
+		// leaf is present or a parenthesized payload is not closed before " [".
+		if rest[0] == '(' && rest[len(rest)-1] != ')' {
+			return 0, false, false
+		}
+		if rest[0] != '(' && rest[0] != ' ' {
+			return 0, false, false
+		}
+		if isUnsafeMultilineDebugLeaf(nodeName, rest) {
+			return 0, false, false
+		}
+	}
+
 	span := trimmed[spanOpen+2 : len(trimmed)-1]
 	if colon := strings.LastIndexByte(span, ':'); colon >= 0 {
 		span = span[colon+1:]
@@ -188,6 +216,31 @@ func parseDebugLineStart(trimmed string, inputLen int) (start int, isLoc, ok boo
 	isLoc = spanOpen == len("Location") && trimmed[:spanOpen] == "Location"
 
 	return s, isLoc, true
+}
+
+func isDebugNodeNameByte(ch byte) bool {
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+func isUnsafeMultilineDebugLeaf(nodeName, rest string) bool {
+	switch nodeName {
+	case "MacroBody":
+		return true
+	case "StringLiteralComponent", "BytesLiteralComponent":
+		if len(rest) < 2 || rest[0] != '(' {
+			return true
+		}
+
+		// Skip optional raw/bytes prefix (r, b, rb, br, case-insensitive).
+		payload := rest[1:]
+		for len(payload) > 0 && (payload[0] == 'r' || payload[0] == 'R' || payload[0] == 'b' || payload[0] == 'B') {
+			payload = payload[1:]
+		}
+
+		return strings.HasPrefix(payload, "'''") || strings.HasPrefix(payload, `"""`)
+	default:
+		return false
+	}
 }
 
 func parseNonNegInt(s string) (int, bool) {
