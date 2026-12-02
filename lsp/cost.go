@@ -167,44 +167,64 @@ func (s *Server) isDocCostStateCurrent(uri string, version int, statusEnabled bo
 	return current
 }
 
-func (s *Server) handleCodeLens(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareCodeLens(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[CodeLensParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	lenses, err := s.engine.CodeLenses(ctx, params.TextDocument.URI)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if lenses == nil {
-		return []analysis.CodeLens{}, nil
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		lenses, err := snap.CodeLenses(ctx)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	return lenses, nil
+		if lenses == nil {
+			return []analysis.CodeLens{}, nil
+		}
+
+		return lenses, nil
+	}, nil
 }
 
-func (s *Server) handleRefreshCost(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareRefreshCost(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[RefreshCostParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
 	uri := params.TextDocument.URI
-	s.cancelDryRunTimer(uri)
-	enqueued := s.triggerDryRunForURI(uri, true)
-
-	summary, err := s.engine.DocumentCost(ctx, uri)
+	snap, err := s.engine.Snapshot(uri)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if !enqueued {
-		s.triggerCostRefresh()
-	}
+	// Cancel any pending debounce timer and enqueue dry runs synchronously on
+	// the dispatcher before any later didChange can schedule a newer timer.
+	s.cancelDryRunTimer(uri)
+	enqueued := s.triggerDryRunForSnapshot(snap, true)
 
-	return summary, nil
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		summary, err := snap.DocumentCost(ctx)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		if !enqueued {
+			s.triggerCostRefresh()
+		}
+
+		return summary, nil
+	}, nil
 }
 
 func (s *Server) scheduleDryRun(uri string, immediate bool) {
@@ -222,7 +242,7 @@ func (s *Server) scheduleDryRun(uri string, immediate bool) {
 
 	if immediate || debounceMs <= 0 {
 		s.cancelDryRunTimer(uri)
-		s.triggerDryRunForURI(uri, false)
+		s.triggerDryRunForURI(uri)
 
 		return
 	}
@@ -259,7 +279,7 @@ func (s *Server) scheduleDryRun(uri string, immediate bool) {
 			return
 		}
 
-		s.triggerDryRunForURI(uri, false)
+		s.triggerDryRunForURI(uri)
 	})
 	s.dryRunTimers[uri] = timer
 	s.dryRunTimersMu.Unlock()
@@ -288,17 +308,20 @@ func (s *Server) cancelAllDryRunTimers() {
 	s.dryRunTimersMu.Unlock()
 }
 
-func (s *Server) triggerDryRunForURI(uri string, force bool) bool {
-	if s.currentState() != stateInitialized {
+func (s *Server) triggerDryRunForSnapshot(snap *analysis.Snapshot, force bool) bool {
+	if snap == nil || s.currentState() != stateInitialized {
 		return false
 	}
 
-	store := s.storeForURI(uri)
+	store := snap.Store()
+	if store == nil {
+		store = s.defaultStore
+	}
 	if store == nil {
 		return false
 	}
 
-	project, dataset, targets, ok := s.engine.DryRunTargetSpecs(uri)
+	project, dataset, targets, ok := snap.DryRunTargetSpecs()
 	if !ok || len(targets) == 0 {
 		return false
 	}
@@ -311,6 +334,26 @@ func (s *Server) triggerDryRunForURI(uri string, force bool) bool {
 	}
 
 	return enqueued
+}
+
+func (s *Server) triggerDryRunForURI(uri string) {
+	if s.currentState() != stateInitialized {
+		return
+	}
+
+	store := s.storeForURI(uri)
+	if store == nil {
+		return
+	}
+
+	project, dataset, targets, ok := s.engine.DryRunTargetSpecs(uri)
+	if !ok || len(targets) == 0 {
+		return
+	}
+
+	for _, target := range targets {
+		store.RequestDryRun(project, dataset, target.SQL, false, target.ReferencedTables...)
+	}
 }
 
 func (s *Server) storeForURI(uri string) *catalog.Store {

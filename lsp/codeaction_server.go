@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 
 	"github.com/paulourio/bqlang/formatter"
@@ -40,21 +39,41 @@ func codeActionProvider(f clientFeatures) *CodeActionProvider {
 	}}
 }
 
-// handleCodeAction serves textDocument/codeAction with per-diagnostic quick
-// fixes, noqa insertion, and the document-wide source.fixAll.bqpls action.
-func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+// prepareCodeAction captures the document snapshot on the dispatcher and
+// returns a worker that computes per-diagnostic quick fixes, noqa insertion,
+// and the document-wide source.fixAll.bqpls action against that snapshot.
+func (s *Server) prepareCodeAction(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[CodeActionParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	uri := params.TextDocument.URI
-	st, err := s.engine.LintState(ctx, uri)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
 	f := s.features()
+
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		return s.runCodeAction(ctx, snap, params, f)
+	}, nil
+}
+
+func (s *Server) runCodeAction(
+	ctx context.Context,
+	snap *analysis.Snapshot,
+	params CodeActionParams,
+	f clientFeatures,
+) (any, *ResponseError) {
+	uri := snap.URI()
+	st, err := snap.LintState(ctx)
+	if err != nil {
+		return nil, mapAnalysisError(err)
+	}
+
 	only := params.Context.Only
 	wantFixAll := codeActionKindRequested(only, CodeActionKindSourceFixAllBQPLS) && hasSafeFix(st.Diagnostics)
 
@@ -71,12 +90,18 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 
 	actions := []CodeAction{}
 	if codeActionKindRequested(only, CodeActionKindQuickFix) {
-		printOpts := func() *formatter.PrintOptions { return s.loadRawConfigForURI(ctx, uri).PrintOptions }
+		printOpts := func() *formatter.PrintOptions {
+			if po := snap.PrintOptions(); po != nil {
+				return po
+			}
+
+			return formatter.DefaultPrintOptions()
+		}
 		actions = append(actions, buildQuickFixActions(uri, st, params, f, printOpts)...)
 	}
 
 	if wantFixAll {
-		action, ok, rpcErr := s.fixAllAction(ctx, uri, st.Version, len(only) > 0, f)
+		action, ok, rpcErr := s.fixAllAction(ctx, snap, st.Version, len(only) > 0, f)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -97,11 +122,12 @@ func (s *Server) handleCodeAction(ctx context.Context, raw json.RawMessage) (any
 // no fix-all action otherwise, so cursor moves never run the fixer.
 func (s *Server) fixAllAction(
 	ctx context.Context,
-	uri string,
+	snap *analysis.Snapshot,
 	version int,
 	explicit bool,
 	f clientFeatures,
 ) (CodeAction, bool, *ResponseError) {
+	uri := snap.URI()
 	action := CodeAction{Title: fixAllTitle, Kind: CodeActionKindSourceFixAllBQPLS}
 	if f.actionResolveEdit {
 		action.Data = encodeFixAllData(uri, version)
@@ -119,7 +145,7 @@ func (s *Server) fixAllAction(
 		return action, true, nil
 	}
 
-	edit, rpcErr := s.computeFixAllEdit(ctx, uri, f)
+	edit, rpcErr := s.computeFixAllEdit(ctx, snap, f)
 	if rpcErr != nil {
 		return CodeAction{}, false, rpcErr
 	}
@@ -133,10 +159,15 @@ func (s *Server) fixAllAction(
 	return action, true, nil
 }
 
-// computeFixAllEdit runs the safe fixer over the current text of uri and
-// returns one minimal, version-guarded edit (empty when nothing changes).
-func (s *Server) computeFixAllEdit(ctx context.Context, uri string, f clientFeatures) (*WorkspaceEdit, *ResponseError) {
-	res, err := s.engine.FixAll(ctx, uri)
+// computeFixAllEdit runs the safe fixer over the snapshot text and returns one
+// minimal, version-guarded edit (empty when nothing changes).
+func (s *Server) computeFixAllEdit(
+	ctx context.Context,
+	snap *analysis.Snapshot,
+	f clientFeatures,
+) (*WorkspaceEdit, *ResponseError) {
+	uri := snap.URI()
+	res, err := snap.FixAll(ctx)
 	if err != nil {
 		if errors.Is(err, analysis.ErrDocumentNotOpen) || errors.Is(err, context.Canceled) {
 			return nil, mapAnalysisError(err)
@@ -151,36 +182,55 @@ func (s *Server) computeFixAllEdit(ctx context.Context, uri string, f clientFeat
 	return fixAllWorkspaceEdit(uri, res, f), nil
 }
 
-// handleCodeActionResolve fills the edit of a deferred fix-all action. The
-// edit is always computed against the current text, so an action created for
-// an older document version never applies stale offsets.
-func (s *Server) handleCodeActionResolve(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+// prepareCodeActionResolve captures the document snapshot on the dispatcher
+// and returns a worker that fills the edit of a deferred fix-all action against
+// that snapshot, so an action created for an older document version never
+// applies stale offsets.
+func (s *Server) prepareCodeActionResolve(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	action, rpcErr := decodeParams[CodeAction](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
 	if action.Edit != nil {
-		return action, nil
+		return func(context.Context, *Transport) (any, *ResponseError) {
+			return action, nil
+		}, nil
 	}
 
 	data, ok := decodeFixAllData(action.Data)
 	if !ok {
+		return func(context.Context, *Transport) (any, *ResponseError) {
+			return action, nil
+		}, nil
+	}
+
+	snap, err := s.engine.Snapshot(data.URI)
+	if err != nil {
+		return nil, mapAnalysisError(err)
+	}
+
+	f := s.features()
+
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		edit, rpcErr := s.computeFixAllEdit(ctx, snap, f)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+
+		action.Edit = edit
+
 		return action, nil
-	}
-
-	edit, rpcErr := s.computeFixAllEdit(ctx, data.URI, s.features())
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-
-	action.Edit = edit
-
-	return action, nil
+	}, nil
 }
 
-// handleExecuteCommand serves workspace/executeCommand.
-func (s *Server) handleExecuteCommand(ctx context.Context, tr *Transport, raw json.RawMessage) (any, *ResponseError) {
+// prepareExecuteCommand decodes workspace/executeCommand on the dispatcher,
+// capturing document state synchronously for document-scoped commands.
+func (s *Server) prepareExecuteCommand(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[ExecuteCommandParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -188,31 +238,39 @@ func (s *Server) handleExecuteCommand(ctx context.Context, tr *Transport, raw js
 
 	switch params.Command {
 	case CommandApplyFixAll:
-		return s.executeApplyFixAll(ctx, tr, params.Arguments)
+		return s.prepareApplyFixAll(params.Arguments)
 	case CommandExplainRule:
-		return executeExplainRule(params.Arguments)
+		return func(context.Context, *Transport) (any, *ResponseError) {
+			return executeExplainRule(params.Arguments)
+		}, nil
 	case CommandRefreshTable:
-		return s.executeRefreshTable(ctx, params.Arguments)
+		return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+			return s.executeRefreshTable(ctx, params.Arguments)
+		}, nil
 	case CommandRefreshCatalog:
-		return s.executeRefreshCatalog(params.Arguments)
+		return func(context.Context, *Transport) (any, *ResponseError) {
+			return s.executeRefreshCatalog(params.Arguments)
+		}, nil
 	default:
 		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: "unknown command: " + params.Command}
 	}
 }
 
-// executeApplyFixAll computes the fix-all edit and asks the client to apply it
-// via workspace/applyEdit. It returns null when there is nothing to fix, and
-// otherwise the client's ApplyWorkspaceEditResult.
-func (s *Server) executeApplyFixAll(ctx context.Context, tr *Transport, args []json.RawMessage) (any, *ResponseError) {
+// prepareApplyFixAll validates the URI and captures its snapshot synchronously
+// on the dispatcher before checking workspace/applyEdit support.
+func (s *Server) prepareApplyFixAll(
+	args []json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	uri, ok := commandStringArg(args, "uri")
 	if !ok {
 		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: CommandApplyFixAll + " expects a document URI argument"}
 	}
 
-	// Malformed parameters are reported before the capability check, so a
-	// client learns about a bad URI whatever it advertises.
-	if _, open := s.engine.DocumentText(uri); !open {
-		return nil, mapAnalysisError(fmt.Errorf("%w: %s", analysis.ErrDocumentNotOpen, uri))
+	// Malformed or unopened-URI parameters are reported before the capability
+	// check, so a client learns about a bad URI whatever it advertises.
+	snap, err := s.engine.Snapshot(uri)
+	if err != nil {
+		return nil, mapAnalysisError(err)
 	}
 
 	f := s.features()
@@ -220,13 +278,37 @@ func (s *Server) executeApplyFixAll(ctx context.Context, tr *Transport, args []j
 		return nil, &ResponseError{Code: ErrCodeInvalidRequest, Message: "client does not support workspace/applyEdit"}
 	}
 
-	edit, rpcErr := s.computeFixAllEdit(ctx, uri, f)
+	return func(ctx context.Context, tr *Transport) (any, *ResponseError) {
+		return s.runApplyFixAll(ctx, tr, snap, f)
+	}, nil
+}
+
+// runApplyFixAll computes the fix-all edit against snap and asks the client to
+// apply it via workspace/applyEdit. It returns null when there is nothing to
+// fix, and otherwise the client's ApplyWorkspaceEditResult.
+func (s *Server) runApplyFixAll(
+	ctx context.Context,
+	tr *Transport,
+	snap *analysis.Snapshot,
+	f clientFeatures,
+) (any, *ResponseError) {
+	edit, rpcErr := s.computeFixAllEdit(ctx, snap, f)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
 	if isEmptyWorkspaceEdit(edit) {
 		return nil, nil
+	}
+
+	if !f.documentChanges {
+		s.docsMu.RLock()
+		doc, open := s.docs[snap.URI()]
+		current := open && doc.version == snap.Version()
+		s.docsMu.RUnlock()
+		if !current {
+			return ApplyWorkspaceEditResult{Applied: false}, nil
+		}
 	}
 
 	resp, err := tr.SendRequest(ctx, "workspace/applyEdit", ApplyWorkspaceEditParams{

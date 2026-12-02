@@ -1042,7 +1042,37 @@ func (s *Server) dispatchFeatureRequest(
 	item queuedMessage,
 	workerWG *sync.WaitGroup,
 ) {
+	if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
+		s.unregisterInflight(item.idKey)
+		item.reqCancel(nil)
+		s.sendCancelledError(ctx, tr, item.msg.ID)
+		return
+	}
+
 	if !s.acquireReqSlot(ctx, tr, item) {
+		return
+	}
+
+	run, rpcErr := s.prepareFeatureRequest(item.reqCtx, item.msg)
+	if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
+		if s.reqSem != nil {
+			<-s.reqSem
+		}
+		s.unregisterInflight(item.idKey)
+		item.reqCancel(nil)
+		s.sendCancelledError(ctx, tr, item.msg.ID)
+		return
+	}
+
+	if rpcErr != nil || run == nil {
+		if s.reqSem != nil {
+			<-s.reqSem
+		}
+		s.unregisterInflight(item.idKey)
+		item.reqCancel(nil)
+		if ctx.Err() == nil {
+			s.sendRequestReply(ctx, tr, item.msg.ID, nil, rpcErr)
+		}
 		return
 	}
 
@@ -1058,7 +1088,7 @@ func (s *Server) dispatchFeatureRequest(
 			return
 		}
 
-		res, rpcErr := s.handleFeatureRequest(item.reqCtx, tr, item.msg)
+		res, rpcErr := run(item.reqCtx, tr)
 		if errors.Is(context.Cause(item.reqCtx), errCancelledByClient) {
 			s.sendCancelledError(ctx, tr, item.msg.ID)
 			return
@@ -1320,42 +1350,45 @@ func (s *Server) dispatchNotification(ctx context.Context, tr *Transport, msg RP
 	}
 }
 
-func (s *Server) handleFeatureRequest(ctx context.Context, tr *Transport, msg RPCMessage) (any, *ResponseError) {
+func (s *Server) prepareFeatureRequest(
+	ctx context.Context,
+	msg RPCMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	switch msg.Method {
 	case "textDocument/codeAction":
-		return s.handleCodeAction(ctx, msg.Params)
+		return s.prepareCodeAction(msg.Params)
 	case "codeAction/resolve":
-		return s.handleCodeActionResolve(ctx, msg.Params)
+		return s.prepareCodeActionResolve(msg.Params)
 	case "workspace/executeCommand":
-		return s.handleExecuteCommand(ctx, tr, msg.Params)
+		return s.prepareExecuteCommand(msg.Params)
 	case "textDocument/semanticTokens/full":
-		return s.handleSemanticTokensFull(ctx, msg.Params)
+		return s.prepareSemanticTokensFull(msg.Params)
 	case "textDocument/semanticTokens/full/delta":
-		return s.handleSemanticTokensDelta(ctx, msg.Params)
+		return s.prepareSemanticTokensDelta(msg.Params)
 	case "textDocument/semanticTokens/range":
-		return s.handleSemanticTokensRange(ctx, msg.Params)
+		return s.prepareSemanticTokensRange(msg.Params)
 	case "textDocument/hover":
-		return s.handleHover(ctx, msg.Params)
+		return s.prepareHover(msg.Params)
 	case "textDocument/signatureHelp":
-		return s.handleSignatureHelp(ctx, msg.Params)
+		return s.prepareSignatureHelp(msg.Params)
 	case "textDocument/inlineCompletion":
-		return s.handleInlineCompletion(ctx, msg.Params)
+		return s.prepareInlineCompletion(msg.Params)
 	case "textDocument/completion":
-		return s.handleCompletion(ctx, msg.Params)
+		return s.prepareCompletion(msg.Params)
 	case "textDocument/definition":
-		return s.handleDefinition(ctx, msg.Params)
+		return s.prepareDefinition(msg.Params)
 	case "textDocument/documentSymbol":
-		return s.handleDocumentSymbol(ctx, msg.Params)
+		return s.prepareDocumentSymbol(msg.Params)
 	case "textDocument/codeLens":
-		return s.handleCodeLens(ctx, msg.Params)
+		return s.prepareCodeLens(msg.Params)
 	case "bqpls/refreshCost":
-		return s.handleRefreshCost(ctx, msg.Params)
+		return s.prepareRefreshCost(msg.Params)
 	case "bqpls/statements":
-		return s.handleStatements(ctx, msg.Params)
+		return s.prepareStatements(msg.Params)
 	case "bqpls/documentTables":
-		return s.handleDocumentTables(ctx, msg.Params)
+		return s.prepareDocumentTables(msg.Params)
 	case "textDocument/formatting":
-		return s.handleFormatting(ctx, msg.Params)
+		return s.prepareFormatting(ctx, msg.Params)
 	default:
 		return nil, &ResponseError{
 			Code:    ErrCodeMethodNotFound,
@@ -1803,219 +1836,327 @@ func (s *Server) isDocDiagStateCurrent(uri string, version int, diagEnabled bool
 	return current
 }
 
-func (s *Server) handleSemanticTokensFull(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareSemanticTokensFull(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[SemanticTokensParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	res, err := s.engine.SemanticTokensFull(ctx, params.TextDocument.URI)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	data := res.Data
-	if data == nil {
-		data = []uint32{}
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		res, err := snap.SemanticTokensFull(ctx)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	return SemanticTokens{
-		ResultID: res.ResultID,
-		Data:     data,
+		data := res.Data
+		if data == nil {
+			data = []uint32{}
+		}
+
+		return SemanticTokens{
+			ResultID: res.ResultID,
+			Data:     data,
+		}, nil
 	}, nil
 }
 
-func (s *Server) handleSemanticTokensDelta(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareSemanticTokensDelta(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[SemanticTokensDeltaParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	res, err := s.engine.SemanticTokensFullDelta(ctx, params.TextDocument.URI, params.PreviousResultID)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if res.IsDelta {
-		return SemanticTokensDelta{
+	prevID := params.PreviousResultID
+
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		res, err := snap.SemanticTokensFullDelta(ctx, prevID)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		if res.IsDelta {
+			return SemanticTokensDelta{
+				ResultID: res.ResultID,
+				Edits:    fromAnalysisSemanticEdits(res.Edits),
+			}, nil
+		}
+
+		data := res.Data
+		if data == nil {
+			data = []uint32{}
+		}
+
+		return SemanticTokens{
 			ResultID: res.ResultID,
-			Edits:    fromAnalysisSemanticEdits(res.Edits),
+			Data:     data,
 		}, nil
-	}
-
-	data := res.Data
-	if data == nil {
-		data = []uint32{}
-	}
-
-	return SemanticTokens{
-		ResultID: res.ResultID,
-		Data:     data,
 	}, nil
 }
 
-func (s *Server) handleSemanticTokensRange(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareSemanticTokensRange(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[SemanticTokensRangeParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	res, err := s.engine.SemanticTokensRange(ctx, params.TextDocument.URI, toSyntaxRange(params.Range))
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	data := res.Data
-	if data == nil {
-		data = []uint32{}
-	}
+	rng := toSyntaxRange(params.Range)
 
-	return SemanticTokens{
-		ResultID: res.ResultID,
-		Data:     data,
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		res, err := snap.SemanticTokensRange(ctx, rng)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		data := res.Data
+		if data == nil {
+			data = []uint32{}
+		}
+
+		return SemanticTokens{
+			ResultID: res.ResultID,
+			Data:     data,
+		}, nil
 	}, nil
 }
 
-func (s *Server) handleHover(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareHover(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[HoverParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	h, err := s.engine.Hover(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position))
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if h == nil {
-		return nil, nil
-	}
+	pos := toSyntaxPosition(params.Position)
 
-	return h, nil
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		h, err := snap.Hover(ctx, pos)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		if h == nil {
+			return nil, nil
+		}
+
+		return h, nil
+	}, nil
 }
 
-func (s *Server) handleSignatureHelp(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareSignatureHelp(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[SignatureHelpParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	sh, err := s.engine.SignatureHelp(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position), s.sigLabelOffsetSupport.Load())
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if sh == nil {
-		return nil, nil
-	}
+	pos := toSyntaxPosition(params.Position)
+	labelOffsetSupport := s.sigLabelOffsetSupport.Load()
 
-	return sh, nil
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		sh, err := snap.SignatureHelp(ctx, pos, labelOffsetSupport)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		if sh == nil {
+			return nil, nil
+		}
+
+		return sh, nil
+	}, nil
 }
 
-func (s *Server) handleCompletion(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareCompletion(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[CompletionParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	list, err := s.engine.Complete(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position))
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if list == nil {
-		return &analysis.CompletionList{Items: []analysis.CompletionItem{}}, nil
-	}
+	pos := toSyntaxPosition(params.Position)
 
-	if list.Items == nil {
-		list.Items = []analysis.CompletionItem{}
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		list, err := snap.Complete(ctx, pos)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	return list, nil
+		if list == nil {
+			return &analysis.CompletionList{Items: []analysis.CompletionItem{}}, nil
+		}
+
+		if list.Items == nil {
+			list.Items = []analysis.CompletionItem{}
+		}
+
+		return list, nil
+	}, nil
 }
 
-func (s *Server) handleInlineCompletion(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareInlineCompletion(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[InlineCompletionParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	got, err := s.engine.InlineComplete(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position))
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	out := InlineCompletionList{Items: make([]InlineCompletionItem, 0, len(got))}
-	for _, g := range got {
-		out.Items = append(out.Items, InlineCompletionItem{InsertText: g.Text})
-	}
+	pos := toSyntaxPosition(params.Position)
 
-	return out, nil
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		got, err := snap.InlineComplete(ctx, pos)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		out := InlineCompletionList{Items: make([]InlineCompletionItem, 0, len(got))}
+		for _, g := range got {
+			out.Items = append(out.Items, InlineCompletionItem{InsertText: g.Text})
+		}
+
+		return out, nil
+	}, nil
 }
 
-func (s *Server) handleDefinition(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareDefinition(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[DefinitionParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	locs, err := s.engine.Definition(ctx, params.TextDocument.URI, toSyntaxPosition(params.Position))
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if locs == nil {
-		return []analysis.Location{}, nil
-	}
+	pos := toSyntaxPosition(params.Position)
 
-	return locs, nil
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		locs, err := snap.Definition(ctx, pos)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
+
+		if locs == nil {
+			return []analysis.Location{}, nil
+		}
+
+		return locs, nil
+	}, nil
 }
 
-func (s *Server) handleDocumentSymbol(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareDocumentSymbol(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[DocumentSymbolParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	syms, err := s.engine.DocumentSymbols(ctx, params.TextDocument.URI)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	if syms == nil {
-		return []analysis.DocumentSymbol{}, nil
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		syms, err := snap.DocumentSymbols(ctx)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	return syms, nil
+		if syms == nil {
+			return []analysis.DocumentSymbol{}, nil
+		}
+
+		return syms, nil
+	}, nil
 }
 
-func (s *Server) handleStatements(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareStatements(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[StatementsParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	stmts, err := s.engine.Statements(ctx, params.TextDocument.URI)
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	out := make([]StatementInfo, 0, len(stmts))
-	for _, st := range stmts {
-		out = append(out, StatementInfo{
-			Range: Range{
-				Start: Position{Line: st.Range.Start.Line, Character: st.Range.Start.Character},
-				End:   Position{Line: st.Range.End.Line, Character: st.Range.End.Character},
-			},
-			Kind: StatementKind(st.Kind),
-			Text: st.Text,
-		})
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		stmts, err := snap.Statements(ctx)
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	return StatementsResult{Statements: out}, nil
+		out := make([]StatementInfo, 0, len(stmts))
+		for _, st := range stmts {
+			out = append(out, StatementInfo{
+				Range: Range{
+					Start: Position{Line: st.Range.Start.Line, Character: st.Range.Start.Character},
+					End:   Position{Line: st.Range.End.Line, Character: st.Range.End.Character},
+				},
+				Kind: StatementKind(st.Kind),
+				Text: st.Text,
+			})
+		}
+
+		return StatementsResult{Statements: out}, nil
+	}, nil
 }
 
-func (s *Server) handleFormatting(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareFormatting(
+	ctx context.Context,
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[DocumentFormattingParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -2025,34 +2166,38 @@ func (s *Server) handleFormatting(ctx context.Context, raw json.RawMessage) (any
 		return nil, mapAnalysisError(err)
 	}
 
-	uri := params.TextDocument.URI
-	text, ok := s.engine.DocumentText(uri)
+	ts, ok := s.engine.TextSnapshot(params.TextDocument.URI)
 	if !ok {
 		return nil, mapAnalysisError(analysis.ErrDocumentNotOpen)
 	}
 
-	li, hasIdx := s.engine.LineIndex(uri)
-	if !hasIdx || li == nil {
-		li = syntax.NewLineIndex(text)
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		if err := ctx.Err(); err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	loaded, _ := s.resolveDocConfig(ctx, uri)
-	formatted, err := formatter.NewBigQueryFormatter(
-		formatter.WithPrintOptions(loaded.PrintOptions),
-	).Format(text)
-	if err != nil {
-		s.logger.DebugContext(ctx, "formatting skipped due to syntax or print error", slog.String("uri", uri), slog.Any("error", err))
-		return []TextEdit{}, nil
-	}
+		printOpts := ts.PrintOptions
+		if printOpts == nil {
+			printOpts = formatter.DefaultPrintOptions()
+		}
 
-	if formatted == text {
-		return []TextEdit{}, nil
-	}
+		formatted, err := formatter.NewBigQueryFormatter(
+			formatter.WithPrintOptions(printOpts),
+		).Format(ts.Text)
+		if err != nil {
+			s.logger.DebugContext(ctx, "formatting skipped due to syntax or print error", slog.String("uri", ts.URI), slog.Any("error", err))
+			return []TextEdit{}, nil
+		}
 
-	return []TextEdit{{
-		Range:   fromSyntaxRange(li.RangeAt(0, len(text))),
-		NewText: formatted,
-	}}, nil
+		if formatted == ts.Text {
+			return []TextEdit{}, nil
+		}
+
+		return []TextEdit{{
+			Range:   fromSyntaxRange(ts.LineIndex.RangeAt(0, len(ts.Text))),
+			NewText: formatted,
+		}}, nil
+	}, nil
 }
 
 func decodeParams[T any](raw json.RawMessage) (T, *ResponseError) {

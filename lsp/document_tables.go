@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/analysis"
@@ -66,47 +67,64 @@ func (b *columnBudget) take(c catalog.ColumnMeta) bool {
 	return true
 }
 
-func (s *Server) handleDocumentTables(ctx context.Context, raw json.RawMessage) (any, *ResponseError) {
+func (s *Server) prepareDocumentTables(
+	raw json.RawMessage,
+) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
 	params, rpcErr := decodeParams[DocumentTablesParams](raw)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	res, err := s.engine.DocumentTables(ctx, params.TextDocument.URI, params.ExtraRefs)
-	if errors.Is(err, analysis.ErrTooManyExtraRefs) {
-		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	if len(params.ExtraRefs) > analysis.MaxDocumentExtraRefs {
+		return nil, &ResponseError{
+			Code: ErrCodeInvalidParams,
+			Message: fmt.Sprintf("%v: %d extra refs, the limit is %d",
+				analysis.ErrTooManyExtraRefs, len(params.ExtraRefs), analysis.MaxDocumentExtraRefs),
+		}
 	}
 
+	snap, err := s.engine.Snapshot(params.TextDocument.URI)
 	if err != nil {
 		return nil, mapAnalysisError(err)
 	}
 
-	out := DocumentTablesResult{
-		Tables:    make([]DocumentTableEntry, 0, len(res.Tables)),
-		Extra:     make([]ExtraTableEntry, 0, len(res.Extra)),
-		Truncated: res.Truncated,
-	}
+	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
+		res, err := snap.DocumentTables(ctx, params.ExtraRefs)
+		if errors.Is(err, analysis.ErrTooManyExtraRefs) {
+			return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: err.Error()}
+		}
 
-	budget := newColumnBudget()
-	if params.OmitColumns {
-		budget = nil
-	}
+		if err != nil {
+			return nil, mapAnalysisError(err)
+		}
 
-	for _, t := range res.Tables {
-		meta, cut := tableMetaInfo(t.Meta, budget)
-		out.Truncated = out.Truncated || cut
-		out.Tables = append(out.Tables, DocumentTableEntry{
-			Ref: t.Ref.FullName(), Role: string(t.Role), Statement: t.Statement, Meta: meta,
-		})
-	}
+		out := DocumentTablesResult{
+			Tables:    make([]DocumentTableEntry, 0, len(res.Tables)),
+			Extra:     make([]ExtraTableEntry, 0, len(res.Extra)),
+			Truncated: res.Truncated,
+		}
 
-	for _, t := range res.Extra {
-		meta, cut := tableMetaInfo(t.Meta, budget)
-		out.Truncated = out.Truncated || cut
-		out.Extra = append(out.Extra, ExtraTableEntry{Ref: t.Ref.FullName(), Meta: meta})
-	}
+		budget := newColumnBudget()
+		if params.OmitColumns {
+			budget = nil
+		}
 
-	return out, nil
+		for _, t := range res.Tables {
+			meta, cut := tableMetaInfo(t.Meta, budget)
+			out.Truncated = out.Truncated || cut
+			out.Tables = append(out.Tables, DocumentTableEntry{
+				Ref: t.Ref.FullName(), Role: string(t.Role), Statement: t.Statement, Meta: meta,
+			})
+		}
+
+		for _, t := range res.Extra {
+			meta, cut := tableMetaInfo(t.Meta, budget)
+			out.Truncated = out.Truncated || cut
+			out.Extra = append(out.Extra, ExtraTableEntry{Ref: t.Ref.FullName(), Meta: meta})
+		}
+
+		return out, nil
+	}, nil
 }
 
 // tableMetaInfo projects cached metadata onto the protocol shape and reports

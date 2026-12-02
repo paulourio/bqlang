@@ -1496,3 +1496,136 @@ func TestConcurrentFormattingAndAnalysisRace(t *testing.T) {
 		}
 	}
 }
+
+// TestSemanticTokensBeforeEdit reproduces bqui's exact sequence over live
+// Serve() pipes across 20 rounds: didOpen(v=1, ""), immediate
+// textDocument/semanticTokens/full, and immediate didChange(v=2,
+// "SELECT 2 AS second"). Every v1 reply must describe the empty v1 text (0
+// tokens, never the 4 tokens of v2), and a follow-up semanticTokens/full/delta
+// with v1's resultId must yield the 4 tokens (20 uint32s) of v2.
+func TestSemanticTokensBeforeEdit(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = false
+	opts.CostEstimationEnabled = false
+	c := startTestServer(t, lsp.ServerOptions{DefaultLSPOptions: opts})
+
+	initResp := c.call("initialize", lsp.InitializeParams{})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	for round := range 20 {
+		uri := fmt.Sprintf("untitled:bqui_repro_%d.sql", round)
+
+		c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+			TextDocument: lsp.TextDocumentItem{
+				URI:        uri,
+				LanguageID: "bqlang",
+				Version:    1,
+				Text:       "",
+			},
+		})
+
+		reqID := json.RawMessage(strconv.Itoa(1000 + round))
+		fullCh := c.startRequest(reqID, "textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		})
+
+		c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+			TextDocument: lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
+			ContentChanges: []lsp.TextDocumentContentChangeEvent{
+				{Text: "SELECT 2 AS second"},
+			},
+		})
+
+		var fullResp lsp.RPCMessage
+		select {
+		case fullResp = <-fullCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: timed out waiting for semanticTokens/full", round)
+		}
+		require.Nil(t, fullResp.Error, "round %d: %+v", round, fullResp.Error)
+
+		var v1Tokens lsp.SemanticTokens
+		require.NoError(t, json.Unmarshal(fullResp.Result, &v1Tokens), "round %d", round)
+		assert.Empty(t, v1Tokens.Data, "round %d: v1 empty doc must return 0 tokens, not v2's 4 tokens", round)
+		require.NotEmpty(t, v1Tokens.ResultID, "round %d: v1 must return a resultId", round)
+
+		deltaResp := c.call("textDocument/semanticTokens/full/delta", lsp.SemanticTokensDeltaParams{
+			TextDocument:     lsp.TextDocumentIdentifier{URI: uri},
+			PreviousResultID: v1Tokens.ResultID,
+		})
+		require.Nil(t, deltaResp.Error, "round %d: %+v", round, deltaResp.Error)
+
+		var rawMap map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(deltaResp.Result, &rawMap), "round %d", round)
+		if _, hasEdits := rawMap["edits"]; hasEdits {
+			var delta lsp.SemanticTokensDelta
+			require.NoError(t, json.Unmarshal(deltaResp.Result, &delta), "round %d", round)
+			require.Len(t, delta.Edits, 1, "round %d", round)
+			assert.Equal(t, uint32(0), delta.Edits[0].Start, "round %d", round)
+			assert.Equal(t, uint32(0), delta.Edits[0].DeleteCount, "round %d", round)
+			assert.Len(t, delta.Edits[0].Data, 20, "round %d: delta from empty v1 to SELECT 2 AS second must insert 20 uint32s", round)
+		} else {
+			var full lsp.SemanticTokens
+			require.NoError(t, json.Unmarshal(deltaResp.Result, &full), "round %d", round)
+			assert.Len(t, full.Data, 20, "round %d: full fallback for SELECT 2 AS second must have 20 uint32s", round)
+		}
+
+		c.notify("textDocument/didClose", lsp.DidCloseTextDocumentParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		})
+	}
+}
+
+// TestSemanticTokensInterleavedWithDidChangeBurst verifies over live pipes
+// that a semanticTokens/full request interleaved between didChange(v2) and
+// didChange(v3) observes v2's exact tokens rather than v1's or v3's.
+func TestSemanticTokensInterleavedWithDidChangeBurst(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = false
+	opts.CostEstimationEnabled = false
+	c := startTestServer(t, lsp.ServerOptions{DefaultLSPOptions: opts})
+
+	initResp := c.call("initialize", lsp.InitializeParams{})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	for round := range 10 {
+		uri := fmt.Sprintf("untitled:interleaved_live_%d.sql", round)
+
+		c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+			TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: ""},
+		})
+		c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+			TextDocument:   lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
+			ContentChanges: []lsp.TextDocumentContentChangeEvent{{Text: "SELECT 2 AS second"}},
+		})
+		reqCh := c.startRequest(json.RawMessage(strconv.Itoa(2000+round)), "textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		})
+		c.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+			TextDocument:   lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 3},
+			ContentChanges: []lsp.TextDocumentContentChangeEvent{{Text: "SELECT 3 AS third, 4 AS fourth"}},
+		})
+
+		var resp lsp.RPCMessage
+		select {
+		case resp = <-reqCh:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: timed out waiting for semanticTokens/full", round)
+		}
+		require.Nil(t, resp.Error, "round %d: %+v", round, resp.Error)
+
+		var tokens lsp.SemanticTokens
+		require.NoError(t, json.Unmarshal(resp.Result, &tokens), "round %d", round)
+		assert.Len(t, tokens.Data, 20, "round %d: request after v2 must see v2's 4 tokens (20 uint32s)", round)
+
+		c.notify("textDocument/didClose", lsp.DidCloseTextDocumentParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		})
+	}
+}
