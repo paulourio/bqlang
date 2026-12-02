@@ -1534,15 +1534,24 @@ func StmtCacheKey(stmtSQL, optsKey string) [32]byte {
 		optsKey = "default"
 	}
 
-	h := sha256.New()
-	_, _ = h.Write([]byte(optsKey))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(stmtSQL))
+	kh := acquireStmtKeyHasher()
+	defer releaseStmtKeyHasher(kh)
 
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	for s := optsKey; len(s) > 0; {
+		n := copy(kh.buf[:], s)
+		_, _ = kh.h.Write(kh.buf[:n])
+		s = s[n:]
+	}
 
-	return out
+	kh.writeByte(0)
+
+	for s := stmtSQL; len(s) > 0; {
+		n := copy(kh.buf[:], s)
+		_, _ = kh.h.Write(kh.buf[:n])
+		s = s[n:]
+	}
+
+	return kh.sum()
 }
 
 // Get returns a cached statement entry if present.

@@ -212,6 +212,8 @@ type Linter struct {
 	stmtCache         *StmtArenaCache
 	cliOnlyRules      bool
 	ruleTables        ruleTableCache
+	stmtLint          stmtLintCache
+	lastDiagCount     atomic.Int64
 	builtinOnce       sync.Once
 	builtinCfg        *bqconfig.LoadedConfig
 
@@ -252,7 +254,35 @@ func New(opts ...Option) (*Linter, error) {
 
 // Close releases resources held by l without closing caller-provided stores.
 func (l *Linter) Close() error {
+	if l != nil {
+		l.ResetCaches()
+	}
+
 	return nil
+}
+
+// ClearStatementCache drops all cached per-statement lint findings held by l
+// so steady-state retained memory drops to zero (for example when closing
+// editor documents).
+func (l *Linter) ClearStatementCache() {
+	if l == nil {
+		return
+	}
+
+	l.stmtLint.clear()
+}
+
+// ResetCaches clears all in-memory caches held by l (the per-statement lint
+// cache and resolved rule-table cache) without modifying caller-provided caches
+// or stores.
+func (l *Linter) ResetCaches() {
+	if l == nil {
+		return
+	}
+
+	l.stmtLint.clear()
+	l.ruleTables.clear()
+	l.lastDiagCount.Store(0)
 }
 
 // Check lints src in memory and returns deterministically sorted diagnostics.
@@ -349,11 +379,12 @@ type effectiveConfig struct {
 	// modeGated holds rules the configuration enables but this linter cannot
 	// run in the current mode (CLI-only rules outside the CLI, resolution-only
 	// rules without resolution). BQL001 must not call their noqa unused.
-	modeGated    RuleSet
-	fixableRules RuleSet
-	severities   [MaxRules]bqconfig.Severity
-	resolve      bool
-	store        *catalog.Store
+	modeGated        RuleSet
+	fixableRules     RuleSet
+	severities       [MaxRules]bqconfig.Severity
+	stmtConfigDigest [32]byte
+	resolve          bool
+	store            *catalog.Store
 }
 
 func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, error) {
@@ -373,28 +404,35 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 	resolveMode := l.effectiveResolveMode(opts, cfg, prec)
 	shouldResolve := (resolveMode == bqconfig.ResolveModeTrue || resolveMode == bqconfig.ResolveModeAuto) && store != nil
 
-	key := newRuleTableKey(cfg, prec, shouldResolve)
-	table, ok := l.ruleTables.get(key)
-	if !ok {
-		table = l.resolveRuleTable(prec, shouldResolve)
-		l.ruleTables.put(key, table)
-	}
-
 	mergedLint := cfg.Lint
 	if prec.ClientLint != nil && prec.ClientLintDefined.Any() {
 		mergedLint = bqconfig.MergeLintOptions(cfg.Lint, cfg.LintDefined, prec.ClientLint, prec.ClientLintDefined)
 	}
 
+	key := newRuleTableKey(cfg, prec, shouldResolve)
+	table, ok := l.ruleTables.get(key)
+	if !ok {
+		table = l.resolveRuleTable(prec, shouldResolve)
+		table.stmtRuleDigest = computeStmtRuleDigest(table.enabled, mergedLint)
+		l.ruleTables.put(key, table)
+	}
+
+	var printOpts *formatter.PrintOptions
+	if cfg != nil {
+		printOpts = cfg.PrintOptions
+	}
+
 	return effectiveConfig{
-		loaded:       cfg,
-		lint:         mergedLint,
-		precInput:    prec,
-		enabledRules: table.enabled,
-		modeGated:    table.modeGated,
-		fixableRules: table.fixable,
-		severities:   table.sevs,
-		resolve:      shouldResolve,
-		store:        store,
+		loaded:           cfg,
+		lint:             mergedLint,
+		precInput:        prec,
+		enabledRules:     table.enabled,
+		modeGated:        table.modeGated,
+		fixableRules:     table.fixable,
+		severities:       table.sevs,
+		stmtConfigDigest: combineStmtConfigDigest(table.stmtRuleDigest, printOpts),
+		resolve:          shouldResolve,
+		store:            store,
 	}, nil
 }
 
@@ -1396,7 +1434,13 @@ func (l *Linter) checkPreparedWithConfig(
 	}
 
 	noqa := ParseSuppressions(input.Source, tokens, mask, li, nil)
-	out := make([]Diagnostic, 0)
+	initCap := min(len(input.Statements), 64)
+	if hint := int(l.lastDiagCount.Load()); hint > initCap {
+		maxHint := min(len(input.Statements)*4+16, 16384)
+		initCap = min(hint, maxHint)
+	}
+
+	out := make([]Diagnostic, 0, initCap)
 	out = appendCompilerDiagnostics(out, input, li, tokens)
 
 	if noqa.FileSkipped() {
@@ -1421,6 +1465,7 @@ func (l *Linter) checkPreparedWithConfig(
 	}
 
 	sortDiagnostics(out)
+	l.lastDiagCount.Store(int64(len(out)))
 
 	return out, nil
 }
@@ -1457,8 +1502,39 @@ func (l *Linter) runLintRules(
 	}
 
 	l.runLexicalRules(input, eff, tokens, mask, printOpts, ruleOptsFn, emit)
+	out = l.runCachedStatementPass(ctx, out, input, eff, li, noqa, printOpts, ruleOptsFn)
+	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
+	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
+	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
 
-	var scriptTempTables, scriptVars map[string]struct{}
+	return out
+}
+
+func (l *Linter) runCachedStatementPass(
+	ctx context.Context,
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+) []Diagnostic {
+	if len(input.Statements) == 0 {
+		return out
+	}
+
+	kh := acquireStmtKeyHasher()
+	defer releaseStmtKeyHasher(kh)
+
+	var (
+		scriptTempTables map[string]struct{}
+		scriptVars       map[string]struct{}
+		scriptTempDigest [32]byte
+		scriptVarDigest  [32]byte
+		scratch          stmtEvalScratch
+	)
+
 	for i := range input.Statements {
 		if ctx.Err() != nil {
 			return out
@@ -1469,24 +1545,115 @@ func (l *Linter) runLintRules(
 			continue
 		}
 
-		var stmtDiags []Diagnostic
-		stmtEmit := func(stmt *PreparedStatement, f rules.Finding) {
-			if d, ok := l.findingToDiagnostic(input, li, noqa, eff, stmt, f); ok {
-				stmtDiags = append(stmtDiags, d)
+		findings := l.evalCachedStatementFindings(
+			kh,
+			input,
+			eff,
+			st,
+			scriptTempTables,
+			scriptVars,
+			scriptTempDigest,
+			scriptVarDigest,
+			printOpts,
+			ruleOptsFn,
+			&scratch,
+		)
+
+		if len(findings) > 0 {
+			stmtStart := len(out)
+			for j := range findings {
+				if d, ok := l.findingToDiagnostic(input, li, noqa, eff, st, findings[j]); ok {
+					out = append(out, d)
+				}
 			}
+
+			reconcileAL05WithRF02(out[stmtStart:], eff.fixableRules)
 		}
-		l.runStatementRules(input, eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn, stmtEmit)
-		reconcileAL05WithRF02(stmtDiags, eff.fixableRules)
-		out = append(out, stmtDiags...)
-		scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
-		scriptVars = collectDeclaredVars(scriptVars, st.FlatAST)
+
+		nextTemps := collectCreatedTempTables(scriptTempTables, st.FlatAST)
+		if len(nextTemps) != len(scriptTempTables) {
+			scriptTempTables = nextTemps
+			scriptTempDigest = digestNameSet(kh, scriptTempTables)
+		}
+
+		nextVars := collectDeclaredVars(scriptVars, st.FlatAST)
+		if len(nextVars) != len(scriptVars) {
+			scriptVars = nextVars
+			scriptVarDigest = digestNameSet(kh, scriptVars)
+		}
 	}
 
-	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
-	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
-	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
-
 	return out
+}
+
+type stmtEvalScratch struct {
+	rawFindings []rules.Finding
+	hasOrigSpan bool
+	astCtx      rules.ASTContext
+	stmtCtx     rules.StmtContext
+	collectFn   func(rules.Finding)
+}
+
+func (s *stmtEvalScratch) collector() func(rules.Finding) {
+	if s.collectFn == nil {
+		s.collectFn = func(f rules.Finding) {
+			if f.IsOrigSpan {
+				s.hasOrigSpan = true
+			}
+
+			s.rawFindings = append(s.rawFindings, f)
+		}
+	}
+
+	return s.collectFn
+}
+
+func (l *Linter) evalCachedStatementFindings(
+	kh *stmtKeyHasher,
+	input PreparedInput,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	scriptTempTables, scriptVars map[string]struct{},
+	scriptTempDigest, scriptVarDigest [32]byte,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	scratch *stmtEvalScratch,
+) []rules.Finding {
+	jinjaCF := stmtHasJinjaBlockTag(input, st)
+	var analyzeErrs []rules.AnalyzeError
+	if st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0 {
+		analyzeErrs = stmtAnalyzeErrors(st)
+	}
+
+	key, cacheable := buildStmtLintCacheKey(
+		kh,
+		eff.stmtConfigDigest,
+		input.Source,
+		st,
+		jinjaCF,
+		scriptTempDigest,
+		scriptVarDigest,
+		analyzeErrs,
+	)
+
+	if cacheable {
+		if cached, hit := l.stmtLint.get(key, st.Resolved); hit {
+			return cached
+		}
+	}
+
+	scratch.rawFindings = scratch.rawFindings[:0]
+	scratch.hasOrigSpan = false
+	l.runStatementRulesWithState(
+		input.Filename, eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn,
+		jinjaCF, analyzeErrs, &scratch.astCtx, &scratch.stmtCtx, scratch.collector(),
+	)
+
+	if cacheable && !scratch.hasOrigSpan {
+		l.stmtLint.put(key, st.Resolved, scratch.rawFindings)
+	}
+
+	return scratch.rawFindings
 }
 
 func (l *Linter) appendNoqaDiagnostics(
@@ -1670,13 +1837,37 @@ func isProceduralContainerKind(kind googlesql.ASTNodeKind) bool {
 	}
 }
 
+func hasAllTempTableKeys(existing map[string]struct{}, temps []sqlir.TempTableEntry) bool {
+	for _, tt := range temps {
+		if tt.LowerPath == "" {
+			continue
+		}
+
+		if _, ok := existing[tt.LowerPath]; !ok {
+			return false
+		}
+
+		if len(tt.Parts) == 1 {
+			if _, ok := existing["_session."+tt.LowerPath]; !ok {
+				return false
+			}
+		} else if len(tt.Parts) == 2 && strings.EqualFold(tt.Parts[0], "_session") {
+			if _, ok := existing[strings.ToLower(tt.Parts[1])]; !ok {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
 func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {
 	if flatAST == nil || !flatAST.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) {
 		return existing
 	}
 
 	temps := flatAST.Scope().TempTables()
-	if len(temps) == 0 {
+	if len(temps) == 0 || hasAllTempTableKeys(existing, temps) {
 		return existing
 	}
 
@@ -1714,6 +1905,19 @@ func collectDeclaredVars(existing map[string]struct{}, flatAST *sqlir.FlatAST) m
 		return existing
 	}
 
+	needsCopy := false
+	for _, v := range vars {
+		if _, ok := existing[v.LowerName]; !ok {
+			needsCopy = true
+
+			break
+		}
+	}
+
+	if !needsCopy {
+		return existing
+	}
+
 	next := make(map[string]struct{}, len(existing)+len(vars))
 	for k := range existing {
 		next[k] = struct{}{}
@@ -1735,6 +1939,14 @@ func (l *Linter) runLexicalRules(
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	emit func(*PreparedStatement, rules.Finding),
 ) {
+	lexActive := eff.enabledRules
+	if l.registry == globalRegistry {
+		lexActive = lexActive.And(l.registry.hasLexicalHandler)
+		if lexActive.IsEmpty() {
+			return
+		}
+	}
+
 	lexCtx := &rules.LexicalContext{
 		FilePath:    input.Filename,
 		Source:      input.Source,
@@ -1745,7 +1957,7 @@ func (l *Linter) runLexicalRules(
 		ReportFn:    func(f rules.Finding) { emit(nil, f) },
 	}
 
-	eff.enabledRules.ForEach(func(id RuleID) bool {
+	lexActive.ForEach(func(id RuleID) bool {
 		b := &l.registry.bindings[id]
 		if b.CheckLexical == nil || !mask.Has(b.RequiredTokens) {
 			return true
@@ -1767,54 +1979,120 @@ func (l *Linter) runStatementRules(
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	emit func(*PreparedStatement, rules.Finding),
 ) {
-	if st.FlatAST != nil {
-		astActive := eff.enabledRules
-		if len(st.Resolved) == 0 {
-			astActive = astActive.AndNot(l.registry.resolutionRequired)
-		}
+	var (
+		astCtx      rules.ASTContext
+		stmtCtx     rules.StmtContext
+		analyzeErrs []rules.AnalyzeError
+	)
 
-		stmtActive := l.registry.dispatcher.PruneStatement(
-			astActive,
-			st.FlatAST.TriggerMask,
-			&st.FlatAST.KindPresent,
-		)
-		if !stmtActive.IsEmpty() {
-			var primaryResolved *sqlir.FlatResolved
-			if len(st.Resolved) > 0 && !isProceduralContainerKind(st.FlatAST.Kind(0)) {
-				primaryResolved = st.Resolved[0]
-			}
+	if st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0 {
+		analyzeErrs = stmtAnalyzeErrors(st)
+	}
 
-			astCtx := rules.NewASTContext(
-				input.Filename,
-				st.SQL,
-				st.FlatAST,
-				primaryResolved,
-				printOpts,
-				ruleOptsFn,
-				func(f rules.Finding) { emit(st, f) },
-			)
-			astCtx.JinjaControlFlow = stmtHasJinjaBlockTag(input, st)
-			astCtx.ScriptVars = scriptVars
-			l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
+	l.runStatementRulesWithState(
+		input.Filename,
+		eff,
+		st,
+		scriptTempTables,
+		scriptVars,
+		printOpts,
+		ruleOptsFn,
+		stmtHasJinjaBlockTag(input, st),
+		analyzeErrs,
+		&astCtx,
+		&stmtCtx,
+		func(f rules.Finding) { emit(st, f) },
+	)
+}
+
+func (l *Linter) runStatementASTRules(
+	filename string,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	scriptVars map[string]struct{},
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	jinjaControlFlow bool,
+	astCtx *rules.ASTContext,
+	reportFn func(rules.Finding),
+) {
+	if st.FlatAST == nil {
+		return
+	}
+
+	astActive := eff.enabledRules
+	if len(st.Resolved) == 0 {
+		astActive = astActive.AndNot(l.registry.resolutionRequired)
+	}
+
+	stmtActive := l.registry.dispatcher.PruneStatement(
+		astActive,
+		st.FlatAST.TriggerMask,
+		&st.FlatAST.KindPresent,
+	)
+	if stmtActive.IsEmpty() {
+		return
+	}
+
+	var primaryResolved *sqlir.FlatResolved
+	if len(st.Resolved) > 0 && !isProceduralContainerKind(st.FlatAST.Kind(0)) {
+		primaryResolved = st.Resolved[0]
+	}
+
+	astCtx.Reset(
+		filename,
+		st.SQL,
+		st.FlatAST,
+		primaryResolved,
+		printOpts,
+		ruleOptsFn,
+		jinjaControlFlow,
+		scriptVars,
+		reportFn,
+	)
+	l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
+}
+
+func (l *Linter) runStatementRulesWithState(
+	filename string,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	scriptTempTables, scriptVars map[string]struct{},
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	jinjaControlFlow bool,
+	analyzeErrs []rules.AnalyzeError,
+	astCtx *rules.ASTContext,
+	stmtCtx *rules.StmtContext,
+	reportFn func(rules.Finding),
+) {
+	l.runStatementASTRules(
+		filename, eff, st, scriptVars, printOpts, ruleOptsFn, jinjaControlFlow, astCtx, reportFn,
+	)
+
+	stmtHandlers := eff.enabledRules
+	if l.registry == globalRegistry {
+		stmtHandlers = stmtHandlers.And(l.registry.hasStmtHandler)
+		if stmtHandlers.IsEmpty() {
+			return
 		}
 	}
 
-	stmtCtx := &rules.StmtContext{
-		FilePath:           input.Filename,
-		StmtSQL:            st.SQL,
-		FlatAST:            st.FlatAST,
-		Resolved:           st.Resolved,
-		ScriptTempTables:   scriptTempTables,
-		HasExprPlaceholder: st.HasExprPlaceholder,
-		UnresolvedRefs:     st.UnresolvedRefs,
-		PendingRefs:        st.PendingRefs,
-		AnalyzeErrors:      stmtAnalyzeErrors(st),
-		PrintOpts:          printOpts,
-		RuleOptsFn:         ruleOptsFn,
-		ReportFn:           func(f rules.Finding) { emit(st, f) },
-	}
+	stmtCtx.FilePath = filename
+	stmtCtx.StmtSQL = st.SQL
+	stmtCtx.FlatAST = st.FlatAST
+	stmtCtx.Resolved = st.Resolved
+	stmtCtx.ScriptTempTables = scriptTempTables
+	stmtCtx.HasExprPlaceholder = st.HasExprPlaceholder
+	stmtCtx.UnresolvedRefs = st.UnresolvedRefs
+	stmtCtx.PendingRefs = st.PendingRefs
+	stmtCtx.AnalyzeErrors = analyzeErrs
+	stmtCtx.PrintOpts = printOpts
+	stmtCtx.RuleOptsFn = ruleOptsFn
+	stmtCtx.ReportFn = reportFn
+	stmtCtx.ResetScanCache()
 
-	eff.enabledRules.ForEach(func(id RuleID) bool {
+	stmtHandlers.ForEach(func(id RuleID) bool {
 		b := &l.registry.bindings[id]
 		if b.CheckStmt == nil {
 			return true
@@ -1835,6 +2113,8 @@ func (l *Linter) runStatementRules(
 
 		return true
 	})
+
+	stmtCtx.ResetScanCache()
 }
 
 // stmtHasJinjaBlockTag reports whether st's original span contains a Jinja
@@ -1860,6 +2140,33 @@ func stmtHasJinjaBlockTag(input PreparedInput, st *PreparedStatement) bool {
 	return false
 }
 
+const maxPooledScriptStmts = 8192
+
+var scriptStmtSlicePool = sync.Pool{}
+
+func acquireScriptStmts(n int) (*[]rules.ScriptStmt, []rules.ScriptStmt) {
+	if v, ok := scriptStmtSlicePool.Get().(*[]rules.ScriptStmt); ok && v != nil {
+		buf := *v
+		if cap(buf) >= n {
+			return v, buf[:n]
+		}
+	}
+
+	buf := make([]rules.ScriptStmt, n)
+
+	return &buf, buf
+}
+
+func releaseScriptStmts(holder *[]rules.ScriptStmt, buf []rules.ScriptStmt) {
+	if holder == nil || cap(buf) > maxPooledScriptStmts {
+		return
+	}
+
+	clear(buf)
+	*holder = buf[:0]
+	scriptStmtSlicePool.Put(holder)
+}
+
 func (l *Linter) runScriptRules(
 	input PreparedInput,
 	eff effectiveConfig,
@@ -1867,14 +2174,31 @@ func (l *Linter) runScriptRules(
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	emit func(*PreparedStatement, rules.Finding),
 ) {
-	var scriptStmts []rules.ScriptStmt
-	built := false
 	active := eff.enabledRules
+	if l.registry == globalRegistry {
+		active = active.And(l.registry.hasScriptHandler)
+		if active.IsEmpty() {
+			return
+		}
+	}
+
 	if !hasAnyResolved(input.Statements) {
 		active = active.AndNot(l.registry.resolutionRequired)
+		if active.IsEmpty() {
+			return
+		}
 	}
 
 	scriptMask, scriptKinds := scriptTriggers(input.Statements)
+	var (
+		holder      *[]rules.ScriptStmt
+		scriptStmts []rules.ScriptStmt
+		built       bool
+		scCtx       rules.ScriptContext
+	)
+
+	reportFn := func(f rules.Finding) { emit(nil, f) }
+
 	active.ForEach(func(id RuleID) bool {
 		b := &l.registry.bindings[id]
 		if b.CheckScript == nil || !l.registry.admits(id, scriptMask, &scriptKinds) {
@@ -1882,8 +2206,9 @@ func (l *Linter) runScriptRules(
 		}
 
 		if !built {
-			scriptStmts = make([]rules.ScriptStmt, len(input.Statements))
-			for i, st := range input.Statements {
+			holder, scriptStmts = acquireScriptStmts(len(input.Statements))
+			for i := range input.Statements {
+				st := &input.Statements[i]
 				scriptStmts[i] = rules.ScriptStmt{
 					SQL:        st.SQL,
 					ShadowSpan: st.ShadowSpan,
@@ -1892,25 +2217,29 @@ func (l *Linter) runScriptRules(
 					Resolved:   st.Resolved,
 				}
 			}
+			scCtx = rules.ScriptContext{
+				FilePath:    input.Filename,
+				Source:      input.Source,
+				Tokens:      input.Tokens,
+				TriggerMask: input.TriggerMask,
+				OffsetMap:   input.Projected.OffsetMap,
+				Statements:  scriptStmts,
+				PrintOpts:   printOpts,
+				RuleOptsFn:  ruleOptsFn,
+				ReportFn:    reportFn,
+			}
 			built = true
 		}
 
-		scCtx := &rules.ScriptContext{
-			FilePath:    input.Filename,
-			Source:      input.Source,
-			Tokens:      input.Tokens,
-			TriggerMask: input.TriggerMask,
-			OffsetMap:   input.Projected.OffsetMap,
-			Statements:  scriptStmts,
-			PrintOpts:   printOpts,
-			RuleOptsFn:  ruleOptsFn,
-			CurrentCode: l.registry.rules[id].Code,
-			ReportFn:    func(f rules.Finding) { emit(nil, f) },
-		}
-		b.CheckScript(scCtx)
+		scCtx.CurrentCode = l.registry.rules[id].Code
+		b.CheckScript(&scCtx)
 
 		return true
 	})
+
+	if built {
+		releaseScriptStmts(holder, scriptStmts)
+	}
 }
 
 // scriptTriggers returns the union of the lexical triggers and node kinds of
@@ -1974,16 +2303,18 @@ func (l *Linter) findingToDiagnostic(
 	os, oe := mapFindingSpan(input, st, f.Span, f.IsOrigSpan)
 	r := li.RangeAt(os, oe)
 
-	if noqa.MatchAndMark(m.Code, r.Start.Line) {
+	if noqa.matchAndMarkByID(id, m.Code, r.Start.Line) {
 		return Diagnostic{}, false
 	}
 
-	tags := slices.Clone(m.Tags)
+	var tags []DiagnosticTag
 	if len(f.Tags) > 0 {
 		tags = make([]DiagnosticTag, len(f.Tags))
 		for i, t := range f.Tags {
 			tags[i] = DiagnosticTag(t)
 		}
+	} else if len(m.Tags) > 0 {
+		tags = slices.Clone(m.Tags)
 	}
 
 	fixes := mapFindingFixes(input, st, m.Code, f)

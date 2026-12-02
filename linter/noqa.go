@@ -247,7 +247,7 @@ func (idx *SuppressionIndex) FileSkipped() bool {
 // MatchAndMark reports whether code at 0-based startLine is suppressed, marking
 // the matching directive or entry as used for BQL001 tracking.
 func (idx *SuppressionIndex) MatchAndMark(code string, startLine int) bool {
-	if idx == nil || IsNonSuppressibleCode(code) {
+	if idx == nil || len(idx.directives) == 0 || IsNonSuppressibleCode(code) {
 		return false
 	}
 
@@ -256,6 +256,18 @@ func (idx *SuppressionIndex) MatchAndMark(code string, startLine int) bool {
 		return false
 	}
 
+	return idx.matchAndMarkRuleID(id, startLine)
+}
+
+func (idx *SuppressionIndex) matchAndMarkByID(id RuleID, code string, startLine int) bool {
+	if idx == nil || len(idx.directives) == 0 || IsNonSuppressibleCode(code) {
+		return false
+	}
+
+	return idx.matchAndMarkRuleID(id, startLine)
+}
+
+func (idx *SuppressionIndex) matchAndMarkRuleID(id RuleID, startLine int) bool {
 	if idx.fileSkip {
 		for _, di := range idx.skipDirs {
 			idx.directives[di].BlanketUsed = true
@@ -647,6 +659,21 @@ func buildEntryRemoveEdit(d *NoqaDirective, entryIdx, lastKept int) Edit {
 	return Edit{Start: e.Span.Start, End: e.Span.End, NewText: ""}
 }
 
+func noqaStringsForCode(code string) noqaCodeStrings {
+	if id, ok := globalRegistry.byCode[code]; ok {
+		return globalRegistry.noqaStrings[id]
+	}
+
+	return noqaCodeStrings{
+		sqlLine:        " -- noqa: " + code,
+		jinjaLine:      " {# noqa: " + code + " #}",
+		commaCode:      ", " + code,
+		spaceCode:      " " + code,
+		blockBefore:    "/* noqa: " + code + " */ ",
+		blockBeforePad: " /* noqa: " + code + " */ ",
+	}
+}
+
 // ComputeNoqaEdit computes a safe inline suppression edit for an emitted
 // diagnostic on 0-based line, returning nil for non-suppressible codes or
 // unsafe line endings inside multi-line literals/comments.
@@ -659,14 +686,15 @@ func (idx *SuppressionIndex) ComputeNoqaEdit(code string, line int) *Edit {
 		return nil
 	}
 
-	if ed := idx.mergeExistingNoqaEdit(code, line); ed != nil {
+	snips := noqaStringsForCode(code)
+	if ed := idx.mergeExistingNoqaEdit(snips, line); ed != nil {
 		return ed
 	}
 
-	return idx.appendLineNoqaEdit(code, line)
+	return idx.appendLineNoqaEdit(snips, line)
 }
 
-func (idx *SuppressionIndex) mergeExistingNoqaEdit(code string, line int) *Edit {
+func (idx *SuppressionIndex) mergeExistingNoqaEdit(snips noqaCodeStrings, line int) *Edit {
 	for _, di := range idx.byLine[line] {
 		d := &idx.directives[di]
 		if d.Kind != DirectiveCodes {
@@ -676,22 +704,22 @@ func (idx *SuppressionIndex) mergeExistingNoqaEdit(code string, line int) *Edit 
 		if len(d.Entries) > 0 {
 			pos := d.Entries[len(d.Entries)-1].Span.End
 
-			return &Edit{Start: pos, End: pos, NewText: ", " + code}
+			return &Edit{Start: pos, End: pos, NewText: snips.commaCode}
 		}
 
 		if d.ColonOffset >= 0 {
-			return &Edit{Start: d.ColonOffset, End: d.ColonOffset, NewText: " " + code}
+			return &Edit{Start: d.ColonOffset, End: d.ColonOffset, NewText: snips.spaceCode}
 		}
 	}
 
 	return nil
 }
 
-func (idx *SuppressionIndex) appendLineNoqaEdit(code string, line int) *Edit {
+func (idx *SuppressionIndex) appendLineNoqaEdit(snips noqaCodeStrings, line int) *Edit {
 	lineStart := idx.lineIdx.LineStart(line)
 	lineEnd := idx.lineIdx.LineEnd(line)
 	if len(idx.tokens) == 0 {
-		return &Edit{Start: lineEnd, End: lineEnd, NewText: " -- noqa: " + code}
+		return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.sqlLine}
 	}
 
 	if lineEnd == lineStart {
@@ -699,16 +727,16 @@ func (idx *SuppressionIndex) appendLineNoqaEdit(code string, line int) *Edit {
 			return nil
 		}
 
-		return &Edit{Start: lineEnd, End: lineEnd, NewText: " -- noqa: " + code}
+		return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.sqlLine}
 	}
 
-	return idx.appendNonEmptyLineNoqaEdit(code, lineStart, lineEnd)
+	return idx.appendNonEmptyLineNoqaEdit(snips, lineStart, lineEnd)
 }
 
-func (idx *SuppressionIndex) appendNonEmptyLineNoqaEdit(code string, lineStart, lineEnd int) *Edit {
+func (idx *SuppressionIndex) appendNonEmptyLineNoqaEdit(snips noqaCodeStrings, lineStart, lineEnd int) *Edit {
 	tok, tokIdx, ok := syntax.TokenAt(idx.tokens, lineEnd-1)
 	if !ok {
-		return &Edit{Start: lineEnd, End: lineEnd, NewText: " -- noqa: " + code}
+		return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.sqlLine}
 	}
 
 	if isUnsafeNoqaLineEnd(idx.source, idx.tokens, tokIdx, tok, lineStart, lineEnd) {
@@ -716,26 +744,26 @@ func (idx *SuppressionIndex) appendNonEmptyLineNoqaEdit(code string, lineStart, 
 	}
 
 	if isLineCommentToken(tok, idx.source) {
-		return buildBeforeCommentNoqaEdit(code, idx.source, tok.Start, lineStart)
+		return buildBeforeCommentNoqaEdit(snips, idx.source, tok.Start, lineStart)
 	}
 
 	if tok.IsJinja() || tok.Mode != syntax.ModeSQL {
-		return &Edit{Start: lineEnd, End: lineEnd, NewText: " {# noqa: " + code + " #}"}
+		return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.jinjaLine}
 	}
 
-	return &Edit{Start: lineEnd, End: lineEnd, NewText: " -- noqa: " + code}
+	return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.sqlLine}
 }
 
-func buildBeforeCommentNoqaEdit(code, src string, insertAt, lineStart int) *Edit {
-	prefix := ""
+func buildBeforeCommentNoqaEdit(snips noqaCodeStrings, src string, insertAt, lineStart int) *Edit {
+	text := snips.blockBefore
 	if insertAt > lineStart && !isHorizWS(src[insertAt-1]) {
-		prefix = " "
+		text = snips.blockBeforePad
 	}
 
 	return &Edit{
 		Start:   insertAt,
 		End:     insertAt,
-		NewText: prefix + "/* noqa: " + code + " */ ",
+		NewText: text,
 	}
 }
 
