@@ -92,7 +92,7 @@ func TestResolveOverlapsMatchesStableSort(t *testing.T) {
 	snap := entry.snapshot
 	entry.mu.Unlock()
 
-	if snap == nil || len(snap.AllByteTokens) == 0 {
+	if snap == nil || len(snap.SemanticByteTokens()) == 0 {
 		t.Fatal("no snapshot tokens")
 	}
 
@@ -134,9 +134,10 @@ func TestSemanticTokensIndependentOfPosition(t *testing.T) {
 
 		width := len(stmt) + 1
 		variants := make(map[string]int)
+		allByteToks := snap.SemanticByteTokens()
 		for i := range copies {
 			var sig strings.Builder
-			for _, tok := range snap.AllByteTokens {
+			for _, tok := range allByteToks {
 				if tok.Start >= i*width && tok.End <= (i+1)*width {
 					fmt.Fprintf(&sig, "%d-%d:%d/%d ", tok.Start-i*width, tok.End-i*width, tok.Type, tok.Modifiers)
 				}

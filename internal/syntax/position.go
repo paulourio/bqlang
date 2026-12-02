@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"sort"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -30,58 +31,278 @@ type ByteSpan struct {
 	End   int `json:"end"`
 }
 
+const lineChunkTarget = 256
+
 type lineInfo struct {
 	start    int
 	end      int
 	nonASCII bool
 }
 
+// lineChunk holds an immutable block of consecutive lines whose byte offsets
+// are stored relative to the referencing lineChunkRef's byteBase.
+// Every non-final chunk ends immediately after a line terminator so chunks
+// outside an edited region can be shared verbatim across document edits.
+type lineChunk struct {
+	lines   []lineInfo
+	byteLen int
+}
+
+type lineChunkRef struct {
+	byteBase  int
+	startLine int
+	chunk     *lineChunk
+}
+
 // LineIndex maps between UTF-8 byte offsets and LSP 0-based UTF-16 Positions.
+// LineIndex values are immutable and safe for concurrent reads across snapshots.
 type LineIndex struct {
-	src   string
-	lines []lineInfo
+	src       string
+	lineCount int
+	chunks    []lineChunkRef
 }
 
 // NewLineIndex builds a line and UTF-16 offset index for src, treating
 // "\r\n", "\n", and "\r" as line terminators.
 func NewLineIndex(src string) *LineIndex {
-	lines := make([]lineInfo, 0, 16)
-	lineStart := 0
-	nonASCII := false
+	chunks, lineCount := buildLineChunks(src, 0, 0, true)
 
-	for i := 0; i < len(src); {
-		b := src[i]
+	return &LineIndex{
+		src:       src,
+		lineCount: lineCount,
+		chunks:    chunks,
+	}
+}
+
+// buildLineChunks indexes seg into immutable lineChunk blocks starting at
+// baseByte and baseLine. When includeFinalLine is true (indexing through EOF),
+// the trailing line after the last terminator (or the sole empty line for "")
+// is included. When includeFinalLine is false, seg must be empty or end with
+// a complete line terminator.
+func buildLineChunks(seg string, baseByte, baseLine int, includeFinalLine bool) ([]lineChunkRef, int) {
+	if len(seg) == 0 {
+		if !includeFinalLine {
+			return nil, 0
+		}
+
+		c := &lineChunk{
+			lines: []lineInfo{{start: 0, end: 0}},
+		}
+
+		return []lineChunkRef{{byteBase: baseByte, startLine: baseLine, chunk: c}}, 1
+	}
+
+	estLines := estimateLineCount(seg)
+	estChunks := max(1, (estLines+lineChunkTarget-1)/lineChunkTarget)
+	chunks := make([]lineChunkRef, 0, estChunks)
+
+	totalLines := 0
+	for pos := 0; pos < len(seg); {
+		rem := max(1, estLines-totalLines)
+		chunk, nextPos := scanLineChunk(seg, pos, min(rem, lineChunkTarget), includeFinalLine)
+		if len(chunk.lines) == 0 {
+			break
+		}
+
+		chunks = append(chunks, lineChunkRef{
+			byteBase:  baseByte + pos,
+			startLine: baseLine + totalLines,
+			chunk:     chunk,
+		})
+		totalLines += len(chunk.lines)
+		pos = nextPos
+	}
+
+	return chunks, totalLines
+}
+
+func estimateLineCount(seg string) int {
+	n := strings.Count(seg, "\n") + 1
+	if n == 1 && strings.IndexByte(seg, '\r') >= 0 {
+		return strings.Count(seg, "\r") + 1
+	}
+
+	return n
+}
+
+func scanLineChunk(seg string, chunkStart, capHint int, includeFinalLine bool) (*lineChunk, int) {
+	lines := make([]lineInfo, 0, max(capHint, 1))
+	lineStart := chunkStart
+	nonASCII := false
+	i := chunkStart
+
+	for i < len(seg) {
+		b := seg[i]
 		if b == '\r' || b == '\n' {
 			lines = append(lines, lineInfo{
-				start:    lineStart,
-				end:      i,
+				start:    lineStart - chunkStart,
+				end:      i - chunkStart,
 				nonASCII: nonASCII,
 			})
-			if b == '\r' && i+1 < len(src) && src[i+1] == '\n' {
+			if b == '\r' && i+1 < len(seg) && seg[i+1] == '\n' {
 				i += 2
 			} else {
 				i++
 			}
 			lineStart = i
 			nonASCII = false
+
+			if len(lines) >= lineChunkTarget {
+				return &lineChunk{lines: lines, byteLen: i - chunkStart}, i
+			}
+
 			continue
 		}
+
 		if b >= 0x80 {
 			nonASCII = true
 		}
 		i++
 	}
 
-	lines = append(lines, lineInfo{
-		start:    lineStart,
-		end:      len(src),
-		nonASCII: nonASCII,
-	})
+	if includeFinalLine {
+		lines = append(lines, lineInfo{
+			start:    lineStart - chunkStart,
+			end:      len(seg) - chunkStart,
+			nonASCII: nonASCII,
+		})
+	}
+
+	return &lineChunk{lines: lines, byteLen: len(seg) - chunkStart}, len(seg)
+}
+
+// Edit returns a new LineIndex for newSrc where byte range [start, end) of li's
+// source was replaced by insLen bytes. Unchanged line chunks before and after
+// the edit are shared without copying, leaving li untouched.
+func (li *LineIndex) Edit(newSrc string, start, end, insLen int) *LineIndex {
+	if li == nil || len(li.chunks) == 0 {
+		return NewLineIndex(newSrc)
+	}
+
+	oldSrc := li.src
+	delta := insLen - (end - start)
+	if start < 0 || end < start || end > len(oldSrc) || len(newSrc) != len(oldSrc)+delta {
+		return NewLineIndex(newSrc)
+	}
+
+	if start == end && insLen == 0 {
+		return &LineIndex{
+			src:       newSrc,
+			lineCount: li.lineCount,
+			chunks:    li.chunks,
+		}
+	}
+
+	// Single-chunk documents are small (<= 256 lines); rebuilding directly avoids
+	// slice splice overhead.
+	if len(li.chunks) == 1 {
+		return NewLineIndex(newSrc)
+	}
+
+	// Expand across any adjacent '\r' / '\n' that could split or merge a CRLF pair.
+	dirtyStart, dirtyEnd := start, end
+	if dirtyStart > 0 && oldSrc[dirtyStart-1] == '\r' {
+		dirtyStart--
+	}
+	if dirtyEnd < len(oldSrc) && oldSrc[dirtyEnd] == '\n' {
+		dirtyEnd++
+	}
+
+	firstChunk := li.chunkIndexForByte(dirtyStart)
+	lastChunk := li.chunkIndexForByte(dirtyEnd)
+
+	regionStart := li.chunks[firstChunk].byteBase
+	oldRegionEnd := li.chunks[lastChunk].byteBase + li.chunks[lastChunk].chunk.byteLen
+	newRegionEnd := oldRegionEnd + delta
+	if newRegionEnd < regionStart || newRegionEnd > len(newSrc) {
+		return NewLineIndex(newSrc)
+	}
+
+	toEOF := lastChunk == len(li.chunks)-1
+	seg := newSrc[regionStart:newRegionEnd]
+	if !toEOF && len(seg) > 0 && seg[len(seg)-1] != '\n' && seg[len(seg)-1] != '\r' {
+		return NewLineIndex(newSrc)
+	}
+
+	baseLine := li.chunks[firstChunk].startLine
+	midChunks, midLines := buildLineChunks(seg, regionStart, baseLine, toEOF)
+
+	oldMidLines := 0
+	for i := firstChunk; i <= lastChunk; i++ {
+		oldMidLines += len(li.chunks[i].chunk.lines)
+	}
+	lineDelta := midLines - oldMidLines
+
+	suffixCount := len(li.chunks) - (lastChunk + 1)
+	outChunks := make([]lineChunkRef, 0, firstChunk+len(midChunks)+suffixCount)
+	outChunks = append(outChunks, li.chunks[:firstChunk]...)
+	outChunks = append(outChunks, midChunks...)
+	for _, ref := range li.chunks[lastChunk+1:] {
+		ref.byteBase += delta
+		ref.startLine += lineDelta
+		outChunks = append(outChunks, ref)
+	}
+
+	if len(outChunks) == 0 {
+		return NewLineIndex(newSrc)
+	}
 
 	return &LineIndex{
-		src:   src,
-		lines: lines,
+		src:       newSrc,
+		lineCount: li.lineCount + lineDelta,
+		chunks:    outChunks,
 	}
+}
+
+// EstimatedBytes returns an approximate Go heap byte footprint of li's index
+// structures (excluding the source string backing array).
+func (li *LineIndex) EstimatedBytes() int {
+	if li == nil {
+		return 0
+	}
+
+	// LineIndex struct + chunks slice + each lineChunk struct & lines slice.
+	const (
+		chunkRefBytes = 24
+		chunkHdrBytes = 32
+		lineInfoBytes = 24
+	)
+
+	total := 48 + cap(li.chunks)*chunkRefBytes
+	for _, ref := range li.chunks {
+		if ref.chunk != nil {
+			total += chunkHdrBytes + cap(ref.chunk.lines)*lineInfoBytes
+		}
+	}
+
+	return total
+}
+
+func (li *LineIndex) chunkIndexForByte(offset int) int {
+	if len(li.chunks) <= 1 || offset <= 0 {
+		return 0
+	}
+
+	return max(sort.Search(len(li.chunks), func(i int) bool {
+		return li.chunks[i].byteBase > offset
+	})-1, 0)
+}
+
+func (li *LineIndex) chunkIndexForLine(line int) int {
+	if len(li.chunks) <= 1 || line <= 0 {
+		return 0
+	}
+
+	return max(sort.Search(len(li.chunks), func(i int) bool {
+		return li.chunks[i].startLine > line
+	})-1, 0)
+}
+
+func (li *LineIndex) lineInfoAt(line int) (base int, info lineInfo) {
+	ci := li.chunkIndexForLine(line)
+	ref := li.chunks[ci]
+
+	return ref.byteBase, ref.chunk.lines[line-ref.startLine]
 }
 
 // LineCount returns the number of lines in the indexed document (at least 1).
@@ -90,7 +311,7 @@ func (li *LineIndex) LineCount() int {
 		return 1
 	}
 
-	return len(li.lines)
+	return li.lineCount
 }
 
 // ByteLen returns the total byte length of the indexed document.
@@ -107,11 +328,13 @@ func (li *LineIndex) LineStart(line int) int {
 	if li == nil || line < 0 {
 		return 0
 	}
-	if line >= len(li.lines) {
+	if line >= li.lineCount {
 		return len(li.src)
 	}
 
-	return li.lines[line].start
+	base, info := li.lineInfoAt(line)
+
+	return base + info.start
 }
 
 // LineEnd returns the exclusive content end byte offset (before any line terminator)
@@ -120,11 +343,13 @@ func (li *LineIndex) LineEnd(line int) int {
 	if li == nil || line < 0 {
 		return 0
 	}
-	if line >= len(li.lines) {
+	if line >= li.lineCount {
 		return len(li.src)
 	}
 
-	return li.lines[line].end
+	base, info := li.lineInfoAt(line)
+
+	return base + info.end
 }
 
 // PositionAt converts a 0-based byte offset into an LSP UTF-16 Position.
@@ -138,11 +363,16 @@ func (li *LineIndex) PositionAt(offset int) Position {
 		offset = len(li.src)
 	}
 
-	lineIdx := max(sort.Search(len(li.lines), func(i int) bool {
-		return li.lines[i].start > offset
+	ci := li.chunkIndexForByte(offset)
+	ref := li.chunks[ci]
+	rel := offset - ref.byteBase
+	lines := ref.chunk.lines
+
+	localIdx := max(sort.Search(len(lines), func(i int) bool {
+		return lines[i].start > rel
 	})-1, 0)
 
-	return li.positionInLine(lineIdx, offset)
+	return li.positionInLine(ref.startLine+localIdx, ref.byteBase, lines[localIdx], offset)
 }
 
 // PositionFrom is PositionAt for offsets visited in increasing order: it
@@ -156,33 +386,52 @@ func (li *LineIndex) PositionFrom(offset, hint int) (Position, int) {
 	}
 
 	offset = min(offset, len(li.src))
-	if hint < 0 || hint >= len(li.lines) || li.lines[hint].start > offset {
+	if hint < 0 || hint >= li.lineCount {
 		pos := li.PositionAt(offset)
 
 		return pos, pos.Line
 	}
 
-	lineIdx := hint
-	for lineIdx+1 < len(li.lines) && li.lines[lineIdx+1].start <= offset {
-		lineIdx++
+	ci := li.chunkIndexForLine(hint)
+	ref := li.chunks[ci]
+	localIdx := hint - ref.startLine
+	if ref.byteBase+ref.chunk.lines[localIdx].start > offset {
+		pos := li.PositionAt(offset)
+
+		return pos, pos.Line
 	}
 
-	return li.positionInLine(lineIdx, offset), lineIdx
+	// Step forward across chunks if offset moved past the hinted chunk.
+	for ci+1 < len(li.chunks) && li.chunks[ci+1].byteBase <= offset {
+		ci++
+		ref = li.chunks[ci]
+		localIdx = 0
+	}
+
+	lines := ref.chunk.lines
+	rel := offset - ref.byteBase
+	for localIdx+1 < len(lines) && lines[localIdx+1].start <= rel {
+		localIdx++
+	}
+
+	lineIdx := ref.startLine + localIdx
+
+	return li.positionInLine(lineIdx, ref.byteBase, lines[localIdx], offset), lineIdx
 }
 
-// positionInLine returns the position of offset, a byte offset in line
-// lineIdx.
-func (li *LineIndex) positionInLine(lineIdx, offset int) Position {
-	info := li.lines[lineIdx]
-	limit := min(offset, info.end)
+// positionInLine returns the position of offset, a byte offset in line lineIdx.
+func (li *LineIndex) positionInLine(lineIdx, base int, info lineInfo, offset int) Position {
+	start := base + info.start
+	end := base + info.end
+	limit := min(offset, end)
 	if !info.nonASCII {
 		return Position{
 			Line:      lineIdx,
-			Character: limit - info.start,
+			Character: limit - start,
 		}
 	}
 
-	char := utf16ColumnsUpTo(li.src[info.start:info.end], limit-info.start)
+	char := utf16ColumnsUpTo(li.src[start:end], limit-start)
 
 	return Position{
 		Line:      lineIdx,
@@ -196,23 +445,25 @@ func (li *LineIndex) ByteOffset(pos Position) int {
 	if li == nil || pos.Line < 0 {
 		return 0
 	}
-	if pos.Line >= len(li.lines) {
+	if pos.Line >= li.lineCount {
 		return len(li.src)
 	}
 
-	info := li.lines[pos.Line]
+	base, info := li.lineInfoAt(pos.Line)
+	start := base + info.start
+	end := base + info.end
 	if pos.Character <= 0 {
-		return info.start
+		return start
 	}
 	if !info.nonASCII {
-		if pos.Character >= info.end-info.start {
-			return info.end
+		if pos.Character >= end-start {
+			return end
 		}
 
-		return info.start + pos.Character
+		return start + pos.Character
 	}
 
-	return info.start + byteAtUTF16Col(li.src[info.start:info.end], pos.Character)
+	return start + byteAtUTF16Col(li.src[start:end], pos.Character)
 }
 
 // RangeAt converts a half-open byte span [start, end) into an LSP UTF-16 Range.
@@ -239,16 +490,18 @@ func (li *LineIndex) ByteOffsetFromGoogleSQL(line, col int) int {
 	if li == nil || line <= 0 {
 		return 0
 	}
-	if line > len(li.lines) {
+	if line > li.lineCount {
 		return len(li.src)
 	}
 
-	info := li.lines[line-1]
+	base, info := li.lineInfoAt(line - 1)
+	start := base + info.start
+	end := base + info.end
 	if col <= 1 {
-		return info.start
+		return start
 	}
 
-	return info.start + byteAtGoogleSQLCol(li.src[info.start:info.end], col)
+	return start + byteAtGoogleSQLCol(li.src[start:end], col)
 }
 
 // Apply applies incremental or full-document TextChanges sequentially to the indexed
@@ -279,7 +532,7 @@ func (li *LineIndex) Apply(changes []TextChange) (string, *LineIndex) {
 		}
 		start, end := curIdx.ByteRange(*ch.Range)
 		cur = cur[:start] + ch.Text + cur[end:]
-		curIdx = nil
+		curIdx = curIdx.Edit(cur, start, end, len(ch.Text))
 	}
 
 	if curIdx == nil {

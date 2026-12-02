@@ -238,3 +238,110 @@ func benchmarkEditorKeystroke(b *testing.B, n int, jinja bool, insert string) {
 	runtime.ReadMemStats(&ms)
 	b.ReportMetric(float64(ms.HeapAlloc)/(1<<20), "heapMB")
 }
+
+// perfMultilineDocument returns n realistic ~25-line BigQuery statements
+// (~3,000 lines for n=120), matching bqui's 3,000-line / 120-statement
+// profiling buffer.
+func perfMultilineDocument(n int) string {
+	var b strings.Builder
+	for i := range n {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, `-- Statement %d
+WITH base_%d AS (
+  SELECT
+    col_%d,
+    x,
+    y,
+    x + y AS total_xy,
+    CASE
+      WHEN y > %d THEN 'high'
+      WHEN y > 0 THEN 'med'
+      ELSE 'low'
+    END AS bucket
+  FROM `+"`proj.ds.table_%d`"+`
+  WHERE
+    y >= %d
+    AND x IS NOT NULL
+)
+SELECT
+  col_%d,
+  bucket,
+  SUM(x) AS sum_x,
+  SUM(total_xy) AS sum_xy,
+  COUNT(*) AS row_cnt
+FROM base_%d
+GROUP BY 1, 2
+ORDER BY 1;
+`, i, i, i, i, i, i, i, i)
+	}
+
+	return b.String()
+}
+
+// BenchmarkEditorDidChange300x120 measures typing single-character inserts
+// into a 3,000-line (120-statement) buffer, both for handleDidChange
+// (ChangeDocument + Diagnostics + DocumentCost) and with incremental
+// SemanticTokensFullDelta per keystroke.
+func BenchmarkEditorDidChange300x120(b *testing.B) {
+	b.Run("didChange", func(b *testing.B) {
+		benchmarkEditorDidChange120(b, false)
+	})
+	b.Run("didChange+semanticTokensDelta", func(b *testing.B) {
+		benchmarkEditorDidChange120(b, true)
+	})
+}
+
+func benchmarkEditorDidChange120(b *testing.B, withSemTokDelta bool) {
+	const stmts = 120
+
+	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	now := func() time.Time { return fixed }
+	cacheDir := b.TempDir()
+	seedPerfDiskCache(b, cacheDir, stmts, now)
+
+	opts := perfOptions(cacheDir, false)
+	store, err := catalog.NewStore(opts, catalog.WithClock(now))
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = store.Close() })
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(b, err)
+
+	text := perfMultilineDocument(stmts)
+	marker := fmt.Sprintf("col_%d,", stmts/2)
+	off := strings.Index(text, marker) + len(marker) - 1
+	pos := syntax.NewLineIndex(text).PositionAt(off)
+	change := []syntax.TextChange{{Range: &syntax.Range{Start: pos, End: pos}, Text: "x"}}
+
+	const uri = "untitled:didchange_300x120.sql"
+	ctx := b.Context()
+	require.NoError(b, eng.OpenDocument(uri, text, 1, nil))
+	_, err = eng.Diagnostics(ctx, uri)
+	require.NoError(b, err)
+
+	var prevResultID string
+	if withSemTokDelta {
+		res, semErr := eng.SemanticTokensFull(ctx, uri)
+		require.NoError(b, semErr)
+		prevResultID = res.ResultID
+	}
+
+	version := 1
+	b.ReportAllocs()
+
+	for b.Loop() {
+		version++
+		require.NoError(b, eng.ChangeDocument(uri, version, change))
+		_, err = eng.Diagnostics(ctx, uri)
+		require.NoError(b, err)
+		_, err = eng.DocumentCost(ctx, uri)
+		require.NoError(b, err)
+		if withSemTokDelta {
+			delta, semErr := eng.SemanticTokensFullDelta(ctx, uri, prevResultID)
+			require.NoError(b, semErr)
+			prevResultID = delta.ResultID
+		}
+	}
+}

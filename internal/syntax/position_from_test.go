@@ -38,7 +38,7 @@ func TestPositionFromMatchesPositionAt(t *testing.T) {
 				t.Fatalf("PositionFrom(%d, %d) returned hint %d, want line %d", off, hint, next, want.Line)
 			}
 
-			for _, h := range []int{-1, 0, rng.IntN(len(li.lines) + 2), len(li.lines) + 5} {
+			for _, h := range []int{-1, 0, rng.IntN(li.LineCount() + 2), li.LineCount() + 5} {
 				if got, _ := li.PositionFrom(off, h); got != want {
 					t.Fatalf("PositionFrom(%d, %d) = %+v, want %+v in %q", off, h, got, want, src)
 				}

@@ -56,7 +56,7 @@ func viewScriptSnapshot(t *testing.T, eng *Engine, uri string) scriptSnapshotVie
 
 	v := scriptSnapshotView{
 		Diagnostics:       snap.Diagnostics,
-		Tokens:            snap.TokensEncoded,
+		Tokens:            snap.EncodedSemanticTokens(),
 		DeclaredVars:      snap.DeclaredVars,
 		HasPendingTables:  snap.HasPendingTables,
 		HasUnresolvedRefs: snap.HasUnresolvedRefs,
@@ -173,7 +173,7 @@ func TestBeginEndDeclareDoesNotLeakToOuterStatementsOrTokens(t *testing.T) {
 
 		var innerXType, outerXType SemanticTokenType
 		var foundInner, foundOuter bool
-		for _, tok := range snap.AllByteTokens {
+		for _, tok := range snap.SemanticByteTokens() {
 			if snap.Text[tok.Start:tok.End] != "x" {
 				continue
 			}
@@ -206,7 +206,7 @@ func TestBeginEndDeclareDoesNotLeakToOuterStatementsOrTokens(t *testing.T) {
 
 		var beforeYType, afterYType SemanticTokenType
 		var foundBefore, foundAfter bool
-		for _, tok := range snap.AllByteTokens {
+		for _, tok := range snap.SemanticByteTokens() {
 			if snap.Text[tok.Start:tok.End] != "y" {
 				continue
 			}

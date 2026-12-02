@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goccy/go-googlesql"
 
@@ -87,7 +88,32 @@ type FlatAST struct {
 	UsedFallback bool
 
 	scopeOnce  sync.Once
+	scopeBuilt atomic.Bool
 	scopeIndex *ScopeIndex
+}
+
+// EstimatedBytes returns an approximate Go heap byte footprint of a and its
+// cached ScopeIndex (if already built) without triggering lazy construction.
+func (a *FlatAST) EstimatedBytes() int {
+	if a == nil {
+		return 0
+	}
+
+	total := 160 +
+		len(a.SQL) +
+		cap(a.Nodes)*32 +
+		cap(a.ExprHashes)*8 +
+		cap(a.AuxPayloads)*4 +
+		cap(a.Strings)*16 +
+		cap(a.Tokens)*24
+	for _, s := range a.Strings {
+		total += len(s)
+	}
+	if a.scopeBuilt.Load() {
+		total += a.scopeIndex.EstimatedBytes()
+	}
+
+	return total
 }
 
 // NodeCount returns the total number of nodes in the arena.
@@ -369,12 +395,31 @@ type arenaBuilder struct {
 	lastChild   []uint32
 }
 
+func compactSlice[S ~[]E, E any](s S) S {
+	if len(s) == 0 {
+		return nil
+	}
+
+	slack := max(4, len(s)/8)
+	if cap(s) <= len(s)+slack {
+		return s
+	}
+
+	out := make(S, len(s))
+	copy(out, s)
+
+	return out
+}
+
 func newArenaBuilder(nodeCap int) *arenaBuilder {
+	nCap := max(nodeCap, 8)
+	strCap := min(max(nCap/4, 4), 16)
+
 	return &arenaBuilder{
-		nodes:       make([]FlatASTNode, 0, max(nodeCap, 16)),
-		auxPayloads: make([]uint32, 0, max(nodeCap, 16)),
+		nodes:       make([]FlatASTNode, 0, nCap),
+		auxPayloads: make([]uint32, 0, nCap),
 		strings:     []string{""},
-		strIndex:    make(map[string]uint32, 16),
+		strIndex:    make(map[string]uint32, strCap),
 		stack:       make([]uint32, 0, 16),
 		lastChild:   make([]uint32, 0, 16),
 	}
@@ -475,11 +520,11 @@ func (b *arenaBuilder) finish(
 
 	ast := &FlatAST{
 		SQL:          sql,
-		Nodes:        b.nodes,
+		Nodes:        compactSlice(b.nodes),
 		KindPresent:  b.kindPresent,
-		AuxPayloads:  b.auxPayloads,
-		Strings:      b.strings,
-		Tokens:       tokens,
+		AuxPayloads:  compactSlice(b.auxPayloads),
+		Strings:      compactSlice(b.strings),
+		Tokens:       syntax.CompactTokens(tokens),
 		TriggerMask:  mask,
 		UsedFallback: usedFallback,
 	}

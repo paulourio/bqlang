@@ -472,6 +472,52 @@ type FlatResolved struct {
 	predicatesEvaluated bool
 }
 
+// EstimatedBytes returns an approximate Go heap byte footprint of r.
+func (r *FlatResolved) EstimatedBytes() int {
+	if r == nil {
+		return 0
+	}
+
+	total := 512 +
+		len(r.SQL) +
+		cap(r.Exprs)*48 +
+		cap(r.Strings)*16 +
+		cap(r.Types)*64 +
+		cap(r.Columns)*56 +
+		len(r.ColByID)*16 +
+		cap(r.TableScans)*160 +
+		len(r.ColOrigins)*48 +
+		cap(r.ColRefs)*88 +
+		cap(r.StructFields)*96 +
+		cap(r.OutputColumns)*80 +
+		cap(r.JoinScans)*112 +
+		cap(r.ArrayScans)*64 +
+		cap(r.WithEntries)*64 +
+		cap(r.WithRefs)*48 +
+		cap(r.SetOps)*64 +
+		cap(r.RecursiveScans)*64 +
+		cap(r.RecursiveRefs)*48 +
+		cap(r.Subqueries)*64 +
+		cap(r.MergeStmts)*64 +
+		cap(r.InsertStmts)*64 +
+		cap(r.ComputedCols)*64 +
+		cap(r.FunctionCalls)*80 +
+		cap(r.Casts)*48 +
+		cap(r.Literals)*64 +
+		cap(r.WithExprs)*48 +
+		cap(r.PredicateRoots)*48 +
+		cap(r.GraphPathScans)*64
+
+	for _, s := range r.Strings {
+		total += len(s)
+	}
+	for _, origins := range r.ColOrigins {
+		total += cap(origins) * 32
+	}
+
+	return total
+}
+
 // ScanByID returns the TableScanInfo for a 1-based scanID.
 func (r *FlatResolved) ScanByID(scanID uint32) (TableScanInfo, bool) {
 	if r == nil || scanID == 0 || uint64(scanID-1) >= uint64(len(r.TableScans)) {
@@ -887,46 +933,51 @@ func extractRawResolvedLocked(
 		sql:          stmtSQL,
 		sqlLen:       intToUint32(len(stmtSQL)),
 		cat:          cat,
-		exprs:        make([]FlatResolvedExpr, 0, 64),
+		exprs:        make([]FlatResolvedExpr, 0, 16),
 		strings:      []string{""},
-		strIndex:     make(map[string]uint32, 32),
+		strIndex:     make(map[string]uint32, 8),
 		types:        []ResolvedTypeInfo{{}},
-		typePtrCache: make(map[uintptr]uint32, 32),
-		typeKeyCache: make(map[typeCacheKey]uint32, 32),
-		colByID:      make(map[int32]uint32, 32),
-		colModes:     make(map[int32]catalog.FieldMode, 16),
+		typePtrCache: make(map[uintptr]uint32, 8),
+		typeKeyCache: make(map[typeCacheKey]uint32, 8),
+		colByID:      make(map[int32]uint32, 8),
+		colModes:     make(map[int32]catalog.FieldMode, 8),
 	}
 
 	b.visitNodeLocked(root, InvalidNode, ResolvedRoleRoot)
 
+	var colByID map[int32]uint32
+	if len(b.colByID) > 0 {
+		colByID = b.colByID
+	}
+
 	return &FlatResolved{
 		SQL:            b.sql,
-		Exprs:          b.exprs,
-		Strings:        b.strings,
-		Types:          b.types,
-		Columns:        b.columns,
-		ColByID:        b.colByID,
-		TableScans:     b.tableScans,
-		ColRefs:        b.colRefs,
-		StructFields:   b.structFields,
-		OutputColumns:  b.outputColumns,
-		JoinScans:      b.joinScans,
-		ArrayScans:     b.arrayScans,
-		WithEntries:    b.withEntries,
-		WithRefs:       b.withRefs,
-		SetOps:         b.setOps,
-		RecursiveScans: b.recursiveScans,
-		RecursiveRefs:  b.recursiveRefs,
-		Subqueries:     b.subqueries,
-		MergeStmts:     b.mergeStmts,
-		InsertStmts:    b.insertStmts,
-		ComputedCols:   b.computedCols,
-		FunctionCalls:  b.functionCalls,
-		Casts:          b.casts,
-		Literals:       b.literals,
-		WithExprs:      b.withExprs,
-		PredicateRoots: b.predicateRoots,
-		GraphPathScans: b.graphPathScans,
+		Exprs:          compactSlice(b.exprs),
+		Strings:        compactSlice(b.strings),
+		Types:          compactSlice(b.types),
+		Columns:        compactSlice(b.columns),
+		ColByID:        colByID,
+		TableScans:     compactSlice(b.tableScans),
+		ColRefs:        compactSlice(b.colRefs),
+		StructFields:   compactSlice(b.structFields),
+		OutputColumns:  compactSlice(b.outputColumns),
+		JoinScans:      compactSlice(b.joinScans),
+		ArrayScans:     compactSlice(b.arrayScans),
+		WithEntries:    compactSlice(b.withEntries),
+		WithRefs:       compactSlice(b.withRefs),
+		SetOps:         compactSlice(b.setOps),
+		RecursiveScans: compactSlice(b.recursiveScans),
+		RecursiveRefs:  compactSlice(b.recursiveRefs),
+		Subqueries:     compactSlice(b.subqueries),
+		MergeStmts:     compactSlice(b.mergeStmts),
+		InsertStmts:    compactSlice(b.insertStmts),
+		ComputedCols:   compactSlice(b.computedCols),
+		FunctionCalls:  compactSlice(b.functionCalls),
+		Casts:          compactSlice(b.casts),
+		Literals:       compactSlice(b.literals),
+		WithExprs:      compactSlice(b.withExprs),
+		PredicateRoots: compactSlice(b.predicateRoots),
+		GraphPathScans: compactSlice(b.graphPathScans),
 		IsValueTable:   b.isValueTable,
 	}, nil
 }
