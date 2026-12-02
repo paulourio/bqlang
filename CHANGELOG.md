@@ -4,12 +4,30 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-02
+
+### Added
+
+- Exported process-wide WASM locking, synchronous C++ arena reclamation, and locked parse helpers in root package `bqlang` (`WithWASMLock`, `WithWASMLockResult`, `WithWASMLockErr`, `MaybeNudgeWASMGC`, `MaybeReclaimWASM`, `ReclaimWASM`, `ParseScriptLocked`, `ParseStatementLocked`, `ParseNextStatementLocked`, `ParseNextScriptStatementLocked`, `ErrTooManyLanguageOptions`, `ErrNilParseResumeLocation`) so external embedders share `bqlang`'s mutex and finalizer-drain cadence.
+- `bqconfig.MigrateLegacyBytes` migrates legacy TOML configuration payloads in memory, and `internal/fsbound` adds symlink-safe `ReadFileWithInfo`, `ReadFileNoFollow`, and `ReadOpenFile` helpers used across `bqconfig` and `bqfmt config migrate`.
+- `catalog.Store` exports `CostGeneration` and `LookupDryRun` (`DryRunLookup`) for lock-minimal generation-tagged cost invalidation and single-digest dry-run lookups.
+- `linter.Linter` exports `ClearStatementCache` and `ResetCaches` for explicit cache eviction on idle workspaces or teardown.
+
+### Changed
+
+- Reclaimed unreachable `go-googlesql` C++ arenas synchronously inside `internal/wasm` via `MaybeReclaim` (`DefaultGCOpsInterval = 32` ops or `DefaultReclaimBytes = 48 KiB`), wired it into `formatter/format.go`, `linter/prepare.go`, `linter/branches.go`, and `internal/analysis/engine.go`, and lowered `maxPinnedWASMHandlesPerDoc` from `1,024` to `64` with a `64 KiB` pinned SQL byte cap per document (`grow=0.00 MiB` past the initial `43.52 MiB` reserve across `200× ParseScriptLocked`, `3,000` parses + analyses, `60` document switches, and formatter loops in isolated subprocess profiles).
+- Eliminated per-keystroke allocation churn across `linter`, `catalog`, `internal/analysis`, and `internal/syntax`:
+  - Added a `2 MiB` / `8,192`-entry bounded per-statement cache inside `linter.Linter` (`linter/stmt_lint_cache.go`) with statement-relative byte/fix spans, `weak.Pointer[sqlir.FlatResolved]` handles, and reduced allocations in `BQI011`, `BQC005`, and `BQP008`.
+  - Replaced string `dryRunCacheKey` map keys in `catalog/dryrun.go` with stack-hashed `[32]byte` `dryRunKey` values (`0 B/op` on cache misses) and carried a bounded `4,096`-entry / `4 MiB` `stmtCostCache` across document edits (`internal/analysis/cost.go`).
+  - Converted `syntax.LineIndex`, `semanticTokenCache`, and `deltaHistory` to immutable 256-entry pages, extended `syntax.RescanEdit` for byte-0 edits, compacted `internal/sqlir` slices with lazy `ScopeIndex` maps, and enforced `DefaultMaxRetainedCacheBytes = 16 MiB` via LRU hibernation of inactive documents and full eviction on `CloseDocument`.
+  - Measured on an idle 5.8 GHz P-core (`cpu10`, `-cpu=1`, 10 interleaved rounds via `benchstat`): `-49.08%` `sec/op`, `-62.60%` `B/op`, `-84.74%` `allocs/op`, and `-73.78%` `heapMB` geomean across `BenchmarkEditorCorpusDocument` and `BenchmarkEditorLargeDocument`; `-41.17%` `sec/op`, `-68.33%` `B/op` (`1.15 MiB/keystroke`), and `-63.27%` `allocs/op` on `BenchmarkServerHandleDidChange300x120`.
+
 ### Fixed
 
-- Neovim `lua/bqpls/init.lua` now sets `vim.g.loaded_bqpls = 1` and merges options inside `M.setup(opts)` so `plugin/bqpls.lua` no longer wipes user `init.lua` settings.
-- VS Code `extension.js` now guards process listeners against stale `stop()`/`restart()` races, awaits process exit with cleared timers, clears `resultIds` on exit/error, deduplicates `didOpen`, guards `sendNotification` on `initialized`, escapes untrusted tooltip errors via `appendText`, stamps `clientInfo.version`, and registers `InlineCompletionItemProvider` and a `**/.bqlang/config.toml` `FileSystemWatcher`.
-- VS Code `package.json` now defaults `bqpls.lint.select` to `["DEFAULT"]` and `bqpls.lint.fixable` to `["ALL"]`, and `internal/editors/installer.go` prunes stale `paulourio.bqlang-*` directories on headless upgrades and writes `extensions.json` atomically with valid `file:///` URIs.
-- Fixed CLI subcommands, flag lists, `.bqlang/config.toml` `[lint]` reference examples, package paths, and rule documentation across `README.md`, `docs/bqlint-roadmap.md`, `docs/config.md`, `docs/view-partition-discovery.md`, `docs/TODO.md`, `linter/ruledocs/CV09.toml`, and `docs/rules/cv09.md`.
+- Preserved multi-byte UTF-8 backtick identifiers in `extensions/grammar.bnf`, propagated template-extraction errors in `formatter.Format`, handled raw `0xff` and `U+FFFD` in single-line comments, replaced format control-byte sentinels with out-of-band spans/flags, and fixed procedural `END <KW>`, indented Jinja tags, `//` floor division, `{% raw %}`, and `-- noqa` post-fix formatting guards.
+- Hardened LSP and SQL analysis correctness: never drop `didOpen`/`didChange`/`didClose`/`didSave` in `commandQueue.PushSync`, parse numbered GCP project IDs in completion/`DocumentTables`, handle `IS DISTINCT FROM`, CTE column lists, and `ON TABLE` in `DocumentTables`, enforce `BEGIN ... END` and `EXCEPTION` `DECLARE` lexical scopes across linter/diagnostics/definition/hover/completion, replay `CREATE OR REPLACE TABLE` and `ALTER TABLE` overlays in `analysis.Engine` and `stmtCostCache` (via per-scan `TableMeta.IsOverlay` provenance), and anchor `RuleTable` identity on canonical rule pointers.
+- Fixed `catalog` and `bqconfig` bugs: distinguished unknown `IsRoutineNotFound` from pending/HTTP-403 `routines.get` across worker pools and `lint_cache.db`, hashed TVF `RoutineArg.Name` in fingerprints, decoded `RANGE<T>` and `TYPE_KIND_UNSPECIFIED`, made `pruneExpired` transactional, avoided ADC hijacking on HTTP 403 `DryRunQuery`, and aligned `MigrateLegacy`, `CheckFile`, `unset`, and symlink/FD bounds.
+- Fixed Neovim `lua/bqpls/init.lua` option wiping in `M.setup(opts)`, VS Code `extension.js` lifecycle races, `package.json` `DEFAULT`/`ALL` schema selectors, `internal/editors/installer.go` upgrades, and documentation drift across `README.md`, `lsp/PROTOCOL.md`, `docs/bqlint-roadmap.md`, `docs/config.md`, `docs/schemas/bqlang-lint.schema.json`, `docs/view-partition-discovery.md`, `docs/TODO.md`, `linter/ruledocs/CV09.toml`, and `docs/rules/cv09.md`.
 
 ## [1.13.2] - 2026-12-02
 
