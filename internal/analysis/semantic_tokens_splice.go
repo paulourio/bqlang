@@ -101,11 +101,11 @@ func collectSemanticInputs(snap *DocumentSnapshot, lkgTokens []ByteSemanticToken
 		},
 	}
 
-	declSet := buildDeclaredVarSet(snap.DeclaredVars)
+	declScopes := buildDeclaredVarScopes(snap.DeclaredVars, len(snap.Text))
 	for _, st := range snap.Statements {
 		start := len(in.stmt.flat)
 		if st.ParseErr == nil {
-			in.stmt.flat = appendMappedTokens(in.stmt.flat, snap, st, st.ParserTokens, declSet)
+			in.stmt.flat = appendMappedTokens(in.stmt.flat, snap, st, st.ParserTokens, declScopes)
 			in.stmt.flat = appendMappedTokens(in.stmt.flat, snap, st, st.ResolvedTokens, nil)
 		} else {
 			in.stmt.flat = appendLKGTokensForSpan(in.stmt.flat, snap.Text, snap.Tokens, lkgTokens, st.OrigSpan)

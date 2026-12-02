@@ -103,7 +103,7 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	symbols = append(symbols, collectJinjaDocSymbols(snap)...)
 
 	for _, st := range snap.Statements {
-		if st.ParseErr == nil && !isNilNode(st.ASTStmt) {
+		if st.ParseErr == nil && (!isNilNode(st.ASTStmt) || (st.astEntry != nil && st.astEntry.symbolsDone)) {
 			symbols = append(symbols, placeStmtSymbols(snap, st, e.statementSymbolsLocked(st))...)
 		}
 	}

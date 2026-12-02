@@ -102,12 +102,15 @@ func (e *Engine) maxParsedStatements() int {
 }
 
 type docEntry struct {
-	mu                 sync.Mutex
-	uri                string
-	version            int
-	text               string
-	cfg                DocumentConfig
-	hasExplicitOptions bool
+	mu                   sync.Mutex
+	uri                  string
+	version              int
+	text                 string
+	cfg                  DocumentConfig
+	hasExplicitOptions   bool
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
 
 	lineIdx     *syntax.LineIndex
 	tokens      []syntax.Token
@@ -254,12 +257,15 @@ type InnerAnalyzeResult struct {
 
 // DeclaredVarInfo records a DECLARE variable extracted from a script statement.
 type DeclaredVarInfo struct {
-	Name       string
-	TypeSQL    string
-	TypeName   string
-	LocalStart int
-	LocalEnd   int
-	OrigSpan   syntax.ByteSpan
+	Name          string
+	TypeSQL       string
+	TypeName      string
+	LocalStart    int
+	LocalEnd      int
+	LocalScopeEnd int
+	OrigSpan      syntax.ByteSpan
+	BlockScoped   bool
+	ScopeSpan     syntax.ByteSpan
 }
 
 // TempTableInfo records a CREATE [TEMP] TABLE schema extracted from a statement.
@@ -320,26 +326,29 @@ type BranchAnalysis struct {
 
 // DocumentSnapshot is an immutable analysis snapshot for a single document version.
 type DocumentSnapshot struct {
-	URI                string
-	Version            int
-	Text               string
-	FilePath           string
-	Options            *bqconfig.LSPOptions
-	DefaultOptions     *bqconfig.LSPOptions
-	HasExplicitOptions bool
-	PrintOptions       *formatter.PrintOptions
-	LoadedConfig       *bqconfig.LoadedConfig
-	ClientLint         *bqconfig.LintOptions
-	ClientLintDefined  bqconfig.LintDefinedFields
-	ClientLSP          *bqconfig.LSPOptions
-	ClientLSPDefined   bqconfig.LSPDefinedFields
-	Store              *catalog.Store
-	LineIndex          *syntax.LineIndex
-	Tokens             []syntax.Token
-	TriggerMask        syntax.TokenTriggerMask
-	Projected          syntax.ProjectedSQL
-	Statements         []*AnalyzedStatement
-	Branches           []BranchAnalysis
+	URI                  string
+	Version              int
+	Text                 string
+	FilePath             string
+	Options              *bqconfig.LSPOptions
+	DefaultOptions       *bqconfig.LSPOptions
+	HasExplicitOptions   bool
+	PrintOptions         *formatter.PrintOptions
+	LoadedConfig         *bqconfig.LoadedConfig
+	ClientLint           *bqconfig.LintOptions
+	ClientLintDefined    bqconfig.LintDefinedFields
+	ClientLSP            *bqconfig.LSPOptions
+	ClientLSPDefined     bqconfig.LSPDefinedFields
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
+	Store                *catalog.Store
+	LineIndex            *syntax.LineIndex
+	Tokens               []syntax.Token
+	TriggerMask          syntax.TokenTriggerMask
+	Projected            syntax.ProjectedSQL
+	Statements           []*AnalyzedStatement
+	Branches             []BranchAnalysis
 	// lintBranches holds the secondary branches parsed for Branches, in the
 	// form CheckPrepared takes, so linting does not parse them again.
 	lintBranches []linter.PreparedBranch
@@ -443,8 +452,55 @@ func cloneLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
 }
 
 type normalizedConfig struct {
-	doc                DocumentConfig
-	hasExplicitOptions bool
+	doc                  DocumentConfig
+	hasExplicitOptions   bool
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
+}
+
+func (e *Engine) buildPreparedLintInputs(
+	doc DocumentConfig,
+	hasExplicitOptions bool,
+) (*bqconfig.LoadedConfig, *bqconfig.LSPOptions, bqconfig.LSPDefinedFields) {
+	prepCfg := doc.LoadedConfig
+	if prepCfg == nil {
+		var lspDef bqconfig.LSPDefinedFields
+		if hasExplicitOptions {
+			lspDef = inferredLSPDefinedFields(doc.Options)
+		}
+
+		prepCfg = &bqconfig.LoadedConfig{
+			PrintOptions: doc.PrintOptions,
+			LSP:          doc.Options,
+			LSPDefined:   lspDef,
+			Lint:         bqconfig.DefaultLintOptions(),
+		}
+	}
+
+	if (hasExplicitOptions && doc.LoadedConfig == nil) || e.defaultOpts == nil {
+		return prepCfg, doc.ClientLSP, doc.ClientLSPDefined
+	}
+
+	effLSP := bqconfig.MergeLSPOptionsOver(
+		e.defaultOpts,
+		doc.ClientLSP,
+		doc.ClientLSPDefined,
+		nil,
+		bqconfig.LSPDefinedFields{},
+	)
+	effDef := doc.ClientLSPDefined
+	if e.defaultOpts.RequirePartitionFilterSeverity.IsValid() {
+		effDef.RequirePartitionFilterSeverity = true
+	}
+	if e.defaultOpts.MissingPartitionFilterSeverity.IsValid() {
+		effDef.MissingPartitionFilterSeverity = true
+	}
+	if e.defaultOpts.ClusteringFilterSeverity.IsValid() {
+		effDef.ClusteringFilterSeverity = true
+	}
+
+	return prepCfg, effLSP, effDef
 }
 
 func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
@@ -454,7 +510,13 @@ func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 		PrintOptions: formatter.DefaultPrintOptions(),
 	}
 	if cfg == nil {
-		return normalizedConfig{doc: out}
+		prepCfg, prepLSP, prepDef := e.buildPreparedLintInputs(out, false)
+		return normalizedConfig{
+			doc:                  out,
+			preparedConfig:       prepCfg,
+			preparedClientLSP:    prepLSP,
+			preparedClientLSPDef: prepDef,
+		}
 	}
 
 	if cfg.Store != nil {
@@ -490,9 +552,14 @@ func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 		out.PrintOptions = clonePrintOptions(out.LoadedConfig.PrintOptions)
 	}
 
+	prepCfg, prepLSP, prepDef := e.buildPreparedLintInputs(out, hasExplicitOptions)
+
 	return normalizedConfig{
-		doc:                out,
-		hasExplicitOptions: hasExplicitOptions,
+		doc:                  out,
+		hasExplicitOptions:   hasExplicitOptions,
+		preparedConfig:       prepCfg,
+		preparedClientLSP:    prepLSP,
+		preparedClientLSPDef: prepDef,
 	}
 }
 
@@ -509,20 +576,23 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 	proj := syntax.ProjectSQL(text, tokens)
 
 	entry := &docEntry{
-		uri:                uri,
-		version:            version,
-		text:               text,
-		cfg:                norm.doc,
-		hasExplicitOptions: norm.hasExplicitOptions,
-		lineIdx:            lineIdx,
-		tokens:             tokens,
-		triggerMask:        mask,
-		projected:          proj,
-		scannedLen:         len(text),
-		sameHead:           len(text),
-		sameTail:           len(text),
-		astCache:           make(map[[32]byte]*cachedAST),
-		resolvedCache:      make(map[resolvedCacheKey]*cachedResolved),
+		uri:                  uri,
+		version:              version,
+		text:                 text,
+		cfg:                  norm.doc,
+		hasExplicitOptions:   norm.hasExplicitOptions,
+		preparedConfig:       norm.preparedConfig,
+		preparedClientLSP:    norm.preparedClientLSP,
+		preparedClientLSPDef: norm.preparedClientLSPDef,
+		lineIdx:              lineIdx,
+		tokens:               tokens,
+		triggerMask:          mask,
+		projected:            proj,
+		scannedLen:           len(text),
+		sameHead:             len(text),
+		sameTail:             len(text),
+		astCache:             make(map[[32]byte]*cachedAST),
+		resolvedCache:        make(map[resolvedCacheKey]*cachedResolved),
 	}
 
 	entry.mu.Lock()
@@ -627,6 +697,9 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	norm := e.normalizeConfig(cfg)
 	entry.cfg = norm.doc
 	entry.hasExplicitOptions = norm.hasExplicitOptions
+	entry.preparedConfig = norm.preparedConfig
+	entry.preparedClientLSP = norm.preparedClientLSP
+	entry.preparedClientLSPDef = norm.preparedClientLSPDef
 	clear(entry.resolvedCache)
 	entry.resolvedOrder = nil
 	entry.snapshot = nil
@@ -730,23 +803,38 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 	return entry.snapshot
 }
 
+type blockVarRestore struct {
+	lower   string
+	prev    DeclaredVarInfo
+	hadPrev bool
+}
+
+type blockScopeFrame struct {
+	localEnd int
+	origEnd  int
+	unbinds  []func()
+	restores []blockVarRestore
+}
+
 type scriptState struct {
-	store          *catalog.Store
-	tf             *googlesql.TypeFactory
-	overlay        *catalog.ScriptOverlay
-	analyzerOpts   *googlesql.AnalyzerOptions
-	cat            *catalog.Catalog
-	declaredVars   map[string]DeclaredVarInfo
-	allDeclVars    []DeclaredVarInfo
-	allTempTbls    []TempTableInfo
-	allRoutines    []catalog.ScriptRoutine
-	varHash        [32]byte
-	tblHash        [32]byte
-	routineHash    [32]byte
-	hashedDeclVars int
-	hashedTempTbls int
-	hashedRoutines int
-	overlayHash    [32]byte
+	store            *catalog.Store
+	tf               *googlesql.TypeFactory
+	overlay          *catalog.ScriptOverlay
+	analyzerOpts     *googlesql.AnalyzerOptions
+	cat              *catalog.Catalog
+	declaredVars     map[string]DeclaredVarInfo
+	allDeclVars      []DeclaredVarInfo
+	topLevelDeclVars uint64
+	blockScopes      []blockScopeFrame
+	allTempTbls      []TempTableInfo
+	allRoutines      []catalog.ScriptRoutine
+	varHash          [32]byte
+	tblHash          [32]byte
+	routineHash      [32]byte
+	hashedDeclVars   int
+	hashedTempTbls   int
+	hashedRoutines   int
+	overlayHash      [32]byte
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
 	loopUntyped []string
@@ -861,6 +949,10 @@ func (s *scriptState) updateOverlayDigest() {
 		s.hashedDeclVars = len(s.allDeclVars)
 		for i := range newVars {
 			dv := &newVars[i]
+			if dv.BlockScoped {
+				continue
+			}
+			s.topLevelDeclVars++
 			buf := append(stackBuf[:0], s.varHash[:]...)
 			buf = append(buf, 'V', ':')
 			buf = appendLowerBytes(buf, dv.Name)
@@ -896,7 +988,7 @@ func (s *scriptState) updateOverlayDigest() {
 	copy(combined[0:32], s.varHash[:])
 	copy(combined[32:64], s.tblHash[:])
 	copy(combined[64:96], s.routineHash[:])
-	binary.LittleEndian.PutUint64(combined[96:104], uint64(len(s.allDeclVars)+len(s.allTempTbls)+len(s.allRoutines)))
+	binary.LittleEndian.PutUint64(combined[96:104], s.topLevelDeclVars+uint64(len(s.allTempTbls))+uint64(len(s.allRoutines)))
 	s.overlayHash = sha256.Sum256(combined[:])
 }
 
@@ -939,37 +1031,40 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	})
 
 	snap := &DocumentSnapshot{
-		cost:                &costMemo{},
-		bounds:              &boundsMemo{},
-		split:               projectedSplit{sql: proj.SQL, spans: spans},
-		URI:                 entry.uri,
-		Version:             entry.version,
-		Text:                entry.text,
-		FilePath:            entry.cfg.FilePath,
-		Options:             entry.cfg.Options,
-		DefaultOptions:      cloneLSPOptions(e.defaultOpts),
-		HasExplicitOptions:  entry.hasExplicitOptions,
-		PrintOptions:        entry.cfg.PrintOptions,
-		LoadedConfig:        entry.cfg.LoadedConfig,
-		ClientLint:          entry.cfg.ClientLint,
-		ClientLintDefined:   entry.cfg.ClientLintDefined,
-		ClientLSP:           entry.cfg.ClientLSP,
-		ClientLSPDefined:    entry.cfg.ClientLSPDefined,
-		Store:               entry.cfg.Store,
-		LineIndex:           entry.lineIdx,
-		Tokens:              entry.tokens,
-		TriggerMask:         entry.triggerMask,
-		Projected:           proj,
-		Statements:          stmts,
-		Branches:            branches,
-		lintBranches:        lintBranches,
-		DeclaredVars:        ssVars(ss),
-		TempTables:          ssTables(ss),
-		Routines:            ssRoutines(ss),
-		HasPendingTables:    hasPending,
-		HasUnresolvedRefs:   hasUnresolved,
-		StatementsTruncated: truncated,
-		TruncatedSpan:       truncatedSpan,
+		cost:                 &costMemo{},
+		bounds:               &boundsMemo{},
+		split:                projectedSplit{sql: proj.SQL, spans: spans},
+		URI:                  entry.uri,
+		Version:              entry.version,
+		Text:                 entry.text,
+		FilePath:             entry.cfg.FilePath,
+		Options:              entry.cfg.Options,
+		DefaultOptions:       cloneLSPOptions(e.defaultOpts),
+		HasExplicitOptions:   entry.hasExplicitOptions,
+		PrintOptions:         entry.cfg.PrintOptions,
+		LoadedConfig:         entry.cfg.LoadedConfig,
+		ClientLint:           entry.cfg.ClientLint,
+		ClientLintDefined:    entry.cfg.ClientLintDefined,
+		ClientLSP:            entry.cfg.ClientLSP,
+		ClientLSPDefined:     entry.cfg.ClientLSPDefined,
+		preparedConfig:       entry.preparedConfig,
+		preparedClientLSP:    entry.preparedClientLSP,
+		preparedClientLSPDef: entry.preparedClientLSPDef,
+		Store:                entry.cfg.Store,
+		LineIndex:            entry.lineIdx,
+		Tokens:               entry.tokens,
+		TriggerMask:          entry.triggerMask,
+		Projected:            proj,
+		Statements:           stmts,
+		Branches:             branches,
+		lintBranches:         lintBranches,
+		DeclaredVars:         ssVars(ss),
+		TempTables:           ssTables(ss),
+		Routines:             ssRoutines(ss),
+		HasPendingTables:     hasPending,
+		HasUnresolvedRefs:    hasUnresolved,
+		StatementsTruncated:  truncated,
+		TruncatedSpan:        truncatedSpan,
 	}
 
 	entry.semCache = buildSemanticTokens(snap, entry.lkgTokens, entry.semCache, entry.semHead, entry.semTail)
@@ -1340,6 +1435,10 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo, routines []catalog.ScriptRoutine) {
 	changedVar := false
 	for _, dv := range vars {
+		if dv.BlockScoped {
+			ss.allDeclVars = append(ss.allDeclVars, dv)
+			continue
+		}
 		typNode, err := catalog.AnalyzeType(dv.TypeSQL, ss.analyzerOpts, ss.tf)
 		if err == nil && !isNilNode(typNode) {
 			if addErr := ss.overlay.AddVariable(dv.Name, typNode); addErr == nil {
@@ -1533,6 +1632,38 @@ func (e *Engine) bindForInVariable(
 	}
 }
 
+func (s *scriptState) pushBlockScope(localEnd, origEnd int) {
+	s.blockScopes = append(s.blockScopes, blockScopeFrame{
+		localEnd: localEnd,
+		origEnd:  origEnd,
+	})
+}
+
+func (s *scriptState) popBlockScope() {
+	if len(s.blockScopes) == 0 {
+		return
+	}
+
+	frame := s.blockScopes[len(s.blockScopes)-1]
+	s.blockScopes = s.blockScopes[:len(s.blockScopes)-1]
+
+	for _, unbind := range slices.Backward(frame.unbinds) {
+		unbind()
+	}
+
+	for _, r := range slices.Backward(frame.restores) {
+		if r.hadPrev {
+			s.declaredVars[r.lower] = r.prev
+		} else {
+			delete(s.declaredVars, r.lower)
+		}
+	}
+
+	if len(frame.unbinds) > 0 {
+		s.catStale = true
+	}
+}
+
 func (e *Engine) walkBeginEndBlock(
 	stmtSQL string,
 	om *syntax.OffsetMap,
@@ -1541,6 +1672,14 @@ func (e *Engine) walkBeginEndBlock(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
+	bs, be, hasSpan := astNodeByteRange(blk)
+	origEnd := 0
+	if hasSpan {
+		_, origEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+be)
+	}
+	ss.pushBlockScope(be, origEnd)
+	defer ss.popBlockScope()
+
 	sl, _ := blk.StatementListNode()
 	e.walkStatementList(stmtSQL, om, shadowStart, sl, ss, res)
 
@@ -1711,14 +1850,39 @@ func registerSingleDeclaredVar(
 		OrigSpan:   syntax.ByteSpan{Start: os, End: oe},
 	}
 
+	inBlock := len(ss.blockScopes) > 0
 	added := false
-	if !isNilNode(resolvedType) {
-		if addErr := ss.overlay.AddVariable(name, resolvedType); addErr == nil {
-			added = true
+	if inBlock {
+		frame := &ss.blockScopes[len(ss.blockScopes)-1]
+		info.BlockScoped = true
+		info.LocalScopeEnd = frame.localEnd
+		info.ScopeSpan = syntax.ByteSpan{Start: os, End: frame.origEnd}
+
+		if !isNilNode(resolvedType) {
+			if unbind, bindErr := ss.overlay.BindVariable(name, resolvedType); bindErr == nil {
+				frame.unbinds = append(frame.unbinds, unbind)
+				added = true
+			}
 		}
+
+		lower := strings.ToLower(name)
+		prev, hadPrev := ss.declaredVars[lower]
+		frame.restores = append(frame.restores, blockVarRestore{
+			lower:   lower,
+			prev:    prev,
+			hadPrev: hadPrev,
+		})
+		ss.declaredVars[lower] = info
+	} else {
+		if !isNilNode(resolvedType) {
+			if addErr := ss.overlay.AddVariable(name, resolvedType); addErr == nil {
+				added = true
+			}
+		}
+
+		ss.declaredVars[strings.ToLower(name)] = info
 	}
 
-	ss.declaredVars[strings.ToLower(name)] = info
 	ss.allDeclVars = append(ss.allDeclVars, info)
 	res.declaredVars = append(res.declaredVars, info)
 
@@ -2163,47 +2327,44 @@ func prewarmBrokenStatementTables(store *catalog.Store, stmts []*AnalyzedStateme
 
 	defProj := store.DefaultProject()
 	defDS := store.DefaultDataset()
+	temps := make(map[string]struct{})
 
 	for _, st := range stmts {
-		if st == nil || st.ParseErr == nil || st.SQL == "" {
+		if st == nil {
 			continue
 		}
 
-		for _, ref := range extractTableRefsFromTokens(st.SQL, defProj, defDS) {
+		if st.ParseErr == nil {
+			if st.FlatAST != nil {
+				addFlatASTTempTables(st.FlatAST, temps)
+			}
+			continue
+		}
+
+		if st.SQL == "" {
+			continue
+		}
+
+		for _, ref := range extractTableRefsFromTokensWithTemps(st.SQL, defProj, defDS, temps) {
 			_, _ = store.GetTable(ref)
 		}
+		addUnparsedTempTables(st.SQL, temps)
 	}
 }
 
 func extractTableRefsFromTokens(sql, defProj, defDS string) []catalog.TableRef {
-	toks := syntax.Scan(sql)
-	nonTrivia := collectNonTriviaTokens(toks)
-	var refs []catalog.TableRef
+	return extractTableRefsFromTokensWithTemps(sql, defProj, defDS, nil)
+}
 
-	for i := range nonTrivia {
-		kw := strings.ToUpper(nonTrivia[i].Text(sql))
-		if kw != "FROM" && kw != "JOIN" {
-			continue
-		}
+func extractTableRefsFromTokensWithTemps(sql, defProj, defDS string, temps map[string]struct{}) []catalog.TableRef {
+	tables := statementTablesFromTokens(sql, temps)
+	if len(tables) == 0 {
+		return nil
+	}
 
-		if i+1 >= len(nonTrivia) {
-			continue
-		}
-
-		nextTok := nonTrivia[i+1]
-		if nextTok.Kind == syntax.TokenBacktickIdent {
-			raw := nextTok.Text(sql)
-			if len(raw) < 2 || !strings.HasSuffix(raw, "`") {
-				continue
-			}
-		}
-
-		parts, _ := readDottedIdentFromTokens(sql, nonTrivia, i+1)
-		if len(parts) == 0 {
-			continue
-		}
-
-		ref := tableRefFromPath(parts, defProj, defDS)
+	refs := make([]catalog.TableRef, 0, len(tables))
+	for _, t := range tables {
+		ref := tableRefFromPath(t.parts, defProj, defDS)
 		if ref.Table != "" {
 			refs = append(refs, ref)
 		}

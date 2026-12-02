@@ -83,7 +83,9 @@ func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, erro
 	h := e.evalStatementHoverWASM(entry, snap, st, tok, localOff)
 	needsResolved := len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt)
 	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
-		e.InvalidateCatalog(catalog.TableRef{})
+		for _, ref := range pending {
+			e.InvalidateCatalog(ref)
+		}
 		return s.retryHoverAfterFetch(pos, st, tok, localOff)
 	}
 
