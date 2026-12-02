@@ -27,10 +27,33 @@ func (e *Engine) SignatureHelp(
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
+
+	return snap.SignatureHelp(ctx, pos, labelOffsetSupport)
+}
+
+// SignatureHelp returns LSP 3.17 signature help for the innermost callable
+// BigQuery function, script-local UDF, or dbt/Jinja2 macro enclosing pos in
+// this snapshot, or (nil, nil) when pos is outside a function call.
+func (s *Snapshot) SignatureHelp(
+	ctx context.Context,
+	pos syntax.Position,
+	labelOffsetSupport bool,
+) (*SignatureHelp, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	if isRawOrCommentCursor(snap.Tokens, origOff) {

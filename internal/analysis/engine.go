@@ -301,6 +301,7 @@ type AnalyzedStatement struct {
 	PendingRefs        []catalog.TableRef
 	DeclaredVars       []DeclaredVarInfo
 	TempTables         []TempTableInfo
+	Routines           []catalog.ScriptRoutine
 	HasExprPlaceholder bool
 
 	// astEntry is the AST cache entry the statement came from; it holds
@@ -710,6 +711,10 @@ func (e *Engine) ensureSnapshot(uri string) (*docEntry, *DocumentSnapshot, error
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
+	return entry, e.ensureEntrySnapshotLocked(entry), nil
+}
+
+func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 	gen := e.catalogGen.Load()
 	costGen := e.costGen.Load()
 	if entry.snapshot == nil || entry.analyzedGen != gen {
@@ -722,7 +727,7 @@ func (e *Engine) ensureSnapshot(uri string) (*docEntry, *DocumentSnapshot, error
 		entry.analyzedCostGen = costGen
 	}
 
-	return entry, entry.snapshot, nil
+	return entry.snapshot
 }
 
 type scriptState struct {
@@ -1328,6 +1333,7 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.PendingRefs = res.pendingRefs
 	st.DeclaredVars = res.declaredVars
 	st.TempTables = res.tempTables
+	st.Routines = res.routines
 	st.HasExprPlaceholder = res.hasExprPlaceholder
 }
 

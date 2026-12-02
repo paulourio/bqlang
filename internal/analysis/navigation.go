@@ -121,10 +121,28 @@ func (e *Engine) Definition(ctx context.Context, uri string, pos syntax.Position
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
+
+	return snap.Definition(ctx, pos)
+}
+
+// Definition returns go-to-definition locations for the symbol at pos in this snapshot.
+func (s *Snapshot) Definition(ctx context.Context, pos syntax.Position) ([]Location, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
+	uri := snap.URI
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	tok, ok := hoverTokenAt(snap.Tokens, origOff, len(snap.Text))

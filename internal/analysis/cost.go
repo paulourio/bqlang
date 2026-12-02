@@ -200,12 +200,26 @@ func (e *Engine) DocumentCost(ctx context.Context, uri string) (*DocumentCostSum
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.documentCost(), nil
+	return snap.DocumentCost(ctx)
+}
+
+// DocumentCost computes the cost summary for this snapshot using cached dry-run
+// results when available and falling back to offline table-size upper bounds.
+func (s *Snapshot) DocumentCost(ctx context.Context) (*DocumentCostSummary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	return s.snap.documentCost(), nil
 }
 
 // costMemo holds the cost summary of one snapshot. Diagnostics, the
@@ -249,11 +263,26 @@ func (e *Engine) CodeLenses(ctx context.Context, uri string) ([]CodeLens, error)
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
+	return snap.CodeLenses(ctx)
+}
+
+// CodeLenses returns LSP 3.17 CodeLens items displaying estimated query costs
+// above each eligible statement in this snapshot.
+func (s *Snapshot) CodeLenses(ctx context.Context) ([]CodeLens, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	snap := s.snap
 	if !isCostCodeLensEnabled(snap.Options) {
 		return []CodeLens{}, nil
 	}
@@ -274,7 +303,7 @@ func (e *Engine) CodeLenses(ctx context.Context, uri string) ([]CodeLens, error)
 			Command: &Command{
 				Title:     st.Label,
 				Command:   CommandRefreshCost,
-				Arguments: []any{uri},
+				Arguments: []any{snap.URI},
 			},
 		})
 	}
@@ -308,11 +337,22 @@ func (e *Engine) DryRunTargets(uri string) (project, dataset string, queries []s
 // DryRunTargetSpecs returns the billing project, default dataset, and dry-run
 // targets (SQL plus referenced tables/views) eligible for uri.
 func (e *Engine) DryRunTargetSpecs(uri string) (project, dataset string, targets []DryRunTarget, ok bool) {
-	_, snap, err := e.ensureSnapshot(uri)
-	if err != nil || snap == nil || snap.Store == nil {
+	snap, err := e.Snapshot(uri)
+	if err != nil {
 		return "", "", nil, false
 	}
 
+	return snap.DryRunTargetSpecs()
+}
+
+// DryRunTargetSpecs returns the billing project, default dataset, and dry-run
+// targets (SQL plus referenced tables/views) eligible for this snapshot.
+func (s *Snapshot) DryRunTargetSpecs() (project, dataset string, targets []DryRunTarget, ok bool) {
+	if s == nil || s.snap == nil || s.snap.Store == nil {
+		return "", "", nil, false
+	}
+
+	snap := s.snap
 	if !isCostEstimationEnabled(snap.Options) || !snap.Options.BigQueryAPIEnabled {
 		return "", "", nil, false
 	}

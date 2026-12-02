@@ -583,20 +583,33 @@ func (e *Engine) SemanticTokensFull(ctx context.Context, uri string) (*SemanticT
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	resultID := e.nextResultID()
-	data := slices.Clone(snap.TokensEncoded)
+	return snap.SemanticTokensFull(ctx)
+}
+
+// SemanticTokensFull returns full relative-encoded semantic tokens for this snapshot.
+func (s *Snapshot) SemanticTokensFull(ctx context.Context) (*SemanticTokensResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	resultID := s.engine.nextResultID()
+	data := slices.Clone(s.snap.TokensEncoded)
 	if data == nil {
 		data = []uint32{}
 	}
 
-	entry.mu.Lock()
-	recordDeltaSnapshotLocked(entry, resultID, data)
-	entry.mu.Unlock()
+	s.entry.mu.Lock()
+	recordDeltaSnapshotLocked(s.entry, resultID, data)
+	s.entry.mu.Unlock()
 
 	return &SemanticTokensResult{
 		ResultID: resultID,
@@ -615,21 +628,39 @@ func (e *Engine) SemanticTokensFullDelta(
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	resultID := e.nextResultID()
-	nextData := slices.Clone(snap.TokensEncoded)
+	return snap.SemanticTokensFullDelta(ctx, previousResultID)
+}
+
+// SemanticTokensFullDelta computes semantic token edits for this snapshot relative
+// to previousResultID, or falls back to a full Data payload when previousResultID
+// is unknown or stale.
+func (s *Snapshot) SemanticTokensFullDelta(
+	ctx context.Context,
+	previousResultID string,
+) (*SemanticTokensDeltaResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	resultID := s.engine.nextResultID()
+	nextData := slices.Clone(s.snap.TokensEncoded)
 	if nextData == nil {
 		nextData = []uint32{}
 	}
 
-	entry.mu.Lock()
-	prevData, ok := findDeltaSnapshotLocked(entry, previousResultID)
-	recordDeltaSnapshotLocked(entry, resultID, nextData)
-	entry.mu.Unlock()
+	s.entry.mu.Lock()
+	prevData, ok := findDeltaSnapshotLocked(s.entry, previousResultID)
+	recordDeltaSnapshotLocked(s.entry, resultID, nextData)
+	s.entry.mu.Unlock()
 
 	if !ok {
 		return &SemanticTokensDeltaResult{
@@ -657,13 +688,30 @@ func (e *Engine) SemanticTokensRange(
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	filtered := make([]AbsSemanticToken, 0, len(snap.AbsTokens))
-	for _, tok := range snap.AbsTokens {
+	return snap.SemanticTokensRange(ctx, rng)
+}
+
+// SemanticTokensRange returns semantic tokens in this snapshot intersecting rng,
+// encoded from (0, 0).
+func (s *Snapshot) SemanticTokensRange(
+	ctx context.Context,
+	rng syntax.Range,
+) (*SemanticTokensResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	filtered := make([]AbsSemanticToken, 0, len(s.snap.AbsTokens))
+	for _, tok := range s.snap.AbsTokens {
 		if absTokenIntersectsRange(tok, rng) {
 			filtered = append(filtered, tok)
 		}
@@ -675,7 +723,7 @@ func (e *Engine) SemanticTokensRange(
 	}
 
 	return &SemanticTokensResult{
-		ResultID: e.nextResultID(),
+		ResultID: s.engine.nextResultID(),
 		Data:     data,
 	}, nil
 }

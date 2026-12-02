@@ -43,12 +43,25 @@ func (e *Engine) Statements(ctx context.Context, uri string) ([]StatementInfo, e
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return extractStatements(snap), nil
+	return snap.Statements(ctx)
+}
+
+// Statements returns top-level statements for this snapshot.
+func (s *Snapshot) Statements(ctx context.Context) ([]StatementInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	return extractStatements(s.snap), nil
 }
 
 func extractStatements(snap *DocumentSnapshot) []StatementInfo {

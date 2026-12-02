@@ -24,22 +24,39 @@ const (
 
 // Complete returns context-aware autocomplete suggestions at pos in uri.
 func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) (*CompletionList, error) {
-	return e.complete(ctx, uri, pos, true)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	snap, err := e.Snapshot(uri)
+	if err != nil {
+		return nil, err
+	}
+
+	return snap.Complete(ctx, pos)
+}
+
+// Complete returns context-aware autocomplete suggestions at pos in this snapshot.
+func (s *Snapshot) Complete(ctx context.Context, pos syntax.Position) (*CompletionList, error) {
+	return s.complete(ctx, pos, true)
 }
 
 // complete answers Complete. Without wait it never blocks on the catalog:
 // it does not wait for pending tables, and it completes table paths from
 // the catalog cache alone, marking a list incomplete when the cache may
 // lack candidates, as inline completion needs.
-func (e *Engine) complete(ctx context.Context, uri string, pos syntax.Position, wait bool) (*CompletionList, error) {
+func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool) (*CompletionList, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
-	if err != nil {
-		return nil, err
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
 	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	if isRawOrCommentCursor(snap.Tokens, origOff) {

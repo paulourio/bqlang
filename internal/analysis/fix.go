@@ -25,10 +25,26 @@ func (e *Engine) LintState(ctx context.Context, uri string) (LintState, error) {
 		return LintState{}, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return LintState{}, err
 	}
+
+	return snap.LintState(ctx)
+}
+
+// LintState returns the version, text, and diagnostics captured in this snapshot
+// so byte offsets in Diagnostics always refer to Text.
+func (s *Snapshot) LintState(ctx context.Context) (LintState, error) {
+	if err := ctx.Err(); err != nil {
+		return LintState{}, err
+	}
+
+	if !s.valid() {
+		return LintState{}, ErrDocumentNotOpen
+	}
+
+	snap := s.snap
 
 	return LintState{
 		Version:     snap.Version,
@@ -58,11 +74,26 @@ func (e *Engine) FixAll(ctx context.Context, uri string) (FixAllResult, error) {
 		return FixAllResult{}, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return FixAllResult{}, err
 	}
 
+	return snap.FixAll(ctx)
+}
+
+// FixAll runs the linter's multi-pass autofix engine with safe fixes only over
+// this snapshot's text, reusing its parsed and resolved IR for the first pass.
+func (s *Snapshot) FixAll(ctx context.Context) (FixAllResult, error) {
+	if err := ctx.Err(); err != nil {
+		return FixAllResult{}, err
+	}
+
+	if !s.valid() {
+		return FixAllResult{}, ErrDocumentNotOpen
+	}
+
+	snap := s.snap
 	base := FixAllResult{
 		Version:   snap.Version,
 		Original:  snap.Text,
@@ -74,7 +105,7 @@ func (e *Engine) FixAll(ctx context.Context, uri string) (FixAllResult, error) {
 		return base, nil
 	}
 
-	l, err := e.lintEngine()
+	l, err := s.engine.lintEngine()
 	if err != nil {
 		return FixAllResult{}, err
 	}

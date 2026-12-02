@@ -24,12 +24,25 @@ func (e *Engine) Diagnostics(ctx context.Context, uri string) ([]Diagnostic, err
 		return nil, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return cloneAnalysisDiagnostics(snap.Diagnostics), nil
+	return snap.Diagnostics(ctx)
+}
+
+// Diagnostics returns all syntax, semantic, cost, and lint diagnostics for this snapshot.
+func (s *Snapshot) Diagnostics(ctx context.Context) ([]Diagnostic, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	return cloneAnalysisDiagnostics(s.snap.Diagnostics), nil
 }
 
 func cloneAnalysisDiagnostics(diags []Diagnostic) []Diagnostic {

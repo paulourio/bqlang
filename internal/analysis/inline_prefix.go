@@ -18,7 +18,8 @@ const minUniquePrefix = 2
 // A suggestion only inserts, so the item must start with the typed text,
 // or the typed text must be all lower or all upper case, which the rest
 // then follows.
-func (e *Engine) uniquePrefixSuggestion(ctx context.Context, uri string, snap *DocumentSnapshot, pos syntax.Position, off int) []InlineSuggestion {
+func (s *Snapshot) uniquePrefixSuggestion(ctx context.Context, pos syntax.Position, off int) []InlineSuggestion {
+	snap := s.snap
 	start := off
 	for start > 0 && isIdentChar(snap.Text[start-1]) {
 		start--
@@ -29,7 +30,7 @@ func (e *Engine) uniquePrefixSuggestion(ctx context.Context, uri string, snap *D
 		return nil
 	}
 
-	list, err := e.complete(ctx, uri, pos, false)
+	list, err := s.complete(ctx, pos, false)
 	if err != nil || list == nil || list.IsIncomplete {
 		return nil
 	}

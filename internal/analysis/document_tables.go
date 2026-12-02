@@ -85,10 +85,31 @@ func (e *Engine) DocumentTables(ctx context.Context, uri string, extraRefs []str
 		return DocumentTablesResult{}, err
 	}
 
-	_, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return DocumentTablesResult{}, err
 	}
+
+	return snap.DocumentTables(ctx, extraRefs)
+}
+
+// DocumentTables lists, per statement, the tables this snapshot reads and
+// writes, and resolves extraRefs using only the catalog cache.
+func (s *Snapshot) DocumentTables(ctx context.Context, extraRefs []string) (DocumentTablesResult, error) {
+	if len(extraRefs) > MaxDocumentExtraRefs {
+		return DocumentTablesResult{}, fmt.Errorf("%w: %d extra refs, the limit is %d",
+			ErrTooManyExtraRefs, len(extraRefs), MaxDocumentExtraRefs)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return DocumentTablesResult{}, err
+	}
+
+	if !s.valid() {
+		return DocumentTablesResult{}, ErrDocumentNotOpen
+	}
+
+	snap := s.snap
 
 	defProj, defDS := snapshotDefaults(snap)
 	lookup := func(ref catalog.TableRef) *catalog.TableMeta {

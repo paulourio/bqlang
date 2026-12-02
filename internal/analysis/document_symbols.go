@@ -74,10 +74,27 @@ func (e *Engine) DocumentSymbols(ctx context.Context, uri string) ([]DocumentSym
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
+
+	return snap.DocumentSymbols(ctx)
+}
+
+// DocumentSymbols returns a hierarchical outline of symbols in this snapshot.
+func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()

@@ -21,10 +21,28 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
+
+	return snap.Hover(ctx, pos)
+}
+
+// Hover returns Markdown hover documentation for the symbol at pos in this
+// snapshot, or (nil, nil) when pos is on whitespace, comments, or literals.
+func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	tok, origOff, ok := hoverTokenAndOffset(snap.Tokens, origOff, len(snap.Text))
@@ -66,7 +84,7 @@ func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*H
 	needsResolved := len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt)
 	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
 		e.InvalidateCatalog(catalog.TableRef{})
-		return e.retryHoverAfterFetch(uri, pos)
+		return s.retryHoverAfterFetch(pos, st, tok, localOff)
 	}
 
 	return h, nil
@@ -100,30 +118,124 @@ func (e *Engine) hoverInStatementWithPrefixWASM(snap *DocumentSnapshot, st *Anal
 	return hoverInStatementWASM(snap, st, tok, localOff)
 }
 
-func (e *Engine) retryHoverAfterFetch(uri string, pos syntax.Position) (*Hover, error) {
-	entry, snap, err := e.ensureSnapshot(uri)
-	if err != nil {
-		return nil, err
+func (s *Snapshot) retryHoverAfterFetch(
+	pos syntax.Position,
+	st *AnalyzedStatement,
+	tok syntax.Token,
+	localOff int,
+) (*Hover, error) {
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
+
+	entry.mu.Lock()
+	curEntry, open := e.lookupEntry(snap.URI)
+	if open && curEntry == entry && entry.version == snap.Version && entry.text == snap.Text && entry.cfg.Store == snap.Store {
+		refreshed := e.ensureEntrySnapshotLocked(entry)
+		entry.mu.Unlock()
+
+		return e.evalRefreshedHover(entry, refreshed, pos), nil
 	}
 
+	h := wasm.WithLockResult(func() *Hover {
+		freshSt := e.reanalyzeSnapshotStatementWASM(snap, st)
+		return e.hoverInStatementWithPrefixWASM(snap, freshSt, tok, localOff)
+	})
+	entry.mu.Unlock()
+	wasm.MaybeNudgeGC()
+
+	return h, nil
+}
+
+func (e *Engine) evalRefreshedHover(entry *docEntry, snap *DocumentSnapshot, pos syntax.Position) *Hover {
 	origOff := snap.LineIndex.ByteOffset(pos)
 	tok, origOff, ok := hoverTokenAndOffset(snap.Tokens, origOff, len(snap.Text))
 	if !ok || isNonHoverableToken(tok) {
-		return nil, nil //nolint:nilnil // LSP hover returns null on whitespace/comments/literals
+		return nil
 	}
 
 	shadowOff := snap.Projected.OffsetMap.OrigByteToShadow(origOff)
 	st, hasStmt := snap.StatementAtByte(origOff)
 	if !hasStmt {
-		return nil, nil //nolint:nilnil // no statement at cursor
+		return nil
 	}
 
 	localOff := shadowOff - st.ShadowSpan.Start
 	if localOff < 0 || localOff > len(st.SQL) {
-		return nil, nil //nolint:nilnil // offset outside statement SQL
+		return nil
 	}
 
-	return e.evalStatementHoverWASM(entry, snap, st, tok, localOff), nil
+	return e.evalStatementHoverWASM(entry, snap, st, tok, localOff)
+}
+
+func (e *Engine) reanalyzeSnapshotStatementWASM(snap *DocumentSnapshot, st *AnalyzedStatement) *AnalyzedStatement {
+	freshSt := &AnalyzedStatement{
+		ShadowSpan: st.ShadowSpan,
+		OrigSpan:   st.OrigSpan,
+		SQL:        st.SQL,
+		Hash:       st.Hash,
+		FlatAST:    st.FlatAST,
+	}
+
+	astStmt := st.ASTStmt
+	if isNilNode(astStmt) {
+		_, parsedStmt, parseErr := e.parseSingleStatementWASM(freshSt.SQL)
+		if parseErr != nil || isNilNode(parsedStmt) {
+			freshSt.ParseErr = parseErr
+
+			return freshSt
+		}
+
+		astStmt = parsedStmt
+	}
+
+	freshSt.ASTStmt = astStmt
+	if strings.Contains(freshSt.SQL, "__bqpls_expr_") {
+		freshSt.HasExprPlaceholder = true
+
+		return freshSt
+	}
+
+	if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
+		vars, tables, routines := scriptOverlayBefore(snap, st.OrigSpan.Start)
+		replayScriptOverlay(ss, vars, tables, routines)
+		res := &cachedResolved{}
+		e.processParsedStatementWASM(freshSt.SQL, snap.Projected.OffsetMap, freshSt.ShadowSpan.Start, astStmt, freshSt.FlatAST, ss, res)
+		applyCachedResolvedToStmt(freshSt, res)
+	}
+
+	return freshSt
+}
+
+func scriptOverlayBefore(snap *DocumentSnapshot, beforeOrig int) (
+	[]DeclaredVarInfo,
+	[]TempTableInfo,
+	[]catalog.ScriptRoutine,
+) {
+	var vars []DeclaredVarInfo
+	for _, dv := range snap.DeclaredVars {
+		if dv.OrigSpan.End <= beforeOrig {
+			vars = append(vars, dv)
+		}
+	}
+
+	var tables []TempTableInfo
+	for _, tt := range snap.TempTables {
+		if tt.OrigSpan.End <= beforeOrig {
+			tables = append(tables, tt)
+		}
+	}
+
+	var routines []catalog.ScriptRoutine
+	for _, prev := range snap.Statements {
+		if prev == nil || prev.OrigSpan.End > beforeOrig {
+			continue
+		}
+
+		routines = append(routines, prev.Routines...)
+	}
+
+	return vars, tables, routines
 }
 
 func (e *Engine) hoverInBranchWASM(

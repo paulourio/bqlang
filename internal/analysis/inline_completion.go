@@ -38,10 +38,27 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 		return nil, err
 	}
 
-	entry, snap, err := e.ensureSnapshot(uri)
+	snap, err := e.Snapshot(uri)
 	if err != nil {
 		return nil, err
 	}
+
+	return snap.InlineComplete(ctx, pos)
+}
+
+// InlineComplete returns ghost text for the cursor at pos in this snapshot.
+func (s *Snapshot) InlineComplete(ctx context.Context, pos syntax.Position) ([]InlineSuggestion, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if !s.valid() {
+		return nil, ErrDocumentNotOpen
+	}
+
+	e := s.engine
+	entry := s.entry
+	snap := s.snap
 
 	off := snap.LineIndex.ByteOffset(pos)
 	if off < 0 || off > len(snap.Text) || !restOfLineBlank(snap.Text, off) ||
@@ -78,8 +95,8 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 		return s, nil
 	}
 
-	if s := e.uniquePrefixSuggestion(ctx, uri, snap, pos, off); s != nil {
-		return s, nil
+	if sugg := s.uniquePrefixSuggestion(ctx, pos, off); sugg != nil {
+		return sugg, nil
 	}
 
 	return closerSuggestions(snap, st, off), nil
