@@ -320,6 +320,7 @@ func (e *Engine) definitionInSQLWASM(
 			snap:    snap,
 			st:      st,
 			astStmt: st.ASTStmt,
+			origOff: origOff,
 			unmap:   identitySpan,
 		}
 		if locs, handled := definitionFromAST(ctx, lookupOff); handled {
@@ -334,7 +335,7 @@ func (e *Engine) definitionInSQLWASM(
 	}
 
 	if isNilNode(st.ASTStmt) && isIdentOrBacktick(tok) {
-		if locs, handled := e.definitionFromRepairedASTWASM(uri, snap, st, lookupOff); handled {
+		if locs, handled := e.definitionFromRepairedASTWASM(uri, snap, st, origOff, lookupOff); handled {
 			if locs == nil {
 				return []Location{}
 			}
@@ -378,7 +379,7 @@ func definitionFromAST(ctx defASTContext, localOff int) ([]Location, bool) {
 		return []Location{}, true
 	}
 
-	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, 0); len(locs) > 0 {
+	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
 		return locs, true
 	}
 
@@ -791,7 +792,7 @@ func definitionFromSingleIdentPath(
 		return []Location{}
 	}
 
-	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, 0); len(locs) > 0 {
+	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
 		return locs
 	}
 
@@ -3813,7 +3814,7 @@ func definitionFromQualifierSegment(
 		return []Location{}
 	}
 
-	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, 0); len(locs) > 0 {
+	if locs := lookupScriptSymbolDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
 		return locs
 	}
 
@@ -4660,14 +4661,39 @@ func matchCTEInWithClause(wc *googlesql.ASTWithClause, scopeNode googlesql.ASTNo
 	return nil
 }
 
-func lookupScriptSymbolDefinition(uri string, snap *DocumentSnapshot, name string, _ int) []Location {
-	for _, dv := range snap.DeclaredVars {
-		if strings.EqualFold(dv.Name, name) && dv.OrigSpan.End > dv.OrigSpan.Start {
-			return []Location{{
-				URI:   uri,
-				Range: snap.LineIndex.RangeAt(dv.OrigSpan.Start, dv.OrigSpan.End),
-			}}
+func declaredVarInScopeAt(dv DeclaredVarInfo, origOff int) bool {
+	if dv.OrigSpan.End > dv.OrigSpan.Start && origOff < dv.OrigSpan.Start {
+		return false
+	}
+	if dv.BlockScoped && dv.ScopeSpan.End > dv.ScopeSpan.Start && origOff >= dv.ScopeSpan.End {
+		return false
+	}
+
+	return true
+}
+
+func lookupDeclaredVarAt(vars []DeclaredVarInfo, name string, origOff int) (DeclaredVarInfo, bool) {
+	var best DeclaredVarInfo
+	found := false
+	for _, dv := range vars {
+		if !strings.EqualFold(dv.Name, name) || !declaredVarInScopeAt(dv, origOff) {
+			continue
 		}
+		if !found || dv.OrigSpan.Start >= best.OrigSpan.Start {
+			best = dv
+			found = true
+		}
+	}
+
+	return best, found
+}
+
+func lookupScriptSymbolDefinition(uri string, snap *DocumentSnapshot, name string, origOff int) []Location {
+	if dv, ok := lookupDeclaredVarAt(snap.DeclaredVars, name, origOff); ok && dv.OrigSpan.End > dv.OrigSpan.Start {
+		return []Location{{
+			URI:   uri,
+			Range: snap.LineIndex.RangeAt(dv.OrigSpan.Start, dv.OrigSpan.End),
+		}}
 	}
 
 	return lookupTempTableDefinition(uri, snap, name)

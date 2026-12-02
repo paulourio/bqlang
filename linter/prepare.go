@@ -79,6 +79,159 @@ func (p *ParsedInput) ModelRefs(defaultProject, defaultDataset string) []catalog
 	return CollectPreparedModelRefs(p.Prepared, defaultProject, defaultDataset)
 }
 
+// RoutineRefs returns sorted unique external stored procedures referenced by
+// CALL statements in p, excluding built-in BQ.* procedures and procedures
+// defined earlier in the same script.
+func (p *ParsedInput) RoutineRefs(defaultProject, defaultDataset string) []catalog.TableRef {
+	if p == nil {
+		return nil
+	}
+
+	return CollectPreparedRoutineRefs(p.Prepared, defaultProject, defaultDataset)
+}
+
+// CollectPreparedRoutineRefs extracts sorted unique external stored procedure
+// references from CALL statements in prepared statements, excluding BQ.*
+// system procedures and script-defined CREATE PROCEDURE targets.
+func CollectPreparedRoutineRefs(prepared PreparedInput, defaultProject, defaultDataset string) []catalog.TableRef {
+	if len(prepared.Statements) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]catalog.TableRef)
+	keys := make([]string, 0)
+	var scriptProcs map[string]struct{}
+
+	for i := range prepared.Statements {
+		flat := prepared.Statements[i].FlatAST
+		if flat == nil {
+			continue
+		}
+
+		keys = collectCallStatementRoutines(flat, scriptProcs, defaultProject, defaultDataset, seen, keys)
+		scriptProcs = collectCreatedProcedures(scriptProcs, flat, defaultProject, defaultDataset)
+	}
+
+	if len(keys) == 0 {
+		return nil
+	}
+
+	slices.Sort(keys)
+
+	out := make([]catalog.TableRef, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, seen[k])
+	}
+
+	return out
+}
+
+func collectCallStatementRoutines(
+	flat *sqlir.FlatAST,
+	scriptProcs map[string]struct{},
+	defaultProject, defaultDataset string,
+	seen map[string]catalog.TableRef,
+	keys []string,
+) []string {
+	if !flat.HasKind(googlesql.ASTNodeKindAstCallStatement) {
+		return keys
+	}
+
+	for idx := range flat.Nodes {
+		id := uint32(idx)
+		if flat.Kind(id) != googlesql.ASTNodeKindAstCallStatement {
+			continue
+		}
+
+		ref, key, ok := externalCallRoutineRef(flat, id, scriptProcs, defaultProject, defaultDataset)
+		if !ok || containsKey(seen, key) {
+			continue
+		}
+
+		seen[key] = ref
+		keys = append(keys, key)
+	}
+
+	return keys
+}
+
+func externalCallRoutineRef(
+	flat *sqlir.FlatAST,
+	callID uint32,
+	scriptProcs map[string]struct{},
+	defaultProject, defaultDataset string,
+) (catalog.TableRef, string, bool) {
+	pathID := flat.ChildByKind(callID, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == sqlir.InvalidNode {
+		return catalog.TableRef{}, "", false
+	}
+
+	parts := flat.PathParts(pathID)
+	cleaned := splitCleanedTableParts(parts)
+	if len(cleaned) == 0 {
+		return catalog.TableRef{}, "", false
+	}
+
+	// Exclude built-in BigQuery system procedures (BQ.*).
+	if len(cleaned) >= 2 && strings.EqualFold(cleaned[0], "bq") {
+		return catalog.TableRef{}, "", false
+	}
+
+	ref := catalog.TableRefFromPath(parts, defaultProject, defaultDataset)
+	key := ref.NormalizedKey()
+	if !ref.IsComplete() || key == "" {
+		return catalog.TableRef{}, "", false
+	}
+
+	if containsKey(scriptProcs, key) || (len(cleaned) == 1 && containsKey(scriptProcs, strings.ToLower(cleaned[0]))) {
+		return catalog.TableRef{}, "", false
+	}
+
+	return ref, key, true
+}
+
+func collectCreatedProcedures(
+	procs map[string]struct{},
+	flat *sqlir.FlatAST,
+	defaultProject, defaultDataset string,
+) map[string]struct{} {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstCreateProcedureStatement) {
+		return procs
+	}
+
+	for idx := range flat.Nodes {
+		id := uint32(idx)
+		if flat.Kind(id) != googlesql.ASTNodeKindAstCreateProcedureStatement {
+			continue
+		}
+
+		pathID := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		if pathID == sqlir.InvalidNode {
+			continue
+		}
+
+		parts := flat.PathParts(pathID)
+		cleaned := splitCleanedTableParts(parts)
+		if len(cleaned) == 0 {
+			continue
+		}
+
+		if procs == nil {
+			procs = make(map[string]struct{})
+		}
+
+		if len(cleaned) == 1 {
+			procs[strings.ToLower(cleaned[0])] = struct{}{}
+		}
+
+		if ref := catalog.TableRefFromPath(parts, defaultProject, defaultDataset); ref.IsComplete() {
+			procs[ref.NormalizedKey()] = struct{}{}
+		}
+	}
+
+	return procs
+}
+
 // CollectPreparedModelRefs extracts sorted unique external BigQuery ML model
 // references from ML.PREDICT calls in prepared statements.
 func CollectPreparedModelRefs(prepared PreparedInput, defaultProject, defaultDataset string) []catalog.TableRef {
@@ -207,22 +360,23 @@ func (l *Linter) AnalyzeParsed(
 			runtime.KeepAlive(st.out)
 			st.out = nil
 			st.astStmt = nil
+			wasm.MaybeReclaim(len(st.sql))
 		}
 	})
-	wasm.MaybeNudgeGC()
 	p.Release()
+	wasm.MaybeReclaim(len(p.Prepared.Source))
 
 	return p.Prepared, nil
 }
 
 // tvfTableArgRefs returns the tables passed as TABLE arguments of the
-// table-valued function calls in flat, which the scope index does not list:
-// ML.PREDICT(MODEL m, TABLE t) reads t. Script temp tables are left out.
-func tvfTableArgRefs(flat *sqlir.FlatAST, temps map[string]struct{}, defaultProject, defaultDataset string) []catalog.TableRef {
+// table-valued function calls in flat: ML.PREDICT(MODEL m, TABLE t) reads t.
+// CTEs and script temp tables (including _session.*) are left out.
+func tvfTableArgRefs(flat *sqlir.FlatAST, scope *sqlir.ScopeIndex, temps map[string]struct{}, defaultProject, defaultDataset string) []catalog.TableRef {
 	var refs []catalog.TableRef
 
 	for _, path := range sqlir.TVFTableArgPaths(flat) {
-		if len(path) == 1 && containsKey(temps, strings.ToLower(path[0])) {
+		if isLocalTVFTableArg(splitCleanedTableParts(path), scope, temps) {
 			continue
 		}
 
@@ -232,6 +386,30 @@ func tvfTableArgRefs(flat *sqlir.FlatAST, temps map[string]struct{}, defaultProj
 	}
 
 	return refs
+}
+
+func isLocalTVFTableArg(parts []string, scope *sqlir.ScopeIndex, temps map[string]struct{}) bool {
+	if len(parts) == 1 {
+		lower := strings.ToLower(parts[0])
+		if containsKey(temps, lower) {
+			return true
+		}
+
+		if scope == nil {
+			return false
+		}
+
+		if scope.IsTempTable(parts) {
+			return true
+		}
+
+		return slices.ContainsFunc(scope.CTEs(), func(c sqlir.CTEEntry) bool {
+			return c.LowerName == lower
+		})
+	}
+
+	return len(parts) == 2 && strings.EqualFold(parts[0], "_session") &&
+		containsKey(temps, "_session."+strings.ToLower(parts[1]))
 }
 
 func containsKey[V any](m map[string]V, k string) bool {
@@ -273,7 +451,7 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 			keys = append(keys, normKey)
 		}
 
-		for _, ref := range tvfTableArgRefs(flat, scriptTempTables, defaultProject, defaultDataset) {
+		for _, ref := range tvfTableArgRefs(flat, scope, scriptTempTables, defaultProject, defaultDataset) {
 			if normKey := ref.NormalizedKey(); !containsKey(seen, normKey) {
 				seen[normKey] = ref
 				keys = append(keys, normKey)
@@ -322,7 +500,7 @@ func resolveExternalTableRef(
 		}
 	}
 
-	ref := tableRefFromPath(parts, defaultProject, defaultDataset)
+	ref := catalog.TableRefFromPath(tr.Parts, defaultProject, defaultDataset)
 	if !ref.IsComplete() {
 		return catalog.TableRef{}, false
 	}
@@ -334,19 +512,12 @@ func splitCleanedTableParts(parts []string) []string {
 	cleaned := make([]string, 0, len(parts))
 	for _, raw := range parts {
 		if seg := strings.Trim(raw, "`"); seg != "" {
-			cleaned = append(cleaned, seg)
-		}
-	}
-
-	if len(cleaned) == 1 {
-		var split []string
-		for seg := range strings.SplitSeq(cleaned[0], ".") {
-			if seg = strings.Trim(seg, "`"); seg != "" {
-				split = append(split, seg)
+			for part := range strings.SplitSeq(seg, ".") {
+				if part = strings.Trim(part, "`"); part != "" {
+					cleaned = append(cleaned, part)
+				}
 			}
 		}
-
-		cleaned = split
 	}
 
 	if len(cleaned) > 3 {
@@ -448,14 +619,17 @@ func (l *Linter) parseInputWithMode(
 	wasm.WithLock(func() {
 		for _, sp := range spans {
 			stmtSQL := proj.SQL[sp.Start:sp.End]
-			prep, parsed := parseStmtWithCacheLocked(stmtSQL, proj.OffsetMap, sp, parserOpts, stmtCache, keepParserAST)
+			prep, parsed, didParse := parseStmtWithCacheLocked(stmtSQL, proj.OffsetMap, sp, parserOpts, stmtCache, keepParserAST)
 			prepStmts = append(prepStmts, prep)
 			parsedStmts = append(parsedStmts, parsed)
+			if !keepParserAST && didParse {
+				wasm.MaybeReclaim(len(stmtSQL))
+			}
 		}
 
 		branchErrs, branches = parseBranchesLocked(src, tokens, proj.Branches, parserOpts, stmtCache)
 	})
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(src))
 
 	in.Statements = prepStmts
 	in.BranchErrors = branchErrs
@@ -537,7 +711,7 @@ func parseStmtWithCacheLocked(
 	parserOpts *googlesql.ParserOptions,
 	cache *StmtArenaCache,
 	keepParserAST bool,
-) (PreparedStatement, parsedStatement) {
+) (PreparedStatement, parsedStatement, bool) {
 	var (
 		key       [32]byte
 		entry     StmtArenaEntry
@@ -549,7 +723,7 @@ func parseStmtWithCacheLocked(
 		key = StmtCacheKey(stmtSQL, defaultStmtOptsKey)
 		entry, cacheHit = cache.Get(key)
 		if cacheHit && (!keepParserAST || entry.ParseErr != nil || entry.FlatAST == nil) {
-			return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}
+			return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}, false
 		}
 	}
 
@@ -568,11 +742,11 @@ func parseStmtWithCacheLocked(
 			}
 		}
 
-		return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}
+		return preparedStmtFromEntry(stmtSQL, om, sp, entry), parsedStatement{sql: stmtSQL}, true
 	}
 
 	if isNilNode(astStmt) {
-		return preparedStmtFromEntry(stmtSQL, om, sp, StmtArenaEntry{}), parsedStatement{sql: stmtSQL}
+		return preparedStmtFromEntry(stmtSQL, om, sp, StmtArenaEntry{}), parsedStatement{sql: stmtSQL}, true
 	}
 
 	if !cacheHit {
@@ -590,14 +764,14 @@ func parseStmtWithCacheLocked(
 	if !keepParserAST {
 		runtime.KeepAlive(out)
 
-		return ps, parsedStatement{sql: stmtSQL}
+		return ps, parsedStatement{sql: stmtSQL}, true
 	}
 
 	return ps, parsedStatement{
 		sql:     stmtSQL,
 		out:     out,
 		astStmt: astStmt,
-	}
+	}, true
 }
 
 func hasPendingASTStmts(stmts []parsedStatement) bool {

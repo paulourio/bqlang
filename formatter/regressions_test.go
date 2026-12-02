@@ -3,11 +3,14 @@ package formatter_test
 import (
 	"bytes"
 	"log"
+	"strings"
 	"testing"
 
+	"github.com/goccy/go-googlesql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang"
 	"github.com/paulourio/bqlang/formatter"
 )
 
@@ -747,5 +750,191 @@ func TestRegressions(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, got, got2)
 		})
+	})
+}
+
+func TestCodeReviewV113Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CRIT-01 non-ASCII backtick identifiers preserve all comments", func(t *testing.T) {
+		t.Parallel()
+
+		in := "-- Header comment\nSELECT `café` FROM `proj.ds.tbl` -- inline note\n"
+		out, err := formatter.Format(in, nil)
+		require.NoError(t, err)
+		assert.Contains(t, out, "-- Header comment")
+		assert.Contains(t, out, "`café`")
+		assert.Contains(t, out, "-- inline note")
+	})
+
+	t.Run("CRIT-01 extension parse failure aborts Format instead of wiping comments", func(t *testing.T) {
+		t.Parallel()
+
+		// Unterminated Jinja block fails extensions.ExtractAll.
+		in := "-- keep me\n{% if cond %} SELECT 1\n"
+		out, err := formatter.Format(in, nil)
+		require.Error(t, err)
+		assert.Equal(t, in, out)
+	})
+
+	t.Run("CRIT-02 literal tab, formfeed, and 0xff preserved across literals, identifiers, and comments", func(t *testing.T) {
+		t.Parallel()
+
+		inTab := "SELECT SPLIT(line, '\t') FROM raw_tsv"
+		outTab, err := formatter.Format(inTab, nil)
+		require.NoError(t, err)
+		assert.Contains(t, outTab, "'\t'")
+
+		inFF := "SELECT '\f', b'\xff', `col\t\f` FROM t -- note\t\f\n"
+		opts := formatter.DefaultPrintOptions()
+		opts.AlignTrailingComments = true
+		outFF, err := formatter.Format(inFF, opts)
+		require.NoError(t, err)
+		assert.Contains(t, outFF, "'\f'")
+		assert.Contains(t, outFF, "b'\xff'")
+		assert.Contains(t, outFF, "`col\t\f`")
+		assert.Contains(t, outFF, "-- note\t\f")
+	})
+
+	t.Run("MAJ-11 procedural END KW does not split END KW and semicolon on tail comments", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name string
+			in   string
+			end  string
+		}{
+			{
+				name: "IF same-line comment",
+				in:   "IF x THEN\n  SELECT 1; -- inner comment\nEND IF;\nSELECT 2;",
+				end:  "END IF;",
+			},
+			{
+				name: "IF standalone tail comment",
+				in:   "IF x THEN\n  SELECT 1;\n  -- inner comment\nEND IF;\nSELECT 2;",
+				end:  "END IF;",
+			},
+			{
+				name: "CASE tail comment",
+				in:   "CASE x\n  WHEN 1 THEN\n    SELECT 1;\n    -- inner comment\nEND CASE;\nSELECT 2;",
+				end:  "END CASE;",
+			},
+			{
+				name: "WHILE tail comment",
+				in:   "WHILE x DO\n  SELECT 1;\n  -- inner comment\nEND WHILE;\nSELECT 2;",
+				end:  "END WHILE;",
+			},
+			{
+				name: "LOOP tail comment",
+				in:   "LOOP\n  SELECT 1;\n  -- inner comment\nEND LOOP;\nSELECT 2;",
+				end:  "END LOOP;",
+			},
+			{
+				name: "REPEAT tail comment",
+				in:   "REPEAT\n  SELECT 1;\n  -- inner comment\nUNTIL x\nEND REPEAT;\nSELECT 2;",
+				end:  "END REPEAT;",
+			},
+			{
+				name: "FOR tail comment",
+				in:   "FOR r IN (SELECT 1) DO\n  SELECT r;\n  -- inner comment\nEND FOR;\nSELECT 2;",
+				end:  "END FOR;",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				out, err := formatter.Format(tc.in, nil)
+				require.NoError(t, err)
+				assert.Contains(t, out, "-- inner comment")
+				assert.Contains(t, out, tc.end)
+				assert.Less(t, strings.Index(out, "-- inner comment"), strings.Index(out, tc.end))
+
+				// Idempotent on second pass.
+				out2, err := formatter.Format(out, nil)
+				require.NoError(t, err)
+				assert.Equal(t, out, out2)
+			})
+		}
+	})
+
+	t.Run("MAJ-11 indented Jinja set, floor division, raw block, and block-set filter kwargs", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []string{
+			"BEGIN\n  {% set cutoff = '2025-01-01' %}\n  SELECT 1;\nEND;\n",
+			"SELECT {{ 10 // 3 }} FROM t\n",
+			"SELECT {% raw %}{% if literal_jinja %}{% endraw %} FROM t\n",
+			"{% set q | replace(old='a', new='b') %}\n  SELECT 1\n{% endset %}\nSELECT 2;\n",
+		}
+
+		for _, in := range cases {
+			out, err := formatter.Format(in, nil)
+			require.NoError(t, err, "input: %s", in)
+
+			out2, err := formatter.Format(out, nil)
+			require.NoError(t, err, "second pass on: %s", out)
+			assert.Equal(t, out, out2)
+		}
+	})
+
+	t.Run("Minor 1 backspace before identifier preserves explicit parens", func(t *testing.T) {
+		t.Parallel()
+
+		out, err := formatter.Format("SELECT (\ba)", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "SELECT (a)\n", out)
+	})
+
+	t.Run("Minor 11a ASTQuery LockMode FOR UPDATE is printed", func(t *testing.T) {
+		t.Parallel()
+
+		require.NoError(t, bqlang.Init())
+
+		langOpts, err := googlesql.NewLanguageOptions()
+		require.NoError(t, err)
+		require.NoError(t, langOpts.EnableMaximumLanguageFeatures())
+		require.NoError(t, langOpts.EnableLanguageFeature(googlesql.LanguageFeatureFeatureForUpdate))
+
+		parserOpts, err := bqlang.NewArenaFreeParserOptions(langOpts)
+		require.NoError(t, err)
+
+		f := formatter.NewBigQueryFormatter(formatter.WithParserOptions(parserOpts))
+		out, err := f.Format("SELECT a FROM t ORDER BY a LIMIT 10 FOR UPDATE")
+		require.NoError(t, err)
+		assert.Contains(t, out, "FOR UPDATE")
+
+		out2, err := f.Format(out)
+		require.NoError(t, err)
+		assert.Equal(t, out, out2)
+	})
+
+	t.Run("Single-line comments with U+FFFD or raw 0xff byte format cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name string
+			in   string
+		}{
+			{name: "dash comment U+FFFD", in: "SELECT 1 -- comment \uFFFD\n"},
+			{name: "dash comment raw 0xff", in: "SELECT 1 -- comment \xff\n"},
+			{name: "hash comment U+FFFD", in: "SELECT 1 # comment \uFFFD\n"},
+			{name: "hash comment raw 0xff", in: "SELECT 1 # comment \xff\n"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				out, err := formatter.Format(tc.in, nil)
+				require.NoError(t, err)
+				assert.Contains(t, out, "SELECT 1")
+
+				out2, err := formatter.Format(out, nil)
+				require.NoError(t, err)
+				assert.Equal(t, out, out2)
+			})
+		}
 	})
 }

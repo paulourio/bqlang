@@ -24,6 +24,7 @@ type clientFeatures struct {
 	diagTags          uint8 // bit (1 << tag) set when the client renders that DiagnosticTag
 	diagCodeDesc      bool
 	diagData          bool
+	diagVersion       bool
 	actionLiterals    bool
 	actionResolveEdit bool
 	documentChanges   bool
@@ -46,6 +47,7 @@ func negotiateClientFeatures(c ClientCapabilities) clientFeatures {
 	if pd := td.PublishDiagnostics; pd != nil {
 		f.diagCodeDesc = pd.CodeDescriptionSupport
 		f.diagData = pd.DataSupport
+		f.diagVersion = pd.VersionSupport
 		if pd.TagSupport != nil {
 			for _, tag := range pd.TagSupport.ValueSet {
 				if tag == DiagnosticTagUnnecessary || tag == DiagnosticTagDeprecated {

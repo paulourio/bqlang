@@ -46,8 +46,8 @@ const (
 // ServerOptions configures a bqpls LSP Server instance.
 type ServerOptions struct {
 	// ConfigPath points to an explicit configuration file. When empty, the
-	// server discovers .bqlang/config.toml upward from each document's directory.
-	// from each document's directory; see docs/config.md.
+	// server discovers .bqlang/config.toml upward from each document's directory;
+	// see docs/config.md.
 	ConfigPath string
 
 	// Loader, when non-nil, resolves configuration instead of a server-owned
@@ -108,8 +108,9 @@ type queuedMessage struct {
 	msg       RPCMessage
 	kind      MessageKind
 	idKey     string
-	uri       string          // didChange target, for coalescing
-	reqCtx    context.Context //nolint:containedctx // per-request cancellation context created on readLoop
+	uri       string                       // didChange target, for coalescing
+	didChange *DidChangeTextDocumentParams // pre-decoded didChange params for tail coalescing
+	reqCtx    context.Context              //nolint:containedctx // per-request cancellation context created on readLoop
 	reqCancel context.CancelCauseFunc
 	done      chan struct{}
 }
@@ -160,6 +161,35 @@ func (q *commandQueue) Push(item queuedMessage) queuePushResult {
 
 	if len(q.items)-q.head >= q.maxLen {
 		return queueFull
+	}
+
+	q.items = append(q.items, item)
+	if item.uri != "" {
+		q.didChanges[item.uri]++
+	}
+	q.cond.Signal()
+
+	return queuePushed
+}
+
+// PushSync enqueues a document-synchronization notification (didOpen,
+// didChange, didClose, didSave) without ever dropping it at maxLen. Adjacent
+// didChange notifications for the same URI at the tail of the queue are
+// coalesced in place so bursts stay bounded while preserving exact edit order.
+func (q *commandQueue) PushSync(item queuedMessage) queuePushResult {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.closed {
+		return queueClosed
+	}
+
+	if item.didChange != nil && item.uri != "" && len(q.items) > q.head {
+		tail := &q.items[len(q.items)-1]
+		if tail.didChange != nil && tail.uri == item.uri {
+			mergeDidChangeParams(tail.didChange, item.didChange)
+			return queuePushed
+		}
 	}
 
 	q.items = append(q.items, item)
@@ -386,7 +416,10 @@ func (s *Server) baseLSPOptions() *bqconfig.LSPOptions {
 }
 
 func (s *Server) loadInitialDefaultConfig() *bqconfig.LoadedConfig {
-	return s.normalizeLoadedConfig(loadInitialDefaultConfig(s.loader, s.logger))
+	loaded := cloneLoadedConfig(s.normalizeLoadedConfig(loadInitialDefaultConfig(s.loader, s.logger)))
+	s.applyServerDefaultLSPFallback(loaded)
+
+	return loaded
 }
 
 func loadInitialDefaultConfig(loader *bqconfig.Loader, logger *slog.Logger) *bqconfig.LoadedConfig {
@@ -799,7 +832,13 @@ func (s *Server) routeInboundMessage(
 			return true
 		}
 
-		if res := cmdQueue.Push(queuedMessage{msg: msg, kind: kind, uri: didChangeURI(msg)}); res == queueFull {
+		if isDocumentSyncNotification(msg.Method) {
+			uri, didChange := parseDidChangeNotification(msg)
+			_ = cmdQueue.PushSync(queuedMessage{msg: msg, kind: kind, uri: uri, didChange: didChange})
+			return false
+		}
+
+		if res := cmdQueue.Push(queuedMessage{msg: msg, kind: kind}); res == queueFull {
 			s.logger.WarnContext(
 				ctx,
 				"dropping inbound notification: command queue full",
@@ -1440,6 +1479,10 @@ func (s *Server) handleDidChange(ctx context.Context, tr *Transport, raw json.Ra
 		return
 	}
 
+	s.handleDidChangeParams(ctx, tr, &params)
+}
+
+func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, params *DidChangeTextDocumentParams) {
 	uri := params.TextDocument.URI
 	changes := make([]syntax.TextChange, 0, len(params.ContentChanges))
 	for _, ch := range params.ContentChanges {
@@ -1504,17 +1547,24 @@ func (s *Server) applySavedTextIfChanged(ctx context.Context, uri string, savedT
 		return
 	}
 
-	nextVersion := 0
-	s.docsMu.Lock()
+	nextVersion := 1
+	s.docsMu.RLock()
 	if doc, exists := s.docs[uri]; exists {
-		doc.version++
-		nextVersion = doc.version
+		nextVersion = doc.version + 1
 	}
-	s.docsMu.Unlock()
+	s.docsMu.RUnlock()
 
 	if err := s.engine.ChangeDocument(uri, nextVersion, []syntax.TextChange{{Text: *savedText}}); err != nil {
 		s.logger.WarnContext(ctx, "didSave text sync failed", slog.String("uri", uri), slog.Any("error", err))
+
+		return
 	}
+
+	s.docsMu.Lock()
+	if doc, exists := s.docs[uri]; exists {
+		doc.version = nextVersion
+	}
+	s.docsMu.Unlock()
 }
 
 func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) bool {
@@ -1584,8 +1634,8 @@ func (s *Server) triggerSemanticRefresh() {
 }
 
 // isConfigDocument reports whether uri names a file whose change can alter
-// the configuration of open documents: a folder file, a legacy file, the user
-// file or the explicit -config file.
+// the configuration of open documents: a folder file (.bqlang/config.toml),
+// the user file, or the explicit -config file.
 func (s *Server) isConfigDocument(uri string) bool {
 	fsPath, ok := uriToPath(uri)
 	if !ok {
@@ -1623,8 +1673,8 @@ const reloadConfigMethod = "bqpls/reloadConfig"
 const configWatchRegistrationID = "bqpls-config-watch"
 
 // configWatchers returns the file watchers that cover every configuration
-// file: folder files and legacy files anywhere, plus the user file and the
-// explicit -config file.
+// file: folder files (.bqlang/config.toml) anywhere, plus the user file and
+// the explicit -config file.
 func (s *Server) configWatchers() []FileSystemWatcher {
 	watchers := []FileSystemWatcher{
 		{GlobPattern: "**/" + bqconfig.DirName + "/" + bqconfig.FileName},
@@ -1806,11 +1856,16 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 		return
 	}
 
-	if err := tr.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
+	params := PublishDiagnosticsParams{
 		URI:         uri,
-		Version:     &version,
 		Diagnostics: diags,
-	}); err != nil {
+	}
+	if s.features().diagVersion {
+		v := version
+		params.Version = &v
+	}
+
+	if err := tr.SendNotification("textDocument/publishDiagnostics", params); err != nil {
 		s.logger.DebugContext(ctx, "failed to publish diagnostics", slog.String("uri", uri), slog.Any("error", err))
 	}
 }
@@ -2334,10 +2389,24 @@ func (s *Server) loadRawConfigForURI(ctx context.Context, rawURI string) *bqconf
 	return s.defaultLoadedConfig()
 }
 
+func (s *Server) applyServerDefaultLSPFallback(loaded *bqconfig.LoadedConfig) {
+	if loaded == nil {
+		return
+	}
+
+	if loaded.LSP == nil || (loaded.ConfigPath == "" && !loaded.LSPDefined.Any()) {
+		loaded.LSP = s.baseLSPOptions()
+	} else if s.defaultLSPOptions != nil {
+		loaded.LSP = bqconfig.MergeLSPOptionsOver(s.baseLSPOptions(), loaded.LSP, loaded.LSPDefined, nil, bqconfig.LSPDefinedFields{})
+	}
+}
+
 func (s *Server) applyClientLSPFallback(loaded *bqconfig.LoadedConfig) {
 	if loaded == nil {
 		return
 	}
+
+	s.applyServerDefaultLSPFallback(loaded)
 
 	s.docsMu.RLock()
 	clientLSP := s.clientLSP
@@ -2389,10 +2458,10 @@ func (s *Server) normalizeLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.Loa
 		cfg.PrintOptions = formatter.DefaultPrintOptions()
 	}
 
-	if cfg.LSP == nil || (cfg.ConfigPath == "" && !cfg.LSPDefined.Any()) {
+	// Preserve loader-composed cfg.LSP and cfg.Lint pointers whenever they are
+	// non-nil so cfg.RuleSourceKey() stays intact for linter.ruleTableCache.
+	if cfg.LSP == nil {
 		cfg.LSP = s.baseLSPOptions()
-	} else if s.defaultLSPOptions != nil {
-		cfg.LSP = bqconfig.MergeLSPOptionsOver(s.baseLSPOptions(), cfg.LSP, cfg.LSPDefined, nil, bqconfig.LSPDefinedFields{})
 	}
 
 	if cfg.Lint == nil {
@@ -2432,9 +2501,12 @@ func (s *Server) getOrCreateStore(ctx context.Context, lspOpts *bqconfig.LSPOpti
 
 	if call, pending := s.storeCreating[key]; pending {
 		s.storesMu.Unlock()
-		<-call.done
-
-		return call.store
+		select {
+		case <-call.done:
+			return call.store
+		case <-ctx.Done():
+			return s.defaultStore
+		}
 	}
 
 	if s.storeCreating == nil {

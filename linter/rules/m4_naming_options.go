@@ -302,9 +302,13 @@ func defaultClassWords() []string {
 func defaultDatasetPattern(layers []string) string {
 	quoted := make([]string, 0, len(layers))
 	for _, l := range layers {
-		if l = strings.TrimSpace(l); l != "" {
-			quoted = append(quoted, regexp.QuoteMeta(strings.TrimPrefix(l, "_")))
+		if l = strings.TrimPrefix(strings.TrimSpace(l), "_"); l != "" {
+			quoted = append(quoted, regexp.QuoteMeta(l))
 		}
+	}
+
+	if len(quoted) == 0 {
+		return namingNeverMatchRe.String()
 	}
 
 	return `^[a-z][a-z0-9]*_[a-z][a-z0-9]*_(` + strings.Join(quoted, "|") + `)$`

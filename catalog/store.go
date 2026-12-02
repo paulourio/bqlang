@@ -33,6 +33,7 @@ const (
 )
 
 type cacheEntry struct {
+	key       string
 	meta      *TableMeta
 	fetchedAt time.Time
 	static    bool
@@ -142,6 +143,10 @@ type Store struct {
 	modelQueueFullWarned   atomic.Bool
 	routineQueueFullWarned atomic.Bool
 	diskMissesNotMemoized  atomic.Uint64
+	costGen                atomic.Uint64
+	dryRunEntries          atomic.Int64
+	dryRunNegEntries       atomic.Int64
+	dryRunPendingEntries   atomic.Int64
 	pruneInterval          time.Duration
 	maxMemTables           int
 
@@ -161,12 +166,12 @@ type Store struct {
 	datasetLists          map[string]datasetListCacheEntry
 	tableLists            map[string]tableListCacheEntry
 	liveRecheckAt         map[string]time.Time
-	dryRuns               map[string]dryRunCacheEntry
-	dryRunOrder           []string
-	dryRunPending         map[string]struct{}
-	dryRunNeg             map[string]dryRunNegEntry
+	dryRuns               map[dryRunKey]dryRunCacheEntry
+	dryRunOrder           []dryRunKey
+	dryRunPending         map[dryRunKey]struct{}
+	dryRunNeg             map[dryRunKey]dryRunNegEntry
 	dryRunGen             uint64 // changes to dryRuns, dryRunPending, dryRunNeg; see DryRunVersion
-	pendingPartitionHints map[string]pendingPartitionHint
+	pendingPartitionHints map[dryRunKey]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
 	// models caches models.get metadata for ML.PREDICT; see GetModel. It
@@ -221,10 +226,10 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		datasetLists:            make(map[string]datasetListCacheEntry),
 		tableLists:              make(map[string]tableListCacheEntry),
 		liveRecheckAt:           make(map[string]time.Time),
-		dryRuns:                 make(map[string]dryRunCacheEntry),
-		dryRunPending:           make(map[string]struct{}),
-		dryRunNeg:               make(map[string]dryRunNegEntry),
-		pendingPartitionHints:   make(map[string]pendingPartitionHint),
+		dryRuns:                 make(map[dryRunKey]dryRunCacheEntry),
+		dryRunPending:           make(map[dryRunKey]struct{}),
+		dryRunNeg:               make(map[dryRunKey]dryRunNegEntry),
+		pendingPartitionHints:   make(map[dryRunKey]pendingPartitionHint),
 		viewProbePending:        make(map[string]struct{}),
 		viewProbeNeg:            make(map[string]negCacheEntry),
 		models:                  make(map[string]modelCacheEntry),
@@ -433,6 +438,17 @@ func (s *Store) ttlForProject(project string) time.Duration {
 	return s.policy.ttlForProject(project)
 }
 
+// CostGeneration returns a monotonically increasing counter bumped whenever
+// table metadata, table sizes/partitioning, or dry-run caches/pending/error
+// entries mutate in this Store.
+func (s *Store) CostGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+
+	return s.costGen.Load()
+}
+
 // ClearNegativeCache clears transient in-memory negative lookup backoffs so
 // newly created external BigQuery datasets and tables can be rechecked immediately.
 func (s *Store) ClearNegativeCache() {
@@ -440,7 +456,7 @@ func (s *Store) ClearNegativeCache() {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.dryRunNeg)
-	s.dryRunGen++
+	s.bumpDryRunGenLocked()
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
 	clear(s.modelNeg)
@@ -556,15 +572,17 @@ func (s *Store) pruneModelMemoryLocked(now time.Time) {
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
-	if s.evictExpiredDryRunsLocked(now) {
-		s.dryRunGen++
-	}
+	changed := s.evictExpiredDryRunsLocked(now)
 
 	for key, neg := range s.dryRunNeg {
 		if !now.Before(neg.retryAt) {
 			delete(s.dryRunNeg, key)
-			s.dryRunGen++
+			changed = true
 		}
+	}
+
+	if changed {
+		s.bumpDryRunGenLocked()
 	}
 
 	for key, hint := range s.pendingPartitionHints {
@@ -631,8 +649,9 @@ func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 		s.memDynamic--
 	}
 
-	s.mem[key] = cacheEntry{meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
+	s.mem[key] = cacheEntry{key: key, meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
 	s.memLower[strings.ToLower(key)] = key
+	s.costGen.Add(1)
 }
 
 func (s *Store) evictMemForSpaceLocked(now time.Time) {
@@ -741,6 +760,26 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 	return nil, false
 }
 
+// PeekTable resolves ref from the in-memory cache only, without consulting the
+// disk cache, incrementing GetTable counters, or enqueuing async REST fetches.
+func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
+	if s == nil {
+		return nil, false
+	}
+
+	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if resolved.Table == "" {
+		return nil, false
+	}
+
+	entry, ok := s.getEntryFromMemory(resolved)
+	if !ok {
+		return nil, false
+	}
+
+	return entry.meta, true
+}
+
 func (s *Store) getEntryFromMemory(ref TableRef) (cacheEntry, bool) {
 	now := s.now()
 
@@ -760,16 +799,15 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	key := diskMissKey(ref)
 	now := s.now()
-	gen, skip := s.recentDiskMiss(key, now)
+	gen, skip := s.recentDiskMissRef(ref, now)
 	if skip {
 		return nil, false
 	}
 
 	meta, fetchedAt, ok := s.disk.getTable(ref, now)
 	if !ok {
-		s.recordDiskMiss(key, gen, now)
+		s.recordDiskMiss(diskMissKey(ref), gen, now)
 
 		return nil, false
 	}
@@ -795,9 +833,18 @@ func (s *Store) cacheDiskRead(meta *TableMeta, fetchedAt time.Time, gen uint64) 
 		s.afterDiskRead(meta.Ref)
 	}
 
+	if s.isStaleFetch(fetchedAt) {
+		return
+	}
+
+	key := strings.ToLower(meta.Ref.FullName())
+	now := s.now()
+
 	s.mu.Lock()
 	if gen == s.diskGen {
-		s.putLocked(meta, fetchedAt, false)
+		if neg, hasNeg := s.negCache[key]; !hasNeg || !now.Before(neg.retryAt) {
+			s.putLocked(meta, fetchedAt, false)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -822,7 +869,7 @@ func (s *Store) enqueueFetch(ref TableRef) fetchEnqueueResult {
 		return fetchNotNeeded
 	}
 
-	key := ref.FullName()
+	key := strings.ToLower(ref.FullName())
 	now := s.now()
 
 	s.mu.Lock()
@@ -885,50 +932,27 @@ func (s *Store) processFetch(ref TableRef) {
 		return
 	}
 
+	fetchStarted := s.now()
 	meta, err := s.rest.FetchTable(s.ctx, ref)
-	key := ref.FullName()
+	fullName := ref.FullName()
+	key := strings.ToLower(fullName)
 	now := s.now()
 
 	if err == nil && meta != nil {
 		meta = meta.Clone()
 		meta.Normalize(ref)
-		s.writeDiskCache(meta, now)
+		s.writeDiskCache(meta, fetchStarted)
+	} else if errors.Is(err, ErrTableNotFound) && s.disk != nil && ref.IsComplete() {
+		// Delete the disk row before clearing pending or releasing s.mu so a
+		// concurrent GetTable cannot resurrect the deleted table from disk.
+		s.disk.deleteTable(ref)
 	}
 
 	s.mu.Lock()
 	delete(s.pending, key)
-
-	var (
-		enriched  []enrichedTableUpdate
-		probeMeta *TableMeta
-	)
-	switch {
-	case err == nil && meta != nil:
-		delete(s.negCache, key)
-		s.putLocked(meta, now, false)
-		s.invalidateDiskMissForLocked(ref)
-		enriched = s.applyPendingPartitionHintsLocked(now)
-		if cur, ok := s.getFromMemoryLocked(ref, now); ok {
-			probeMeta = cur
-		}
-	case !errors.Is(err, context.Canceled):
-		s.logger.Warn("bigquery table metadata fetch failed", slog.String("table", key), slog.Any("error", err))
-		s.recordNegativeLocked(key)
-		enriched = s.applyPendingPartitionHintsLocked(now)
-	}
-
+	enriched, probeMeta := s.applyTableFetchOutcomeLocked(ref, key, fullName, meta, err, fetchStarted, now)
 	subs := s.snapshotUpdateSubscribersLocked()
 	closed := s.closed
-	s.mu.Unlock()
-
-	// A table that no longer exists must not keep serving the metadata of an
-	// earlier fetch, which RefreshTable and RefreshAll leave in place until
-	// the refetch completes. Drop it before waiters wake up.
-	if errors.Is(err, ErrTableNotFound) {
-		s.forgetMissingTable(ref)
-	}
-
-	s.mu.Lock()
 	s.broadcastFetchDoneLocked()
 	s.mu.Unlock()
 
@@ -952,32 +976,66 @@ func (s *Store) processFetch(ref TableRef) {
 	}
 }
 
+func (s *Store) applyTableFetchOutcomeLocked(
+	ref TableRef,
+	key, fullName string,
+	meta *TableMeta,
+	err error,
+	fetchStarted, now time.Time,
+) ([]enrichedTableUpdate, *TableMeta) {
+	switch {
+	case err == nil && meta != nil:
+		delete(s.negCache, key)
+		s.putLocked(meta, fetchStarted, false)
+		s.invalidateDiskMissForLocked(ref)
+		enriched := s.applyPendingPartitionHintsLocked(now)
+		cur, _ := s.getFromMemoryLocked(ref, now)
+
+		return enriched, cur
+	case !errors.Is(err, context.Canceled):
+		s.logger.Warn("bigquery table metadata fetch failed", slog.String("table", fullName), slog.Any("error", err))
+		s.recordNegativeLocked(key)
+		if errors.Is(err, ErrTableNotFound) {
+			if entry, memKey, ok := s.getEntryFromMemoryLocked(ref, now); ok && !entry.static {
+				s.deleteMemEntryLocked(memKey)
+			}
+			s.invalidateDiskMissForLocked(ref)
+		}
+
+		return s.applyPendingPartitionHintsLocked(now), nil
+	default:
+		return nil, nil
+	}
+}
+
 func (s *Store) processWildcardFetch(wildcardRef TableRef) {
-	key := wildcardRef.FullName()
+	fullName := wildcardRef.FullName()
+	key := strings.ToLower(fullName)
 	prefix := strings.TrimSuffix(wildcardRef.Table, "*")
+	listStarted := s.now()
 	summaries, err := s.rest.ListTables(s.ctx, wildcardRef.Project, wildcardRef.Dataset)
 
 	var (
-		meta     *TableMeta
-		fetchErr = err
+		meta         *TableMeta
+		fetchErr     = err
+		fetchStarted time.Time
 	)
 
 	if err == nil {
-		s.cacheWildcardTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, s.now())
+		s.cacheWildcardTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, listStarted)
 
 		if matchRef, matched := pickWildcardSummaryRef(summaries, prefix); matched {
+			fetchStarted = s.now()
 			meta, fetchErr = s.rest.FetchTable(s.ctx, matchRef)
 			if fetchErr == nil && meta != nil {
 				meta = meta.Clone()
 				meta.Normalize(matchRef)
-				s.writeDiskCache(meta, s.now())
+				s.writeDiskCache(meta, fetchStarted)
 			}
 		} else {
 			fetchErr = ErrTableNotFound
 		}
 	}
-
-	now := s.now()
 
 	s.mu.Lock()
 	delete(s.pending, key)
@@ -985,10 +1043,10 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	switch {
 	case fetchErr == nil && meta != nil:
 		delete(s.negCache, key)
-		s.putLocked(meta, now, false)
+		s.putLocked(meta, fetchStarted, false)
 		s.invalidateDiskMissForLocked(wildcardRef)
 	case !errors.Is(fetchErr, context.Canceled):
-		s.logger.Warn("bigquery wildcard table fetch failed", slog.String("table", key), slog.Any("error", fetchErr))
+		s.logger.Warn("bigquery wildcard table fetch failed", slog.String("table", fullName), slog.Any("error", fetchErr))
 		s.recordNegativeLocked(key)
 	}
 
@@ -1105,16 +1163,16 @@ func (s *Store) broadcastFetchDoneLocked() {
 // BigQuery REST fetch to complete. It never blocks when BigQueryAPIEnabled is
 // false or no fetch is pending.
 func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Duration) (*TableMeta, bool) {
-	if meta, ok := s.GetTable(ref); ok {
-		return meta, true
-	}
-
-	if maxWait <= 0 {
-		return nil, false
-	}
-
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := resolved.FullName()
+	if strings.HasSuffix(resolved.Table, "*") {
+		return s.waitForWildcardTable(ctx, resolved, maxWait)
+	}
+
+	if meta, ok := s.GetTable(ref); ok || maxWait <= 0 {
+		return meta, ok
+	}
+
+	key := strings.ToLower(resolved.FullName())
 
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
@@ -1123,6 +1181,7 @@ func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Dur
 		s.mu.RLock()
 		if meta, ok := s.getFromMemoryLocked(resolved, s.now()); ok {
 			s.mu.RUnlock()
+
 			return meta, true
 		}
 		_, pending := s.pending[key]
@@ -1144,31 +1203,146 @@ func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Dur
 	}
 }
 
-func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
-	key := ref.FullName()
-	if entry, ok := s.mem[key]; ok && !s.isMemEntryExpiredLocked(entry, now) {
-		return entry.meta, true
+func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, maxWait time.Duration) (*TableMeta, bool) {
+	prefix := strings.TrimSuffix(resolved.Table, "*")
+	if meta, ok := s.MatchWildcardTable(resolved.Project, resolved.Dataset, prefix); ok || maxWait <= 0 {
+		return meta, ok
 	}
 
-	if exact, ok := foldkey.Lower(s.memLower, key); ok {
-		if entry, exists := s.mem[exact]; exists && !s.isMemEntryExpiredLocked(entry, now) {
-			return entry.meta, true
+	key := strings.ToLower(resolved.FullName())
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+	for {
+		if meta, ok := s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix); ok {
+			return meta, true
+		}
+
+		s.mu.RLock()
+		_, pending := s.pending[key]
+		ch := s.fetchDoneCh
+		closed := s.closed
+		s.mu.RUnlock()
+
+		if !pending || closed || ch == nil {
+			return s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-timer.C:
+			return nil, false
+		case <-ch:
+		}
+	}
+}
+
+func (s *Store) matchWildcardMemory(project, dataset, tablePrefix string) (*TableMeta, bool) {
+	tables := s.ListTables(project, dataset)
+	lowerPrefix := strings.ToLower(tablePrefix)
+
+	for _, meta := range tables {
+		if strings.HasPrefix(meta.Ref.Table, tablePrefix) {
+			return meta, true
+		}
+	}
+
+	for _, meta := range tables {
+		if strings.HasPrefix(strings.ToLower(meta.Ref.Table), lowerPrefix) {
+			return meta, true
 		}
 	}
 
 	return nil, false
 }
 
+const tableRefStackBufLen = 256
+
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (s *Store) lookupLiveMemLocked(key string, now time.Time) (cacheEntry, bool) {
+	entry, ok := s.mem[key]
+	if !ok || s.isMemEntryExpiredLocked(entry, now) {
+		return cacheEntry{}, false
+	}
+
+	return entry, true
+}
+
+func (s *Store) getEntryFromMemoryLocked(ref TableRef, now time.Time) (cacheEntry, string, bool) {
+	n := fullNameLen(ref)
+	if n == 0 {
+		return cacheEntry{}, "", false
+	}
+
+	if n <= tableRefStackBufLen {
+		var buf [tableRefStackBufLen]byte
+		exactBuf := appendFullName(buf[:0], ref, false)
+		if entry, ok := s.lookupLiveMemLocked(string(exactBuf), now); ok {
+			return entry, entry.key, true
+		}
+
+		if isASCIIString(ref.Project) && isASCIIString(ref.Dataset) && isASCIIString(ref.Table) {
+			lowerBuf := appendFullName(buf[:0], ref, true)
+			if exact, ok := s.memLower[string(lowerBuf)]; ok {
+				if entry, live := s.lookupLiveMemLocked(exact, now); live {
+					return entry, exact, true
+				}
+			}
+
+			return cacheEntry{}, "", false
+		}
+	}
+
+	key := ref.FullName()
+	if entry, ok := s.lookupLiveMemLocked(key, now); ok {
+		return entry, key, true
+	}
+
+	if exact, ok := foldkey.Lower(s.memLower, key); ok {
+		if entry, live := s.lookupLiveMemLocked(exact, now); live {
+			return entry, exact, true
+		}
+	}
+
+	return cacheEntry{}, "", false
+}
+
+func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
+	entry, _, ok := s.getEntryFromMemoryLocked(ref, now)
+	if !ok {
+		return nil, false
+	}
+
+	return entry.meta, true
+}
+
 // IsPending reports whether an asynchronous fetch for ref is currently queued or in flight.
 func (s *Store) IsPending(ref TableRef) bool {
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := resolved.FullName()
+	key := strings.ToLower(resolved.FullName())
 
 	s.mu.RLock()
 	_, ok := s.pending[key]
 	s.mu.RUnlock()
 
 	return ok
+}
+
+// IsAnyPending reports whether an asynchronous fetch for ref is currently
+// queued or in flight as a table, model, or routine.
+func (s *Store) IsAnyPending(ref TableRef) bool {
+	return s.IsPending(ref) || s.IsModelPending(ref) || s.IsRoutinePending(ref)
 }
 
 // ListCachedTables returns a deterministically sorted snapshot of all tables
@@ -1321,12 +1495,12 @@ func (s *Store) acceptWildcardDiskMatch(
 		return false
 	}
 
-	tableKey := meta.Ref.FullName()
-	wildcardKey := TableRef{
+	tableKey := strings.ToLower(meta.Ref.FullName())
+	wildcardKey := strings.ToLower(TableRef{
 		Project: resolved.Project,
 		Dataset: resolved.Dataset,
 		Table:   tablePrefix + "*",
-	}.FullName()
+	}.FullName())
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1451,7 +1625,7 @@ func (s *Store) loadSchemaFile(root, path string) {
 		s.opts.DefaultDataset,
 	)
 
-	data, err := fsbound.ReadFile(path, maxSchemaFileBytes)
+	data, err := fsbound.ReadFileNoFollow(path, maxSchemaFileBytes)
 	if err != nil {
 		s.logger.Warn("skipping unreadable schema file", slog.String("path", path), slog.Any("error", err))
 

@@ -356,10 +356,18 @@ func (c *diskCache) openAndInitSQLite(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("init sqlite cache schema: %w", err)
 	}
 
-	if err := c.ensureTableListEntryBackfill(ctx, db); err != nil {
-		_ = db.Close()
+	backfillCtx, backfillCancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer backfillCancel()
 
-		return nil, fmt.Errorf("backfill table list entry cache: %w", err)
+	if err := c.ensureTableListEntryBackfill(backfillCtx, db); err != nil {
+		if isCorruptSQLiteErr(err) {
+			_ = db.Close()
+
+			return nil, fmt.Errorf("backfill table list entry cache: %w", err)
+		}
+
+		c.logger.Warn("table list entry cache backfill incomplete; continuing with open database",
+			slog.String("path", dbPath), slog.Any("error", err))
 	}
 
 	if createdEmpty {
@@ -1159,14 +1167,25 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		return
 	}
 
-	_, _ = db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`CREATE TEMP TABLE IF NOT EXISTS _prune_projects (
 			project_lower TEXT PRIMARY KEY,
 			cutoff_ns     INTEGER NOT NULL
 		)`,
-	)
-	_, _ = db.ExecContext(ctx, `DELETE FROM _prune_projects`)
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM _prune_projects`); err != nil {
+		return
+	}
 
 	projects := make([]string, 0, len(c.policy.projectTTLs))
 	for proj := range c.policy.projectTTLs {
@@ -1177,15 +1196,17 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 	for _, proj := range projects {
 		retention := max(baseRetention, c.policy.projectTTLs[proj])
 		projCutoff := now.Add(-retention).UnixNano()
-		_, _ = db.ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO _prune_projects (project_lower, cutoff_ns) VALUES (?, ?)`,
 			proj,
 			projCutoff,
-		)
+		); err != nil {
+			return
+		}
 	}
 
-	_, _ = db.ExecContext(
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_cache
 		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
@@ -1194,8 +1215,11 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		          ?
 		        )`,
 		baseCutoff,
-	)
-	_, _ = db.ExecContext(
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM dataset_list_cache
 		  WHERE fetched_at < COALESCE(
@@ -1203,8 +1227,11 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		          ?
 		        )`,
 		baseCutoff,
-	)
-	_, _ = db.ExecContext(
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_cache
 		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
@@ -1213,8 +1240,11 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		          ?
 		        )`,
 		baseCutoff,
-	)
-	_, _ = db.ExecContext(
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_entry_cache
 		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
@@ -1223,7 +1253,13 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		          ?
 		        )`,
 		baseCutoff,
-	)
+	); err != nil {
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		return
+	}
 
 	c.enforceCaps(ctx, db)
 }

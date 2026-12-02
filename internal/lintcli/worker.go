@@ -51,22 +51,25 @@ type checkRequest struct {
 	ExtractRefs bool `json:"extractRefs,omitempty"`
 	// Prefetched marks a resolved request whose BigQuery API metadata has
 	// already been fetched by the parent and attached below. Workers open an
-	// offline store and seed it with PrefetchedTables and PrefetchedModels so
-	// they answer lookups identically without dialing BigQuery.
-	Prefetched       bool                 `json:"prefetched,omitempty"`
-	PrefetchedTables []*catalog.TableMeta `json:"prefetchedTables,omitempty"`
-	PrefetchedModels []*catalog.ModelMeta `json:"prefetchedModels,omitempty"`
+	// offline store and seed it with PrefetchedTables, PrefetchedModels, and
+	// PrefetchedRoutines so they answer lookups identically without dialing BigQuery.
+	Prefetched         bool                   `json:"prefetched,omitempty"`
+	PrefetchedTables   []*catalog.TableMeta   `json:"prefetchedTables,omitempty"`
+	PrefetchedModels   []*catalog.ModelMeta   `json:"prefetchedModels,omitempty"`
+	PrefetchedRoutines []*catalog.RoutineMeta `json:"prefetchedRoutines,omitempty"`
+	NotFoundRoutines   []catalog.TableRef     `json:"notFoundRoutines,omitempty"`
 }
 
 type checkResponse struct {
 	Diagnostics []linter.Diagnostic `json:"diagnostics,omitempty"`
 	Fix         *linter.FixResult   `json:"fix,omitempty"`
-	// TableRefs and ModelRefs carry FixResult.{TableRefs,ModelRefs}, which
-	// FixResult's own JSON encoding leaves out, or, for a resolved check, the
-	// tables and ML models the file reads, which the parent's lint cache digests.
-	TableRefs []catalog.TableRef `json:"tableRefs,omitempty"`
-	ModelRefs []catalog.TableRef `json:"modelRefs,omitempty"`
-	Err       string             `json:"err,omitempty"`
+	// TableRefs, ModelRefs, and RoutineRefs carry FixResult.{TableRefs,ModelRefs,RoutineRefs},
+	// which FixResult's own JSON encoding leaves out, or, for a resolved check, the
+	// tables, ML models, and stored procedures the file reads, which the parent's lint cache digests.
+	TableRefs   []catalog.TableRef `json:"tableRefs,omitempty"`
+	ModelRefs   []catalog.TableRef `json:"modelRefs,omitempty"`
+	RoutineRefs []catalog.TableRef `json:"routineRefs,omitempty"`
+	Err         string             `json:"err,omitempty"`
 }
 
 // ServeWorker runs a lint worker for profile: it rebuilds the parent's
@@ -107,9 +110,14 @@ func ServeWorker(profile Profile, version string, stdin io.Reader, stdout, stder
 }
 
 // handleCheckRequest lints or fixes one file, resolving its configuration
-// the way prepareChunkFile does. Worker processes and the pool's local slot
-// both run it.
+// the way prepareChunkFile does. Worker processes run it with a background
+// context; the pool's local slot runs handleCheckRequestContext with the
+// caller's context.
 func (s *session) handleCheckRequest(req []byte) []byte {
+	return s.handleCheckRequestContext(context.Background(), req)
+}
+
+func (s *session) handleCheckRequestContext(ctx context.Context, req []byte) []byte {
 	var (
 		r    checkRequest
 		resp checkResponse
@@ -118,7 +126,7 @@ func (s *session) handleCheckRequest(req []byte) []byte {
 	if err := json.Unmarshal(req, &r); err != nil {
 		resp.Err = "decode worker request: " + err.Error()
 	} else {
-		resp = s.checkLocally(context.Background(), r)
+		resp = s.checkLocally(ctx, r)
 	}
 
 	b, err := json.Marshal(resp)
@@ -176,7 +184,7 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 			return checkResponse{Err: fixErr.Error()}
 		}
 
-		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs}
+		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs, RoutineRefs: res.RoutineRefs}
 	}
 
 	res, err := s.linter.CheckWithMeta(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
@@ -207,6 +215,7 @@ func (s *session) resolveLocally(
 	defDS := store.DefaultDataset()
 	refs := parsed.TableRefs(defProj, defDS)
 	modelRefs := parsed.ModelRefs(defProj, defDS)
+	routineRefs := parsed.RoutineRefs(defProj, defDS)
 
 	prepared, err := s.linter.AnalyzeParsed(ctx, parsed, store)
 	if err != nil {
@@ -219,7 +228,7 @@ func (s *session) resolveLocally(
 			return checkResponse{Err: fixErr.Error()}
 		}
 
-		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs}
+		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs, RoutineRefs: res.RoutineRefs}
 	}
 
 	diags, err := s.linter.CheckPrepared(ctx, prepared)
@@ -227,7 +236,7 @@ func (s *session) resolveLocally(
 		return checkResponse{Err: err.Error()}
 	}
 
-	return checkResponse{Diagnostics: diags, TableRefs: refs, ModelRefs: modelRefs}
+	return checkResponse{Diagnostics: diags, TableRefs: refs, ModelRefs: modelRefs, RoutineRefs: routineRefs}
 }
 
 func (s *session) extractRefsLocally(
@@ -245,8 +254,9 @@ func (s *session) extractRefsLocally(
 	}
 
 	return checkResponse{
-		TableRefs: parsed.TableRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
-		ModelRefs: parsed.ModelRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		TableRefs:   parsed.TableRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		ModelRefs:   parsed.ModelRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		RoutineRefs: parsed.RoutineRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
 	}
 }
 
@@ -274,6 +284,18 @@ func (s *session) resolvePrefetchedLocally(
 
 	for _, mm := range r.PrefetchedModels {
 		store.PutModel(mm)
+	}
+
+	for _, rm := range r.PrefetchedRoutines {
+		store.PutRoutine(rm)
+	}
+
+	if len(r.NotFoundRoutines) > 0 {
+		if marker, ok := any(store).(interface{ MarkRoutineNotFound(catalog.TableRef) }); ok {
+			for _, ref := range r.NotFoundRoutines {
+				marker.MarkRoutineNotFound(ref)
+			}
+		}
 	}
 
 	return s.resolveLocally(ctx, r, loaded, resolveMode, store, offlineOpts)
@@ -342,6 +364,7 @@ func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.
 		if resp.Fix != nil {
 			resp.Fix.TableRefs = resp.TableRefs
 			resp.Fix.ModelRefs = resp.ModelRefs
+			resp.Fix.RoutineRefs = resp.RoutineRefs
 
 			return resp.Fix, nil
 		}
@@ -375,6 +398,7 @@ func (s *session) resolveFixFile(ctx context.Context, path, src string) (*linter
 
 	resp.Fix.TableRefs = resp.TableRefs
 	resp.Fix.ModelRefs = resp.ModelRefs
+	resp.Fix.RoutineRefs = resp.RoutineRefs
 
 	return resp.Fix, nil
 }
@@ -416,16 +440,20 @@ func (s *session) resolvePrefetchedFile(
 	fix bool,
 	tables []*catalog.TableMeta,
 	models []*catalog.ModelMeta,
+	routines []*catalog.RoutineMeta,
+	notFoundRoutines []catalog.TableRef,
 ) (checkResponse, bool) {
 	return s.callPool(ctx, checkRequest{
-		Path:             path,
-		Source:           src,
-		Fix:              fix,
-		Resolve:          true,
-		ResolveMode:      resolveMode,
-		Prefetched:       true,
-		PrefetchedTables: tables,
-		PrefetchedModels: models,
+		Path:               path,
+		Source:             src,
+		Fix:                fix,
+		Resolve:            true,
+		ResolveMode:        resolveMode,
+		Prefetched:         true,
+		PrefetchedTables:   tables,
+		PrefetchedModels:   models,
+		PrefetchedRoutines: routines,
+		NotFoundRoutines:   notFoundRoutines,
 	})
 }
 
@@ -433,9 +461,10 @@ func collectPrefetchedMeta(
 	store *catalog.Store,
 	tableRefs []catalog.TableRef,
 	modelRefs []catalog.TableRef,
-) ([]*catalog.TableMeta, []*catalog.ModelMeta) {
+	routineRefs []catalog.TableRef,
+) ([]*catalog.TableMeta, []*catalog.ModelMeta, []*catalog.RoutineMeta, []catalog.TableRef) {
 	if store == nil {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 
 	var (
@@ -485,7 +514,43 @@ func collectPrefetchedMeta(
 		models = append(models, meta)
 	}
 
-	return tables, models
+	routines, notFoundRoutines := collectPrefetchedRoutines(store, routineRefs)
+
+	return tables, models, routines, notFoundRoutines
+}
+
+func collectPrefetchedRoutines(
+	store *catalog.Store,
+	routineRefs []catalog.TableRef,
+) ([]*catalog.RoutineMeta, []catalog.TableRef) {
+	var (
+		routines         []*catalog.RoutineMeta
+		notFoundRoutines []catalog.TableRef
+	)
+
+	seenRoutines := make(map[string]struct{}, len(routineRefs))
+	seenNotFound := make(map[string]struct{})
+	for _, ref := range routineRefs {
+		if meta, ok := store.GetRoutine(ref); ok && meta != nil {
+			key := meta.Ref.NormalizedKey()
+			if _, dup := seenRoutines[key]; !dup {
+				seenRoutines[key] = struct{}{}
+				routines = append(routines, meta)
+			}
+
+			continue
+		}
+
+		if store.IsRoutineNotFound(ref) {
+			key := ref.NormalizedKey()
+			if _, dup := seenNotFound[key]; !dup {
+				seenNotFound[key] = struct{}{}
+				notFoundRoutines = append(notFoundRoutines, ref)
+			}
+		}
+	}
+
+	return routines, notFoundRoutines
 }
 
 // startPool creates the pool for a run over paths, when Run supplied the
@@ -507,7 +572,7 @@ func (s *session) startPool() {
 		return
 	}
 
-	s.pool = workerpool.NewWithLocal(WorkerRole, n-1, s.handleCheckRequest).
+	s.pool = workerpool.NewWithLocalContext(WorkerRole, n-1, s.handleCheckRequestContext).
 		WithEnv(envWorkerArgs + "=" + string(args))
 }
 

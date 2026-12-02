@@ -41,6 +41,7 @@ type ModelMeta struct {
 type modelCacheEntry struct {
 	meta      *ModelMeta
 	fetchedAt time.Time
+	static    bool
 }
 
 // modelJSON is the part of a models.get response that ModelMeta reads.
@@ -64,6 +65,7 @@ type modelColumnJSON struct {
 type standardSQLType struct {
 	TypeKind         string           `json:"typeKind"`
 	ArrayElementType *standardSQLType `json:"arrayElementType"`
+	RangeElementType *standardSQLType `json:"rangeElementType"`
 	StructType       *struct {
 		Fields []struct {
 			Name string          `json:"name"`
@@ -72,10 +74,17 @@ type standardSQLType struct {
 	} `json:"structType"`
 }
 
+func (t standardSQLType) isUnspecified() bool {
+	kind := strings.ToUpper(strings.TrimSpace(t.TypeKind))
+
+	return kind == "" || kind == "TYPE_KIND_UNSPECIFIED"
+}
+
 func (t standardSQLType) column(name string) ColumnMeta {
-	switch t.TypeKind {
+	kind := strings.ToUpper(strings.TrimSpace(t.TypeKind))
+	switch kind {
 	case "ARRAY":
-		if t.ArrayElementType == nil {
+		if t.ArrayElementType == nil || t.ArrayElementType.isUnspecified() {
 			return ColumnMeta{Name: name, Type: "ARRAY", Mode: ModeRepeated}
 		}
 
@@ -92,8 +101,17 @@ func (t standardSQLType) column(name string) ColumnMeta {
 		}
 
 		return col
+	case "RANGE":
+		col := ColumnMeta{Name: name, Type: "RANGE"}
+		if t.RangeElementType != nil && !t.RangeElementType.isUnspecified() {
+			col.RangeElementType = &RangeElementType{
+				Type: strings.ToUpper(strings.TrimSpace(t.RangeElementType.TypeKind)),
+			}
+		}
+
+		return col
 	default:
-		return ColumnMeta{Name: name, Type: t.TypeKind}
+		return ColumnMeta{Name: name, Type: kind}
 	}
 }
 
@@ -155,8 +173,8 @@ func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, 
 	}
 
 	cp := *meta
-	cp.LabelColumns = append([]ColumnMeta(nil), meta.LabelColumns...)
-	cp.FeatureColumns = append([]ColumnMeta(nil), meta.FeatureColumns...)
+	cp.LabelColumns = cloneColumns(meta.LabelColumns)
+	cp.FeatureColumns = cloneColumns(meta.FeatureColumns)
 
 	return &cp, nil
 }
@@ -221,6 +239,14 @@ func (s *Store) warnModelQueueFull(ref TableRef) {
 }
 
 func (s *Store) modelExpiredLocked(e modelCacheEntry, now time.Time) bool {
+	if e.static {
+		return false
+	}
+
+	if s.isStaleFetch(e.fetchedAt) {
+		return true
+	}
+
 	ttl := s.ttlForProject(e.meta.Ref.Project)
 
 	return ttl > 0 && now.Sub(e.fetchedAt) > ttl
@@ -244,6 +270,7 @@ func (s *Store) runModelWorker() {
 }
 
 func (s *Store) processModelFetch(ref TableRef) {
+	fetchStarted := s.now()
 	meta, err := s.rest.FetchModel(s.ctx, ref)
 	key := strings.ToLower(ref.FullName())
 	now := s.now()
@@ -257,10 +284,10 @@ func (s *Store) processModelFetch(ref TableRef) {
 	switch {
 	case err == nil && meta != nil:
 		delete(s.modelNeg, key)
-		stored = s.putModelLocked(key, meta, now)
+		stored = s.putModelLocked(key, meta, fetchStarted, false)
 	case !errors.Is(err, context.Canceled):
 		if errors.Is(err, ErrTableNotFound) {
-			if _, existed := s.models[key]; existed {
+			if existing, existed := s.models[key]; existed && !existing.static {
 				delete(s.models, key)
 				s.modelCacheFullWarned = false
 				deleted = true
@@ -294,15 +321,15 @@ func (s *Store) PutModel(meta *ModelMeta) {
 
 	cp := *meta
 	cp.Ref = ref
-	cp.LabelColumns = append([]ColumnMeta(nil), meta.LabelColumns...)
-	cp.FeatureColumns = append([]ColumnMeta(nil), meta.FeatureColumns...)
+	cp.LabelColumns = cloneColumns(meta.LabelColumns)
+	cp.FeatureColumns = cloneColumns(meta.FeatureColumns)
 
 	key := strings.ToLower(ref.FullName())
 	now := s.now()
 
 	s.mu.Lock()
 	delete(s.modelNeg, key)
-	s.putModelLocked(key, &cp, now)
+	s.putModelLocked(key, &cp, now, true)
 	s.mu.Unlock()
 }
 
@@ -366,7 +393,8 @@ func (s *Store) WaitForModel(ctx context.Context, ref TableRef, maxWait time.Dur
 // putModelLocked caches meta, dropping expired entries first. A full cache
 // of fresh entries keeps them, caches nothing and warns once until it has
 // room again.
-func (s *Store) putModelLocked(key string, meta *ModelMeta, now time.Time) bool {
+func (s *Store) putModelLocked(key string, meta *ModelMeta, fetchedAt time.Time, static bool) bool {
+	now := s.now()
 	if _, ok := s.models[key]; !ok && len(s.models) >= maxCachedModels {
 		for k, e := range s.models {
 			if s.modelExpiredLocked(e, now) {
@@ -386,7 +414,7 @@ func (s *Store) putModelLocked(key string, meta *ModelMeta, now time.Time) bool 
 	}
 
 	s.modelCacheFullWarned = false
-	s.models[key] = modelCacheEntry{meta: meta, fetchedAt: now}
+	s.models[key] = modelCacheEntry{meta: meta, fetchedAt: fetchedAt, static: static}
 
 	return true
 }

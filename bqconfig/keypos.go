@@ -1,6 +1,8 @@
 package bqconfig
 
 import (
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -24,7 +26,7 @@ func keyPositions(src string) map[string]keyPos {
 }
 
 func newKeyScanner(src string) *keyScanner {
-	s := &keyScanner{src: src, out: map[string]keyPos{}}
+	s := &keyScanner{src: src, out: map[string]keyPos{}, arrayCounts: map[string]int{}}
 	for i := range len(src) {
 		if src[i] == '\n' {
 			s.lineStarts = append(s.lineStarts, i+1)
@@ -35,10 +37,11 @@ func newKeyScanner(src string) *keyScanner {
 }
 
 type keyScanner struct {
-	src        string
-	i          int
-	lineStarts []int // offsets of the lines after the first
-	out        map[string]keyPos
+	src         string
+	i           int
+	lineStarts  []int // offsets of the lines after the first
+	out         map[string]keyPos
+	arrayCounts map[string]int
 }
 
 func (s *keyScanner) pos(i int) keyPos {
@@ -86,7 +89,11 @@ func (s *keyScanner) skipBlank(newlines bool) {
 }
 
 func (s *keyScanner) document() {
-	var table []string
+	var (
+		table       []string
+		arrayTable  []string
+		arrayPrefix string
+	)
 
 	for {
 		s.skipBlank(true)
@@ -96,38 +103,82 @@ func (s *keyScanner) document() {
 		}
 
 		if s.src[s.i] == '[' {
-			at := s.i
-			s.i++
-
-			if s.peek() == '[' {
-				s.i++
-			}
-
-			s.skipBlank(false)
-			table = s.key()
-			s.record(table, at)
-
-			for s.i < len(s.src) && s.src[s.i] != '\n' {
-				s.i++
-			}
+			table, arrayTable, arrayPrefix = s.scanTableHeader(arrayTable, arrayPrefix)
 
 			continue
 		}
 
 		at := s.i
-		path := append(append([]string(nil), table...), s.key()...)
+		relKey := s.key()
+		path := append(append([]string(nil), table...), relKey...)
 		s.record(path, at)
+
+		valPath := s.recordIndexedKey(arrayPrefix, arrayTable, table, relKey, at, path)
+
 		s.skipBlank(false)
 
 		if s.peek() == '=' {
 			s.i++
 		}
 
-		s.value(path)
+		s.value(valPath)
+		s.skipToNewline()
+	}
+}
 
-		for s.i < len(s.src) && s.src[s.i] != '\n' {
-			s.i++
-		}
+func (s *keyScanner) scanTableHeader(arrayTable []string, arrayPrefix string) (table, nextArrayTable []string, nextArrayPrefix string) {
+	at := s.i
+	s.i++
+
+	isArray := false
+	if s.peek() == '[' {
+		isArray = true
+		s.i++
+	}
+
+	s.skipBlank(false)
+	table = s.key()
+	s.record(table, at)
+
+	switch {
+	case isArray && len(table) > 0:
+		joined := strings.Join(table, ".")
+		idx := s.arrayCounts[joined]
+		s.arrayCounts[joined] = idx + 1
+		nextArrayPrefix = fmt.Sprintf("%s[%d]", joined, idx)
+		nextArrayTable = slices.Clone(table)
+		s.out[nextArrayPrefix] = s.pos(at)
+	case !isArray && arrayPrefix != "" && len(table) > len(arrayTable) && slices.Equal(table[:len(arrayTable)], arrayTable):
+		nextArrayTable = arrayTable
+		nextArrayPrefix = arrayPrefix
+		s.record(append([]string{arrayPrefix}, table[len(arrayTable):]...), at)
+	}
+
+	s.skipToNewline()
+
+	return table, nextArrayTable, nextArrayPrefix
+}
+
+func (s *keyScanner) recordIndexedKey(
+	arrayPrefix string,
+	arrayTable, table, relKey []string,
+	at int,
+	fallback []string,
+) []string {
+	if arrayPrefix == "" || len(table) < len(arrayTable) || !slices.Equal(table[:len(arrayTable)], arrayTable) {
+		return fallback
+	}
+
+	indexed := append([]string{arrayPrefix}, table[len(arrayTable):]...)
+	indexed = append(indexed, relKey...)
+	s.record(indexed, at)
+
+	return indexed
+}
+
+func (s *keyScanner) skipToNewline() {
+	for s.i < len(s.src) && s.src[s.i] != '\n' {
+		s.i++
 	}
 }
 

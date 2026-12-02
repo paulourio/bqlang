@@ -300,3 +300,41 @@ func TestLocationTrackerDebugStringMatchesWalk(t *testing.T) {
 	require.Greater(t, parsed, 500)
 	require.Greater(t, debugHits, 500)
 }
+
+func TestLocationTrackerMultilineLeafFallback(t *testing.T) {
+	t.Parallel()
+
+	opts := bqlang.DefaultParserOptions()
+
+	cases := []string{
+		"SELECT '''line1 [10-12]\n  Fake [40-41]\n''' -- keep\n",
+		"SELECT \"\"\"line1) [10-12]\n  Query(x) [40-41]\"\"\" -- keep\n",
+		"SELECT b'''line1 [10-12]\n  Fake [40-41]\n''' -- keep\n",
+	}
+
+	for _, in := range cases {
+		out, err := googlesql.ParseScript(in, opts, bqlang.DefaultErrorMessageOptions())
+		require.NoError(t, err)
+
+		root, err := out.Script()
+		require.NoError(t, err)
+
+		// Multi-line triple-quoted string/bytes literals must fall back to walk.
+		_, ok := nodeStartPositionsFromDebugString(root, len(in))
+		require.False(t, ok, "expected DebugString fast path to fall back on:\n%s", in)
+
+		want := &locationTracker{Lines: NewLineTracker(in)}
+		want.initNodePosByWalk(root, newTreeCache())
+
+		lazy := newStartLocationTracker(in, root, newTreeCache())
+		lazy.ensurePos()
+		require.Equal(t, want.Pos, lazy.Pos)
+	}
+
+	// Direct parseDebugStringStartPositions checks for MacroBody and unclosed parens.
+	_, ok := parseDebugStringStartPositions("Script [0-50]\n  MacroBody(a) [10-20]\n", 50)
+	require.False(t, ok)
+
+	_, ok = parseDebugStringStartPositions("Script [0-50]\n  StringLiteralComponent('unclosed [10-20]\n", 50)
+	require.False(t, ok)
+}

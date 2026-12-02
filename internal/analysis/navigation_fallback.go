@@ -21,6 +21,7 @@ type defASTContext struct {
 	snap    *DocumentSnapshot
 	st      *AnalyzedStatement
 	astStmt googlesql.ASTStatementNode
+	origOff int
 	unmap   func(s, e int) (int, int, bool)
 }
 
@@ -739,6 +740,7 @@ func (e *Engine) definitionFromRepairedASTWASM(
 	uri string,
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
+	origOff int,
 	localOff int,
 ) ([]Location, bool) {
 	repairedSQL, edits, changed := repairSQLForDefinition(st.SQL)
@@ -757,6 +759,7 @@ func (e *Engine) definitionFromRepairedASTWASM(
 		snap:    snap,
 		st:      st,
 		astStmt: astStmt,
+		origOff: origOff,
 		unmap:   makeRepairedSpanUnmapper(len(st.SQL), edits),
 	}
 
@@ -1177,7 +1180,12 @@ func resolveLoopOrScriptTokenDef(
 		return []Location{}
 	}
 
-	if locs := lookupScriptSymbolDefinition(uri, snap, targetName, 0); len(locs) > 0 {
+	origOff := curTok.Start
+	if snap != nil && snap.Projected.OffsetMap != nil && st != nil {
+		origOff, _ = shadowSpanToBestOrig(snap.Projected.OffsetMap, st.ShadowSpan.Start+curTok.Start, st.ShadowSpan.Start+curTok.End)
+	}
+
+	if locs := lookupScriptSymbolDefinition(uri, snap, targetName, origOff); len(locs) > 0 {
 		return locs
 	}
 

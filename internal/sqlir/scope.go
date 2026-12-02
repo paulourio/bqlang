@@ -123,9 +123,51 @@ func (a *FlatAST) Scope() *ScopeIndex {
 
 	a.scopeOnce.Do(func() {
 		a.scopeIndex = buildScopeIndex(a)
+		a.scopeBuilt.Store(true)
 	})
 
 	return a.scopeIndex
+}
+
+// EstimatedBytes returns an approximate Go heap byte footprint of s.
+func (s *ScopeIndex) EstimatedBytes() int {
+	if s == nil {
+		return 0
+	}
+
+	total := 160 +
+		cap(s.ctes)*80 +
+		cap(s.cteOrder)*8 +
+		len(s.ctesByName)*48 +
+		cap(s.tableRefs)*48 +
+		cap(s.colRefs)*64 +
+		cap(s.declaredVars)*64 +
+		cap(s.tempTables)*56 +
+		cap(s.partArena)*16
+
+	for _, entries := range s.fromByScope {
+		total += 32 + cap(entries)*112
+	}
+	for _, entries := range s.selectByNode {
+		total += 32 + cap(entries)*56
+	}
+	for _, entries := range s.windowsByScope {
+		total += 32 + cap(entries)*56
+	}
+	if len(s.colRefsByScope) > 1 {
+		// Single-scope statements alias s.colRefs directly (already counted above).
+		for _, entries := range s.colRefsByScope {
+			total += 32 + len(entries)*64
+		}
+	} else if len(s.colRefsByScope) == 1 {
+		total += 64
+	}
+	for _, idxs := range s.varsByBlock {
+		total += 32 + cap(idxs)*8
+	}
+	total += len(s.tempTablePathFold) * 32
+
+	return total
 }
 
 // CTEs returns all CTE definitions indexed across the statement.
@@ -310,13 +352,7 @@ func (s *ScopeIndex) IsTempTable(parts []string) bool {
 
 func buildScopeIndex(a *FlatAST) *ScopeIndex {
 	idx := &ScopeIndex{
-		ast:               a,
-		fromByScope:       make(map[uint32][]FromTableEntry),
-		selectByNode:      make(map[uint32][]SelectAliasEntry),
-		windowsByScope:    make(map[uint32][]WindowDefEntry),
-		colRefsByScope:    make(map[uint32][]ColRefEntry),
-		varsByBlock:       make(map[uint32][]int),
-		tempTablePathFold: make(map[string]struct{}),
+		ast: a,
 	}
 
 	for i := range a.Nodes {
@@ -325,8 +361,115 @@ func buildScopeIndex(a *FlatAST) *ScopeIndex {
 	}
 
 	idx.indexCTENames()
+	idx.compact()
 
 	return idx
+}
+
+func (s *ScopeIndex) compact() {
+	s.ctes = compactSlice(s.ctes)
+	s.tableRefs = compactSlice(s.tableRefs)
+	s.colRefs = compactSlice(s.colRefs)
+	s.declaredVars = compactSlice(s.declaredVars)
+	s.tempTables = compactSlice(s.tempTables)
+
+	for k, v := range s.fromByScope {
+		s.fromByScope[k] = compactSlice(v)
+	}
+	for k, v := range s.selectByNode {
+		s.selectByNode[k] = compactSlice(v)
+	}
+	for k, v := range s.windowsByScope {
+		s.windowsByScope[k] = compactSlice(v)
+	}
+	for k, v := range s.varsByBlock {
+		s.varsByBlock[k] = compactSlice(v)
+	}
+
+	s.buildColRefsByScope()
+}
+
+// buildColRefsByScope populates s.colRefsByScope from s.colRefs. Single-scope
+// statements share s.colRefs directly without duplicating backing memory;
+// multi-scope statements pack all buckets into one exact-sized backing slice.
+func (s *ScopeIndex) buildColRefsByScope() {
+	if len(s.colRefs) == 0 {
+		return
+	}
+
+	firstScope := s.colRefs[0].ScopeNode
+	singleScope := true
+	for i := 1; i < len(s.colRefs); i++ {
+		if s.colRefs[i].ScopeNode != firstScope {
+			singleScope = false
+			break
+		}
+	}
+
+	if singleScope {
+		s.colRefsByScope = map[uint32][]ColRefEntry{
+			firstScope: slices.Clip(s.colRefs),
+		}
+
+		return
+	}
+
+	counts := make(map[uint32]int, 4)
+	for i := range s.colRefs {
+		counts[s.colRefs[i].ScopeNode]++
+	}
+
+	backing := make([]ColRefEntry, len(s.colRefs))
+	s.colRefsByScope = make(map[uint32][]ColRefEntry, len(counts))
+	offsets := make(map[uint32]int, len(counts))
+	pos := 0
+	for scope, n := range counts {
+		offsets[scope] = pos
+		s.colRefsByScope[scope] = backing[pos : pos+n : pos+n]
+		pos += n
+	}
+
+	for i := range s.colRefs {
+		ref := s.colRefs[i]
+		p := offsets[ref.ScopeNode]
+		backing[p] = ref
+		offsets[ref.ScopeNode] = p + 1
+	}
+}
+
+func (s *ScopeIndex) appendFromByScope(scopeNode uint32, entry FromTableEntry) {
+	if s.fromByScope == nil {
+		s.fromByScope = make(map[uint32][]FromTableEntry, 2)
+	}
+	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], entry)
+}
+
+func (s *ScopeIndex) appendSelectByNode(selectNode uint32, entry SelectAliasEntry) {
+	if s.selectByNode == nil {
+		s.selectByNode = make(map[uint32][]SelectAliasEntry, 2)
+	}
+	s.selectByNode[selectNode] = append(s.selectByNode[selectNode], entry)
+}
+
+func (s *ScopeIndex) appendWindowByScope(scopeNode uint32, entry WindowDefEntry) {
+	if s.windowsByScope == nil {
+		s.windowsByScope = make(map[uint32][]WindowDefEntry, 1)
+	}
+	s.windowsByScope[scopeNode] = append(s.windowsByScope[scopeNode], entry)
+}
+
+func (s *ScopeIndex) appendVarByBlock(blockNode uint32, idx int) {
+	if s.varsByBlock == nil {
+		s.varsByBlock = make(map[uint32][]int, 1)
+	}
+	s.varsByBlock[blockNode] = append(s.varsByBlock[blockNode], idx)
+}
+
+func (s *ScopeIndex) addTempTablePathFold(path string) {
+	if s.tempTablePathFold == nil {
+		s.tempTablePathFold = make(map[string]struct{}, 2)
+	}
+	s.tempTablePathFold[path] = struct{}{}
 }
 
 // cteRange is a half-open range of ScopeIndex.cteOrder.
@@ -398,6 +541,13 @@ func (s *ScopeIndex) indexNode(id uint32, kind googlesql.ASTNodeKind) {
 		googlesql.ASTNodeKindAstInsertStatement,
 		googlesql.ASTNodeKindAstTruncateStatement:
 		s.indexDMLTarget(id)
+	case googlesql.ASTNodeKindAstTableClause,
+		googlesql.ASTNodeKindAstPipeInsert,
+		googlesql.ASTNodeKindAstAlterTableStatement,
+		googlesql.ASTNodeKindAstCloneDataSource,
+		googlesql.ASTNodeKindAstCopyDataSource,
+		googlesql.ASTNodeKindAstGraphElementTable:
+		s.indexTablePathChild(id)
 	default:
 	}
 }
@@ -464,7 +614,7 @@ func (s *ScopeIndex) indexTablePathExpr(id uint32) {
 		alias = parts[len(parts)-1]
 	}
 
-	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], FromTableEntry{
+	s.appendFromByScope(scopeNode, FromTableEntry{
 		Node:             id,
 		PathNode:         pathID,
 		AliasNode:        aliasID,
@@ -484,7 +634,7 @@ func (s *ScopeIndex) indexTableSubquery(id uint32) {
 	aliasID := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstAlias)
 	alias, hasExplicit := s.aliasName(aliasID)
 
-	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], FromTableEntry{
+	s.appendFromByScope(scopeNode, FromTableEntry{
 		Node:             id,
 		PathNode:         InvalidNode,
 		AliasNode:        aliasID,
@@ -502,7 +652,7 @@ func (s *ScopeIndex) indexUnnestOptAlias(id uint32) {
 	withOffID := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstWithOffset)
 	alias, hasExplicit := s.aliasName(aliasID)
 
-	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], FromTableEntry{
+	s.appendFromByScope(scopeNode, FromTableEntry{
 		Node:             id,
 		PathNode:         InvalidNode,
 		AliasNode:        aliasID,
@@ -514,6 +664,28 @@ func (s *ScopeIndex) indexUnnestOptAlias(id uint32) {
 	})
 
 	s.indexWithOffsetAlias(scopeNode, id, withOffID)
+}
+
+func (s *ScopeIndex) indexTablePathChild(id uint32) {
+	pathID := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == InvalidNode {
+		return
+	}
+
+	parts := s.pathParts(pathID)
+	if len(parts) == 0 {
+		return
+	}
+
+	n := s.ast.Nodes[pathID]
+	s.tableRefs = append(s.tableRefs, TableRefEntry{
+		Node:      id,
+		PathNode:  pathID,
+		ScopeNode: enclosingTableScope(s.ast, id),
+		Parts:     parts,
+		Start:     n.Start,
+		End:       n.End,
+	})
 }
 
 func (s *ScopeIndex) indexDMLTarget(id uint32) {
@@ -546,7 +718,7 @@ func (s *ScopeIndex) indexDMLTarget(id uint32) {
 		alias = parts[len(parts)-1]
 	}
 
-	s.fromByScope[id] = append(s.fromByScope[id], FromTableEntry{
+	s.appendFromByScope(id, FromTableEntry{
 		Node:             id,
 		PathNode:         pathID,
 		AliasNode:        aliasID,
@@ -569,7 +741,7 @@ func (s *ScopeIndex) indexWithOffsetAlias(scopeNode, parentNode, withOffID uint3
 		offAlias = "offset"
 	}
 
-	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], FromTableEntry{
+	s.appendFromByScope(scopeNode, FromTableEntry{
 		Node:             parentNode,
 		PathNode:         InvalidNode,
 		AliasNode:        offAliasID,
@@ -590,7 +762,7 @@ func (s *ScopeIndex) indexPivotOrUnpivotAlias(id uint32) {
 	}
 
 	scopeNode := enclosingTableScope(s.ast, id)
-	s.fromByScope[scopeNode] = append(s.fromByScope[scopeNode], FromTableEntry{
+	s.appendFromByScope(scopeNode, FromTableEntry{
 		Node:             id,
 		PathNode:         InvalidNode,
 		AliasNode:        aliasID,
@@ -621,7 +793,7 @@ func (s *ScopeIndex) indexSelectColumn(colID uint32) {
 		return true
 	})
 
-	s.selectByNode[selectNode] = append(s.selectByNode[selectNode], SelectAliasEntry{
+	s.appendSelectByNode(selectNode, SelectAliasEntry{
 		SelectNode: selectNode,
 		ColumnNode: colID,
 		ExprNode:   exprID,
@@ -641,7 +813,7 @@ func (s *ScopeIndex) indexWindowDef(defID uint32) {
 	specID := s.ast.ChildByKind(defID, googlesql.ASTNodeKindAstWindowSpecification)
 	name := s.identName(nameID)
 
-	s.windowsByScope[scopeNode] = append(s.windowsByScope[scopeNode], WindowDefEntry{
+	s.appendWindowByScope(scopeNode, WindowDefEntry{
 		ScopeNode: scopeNode,
 		DefNode:   defID,
 		NameNode:  nameID,
@@ -676,7 +848,6 @@ func (s *ScopeIndex) indexPathColRef(id uint32) {
 		IsQualified: len(parts) >= 2,
 	}
 	s.colRefs = append(s.colRefs, entry)
-	s.colRefsByScope[scopeNode] = append(s.colRefsByScope[scopeNode], entry)
 }
 
 func (s *ScopeIndex) indexStandaloneIdentColRef(id uint32) {
@@ -697,7 +868,6 @@ func (s *ScopeIndex) indexStandaloneIdentColRef(id uint32) {
 		Parts:     s.storeParts(name),
 	}
 	s.colRefs = append(s.colRefs, entry)
-	s.colRefsByScope[scopeNode] = append(s.colRefsByScope[scopeNode], entry)
 }
 
 func (s *ScopeIndex) indexVarDecl(declID uint32) {
@@ -721,7 +891,7 @@ func (s *ScopeIndex) indexVarDecl(declID uint32) {
 			Name:      name,
 			LowerName: strings.ToLower(name),
 		})
-		s.varsByBlock[blockNode] = append(s.varsByBlock[blockNode], idx)
+		s.appendVarByBlock(blockNode, idx)
 
 		return true
 	})
@@ -749,15 +919,15 @@ func (s *ScopeIndex) indexTempTable(createID uint32) {
 		Parts:      parts,
 		LowerPath:  lowerPath,
 	})
-	s.tempTablePathFold[lowerPath] = struct{}{}
+	s.addTempTablePathFold(lowerPath)
 	if len(parts) == 1 {
 		if after, ok := strings.CutPrefix(lowerPath, "_session."); ok {
-			s.tempTablePathFold[after] = struct{}{}
+			s.addTempTablePathFold(after)
 		} else {
-			s.tempTablePathFold["_session."+lowerPath] = struct{}{}
+			s.addTempTablePathFold("_session." + lowerPath)
 		}
 	} else if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
-		s.tempTablePathFold[strings.ToLower(parts[1])] = struct{}{}
+		s.addTempTablePathFold(strings.ToLower(parts[1]))
 	}
 }
 
@@ -1014,8 +1184,8 @@ func isDDLOrScriptStatementKind(pk googlesql.ASTNodeKind) bool {
 		return true
 	}
 
-	return slices.Contains([]googlesql.ASTNodeKind{
-		googlesql.ASTNodeKindAstCreateIndexStatement,
+	switch pk {
+	case googlesql.ASTNodeKindAstCreateIndexStatement,
 		googlesql.ASTNodeKindAstCreateFunctionStatement,
 		googlesql.ASTNodeKindAstCreateProcedureStatement,
 		googlesql.ASTNodeKindAstCreateSequenceStatement,
@@ -1040,6 +1210,9 @@ func isDDLOrScriptStatementKind(pk googlesql.ASTNodeKind) bool {
 		googlesql.ASTNodeKindAstCloneDataStatement,
 		googlesql.ASTNodeKindAstRunStatement,
 		googlesql.ASTNodeKindAstAlterAllRowAccessPoliciesStatement,
-		googlesql.ASTNodeKindAstDefineMacroStatement,
-	}, pk)
+		googlesql.ASTNodeKindAstDefineMacroStatement:
+		return true
+	default:
+		return false
+	}
 }

@@ -7,7 +7,6 @@ import (
 
 	"github.com/paulourio/bqlang/extensions/ast"
 	"github.com/paulourio/bqlang/extensions/errors"
-	"github.com/paulourio/bqlang/extensions/lexer"
 	"github.com/paulourio/bqlang/extensions/parser"
 )
 
@@ -103,7 +102,7 @@ func parseExtensionAST(input string) (ast.NodeHandler, bool, error) {
 		return nil, false, nil
 	}
 
-	l := lexer.NewLexer([]byte(input))
+	l := newExtensionScanner(input)
 	p := parser.NewParser()
 
 	s, err := p.Parse(l)

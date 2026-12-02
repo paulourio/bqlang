@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"slices"
@@ -66,6 +67,7 @@ type TableCostBreakdown struct {
 	HasNumBytes       bool   `json:"hasNumBytes"`
 	Partitioned       bool   `json:"partitioned,omitempty"`
 	PartitionFiltered bool   `json:"partitionFiltered,omitempty"`
+	fromOverlay       bool
 }
 
 // StatementCostEstimate holds the estimated bytes processed and USD cost for one statement.
@@ -222,36 +224,306 @@ func (s *Snapshot) DocumentCost(ctx context.Context) (*DocumentCostSummary, erro
 	return s.snap.documentCost(), nil
 }
 
-// costMemo holds the cost summary of one snapshot. Diagnostics, the
-// bqpls/queryCost notification and code lenses all ask for it, and it
-// depends only on the snapshot and the store's dry-run caches, so it is
-// reused while catalog.DryRunVersion reports those unchanged.
+const (
+	// maxStmtCostCacheEntries caps the number of per-statement cost entries
+	// retained per document across edits.
+	maxStmtCostCacheEntries = 4096
+
+	// maxStmtCostCacheBytes caps the estimated heap bytes retained by one
+	// document's per-statement cost cache.
+	maxStmtCostCacheBytes = 4 << 20
+)
+
+const (
+	stmtCostFlagDryRunEligible uint8 = 1 << iota
+	stmtCostFlagParseErr
+	stmtCostFlagExprPlaceholder
+	stmtCostFlagAPIEnabled
+	stmtCostFlagHasScannedTables
+	stmtCostFlagHasASTTableRefs
+)
+
+type stmtCostKey struct {
+	stmtHash         [32]byte
+	overlayDigest    [32]byte
+	store            *catalog.Store
+	storeCostGen     uint64
+	billingProject   string
+	defaultProject   string
+	defaultDataset   string
+	dryRunDataset    string
+	priceBits        uint64
+	thresholdBytes   int64
+	thresholdUSDBits uint64
+	flags            uint8
+}
+
+type cachedStmtCost struct {
+	est                 StatementCostEstimate
+	hasEstimate         bool
+	scannedTables       []TableCostBreakdown
+	dryRunEligibleQuery bool
+	pending             bool
+	dryErr              *catalog.DryRunError
+	hasDryRunState      bool
+	dryRunVer           catalog.DryRunVersion
+	approxBytes         int
+}
+
+// stmtCostCache caches per-statement cost calculations across successive
+// snapshots of one document. It is safe for concurrent use by multiple
+// snapshot readers and strictly bounded by entry count and estimated bytes.
+type stmtCostCache struct {
+	mu              sync.Mutex
+	entries         map[stmtCostKey]cachedStmtCost
+	order           []stmtCostKey
+	head            int
+	approxBytes     int
+	maxEntries      int
+	maxBytes        int
+	lastStore       *catalog.Store
+	lastStoreGen    uint64
+	prevPricedCount int
+}
+
+func newStmtCostCache() *stmtCostCache {
+	return &stmtCostCache{
+		maxEntries: maxStmtCostCacheEntries,
+		maxBytes:   maxStmtCostCacheBytes,
+	}
+}
+
+func (c *stmtCostCache) preparePass(store *catalog.Store, storeCostGen uint64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.lastStore == store && c.lastStoreGen != storeCostGen && len(c.entries) > 0 {
+		clear(c.entries)
+		clear(c.order)
+		c.order = c.order[:0]
+		c.head = 0
+		c.approxBytes = 0
+	}
+
+	c.lastStore = store
+	c.lastStoreGen = storeCostGen
+
+	return c.prevPricedCount
+}
+
+func (c *stmtCostCache) lookup(key stmtCostKey) (cachedStmtCost, bool) {
+	c.mu.Lock()
+	entry, ok := c.entries[key]
+	c.mu.Unlock()
+
+	return entry, ok
+}
+
+func (c *stmtCostCache) put(key stmtCostKey, val cachedStmtCost) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Do not re-insert obsolete entries from an older store generation when a
+	// newer snapshot has already moved the cache forward.
+	if c.lastStore == key.store && key.storeCostGen < c.lastStoreGen {
+		return
+	}
+
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = maxStmtCostCacheEntries
+	}
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = maxStmtCostCacheBytes
+	}
+
+	if val.approxBytes > maxBytes {
+		return
+	}
+
+	if c.entries == nil {
+		c.entries = make(map[stmtCostKey]cachedStmtCost)
+	}
+
+	if prev, exists := c.entries[key]; exists {
+		c.approxBytes -= prev.approxBytes
+		c.entries[key] = val
+		c.approxBytes += val.approxBytes
+		c.evictLocked(maxEntries, maxBytes)
+
+		return
+	}
+
+	c.entries[key] = val
+	c.order = append(c.order, key)
+	c.approxBytes += val.approxBytes
+	c.evictLocked(maxEntries, maxBytes)
+}
+
+func (c *stmtCostCache) evictLocked(maxEntries, maxBytes int) {
+	for (len(c.entries) > maxEntries || c.approxBytes > maxBytes) && c.head < len(c.order) {
+		victim := c.order[c.head]
+		c.order[c.head] = stmtCostKey{}
+		c.head++
+		if prev, ok := c.entries[victim]; ok {
+			delete(c.entries, victim)
+			c.approxBytes -= prev.approxBytes
+		}
+	}
+
+	if c.approxBytes < 0 {
+		c.approxBytes = 0
+	}
+
+	if c.head > 0 && (c.head >= len(c.order) || (c.head >= 64 && c.head*2 >= len(c.order))) {
+		rem := copy(c.order, c.order[c.head:])
+		clear(c.order[rem:])
+		c.order = c.order[:rem]
+		c.head = 0
+	}
+}
+
+func (c *stmtCostCache) recordPricedCount(n int) {
+	c.mu.Lock()
+	c.prevPricedCount = n
+	c.mu.Unlock()
+}
+
+func (c *stmtCostCache) clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.entries = nil
+	clear(c.order)
+	c.order = nil
+	c.head = 0
+	c.approxBytes = 0
+	c.lastStore = nil
+	c.lastStoreGen = 0
+	c.prevPricedCount = 0
+	c.mu.Unlock()
+}
+
+func (c *stmtCostCache) estimatedBytes() int64 {
+	if c == nil {
+		return 0
+	}
+
+	c.mu.Lock()
+	n := int64(c.approxBytes) + int64(cap(c.order))*160
+	c.mu.Unlock()
+
+	return n
+}
+
+func approxStmtCostEntryBytes(key stmtCostKey, val cachedStmtCost) int {
+	n := 256
+	n += len(key.billingProject) + len(key.defaultProject) + len(key.defaultDataset) + len(key.dryRunDataset)
+	n += len(val.est.FormattedBytes) + len(val.est.FormattedCost) + len(val.est.Label) +
+		len(val.est.Accuracy) + len(val.est.StatementType) + len(val.est.ThresholdReason)
+	for _, tbl := range val.est.ReferencedTables {
+		n += 48 + len(tbl.Table)
+	}
+	for _, tbl := range val.scannedTables {
+		n += 48 + len(tbl.Table)
+	}
+	if val.dryErr != nil {
+		n += 48 + len(val.dryErr.Message)
+	}
+
+	return n
+}
+
+// costMemo holds the cost summary of one snapshot and a handle to the
+// document's bounded per-statement cost cache carried forward across edits.
+// Diagnostics, the bqpls/queryCost notification and code lenses all ask for
+// it, and it depends only on the snapshot and the store's catalog/dry-run
+// state, so it is reused while Store.CostGeneration and DryRunVersion report
+// those unchanged.
 type costMemo struct {
 	mu      sync.Mutex
 	snap    *DocumentSnapshot
+	costGen uint64
 	version catalog.DryRunVersion
 	summary *DocumentCostSummary
+	stmts   *stmtCostCache
+}
+
+// newCostMemo creates a snapshot cost memo that carries forward prev's bounded
+// per-statement cost cache while keeping snapshot-level summary memoization
+// isolated so concurrent readers of old and new snapshots remain race-free.
+func newCostMemo(prev *costMemo) *costMemo {
+	if prev == nil {
+		return &costMemo{stmts: newStmtCostCache()}
+	}
+
+	prev.mu.Lock()
+	if prev.stmts == nil {
+		prev.stmts = newStmtCostCache()
+	}
+	cache := prev.stmts
+	prev.mu.Unlock()
+
+	return &costMemo{stmts: cache}
+}
+
+// clear drops the memoized document summary and empties the shared
+// per-statement cost cache so closing or evicting a document retains zero heap.
+func (m *costMemo) clear() {
+	if m == nil {
+		return
+	}
+
+	m.mu.Lock()
+	m.snap = nil
+	m.costGen = 0
+	m.version = catalog.DryRunVersion{}
+	m.summary = nil
+	cache := m.stmts
+	m.stmts = nil
+	m.mu.Unlock()
+
+	if cache != nil {
+		cache.clear()
+	}
+}
+
+func (m *costMemo) estimatedBytes() int64 {
+	if m == nil {
+		return 0
+	}
+
+	m.mu.Lock()
+	cache := m.stmts
+	var summaryBytes int64
+	if m.summary != nil {
+		summaryBytes = int64(len(m.summary.Statements)) * 256
+	}
+	m.mu.Unlock()
+
+	return summaryBytes + cache.estimatedBytes()
 }
 
 // documentCost returns computeDocumentCost(snap), reusing the memoized
 // summary. The summary is shared, so callers must not modify it.
 func (snap *DocumentSnapshot) documentCost() *DocumentCostSummary {
 	m := snap.cost
-	if m == nil {
-		return computeDocumentCost(snap)
-	}
-
+	costGen := snap.Store.CostGeneration()
 	v := snap.Store.DryRunVersion()
+	if m == nil {
+		return computeDocumentCostWithCache(snap, nil, costGen, v)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	// A copied snapshot shares the memo, so the memo records whose it is.
-	if m.summary != nil && m.snap == snap && m.version.Unchanged(v) {
+	if m.summary != nil && m.snap == snap && m.costGen == costGen && m.version.Unchanged(v) {
 		return m.summary
 	}
 
-	m.snap, m.version, m.summary = snap, v, computeDocumentCost(snap)
+	summary := computeDocumentCostWithCache(snap, m.stmts, costGen, v)
+	m.snap, m.costGen, m.version, m.summary = snap, costGen, v, summary
 
 	return m.summary
 }
@@ -425,20 +697,6 @@ func appendStatementTableRefs(dst []catalog.TableRef, st *AnalyzedStatement, def
 	return dst
 }
 
-func collectDryRunQueries(snap *DocumentSnapshot) []string {
-	targets := collectDryRunTargets(snap)
-	if len(targets) == 0 {
-		return nil
-	}
-
-	queries := make([]string, len(targets))
-	for i, t := range targets {
-		queries[i] = t.SQL
-	}
-
-	return queries
-}
-
 func isScriptDocument(snap *DocumentSnapshot) bool {
 	return len(snap.DeclaredVars) > 0 || len(snap.TempTables) > 0
 }
@@ -510,7 +768,152 @@ func effectivePricePerTiB(opts *bqconfig.LSPOptions) float64 {
 	return opts.CostPricePerTiBUSD
 }
 
-func computeDocumentCost(snap *DocumentSnapshot) *DocumentCostSummary {
+type docCostPass struct {
+	snap             *DocumentSnapshot
+	cache            *stmtCostCache
+	store            *catalog.Store
+	storeCostGen     uint64
+	dryRunVer        catalog.DryRunVersion
+	billingProject   string
+	storeDefaultDS   string
+	defProj          string
+	defDS            string
+	price            float64
+	priceBits        uint64
+	thresholdBytes   int64
+	thresholdUSDBits uint64
+	apiEnabled       bool
+	isScript         bool
+	hasOverlay       bool
+}
+
+type docDryRunAccum struct {
+	dryErrs        []CostErrorDetail
+	unavailErr     *CostErrorDetail
+	anyPending     bool
+	anyDryRunQuery bool
+}
+
+func (a *docDryRunAccum) record(entry *cachedStmtCost) {
+	a.anyDryRunQuery = true
+	if entry.pending {
+		a.anyPending = true
+	}
+	if entry.dryErr == nil {
+		return
+	}
+	if entry.dryErr.Rejected {
+		a.dryErrs = append(a.dryErrs, CostErrorDetail{
+			Source:  "dry_run",
+			Message: entry.dryErr.Message,
+		})
+	} else if a.unavailErr == nil {
+		a.unavailErr = &CostErrorDetail{
+			Source:  "dry_run",
+			Message: entry.dryErr.Message,
+		}
+	}
+}
+
+func newDocCostPass(
+	snap *DocumentSnapshot,
+	cache *stmtCostCache,
+	storeCostGen uint64,
+	dryRunVer catalog.DryRunVersion,
+	price float64,
+) docCostPass {
+	p := docCostPass{
+		snap:         snap,
+		cache:        cache,
+		store:        snap.Store,
+		storeCostGen: storeCostGen,
+		dryRunVer:    dryRunVer,
+		price:        price,
+		priceBits:    math.Float64bits(price),
+		apiEnabled:   snap.Options != nil && snap.Options.BigQueryAPIEnabled,
+		isScript:     isScriptDocument(snap),
+		hasOverlay:   len(snap.TempTables) > 0 || len(snap.DeclaredVars) > 0 || len(snap.Routines) > 0,
+	}
+	if p.store != nil {
+		p.billingProject = p.store.EffectiveBillingProject()
+		p.storeDefaultDS = p.store.DefaultDataset()
+	}
+	p.defProj, p.defDS = storeDefaultProjectDataset(snap)
+	if snap.Options != nil {
+		p.thresholdBytes = snap.Options.CostWarningThresholdBytes
+		p.thresholdUSDBits = math.Float64bits(snap.Options.CostWarningThresholdUSD)
+	}
+
+	return p
+}
+
+func (p *docCostPass) evalStatement(st *AnalyzedStatement, overlayDigest [32]byte) cachedStmtCost {
+	if p.cache == nil {
+		return computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, p.price, p.dryRunVer)
+	}
+
+	key := buildStmtCostKey(
+		st, overlayDigest, p.store, p.storeCostGen,
+		p.billingProject, p.defProj, p.defDS, p.storeDefaultDS,
+		p.priceBits, p.thresholdBytes, p.thresholdUSDBits, p.apiEnabled,
+	)
+	if cached, ok := p.cache.lookup(key); ok &&
+		(!cached.hasDryRunState || cached.dryRunVer.Unchanged(p.dryRunVer)) &&
+		slices.Equal(cached.scannedTables, st.ScannedTables) {
+		return cached
+	}
+
+	entry := computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, p.price, p.dryRunVer)
+	entry.approxBytes = approxStmtCostEntryBytes(key, entry)
+	p.cache.put(key, entry)
+
+	return entry
+}
+
+func (p *docCostPass) evalStatements(summary *DocumentCostSummary) docDryRunAccum {
+	if p.cache != nil {
+		if prevPriced := p.cache.preparePass(p.store, p.storeCostGen); prevPriced > 0 {
+			summary.Statements = make([]StatementCostEstimate, 0, min(prevPriced, len(p.snap.Statements)))
+		}
+	}
+
+	var (
+		overlayDigest  [32]byte
+		overlayScratch [1024]byte
+		accum          docDryRunAccum
+	)
+
+	for i, st := range p.snap.Statements {
+		entry := p.evalStatement(st, overlayDigest)
+		if entry.hasEstimate {
+			est := entry.est
+			est.Index = i
+			est.Range, est.HeaderRange = statementRanges(p.snap, st)
+			summary.Statements = append(summary.Statements, est)
+		}
+
+		if !p.isScript && p.apiEnabled && entry.dryRunEligibleQuery {
+			accum.record(&entry)
+		}
+
+		if p.hasOverlay {
+			overlayDigest = advanceCostOverlayDigest(overlayDigest, st, overlayScratch[:0])
+		}
+	}
+
+	if p.cache != nil {
+		p.cache.recordPricedCount(len(summary.Statements))
+	}
+
+	return accum
+}
+
+func computeDocumentCostWithCache(
+	snap *DocumentSnapshot,
+	cache *stmtCostCache,
+	storeCostGen uint64,
+	dryRunVer catalog.DryRunVersion,
+) *DocumentCostSummary {
 	summary := &DocumentCostSummary{
 		URI:        snap.URI,
 		Version:    snap.Version,
@@ -524,27 +927,277 @@ func computeDocumentCost(snap *DocumentSnapshot) *DocumentCostSummary {
 
 	price := effectivePricePerTiB(snap.Options)
 	localErrors := collectLocalSQLErrors(snap)
+	pass := newDocCostPass(snap, cache, storeCostGen, dryRunVer, price)
+	apiActive := pass.apiEnabled && pass.store != nil
 
-	if isScriptDocument(snap) {
-		if scriptEst, ok := tryScriptDryRunEstimate(snap, price); ok {
+	var (
+		scriptLookup catalog.DryRunLookup
+		hasScriptSQL bool
+	)
+	if pass.isScript {
+		var (
+			scriptEst StatementCostEstimate
+			hit       bool
+		)
+		scriptEst, scriptLookup, hasScriptSQL, hit = tryScriptDryRunEstimate(snap, pass.billingProject, pass.storeDefaultDS, price)
+		if hit {
 			summary.Statements = []StatementCostEstimate{scriptEst}
 			finalizeDocumentSummary(summary, price)
-			applyDocumentCostStatus(snap, summary, localErrors)
+			applyScriptDocumentCostStatus(summary, localErrors, apiActive, pass.billingProject, hasScriptSQL, scriptLookup)
 
 			return summary
 		}
 	}
 
-	for i, st := range snap.Statements {
-		if est, ok := estimateStatementCost(snap, st, i, price); ok {
-			summary.Statements = append(summary.Statements, est)
+	accum := pass.evalStatements(summary)
+	finalizeDocumentSummary(summary, price)
+	if pass.isScript {
+		applyScriptDocumentCostStatus(summary, localErrors, apiActive, pass.billingProject, hasScriptSQL, scriptLookup)
+	} else {
+		applyDocumentCostStatusWithDryRun(summary, localErrors, apiActive, pass.billingProject, accum.anyDryRunQuery, accum.dryErrs, accum.unavailErr, accum.anyPending)
+	}
+
+	return summary
+}
+
+func buildStmtCostKey(
+	st *AnalyzedStatement,
+	overlayDigest [32]byte,
+	store *catalog.Store,
+	storeCostGen uint64,
+	billingProject, defProj, defDS, storeDefaultDS string,
+	priceBits uint64,
+	thresholdBytes int64,
+	thresholdUSDBits uint64,
+	apiEnabled bool,
+) stmtCostKey {
+	stmtHash := st.Hash
+	if stmtHash == ([32]byte{}) && st.SQL != "" {
+		stmtHash = hashSQLString(st.SQL)
+	}
+
+	var flags uint8
+	if st.DryRunEligible {
+		flags |= stmtCostFlagDryRunEligible
+	}
+	if st.ParseErr != nil {
+		flags |= stmtCostFlagParseErr
+	}
+	if st.HasExprPlaceholder {
+		flags |= stmtCostFlagExprPlaceholder
+	}
+	if apiEnabled {
+		flags |= stmtCostFlagAPIEnabled
+	}
+	if len(st.ScannedTables) > 0 {
+		flags |= stmtCostFlagHasScannedTables
+	}
+	if len(st.ASTTableRefs) > 0 {
+		flags |= stmtCostFlagHasASTTableRefs
+	}
+
+	return stmtCostKey{
+		stmtHash:         stmtHash,
+		overlayDigest:    overlayDigest,
+		store:            store,
+		storeCostGen:     storeCostGen,
+		billingProject:   billingProject,
+		defaultProject:   defProj,
+		defaultDataset:   defDS,
+		dryRunDataset:    storeDefaultDS,
+		priceBits:        priceBits,
+		thresholdBytes:   thresholdBytes,
+		thresholdUSDBits: thresholdUSDBits,
+		flags:            flags,
+	}
+}
+
+func hashSQLString(s string) [32]byte {
+	const stackLimit = 1024
+	if len(s) <= stackLimit {
+		var buf [stackLimit]byte
+		n := copy(buf[:], s)
+
+		return sha256.Sum256(buf[:n])
+	}
+
+	return sha256.Sum256([]byte(s))
+}
+
+func advanceCostOverlayDigest(prev [32]byte, st *AnalyzedStatement, scratch []byte) [32]byte {
+	if len(st.DeclaredVars) == 0 && len(st.TempTables) == 0 && len(st.Routines) == 0 {
+		return prev
+	}
+
+	digest := hashCostDeclVars(prev, st.DeclaredVars, scratch)
+	digest = hashCostTempTables(digest, st.TempTables, scratch)
+
+	return hashCostRoutines(digest, st.Routines, scratch)
+}
+
+func hashCostDeclVars(digest [32]byte, vars []DeclaredVarInfo, scratch []byte) [32]byte {
+	for i := range vars {
+		dv := &vars[i]
+		if dv.BlockScoped {
+			continue
+		}
+		scratch = append(scratch[:0], digest[:]...)
+		scratch = append(scratch, 'V', ':')
+		scratch = appendLowerBytes(scratch, dv.Name)
+		scratch = append(scratch, '=')
+		scratch = append(scratch, dv.TypeSQL...)
+		scratch = append(scratch, 0)
+		digest = sha256.Sum256(scratch)
+	}
+
+	return digest
+}
+
+func hashCostTempTables(digest [32]byte, temps []TempTableInfo, scratch []byte) [32]byte {
+	for i := range temps {
+		tt := &temps[i]
+		scratch = append(scratch[:0], digest[:]...)
+		scratch = append(scratch, 'T', ':')
+		scratch = appendLowerBytes(scratch, tt.Ref.Project)
+		scratch = append(scratch, '.')
+		scratch = appendLowerBytes(scratch, tt.Ref.Dataset)
+		scratch = append(scratch, '.')
+		scratch = appendLowerBytes(scratch, tt.Ref.Table)
+		scratch = appendTempTableMetaDigest(scratch, tt.Meta)
+		scratch = append(scratch, 0)
+		digest = sha256.Sum256(scratch)
+	}
+
+	return digest
+}
+
+func appendTempTableMetaDigest(buf []byte, meta *catalog.TableMeta) []byte {
+	if meta == nil {
+		return buf
+	}
+
+	if meta.IsTemp {
+		buf = append(buf, ':', '1')
+	} else {
+		buf = append(buf, ':', '0')
+	}
+	if meta.NumBytes != nil {
+		buf = append(buf, ':', 'B')
+		buf = strconv.AppendInt(buf, meta.NumBytes.Int64(), 10)
+	}
+	if p := meta.EffectivePartitioning(); p != nil {
+		buf = append(buf, ':', 'P')
+		buf = append(buf, string(p.Kind)...)
+		buf = append(buf, ':')
+		buf = appendLowerBytes(buf, p.Field)
+	}
+	for j := range meta.Schema {
+		buf = append(buf, ':')
+		buf = appendColumnMetaDigest(buf, &meta.Schema[j])
+	}
+
+	return buf
+}
+
+func hashCostRoutines(digest [32]byte, routines []catalog.ScriptRoutine, scratch []byte) [32]byte {
+	for i := range routines {
+		r := &routines[i]
+		scratch = append(scratch[:0], digest[:]...)
+		scratch = append(scratch, 'R', ':')
+		scratch = append(scratch, r.Fingerprint()...)
+		scratch = append(scratch, 0)
+		digest = sha256.Sum256(scratch)
+	}
+
+	return digest
+}
+
+func appendColumnMetaDigest(buf []byte, col *catalog.ColumnMeta) []byte {
+	buf = appendLowerBytes(buf, col.Name)
+	buf = append(buf, '/')
+	buf = appendLowerBytes(buf, col.Type)
+	buf = append(buf, '/')
+	buf = appendLowerBytes(buf, string(col.Mode))
+	if col.MaxLength > 0 {
+		buf = append(buf, 'L')
+		buf = strconv.AppendInt(buf, col.MaxLength.Int64(), 10)
+	}
+	if col.Precision > 0 || col.Scale > 0 {
+		buf = append(buf, 'P')
+		buf = strconv.AppendInt(buf, col.Precision.Int64(), 10)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, col.Scale.Int64(), 10)
+	}
+	if col.TimestampPrecision > 0 {
+		buf = append(buf, 'T')
+		buf = strconv.AppendInt(buf, col.TimestampPrecision.Int64(), 10)
+	}
+	if col.RangeElementType != nil && col.RangeElementType.Type != "" {
+		buf = append(buf, 'R')
+		buf = appendLowerBytes(buf, col.RangeElementType.Type)
+	}
+	if len(col.Fields) > 0 {
+		buf = append(buf, '<')
+		for i := range col.Fields {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendColumnMetaDigest(buf, &col.Fields[i])
+		}
+		buf = append(buf, '>')
+	}
+
+	return buf
+}
+
+func computeStatementCostEntry(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	billingProject, storeDefaultDS, defProj, defDS string,
+	price float64,
+	dryRunVer catalog.DryRunVersion,
+) cachedStmtCost {
+	var entry cachedStmtCost
+	if len(st.ScannedTables) > 0 {
+		entry.scannedTables = st.ScannedTables
+	}
+
+	eligible := st.DryRunEligible && st.ParseErr == nil && !st.HasExprPlaceholder
+	var trimmed string
+	if eligible {
+		trimmed = strings.TrimSpace(st.SQL)
+		if trimmed != "" && !strings.Contains(st.SQL, "__bqpls_expr_") {
+			entry.dryRunEligibleQuery = true
 		}
 	}
 
-	finalizeDocumentSummary(summary, price)
-	applyDocumentCostStatus(snap, summary, localErrors)
+	if snap.Store != nil && eligible && billingProject != "" && trimmed != "" {
+		lookup := snap.Store.LookupDryRun(billingProject, storeDefaultDS, trimmed)
+		entry.pending = lookup.Pending
+		entry.dryErr = lookup.Error
+		if lookup.Result != nil || lookup.Error != nil || lookup.Pending {
+			entry.hasDryRunState = true
+			entry.dryRunVer = dryRunVer
+		}
 
-	return summary
+		if lookup.Result != nil {
+			entry.est = buildDryRunStatementEstimateValues(snap.Options, lookup.Result, price, false)
+			entry.hasEstimate = true
+
+			return entry
+		}
+
+		if lookup.Error != nil && lookup.Error.Rejected {
+			return entry
+		}
+	}
+
+	if est, ok := buildOfflineStatementEstimateValues(snap, st, defProj, defDS, price); ok {
+		entry.est = est
+		entry.hasEstimate = true
+	}
+
+	return entry
 }
 
 func collectLocalSQLErrors(snap *DocumentSnapshot) []CostErrorDetail {
@@ -613,7 +1266,44 @@ func appendStatementSQLErrors(errs []CostErrorDetail, snap *DocumentSnapshot, st
 	return errs
 }
 
-func applyDocumentCostStatus(snap *DocumentSnapshot, summary *DocumentCostSummary, localErrors []CostErrorDetail) {
+func applyScriptDocumentCostStatus(
+	summary *DocumentCostSummary,
+	localErrors []CostErrorDetail,
+	apiActive bool,
+	billingProject string,
+	hasScriptSQL bool,
+	lookup catalog.DryRunLookup,
+) {
+	var (
+		dryErrs    []CostErrorDetail
+		unavailErr *CostErrorDetail
+		anyPending bool
+	)
+
+	if apiActive && hasScriptSQL && billingProject != "" {
+		anyPending = lookup.Pending
+		if lookup.Error != nil {
+			if lookup.Error.Rejected {
+				dryErrs = []CostErrorDetail{{Source: "dry_run", Message: lookup.Error.Message}}
+			} else {
+				unavailErr = &CostErrorDetail{Source: "dry_run", Message: lookup.Error.Message}
+			}
+		}
+	}
+
+	applyDocumentCostStatusWithDryRun(summary, localErrors, apiActive, billingProject, hasScriptSQL, dryErrs, unavailErr, anyPending)
+}
+
+func applyDocumentCostStatusWithDryRun(
+	summary *DocumentCostSummary,
+	localErrors []CostErrorDetail,
+	apiActive bool,
+	billingProject string,
+	anyDryRunQuery bool,
+	dryErrs []CostErrorDetail,
+	unavailErr *CostErrorDetail,
+	anyPending bool,
+) {
 	if len(localErrors) > 0 {
 		summary.Status = CostStatusError
 		summary.Errors = localErrors
@@ -632,7 +1322,13 @@ func applyDocumentCostStatus(snap *DocumentSnapshot, summary *DocumentCostSummar
 		return
 	}
 
-	dryErrs, unavailErr, anyPending := collectDryRunState(snap)
+	if apiActive && anyDryRunQuery && billingProject == "" && unavailErr == nil {
+		unavailErr = &CostErrorDetail{
+			Source:  "config",
+			Message: "No GCP project found (set bqpls.defaultProject, GOOGLE_CLOUD_PROJECT, or run gcloud config set project).",
+		}
+	}
+
 	if len(dryErrs) > 0 {
 		summary.Status = CostStatusError
 		summary.Errors = dryErrs
@@ -664,100 +1360,39 @@ func applyDocumentCostStatus(snap *DocumentSnapshot, summary *DocumentCostSummar
 	}
 }
 
-func collectDryRunState(snap *DocumentSnapshot) (rejected []CostErrorDetail, unavailable *CostErrorDetail, pending bool) {
-	if snap == nil || snap.Store == nil || snap.Options == nil || !snap.Options.BigQueryAPIEnabled {
-		return nil, nil, false
-	}
-
-	queries := collectDryRunQueries(snap)
-	if len(queries) == 0 {
-		return nil, nil, false
-	}
-
-	project := snap.Store.EffectiveBillingProject()
-	if project == "" {
-		return nil, &CostErrorDetail{
-			Source:  "config",
-			Message: "No GCP project found (set bqpls.defaultProject, GOOGLE_CLOUD_PROJECT, or run gcloud config set project).",
-		}, false
-	}
-
-	dataset := snap.Store.DefaultDataset()
-	for _, q := range queries {
-		if snap.Store.IsDryRunPending(project, dataset, q) {
-			pending = true
-		}
-
-		if dryErr, ok := snap.Store.GetDryRunError(project, dataset, q); ok && dryErr != nil {
-			if dryErr.Rejected {
-				rejected = append(rejected, CostErrorDetail{
-					Source:  "dry_run",
-					Message: dryErr.Message,
-				})
-			} else if unavailable == nil {
-				unavailable = &CostErrorDetail{
-					Source:  "dry_run",
-					Message: dryErr.Message,
-				}
-			}
-		}
-	}
-
-	return rejected, unavailable, pending
-}
-
-func tryScriptDryRunEstimate(snap *DocumentSnapshot, price float64) (StatementCostEstimate, bool) {
+func tryScriptDryRunEstimate(
+	snap *DocumentSnapshot,
+	billingProject, storeDefaultDS string,
+	price float64,
+) (StatementCostEstimate, catalog.DryRunLookup, bool, bool) {
 	if snap.Store == nil {
-		return StatementCostEstimate{}, false
-	}
-
-	project := snap.Store.EffectiveBillingProject()
-	if project == "" {
-		return StatementCostEstimate{}, false
+		return StatementCostEstimate{}, catalog.DryRunLookup{}, false, false
 	}
 
 	scriptSQL, ok := wholeScriptDryRunSQL(snap)
 	if !ok {
-		return StatementCostEstimate{}, false
+		return StatementCostEstimate{}, catalog.DryRunLookup{}, false, false
 	}
 
-	res, hit := snap.Store.GetDryRun(project, snap.Store.DefaultDataset(), scriptSQL)
-	if !hit || res == nil {
-		return StatementCostEstimate{}, false
+	if billingProject == "" {
+		return StatementCostEstimate{}, catalog.DryRunLookup{}, true, false
+	}
+
+	lookup := snap.Store.LookupDryRun(billingProject, storeDefaultDS, scriptSQL)
+	if lookup.Result == nil {
+		return StatementCostEstimate{}, lookup, true, false
 	}
 
 	firstStmt := snap.Statements[0]
-	est := buildDryRunStatementEstimate(snap, firstStmt, 0, res, price, true)
+	est := buildDryRunStatementEstimateValues(snap.Options, lookup.Result, price, true)
+	est.Index = 0
+	est.Range, est.HeaderRange = statementRanges(snap, firstStmt)
 
-	return est, true
+	return est, lookup, true, true
 }
 
-func estimateStatementCost(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	idx int,
-	price float64,
-) (StatementCostEstimate, bool) {
-	if snap.Store != nil && st.DryRunEligible && st.ParseErr == nil && !st.HasExprPlaceholder {
-		if project := snap.Store.EffectiveBillingProject(); project != "" {
-			trimmed := strings.TrimSpace(st.SQL)
-			if res, ok := snap.Store.GetDryRun(project, snap.Store.DefaultDataset(), trimmed); ok && res != nil {
-				return buildDryRunStatementEstimate(snap, st, idx, res, price, false), true
-			}
-
-			if dryErr, ok := snap.Store.GetDryRunError(project, snap.Store.DefaultDataset(), trimmed); ok && dryErr != nil && dryErr.Rejected {
-				return StatementCostEstimate{}, false
-			}
-		}
-	}
-
-	return buildOfflineStatementEstimate(snap, st, idx, price)
-}
-
-func buildDryRunStatementEstimate(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	idx int,
+func buildDryRunStatementEstimateValues(
+	opts *bqconfig.LSPOptions,
 	res *catalog.DryRunResult,
 	price float64,
 	isScript bool,
@@ -770,11 +1405,8 @@ func buildDryRunStatementEstimate(
 		usd = 0
 	}
 
-	exceeds, reason := checkCostThreshold(snap.Options, bytesProcessed, usd)
+	exceeds, reason := checkCostThreshold(opts, bytesProcessed, usd)
 	est := StatementCostEstimate{
-		Index:            idx,
-		Range:            statementOrigRange(snap, st),
-		HeaderRange:      statementHeaderRange(snap, st),
 		BytesProcessed:   bytesProcessed,
 		BytesBilled:      bytesBilled,
 		EstimatedCostUSD: usd,
@@ -792,13 +1424,13 @@ func buildDryRunStatementEstimate(
 	return est
 }
 
-func buildOfflineStatementEstimate(
+func buildOfflineStatementEstimateValues(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	idx int,
+	defProj, defDS string,
 	price float64,
 ) (StatementCostEstimate, bool) {
-	tables := collectOfflineTablesForStmt(snap, st)
+	tables := collectOfflineTablesForStmt(snap, st, defProj, defDS)
 	if len(tables) == 0 {
 		return StatementCostEstimate{}, false
 	}
@@ -828,9 +1460,6 @@ func buildOfflineStatementEstimate(
 	exceeds, reason := checkCostThreshold(snap.Options, totalBytes, usd)
 
 	est := StatementCostEstimate{
-		Index:             idx,
-		Range:             statementOrigRange(snap, st),
-		HeaderRange:       statementHeaderRange(snap, st),
 		BytesProcessed:    totalBytes,
 		BytesBilled:       totalBytes,
 		EstimatedCostUSD:  usd,
@@ -848,30 +1477,116 @@ func buildOfflineStatementEstimate(
 	return est, true
 }
 
-func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement) []TableCostBreakdown {
+func tableRefEqualFold(a, b catalog.TableRef) bool {
+	return strings.EqualFold(a.Table, b.Table) &&
+		strings.EqualFold(a.Dataset, b.Dataset) &&
+		strings.EqualFold(a.Project, b.Project)
+}
+
+func parseFullNameTableRef(fullName string) catalog.TableRef {
+	last := strings.LastIndexByte(fullName, '.')
+	if last < 0 {
+		return catalog.TableRef{Table: fullName}
+	}
+
+	tbl := fullName[last+1:]
+	rest := fullName[:last]
+	prev := strings.LastIndexByte(rest, '.')
+	if prev < 0 {
+		return catalog.TableRef{Dataset: rest, Table: tbl}
+	}
+
+	return catalog.TableRef{
+		Project: rest[:prev],
+		Dataset: rest[prev+1:],
+		Table:   tbl,
+	}
+}
+
+const smallTableRefDedupCap = 8
+
+type tableRefDeduper struct {
+	small     [smallTableRefDedupCap]catalog.TableRef
+	seenCount int
+	seenMap   map[string]struct{}
+}
+
+func newTableRefDeduper(expected int) tableRefDeduper {
+	if expected > smallTableRefDedupCap {
+		return tableRefDeduper{seenMap: make(map[string]struct{}, expected)}
+	}
+
+	return tableRefDeduper{}
+}
+
+func (d *tableRefDeduper) add(ref catalog.TableRef) bool {
+	if d.seenMap != nil {
+		key := ref.NormalizedKey()
+		if _, dup := d.seenMap[key]; dup {
+			return false
+		}
+		d.seenMap[key] = struct{}{}
+
+		return true
+	}
+
+	for j := range d.seenCount {
+		if tableRefEqualFold(d.small[j], ref) {
+			return false
+		}
+	}
+	d.small[d.seenCount] = ref
+	d.seenCount++
+
+	return true
+}
+
+func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) []TableCostBreakdown {
+	out := slices.Clone(scanned)
+	if snap.Store == nil {
+		return out
+	}
+
+	for i := range out {
+		if out[i].fromOverlay {
+			continue
+		}
+		ref := parseFullNameTableRef(out[i].Table)
+		meta, ok := snap.Store.PeekTable(ref)
+		if !ok || meta == nil {
+			continue
+		}
+
+		out[i].Partitioned = meta.EffectivePartitioning() != nil
+		if meta.NumBytes != nil {
+			out[i].NumBytes = meta.NumBytes.Int64()
+			out[i].HasNumBytes = true
+		} else {
+			out[i].NumBytes = 0
+			out[i].HasNumBytes = false
+		}
+	}
+
+	return out
+}
+
+func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, defProj, defDS string) []TableCostBreakdown {
 	if len(st.ScannedTables) > 0 {
-		return slices.Clone(st.ScannedTables)
+		return refreshScannedTables(snap, st.ScannedTables)
 	}
 
 	if snap.Store == nil || len(st.ASTTableRefs) == 0 {
 		return nil
 	}
 
-	defProj, defDS := storeDefaultProjectDataset(snap)
-	seen := make(map[string]struct{}, len(st.ASTTableRefs))
-	out := make([]TableCostBreakdown, 0, len(st.ASTTableRefs))
+	dedup := newTableRefDeduper(len(st.ASTTableRefs))
+	var out []TableCostBreakdown
 
 	for _, parts := range st.ASTTableRefs {
 		ref := tableRefFromPath(parts, defProj, defDS)
-		if ref.Table == "" {
+		if ref.Table == "" || !dedup.add(ref) {
 			continue
 		}
-
-		key := strings.ToLower(ref.FullName())
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
 
 		meta, ok := snap.Store.GetTable(ref)
 		if !ok || meta == nil {
@@ -992,6 +1707,36 @@ func checkCostThreshold(opts *bqconfig.LSPOptions, bytes int64, usd float64) (ex
 // pricing every statement of a document quadratic in its length.
 func tokensFrom(tokens []syntax.Token, start int) []syntax.Token {
 	return tokens[sort.Search(len(tokens), func(i int) bool { return tokens[i].End > start }):]
+}
+
+func statementRanges(snap *DocumentSnapshot, st *AnalyzedStatement) (origRange, headerRange syntax.Range) {
+	start := max(st.OrigSpan.Start, 0)
+	end := max(st.OrigSpan.End, start)
+
+	for _, tok := range tokensFrom(snap.Tokens, start) {
+		if tok.Start >= end {
+			break
+		}
+		if !tok.IsTrivia() {
+			origRange = snap.LineIndex.RangeAt(tok.Start, end)
+			if tok.End > tok.Start {
+				return origRange, snap.LineIndex.RangeAt(tok.Start, tok.End)
+			}
+
+			for _, htok := range tokensFrom(snap.Tokens, tok.End) {
+				if htok.Start >= end {
+					break
+				}
+				if !htok.IsTrivia() && htok.End > htok.Start {
+					return origRange, snap.LineIndex.RangeAt(htok.Start, htok.End)
+				}
+			}
+
+			return origRange, tokenRangeAtOffset(snap.LineIndex, snap.Tokens, snap.Text, start)
+		}
+	}
+
+	return snap.LineIndex.RangeAt(start, end), tokenRangeAtOffset(snap.LineIndex, snap.Tokens, snap.Text, start)
 }
 
 func statementOrigRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.Range {
@@ -1143,6 +1888,27 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 	}
 
 	filteredScans := sqlir.CollectSargablePartitionScans(fr)
+	if len(fr.TableScans) == 1 {
+		sc := fr.TableScans[0]
+		meta := sc.Meta
+		if meta == nil {
+			return nil
+		}
+
+		entry := TableCostBreakdown{
+			Table:             meta.Ref.FullName(),
+			Partitioned:       meta.EffectivePartitioning() != nil,
+			PartitionFiltered: filteredScans[sc.ScanID],
+			fromOverlay:       meta.IsOverlay,
+		}
+		if meta.NumBytes != nil {
+			entry.NumBytes = meta.NumBytes.Int64()
+			entry.HasNumBytes = true
+		}
+
+		return []TableCostBreakdown{entry}
+	}
+
 	byKey := make(map[string]int, len(fr.TableScans))
 	out := make([]TableCostBreakdown, 0, len(fr.TableScans))
 
@@ -1152,7 +1918,8 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 			continue
 		}
 
-		key := strings.ToLower(meta.Ref.FullName())
+		fullName := meta.Ref.FullName()
+		key := strings.ToLower(fullName)
 		if idx, exists := byKey[key]; exists {
 			if filteredScans[sc.ScanID] {
 				out[idx].PartitionFiltered = true
@@ -1162,9 +1929,10 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 		}
 
 		entry := TableCostBreakdown{
-			Table:             meta.Ref.FullName(),
+			Table:             fullName,
 			Partitioned:       meta.EffectivePartitioning() != nil,
 			PartitionFiltered: filteredScans[sc.ScanID],
+			fromOverlay:       meta.IsOverlay,
 		}
 		if meta.NumBytes != nil {
 			entry.NumBytes = meta.NumBytes.Int64()

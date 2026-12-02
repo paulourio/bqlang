@@ -1,6 +1,9 @@
 package syntax
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // rescanLookahead is how far past a token's end the scanner may read
 // before it ends the token; the scanner reads at most two bytes ahead of
@@ -15,14 +18,16 @@ const rescanLookahead = 8
 // Scanning in SQL mode depends on the position and on the last two tokens,
 // which tell digits after a path's dot from a number (followsPathDot,
 // dotFollowsPathAnchor), so the start of any SQL-mode token is a place
-// where a scan can begin once the tokens before it are kept. RescanEdit
+// where a scan can begin once the two tokens before it are seeded. RescanEdit
 // keeps the old tokens before such a token at least rescanLookahead bytes
-// before the edit and scans from there. It stops at the first token
-// boundary in the unchanged suffix where it is back in SQL mode, an old
-// SQL-mode token starts at the same place of the old text, and the last
-// two tokens equal the old text's last two there: from there on, the old
-// tokens, shifted by delta, are the scan's. It reports false when no restart point
-// precedes the edit, and the caller scans src in full.
+// before the edit (or starts at byte 0 when the edit is near the start and
+// an unchanged suffix exists) and scans into a small local buffer until the
+// first token boundary in the unchanged suffix where it is back in SQL mode,
+// an old SQL-mode token starts at the same place of the old text, and the
+// last two tokens equal the old text's last two there: from there on, the
+// old tokens, shifted by delta, are the scan's. It reports false only when
+// neither a prefix restart point nor an unchanged suffix exists, and the
+// caller scans src in full.
 //
 // The trigger mask is not computed; ComputeTriggerMask gives it. old is
 // not modified.
@@ -44,12 +49,22 @@ func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, in
 	suffix = min(suffix, len(src)-prefix, oldLen-prefix)
 
 	k := rescanStart(old, prefix)
-	if k <= 0 {
+	if k == 0 && suffix == 0 {
 		return nil, 0, false
 	}
 
-	sc := scanner{src: src, pos: old[k].Start, mode: ModeSQL, tokens: make([]Token, k, len(old)+64)}
-	copy(sc.tokens, old[:k])
+	startPos := 0
+	if k > 0 {
+		startPos = old[k].Start
+	}
+
+	// Seed only the 2 preceding tokens that scanner lookback inspects so we
+	// scan into a small local slice and allocate the exact-sized output once.
+	seedLen := min(k, 2)
+	mid := make([]Token, seedLen, seedLen+32)
+	copy(mid, old[k-seedLen:k])
+
+	sc := scanner{src: src, pos: startPos, mode: ModeSQL, tokens: mid}
 
 	syncFrom := len(src) - suffix
 	j := k
@@ -60,21 +75,45 @@ func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, in
 				j++
 			}
 
-			if j < len(old) && old[j].Start == sc.pos-delta && old[j].Mode == ModeSQL && sameContext(sc.tokens, old[:j], delta, syncFrom) {
-				for _, t := range old[j:] {
-					t.Start += delta
-					t.End += delta
-					sc.tokens = append(sc.tokens, t)
-				}
+			if canSyncAt(sc.tokens, old, j, sc.pos, delta, syncFrom) {
+				midTokens := sc.tokens[seedLen:]
 
-				return sc.tokens, len(sc.tokens) - k - (len(old) - j), true
+				return spliceRescanTokens(old, midTokens, k, j, delta), len(midTokens), true
 			}
 		}
 
 		sc.step()
 	}
 
-	return sc.tokens, len(sc.tokens) - k, true
+	midTokens := sc.tokens[seedLen:]
+	out := make([]Token, k+len(midTokens))
+	copy(out[:k], old[:k])
+	copy(out[k:], midTokens)
+
+	return out, len(midTokens), true
+}
+
+func canSyncAt(scanned, old []Token, j, pos, delta, syncFrom int) bool {
+	return j < len(old) && old[j].Start == pos-delta && old[j].Mode == ModeSQL && sameContext(scanned, old[:j], delta, syncFrom)
+}
+
+func spliceRescanTokens(old, midTokens []Token, k, j, delta int) []Token {
+	if delta == 0 && len(midTokens) == j-k && slices.Equal(midTokens, old[k:j]) {
+		return old
+	}
+
+	out := make([]Token, k+len(midTokens)+(len(old)-j))
+	copy(out[:k], old[:k])
+	copy(out[k:], midTokens)
+
+	dst := out[k+len(midTokens):]
+	for idx, t := range old[j:] {
+		t.Start += delta
+		t.End += delta
+		dst[idx] = t
+	}
+
+	return out
 }
 
 // rescanStart returns the index of the last SQL-mode token of old that

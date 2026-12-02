@@ -9,10 +9,11 @@ import (
 // ruleTable is the per-rule outcome of bqconfig.ResolveRule over the whole
 // registry for one precedence input.
 type ruleTable struct {
-	enabled   RuleSet
-	modeGated RuleSet
-	fixable   RuleSet
-	sevs      [MaxRules]bqconfig.Severity
+	enabled        RuleSet
+	modeGated      RuleSet
+	fixable        RuleSet
+	sevs           [MaxRules]bqconfig.Severity
+	stmtRuleDigest [32]byte
 }
 
 // ruleTableKey identifies every input ResolveRule reads. Option objects are
@@ -87,4 +88,10 @@ func (c *ruleTableCache) put(k ruleTableKey, t *ruleTable) {
 	}
 
 	c.m[k] = t
+}
+
+func (c *ruleTableCache) clear() {
+	c.mu.Lock()
+	c.m = nil
+	c.mu.Unlock()
 }

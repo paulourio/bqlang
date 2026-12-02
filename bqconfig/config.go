@@ -49,7 +49,8 @@ func (s Severity) IsValid() bool {
 	}
 }
 
-// LSPOptions configures the BigQuery language server ([lsp] table in .bqfmt.toml).
+// LSPOptions configures the BigQuery language server (editor settings, [cost]
+// in .bqlang/config.toml, and legacy [lsp] migration).
 type LSPOptions struct {
 	DefaultProject                 string         `toml:"default_project" json:"default_project"`
 	DefaultDataset                 string         `toml:"default_dataset" json:"default_dataset"`

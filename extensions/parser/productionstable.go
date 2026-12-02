@@ -778,10 +778,30 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String: `TemplateSetHeaderElem : Comment	<<  >>`,
-		Id:         "TemplateSetHeaderElem",
+		String: `TemplateSetFilterHeader : TemplateSetHeader "|"	<< UpdateLoc(X[0], X[1]) >>`,
+		Id:         "TemplateSetFilterHeader",
 		NTType:     7,
 		Index:      76,
+		NumSymbols: 2,
+		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
+			return UpdateLoc(X[0], X[1])
+		},
+	},
+	ProdTabEntry{
+		String: `TemplateSetFilterHeader : TemplateSetFilterHeader Element2	<< WithExtraChild(X[0], X[1]) >>`,
+		Id:         "TemplateSetFilterHeader",
+		NTType:     7,
+		Index:      77,
+		NumSymbols: 2,
+		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
+			return WithExtraChild(X[0], X[1])
+		},
+	},
+	ProdTabEntry{
+		String: `TemplateSetHeaderElem : Comment	<<  >>`,
+		Id:         "TemplateSetHeaderElem",
+		NTType:     8,
+		Index:      78,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -790,8 +810,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : identifier	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      77,
+		NTType:     8,
+		Index:      79,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -800,8 +820,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : bytes_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      78,
+		NTType:     8,
+		Index:      80,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -810,8 +830,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : string_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      79,
+		NTType:     8,
+		Index:      81,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -820,8 +840,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : integer_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      80,
+		NTType:     8,
+		Index:      82,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -830,8 +850,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : floating_point_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      81,
+		NTType:     8,
+		Index:      83,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -840,8 +860,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : newline	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      82,
+		NTType:     8,
+		Index:      84,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -850,8 +870,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : dollar	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      83,
+		NTType:     8,
+		Index:      85,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -860,8 +880,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "*"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      84,
+		NTType:     8,
+		Index:      86,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -870,8 +890,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "["	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      85,
+		NTType:     8,
+		Index:      87,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -880,8 +900,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "]"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      86,
+		NTType:     8,
+		Index:      88,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -890,8 +910,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "("	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      87,
+		NTType:     8,
+		Index:      89,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -900,8 +920,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ")"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      88,
+		NTType:     8,
+		Index:      90,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -910,8 +930,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ","	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      89,
+		NTType:     8,
+		Index:      91,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -920,8 +940,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "."	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      90,
+		NTType:     8,
+		Index:      92,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -930,8 +950,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ":"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      91,
+		NTType:     8,
+		Index:      93,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -940,8 +960,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "%"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      92,
+		NTType:     8,
+		Index:      94,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -950,18 +970,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "!"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      93,
-		NumSymbols: 1,
-		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
-			return X[0], nil
-		},
-	},
-	ProdTabEntry{
-		String: `TemplateSetHeaderElem : "|"	<<  >>`,
-		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      94,
+		NTType:     8,
+		Index:      95,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -970,8 +980,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "|>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      95,
+		NTType:     8,
+		Index:      96,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -980,8 +990,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "^"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      96,
+		NTType:     8,
+		Index:      97,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -990,8 +1000,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "&"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      97,
+		NTType:     8,
+		Index:      98,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1000,8 +1010,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "<<"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      98,
+		NTType:     8,
+		Index:      99,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1010,8 +1020,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ">>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      99,
+		NTType:     8,
+		Index:      100,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1020,8 +1030,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "=>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      100,
+		NTType:     8,
+		Index:      101,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1030,8 +1040,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "->"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      101,
+		NTType:     8,
+		Index:      102,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1040,8 +1050,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "/"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      102,
+		NTType:     8,
+		Index:      103,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1050,8 +1060,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "+"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      103,
+		NTType:     8,
+		Index:      104,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1060,8 +1070,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "-"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      104,
+		NTType:     8,
+		Index:      105,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1070,8 +1080,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "||"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      105,
+		NTType:     8,
+		Index:      106,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1080,8 +1090,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "<>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      106,
+		NTType:     8,
+		Index:      107,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1090,8 +1100,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "!="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      107,
+		NTType:     8,
+		Index:      108,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1100,8 +1110,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "<"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      108,
+		NTType:     8,
+		Index:      109,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1110,8 +1120,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "<="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      109,
+		NTType:     8,
+		Index:      110,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1120,8 +1130,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ">"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      110,
+		NTType:     8,
+		Index:      111,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1130,8 +1140,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ">="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      111,
+		NTType:     8,
+		Index:      112,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1140,8 +1150,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : ";"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      112,
+		NTType:     8,
+		Index:      113,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1150,8 +1160,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "@"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      113,
+		NTType:     8,
+		Index:      114,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1160,8 +1170,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "{"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      114,
+		NTType:     8,
+		Index:      115,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1170,8 +1180,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "}"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      115,
+		NTType:     8,
+		Index:      116,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1180,8 +1190,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "~"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      116,
+		NTType:     8,
+		Index:      117,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1190,8 +1200,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "?"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      117,
+		NTType:     8,
+		Index:      118,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1200,8 +1210,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "else"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      118,
+		NTType:     8,
+		Index:      119,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1210,8 +1220,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "if"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      119,
+		NTType:     8,
+		Index:      120,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1220,8 +1230,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "for"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      120,
+		NTType:     8,
+		Index:      121,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1230,8 +1240,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endfor"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      121,
+		NTType:     8,
+		Index:      122,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1240,8 +1250,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "elif"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      122,
+		NTType:     8,
+		Index:      123,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1250,8 +1260,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endif"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      123,
+		NTType:     8,
+		Index:      124,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1260,8 +1270,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "set"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      124,
+		NTType:     8,
+		Index:      125,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1270,8 +1280,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endset"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      125,
+		NTType:     8,
+		Index:      126,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1280,8 +1290,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "macro"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      126,
+		NTType:     8,
+		Index:      127,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1290,8 +1300,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endmacro"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      127,
+		NTType:     8,
+		Index:      128,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1300,8 +1310,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "call"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      128,
+		NTType:     8,
+		Index:      129,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1310,8 +1320,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endcall"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      129,
+		NTType:     8,
+		Index:      130,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1320,8 +1330,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "do"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      130,
+		NTType:     8,
+		Index:      131,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1330,8 +1340,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "raw"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      131,
+		NTType:     8,
+		Index:      132,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1340,8 +1350,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetHeaderElem : "endraw"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
-		NTType:     7,
-		Index:      132,
+		NTType:     8,
+		Index:      133,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1350,8 +1360,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetInlinePrefix : TemplateSetHeader "="	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetInlinePrefix",
-		NTType:     8,
-		Index:      133,
+		NTType:     9,
+		Index:      134,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1360,8 +1370,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetInlinePrefix : TemplateSetInlinePrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetInlinePrefix",
-		NTType:     8,
-		Index:      134,
+		NTType:     9,
+		Index:      135,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1370,8 +1380,18 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetBodyBegin : TemplateSetHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetBodyBegin",
-		NTType:     9,
-		Index:      135,
+		NTType:     10,
+		Index:      136,
+		NumSymbols: 2,
+		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
+			return UpdateLoc(X[0], X[1])
+		},
+	},
+	ProdTabEntry{
+		String: `TemplateSetBodyBegin : TemplateSetFilterHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		Id:         "TemplateSetBodyBegin",
+		NTType:     10,
+		Index:      137,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1380,8 +1400,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetBodyPrefix : TemplateSetBodyBegin	<<  >>`,
 		Id:         "TemplateSetBodyPrefix",
-		NTType:     10,
-		Index:      136,
+		NTType:     11,
+		Index:      138,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1390,8 +1410,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetBodyPrefix : TemplateSetBodyPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetBodyPrefix",
-		NTType:     10,
-		Index:      137,
+		NTType:     11,
+		Index:      139,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1400,8 +1420,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateSetEnd : template_block_start "endset" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateSetEnd",
-		NTType:     11,
-		Index:      138,
+		NTType:     12,
+		Index:      140,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1410,8 +1430,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBlock : TemplateMacroBlockPrefix TemplateMacroEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBlock",
-		NTType:     12,
-		Index:      139,
+		NTType:     13,
+		Index:      141,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1420,8 +1440,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBlockPrefix : TemplateMacroBegin	<<  >>`,
 		Id:         "TemplateMacroBlockPrefix",
-		NTType:     13,
-		Index:      140,
+		NTType:     14,
+		Index:      142,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1430,8 +1450,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBlockPrefix : TemplateMacroBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBlockPrefix",
-		NTType:     13,
-		Index:      141,
+		NTType:     14,
+		Index:      143,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1440,8 +1460,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBegin : TemplateMacroBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBegin",
-		NTType:     14,
-		Index:      142,
+		NTType:     15,
+		Index:      144,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1450,8 +1470,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBeginPrefix : template_block_start "macro"	<< NewTemplateMacroBlock(X[0]) >>`,
 		Id:         "TemplateMacroBeginPrefix",
-		NTType:     15,
-		Index:      143,
+		NTType:     16,
+		Index:      145,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateMacroBlock(X[0])
@@ -1460,8 +1480,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroBeginPrefix : TemplateMacroBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBeginPrefix",
-		NTType:     15,
-		Index:      144,
+		NTType:     16,
+		Index:      146,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1470,8 +1490,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateMacroEnd : template_block_start "endmacro" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateMacroEnd",
-		NTType:     16,
-		Index:      145,
+		NTType:     17,
+		Index:      147,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1480,8 +1500,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBlock : TemplateCallBlockPrefix TemplateCallEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateCallBlock",
-		NTType:     17,
-		Index:      146,
+		NTType:     18,
+		Index:      148,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1490,8 +1510,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBlockPrefix : TemplateCallBegin	<<  >>`,
 		Id:         "TemplateCallBlockPrefix",
-		NTType:     18,
-		Index:      147,
+		NTType:     19,
+		Index:      149,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1500,8 +1520,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBlockPrefix : TemplateCallBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateCallBlockPrefix",
-		NTType:     18,
-		Index:      148,
+		NTType:     19,
+		Index:      150,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1510,8 +1530,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBegin : TemplateCallBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateCallBegin",
-		NTType:     19,
-		Index:      149,
+		NTType:     20,
+		Index:      151,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1520,8 +1540,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBeginPrefix : template_block_start "call"	<< NewTemplateCallBlock(X[0]) >>`,
 		Id:         "TemplateCallBeginPrefix",
-		NTType:     20,
-		Index:      150,
+		NTType:     21,
+		Index:      152,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateCallBlock(X[0])
@@ -1530,8 +1550,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallBeginPrefix : TemplateCallBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateCallBeginPrefix",
-		NTType:     20,
-		Index:      151,
+		NTType:     21,
+		Index:      153,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1540,8 +1560,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateCallEnd : template_block_start "endcall" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateCallEnd",
-		NTType:     21,
-		Index:      152,
+		NTType:     22,
+		Index:      154,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1550,8 +1570,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateDoBlock : TemplateDoBlockPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateDoBlock",
-		NTType:     22,
-		Index:      153,
+		NTType:     23,
+		Index:      155,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1560,8 +1580,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateDoBlockPrefix : template_block_start "do"	<< NewTemplateDoBlock(X[0]) >>`,
 		Id:         "TemplateDoBlockPrefix",
-		NTType:     23,
-		Index:      154,
+		NTType:     24,
+		Index:      156,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateDoBlock(X[0])
@@ -1570,8 +1590,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateDoBlockPrefix : TemplateDoBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateDoBlockPrefix",
-		NTType:     23,
-		Index:      155,
+		NTType:     24,
+		Index:      157,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1580,8 +1600,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateRawBlock : TemplateRawBlockPrefix TemplateRawEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateRawBlock",
-		NTType:     24,
-		Index:      156,
+		NTType:     25,
+		Index:      158,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1590,8 +1610,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateRawBlockPrefix : TemplateRawBegin	<<  >>`,
 		Id:         "TemplateRawBlockPrefix",
-		NTType:     25,
-		Index:      157,
+		NTType:     26,
+		Index:      159,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1600,8 +1620,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateRawBlockPrefix : TemplateRawBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateRawBlockPrefix",
-		NTType:     25,
-		Index:      158,
+		NTType:     26,
+		Index:      160,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1610,8 +1630,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateRawBegin : template_block_start "raw" template_block_end	<< NewTemplateRawBlock(X[0]) >>`,
 		Id:         "TemplateRawBegin",
-		NTType:     26,
-		Index:      159,
+		NTType:     27,
+		Index:      161,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateRawBlock(X[0])
@@ -1620,8 +1640,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateRawEnd : template_block_start "endraw" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateRawEnd",
-		NTType:     27,
-		Index:      160,
+		NTType:     28,
+		Index:      162,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1630,8 +1650,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBlock : TemplateIfBranches TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBlock",
-		NTType:     28,
-		Index:      161,
+		NTType:     29,
+		Index:      163,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1640,8 +1660,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBlock : TemplateIfElseBody TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBlock",
-		NTType:     28,
-		Index:      162,
+		NTType:     29,
+		Index:      164,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1650,8 +1670,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBranches : TemplateIfBegin	<<  >>`,
 		Id:         "TemplateIfBranches",
-		NTType:     29,
-		Index:      163,
+		NTType:     30,
+		Index:      165,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1660,8 +1680,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBranches : TemplateIfBranches Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateIfBranches",
-		NTType:     29,
-		Index:      164,
+		NTType:     30,
+		Index:      166,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1670,8 +1690,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBranches : TemplateIfBranches TemplateElifBegin	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBranches",
-		NTType:     29,
-		Index:      165,
+		NTType:     30,
+		Index:      167,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1680,26 +1700,6 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfElseBody : TemplateIfBranches TemplateElse	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfElseBody",
-		NTType:     30,
-		Index:      166,
-		NumSymbols: 2,
-		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
-			return UpdateLoc(X[0], X[1])
-		},
-	},
-	ProdTabEntry{
-		String: `TemplateIfElseBody : TemplateIfElseBody Element	<< WithExtraChild(X[0], X[1]) >>`,
-		Id:         "TemplateIfElseBody",
-		NTType:     30,
-		Index:      167,
-		NumSymbols: 2,
-		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
-			return WithExtraChild(X[0], X[1])
-		},
-	},
-	ProdTabEntry{
-		String: `TemplateIfBegin : TemplateIfBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
-		Id:         "TemplateIfBegin",
 		NTType:     31,
 		Index:      168,
 		NumSymbols: 2,
@@ -1708,10 +1708,30 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
+		String: `TemplateIfElseBody : TemplateIfElseBody Element	<< WithExtraChild(X[0], X[1]) >>`,
+		Id:         "TemplateIfElseBody",
+		NTType:     31,
+		Index:      169,
+		NumSymbols: 2,
+		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
+			return WithExtraChild(X[0], X[1])
+		},
+	},
+	ProdTabEntry{
+		String: `TemplateIfBegin : TemplateIfBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		Id:         "TemplateIfBegin",
+		NTType:     32,
+		Index:      170,
+		NumSymbols: 2,
+		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
+			return UpdateLoc(X[0], X[1])
+		},
+	},
+	ProdTabEntry{
 		String: `TemplateIfBeginPrefix : template_block_start "if"	<< NewTemplateIfBlock(X[0]) >>`,
 		Id:         "TemplateIfBeginPrefix",
-		NTType:     32,
-		Index:      169,
+		NTType:     33,
+		Index:      171,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateIfBlock(X[0])
@@ -1720,8 +1740,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfBeginPrefix : TemplateIfBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateIfBeginPrefix",
-		NTType:     32,
-		Index:      170,
+		NTType:     33,
+		Index:      172,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1730,8 +1750,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateElifBegin : TemplateElifBeginPrefix template_block_end	<< X[1], nil >>`,
 		Id:         "TemplateElifBegin",
-		NTType:     33,
-		Index:      171,
+		NTType:     34,
+		Index:      173,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[1], nil
@@ -1740,8 +1760,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateElifBeginPrefix : template_block_start "elif"	<< X[0], nil >>`,
 		Id:         "TemplateElifBeginPrefix",
-		NTType:     34,
-		Index:      172,
+		NTType:     35,
+		Index:      174,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1750,8 +1770,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateElifBeginPrefix : TemplateElifBeginPrefix Element	<< X[0], nil >>`,
 		Id:         "TemplateElifBeginPrefix",
-		NTType:     34,
-		Index:      173,
+		NTType:     35,
+		Index:      175,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1760,8 +1780,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateIfEnd : template_block_start "endif" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateIfEnd",
-		NTType:     35,
-		Index:      174,
+		NTType:     36,
+		Index:      176,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1770,8 +1790,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateElse : template_block_start "else" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateElse",
-		NTType:     36,
-		Index:      175,
+		NTType:     37,
+		Index:      177,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1780,8 +1800,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBlock : TemplateForBlockPrefix TemplateForEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateForBlock",
-		NTType:     37,
-		Index:      176,
+		NTType:     38,
+		Index:      178,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1790,8 +1810,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBlockPrefix : TemplateForBegin	<<  >>`,
 		Id:         "TemplateForBlockPrefix",
-		NTType:     38,
-		Index:      177,
+		NTType:     39,
+		Index:      179,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1800,8 +1820,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBlockPrefix : TemplateForBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateForBlockPrefix",
-		NTType:     38,
-		Index:      178,
+		NTType:     39,
+		Index:      180,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1810,8 +1830,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBegin : TemplateForBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateForBegin",
-		NTType:     39,
-		Index:      179,
+		NTType:     40,
+		Index:      181,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return UpdateLoc(X[0], X[1])
@@ -1820,8 +1840,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBeginPrefix : template_block_start "for"	<< NewTemplateForBlock(X[0]) >>`,
 		Id:         "TemplateForBeginPrefix",
-		NTType:     40,
-		Index:      180,
+		NTType:     41,
+		Index:      182,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateForBlock(X[0])
@@ -1830,8 +1850,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForBeginPrefix : TemplateForBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateForBeginPrefix",
-		NTType:     40,
-		Index:      181,
+		NTType:     41,
+		Index:      183,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return WithExtraChild(X[0], X[1])
@@ -1840,8 +1860,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateForEnd : template_block_start "endfor" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateForEnd",
-		NTType:     41,
-		Index:      182,
+		NTType:     42,
+		Index:      184,
 		NumSymbols: 3,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[2], nil
@@ -1850,8 +1870,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateComment : template_comment	<< NewTemplateComment(X[0]) >>`,
 		Id:         "TemplateComment",
-		NTType:     42,
-		Index:      183,
+		NTType:     43,
+		Index:      185,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateComment(X[0])
@@ -1860,8 +1880,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateVariable : TemplateVariablePrefix template_variable_end	<< NewTemplateVariable(X[0], X[1]) >>`,
 		Id:         "TemplateVariable",
-		NTType:     43,
-		Index:      184,
+		NTType:     44,
+		Index:      186,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return NewTemplateVariable(X[0], X[1])
@@ -1870,8 +1890,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateVariablePrefix : template_variable_start	<<  >>`,
 		Id:         "TemplateVariablePrefix",
-		NTType:     44,
-		Index:      185,
+		NTType:     45,
+		Index:      187,
 		NumSymbols: 1,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil
@@ -1880,8 +1900,8 @@ var productionsTable = ProdTab{
 	ProdTabEntry{
 		String: `TemplateVariablePrefix : TemplateVariablePrefix Element	<<  >>`,
 		Id:         "TemplateVariablePrefix",
-		NTType:     44,
-		Index:      186,
+		NTType:     45,
+		Index:      188,
 		NumSymbols: 2,
 		ReduceFunc: func(X []Attrib, C interface{}) (Attrib, error) {
 			return X[0], nil

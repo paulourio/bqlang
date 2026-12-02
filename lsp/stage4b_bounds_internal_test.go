@@ -17,6 +17,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/analysis"
 )
 
 // TestCommandQueueBoundsAndO1DidChangeTracking checks QB4/QA5: commandQueue
@@ -67,16 +68,16 @@ func TestCommandQueueBoundsAndO1DidChangeTracking(t *testing.T) {
 	tr := NewTransport(bytes.NewReader(nil), &wireOut)
 	smallQ := newBoundedCommandQueue(1)
 
-	// Fill the 1 slot.
+	// Fill the 1 slot with a non-sync notification.
 	srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
 		JSONRPC: "2.0",
-		Method:  "textDocument/didSave",
+		Method:  "workspace/didChangeWatchedFiles",
 	}, MessageKindNotification, func() {}, func() {})
 
-	// Overflow with a notification: dropped with warning naming the cap.
+	// Overflow with a non-sync notification: dropped with warning naming the cap.
 	srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
 		JSONRPC: "2.0",
-		Method:  "textDocument/didSave",
+		Method:  "workspace/didChangeWatchedFiles",
 	}, MessageKindNotification, func() {}, func() {})
 
 	// Overflow with a request: rejected with JSON-RPC error naming the cap.
@@ -300,4 +301,279 @@ func TestGetOrCreateStoreDeduplicatesOutsideStoresMu(t *testing.T) {
 	assert.Empty(t, srv.storeCreating)
 	assert.Len(t, srv.ownedStores, 2, "initial default store + 1 deduplicated override store")
 	srv.storesMu.Unlock()
+}
+
+// TestDocumentSyncNotificationsNeverDroppedAndCoalesce checks CRIT-03(b):
+// document sync notifications (didOpen, didChange, didSave, didClose) are never
+// dropped when commandQueue reaches maxLen, and adjacent didChange messages for
+// the same URI coalesce in place while preserving exact incremental edit order.
+func TestDocumentSyncNotificationsNeverDroppedAndCoalesce(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(ServerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	srv.stateMu.Lock()
+	srv.lifecycle = stateInitialized
+	srv.stateMu.Unlock()
+
+	tr := NewTransport(bytes.NewReader(nil), io.Discard)
+	smallQ := newBoundedCommandQueue(1)
+
+	const uri = "file:///sync_never_dropped.sql"
+
+	mustMarshal := func(v any) json.RawMessage {
+		raw, mErr := json.Marshal(v)
+		require.NoError(t, mErr)
+		return raw
+	}
+
+	// Fill the 1-slot cap with a non-sync notification first.
+	srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "workspace/didChangeWatchedFiles",
+	}, MessageKindNotification, func() {}, func() {})
+
+	// Enqueue didOpen, three incremental didChanges (appending "1", " + 2", " + 3"),
+	// and didSave while the queue is already at its cap of 1.
+	srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didOpen",
+		Params: mustMarshal(DidOpenTextDocumentParams{
+			TextDocument: TextDocumentItem{URI: uri, LanguageID: "sql", Version: 1, Text: "SELECT "},
+		}),
+	}, MessageKindNotification, func() {}, func() {})
+
+	incChanges := []struct {
+		version int
+		col     int
+		text    string
+	}{
+		{2, 7, "1"},
+		{3, 8, " + 2"},
+		{4, 12, " + 3"},
+	}
+	for _, tc := range incChanges {
+		srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
+			JSONRPC: "2.0",
+			Method:  "textDocument/didChange",
+			Params: mustMarshal(DidChangeTextDocumentParams{
+				TextDocument: VersionedTextDocumentIdentifier{URI: uri, Version: tc.version},
+				ContentChanges: []TextDocumentContentChangeEvent{{
+					Range: &Range{
+						Start: Position{Line: 0, Character: tc.col},
+						End:   Position{Line: 0, Character: tc.col},
+					},
+					Text: tc.text,
+				}},
+			}),
+		}, MessageKindNotification, func() {}, func() {})
+	}
+
+	srv.routeInboundMessage(t.Context(), tr, smallQ, RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didSave",
+		Params: mustMarshal(DidSaveTextDocumentParams{
+			TextDocument: TextDocumentIdentifier{URI: uri},
+		}),
+	}, MessageKindNotification, func() {}, func() {})
+
+	// The three adjacent didChanges must have coalesced into a single queue item:
+	// watchedFiles + didOpen + 1 coalesced didChange + didSave = 4 items total.
+	smallQ.mu.Lock()
+	assert.Len(t, smallQ.items, 4)
+	assert.Equal(t, 1, smallQ.didChanges[uri])
+	smallQ.mu.Unlock()
+
+	// Drain through the normal dispatcher path and verify exact text and version.
+	smallQ.Close()
+	for {
+		item, ok := smallQ.Pop()
+		if !ok {
+			break
+		}
+		srv.dispatchQueuedNotification(t.Context(), tr, smallQ, item)
+	}
+
+	gotText, ok := srv.engine.DocumentText(uri)
+	require.True(t, ok)
+	assert.Equal(t, "SELECT 1 + 2 + 3", gotText)
+
+	srv.docsMu.RLock()
+	doc, exists := srv.docs[uri]
+	srv.docsMu.RUnlock()
+	require.True(t, exists)
+	assert.Equal(t, 4, doc.version)
+
+	// Verify didClose is also accepted past maxLen and closes the document.
+	closeQ := newBoundedCommandQueue(1)
+	srv.routeInboundMessage(t.Context(), tr, closeQ, RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "workspace/didChangeWatchedFiles",
+	}, MessageKindNotification, func() {}, func() {})
+	srv.routeInboundMessage(t.Context(), tr, closeQ, RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didClose",
+		Params: mustMarshal(DidCloseTextDocumentParams{
+			TextDocument: TextDocumentIdentifier{URI: uri},
+		}),
+	}, MessageKindNotification, func() {}, func() {})
+	closeQ.Close()
+	for {
+		item, ok := closeQ.Pop()
+		if !ok {
+			break
+		}
+		srv.dispatchQueuedNotification(t.Context(), tr, closeQ, item)
+	}
+
+	_, stillOpen := srv.engine.DocumentText(uri)
+	assert.False(t, stillOpen)
+}
+
+// TestNormalizeLoadedConfigPreservesRuleSourceKey checks MAJ-05:
+// normalizeLoadedConfig must not mutate cfg.LSP on loader-composed configs so
+// LoadedConfig.RuleSourceKey() stays intact for linter.ruleTableCache.
+func TestNormalizeLoadedConfigPreservesRuleSourceKey(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(ServerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	uri := pathToFileURI(t.TempDir() + "/query.sql")
+	_, docCfg := srv.resolveDocConfig(t.Context(), uri)
+	require.NotNil(t, docCfg.LoadedConfig)
+	assert.NotNil(t, docCfg.LoadedConfig.RuleSourceKey(), "RuleSourceKey must remain non-nil after normalizeLoadedConfig")
+}
+
+// TestGetOrCreateStoreWaiterRespectsContextCancel checks Minor #3: a caller
+// waiting on an in-flight store creation unblocks immediately when ctx is
+// cancelled instead of blocking indefinitely on <-call.done.
+func TestGetOrCreateStoreWaiterRespectsContextCancel(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(ServerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "blocked-proj"
+	key := storeCacheKey(opts)
+
+	blocked := &storeCreateCall{done: make(chan struct{})}
+	srv.storesMu.Lock()
+	srv.storeCreating[key] = blocked
+	srv.storesMu.Unlock()
+	t.Cleanup(func() {
+		srv.storesMu.Lock()
+		delete(srv.storeCreating, key)
+		srv.storesMu.Unlock()
+		close(blocked.done)
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	done := make(chan *catalog.Store, 1)
+	go func() {
+		done <- srv.getOrCreateStore(ctx, opts)
+	}()
+
+	select {
+	case got := <-done:
+		assert.Same(t, srv.defaultStore, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("getOrCreateStore waiter ignored ctx.Done()")
+	}
+}
+
+// TestApplySavedTextIfChangedDoesNotAdvanceVersionOnError checks Minor #5:
+// doc.version must only advance after engine.ChangeDocument succeeds.
+func TestApplySavedTextIfChangedDoesNotAdvanceVersionOnError(t *testing.T) {
+	t.Parallel()
+
+	srv, err := NewServer(ServerOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	const uri = "file:///oversized_save.sql"
+	require.NoError(t, srv.engine.OpenDocument(uri, "SELECT 1;", 3, nil))
+	srv.docsMu.Lock()
+	srv.docs[uri] = &openDocState{uri: uri, version: 3}
+	srv.docsMu.Unlock()
+
+	// Exceed analysis.MaxDocumentBytes so ChangeDocument fails.
+	tooBig := string(bytes.Repeat([]byte("a"), analysis.MaxDocumentBytes+1))
+	srv.applySavedTextIfChanged(t.Context(), uri, &tooBig)
+
+	srv.docsMu.RLock()
+	gotVer := srv.docs[uri].version
+	srv.docsMu.RUnlock()
+	assert.Equal(t, 3, gotVer, "doc.version must not advance when ChangeDocument fails")
+}
+
+// TestPublishDiagnosticsHonorsVersionSupport checks MAJ-14:
+// textDocument/publishDiagnostics includes version only when the client
+// advertises textDocument.publishDiagnostics.versionSupport.
+func TestPublishDiagnosticsHonorsVersionSupport(t *testing.T) {
+	t.Parallel()
+
+	for _, versionSupport := range []bool{false, true} {
+		t.Run(fmt.Sprintf("versionSupport=%t", versionSupport), func(t *testing.T) {
+			t.Parallel()
+
+			srv, err := NewServer(ServerOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.Close() })
+
+			initRaw, mErr := json.Marshal(InitializeParams{
+				Capabilities: ClientCapabilities{
+					TextDocument: &TextDocumentClientCapabilities{
+						PublishDiagnostics: &PublishDiagnosticsClientCapabilities{
+							VersionSupport: versionSupport,
+						},
+					},
+				},
+			})
+			require.NoError(t, mErr)
+			_, initErr := srv.handleInitialize(t.Context(), initRaw)
+			require.Nil(t, initErr)
+
+			var wireOut lockedBuffer
+			tr := NewTransport(bytes.NewReader(nil), &wireOut)
+
+			const uri = "file:///version_support_check.sql"
+			openRaw, mErr := json.Marshal(DidOpenTextDocumentParams{
+				TextDocument: TextDocumentItem{URI: uri, LanguageID: "sql", Version: 7, Text: "SELECT 1;"},
+			})
+			require.NoError(t, mErr)
+			srv.handleDidOpen(t.Context(), tr, openRaw)
+
+			reader := NewTransport(bytes.NewReader(wireOut.Bytes()), io.Discard)
+			var diagParams *PublishDiagnosticsParams
+			for {
+				frame, readErr := reader.ReadFrame()
+				if readErr != nil {
+					break
+				}
+				var msg RPCMessage
+				require.NoError(t, json.Unmarshal(frame, &msg))
+				if msg.Method == "textDocument/publishDiagnostics" {
+					var p PublishDiagnosticsParams
+					require.NoError(t, json.Unmarshal(msg.Params, &p))
+					diagParams = &p
+				}
+			}
+
+			require.NotNil(t, diagParams)
+			if versionSupport {
+				require.NotNil(t, diagParams.Version)
+				assert.Equal(t, 7, *diagParams.Version)
+			} else {
+				assert.Nil(t, diagParams.Version)
+			}
+		})
+	}
 }

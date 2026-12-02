@@ -1744,8 +1744,12 @@ func isLosslessUpcastPair(src, dst string) bool {
 		return true
 	}
 
-	if src == "INT32" || src == "INT64" {
+	if src == "INT32" {
 		return dst == "INT64" || dst == "NUMERIC" || dst == "BIGNUMERIC" || dst == "FLOAT64"
+	}
+
+	if src == "INT64" {
+		return dst == "NUMERIC" || dst == "BIGNUMERIC"
 	}
 
 	return false

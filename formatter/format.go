@@ -108,6 +108,8 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	comms, elems, extErr := extensions.ExtractAll(input)
 	if extErr != nil {
 		f.warn("Failed to parse extensions: ", extErr)
+
+		return input, fmt.Errorf("Format: %w", extErr)
 	}
 
 	placeholders := newTemplatePlaceholders()
@@ -116,7 +118,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	sentinels := newFormatSentinels(input, indentMinRun)
 
 	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels)
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(input))
 	if err != nil {
 		return "", err
 	}
@@ -130,10 +132,13 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	result = strings.ReplaceAll(result, "\v", "") + "\n"
 	result = strings.ReplaceAll(result, sentinels.lineBreak, "\n")
 	result = rowsTrimRight(result)
-	// Restore multi-line literal newlines and escaped vertical tabs AFTER
+	// Restore multi-line literal newlines and escaped control bytes AFTER
 	// rowsTrimRight and tabwriter cleanup so literal bytes are preserved verbatim.
 	result = strings.ReplaceAll(result, sentinels.literalLineBreak, "\n")
 	result = strings.ReplaceAll(result, sentinels.verticalTab, "\v")
+	result = strings.ReplaceAll(result, sentinels.horizontalTab, "\t")
+	result = strings.ReplaceAll(result, sentinels.formFeed, "\f")
+	result = strings.ReplaceAll(result, sentinels.tabwriterEscape, "\xff")
 
 	f.log("## Formatted print\n\n")
 	f.logf("```\n%s\n```\n\n", result)

@@ -7,6 +7,7 @@ const path = require('path');
 const process = require('process');
 
 const DEFAULT_BQPLS_PATH = "__BQPLS_BIN_PATH__";
+const EXTENSION_VERSION = "__BQPLS_VERSION__";
 const LANGUAGE_ID = 'bqlang';
 
 const TOKEN_TYPES = [
@@ -486,24 +487,42 @@ class BqplsClient {
     this.buffer = Buffer.alloc(0);
     this.initialized = false;
 
-    proc.stdout.on('data', (chunk) => this._onStdoutData(chunk));
+    proc.stdout.on('data', (chunk) => {
+      if (this.proc !== proc) {
+        return;
+      }
+      this._onStdoutData(chunk);
+    });
     proc.stderr.on('data', (chunk) => {
+      if (this.proc !== proc) {
+        return;
+      }
       const text = chunk.toString('utf8').trimEnd();
       if (text) {
         this.output.appendLine(`[stderr] ${text}`);
       }
     });
     proc.on('error', (err) => {
+      if (this.proc !== proc) {
+        return;
+      }
       this.output.appendLine(`bqpls process error: ${err.message}`);
       this._rejectAllPending(err);
       this.proc = null;
       this.initialized = false;
+      this.openDocs.clear();
+      this.resultIds.clear();
     });
     proc.on('exit', (code, signal) => {
+      if (this.proc !== proc) {
+        return;
+      }
       this.output.appendLine(`bqpls exited (code=${code}, signal=${signal})`);
       this._rejectAllPending(new Error(`bqpls exited (${code})`));
       this.proc = null;
       this.initialized = false;
+      this.openDocs.clear();
+      this.resultIds.clear();
     });
 
     const workspaceFolders = folders.map((f) => ({
@@ -511,11 +530,16 @@ class BqplsClient {
       name: f.name
     }));
 
+    const clientVersion =
+      EXTENSION_VERSION && EXTENSION_VERSION !== '__BQPLS_' + 'VERSION__'
+        ? EXTENSION_VERSION
+        : '0.1.0';
+
     const initParams = {
       processId: process.pid,
       clientInfo: {
         name: 'vscode-bqlang',
-        version: '0.1.0'
+        version: clientVersion
       },
       rootUri: folders.length > 0 ? folders[0].uri.toString() : null,
       workspaceFolders,
@@ -599,6 +623,9 @@ class BqplsClient {
     };
 
     await this._sendRequestRaw('initialize', initParams);
+    if (this.proc !== proc) {
+      return;
+    }
     this.initialized = true;
     this.sendNotification('initialized', {});
 
@@ -789,7 +816,7 @@ class BqplsClient {
   }
 
   sendNotification(method, params) {
-    if (!this.proc) {
+    if (!this.proc || !this.initialized) {
       return;
     }
     this.trace('messages', `-> notification ${method}`);
@@ -805,7 +832,13 @@ class BqplsClient {
   }
 
   didOpen(doc) {
+    if (!this.proc || !this.initialized) {
+      return;
+    }
     const uri = doc.uri.toString();
+    if (this.openDocs.has(uri)) {
+      return;
+    }
     this.openDocs.add(uri);
     this.sendNotification('textDocument/didOpen', {
       textDocument: {
@@ -818,6 +851,9 @@ class BqplsClient {
   }
 
   didChange(event) {
+    if (!this.proc || !this.initialized) {
+      return;
+    }
     if (!event.contentChanges || event.contentChanges.length === 0) {
       return;
     }
@@ -860,36 +896,75 @@ class BqplsClient {
   }
 
   async stop() {
-    if (!this.proc) {
+    const proc = this.proc;
+    if (!proc) {
       return;
     }
-    const proc = this.proc;
-    try {
-      if (this.initialized) {
+    const hasExited = () =>
+      (proc.exitCode !== null && proc.exitCode !== undefined) ||
+      (proc.signalCode !== null && proc.signalCode !== undefined);
+    const exitPromise = hasExited()
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          proc.once('exit', () => resolve());
+          proc.once('error', () => resolve());
+        });
+
+    if (this.initialized) {
+      let shutdownTimer = null;
+      try {
         await Promise.race([
           this._sendRequestRaw('shutdown', null),
-          new Promise((resolve) => setTimeout(resolve, 1500))
+          new Promise((resolve) => {
+            shutdownTimer = setTimeout(resolve, 1500);
+          })
         ]);
         this.sendNotification('exit', null);
+      } catch (_err) {
+        // Ignore shutdown errors on teardown.
+      } finally {
+        if (shutdownTimer !== null) {
+          clearTimeout(shutdownTimer);
+        }
       }
-    } catch (_err) {
-      // Ignore shutdown errors on teardown.
+    }
+
+    if (this.proc === proc) {
+      this.proc = null;
     }
     this.initialized = false;
     this.openDocs.clear();
     this.resultIds.clear();
-    if (proc && !proc.killed) {
-      setTimeout(() => {
-        try {
-          if (!proc.killed) {
-            proc.kill();
-          }
-        } catch (_err) {
-          // Ignore kill errors.
+    this._rejectAllPending(new Error('bqpls stopped'));
+
+    if (!hasExited()) {
+      let killTimer = null;
+      let hardTimer = null;
+      try {
+        await Promise.race([
+          exitPromise,
+          new Promise((resolve) => {
+            killTimer = setTimeout(() => {
+              if (!hasExited() && !proc.killed) {
+                try {
+                  proc.kill();
+                } catch (_err) {
+                  // Ignore kill errors.
+                }
+              }
+              hardTimer = setTimeout(resolve, 300);
+            }, 300);
+          })
+        ]);
+      } finally {
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
         }
-      }, 300);
+        if (hardTimer !== null) {
+          clearTimeout(hardTimer);
+        }
+      }
     }
-    this.proc = null;
   }
 
   async restart() {
@@ -943,13 +1018,16 @@ function buildCostErrorTooltip(cost) {
         continue;
       }
       const loc = item.line > 0 ? `Line ${item.line}: ` : '';
-      md.appendMarkdown(`- ${loc}${item.message}\n`);
+      md.appendMarkdown('- ');
+      md.appendText(`${loc}${item.message}`);
+      md.appendMarkdown('\n');
     }
     if (list.length > shown.length) {
       md.appendMarkdown(`\n…and ${list.length - shown.length} more error(s).\n`);
     }
   } else if (cost.errorMessage) {
-    md.appendMarkdown(`${cost.errorMessage}\n`);
+    md.appendText(String(cost.errorMessage));
+    md.appendMarkdown('\n');
   }
   md.appendMarkdown(
     isDryRunOnly ? '\nClick to retry BigQuery dry run.' : '\nClick to open the Problems panel.'
@@ -981,7 +1059,8 @@ function buildCostTooltip(cost, activeStmt) {
     md.isTrusted = false;
     md.appendMarkdown('**Estimated Query Cost Unavailable**\n\n');
     if (cost.errorMessage) {
-      md.appendMarkdown(`${cost.errorMessage}\n\n`);
+      md.appendText(String(cost.errorMessage));
+      md.appendMarkdown('\n\n');
     }
     md.appendMarkdown('Click to retry BigQuery dry run.');
     return md;
@@ -1334,6 +1413,35 @@ function activate(context) {
     )
   );
 
+  if (typeof vscode.languages.registerInlineCompletionItemProvider === 'function') {
+    context.subscriptions.push(
+      vscode.languages.registerInlineCompletionItemProvider(selector, {
+        async provideInlineCompletionItems(document, position, inlineContext, token) {
+          await client.ensureDocumentOpen(document);
+          const triggerKind =
+            inlineContext && Number.isInteger(inlineContext.triggerKind)
+              ? inlineContext.triggerKind + 1
+              : 2;
+          const res = await client.sendRequest(
+            'textDocument/inlineCompletion',
+            {
+              textDocument: { uri: document.uri.toString() },
+              position: toLspPosition(position),
+              context: { triggerKind }
+            },
+            token
+          );
+          if (!res || !Array.isArray(res.items) || res.items.length === 0) {
+            return [];
+          }
+          return res.items
+            .filter((it) => it && typeof it.insertText === 'string' && it.insertText.length > 0)
+            .map((it) => new vscode.InlineCompletionItem(it.insertText, new vscode.Range(position, position)));
+        }
+      })
+    );
+  }
+
   context.subscriptions.push(
     vscode.languages.registerDefinitionProvider(selector, {
       async provideDefinition(document, position, token) {
@@ -1612,6 +1720,26 @@ function activate(context) {
       }
     })
   );
+
+  if (typeof vscode.workspace.createFileSystemWatcher === 'function') {
+    const configWatcher = vscode.workspace.createFileSystemWatcher('**/.bqlang/config.toml');
+    const notifyConfigChange = (uri, changeType) => {
+      if (!uri) {
+        return;
+      }
+      client.ensureStarted().then(() => {
+        client.sendNotification('workspace/didChangeWatchedFiles', {
+          changes: [{ uri: uri.toString(), type: changeType }]
+        });
+      }).catch((err) => {
+        output.appendLine(`Failed to notify config change to bqpls: ${err.message}`);
+      });
+    };
+    configWatcher.onDidCreate((uri) => notifyConfigChange(uri, 1));
+    configWatcher.onDidChange((uri) => notifyConfigChange(uri, 2));
+    configWatcher.onDidDelete((uri) => notifyConfigChange(uri, 3));
+    context.subscriptions.push(configWatcher);
+  }
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {

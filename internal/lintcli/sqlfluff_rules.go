@@ -117,7 +117,7 @@ var sqlfluffRuleOptions = map[string]map[string]sqlfluffOption{
 	"AL01": {"aliasing": {kind: optString, allowed: []string{"explicit", "implicit"}}},
 	"AL02": {"aliasing": {kind: optString, allowed: []string{"explicit", "implicit"}}},
 	"AL03": {"allow_scalar": {kind: optBool}},
-	"AL05": {"alias_case_check": {kind: optString, allowed: []string{"dialect", "case_insensitive"}}},
+	"AL05": {"alias_case_check": {kind: optString, allowed: []string{"dialect", "case_insensitive", "quoted_cs_sensitive"}}},
 	"AL06": {
 		"min_alias_length": {kind: optInt},
 		"max_alias_length": {kind: optInt},

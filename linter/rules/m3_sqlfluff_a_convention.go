@@ -243,6 +243,11 @@ func sfaDeleteTokenEdit(tokens []syntax.Token, sql string, tok syntax.Token, ope
 		}
 	} else {
 		for i := idx - 1; i >= 0 && sfaIsBlank(tokens[i]); i-- {
+			// Stop before a newline that terminates a line comment so deleting
+			// the closing token never merges following SQL into the comment.
+			if tokens[i].Kind == syntax.TokenNewline && i > 0 && sfaIsLineComment(tokens[i-1], sql) {
+				break
+			}
 			start = tokens[i].Start
 		}
 	}
@@ -253,6 +258,10 @@ func sfaDeleteTokenEdit(tokens []syntax.Token, sql string, tok syntax.Token, ope
 	}
 
 	return EditSpec{Start: start, End: end, NewText: text}
+}
+
+func sfaIsLineComment(tok syntax.Token, sql string) bool {
+	return tok.Kind == syntax.TokenComment && !strings.HasPrefix(tok.Text(sql), "/*")
 }
 
 func sfaIsBlank(tok syntax.Token) bool {

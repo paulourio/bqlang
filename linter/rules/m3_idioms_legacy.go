@@ -21,46 +21,78 @@ func checkBQI011(ctx *LexicalContext) {
 
 	toks := ctx.Tokens
 	src := ctx.Source
-	if ctx.TriggerMask.Has(syntax.MaskHasLegacySQL) {
-		for _, tok := range toks {
-			if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenComment && isLegacySQLPragma(tok.Text(src)) {
-				ctx.Report(Finding{
-					Span:    syntax.ByteSpan{Start: tok.Start, End: tok.End},
-					Message: "#legacySQL selects the deprecated legacy SQL dialect; migrate the query to GoogleSQL",
-				})
+	if ctx.TriggerMask.Has(syntax.MaskHasLegacySQL) && reportLegacySQLPragma(ctx, toks, src) {
+		return
+	}
 
-				return
-			}
+	prevSigIdx := -1
+	for i := 0; i < len(toks); i++ {
+		tok := toks[i]
+		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
+			continue
+		}
+
+		if nextIdx, handled := checkBQI011Token(ctx, toks, src, i, prevSigIdx); handled {
+			prevSigIdx = nextIdx
+			i = nextIdx
+
+			continue
+		}
+
+		prevSigIdx = i
+	}
+}
+
+func reportLegacySQLPragma(ctx *LexicalContext, toks []syntax.Token, src string) bool {
+	for _, tok := range toks {
+		if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenComment && isLegacySQLPragma(tok.Text(src)) {
+			ctx.Report(Finding{
+				Span:    syntax.ByteSpan{Start: tok.Start, End: tok.End},
+				Message: "#legacySQL selects the deprecated legacy SQL dialect; migrate the query to GoogleSQL",
+			})
+
+			return true
 		}
 	}
 
-	sig := significantSQLTokens(toks)
-	for i := 0; i < len(sig); i++ {
-		tok := toks[sig[i]]
-		switch {
-		case tok.Kind == syntax.TokenIdent && isLegacyTableFunction(tok.Text(src)) &&
-			i+1 < len(sig) && toks[sig[i+1]].Text(src) == "(":
+	return false
+}
+
+func checkBQI011Token(
+	ctx *LexicalContext,
+	toks []syntax.Token,
+	src string,
+	idx, prevSigIdx int,
+) (int, bool) {
+	tok := toks[idx]
+	switch {
+	case tok.Kind == syntax.TokenIdent && isLegacyTableFunction(tok.Text(src)):
+		nextIdx := nextSignificantSQLToken(toks, idx+1)
+		if nextIdx >= 0 && toks[nextIdx].Text(src) == "(" {
 			ctx.Report(Finding{
 				Span: syntax.ByteSpan{Start: tok.Start, End: tok.End},
 				Message: strings.ToUpper(tok.Text(src)) +
 					" is a legacy SQL table wildcard function; use a wildcard table with _TABLE_SUFFIX",
 			})
-		case tok.Kind == syntax.TokenPunct && tok.Text(src) == "[":
-			end, ok := legacyBracketRef(toks, sig, i, src)
-			if !ok {
-				continue
-			}
-
-			span := syntax.ByteSpan{Start: tok.Start, End: toks[sig[end]].End}
-			ctx.Report(Finding{
-				Span: span,
-				Message: "legacy SQL table reference " + src[span.Start:span.End] +
-					"; GoogleSQL uses `project.dataset.table`",
-			})
-
-			i = end
-		default:
 		}
+
+		return idx, false
+	case tok.Kind == syntax.TokenPunct && tok.Text(src) == "[":
+		endIdx, ok := legacyBracketRef(toks, idx, prevSigIdx, src)
+		if !ok {
+			return idx, false
+		}
+
+		span := syntax.ByteSpan{Start: tok.Start, End: toks[endIdx].End}
+		ctx.Report(Finding{
+			Span: span,
+			Message: "legacy SQL table reference " + src[span.Start:span.End] +
+				"; GoogleSQL uses `project.dataset.table`",
+		})
+
+		return endIdx, true
+	default:
+		return idx, false
 	}
 }
 
@@ -86,42 +118,47 @@ func isLegacySQLPragma(text string) bool {
 }
 
 func isLegacyTableFunction(word string) bool {
-	switch strings.ToUpper(word) {
-	case "TABLE_DATE_RANGE", "TABLE_DATE_RANGE_STRICT", "TABLE_QUERY":
-		return true
+	switch len(word) {
+	case len("TABLE_QUERY"):
+		return strings.EqualFold(word, "TABLE_QUERY")
+	case len("TABLE_DATE_RANGE"):
+		return strings.EqualFold(word, "TABLE_DATE_RANGE")
+	case len("TABLE_DATE_RANGE_STRICT"):
+		return strings.EqualFold(word, "TABLE_DATE_RANGE_STRICT")
 	default:
 		return false
 	}
 }
 
-// significantSQLTokens returns indices of non-trivia SQL-mode tokens.
-func significantSQLTokens(toks []syntax.Token) []int {
-	out := make([]int, 0, len(toks)/2)
-	for i, t := range toks {
-		if t.Mode == syntax.ModeSQL && !t.IsTrivia() {
-			out = append(out, i)
+func nextSignificantSQLToken(toks []syntax.Token, start int) int {
+	for i := start; i < len(toks); i++ {
+		if toks[i].Mode == syntax.ModeSQL && !toks[i].IsTrivia() {
+			return i
 		}
 	}
 
-	return out
+	return -1
 }
 
 // legacyBracketRef matches "[project:dataset.table]" (any bracket holding a
 // dotted name with a ':' project separator) or "[dataset.table]" directly
-// directly after FROM or JOIN. It returns the index in sig of
-// the closing bracket.
-func legacyBracketRef(toks []syntax.Token, sig []int, open int, src string) (int, bool) {
-	colons, dots := 0, 0
-	for j := open + 1; j < len(sig); j++ {
-		tok := toks[sig[j]]
+// after FROM or JOIN. It returns the index in toks of the closing bracket.
+func legacyBracketRef(toks []syntax.Token, openIdx, prevSigIdx int, src string) (int, bool) {
+	colons, dots, inner := 0, 0, 0
+	for j := openIdx + 1; j < len(toks); j++ {
+		tok := toks[j]
+		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
+			continue
+		}
+
 		text := tok.Text(src)
 		switch {
 		case text == "]":
-			if dots == 0 || j == open+1 {
+			if dots == 0 || inner == 0 {
 				return 0, false
 			}
 
-			if colons > 0 || legacyRefContext(toks, sig, open, src) {
+			if colons > 0 || legacyRefContext(toks, prevSigIdx, src) {
 				return j, true
 			}
 
@@ -134,19 +171,25 @@ func legacyBracketRef(toks []syntax.Token, sig []int, open int, src string) (int
 		default:
 			return 0, false
 		}
+
+		inner++
 	}
 
 	return 0, false
 }
 
-// legacyRefContext reports whether the token before sig[open] is FROM or JOIN.
-func legacyRefContext(toks []syntax.Token, sig []int, open int, src string) bool {
-	if open == 0 {
+// legacyRefContext reports whether the previous significant SQL token is FROM or JOIN.
+func legacyRefContext(toks []syntax.Token, prevSigIdx int, src string) bool {
+	if prevSigIdx < 0 {
 		return false
 	}
 
-	prev := toks[sig[open-1]]
-	text := strings.ToUpper(prev.Text(src))
+	prev := toks[prevSigIdx]
+	if prev.Kind != syntax.TokenIdent {
+		return false
+	}
 
-	return prev.Kind == syntax.TokenIdent && (text == "FROM" || text == "JOIN")
+	text := prev.Text(src)
+
+	return len(text) == 4 && (strings.EqualFold(text, "FROM") || strings.EqualFold(text, "JOIN"))
 }

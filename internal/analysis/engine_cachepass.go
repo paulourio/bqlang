@@ -1,26 +1,126 @@
 package analysis
 
 // The statement caches keep an entry for every statement the latest analysis
-// pass used, whatever the document size, plus maxIdleStmtCacheEntries idle
-// entries so undo stays cheap. A fixed capacity smaller than the document
-// made every pass evict entries it needed later in the same pass, so large
-// documents re-parsed and re-analyzed every statement on each keystroke.
+// pass used, whatever the document size, plus up to maxIdleStmtCacheEntries
+// idle entries (bounded by maxIdleStmtCacheBytesPerDoc) so undo stays cheap.
+// Active tracking uses a monotonically increasing passSeq stamp on each cached
+// entry instead of allocating per-pass maps on every keystroke.
 
-// beginCachePass starts tracking which cache entries the pass uses.
-func (entry *docEntry) beginCachePass(sizeHint int) {
-	entry.passAST = make(map[[32]byte]struct{}, sizeHint)
-	entry.passResolved = make(map[resolvedCacheKey]struct{}, sizeHint)
+const maxIdleStmtCacheBytesPerDoc = 1 << 20 // 1 MiB cap on idle undo entries per document
+
+type cachePassEntry interface {
+	wasmReleaser
+	lastUsedPass() uint64
+	estimatedBytes() int
 }
 
-// endCachePass drops idle entries beyond maxIdleStmtCacheEntries, oldest
-// first, releases WASM handles beyond maxPinnedWASM, and stops tracking.
-func (entry *docEntry) endCachePass(maxPinnedWASM int) {
-	entry.astOrder = pruneStmtCacheLocked(entry.astCache, entry.astOrder, entry.passAST, maxIdleStmtCacheEntries)
-	entry.resolvedOrder = pruneStmtCacheLocked(entry.resolvedCache, entry.resolvedOrder, entry.passResolved, maxIdleStmtCacheEntries)
-	capPinnedWASMHandles(entry.astCache, entry.astOrder, maxPinnedWASM)
-	capPinnedWASMHandles(entry.resolvedCache, entry.resolvedOrder, maxPinnedWASM)
-	entry.passAST = nil
-	entry.passResolved = nil
+// beginCachePass starts a new analysis pass with zero allocations.
+func (entry *docEntry) beginCachePass(_ int) {
+	entry.passSeq++
+}
+
+// endCachePass drops idle entries beyond maxIdleStmtCacheEntries or
+// maxIdleStmtCacheBytesPerDoc (oldest first) and releases WASM handles beyond
+// maxPinnedWASM. It returns an estimate of released WASM-backed SQL bytes so
+// callers can schedule reclamation outside the WASM lock.
+func (entry *docEntry) endCachePass(maxPinnedWASM int) int {
+	var releasedWASM int
+	entry.astOrder, entry.astCacheBytes, releasedWASM = pruneStmtCacheByPassLocked(
+		entry.astCache,
+		entry.astOrder,
+		entry.passSeq,
+		maxIdleStmtCacheEntries,
+		maxIdleStmtCacheBytesPerDoc,
+	)
+	var releasedRes int
+	entry.resolvedOrder, entry.resolvedCacheBytes, releasedRes = pruneStmtCacheByPassLocked(
+		entry.resolvedCache,
+		entry.resolvedOrder,
+		entry.passSeq,
+		maxIdleStmtCacheEntries,
+		maxIdleStmtCacheBytesPerDoc,
+	)
+	releasedWASM += releasedRes
+	releasedWASM += capPinnedWASMHandles(entry.astCache, entry.astOrder, maxPinnedWASM)
+	releasedWASM += capPinnedWASMHandles(entry.resolvedCache, entry.resolvedOrder, maxPinnedWASM)
+
+	return releasedWASM
+}
+
+func releaseWASMIfPresent(v wasmReleaser) int {
+	if !v.hasWASM() {
+		return 0
+	}
+	v.releaseWASM()
+
+	return 512
+}
+
+func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
+	cache map[K]V,
+	order []K,
+	curPass uint64,
+	maxIdle int,
+	maxIdleBytes int64,
+) ([]K, int64, int) {
+	if len(order) == 0 {
+		return order, 0, 0
+	}
+
+	idleCount := 0
+	var idleBytes int64
+	for _, k := range order {
+		if v, ok := cache[k]; ok && v.lastUsedPass() != curPass {
+			idleCount++
+			idleBytes += int64(v.estimatedBytes())
+		}
+	}
+
+	var totalBytes int64
+	if idleCount <= maxIdle && idleBytes <= maxIdleBytes {
+		for _, k := range order {
+			if v, ok := cache[k]; ok {
+				totalBytes += int64(v.estimatedBytes())
+			}
+		}
+
+		return order, totalBytes, 0
+	}
+
+	// Compact order in place to avoid allocating a fresh order slice on every
+	// single-keystroke prune, shrinking only when capacity is >2x length.
+	w := 0
+	releasedWASM := 0
+	for _, k := range order {
+		v, ok := cache[k]
+		if !ok {
+			continue
+		}
+
+		isIdle := v.lastUsedPass() != curPass
+		if isIdle && (idleCount > maxIdle || idleBytes > maxIdleBytes) {
+			releasedWASM += releaseWASMIfPresent(v)
+			delete(cache, k)
+			idleCount--
+			idleBytes -= int64(v.estimatedBytes())
+			continue
+		}
+
+		order[w] = k
+		w++
+		totalBytes += int64(v.estimatedBytes())
+	}
+
+	clear(order[w:])
+	order = order[:w]
+
+	if cap(order) > 2*len(order)+64 {
+		shrunk := make([]K, len(order), len(order)+16)
+		copy(shrunk, order)
+		order = shrunk
+	}
+
+	return order, totalBytes, releasedWASM
 }
 
 type wasmReleaser interface {
@@ -28,7 +128,7 @@ type wasmReleaser interface {
 	releaseWASM()
 }
 
-func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K, maxPinned int) {
+func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K, maxPinned int) int {
 	if maxPinned < 0 {
 		maxPinned = 0
 	}
@@ -41,9 +141,10 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 	}
 
 	if pinned <= maxPinned {
-		return
+		return 0
 	}
 
+	released := 0
 	toRelease := pinned - maxPinned
 	for _, k := range order {
 		if toRelease <= 0 {
@@ -52,21 +153,24 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 
 		if v, ok := cache[k]; ok && v.hasWASM() {
 			v.releaseWASM()
+			released += 512
 			toRelease--
 		}
 	}
+
+	return released
 }
 
-// markASTActive records that the pass used the AST entry for key. Outside a
-// pass it does nothing; such entries count as idle at the next prune.
-func (entry *docEntry) markASTActive(key [32]byte) {
-	if entry.passAST != nil {
-		entry.passAST[key] = struct{}{}
+// markASTActive records that the current pass used c.
+func (entry *docEntry) markASTActive(c *cachedAST) {
+	if c != nil && entry.passSeq > 0 {
+		c.lastPass = entry.passSeq
 	}
 }
 
-func (entry *docEntry) markResolvedActive(key resolvedCacheKey) {
-	if entry.passResolved != nil {
-		entry.passResolved[key] = struct{}{}
+// markResolvedActive records that the current pass used r.
+func (entry *docEntry) markResolvedActive(r *cachedResolved) {
+	if r != nil && entry.passSeq > 0 {
+		r.lastPass = entry.passSeq
 	}
 }

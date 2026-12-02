@@ -1,9 +1,11 @@
 package analysis
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"runtime"
 	"slices"
 	"strings"
@@ -27,10 +29,25 @@ const (
 	// for an open or edited document.
 	MaxDocumentBytes = 16 << 20
 
+	// DefaultMaxRetainedCacheBytes is the default cross-document byte budget
+	// (16 MiB) for retained heavy analysis caches (tokens, line indexes,
+	// AST/resolved caches, semantic token pages, snapshots, delta history, and
+	// LKG state) across open documents. When opening or editing a document
+	// pushes total retained cache bytes above this budget, the engine
+	// hibernates the least-recently-used inactive documents down to
+	// lightweight (text, version, config) state and re-analyzes them
+	// transparently on next access.
+	DefaultMaxRetainedCacheBytes int64 = 16 << 20
+
 	maxIdleStmtCacheEntries    = 8
 	maxDeltaHistory            = 4
-	maxPinnedWASMHandlesPerDoc = 1024
-	maxParsedStatementsPerDoc  = 4096
+	maxPinnedWASMHandlesPerDoc = 64
+	// maxPinnedWASMSQLBytesPerDoc caps the total SQL text bytes whose C++/WASM
+	// ParserOutput+AnalyzerOutput pairs stay pinned per document (~2-3 MiB of
+	// C++ arena heap at 30-50x expansion), keeping live handles well inside
+	// googlesqlwasm2go's ~8.7 MiB initial linear memory reserve headroom.
+	maxPinnedWASMSQLBytesPerDoc = 64 << 10
+	maxParsedStatementsPerDoc   = 4096
 )
 
 func documentTooLargeError(size, limit int) error {
@@ -71,10 +88,131 @@ type Engine struct {
 	docsMu sync.RWMutex
 	docs   map[string]*docEntry
 
+	accessSeq                     atomic.Uint64
+	totalRetainedBytes            atomic.Int64
+	maxRetainedCacheBytesOverride atomic.Int64
+
 	// Optional per-engine overrides for tests; zero uses package defaults.
 	maxDocBytes    int
 	maxPinnedWASM  int
 	maxParsedStmts int
+}
+
+// MaxRetainedCacheBytes returns the configured cross-document retained cache
+// byte budget (defaulting to DefaultMaxRetainedCacheBytes).
+func (e *Engine) MaxRetainedCacheBytes() int64 {
+	if e != nil {
+		if v := e.maxRetainedCacheBytesOverride.Load(); v > 0 {
+			return v
+		}
+	}
+
+	return DefaultMaxRetainedCacheBytes
+}
+
+// SetMaxRetainedCacheBytes sets the cross-document retained cache byte budget.
+// Values <= 0 restore DefaultMaxRetainedCacheBytes. Setting a lower budget
+// immediately hibernates oldest inactive documents to fit within the limit.
+func (e *Engine) SetMaxRetainedCacheBytes(limit int64) {
+	if e == nil {
+		return
+	}
+
+	if limit <= 0 {
+		e.maxRetainedCacheBytesOverride.Store(0)
+	} else {
+		e.maxRetainedCacheBytesOverride.Store(limit)
+	}
+
+	e.enforceRetainedCacheBudget("")
+}
+
+// RetainedCacheBytes returns the current estimated total retained cache bytes
+// across all open documents.
+func (e *Engine) RetainedCacheBytes() int64 {
+	if e == nil {
+		return 0
+	}
+
+	return e.totalRetainedBytes.Load()
+}
+
+func (e *Engine) nextAccessSeq() uint64 {
+	return e.accessSeq.Add(1)
+}
+
+func (e *Engine) setEntryRetainedBytesLocked(entry *docEntry, next int64) {
+	if next < 0 {
+		next = 0
+	}
+
+	diff := next - entry.retainedBytes
+	entry.retainedBytes = next
+	if diff != 0 {
+		e.totalRetainedBytes.Add(diff)
+	}
+}
+
+func (e *Engine) refreshEntryRetainedBytesLocked(entry *docEntry) {
+	e.setEntryRetainedBytesLocked(entry, entry.estimateRetainedBytesLocked())
+}
+
+// enforceRetainedCacheBudget hibernates least-recently-used inactive documents
+// whenever total retained cache bytes across open documents exceed
+// MaxRetainedCacheBytes. Must be called without holding any docEntry.mu.
+func (e *Engine) enforceRetainedCacheBudget(activeURI string) {
+	if e == nil {
+		return
+	}
+
+	budget := e.MaxRetainedCacheBytes()
+	if e.totalRetainedBytes.Load() <= budget {
+		return
+	}
+
+	type candidate struct {
+		entry *docEntry
+		seq   uint64
+	}
+
+	e.docsMu.RLock()
+	cands := make([]candidate, 0, len(e.docs))
+	for uri, entry := range e.docs {
+		if uri == activeURI {
+			continue
+		}
+		cands = append(cands, candidate{
+			entry: entry,
+			seq:   entry.lastUsedSeq.Load(),
+		})
+	}
+	e.docsMu.RUnlock()
+
+	if len(cands) == 0 {
+		return
+	}
+
+	slices.SortFunc(cands, func(a, b candidate) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+
+	var releasedWASMBytes int
+	for _, cand := range cands {
+		if e.totalRetainedBytes.Load() <= budget {
+			break
+		}
+
+		cand.entry.mu.Lock()
+		if !cand.entry.closed && cand.entry.retainedBytes > 0 {
+			releasedWASMBytes += cand.entry.hibernateLocked(false)
+			e.setEntryRetainedBytesLocked(cand.entry, 0)
+		}
+		cand.entry.mu.Unlock()
+	}
+
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
+	}
 }
 
 func (e *Engine) maxDocumentBytes() int {
@@ -102,46 +240,153 @@ func (e *Engine) maxParsedStatements() int {
 }
 
 type docEntry struct {
-	mu                 sync.Mutex
-	uri                string
-	version            int
-	text               string
-	cfg                DocumentConfig
-	hasExplicitOptions bool
+	mu                   sync.Mutex
+	uri                  string
+	version              int
+	text                 string
+	cfg                  DocumentConfig
+	hasExplicitOptions   bool
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
 
 	lineIdx     *syntax.LineIndex
 	tokens      []syntax.Token
 	triggerMask syntax.TokenTriggerMask
 	projected   syntax.ProjectedSQL
+	projSQL     string
+	projTokens  []syntax.Token
 	dirty       bool // text changed since tokens and projected were built
 	// scannedLen is the length of the text tokens were scanned from, and
 	// sameHead and sameTail how many of its first and last bytes the
 	// current text still shares with it, so a rescan can start near the
 	// edits (syntax.RescanEdit).
 	scannedLen, sameHead, sameTail int
-	// semCache is the last semantic-token build, and semHead and semTail
-	// how many of the first and last bytes of the text it was built from
-	// the current text still shares, so the next build can splice it.
+	// semCache is the last materialized semantic-token build, and semHead and
+	// semTail how many of the first and last bytes of the text it was built
+	// from the current text still shares, so the next build can splice it.
 	semCache         *semanticTokenCache
 	semHead, semTail int
 
-	astCache      map[[32]byte]*cachedAST
-	astOrder      [][32]byte
-	resolvedCache map[resolvedCacheKey]*cachedResolved
-	resolvedOrder []resolvedCacheKey
-	passAST       map[[32]byte]struct{}
-	passResolved  map[resolvedCacheKey]struct{}
+	astCache           map[[32]byte]*cachedAST
+	astOrder           [][32]byte
+	astCacheBytes      int64
+	resolvedCache      map[resolvedCacheKey]*cachedResolved
+	resolvedOrder      []resolvedCacheKey
+	resolvedCacheBytes int64
+	passSeq            uint64
 
 	analyzedGen     uint64
 	analyzedCostGen uint64
+	costCache       *costMemo
 	snapshot        *DocumentSnapshot
-	lkgTokens       []ByteSemanticToken
+	lkgSnap         *DocumentSnapshot
+	lkgEdits        []lkgEdit
 	deltaHistory    []tokenDeltaEntry
+
+	closed        bool
+	retainedBytes int64
+	lastUsedSeq   atomic.Uint64
+}
+
+func (entry *docEntry) touch(seq uint64) {
+	entry.lastUsedSeq.Store(seq)
+}
+
+func (entry *docEntry) estimateRetainedBytesLocked() int64 {
+	var total int64
+	if entry.lineIdx != nil {
+		total += int64(entry.lineIdx.EstimatedBytes())
+	}
+	total += int64(cap(entry.tokens)) * 24
+	total += int64(cap(entry.projTokens)) * 24
+	if entry.projected.SQL != entry.text {
+		total += int64(len(entry.projected.SQL))
+	}
+	if entry.semCache != nil {
+		total += int64(entry.semCache.estimatedBytes())
+	}
+	total += entry.astCacheBytes + entry.resolvedCacheBytes
+	total += int64(cap(entry.astOrder))*32 + int64(cap(entry.resolvedOrder))*96
+	if entry.snapshot != nil {
+		total += int64(len(entry.snapshot.Statements)) * 448
+		total += int64(len(entry.snapshot.Branches)) * 96
+		total += int64(len(entry.snapshot.lintBranches)) * 128
+	}
+	total += entry.costCache.estimatedBytes()
+	for _, dh := range entry.deltaHistory {
+		total += int64(cap(dh.paged.pages)) * 32
+	}
+
+	return total
+}
+
+// hibernateLocked releases all heavy derived caches on entry while retaining
+// lightweight (uri, version, text, config) so the document can be transparently
+// re-analyzed on next access. Previously published DocumentSnapshots are never
+// mutated (CRIT-03). When keepDeltaHistory is true (used by CloseDocument),
+// deltaHistory stays readable for any in-flight *Snapshot holding entry and is
+// reclaimed by GC as soon as those snapshots finish. It returns an estimate of
+// released WASM-backed SQL bytes so callers can schedule reclamation outside
+// entry.mu.
+func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
+	releasedWASMBytes := 0
+	for _, c := range entry.astCache {
+		if c.hasWASM() {
+			releasedWASMBytes += max(len(c.sql), 256)
+		}
+		c.releaseWASM()
+	}
+	for _, r := range entry.resolvedCache {
+		if r.hasWASM() {
+			releasedWASMBytes += 512
+		}
+		r.releaseWASM()
+	}
+
+	if entry.costCache != nil {
+		entry.costCache.clear()
+		entry.costCache = nil
+	}
+	if entry.snapshot != nil && entry.snapshot.cost != nil {
+		entry.snapshot.cost.clear()
+	}
+	if entry.lkgSnap != nil && entry.lkgSnap.cost != nil {
+		entry.lkgSnap.cost.clear()
+	}
+
+	entry.lineIdx = nil
+	entry.tokens = nil
+	entry.triggerMask = 0
+	entry.projected = syntax.ProjectedSQL{}
+	entry.projSQL = ""
+	entry.projTokens = nil
+	entry.dirty = true
+	entry.scannedLen = 0
+	entry.sameHead = 0
+	entry.sameTail = 0
+	entry.semCache = nil
+	entry.semHead = 0
+	entry.semTail = 0
+	entry.astCache = nil
+	entry.astOrder = nil
+	entry.astCacheBytes = 0
+	entry.resolvedCache = nil
+	entry.resolvedOrder = nil
+	entry.resolvedCacheBytes = 0
+	entry.snapshot = nil
+	entry.lkgSnap = nil
+	entry.lkgEdits = nil
+	if !keepDeltaHistory {
+		entry.deltaHistory = nil
+	}
+
+	return releasedWASMBytes
 }
 
 type tokenDeltaEntry struct {
 	resultID string
-	data     []uint32
+	paged    pagedSemTokens
 }
 
 type cachedAST struct {
@@ -163,6 +408,45 @@ type cachedAST struct {
 	// DocumentSymbols request that needs it (see statementSymbolsLocked).
 	symbols     []stmtSymbol
 	symbolsDone bool
+
+	lastPass uint64
+	estBytes int
+}
+
+func (c *cachedAST) lastUsedPass() uint64 {
+	if c == nil {
+		return 0
+	}
+
+	return c.lastPass
+}
+
+func (c *cachedAST) estimatedBytes() int {
+	if c == nil {
+		return 0
+	}
+
+	total := c.estBytes
+	if c.flatAST != nil {
+		total += c.flatAST.EstimatedBytes()
+	}
+	if c.symbolsDone {
+		total += cap(c.symbols) * 96
+	}
+
+	return total
+}
+
+func (c *cachedAST) computeBaseBytes() int {
+	total := 192 + len(c.sql) + len(c.errMsg) + cap(c.parserTokens)*32
+	for _, ref := range c.astTableRefs {
+		total += 24 + cap(ref)*16
+		for _, part := range ref {
+			total += len(part)
+		}
+	}
+
+	return total
 }
 
 func (c *cachedAST) hasWASM() bool {
@@ -220,6 +504,44 @@ type cachedResolved struct {
 	catalogDeps    []string
 	catalogDepsAll bool
 	suggestTargets []string
+
+	lastPass uint64
+	estBytes int
+}
+
+func (r *cachedResolved) lastUsedPass() uint64 {
+	if r == nil {
+		return 0
+	}
+
+	return r.lastPass
+}
+
+func (r *cachedResolved) estimatedBytes() int {
+	if r == nil {
+		return 0
+	}
+
+	return r.estBytes
+}
+
+func (r *cachedResolved) computeBytes() int {
+	total := 320 + len(r.errMsg) +
+		cap(r.resolvedTokens)*32 +
+		cap(r.innerResults)*96 +
+		cap(r.scannedTables)*96 +
+		cap(r.unresolvedRefs)*48 +
+		cap(r.pendingRefs)*48 +
+		cap(r.declaredVars)*112 +
+		cap(r.tempTables)*96 +
+		cap(r.routines)*128 +
+		cap(r.catalogDeps)*16 +
+		cap(r.suggestTargets)*16
+	for _, fr := range r.flatResolved {
+		total += fr.EstimatedBytes()
+	}
+
+	return total
 }
 
 func (r *cachedResolved) hasWASM() bool {
@@ -254,12 +576,15 @@ type InnerAnalyzeResult struct {
 
 // DeclaredVarInfo records a DECLARE variable extracted from a script statement.
 type DeclaredVarInfo struct {
-	Name       string
-	TypeSQL    string
-	TypeName   string
-	LocalStart int
-	LocalEnd   int
-	OrigSpan   syntax.ByteSpan
+	Name          string
+	TypeSQL       string
+	TypeName      string
+	LocalStart    int
+	LocalEnd      int
+	LocalScopeEnd int
+	OrigSpan      syntax.ByteSpan
+	BlockScoped   bool
+	ScopeSpan     syntax.ByteSpan
 }
 
 // TempTableInfo records a CREATE [TEMP] TABLE schema extracted from a statement.
@@ -320,26 +645,29 @@ type BranchAnalysis struct {
 
 // DocumentSnapshot is an immutable analysis snapshot for a single document version.
 type DocumentSnapshot struct {
-	URI                string
-	Version            int
-	Text               string
-	FilePath           string
-	Options            *bqconfig.LSPOptions
-	DefaultOptions     *bqconfig.LSPOptions
-	HasExplicitOptions bool
-	PrintOptions       *formatter.PrintOptions
-	LoadedConfig       *bqconfig.LoadedConfig
-	ClientLint         *bqconfig.LintOptions
-	ClientLintDefined  bqconfig.LintDefinedFields
-	ClientLSP          *bqconfig.LSPOptions
-	ClientLSPDefined   bqconfig.LSPDefinedFields
-	Store              *catalog.Store
-	LineIndex          *syntax.LineIndex
-	Tokens             []syntax.Token
-	TriggerMask        syntax.TokenTriggerMask
-	Projected          syntax.ProjectedSQL
-	Statements         []*AnalyzedStatement
-	Branches           []BranchAnalysis
+	URI                  string
+	Version              int
+	Text                 string
+	FilePath             string
+	Options              *bqconfig.LSPOptions
+	DefaultOptions       *bqconfig.LSPOptions
+	HasExplicitOptions   bool
+	PrintOptions         *formatter.PrintOptions
+	LoadedConfig         *bqconfig.LoadedConfig
+	ClientLint           *bqconfig.LintOptions
+	ClientLintDefined    bqconfig.LintDefinedFields
+	ClientLSP            *bqconfig.LSPOptions
+	ClientLSPDefined     bqconfig.LSPDefinedFields
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
+	Store                *catalog.Store
+	LineIndex            *syntax.LineIndex
+	Tokens               []syntax.Token
+	TriggerMask          syntax.TokenTriggerMask
+	Projected            syntax.ProjectedSQL
+	Statements           []*AnalyzedStatement
+	Branches             []BranchAnalysis
 	// lintBranches holds the secondary branches parsed for Branches, in the
 	// form CheckPrepared takes, so linting does not parse them again.
 	lintBranches []linter.PreparedBranch
@@ -352,11 +680,10 @@ type DocumentSnapshot struct {
 	HasUnresolvedRefs   bool
 	StatementsTruncated bool
 	TruncatedSpan       syntax.ByteSpan
-	AllByteTokens       []ByteSemanticToken
-	AbsTokens           []AbsSemanticToken
-	TokensEncoded       []uint32
 	Diagnostics         []Diagnostic
 
+	// sem lazily builds and caches paged semantic tokens for this snapshot.
+	sem *semanticSnapshot
 	// cost memoizes documentCost, and bounds statementBounds; nil in
 	// snapshots built outside the engine, which then compute them on every
 	// call. A copy with the same text and tokens may share bounds.
@@ -443,8 +770,55 @@ func cloneLoadedConfig(cfg *bqconfig.LoadedConfig) *bqconfig.LoadedConfig {
 }
 
 type normalizedConfig struct {
-	doc                DocumentConfig
-	hasExplicitOptions bool
+	doc                  DocumentConfig
+	hasExplicitOptions   bool
+	preparedConfig       *bqconfig.LoadedConfig
+	preparedClientLSP    *bqconfig.LSPOptions
+	preparedClientLSPDef bqconfig.LSPDefinedFields
+}
+
+func (e *Engine) buildPreparedLintInputs(
+	doc DocumentConfig,
+	hasExplicitOptions bool,
+) (*bqconfig.LoadedConfig, *bqconfig.LSPOptions, bqconfig.LSPDefinedFields) {
+	prepCfg := doc.LoadedConfig
+	if prepCfg == nil {
+		var lspDef bqconfig.LSPDefinedFields
+		if hasExplicitOptions {
+			lspDef = inferredLSPDefinedFields(doc.Options)
+		}
+
+		prepCfg = &bqconfig.LoadedConfig{
+			PrintOptions: doc.PrintOptions,
+			LSP:          doc.Options,
+			LSPDefined:   lspDef,
+			Lint:         bqconfig.DefaultLintOptions(),
+		}
+	}
+
+	if (hasExplicitOptions && doc.LoadedConfig == nil) || e.defaultOpts == nil {
+		return prepCfg, doc.ClientLSP, doc.ClientLSPDefined
+	}
+
+	effLSP := bqconfig.MergeLSPOptionsOver(
+		e.defaultOpts,
+		doc.ClientLSP,
+		doc.ClientLSPDefined,
+		nil,
+		bqconfig.LSPDefinedFields{},
+	)
+	effDef := doc.ClientLSPDefined
+	if e.defaultOpts.RequirePartitionFilterSeverity.IsValid() {
+		effDef.RequirePartitionFilterSeverity = true
+	}
+	if e.defaultOpts.MissingPartitionFilterSeverity.IsValid() {
+		effDef.MissingPartitionFilterSeverity = true
+	}
+	if e.defaultOpts.ClusteringFilterSeverity.IsValid() {
+		effDef.ClusteringFilterSeverity = true
+	}
+
+	return prepCfg, effLSP, effDef
 }
 
 func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
@@ -454,7 +828,13 @@ func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 		PrintOptions: formatter.DefaultPrintOptions(),
 	}
 	if cfg == nil {
-		return normalizedConfig{doc: out}
+		prepCfg, prepLSP, prepDef := e.buildPreparedLintInputs(out, false)
+		return normalizedConfig{
+			doc:                  out,
+			preparedConfig:       prepCfg,
+			preparedClientLSP:    prepLSP,
+			preparedClientLSPDef: prepDef,
+		}
 	}
 
 	if cfg.Store != nil {
@@ -490,9 +870,14 @@ func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 		out.PrintOptions = clonePrintOptions(out.LoadedConfig.PrintOptions)
 	}
 
+	prepCfg, prepLSP, prepDef := e.buildPreparedLintInputs(out, hasExplicitOptions)
+
 	return normalizedConfig{
-		doc:                out,
-		hasExplicitOptions: hasExplicitOptions,
+		doc:                  out,
+		hasExplicitOptions:   hasExplicitOptions,
+		preparedConfig:       prepCfg,
+		preparedClientLSP:    prepLSP,
+		preparedClientLSPDef: prepDef,
 	}
 }
 
@@ -506,32 +891,53 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 	norm := e.normalizeConfig(cfg)
 	lineIdx := syntax.NewLineIndex(text)
 	tokens, mask := syntax.ScanWithFlags(text)
+	tokens = syntax.CompactTokens(tokens)
 	proj := syntax.ProjectSQL(text, tokens)
 
 	entry := &docEntry{
-		uri:                uri,
-		version:            version,
-		text:               text,
-		cfg:                norm.doc,
-		hasExplicitOptions: norm.hasExplicitOptions,
-		lineIdx:            lineIdx,
-		tokens:             tokens,
-		triggerMask:        mask,
-		projected:          proj,
-		scannedLen:         len(text),
-		sameHead:           len(text),
-		sameTail:           len(text),
-		astCache:           make(map[[32]byte]*cachedAST),
-		resolvedCache:      make(map[resolvedCacheKey]*cachedResolved),
+		uri:                  uri,
+		version:              version,
+		text:                 text,
+		cfg:                  norm.doc,
+		hasExplicitOptions:   norm.hasExplicitOptions,
+		preparedConfig:       norm.preparedConfig,
+		preparedClientLSP:    norm.preparedClientLSP,
+		preparedClientLSPDef: norm.preparedClientLSPDef,
+		lineIdx:              lineIdx,
+		tokens:               tokens,
+		triggerMask:          mask,
+		projected:            proj,
+		scannedLen:           len(text),
+		sameHead:             len(text),
+		sameTail:             len(text),
+		semHead:              len(text),
+		semTail:              len(text),
+		astCache:             make(map[[32]byte]*cachedAST),
+		resolvedCache:        make(map[resolvedCacheKey]*cachedResolved),
 	}
+	entry.touch(e.nextAccessSeq())
 
 	entry.mu.Lock()
 	e.docsMu.Lock()
+	prev := e.docs[uri]
 	e.docs[uri] = entry
 	e.docsMu.Unlock()
 
 	e.analyzeEntryLocked(entry)
 	entry.mu.Unlock()
+
+	if prev != nil {
+		prev.mu.Lock()
+		prev.closed = true
+		releasedWASMBytes := prev.hibernateLocked(true)
+		e.setEntryRetainedBytesLocked(prev, 0)
+		prev.mu.Unlock()
+		if releasedWASMBytes > 0 {
+			wasm.MaybeReclaim(releasedWASMBytes)
+		}
+	}
+
+	e.enforceRetainedCacheBudget(uri)
 
 	return nil
 }
@@ -543,43 +949,44 @@ func (e *Engine) ChangeDocument(uri string, version int, changes []syntax.TextCh
 		return ErrDocumentNotOpen
 	}
 
+	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	if err := entry.applyChangesLocked(version, changes, e.maxDocumentBytes()); err != nil {
+		entry.mu.Unlock()
+
 		return err
 	}
 
 	e.analyzeEntryLocked(entry)
+	entry.mu.Unlock()
+
+	e.enforceRetainedCacheBudget(uri)
 
 	return nil
 }
 
-// applySingleChange applies ch to curText and returns the new text, its
-// line index, the shifted last-known-good tokens, and the byte range
-// [start, end) of curText that ch replaced.
-func applySingleChange(
+// applySingleChangeText applies ch to curText and returns the new text, its
+// incrementally updated line index, and the byte range [start, end) of curText
+// that ch replaced.
+func applySingleChangeText(
 	curText string,
 	curIdx *syntax.LineIndex,
-	lkg []ByteSemanticToken,
 	ch syntax.TextChange,
-) (next string, idx *syntax.LineIndex, shifted []ByteSemanticToken, start, end int) {
+) (next string, idx *syntax.LineIndex, start, end int) {
 	if curIdx == nil {
 		curIdx = syntax.NewLineIndex(curText)
 	}
 
 	if ch.Range != nil {
 		start, end = curIdx.ByteRange(*ch.Range)
-		lkg = shiftByteTokens(lkg, start, end, len(ch.Text))
 		nextText := curText[:start] + ch.Text + curText[end:]
 
-		return nextText, syntax.NewLineIndex(nextText), lkg, start, end
+		return nextText, curIdx.Edit(nextText, start, end, len(ch.Text)), start, end
 	}
 
 	editStart, editEnd, insLen := diffReplacementBounds(curText, ch.Text)
-	lkg = shiftByteTokens(lkg, editStart, editEnd, insLen)
 
-	return ch.Text, syntax.NewLineIndex(ch.Text), lkg, editStart, editEnd
+	return ch.Text, curIdx.Edit(ch.Text, editStart, editEnd, insLen), editStart, editEnd
 }
 
 func changeResultLen(curText string, curIdx *syntax.LineIndex, ch syntax.TextChange) int {
@@ -621,26 +1028,70 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 		return ErrDocumentNotOpen
 	}
 
+	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
 
 	norm := e.normalizeConfig(cfg)
 	entry.cfg = norm.doc
 	entry.hasExplicitOptions = norm.hasExplicitOptions
+	entry.preparedConfig = norm.preparedConfig
+	entry.preparedClientLSP = norm.preparedClientLSP
+	entry.preparedClientLSPDef = norm.preparedClientLSPDef
+	releasedWASMBytes := 0
+	for _, r := range entry.resolvedCache {
+		if r.hasWASM() {
+			releasedWASMBytes += 512
+		}
+		r.releaseWASM()
+	}
 	clear(entry.resolvedCache)
 	entry.resolvedOrder = nil
+	entry.resolvedCacheBytes = 0
+	if entry.costCache != nil {
+		entry.costCache.clear()
+		entry.costCache = nil
+	}
+	if entry.snapshot != nil && entry.snapshot.cost != nil {
+		entry.snapshot.cost.clear()
+	}
 	entry.snapshot = nil
+	entry.semCache = nil
 
 	e.analyzeEntryLocked(entry)
+	entry.mu.Unlock()
+
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
+	}
+
+	e.enforceRetainedCacheBudget(uri)
 
 	return nil
 }
 
-// CloseDocument removes uri and its cached analysis state from the engine.
+// CloseDocument removes uri and releases all of its cached analysis state from the engine.
 func (e *Engine) CloseDocument(uri string) {
 	e.docsMu.Lock()
+	entry := e.docs[uri]
 	delete(e.docs, uri)
+	noDocsLeft := len(e.docs) == 0
 	e.docsMu.Unlock()
+
+	var releasedWASMBytes int
+	if entry != nil {
+		entry.mu.Lock()
+		entry.closed = true
+		releasedWASMBytes = entry.hibernateLocked(true)
+		e.setEntryRetainedBytesLocked(entry, 0)
+		entry.mu.Unlock()
+	}
+
+	if noDocsLeft && e.linter != nil {
+		e.linter.ClearStatementCache()
+	}
+	if releasedWASMBytes > 0 {
+		wasm.MaybeReclaim(releasedWASMBytes)
+	}
 }
 
 // DocumentText returns the latest source text for uri.
@@ -666,6 +1117,10 @@ func (e *Engine) LineIndex(uri string) (*syntax.LineIndex, bool) {
 
 	entry.mu.Lock()
 	idx := entry.lineIdx
+	if idx == nil {
+		idx = syntax.NewLineIndex(entry.text)
+		entry.lineIdx = idx
+	}
 	entry.mu.Unlock()
 
 	return idx, true
@@ -708,10 +1163,17 @@ func (e *Engine) ensureSnapshot(uri string) (*docEntry, *DocumentSnapshot, error
 		return nil, nil, ErrDocumentNotOpen
 	}
 
+	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	reanalyzed := entry.snapshot == nil || entry.analyzedGen != e.catalogGen.Load()
+	snap := e.ensureEntrySnapshotLocked(entry)
+	entry.mu.Unlock()
 
-	return entry, e.ensureEntrySnapshotLocked(entry), nil
+	if reanalyzed {
+		e.enforceRetainedCacheBudget(uri)
+	}
+
+	return entry, snap, nil
 }
 
 func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
@@ -721,7 +1183,8 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 		e.analyzeEntryLocked(entry)
 	} else if entry.analyzedCostGen != costGen {
 		cp := *entry.snapshot
-		cp.cost = &costMemo{}
+		cp.cost = newCostMemo(entry.costCache)
+		entry.costCache = cp.cost
 		cp.Diagnostics = e.computeDiagnostics(&cp)
 		entry.snapshot = &cp
 		entry.analyzedCostGen = costGen
@@ -730,23 +1193,39 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 	return entry.snapshot
 }
 
+type blockVarRestore struct {
+	lower   string
+	prev    DeclaredVarInfo
+	hadPrev bool
+}
+
+type blockScopeFrame struct {
+	localEnd int
+	origEnd  int
+	unbinds  []func()
+	restores []blockVarRestore
+}
+
 type scriptState struct {
-	store          *catalog.Store
-	tf             *googlesql.TypeFactory
-	overlay        *catalog.ScriptOverlay
-	analyzerOpts   *googlesql.AnalyzerOptions
-	cat            *catalog.Catalog
-	declaredVars   map[string]DeclaredVarInfo
-	allDeclVars    []DeclaredVarInfo
-	allTempTbls    []TempTableInfo
-	allRoutines    []catalog.ScriptRoutine
-	varHash        [32]byte
-	tblHash        [32]byte
-	routineHash    [32]byte
-	hashedDeclVars int
-	hashedTempTbls int
-	hashedRoutines int
-	overlayHash    [32]byte
+	store            *catalog.Store
+	tf               *googlesql.TypeFactory
+	overlay          *catalog.ScriptOverlay
+	analyzerOpts     *googlesql.AnalyzerOptions
+	cat              *catalog.Catalog
+	declaredVars     map[string]DeclaredVarInfo
+	allDeclVars      []DeclaredVarInfo
+	topLevelDeclVars uint64
+	blockScopes      []blockScopeFrame
+	overlayTables    map[string]*catalog.TableMeta
+	allTempTbls      []TempTableInfo
+	allRoutines      []catalog.ScriptRoutine
+	varHash          [32]byte
+	tblHash          [32]byte
+	routineHash      [32]byte
+	hashedDeclVars   int
+	hashedTempTbls   int
+	hashedRoutines   int
+	overlayHash      [32]byte
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
 	loopUntyped []string
@@ -861,6 +1340,10 @@ func (s *scriptState) updateOverlayDigest() {
 		s.hashedDeclVars = len(s.allDeclVars)
 		for i := range newVars {
 			dv := &newVars[i]
+			if dv.BlockScoped {
+				continue
+			}
+			s.topLevelDeclVars++
 			buf := append(stackBuf[:0], s.varHash[:]...)
 			buf = append(buf, 'V', ':')
 			buf = appendLowerBytes(buf, dv.Name)
@@ -896,7 +1379,7 @@ func (s *scriptState) updateOverlayDigest() {
 	copy(combined[0:32], s.varHash[:])
 	copy(combined[32:64], s.tblHash[:])
 	copy(combined[64:96], s.routineHash[:])
-	binary.LittleEndian.PutUint64(combined[96:104], uint64(len(s.allDeclVars)+len(s.allTempTbls)+len(s.allRoutines)))
+	binary.LittleEndian.PutUint64(combined[96:104], s.topLevelDeclVars+uint64(len(s.allTempTbls))+uint64(len(s.allRoutines)))
 	s.overlayHash = sha256.Sum256(combined[:])
 }
 
@@ -904,18 +1387,19 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	gen := e.catalogGen.Load()
 	entry.rescanIfDirtyLocked()
 	proj := entry.projected
-	spans := splitProjectedStatements(proj.SQL, entry.text, entry.tokens, entry.triggerMask)
+	spans := entry.splitProjectedStatementsLocked(proj.SQL)
 	entry.beginCachePass(len(spans))
 
 	var (
-		ss            *scriptState
-		stmts         []*AnalyzedStatement
-		truncated     bool
-		truncatedSpan syntax.ByteSpan
-		branches      []BranchAnalysis
-		lintBranches  []linter.PreparedBranch
-		hasPending    bool
-		hasUnresolved bool
+		ss             *scriptState
+		stmts          []*AnalyzedStatement
+		truncated      bool
+		truncatedSpan  syntax.ByteSpan
+		branches       []BranchAnalysis
+		lintBranches   []linter.PreparedBranch
+		hasPending     bool
+		hasUnresolved  bool
+		freshWASMBytes int
 	)
 
 	maxPinned := e.maxPinnedWASMHandles()
@@ -927,66 +1411,91 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		stmts = make([]*AnalyzedStatement, 0, min(len(spans), maxStmts))
 		if err == nil {
 			ss.catalogChanges = e.catalogChangesAt(gen)
-			stmts, truncated, truncatedSpan = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
+			stmts, truncated, truncatedSpan, freshWASMBytes = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
 		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
-		entry.endCachePass(maxPinned)
+		freshWASMBytes += entry.endCachePass(maxPinned)
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
 		if ss != nil {
 			e.catalogBuilds.Add(ss.catalogBuilds)
 		}
 	})
 
-	snap := &DocumentSnapshot{
-		cost:                &costMemo{},
-		bounds:              &boundsMemo{},
-		split:               projectedSplit{sql: proj.SQL, spans: spans},
-		URI:                 entry.uri,
-		Version:             entry.version,
-		Text:                entry.text,
-		FilePath:            entry.cfg.FilePath,
-		Options:             entry.cfg.Options,
-		DefaultOptions:      cloneLSPOptions(e.defaultOpts),
-		HasExplicitOptions:  entry.hasExplicitOptions,
-		PrintOptions:        entry.cfg.PrintOptions,
-		LoadedConfig:        entry.cfg.LoadedConfig,
-		ClientLint:          entry.cfg.ClientLint,
-		ClientLintDefined:   entry.cfg.ClientLintDefined,
-		ClientLSP:           entry.cfg.ClientLSP,
-		ClientLSPDefined:    entry.cfg.ClientLSPDefined,
-		Store:               entry.cfg.Store,
-		LineIndex:           entry.lineIdx,
-		Tokens:              entry.tokens,
-		TriggerMask:         entry.triggerMask,
-		Projected:           proj,
-		Statements:          stmts,
-		Branches:            branches,
-		lintBranches:        lintBranches,
-		DeclaredVars:        ssVars(ss),
-		TempTables:          ssTables(ss),
-		Routines:            ssRoutines(ss),
-		HasPendingTables:    hasPending,
-		HasUnresolvedRefs:   hasUnresolved,
-		StatementsTruncated: truncated,
-		TruncatedSpan:       truncatedSpan,
+	allParsed := allStatementsParsed(stmts)
+	var lkg lkgProvider
+	if !allParsed && entry.lkgSnap != nil {
+		lkg = lkgProvider{
+			snap:  entry.lkgSnap,
+			edits: slices.Clone(entry.lkgEdits),
+		}
 	}
 
-	entry.semCache = buildSemanticTokens(snap, entry.lkgTokens, entry.semCache, entry.semHead, entry.semTail)
-	entry.semHead, entry.semTail = len(entry.text), len(entry.text)
+	cost := newCostMemo(entry.costCache)
+	entry.costCache = cost
+
+	snap := &DocumentSnapshot{
+		cost:                 cost,
+		bounds:               &boundsMemo{},
+		split:                projectedSplit{sql: proj.SQL, spans: spans},
+		URI:                  entry.uri,
+		Version:              entry.version,
+		Text:                 entry.text,
+		FilePath:             entry.cfg.FilePath,
+		Options:              entry.cfg.Options,
+		DefaultOptions:       cloneLSPOptions(e.defaultOpts),
+		HasExplicitOptions:   entry.hasExplicitOptions,
+		PrintOptions:         entry.cfg.PrintOptions,
+		LoadedConfig:         entry.cfg.LoadedConfig,
+		ClientLint:           entry.cfg.ClientLint,
+		ClientLintDefined:    entry.cfg.ClientLintDefined,
+		ClientLSP:            entry.cfg.ClientLSP,
+		ClientLSPDefined:     entry.cfg.ClientLSPDefined,
+		preparedConfig:       entry.preparedConfig,
+		preparedClientLSP:    entry.preparedClientLSP,
+		preparedClientLSPDef: entry.preparedClientLSPDef,
+		Store:                entry.cfg.Store,
+		LineIndex:            entry.lineIdx,
+		Tokens:               entry.tokens,
+		TriggerMask:          entry.triggerMask,
+		Projected:            proj,
+		Statements:           stmts,
+		Branches:             branches,
+		lintBranches:         lintBranches,
+		DeclaredVars:         ssVars(ss),
+		TempTables:           ssTables(ss),
+		Routines:             ssRoutines(ss),
+		HasPendingTables:     hasPending,
+		HasUnresolvedRefs:    hasUnresolved,
+		StatementsTruncated:  truncated,
+		TruncatedSpan:        truncatedSpan,
+	}
+
+	snap.sem = &semanticSnapshot{
+		engine: e,
+		entry:  entry,
+		snap:   snap,
+		prev:   entry.semCache,
+		head:   entry.semHead,
+		tail:   entry.semTail,
+		lkg:    lkg,
+	}
+
 	snap.Diagnostics = e.computeDiagnostics(snap)
 
-	if len(snap.AllByteTokens) > 0 && allStatementsParsed(stmts) {
-		entry.lkgTokens = slicesCloneByteTokens(snap.AllByteTokens)
-	} else if len(snap.AllByteTokens) > 0 && len(entry.lkgTokens) == 0 {
-		entry.lkgTokens = slicesCloneByteTokens(snap.AllByteTokens)
+	if allParsed {
+		// All statements parsed cleanly; release any prior LKG snapshot immediately
+		// so valid edits never retain stale snapshots or clone full token arrays.
+		entry.lkgSnap = nil
+		entry.lkgEdits = nil
 	}
 
 	entry.analyzedGen = gen
 	entry.analyzedCostGen = e.costGen.Load()
 	entry.snapshot = snap
+	e.refreshEntryRetainedBytesLocked(entry)
 
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(freshWASMBytes)
 }
 
 func ssVars(ss *scriptState) []DeclaredVarInfo {
@@ -1044,15 +1553,17 @@ func allStatementsParsed(stmts []*AnalyzedStatement) bool {
 	return true
 }
 
-func slicesCloneByteTokens(in []ByteSemanticToken) []ByteSemanticToken {
-	if len(in) == 0 {
-		return nil
+func sha256String(h hash.Hash, s string, scratch []byte) [32]byte {
+	h.Reset()
+	for len(s) > 0 {
+		n := copy(scratch, s)
+		_, _ = h.Write(scratch[:n])
+		s = s[n:]
 	}
+	var sum [32]byte
+	h.Sum(sum[:0])
 
-	out := make([]ByteSemanticToken, len(in))
-	copy(out, in)
-
-	return out
+	return sum
 }
 
 func (e *Engine) analyzeStatementsLocked(
@@ -1063,8 +1574,14 @@ func (e *Engine) analyzeStatementsLocked(
 	ss *scriptState,
 	maxStmts int,
 	maxPinned int,
-) (stmts []*AnalyzedStatement, truncated bool, truncatedSpan syntax.ByteSpan) {
-	stmts = make([]*AnalyzedStatement, 0, min(len(spans), maxStmts))
+) (stmts []*AnalyzedStatement, truncated bool, truncatedSpan syntax.ByteSpan, freshWASMBytes int) {
+	capStmts := min(len(spans), maxStmts)
+	stmts = make([]*AnalyzedStatement, 0, capStmts)
+	stmtSlab := make([]AnalyzedStatement, capStmts)
+	hasher := sha256.New()
+	var hashScratch [1024]byte
+	enforceSQLByteCap := e.maxPinnedWASM <= 0
+	pinnedSQLBytes := 0
 
 	for _, sp := range spans {
 		stmtSQL := proj.SQL[sp.Start:sp.End]
@@ -1074,15 +1591,18 @@ func (e *Engine) analyzeStatementsLocked(
 
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
 		if len(stmts) >= maxStmts {
-			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}
+			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}, freshWASMBytes
 		}
 
-		stmtHash := sha256.Sum256([]byte(stmtSQL))
+		stmtHash := sha256String(hasher, stmtSQL, hashScratch[:])
+		prevParses := e.freshParses.Load()
 		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
+		freshParse := e.freshParses.Load() != prevParses
 
 		// SQL takes the cache entry's copy of the same text, not stmtSQL:
 		// resolved results derive strings from it and outlive this pass.
-		st := &AnalyzedStatement{
+		st := &stmtSlab[len(stmts)]
+		*st = AnalyzedStatement{
 			ShadowSpan:     syntax.ByteSpan{Start: sp.Start, End: sp.End},
 			OrigSpan:       syntax.ByteSpan{Start: origStart, End: origEnd},
 			SQL:            cachedAST.sql,
@@ -1101,68 +1621,66 @@ func (e *Engine) analyzeStatementsLocked(
 		}
 
 		var (
-			rKey      resolvedCacheKey
-			hasResKey bool
+			cachedRes *cachedResolved
+			hasRes    bool
 		)
+		prevAnalyses := e.freshAnalyses.Load()
 		if cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt)) {
-			if rKey, hasResKey = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); hasResKey {
-				entry.markResolvedActive(rKey)
+			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); hasRes {
+				entry.markResolvedActive(cachedRes)
 			}
 		}
+		freshAnalyze := e.freshAnalyses.Load() != prevAnalyses
 
-		if len(stmts) >= maxPinned {
-			// Retain lightweight pure-Go IR/tokens/diagnostics, but release
-			// C++/WASM handles immediately so large files stay bounded in WASM RAM.
-			cachedAST.releaseWASM()
-			if hasResKey {
-				entry.resolvedCache[rKey].releaseWASM()
-			}
-			st.ASTStmt = nil
-			st.ResolvedStmt = nil
-			st.ResolvedStmts = nil
-			st.Catalog = nil
-		}
+		releaseHandles := len(stmts) >= maxPinned ||
+			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
+		deltaPinned, deltaFresh := manageStmtWASMHandlesLocked(
+			st, cachedAST, cachedRes, hasRes, len(stmtSQL), releaseHandles, freshParse || freshAnalyze,
+		)
+		pinnedSQLBytes += deltaPinned
+		freshWASMBytes += deltaFresh
 
 		stmts = append(stmts, st)
 	}
 
-	return stmts, false, syntax.ByteSpan{}
+	return stmts, false, syntax.ByteSpan{}, freshWASMBytes
 }
 
-func pruneStmtCacheLocked[K comparable, V any](
-	cache map[K]V,
-	order []K,
-	active map[K]struct{},
-	maxIdle int,
-) []K {
-	if len(order) == 0 {
-		return order
-	}
-
-	idleCount := 0
-	for _, k := range order {
-		if _, isActive := active[k]; !isActive {
-			idleCount++
+func manageStmtWASMHandlesLocked(
+	st *AnalyzedStatement,
+	ast *cachedAST,
+	res *cachedResolved,
+	hasRes bool,
+	stmtLen int,
+	releaseHandles bool,
+	didFreshWASM bool,
+) (pinnedDelta, freshDelta int) {
+	if releaseHandles {
+		// Retain lightweight pure-Go IR/tokens/diagnostics, but release
+		// C++/WASM handles immediately so large files stay bounded in WASM RAM.
+		ast.releaseWASM()
+		if hasRes {
+			res.releaseWASM()
 		}
-	}
-
-	if idleCount <= maxIdle {
-		return order
-	}
-
-	toDrop := idleCount - maxIdle
-	kept := make([]K, 0, len(order)-toDrop)
-	for _, k := range order {
-		if _, isActive := active[k]; !isActive && toDrop > 0 {
-			delete(cache, k)
-			toDrop--
-			continue
+		st.ASTStmt = nil
+		st.ResolvedStmt = nil
+		st.ResolvedStmts = nil
+		st.Catalog = nil
+		if didFreshWASM {
+			wasm.MaybeReclaim(stmtLen)
 		}
 
-		kept = append(kept, k)
+		return 0, 0
 	}
 
-	return kept
+	if ast.hasWASM() || (hasRes && res.hasWASM()) {
+		pinnedDelta = stmtLen
+	}
+	if didFreshWASM {
+		freshDelta = stmtLen
+	}
+
+	return pinnedDelta, freshDelta
 }
 
 func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
@@ -1180,8 +1698,9 @@ func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
 }
 
 func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte) *cachedAST {
-	entry.markASTActive(stmtHash)
 	if c, ok := entry.astCache[stmtHash]; ok {
+		entry.markASTActive(c)
+
 		return c
 	}
 
@@ -1229,6 +1748,8 @@ func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [
 		stmtKind:       stmtKind,
 		astTableRefs:   astTableRefs,
 	}
+	c.estBytes = c.computeBaseBytes()
+	entry.markASTActive(c)
 
 	putASTCacheLocked(entry, stmtHash, c)
 
@@ -1261,6 +1782,9 @@ func (e *Engine) parseSingleStatementWASM(stmtSQL string) (*googlesql.ParserOutp
 }
 
 func putASTCacheLocked(entry *docEntry, key [32]byte, val *cachedAST) {
+	if entry.astCache == nil {
+		entry.astCache = make(map[[32]byte]*cachedAST)
+	}
 	if _, exists := entry.astCache[key]; !exists {
 		entry.astOrder = append(entry.astOrder, key)
 	}
@@ -1275,7 +1799,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 	st *AnalyzedStatement,
 	gen uint64,
 	ss *scriptState,
-) (resolvedCacheKey, bool) {
+) (*cachedResolved, bool) {
 	key := resolvedCacheKey{
 		stmtHash:       st.Hash,
 		overlayDigest:  ss.overlayHash,
@@ -1289,13 +1813,13 @@ func (e *Engine) analyzeCachedStatementLocked(
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
 		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables, cached.routines)
 
-		return key, true
+		return cached, true
 	}
 
 	if strings.Contains(st.SQL, "__bqpls_expr_") {
 		st.HasExprPlaceholder = true
 
-		return resolvedCacheKey{}, false
+		return nil, false
 	}
 
 	e.freshAnalyses.Add(1)
@@ -1311,10 +1835,11 @@ func (e *Engine) analyzeCachedStatementLocked(
 	runtime.KeepAlive(tmpOut)
 	res.analyzedGen = gen
 	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	res.estBytes = res.computeBytes()
 	putResolvedCacheLocked(entry, key, res)
 	applyCachedResolvedToStmt(st, res)
 
-	return key, true
+	return res, true
 }
 
 func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
@@ -1340,6 +1865,10 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo, routines []catalog.ScriptRoutine) {
 	changedVar := false
 	for _, dv := range vars {
+		if dv.BlockScoped {
+			ss.allDeclVars = append(ss.allDeclVars, dv)
+			continue
+		}
 		typNode, err := catalog.AnalyzeType(dv.TypeSQL, ss.analyzerOpts, ss.tf)
 		if err == nil && !isNilNode(typNode) {
 			if addErr := ss.overlay.AddVariable(dv.Name, typNode); addErr == nil {
@@ -1353,6 +1882,10 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 	for _, tt := range tables {
 		if tt.Meta != nil {
 			_ = ss.overlay.AddTableMeta(tt.Meta)
+			if ss.overlayTables == nil {
+				ss.overlayTables = make(map[string]*catalog.TableMeta)
+			}
+			ss.overlayTables[tt.Ref.NormalizedKey()] = tt.Meta
 			ss.allTempTbls = append(ss.allTempTbls, tt)
 		}
 	}
@@ -1372,6 +1905,9 @@ func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempT
 }
 
 func putResolvedCacheLocked(entry *docEntry, key resolvedCacheKey, val *cachedResolved) {
+	if entry.resolvedCache == nil {
+		entry.resolvedCache = make(map[resolvedCacheKey]*cachedResolved)
+	}
 	if _, exists := entry.resolvedCache[key]; !exists {
 		entry.resolvedOrder = append(entry.resolvedOrder, key)
 	}
@@ -1533,6 +2069,38 @@ func (e *Engine) bindForInVariable(
 	}
 }
 
+func (s *scriptState) pushBlockScope(localEnd, origEnd int) {
+	s.blockScopes = append(s.blockScopes, blockScopeFrame{
+		localEnd: localEnd,
+		origEnd:  origEnd,
+	})
+}
+
+func (s *scriptState) popBlockScope() {
+	if len(s.blockScopes) == 0 {
+		return
+	}
+
+	frame := s.blockScopes[len(s.blockScopes)-1]
+	s.blockScopes = s.blockScopes[:len(s.blockScopes)-1]
+
+	for _, unbind := range slices.Backward(frame.unbinds) {
+		unbind()
+	}
+
+	for _, r := range slices.Backward(frame.restores) {
+		if r.hadPrev {
+			s.declaredVars[r.lower] = r.prev
+		} else {
+			delete(s.declaredVars, r.lower)
+		}
+	}
+
+	if len(frame.unbinds) > 0 {
+		s.catStale = true
+	}
+}
+
 func (e *Engine) walkBeginEndBlock(
 	stmtSQL string,
 	om *syntax.OffsetMap,
@@ -1541,10 +2109,28 @@ func (e *Engine) walkBeginEndBlock(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
-	sl, _ := blk.StatementListNode()
-	e.walkStatementList(stmtSQL, om, shadowStart, sl, ss, res)
-
+	bs, be, hasSpan := astNodeByteRange(blk)
 	hl, _ := blk.HandlerList()
+
+	bodyEnd := be
+	bodyHasSpan := hasSpan
+	if !isNilNode(hl) {
+		if hs, _, hasHSpan := astNodeByteRange(hl); hasHSpan && (!bodyHasSpan || hs < bodyEnd) {
+			bodyEnd = hs
+			bodyHasSpan = true
+		}
+	}
+
+	bodyOrigEnd := 0
+	if bodyHasSpan {
+		_, bodyOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+bodyEnd)
+	}
+
+	sl, _ := blk.StatementListNode()
+	ss.pushBlockScope(bodyEnd, bodyOrigEnd)
+	e.walkStatementList(stmtSQL, om, shadowStart, sl, ss, res)
+	ss.popBlockScope()
+
 	if isNilNode(hl) {
 		return
 	}
@@ -1552,8 +2138,19 @@ func (e *Engine) walkBeginEndBlock(
 	n := astNumChildren(hl)
 	for i := range n {
 		if h, ok := astChild(hl, i).(*googlesql.ASTExceptionHandler); ok && !isNilNode(h) {
+			hLocalEnd := be
+			hOrigEnd := 0
+			if hs, he, hasHSpan := astNodeByteRange(h); hasHSpan {
+				hLocalEnd = he
+				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+hs, shadowStart+he)
+			} else if hasSpan {
+				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+be)
+			}
+
 			hsl, _ := h.StatementList()
+			ss.pushBlockScope(hLocalEnd, hOrigEnd)
 			e.walkStatementList(stmtSQL, om, shadowStart, hsl, ss, res)
+			ss.popBlockScope()
 		}
 	}
 }
@@ -1711,14 +2308,39 @@ func registerSingleDeclaredVar(
 		OrigSpan:   syntax.ByteSpan{Start: os, End: oe},
 	}
 
+	inBlock := len(ss.blockScopes) > 0
 	added := false
-	if !isNilNode(resolvedType) {
-		if addErr := ss.overlay.AddVariable(name, resolvedType); addErr == nil {
-			added = true
+	if inBlock {
+		frame := &ss.blockScopes[len(ss.blockScopes)-1]
+		info.BlockScoped = true
+		info.LocalScopeEnd = frame.localEnd
+		info.ScopeSpan = syntax.ByteSpan{Start: os, End: frame.origEnd}
+
+		if !isNilNode(resolvedType) {
+			if unbind, bindErr := ss.overlay.BindVariable(name, resolvedType); bindErr == nil {
+				frame.unbinds = append(frame.unbinds, unbind)
+				added = true
+			}
 		}
+
+		lower := strings.ToLower(name)
+		prev, hadPrev := ss.declaredVars[lower]
+		frame.restores = append(frame.restores, blockVarRestore{
+			lower:   lower,
+			prev:    prev,
+			hadPrev: hadPrev,
+		})
+		ss.declaredVars[lower] = info
+	} else {
+		if !isNilNode(resolvedType) {
+			if addErr := ss.overlay.AddVariable(name, resolvedType); addErr == nil {
+				added = true
+			}
+		}
+
+		ss.declaredVars[strings.ToLower(name)] = info
 	}
 
-	ss.declaredVars[strings.ToLower(name)] = info
 	ss.allDeclVars = append(ss.allDeclVars, info)
 	res.declaredVars = append(res.declaredVars, info)
 
@@ -2045,7 +2667,12 @@ func registerTempTableFromResolved(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
-	namePath, cols, isTemp, ok := extractCreateTableColumns(rs)
+	if alterStmt, ok := rs.(*googlesql.ResolvedAlterTableStmt); ok && !isNilNode(alterStmt) {
+		applyAlterTableToOverlay(alterStmt, ss, res)
+		return
+	}
+
+	namePath, cols, isTemp, isReplace, ok := extractCreateTableColumns(rs)
 	if !ok {
 		return
 	}
@@ -2061,13 +2688,20 @@ func registerTempTableFromResolved(
 			return
 		}
 	} else {
-		if _, exists := ss.store.GetTable(ref); exists {
-			return
+		if !isReplace {
+			if _, exists := ss.store.GetTable(ref); exists {
+				return
+			}
 		}
 		if err := ss.overlay.AddTableMeta(meta); err != nil {
 			return
 		}
 	}
+
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+	ss.overlayTables[ref.NormalizedKey()] = meta
 
 	var localSpan, origSpan syntax.ByteSpan
 	if nameNode := ddlTargetNameNode(astStmt); !isNilNode(nameNode) {
@@ -2084,11 +2718,107 @@ func registerTempTableFromResolved(
 	ss.updateOverlayDigest()
 }
 
-func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, ok bool) {
+func applyAlterTableToOverlay(
+	stmt *googlesql.ResolvedAlterTableStmt,
+	ss *scriptState,
+	res *cachedResolved,
+) {
+	namePath, _ := stmt.NamePath()
+	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	if ref.Table == "" {
+		return
+	}
+
+	key := ref.NormalizedKey()
+	base := ss.overlayTables[key]
+	if base == nil {
+		if tm, ok := ss.store.GetTable(ref); ok {
+			base = tm
+		}
+	}
+	if base == nil {
+		return
+	}
+
+	actions, err := stmt.AlterActionList()
+	if err != nil || len(actions) == 0 {
+		return
+	}
+
+	cols := slices.Clone(base.Schema)
+	changed := false
+	for _, act := range actions {
+		var ok bool
+		cols, ok = applyAlterColumnAction(ref, cols, act)
+		if ok {
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+
+	updated := *base
+	updated.Schema = cols
+	if ss.overlayTables == nil {
+		ss.overlayTables = make(map[string]*catalog.TableMeta)
+	}
+	ss.overlayTables[key] = &updated
+	if err := ss.overlay.AddTableMeta(&updated); err != nil {
+		return
+	}
+
+	info := TempTableInfo{Ref: ref, Meta: &updated}
+	ss.allTempTbls = append(ss.allTempTbls, info)
+	res.tempTables = append(res.tempTables, info)
+	ss.updateOverlayDigest()
+}
+
+func applyAlterColumnAction(
+	ref catalog.TableRef,
+	cols []catalog.ColumnMeta,
+	act googlesql.ResolvedAlterActionNode,
+) ([]catalog.ColumnMeta, bool) {
+	switch a := act.(type) {
+	case *googlesql.ResolvedAddColumnAction:
+		cd, err := a.ColumnDefinition()
+		if err != nil || isNilNode(cd) {
+			return cols, false
+		}
+		nm, _ := cd.Name()
+		tp, _ := cd.Type()
+		if nm == "" || slices.ContainsFunc(cols, func(c catalog.ColumnMeta) bool {
+			return strings.EqualFold(c.Name, nm)
+		}) {
+			return cols, false
+		}
+		addedMeta := catalog.NewOverlayTableMeta(ref, []catalog.OverlayColumn{{Name: nm, Type: tp}}, false)
+		if len(addedMeta.Schema) == 0 {
+			return cols, false
+		}
+		return append(cols, addedMeta.Schema[0]), true
+	case *googlesql.ResolvedDropColumnAction:
+		nm, _ := a.Name()
+		if nm == "" {
+			return cols, false
+		}
+		prevLen := len(cols)
+		cols = slices.DeleteFunc(cols, func(c catalog.ColumnMeta) bool {
+			return strings.EqualFold(c.Name, nm)
+		})
+		return cols, len(cols) != prevLen
+	default:
+		return cols, false
+	}
+}
+
+func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {
 	switch stmt := rs.(type) {
 	case *googlesql.ResolvedCreateTableAsSelectStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		outCols, _ := stmt.OutputColumnList()
 		for _, oc := range outCols {
@@ -2103,10 +2833,12 @@ func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []s
 			}
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	case *googlesql.ResolvedCreateTableStmt:
 		scope, scopeErr := stmt.CreateScope()
 		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
+		mode, modeErr := stmt.CreateMode()
+		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
 		namePath, _ = stmt.NamePath()
 		colDefs, _ := stmt.ColumnDefinitionList()
 		for _, cd := range colDefs {
@@ -2118,9 +2850,9 @@ func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []s
 			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
 		}
 
-		return namePath, cols, isTemp, true
+		return namePath, cols, isTemp, isReplace, true
 	default:
-		return nil, nil, false, false
+		return nil, nil, false, false, false
 	}
 }
 
@@ -2163,47 +2895,44 @@ func prewarmBrokenStatementTables(store *catalog.Store, stmts []*AnalyzedStateme
 
 	defProj := store.DefaultProject()
 	defDS := store.DefaultDataset()
+	temps := make(map[string]struct{})
 
 	for _, st := range stmts {
-		if st == nil || st.ParseErr == nil || st.SQL == "" {
+		if st == nil {
 			continue
 		}
 
-		for _, ref := range extractTableRefsFromTokens(st.SQL, defProj, defDS) {
+		if st.ParseErr == nil {
+			if st.FlatAST != nil {
+				addFlatASTTempTables(st.FlatAST, temps)
+			}
+			continue
+		}
+
+		if st.SQL == "" {
+			continue
+		}
+
+		for _, ref := range extractTableRefsFromTokensWithTemps(st.SQL, defProj, defDS, temps) {
 			_, _ = store.GetTable(ref)
 		}
+		addUnparsedTempTables(st.SQL, temps)
 	}
 }
 
 func extractTableRefsFromTokens(sql, defProj, defDS string) []catalog.TableRef {
-	toks := syntax.Scan(sql)
-	nonTrivia := collectNonTriviaTokens(toks)
-	var refs []catalog.TableRef
+	return extractTableRefsFromTokensWithTemps(sql, defProj, defDS, nil)
+}
 
-	for i := range nonTrivia {
-		kw := strings.ToUpper(nonTrivia[i].Text(sql))
-		if kw != "FROM" && kw != "JOIN" {
-			continue
-		}
+func extractTableRefsFromTokensWithTemps(sql, defProj, defDS string, temps map[string]struct{}) []catalog.TableRef {
+	tables := statementTablesFromTokens(sql, temps)
+	if len(tables) == 0 {
+		return nil
+	}
 
-		if i+1 >= len(nonTrivia) {
-			continue
-		}
-
-		nextTok := nonTrivia[i+1]
-		if nextTok.Kind == syntax.TokenBacktickIdent {
-			raw := nextTok.Text(sql)
-			if len(raw) < 2 || !strings.HasSuffix(raw, "`") {
-				continue
-			}
-		}
-
-		parts, _ := readDottedIdentFromTokens(sql, nonTrivia, i+1)
-		if len(parts) == 0 {
-			continue
-		}
-
-		ref := tableRefFromPath(parts, defProj, defDS)
+	refs := make([]catalog.TableRef, 0, len(tables))
+	for _, t := range tables {
+		ref := tableRefFromPath(t.parts, defProj, defDS)
 		if ref.Table != "" {
 			refs = append(refs, ref)
 		}
@@ -2214,9 +2943,10 @@ func extractTableRefsFromTokens(sql, defProj, defDS string) []catalog.TableRef {
 
 func buildTempTableMeta(ref catalog.TableRef, cols []catalog.OverlayColumn, isTemp bool) *catalog.TableMeta {
 	meta := &catalog.TableMeta{
-		Ref:    ref,
-		Type:   catalog.TableTypeTable,
-		IsTemp: isTemp,
+		Ref:       ref,
+		Type:      catalog.TableTypeTable,
+		IsTemp:    isTemp,
+		IsOverlay: true,
 	}
 
 	for _, col := range cols {
@@ -2301,8 +3031,10 @@ func (e *Engine) analyzeBranchesLocked(
 		return nil, nil
 	}
 
+	hasher := sha256.New()
+	var hashScratch [1024]byte
 	resolved := syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
-		c := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
+		c := e.getOrParseASTLocked(entry, stmtSQL, sha256String(hasher, stmtSQL, hashScratch[:]))
 
 		return c, c.parseErr == nil && !isNilNode(c.astStmt)
 	})

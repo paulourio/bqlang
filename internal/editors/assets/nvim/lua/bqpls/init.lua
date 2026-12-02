@@ -277,7 +277,12 @@ function M.attach(bufnr)
 end
 
 function M.setup(opts)
-  M._opts = vim.tbl_deep_extend("force", {}, opts or {})
+  vim.g.loaded_bqpls = 1
+  if type(opts) == "table" then
+    M._opts = vim.tbl_deep_extend("force", type(M._opts) == "table" and M._opts or {}, opts)
+  elseif type(M._opts) ~= "table" then
+    M._opts = {}
+  end
   apply_highlights()
 
   local group = vim.api.nvim_create_augroup("bqpls_lsp", { clear = true })

@@ -68,6 +68,7 @@ type FixResult struct {
 	Converged     bool               `json:"converged,omitempty"`
 	TableRefs     []catalog.TableRef `json:"-"`
 	ModelRefs     []catalog.TableRef `json:"-"`
+	RoutineRefs   []catalog.TableRef `json:"-"`
 }
 
 // Fix applies eligible autofixes to src iteratively until convergence or MaxIterations.
@@ -328,54 +329,141 @@ func (l *Linter) finalizeFixLoop(
 	settings fixLoopSettings,
 	state *fixLoopState,
 ) error {
+	var (
+		preFormatSrc    string
+		preFormatInput  PreparedInput
+		preFormatDiags  []Diagnostic
+		preFormatCached *PreparedInput
+	)
 	if state.curSrc != state.origSrc {
 		formattedSrc, formattedChanged := l.applyFormatAfterFix(
 			state.origSrc, state.curSrc, state.origInput, state.curInput, eff, settings,
 		)
 		if formattedChanged {
+			preFormatSrc = state.curSrc
+			preFormatInput = state.curInput
+			preFormatDiags = state.diags
+			preFormatCached = state.cachedPrepared
 			state.curSrc = formattedSrc
 			state.formatted = true
 			state.cachedPrepared = nil
 		}
 	}
 
-	if state.iterations > 0 && (!state.converged || state.formatted) {
-		var diags []Diagnostic
-		var err error
-		if state.cachedPrepared != nil {
-			state.curInput = *state.cachedPrepared
-			diags, err = l.checkPreparedWithConfig(ctx, state.curInput, eff)
-		} else {
-			var prepared PreparedInput
-			prepared, err = l.prepareInput(ctx, state.curSrc, opts.CheckOptions, eff)
-			if err == nil {
-				state.curInput = prepared
-				diags, err = l.checkPreparedWithConfig(ctx, state.curInput, eff)
-			}
-		}
+	if state.iterations == 0 || (state.converged && !state.formatted) {
+		return nil
+	}
 
+	curInput, diags, err := l.checkFixLoopSource(ctx, state.curSrc, state.cachedPrepared, opts.CheckOptions, eff)
+	if err != nil {
+		return err
+	}
+
+	state.curInput = curInput
+	if !state.formatted {
+		state.diags = diags
+
+		return nil
+	}
+
+	return l.finishFormattedFixCheck(ctx, opts, eff, state, preFormatSrc, preFormatInput, preFormatDiags, preFormatCached, diags)
+}
+
+func (l *Linter) finishFormattedFixCheck(
+	ctx context.Context,
+	opts FixOptions,
+	eff effectiveConfig,
+	state *fixLoopState,
+	preFormatSrc string,
+	preFormatInput PreparedInput,
+	preFormatDiags []Diagnostic,
+	preFormatCached *PreparedInput,
+	postDiags []Diagnostic,
+) error {
+	baselineDiags := preFormatDiags
+	baselineInput := preFormatInput
+	if !state.converged {
+		var err error
+		baselineInput, baselineDiags, err = l.checkFixLoopSource(ctx, preFormatSrc, preFormatCached, opts.CheckOptions, eff)
 		if err != nil {
 			return err
 		}
-
-		state.diags = diags
 	}
 
+	// Formatting after fix convergence must never unsuppress inline
+	// -- noqa directives or introduce new diagnostics (e.g. BQL001).
+	if formatIntroducedDiagnostics(baselineDiags, postDiags) {
+		state.curSrc = preFormatSrc
+		state.curInput = baselineInput
+		state.diags = baselineDiags
+		state.formatted = false
+
+		return nil
+	}
+
+	state.diags = postDiags
+
 	return nil
+}
+
+func (l *Linter) checkFixLoopSource(
+	ctx context.Context,
+	src string,
+	cached *PreparedInput,
+	opts CheckOptions,
+	eff effectiveConfig,
+) (PreparedInput, []Diagnostic, error) {
+	if cached != nil {
+		diags, err := l.checkPreparedWithConfig(ctx, *cached, eff)
+
+		return *cached, diags, err
+	}
+
+	prepared, err := l.prepareInput(ctx, src, opts, eff)
+	if err != nil {
+		return PreparedInput{}, nil, err
+	}
+
+	diags, err := l.checkPreparedWithConfig(ctx, prepared, eff)
+
+	return prepared, diags, err
+}
+
+func formatIntroducedDiagnostics(before, after []Diagnostic) bool {
+	if len(after) > len(before) {
+		return true
+	}
+
+	beforeCounts := make(map[string]int, len(before))
+	for _, d := range before {
+		beforeCounts[d.Code]++
+	}
+
+	afterCounts := make(map[string]int, len(after))
+	for _, d := range after {
+		afterCounts[d.Code]++
+		if afterCounts[d.Code] > beforeCounts[d.Code] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
 	skipped := collectSkippedFixes(s.curInput, s.diags, eff.fixableRules, s.quarantinedCodes)
 
 	var (
-		refs      []catalog.TableRef
-		modelRefs []catalog.TableRef
+		refs        []catalog.TableRef
+		modelRefs   []catalog.TableRef
+		routineRefs []catalog.TableRef
 	)
 	if eff.resolve && eff.store != nil {
 		defProj := eff.store.DefaultProject()
 		defDS := eff.store.DefaultDataset()
 		refs = CollectPreparedTableRefs(s.curInput, defProj, defDS)
 		modelRefs = CollectPreparedModelRefs(s.curInput, defProj, defDS)
+		routineRefs = CollectPreparedRoutineRefs(s.curInput, defProj, defDS)
 	}
 
 	return &FixResult{
@@ -391,6 +479,7 @@ func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
 		Converged:     s.converged,
 		TableRefs:     refs,
 		ModelRefs:     modelRefs,
+		RoutineRefs:   routineRefs,
 	}
 }
 

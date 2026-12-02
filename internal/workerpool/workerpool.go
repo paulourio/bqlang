@@ -55,7 +55,7 @@ type Pool struct {
 
 	// local, when set, handles requests in this process through localW,
 	// a slot that is never started or stopped.
-	local     func(req []byte) []byte
+	local     func(ctx context.Context, req []byte) []byte
 	localW    *worker
 	localIdle bool
 
@@ -83,6 +83,14 @@ func New(role string, maxWorkers int) *Pool {
 // whichever frees first, local or worker, so the process's own parser stays
 // busy alongside the workers.
 func NewWithLocal(role string, maxWorkers int, local func(req []byte) []byte) *Pool {
+	return NewWithLocalContext(role, maxWorkers, func(_ context.Context, req []byte) []byte {
+		return local(req)
+	})
+}
+
+// NewWithLocalContext is like NewWithLocal but passes the caller's context
+// into the in-process local handler.
+func NewWithLocalContext(role string, maxWorkers int, local func(ctx context.Context, req []byte) []byte) *Pool {
 	p := New(role, maxWorkers)
 	p.local = local
 	p.localW = &worker{local: true}
@@ -119,7 +127,7 @@ func (p *Pool) Call(ctx context.Context, req []byte) ([]byte, error) {
 	}
 
 	if w.local {
-		resp := p.local(req)
+		resp := p.local(ctx, req)
 		p.release(w)
 
 		return resp, nil
@@ -164,6 +172,10 @@ func (p *Pool) Call(ctx context.Context, req []byte) ([]byte, error) {
 }
 
 func (p *Pool) acquire(ctx context.Context) (*worker, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -385,10 +397,14 @@ func startWorker(exe, role string, env []string) (*worker, error) {
 
 	out, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = in.Close()
+
 		return nil, err
 	}
 
 	if err := cmd.Start(); err != nil {
+		_ = in.Close()
+
 		return nil, err
 	}
 

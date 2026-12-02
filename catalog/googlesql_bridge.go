@@ -115,9 +115,10 @@ func (o *ScriptOverlay) AddVariable(name string, typeNode googlesql.Googlesql_Ty
 // NewOverlayTableMeta constructs a TableMeta from resolved overlay columns.
 func NewOverlayTableMeta(ref TableRef, cols []OverlayColumn, isTemp bool) *TableMeta {
 	meta := &TableMeta{
-		Ref:    ref,
-		Type:   TableTypeTable,
-		IsTemp: isTemp,
+		Ref:       ref,
+		Type:      TableTypeTable,
+		IsTemp:    isTemp,
+		IsOverlay: true,
 	}
 
 	for _, col := range cols {
@@ -599,7 +600,7 @@ func (c *Catalog) MissedRefs(mark AnalysisMark, referenced map[string]struct{}) 
 	st.mu.Unlock()
 
 	for _, ref := range pendingAll {
-		if st.store.IsPending(ref) {
+		if st.store.IsAnyPending(ref) {
 			pending = append(pending, ref)
 		}
 	}
@@ -657,7 +658,7 @@ func (c *Catalog) PendingRefs() []TableRef {
 
 	out := make([]TableRef, 0, len(refs))
 	for _, ref := range refs {
-		if c.state.store.IsPending(ref) {
+		if c.state.store.IsAnyPending(ref) {
 			out = append(out, ref)
 		}
 	}
@@ -665,14 +666,14 @@ func (c *Catalog) PendingRefs() []TableRef {
 	return out
 }
 
-// HasPendingTables reports whether any missed table from analysis is currently
-// pending an asynchronous fetch.
+// HasPendingTables reports whether any missed table, model, or routine from
+// analysis is currently pending an asynchronous fetch.
 func (c *Catalog) HasPendingTables() bool {
 	c.state.mu.Lock()
 	refs := sortedRefsFromMap(c.state.pending)
 	c.state.mu.Unlock()
 
-	return slices.ContainsFunc(refs, c.state.store.IsPending)
+	return slices.ContainsFunc(refs, c.state.store.IsAnyPending)
 }
 
 // sortedRefsFromMap returns the refs of m ordered by full name. Every key of
@@ -846,7 +847,7 @@ func (c *catalogState) tableNotFoundError(parts []string) error {
 
 func (c *catalogState) recordMiss(ref TableRef) {
 	key := ref.FullName()
-	isPending := c.store.IsPending(ref) || c.store.IsRoutinePending(ref)
+	isPending := c.store.IsAnyPending(ref)
 
 	c.mu.Lock()
 	if _, seen := c.unresolved[key]; !seen {
@@ -862,6 +863,19 @@ func (c *catalogState) recordMiss(ref TableRef) {
 
 		c.pending[key] = ref
 	}
+	c.mu.Unlock()
+}
+
+// recordPending records ref as pending an asynchronous fetch without adding it
+// to c.unresolved. Used for stubbed lookups (such as in-flight stored procedure
+// fetches) so pending state is visible to MissedRefs/PendingRefs without
+// suppressing unrelated argument-expression diagnostics.
+func (c *catalogState) recordPending(ref TableRef) {
+	key := ref.FullName()
+
+	c.mu.Lock()
+	c.missLog.pending = append(c.missLog.pending, key)
+	c.pending[key] = ref
 	c.mu.Unlock()
 }
 
@@ -1599,7 +1613,7 @@ func (c *catalogState) lookupStoredProcedure(path, norm []string, upper string) 
 	}
 
 	if c.store.IsRoutinePending(ref) {
-		c.recordMiss(ref)
+		c.recordPending(ref)
 	}
 
 	return nil, false, nil

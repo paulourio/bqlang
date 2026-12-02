@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -27,7 +28,21 @@ const (
 	dryRunCacheTTL        = 5 * time.Minute
 	maxDryRunCacheEntries = 256
 	maxLocalConfigBytes   = 1 << 20 // 1 MiB cap for local gcloud/ADC config files
+	dryRunStackBufLen     = 1024
 )
+
+type dryRunKey [sha256.Size]byte
+
+type dryRunHasher struct {
+	h   hash.Hash
+	buf [dryRunStackBufLen]byte
+}
+
+var dryRunHasherPool = sync.Pool{
+	New: func() any {
+		return &dryRunHasher{h: sha256.New()}
+	},
+}
 
 // DryRunResult holds byte-processing and query metadata returned by BigQuery jobs.insert (dryRun=true).
 type DryRunResult struct {
@@ -107,7 +122,7 @@ type bigQueryAPIErrorEnvelope struct {
 }
 
 type dryRunRequestItem struct {
-	key            string
+	key            dryRunKey
 	project        string
 	dataset        string
 	sql            string
@@ -135,7 +150,7 @@ func (c *RestClient) DryRunQuery(ctx context.Context, projectID, defaultDataset,
 		return nil, fmt.Errorf("DryRunQuery context: %w", err)
 	}
 
-	key := "dryrun:" + dryRunCacheKey(projectID, defaultDataset, querySQL)
+	key := dryRunFlightKey(projectID, defaultDataset, querySQL)
 
 	val, err := c.doFlight(ctx, key, func(flightCtx context.Context) (any, error) {
 		return c.executeDryRun(flightCtx, projectID, defaultDataset, querySQL)
@@ -244,7 +259,7 @@ func (c *RestClient) doPOST(
 	tokProvider TokenProvider,
 ) ([]byte, error) {
 	body, err := c.doPOSTOnce(ctx, endpoint, payload, tokProvider)
-	if err != nil && errors.Is(err, ErrUnauthorized) && !c.customAuth && c.defaultAuth != nil {
+	if err != nil && errors.Is(err, errHTTPUnauthorized) && !c.customAuth && c.defaultAuth != nil {
 		if retryTok, ok := c.defaultAuth.fallbackAfterUnauthorized(ctx, true); ok {
 			return c.doPOSTOnce(ctx, endpoint, payload, func(context.Context) (string, error) {
 				return retryTok, nil
@@ -317,7 +332,15 @@ func mapDryRunHTTPStatus(statusCode int, body []byte) error {
 		return fmt.Errorf("%w: %s", ErrDryRunRejected, msg)
 	}
 
-	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+	if statusCode == http.StatusUnauthorized {
+		if msg := extractBigQueryErrorMessage(body); msg != "" {
+			return fmt.Errorf("%w: %w: http %d: %s", ErrUnauthorized, errHTTPUnauthorized, statusCode, msg)
+		}
+
+		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
+	}
+
+	if statusCode == http.StatusForbidden {
 		if msg := extractBigQueryErrorMessage(body); msg != "" {
 			return fmt.Errorf("%w: http %d: %s", ErrUnauthorized, statusCode, msg)
 		}
@@ -344,16 +367,67 @@ func extractBigQueryErrorMessage(body []byte) string {
 	return snippet
 }
 
-func dryRunCacheKey(project, dataset, querySQL string) string {
-	normalizedSQL := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(querySQL), ";"))
-	h := sha256.New()
-	h.Write([]byte(strings.TrimSpace(project)))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.TrimSpace(dataset)))
-	h.Write([]byte{0})
-	h.Write([]byte(normalizedSQL))
+func normalizeDryRunSQL(querySQL string) string {
+	return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(querySQL), ";"))
+}
 
-	return hex.EncodeToString(h.Sum(nil))
+func writeStringToHasher(st *dryRunHasher, s string) {
+	for len(s) > 0 {
+		n := copy(st.buf[:], s)
+		_, _ = st.h.Write(st.buf[:n])
+		s = s[n:]
+	}
+}
+
+func dryRunDigest(project, dataset, querySQL string) dryRunKey {
+	proj := strings.TrimSpace(project)
+	ds := strings.TrimSpace(dataset)
+	sql := normalizeDryRunSQL(querySQL)
+
+	total := len(proj) + 1 + len(ds) + 1 + len(sql)
+	if total <= dryRunStackBufLen {
+		var buf [dryRunStackBufLen]byte
+		n := copy(buf[:], proj)
+		buf[n] = 0
+		n++
+		n += copy(buf[n:], ds)
+		buf[n] = 0
+		n++
+		n += copy(buf[n:], sql)
+
+		return sha256.Sum256(buf[:n])
+	}
+
+	st, _ := dryRunHasherPool.Get().(*dryRunHasher)
+	if st == nil {
+		st = &dryRunHasher{h: sha256.New()}
+	}
+	st.h.Reset()
+	writeStringToHasher(st, proj)
+	st.buf[0] = 0
+	_, _ = st.h.Write(st.buf[:1])
+	writeStringToHasher(st, ds)
+	st.buf[0] = 0
+	_, _ = st.h.Write(st.buf[:1])
+	writeStringToHasher(st, sql)
+	sumSlice := st.h.Sum(st.buf[:0])
+
+	var out dryRunKey
+	copy(out[:], sumSlice)
+	dryRunHasherPool.Put(st)
+
+	return out
+}
+
+func dryRunFlightKey(project, dataset, querySQL string) string {
+	const prefix = "dryrun:"
+	sum := dryRunDigest(project, dataset, querySQL)
+
+	var buf [len(prefix) + sha256.Size*2]byte
+	copy(buf[:len(prefix)], prefix)
+	hex.Encode(buf[len(prefix):], sum[:])
+
+	return string(buf[:])
 }
 
 // WithOnDryRunUpdate registers a callback invoked after an async dry-run job completes.
@@ -619,14 +693,77 @@ func (v DryRunVersion) Unchanged(later DryRunVersion) bool {
 	return v.expires.IsZero() || later.at.Before(v.expires)
 }
 
+// DryRunLookup holds the fresh cached dry-run result, recent dry-run error,
+// and in-flight pending state for a single query.
+type DryRunLookup struct {
+	Result  *DryRunResult
+	Error   *DryRunError
+	Pending bool
+}
+
+func (s *Store) bumpDryRunGenLocked() {
+	s.dryRunGen++
+	s.costGen.Add(1)
+	s.dryRunEntries.Store(int64(len(s.dryRuns)))
+	s.dryRunNegEntries.Store(int64(len(s.dryRunNeg)))
+	s.dryRunPendingEntries.Store(int64(len(s.dryRunPending)))
+}
+
+// LookupDryRun returns the fresh cached DryRunResult, recent DryRunError, and
+// in-flight pending status for (project, dataset, querySQL) under a single
+// digest computation and lock acquisition.
+func (s *Store) LookupDryRun(project, dataset, querySQL string) DryRunLookup {
+	if s == nil {
+		return DryRunLookup{}
+	}
+
+	if s.dryRunEntries.Load() == 0 && s.dryRunNegEntries.Load() == 0 && s.dryRunPendingEntries.Load() == 0 {
+		return DryRunLookup{}
+	}
+
+	if strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
+		return DryRunLookup{}
+	}
+
+	key := dryRunDigest(project, dataset, querySQL)
+	now := s.now()
+
+	var (
+		res     *DryRunResult
+		dryErr  *DryRunError
+		pending bool
+	)
+
+	s.mu.RLock()
+	if entry, ok := s.dryRuns[key]; ok && entry.result != nil && now.Sub(entry.fetchedAt) <= dryRunCacheTTL {
+		res = entry.result
+	}
+	if neg, ok := s.dryRunNeg[key]; ok && neg.errInfo.Message != "" && now.Before(neg.retryAt) {
+		cp := neg.errInfo
+		dryErr = &cp
+	}
+	_, pending = s.dryRunPending[key]
+	s.mu.RUnlock()
+
+	if res != nil {
+		res = res.Clone()
+	}
+
+	return DryRunLookup{
+		Result:  res,
+		Error:   dryErr,
+		Pending: pending,
+	}
+}
+
 // GetDryRun returns a fresh cached DryRunResult for (project, dataset, querySQL)
 // without blocking on network I/O.
 func (s *Store) GetDryRun(project, dataset, querySQL string) (*DryRunResult, bool) {
-	if s == nil || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
+	if s == nil || s.dryRunEntries.Load() == 0 || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
 		return nil, false
 	}
 
-	key := dryRunCacheKey(project, dataset, querySQL)
+	key := dryRunDigest(project, dataset, querySQL)
 	now := s.now()
 
 	s.mu.RLock()
@@ -647,11 +784,11 @@ func (s *Store) GetDryRun(project, dataset, querySQL string) (*DryRunResult, boo
 // GetDryRunError returns a recent cached DryRunError for (project, dataset, querySQL)
 // without blocking on network I/O.
 func (s *Store) GetDryRunError(project, dataset, querySQL string) (*DryRunError, bool) {
-	if s == nil || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
+	if s == nil || s.dryRunNegEntries.Load() == 0 || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
 		return nil, false
 	}
 
-	key := dryRunCacheKey(project, dataset, querySQL)
+	key := dryRunDigest(project, dataset, querySQL)
 	now := s.now()
 
 	s.mu.RLock()
@@ -673,7 +810,7 @@ func (s *Store) PutDryRun(project, dataset, querySQL string, res *DryRunResult) 
 		return
 	}
 
-	key := dryRunCacheKey(project, dataset, querySQL)
+	key := dryRunDigest(project, dataset, querySQL)
 	now := s.now()
 	cp := res.Clone()
 	if cp.FetchedAt.IsZero() {
@@ -688,11 +825,11 @@ func (s *Store) PutDryRun(project, dataset, querySQL string, res *DryRunResult) 
 
 // IsDryRunPending reports whether a dry-run request for (project, dataset, querySQL) is in flight.
 func (s *Store) IsDryRunPending(project, dataset, querySQL string) bool {
-	if s == nil || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
+	if s == nil || s.dryRunPendingEntries.Load() == 0 || strings.TrimSpace(project) == "" || strings.TrimSpace(querySQL) == "" {
 		return false
 	}
 
-	key := dryRunCacheKey(project, dataset, querySQL)
+	key := dryRunDigest(project, dataset, querySQL)
 
 	s.mu.RLock()
 	_, ok := s.dryRunPending[key]
@@ -717,7 +854,7 @@ func (s *Store) RequestDryRun(project, dataset, querySQL string, force bool, ref
 		return false
 	}
 
-	key := dryRunCacheKey(project, dataset, querySQL)
+	key := dryRunDigest(project, dataset, querySQL)
 	now := s.now()
 
 	s.mu.Lock()
@@ -748,7 +885,7 @@ func (s *Store) RequestDryRun(project, dataset, querySQL string, force bool, ref
 	}
 
 	s.dryRunPending[key] = struct{}{}
-	s.dryRunGen++
+	s.bumpDryRunGenLocked()
 	s.mu.Unlock()
 
 	item := dryRunRequestItem{
@@ -765,7 +902,7 @@ func (s *Store) RequestDryRun(project, dataset, querySQL string, force bool, ref
 	default:
 		s.mu.Lock()
 		delete(s.dryRunPending, key)
-		s.dryRunGen++
+		s.bumpDryRunGenLocked()
 		s.mu.Unlock()
 
 		return false
@@ -797,7 +934,7 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 
 	s.mu.Lock()
 	delete(s.dryRunPending, item.key)
-	s.dryRunGen++
+	s.bumpDryRunGenLocked()
 
 	updated := false
 	switch {
@@ -844,15 +981,16 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 	}
 }
 
-func (s *Store) deleteDryRunLocked(key string) {
+func (s *Store) deleteDryRunLocked(key dryRunKey) {
 	if _, existed := s.dryRuns[key]; !existed {
 		return
 	}
 
 	delete(s.dryRuns, key)
-	s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k string) bool {
+	s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k dryRunKey) bool {
 		return k == key
 	})
+	s.bumpDryRunGenLocked()
 }
 
 func (s *Store) evictExpiredDryRunsLocked(now time.Time) bool {
@@ -865,7 +1003,7 @@ func (s *Store) evictExpiredDryRunsLocked(now time.Time) bool {
 	}
 
 	if pruned {
-		s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k string) bool {
+		s.dryRunOrder = slices.DeleteFunc(s.dryRunOrder, func(k dryRunKey) bool {
 			_, ok := s.dryRuns[k]
 
 			return !ok
@@ -875,9 +1013,7 @@ func (s *Store) evictExpiredDryRunsLocked(now time.Time) bool {
 	return pruned
 }
 
-func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
-	s.dryRunGen++
-
+func (s *Store) putDryRunLocked(key dryRunKey, res *DryRunResult, now time.Time) {
 	if _, exists := s.dryRuns[key]; !exists {
 		if len(s.dryRuns) >= maxDryRunCacheEntries {
 			s.evictExpiredDryRunsLocked(now)
@@ -896,11 +1032,10 @@ func (s *Store) putDryRunLocked(key string, res *DryRunResult, now time.Time) {
 		result:    res,
 		fetchedAt: now,
 	}
+	s.bumpDryRunGenLocked()
 }
 
-func (s *Store) recordDryRunNegativeLocked(key string, now time.Time, err error) {
-	s.dryRunGen++
-
+func (s *Store) recordDryRunNegativeLocked(key dryRunKey, now time.Time, err error) {
 	if _, exists := s.dryRunNeg[key]; !exists && len(s.dryRunNeg) >= maxNegCacheEntries {
 		for k, e := range s.dryRunNeg {
 			if !now.Before(e.retryAt) {
@@ -925,17 +1060,18 @@ func (s *Store) recordDryRunNegativeLocked(key string, now time.Time, err error)
 		FetchedAt: now,
 	}
 	s.dryRunNeg[key] = entry
+	s.bumpDryRunGenLocked()
 }
 
-func evictOldestDryRunNeg(m map[string]dryRunNegEntry) {
+func evictOldestDryRunNeg(m map[dryRunKey]dryRunNegEntry) {
 	var (
-		victimKey string
+		victimKey dryRunKey
 		victimAt  time.Time
 		hasVictim bool
 	)
 
 	for k, e := range m {
-		if !hasVictim || e.retryAt.Before(victimAt) || (e.retryAt.Equal(victimAt) && k < victimKey) {
+		if !hasVictim || e.retryAt.Before(victimAt) || (e.retryAt.Equal(victimAt) && bytes.Compare(k[:], victimKey[:]) < 0) {
 			victimKey = k
 			victimAt = e.retryAt
 			hasVictim = true

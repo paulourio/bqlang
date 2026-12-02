@@ -22,6 +22,7 @@ type prewarmTarget struct {
 	parsed      *linter.ParsedInput
 	tableRefs   []catalog.TableRef
 	modelRefs   []catalog.TableRef
+	routineRefs []catalog.TableRef
 	store       *catalog.Store
 	bigQueryAPI bool
 	defProject  string
@@ -40,12 +41,13 @@ func newPrewarmTarget(parsed *linter.ParsedInput, store *catalog.Store, lspOpts 
 	}
 }
 
-// newPrewarmTargetFromRefs returns a prewarm target from table and model refs
-// already extracted on a worker parser.
-func newPrewarmTargetFromRefs(tableRefs, modelRefs []catalog.TableRef, store *catalog.Store, lspOpts *bqconfig.LSPOptions) *prewarmTarget {
+// newPrewarmTargetFromRefs returns a prewarm target from table, model, and
+// routine refs already extracted on a worker parser.
+func newPrewarmTargetFromRefs(tableRefs, modelRefs, routineRefs []catalog.TableRef, store *catalog.Store, lspOpts *bqconfig.LSPOptions) *prewarmTarget {
 	return &prewarmTarget{
 		tableRefs:   tableRefs,
 		modelRefs:   modelRefs,
+		routineRefs: routineRefs,
 		store:       store,
 		bigQueryAPI: lspOpts != nil && lspOpts.BigQueryAPIEnabled,
 		defProject:  store.DefaultProject(),
@@ -53,13 +55,19 @@ func newPrewarmTargetFromRefs(tableRefs, modelRefs []catalog.TableRef, store *ca
 	}
 }
 
+type prewarmKind uint8
+
+const (
+	prewarmTable prewarmKind = iota
+	prewarmModel
+	prewarmRoutine
+)
+
 type prewarmItem struct {
 	store   *catalog.Store
 	ref     catalog.TableRef
 	waitAPI bool
-	// model marks the model of an ML.PREDICT call, which analysis types
-	// once the store has it.
-	model bool
+	kind    prewarmKind
 }
 
 func prewarmBatch(ctx context.Context, targets []*prewarmTarget, timeout time.Duration) {
@@ -97,9 +105,12 @@ func prewarmBatch(ctx context.Context, targets []*prewarmTarget, timeout time.Du
 				}
 
 				it := pending[idx]
-				if it.model {
+				switch it.kind {
+				case prewarmModel:
 					_, _ = it.store.WaitForModel(ctx, it.ref, timeout)
-				} else {
+				case prewarmRoutine:
+					_, _ = it.store.WaitForRoutine(ctx, it.ref, timeout)
+				default:
 					_, _ = it.store.WaitForTable(ctx, it.ref, timeout)
 				}
 			}
@@ -113,19 +124,19 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 	type dedupKey struct {
 		store *catalog.Store
 		ref   string
-		model bool
+		kind  prewarmKind
 	}
 
 	byKey := make(map[dedupKey]int)
 	var items []prewarmItem
 
 	for _, t := range targets {
-		if t == nil || t.store == nil || (t.parsed == nil && len(t.tableRefs) == 0 && len(t.modelRefs) == 0) {
+		if t == nil || t.store == nil || (t.parsed == nil && len(t.tableRefs) == 0 && len(t.modelRefs) == 0 && len(t.routineRefs) == 0) {
 			continue
 		}
 
-		add := func(ref catalog.TableRef, model bool) {
-			k := dedupKey{store: t.store, ref: ref.NormalizedKey(), model: model}
+		add := func(ref catalog.TableRef, kind prewarmKind) {
+			k := dedupKey{store: t.store, ref: ref.NormalizedKey(), kind: kind}
 			if idx, exists := byKey[k]; exists {
 				if t.bigQueryAPI {
 					items[idx].waitAPI = true
@@ -139,23 +150,29 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 				store:   t.store,
 				ref:     ref,
 				waitAPI: t.bigQueryAPI,
-				model:   model,
+				kind:    kind,
 			})
 		}
 
 		tableRefs := t.tableRefs
 		modelRefs := t.modelRefs
+		routineRefs := t.routineRefs
 		if t.parsed != nil {
 			tableRefs = t.parsed.TableRefs(t.defProject, t.defDataset)
 			modelRefs = t.parsed.ModelRefs(t.defProject, t.defDataset)
+			routineRefs = t.parsed.RoutineRefs(t.defProject, t.defDataset)
 		}
 
 		for _, ref := range tableRefs {
-			add(ref, false)
+			add(ref, prewarmTable)
 		}
 
 		for _, ref := range modelRefs {
-			add(ref, true)
+			add(ref, prewarmModel)
+		}
+
+		for _, ref := range routineRefs {
+			add(ref, prewarmRoutine)
 		}
 	}
 
@@ -167,12 +184,20 @@ func enqueuePrewarmItems(items []prewarmItem) []prewarmItem {
 
 	for _, it := range items {
 		var ok bool
-		if it.model {
+		switch it.kind {
+		case prewarmModel:
 			_, ok = it.store.GetModel(it.ref)
-		} else if prefix, isWild := strings.CutSuffix(it.ref.Table, "*"); isWild {
-			_, ok = it.store.MatchWildcardTable(it.ref.Project, it.ref.Dataset, prefix)
-		} else {
-			_, ok = it.store.GetTable(it.ref)
+		case prewarmRoutine:
+			_, ok = it.store.GetRoutine(it.ref)
+			if !ok && it.store.IsRoutineNotFound(it.ref) {
+				ok = true
+			}
+		default:
+			if prefix, isWild := strings.CutSuffix(it.ref.Table, "*"); isWild {
+				_, ok = it.store.MatchWildcardTable(it.ref.Project, it.ref.Dataset, prefix)
+			} else {
+				_, ok = it.store.GetTable(it.ref)
+			}
 		}
 
 		if !ok && it.waitAPI {

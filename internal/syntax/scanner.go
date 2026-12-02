@@ -417,7 +417,26 @@ func Scan(src string) []Token {
 // ScanWithFlags tokenizes src like Scan while accumulating lexical trigger
 // flags in a single zero-extra-allocation pass.
 func ScanWithFlags(src string) ([]Token, TokenTriggerMask) {
-	return ScanWithFlagsSized(src, len(src)/4+1)
+	return ScanWithFlagsSized(src, len(src)/3+4)
+}
+
+// CompactTokens returns an exact-sized copy of tokens when its backing array
+// holds significant unused trailing capacity, preventing long-lived caches
+// from retaining over-allocated scanner slices.
+func CompactTokens(tokens []Token) []Token {
+	if len(tokens) == 0 {
+		return nil
+	}
+
+	slack := max(8, len(tokens)/8)
+	if cap(tokens) <= len(tokens)+slack {
+		return tokens
+	}
+
+	out := make([]Token, len(tokens))
+	copy(out, tokens)
+
+	return out
 }
 
 // ScanWithFlagsSized is ScanWithFlags with room for n tokens reserved up

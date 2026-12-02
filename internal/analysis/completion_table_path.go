@@ -154,6 +154,17 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 	idx := len(toks) - 1
 	partial := ""
 
+	// Handle TokenNumber with an interior dot (e.g. "FROM acme-419203.2026|"
+	// where scanSQLNumber scanned "419203.2026" as one floating-point token).
+	if seg, tail, prevIdx, ok := splitDottedNumberSeg(prefix, toks, idx); ok {
+		segs, kwIdx, leadOK := collectPrecedingDottedPath(prefix, toks, prevIdx, []string{seg})
+		if !leadOK || kwIdx < 0 || !isTableIntroKeywordAt(prefix, toks, kwIdx) {
+			return tablePathContext{}, false
+		}
+
+		return tablePathContext{segs: segs, partial: tail}, true
+	}
+
 	// If cursor is on a trailing partial path segment (e.g. "FROM proj.ds.sh|", "FROM my-proj|", or "FROM sh|"), step past it.
 	if seg, nextIdx, ok := walkBackwardTablePathSeg(prefix, toks, idx); ok && toks[idx].Kind != syntax.TokenBacktickIdent {
 		partial = seg
@@ -167,8 +178,8 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 		}
 	}
 
-	// Must now be sitting on a '.' that separates path segments.
-	if toks[idx].Kind != syntax.TokenPunct || toks[idx].Text(prefix) != "." {
+	// Must now be sitting on a '.' or a dot-terminated number (e.g. "419203.") that separates path segments.
+	if !isPathDotToken(prefix, toks[idx]) {
 		return tablePathContext{}, false
 	}
 
@@ -180,19 +191,81 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 	return tablePathContext{segs: segs, partial: partial}, true
 }
 
-func walkPrecedingDottedPath(prefix string, toks []syntax.Token, dotIdx int) (segs []string, kwIdx int, ok bool) {
-	idx := dotIdx
-	var rev []string
+func isPathDotToken(prefix string, tok syntax.Token) bool {
+	if tok.Kind == syntax.TokenPunct && tok.Text(prefix) == "." {
+		return true
+	}
 
-	for idx >= 0 && toks[idx].Kind == syntax.TokenPunct && toks[idx].Text(prefix) == "." {
-		segIdx := prevNonTrivia(toks, idx-1)
-		rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx)
-		if !segOK || rawSeg == "" {
-			return nil, -1, false
+	return isDotTerminatedNumber(prefix, tok)
+}
+
+func isDotTerminatedNumber(prefix string, tok syntax.Token) bool {
+	if tok.Kind != syntax.TokenNumber {
+		return false
+	}
+
+	txt := tok.Text(prefix)
+
+	return len(txt) > 1 && strings.HasSuffix(txt, ".") && strings.Count(txt, ".") == 1
+}
+
+// splitDottedNumberSeg handles a trailing TokenNumber that contains an interior
+// dot (e.g. "419203.2026" in "FROM acme-analytics-419203.2026|"), returning the
+// completed segment before the dot ("acme-analytics-419203") and the partial
+// segment after the dot ("2026").
+func splitDottedNumberSeg(prefix string, toks []syntax.Token, endIdx int) (seg, partial string, prevIdx int, ok bool) {
+	if endIdx < 0 || endIdx >= len(toks) || toks[endIdx].Kind != syntax.TokenNumber {
+		return "", "", -1, false
+	}
+
+	txt := toks[endIdx].Text(prefix)
+	dotOff := strings.IndexByte(txt, '.')
+	if dotOff <= 0 || dotOff >= len(txt)-1 || strings.Count(txt, ".") != 1 {
+		return "", "", -1, false
+	}
+
+	startIdx := walkBackwardHyphenStart(prefix, toks, endIdx)
+	if toks[startIdx].Kind != syntax.TokenIdent {
+		return "", "", -1, false
+	}
+
+	raw := prefix[toks[startIdx].Start : toks[endIdx].Start+dotOff]
+
+	return raw, txt[dotOff+1:], prevNonTrivia(toks, startIdx-1), true
+}
+
+func walkPrecedingDottedPath(prefix string, toks []syntax.Token, dotIdx int) (segs []string, kwIdx int, ok bool) {
+	return collectPrecedingDottedPath(prefix, toks, dotIdx, nil)
+}
+
+func collectPrecedingDottedPath(prefix string, toks []syntax.Token, startIdx int, rev []string) (segs []string, kwIdx int, ok bool) {
+	idx := startIdx
+
+	for idx >= 0 {
+		if toks[idx].Kind == syntax.TokenPunct && toks[idx].Text(prefix) == "." {
+			segIdx := prevNonTrivia(toks, idx-1)
+			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx)
+			if !segOK || rawSeg == "" {
+				return nil, -1, false
+			}
+
+			rev = append(rev, rawSeg)
+			idx = prevIdx
+			continue
 		}
 
-		rev = append(rev, rawSeg)
-		idx = prevIdx
+		if isDotTerminatedNumber(prefix, toks[idx]) {
+			rawSeg, prevIdx, segOK := walkBackwardDotTerminatedNumberSeg(prefix, toks, idx)
+			if !segOK || rawSeg == "" {
+				return nil, -1, false
+			}
+
+			rev = append(rev, rawSeg)
+			idx = prevIdx
+			continue
+		}
+
+		break
 	}
 
 	if len(rev) == 0 {
@@ -206,8 +279,10 @@ func walkPrecedingDottedPath(prefix string, toks []syntax.Token, dotIdx int) (se
 
 func isUnquotedPathSegPart(prefix string, tok syntax.Token) bool {
 	switch tok.Kind {
-	case syntax.TokenIdent, syntax.TokenNumber:
+	case syntax.TokenIdent:
 		return true
+	case syntax.TokenNumber:
+		return !strings.Contains(tok.Text(prefix), ".")
 	case syntax.TokenOperator:
 		return tok.Text(prefix) == "-"
 	case syntax.TokenPunct:
@@ -215,6 +290,31 @@ func isUnquotedPathSegPart(prefix string, tok syntax.Token) bool {
 	default:
 		return false
 	}
+}
+
+func walkBackwardHyphenStart(prefix string, toks []syntax.Token, endIdx int) int {
+	startIdx := endIdx
+	for startIdx > 0 {
+		prev := toks[startIdx-1]
+		if prev.End != toks[startIdx].Start || !isUnquotedPathSegPart(prefix, prev) {
+			break
+		}
+
+		startIdx--
+	}
+
+	return startIdx
+}
+
+func walkBackwardDotTerminatedNumberSeg(prefix string, toks []syntax.Token, endIdx int) (seg string, prevIdx int, ok bool) {
+	startIdx := walkBackwardHyphenStart(prefix, toks, endIdx)
+	if toks[startIdx].Kind != syntax.TokenIdent {
+		return "", -1, false
+	}
+
+	raw := prefix[toks[startIdx].Start : toks[endIdx].End-1]
+
+	return raw, prevNonTrivia(toks, startIdx-1), true
 }
 
 func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (seg string, prevIdx int, ok bool) {
@@ -235,16 +335,7 @@ func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (s
 		return "", -1, false
 	}
 
-	startIdx := endIdx
-	for startIdx > 0 {
-		prev := toks[startIdx-1]
-		if prev.End != toks[startIdx].Start || !isUnquotedPathSegPart(prefix, prev) {
-			break
-		}
-
-		startIdx--
-	}
-
+	startIdx := walkBackwardHyphenStart(prefix, toks, endIdx)
 	if toks[startIdx].Kind != syntax.TokenIdent {
 		return "", -1, false
 	}

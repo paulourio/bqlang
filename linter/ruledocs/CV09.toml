@@ -1,5 +1,5 @@
 rationale = """
-Teams often need to keep certain names out of SQL: deprecated tables, scratch prefixes like `tmp_`, or keywords they have chosen not to use. List them in `blocked_words`, which matches whole keywords and identifiers case-insensitively, or in `blocked_regex`. String literals and comments are never matched. The rule reports nothing until one of the two is set.
+Teams often need to keep certain names out of SQL: deprecated tables, scratch prefixes like `tmp_`, or keywords they have chosen not to use. List them in `blocked_words`, which matches whole keywords and identifiers case-insensitively, or in `blocked_regex`. String literals and comments are never matched. By default only SQL keywords and identifiers are checked; set `match_source = true` to inspect Jinja template identifiers in the raw source as well. The rule reports nothing until `blocked_words` or `blocked_regex` is set.
 """
 
 [[examples]]

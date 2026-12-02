@@ -124,7 +124,7 @@ func TestModelCacheBound(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		return s.putModelLocked(fmt.Sprintf("p.d.m%d", i), meta, clock.Now())
+		return s.putModelLocked(fmt.Sprintf("p.d.m%d", i), meta, clock.Now(), false)
 	}
 
 	for i := range maxCachedModels {

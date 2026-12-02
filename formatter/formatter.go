@@ -133,7 +133,7 @@ func (p *formatterState) flushCommentsUpTo(pos int) {
 }
 
 func (p *formatterState) emitComment(c *extensions.Comment) {
-	image := strings.ReplaceAll(c.Image, "\v", p.sentinels.verticalTab)
+	image := p.sentinels.escapeControlBytes(c.Image)
 	if c.IsMultiline() {
 		image = strings.ReplaceAll(image, "\n", p.sentinels.lineBreak)
 	}

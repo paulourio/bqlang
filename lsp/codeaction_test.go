@@ -30,6 +30,7 @@ func modernCaps() lsp.ClientCapabilities {
 				},
 				CodeDescriptionSupport: true,
 				DataSupport:            true,
+				VersionSupport:         true,
 			},
 			CodeAction: &lsp.CodeActionClientCapabilities{
 				CodeActionLiteralSupport: &lsp.CodeActionLiteralSupport{
@@ -48,6 +49,9 @@ func modernCaps() lsp.ClientCapabilities {
 func literalOnlyCaps() lsp.ClientCapabilities {
 	return lsp.ClientCapabilities{
 		TextDocument: &lsp.TextDocumentClientCapabilities{
+			PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{
+				VersionSupport: true,
+			},
 			CodeAction: &lsp.CodeActionClientCapabilities{
 				CodeActionLiteralSupport: &lsp.CodeActionLiteralSupport{
 					CodeActionKind: lsp.CodeActionKindValueSet{ValueSet: []string{"quickfix", "source"}},

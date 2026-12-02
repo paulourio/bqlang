@@ -264,8 +264,13 @@ func uniqueIdentifier(a *sqlir.FlatAST, base string) string {
 
 func abbreviateSQL(s string, maxLen int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > maxLen {
-		return s[:maxLen-3] + "..."
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		if maxLen <= 3 {
+			return "..."
+		}
+
+		return string(runes[:maxLen-3]) + "..."
 	}
 
 	return s

@@ -194,13 +194,26 @@ func (m RuleMeta) presets() bqconfig.RulePresetSet {
 	return s
 }
 
+type noqaCodeStrings struct {
+	sqlLine        string // " -- noqa: CODE"
+	jinjaLine      string // " {# noqa: CODE #}"
+	commaCode      string // ", CODE"
+	spaceCode      string // " CODE"
+	blockBefore    string // "/* noqa: CODE */ "
+	blockBeforePad string // " /* noqa: CODE */ "
+}
+
 type ruleRegistry struct {
 	rules              []RuleMeta
+	byCode             map[string]RuleID
 	byKey              map[string]RuleID
 	byPrefix           map[string]RuleSet
 	defaultSet         RuleSet
 	allSet             RuleSet
 	resolutionRequired RuleSet
+	hasLexicalHandler  RuleSet
+	hasStmtHandler     RuleSet
+	hasScriptHandler   RuleSet
 	// byPreset holds each rule set's members, indexed by bqconfig.RulePreset.
 	byPreset   []RuleSet
 	bindings   [MaxRules]rules.RuleBinding
@@ -211,6 +224,9 @@ type ruleRegistry struct {
 	requiredKinds [MaxRules][8]uint64
 	// specs holds each rule's prepared bqconfig.RuleSpec, indexed like rules.
 	specs []bqconfig.RuleSpec
+	// noqaStrings holds pre-formatted noqa edit snippets per RuleID to avoid
+	// per-diagnostic string concatenation allocations.
+	noqaStrings [MaxRules]noqaCodeStrings
 }
 
 var globalRegistry = buildGlobalRegistry()
@@ -287,6 +303,10 @@ func ResolveSelector(selector string) (RuleSet, bool) {
 }
 
 func lookupRuleID(codeOrSlug string) (RuleID, bool) {
+	if id, ok := globalRegistry.byCode[codeOrSlug]; ok {
+		return id, true
+	}
+
 	trimmed := strings.TrimSpace(codeOrSlug)
 	if trimmed == "" {
 		return InvalidRuleID, false
@@ -319,6 +339,7 @@ func buildGlobalRegistry() *ruleRegistry {
 	reg := &ruleRegistry{
 		rules:    make([]RuleMeta, len(defs)),
 		specs:    make([]bqconfig.RuleSpec, len(defs)),
+		byCode:   make(map[string]RuleID, len(defs)),
 		byKey:    make(map[string]RuleID, len(defs)*3),
 		byPrefix: make(map[string]RuleSet, 16),
 	}
@@ -335,6 +356,15 @@ func buildGlobalRegistry() *ruleRegistry {
 
 		reg.rules[i] = m
 		reg.specs[i] = m.RuleSpec().Prepared()
+		reg.byCode[m.Code] = id
+		reg.noqaStrings[id] = noqaCodeStrings{
+			sqlLine:        " -- noqa: " + m.Code,
+			jinjaLine:      " {# noqa: " + m.Code + " #}",
+			commaCode:      ", " + m.Code,
+			spaceCode:      " " + m.Code,
+			blockBefore:    "/* noqa: " + m.Code + " */ ",
+			blockBeforePad: " /* noqa: " + m.Code + " */ ",
+		}
 		reg.allSet = reg.allSet.With(id)
 		if m.DefaultEnabled {
 			reg.defaultSet = reg.defaultSet.With(id)
@@ -405,6 +435,18 @@ func (r *ruleRegistry) registerBinding(b rules.RuleBinding) {
 	r.rules[id].RequiredKinds = slices.Clone(b.RequiredKinds)
 	r.requiredKinds[id] = [8]uint64{}
 	sqlir.SetKindMask(&r.requiredKinds[id], b.RequiredKinds...)
+
+	if b.CheckLexical != nil {
+		r.hasLexicalHandler = r.hasLexicalHandler.With(id)
+	}
+
+	if b.CheckStmt != nil {
+		r.hasStmtHandler = r.hasStmtHandler.With(id)
+	}
+
+	if b.CheckScript != nil {
+		r.hasScriptHandler = r.hasScriptHandler.With(id)
+	}
 
 	if b.CheckASTNode != nil {
 		r.dispatcher.Register(id, r.rules[id].Code, b.RequiredTokens, b.ASTKinds, b.RequiredKinds, b.CheckASTNode)
@@ -509,7 +551,7 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("ST11", "unused-join", "Unused JOIN", "Flags outer joins whose columns are never referenced.", CategoryStructure, true, warn, ResolutionRequired, ApplicabilityNone, nil, TagUnnecessary),
 		metaEntry("ST12", "consecutive-semicolons", "Consecutive semicolons", "Flags redundant consecutive semicolons creating empty statements.", CategoryStructure, true, warn, ResolutionNone, ApplicabilitySafe, nil, TagUnnecessary),
 
-		// 62 BigQuery-native and meta rules
+		// 63 BigQuery-native and meta rules
 		metaEntry("BQP001", bqconfig.SlugRequirePartitionFilter, "Require partition filter", "Scanned table requires a sargable filter on its partition column.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugRequirePartitionFilter}),
 		metaEntry("BQP002", bqconfig.SlugMissingPartitionFilter, "Missing partition filter", "Partitioned table scanned without a sargable partition filter.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugMissingPartitionFilter}),
 		metaEntry("BQP003", bqconfig.SlugClusteringFilter, "Clustering filter", "Clustered table scanned without a sargable filter on its leading cluster key.", CategoryBQPerformance, true, warn, ResolutionRequired, ApplicabilityNone, []string{bqconfig.LegacySlugClusteringFilter}),

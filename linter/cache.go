@@ -284,6 +284,21 @@ func ComputeSchemaDigestWithModels(
 	modelRefs []catalog.TableRef,
 	waitTimeout time.Duration,
 ) []byte {
+	return ComputeSchemaDigestWithCatalog(ctx, store, resolve, refs, modelRefs, nil, waitTimeout)
+}
+
+// ComputeSchemaDigestWithCatalog computes a deterministic digest over sorted
+// unique catalog table refs, BigQuery ML model refs, and stored procedure refs.
+// When resolve is false or store is nil, it returns an empty non-nil slice ([]byte{}).
+func ComputeSchemaDigestWithCatalog(
+	ctx context.Context,
+	store *catalog.Store,
+	resolve bool,
+	refs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
+	routineRefs []catalog.TableRef,
+	waitTimeout time.Duration,
+) []byte {
 	if !resolve || store == nil {
 		return []byte{}
 	}
@@ -306,27 +321,114 @@ func ComputeSchemaDigestWithModels(
 		hashTableMeta(h, meta)
 	}
 
-	sortedModels := sortUniqueTableRefs(modelRefs)
-	if len(sortedModels) > 0 {
-		writeHashString(h, "models")
-		writeHashInt64(h, int64(len(sortedModels)))
-
-		for _, ref := range sortedModels {
-			writeHashString(h, ref.NormalizedKey())
-
-			meta, ok := lookupModelForSchemaDigest(ctx, store, ref, waitTimeout)
-			if !ok || meta == nil {
-				writeHashString(h, "missing")
-
-				continue
-			}
-
-			writeHashString(h, "present")
-			hashModelMeta(h, meta)
-		}
-	}
+	hashModelDigestSection(ctx, h, store, modelRefs, waitTimeout)
+	hashRoutineDigestSection(ctx, h, store, routineRefs, waitTimeout)
 
 	return h.Sum(nil)
+}
+
+func hashModelDigestSection(
+	ctx context.Context,
+	h *hashBuf,
+	store *catalog.Store,
+	modelRefs []catalog.TableRef,
+	waitTimeout time.Duration,
+) {
+	sortedModels := sortUniqueTableRefs(modelRefs)
+	if len(sortedModels) == 0 {
+		return
+	}
+
+	writeHashString(h, "models")
+	writeHashInt64(h, int64(len(sortedModels)))
+
+	for _, ref := range sortedModels {
+		writeHashString(h, ref.NormalizedKey())
+
+		meta, ok := lookupModelForSchemaDigest(ctx, store, ref, waitTimeout)
+		if !ok || meta == nil {
+			writeHashString(h, "missing")
+
+			continue
+		}
+
+		writeHashString(h, "present")
+		hashModelMeta(h, meta)
+	}
+}
+
+func hashRoutineDigestSection(
+	ctx context.Context,
+	h *hashBuf,
+	store *catalog.Store,
+	routineRefs []catalog.TableRef,
+	waitTimeout time.Duration,
+) {
+	sortedRoutines := sortUniqueTableRefs(routineRefs)
+	if len(sortedRoutines) == 0 {
+		return
+	}
+
+	writeHashString(h, "routines")
+	writeHashInt64(h, int64(len(sortedRoutines)))
+
+	for _, ref := range sortedRoutines {
+		writeHashString(h, ref.NormalizedKey())
+
+		meta, ok := lookupRoutineForSchemaDigest(ctx, store, ref, waitTimeout)
+		if !ok || meta == nil {
+			if store.IsRoutineNotFound(ref) {
+				writeHashString(h, "not_found")
+			} else {
+				writeHashString(h, "missing")
+			}
+
+			continue
+		}
+
+		writeHashString(h, "present")
+		hashRoutineMeta(h, meta)
+	}
+}
+
+func lookupRoutineForSchemaDigest(
+	ctx context.Context,
+	store *catalog.Store,
+	ref catalog.TableRef,
+	waitTimeout time.Duration,
+) (*catalog.RoutineMeta, bool) {
+	if meta, ok := store.GetRoutine(ref); ok {
+		return meta, true
+	}
+
+	if store.IsRoutineNotFound(ref) {
+		return nil, false
+	}
+
+	if waitTimeout > 0 && ctx.Err() == nil {
+		return store.WaitForRoutine(ctx, ref, waitTimeout)
+	}
+
+	return nil, false
+}
+
+func hashRoutineMeta(h *hashBuf, meta *catalog.RoutineMeta) {
+	writeHashString(h, meta.Ref.NormalizedKey())
+	writeHashString(h, meta.RoutineType)
+	writeHashInt64(h, int64(len(meta.Args)))
+
+	for _, arg := range meta.Args {
+		writeHashString(h, arg.Name)
+		writeHashBool(h, arg.IsTable)
+		if arg.Type == nil {
+			writeHashBool(h, false)
+
+			continue
+		}
+
+		writeHashBool(h, true)
+		hashColumns(h, []catalog.ColumnMeta{*arg.Type})
+	}
 }
 
 func lookupModelForSchemaDigest(
@@ -698,17 +800,20 @@ func (c *LintCache) Put(
 }
 
 type cacheRefsEnvelope struct {
-	Tables []catalog.TableRef `json:"tables,omitempty"`
-	Models []catalog.TableRef `json:"models,omitempty"`
+	Tables   []catalog.TableRef `json:"tables,omitempty"`
+	Models   []catalog.TableRef `json:"models,omitempty"`
+	Routines []catalog.TableRef `json:"routines,omitempty"`
 }
 
-func encodeCacheRefs(tableRefs, modelRefs []catalog.TableRef) ([]byte, error) {
+func encodeCacheRefs(tableRefs, modelRefs, routineRefs []catalog.TableRef) ([]byte, error) {
 	sortedTables := sortUniqueTableRefs(tableRefs)
 	sortedModels := sortUniqueTableRefs(modelRefs)
-	if len(sortedModels) > 0 {
+	sortedRoutines := sortUniqueTableRefs(routineRefs)
+	if len(sortedModels) > 0 || len(sortedRoutines) > 0 {
 		return json.Marshal(cacheRefsEnvelope{
-			Tables: sortedTables,
-			Models: sortedModels,
+			Tables:   sortedTables,
+			Models:   sortedModels,
+			Routines: sortedRoutines,
 		})
 	}
 
@@ -719,26 +824,26 @@ func encodeCacheRefs(tableRefs, modelRefs []catalog.TableRef) ([]byte, error) {
 	return json.Marshal(sortedTables)
 }
 
-func decodeCacheRefs(raw []byte) (tables, models []catalog.TableRef, err error) {
+func decodeCacheRefs(raw []byte) (tables, models, routines []catalog.TableRef, err error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	if trimmed[0] == '{' {
 		var env cacheRefsEnvelope
 		if err := json.Unmarshal(trimmed, &env); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
-		return env.Tables, env.Models, nil
+		return env.Tables, env.Models, env.Routines, nil
 	}
 
 	if err := json.Unmarshal(trimmed, &tables); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	return tables, nil, nil
+	return tables, nil, nil, nil
 }
 
 // PutWithModels is Put with optional BigQuery ML model references tracked
@@ -751,6 +856,22 @@ func (c *LintCache) PutWithModels(
 	schemaHash []byte,
 	tableRefs []catalog.TableRef,
 	modelRefs []catalog.TableRef,
+	diags []Diagnostic,
+) error {
+	return c.PutWithCatalog(absPath, configHash, st, contentHash, schemaHash, tableRefs, modelRefs, nil, diags)
+}
+
+// PutWithCatalog is Put with optional BigQuery ML model and stored procedure
+// references tracked alongside tableRefs for schema-digest invalidation.
+func (c *LintCache) PutWithCatalog(
+	absPath string,
+	configHash [32]byte,
+	st FileStat,
+	contentHash [32]byte,
+	schemaHash []byte,
+	tableRefs []catalog.TableRef,
+	modelRefs []catalog.TableRef,
+	routineRefs []catalog.TableRef,
 	diags []Diagnostic,
 ) error {
 	if c == nil {
@@ -771,7 +892,7 @@ func (c *LintCache) PutWithModels(
 		return err
 	}
 
-	encodedRefs, err := encodeCacheRefs(tableRefs, modelRefs)
+	encodedRefs, err := encodeCacheRefs(tableRefs, modelRefs, routineRefs)
 	if err != nil {
 		return fmt.Errorf("marshal lint cache table refs: %w", err)
 	}
@@ -910,12 +1031,12 @@ func (c *LintCache) validateAndDecodeRow(
 			return nil, false
 		}
 	} else {
-		refs, modelRefs, err := decodeCacheRefs(row.tableRefs)
+		refs, modelRefs, routineRefs, err := decodeCacheRefs(row.tableRefs)
 		if err != nil {
 			return nil, false
 		}
 
-		curSchema := ComputeSchemaDigestWithModels(ctx, store, true, refs, modelRefs, waitTimeout)
+		curSchema := ComputeSchemaDigestWithCatalog(ctx, store, true, refs, modelRefs, routineRefs, waitTimeout)
 		if !bytes.Equal(curSchema, row.schemaHash) {
 			return nil, false
 		}
@@ -1413,15 +1534,24 @@ func StmtCacheKey(stmtSQL, optsKey string) [32]byte {
 		optsKey = "default"
 	}
 
-	h := sha256.New()
-	_, _ = h.Write([]byte(optsKey))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(stmtSQL))
+	kh := acquireStmtKeyHasher()
+	defer releaseStmtKeyHasher(kh)
 
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	for s := optsKey; len(s) > 0; {
+		n := copy(kh.buf[:], s)
+		_, _ = kh.h.Write(kh.buf[:n])
+		s = s[n:]
+	}
 
-	return out
+	kh.writeByte(0)
+
+	for s := stmtSQL; len(s) > 0; {
+		n := copy(kh.buf[:], s)
+		_, _ = kh.h.Write(kh.buf[:n])
+		s = s[n:]
+	}
+
+	return kh.sum()
 }
 
 // Get returns a cached statement entry if present.

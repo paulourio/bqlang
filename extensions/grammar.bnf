@@ -47,7 +47,7 @@ _ascii_char:      '\x01'-'\x09' /* skip null (0x00) */
                 | '\x28'-'\x5B' /* skip single quote (0x27) */
                 | '\x5D'-'\x7F' /* skip backslash (0x5C) */
                 ;
-_unicode_byte:  '\u0080'-'\uFFFC'|'\uFFFE'-'\U0010FFFF' ;
+_unicode_byte:  '\u0080'-'\U0010FFFF' ;
 
 comment: '-''-'{_single_line_comment_char}['\n']
        | '#'{_single_line_comment_char}['\n']
@@ -62,11 +62,10 @@ _cs_comment_begin:  '/''*'{(.|'*')} ;
 _single_line_comment_char:
       '\x01'-'\x09'         /* skip null (0x00) */
     | '\x0B'-'\x7F'         /* skip line feed (0x0A) */
-    | '\u0080'-'\uFFFC'
-    | '\uFFFE'-'\U0010FFFF' /* skip invalid code point (\uFFFD) */
+    | _unicode_byte
     ;
 
-!whitespace: ' '|'\t'|'\r'|'\u00a0'|'\u2000'|'\u2001'|'\u2003'|'\u2004' ;
+!whitespace: ' '|'\t'|'\r'|'\f'|'\v'|'\b'|'\u00a0'|'\u2000'|'\u2001'|'\u2003'|'\u2004' ;
 
 newline: '\n' ;
 dollar:  '$' ;
@@ -91,6 +90,7 @@ _id_char:   '\x01'-'\x09' /* skip null (0x00) */
           | '\x0B'-'\x5B' /* skip line feed (0x0A) */
           | '\x5D'-'\x5F' /* skip backslash (0x5C) */
           | '\x61'-'\x7F' /* skip backtick (0x60) */
+          | _unicode_byte
           ;
 
 /* Integer literals */
@@ -168,6 +168,13 @@ TemplateSetHeader:
       << WithExtraChild($0, $1) >>
     ;
 
+TemplateSetFilterHeader:
+      TemplateSetHeader "|"
+      << UpdateLoc($0, $1) >>
+    | TemplateSetFilterHeader Element2
+      << WithExtraChild($0, $1) >>
+    ;
+
 TemplateSetHeaderElem:
       Comment
     | identifier
@@ -178,7 +185,7 @@ TemplateSetHeaderElem:
     | newline
     | dollar
     | "*" | "[" | "]" | "(" | ")" | "," | "." | ":" | "%" | "!"
-    | "|" | "|>" | "^" | "&" | "<<" | ">>" | "=>" | "->" | "/"
+    | "|>" | "^" | "&" | "<<" | ">>" | "=>" | "->" | "/"
     | "+" | "-" | "||" | "<>" | "!=" | "<" | "<=" | ">" | ">="
     | ";" | "@" | "{" | "}" | "~" | "?"
     | "else" | "if" | "for" | "endfor" | "elif" | "endif" | "set" | "endset"
@@ -194,6 +201,8 @@ TemplateSetInlinePrefix:
 
 TemplateSetBodyBegin:
       TemplateSetHeader template_block_end
+      << UpdateLoc($0, $1) >>
+    | TemplateSetFilterHeader template_block_end
       << UpdateLoc($0, $1) >>
     ;
 

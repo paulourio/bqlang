@@ -102,9 +102,11 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	// during it is no longer pending afterwards, and the retry must still
 	// see it.
 	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
-	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
+	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, origOff, localOff)
 	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
-		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, localOff)
+		snap = s.refreshSnapshotAfterTableFetch(pending)
+		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
+		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, origOff, localOff)
 	}
 
 	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, stmtSQL)
@@ -116,10 +118,27 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil
 }
 
+func (s *Snapshot) refreshSnapshotAfterTableFetch(pending []catalog.TableRef) *DocumentSnapshot {
+	for _, ref := range pending {
+		s.engine.InvalidateCatalog(ref)
+	}
+
+	s.entry.mu.Lock()
+	defer s.entry.mu.Unlock()
+
+	curEntry, open := s.engine.lookupEntry(s.snap.URI)
+	if open && curEntry == s.entry && s.entry.version == s.snap.Version && s.entry.text == s.snap.Text && s.entry.cfg.Store == s.snap.Store {
+		return s.engine.ensureEntrySnapshotLocked(s.entry)
+	}
+
+	return s.snap
+}
+
 func (e *Engine) runSQLCompletion(
 	entry *docEntry,
 	branchSnap *DocumentSnapshot,
 	stmtSQL string,
+	origOff int,
 	localOff int,
 ) []CompletionItem {
 	entry.mu.Lock()
@@ -132,11 +151,11 @@ func (e *Engine) runSQLCompletion(
 
 		pipeCols := e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
 
-		if items, ok := e.completeViaPhantomASTWASM(branchSnap, stmtSQL, localOff, pipeCols); ok {
+		if items, ok := e.completeViaPhantomASTWASM(branchSnap, stmtSQL, origOff, localOff, pipeCols); ok {
 			return items
 		}
 
-		return completeTokenFallback(branchSnap, stmtSQL, localOff, pipeCols)
+		return completeTokenFallback(branchSnap, stmtSQL, origOff, localOff, pipeCols)
 	})
 	wasm.MaybeNudgeGC()
 
@@ -602,6 +621,7 @@ func convertResolvedOutputColumns(outCols []*googlesql.ResolvedOutputColumn) []p
 func (e *Engine) completeViaPhantomASTWASM(
 	snap *DocumentSnapshot,
 	stmtSQL string,
+	origOff int,
 	localOff int,
 	pipeCols []pipeColumnInfo,
 ) ([]CompletionItem, bool) {
@@ -635,7 +655,7 @@ func (e *Engine) completeViaPhantomASTWASM(
 		return nil, false
 	}
 
-	return completeFromPhantomNode(snap, astStmt, cursorID, spliced, pipeCols), true
+	return completeFromPhantomNode(snap, astStmt, cursorID, spliced, origOff, pipeCols), true
 }
 
 func closeOpenDelimiters(sql string) string {
@@ -705,6 +725,7 @@ func findPhantomIdentifier(root googlesql.ASTNode, targetStart int) *googlesql.A
 func completeTokenFallback(
 	snap *DocumentSnapshot,
 	stmtSQL string,
+	origOff int,
 	localOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
@@ -737,18 +758,36 @@ func completeTokenFallback(
 		})
 	}
 
-	items = append(items, completeVariablesAndFunctions(snap)...)
+	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
 
 	return items
 }
 
-func completeVariablesAndFunctions(snap *DocumentSnapshot) []CompletionItem {
+func completeVariablesAndFunctions(snap *DocumentSnapshot, origOff int) []CompletionItem {
 	docs := funcdocs.All()
 	funcs := formatter.BigQueryBuiltinFunctions()
 	items := make([]CompletionItem, 0, len(snap.DeclaredVars)+len(docs)+len(funcs))
 
+	var inScopeOrder []string
+	inScopeByLower := make(map[string]DeclaredVarInfo)
 	for _, dv := range snap.DeclaredVars {
+		if !declaredVarInScopeAt(dv, origOff) {
+			continue
+		}
+
+		lower := strings.ToLower(dv.Name)
+		prev, exists := inScopeByLower[lower]
+		if !exists {
+			inScopeOrder = append(inScopeOrder, lower)
+			inScopeByLower[lower] = dv
+		} else if dv.OrigSpan.Start >= prev.OrigSpan.Start {
+			inScopeByLower[lower] = dv
+		}
+	}
+
+	for _, lower := range inScopeOrder {
+		dv := inScopeByLower[lower]
 		var ld *CompletionItemLabelDetails
 		if dv.TypeName != "" {
 			ld = &CompletionItemLabelDetails{Description: dv.TypeName}

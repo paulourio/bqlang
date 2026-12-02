@@ -5,8 +5,10 @@ import (
 	"context"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/paulourio/bqlang/internal/syntax"
 )
@@ -29,63 +31,318 @@ type AbsSemanticToken struct {
 	Modifiers SemanticTokenModifier
 }
 
-// buildSemanticTokens sets the snapshot's semantic tokens and returns the
-// cache the next build splices from. prev is the cache of the previous
-// build, or nil, and head and tail are how many leading and trailing bytes
-// of the text prev was built from the snapshot's text still shares.
+// lkgEdit records a single byte-range replacement applied since a last-known-good
+// snapshot was captured, so LKG token coordinates are shifted lazily only when a
+// statement fails to parse and semantic tokens are actually requested.
+type lkgEdit struct {
+	start  int
+	end    int
+	insLen int
+}
+
+type lkgProvider struct {
+	flat  []ByteSemanticToken
+	snap  *DocumentSnapshot
+	edits []lkgEdit
+}
+
+func (p lkgProvider) appendForSpan(
+	dst []ByteSemanticToken,
+	text string,
+	scanTokens []syntax.Token,
+	span syntax.ByteSpan,
+) []ByteSemanticToken {
+	if len(p.flat) > 0 {
+		return appendLKGTokensForSpan(dst, text, scanTokens, p.flat, span)
+	}
+
+	if p.snap == nil {
+		return dst
+	}
+
+	lkgCache := p.snap.ensureSemanticTokens()
+	if lkgCache == nil || len(lkgCache.pages) == 0 {
+		return dst
+	}
+
+	origSpan := unshiftSpanThroughEdits(span, p.edits)
+	first := sort.Search(len(lkgCache.pages), func(i int) bool {
+		return lkgCache.pages[i].byteBase+lkgCache.pages[i].data.byteLen > origSpan.Start
+	})
+
+	for i := first; i < len(lkgCache.pages); i++ {
+		page := lkgCache.pages[i]
+		if page.byteBase >= origSpan.End {
+			break
+		}
+
+		dst = p.appendPageLKGTokens(dst, text, scanTokens, page, origSpan, span)
+	}
+
+	return dst
+}
+
+func (p lkgProvider) appendPageLKGTokens(
+	dst []ByteSemanticToken,
+	text string,
+	scanTokens []syntax.Token,
+	page semPageRef,
+	origSpan, span syntax.ByteSpan,
+) []ByteSemanticToken {
+	base := page.byteBase
+	for _, tok := range page.data.merged {
+		if tok.Priority < priorityAST {
+			continue
+		}
+
+		tok.Start += base
+		tok.End += base
+		if tok.End <= origSpan.Start {
+			continue
+		}
+		if tok.Start >= origSpan.End {
+			break
+		}
+
+		shifted, ok := shiftByteTokenThroughEdits(tok, p.edits)
+		if !ok || !matchesLKGScanToken(text, scanTokens, shifted, span) {
+			continue
+		}
+
+		dst = append(dst, shifted)
+	}
+
+	return dst
+}
+
+func matchesLKGScanToken(text string, scanTokens []syntax.Token, tok ByteSemanticToken, span syntax.ByteSpan) bool {
+	if tok.Start < span.Start || tok.End > span.End || tok.End > len(text) || tok.Start >= tok.End {
+		return false
+	}
+
+	scTok, _, found := syntax.TokenAt(scanTokens, tok.Start)
+	if !found || scTok.Mode != syntax.ModeSQL || scTok.Start != tok.Start || scTok.End != tok.End {
+		return false
+	}
+
+	return scTok.Kind == syntax.TokenIdent || scTok.Kind == syntax.TokenBacktickIdent
+}
+
+func shiftByteTokenThroughEdits(tok ByteSemanticToken, edits []lkgEdit) (ByteSemanticToken, bool) {
+	for _, ed := range edits {
+		switch {
+		case tok.End <= ed.start:
+			// Before edit; unchanged.
+		case tok.Start >= ed.end:
+			delta := ed.insLen - (ed.end - ed.start)
+			tok.Start += delta
+			tok.End += delta
+			if tok.Start < 0 || tok.End <= tok.Start {
+				return ByteSemanticToken{}, false
+			}
+		default:
+			return ByteSemanticToken{}, false
+		}
+	}
+
+	return tok, true
+}
+
+func unshiftSpanThroughEdits(span syntax.ByteSpan, edits []lkgEdit) syntax.ByteSpan {
+	lo, hi := span.Start, span.End
+	for _, ed := range slices.Backward(edits) {
+		delta := ed.insLen - (ed.end - ed.start)
+		newEnd := ed.start + ed.insLen
+		if lo >= newEnd {
+			lo -= delta
+		} else if lo > ed.start {
+			lo = ed.start
+		}
+		if hi >= newEnd {
+			hi -= delta
+		} else if hi > ed.start {
+			hi = ed.end
+		}
+	}
+
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		hi = lo
+	}
+
+	return syntax.ByteSpan{Start: lo, End: hi}
+}
+
+// semanticSnapshot lazily materializes the paged semanticTokenCache for an
+// immutable DocumentSnapshot. All inputs are immutable references captured when
+// the snapshot was published, so concurrent readers remain 100% isolated from
+// subsequent edits or closes (CRIT-03).
+type semanticSnapshot struct {
+	once  sync.Once
+	cache *semanticTokenCache
+
+	engine *Engine
+	entry  *docEntry
+	snap   *DocumentSnapshot
+	prev   *semanticTokenCache
+	head   int
+	tail   int
+	lkg    lkgProvider
+}
+
+func (s *semanticSnapshot) ensure() *semanticTokenCache {
+	if s == nil {
+		return nil
+	}
+
+	s.once.Do(func() {
+		c := buildSemanticTokens(s.snap, s.lkg, s.prev, s.head, s.tail)
+		s.cache = c
+
+		engine := s.engine
+		entry := s.entry
+		snap := s.snap
+
+		// Release references to previous caches/LKG snapshots once built.
+		s.prev = nil
+		s.lkg = lkgProvider{}
+		s.engine = nil
+		s.entry = nil
+		s.snap = nil
+
+		if entry != nil {
+			var enforceURI string
+			entry.mu.Lock()
+			if !entry.closed && entry.snapshot == snap {
+				entry.semCache = c
+				entry.semHead = len(snap.Text)
+				entry.semTail = len(snap.Text)
+				if engine != nil {
+					engine.refreshEntryRetainedBytesLocked(entry)
+					enforceURI = entry.uri
+				}
+			}
+			entry.mu.Unlock()
+
+			if engine != nil && enforceURI != "" {
+				engine.enforceRetainedCacheBudget(enforceURI)
+			}
+		}
+	})
+
+	return s.cache
+}
+
+// ensureSemanticTokens returns the snapshot's paged semanticTokenCache,
+// building it lazily on first request.
+func (s *DocumentSnapshot) ensureSemanticTokens() *semanticTokenCache {
+	if s == nil {
+		return nil
+	}
+	if s.sem != nil {
+		return s.sem.ensure()
+	}
+
+	return buildSemanticTokens(s, lkgProvider{}, nil, 0, 0)
+}
+
+// SemanticByteTokens returns the flattened byte-coordinate semantic tokens for s,
+// building semantic tokens lazily if not yet materialized.
+func (s *DocumentSnapshot) SemanticByteTokens() []ByteSemanticToken {
+	return s.ensureSemanticTokens().allByteTokens()
+}
+
+// SemanticAbsTokens returns the flattened line-split UTF-16 semantic tokens for s,
+// building semantic tokens lazily if not yet materialized.
+func (s *DocumentSnapshot) SemanticAbsTokens() []AbsSemanticToken {
+	return s.ensureSemanticTokens().allAbsTokens()
+}
+
+// EncodedSemanticTokens returns the full LSP relative-encoded uint32 slice for s,
+// building semantic tokens lazily if not yet materialized.
+func (s *DocumentSnapshot) EncodedSemanticTokens() []uint32 {
+	return s.ensureSemanticTokens().encodeFull()
+}
+
+// buildSemanticTokens builds the paged semanticTokenCache for snap, splicing
+// from prev when possible.
 func buildSemanticTokens(
 	snap *DocumentSnapshot,
-	lkgTokens []ByteSemanticToken,
+	lkg lkgProvider,
 	prev *semanticTokenCache,
 	head, tail int,
 ) *semanticTokenCache {
-	in := collectSemanticInputs(snap, lkgTokens, prev)
+	in := collectSemanticInputs(snap, lkg, prev)
 
 	c, ok := prev.splice(snap, in, head, tail)
 	if !ok {
 		c = fullSemanticTokens(snap, in)
 	}
 
-	snap.AllByteTokens = c.merged
-	snap.AbsTokens = c.abs
-	snap.TokensEncoded = c.encoded
-
 	return c
 }
 
 // fullSemanticTokens classifies every scanner token and resolves the
-// candidates of the whole document.
+// candidates of the whole document into immutable pages.
 func fullSemanticTokens(snap *DocumentSnapshot, in semanticInputs) *semanticTokenCache {
 	candidates := classifyScannerTokens(snap.Text, snap.Tokens, in.macros)
-	candidates = append(candidates, in.stmt.flat...)
-	candidates = append(candidates, in.branch.flat...)
+	candidates = in.stmt.appendAllAbs(candidates)
+	candidates = in.branch.appendAllAbs(candidates)
 
 	merged := resolveOverlaps(candidates)
-	abs, absIdx := splitByteTokensAcrossLines(snap.LineIndex, merged)
+	pages, totalAbs := buildSemPages(snap.LineIndex, merged)
 
 	return &semanticTokenCache{
-		inputs:  in,
-		textLen: len(snap.Text),
-		tokens:  snap.Tokens,
-		lines:   snap.LineIndex,
-		merged:  merged,
-		abs:     abs,
-		absIdx:  absIdx,
-		encoded: encodeRelative(abs),
+		inputs:   in,
+		textLen:  len(snap.Text),
+		tokens:   snap.Tokens,
+		lines:    snap.LineIndex,
+		pages:    pages,
+		totalAbs: totalAbs,
 	}
 }
 
-func buildDeclaredVarSet(vars []DeclaredVarInfo) map[string]struct{} {
+func buildDeclaredVarScopes(vars []DeclaredVarInfo, textLen int) map[string][]syntax.ByteSpan {
 	if len(vars) == 0 {
 		return nil
 	}
 
-	out := make(map[string]struct{}, len(vars))
+	out := make(map[string][]syntax.ByteSpan, len(vars))
 	for _, v := range vars {
-		out[strings.ToLower(v.Name)] = struct{}{}
+		start := v.OrigSpan.Start
+		end := textLen
+		if v.BlockScoped {
+			end = v.ScopeSpan.End
+		}
+		if end <= start {
+			continue
+		}
+		lower := strings.ToLower(v.Name)
+		out[lower] = append(out[lower], syntax.ByteSpan{Start: start, End: end})
 	}
 
 	return out
+}
+
+func isDeclaredVarInScope(scopes map[string][]syntax.ByteSpan, name string, offset int) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+
+	spans, ok := scopes[strings.ToLower(name)]
+	if !ok {
+		return false
+	}
+
+	for _, sp := range spans {
+		if offset >= sp.Start && offset < sp.End {
+			return true
+		}
+	}
+
+	return false
 }
 
 func appendMappedTokens(
@@ -93,7 +350,7 @@ func appendMappedTokens(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	srcTokens []ByteSemanticToken,
-	declSet map[string]struct{},
+	declScopes map[string][]syntax.ByteSpan,
 ) []ByteSemanticToken {
 	for _, tok := range srcTokens {
 		sStart := st.ShadowSpan.Start + tok.Start
@@ -111,10 +368,8 @@ func appendMappedTokens(
 		mapped.Start = os
 		mapped.End = oe
 
-		if mapped.Type == TokenProperty && len(declSet) > 0 {
-			if _, isVar := declSet[strings.ToLower(snap.Text[os:oe])]; isVar {
-				mapped.Type = TokenVariable
-			}
+		if mapped.Type == TokenProperty && isDeclaredVarInScope(declScopes, snap.Text[os:oe], os) {
+			mapped.Type = TokenVariable
 		}
 
 		dst = append(dst, mapped)
@@ -164,33 +419,6 @@ func appendLKGTokensForSpan(
 	return dst
 }
 
-func shiftByteTokens(tokens []ByteSemanticToken, editStart, editEnd, insLen int) []ByteSemanticToken {
-	if len(tokens) == 0 {
-		return nil
-	}
-
-	delta := insLen - (editEnd - editStart)
-	out := make([]ByteSemanticToken, 0, len(tokens))
-
-	for _, tok := range tokens {
-		switch {
-		case tok.End <= editStart:
-			out = append(out, tok)
-		case tok.Start >= editEnd:
-			shifted := tok
-			shifted.Start += delta
-			shifted.End += delta
-			if shifted.Start >= 0 && shifted.End > shifted.Start {
-				out = append(out, shifted)
-			}
-		default:
-			// Overlaps edited range; drop token.
-		}
-	}
-
-	return out
-}
-
 func resolveOverlaps(candidates []ByteSemanticToken) []ByteSemanticToken {
 	sorted := sortCandidates(candidates)
 
@@ -212,20 +440,8 @@ func resolveOverlaps(candidates []ByteSemanticToken) []ByteSemanticToken {
 
 // sortCandidates returns the candidates with a non-empty range at a
 // non-negative offset, ordered as compareCandidates orders them, and
-// candidates that compare equal in the order they were given. Equal ranges
-// of one priority merge into the first one's type, so keeping that order
-// makes the result a function of each candidate's own place in the input:
-// an unstable sort let the same statement take different types at
-// different places in a large document, and a build that reuses part of
-// the last result needs the result of a part to be the part's own.
-//
-// The input is mostly sorted runs (the scanner's tokens, and statements'
-// candidates, each sorted when collected), so the candidates are grouped
-// by priority in input order and a group is sorted only when it is out of
-// order.
+// candidates that compare equal in the order they were given.
 func sortCandidates(candidates []ByteSemanticToken) []ByteSemanticToken {
-	// first[p] and next[p] bound priority p's group in out, which holds
-	// the groups by descending priority.
 	var first, next [math.MaxUint8 + 1]int
 
 	for _, c := range candidates {
@@ -363,40 +579,6 @@ func overlaySingleLevelToken(
 	}
 
 	return out, pIdx
-}
-
-// splitByteTokensAcrossLines splits tokens at line breaks. absIdx[i] is
-// the index in abs of token i's first piece, and absIdx[len(tokens)] is
-// len(abs).
-func splitByteTokensAcrossLines(li *syntax.LineIndex, tokens []ByteSemanticToken) (abs []AbsSemanticToken, absIdx []int) {
-	if li == nil || len(tokens) == 0 {
-		return nil, nil
-	}
-
-	abs = make([]AbsSemanticToken, 0, len(tokens))
-	absIdx = make([]int, 0, len(tokens)+1)
-	abs, absIdx = appendSplitTokens(abs, absIdx, li, tokens, 0)
-
-	return abs, append(absIdx, len(abs))
-}
-
-// appendSplitTokens appends tokens, split at line breaks, to abs, and the
-// index in abs of each token's first piece to absIdx. The tokens are in
-// document order, so each lookup steps forward from the previous token's
-// line, starting at line hint, instead of searching all lines.
-func appendSplitTokens(
-	abs []AbsSemanticToken,
-	absIdx []int,
-	li *syntax.LineIndex,
-	tokens []ByteSemanticToken,
-	hint int,
-) ([]AbsSemanticToken, []int) {
-	for _, tok := range tokens {
-		absIdx = append(absIdx, len(abs))
-		abs, hint = appendSplitTokenAcrossLines(abs, li, tok, hint)
-	}
-
-	return abs, absIdx
 }
 
 // appendSplitTokenAcrossLines appends tok, split at line breaks, and
@@ -547,34 +729,38 @@ func (e *Engine) nextResultID() string {
 	return strconv.FormatUint(e.resultSeq.Add(1), 10)
 }
 
-func recordDeltaSnapshotLocked(entry *docEntry, resultID string, data []uint32) {
-	cp := slices.Clone(data)
-	if cp == nil {
-		cp = []uint32{}
+func recordDeltaSnapshotLocked(entry *docEntry, resultID string, paged pagedSemTokens) {
+	if entry.closed {
+		return
 	}
 
 	entry.deltaHistory = append(entry.deltaHistory, tokenDeltaEntry{
 		resultID: resultID,
-		data:     cp,
+		paged:    paged,
 	})
 
 	if len(entry.deltaHistory) > maxDeltaHistory {
-		entry.deltaHistory = entry.deltaHistory[len(entry.deltaHistory)-maxDeltaHistory:]
+		// Copy down in place so evicted history entries do not stay pinned in
+		// the discarded prefix of the backing array.
+		drop := len(entry.deltaHistory) - maxDeltaHistory
+		copy(entry.deltaHistory, entry.deltaHistory[drop:])
+		clear(entry.deltaHistory[maxDeltaHistory:])
+		entry.deltaHistory = entry.deltaHistory[:maxDeltaHistory]
 	}
 }
 
-func findDeltaSnapshotLocked(entry *docEntry, resultID string) ([]uint32, bool) {
+func findDeltaSnapshotLocked(entry *docEntry, resultID string) (pagedSemTokens, bool) {
 	if resultID == "" {
-		return nil, false
+		return pagedSemTokens{}, false
 	}
 
 	for _, item := range slices.Backward(entry.deltaHistory) {
 		if item.resultID == resultID {
-			return item.data, true
+			return item.paged, true
 		}
 	}
 
-	return nil, false
+	return pagedSemTokens{}, false
 }
 
 // SemanticTokensFull returns full relative-encoded semantic tokens for uri.
@@ -602,13 +788,14 @@ func (s *Snapshot) SemanticTokensFull(ctx context.Context) (*SemanticTokensResul
 	}
 
 	resultID := s.engine.nextResultID()
-	data := slices.Clone(s.snap.TokensEncoded)
+	paged := s.snap.ensureSemanticTokens().paged()
+	data := paged.encodeFull()
 	if data == nil {
 		data = []uint32{}
 	}
 
 	s.entry.mu.Lock()
-	recordDeltaSnapshotLocked(s.entry, resultID, data)
+	recordDeltaSnapshotLocked(s.entry, resultID, paged)
 	s.entry.mu.Unlock()
 
 	return &SemanticTokensResult{
@@ -652,17 +839,19 @@ func (s *Snapshot) SemanticTokensFullDelta(
 	}
 
 	resultID := s.engine.nextResultID()
-	nextData := slices.Clone(s.snap.TokensEncoded)
-	if nextData == nil {
-		nextData = []uint32{}
-	}
+	nextPaged := s.snap.ensureSemanticTokens().paged()
 
 	s.entry.mu.Lock()
-	prevData, ok := findDeltaSnapshotLocked(s.entry, previousResultID)
-	recordDeltaSnapshotLocked(s.entry, resultID, nextData)
+	prevPaged, ok := findDeltaSnapshotLocked(s.entry, previousResultID)
+	recordDeltaSnapshotLocked(s.entry, resultID, nextPaged)
 	s.entry.mu.Unlock()
 
 	if !ok {
+		nextData := nextPaged.encodeFull()
+		if nextData == nil {
+			nextData = []uint32{}
+		}
+
 		return &SemanticTokensDeltaResult{
 			ResultID: resultID,
 			Edits:    []SemanticTokensEdit{},
@@ -673,7 +862,7 @@ func (s *Snapshot) SemanticTokensFullDelta(
 
 	return &SemanticTokensDeltaResult{
 		ResultID: resultID,
-		Edits:    DiffSemanticTokens(prevData, nextData),
+		Edits:    diffPagedSemanticTokens(prevPaged, nextPaged),
 		IsDelta:  true,
 	}, nil
 }
@@ -710,17 +899,7 @@ func (s *Snapshot) SemanticTokensRange(
 		return nil, ErrDocumentNotOpen
 	}
 
-	filtered := make([]AbsSemanticToken, 0, len(s.snap.AbsTokens))
-	for _, tok := range s.snap.AbsTokens {
-		if absTokenIntersectsRange(tok, rng) {
-			filtered = append(filtered, tok)
-		}
-	}
-
-	data := encodeRelative(filtered)
-	if data == nil {
-		data = []uint32{}
-	}
+	data := s.snap.ensureSemanticTokens().rangeTokens(rng)
 
 	return &SemanticTokensResult{
 		ResultID: s.engine.nextResultID(),

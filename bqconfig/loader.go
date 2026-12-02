@@ -623,7 +623,7 @@ func checkCachedChainBounds(path string, seen []string, deps []fileDep) error {
 }
 
 func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, error) {
-	dep, data, err := readDep(path)
+	dep, info, data, err := readDep(path)
 	e := &fileEntry{deps: []fileDep{dep}}
 
 	if err != nil {
@@ -633,7 +633,7 @@ func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, erro
 	}
 
 	if len(seen) > 1 && dep.exists {
-		if info, serr := statPath(path); serr == nil && info.owned && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
+		if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
 			e.err = fmt.Errorf("config %s: owned by another user (uid %d); refusing to extend it", path, info.uid)
 
 			return e, false, e.err
@@ -716,37 +716,35 @@ func (l *Loader) validLocked(e *fileEntry) bool {
 // Real files are a few KiB.
 const MaxFileBytes = 1 << 20
 
-func readDep(path string) (fileDep, []byte, error) {
+func readDep(path string) (fileDep, fileInfo, []byte, error) {
 	dep := fileDep{path: path}
 
-	info, err := statPath(path)
+	data, fi, err := fsbound.ReadFileWithInfo(path, MaxFileBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return dep, nil, err
+			return dep, fileInfo{}, nil, err
 		}
 
-		return dep, nil, fmt.Errorf("config %s: %w", path, err)
+		return dep, fileInfo{}, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	data, err := fsbound.ReadFile(path, MaxFileBytes)
-	if err != nil {
-		return dep, nil, fmt.Errorf("read config %s: %w", path, err)
-	}
+	info := infoFromStat(fi)
 
 	// Re-stat after reading so a write racing the read is not cached as clean.
 	if after, err := statPath(path); err == nil && after.id != info.id {
-		info = after
-		data, err = fsbound.ReadFile(path, MaxFileBytes)
+		data, fi, err = fsbound.ReadFileWithInfo(path, MaxFileBytes)
 		if err != nil {
-			return dep, nil, fmt.Errorf("read config %s: %w", path, err)
+			return dep, fileInfo{}, nil, fmt.Errorf("read config %s: %w", path, err)
 		}
+
+		info = infoFromStat(fi)
 	}
 
 	dep.id, dep.exists = info.id, true
 	dep.sum = sha256.Sum256(data)
 	dep.racy = isRacy(info.id, time.Now())
 
-	return dep, bytes.Clone(data), nil
+	return dep, info, bytes.Clone(data), nil
 }
 
 // extendsTarget resolves an extends value that names a folder to the

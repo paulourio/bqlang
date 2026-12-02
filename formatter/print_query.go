@@ -943,14 +943,16 @@ func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
 	qe, _ := n.QueryExpr()
 	ob, _ := n.OrderBy()
 	lo, _ := n.LimitOffset()
+	lm, _ := n.LockMode()
 	p.tree.setParent(wc, n)
 	p.tree.setParent(qe, n)
 	p.tree.setParent(ob, n)
 	p.tree.setParent(lo, n)
+	p.tree.setParent(lm, n)
 
 	var pipes []googlesql.ASTPipeOperatorNode
 	knownChildren := 0
-	for _, ch := range [...]googlesql.ASTNode{wc, qe, ob, lo} {
+	for _, ch := range [...]googlesql.ASTNode{wc, qe, ob, lo, lm} {
 		if nodeDefined(ch) {
 			knownChildren++
 		}
@@ -982,6 +984,11 @@ func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
 		p.accept(lo, d)
 	}
 
+	if nodeDefined(lm) {
+		p.println("")
+		p.accept(lm, d)
+	}
+
 	if len(pipes) > 0 {
 		p.printPipeOperatorList(pipes, d, true)
 	}
@@ -999,6 +1006,20 @@ func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
 		p.decDepth()
 		p.print(")")
 	}
+}
+
+func (p *printer) visitLockMode(n *googlesql.ASTLockMode, _ printerData) {
+	p.moveBefore(n)
+
+	strength, _ := n.Strength()
+	switch strength {
+	case googlesql.ASTLockModeEnums_LockStrengthSpecUpdate:
+		p.print(p.keyword("FOR UPDATE"))
+	case googlesql.ASTLockModeEnums_LockStrengthSpecNotSet:
+		// Nothing.
+	}
+
+	p.movePast(n)
 }
 
 func (p *printer) queryNeedsParen(n *googlesql.ASTQuery, parent googlesql.ASTNode) bool {

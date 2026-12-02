@@ -304,7 +304,7 @@ func couldBeParenthesized(erasedInput string, start int) bool {
 
 	for i := start - 1; i >= 0; i-- {
 		switch erasedInput[i] {
-		case ' ', '\t', '\n', '\r', '\f', '\v':
+		case ' ', '\t', '\n', '\r', '\f', '\v', '\b':
 			continue
 		default:
 			return erasedInput[i] == '('

@@ -159,6 +159,9 @@ func TestLSPCostDryRunCodeLensStatusBarAndDiagnostics(t *testing.T) {
 				SemanticTokens: &lsp.SemanticTokensWorkspaceClientCapabilities{RefreshSupport: true},
 				CodeLens:       &lsp.CodeLensWorkspaceClientCapabilities{RefreshSupport: true},
 			},
+			TextDocument: &lsp.TextDocumentClientCapabilities{
+				PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{VersionSupport: true},
+			},
 		},
 	})
 	require.Nil(t, initResp.Error)
@@ -477,6 +480,9 @@ func TestLSPDryRunInfersViewPartitionColumnUpdatesDiagnosticsHoverAndSemanticTok
 				SemanticTokens: &lsp.SemanticTokensWorkspaceClientCapabilities{RefreshSupport: true},
 				CodeLens:       &lsp.CodeLensWorkspaceClientCapabilities{RefreshSupport: true},
 			},
+			TextDocument: &lsp.TextDocumentClientCapabilities{
+				PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{VersionSupport: true},
+			},
 		},
 	})
 	require.Nil(t, initResp.Error)
@@ -644,6 +650,9 @@ func TestLSPViewProbeStage3AuthorizedViewMissingPartitionFilterHoverAndSemanticT
 			Workspace: &lsp.WorkspaceClientCapabilities{
 				SemanticTokens: &lsp.SemanticTokensWorkspaceClientCapabilities{RefreshSupport: true},
 				CodeLens:       &lsp.CodeLensWorkspaceClientCapabilities{RefreshSupport: true},
+			},
+			TextDocument: &lsp.TextDocumentClientCapabilities{
+				PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{VersionSupport: true},
 			},
 		},
 	})

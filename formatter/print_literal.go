@@ -168,7 +168,7 @@ func (p *printer) printFormattedLiteral(
 		s = raw
 	}
 
-	s = strings.ReplaceAll(s, "\v", p.fmt.sentinels.verticalTab)
+	s = p.fmt.sentinels.escapeControlBytes(s)
 	p.print(strings.ReplaceAll(s, "\n", p.fmt.sentinels.literalLineBreak))
 }
 

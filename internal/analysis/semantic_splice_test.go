@@ -96,7 +96,7 @@ type spliceChain struct {
 	spliced, passes int
 }
 
-func (c *spliceChain) inputs(snap *DocumentSnapshot, lkg []ByteSemanticToken) semanticInputs {
+func (c *spliceChain) inputs(snap *DocumentSnapshot, lkg lkgProvider) semanticInputs {
 	if c.scannerOnly {
 		return semanticInputs{macros: collectJinjaMacroNames(snap.Text, snap.Tokens)}
 	}
@@ -106,7 +106,7 @@ func (c *spliceChain) inputs(snap *DocumentSnapshot, lkg []ByteSemanticToken) se
 
 // step checks the splice of snap from the chain's last build against a
 // full build, and returns the full build.
-func (c *spliceChain) step(t *testing.T, snap *DocumentSnapshot, lkg []ByteSemanticToken, head, tail int) *semanticTokenCache {
+func (c *spliceChain) step(t *testing.T, snap *DocumentSnapshot, lkg lkgProvider, head, tail int) *semanticTokenCache {
 	t.Helper()
 
 	in := c.inputs(snap, lkg)
@@ -117,12 +117,30 @@ func (c *spliceChain) step(t *testing.T, snap *DocumentSnapshot, lkg []ByteSeman
 		if got, ok := c.prev.splice(snap, in, head, tail); ok {
 			c.spliced++
 			requireSameSemanticTokens(t, "splice", got, want)
+			gotEdits := diffPagedSemanticTokens(c.prev.paged(), got.paged())
+			wantEdits := DiffSemanticTokens(c.prev.encodeFull(), want.encodeFull())
+			if !sameSemanticTokenEdits(gotEdits, wantEdits) {
+				t.Errorf("paged delta edits differ\n got: %+v\nwant: %+v", gotEdits, wantEdits)
+			}
 		}
 	}
 
 	c.prev = want
 
 	return want
+}
+
+func sameSemanticTokenEdits(a, b []SemanticTokensEdit) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Start != b[i].Start || a[i].DeleteCount != b[i].DeleteCount || !slices.Equal(a[i].Data, b[i].Data) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // TestSemanticTokenSpliceMatchesFullBuild applies random edit sequences
@@ -157,19 +175,21 @@ func TestSemanticTokenSpliceMatchesFullBuild(t *testing.T) {
 
 			entry, _ := eng.lookupEntry(uri)
 			entry.mu.Lock()
-			snap, lkg := entry.snapshot, entry.lkgTokens
+			snap := entry.snapshot
 			entry.mu.Unlock()
+			snap.ensureSemanticTokens()
 
-			full.prev = collectAndBuild(snap, lkg)
+			full.prev = collectAndBuild(snap, lkgProvider{})
 			scanner.prev = nil
-			scanner.step(t, snap, nil, 0, 0)
+			scanner.step(t, snap, lkgProvider{}, 0, 0)
 
 			for step := range steps {
 				snap, lkg, head, tail := applyRandomEdits(t, eng, entry, rng, step+2)
+				gotCache := snap.ensureSemanticTokens()
 
 				want := full.step(t, snap, lkg, head, tail)
-				requireSameSemanticTokens(t, "snapshot", entry.semCache, want)
-				scanner.step(t, snap, nil, head, tail)
+				requireSameSemanticTokens(t, "snapshot", gotCache, want)
+				scanner.step(t, snap, lkgProvider{}, head, tail)
 
 				if t.Failed() {
 					t.Fatalf("document %d run %d step %d: text %q", doc, run, step, snap.Text)
@@ -187,13 +207,13 @@ func TestSemanticTokenSpliceMatchesFullBuild(t *testing.T) {
 	}
 }
 
-func collectAndBuild(snap *DocumentSnapshot, lkg []ByteSemanticToken) *semanticTokenCache {
+func collectAndBuild(snap *DocumentSnapshot, lkg lkgProvider) *semanticTokenCache {
 	return fullSemanticTokens(snap, collectSemanticInputs(snap, lkg, nil))
 }
 
 // applyRandomEdits applies one to three random changes and analyzes the
-// document. It returns the snapshot, the last-known-good tokens the
-// analysis read, and how many leading and trailing bytes the text shares
+// document. It returns the snapshot, the last-known-good provider the
+// analysis captured, and how many leading and trailing bytes the text shares
 // with the text before the changes.
 func applyRandomEdits(
 	t *testing.T,
@@ -201,13 +221,12 @@ func applyRandomEdits(
 	entry *docEntry,
 	rng *rand.Rand,
 	version int,
-) (snap *DocumentSnapshot, lkg []ByteSemanticToken, head, tail int) {
+) (snap *DocumentSnapshot, lkg lkgProvider, head, tail int) {
 	t.Helper()
 
 	entry.mu.Lock()
 	oldText := entry.text
 	text, lineIdx := entry.text, entry.lineIdx
-	lkg = entry.lkgTokens
 	entry.mu.Unlock()
 
 	var changes []syntax.TextChange
@@ -217,9 +236,7 @@ func applyRandomEdits(
 			ch = syntax.TextChange{Text: text[:len(text)/2] + "x" + text[len(text)/2:]}
 		}
 
-		// applySingleChange is what the engine applies, so lkg becomes
-		// the last-known-good tokens the analysis reads.
-		text, lineIdx, lkg, _, _ = applySingleChange(text, lineIdx, lkg, ch)
+		text, lineIdx, _, _ = applySingleChangeText(text, lineIdx, ch)
 		changes = append(changes, ch)
 	}
 
@@ -253,6 +270,10 @@ func applyRandomEdits(
 		t.Fatalf("snapshot text %q, want %q", snap.Text, text)
 	}
 
+	if snap.sem != nil {
+		lkg = snap.sem.lkg
+	}
+
 	return snap, lkg, head, tail
 }
 
@@ -273,20 +294,16 @@ func sharedEnds(old, cur string) (head, tail int) {
 func requireSameSemanticTokens(t *testing.T, what string, got, want *semanticTokenCache) {
 	t.Helper()
 
-	if !slices.Equal(got.merged, want.merged) {
-		t.Errorf("%s: AllByteTokens differ\n got: %v\nwant: %v", what, got.merged, want.merged)
+	if gm, wm := got.allByteTokens(), want.allByteTokens(); !slices.Equal(gm, wm) {
+		t.Errorf("%s: AllByteTokens differ\n got: %v\nwant: %v", what, gm, wm)
 	}
 
-	if !slices.Equal(got.abs, want.abs) {
-		t.Errorf("%s: AbsTokens differ\n got: %v\nwant: %v", what, got.abs, want.abs)
+	if ga, wa := got.allAbsTokens(), want.allAbsTokens(); !slices.Equal(ga, wa) {
+		t.Errorf("%s: AbsTokens differ\n got: %v\nwant: %v", what, ga, wa)
 	}
 
-	if !slices.Equal(got.encoded, want.encoded) {
+	if ge, we := got.encodeFull(), want.encodeFull(); !slices.Equal(ge, we) {
 		t.Errorf("%s: TokensEncoded differ", what)
-	}
-
-	if !slices.Equal(got.absIdx, want.absIdx) {
-		t.Errorf("%s: absIdx differs", what)
 	}
 }
 
@@ -336,10 +353,11 @@ func TestSemanticTokenSpliceEdges(t *testing.T) {
 			entry.mu.Lock()
 			before := entry.snapshot
 			entry.mu.Unlock()
+			before.ensureSemanticTokens()
 
-			full := &spliceChain{prev: collectAndBuild(before, nil)}
+			full := &spliceChain{prev: collectAndBuild(before, lkgProvider{})}
 			scanner := &spliceChain{scannerOnly: true}
-			scanner.step(t, before, nil, 0, 0)
+			scanner.step(t, before, lkgProvider{}, 0, 0)
 
 			rg := syntax.NewLineIndex(tc.text).RangeAt(tc.start, tc.end)
 			if err := eng.ChangeDocument(uri, 2, []syntax.TextChange{{Range: &rg, Text: tc.replacement}}); err != nil {
@@ -347,13 +365,18 @@ func TestSemanticTokenSpliceEdges(t *testing.T) {
 			}
 
 			entry.mu.Lock()
-			snap, lkg := entry.snapshot, entry.lkgTokens
+			snap := entry.snapshot
 			entry.mu.Unlock()
+			var lkg lkgProvider
+			if snap.sem != nil {
+				lkg = snap.sem.lkg
+			}
+			gotCache := snap.ensureSemanticTokens()
 
 			head, tail := sharedEnds(tc.text, snap.Text)
 			want := full.step(t, snap, lkg, head, tail)
-			requireSameSemanticTokens(t, "snapshot", entry.semCache, want)
-			scanner.step(t, snap, nil, head, tail)
+			requireSameSemanticTokens(t, "snapshot", gotCache, want)
+			scanner.step(t, snap, lkgProvider{}, head, tail)
 
 			wantSpliced := 2
 			if tc.fallback {
@@ -380,17 +403,18 @@ func TestSpliceWindowSettles(t *testing.T) {
 		{Kind: syntax.TokenIdent, Start: 30, End: 40},
 	}
 
-	var stmt chunkList
+	stmt := chunkList{
+		refs: []stmtChunkRef{
+			{origStart: 0, chunk: buildStmtSemChunk([]ByteSemanticToken{{Start: 4, End: 6, Priority: priorityAST}}, 0)},
+			{origStart: 0, chunk: buildStmtSemChunk([]ByteSemanticToken{{Start: 12, End: 25, Priority: priorityAST}}, 0)},
+		},
+	}
 
-	stmt.flat = append(stmt.flat, ByteSemanticToken{Start: 4, End: 6, Priority: priorityAST})
-	stmt.endChunk(0)
-	stmt.flat = append(stmt.flat, ByteSemanticToken{Start: 12, End: 25, Priority: priorityAST})
-	stmt.endChunk(1)
-
-	var branch chunkList
-
-	branch.flat = append(branch.flat, ByteSemanticToken{Start: 22, End: 33, Priority: priorityAST})
-	branch.endChunk(0)
+	branch := chunkList{
+		refs: []stmtChunkRef{
+			{origStart: 0, chunk: buildStmtSemChunk([]ByteSemanticToken{{Start: 22, End: 33, Priority: priorityAST}}, 0)},
+		},
+	}
 
 	// 5 is inside the comment token, and 24 inside the candidate [12, 25),
 	// which reaches into the branch candidate [22, 33), which reaches into
@@ -438,8 +462,9 @@ func TestSpliceWindowStaysNearEdit(t *testing.T) {
 	for i, marker := range []string{"col_0,", "col_150,", "col_155,", "col_299,"} {
 		entry.mu.Lock()
 		text := entry.text
-		prev := entry.semCache
+		prevSnap := entry.snapshot
 		entry.mu.Unlock()
+		prev := prevSnap.ensureSemanticTokens()
 
 		off := strings.Index(text, marker) + len(marker) - 1
 		rg := syntax.NewLineIndex(text).RangeAt(off, off)
@@ -448,8 +473,12 @@ func TestSpliceWindowStaysNearEdit(t *testing.T) {
 		}
 
 		entry.mu.Lock()
-		snap, lkg := entry.snapshot, entry.lkgTokens
+		snap := entry.snapshot
 		entry.mu.Unlock()
+		var lkg lkgProvider
+		if snap.sem != nil {
+			lkg = snap.sem.lkg
+		}
 
 		in := collectSemanticInputs(snap, lkg, nil)
 		w := prev.window(snap, in, off, len(text)-off)
