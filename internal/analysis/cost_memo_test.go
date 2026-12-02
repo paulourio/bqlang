@@ -1,6 +1,8 @@
-package analysis_test
+package analysis
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,8 +12,34 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
-	"github.com/paulourio/bqlang/internal/analysis"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
+
+func makeMemoSizedTable(tbl string, numRows, numBytes int64, partitioned bool) *catalog.TableMeta {
+	rows := catalog.FlexInt64(numRows)
+	bytes := catalog.FlexInt64(numBytes)
+	meta := &catalog.TableMeta{
+		Ref:      catalog.TableRef{Project: "proj", Dataset: "ds", Table: tbl},
+		Type:     catalog.TableTypeTable,
+		NumRows:  &rows,
+		NumBytes: &bytes,
+		Schema: []catalog.ColumnMeta{
+			{Name: "id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "dt", Type: "DATE", Mode: catalog.ModeNullable},
+			{Name: "x", Type: "INT64", Mode: catalog.ModeNullable},
+			{Name: "y", Type: "INT64", Mode: catalog.ModeNullable},
+		},
+	}
+	if partitioned {
+		meta.TimePartitioning = &catalog.TimePartitioning{
+			Type:  "DAY",
+			Field: "dt",
+		}
+	}
+	meta.Normalize(meta.Ref)
+
+	return meta
+}
 
 // TestDocumentCostMemo checks that a snapshot's cost summary is computed
 // once and recomputed when the store's dry-run caches change or an entry
@@ -43,14 +71,14 @@ func TestDocumentCostMemo(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
-	store.PutTable(makeSizedTable("small_users", 1000, 1<<30, false))
+	store.PutTable(makeMemoSizedTable("small_users", 1000, 1<<30, false))
 
-	eng, err := analysis.NewEngine(store, opts)
+	eng, err := NewEngine(store, opts)
 	require.NoError(t, err)
 
 	uri := "file:///queries/memo.sql"
 	query := "SELECT id FROM proj.ds.small_users"
-	eng.OpenDocument(uri, query+";\n", 1, &analysis.DocumentConfig{Store: store, Options: opts})
+	eng.OpenDocument(uri, query+";\n", 1, &DocumentConfig{Store: store, Options: opts})
 
 	first, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
@@ -58,7 +86,7 @@ func TestDocumentCostMemo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, first, again, "an unchanged snapshot reuses its summary")
 	require.Len(t, first.Statements, 1)
-	assert.Equal(t, analysis.CostSourceOffline, first.Statements[0].Source)
+	assert.Equal(t, CostSourceOffline, first.Statements[0].Source)
 
 	// A dry-run result arrives; nothing calls InvalidateCost.
 	store.PutDryRun("proj", "ds", query, &catalog.DryRunResult{
@@ -71,7 +99,7 @@ func TestDocumentCostMemo(t *testing.T) {
 	fresh, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
 	require.Len(t, fresh.Statements, 1)
-	assert.Equal(t, analysis.CostSourceDryRun, fresh.Statements[0].Source, "a new dry-run result replaces the memo")
+	assert.Equal(t, CostSourceDryRun, fresh.Statements[0].Source, "a new dry-run result replaces the memo")
 
 	// Just before the result expires the memo holds; past it, the offline
 	// estimate is back although no cache entry changed.
@@ -84,5 +112,586 @@ func TestDocumentCostMemo(t *testing.T) {
 	expired, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
 	require.Len(t, expired.Statements, 1)
-	assert.Equal(t, analysis.CostSourceOffline, expired.Statements[0].Source, "an expired dry-run result replaces the memo")
+	assert.Equal(t, CostSourceOffline, expired.Statements[0].Source, "an expired dry-run result replaces the memo")
+}
+
+// TestCostMemoPositionShifting verifies that inserting text and newlines above
+// unchanged priced statements reuses per-statement cached costs while shifting
+// Range and HeaderRange accurately to match a fresh uncached computation.
+func TestCostMemoPositionShifting(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(makeMemoSizedTable("t1", 1000, 2<<30, false))
+	store.PutTable(makeMemoSizedTable("t2", 2000, 4<<30, true))
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	uri := "file:///queries/shift.sql"
+	v1Text := "SELECT id FROM proj.ds.t1;\nSELECT id FROM proj.ds.t2 WHERE dt = DATE '2026-01-01';\n"
+	eng.OpenDocument(uri, v1Text, 1, &DocumentConfig{Store: store, Options: opts})
+
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	memo1 := newCostMemo(nil)
+	cp1 := *s1.snap
+	cp1.cost = memo1
+
+	sum1 := cp1.documentCost()
+	require.Len(t, sum1.Statements, 2)
+	assert.Equal(t, 0, sum1.Statements[0].Range.Start.Line)
+	assert.Equal(t, 1, sum1.Statements[1].Range.Start.Line)
+	assert.Equal(t, 1, sum1.Statements[1].HeaderRange.Start.Line)
+	assert.Len(t, memo1.stmts.entries, 2)
+
+	// Insert 3 lines and leading spaces above the unchanged statements.
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{
+		Range: &syntax.Range{Start: syntax.Position{Line: 0, Character: 0}, End: syntax.Position{Line: 0, Character: 0}},
+		Text:  "-- header line 1\n-- header line 2\n\n    ",
+	}}))
+
+	s2, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp2 := *s2.snap
+	cp2.cost = newCostMemo(memo1)
+
+	sum2 := cp2.documentCost()
+
+	// Compare against a fresh uncached calculation on the exact same snapshot.
+	cpFresh := *s2.snap
+	cpFresh.cost = nil
+	expected := cpFresh.documentCost()
+
+	assert.Equal(t, expected, sum2)
+	require.Len(t, sum2.Statements, 2)
+	assert.Equal(t, 3, sum2.Statements[0].Range.Start.Line)
+	assert.Equal(t, 4, sum2.Statements[0].Range.Start.Character)
+	assert.Equal(t, 3, sum2.Statements[0].HeaderRange.Start.Line)
+	assert.Equal(t, 4, sum2.Statements[0].HeaderRange.Start.Character)
+	assert.Equal(t, 4, sum2.Statements[1].Range.Start.Line)
+	assert.Equal(t, 4, sum2.Statements[1].HeaderRange.Start.Line)
+	// Both statements hit the existing cache entries without growing the cache.
+	assert.Len(t, memo1.stmts.entries, 2)
+}
+
+// TestCostMemoInvalidatesOnStoreTableAndDryRunUpdates checks immediate
+// invalidation when Store receives new table metadata, updated table sizes,
+// dry-run estimates, or dry-run TTL expiries across carried-forward memos.
+func TestCostMemoInvalidatesOnStoreTableAndDryRunUpdates(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu  sync.Mutex
+		now = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts, catalog.WithClock(clock))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(makeMemoSizedTable("orders", 1000, 1<<30, false))
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	uri := "file:///queries/store_inv.sql"
+	sqlText := "SELECT id FROM proj.ds.orders;\nSELECT id FROM proj.ds.later_table;\n"
+	eng.OpenDocument(uri, sqlText, 1, &DocumentConfig{Store: store, Options: opts})
+
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	memo1 := newCostMemo(nil)
+	cp1 := *s1.snap
+	cp1.cost = memo1
+
+	sum1 := cp1.documentCost()
+	require.Len(t, sum1.Statements, 1, "only orders has metadata initially")
+	assert.Equal(t, int64(1<<30), sum1.Statements[0].BytesProcessed)
+
+	// 1. Store receives metadata for later_table and updated size for orders.
+	store.PutTable(makeMemoSizedTable("orders", 5000, 8<<30, false))
+	store.PutTable(makeMemoSizedTable("later_table", 2000, 3<<30, false))
+
+	// Even on the same snapshot (no ChangeDocument/NotifyCatalogChange), cost updates immediately.
+	sum2 := cp1.documentCost()
+	require.Len(t, sum2.Statements, 2)
+	assert.Equal(t, int64(8<<30), sum2.Statements[0].BytesProcessed)
+	assert.Equal(t, int64(3<<30), sum2.Statements[1].BytesProcessed)
+
+	// 2. Dry-run result arrives and carries across a newCostMemo edit.
+	store.PutDryRun("proj", "ds", "SELECT id FROM proj.ds.orders", &catalog.DryRunResult{
+		TotalBytesProcessed: 25 << 20,
+		TotalBytesBilled:    25 << 20,
+		Accuracy:            "PRECISE",
+		StatementType:       "SELECT",
+	})
+
+	cp2 := *s1.snap
+	cp2.cost = newCostMemo(memo1)
+	sum3 := cp2.documentCost()
+	require.Len(t, sum3.Statements, 2)
+	assert.Equal(t, CostSourceDryRun, sum3.Statements[0].Source)
+	assert.Equal(t, int64(25<<20), sum3.Statements[0].BytesProcessed)
+	assert.Equal(t, CostSourceOffline, sum3.Statements[1].Source)
+
+	// 3. Dry-run TTL expires without Store mutation: carried memo must invalidate.
+	advance(6 * time.Minute)
+	cp3 := *s1.snap
+	cp3.cost = newCostMemo(cp2.cost)
+	sum4 := cp3.documentCost()
+	require.Len(t, sum4.Statements, 2)
+	assert.Equal(t, CostSourceOffline, sum4.Statements[0].Source)
+	assert.Equal(t, int64(8<<30), sum4.Statements[0].BytesProcessed)
+}
+
+// TestCostMemoInvalidatesOnScriptOverlayChanges checks that editing a
+// CREATE TEMP TABLE, CREATE OR REPLACE TABLE, or ALTER TABLE statement above
+// an unchanged SELECT invalidates the cached statement cost immediately.
+func TestCostMemoInvalidatesOnScriptOverlayChanges(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(makeMemoSizedTable("base_tbl", 1000, 2<<30, false))
+	store.PutTable(makeMemoSizedTable("other_tbl", 5000, 9<<30, false))
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	uri := "file:///queries/overlay_inv.sql"
+
+	// Case 1: CREATE TEMP TABLE added/changed above unchanged SELECT.
+	v1 := "SELECT id FROM proj.ds.base_tbl;\n"
+	eng.OpenDocument(uri, v1, 1, &DocumentConfig{Store: store, Options: opts})
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	memo := newCostMemo(nil)
+	cp1 := *s1.snap
+	cp1.cost = memo
+	sum1 := cp1.documentCost()
+	require.Len(t, sum1.Statements, 1)
+	assert.Equal(t, int64(2<<30), sum1.Statements[0].BytesProcessed)
+
+	// Case 2: CREATE OR REPLACE TABLE shadows proj.ds.base_tbl with an empty overlay table.
+	v2 := "CREATE OR REPLACE TABLE proj.ds.base_tbl (id INT64);\nSELECT id FROM proj.ds.base_tbl;\n"
+	eng.OpenDocument(uri, v2, 2, &DocumentConfig{Store: store, Options: opts})
+	s2, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp2 := *s2.snap
+	cp2.cost = newCostMemo(memo)
+	sum2 := cp2.documentCost()
+
+	cp2Fresh := *s2.snap
+	cp2Fresh.cost = nil
+	assert.Equal(t, cp2Fresh.documentCost(), sum2)
+	assert.Empty(t, sum2.Statements, "shadowed CREATE OR REPLACE TABLE has no offline byte size")
+
+	// Case 3: CREATE TEMP TABLE + ALTER TABLE changes overlay digest across edits.
+	v3 := "CREATE TEMP TABLE tmp_stage AS SELECT id FROM proj.ds.base_tbl;\nSELECT id FROM tmp_stage;\n"
+	eng.OpenDocument(uri, v3, 3, &DocumentConfig{Store: store, Options: opts})
+	s3, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp3 := *s3.snap
+	cp3.cost = newCostMemo(cp2.cost)
+	sum3 := cp3.documentCost()
+
+	cp3Fresh := *s3.snap
+	cp3Fresh.cost = nil
+	assert.Equal(t, cp3Fresh.documentCost(), sum3)
+	require.Len(t, sum3.Statements, 1)
+	assert.Equal(t, int64(2<<30), sum3.Statements[0].BytesProcessed)
+
+	// Alter the temp table and switch CTAS source to other_tbl.
+	v4 := "CREATE TEMP TABLE tmp_stage AS SELECT id FROM proj.ds.other_tbl;\nALTER TABLE tmp_stage ADD COLUMN extra STRING;\nSELECT id FROM tmp_stage;\n"
+	eng.OpenDocument(uri, v4, 4, &DocumentConfig{Store: store, Options: opts})
+	s4, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp4 := *s4.snap
+	cp4.cost = newCostMemo(cp3.cost)
+	sum4 := cp4.documentCost()
+
+	cp4Fresh := *s4.snap
+	cp4Fresh.cost = nil
+	assert.Equal(t, cp4Fresh.documentCost(), sum4)
+	require.Len(t, sum4.Statements, 1)
+	assert.Equal(t, int64(9<<30), sum4.Statements[0].BytesProcessed)
+}
+
+// TestCostMemoInvalidatesOnConfigChanges checks that changing DefaultProject,
+// DefaultDataset, CostPricePerTiBUSD, or warning thresholds invalidates cached
+// statement costs immediately.
+func TestCostMemoInvalidatesOnConfigChanges(t *testing.T) {
+	t.Parallel()
+
+	opts1 := bqconfig.DefaultLSPOptions()
+	opts1.DefaultProject = "proj"
+	opts1.DefaultDataset = "ds1"
+
+	store1, err := catalog.NewStore(opts1)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store1.Close() })
+
+	t1 := makeMemoSizedTable("events", 1000, BytesPerTiB, false)
+	t1.Ref.Dataset = "ds1"
+	store1.PutTable(t1)
+
+	t2 := makeMemoSizedTable("events", 1000, 4*BytesPerTiB, false)
+	t2.Ref.Dataset = "ds2"
+	store1.PutTable(t2)
+
+	eng, err := NewEngine(store1, opts1)
+	require.NoError(t, err)
+
+	uri := "file:///queries/cfg_inv.sql"
+	eng.OpenDocument(uri, "SELECT id FROM events;\n", 1, &DocumentConfig{Store: store1, Options: opts1})
+
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	memo1 := newCostMemo(nil)
+	cp1 := *s1.snap
+	cp1.cost = memo1
+
+	sum1 := cp1.documentCost()
+	require.Len(t, sum1.Statements, 1)
+	assert.Equal(t, BytesPerTiB, sum1.Statements[0].BytesProcessed)
+	assert.InDelta(t, 6.25, sum1.Statements[0].EstimatedCostUSD, 1e-6)
+	assert.False(t, sum1.Statements[0].ExceedsThreshold)
+
+	// Switch default dataset to ds2 and price/threshold options.
+	opts2 := opts1.Clone()
+	opts2.DefaultDataset = "ds2"
+	opts2.CostPricePerTiBUSD = 10.0
+	opts2.CostWarningThresholdUSD = 20.0
+
+	store2, err := catalog.NewStore(opts2)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store2.Close() })
+	store2.PutTable(t2)
+
+	eng.UpdateDocumentConfig(uri, &DocumentConfig{Store: store2, Options: opts2})
+	s2, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp2 := *s2.snap
+	cp2.cost = newCostMemo(memo1)
+
+	sum2 := cp2.documentCost()
+	require.Len(t, sum2.Statements, 1)
+	assert.Equal(t, 4*BytesPerTiB, sum2.Statements[0].BytesProcessed)
+	assert.InDelta(t, 40.0, sum2.Statements[0].EstimatedCostUSD, 1e-6)
+	assert.True(t, sum2.Statements[0].ExceedsThreshold)
+}
+
+// TestCostMemoBoundsAndClear verifies strict max-entry and max-byte eviction
+// bounds on stmtCostCache and zero heap retention after (*costMemo).clear().
+func TestCostMemoBoundsAndClear(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver clear must not panic.
+	var nilMemo *costMemo
+	nilMemo.clear()
+
+	cache := &stmtCostCache{
+		maxEntries: 4,
+		maxBytes:   2048,
+	}
+
+	for i := range 10 {
+		var h [32]byte
+		h[0] = byte(i + 1)
+		key := stmtCostKey{stmtHash: h}
+		val := cachedStmtCost{approxBytes: 300}
+		cache.put(key, val)
+		assert.LessOrEqual(t, len(cache.entries), 4)
+		assert.LessOrEqual(t, cache.approxBytes, 2048)
+	}
+	assert.Len(t, cache.entries, 4)
+
+	// Byte bound tighter than entry bound evicts until under maxBytes.
+	byteCache := &stmtCostCache{
+		maxEntries: 100,
+		maxBytes:   1000,
+	}
+	for i := range 10 {
+		var h [32]byte
+		h[0] = byte(i + 1)
+		byteCache.put(stmtCostKey{stmtHash: h}, cachedStmtCost{approxBytes: 400})
+		assert.LessOrEqual(t, byteCache.approxBytes, 1000)
+	}
+	assert.LessOrEqual(t, len(byteCache.entries), 2)
+
+	// clear() releases both summary and shared stmtCostCache maps/slices.
+	m := &costMemo{
+		summary: &DocumentCostSummary{URI: "file:///a.sql"},
+		stmts:   cache,
+	}
+	m.clear()
+	assert.Nil(t, m.summary)
+	assert.Nil(t, m.snap)
+	assert.Nil(t, m.stmts)
+	assert.Nil(t, cache.entries)
+	assert.Nil(t, cache.order)
+	assert.Zero(t, cache.approxBytes)
+}
+
+// TestCostMemoConcurrentV1V2Snapshots exercises concurrent DocumentCost calls
+// on v1 and v2 snapshots sharing a carried-forward stmtCostCache under -race,
+// interleaved with Store mutations and clear().
+func TestCostMemoConcurrentV1V2Snapshots(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	for i := range 10 {
+		store.PutTable(makeMemoSizedTable(fmt.Sprintf("tbl_%d", i), 1000, int64(i+1)<<30, false))
+	}
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	var b strings.Builder
+	for i := range 10 {
+		fmt.Fprintf(&b, "SELECT id FROM proj.ds.tbl_%d;\n", i)
+	}
+
+	uri := "file:///queries/race.sql"
+	eng.OpenDocument(uri, b.String(), 1, &DocumentConfig{Store: store, Options: opts})
+	s1, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{
+		Range: &syntax.Range{Start: syntax.Position{Line: 0, Character: 0}, End: syntax.Position{Line: 0, Character: 0}},
+		Text:  "-- shift\n\n",
+	}}))
+	s2, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+
+	v1 := *s1.snap
+	v1.cost = newCostMemo(nil)
+	v2 := *s2.snap
+	v2.cost = newCostMemo(v1.cost)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				sum := v1.documentCost()
+				if assert.Len(t, sum.Statements, 10) {
+					assert.Equal(t, 0, sum.Statements[0].Range.Start.Line)
+				}
+			}
+		})
+		wg.Go(func() {
+			for range 50 {
+				sum := v2.documentCost()
+				if assert.Len(t, sum.Statements, 10) {
+					assert.Equal(t, 2, sum.Statements[0].Range.Start.Line)
+				}
+			}
+		})
+	}
+
+	wg.Go(func() {
+		for i := range 20 {
+			store.PutTable(makeMemoSizedTable("tbl_0", 1000, int64(i+2)<<30, false))
+			store.PutDryRun("proj", "ds", "SELECT id FROM proj.ds.tbl_1", &catalog.DryRunResult{
+				TotalBytesProcessed: int64(i+1) << 20,
+				TotalBytesBilled:    int64(i+1) << 20,
+				Accuracy:            "PRECISE",
+				StatementType:       "SELECT",
+			})
+		}
+	})
+
+	wg.Wait()
+
+	// Clearing v2 must not break a subsequent v1 call.
+	v2.cost.clear()
+	sumAfterClear := v1.documentCost()
+	require.Len(t, sumAfterClear.Statements, 10)
+	assert.Equal(t, 0, sumAfterClear.Statements[0].Range.Start.Line)
+}
+
+func TestStatementRangesMatchesOrigAndHeader(t *testing.T) {
+	t.Parallel()
+
+	text := "-- lead comment\n  SELECT 1;\n/* block */ SELECT 2;\n   \n{% if x %}\nSELECT 3;\n{% endif %}\n"
+	tokens := syntax.Scan(text)
+	snap := &DocumentSnapshot{Text: text, Tokens: tokens, LineIndex: syntax.NewLineIndex(text)}
+
+	for _, sp := range syntax.SplitStatements(text, tokens) {
+		st := &AnalyzedStatement{OrigSpan: syntax.ByteSpan{Start: sp.Start, End: sp.End}}
+		gotOrig, gotHeader := statementRanges(snap, st)
+		assert.Equal(t, statementOrigRange(snap, st), gotOrig)
+		assert.Equal(t, statementHeaderRange(snap, st), gotHeader)
+	}
+}
+
+func buildCostBench120Doc() string {
+	var b strings.Builder
+	for i := range 120 {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "-- Statement %d\n", i)
+		for line := range 20 {
+			fmt.Fprintf(&b, "-- comment padding line %d for statement %d\n", line, i)
+		}
+		fmt.Fprintf(&b, "SELECT id, SUM(x) AS total_x\nFROM `proj.ds.tbl_%d`\nWHERE y > %d\nGROUP BY 1;\n", i%20, i)
+	}
+
+	return b.String()
+}
+
+// BenchmarkDocumentCost120Stmts300Edits measures 300 single-character edits
+// (including newlines) into a 120-statement (~3,000-line) buffer with sized
+// tables and BigQueryAPIEnabled=true, comparing a fresh uncached memo per edit
+// against carrying the per-statement cost cache forward via newCostMemo.
+func BenchmarkDocumentCost120Stmts300Edits(b *testing.B) {
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = ""
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = store.Close() })
+
+	for i := range 20 {
+		store.PutTable(makeMemoSizedTable(fmt.Sprintf("tbl_%d", i), 10000, int64(i+1)<<30, false))
+	}
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(b, err)
+
+	uri := "file:///bench/120_stmts.sql"
+	text := buildCostBench120Doc()
+	eng.OpenDocument(uri, text, 1, &DocumentConfig{Store: store, Options: opts})
+
+	marker := "WHERE y > 60"
+	off := strings.Index(text, marker) + len(marker)
+	pos := syntax.NewLineIndex(text).PositionAt(off)
+
+	const numEdits = 300
+	snaps := make([]*DocumentSnapshot, 0, numEdits)
+	version := 1
+	for i := range numEdits {
+		version++
+		ins := " "
+		if i%10 == 0 {
+			ins = "\n"
+		}
+		require.NoError(b, eng.ChangeDocument(uri, version, []syntax.TextChange{{
+			Range: &syntax.Range{Start: pos, End: pos},
+			Text:  ins,
+		}}))
+		s, snapErr := eng.Snapshot(uri)
+		require.NoError(b, snapErr)
+		snaps = append(snaps, s.snap)
+	}
+
+	b.Run("uncached_fresh_memo", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for _, snap := range snaps {
+				cp := *snap
+				cp.cost = &costMemo{}
+				_ = cp.documentCost()
+			}
+		}
+	})
+
+	b.Run("cached_carried_memo", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var prev *costMemo
+			for _, snap := range snaps {
+				cp := *snap
+				cp.cost = newCostMemo(prev)
+				_ = cp.documentCost()
+				prev = cp.cost
+			}
+		}
+	})
+}
+
+// BenchmarkDocumentCost3000Corpus measures DocumentCost on a ~3,000-statement
+// bqlint corpus buffer after a newline insert near the middle, comparing a
+// fresh uncached memo against a carried-forward newCostMemo.
+func BenchmarkDocumentCost3000Corpus(b *testing.B) {
+	eng, text := corpusEditorEngine(b, 3000)
+
+	mid := len(text) / 2
+	off := mid + strings.Index(text[mid:], "customer_id") + len("customer_id")
+	pos := syntax.NewLineIndex(text).PositionAt(off)
+
+	uri := "untitled:cost_corpus_bench.sql"
+	eng.OpenDocument(uri, text, 1, nil)
+	s1, err := eng.Snapshot(uri)
+	require.NoError(b, err)
+
+	seedSnap := *s1.snap
+	seedSnap.cost = newCostMemo(nil)
+	seedSum := seedSnap.documentCost()
+	require.Greater(b, len(seedSum.Statements), 1500)
+
+	require.NoError(b, eng.ChangeDocument(uri, 2, []syntax.TextChange{{
+		Range: &syntax.Range{Start: pos, End: pos},
+		Text:  "\n",
+	}}))
+	s2, err := eng.Snapshot(uri)
+	require.NoError(b, err)
+
+	b.Run("uncached_fresh_memo", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cp := *s2.snap
+			cp.cost = &costMemo{}
+			_ = cp.documentCost()
+		}
+	})
+
+	b.Run("cached_carried_memo", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cp := *s2.snap
+			cp.cost = newCostMemo(seedSnap.cost)
+			_ = cp.documentCost()
+		}
+	})
 }
