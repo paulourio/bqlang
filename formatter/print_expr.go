@@ -1174,7 +1174,7 @@ func (p *printer) rawIdentifier(n *googlesql.ASTIdentifier) string {
 		end++
 	}
 
-	return strings.ReplaceAll(p.viewInput(start, end), "\v", p.fmt.sentinels.verticalTab)
+	return p.fmt.sentinels.escapeControlBytes(p.viewInput(start, end))
 }
 
 type tableNameHolder interface {
@@ -1605,6 +1605,7 @@ func pathIdentifiers(tree *treeCache, n *googlesql.ASTPathExpression) []*googles
 }
 
 func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool) {
+	raw = p.fmt.sentinels.escapeControlBytes(raw)
 	if rawIdentifiers {
 		p.print(raw)
 

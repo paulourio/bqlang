@@ -53,6 +53,9 @@ type formatSentinels struct {
 	literalLineBreak string
 	trailingComment  string
 	verticalTab      string
+	horizontalTab    string
+	formFeed         string
+	tabwriterEscape  string
 	// indent encodes the leading padding of nested printers' text.
 	indent indentCodec
 }
@@ -77,8 +80,37 @@ func newFormatSentinels(input string, indentMinRun int) *formatSentinels {
 		literalLineBreak: prefix + "2",
 		trailingComment:  prefix + "3",
 		verticalTab:      prefix + "4",
+		horizontalTab:    prefix + "5",
+		formFeed:         prefix + "6",
+		tabwriterEscape:  prefix + "7",
 		indent:           newIndentCodec(prefix, indentMinRun),
 	}
+}
+
+// escapeControlBytes protects literal bytes that alignCells / text/tabwriter
+// interpret as cell delimiters or escape markers (\t, \v, \f, 0xff).
+func (s *formatSentinels) escapeControlBytes(text string) string {
+	if !containsTabwriterControlByte(text) {
+		return text
+	}
+
+	text = strings.ReplaceAll(text, "\v", s.verticalTab)
+	text = strings.ReplaceAll(text, "\t", s.horizontalTab)
+	text = strings.ReplaceAll(text, "\f", s.formFeed)
+	text = strings.ReplaceAll(text, "\xff", s.tabwriterEscape)
+
+	return text
+}
+
+func containsTabwriterControlByte(s string) bool {
+	for i := range len(s) {
+		switch s[i] {
+		case '\t', '\v', '\f', '\xff':
+			return true
+		}
+	}
+
+	return false
 }
 
 // Initialized via sync.Once to break the visitor -> visit -> newVisitorMap cycle.
@@ -395,6 +427,7 @@ func newVisitorMap() map[reflect.Type]nodeVisitorFunc {
 		reflect.TypeFor[*googlesql.ASTLambda]():                                makeVisitor((*printer).visitLambda),
 		reflect.TypeFor[*googlesql.ASTLikeExpression]():                        makeVisitor((*printer).visitLikeExpression),
 		reflect.TypeFor[*googlesql.ASTLimitOffset]():                           makeVisitor((*printer).visitLimitOffset),
+		reflect.TypeFor[*googlesql.ASTLockMode]():                              makeVisitor((*printer).visitLockMode),
 		reflect.TypeFor[*googlesql.ASTMapColumnSchema]():                       makeVisitor((*printer).visitMapColumnSchema),
 		reflect.TypeFor[*googlesql.ASTMapType]():                               makeVisitor((*printer).visitMapType),
 		reflect.TypeFor[*googlesql.ASTMatchRecognizeClause]():                  makeVisitor((*printer).visitMatchRecognizeClause),
@@ -674,7 +707,9 @@ func (p *printer) movePastLine(n googlesql.ASTNode) {
 
 	if b == -1 || newlinePos == -1 {
 		parent := p.tree.parent(n)
-		if !nodeDefined(parent) || p.tree.kind(parent) == googlesql.ASTNodeKindAstScript {
+		if !nodeDefined(parent) ||
+			p.tree.kind(parent) == googlesql.ASTNodeKindAstScript ||
+			(p.tree.kind(parent) == googlesql.ASTNodeKindAstStatementList && newlinePos > 0) {
 			if newlinePos > 0 {
 				p.fmt.flushCommentsUpTo(newlinePos)
 			} else {

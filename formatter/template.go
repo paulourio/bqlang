@@ -32,6 +32,10 @@ func newTemplatePlaceholders() *templatePlaceholders {
 
 // New creates a placeholderInfo for a single template element.
 func (t *templatePlaceholders) New(e *extensions.TemplateElement) *placeholderInfo {
+	return t.newWithInput(e, "")
+}
+
+func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input string) *placeholderInfo {
 	var r *placeholderInfo
 
 	switch e.Kind {
@@ -49,7 +53,8 @@ func (t *templatePlaceholders) New(e *extensions.TemplateElement) *placeholderIn
 		t.counter++
 		tok := t.makeName()
 
-		if e.AtLineBegin() && e.AtLineEnd() {
+		atColZero := e.AtLineBegin() && (input == "" || e.Start <= 0 || (e.Start <= len(input) && input[e.Start-1] == '\n'))
+		if atColZero && e.AtLineEnd() {
 			r = &placeholderInfo{
 				Element:     e,
 				Placeholder: fmt.Sprintf("SELECT %s;", tok),
@@ -112,7 +117,7 @@ func (t *templatePlaceholders) ApplyAll(
 	comms []*extensions.Comment,
 ) string {
 	for i, e := range elems {
-		ph := t.New(e)
+		ph := t.newWithInput(e, input)
 		oldEnd := e.End
 
 		var delta int
