@@ -111,7 +111,7 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 		return RefreshStats{Static: 1}, nil
 	}
 
-	delete(s.negCache, resolved.FullName())
+	delete(s.negCache, strings.ToLower(resolved.FullName()))
 	s.invalidateDiskMissForLocked(resolved)
 
 	if !s.opts.BigQueryAPIEnabled {
@@ -184,10 +184,18 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.viewProbeNeg)
-	clear(s.models)
+	for k, e := range s.models {
+		if !e.static {
+			delete(s.models, k)
+		}
+	}
 	s.modelCacheFullWarned = false
 	clear(s.modelNeg)
-	clear(s.routines)
+	for k, e := range s.routines {
+		if !e.static {
+			delete(s.routines, k)
+		}
+	}
 	s.routineCacheFullWarned = false
 	clear(s.routineNeg)
 	clear(s.routineNotFound)

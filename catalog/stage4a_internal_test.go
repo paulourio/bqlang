@@ -177,7 +177,7 @@ func TestWaitForModelRefetchesExpiredAnd404EvictsAndRefreshAllClears(t *testing.
 
 	// PruneExpired must evict expired s.models and s.modelNeg.
 	s.mu.Lock()
-	s.putModelLocked("my-proj.analytics.old", &ModelMeta{Ref: TableRef{Project: "my-proj", Dataset: "analytics", Table: "old"}}, clock.Now())
+	s.putModelLocked("my-proj.analytics.old", &ModelMeta{Ref: TableRef{Project: "my-proj", Dataset: "analytics", Table: "old"}}, clock.Now(), false)
 	recordNegBackoff(s.modelNeg, "my-proj.analytics.oldneg", clock.Now())
 	s.mu.Unlock()
 
@@ -642,7 +642,7 @@ func TestStorePeriodicPrunerRunsAndClosesCleanly(t *testing.T) {
 	t0 := clock.Now()
 	s.mu.Lock()
 	s.putLocked(&TableMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "t"}, Type: TableTypeTable}, t0, false)
-	s.putModelLocked("p.d.m", &ModelMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "m"}}, t0)
+	s.putModelLocked("p.d.m", &ModelMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "m"}}, t0, false)
 	recordNegBackoff(s.negCache, "p.d.neg", t0)
 	recordNegBackoff(s.modelNeg, "p.d.mneg", t0)
 	s.putDryRunLocked("dr1", &DryRunResult{TotalBytesProcessed: 42}, t0)
