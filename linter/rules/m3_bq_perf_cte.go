@@ -28,13 +28,14 @@ func checkBQP008(ctx *StmtContext) {
 	}
 
 	opts := loadBQP008Options(ctx.RuleOptions("BQP008"))
-	ev := newCTEEvaluationCounter(a, ctes)
-	for _, cte := range ctes {
+	var ev cteEvaluationCounter
+	ev.init(a, ctes)
+	for i, cte := range ctes {
 		if cte.IsRecursive || bqp008InUnsplittableBody(a, cte.EntryNode) {
 			continue
 		}
 
-		n := ev.evaluations(cte.EntryNode)
+		n := ev.evaluationsIdx(i)
 		if n < opts.minConsumers {
 			continue
 		}
@@ -92,51 +93,97 @@ func bqp008InUnsplittableBody(a *sqlir.FlatAST, entryNode uint32) bool {
 // CTE body: one per reference from the outer query, multiplied through the
 // count of any CTE that contains the reference. Unreferenced CTEs count zero.
 type cteEvaluationCounter struct {
-	a        *sqlir.FlatAST
-	entries  map[uint32]sqlir.CTEEntry
-	refs     map[uint32][]uint32
-	memo     map[uint32]int
-	visiting map[uint32]bool
+	a           *sqlir.FlatAST
+	ctes        []sqlir.CTEEntry
+	entryIdx    map[uint32]int
+	refs        [][]uint32
+	memo        []int
+	visiting    []bool
+	memoBuf     [16]int
+	visitingBuf [16]bool
+	refsBuf     [16][]uint32
+	refNodesBuf [32]uint32
 }
 
-func newCTEEvaluationCounter(a *sqlir.FlatAST, ctes []sqlir.CTEEntry) *cteEvaluationCounter {
-	ev := &cteEvaluationCounter{
-		a:        a,
-		entries:  make(map[uint32]sqlir.CTEEntry, len(ctes)),
-		refs:     make(map[uint32][]uint32, len(ctes)),
-		memo:     make(map[uint32]int, len(ctes)),
-		visiting: make(map[uint32]bool, len(ctes)),
+func (ev *cteEvaluationCounter) init(a *sqlir.FlatAST, ctes []sqlir.CTEEntry) {
+	n := len(ctes)
+	ev.a = a
+	ev.ctes = ctes
+	if n <= len(ev.memoBuf) {
+		ev.memo = ev.memoBuf[:n]
+		ev.visiting = ev.visitingBuf[:n]
+		ev.refs = ev.refsBuf[:n]
+	} else {
+		ev.memo = make([]int, n)
+		ev.visiting = make([]bool, n)
+		ev.refs = make([][]uint32, n)
+		ev.entryIdx = make(map[uint32]int, n)
+		for i, cte := range ctes {
+			ev.entryIdx[cte.EntryNode] = i
+		}
 	}
 
-	for _, cte := range ctes {
-		ev.entries[cte.EntryNode] = cte
+	for i := range n {
+		ev.memo[i] = -1
 	}
 
+	refUsed := 0
 	for _, ref := range a.Scope().TableRefs() {
 		if len(ref.Parts) != 1 {
 			continue
 		}
 
-		if cte, ok := a.Scope().LookupCTE(ref.Parts[0], ref.Node); ok {
-			ev.refs[cte.EntryNode] = append(ev.refs[cte.EntryNode], ref.Node)
+		cte, ok := a.Scope().LookupCTE(ref.Parts[0], ref.Node)
+		if !ok {
+			continue
+		}
+
+		idx := ev.indexOf(cte.EntryNode)
+		if idx < 0 {
+			continue
+		}
+
+		if ev.refs[idx] == nil && refUsed < len(ev.refNodesBuf) {
+			ev.refNodesBuf[refUsed] = ref.Node
+			ev.refs[idx] = ev.refNodesBuf[refUsed : refUsed+1 : refUsed+1]
+			refUsed++
+		} else {
+			ev.refs[idx] = append(ev.refs[idx], ref.Node)
+		}
+	}
+}
+
+func (ev *cteEvaluationCounter) indexOf(entryNode uint32) int {
+	if ev.entryIdx != nil {
+		if idx, ok := ev.entryIdx[entryNode]; ok {
+			return idx
+		}
+
+		return -1
+	}
+
+	for i := range ev.ctes {
+		if ev.ctes[i].EntryNode == entryNode {
+			return i
 		}
 	}
 
-	return ev
+	return -1
 }
 
-func (ev *cteEvaluationCounter) evaluations(entryNode uint32) int {
-	if n, ok := ev.memo[entryNode]; ok {
-		return n
+func (ev *cteEvaluationCounter) evaluationsIdx(idx int) int {
+	if ev.memo[idx] >= 0 {
+		return ev.memo[idx]
 	}
 
-	if ev.visiting[entryNode] {
+	if ev.visiting[idx] {
 		return 1
 	}
 
-	ev.visiting[entryNode] = true
+	ev.visiting[idx] = true
+	entryNode := ev.ctes[idx].EntryNode
 	total := 0
-	for _, ref := range ev.refs[entryNode] {
+	for _, ref := range ev.refs[idx] {
 		if isReductionConsumer(ev.a, ref) {
 			// A grand-total consumer (aggregate without GROUP BY) re-reads the
 			// CTE for a single row; the share-of-total idiom is not reported.
@@ -146,8 +193,8 @@ func (ev *cteEvaluationCounter) evaluations(entryNode uint32) int {
 		total += ev.contextEvaluations(ref, entryNode)
 	}
 
-	delete(ev.visiting, entryNode)
-	ev.memo[entryNode] = total
+	ev.visiting[idx] = false
+	ev.memo[idx] = total
 
 	return total
 }
@@ -160,7 +207,8 @@ func (ev *cteEvaluationCounter) contextEvaluations(refNode, self uint32) int {
 			continue
 		}
 
-		if _, ok := ev.entries[cur]; !ok {
+		idx := ev.indexOf(cur)
+		if idx < 0 {
 			continue
 		}
 
@@ -169,7 +217,7 @@ func (ev *cteEvaluationCounter) contextEvaluations(refNode, self uint32) int {
 			return 0
 		}
 
-		return ev.evaluations(cur)
+		return ev.evaluationsIdx(idx)
 	}
 
 	return 1

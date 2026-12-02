@@ -143,7 +143,7 @@ func onlyTokensBetween(a *sqlir.FlatAST, start, end int, want ...string) bool {
 		return false
 	}
 
-	got := make([]string, 0, len(want))
+	matched := 0
 	_, idx, ok := syntax.TokenAt(a.Tokens, start)
 	if !ok {
 		return len(want) == 0
@@ -163,23 +163,14 @@ func onlyTokensBetween(a *sqlir.FlatAST, start, end int, want ...string) bool {
 			return false
 		}
 
-		got = append(got, tok.Text(a.SQL))
-		if len(got) > len(want) {
+		if matched >= len(want) || !strings.EqualFold(tok.Text(a.SQL), want[matched]) {
 			return false
 		}
+
+		matched++
 	}
 
-	if len(got) != len(want) {
-		return false
-	}
-
-	for i := range want {
-		if !strings.EqualFold(got[i], want[i]) {
-			return false
-		}
-	}
-
-	return true
+	return matched == len(want)
 }
 
 // intLiteralIs reports whether id is an integer literal spelled exactly v.
