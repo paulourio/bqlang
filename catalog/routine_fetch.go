@@ -35,6 +35,7 @@ type RoutineMeta struct {
 type routineCacheEntry struct {
 	meta      *RoutineMeta
 	fetchedAt time.Time
+	static    bool
 }
 
 // routineJSON is the subset of a routines.get response that RoutineMeta reads.
@@ -63,9 +64,14 @@ func DecodeRoutineJSON(data []byte, ref TableRef) (*RoutineMeta, error) {
 
 	for _, arg := range raw.Arguments {
 		ra := RoutineArg{Name: arg.Name}
-		if !strings.EqualFold(arg.ArgumentKind, "ANY_TYPE") && arg.DataType != nil && arg.DataType.TypeKind != "" {
-			col := arg.DataType.column(arg.Name)
-			ra.Type = &col
+		if !strings.EqualFold(arg.ArgumentKind, "ANY_TYPE") && arg.DataType != nil && !arg.DataType.isUnspecified() {
+			// An untyped ARRAY without arrayElementType cannot be mapped to a
+			// concrete ARRAY<T> without guessing STRING; leave as ANY TYPE.
+			if !strings.EqualFold(strings.TrimSpace(arg.DataType.TypeKind), "ARRAY") ||
+				(arg.DataType.ArrayElementType != nil && !arg.DataType.ArrayElementType.isUnspecified()) {
+				col := arg.DataType.column(arg.Name)
+				ra.Type = &col
+			}
 		}
 
 		meta.Args = append(meta.Args, ra)
@@ -85,7 +91,7 @@ func cloneRoutineMeta(meta *RoutineMeta) *RoutineMeta {
 		for i, arg := range meta.Args {
 			cp.Args[i] = arg
 			if arg.Type != nil {
-				col := *arg.Type
+				col := cloneColumn(*arg.Type)
 				cp.Args[i].Type = &col
 			}
 		}
@@ -199,7 +205,25 @@ func (s *Store) PutRoutine(meta *RoutineMeta) {
 	s.mu.Lock()
 	delete(s.routineNeg, key)
 	delete(s.routineNotFound, key)
-	s.putRoutineLocked(key, cp, now)
+	s.putRoutineLocked(key, cp, now, true)
+	s.mu.Unlock()
+}
+
+// MarkRoutineNotFound records ref as confirmed absent (HTTP 404) in the
+// store's in-memory routine cache so offline workers can distinguish missing
+// procedures from unprefetched ones.
+func (s *Store) MarkRoutineNotFound(ref TableRef) {
+	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if !ref.IsComplete() {
+		return
+	}
+
+	key := strings.ToLower(ref.FullName())
+
+	s.mu.Lock()
+	delete(s.routines, key)
+	s.routineCacheFullWarned = false
+	s.routineNotFound[key] = time.Time{}
 	s.mu.Unlock()
 }
 
@@ -216,8 +240,9 @@ func (s *Store) IsRoutinePending(ref TableRef) bool {
 	return ok
 }
 
-// IsRoutineNotFound reports whether a recent routines.get call confirmed that
-// ref does not exist (HTTP 404) and its negative backoff has not expired.
+// IsRoutineNotFound reports whether a recent routines.get call (or
+// MarkRoutineNotFound) confirmed that ref does not exist (HTTP 404) and its
+// negative backoff has not expired.
 func (s *Store) IsRoutineNotFound(ref TableRef) bool {
 	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
 	if !ref.IsComplete() {
@@ -231,7 +256,7 @@ func (s *Store) IsRoutineNotFound(ref TableRef) bool {
 	retryAt, ok := s.routineNotFound[key]
 	s.mu.RUnlock()
 
-	return ok && now.Before(retryAt)
+	return ok && (retryAt.IsZero() || now.Before(retryAt))
 }
 
 // WaitForRoutine returns the routine's cached metadata immediately if the store
@@ -287,6 +312,10 @@ func (s *Store) warnRoutineQueueFull(ref TableRef) {
 }
 
 func (s *Store) routineExpiredLocked(e routineCacheEntry, now time.Time) bool {
+	if e.static {
+		return false
+	}
+
 	if s.isStaleFetch(e.fetchedAt) {
 		return true
 	}
@@ -314,6 +343,7 @@ func (s *Store) runRoutineWorker() {
 }
 
 func (s *Store) processRoutineFetch(ref TableRef) {
+	fetchStarted := s.now()
 	meta, err := s.rest.FetchRoutine(s.ctx, ref)
 	key := strings.ToLower(ref.FullName())
 	now := s.now()
@@ -327,12 +357,13 @@ func (s *Store) processRoutineFetch(ref TableRef) {
 	case err == nil && meta != nil:
 		delete(s.routineNeg, key)
 		delete(s.routineNotFound, key)
-		notify = s.putRoutineLocked(key, meta, now)
+		s.putRoutineLocked(key, meta, fetchStarted, false)
+		notify = true
 	case !errors.Is(err, context.Canceled):
 		recordNegBackoff(s.routineNeg, key, now)
 
 		if errors.Is(err, ErrTableNotFound) {
-			if _, existed := s.routines[key]; existed {
+			if existing, existed := s.routines[key]; existed && !existing.static {
 				delete(s.routines, key)
 				s.routineCacheFullWarned = false
 			}
@@ -340,9 +371,9 @@ func (s *Store) processRoutineFetch(ref TableRef) {
 			if neg, ok := s.routineNeg[key]; ok {
 				s.routineNotFound[key] = neg.retryAt
 			}
-
-			notify = true
 		}
+
+		notify = true
 
 		s.logger.Warn("bigquery routine metadata fetch failed", slog.String("routine", ref.FullName()), slog.Any("error", err))
 	}
@@ -360,7 +391,8 @@ func (s *Store) processRoutineFetch(ref TableRef) {
 // putRoutineLocked caches meta, dropping expired entries first. A full cache
 // of fresh entries keeps them, caches nothing and warns once until it has
 // room again.
-func (s *Store) putRoutineLocked(key string, meta *RoutineMeta, now time.Time) bool {
+func (s *Store) putRoutineLocked(key string, meta *RoutineMeta, fetchedAt time.Time, static bool) {
+	now := s.now()
 	if _, ok := s.routines[key]; !ok && len(s.routines) >= maxCachedRoutines {
 		for k, e := range s.routines {
 			if s.routineExpiredLocked(e, now) {
@@ -376,11 +408,9 @@ func (s *Store) putRoutineLocked(key string, meta *RoutineMeta, now time.Time) b
 				slog.Int("limit", maxCachedRoutines), slog.String("routine", meta.Ref.FullName()))
 		}
 
-		return false
+		return
 	}
 
 	s.routineCacheFullWarned = false
-	s.routines[key] = routineCacheEntry{meta: meta, fetchedAt: now}
-
-	return true
+	s.routines[key] = routineCacheEntry{meta: meta, fetchedAt: fetchedAt, static: static}
 }

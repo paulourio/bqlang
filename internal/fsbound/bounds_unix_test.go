@@ -70,3 +70,39 @@ func TestWalkDoesNotFollowSymlinkRootWithTrailingSlash(t *testing.T) {
 		t.Fatalf("Walk(link/) followed symlink root and visited %v", visited)
 	}
 }
+
+func TestReadFileNoFollowRejectsSymlinkWhileReadFileAllowsIt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(realFile, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realFile, link); err != nil {
+		t.Fatal(err)
+	}
+
+	// ReadFile follows symlinks (required for symlinked user dotfiles).
+	got, info, err := ReadFileWithInfo(link, 1024)
+	if err != nil {
+		t.Fatalf("ReadFileWithInfo(link): %v", err)
+	}
+
+	if string(got) != `{"ok":true}` || info.Size() != int64(len(got)) {
+		t.Fatalf("unexpected ReadFileWithInfo result: %q size=%d", got, info.Size())
+	}
+
+	// ReadFileNoFollow rejects symlinks via O_NOFOLLOW.
+	if _, noFollowErr := ReadFileNoFollow(link, 1024); noFollowErr == nil {
+		t.Fatalf("ReadFileNoFollow(link) succeeded; expected O_NOFOLLOW error")
+	}
+
+	// ReadFileNoFollow succeeds on regular files.
+	got, err = ReadFileNoFollow(realFile, 1024)
+	if err != nil || string(got) != `{"ok":true}` {
+		t.Fatalf("ReadFileNoFollow(realFile): err=%v got=%q", err, got)
+	}
+}

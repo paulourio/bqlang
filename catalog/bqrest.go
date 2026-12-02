@@ -578,13 +578,20 @@ func (c *RestClient) readBoundedResponse(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
+// errHTTPUnauthorized marks HTTP 401 responses so DryRunQuery can distinguish
+// authentication failures (eligible for gcloud fallback) from HTTP 403 IAM
+// permission denials (which must not hijack global ADC credentials).
+var errHTTPUnauthorized = errors.New("http 401 unauthorized")
+
 func mapHTTPStatus(statusCode int, body []byte) error {
 	switch statusCode {
 	case http.StatusOK:
 		return nil
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: http %d", ErrTableNotFound, statusCode)
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
+	case http.StatusForbidden:
 		return fmt.Errorf("%w: http %d", ErrUnauthorized, statusCode)
 	default:
 		snippet := strings.TrimSpace(string(body))

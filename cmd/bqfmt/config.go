@@ -11,6 +11,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 // configLoader resolves formatting options and prints each configuration
@@ -90,7 +91,22 @@ func runConfigCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	content, notes, err := bqconfig.MigrateLegacy(legacy)
+	legacyFile, err := root.Open(bqconfig.LegacyFileName)
+	if err != nil {
+		fmt.Fprintf(stderr, "bqfmt: read config %s: %v\n", legacy, err)
+
+		return 1
+	}
+
+	legacyData, _, readErr := fsbound.ReadOpenFile(legacyFile, legacy, bqconfig.MaxFileBytes)
+	_ = legacyFile.Close()
+	if readErr != nil {
+		fmt.Fprintf(stderr, "bqfmt: read config %s: %v\n", legacy, readErr)
+
+		return 1
+	}
+
+	content, notes, err := bqconfig.MigrateLegacyBytes(legacy, legacyData)
 	if err != nil {
 		fmt.Fprintf(stderr, "bqfmt: %v\n", err)
 

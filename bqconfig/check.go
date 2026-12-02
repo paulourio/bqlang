@@ -165,11 +165,94 @@ func (c *checker) checkSection(section string, v any) {
 
 	for _, k := range slices.Sorted(maps.Keys(table)) {
 		path := section + "." + k
-		if _, ok := SettingFor(path); ok {
-			c.checkValue(path, table[k])
-		} else {
-			c.add(c.at(path, fmt.Sprintf("unknown option %q", path), false))
+		switch path {
+		case "lint.rules":
+			c.checkLintRules(table[k])
+		case "lint.severity":
+			c.checkLintSeverity(table[k])
+		case "lint.per_file_ignores":
+			c.checkLintPerFileIgnores(table[k])
+		case "format.styles":
+			c.checkFormatStyles(table[k])
+		default:
+			if _, ok := SettingFor(path); ok {
+				c.checkValue(path, table[k])
+			} else {
+				c.add(c.at(path, fmt.Sprintf("unknown option %q", path), false))
+			}
 		}
+	}
+}
+
+func (c *checker) checkLintRules(v any) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		c.checkValue("lint.rules", v)
+
+		return
+	}
+
+	seen := map[string]string{}
+	for _, rule := range slices.Sorted(maps.Keys(m)) {
+		canon := normalizeRuleConfigKey(rule)
+		if prev, dup := seen[canon]; dup {
+			c.add(c.at("lint.rules."+rule, fmt.Sprintf("duplicate rule config key %q (%s already set by %q)", rule, canon, prev), false))
+
+			continue
+		}
+
+		seen[canon] = rule
+		c.checkValueAt("lint.rules", map[string]any{rule: m[rule]}, "lint.rules."+rule)
+	}
+}
+
+func (c *checker) checkLintSeverity(v any) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		c.checkValue("lint.severity", v)
+
+		return
+	}
+
+	seen := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		canon := CanonicalRuleCode(k)
+		if prev, dup := seen[canon]; dup {
+			c.add(c.at("lint.severity."+k, fmt.Sprintf("duplicate severity key %q (%s already set by %q)", k, canon, prev), false))
+
+			continue
+		}
+
+		seen[canon] = k
+		c.checkValueAt("lint.severity", map[string]any{k: m[k]}, "lint.severity."+k)
+	}
+}
+
+func (c *checker) checkLintPerFileIgnores(v any) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		c.checkValue("lint.per_file_ignores", v)
+
+		return
+	}
+
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		c.checkValueAt("lint.per_file_ignores", map[string]any{k: m[k]}, "lint.per_file_ignores."+k)
+	}
+}
+
+func (c *checker) checkFormatStyles(v any) {
+	switch list := v.(type) {
+	case []map[string]any:
+		for i, elem := range list {
+			c.checkValueAt("format.styles", []map[string]any{elem}, fmt.Sprintf("format.styles[%d]", i))
+		}
+	case []any:
+		for i, elem := range list {
+			c.checkValueAt("format.styles", []any{elem}, fmt.Sprintf("format.styles[%d]", i))
+		}
+	default:
+		c.checkValue("format.styles", v)
 	}
 }
 
@@ -273,8 +356,23 @@ func (c *checker) problem(err error, key string) Problem {
 		decoderKey = named[1]
 	}
 
-	if decoderKey != "" && (key == "" || strings.HasPrefix(decoderKey, key)) {
-		key = decoderKey
+	if decoderKey != "" {
+		switch {
+		case key == "" || strings.HasPrefix(decoderKey, key):
+			key = decoderKey
+		case strings.HasPrefix(key, "format.styles["):
+			if _, ok := c.keys[key+"."+decoderKey]; ok {
+				key = key + "." + decoderKey
+			} else if rest, cut := strings.CutPrefix(decoderKey, "format.styles."); cut {
+				if _, ok := c.keys[key+"."+rest]; ok {
+					key = key + "." + rest
+				}
+			}
+		default:
+			if _, ok := c.keys[key+"."+decoderKey]; ok {
+				key = key + "." + decoderKey
+			}
+		}
 	}
 
 	return c.at(key, msg, false)

@@ -512,6 +512,10 @@ func validateSetting(cfgPath, path string, value any) error {
 		return &settingError{msg: fmt.Sprintf("cannot be written to a file: %v", err), err: err}
 	}
 
+	if buf.Len() > MaxFileBytes {
+		return &settingError{msg: fmt.Sprintf("encoded value exceeds the %d-byte config file limit", MaxFileBytes)}
+	}
+
 	if _, err := parseFile(cfgPath, buf.Bytes()); err != nil {
 		return newSettingError(err, cfgPath)
 	}

@@ -447,23 +447,21 @@ func (c *diskCache) replaceTableListEntriesTx(
 			continue
 		}
 
-		entryProj := ts.Ref.Project
-		if entryProj == "" {
-			entryProj = project
+		if ts.Ref.Project != "" && !strings.EqualFold(ts.Ref.Project, project) {
+			continue
 		}
 
-		entryDS := ts.Ref.Dataset
-		if entryDS == "" {
-			entryDS = dataset
+		if ts.Ref.Dataset != "" && !strings.EqualFold(ts.Ref.Dataset, dataset) {
+			continue
 		}
 
 		if _, err := stmt.ExecContext(
 			ctx,
-			strings.ToLower(entryProj),
-			strings.ToLower(entryDS),
+			projLower,
+			dsLower,
 			strings.ToLower(ts.Ref.Table),
-			entryProj,
-			entryDS,
+			project,
+			dataset,
 			ts.Ref.Table,
 			string(ts.Type),
 			ts.FriendlyName,
@@ -506,6 +504,10 @@ func (c *diskCache) ensureTableListEntryBackfill(ctx context.Context, db *sql.DB
 	defer func() { _ = tx.Rollback() }()
 
 	for _, row := range blobRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		if row.project == "" || row.dataset == "" || isTempDataset(row.dataset) {
 			continue
 		}

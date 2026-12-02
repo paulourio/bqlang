@@ -260,6 +260,7 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 		}
 	}
 
+	fetchStarted := s.now()
 	meta, err := s.rest.FetchTable(s.ctx, baseRef)
 	if err != nil || meta == nil {
 		return nil, false
@@ -267,12 +268,11 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 
 	meta = meta.Clone()
 	meta.Normalize(baseRef)
-	now := s.now()
-	s.writeDiskCache(meta, now)
+	s.writeDiskCache(meta, fetchStarted)
 
 	s.mu.Lock()
-	delete(s.negCache, baseRef.FullName())
-	s.putLocked(meta, now, false)
+	delete(s.negCache, strings.ToLower(baseRef.FullName()))
+	s.putLocked(meta, fetchStarted, false)
 	s.mu.Unlock()
 
 	return meta, true

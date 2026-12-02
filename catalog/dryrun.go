@@ -244,7 +244,7 @@ func (c *RestClient) doPOST(
 	tokProvider TokenProvider,
 ) ([]byte, error) {
 	body, err := c.doPOSTOnce(ctx, endpoint, payload, tokProvider)
-	if err != nil && errors.Is(err, ErrUnauthorized) && !c.customAuth && c.defaultAuth != nil {
+	if err != nil && errors.Is(err, errHTTPUnauthorized) && !c.customAuth && c.defaultAuth != nil {
 		if retryTok, ok := c.defaultAuth.fallbackAfterUnauthorized(ctx, true); ok {
 			return c.doPOSTOnce(ctx, endpoint, payload, func(context.Context) (string, error) {
 				return retryTok, nil
@@ -317,7 +317,15 @@ func mapDryRunHTTPStatus(statusCode int, body []byte) error {
 		return fmt.Errorf("%w: %s", ErrDryRunRejected, msg)
 	}
 
-	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+	if statusCode == http.StatusUnauthorized {
+		if msg := extractBigQueryErrorMessage(body); msg != "" {
+			return fmt.Errorf("%w: %w: http %d: %s", ErrUnauthorized, errHTTPUnauthorized, statusCode, msg)
+		}
+
+		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
+	}
+
+	if statusCode == http.StatusForbidden {
 		if msg := extractBigQueryErrorMessage(body); msg != "" {
 			return fmt.Errorf("%w: http %d: %s", ErrUnauthorized, statusCode, msg)
 		}

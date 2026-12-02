@@ -300,7 +300,7 @@ func (r RuleOptions) Strings(key string) ([]string, bool) {
 	}
 }
 
-// LintOptions configures linting behavior ([lint] table in .bqfmt.toml).
+// LintOptions configures linting behavior ([lint] table in .bqlang/config.toml).
 type LintOptions struct {
 	Enabled          bool                   `toml:"enabled" json:"enabled"`
 	Resolve          ResolveMode            `toml:"resolve" json:"resolve"`
@@ -997,7 +997,7 @@ func MergeLintOptionsOver(
 	return out
 }
 
-// MergeLintHierarchy merges a child .bqfmt.toml [lint] configuration over a
+// MergeLintHierarchy merges a child .bqlang/config.toml [lint] configuration over a
 // parent ancestor's [lint] configuration, rebasing directory-relative exclude
 // and per_file_ignores globs from parentBaseDir to childBaseDir.
 func MergeLintHierarchy(

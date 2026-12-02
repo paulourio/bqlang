@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -192,31 +193,44 @@ func TestStoreRoutineCacheBoundsAndRefresh(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
-	// Under-limit control: up to maxCachedRoutines entries are cached.
-	for i := range maxCachedRoutines {
-		store.PutRoutine(&RoutineMeta{
-			Ref:         TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("proc_%03d", i)},
+	// Under-limit control: up to maxCachedRoutines dynamic entries are cached.
+	putDynamic := func(ref TableRef) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+
+		store.putRoutineLocked(strings.ToLower(ref.FullName()), &RoutineMeta{
+			Ref:         ref,
 			RoutineType: "PROCEDURE",
-		})
+		}, now, false)
+	}
+
+	for i := range maxCachedRoutines {
+		putDynamic(TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("proc_%03d", i)})
 	}
 
 	assert.Len(t, store.routines, maxCachedRoutines)
 
 	// Over-limit crossing while all entries are fresh: keeps existing, does not grow.
 	overRef := TableRef{Project: "p", Dataset: "d", Table: "proc_over"}
-	store.PutRoutine(&RoutineMeta{Ref: overRef, RoutineType: "PROCEDURE"})
+	putDynamic(overRef)
 	assert.Len(t, store.routines, maxCachedRoutines)
 	_, ok := store.GetRoutine(overRef)
 	assert.False(t, ok, "full fresh routine cache must not exceed maxCachedRoutines")
 
-	// Once entries expire, new routines are admitted again.
+	// Once dynamic entries expire, new routines are admitted again.
 	now = now.Add(2 * time.Minute)
-	store.PutRoutine(&RoutineMeta{Ref: overRef, RoutineType: "PROCEDURE"})
+	putDynamic(overRef)
 	_, ok = store.GetRoutine(overRef)
 	assert.True(t, ok)
 
-	// RefreshAll clears cached routines.
+	// Static routines seeded via PutRoutine survive RefreshAll, while dynamic
+	// routines are cleared.
+	staticRef := TableRef{Project: "p", Dataset: "d", Table: "proc_static"}
+	store.PutRoutine(&RoutineMeta{Ref: staticRef, RoutineType: "PROCEDURE"})
+
 	store.RefreshAll()
 	_, ok = store.GetRoutine(overRef)
-	assert.False(t, ok)
+	assert.False(t, ok, "RefreshAll clears dynamic routines")
+	_, ok = store.GetRoutine(staticRef)
+	assert.True(t, ok, "RefreshAll preserves static PutRoutine entries")
 }

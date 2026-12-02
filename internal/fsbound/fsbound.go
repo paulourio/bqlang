@@ -149,36 +149,66 @@ func depth(root, path string) int {
 // device or pipe, fails with ErrTooLarge or an error naming its kind,
 // without reading it.
 func ReadFile(path string, limit int64) ([]byte, error) {
+	b, _, err := ReadFileWithInfo(path, limit)
+
+	return b, err
+}
+
+// ReadFileWithInfo behaves like ReadFile and also returns the fs.FileInfo from
+// f.Stat() on the open file descriptor so callers can inspect ownership or
+// inode identity without a second path-based stat.
+func ReadFileWithInfo(path string, limit int64) ([]byte, fs.FileInfo, error) {
 	f, err := openNonBlocking(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+
+	return ReadOpenFile(f, path, limit)
+}
+
+// ReadFileNoFollow reads a regular file of at most limit bytes without
+// following a final symlink (O_NOFOLLOW on Unix). Use it for workspace and
+// schema-directory walks where symlinks must not escape the walked tree.
+func ReadFileNoFollow(path string, limit int64) ([]byte, error) {
+	f, err := openNonBlockingNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
+	b, _, err := ReadOpenFile(f, path, limit)
+
+	return b, err
+}
+
+// ReadOpenFile validates f via f.Stat() (regular file, size <= limit) and
+// reads at most limit bytes from it, returning the bytes and the FileInfo.
+func ReadOpenFile(f *os.File, path string, limit int64) ([]byte, fs.FileInfo, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+		return nil, nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
 	}
 
 	if info.Size() > limit {
-		return nil, tooLarge(path, info.Size(), limit)
+		return nil, nil, tooLarge(path, info.Size(), limit)
 	}
 
 	// The file can grow between Stat and the read.
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if int64(len(b)) > limit {
-		return nil, tooLarge(path, int64(len(b)), limit)
+		return nil, nil, tooLarge(path, int64(len(b)), limit)
 	}
 
-	return b, nil
+	return b, info, nil
 }
 
 // ReadHead reads at most n bytes from the start of a regular file.

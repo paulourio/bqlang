@@ -94,6 +94,11 @@ func (r ScriptRoutine) computeFingerprint() string {
 			b.WriteByte(',')
 		}
 
+		if arg.Name != "" {
+			b.WriteString(strings.ToLower(arg.Name))
+			b.WriteByte(':')
+		}
+
 		switch {
 		case arg.IsTable:
 			b.WriteString("TABLE")
