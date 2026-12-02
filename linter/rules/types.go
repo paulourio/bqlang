@@ -162,6 +162,29 @@ func NewASTContext(
 	}
 }
 
+// Reset reinitializes c for a new statement without allocating a new ASTContext.
+func (c *ASTContext) Reset(
+	filePath, stmtSQL string,
+	flatAST *sqlir.FlatAST,
+	flatResolved *sqlir.FlatResolved,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(code string) bqconfig.RuleOptions,
+	jinjaControlFlow bool,
+	scriptVars map[string]struct{},
+	reportFn func(Finding),
+) {
+	c.FilePath = filePath
+	c.StmtSQL = stmtSQL
+	c.FlatAST = flatAST
+	c.FlatResolved = flatResolved
+	c.PrintOpts = printOpts
+	c.RuleOptsFn = ruleOptsFn
+	c.JinjaControlFlow = jinjaControlFlow
+	c.ScriptVars = scriptVars
+	c.currentCode = ""
+	c.reportFn = reportFn
+}
+
 // SetCurrentCode sets the rule code attributed to subsequent Report calls.
 func (c *ASTContext) SetCurrentCode(code string) {
 	if c != nil {
@@ -214,7 +237,23 @@ type StmtContext struct {
 	RuleOptsFn    func(code string) bqconfig.RuleOptions
 	CurrentCode   string
 	ReportFn      func(Finding)
+	lastScanFR    *sqlir.FlatResolved
+	lastScanEntry scanTargetEntry
 	scanCache     map[*sqlir.FlatResolved]scanTargetEntry
+}
+
+// ResetScanCache clears per-statement scan target memoization so c may be reused
+// across statements without retaining references to previous FlatResolved arenas.
+func (c *StmtContext) ResetScanCache() {
+	if c == nil {
+		return
+	}
+
+	c.lastScanFR = nil
+	c.lastScanEntry = scanTargetEntry{}
+	if len(c.scanCache) > 0 {
+		clear(c.scanCache)
+	}
 }
 
 // Report emits a Finding tagged with the current rule code if unset.
@@ -246,19 +285,31 @@ func (c *StmtContext) ScanTargets(fr *sqlir.FlatResolved) ([]sqlir.TableScanInfo
 		return nil, nil
 	}
 
-	if c != nil && c.scanCache != nil {
-		if cached, ok := c.scanCache[fr]; ok {
-			return cached.scans, cached.states
+	if c != nil {
+		if c.lastScanFR == fr {
+			return c.lastScanEntry.scans, c.lastScanEntry.states
+		}
+
+		if c.scanCache != nil {
+			if cached, ok := c.scanCache[fr]; ok {
+				return cached.scans, cached.states
+			}
 		}
 	}
 
 	scans, states := sqlir.AnalyzeScanTargets(fr)
 	if c != nil {
-		if c.scanCache == nil {
-			c.scanCache = make(map[*sqlir.FlatResolved]scanTargetEntry, len(c.Resolved))
-		}
+		entry := scanTargetEntry{scans: scans, states: states}
+		if c.lastScanFR == nil {
+			c.lastScanFR = fr
+			c.lastScanEntry = entry
+		} else {
+			if c.scanCache == nil {
+				c.scanCache = make(map[*sqlir.FlatResolved]scanTargetEntry, len(c.Resolved))
+			}
 
-		c.scanCache[fr] = scanTargetEntry{scans: scans, states: states}
+			c.scanCache[fr] = entry
+		}
 	}
 
 	return scans, states

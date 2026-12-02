@@ -97,8 +97,9 @@ func (m *m3cScriptSpans) orig(st ScriptStmt, local syntax.ByteSpan) (syntax.Byte
 // --- BQC005: Prohibited statement inside a multi-statement transaction ---
 
 var (
-	bqc005KindsOnce sync.Once
-	bqc005DDLKinds  map[googlesql.ASTNodeKind]string
+	bqc005KindsOnce     sync.Once
+	bqc005DDLKinds      map[googlesql.ASTNodeKind]string
+	bqc005RelevantKinds [8]uint64
 )
 
 // bqc005ProhibitedKinds returns every persistent DDL / export statement kind
@@ -106,6 +107,18 @@ var (
 func bqc005ProhibitedKinds() map[googlesql.ASTNodeKind]string {
 	bqc005KindsOnce.Do(func() {
 		bqc005DDLKinds = make(map[googlesql.ASTNodeKind]string, 96)
+		sqlir.SetKindMask(
+			&bqc005RelevantKinds,
+			googlesql.ASTNodeKindAstBeginStatement,
+			googlesql.ASTNodeKindAstCommitStatement,
+			googlesql.ASTNodeKindAstRollbackStatement,
+			googlesql.ASTNodeKindAstIfStatement,
+			googlesql.ASTNodeKindAstCaseStatement,
+			googlesql.ASTNodeKindAstWhileStatement,
+			googlesql.ASTNodeKindAstForInStatement,
+			googlesql.ASTNodeKindAstExceptionHandler,
+			googlesql.ASTNodeKindAstCreateProcedureStatement,
+		)
 		for k := range googlesql.ASTNodeKindKNumAstNodeKinds {
 			name := strings.TrimPrefix(k.String(), "ASTNodeKind")
 			name = strings.TrimPrefix(name, "Ast")
@@ -122,12 +135,24 @@ func bqc005ProhibitedKinds() map[googlesql.ASTNodeKind]string {
 				base == "Undrop",
 				base == "ExportData":
 				bqc005DDLKinds[k] = camelToSQLWords(base)
+				sqlir.SetKindMask(&bqc005RelevantKinds, k)
 			default:
 			}
 		}
 	})
 
 	return bqc005DDLKinds
+}
+
+func bqc005StatementRelevant(a *sqlir.FlatAST) bool {
+	return ((a.KindPresent[0] & bqc005RelevantKinds[0]) |
+		(a.KindPresent[1] & bqc005RelevantKinds[1]) |
+		(a.KindPresent[2] & bqc005RelevantKinds[2]) |
+		(a.KindPresent[3] & bqc005RelevantKinds[3]) |
+		(a.KindPresent[4] & bqc005RelevantKinds[4]) |
+		(a.KindPresent[5] & bqc005RelevantKinds[5]) |
+		(a.KindPresent[6] & bqc005RelevantKinds[6]) |
+		(a.KindPresent[7] & bqc005RelevantKinds[7])) != 0
 }
 
 func camelToSQLWords(s string) string {
@@ -155,18 +180,22 @@ func checkBQC005(ctx *ScriptContext) {
 	}
 
 	prohibited := bqc005ProhibitedKinds()
-	spans := newM3CScriptSpans(ctx)
-	state := &bqc005State{
-		tempTables: make(map[string]struct{}),
-		tempFuncs:  make(map[string]struct{}),
-	}
+	var (
+		spans *m3cScriptSpans
+		state bqc005State
+	)
 
-	for _, st := range ctx.Statements {
-		if st.FlatAST == nil || len(st.FlatAST.Nodes) == 0 {
+	for i := range ctx.Statements {
+		st := ctx.Statements[i]
+		if st.FlatAST == nil || len(st.FlatAST.Nodes) == 0 || !bqc005StatementRelevant(st.FlatAST) {
 			continue
 		}
 
-		bqc005Walk(ctx, spans, st, prohibited, 0, st.FlatAST.Nodes[0].SubtreeEnd, state)
+		if spans == nil {
+			spans = newM3CScriptSpans(ctx)
+		}
+
+		bqc005Walk(ctx, spans, st, prohibited, 0, st.FlatAST.Nodes[0].SubtreeEnd, &state)
 	}
 }
 
@@ -204,16 +233,14 @@ func bqc005Walk(
 			continue
 		case googlesql.ASTNodeKindAstWhileStatement, googlesql.ASTNodeKindAstForInStatement:
 			entryInTx := state.inTx
-			branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
-			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, branch)
-			state.inTx = entryInTx || branch.inTx
+			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, state)
+			state.inTx = entryInTx || state.inTx
 			i = a.Nodes[i].SubtreeEnd - 1
 
 			continue
 		case googlesql.ASTNodeKindAstExceptionHandler:
 			entryInTx := state.inTx
-			branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
-			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, branch)
+			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, state)
 			state.inTx = entryInTx
 			i = a.Nodes[i].SubtreeEnd - 1
 
@@ -240,12 +267,29 @@ func bqc005Walk(
 		// DDL bodies never run as part of the enclosing transaction; a stored
 		// procedure body runs on CALL with its own transaction state.
 		if kind == googlesql.ASTNodeKindAstCreateProcedureStatement {
-			inner := &bqc005State{tempTables: state.tempTables, tempFuncs: state.tempFuncs}
-			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, inner)
+			savedInTx := state.inTx
+			state.inTx = false
+			bqc005Walk(ctx, spans, st, prohibited, i+1, a.Nodes[i].SubtreeEnd, state)
+			state.inTx = savedInTx
 		}
 
 		i = a.Nodes[i].SubtreeEnd - 1
 	}
+}
+
+func bqc005WalkBranch(
+	ctx *ScriptContext,
+	spans *m3cScriptSpans,
+	st ScriptStmt,
+	prohibited map[googlesql.ASTNodeKind]string,
+	listID uint32,
+	entryInTx bool,
+	state *bqc005State,
+) bool {
+	state.inTx = entryInTx
+	bqc005Walk(ctx, spans, st, prohibited, listID+1, st.FlatAST.Nodes[listID].SubtreeEnd, state)
+
+	return state.inTx
 }
 
 func bqc005WalkIf(
@@ -261,17 +305,11 @@ func bqc005WalkIf(
 	anyInTx := false
 	directLists := 0
 
-	runBranch := func(listID uint32) {
-		branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
-		bqc005Walk(ctx, spans, st, prohibited, listID+1, a.Nodes[listID].SubtreeEnd, branch)
-		anyInTx = anyInTx || branch.inTx
-	}
-
 	for c := a.Nodes[ifID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		switch a.Kind(c) {
 		case googlesql.ASTNodeKindAstStatementList:
 			directLists++
-			runBranch(c)
+			anyInTx = bqc005WalkBranch(ctx, spans, st, prohibited, c, entryInTx, state) || anyInTx
 		case googlesql.ASTNodeKindAstElseifClauseList:
 			for ec := a.Nodes[c].FirstChild; ec != sqlir.InvalidNode; ec = a.Nodes[ec].NextSibling {
 				if a.Kind(ec) != googlesql.ASTNodeKindAstElseifClause {
@@ -279,7 +317,7 @@ func bqc005WalkIf(
 				}
 
 				if listID := a.ChildByKind(ec, googlesql.ASTNodeKindAstStatementList); listID != sqlir.InvalidNode {
-					runBranch(listID)
+					anyInTx = bqc005WalkBranch(ctx, spans, st, prohibited, listID, entryInTx, state) || anyInTx
 				}
 			}
 		default:
@@ -307,12 +345,6 @@ func bqc005WalkCase(
 	anyInTx := false
 	hasElse := false
 
-	runBranch := func(listID uint32) {
-		branch := &bqc005State{inTx: entryInTx, tempTables: state.tempTables, tempFuncs: state.tempFuncs}
-		bqc005Walk(ctx, spans, st, prohibited, listID+1, a.Nodes[listID].SubtreeEnd, branch)
-		anyInTx = anyInTx || branch.inTx
-	}
-
 	for c := a.Nodes[caseID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		switch a.Kind(c) {
 		case googlesql.ASTNodeKindAstWhenThenClauseList:
@@ -322,12 +354,12 @@ func bqc005WalkCase(
 				}
 
 				if listID := a.ChildByKind(wc, googlesql.ASTNodeKindAstStatementList); listID != sqlir.InvalidNode {
-					runBranch(listID)
+					anyInTx = bqc005WalkBranch(ctx, spans, st, prohibited, listID, entryInTx, state) || anyInTx
 				}
 			}
 		case googlesql.ASTNodeKindAstStatementList:
 			hasElse = true
-			runBranch(c)
+			anyInTx = bqc005WalkBranch(ctx, spans, st, prohibited, c, entryInTx, state) || anyInTx
 		default:
 		}
 	}
@@ -359,7 +391,7 @@ func bqc005Allowed(a *sqlir.FlatAST, id uint32, kind googlesql.ASTNodeKind, stat
 	case googlesql.ASTNodeKindAstCreateTableStatement:
 		parts := a.PathParts(pathID)
 		if isTemp || bqc005IsSessionPath(parts) {
-			bqc005RecordName(state.tempTables, parts)
+			state.tempTables = bqc005RecordName(state.tempTables, parts)
 
 			return true
 		}
@@ -372,7 +404,7 @@ func bqc005Allowed(a *sqlir.FlatAST, id uint32, kind googlesql.ASTNodeKind, stat
 		}
 
 		if declID := a.ChildByKind(id, googlesql.ASTNodeKindAstFunctionDeclaration); declID != sqlir.InvalidNode {
-			bqc005RecordName(state.tempFuncs, a.PathParts(a.ChildByKind(declID, googlesql.ASTNodeKindAstPathExpression)))
+			state.tempFuncs = bqc005RecordName(state.tempFuncs, a.PathParts(a.ChildByKind(declID, googlesql.ASTNodeKindAstPathExpression)))
 		}
 
 		return true
@@ -403,13 +435,19 @@ func bqc005IsSessionPath(parts []string) bool {
 	return len(parts) == 2 && strings.EqualFold(parts[0], "_session")
 }
 
-func bqc005RecordName(dst map[string]struct{}, parts []string) {
+func bqc005RecordName(dst map[string]struct{}, parts []string) map[string]struct{} {
 	parts = splitQualifiedParts(parts)
 	if len(parts) == 0 {
-		return
+		return dst
+	}
+
+	if dst == nil {
+		dst = make(map[string]struct{}, 4)
 	}
 
 	dst[strings.ToLower(parts[len(parts)-1])] = struct{}{}
+
+	return dst
 }
 
 func bqc005HasName(names map[string]struct{}, parts []string) bool {

@@ -54,20 +54,53 @@ func pathTail(parts []string) string {
 // path (e.g. `proj.ds.users` -> ["proj", "ds", "users"]) so pathTail yields
 // BigQuery's implicit range variable ("users") rather than the full dotted path.
 func normalizeTablePathParts(parts []string) []string {
-	if len(parts) != 1 || !strings.Contains(parts[0], ".") {
+	if len(parts) != 1 {
 		return parts
 	}
 
-	segs := strings.Split(parts[0], ".")
-	out := make([]string, 0, len(segs))
-	for _, s := range segs {
-		if s != "" {
-			out = append(out, s)
+	s := parts[0]
+	if !strings.Contains(s, ".") {
+		return parts
+	}
+
+	count := 0
+	for rest := s; ; {
+		idx := strings.IndexByte(rest, '.')
+		if idx < 0 {
+			if rest != "" {
+				count++
+			}
+
+			break
 		}
+
+		if idx > 0 {
+			count++
+		}
+
+		rest = rest[idx+1:]
 	}
 
-	if len(out) == 0 {
+	if count == 0 {
 		return parts
+	}
+
+	out := make([]string, 0, count)
+	for rest := s; ; {
+		idx := strings.IndexByte(rest, '.')
+		if idx < 0 {
+			if rest != "" {
+				out = append(out, rest)
+			}
+
+			break
+		}
+
+		if idx > 0 {
+			out = append(out, rest[:idx])
+		}
+
+		rest = rest[idx+1:]
 	}
 
 	return out
