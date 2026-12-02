@@ -4,6 +4,8 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-01
+
 ### Added
 
 - `bqpls/documentTables` (`Engine.DocumentTables`) now falls back to token-based extraction after `FROM`, `JOIN`, and `TABLE` for statements that fail to parse, emitting read tables with their statement index while skipping scoped CTEs, script temp tables, TVFs, `EXTRACT`/`TRIM`/`SUBSTRING` `FROM`, and DDL `TABLE` targets.
