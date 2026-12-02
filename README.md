@@ -132,10 +132,10 @@ bqlint -format sarif -sarif-base-uri https://github.com/org/repo/blob/main/ quer
 
 # Inspect rule documentation or list all rules
 bqlint rules
-bqlint rule BQP001
+bqlint rules BQP001
 ```
 
-Key flags include `-config`, `-select`, `-extend-select`, `-ignore`, `-extend-ignore`, `-fix`, `-fix-only`, `-unsafe-fixes`, `-diff`, `-add-noqa`, `-format <text|concise|full|json|sarif|github|gitlab>`, `-sarif-base-uri`, `-fail-on <error|warning|info|hint>`, `-resolve` / `-no-resolve`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `-workers`, and `-no-cache`. Subcommands include `rules`, `rule <code>`, `cache clean`, `migrate-sqlfluff`, and `version`.
+Key flags include `-config`, `-stdin-filename`, `-select`, `-extend-select`, `-ignore`, `-extend-ignore`, `-exclude`, `-extend-exclude`, `-respect-gitignore`, `-fix`, `-fix-only`, `-unsafe-fixes`, `-fixable`, `-unfixable`, `-format-after-fix`, `-diff`, `-add-noqa`, `-show-fixes`, `-statistics`, `-format <text|concise|full|json|sarif|github|gitlab>`, `-sarif-base-uri`, `-fail-on <error|warning|info|hint>`, `-resolve` / `-no-resolve`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `-workers`, `-cache` / `-no-cache`, `-cache-dir`, and `-version`. Subcommands include `rules [<code>]`, `clean`, `migrate-sqlfluff`, and `version`. `bqlint` exits `0` when clean, `1` when findings meet or exceed `-fail-on` (default `warning`), and `2` on configuration, flag, or I/O errors.
 
 ### `bqpls`
 
@@ -169,7 +169,7 @@ bqpls version
 | Subcommand | Flags / Arguments | Description |
 | :--- | :--- | :--- |
 | `serve` (default) | `-config <path>`, `-log-file <path>`, `-debug` | Run the stdio LSP 3.17 server. |
-| `check` (`lint`) | `-config`, `-format <text\|concise\|full\|json\|sarif\|github\|gitlab>`, `-fail-on`, `-fix`, `-select`, `-ignore`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `[path ...]` | Analyze and lint SQL files, directories, or `stdin` (`0` clean, `1` findings, `2` error). |
+| `check` (`lint`) | `-config`, `-format <text\|concise\|full\|json\|sarif\|github\|gitlab>`, `-sarif-base-uri`, `-fail-on`, `-fix`, `-fix-only`, `-unsafe-fixes`, `-diff`, `-add-noqa`, `-select`, `-extend-select`, `-ignore`, `-extend-ignore`, `-exclude`, `-extend-exclude`, `-resolve` / `-no-resolve`, `-project`, `-dataset`, `-schema-dir`, `-bigquery-api`, `-workers`, `-cache` / `-no-cache`, `-cache-dir`, `-stdin-filename`, `[path ...]` | Analyze and lint SQL files, directories, or `stdin` with catalog resolution on by default (`0` clean, `1` findings, `2` error). |
 | `install` | `<vscode\|kiro\|nvim\|all>`, `-bin-path <path>` | Install embedded editor extensions and stamp the `bqpls` binary path. |
 | `export` | `-target <vsix\|vscode-dir\|nvim>`, `-o <path>`, `-bin-path <path>` | Write a deterministic `.vsix` archive or directory bundle. |
 | `version` | None | Print the `bqpls` build version and exit. |
@@ -187,6 +187,7 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
     "default_dataset": "analytics",
     "schema_dirs": ["./schemas"],
     "bigquery_api_enabled": false,
+    "gcloud_path": "",
     "cache_dir": ".bqpls-cache",
     "cache_ttl_seconds": 86400,
     "diagnostics_enabled": true,
@@ -382,5 +383,5 @@ See [lsp/PROTOCOL.md](lsp/PROTOCOL.md) for the custom LSP extensions (`bqpls/sta
 
 ### Comments and Jinja2 Templates
 
-- Preserves SQL line comments (`--`, `#`), block comments (`/* ... */`), and Jinja2 comments (`{# ... #}`).
+- Preserves SQL line comments (`--`, `#`, `//`), block comments (`/* ... */`), and Jinja2 comments (`{# ... #}`).
 - Preserves Jinja2 variable expressions (`{{ expr }}`), control blocks (`{% if %} ... {% elif %} ... {% else %} ... {% endif %}`, `{% for %} ... {% endfor %}`), including mid-clause predicates, commas, and conditional clauses, and statement-level directives (`{% set %}`, `{% set %} ... {% endset %}`, `{% macro %} ... {% endmacro %}`, `{% call %} ... {% endcall %}`, `{% do %}`, and `{% raw %} ... {% endraw %}`).
