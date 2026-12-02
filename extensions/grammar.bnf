@@ -62,8 +62,7 @@ _cs_comment_begin:  '/''*'{(.|'*')} ;
 _single_line_comment_char:
       '\x01'-'\x09'         /* skip null (0x00) */
     | '\x0B'-'\x7F'         /* skip line feed (0x0A) */
-    | '\u0080'-'\uFFFC'
-    | '\uFFFE'-'\U0010FFFF' /* skip invalid code point (\uFFFD) */
+    | _unicode_byte
     ;
 
 !whitespace: ' '|'\t'|'\r'|'\f'|'\v'|'\b'|'\u00a0'|'\u2000'|'\u2001'|'\u2003'|'\u2004' ;

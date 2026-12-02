@@ -909,4 +909,32 @@ func TestCodeReviewV113Regressions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, out, out2)
 	})
+
+	t.Run("Single-line comments with U+FFFD or raw 0xff byte format cleanly", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name string
+			in   string
+		}{
+			{name: "dash comment U+FFFD", in: "SELECT 1 -- comment \uFFFD\n"},
+			{name: "dash comment raw 0xff", in: "SELECT 1 -- comment \xff\n"},
+			{name: "hash comment U+FFFD", in: "SELECT 1 # comment \uFFFD\n"},
+			{name: "hash comment raw 0xff", in: "SELECT 1 # comment \xff\n"},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				out, err := formatter.Format(tc.in, nil)
+				require.NoError(t, err)
+				assert.Contains(t, out, "SELECT 1")
+
+				out2, err := formatter.Format(out, nil)
+				require.NoError(t, err)
+				assert.Equal(t, out, out2)
+			})
+		}
+	})
 }

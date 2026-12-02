@@ -18,7 +18,7 @@ type (
 
 var productionsTable = ProdTab{
 	ProdTabEntry{
-		String:     `S' : Script	<<  >>`,
+		String: `S' : Script	<<  >>`,
 		Id:         "S'",
 		NTType:     0,
 		Index:      0,
@@ -28,7 +28,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Script : Element	<< NewScript(X[0]) >>`,
+		String: `Script : Element	<< NewScript(X[0]) >>`,
 		Id:         "Script",
 		NTType:     1,
 		Index:      1,
@@ -38,7 +38,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Script : Script Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `Script : Script Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "Script",
 		NTType:     1,
 		Index:      2,
@@ -48,7 +48,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateForBlock	<<  >>`,
+		String: `Element : TemplateForBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      3,
@@ -58,7 +58,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateIfBlock	<<  >>`,
+		String: `Element : TemplateIfBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      4,
@@ -68,7 +68,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateSetBlock	<<  >>`,
+		String: `Element : TemplateSetBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      5,
@@ -78,7 +78,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateMacroBlock	<<  >>`,
+		String: `Element : TemplateMacroBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      6,
@@ -88,7 +88,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateCallBlock	<<  >>`,
+		String: `Element : TemplateCallBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      7,
@@ -98,7 +98,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateDoBlock	<<  >>`,
+		String: `Element : TemplateDoBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      8,
@@ -108,7 +108,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateRawBlock	<<  >>`,
+		String: `Element : TemplateRawBlock	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      9,
@@ -118,7 +118,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateComment	<<  >>`,
+		String: `Element : TemplateComment	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      10,
@@ -128,7 +128,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : TemplateVariable	<<  >>`,
+		String: `Element : TemplateVariable	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      11,
@@ -138,7 +138,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element : Element2	<<  >>`,
+		String: `Element : Element2	<<  >>`,
 		Id:         "Element",
 		NTType:     2,
 		Index:      12,
@@ -148,7 +148,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : Comment	<<  >>`,
+		String: `Element2 : Comment	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      13,
@@ -158,7 +158,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : identifier	<<  >>`,
+		String: `Element2 : identifier	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      14,
@@ -168,7 +168,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : bytes_literal	<<  >>`,
+		String: `Element2 : bytes_literal	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      15,
@@ -178,7 +178,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : string_literal	<<  >>`,
+		String: `Element2 : string_literal	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      16,
@@ -188,7 +188,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : integer_literal	<<  >>`,
+		String: `Element2 : integer_literal	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      17,
@@ -198,7 +198,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : floating_point_literal	<<  >>`,
+		String: `Element2 : floating_point_literal	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      18,
@@ -208,7 +208,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : newline	<<  >>`,
+		String: `Element2 : newline	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      19,
@@ -218,7 +218,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : dollar	<<  >>`,
+		String: `Element2 : dollar	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      20,
@@ -228,7 +228,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "*"	<<  >>`,
+		String: `Element2 : "*"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      21,
@@ -238,7 +238,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "["	<<  >>`,
+		String: `Element2 : "["	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      22,
@@ -248,7 +248,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "]"	<<  >>`,
+		String: `Element2 : "]"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      23,
@@ -258,7 +258,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "("	<<  >>`,
+		String: `Element2 : "("	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      24,
@@ -268,7 +268,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ")"	<<  >>`,
+		String: `Element2 : ")"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      25,
@@ -278,7 +278,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ","	<<  >>`,
+		String: `Element2 : ","	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      26,
@@ -288,7 +288,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "."	<<  >>`,
+		String: `Element2 : "."	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      27,
@@ -298,7 +298,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ":"	<<  >>`,
+		String: `Element2 : ":"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      28,
@@ -308,7 +308,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "%"	<<  >>`,
+		String: `Element2 : "%"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      29,
@@ -318,7 +318,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "!"	<<  >>`,
+		String: `Element2 : "!"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      30,
@@ -328,7 +328,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "|"	<<  >>`,
+		String: `Element2 : "|"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      31,
@@ -338,7 +338,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "|>"	<<  >>`,
+		String: `Element2 : "|>"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      32,
@@ -348,7 +348,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "^"	<<  >>`,
+		String: `Element2 : "^"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      33,
@@ -358,7 +358,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "&"	<<  >>`,
+		String: `Element2 : "&"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      34,
@@ -368,7 +368,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "<<"	<<  >>`,
+		String: `Element2 : "<<"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      35,
@@ -378,7 +378,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ">>"	<<  >>`,
+		String: `Element2 : ">>"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      36,
@@ -388,7 +388,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "=>"	<<  >>`,
+		String: `Element2 : "=>"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      37,
@@ -398,7 +398,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "->"	<<  >>`,
+		String: `Element2 : "->"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      38,
@@ -408,7 +408,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "/"	<<  >>`,
+		String: `Element2 : "/"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      39,
@@ -418,7 +418,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "+"	<<  >>`,
+		String: `Element2 : "+"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      40,
@@ -428,7 +428,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "-"	<<  >>`,
+		String: `Element2 : "-"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      41,
@@ -438,7 +438,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "||"	<<  >>`,
+		String: `Element2 : "||"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      42,
@@ -448,7 +448,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "<>"	<<  >>`,
+		String: `Element2 : "<>"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      43,
@@ -458,7 +458,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "!="	<<  >>`,
+		String: `Element2 : "!="	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      44,
@@ -468,7 +468,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "="	<<  >>`,
+		String: `Element2 : "="	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      45,
@@ -478,7 +478,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "<"	<<  >>`,
+		String: `Element2 : "<"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      46,
@@ -488,7 +488,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "<="	<<  >>`,
+		String: `Element2 : "<="	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      47,
@@ -498,7 +498,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ">"	<<  >>`,
+		String: `Element2 : ">"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      48,
@@ -508,7 +508,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ">="	<<  >>`,
+		String: `Element2 : ">="	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      49,
@@ -518,7 +518,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : ";"	<<  >>`,
+		String: `Element2 : ";"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      50,
@@ -528,7 +528,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "@"	<<  >>`,
+		String: `Element2 : "@"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      51,
@@ -538,7 +538,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "{"	<<  >>`,
+		String: `Element2 : "{"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      52,
@@ -548,7 +548,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "}"	<<  >>`,
+		String: `Element2 : "}"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      53,
@@ -558,7 +558,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "~"	<<  >>`,
+		String: `Element2 : "~"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      54,
@@ -568,7 +568,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "?"	<<  >>`,
+		String: `Element2 : "?"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      55,
@@ -578,7 +578,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "else"	<<  >>`,
+		String: `Element2 : "else"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      56,
@@ -588,7 +588,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "if"	<<  >>`,
+		String: `Element2 : "if"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      57,
@@ -598,7 +598,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "for"	<<  >>`,
+		String: `Element2 : "for"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      58,
@@ -608,7 +608,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endfor"	<<  >>`,
+		String: `Element2 : "endfor"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      59,
@@ -618,7 +618,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "elif"	<<  >>`,
+		String: `Element2 : "elif"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      60,
@@ -628,7 +628,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endif"	<<  >>`,
+		String: `Element2 : "endif"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      61,
@@ -638,7 +638,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "set"	<<  >>`,
+		String: `Element2 : "set"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      62,
@@ -648,7 +648,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endset"	<<  >>`,
+		String: `Element2 : "endset"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      63,
@@ -658,7 +658,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "macro"	<<  >>`,
+		String: `Element2 : "macro"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      64,
@@ -668,7 +668,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endmacro"	<<  >>`,
+		String: `Element2 : "endmacro"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      65,
@@ -678,7 +678,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "call"	<<  >>`,
+		String: `Element2 : "call"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      66,
@@ -688,7 +688,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endcall"	<<  >>`,
+		String: `Element2 : "endcall"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      67,
@@ -698,7 +698,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "do"	<<  >>`,
+		String: `Element2 : "do"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      68,
@@ -708,7 +708,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "raw"	<<  >>`,
+		String: `Element2 : "raw"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      69,
@@ -718,7 +718,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Element2 : "endraw"	<<  >>`,
+		String: `Element2 : "endraw"	<<  >>`,
 		Id:         "Element2",
 		NTType:     3,
 		Index:      70,
@@ -728,7 +728,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `Comment : comment	<< NewComment(X[0]) >>`,
+		String: `Comment : comment	<< NewComment(X[0]) >>`,
 		Id:         "Comment",
 		NTType:     4,
 		Index:      71,
@@ -738,7 +738,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBlock : TemplateSetInlinePrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetBlock : TemplateSetInlinePrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetBlock",
 		NTType:     5,
 		Index:      72,
@@ -748,7 +748,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBlock : TemplateSetBodyPrefix TemplateSetEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetBlock : TemplateSetBodyPrefix TemplateSetEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetBlock",
 		NTType:     5,
 		Index:      73,
@@ -758,7 +758,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeader : template_block_start "set"	<< NewTemplateSetBlock(X[0]) >>`,
+		String: `TemplateSetHeader : template_block_start "set"	<< NewTemplateSetBlock(X[0]) >>`,
 		Id:         "TemplateSetHeader",
 		NTType:     6,
 		Index:      74,
@@ -768,7 +768,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeader : TemplateSetHeader TemplateSetHeaderElem	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateSetHeader : TemplateSetHeader TemplateSetHeaderElem	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetHeader",
 		NTType:     6,
 		Index:      75,
@@ -778,7 +778,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetFilterHeader : TemplateSetHeader "|"	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetFilterHeader : TemplateSetHeader "|"	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetFilterHeader",
 		NTType:     7,
 		Index:      76,
@@ -788,7 +788,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetFilterHeader : TemplateSetFilterHeader Element2	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateSetFilterHeader : TemplateSetFilterHeader Element2	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetFilterHeader",
 		NTType:     7,
 		Index:      77,
@@ -798,7 +798,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : Comment	<<  >>`,
+		String: `TemplateSetHeaderElem : Comment	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      78,
@@ -808,7 +808,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : identifier	<<  >>`,
+		String: `TemplateSetHeaderElem : identifier	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      79,
@@ -818,7 +818,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : bytes_literal	<<  >>`,
+		String: `TemplateSetHeaderElem : bytes_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      80,
@@ -828,7 +828,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : string_literal	<<  >>`,
+		String: `TemplateSetHeaderElem : string_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      81,
@@ -838,7 +838,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : integer_literal	<<  >>`,
+		String: `TemplateSetHeaderElem : integer_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      82,
@@ -848,7 +848,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : floating_point_literal	<<  >>`,
+		String: `TemplateSetHeaderElem : floating_point_literal	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      83,
@@ -858,7 +858,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : newline	<<  >>`,
+		String: `TemplateSetHeaderElem : newline	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      84,
@@ -868,7 +868,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : dollar	<<  >>`,
+		String: `TemplateSetHeaderElem : dollar	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      85,
@@ -878,7 +878,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "*"	<<  >>`,
+		String: `TemplateSetHeaderElem : "*"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      86,
@@ -888,7 +888,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "["	<<  >>`,
+		String: `TemplateSetHeaderElem : "["	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      87,
@@ -898,7 +898,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "]"	<<  >>`,
+		String: `TemplateSetHeaderElem : "]"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      88,
@@ -908,7 +908,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "("	<<  >>`,
+		String: `TemplateSetHeaderElem : "("	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      89,
@@ -918,7 +918,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ")"	<<  >>`,
+		String: `TemplateSetHeaderElem : ")"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      90,
@@ -928,7 +928,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ","	<<  >>`,
+		String: `TemplateSetHeaderElem : ","	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      91,
@@ -938,7 +938,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "."	<<  >>`,
+		String: `TemplateSetHeaderElem : "."	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      92,
@@ -948,7 +948,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ":"	<<  >>`,
+		String: `TemplateSetHeaderElem : ":"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      93,
@@ -958,7 +958,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "%"	<<  >>`,
+		String: `TemplateSetHeaderElem : "%"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      94,
@@ -968,7 +968,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "!"	<<  >>`,
+		String: `TemplateSetHeaderElem : "!"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      95,
@@ -978,7 +978,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "|>"	<<  >>`,
+		String: `TemplateSetHeaderElem : "|>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      96,
@@ -988,7 +988,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "^"	<<  >>`,
+		String: `TemplateSetHeaderElem : "^"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      97,
@@ -998,7 +998,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "&"	<<  >>`,
+		String: `TemplateSetHeaderElem : "&"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      98,
@@ -1008,7 +1008,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "<<"	<<  >>`,
+		String: `TemplateSetHeaderElem : "<<"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      99,
@@ -1018,7 +1018,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ">>"	<<  >>`,
+		String: `TemplateSetHeaderElem : ">>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      100,
@@ -1028,7 +1028,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "=>"	<<  >>`,
+		String: `TemplateSetHeaderElem : "=>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      101,
@@ -1038,7 +1038,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "->"	<<  >>`,
+		String: `TemplateSetHeaderElem : "->"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      102,
@@ -1048,7 +1048,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "/"	<<  >>`,
+		String: `TemplateSetHeaderElem : "/"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      103,
@@ -1058,7 +1058,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "+"	<<  >>`,
+		String: `TemplateSetHeaderElem : "+"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      104,
@@ -1068,7 +1068,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "-"	<<  >>`,
+		String: `TemplateSetHeaderElem : "-"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      105,
@@ -1078,7 +1078,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "||"	<<  >>`,
+		String: `TemplateSetHeaderElem : "||"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      106,
@@ -1088,7 +1088,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "<>"	<<  >>`,
+		String: `TemplateSetHeaderElem : "<>"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      107,
@@ -1098,7 +1098,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "!="	<<  >>`,
+		String: `TemplateSetHeaderElem : "!="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      108,
@@ -1108,7 +1108,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "<"	<<  >>`,
+		String: `TemplateSetHeaderElem : "<"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      109,
@@ -1118,7 +1118,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "<="	<<  >>`,
+		String: `TemplateSetHeaderElem : "<="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      110,
@@ -1128,7 +1128,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ">"	<<  >>`,
+		String: `TemplateSetHeaderElem : ">"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      111,
@@ -1138,7 +1138,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ">="	<<  >>`,
+		String: `TemplateSetHeaderElem : ">="	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      112,
@@ -1148,7 +1148,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : ";"	<<  >>`,
+		String: `TemplateSetHeaderElem : ";"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      113,
@@ -1158,7 +1158,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "@"	<<  >>`,
+		String: `TemplateSetHeaderElem : "@"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      114,
@@ -1168,7 +1168,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "{"	<<  >>`,
+		String: `TemplateSetHeaderElem : "{"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      115,
@@ -1178,7 +1178,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "}"	<<  >>`,
+		String: `TemplateSetHeaderElem : "}"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      116,
@@ -1188,7 +1188,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "~"	<<  >>`,
+		String: `TemplateSetHeaderElem : "~"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      117,
@@ -1198,7 +1198,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "?"	<<  >>`,
+		String: `TemplateSetHeaderElem : "?"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      118,
@@ -1208,7 +1208,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "else"	<<  >>`,
+		String: `TemplateSetHeaderElem : "else"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      119,
@@ -1218,7 +1218,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "if"	<<  >>`,
+		String: `TemplateSetHeaderElem : "if"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      120,
@@ -1228,7 +1228,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "for"	<<  >>`,
+		String: `TemplateSetHeaderElem : "for"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      121,
@@ -1238,7 +1238,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endfor"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endfor"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      122,
@@ -1248,7 +1248,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "elif"	<<  >>`,
+		String: `TemplateSetHeaderElem : "elif"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      123,
@@ -1258,7 +1258,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endif"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endif"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      124,
@@ -1268,7 +1268,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "set"	<<  >>`,
+		String: `TemplateSetHeaderElem : "set"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      125,
@@ -1278,7 +1278,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endset"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endset"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      126,
@@ -1288,7 +1288,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "macro"	<<  >>`,
+		String: `TemplateSetHeaderElem : "macro"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      127,
@@ -1298,7 +1298,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endmacro"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endmacro"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      128,
@@ -1308,7 +1308,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "call"	<<  >>`,
+		String: `TemplateSetHeaderElem : "call"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      129,
@@ -1318,7 +1318,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endcall"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endcall"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      130,
@@ -1328,7 +1328,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "do"	<<  >>`,
+		String: `TemplateSetHeaderElem : "do"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      131,
@@ -1338,7 +1338,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "raw"	<<  >>`,
+		String: `TemplateSetHeaderElem : "raw"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      132,
@@ -1348,7 +1348,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetHeaderElem : "endraw"	<<  >>`,
+		String: `TemplateSetHeaderElem : "endraw"	<<  >>`,
 		Id:         "TemplateSetHeaderElem",
 		NTType:     8,
 		Index:      133,
@@ -1358,7 +1358,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetInlinePrefix : TemplateSetHeader "="	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetInlinePrefix : TemplateSetHeader "="	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetInlinePrefix",
 		NTType:     9,
 		Index:      134,
@@ -1368,7 +1368,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetInlinePrefix : TemplateSetInlinePrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateSetInlinePrefix : TemplateSetInlinePrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetInlinePrefix",
 		NTType:     9,
 		Index:      135,
@@ -1378,7 +1378,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBodyBegin : TemplateSetHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetBodyBegin : TemplateSetHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetBodyBegin",
 		NTType:     10,
 		Index:      136,
@@ -1388,7 +1388,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBodyBegin : TemplateSetFilterHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateSetBodyBegin : TemplateSetFilterHeader template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateSetBodyBegin",
 		NTType:     10,
 		Index:      137,
@@ -1398,7 +1398,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBodyPrefix : TemplateSetBodyBegin	<<  >>`,
+		String: `TemplateSetBodyPrefix : TemplateSetBodyBegin	<<  >>`,
 		Id:         "TemplateSetBodyPrefix",
 		NTType:     11,
 		Index:      138,
@@ -1408,7 +1408,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetBodyPrefix : TemplateSetBodyPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateSetBodyPrefix : TemplateSetBodyPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateSetBodyPrefix",
 		NTType:     11,
 		Index:      139,
@@ -1418,7 +1418,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateSetEnd : template_block_start "endset" template_block_end	<< X[2], nil >>`,
+		String: `TemplateSetEnd : template_block_start "endset" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateSetEnd",
 		NTType:     12,
 		Index:      140,
@@ -1428,7 +1428,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBlock : TemplateMacroBlockPrefix TemplateMacroEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateMacroBlock : TemplateMacroBlockPrefix TemplateMacroEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBlock",
 		NTType:     13,
 		Index:      141,
@@ -1438,7 +1438,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBlockPrefix : TemplateMacroBegin	<<  >>`,
+		String: `TemplateMacroBlockPrefix : TemplateMacroBegin	<<  >>`,
 		Id:         "TemplateMacroBlockPrefix",
 		NTType:     14,
 		Index:      142,
@@ -1448,7 +1448,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBlockPrefix : TemplateMacroBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateMacroBlockPrefix : TemplateMacroBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBlockPrefix",
 		NTType:     14,
 		Index:      143,
@@ -1458,7 +1458,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBegin : TemplateMacroBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateMacroBegin : TemplateMacroBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBegin",
 		NTType:     15,
 		Index:      144,
@@ -1468,7 +1468,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBeginPrefix : template_block_start "macro"	<< NewTemplateMacroBlock(X[0]) >>`,
+		String: `TemplateMacroBeginPrefix : template_block_start "macro"	<< NewTemplateMacroBlock(X[0]) >>`,
 		Id:         "TemplateMacroBeginPrefix",
 		NTType:     16,
 		Index:      145,
@@ -1478,7 +1478,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroBeginPrefix : TemplateMacroBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateMacroBeginPrefix : TemplateMacroBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateMacroBeginPrefix",
 		NTType:     16,
 		Index:      146,
@@ -1488,7 +1488,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateMacroEnd : template_block_start "endmacro" template_block_end	<< X[2], nil >>`,
+		String: `TemplateMacroEnd : template_block_start "endmacro" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateMacroEnd",
 		NTType:     17,
 		Index:      147,
@@ -1498,7 +1498,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBlock : TemplateCallBlockPrefix TemplateCallEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateCallBlock : TemplateCallBlockPrefix TemplateCallEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateCallBlock",
 		NTType:     18,
 		Index:      148,
@@ -1508,7 +1508,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBlockPrefix : TemplateCallBegin	<<  >>`,
+		String: `TemplateCallBlockPrefix : TemplateCallBegin	<<  >>`,
 		Id:         "TemplateCallBlockPrefix",
 		NTType:     19,
 		Index:      149,
@@ -1518,7 +1518,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBlockPrefix : TemplateCallBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateCallBlockPrefix : TemplateCallBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateCallBlockPrefix",
 		NTType:     19,
 		Index:      150,
@@ -1528,7 +1528,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBegin : TemplateCallBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateCallBegin : TemplateCallBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateCallBegin",
 		NTType:     20,
 		Index:      151,
@@ -1538,7 +1538,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBeginPrefix : template_block_start "call"	<< NewTemplateCallBlock(X[0]) >>`,
+		String: `TemplateCallBeginPrefix : template_block_start "call"	<< NewTemplateCallBlock(X[0]) >>`,
 		Id:         "TemplateCallBeginPrefix",
 		NTType:     21,
 		Index:      152,
@@ -1548,7 +1548,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallBeginPrefix : TemplateCallBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateCallBeginPrefix : TemplateCallBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateCallBeginPrefix",
 		NTType:     21,
 		Index:      153,
@@ -1558,7 +1558,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateCallEnd : template_block_start "endcall" template_block_end	<< X[2], nil >>`,
+		String: `TemplateCallEnd : template_block_start "endcall" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateCallEnd",
 		NTType:     22,
 		Index:      154,
@@ -1568,7 +1568,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateDoBlock : TemplateDoBlockPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateDoBlock : TemplateDoBlockPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateDoBlock",
 		NTType:     23,
 		Index:      155,
@@ -1578,7 +1578,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateDoBlockPrefix : template_block_start "do"	<< NewTemplateDoBlock(X[0]) >>`,
+		String: `TemplateDoBlockPrefix : template_block_start "do"	<< NewTemplateDoBlock(X[0]) >>`,
 		Id:         "TemplateDoBlockPrefix",
 		NTType:     24,
 		Index:      156,
@@ -1588,7 +1588,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateDoBlockPrefix : TemplateDoBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateDoBlockPrefix : TemplateDoBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateDoBlockPrefix",
 		NTType:     24,
 		Index:      157,
@@ -1598,7 +1598,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateRawBlock : TemplateRawBlockPrefix TemplateRawEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateRawBlock : TemplateRawBlockPrefix TemplateRawEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateRawBlock",
 		NTType:     25,
 		Index:      158,
@@ -1608,7 +1608,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateRawBlockPrefix : TemplateRawBegin	<<  >>`,
+		String: `TemplateRawBlockPrefix : TemplateRawBegin	<<  >>`,
 		Id:         "TemplateRawBlockPrefix",
 		NTType:     26,
 		Index:      159,
@@ -1618,7 +1618,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateRawBlockPrefix : TemplateRawBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateRawBlockPrefix : TemplateRawBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateRawBlockPrefix",
 		NTType:     26,
 		Index:      160,
@@ -1628,7 +1628,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateRawBegin : template_block_start "raw" template_block_end	<< NewTemplateRawBlock(X[0]) >>`,
+		String: `TemplateRawBegin : template_block_start "raw" template_block_end	<< NewTemplateRawBlock(X[0]) >>`,
 		Id:         "TemplateRawBegin",
 		NTType:     27,
 		Index:      161,
@@ -1638,7 +1638,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateRawEnd : template_block_start "endraw" template_block_end	<< X[2], nil >>`,
+		String: `TemplateRawEnd : template_block_start "endraw" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateRawEnd",
 		NTType:     28,
 		Index:      162,
@@ -1648,7 +1648,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBlock : TemplateIfBranches TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateIfBlock : TemplateIfBranches TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBlock",
 		NTType:     29,
 		Index:      163,
@@ -1658,7 +1658,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBlock : TemplateIfElseBody TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateIfBlock : TemplateIfElseBody TemplateIfEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBlock",
 		NTType:     29,
 		Index:      164,
@@ -1668,7 +1668,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBranches : TemplateIfBegin	<<  >>`,
+		String: `TemplateIfBranches : TemplateIfBegin	<<  >>`,
 		Id:         "TemplateIfBranches",
 		NTType:     30,
 		Index:      165,
@@ -1678,7 +1678,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBranches : TemplateIfBranches Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateIfBranches : TemplateIfBranches Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateIfBranches",
 		NTType:     30,
 		Index:      166,
@@ -1688,7 +1688,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBranches : TemplateIfBranches TemplateElifBegin	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateIfBranches : TemplateIfBranches TemplateElifBegin	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBranches",
 		NTType:     30,
 		Index:      167,
@@ -1698,7 +1698,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfElseBody : TemplateIfBranches TemplateElse	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateIfElseBody : TemplateIfBranches TemplateElse	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfElseBody",
 		NTType:     31,
 		Index:      168,
@@ -1708,7 +1708,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfElseBody : TemplateIfElseBody Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateIfElseBody : TemplateIfElseBody Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateIfElseBody",
 		NTType:     31,
 		Index:      169,
@@ -1718,7 +1718,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBegin : TemplateIfBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateIfBegin : TemplateIfBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateIfBegin",
 		NTType:     32,
 		Index:      170,
@@ -1728,7 +1728,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBeginPrefix : template_block_start "if"	<< NewTemplateIfBlock(X[0]) >>`,
+		String: `TemplateIfBeginPrefix : template_block_start "if"	<< NewTemplateIfBlock(X[0]) >>`,
 		Id:         "TemplateIfBeginPrefix",
 		NTType:     33,
 		Index:      171,
@@ -1738,7 +1738,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfBeginPrefix : TemplateIfBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateIfBeginPrefix : TemplateIfBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateIfBeginPrefix",
 		NTType:     33,
 		Index:      172,
@@ -1748,7 +1748,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateElifBegin : TemplateElifBeginPrefix template_block_end	<< X[1], nil >>`,
+		String: `TemplateElifBegin : TemplateElifBeginPrefix template_block_end	<< X[1], nil >>`,
 		Id:         "TemplateElifBegin",
 		NTType:     34,
 		Index:      173,
@@ -1758,7 +1758,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateElifBeginPrefix : template_block_start "elif"	<< X[0], nil >>`,
+		String: `TemplateElifBeginPrefix : template_block_start "elif"	<< X[0], nil >>`,
 		Id:         "TemplateElifBeginPrefix",
 		NTType:     35,
 		Index:      174,
@@ -1768,7 +1768,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateElifBeginPrefix : TemplateElifBeginPrefix Element	<< X[0], nil >>`,
+		String: `TemplateElifBeginPrefix : TemplateElifBeginPrefix Element	<< X[0], nil >>`,
 		Id:         "TemplateElifBeginPrefix",
 		NTType:     35,
 		Index:      175,
@@ -1778,7 +1778,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateIfEnd : template_block_start "endif" template_block_end	<< X[2], nil >>`,
+		String: `TemplateIfEnd : template_block_start "endif" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateIfEnd",
 		NTType:     36,
 		Index:      176,
@@ -1788,7 +1788,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateElse : template_block_start "else" template_block_end	<< X[2], nil >>`,
+		String: `TemplateElse : template_block_start "else" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateElse",
 		NTType:     37,
 		Index:      177,
@@ -1798,7 +1798,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBlock : TemplateForBlockPrefix TemplateForEnd	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateForBlock : TemplateForBlockPrefix TemplateForEnd	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateForBlock",
 		NTType:     38,
 		Index:      178,
@@ -1808,7 +1808,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBlockPrefix : TemplateForBegin	<<  >>`,
+		String: `TemplateForBlockPrefix : TemplateForBegin	<<  >>`,
 		Id:         "TemplateForBlockPrefix",
 		NTType:     39,
 		Index:      179,
@@ -1818,7 +1818,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBlockPrefix : TemplateForBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateForBlockPrefix : TemplateForBlockPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateForBlockPrefix",
 		NTType:     39,
 		Index:      180,
@@ -1828,7 +1828,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBegin : TemplateForBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
+		String: `TemplateForBegin : TemplateForBeginPrefix template_block_end	<< UpdateLoc(X[0], X[1]) >>`,
 		Id:         "TemplateForBegin",
 		NTType:     40,
 		Index:      181,
@@ -1838,7 +1838,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBeginPrefix : template_block_start "for"	<< NewTemplateForBlock(X[0]) >>`,
+		String: `TemplateForBeginPrefix : template_block_start "for"	<< NewTemplateForBlock(X[0]) >>`,
 		Id:         "TemplateForBeginPrefix",
 		NTType:     41,
 		Index:      182,
@@ -1848,7 +1848,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForBeginPrefix : TemplateForBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
+		String: `TemplateForBeginPrefix : TemplateForBeginPrefix Element	<< WithExtraChild(X[0], X[1]) >>`,
 		Id:         "TemplateForBeginPrefix",
 		NTType:     41,
 		Index:      183,
@@ -1858,7 +1858,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateForEnd : template_block_start "endfor" template_block_end	<< X[2], nil >>`,
+		String: `TemplateForEnd : template_block_start "endfor" template_block_end	<< X[2], nil >>`,
 		Id:         "TemplateForEnd",
 		NTType:     42,
 		Index:      184,
@@ -1868,7 +1868,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateComment : template_comment	<< NewTemplateComment(X[0]) >>`,
+		String: `TemplateComment : template_comment	<< NewTemplateComment(X[0]) >>`,
 		Id:         "TemplateComment",
 		NTType:     43,
 		Index:      185,
@@ -1878,7 +1878,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateVariable : TemplateVariablePrefix template_variable_end	<< NewTemplateVariable(X[0], X[1]) >>`,
+		String: `TemplateVariable : TemplateVariablePrefix template_variable_end	<< NewTemplateVariable(X[0], X[1]) >>`,
 		Id:         "TemplateVariable",
 		NTType:     44,
 		Index:      186,
@@ -1888,7 +1888,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateVariablePrefix : template_variable_start	<<  >>`,
+		String: `TemplateVariablePrefix : template_variable_start	<<  >>`,
 		Id:         "TemplateVariablePrefix",
 		NTType:     45,
 		Index:      187,
@@ -1898,7 +1898,7 @@ var productionsTable = ProdTab{
 		},
 	},
 	ProdTabEntry{
-		String:     `TemplateVariablePrefix : TemplateVariablePrefix Element	<<  >>`,
+		String: `TemplateVariablePrefix : TemplateVariablePrefix Element	<<  >>`,
 		Id:         "TemplateVariablePrefix",
 		NTType:     45,
 		Index:      188,
