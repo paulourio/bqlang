@@ -991,3 +991,405 @@ completionProvider.provideCompletionItems(fakeDoc, new Position(0, 17), null, {}
 	assert.Equal(t, true, snippet["_isSnippet"])
 	assert.Equal(t, "COUNT($1)", snippet["value"])
 }
+
+func TestInstallNeovimPreservesInitLuaSetupOptions(t *testing.T) {
+	nvimBin, err := exec.LookPath("nvim")
+	if err != nil {
+		t.Skip("nvim not installed in PATH")
+	}
+
+	home := t.TempDir()
+	xdgData := t.TempDir()
+	xdgCfg := t.TempDir()
+	xdgState := t.TempDir()
+	xdgCache := t.TempDir()
+
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+
+	require.NoError(t, editors.InstallNeovim(editors.Options{BinPath: filepath.Join(home, "missing-bqpls")}))
+
+	// Simulate user init.lua calling setup({...}) before Neovim sources pack/*/start/*/plugin/bqpls.lua.
+	initLua := filepath.Join(xdgCfg, "nvim", "init.lua")
+	require.NoError(t, os.MkdirAll(filepath.Dir(initLua), 0o750))
+	require.NoError(t, os.WriteFile(initLua, []byte(`
+require("bqpls").setup({
+  fix_on_save = true,
+  settings = { default_project = "my-gcp-proj" },
+})
+`), 0o600))
+
+	checkLua := filepath.Join(t.TempDir(), "check_setup.lua")
+	require.NoError(t, os.WriteFile(checkLua, []byte(`
+local ok, err = xpcall(function()
+  local bqpls = require("bqpls")
+  assert(vim.g.loaded_bqpls == 1, "expected vim.g.loaded_bqpls == 1")
+  assert(bqpls._opts.fix_on_save == true, "expected fix_on_save == true after plugin/bqpls.lua ran")
+  assert(
+    type(bqpls._opts.settings) == "table" and bqpls._opts.settings.default_project == "my-gcp-proj",
+    "expected settings.default_project == my-gcp-proj"
+  )
+  -- Calling setup() with nil afterwards must not wipe existing options.
+  bqpls.setup()
+  assert(bqpls._opts.fix_on_save == true, "setup(nil) must preserve fix_on_save")
+  assert(bqpls._opts.settings.default_project == "my-gcp-proj", "setup(nil) must preserve settings")
+end, debug.traceback)
+if not ok then
+  io.stderr:write(tostring(err) .. "\n")
+  vim.cmd("cquit 1")
+end
+vim.cmd("qa!")
+`), 0o600))
+
+	cmd := exec.CommandContext(t.Context(), nvimBin, "--headless", "-u", initLua, "-i", "NONE", "-S", checkLua)
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "nvim --headless failed:\n%s", string(out))
+}
+
+func TestVSCodeExtensionLifecycleRestartTooltipsAndProviders(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not available on PATH")
+	}
+
+	extDir := t.TempDir()
+	require.NoError(t, editors.Export(editors.TargetVSCodeDir, extDir, editors.Options{
+		Version: "1.14.0",
+		BinPath: "/usr/local/bin/bqpls",
+	}))
+
+	// Verify package.json defaults and severity description.
+	pkgRaw, err := os.ReadFile(filepath.Join(extDir, "package.json"))
+	require.NoError(t, err)
+	var pkg struct {
+		Contributes struct {
+			Configuration struct {
+				Properties map[string]struct {
+					Default     any    `json:"default"`
+					Description string `json:"description"`
+				} `json:"properties"`
+			} `json:"configuration"`
+		} `json:"contributes"`
+	}
+	require.NoError(t, json.Unmarshal(pkgRaw, &pkg))
+	assert.Equal(t, []any{"DEFAULT"}, pkg.Contributes.Configuration.Properties["bqpls.lint.select"].Default)
+	assert.Equal(t, []any{"ALL"}, pkg.Contributes.Configuration.Properties["bqpls.lint.fixable"].Default)
+	assert.Contains(t, pkg.Contributes.Configuration.Properties["bqpls.lint.severity"].Description, "slugs")
+	assert.Contains(t, pkg.Contributes.Configuration.Properties["bqpls.lint.severity"].Description, "aliases")
+
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const { EventEmitter } = require('events');
+
+const extSource = fs.readFileSync(process.argv[1], 'utf8');
+
+class MarkdownString {
+  constructor(val = '') {
+    this.parts = [];
+    if (val) this.parts.push({ kind: 'md', val });
+  }
+  appendMarkdown(val) { this.parts.push({ kind: 'md', val }); }
+  appendText(val) { this.parts.push({ kind: 'text', val }); }
+}
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+}
+class Range {
+  constructor(start, end) { this.start = start; this.end = end; }
+}
+class InlineCompletionItem {
+  constructor(insertText, range) { this.insertText = insertText; this.range = range; }
+}
+
+const spawned = [];
+function makeFakeProc() {
+  const proc = new EventEmitter();
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.exitCode = null;
+  proc.signalCode = null;
+  proc.killed = false;
+  proc.messages = [];
+  let buf = Buffer.alloc(0);
+  const reply = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = Buffer.from('Content-Length: ' + body.length + '\r\n\r\n', 'ascii');
+    proc.stdout.emit('data', Buffer.concat([hdr, body]));
+  };
+  proc.stdin = {
+    destroyed: false,
+    write(chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        const len = parseInt(/content-length:\s*(\d+)/i.exec(buf.slice(0, idx).toString('ascii'))[1], 10);
+        if (buf.length < idx + 4 + len) return;
+        const msg = JSON.parse(buf.slice(idx + 4, idx + 4 + len).toString('utf8'));
+        buf = buf.slice(idx + 4 + len);
+        proc.messages.push(msg);
+        if (msg.method === 'initialize') {
+          setImmediate(() => reply({ jsonrpc: '2.0', id: msg.id, result: { capabilities: {} } }));
+        } else if (msg.method === 'shutdown') {
+          setImmediate(() => reply({ jsonrpc: '2.0', id: msg.id, result: null }));
+        } else if (msg.method === 'exit') {
+          // Delay exit slightly so stop()/restart() must wait for exit and guard stale listeners.
+          setTimeout(() => {
+            proc.exitCode = 0;
+            proc.emit('exit', 0, null);
+          }, 15);
+        } else if (msg.method === 'textDocument/inlineCompletion') {
+          setImmediate(() => reply({ jsonrpc: '2.0', id: msg.id, result: { items: [{ insertText: 'FROM users' }] } }));
+        }
+      }
+    }
+  };
+  proc.kill = () => {
+    proc.killed = true;
+    proc.exitCode = 1;
+    proc.emit('exit', 1, 'SIGTERM');
+  };
+  spawned.push(proc);
+  return proc;
+}
+
+let inlineProvider = null;
+let watchedGlob = null;
+const watcherHandlers = {};
+const vscodeMock = {
+  MarkdownString,
+  Position,
+  Range,
+  InlineCompletionItem,
+  CodeActionKind: {
+    QuickFix: { value: 'quickfix', append: (s) => ({ value: 'quickfix.' + s }) },
+    SourceFixAll: { value: 'source.fixAll', append: (s) => ({ value: 'source.fixAll.' + s }) }
+  },
+  SemanticTokensLegend: function() {},
+  StatusBarAlignment: { Right: 2 },
+  EventEmitter: function() { return { event: () => {}, fire: () => {}, dispose: () => {} }; },
+  window: {
+    createOutputChannel: () => ({ appendLine: () => {}, dispose: () => {} }),
+    createStatusBarItem: () => ({ show: () => {}, hide: () => {}, dispose: () => {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
+    onDidChangeTextEditorSelection: () => ({ dispose: () => {} }),
+    activeTextEditor: null
+  },
+  commands: { registerCommand: () => ({ dispose: () => {} }) },
+  languages: {
+    createDiagnosticCollection: () => ({ set: () => {}, delete: () => {}, clear: () => {}, dispose: () => {} }),
+    registerDocumentSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerDocumentRangeSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerHoverProvider: () => ({ dispose: () => {} }),
+    registerCompletionItemProvider: () => ({ dispose: () => {} }),
+    registerInlineCompletionItemProvider: (_sel, prov) => { inlineProvider = prov; return { dispose: () => {} }; },
+    registerDefinitionProvider: () => ({ dispose: () => {} }),
+    registerDocumentSymbolProvider: () => ({ dispose: () => {} }),
+    registerSignatureHelpProvider: () => ({ dispose: () => {} }),
+    registerCodeLensProvider: () => ({ dispose: () => {} }),
+    registerCodeActionsProvider: () => ({ dispose: () => {} }),
+    registerDocumentFormattingEditProvider: () => ({ dispose: () => {} })
+  },
+  workspace: {
+    workspaceFolders: [],
+    textDocuments: [],
+    getConfiguration: () => ({ inspect: () => undefined, get: () => undefined }),
+    createFileSystemWatcher: (glob) => {
+      watchedGlob = glob;
+      return {
+        onDidCreate: (fn) => { watcherHandlers.create = fn; },
+        onDidChange: (fn) => { watcherHandlers.change = fn; },
+        onDidDelete: (fn) => { watcherHandlers.delete = fn; },
+        dispose: () => {}
+      };
+    },
+    onDidOpenTextDocument: () => ({ dispose: () => {} }),
+    onDidChangeTextDocument: () => ({ dispose: () => {} }),
+    onWillSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidCloseTextDocument: () => ({ dispose: () => {} }),
+    onDidChangeConfiguration: () => ({ dispose: () => {} })
+  }
+};
+
+const cpMock = { spawn: () => makeFakeProc() };
+const sandbox = {
+  require: (mod) => {
+    if (mod === 'vscode') return vscodeMock;
+    if (mod === 'child_process') return cpMock;
+    return require(mod);
+  },
+  module: { exports: {} },
+  exports: {},
+  Buffer,
+  process,
+  setTimeout,
+  clearTimeout
+};
+
+vm.runInNewContext(
+  extSource + '\nmodule.exports._test = { BqplsClient, buildCostErrorTooltip, buildCostTooltip, activate };',
+  sandbox
+);
+const { BqplsClient, buildCostErrorTooltip, buildCostTooltip, activate } = sandbox.module.exports._test;
+
+(async () => {
+  const client = new BqplsClient(
+    { appendLine: () => {} },
+    { set: () => {}, delete: () => {} },
+    { fire: () => {} },
+    { fire: () => {} },
+    null
+  );
+  // sendNotification before initialized must be ignored.
+  client.sendNotification('textDocument/didSave', { textDocument: { uri: 'file:///early.sql' } });
+
+  await client.ensureStarted();
+  const proc1 = spawned[0];
+  client.resultIds.set('file:///a.sql', 'r1');
+
+  // didOpen deduplication.
+  const doc = { uri: { toString: () => 'file:///a.sql' }, languageId: 'bqlang', version: 1, getText: () => 'SELECT 1' };
+  client.didOpen(doc);
+  client.didOpen(doc);
+  const didOpenCount = proc1.messages.filter((m) => m.method === 'textDocument/didOpen').length;
+
+  // Trigger restart; also emit a late stale exit from proc1 after restart to verify guard.
+  await client.restart();
+  const proc2 = spawned[1];
+  proc1.emit('exit', 0, null);
+  const proc2ActiveAfterStaleExit = client.proc === proc2 && client.initialized === true;
+
+  // Crash proc2 and verify resultIds is cleared.
+  client.resultIds.set('file:///a.sql', 'r2');
+  proc2.emit('exit', 1, null);
+  const resultIdsClearedOnCrash = client.resultIds.size === 0;
+
+  // Verify clientInfo.version stamped from Options.Version.
+  const initMsg = proc1.messages.find((m) => m.method === 'initialize');
+  const clientVersion = initMsg.params.clientInfo.version;
+
+  // Verify tooltips use appendText for untrusted error messages.
+  const errMd = buildCostErrorTooltip({
+    status: 'error',
+    errors: [{ source: 'semantic', line: 3, message: 'No matching signature for ARRAY<STRING>' }]
+  });
+  const unavailMd = buildCostTooltip({
+    status: 'unavailable',
+    errorMessage: 'Cannot dry-run STRUCT<x INT64>'
+  }, null);
+
+  // Verify activate registers inline completion provider and config watcher.
+  activate({ subscriptions: [] });
+  const fakeDoc = { uri: { toString: () => 'file:///q.sql' }, languageId: 'bqlang', version: 1, getText: () => 'SELECT 1 ' };
+  const inlineItems = await inlineProvider.provideInlineCompletionItems(fakeDoc, new Position(0, 9), { triggerKind: 1 }, null);
+  watcherHandlers.change({ toString: () => 'file:///repo/.bqlang/config.toml' });
+  await new Promise((r) => setTimeout(r, 20));
+  const lastProc = spawned[spawned.length - 1];
+  const watchedNotif = lastProc.messages.find((m) => m.method === 'workspace/didChangeWatchedFiles');
+
+  process.stdout.write(JSON.stringify({
+    spawnedCount: spawned.length,
+    didOpenCount,
+    proc2ActiveAfterStaleExit,
+    resultIdsClearedOnCrash,
+    clientVersion,
+    errHasTextPart: errMd.parts.some((p) => p.kind === 'text' && p.val.includes('ARRAY<STRING>')),
+    errHasRawMdTag: errMd.parts.some((p) => p.kind === 'md' && p.val.includes('ARRAY<STRING>')),
+    unavailHasTextPart: unavailMd.parts.some((p) => p.kind === 'text' && p.val.includes('STRUCT<x INT64>')),
+    unavailHasRawMdTag: unavailMd.parts.some((p) => p.kind === 'md' && p.val.includes('STRUCT<x INT64>')),
+    inlineText: inlineItems.length > 0 ? inlineItems[0].insertText : '',
+    watchedGlob,
+    watchedNotif
+  }));
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, filepath.Join(extDir, "extension.js"))
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "node execution failed: %s", string(out))
+
+	var got struct {
+		SpawnedCount              int    `json:"spawnedCount"`
+		DidOpenCount              int    `json:"didOpenCount"`
+		Proc2ActiveAfterStaleExit bool   `json:"proc2ActiveAfterStaleExit"`
+		ResultIDsClearedOnCrash   bool   `json:"resultIdsClearedOnCrash"`
+		ClientVersion             string `json:"clientVersion"`
+		ErrHasTextPart            bool   `json:"errHasTextPart"`
+		ErrHasRawMdTag            bool   `json:"errHasRawMdTag"`
+		UnavailHasTextPart        bool   `json:"unavailHasTextPart"`
+		UnavailHasRawMdTag        bool   `json:"unavailHasRawMdTag"`
+		InlineText                string `json:"inlineText"`
+		WatchedGlob               string `json:"watchedGlob"`
+		WatchedNotif              struct {
+			Params struct {
+				Changes []struct {
+					URI  string `json:"uri"`
+					Type int    `json:"type"`
+				} `json:"changes"`
+			} `json:"params"`
+		} `json:"watchedNotif"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got), "raw output: %s", string(out))
+
+	assert.Equal(t, 1, got.DidOpenCount, "didOpen must deduplicate against openDocs")
+	assert.True(t, got.Proc2ActiveAfterStaleExit, "stale proc1 exit must not clobber proc2")
+	assert.True(t, got.ResultIDsClearedOnCrash, "resultIds must be cleared on process exit")
+	assert.Equal(t, "1.14.0", got.ClientVersion, "clientInfo.version must be stamped from Options.Version")
+	assert.True(t, got.ErrHasTextPart, "error tooltip must append untrusted error via appendText")
+	assert.False(t, got.ErrHasRawMdTag, "error tooltip must not pass untrusted error to appendMarkdown")
+	assert.True(t, got.UnavailHasTextPart, "unavailable tooltip must append untrusted error via appendText")
+	assert.False(t, got.UnavailHasRawMdTag, "unavailable tooltip must not pass untrusted error to appendMarkdown")
+	assert.Equal(t, "FROM users", got.InlineText)
+	assert.Equal(t, "**/.bqlang/config.toml", got.WatchedGlob)
+	require.Len(t, got.WatchedNotif.Params.Changes, 1)
+	assert.Equal(t, "file:///repo/.bqlang/config.toml", got.WatchedNotif.Params.Changes[0].URI)
+	assert.Equal(t, 2, got.WatchedNotif.Params.Changes[0].Type)
+}
+
+func TestInstallHeadlessPrunesStaleVersionsAndUpdatesExtensionsJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "/nonexistent")
+
+	extRoot := filepath.Join(home, ".vscode", "extensions")
+	require.NoError(t, os.MkdirAll(filepath.Join(extRoot, "other.ext-1.0.0"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(extRoot, "extensions.json"), []byte("[]"), 0o600))
+
+	require.NoError(t, editors.InstallVSCode(t.Context(), editors.Options{Version: "1.12.0"}))
+	_, err := os.Stat(filepath.Join(extRoot, "paulourio.bqlang-1.12.0", "package.json"))
+	require.NoError(t, err)
+
+	// Upgrade to 1.13.0: stale 1.12.0 dir must be pruned, unrelated extension preserved, manifest updated.
+	require.NoError(t, editors.InstallVSCode(t.Context(), editors.Options{Version: "1.13.0"}))
+	_, err = os.Stat(filepath.Join(extRoot, "paulourio.bqlang-1.13.0", "package.json"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(extRoot, "paulourio.bqlang-1.12.0"))
+	assert.True(t, os.IsNotExist(err), "stale paulourio.bqlang-1.12.0 dir must be pruned")
+	_, err = os.Stat(filepath.Join(extRoot, "other.ext-1.0.0"))
+	require.NoError(t, err, "unrelated extension dir must not be pruned")
+
+	manifestRaw, err := os.ReadFile(filepath.Join(extRoot, "extensions.json"))
+	require.NoError(t, err)
+	var entries []map[string]any
+	require.NoError(t, json.Unmarshal(manifestRaw, &entries))
+	require.Len(t, entries, 1)
+	assert.Equal(t, "1.13.0", entries[0]["version"])
+	loc := entries[0]["location"].(map[string]any)
+	assert.True(t, strings.HasPrefix(loc["external"].(string), "file:///"), "external URI must start with file:///")
+
+	// No leftover atomic temp files in extensionsRoot.
+	leftover, err := filepath.Glob(filepath.Join(extRoot, ".bqlang-atomic-*.tmp"))
+	require.NoError(t, err)
+	assert.Empty(t, leftover)
+}

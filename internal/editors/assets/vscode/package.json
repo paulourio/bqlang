@@ -136,7 +136,9 @@
           "items": {
             "type": "string"
           },
-          "default": [],
+          "default": [
+            "DEFAULT"
+          ],
           "description": "Lint rule selectors to enable (codes, slugs, prefixes, ALL, DEFAULT, or @rule-sets). Overridden by [lint].select in .bqlang/config.toml."
         },
         "bqpls.lint.extendSelect": {
@@ -168,7 +170,9 @@
           "items": {
             "type": "string"
           },
-          "default": [],
+          "default": [
+            "ALL"
+          ],
           "description": "Lint rule selectors allowed to emit autofixes. Overridden by [lint].fixable in .bqlang/config.toml."
         },
         "bqpls.lint.unfixable": {
@@ -192,7 +196,7 @@
             ]
           },
           "default": {},
-          "description": "Per-rule or per-prefix diagnostic severity overrides (rule codes, prefixes, or ALL). Overridden by [lint.severity] in .bqlang/config.toml."
+          "description": "Per-rule or per-prefix diagnostic severity overrides (rule codes, slugs, aliases, prefixes, or ALL). Overridden by [lint.severity] in .bqlang/config.toml."
         },
         "bqpls.trace.server": {
           "type": "string",

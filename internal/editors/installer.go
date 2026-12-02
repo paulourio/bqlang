@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -35,6 +36,7 @@ const (
 	extensionName      = "bqlang"
 	defaultSemver      = "0.1.0"
 	binPathSentinel    = `"__BQPLS_BIN_PATH__"`
+	versionSentinel    = `"__BQPLS_VERSION__"`
 
 	dirPerm  = 0o750
 	filePerm = 0o600
@@ -335,7 +337,91 @@ func installHeadlessExtensionDir(dotDir string, opts Options) error {
 		return err
 	}
 
+	if err := pruneStaleExtensionDirs(extensionsRoot, extFolder); err != nil {
+		return err
+	}
+
 	return upsertExtensionsJSON(extensionsRoot, extFolder, ver)
+}
+
+func pruneStaleExtensionDirs(extensionsRoot, keepFolder string) error {
+	entries, err := os.ReadDir(extensionsRoot)
+	if err != nil {
+		return fmt.Errorf("read extensions dir %s: %w", extensionsRoot, err)
+	}
+
+	prefix := extensionPublisher + "." + extensionName + "-"
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || name == keepFolder || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+
+		staleDir := filepath.Join(extensionsRoot, name)
+		if !isWithinDir(extensionsRoot, staleDir) {
+			continue
+		}
+
+		if err := os.RemoveAll(staleDir); err != nil {
+			return fmt.Errorf("remove stale extension dir %s: %w", staleDir, err)
+		}
+	}
+
+	return nil
+}
+
+func fileURIAndPath(fullPath string) (uriStr, slashPath string) {
+	slashPath = filepath.ToSlash(fullPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+
+	u := &url.URL{
+		Scheme: "file",
+		Path:   slashPath,
+	}
+
+	return u.String(), slashPath
+}
+
+func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dstPath)
+	tmpFile, err := os.CreateTemp(dir, ".bqlang-atomic-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file for %s: %w", dstPath, err)
+	}
+
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+
+		return fmt.Errorf("write temp file for %s: %w", dstPath, err)
+	}
+
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+
+		return fmt.Errorf("chmod temp file for %s: %w", dstPath, err)
+	}
+
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp file for %s: %w", dstPath, err)
+	}
+
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("rename temp file to %s: %w", dstPath, err)
+	}
+
+	cleanup = false
+
+	return nil
 }
 
 func upsertExtensionsJSON(extensionsRoot, extFolder, ver string) error {
@@ -356,14 +442,15 @@ func upsertExtensionsJSON(extensionsRoot, extFolder, ver string) error {
 
 	extID := extensionPublisher + "." + extensionName
 	fullPath := filepath.Join(extensionsRoot, extFolder)
+	externalURI, uriPath := fileURIAndPath(fullPath)
 	newEntry := map[string]any{
 		"identifier": map[string]any{"id": extID},
 		"version":    ver,
 		"location": map[string]any{
 			"$mid":     1,
 			"fsPath":   fullPath,
-			"external": "file://" + filepath.ToSlash(fullPath),
-			"path":     filepath.ToSlash(fullPath),
+			"external": externalURI,
+			"path":     uriPath,
 			"scheme":   "file",
 		},
 		"relativeLocation": extFolder,
@@ -395,7 +482,7 @@ func upsertExtensionsJSON(extensionsRoot, extFolder, ver string) error {
 		return fmt.Errorf("marshal %s: %w", manifestPath, err)
 	}
 
-	if err := os.WriteFile(manifestPath, encoded, filePerm); err != nil {
+	if err := writeFileAtomic(manifestPath, encoded, filePerm); err != nil {
 		return fmt.Errorf("write %s: %w", manifestPath, err)
 	}
 
@@ -495,6 +582,11 @@ func collectVSCodeFiles(ver, binPath string) ([]archiveEntry, error) {
 		return nil, err
 	}
 
+	jsVer, err := quoteJSString(ver)
+	if err != nil {
+		return nil, err
+	}
+
 	for i, f := range rawFiles {
 		switch f.name {
 		case "package.json":
@@ -505,7 +597,8 @@ func collectVSCodeFiles(ver, binPath string) ([]archiveEntry, error) {
 				1,
 			)
 		case "extension.js":
-			rawFiles[i].data = bytes.ReplaceAll(f.data, []byte(binPathSentinel), jsBin)
+			stamped := bytes.ReplaceAll(f.data, []byte(binPathSentinel), jsBin)
+			rawFiles[i].data = bytes.ReplaceAll(stamped, []byte(versionSentinel), jsVer)
 		}
 	}
 
