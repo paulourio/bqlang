@@ -359,6 +359,9 @@ func defaultInitParams(wsDir string) lsp.InitializeParams {
 				DocumentSymbol: &lsp.DocumentSymbolClientCapabilities{
 					HierarchicalDocumentSymbolSupport: true,
 				},
+				PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{
+					VersionSupport: true,
+				},
 			},
 		},
 	}

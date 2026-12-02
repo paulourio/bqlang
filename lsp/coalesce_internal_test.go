@@ -56,7 +56,15 @@ func newCoalesceTestServer(t *testing.T) *Server {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Close() })
 
-	_, initErr := srv.handleInitialize(t.Context(), nil)
+	initRaw, mErr := json.Marshal(InitializeParams{
+		Capabilities: ClientCapabilities{
+			TextDocument: &TextDocumentClientCapabilities{
+				PublishDiagnostics: &PublishDiagnosticsClientCapabilities{VersionSupport: true},
+			},
+		},
+	})
+	require.NoError(t, mErr)
+	_, initErr := srv.handleInitialize(t.Context(), initRaw)
 	require.Nil(t, initErr)
 	srv.dispatchNotification(t.Context(), nil, RPCMessage{JSONRPC: "2.0", Method: "initialized"})
 
