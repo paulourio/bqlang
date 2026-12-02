@@ -14,6 +14,25 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
+func findCompletionByDetail(t *testing.T, list *analysis.CompletionList, detail string) analysis.CompletionItem {
+	t.Helper()
+	require.NotNil(t, list)
+
+	for _, it := range list.Items {
+		if it.Detail == detail {
+			return it
+		}
+	}
+
+	details := make([]string, 0, len(list.Items))
+	for _, it := range list.Items {
+		details = append(details, it.Label+" -> "+it.Detail)
+	}
+	t.Fatalf("no completion item with detail %q in %v", detail, details)
+
+	return analysis.CompletionItem{}
+}
+
 func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 	t.Parallel()
 
@@ -36,9 +55,11 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 	})
 	seedStore.PutTableList("my-proj", "sales", []catalog.TableSummary{
 		{Ref: catalog.TableRef{Project: "my-proj", Dataset: "sales", Table: "name_sales"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "my-proj", Dataset: "sales", Table: "shared_tbl"}, Type: catalog.TableTypeTable},
 	})
 	seedStore.PutTableList("example.com:corp-proj", "finance", []catalog.TableSummary{
 		{Ref: catalog.TableRef{Project: "example.com:corp-proj", Dataset: "finance", Table: "name_ledger"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "example.com:corp-proj", Dataset: "finance", Table: "shared_tbl"}, Type: catalog.TableTypeTable},
 	})
 	require.NoError(t, seedStore.Close())
 
@@ -46,11 +67,16 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
-	// Also seed one in-memory table in another project.
+	// Also seed in-memory tables in other projects (including a hyphenated project
+	// like bigquery-public-data.samples.shakespeare).
 	store.PutTable(&catalog.TableMeta{
 		Ref:         catalog.TableRef{Project: "mem_proj", Dataset: "mem_ds", Table: "name_mem"},
 		Type:        catalog.TableTypeTable,
 		Description: "In-memory table doc",
+	})
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "bigquery-public-data", Dataset: "samples", Table: "shakespeare"},
+		Type: catalog.TableTypeTable,
 	})
 
 	eng, err := analysis.NewEngine(store, opts)
@@ -76,9 +102,41 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 
 		list, _ := completeDoc("empty_from", "SELECT * FROM |")
 		assert.True(t, list.IsIncomplete)
-		labels := completionLabels(list)
-		assert.NotContains(t, labels, "project.dataset.name")
-		assert.NotContains(t, labels, "my-proj.sales.name_sales")
+		for _, it := range list.Items {
+			assert.NotEqual(t, "project.dataset.name", it.Detail)
+			assert.NotEqual(t, "my-proj.sales.name_sales", it.Detail)
+		}
+	})
+
+	t.Run("in-memory foreign table displays short label and inserts full backticked table id", func(t *testing.T) {
+		t.Parallel()
+
+		list, src := completeDoc("shakespeare_mem", "SELECT * FROM shakespeare|")
+		var matches []analysis.CompletionItem
+		for _, it := range list.Items {
+			if it.Label == "shakespeare" {
+				matches = append(matches, it)
+			}
+		}
+
+		require.Len(t, matches, 1, "must not emit an invalid bare shakespeare item alongside the qualified one")
+		assert.Equal(t, "bigquery-public-data.samples.shakespeare", matches[0].Detail)
+		require.NotNil(t, matches[0].LabelDetails)
+		assert.Equal(t, "bigquery-public-data.samples.shakespeare", matches[0].LabelDetails.Description)
+		assert.Equal(t, "SELECT * FROM `bigquery-public-data.samples.shakespeare`", applyCompletionEdit(t, src, matches[0]))
+	})
+
+	t.Run("same-named tables across different projects both survive deduplication", func(t *testing.T) {
+		t.Parallel()
+
+		list, src := completeDoc("same_name_dedup", "SELECT * FROM shared_tbl|")
+		sales := findCompletionByDetail(t, list, "my-proj.sales.shared_tbl")
+		finance := findCompletionByDetail(t, list, "example.com:corp-proj.finance.shared_tbl")
+
+		assert.Equal(t, "shared_tbl", sales.Label)
+		assert.Equal(t, "shared_tbl", finance.Label)
+		assert.Equal(t, "SELECT * FROM `my-proj.sales.shared_tbl`", applyCompletionEdit(t, src, sales))
+		assert.Equal(t, "SELECT * FROM `example.com:corp-proj.finance.shared_tbl`", applyCompletionEdit(t, src, finance))
 	})
 
 	t.Run("unquoted table name suggests qualified tables across all cached projects and datasets", func(t *testing.T) {
@@ -87,12 +145,17 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 		list, src := completeDoc("unquoted_name", "SELECT * FROM name|")
 		assert.False(t, list.IsIncomplete)
 
-		exact := findCompletionItem(t, list, "project.dataset.name")
-		another := findCompletionItem(t, list, "project.dataset.name_another")
-		memItem := findCompletionItem(t, list, "mem_proj.mem_ds.name_mem")
-		hyphen := findCompletionItem(t, list, "my-proj.sales.name_sales")
-		domain := findCompletionItem(t, list, "example.com:corp-proj.finance.name_ledger")
-		wordBoundary := findCompletionItem(t, list, "project.dataset.daily_name")
+		exact := findCompletionByDetail(t, list, "project.dataset.name")
+		another := findCompletionByDetail(t, list, "project.dataset.name_another")
+		memItem := findCompletionByDetail(t, list, "mem_proj.mem_ds.name_mem")
+		hyphen := findCompletionByDetail(t, list, "my-proj.sales.name_sales")
+		domain := findCompletionByDetail(t, list, "example.com:corp-proj.finance.name_ledger")
+		wordBoundary := findCompletionByDetail(t, list, "project.dataset.daily_name")
+
+		// Labels show the concise table name while Detail/LabelDetails carry the full path.
+		assert.Equal(t, "name", exact.Label)
+		assert.Equal(t, "name_another", another.Label)
+		assert.Equal(t, "name_sales", hyphen.Label)
 
 		// Ranking: exact < prefix < word-boundary.
 		assert.Less(t, exact.SortText, another.SortText)
@@ -121,11 +184,11 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 		t.Parallel()
 
 		listOpen, srcOpen := completeDoc("bt_open", "SELECT * FROM `name|")
-		hyphenOpen := findCompletionItem(t, listOpen, "my-proj.sales.name_sales")
+		hyphenOpen := findCompletionByDetail(t, listOpen, "my-proj.sales.name_sales")
 		assert.Equal(t, "SELECT * FROM `my-proj.sales.name_sales", applyCompletionEdit(t, srcOpen, hyphenOpen))
 
 		listClosed, srcClosed := completeDoc("bt_closed", "SELECT * FROM `name|`")
-		hyphenClosed := findCompletionItem(t, listClosed, "my-proj.sales.name_sales")
+		hyphenClosed := findCompletionByDetail(t, listClosed, "my-proj.sales.name_sales")
 		assert.Equal(t, "SELECT * FROM `my-proj.sales.name_sales`", applyCompletionEdit(t, srcClosed, hyphenClosed))
 	})
 
@@ -134,20 +197,23 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 
 		list, _ := completeDoc("one_char", "SELECT * FROM n|")
 		assert.True(t, list.IsIncomplete)
-		labels := completionLabels(list)
-		assert.Contains(t, labels, "project.dataset.name")
-		assert.NotContains(t, labels, "project.dataset.daily_name")
+		var details []string
+		for _, it := range list.Items {
+			details = append(details, it.Detail)
+		}
+		assert.Contains(t, details, "project.dataset.name")
+		assert.NotContains(t, details, "project.dataset.daily_name")
 	})
 
 	t.Run("JOIN and INSERT INTO also suggest cross-project cached tables", func(t *testing.T) {
 		t.Parallel()
 
 		joinList, joinSrc := completeDoc("join_search", "SELECT * FROM default_tbl JOIN name|")
-		joinItem := findCompletionItem(t, joinList, "project.dataset.name")
+		joinItem := findCompletionByDetail(t, joinList, "project.dataset.name")
 		assert.Equal(t, "SELECT * FROM default_tbl JOIN project.dataset.name", applyCompletionEdit(t, joinSrc, joinItem))
 
 		intoList, intoSrc := completeDoc("into_search", "INSERT INTO name|")
-		intoItem := findCompletionItem(t, intoList, "my-proj.sales.name_sales")
+		intoItem := findCompletionByDetail(t, intoList, "my-proj.sales.name_sales")
 		assert.Equal(t, "INSERT INTO `my-proj.sales.name_sales`", applyCompletionEdit(t, intoSrc, intoItem))
 	})
 }
@@ -181,7 +247,7 @@ func TestRootTableCompletionSearchCapAndIsIncomplete(t *testing.T) {
 	countQualified := func(list *analysis.CompletionList) int {
 		n := 0
 		for _, it := range list.Items {
-			if strings.HasPrefix(it.Label, "p.d.bulk_tbl_") {
+			if strings.HasPrefix(it.Detail, "p.d.bulk_tbl_") {
 				n++
 			}
 		}

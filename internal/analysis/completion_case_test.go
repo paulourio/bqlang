@@ -83,9 +83,17 @@ func TestCompletionFollowsConfiguredCase(t *testing.T) {
 		got := completeByKind(t, eng, lowerCfg, "SELECT x FROM proj.Sales.", "proj.Sales.")
 		assert.Equal(t, []string{"DailyOrders"}, got[analysis.CompletionKindClass])
 
-		got = completeByKind(t, eng, lowerCfg, "SELECT x FROM Dai", "FROM Dai")
-		assert.Contains(t, got[analysis.CompletionKindClass], "DailyOrders")
-		assert.Contains(t, got[analysis.CompletionKindClass], "Sales.DailyOrders")
+		uri := "file:///case_daily_orders.sql"
+		sql := "SELECT x FROM Dai"
+		eng.OpenDocument(uri, sql, 1, lowerCfg)
+		t.Cleanup(func() { eng.CloseDocument(uri) })
+
+		list, err := eng.Complete(t.Context(), uri, utf16PosAfter(t, sql, "FROM Dai"))
+		require.NoError(t, err)
+		daily := findCompletionByDetail(t, list, "proj.Sales.DailyOrders")
+		assert.Equal(t, "DailyOrders", daily.Label)
+		require.NotNil(t, daily.TextEdit)
+		assert.Equal(t, "proj.Sales.DailyOrders", daily.TextEdit.NewText)
 	})
 
 	t.Run("keywords and built-in functions take their styles", func(t *testing.T) {

@@ -448,19 +448,60 @@ func completeRootTablePath(
 	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, tpCtx.partial, items, maxWait)
 
 	for _, tbl := range snap.Store.ListCachedTables() {
-		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
-		if tbl.Ref.Dataset != "" {
-			items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, "4_"))
-		}
+		items = appendRootCachedMemTableItems(items, snap.Store, tbl, defProj, defDS, tpCtx.insideBacktick)
 	}
 
-	items, searchIncomplete := appendRootCachedTableSearchItems(snap.Store, tpCtx, items)
+	items, searchIncomplete := appendRootCachedTableSearchItems(snap.Store, defProj, defDS, tpCtx, items)
 
 	return items, isIncomplete || searchIncomplete
 }
 
+func isTableInDefaultProject(ref catalog.TableRef, defProj string) bool {
+	return ref.Project == "" || (defProj != "" && strings.EqualFold(ref.Project, defProj))
+}
+
+func isTableInDefaultDataset(ref catalog.TableRef, defProj, defDS string) bool {
+	if ref.Project == "" && ref.Dataset == "" {
+		return true
+	}
+
+	return defProj != "" && defDS != "" &&
+		strings.EqualFold(ref.Project, defProj) &&
+		strings.EqualFold(ref.Dataset, defDS)
+}
+
+func appendRootCachedMemTableItems(
+	items []CompletionItem,
+	store *catalog.Store,
+	tbl *catalog.TableMeta,
+	defProj, defDS string,
+	insideBacktick bool,
+) []CompletionItem {
+	if tbl == nil || tbl.Ref.Table == "" {
+		return items
+	}
+
+	if isTableInDefaultDataset(tbl.Ref, defProj, defDS) {
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
+	} else if tbl.Ref.IsComplete() {
+		ts := catalog.TableSummary{
+			Ref:          tbl.Ref,
+			Type:         tbl.Type,
+			FriendlyName: tbl.FriendlyName,
+		}
+		items = append(items, qualifiedTableCompletionItem(store, ts, "4_"+tbl.Ref.FullName(), insideBacktick))
+	}
+
+	if tbl.Ref.Dataset != "" && isTableInDefaultProject(tbl.Ref, defProj) {
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, "4_"))
+	}
+
+	return items
+}
+
 func appendRootCachedTableSearchItems(
 	store *catalog.Store,
+	defProj, defDS string,
 	tpCtx tablePathContext,
 	items []CompletionItem,
 ) ([]CompletionItem, bool) {
@@ -482,11 +523,12 @@ func appendRootCachedTableSearchItems(
 	}
 
 	for i, ts := range matches {
-		if !ts.Ref.IsComplete() {
+		if !ts.Ref.IsComplete() || isTableInDefaultDataset(ts.Ref, defProj, defDS) {
 			continue
 		}
 
-		items = append(items, qualifiedTableCompletionItem(store, ts, i, tpCtx.insideBacktick))
+		sortText := fmt.Sprintf("3_%03d_%s", i, ts.Ref.FullName())
+		items = append(items, qualifiedTableCompletionItem(store, ts, sortText, tpCtx.insideBacktick))
 	}
 
 	// Single-character queries only match prefixes; mark incomplete so typing
@@ -497,28 +539,19 @@ func appendRootCachedTableSearchItems(
 func qualifiedTableCompletionItem(
 	store *catalog.Store,
 	ts catalog.TableSummary,
-	rankIdx int,
+	sortText string,
 	insideBacktick bool,
 ) CompletionItem {
 	fullName := ts.Ref.FullName()
 	insertText := formatQualifiedTableInsertText(ts.Ref, insideBacktick)
 	filterText := ts.Ref.Table + " " + fullName
-	sortText := fmt.Sprintf("5_%03d_%s", rankIdx, fullName)
 
-	var (
-		doc       *MarkupContent
-		kindLabel = string(ts.Type)
-	)
-
+	var doc *MarkupContent
 	if store != nil {
 		for _, meta := range store.ListTables(ts.Ref.Project, ts.Ref.Dataset) {
 			if strings.EqualFold(meta.Ref.Table, ts.Ref.Table) {
 				if meta.Description != "" {
 					doc = &MarkupContent{Kind: "markdown", Value: meta.Description}
-				}
-
-				if meta.Type != "" {
-					kindLabel = string(meta.Type)
 				}
 
 				break
@@ -530,15 +563,11 @@ func qualifiedTableCompletionItem(
 		doc = &MarkupContent{Kind: "markdown", Value: ts.FriendlyName}
 	}
 
-	if kindLabel == "" {
-		kindLabel = "TABLE"
-	}
-
 	return CompletionItem{
-		Label:         fullName,
-		LabelDetails:  &CompletionItemLabelDetails{Description: kindLabel},
+		Label:         ts.Ref.Table,
+		LabelDetails:  &CompletionItemLabelDetails{Description: fullName},
 		Kind:          CompletionKindClass,
-		Detail:        fmt.Sprintf("%s (%s)", fullName, kindLabel),
+		Detail:        fullName,
 		Documentation: doc,
 		SortText:      sortText,
 		FilterText:    filterText,

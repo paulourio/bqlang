@@ -15,6 +15,7 @@ import (
 
 type wireCompletionItem struct {
 	Label      string        `json:"label"`
+	Detail     string        `json:"detail"`
 	FilterText string        `json:"filterText"`
 	InsertText string        `json:"insertText"`
 	TextEdit   *lsp.TextEdit `json:"textEdit"`
@@ -149,17 +150,35 @@ func TestServerCompletionCrossProjectCachedTables(t *testing.T) {
 		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: text},
 	})
 
+	wireByDetail := func(items []wireCompletionItem, detail string) wireCompletionItem {
+		t.Helper()
+		for _, it := range items {
+			if it.Detail == detail {
+				require.NotNil(t, it.TextEdit, "item %q has no textEdit", detail)
+
+				return it
+			}
+		}
+
+		t.Fatalf("no completion item with detail %q", detail)
+
+		return wireCompletionItem{}
+	}
+
 	items := completeAt(t, c, uri, lsp.Position{Line: 0, Character: len(text)})
 
-	exact := wireItem(t, items, "project.dataset.name")
+	exact := wireByDetail(items, "project.dataset.name")
+	assert.Equal(t, "name", exact.Label)
 	assert.Equal(t, "name project.dataset.name", exact.FilterText)
 	assert.Equal(t, "SELECT * FROM project.dataset.name", applyWireEdit(text, *exact.TextEdit))
 
-	another := wireItem(t, items, "project.dataset.name_another")
+	another := wireByDetail(items, "project.dataset.name_another")
+	assert.Equal(t, "name_another", another.Label)
 	assert.Equal(t, "name_another project.dataset.name_another", another.FilterText)
 	assert.Equal(t, "SELECT * FROM project.dataset.name_another", applyWireEdit(text, *another.TextEdit))
 
-	hyphen := wireItem(t, items, "other-proj.sales.name_sales")
+	hyphen := wireByDetail(items, "other-proj.sales.name_sales")
+	assert.Equal(t, "name_sales", hyphen.Label)
 	assert.Equal(t, "name_sales other-proj.sales.name_sales", hyphen.FilterText)
 	assert.Equal(t, "SELECT * FROM `other-proj.sales.name_sales`", applyWireEdit(text, *hyphen.TextEdit))
 }

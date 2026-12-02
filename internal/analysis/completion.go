@@ -839,7 +839,12 @@ func finalizeCompletions(items []CompletionItem, isIncomplete bool) *CompletionL
 			continue
 		}
 
-		key := strings.ToLower(item.Label)
+		insert := item.InsertText
+		if insert == "" {
+			insert = item.Label
+		}
+
+		key := strings.ToLower(item.Label) + "\x00" + strings.ToLower(insert)
 		if idx, exists := seen[key]; exists {
 			if item.SortText < dedup[idx].SortText {
 				dedup[idx] = item
@@ -857,7 +862,11 @@ func finalizeCompletions(items []CompletionItem, isIncomplete bool) *CompletionL
 			return dedup[i].SortText < dedup[j].SortText
 		}
 
-		return dedup[i].Label < dedup[j].Label
+		if dedup[i].Label != dedup[j].Label {
+			return dedup[i].Label < dedup[j].Label
+		}
+
+		return dedup[i].InsertText < dedup[j].InsertText
 	})
 
 	return &CompletionList{
