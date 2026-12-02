@@ -12,6 +12,7 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 		return ErrDocumentNotOpen
 	}
 
+	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
 	err := entry.applyChangesLocked(version, changes, e.maxDocumentBytes())
 	entry.mu.Unlock()
@@ -19,17 +20,22 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 	return err
 }
 
-// applyChangesLocked updates the text, line index and last-known-good tokens,
-// and drops the snapshot. Scanning and projection wait for the next analysis.
-// If any change would push the document past maxBytes, entry is left untouched.
+// applyChangesLocked updates the text, incremental line index, and lazy LKG
+// edit log, and drops the snapshot. Scanning and projection wait for the next
+// analysis. If any change would push the document past maxBytes, entry is left
+// untouched.
 func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChange, maxBytes int) error {
 	curText := entry.text
 	curIdx := entry.lineIdx
-	lkg := entry.lkgTokens
 	sameHead := entry.sameHead
 	sameTail := entry.sameTail
 	semHead := entry.semHead
 	semTail := entry.semTail
+
+	var pendingEdits []lkgEdit
+	if len(changes) > 0 {
+		pendingEdits = make([]lkgEdit, 0, len(changes))
+	}
 
 	for _, ch := range changes {
 		if maxBytes > 0 {
@@ -40,13 +46,25 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 
 		var start, end int
 		before := len(curText)
-		curText, curIdx, lkg, start, end = applySingleChange(curText, curIdx, lkg, ch)
+		curText, curIdx, start, end = applySingleChangeText(curText, curIdx, ch)
+		insLen := len(curText) - (before - (end - start))
+		pendingEdits = append(pendingEdits, lkgEdit{start: start, end: end, insLen: insLen})
 
 		// Bytes before start and after end stay as they were.
 		sameHead = min(sameHead, start)
 		sameTail = min(sameTail, before-end)
 		semHead = min(semHead, start)
 		semTail = min(semTail, before-end)
+	}
+
+	// Capture last-known-good snapshot lazily without cloning or shifting
+	// full-document token slices on every keystroke.
+	if entry.snapshot != nil && (allStatementsParsed(entry.snapshot.Statements) || entry.lkgSnap == nil) {
+		entry.lkgSnap = entry.snapshot
+		entry.lkgEdits = entry.lkgEdits[:0]
+	}
+	if entry.lkgSnap != nil {
+		entry.lkgEdits = append(entry.lkgEdits, pendingEdits...)
 	}
 
 	entry.sameHead = sameHead
@@ -56,7 +74,6 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	entry.version = version
 	entry.text = curText
 	entry.lineIdx = curIdx
-	entry.lkgTokens = lkg
 	entry.dirty = true
 	entry.snapshot = nil
 
@@ -67,7 +84,15 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 // changes.
 func (entry *docEntry) rescanIfDirtyLocked() {
 	if !entry.dirty {
+		if entry.lineIdx == nil {
+			entry.lineIdx = syntax.NewLineIndex(entry.text)
+		}
+
 		return
+	}
+
+	if entry.lineIdx == nil {
+		entry.lineIdx = syntax.NewLineIndex(entry.text)
 	}
 
 	entry.tokens, entry.triggerMask = rescanTokens(entry)
@@ -81,7 +106,9 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
 	n := len(entry.tokens)
 	if n == 0 {
-		return syntax.ScanWithFlags(entry.text)
+		toks, mask := syntax.ScanWithFlags(entry.text)
+
+		return syntax.CompactTokens(toks), mask
 	}
 
 	if toks, ok := syntax.RescanEdit(entry.text, entry.tokens, entry.sameHead, entry.sameTail, len(entry.text)-entry.scannedLen); ok {
@@ -90,7 +117,43 @@ func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
 
 	// An edit changes the token count little, so the last scan's count,
 	// with some room, sizes the new token slice in one allocation.
-	return syntax.ScanWithFlagsSized(entry.text, n+n/32+64)
+	toks, mask := syntax.ScanWithFlagsSized(entry.text, n+n/32+64)
+
+	return syntax.CompactTokens(toks), mask
+}
+
+// splitProjectedStatementsForEntry splits the projected SQL into statements,
+// reusing tokens when no Jinja altered offsets, and incrementally rescanning
+// entry's cached projected tokens when Jinja is present.
+func (entry *docEntry) splitProjectedStatementsLocked(projSQL string) []syntax.StatementSpan {
+	if projSQL == entry.text || (!entry.triggerMask.Has(syntax.MaskHasJinja) && len(projSQL) == len(entry.text)) {
+		entry.projSQL = ""
+		entry.projTokens = nil
+
+		return syntax.SplitStatements(projSQL, entry.tokens)
+	}
+
+	var projToks []syntax.Token
+	if entry.projSQL != "" && len(entry.projTokens) > 0 {
+		if entry.projSQL == projSQL {
+			projToks = entry.projTokens
+		} else {
+			editStart, editEnd, _ := diffReplacementBounds(entry.projSQL, projSQL)
+			prefix := editStart
+			suffix := len(entry.projSQL) - editEnd
+			if toks, ok := syntax.RescanEdit(projSQL, entry.projTokens, prefix, suffix, len(projSQL)-len(entry.projSQL)); ok {
+				projToks = toks
+			}
+		}
+	}
+	if projToks == nil {
+		projToks = syntax.CompactTokens(syntax.Scan(projSQL))
+	}
+
+	entry.projSQL = projSQL
+	entry.projTokens = projToks
+
+	return syntax.SplitStatements(projSQL, projToks)
 }
 
 // splitProjectedStatements splits the projected SQL into statements. When

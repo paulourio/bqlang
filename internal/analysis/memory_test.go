@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"strings"
@@ -298,4 +299,196 @@ func measureDistinctEditsHeapGrowth(
 	}
 
 	return int64(after) - int64(before), int64(edits * len(text))
+}
+
+// TestEngineCloseDocumentReleasesRetainedHeap opens a large multi-statement
+// document, materializes diagnostics and semantic tokens (including delta
+// history), closes it, and verifies both accounted retained cache bytes drop to
+// zero and live Go heap returns near baseline after GC.
+func TestEngineCloseDocumentReleasesRetainedHeap(t *testing.T) {
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = ""
+	opts.BigQueryAPIEnabled = false
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	doc := perfDocument(400, true)
+	ctx := context.Background()
+
+	// Warm up one-time WASM/linter allocations on a small document and close it
+	// so the baseline measures steady-state Go heap without one-time init noise.
+	require.NoError(t, eng.OpenDocument("untitled:warmup.sql", perfDocument(20, true), 1, nil))
+	_, err = eng.SemanticTokensFull(ctx, "untitled:warmup.sql")
+	require.NoError(t, err)
+	eng.CloseDocument("untitled:warmup.sql")
+	require.Equal(t, int64(0), eng.RetainedCacheBytes())
+
+	baseline := liveHeapBytes()
+
+	const uri = "untitled:close_release.sql"
+	require.NoError(t, eng.OpenDocument(uri, doc, 1, nil))
+	_, err = eng.Diagnostics(ctx, uri)
+	require.NoError(t, err)
+	res1, err := eng.SemanticTokensFull(ctx, uri)
+	require.NoError(t, err)
+	require.NotEmpty(t, res1.Data)
+
+	// Trigger a couple edits + delta calls so astCache, resolvedCache, semCache,
+	// and deltaHistory are all populated.
+	for i := range 3 {
+		pos := syntax.Position{Line: 10, Character: 0}
+		require.NoError(t, eng.ChangeDocument(uri, i+2, []syntax.TextChange{
+			{Range: &syntax.Range{Start: pos, End: pos}, Text: " "},
+		}))
+		_, err = eng.SemanticTokensFull(ctx, uri)
+		require.NoError(t, err)
+	}
+
+	peakTracked := eng.RetainedCacheBytes()
+	require.Positive(t, peakTracked, "expected non-zero retained cache bytes while document is open")
+	peakLive := liveHeapBytes()
+
+	eng.CloseDocument(uri)
+	require.Equal(t, int64(0), eng.RetainedCacheBytes(), "CloseDocument must release all tracked retained cache bytes")
+
+	afterClose := liveHeapBytes()
+	growth := int64(afterClose) - int64(baseline)
+	t.Logf("baseline=%d peakLive=%d afterClose=%d growth=%d peakTracked=%d",
+		baseline, peakLive, afterClose, growth, peakTracked)
+
+	// Allow modest headroom for GC/runtime/WASM floor, but live heap after close
+	// must not retain the large document's AST/token/semantic caches.
+	const maxResidualBytes = 2 << 20 // 2 MiB
+	assert.Less(t, growth, int64(maxResidualBytes), "CloseDocument leaked live heap")
+}
+
+// TestEngineRetainedCacheBudgetAcross60DocumentSwitches simulates an 8-hour
+// workbook authoring session switching across 60 distinct multi-statement
+// documents without closing them. It verifies:
+//   - accounted retained cache bytes stay within MaxRetainedCacheBytes,
+//   - live Go heap growth stays strictly bounded below the configured budget
+//     (instead of accumulating ~46 MiB across 60 documents),
+//   - accessing a hibernated document transparently re-analyzes it, and
+//   - snapshots pinned before hibernation remain immutable and readable (CRIT-03).
+func TestEngineRetainedCacheBudgetAcross60DocumentSwitches(t *testing.T) {
+	const (
+		docCount        = 60
+		stmtsPerDoc     = 60
+		budgetBytes     = 4 << 20 // 4 MiB explicit budget to exercise hibernation deterministically
+		maxRetainedLive = 8 << 20 // Live Go heap held by all 60 open docs must stay well under 8 MiB
+	)
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = ""
+	opts.BigQueryAPIEnabled = false
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Seed a fixed set of tables so catalog.Store miss logs do not grow across
+	// switches while every document still has distinct SQL statements and ASTs.
+	for s := range stmtsPerDoc {
+		store.PutTable(&catalog.TableMeta{
+			Ref: catalog.TableRef{Project: "proj", Dataset: "ds", Table: fmt.Sprintf("table_%d", s)},
+			Schema: []catalog.ColumnMeta{
+				{Name: "id", Type: "INT64"},
+				{Name: "x", Type: "INT64"},
+				{Name: "y", Type: "INT64"},
+			},
+		})
+	}
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+	eng.SetMaxRetainedCacheBytes(budgetBytes)
+
+	ctx := context.Background()
+
+	// Pin a snapshot of doc 0 before later switches hibernate it (CRIT-03),
+	// scoped inside a helper closure so the pinned snapshot is released before
+	// measuring steady-state live heap.
+	verifyPinned := func() (tracked int64) {
+		var pinnedSnap *Snapshot
+		var pinnedToksBefore []uint32
+
+		for i := range docCount {
+			uri := fmt.Sprintf("file:///workbook/doc_%02d.sql", i)
+			var b strings.Builder
+			for s := range stmtsPerDoc {
+				if s > 0 {
+					b.WriteByte('\n')
+				}
+				fmt.Fprintf(&b,
+					"SELECT id AS doc%d_col_%d, SUM(x) AS s_%d_%d FROM `proj.ds.table_%d` WHERE y > %d GROUP BY 1; -- doc %d stmt %d",
+					i, s, i, s, s, i*100+s, i, s,
+				)
+			}
+
+			require.NoError(t, eng.OpenDocument(uri, b.String(), 1, nil))
+			_, diagErr := eng.Diagnostics(ctx, uri)
+			require.NoError(t, diagErr)
+			toks, tokErr := eng.SemanticTokensFull(ctx, uri)
+			require.NoError(t, tokErr)
+			require.NotEmpty(t, toks.Data)
+
+			if i == 0 {
+				var snapErr error
+				pinnedSnap, snapErr = eng.Snapshot(uri)
+				require.NoError(t, snapErr)
+				pinnedToksBefore = toks.Data
+			}
+		}
+
+		// Verify doc 0 was hibernated to respect the budget while keeping its text.
+		entry0, ok := eng.lookupEntry("file:///workbook/doc_00.sql")
+		require.True(t, ok)
+		entry0.mu.Lock()
+		hibernated0 := entry0.snapshot == nil && entry0.semCache == nil && len(entry0.astCache) == 0 && len(entry0.tokens) == 0
+		entry0.mu.Unlock()
+		assert.True(t, hibernated0, "oldest inactive document should have been hibernated")
+
+		// Tracked retained bytes across all 60 open documents must respect the budget.
+		tracked = eng.RetainedCacheBytes()
+		assert.LessOrEqual(t, tracked, int64(budgetBytes), "tracked retained cache bytes exceeded budget")
+
+		// CRIT-03: Pinned snapshot from doc 0 remains valid and unchanged even after hibernation.
+		pinnedRes, pinErr := pinnedSnap.SemanticTokensFull(ctx)
+		require.NoError(t, pinErr)
+		assert.Equal(t, pinnedToksBefore, pinnedRes.Data)
+
+		return tracked
+	}
+
+	tracked := verifyPinned()
+
+	liveWith60Open := liveHeapBytes()
+
+	// Transparent wake-up: re-accessing hibernated doc 0 works seamlessly.
+	li0, ok := eng.LineIndex("file:///workbook/doc_00.sql")
+	require.True(t, ok)
+	require.NotNil(t, li0)
+	assert.Equal(t, stmtsPerDoc, li0.LineCount())
+
+	toks0After, err := eng.SemanticTokensFull(ctx, "file:///workbook/doc_00.sql")
+	require.NoError(t, err)
+	assert.NotEmpty(t, toks0After.Data)
+	assert.LessOrEqual(t, eng.RetainedCacheBytes(), int64(budgetBytes), "re-opening hibernated doc must still honor budget")
+
+	// Closing all 60 documents drops tracked retained bytes to 0 and lets us
+	// measure exact Go heap retained by the 60 open documents independent of
+	// one-time WASM linear memory reserve growth.
+	for i := range docCount {
+		eng.CloseDocument(fmt.Sprintf("file:///workbook/doc_%02d.sql", i))
+	}
+	assert.Equal(t, int64(0), eng.RetainedCacheBytes())
+
+	liveAfterCloseAll := liveHeapBytes()
+	retainedBy60Docs := int64(liveWith60Open) - int64(liveAfterCloseAll)
+	t.Logf("60 switches: liveWith60Open=%d liveAfterCloseAll=%d retainedBy60Docs=%d tracked=%d budget=%d",
+		liveWith60Open, liveAfterCloseAll, retainedBy60Docs, tracked, budgetBytes)
+	assert.Less(t, retainedBy60Docs, int64(maxRetainedLive), "60 document switches exceeded live retained heap bound")
 }
