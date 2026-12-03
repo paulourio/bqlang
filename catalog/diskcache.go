@@ -504,7 +504,9 @@ func (c *diskCache) decodeCachedTablePayload(
 ) (*TableMeta, bool) {
 	raw, decErr := decompressPayload(payload)
 	if decErr != nil {
-		c.deleteTableRow(ctx, db, ref)
+		delCtx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+		c.deleteTableRow(delCtx, db, ref)
+		cancel()
 		c.logger.DebugContext(ctx, "ignoring corrupt disk cache entry", slog.String("table", ref.FullName()), slog.Any("error", decErr))
 
 		return nil, false
@@ -512,7 +514,9 @@ func (c *diskCache) decodeCachedTablePayload(
 
 	meta, metaErr := DecodeTableJSON(raw, ref)
 	if metaErr != nil {
-		c.deleteTableRow(ctx, db, ref)
+		delCtx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+		c.deleteTableRow(delCtx, db, ref)
+		cancel()
 		c.logger.DebugContext(ctx, "ignoring corrupt disk cache entry", slog.String("table", ref.FullName()), slog.Any("error", metaErr))
 
 		return nil, false
@@ -1071,18 +1075,31 @@ func (c *diskCache) deleteTableList(project, dataset string) {
 	projLower := strings.ToLower(project)
 	dsLower := strings.ToLower(dataset)
 
-	_, _ = db.ExecContext(
+	tx, txErr := db.BeginTx(ctx, nil)
+	if txErr != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_cache WHERE project_lower = ? AND dataset_lower = ?`,
 		projLower,
 		dsLower,
-	)
-	_, _ = db.ExecContext(
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
 		projLower,
 		dsLower,
-	)
+	); err != nil {
+		return
+	}
+
+	_ = tx.Commit()
 }
 
 func (c *diskCache) getLatestPartition(ref TableRef, now time.Time, ttl time.Duration) (*LatestPartitionResult, time.Time, bool) {
@@ -1129,7 +1146,9 @@ func (c *diskCache) getLatestPartition(ref TableRef, now time.Time, ttl time.Dur
 
 	raw, decErr := decompressPayload(payload)
 	if decErr != nil {
-		c.deleteLatestPartitionRow(ctx, db, ref)
+		delCtx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+		c.deleteLatestPartitionRow(delCtx, db, ref)
+		cancel()
 		release()
 
 		return nil, time.Time{}, false
@@ -1137,7 +1156,9 @@ func (c *diskCache) getLatestPartition(ref TableRef, now time.Time, ttl time.Dur
 
 	var res LatestPartitionResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		c.deleteLatestPartitionRow(ctx, db, ref)
+		delCtx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+		c.deleteLatestPartitionRow(delCtx, db, ref)
+		cancel()
 		release()
 
 		return nil, time.Time{}, false
@@ -1229,20 +1250,33 @@ func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef
 	dsLower := strings.ToLower(ref.Dataset)
 	tblLower := strings.ToLower(ref.Table)
 
-	_, _ = db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
 		projLower,
 		dsLower,
 		tblLower,
-	)
-	_, _ = db.ExecContext(
+	); err != nil {
+		return
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
 		projLower,
 		dsLower,
 		tblLower,
-	)
+	); err != nil {
+		return
+	}
+
+	_ = tx.Commit()
 }
 
 func (c *diskCache) shouldPruneByTime(now time.Time) bool {
@@ -1516,27 +1550,19 @@ func (c *diskCache) enforceByteCap(ctx context.Context, db *sql.DB) bool {
 	evicted := false
 
 	for used > lowWater {
-		table, rowIDs := selectOldestDiskRowIDs(ctx, db, diskCacheEvictBatchSize)
+		table, rowIDs := selectOldestDiskRowIDs(ctx, db)
 		if len(rowIDs) == 0 {
 			break
 		}
 
-		deletedAny := false
-		for _, id := range rowIDs {
-			if !deleteDiskRowByID(ctx, db, table, id) {
-				continue
-			}
-
-			deletedAny = true
-			evicted = true
-
-			used, err = queryDiskCacheUsedBytes(ctx, db)
-			if err != nil || used <= lowWater {
-				return evicted
-			}
+		if !deleteDiskRowsBatch(ctx, db, table, rowIDs) {
+			break
 		}
 
-		if !deletedAny {
+		evicted = true
+
+		used, err = queryDiskCacheUsedBytes(ctx, db)
+		if err != nil {
 			break
 		}
 	}
@@ -1544,23 +1570,74 @@ func (c *diskCache) enforceByteCap(ctx context.Context, db *sql.DB) bool {
 	return evicted
 }
 
-func selectOldestDiskRowIDs(ctx context.Context, db *sql.DB, limit int) (string, []int64) {
-	queries := []struct {
-		table string
-		query string
-	}{
-		{"table_cache", `SELECT rowid FROM table_cache ORDER BY fetched_at ASC LIMIT ?`},
-		{"table_list_cache", `SELECT rowid FROM table_list_cache ORDER BY fetched_at ASC LIMIT ?`},
-		{"dataset_list_cache", `SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?`},
-	}
+type diskCacheEvictTarget struct {
+	table     string
+	minQuery  string
+	rowsQuery string
+}
 
-	for _, item := range queries {
-		if ids := queryOldestDiskRowIDs(ctx, db, item.query, limit); len(ids) > 0 {
-			return item.table, ids
+var diskCacheEvictTargets = []diskCacheEvictTarget{
+	{
+		table:     "table_cache",
+		minQuery:  `SELECT MIN(fetched_at) FROM table_cache`,
+		rowsQuery: `SELECT rowid FROM table_cache ORDER BY fetched_at ASC LIMIT ?`,
+	},
+	{
+		table:     "table_list_cache",
+		minQuery:  `SELECT MIN(fetched_at) FROM table_list_cache`,
+		rowsQuery: `SELECT rowid FROM table_list_cache ORDER BY fetched_at ASC LIMIT ?`,
+	},
+	{
+		table:     "dataset_list_cache",
+		minQuery:  `SELECT MIN(fetched_at) FROM dataset_list_cache`,
+		rowsQuery: `SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?`,
+	},
+	{
+		table:     "latest_partition_cache",
+		minQuery:  `SELECT MIN(fetched_at) FROM latest_partition_cache`,
+		rowsQuery: `SELECT rowid FROM latest_partition_cache ORDER BY fetched_at ASC LIMIT ?`,
+	},
+}
+
+func selectOldestDiskRowIDs(ctx context.Context, db *sql.DB) (string, []int64) {
+	const limit = diskCacheEvictBatchSize
+
+	var (
+		bestIdx       = -1
+		bestFetchedAt int64
+	)
+
+	for i, item := range diskCacheEvictTargets {
+		var minFetched sql.NullInt64
+		if err := db.QueryRowContext(ctx, item.minQuery).Scan(&minFetched); err != nil || !minFetched.Valid {
+			continue
+		}
+
+		if bestIdx < 0 || minFetched.Int64 < bestFetchedAt {
+			bestIdx = i
+			bestFetchedAt = minFetched.Int64
 		}
 	}
 
-	return "", nil
+	if bestIdx < 0 {
+		return "", nil
+	}
+
+	// Probe limit+1 rows so we know whether the table holds more than one full
+	// batch. When it holds <= limit rows, evict a quarter-batch (at least 1) so
+	// small caches drop oldest rows without wiping the newest entry in one shot.
+	ids := queryOldestDiskRowIDs(ctx, db, diskCacheEvictTargets[bestIdx].rowsQuery, limit+1)
+	if len(ids) == 0 {
+		return "", nil
+	}
+
+	if len(ids) > limit {
+		ids = ids[:limit]
+	} else {
+		ids = ids[:max(1, len(ids)/4)]
+	}
+
+	return diskCacheEvictTargets[bestIdx].table, ids
 }
 
 func queryOldestDiskRowIDs(ctx context.Context, db *sql.DB, query string, limit int) []int64 {
@@ -1585,42 +1662,74 @@ func queryOldestDiskRowIDs(ctx context.Context, db *sql.DB, query string, limit 
 	return ids
 }
 
-func deleteDiskRowByID(ctx context.Context, db *sql.DB, table string, rowID int64) bool {
-	var (
-		q         string
-		projLower string
-		dsLower   string
-		hasDS     bool
-	)
+func sqlPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
 
+	var b strings.Builder
+	b.Grow(n*2 - 1)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+	}
+
+	return b.String()
+}
+
+func deleteDiskRowsBatch(ctx context.Context, db *sql.DB, table string, rowIDs []int64) bool {
+	if len(rowIDs) == 0 {
+		return false
+	}
+
+	placeholders := sqlPlaceholders(len(rowIDs))
+	args := make([]any, len(rowIDs))
+	for i, id := range rowIDs {
+		args[i] = id
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var deleteQuery string
 	switch table {
 	case "table_cache":
-		q = `DELETE FROM table_cache WHERE rowid = ?`
+		deleteQuery = `DELETE FROM table_cache WHERE rowid IN (` + placeholders + `)`
 	case "table_list_cache":
-		if db.QueryRowContext(ctx, `SELECT project_lower, dataset_lower FROM table_list_cache WHERE rowid = ?`, rowID).Scan(&projLower, &dsLower) == nil {
-			hasDS = true
+		//nolint:gosec // placeholders contains only "?" tokens from sqlPlaceholders.
+		entryQuery := `DELETE FROM table_list_entry_cache
+		 WHERE EXISTS (
+		     SELECT 1 FROM table_list_cache t
+		      WHERE t.rowid IN (` + placeholders + `)
+		        AND t.project_lower = table_list_entry_cache.project_lower
+		        AND t.dataset_lower = table_list_entry_cache.dataset_lower
+		 )`
+		if _, entryErr := tx.ExecContext(ctx, entryQuery, args...); entryErr != nil {
+			return false
 		}
 
-		q = `DELETE FROM table_list_cache WHERE rowid = ?`
+		deleteQuery = `DELETE FROM table_list_cache WHERE rowid IN (` + placeholders + `)`
 	case "dataset_list_cache":
-		q = `DELETE FROM dataset_list_cache WHERE rowid = ?`
+		deleteQuery = `DELETE FROM dataset_list_cache WHERE rowid IN (` + placeholders + `)`
+	case "latest_partition_cache":
+		deleteQuery = `DELETE FROM latest_partition_cache WHERE rowid IN (` + placeholders + `)`
 	default:
 		return false
 	}
 
-	res, err := db.ExecContext(ctx, q, rowID)
-	if err != nil {
+	res, execErr := tx.ExecContext(ctx, deleteQuery, args...)
+	if execErr != nil {
 		return false
 	}
 
 	n, _ := res.RowsAffected()
-	if n > 0 && hasDS {
-		_, _ = db.ExecContext(
-			ctx,
-			`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
-			projLower,
-			dsLower,
-		)
+	if commitErr := tx.Commit(); commitErr != nil {
+		return false
 	}
 
 	return n > 0
@@ -1676,21 +1785,41 @@ func isCacheExpired(now time.Time, fetchedAt int64, ttl time.Duration) bool {
 	return age > ttl
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		gw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			return nil
+		}
+
+		return gw
+	},
+}
+
 func compressPayload(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, fmt.Errorf("create gzip writer: %w", err)
+	gw, _ := gzipWriterPool.Get().(*gzip.Writer)
+	if gw == nil {
+		var err error
+		gw, err = gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err != nil {
+			return nil, fmt.Errorf("create gzip writer: %w", err)
+		}
+	} else {
+		gw.Reset(&buf)
 	}
 
-	if _, err := gw.Write(raw); err != nil {
-		_ = gw.Close()
+	_, writeErr := gw.Write(raw)
+	closeErr := gw.Close()
+	gw.Reset(io.Discard)
+	gzipWriterPool.Put(gw)
 
-		return nil, fmt.Errorf("write gzip payload: %w", err)
+	if writeErr != nil {
+		return nil, fmt.Errorf("write gzip payload: %w", writeErr)
 	}
 
-	if err := gw.Close(); err != nil {
-		return nil, fmt.Errorf("close gzip payload: %w", err)
+	if closeErr != nil {
+		return nil, fmt.Errorf("close gzip payload: %w", closeErr)
 	}
 
 	return buf.Bytes(), nil
