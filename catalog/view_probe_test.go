@@ -1572,3 +1572,514 @@ func TestViewProbeStage1UnexposedRequiredColumn(t *testing.T) {
 		})
 	}
 }
+
+func TestWaitForViewPartition(t *testing.T) {
+	t.Parallel()
+
+	viewRef := catalog.TableRef{Project: "proj", Dataset: "ds", Table: "v_events"}
+	viewMeta := &catalog.TableMeta{
+		Ref:  viewRef,
+		Type: catalog.TableTypeView,
+		Schema: []catalog.ColumnMeta{
+			{Name: "event_date", Type: "DATE"},
+			{Name: "payload", Type: "STRING"},
+		},
+	}
+	stage1RequiredErr := `Cannot query over table 'proj.private_ds.events' without a filter over column(s) 'event_date' that can be used for partition elimination`
+
+	t.Run("crosses maxWait while probe is in flight and control finishes under maxWait", func(t *testing.T) {
+		t.Parallel()
+
+		// Crossing bound: block Stage 1 dry-run until after WaitForViewPartition returns on maxWait.
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var probeStartedOnce sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				probeStartedOnce.Do(func() { close(probeStarted) })
+				select {
+				case <-releaseProbe:
+				case <-r.Context().Done():
+					return
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 400, "message": stage1RequiredErr},
+				})
+				return
+			}
+
+			writeTableMetaJSON(w, viewMeta)
+		}))
+		t.Cleanup(func() {
+			select {
+			case <-releaseProbe:
+			default:
+				close(releaseProbe)
+			}
+			srv.Close()
+		})
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		// Preload the view so tables.get latency does not consume the probe wait window.
+		_, loaded := store.WaitForTable(t.Context(), viewRef, 2*time.Second)
+		require.True(t, loaded)
+		<-probeStarted
+
+		// Bound crossed: probe stays blocked past maxWait.
+		meta, ok := store.WaitForViewPartition(t.Context(), viewRef, 60*time.Millisecond)
+		assert.False(t, ok, "must return false when maxWait expires before PartitionProbed is set")
+		require.NotNil(t, meta, "loaded view metadata should still be returned on probe timeout")
+		assert.False(t, meta.PartitionProbed)
+
+		// Control just under bound: release the probe immediately and wait within maxWait.
+		close(releaseProbe)
+		probed, ok := store.WaitForViewPartition(t.Context(), viewRef, 2*time.Second)
+		require.True(t, ok, "control must return true once the probe finishes within maxWait")
+		require.NotNil(t, probed)
+		assert.True(t, probed.PartitionProbed)
+		require.NotNil(t, probed.EffectivePartitioning())
+		assert.Equal(t, "event_date", probed.EffectivePartitioning().Field)
+		assert.True(t, probed.EffectiveRequirePartitionFilter())
+	})
+
+	t.Run("two concurrent callers share one probe", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			tableGetCount atomic.Int32
+			dryRunCount   atomic.Int32
+		)
+		releaseProbe := make(chan struct{})
+		probeEntered := make(chan struct{}, 1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				dryRunCount.Add(1)
+				select {
+				case probeEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseProbe:
+				case <-r.Context().Done():
+					return
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": 400, "message": stage1RequiredErr},
+				})
+				return
+			}
+
+			tableGetCount.Add(1)
+			writeTableMetaJSON(w, viewMeta)
+		}))
+		t.Cleanup(func() {
+			select {
+			case <-releaseProbe:
+			default:
+				close(releaseProbe)
+			}
+			srv.Close()
+		})
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		type result struct {
+			meta *catalog.TableMeta
+			ok   bool
+		}
+
+		start := make(chan struct{})
+		results := make([]result, 2)
+		var wg sync.WaitGroup
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				m, ok := store.WaitForViewPartition(t.Context(), viewRef, 3*time.Second)
+				results[idx] = result{meta: m, ok: ok}
+			}(i)
+		}
+
+		close(start)
+		<-probeEntered
+		// Give both goroutines a moment to enter the probe wait loop before releasing.
+		time.Sleep(40 * time.Millisecond)
+		close(releaseProbe)
+		wg.Wait()
+
+		for i, res := range results {
+			require.True(t, res.ok, "caller %d must succeed", i)
+			require.NotNil(t, res.meta, "caller %d must receive metadata", i)
+			assert.True(t, res.meta.PartitionProbed)
+			require.NotNil(t, res.meta.EffectivePartitioning())
+			assert.Equal(t, "event_date", res.meta.EffectivePartitioning().Field)
+		}
+
+		assert.Equal(t, int32(1), tableGetCount.Load(), "concurrent callers must deduplicate tables.get")
+		assert.Equal(t, int32(1), dryRunCount.Load(), "two concurrent callers must cause exactly one view probe")
+	})
+
+	t.Run("definite none returns ok true with nil partitioning", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				writeDryRunOK(w, 10*giB) // below 100 GiB Stage 3 threshold -> confirmed none
+				return
+			}
+			writeTableMetaJSON(w, viewMeta)
+		}))
+		t.Cleanup(srv.Close)
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, ok := store.WaitForViewPartition(t.Context(), viewRef, 2*time.Second)
+		require.True(t, ok)
+		require.NotNil(t, meta)
+		assert.True(t, meta.PartitionProbed)
+		assert.Nil(t, meta.EffectivePartitioning())
+	})
+
+	t.Run("non-view table returns immediately without probing", func(t *testing.T) {
+		t.Parallel()
+
+		tblRef := catalog.TableRef{Project: "proj", Dataset: "ds", Table: "t_events"}
+		var dryRunCount atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				dryRunCount.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			writeTableMetaJSON(w, &catalog.TableMeta{
+				Ref:  tblRef,
+				Type: catalog.TableTypeTable,
+				TimePartitioning: &catalog.TimePartitioning{
+					Type:  "DAY",
+					Field: "event_date",
+				},
+				Schema: []catalog.ColumnMeta{{Name: "event_date", Type: "DATE"}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		meta, ok := store.WaitForViewPartition(t.Context(), tblRef, 2*time.Second)
+		require.True(t, ok)
+		require.NotNil(t, meta)
+		require.NotNil(t, meta.EffectivePartitioning())
+		assert.Equal(t, "event_date", meta.EffectivePartitioning().Field)
+		assert.Equal(t, int32(0), dryRunCount.Load())
+	})
+
+	t.Run("transient probe error returns promptly without waiting for maxWait", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":503,"message":"backend unavailable"}}`))
+				return
+			}
+			writeTableMetaJSON(w, viewMeta)
+		}))
+		t.Cleanup(srv.Close)
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		started := time.Now()
+		meta, ok := store.WaitForViewPartition(t.Context(), viewRef, 5*time.Second)
+		elapsed := time.Since(started)
+
+		assert.False(t, ok)
+		require.NotNil(t, meta)
+		assert.False(t, meta.PartitionProbed)
+		assert.Less(t, elapsed, 2*time.Second, "transient failure must wake waiter instead of blocking until maxWait")
+	})
+
+	t.Run("static view does not probe or block", func(t *testing.T) {
+		t.Parallel()
+
+		var dryRunCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dryRunCount.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(srv.Close)
+
+		store := newViewProbeTestStore(t, srv.URL, t.TempDir())
+		t.Cleanup(func() { _ = store.Close() })
+
+		store.PutTable(viewMeta.Clone())
+
+		started := time.Now()
+		meta, ok := store.WaitForViewPartition(t.Context(), viewRef, 2*time.Second)
+		assert.False(t, ok)
+		require.NotNil(t, meta)
+		assert.Less(t, time.Since(started), 500*time.Millisecond)
+		assert.Equal(t, int32(0), dryRunCount.Load())
+	})
+}
+
+func TestViewPartitionLifetimeProjectTTLAndRefresh(t *testing.T) {
+	t.Parallel()
+
+	curatedView := catalog.TableRef{Project: "curated-proj", Dataset: "analytics", Table: "v_events"}
+	defaultView := catalog.TableRef{Project: "default-proj", Dataset: "core", Table: "v_orders"}
+
+	var (
+		tableGetHits  atomic.Int32
+		dryRunHits    atomic.Int32
+		curatedFilter atomic.Bool
+		gateMu        sync.Mutex
+		probeGate     chan struct{}
+	)
+	curatedFilter.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			dryRunHits.Add(1)
+			gateMu.Lock()
+			gate := probeGate
+			gateMu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
+
+			sql := decodeDryRunSQL(r)
+			switch {
+			case strings.Contains(sql, "curated-proj") && curatedFilter.Load():
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    400,
+						"message": "Cannot query over table 'curated-proj.raw.events' without a filter over column(s) 'event_date' that can be used for partition elimination",
+					},
+				})
+			case strings.Contains(sql, "default-proj"):
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"code":    400,
+						"message": "Cannot query over table 'default-proj.raw.orders' without a filter over column(s) 'order_date' that can be used for partition elimination",
+					},
+				})
+			default:
+				// Unpartitioned / below Stage 3 threshold.
+				writeDryRunOK(w, 10*giB)
+			}
+			return
+		}
+
+		tableGetHits.Add(1)
+		switch {
+		case strings.Contains(r.URL.Path, "curated-proj"):
+			writeTableMetaJSON(w, &catalog.TableMeta{
+				Ref:  curatedView,
+				Type: catalog.TableTypeView,
+				Schema: []catalog.ColumnMeta{
+					{Name: "event_date", Type: "DATE"},
+					{Name: "payload", Type: "STRING"},
+				},
+			})
+		case strings.Contains(r.URL.Path, "default-proj"):
+			writeTableMetaJSON(w, &catalog.TableMeta{
+				Ref:  defaultView,
+				Type: catalog.TableTypeView,
+				Schema: []catalog.ColumnMeta{
+					{Name: "order_date", Type: "DATE"},
+					{Name: "amount", Type: "NUMERIC"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cacheDir := t.TempDir()
+	baseNow := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curNow := baseNow
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+
+	openStore := func(apiEnabled bool, extra ...catalog.StoreOption) *catalog.Store {
+		opts := bqconfig.DefaultLSPOptions() // 24h (86400s) base cache_ttl_seconds
+		opts.DefaultProject = "default-proj"
+		opts.CacheDir = cacheDir
+		opts.BigQueryAPIEnabled = apiEnabled
+		opts.ProjectCacheTTLSeconds = map[string]int{
+			"curated-proj": 7 * 86400, // 7 days extended project TTL
+		}
+
+		rest := catalog.NewRestClient(
+			catalog.WithBaseURL(srv.URL),
+			catalog.WithHTTPClient(srv.Client()),
+			catalog.WithTokenProvider(func(context.Context) (string, error) { return "tok", nil }),
+		)
+
+		storeOpts := append([]catalog.StoreOption{
+			catalog.WithRestClient(rest),
+			catalog.WithClock(clock),
+		}, extra...)
+		store, err := catalog.NewStore(opts, storeOpts...)
+		require.NoError(t, err)
+		return store
+	}
+
+	// Session 1 (t = 0): probe both views and persist to cache.db.
+	store1 := openStore(true)
+	curatedMeta, ok := store1.WaitForViewPartition(t.Context(), curatedView, 3*time.Second)
+	require.True(t, ok)
+	require.NotNil(t, curatedMeta.EffectivePartitioning())
+	assert.Equal(t, "event_date", curatedMeta.EffectivePartitioning().Field)
+	assert.True(t, curatedMeta.EffectiveRequirePartitionFilter())
+
+	defaultMeta, ok := store1.WaitForViewPartition(t.Context(), defaultView, 3*time.Second)
+	require.True(t, ok)
+	require.NotNil(t, defaultMeta.EffectivePartitioning())
+	assert.Equal(t, "order_date", defaultMeta.EffectivePartitioning().Field)
+	require.NoError(t, store1.Close())
+
+	// Session 2 (t = +48h): past base 24h TTL, within curated-proj 7d project TTL.
+	setClock(baseNow.Add(48 * time.Hour))
+	tableGetHits.Store(0)
+	dryRunHits.Store(0)
+
+	// Offline check confirms default-proj expired at 48h while curated-proj survives through cache.db.
+	store2Offline := openStore(false)
+	_, ok = store2Offline.GetTable(defaultView)
+	assert.False(t, ok, "default-proj probed view must expire after base 24h TTL")
+
+	reloadedCurated, ok := store2Offline.WaitForViewPartition(t.Context(), curatedView, 0)
+	require.True(t, ok, "curated-proj probed view must survive restart past base TTL under project_cache_ttl_seconds")
+	assert.True(t, reloadedCurated.PartitionProbed)
+	require.NotNil(t, reloadedCurated.EffectivePartitioning())
+	assert.Equal(t, "event_date", reloadedCurated.EffectivePartitioning().Field)
+	assert.True(t, reloadedCurated.EffectiveRequirePartitionFilter())
+	require.NoError(t, store2Offline.Close())
+
+	// Session 3 (t = +48h, online): reload survives without network hits, then RefreshTable drops probed partitioning.
+	tableGetHits.Store(0)
+	dryRunHits.Store(0)
+
+	refreshedCh := make(chan catalog.TableRef, 4)
+	store3 := openStore(true, catalog.WithOnUpdate(func(ref catalog.TableRef) {
+		select {
+		case refreshedCh <- ref:
+		default:
+		}
+	}))
+
+	// Warm reload from cache.db must reuse probed partitioning without network calls.
+	cachedCurated, ok := store3.WaitForViewPartition(t.Context(), curatedView, 2*time.Second)
+	require.True(t, ok)
+	require.NotNil(t, cachedCurated.EffectivePartitioning())
+	assert.Equal(t, "event_date", cachedCurated.EffectivePartitioning().Field)
+	assert.Equal(t, int32(0), tableGetHits.Load())
+	assert.Equal(t, int32(0), dryRunHits.Load())
+
+	// Hold the post-refresh probe on a gate so we observe the fresh unprobed metadata
+	// right after tables.get completes, and switch the backend to unpartitioned.
+	curatedFilter.Store(false)
+	gate := make(chan struct{})
+	gateMu.Lock()
+	probeGate = gate
+	gateMu.Unlock()
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	})
+
+	stats, err := store3.RefreshTable(curatedView)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stats.Queued)
+
+	select {
+	case <-refreshedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RefreshTable fetch to finish")
+	}
+
+	// Immediately after the refresh fetch, prior probed partitioning is dropped.
+	afterFetch, ok := store3.GetTable(curatedView)
+	require.True(t, ok)
+	assert.False(t, afterFetch.PartitionProbed, "RefreshTable must clear PartitionProbed until re-probed")
+	assert.Nil(t, afterFetch.EffectivePartitioning(), "RefreshTable must drop stale probed partitioning")
+
+	// Release the new probe and confirm the view settles as unpartitioned in memory and on disk.
+	close(gate)
+	reprobed, ok := store3.WaitForViewPartition(t.Context(), curatedView, 3*time.Second)
+	require.True(t, ok)
+	assert.True(t, reprobed.PartitionProbed)
+	assert.Nil(t, reprobed.EffectivePartitioning())
+	assert.Equal(t, int32(1), tableGetHits.Load())
+	assert.Equal(t, int32(1), dryRunHits.Load())
+
+	// Verify RefreshAll also drops probed partitioning on next lookup.
+	gateMu.Lock()
+	probeGate = nil
+	gateMu.Unlock()
+	curatedFilter.Store(true)
+	_, err = store3.RefreshTable(curatedView)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		m, found := store3.GetTable(curatedView)
+		return found && m.PartitionProbed && m.EffectivePartitioning() != nil
+	}, 3*time.Second, 10*time.Millisecond)
+
+	curatedFilter.Store(false)
+	setClock(baseNow.Add(49 * time.Hour))
+	refreshStats := store3.RefreshAll()
+	assert.GreaterOrEqual(t, refreshStats.Stale, 1)
+
+	// Next lookup triggers background refetch + re-probe, dropping prior partitioning.
+	_, _ = store3.GetTable(curatedView)
+	require.Eventually(t, func() bool {
+		m, found := store3.GetTable(curatedView)
+		return found && m.PartitionProbed && m.EffectivePartitioning() == nil
+	}, 3*time.Second, 10*time.Millisecond, "RefreshAll must drop stale probed partitioning after refetch and re-probe")
+	require.NoError(t, store3.Close())
+
+	// Session 4 (t = +49h + 8d, offline): past curated-proj 7d project TTL, entry must expire.
+	setClock(baseNow.Add(49*time.Hour + 8*24*time.Hour))
+	store4Expired := openStore(false)
+	_, ok = store4Expired.GetTable(curatedView)
+	assert.False(t, ok, "curated-proj probed view must expire once project_cache_ttl_seconds passes")
+	require.NoError(t, store4Expired.Close())
+}

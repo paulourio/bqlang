@@ -112,6 +112,8 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 	}
 
 	delete(s.negCache, strings.ToLower(resolved.FullName()))
+	delete(s.viewProbeNeg, resolved.NormalizedKey())
+	delete(s.latestParts, resolved.NormalizedKey())
 	s.invalidateDiskMissForLocked(resolved)
 
 	if !s.opts.BigQueryAPIEnabled {
@@ -125,6 +127,10 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 		return stats, nil
 	}
 	s.mu.Unlock()
+
+	if s.disk != nil {
+		s.disk.deleteLatestPartition(resolved)
+	}
 
 	switch s.enqueueFetch(resolved) {
 	case fetchQueued, fetchAlreadyPending:
@@ -184,6 +190,7 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
 	clear(s.viewProbeNeg)
+	clear(s.latestParts)
 	for k, e := range s.models {
 		if !e.static {
 			delete(s.models, k)

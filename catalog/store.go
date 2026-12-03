@@ -174,6 +174,10 @@ type Store struct {
 	pendingPartitionHints map[dryRunKey]pendingPartitionHint
 	viewProbePending      map[string]struct{}
 	viewProbeNeg          map[string]negCacheEntry
+	latestParts           map[string]*latestPartitionCacheEntry
+	latestPartSeq         uint64
+	latestPartFlights     map[string]*latestPartitionFlight
+	latestPartMaxEntries  int
 	// models caches models.get metadata for ML.PREDICT; see GetModel. It
 	// holds at most maxCachedModels entries.
 	models               map[string]modelCacheEntry
@@ -190,6 +194,7 @@ type Store struct {
 	diskMisses             diskMissMemo
 	diskGen                uint64
 	fetchDoneCh            chan struct{}
+	viewProbeDoneCh        chan struct{}
 	closed                 bool
 
 	ctx         context.Context //nolint:containedctx // lifecycle context canceled by Close()
@@ -232,6 +237,9 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		pendingPartitionHints:   make(map[dryRunKey]pendingPartitionHint),
 		viewProbePending:        make(map[string]struct{}),
 		viewProbeNeg:            make(map[string]negCacheEntry),
+		latestParts:             make(map[string]*latestPartitionCacheEntry),
+		latestPartFlights:       make(map[string]*latestPartitionFlight),
+		latestPartMaxEntries:    maxLatestPartitionEntries,
 		models:                  make(map[string]modelCacheEntry),
 		modelPending:            make(map[string]struct{}),
 		modelNeg:                make(map[string]negCacheEntry),
@@ -240,6 +248,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		routineNeg:              make(map[string]negCacheEntry),
 		routineNotFound:         make(map[string]time.Time),
 		fetchDoneCh:             make(chan struct{}),
+		viewProbeDoneCh:         make(chan struct{}),
 		ctx:                     ctx,
 		cancel:                  cancel,
 		fetchCh:                 make(chan TableRef, fetchQueueSize),
@@ -400,6 +409,7 @@ func (s *Store) Close() error {
 
 	s.closed = true
 	s.broadcastFetchDoneLocked()
+	s.broadcastViewProbeDoneLocked()
 	s.cancel()
 	s.mu.Unlock()
 
@@ -954,6 +964,9 @@ func (s *Store) processFetch(ref TableRef) {
 	subs := s.snapshotUpdateSubscribersLocked()
 	closed := s.closed
 	s.broadcastFetchDoneLocked()
+	if len(enriched) > 0 {
+		s.broadcastViewProbeDoneLocked()
+	}
 	s.mu.Unlock()
 
 	for _, upd := range enriched {
@@ -1155,6 +1168,19 @@ func (s *Store) broadcastFetchDoneLocked() {
 	if s.fetchDoneCh != nil {
 		close(s.fetchDoneCh)
 		s.fetchDoneCh = make(chan struct{})
+	}
+}
+
+func (s *Store) broadcastViewProbeDoneLocked() {
+	if s.viewProbeDoneCh != nil {
+		close(s.viewProbeDoneCh)
+		s.viewProbeDoneCh = make(chan struct{})
+	}
+}
+
+func (s *Store) broadcastViewProbeDoneIfLocked(cond bool) {
+	if cond {
+		s.broadcastViewProbeDoneLocked()
 	}
 }
 

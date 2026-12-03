@@ -34,6 +34,7 @@ const (
 	maxCachePayloadBytes      = 32 << 20 // 32 MiB safety cap against corrupt gzip payloads.
 	maxDiskCacheTables        = 50_000
 	maxDiskCacheLists         = 10_000
+	maxDiskLatestPartitions   = 4_096
 	maxDiskCacheBytes         = 256 << 20 // 256 MiB SQLite used-pages cap.
 	diskCacheEvictLowWaterPct = 80
 	diskCacheEvictBatchSize   = 64
@@ -100,6 +101,17 @@ CREATE INDEX IF NOT EXISTS idx_table_list_entry_table
 	ON table_list_entry_cache (table_lower);
 CREATE INDEX IF NOT EXISTS idx_table_list_entry_fetched
 	ON table_list_entry_cache (fetched_at);
+
+CREATE TABLE IF NOT EXISTS latest_partition_cache (
+	project_lower TEXT NOT NULL,
+	dataset_lower TEXT NOT NULL,
+	table_lower   TEXT NOT NULL,
+	payload       BLOB NOT NULL,
+	fetched_at    INTEGER NOT NULL,
+	PRIMARY KEY (project_lower, dataset_lower, table_lower)
+);
+CREATE INDEX IF NOT EXISTS idx_latest_partition_cache_fetched
+	ON latest_partition_cache (fetched_at);
 `
 
 var errDiskCacheClosed = errors.New("disk cache closed")
@@ -1073,6 +1085,145 @@ func (c *diskCache) deleteTableList(project, dataset string) {
 	)
 }
 
+func (c *diskCache) getLatestPartition(ref TableRef, now time.Time, ttl time.Duration) (*LatestPartitionResult, time.Time, bool) {
+	if ttl <= 0 || !ref.IsComplete() || isTempDataset(ref.Dataset) {
+		return nil, time.Time{}, false
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+
+	ctx := diskReadContext()
+
+	var (
+		payload   []byte
+		fetchedAt int64
+	)
+
+	queryErr := db.QueryRowContext(
+		ctx,
+		`SELECT payload, fetched_at
+		   FROM latest_partition_cache
+		  WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
+		strings.ToLower(ref.Project),
+		strings.ToLower(ref.Dataset),
+		strings.ToLower(ref.Table),
+	).Scan(&payload, &fetchedAt)
+
+	if queryErr != nil {
+		release()
+		if !errors.Is(queryErr, sql.ErrNoRows) {
+			c.resetIfCorrupt(db, queryErr)
+		}
+
+		return nil, time.Time{}, false
+	}
+
+	if isCacheExpired(now, fetchedAt, ttl) {
+		release()
+
+		return nil, time.Time{}, false
+	}
+
+	raw, decErr := decompressPayload(payload)
+	if decErr != nil {
+		c.deleteLatestPartitionRow(ctx, db, ref)
+		release()
+
+		return nil, time.Time{}, false
+	}
+
+	var res LatestPartitionResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		c.deleteLatestPartitionRow(ctx, db, ref)
+		release()
+
+		return nil, time.Time{}, false
+	}
+
+	release()
+
+	return &res, time.Unix(0, fetchedAt), true
+}
+
+func (c *diskCache) putLatestPartition(ref TableRef, res *LatestPartitionResult, now time.Time) {
+	if res == nil || !ref.IsComplete() || isTempDataset(ref.Dataset) {
+		return
+	}
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+
+	payload, err := compressPayload(raw)
+	if err != nil {
+		return
+	}
+
+	db, release, err := c.acquireDB(true)
+	if err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer cancel()
+
+	_, execErr := db.ExecContext(
+		ctx,
+		`INSERT INTO latest_partition_cache (
+			project_lower, dataset_lower, table_lower, payload, fetched_at
+		) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
+			payload    = excluded.payload,
+			fetched_at = excluded.fetched_at`,
+		strings.ToLower(ref.Project),
+		strings.ToLower(ref.Dataset),
+		strings.ToLower(ref.Table),
+		payload,
+		now.UnixNano(),
+	)
+
+	if execErr == nil {
+		c.maybePruneOnWrite(ctx, db, now)
+	}
+
+	release()
+
+	if execErr != nil {
+		c.resetIfCorrupt(db, execErr)
+	}
+}
+
+func (c *diskCache) deleteLatestPartition(ref TableRef) {
+	if !ref.IsComplete() {
+		return
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	defer cancel()
+
+	c.deleteLatestPartitionRow(ctx, db, ref)
+}
+
+func (c *diskCache) deleteLatestPartitionRow(ctx context.Context, db *sql.DB, ref TableRef) {
+	_, _ = db.ExecContext(
+		ctx,
+		`DELETE FROM latest_partition_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
+		strings.ToLower(ref.Project),
+		strings.ToLower(ref.Dataset),
+		strings.ToLower(ref.Table),
+	)
+}
+
 func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef) {
 	projLower := strings.ToLower(ref.Project)
 	dsLower := strings.ToLower(ref.Dataset)
@@ -1160,6 +1311,11 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 			ctx,
 			`DELETE FROM table_list_entry_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
 			baseCutoff,
+		)
+		_, _ = db.ExecContext(
+			ctx,
+			`DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
+			now.Add(-defaultLatestPartitionTTL).UnixNano(),
 		)
 
 		c.enforceCaps(ctx, db)
@@ -1257,6 +1413,14 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		return
 	}
 
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
+		now.Add(-defaultLatestPartitionTTL).UnixNano(),
+	); err != nil {
+		return
+	}
+
 	if err := tx.Commit(); err != nil {
 		return
 	}
@@ -1273,6 +1437,10 @@ func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	}
 
 	if c.enforceRowCap(ctx, db, "dataset_list_cache", c.maxLists) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "latest_partition_cache", maxDiskLatestPartitions) {
 		evicted = true
 	}
 
@@ -1301,6 +1469,9 @@ func (c *diskCache) enforceRowCap(ctx context.Context, db *sql.DB, table string,
 	case "dataset_list_cache":
 		countQuery = `SELECT COUNT(*) FROM dataset_list_cache`
 		deleteQuery = `DELETE FROM dataset_list_cache WHERE rowid IN (SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?)`
+	case "latest_partition_cache":
+		countQuery = `SELECT COUNT(*) FROM latest_partition_cache`
+		deleteQuery = `DELETE FROM latest_partition_cache WHERE rowid IN (SELECT rowid FROM latest_partition_cache ORDER BY fetched_at ASC LIMIT ?)`
 	default:
 		return false
 	}

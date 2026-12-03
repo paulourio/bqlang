@@ -960,6 +960,7 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 	dryRunSubs := s.snapshotDryRunSubscribersLocked()
 	updateSubs := s.snapshotUpdateSubscribersLocked()
 	closed := s.closed
+	s.broadcastViewProbeDoneIfLocked(len(enriched) > 0)
 	s.mu.Unlock()
 
 	for _, upd := range enriched {

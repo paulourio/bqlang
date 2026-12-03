@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -79,8 +80,116 @@ func (s *Store) enqueueViewProbeIfNeeded(meta *TableMeta) {
 	default:
 		s.mu.Lock()
 		delete(s.viewProbePending, key)
+		s.broadcastViewProbeDoneLocked()
 		s.mu.Unlock()
 	}
+}
+
+// WaitForViewPartition returns metadata for ref once its partition state is
+// resolved: immediately for non-views or views whose partitioning or
+// PartitionProbed flag is already known, or after fetching ref and waiting up
+// to maxWait (or until ctx is canceled) for the background view partition probe
+// to finish.
+//
+// It returns (meta, true) when partition discovery reached a definite answer —
+// either a partition column was found (meta.EffectivePartitioning() != nil) or
+// the view was confirmed to have none (meta.PartitionProbed). It returns
+// (meta, false) when maxWait elapses, ctx is canceled, or the probe fails
+// transiently or cannot run (for example when BigQueryAPIEnabled is false, no
+// billing project is configured, or the entry is static), and (nil, false) when
+// ref itself cannot be loaded. Concurrent callers for the same view share the
+// single deduplicated probe.
+func (s *Store) WaitForViewPartition(ctx context.Context, ref TableRef, maxWait time.Duration) (*TableMeta, bool) {
+	if s == nil {
+		return nil, false
+	}
+
+	var deadline time.Time
+	if maxWait > 0 {
+		deadline = time.Now().Add(maxWait)
+	}
+
+	meta, ok := s.WaitForTable(ctx, ref, maxWait)
+	if !ok || meta == nil {
+		return nil, false
+	}
+
+	if isViewPartitionResolved(meta) {
+		return meta, true
+	}
+
+	if maxWait <= 0 {
+		return meta, false
+	}
+
+	resolved := meta.Ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if !resolved.IsComplete() {
+		return meta, false
+	}
+
+	// Ensure the view probe is queued even if WaitForTable woke on fetchDoneCh
+	// before processFetch reached enqueueViewProbeIfNeeded.
+	if entry, found := s.getEntryFromMemory(resolved); found && entry.meta != nil {
+		meta = entry.meta
+		if isViewPartitionResolved(meta) {
+			return meta, true
+		}
+		if entry.static {
+			return meta, false
+		}
+
+		s.enqueueViewProbeIfNeeded(entry.meta)
+	}
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return meta, false
+	}
+
+	return s.waitForViewProbeLoop(ctx, resolved, meta, remaining)
+}
+
+func (s *Store) waitForViewProbeLoop(
+	ctx context.Context,
+	resolved TableRef,
+	meta *TableMeta,
+	remaining time.Duration,
+) (*TableMeta, bool) {
+	key := resolved.NormalizedKey()
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+
+	for {
+		s.mu.RLock()
+		entry, _, found := s.getEntryFromMemoryLocked(resolved, s.now())
+		_, pending := s.viewProbePending[key]
+		ch := s.viewProbeDoneCh
+		closed := s.closed
+		s.mu.RUnlock()
+
+		if found && entry.meta != nil {
+			meta = entry.meta
+			if isViewPartitionResolved(meta) {
+				return meta, true
+			}
+		}
+
+		if !pending || closed || ch == nil {
+			return meta, false
+		}
+
+		select {
+		case <-ctx.Done():
+			return meta, false
+		case <-timer.C:
+			return meta, false
+		case <-ch:
+		}
+	}
+}
+
+func isViewPartitionResolved(meta *TableMeta) bool {
+	return meta != nil && (meta.Type != TableTypeView || meta.PartitionProbed || meta.EffectivePartitioning() != nil)
 }
 
 func (s *Store) isViewProbeBlocked(key string, now time.Time) bool {
@@ -377,11 +486,13 @@ func (s *Store) finishViewProbe(ref TableRef, outcome viewProbeOutcome) {
 	case viewProbeOutcomeNoop:
 		s.mu.Lock()
 		delete(s.viewProbePending, key)
+		s.broadcastViewProbeDoneLocked()
 		s.mu.Unlock()
 	case viewProbeOutcomeRetry:
 		s.mu.Lock()
 		delete(s.viewProbePending, key)
 		s.recordViewProbeNegativeLocked(key, now)
+		s.broadcastViewProbeDoneLocked()
 		s.mu.Unlock()
 	case viewProbeOutcomeDone:
 		s.commitViewProbePartition(ref, key, now, nil)
@@ -431,6 +542,7 @@ func (s *Store) commitViewProbePartition(
 
 	subs = s.snapshotUpdateSubscribersLocked()
 	closed = s.closed
+	s.broadcastViewProbeDoneLocked()
 	s.mu.Unlock()
 
 	if diskMeta != nil {
