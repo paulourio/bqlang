@@ -6,7 +6,10 @@ package analysis
 // Active tracking uses a monotonically increasing passSeq stamp on each cached
 // entry instead of allocating per-pass maps on every keystroke.
 
-const maxIdleStmtCacheBytesPerDoc = 1 << 20 // 1 MiB cap on idle undo entries per document
+const (
+	maxIdleStmtCacheBytesPerDoc = 1 << 20 // 1 MiB cap on idle undo entries per document
+	minWASMReclaimBytes         = 512     // floor per released WASM handle so short SQL still triggers timely arena reclaim
+)
 
 type cachePassEntry interface {
 	wasmReleaser
@@ -51,7 +54,7 @@ func releaseWASMIfPresent(v wasmReleaser) int {
 	if !v.hasWASM() {
 		return 0
 	}
-	sz := v.wasmSQLBytes()
+	sz := max(v.wasmSQLBytes(), minWASMReclaimBytes)
 	v.releaseWASM()
 
 	return sz
@@ -154,7 +157,7 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 		}
 
 		if v, ok := cache[k]; ok && v.hasWASM() {
-			released += v.wasmSQLBytes()
+			released += max(v.wasmSQLBytes(), minWASMReclaimBytes)
 			v.releaseWASM()
 			toRelease--
 		}

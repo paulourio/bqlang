@@ -350,16 +350,10 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
 	releasedWASMBytes := 0
 	for _, c := range entry.astCache {
-		if c.hasWASM() {
-			releasedWASMBytes += c.wasmSQLBytes()
-		}
-		c.releaseWASM()
+		releasedWASMBytes += releaseWASMIfPresent(c)
 	}
 	for _, r := range entry.resolvedCache {
-		if r.hasWASM() {
-			releasedWASMBytes += r.wasmSQLBytes()
-		}
-		r.releaseWASM()
+		releasedWASMBytes += releaseWASMIfPresent(r)
 	}
 
 	if entry.costCache != nil {
@@ -531,10 +525,9 @@ type cachedResolved struct {
 	catalogDepsAll bool
 	suggestTargets []string
 
-	lastPass      uint64
-	estBytes      int
-	sqlBytes      int
-	wasWASMBacked bool
+	lastPass uint64
+	estBytes int
+	sqlBytes int
 }
 
 func (r *cachedResolved) lastUsedPass() uint64 {
@@ -1080,10 +1073,7 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	entry.preparedClientLSPDef = norm.preparedClientLSPDef
 	releasedWASMBytes := 0
 	for _, r := range entry.resolvedCache {
-		if r.hasWASM() {
-			releasedWASMBytes += r.wasmSQLBytes()
-		}
-		r.releaseWASM()
+		releasedWASMBytes += releaseWASMIfPresent(r)
 	}
 	clear(entry.resolvedCache)
 	entry.resolvedOrder = nil
@@ -1658,11 +1648,10 @@ func (e *Engine) analyzeStatementsLocked(
 
 		releaseHandles := len(stmts) >= maxPinned ||
 			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
-		wantHandles := !releaseHandles
 
 		stmtHash := sha256String(hasher, stmtSQL, hashScratch[:])
 		prevParses := e.freshParses.Load()
-		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash, wantHandles)
+		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
 		freshParse := e.freshParses.Load() != prevParses
 
 		// SQL takes the cache entry's copy of the same text, not stmtSQL:
@@ -1692,7 +1681,7 @@ func (e *Engine) analyzeStatementsLocked(
 		)
 		prevAnalyses := e.freshAnalyses.Load()
 		if cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt)) {
-			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss, wantHandles); hasRes {
+			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); hasRes {
 				entry.markResolvedActive(cachedRes)
 			}
 		}
@@ -1731,7 +1720,7 @@ func manageStmtWASMHandlesLocked(
 		st.ResolvedStmts = nil
 		st.Catalog = nil
 		if didFreshWASM {
-			wasm.MaybeReclaim(stmtLen)
+			wasm.MaybeReclaim(max(stmtLen, minWASMReclaimBytes))
 		}
 
 		return 0, 0
@@ -1761,15 +1750,8 @@ func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
 	return os, oe
 }
 
-func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte, wantHandles bool) *cachedAST {
+func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte) *cachedAST {
 	if c, ok := entry.astCache[stmtHash]; ok {
-		if wantHandles && c.parseErr == nil && c.parsedOK && isNilNode(c.astStmt) {
-			e.freshParses.Add(1)
-			if out, astStmt, parseErr := e.parseSingleStatementWASM(c.sql); parseErr == nil && !isNilNode(astStmt) {
-				c.parserOut = out
-				c.astStmt = astStmt
-			}
-		}
 		entry.markASTActive(c)
 
 		return c
@@ -1870,7 +1852,6 @@ func (e *Engine) analyzeCachedStatementLocked(
 	st *AnalyzedStatement,
 	gen uint64,
 	ss *scriptState,
-	wantHandles bool,
 ) (*cachedResolved, bool) {
 	key := resolvedCacheKey{
 		stmtHash:       st.Hash,
@@ -1880,8 +1861,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 	}
 
 	if cached, ok := entry.resolvedCache[key]; ok && !ss.catalogChanges.stale(cached) &&
-		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) &&
-		(!wantHandles || !cached.wasWASMBacked || cached.hasWASM()) {
+		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
 		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables, cached.routines)
@@ -1906,7 +1886,6 @@ func (e *Engine) analyzeCachedStatementLocked(
 		e.processParsedStatementWASM(st.SQL, om, shadowStart, astStmt, st.FlatAST, ss, res)
 	}
 	runtime.KeepAlive(tmpOut)
-	res.wasWASMBacked = res.hasWASM()
 	res.analyzedGen = gen
 	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	res.estBytes = res.computeBytes()
@@ -3047,7 +3026,7 @@ func (e *Engine) analyzeBranchesLocked(
 	hasher := sha256.New()
 	var hashScratch [1024]byte
 	resolved := syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
-		c := e.getOrParseASTLocked(entry, stmtSQL, sha256String(hasher, stmtSQL, hashScratch[:]), false)
+		c := e.getOrParseASTLocked(entry, stmtSQL, sha256String(hasher, stmtSQL, hashScratch[:]))
 
 		return c, c.parseErr == nil && (c.parsedOK || !isNilNode(c.astStmt))
 	})

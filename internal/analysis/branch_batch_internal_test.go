@@ -39,7 +39,7 @@ func (e *Engine) oracleAnalyzeSingleBranchLocked(entry *docEntry, br syntax.Bran
 			continue
 		}
 
-		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)), false)
+		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
 		appendBranchTokens(&ba, brProj.OffsetMap, sp.Start, br, cachedAST.parserTokens)
 		recordBranchParseError(&ba, brProj.OffsetMap, sp.Start, br, stmtSQL, cachedAST)
 		clean = clean && cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt))
@@ -86,7 +86,7 @@ func compareEngineBranches(t *testing.T, eng *Engine, uri string, c jinjacorpus.
 	wasm.WithLock(func() {
 		got, _ = eng.analyzeBranchesLocked(entry, proj)
 		resolved = syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
-			ca := eng.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)), false)
+			ca := eng.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
 
 			return ca, ca.parseErr == nil && (ca.parsedOK || !isNilNode(ca.astStmt))
 		})

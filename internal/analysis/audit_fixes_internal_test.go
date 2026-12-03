@@ -251,16 +251,38 @@ func TestHoverSignatureHelpDefinitionPast64StatementsAndShrinkRecovery(t *testin
 	require.NotNil(t, sh, "SignatureHelp past 64 statements must not return nil")
 	require.NotEmpty(t, sh.Signatures)
 
-	// 4. Shrinking the document to just the UDF + tail statement must restore WASM handles on cache hits.
+	// 4. Shrinking the document to just the UDF + tail statement must reuse
+	// cached FlatAST/FlatResolved with zero reparses/reanalyses and keep all
+	// interactive features working.
+	prevParses := eng.freshParses.Load()
+	prevAnalyses := eng.freshAnalyses.Load()
 	shrunkSQL := "CREATE TEMP FUNCTION my_double(x INT64) RETURNS INT64 AS (x * 2);\n" + tailStmt
 	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{Text: shrunkSQL}}))
+	assert.Equal(t, prevParses, eng.freshParses.Load(), "shrinking must hit AST cache without re-parsing")
+	assert.Equal(t, prevAnalyses, eng.freshAnalyses.Load(), "shrinking must hit resolved cache without re-analyzing")
 
 	entry.mu.Lock()
 	shrunkSnap := entry.snapshot
 	entry.mu.Unlock()
 	require.Len(t, shrunkSnap.Statements, 2)
-	assert.False(t, isNilNode(shrunkSnap.Statements[1].ASTStmt), "shrinking below cap must restore ASTStmt on cache hit")
-	assert.False(t, isNilNode(shrunkSnap.Statements[1].ResolvedStmt), "shrinking below cap must restore ResolvedStmt on cache hit")
+	assert.NotNil(t, shrunkSnap.Statements[1].FlatAST, "FlatAST must remain resident on cache hit")
+	assert.NotEmpty(t, shrunkSnap.Statements[1].FlatResolved, "FlatResolved must remain resident on cache hit")
+
+	shrunkLI := syntax.NewLineIndex(shrunkSQL)
+	shrunkTailStart := strings.Index(shrunkSQL, tailStmt)
+	h2, err := eng.Hover(ctx, uri, shrunkLI.PositionAt(shrunkTailStart+strings.Index(tailStmt, "target_cte.order_id")+len("target_cte.")))
+	require.NoError(t, err)
+	require.NotNil(t, h2)
+	assert.Contains(t, h2.Contents.Value, "INT64")
+
+	locs2, err := eng.Definition(ctx, uri, shrunkLI.PositionAt(shrunkTailStart+strings.LastIndex(tailStmt, "target_cte")))
+	require.NoError(t, err)
+	require.NotEmpty(t, locs2)
+
+	sh2, err := eng.SignatureHelp(ctx, uri, shrunkLI.PositionAt(shrunkTailStart+strings.Index(tailStmt, "my_double(")+len("my_double(")), false)
+	require.NoError(t, err)
+	require.NotNil(t, sh2)
+	require.NotEmpty(t, sh2.Signatures)
 }
 
 // TestLKGSnapStripsWASMHandlesCapsEditsAndClearsOnConfigUpdate checks M2 lkgSnap bounds.
