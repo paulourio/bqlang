@@ -3,8 +3,6 @@ package formatter
 import (
 	"sort"
 	"strings"
-
-	"github.com/goccy/go-googlesql"
 )
 
 // LineTracker indexes newline byte offsets to map byte positions to 0-based line numbers.
@@ -18,13 +16,6 @@ func NewLineTracker(input string) *LineTracker {
 	t.initialize(input)
 
 	return t
-}
-
-// Span returns the range of lines a node spans.
-func (t *LineTracker) Span(n googlesql.ASTNode) (start, end int) {
-	b, e := nodeByteRange(n)
-
-	return t.LineOf(b), t.LineOf(e)
 }
 
 // LineOf returns the 0-based line index a specific byte offset is located in.

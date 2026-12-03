@@ -92,7 +92,8 @@ func FuzzFormatInput(f *testing.F) {
 		require.NotEmpty(t, formatted)
 
 		bqf.Logger = nil
-		if _, err2 := bqf.Format(formatted); err2 != nil {
+		formatted2, err2 := bqf.Format(formatted)
+		if err2 != nil {
 			t.Fatalf(
 				"second-pass format error on fuzzed input: %v\nInput (%q):\n%s\n\nFirst-pass Formatted (%q):\n%s",
 				err2,
@@ -100,6 +101,18 @@ func FuzzFormatInput(f *testing.F) {
 				input,
 				formatted,
 				formatted,
+			)
+		}
+
+		if formatted2 != formatted {
+			t.Fatalf(
+				"formatting is not idempotent on fuzzed input\nInput (%q):\n%s\n\nFirst-pass Formatted (%q):\n%s\n\nSecond-pass Formatted (%q):\n%s",
+				input,
+				input,
+				formatted,
+				formatted,
+				formatted2,
+				formatted2,
 			)
 		}
 	})

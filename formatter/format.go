@@ -112,7 +112,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		return input, fmt.Errorf("Format: %w", extErr)
 	}
 
-	placeholders := newTemplatePlaceholders()
+	placeholders := newTemplatePlaceholders(input)
 	inputOriginal := input
 	input = placeholders.ApplyAll(input, elems, comms)
 	sentinels := newFormatSentinels(input, indentMinRun)
@@ -143,10 +143,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	f.log("## Formatted print\n\n")
 	f.logf("```\n%s\n```\n\n", result)
 
-	reverted := result
-	for _, ph := range placeholders.Placeholders {
-		reverted = ph.Revert(reverted)
-	}
+	reverted := placeholders.RevertAll(result)
 
 	if reverted != result {
 		f.log("## Result with template elements re-inserted\n\n")
