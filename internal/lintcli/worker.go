@@ -1,6 +1,7 @@
 package lintcli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
@@ -72,21 +74,134 @@ type checkResponse struct {
 	Err         string             `json:"err,omitempty"`
 }
 
+// workerSessionOptions carries only the flag/configuration fields needed by a
+// worker subprocess to rebuild the parent's session. Positional Paths are
+// never serialized so large file lists never exceed Linux MAX_ARG_STRLEN
+// (128 KiB E2BIG), and programmatic Execute calls can spawn workers too.
+type workerSessionOptions struct {
+	Profile         Profile                     `json:"profile,omitempty"`
+	Version         string                      `json:"version,omitempty"`
+	ConfigPath      string                      `json:"configPath,omitempty"`
+	FailOn          bqconfig.Severity           `json:"failOn,omitempty"`
+	FailOnSet       bool                        `json:"failOnSet,omitempty"`
+	ResolveOverride *bqconfig.ResolveMode       `json:"resolveOverride,omitempty"`
+	Select          []string                    `json:"select,omitempty"`
+	SelectSet       bool                        `json:"selectSet,omitempty"`
+	ExtendSelect    []string                    `json:"extendSelect,omitempty"`
+	Ignore          []string                    `json:"ignore,omitempty"`
+	ExtendIgnore    []string                    `json:"extendIgnore,omitempty"`
+	Fix             bool                        `json:"fix,omitempty"`
+	FixOnly         bool                        `json:"fixOnly,omitempty"`
+	UnsafeFixes     bool                        `json:"unsafeFixes,omitempty"`
+	UnsafeFixesSet  bool                        `json:"unsafeFixesSet,omitempty"`
+	Fixable         []string                    `json:"fixable,omitempty"`
+	FixableSet      bool                        `json:"fixableSet,omitempty"`
+	Unfixable       []string                    `json:"unfixable,omitempty"`
+	FormatAfterFix  bqconfig.FormatAfterFixMode `json:"formatAfterFix,omitempty"`
+	Project         string                      `json:"project,omitempty"`
+	Dataset         string                      `json:"dataset,omitempty"`
+	SchemaDirs      []string                    `json:"schemaDirs,omitempty"`
+	CacheDir        string                      `json:"cacheDir,omitempty"`
+	BigQueryAPI     bool                        `json:"bigQueryAPI,omitempty"`
+	BigQueryAPISet  bool                        `json:"bigQueryAPISet,omitempty"`
+	FetchTimeout    time.Duration               `json:"fetchTimeout,omitempty"`
+}
+
+func encodeWorkerOptions(o Options) ([]byte, error) {
+	return json.Marshal(workerSessionOptions{
+		Profile:         o.Profile,
+		Version:         o.Version,
+		ConfigPath:      o.ConfigPath,
+		FailOn:          o.FailOn,
+		FailOnSet:       o.FailOnSet,
+		ResolveOverride: o.ResolveOverride,
+		Select:          o.Select,
+		SelectSet:       o.SelectSet,
+		ExtendSelect:    o.ExtendSelect,
+		Ignore:          o.Ignore,
+		ExtendIgnore:    o.ExtendIgnore,
+		Fix:             o.Fix,
+		FixOnly:         o.FixOnly,
+		UnsafeFixes:     o.UnsafeFixes,
+		UnsafeFixesSet:  o.UnsafeFixesSet,
+		Fixable:         o.Fixable,
+		FixableSet:      o.FixableSet,
+		Unfixable:       o.Unfixable,
+		FormatAfterFix:  o.FormatAfterFix,
+		Project:         o.Project,
+		Dataset:         o.Dataset,
+		SchemaDirs:      o.SchemaDirs,
+		CacheDir:        o.CacheDir,
+		BigQueryAPI:     o.BigQueryAPI,
+		BigQueryAPISet:  o.BigQueryAPISet,
+		FetchTimeout:    o.FetchTimeout,
+	})
+}
+
+func decodeWorkerOptions(profile Profile, version string, raw []byte) (Options, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var args []string
+		if err := json.Unmarshal(trimmed, &args); err != nil {
+			return Options{}, fmt.Errorf("decode arguments: %w", err)
+		}
+
+		opts, code := ParseArgs(profile, version, args, io.Discard, io.Discard)
+		if code >= 0 {
+			return Options{}, errors.New("arguments did not parse")
+		}
+
+		return opts, nil
+	}
+
+	var w workerSessionOptions
+	if err := json.Unmarshal(trimmed, &w); err != nil {
+		return Options{}, fmt.Errorf("decode worker options: %w", err)
+	}
+
+	ver := w.Version
+	if ver == "" {
+		ver = version
+	}
+
+	return Options{
+		Profile:         w.Profile,
+		Version:         ver,
+		ConfigPath:      w.ConfigPath,
+		FailOn:          w.FailOn,
+		FailOnSet:       w.FailOnSet,
+		ResolveOverride: w.ResolveOverride,
+		Select:          w.Select,
+		SelectSet:       w.SelectSet,
+		ExtendSelect:    w.ExtendSelect,
+		Ignore:          w.Ignore,
+		ExtendIgnore:    w.ExtendIgnore,
+		Fix:             w.Fix,
+		FixOnly:         w.FixOnly,
+		UnsafeFixes:     w.UnsafeFixes,
+		UnsafeFixesSet:  w.UnsafeFixesSet,
+		Fixable:         w.Fixable,
+		FixableSet:      w.FixableSet,
+		Unfixable:       w.Unfixable,
+		FormatAfterFix:  w.FormatAfterFix,
+		Project:         w.Project,
+		Dataset:         w.Dataset,
+		SchemaDirs:      w.SchemaDirs,
+		CacheDir:        w.CacheDir,
+		BigQueryAPI:     w.BigQueryAPI,
+		BigQueryAPISet:  w.BigQueryAPISet,
+		FetchTimeout:    w.FetchTimeout,
+	}, nil
+}
+
 // ServeWorker runs a lint worker for profile: it rebuilds the parent's
 // session from envWorkerArgs and answers check requests from stdin until it
 // closes. Warnings the session would print are dropped; the parent prints
 // its own.
 func ServeWorker(profile Profile, version string, stdin io.Reader, stdout, stderr io.Writer) int {
-	var args []string
-	if err := json.Unmarshal([]byte(os.Getenv(envWorkerArgs)), &args); err != nil {
-		fmt.Fprintf(stderr, "%s worker: decode arguments: %v\n", profile.ProgName(), err)
-
-		return 2
-	}
-
-	opts, code := ParseArgs(profile, version, args, io.Discard, io.Discard)
-	if code >= 0 {
-		fmt.Fprintf(stderr, "%s worker: arguments did not parse\n", profile.ProgName())
+	opts, err := decodeWorkerOptions(profile, version, []byte(os.Getenv(envWorkerArgs)))
+	if err != nil {
+		fmt.Fprintf(stderr, "%s worker: %v\n", profile.ProgName(), err)
 
 		return 2
 	}
@@ -273,10 +388,16 @@ func (s *session) resolvePrefetchedLocally(
 	offlineOpts.BigQueryAPIEnabled = false
 	offlineOpts.CacheDir = ""
 
-	store, err := s.getOrCreateStore(offlineOpts)
+	// Create a fresh per-request offline store so prefetched metadata from one
+	// file can never contaminate MatchWildcardTable or SuggestTableName on
+	// subsequent files handled by the same worker subprocess.
+	store, err := catalog.NewStore(offlineOpts)
 	if err != nil {
-		return checkResponse{Err: err.Error()}
+		return checkResponse{Err: fmt.Sprintf("open catalog store: %v", err)}
 	}
+	defer func() {
+		_ = store.Close()
+	}()
 
 	for _, tm := range r.PrefetchedTables {
 		store.PutTable(tm)
@@ -331,10 +452,40 @@ func (s *session) callPool(ctx context.Context, r checkRequest) (checkResponse, 
 	return resp, true
 }
 
+func (s *session) tryAcquireLocal(ctx context.Context) bool {
+	if s.localSem == nil || ctx.Err() != nil {
+		return false
+	}
+
+	select {
+	case s.localSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) releaseLocal() {
+	if s.localSem != nil {
+		<-s.localSem
+	}
+}
+
 // checkFile lints src on whichever parser frees first, this process's or a
 // worker's. Without a pool, or when the pool cannot run the request, it
 // lints here with checkOpts.
 func (s *session) checkFile(ctx context.Context, path, src string, checkOpts linter.CheckOptions) ([]linter.Diagnostic, error) {
+	if s.tryAcquireLocal(ctx) {
+		defer s.releaseLocal()
+
+		res, err := s.linter.CheckWithMeta(ctx, src, checkOpts)
+		if err != nil {
+			return nil, err
+		}
+
+		return res.Diagnostics, nil
+	}
+
 	if resp, ok := s.callPool(ctx, checkRequest{Path: path, Source: src}); ok {
 		if resp.Err != "" {
 			return nil, errors.New(resp.Err)
@@ -356,6 +507,12 @@ func (s *session) checkFile(ctx context.Context, path, src string, checkOpts lin
 // Without a pool, or when the pool cannot run the request, it fixes here
 // with fixOpts.
 func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.FixOptions) (*linter.FixResult, error) {
+	if s.tryAcquireLocal(ctx) {
+		defer s.releaseLocal()
+
+		return s.linter.Fix(ctx, src, fixOpts)
+	}
+
 	if resp, ok := s.callPool(ctx, checkRequest{Path: path, Source: src, Fix: true}); ok {
 		if resp.Err != "" {
 			return nil, errors.New(resp.Err)
@@ -378,6 +535,12 @@ func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.
 // request, it runs the same steps here on this process's store.
 func (s *session) resolveFile(ctx context.Context, path, src string, fix bool) checkResponse {
 	r := checkRequest{Path: path, Source: src, Fix: fix, Resolve: true}
+	if s.tryAcquireLocal(ctx) {
+		defer s.releaseLocal()
+
+		return s.checkLocally(ctx, r)
+	}
+
 	if resp, ok := s.callPool(ctx, r); ok {
 		return resp
 	}
@@ -411,7 +574,7 @@ func (s *session) resolveFixFile(ctx context.Context, path, src string) (*linter
 // files stay here; so do files of a caller that injects store options,
 // which workers cannot rebuild.
 func (s *session) poolResolves(lspOpts *bqconfig.LSPOptions) bool {
-	return s.pool != nil && lspOpts != nil && !lspOpts.BigQueryAPIEnabled && len(s.opts.StoreOptions) == 0
+	return s.pool != nil && lspOpts != nil && !lspOpts.BigQueryAPIEnabled && len(s.opts.StoreOptions) == 0 && s.opts.OnStoreCreate == nil
 }
 
 // poolPrefetchResolves reports whether API-enabled --resolve files use the
@@ -424,13 +587,20 @@ func (s *session) poolPrefetchResolves(lspOpts *bqconfig.LSPOptions) bool {
 }
 
 func (s *session) extractRefsFile(ctx context.Context, path, src string, resolveMode bqconfig.ResolveMode) (checkResponse, bool) {
-	return s.callPool(ctx, checkRequest{
+	r := checkRequest{
 		Path:        path,
 		Source:      src,
 		Resolve:     true,
 		ResolveMode: resolveMode,
 		ExtractRefs: true,
-	})
+	}
+	if s.tryAcquireLocal(ctx) {
+		defer s.releaseLocal()
+
+		return s.checkLocally(ctx, r), true
+	}
+
+	return s.callPool(ctx, r)
 }
 
 func (s *session) resolvePrefetchedFile(
@@ -553,12 +723,13 @@ func collectPrefetchedRoutines(
 	return routines, notFoundRoutines
 }
 
-// startPool creates the pool for a run over paths, when Run supplied the
-// arguments workers need and more than one parser is wanted. Files linted
-// against a catalog store go to the pool only when poolResolves allows it.
+// startPool creates the pool for a run over paths when more than one parser is
+// wanted. Only flag/session options (never positional Paths) are serialized
+// into envWorkerArgs, so both CLI Run and programmatic Execute work at any
+// file count without hitting MAX_ARG_STRLEN (E2BIG).
 func (s *session) startPool() {
 	o := s.opts
-	if len(o.Paths) == 0 || o.AddNoqa || len(o.workerArgs) == 0 {
+	if len(o.Paths) == 0 || o.AddNoqa {
 		return
 	}
 
@@ -567,13 +738,14 @@ func (s *session) startPool() {
 		return
 	}
 
-	args, err := json.Marshal(o.workerArgs)
+	encoded, err := encodeWorkerOptions(o)
 	if err != nil {
 		return
 	}
 
-	s.pool = workerpool.NewWithLocalContext(WorkerRole, n-1, s.handleCheckRequestContext).
-		WithEnv(envWorkerArgs + "=" + string(args))
+	s.localSem = make(chan struct{}, 1)
+	s.pool = workerpool.New(WorkerRole, n-1).
+		WithEnv(envWorkerArgs + "=" + string(encoded))
 }
 
 func (s *session) closePool() {

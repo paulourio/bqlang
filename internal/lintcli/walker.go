@@ -339,6 +339,10 @@ func classifyDirEntry(
 		}
 	}
 
+	if !info.Mode().IsRegular() {
+		return
+	}
+
 	*files = append(*files, WalkEntry{
 		Path:    displayChild,
 		AbsPath: absChild,
@@ -353,14 +357,22 @@ func resolveEntryKind(de fs.DirEntry, absPath string) (isDir bool, info fs.FileI
 			return false, nil, false, statErr
 		}
 
-		if statInfo.IsDir() {
-			return true, statInfo, true, nil
+		if statInfo.IsDir() || !statInfo.Mode().IsRegular() {
+			return statInfo.IsDir(), statInfo, true, nil
 		}
 
 		return false, statInfo, false, nil
 	}
 
-	return de.IsDir(), nil, false, nil
+	if de.IsDir() {
+		return true, nil, false, nil
+	}
+
+	if !de.Type().IsRegular() {
+		return false, nil, true, nil
+	}
+
+	return false, nil, false, nil
 }
 
 func shouldSkipDir(

@@ -112,11 +112,6 @@ type Options struct {
 	// Workers is the number of parsers to lint files with: 0 picks one per
 	// available CPU up to maxAutoParsers, 1 lints in this process only.
 	Workers int
-
-	// workerArgs are the command-line arguments Run parsed. Worker processes
-	// parse them again to build the same session; without them, as when a
-	// caller builds Options itself, Execute starts no workers.
-	workerArgs []string
 }
 
 // Run parses CLI args for profile and executes the lint pipeline, returning exit code 0, 1, or 2.
@@ -135,7 +130,6 @@ func Run(
 	}
 
 	opts.StoreOptions = storeOpts
-	opts.workerArgs = args
 
 	return Execute(ctx, opts, stdin, stdout, stderr)
 }
@@ -609,13 +603,17 @@ func normalizeCLIPaths(args []string, stdinFilename string) ([]string, error) {
 }
 
 type session struct {
-	// pool lints and fixes files on this process's parser and on worker
-	// processes; files with a catalog store go to it only as poolResolves
-	// allows. nil lints every file here.
+	// pool lints and fixes files on worker subprocesses while localSem gates
+	// this process's own parser slot so local execution bypasses JSON
+	// round-tripping and duplicate catalog store creation. nil lints every
+	// file here.
 	pool      *workerpool.Pool
+	localSem  chan struct{}
 	opts      Options
 	loader    *bqconfig.Loader
 	overrides *bqconfig.LintOverrides
+	cliLSP    *bqconfig.LSPOptions
+	cliLSPDef bqconfig.LSPDefinedFields
 	stmtCache *linter.StmtArenaCache
 	linter    *linter.Linter
 	fdSem     chan struct{}
@@ -715,10 +713,26 @@ func newSession(opts Options, stderr io.Writer) (*session, error) {
 		return nil, err
 	}
 
+	var (
+		cliLSP    *bqconfig.LSPOptions
+		cliLSPDef bqconfig.LSPDefinedFields
+	)
+	if len(opts.SchemaDirs) > 0 {
+		resolved := make([]string, 0, len(opts.SchemaDirs))
+		for _, d := range opts.SchemaDirs {
+			resolved = append(resolved, absOrClean(d))
+		}
+
+		cliLSP = &bqconfig.LSPOptions{SchemaDirs: resolved}
+		cliLSPDef.SchemaDirs = true
+	}
+
 	sess := &session{
 		opts:        opts,
 		loader:      loader,
 		overrides:   overrides,
+		cliLSP:      cliLSP,
+		cliLSPDef:   cliLSPDef,
 		stmtCache:   stmtCache,
 		linter:      l,
 		fdSem:       make(chan struct{}, maxOpenFiles),
@@ -1476,6 +1490,10 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 		}
 	}
 
+	return s.finishResolvedLocal(ctx, item, src)
+}
+
+func (s *session) finishResolvedLocal(ctx context.Context, item *chunkWorkItem, src string) fileOutcome {
 	parsed := item.parsed
 	if parsed == nil {
 		var parseErr error
@@ -1526,6 +1544,12 @@ func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkIt
 }
 
 func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWorkItem, src string) (fileOutcome, bool) {
+	if s.tryAcquireLocal(ctx) {
+		defer s.releaseLocal()
+
+		return s.finishResolvedLocal(ctx, item, src), true
+	}
+
 	tables, models, routines, notFoundRoutines := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs, item.routineRefs)
 	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, item.resolveMode, s.isFixMode(), tables, models, routines, notFoundRoutines)
 	if !ok {
@@ -1894,12 +1918,14 @@ func (s *session) buildCheckOptions(
 	rm := resolveMode
 
 	return linter.CheckOptions{
-		Filename:  filename,
-		Config:    loaded,
-		Overrides: s.overrides,
-		Resolve:   &rm,
-		Store:     store,
-		StmtCache: s.stmtCache,
+		Filename:         filename,
+		Config:           loaded,
+		Overrides:        s.overrides,
+		ClientLSP:        s.cliLSP,
+		ClientLSPDefined: s.cliLSPDef,
+		Resolve:          &rm,
+		Store:            store,
+		StmtCache:        s.stmtCache,
 	}
 }
 
