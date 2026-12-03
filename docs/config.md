@@ -71,7 +71,8 @@ BQP001 = "error"
 [cost]
 warn_above = "1 TB"                   # a size, or a dollar amount such as "$5"
 severity = "warning"                  # severity of the over-threshold diagnostic
-price_per_tib = 6.25                  # USD per 2^40 bytes, on-demand
+price_per_tib = 6.25                  # price per 2^40 bytes in currency_symbol, on-demand
+currency_symbol = "$"                 # label prepended to formatted cost estimates
 max_bytes_billed = "50 GB"            # bqui refuses to run above this
 
 [labels]
@@ -156,7 +157,7 @@ Execution context and implementation knobs stay out of the configuration file:
 | `cache_dir`, `cache_ttl_seconds`, `project_cache_ttl_seconds` | Editor client settings. bqui exposes "refresh table schemas after". |
 | `cost_estimation_enabled`, `cost_codelens_enabled`, `cost_status_bar_enabled`, `cost_hover_enabled`, `cost_dry_run_debounce_ms`, `diagnostics_enabled` | Editor client settings. |
 | `require_partition_filter_severity`, `missing_partition_filter_severity`, `clustering_filter_severity` | `[lint.severity]` codes `BQP001`, `BQP002`, `BQP003`. |
-| `cost_warning_threshold_bytes`, `cost_warning_threshold_usd`, `cost_diagnostic_severity`, `cost_price_per_tib_usd` | `[cost] warn_above`, `severity`, `price_per_tib`. |
+| `cost_warning_threshold_bytes`, `cost_warning_threshold_usd`, `cost_diagnostic_severity`, `cost_price_per_tib_usd`, `cost_currency_symbol` | `[cost] warn_above`, `severity`, `price_per_tib`, `currency_symbol`. |
 
 The `bqlint` cache keys `cache`, `cache_dir`, and `cache_max_mb` are supported in `[lint]` (both folder files and the user file), and CLI flags `-cache` / `-no-cache` and `-cache-dir` override them per run.
 
@@ -185,7 +186,7 @@ The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced
 - **bqui** reads everything: `[format]` for ⇧⌘F and view SQL, `[labels]`, `[billing_labels]` and `max_bytes_billed` for runs, and `[ui]` for the editor, the grid and the theme. Its Settings window and app menu open the user file in the default editor; edits apply when bqui comes back to the front.
 - **A settings form** builds its rows from `Schema()`, marks each row's source with `Loader.Explain(filename, billingProject)`, and checks a file before saving it with `CheckFile(path, data)`:
   - `Explain` resolves like `ConfigFor`, from the same cache, and returns by schema path the effective value and the file that supplied it, `""` for the built-in default. A key decided by a matching `[[format.styles]]` overlay reports the file that set the styles, and `max_bytes_billed` reports the file of the strictest limit, the user file on a tie. Labels are reported per key, as `labels.<key>`, for the given billing project, in the order of section 4.
-  - `CheckFile` runs the strict decode of one file without following `extends` and returns every problem with a message, a dotted key and a 1-based line and column: syntax errors, unknown keys, invalid values, invalid `unset` entries, and, as a warning the loader also only warns about, `[ui]` in a folder file.
+  - `CheckFile` runs the strict decode of one file without following `extends` and returns every problem with a message, a dotted key and a 1-based line and column: syntax errors, unknown keys, invalid values, invalid `unset` entries, and, as warnings the loader also only warns about, `[ui]` in a folder file and an invalid `[cost] currency_symbol` (which falls back to `"$"`).
   - An app that writes configuration files refuses one larger than `bqconfig.MaxFileBytes` (1 MiB), as the loader does.
 
 ## Appendix A: verification

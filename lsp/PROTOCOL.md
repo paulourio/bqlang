@@ -75,12 +75,13 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
     "cost_warning_threshold_bytes": 0,
     "cost_warning_threshold_usd": 0.0,
     "cost_price_per_tib_usd": 6.25,
+    "cost_currency_symbol": "$",
     "cost_dry_run_debounce_ms": 800
   }
 }
 ```
 
-Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, and `costDryRunDebounceMs`.
+Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
 
 ### 2.1 Lint Selection
 

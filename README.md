@@ -202,6 +202,7 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
     "cost_warning_threshold_bytes": 0,
     "cost_warning_threshold_usd": 0.0,
     "cost_price_per_tib_usd": 6.25,
+    "cost_currency_symbol": "$",
     "cost_dry_run_debounce_ms": 800,
     "project_cache_ttl_seconds": {
       "bigquery-public-data": 2592000
@@ -225,13 +226,14 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
 | `missing_partition_filter_severity` | `"warning"` | Diagnostic severity when querying any partitioned table without a sargable filter on its partition column in `WHERE` or `JOIN`. |
 | `clustering_filter_severity` | `"warning"` | Diagnostic severity when querying a clustered table without filtering or joining on its leading clustering column. |
 | `cost_estimation_enabled` | `true` | Master toggle for query cost estimation (BigQuery dry-run plus offline fallback). |
-| `cost_codelens_enabled` | `true` | Display estimated bytes and USD cost as a CodeLens above each SQL statement. |
+| `cost_codelens_enabled` | `true` | Display estimated bytes and cost as a CodeLens above each SQL statement. |
 | `cost_status_bar_enabled` | `true` | Publish `bqpls/queryCost` updates for the VS Code/Kiro status bar and Neovim `require("bqpls").statusline()`. |
 | `cost_hover_enabled` | `true` | Display humanized table size and full-table scan cost in table hover cards. |
 | `cost_diagnostic_severity` | `"warning"` | Diagnostic severity when estimated scan exceeds a configured cost threshold (`"error"`, `"warning"`, `"info"`, `"hint"`, or `"off"`). |
 | `cost_warning_threshold_bytes` | `0` | Emit a diagnostic when a statement's estimated bytes processed exceeds this limit (`0` disables byte threshold). |
-| `cost_warning_threshold_usd` | `0` | Emit a diagnostic when a statement's estimated USD cost exceeds this limit (`0` disables USD threshold). |
-| `cost_price_per_tib_usd` | `6.25` | BigQuery on-demand query price in USD per TiB (`2^40` bytes). |
+| `cost_warning_threshold_usd` | `0` | Emit a diagnostic when a statement's estimated monetary cost exceeds this limit (`0` disables monetary threshold). |
+| `cost_price_per_tib_usd` | `6.25` | BigQuery on-demand query price per TiB (`2^40` bytes) in the configured currency. |
+| `cost_currency_symbol` | `"$"` | Short currency symbol prepended to formatted cost estimates (label only, no exchange rate conversion); invalid values fall back to `"$"` with a warning. |
 | `cost_dry_run_debounce_ms` | `800` | Debounce delay in milliseconds after document edits before triggering an async dry-run (`0` = immediate). |
 
 #### Estimated Query Cost

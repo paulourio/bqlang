@@ -13,6 +13,12 @@ This file tracks open work for `bqlang`. Delivered optimizations, benchmark hist
 
   Done when each upstream RPC is either landed with a pinned idle P-core A/B improvement (with golden and corpus tests unchanged) or closed with its measured reason.
 
+## Requested by `bqui`
+
+- [ ] **Currency symbol for cost estimates.** The `bqlang` repository implements `cost.currency_symbol` (default `"$"`) in `.bqlang/config.toml` `[cost]` and LSP client configuration (`costCurrencySymbol` / `cost_currency_symbol`), validates the symbol with fallback to `"$"` and a warning, removes `"US dollars"` from `cost.price_per_tib`'s schema description, and invalidates cached estimates / republishes `bqpls/queryCost` and code lenses without reopening open documents.
+
+  Done when a release ships this option and `bqui` passes its setting through. Open on the `bqui` side: whether `[cost] currency_symbol` replaces `[ui.usage] currency_symbol` as the one setting, or `bqui` keeps its own and forwards it.
+
 ## Blocked on `bqui` (Adoption & Verification)
 
 All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`v1.14.0`; remaining exit criteria execute in the `bqui` repository.
