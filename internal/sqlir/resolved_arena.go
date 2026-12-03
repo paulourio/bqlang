@@ -1708,6 +1708,7 @@ func (b *rawResolvedBuilder) visitAggregateGroupsLocked(
 			aux := b.exprs[ccIdx].AuxIdx
 			if aux != InvalidNode && int(aux) < len(b.computedCols) {
 				b.computedCols[aux].IsAggregateGroup = true
+				b.computedCols[aux].OwnerNodeIdx = idx
 				colIDs = append(colIDs, b.computedCols[aux].ColID)
 				auxIdxs = append(auxIdxs, aux)
 			}
@@ -2340,6 +2341,12 @@ func (b *rawResolvedBuilder) extractDeleteStmtLocked(
 		}
 	}
 
+	if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
+		if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
+			b.exprs[idx].ColID = b.internColLocked(col)
+		}
+	}
+
 	if ret, err := node.Returning(); err == nil && !isNilResolvedNode(ret) {
 		b.visitNodeLocked(ret, idx, ResolvedRoleOther)
 	}
@@ -2393,6 +2400,12 @@ func (b *rawResolvedBuilder) extractUpdateStmtLocked(
 				OwnerKind:    kind,
 				ExprID:       weIdx,
 			})
+		}
+	}
+
+	if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
+		if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
+			b.exprs[idx].ColID = b.internColLocked(col)
 		}
 	}
 

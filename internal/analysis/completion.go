@@ -650,18 +650,20 @@ func (e *Engine) parsePhantomFlatASTWASM(
 	}
 
 	spliced := stmtSQL[:prefixStart] + phantomCursorIdent + stmtSQL[localOff:]
+	targetStart := prefixStart
 	out, astStmt, parseErr := e.parseSingleStatementWASM(spliced)
 	if parseErr != nil || isNilNode(astStmt) {
-		closed := closeOpenDelimiters(spliced)
-		if closed == spliced {
+		repaired, edits, changed := repairSQLForAST(spliced)
+		if !changed {
 			return nil, 0
 		}
 
-		out, astStmt, parseErr = e.parseSingleStatementWASM(closed)
+		out, astStmt, parseErr = e.parseSingleStatementWASM(repaired)
 		if parseErr != nil || isNilNode(astStmt) {
 			return nil, 0
 		}
-		spliced = closed
+		spliced = repaired
+		targetStart = mapOrigToRepaired(prefixStart, edits)
 	}
 	defer runtime.KeepAlive(out)
 
@@ -671,42 +673,7 @@ func (e *Engine) parsePhantomFlatASTWASM(
 		return nil, 0
 	}
 
-	return flatAST, prefixStart
-}
-
-func closeOpenDelimiters(sql string) string {
-	toks := syntax.Scan(sql)
-	var stack []byte
-	for _, t := range toks {
-		if t.Kind != syntax.TokenPunct || t.End-t.Start != 1 {
-			continue
-		}
-
-		switch sql[t.Start] {
-		case '(':
-			stack = append(stack, ')')
-		case '[':
-			stack = append(stack, ']')
-		case ')', ']':
-			if len(stack) > 0 && stack[len(stack)-1] == sql[t.Start] {
-				stack = stack[:len(stack)-1]
-			}
-		default:
-		}
-	}
-
-	if len(stack) == 0 {
-		return sql
-	}
-
-	var b strings.Builder
-	b.Grow(len(sql) + len(stack))
-	b.WriteString(sql)
-	for _, ch := range slices.Backward(stack) {
-		b.WriteByte(ch)
-	}
-
-	return b.String()
+	return flatAST, targetStart
 }
 
 func findPhantomIdentifierFlat(flat *sqlir.FlatAST, targetStart int) uint32 {
@@ -714,7 +681,6 @@ func findPhantomIdentifierFlat(flat *sqlir.FlatAST, targetStart int) uint32 {
 		return sqlir.InvalidNode
 	}
 
-	best := sqlir.InvalidNode
 	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
 		if flat.Kind(i) != googlesql.ASTNodeKindAstIdentifier {
 			continue
@@ -724,15 +690,12 @@ func findPhantomIdentifierFlat(flat *sqlir.FlatAST, targetStart int) uint32 {
 			continue
 		}
 
-		if s, _, hasLoc := flat.NodeSpan(i); hasLoc && (s == targetStart || best == sqlir.InvalidNode) {
-			best = i
-			if s == targetStart {
-				return best
-			}
+		if s, _, hasLoc := flat.NodeSpan(i); hasLoc && (s == targetStart || s+1 == targetStart) {
+			return i
 		}
 	}
 
-	return best
+	return sqlir.InvalidNode
 }
 
 func completeTokenFallback(

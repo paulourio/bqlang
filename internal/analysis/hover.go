@@ -129,7 +129,59 @@ func (e *Engine) evalStatementHover(
 		}
 	}
 
-	return hoverInStatementFlat(snap, st, tok, localOff)
+	if h := hoverInStatementFlat(snap, st, tok, localOff); h != nil {
+		return h
+	}
+
+	if st.FlatAST == nil && st.ParseErr != nil && isIdentLikeToken(tok) {
+		return e.hoverFromRepairedFlatAST(snap, st, tok, localOff)
+	}
+
+	return nil
+}
+
+func (e *Engine) hoverFromRepairedFlatAST(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	tok syntax.Token,
+	localOff int,
+) *Hover {
+	repaired, edits, changed := repairSQLForAST(st.SQL)
+	if !changed {
+		return nil
+	}
+
+	var flatAST *sqlir.FlatAST
+	wasm.WithLock(func() {
+		parseOut, astStmt, parseErr := e.parseSingleStatementWASM(repaired)
+		if parseErr != nil || isNilNode(astStmt) {
+			return
+		}
+		defer runtime.KeepAlive(parseOut)
+
+		toks, mask := syntax.ScanWithFlags(repaired)
+		flatAST, _ = sqlir.ExtractFlatASTLocked(repaired, astStmt, toks, mask)
+	})
+	wasm.MaybeReclaim(len(repaired))
+	if flatAST == nil {
+		return nil
+	}
+
+	repOff := mapOrigToRepaired(localOff, edits)
+	repSt := *st
+	repSt.SQL = repaired
+	repSt.FlatAST = flatAST
+	h := hoverFromFlatStatementASTNodes(snap, &repSt, repOff)
+	if h == nil {
+		return nil
+	}
+
+	if repOff != localOff {
+		r := snap.LineIndex.RangeAt(tok.Start, tok.End)
+		h.Range = &r
+	}
+
+	return h
 }
 
 func formatQueryPrefixHover(

@@ -9,13 +9,9 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
-
-type sqlInsertEdit struct {
-	origPos int
-	length  int
-}
 
 type defASTContext struct {
 	uri     string
@@ -30,58 +26,45 @@ func identitySpan(s, e int) (int, int, bool) {
 	return s, e, s < e
 }
 
-func resolvedStmtList(st *AnalyzedStatement) []googlesql.ResolvedStatementNode {
-	if st == nil {
-		return nil
+func isRangeVarMakeStructInFlat(frList []*sqlir.FlatResolved, idNode *googlesql.ASTIdentifier) bool {
+	s, e, ok := astNodeByteRange(idNode)
+	if !ok || s >= e {
+		return false
 	}
 
-	if len(st.ResolvedStmts) > 0 {
-		return st.ResolvedStmts
-	}
-
-	if !isNilNode(st.ResolvedStmt) {
-		return []googlesql.ResolvedStatementNode{st.ResolvedStmt}
-	}
-
-	return nil
-}
-
-func isRangeVarMakeStructInList(rsList []googlesql.ResolvedStatementNode, idNode *googlesql.ASTIdentifier) bool {
-	for _, rs := range rsList {
-		if isRangeVarMakeStructAtNode(rs, idNode) {
-			return true
+	for _, fr := range frList {
+		if fr == nil {
+			continue
+		}
+		for i := range fr.Exprs {
+			ex := fr.Exprs[i]
+			if googlesql.ResolvedNodeKind(ex.Kind) == googlesql.ResolvedNodeKindResolvedMakeStruct &&
+				int(ex.Start) == s && int(ex.End) == e {
+				return true
+			}
 		}
 	}
 
 	return false
 }
 
-func isResolvedColumnRefInList(rsList []googlesql.ResolvedStatementNode, idNode *googlesql.ASTIdentifier) bool {
-	matched, _ := classifyResolvedColumnRefInList(rsList, idNode)
+func isResolvedColumnRefInFlat(frList []*sqlir.FlatResolved, idNode *googlesql.ASTIdentifier) bool {
+	_, _, _, matched, _ := classifyResolvedColumnRefInFlatWithID(frList, idNode)
 
 	return matched
 }
 
-func classifyResolvedColumnRefInList(
-	rsList []googlesql.ResolvedStatementNode,
+func classifyResolvedColumnRefInFlatWithID(
+	frList []*sqlir.FlatResolved,
 	idNode *googlesql.ASTIdentifier,
-) (matchedCR, isOffsetCol bool) {
-	_, _, _, matched, isOff := classifyResolvedColumnRefInListWithID(rsList, idNode)
-
-	return matched, isOff
-}
-
-func classifyResolvedColumnRefInListWithID(
-	rsList []googlesql.ResolvedStatementNode,
-	idNode *googlesql.ASTIdentifier,
-) (rs googlesql.ResolvedStatementNode, colID int32, hasColID, matchedCR, isOffsetCol bool) {
+) (fr *sqlir.FlatResolved, colID int32, hasColID, matchedCR, isOffsetCol bool) {
 	s, e, ok := astNodeByteRange(idNode)
 	if !ok || s >= e {
 		return nil, 0, false, false, false
 	}
 
-	for _, stmt := range rsList {
-		id, hasID, matched, isOff := classifyResolvedColumnRefInStmt(stmt, s, e)
+	for _, stmt := range frList {
+		id, hasID, matched, isOff := classifyResolvedColumnRefInFlat(stmt, s, e)
 		if matched {
 			return stmt, id, hasID, true, isOff
 		}
@@ -90,54 +73,34 @@ func classifyResolvedColumnRefInListWithID(
 	return nil, 0, false, false, false
 }
 
-func classifyResolvedColumnRefInStmt(
-	rs googlesql.ResolvedStatementNode,
+func classifyResolvedColumnRefInFlat(
+	fr *sqlir.FlatResolved,
 	s, e int,
 ) (colID int32, hasColID, matchedCR, isOffsetCol bool) {
-	if isNilNode(rs) {
+	if fr == nil {
 		return 0, false, false, false
 	}
 
-	var foundCR *googlesql.ResolvedColumnRef
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if !isNilNode(foundCR) {
-			return false
+	for i := range fr.Exprs {
+		ex := fr.Exprs[i]
+		if googlesql.ResolvedNodeKind(ex.Kind) != googlesql.ResolvedNodeKindResolvedColumnRef {
+			continue
 		}
+		if int(ex.Start) == s && int(ex.End) == e {
+			if ex.ColID == 0 {
+				return 0, false, true, false
+			}
 
-		cr, isCR := n.(*googlesql.ResolvedColumnRef)
-		if !isCR || isNilNode(cr) {
-			return true
+			return ex.ColID, true, true, flatStmtHasArrayOffsetColumnID(fr, ex.ColID)
 		}
-
-		crS, crE, hasLoc := resolvedNodeByteRange(cr)
-		if hasLoc && crS == s && crE == e {
-			foundCR = cr
-			return false
-		}
-
-		return true
-	})
-
-	if isNilNode(foundCR) {
-		return 0, false, false, false
 	}
 
-	col, err := foundCR.Column()
-	if err != nil || isNilNode(col) {
-		return 0, false, true, false
-	}
-
-	id, err := col.ColumnId()
-	if err != nil {
-		return 0, false, true, false
-	}
-
-	return id, true, true, stmtHasArrayOffsetColumnID(rs, id)
+	return 0, false, false, false
 }
 
-func isColumnRefScriptSymbol(
+func isColumnRefScriptSymbolFlat(
 	ctx defASTContext,
-	rs googlesql.ResolvedStatementNode,
+	fr *sqlir.FlatResolved,
 	colID int32,
 	pe *googlesql.ASTPathExpression,
 	name string,
@@ -146,23 +109,54 @@ func isColumnRefScriptSymbol(
 		return false
 	}
 
-	symExpr, ok := traceResolvedColScriptSymbol(rs, colID)
+	symExprID, ok := traceFlatResolvedColScriptSymbol(fr, colID)
 	if !ok {
 		return false
 	}
 
-	return isScriptSymbolInQueryScope(ctx.astStmt, pe, symExpr)
+	return isFlatScriptSymbolInQueryScope(ctx.astStmt, pe, fr, symExprID)
 }
 
-func traceResolvedColScriptSymbol(
-	rs googlesql.ResolvedStatementNode,
-	colID int32,
-) (googlesql.ResolvedNode, bool) {
-	if isNilNode(rs) {
-		return nil, false
+func buildFlatColLineageMaps(fr *sqlir.FlatResolved) (ccExprByID map[int32]uint32, setOpSrc map[int32]int32) {
+	if fr == nil {
+		return nil, nil
 	}
 
-	ccByID, setOpSrc := collectColLineageByID(rs)
+	ccExprByID = make(map[int32]uint32, len(fr.ComputedCols))
+	for i := range fr.ComputedCols {
+		cc := fr.ComputedCols[i]
+		ccExprByID[cc.ColID] = cc.ExprID
+	}
+
+	if len(fr.SetOps) > 0 {
+		setOpSrc = make(map[int32]int32)
+		for i := range fr.SetOps {
+			so := &fr.SetOps[i]
+			if len(so.InputColIDLists) == 0 {
+				continue
+			}
+			inCols := so.InputColIDLists[0]
+			limit := min(len(so.OutputColIDs), len(inCols))
+			for k := range limit {
+				if so.OutputColIDs[k] != 0 && inCols[k] != 0 {
+					setOpSrc[so.OutputColIDs[k]] = inCols[k]
+				}
+			}
+		}
+	}
+
+	return ccExprByID, setOpSrc
+}
+
+func traceFlatResolvedColScriptSymbol(
+	fr *sqlir.FlatResolved,
+	colID int32,
+) (uint32, bool) {
+	if fr == nil {
+		return sqlir.InvalidNode, false
+	}
+
+	ccExprByID, setOpSrc := buildFlatColLineageMaps(fr)
 	visited := make(map[int32]bool)
 	for !visited[colID] {
 		visited[colID] = true
@@ -171,118 +165,41 @@ func traceResolvedColScriptSymbol(
 			continue
 		}
 
-		cc, ok := ccByID[colID]
-		if !ok || isNilNode(cc) {
-			return nil, false
+		exprID, ok := ccExprByID[colID]
+		if !ok || exprID == sqlir.InvalidNode || int(exprID) >= len(fr.Exprs) {
+			return sqlir.InvalidNode, false
 		}
 
-		expr, _ := cc.Expr()
-		if isResolvedScriptSymbolNode(expr) {
-			return expr, true
+		if isFlatResolvedScriptSymbol(fr, exprID) {
+			return exprID, true
 		}
 
-		nextCR, isCR := expr.(*googlesql.ResolvedColumnRef)
-		if !isCR || isNilNode(nextCR) {
-			return nil, false
+		ex := fr.Exprs[exprID]
+		if googlesql.ResolvedNodeKind(ex.Kind) != googlesql.ResolvedNodeKindResolvedColumnRef || ex.ColID == 0 {
+			return sqlir.InvalidNode, false
 		}
-		nextCol, err := nextCR.Column()
-		if err != nil || isNilNode(nextCol) {
-			return nil, false
-		}
-		nextID, idErr := nextCol.ColumnId()
-		if idErr != nil {
-			return nil, false
-		}
-		colID = nextID
+		colID = ex.ColID
 	}
 
-	return nil, false
+	return sqlir.InvalidNode, false
 }
 
-func collectComputedColumnsByID(rs googlesql.ResolvedStatementNode) map[int32]*googlesql.ResolvedComputedColumn {
-	ccByID, _ := collectColLineageByID(rs)
-
-	return ccByID
-}
-
-func collectColLineageByID(rs googlesql.ResolvedStatementNode) (map[int32]*googlesql.ResolvedComputedColumn, map[int32]int32) {
-	ccByID := make(map[int32]*googlesql.ResolvedComputedColumn)
-	setOpSrc := make(map[int32]int32)
-
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		switch node := n.(type) {
-		case *googlesql.ResolvedComputedColumn:
-			if !isNilNode(node) {
-				if id, ok := resolvedComputedColID(node); ok {
-					ccByID[id] = node
-				}
-			}
-		case *googlesql.ResolvedSetOperationScan:
-			recordSetOpColMappings(node, setOpSrc)
-		default:
-		}
-		return true
-	})
-
-	return ccByID, setOpSrc
-}
-
-func resolvedComputedColID(cc *googlesql.ResolvedComputedColumn) (int32, bool) {
-	col, err := cc.Column()
-	if err != nil || isNilNode(col) {
-		return 0, false
-	}
-	id, idErr := col.ColumnId()
-
-	return id, idErr == nil
-}
-
-func recordSetOpColMappings(scan *googlesql.ResolvedSetOperationScan, setOpSrc map[int32]int32) {
-	if isNilNode(scan) {
-		return
-	}
-
-	colList, err1 := scan.ColumnList()
-	items, err2 := scan.InputItemList()
-	if err1 != nil || err2 != nil || len(items) == 0 || isNilNode(items[0]) {
-		return
-	}
-
-	inCols, err3 := items[0].OutputColumnList()
-	if err3 != nil {
-		return
-	}
-
-	limit := min(len(colList), len(inCols))
-	for k := range limit {
-		outCol := colList[k]
-		inCol := inCols[k]
-		if isNilNode(outCol) || isNilNode(inCol) {
-			continue
-		}
-		outID, errOut := outCol.ColumnId()
-		inID, errIn := inCol.ColumnId()
-		if errOut == nil && errIn == nil {
-			setOpSrc[outID] = inID
-		}
-	}
-}
-
-func isScriptSymbolInQueryScope(
+func isFlatScriptSymbolInQueryScope(
 	astStmt googlesql.ASTStatementNode,
 	pe *googlesql.ASTPathExpression,
-	symExpr googlesql.ResolvedNode,
+	fr *sqlir.FlatResolved,
+	symExprID uint32,
 ) bool {
-	if isNilNode(astStmt) {
+	if isNilNode(astStmt) || fr == nil || int(symExprID) >= len(fr.Exprs) {
 		return true
 	}
 
-	symS, symE, hasLoc := resolvedNodeByteRange(symExpr)
-	if !hasLoc {
+	ex := fr.Exprs[symExprID]
+	if ex.Start >= ex.End {
 		return true
 	}
 
-	boundary := enclosingSubqueryOrWithAt(astStmt, symS, symE)
+	boundary := enclosingSubqueryOrWithAt(astStmt, int(ex.Start), int(ex.End))
 	if isNilNode(boundary) {
 		return true
 	}
@@ -321,9 +238,9 @@ func astNodeContains(ancestor, desc googlesql.ASTNode) bool {
 	return false
 }
 
-func resolvedOrderOrGroupColDef(
+func resolvedOrderOrGroupColDefFlat(
 	ctx defASTContext,
-	rsList []googlesql.ResolvedStatementNode,
+	frList []*sqlir.FlatResolved,
 	pe *googlesql.ASTPathExpression,
 	idNode *googlesql.ASTIdentifier,
 	name string,
@@ -339,141 +256,108 @@ func resolvedOrderOrGroupColDef(
 		return nil, false
 	}
 
-	if hasResolvedScriptSymbolAt(rsList, s, e) {
+	if hasFlatResolvedScriptSymbolAt(frList, s, e) {
 		return nil, false
 	}
 
 	if isOrderExpr {
-		rs, obi, found := findResolvedOrderByItemAt(rsList, s, e)
+		fr, targetID, found := findFlatResolvedOrderByItemAt(frList, s, e)
 		if !found {
 			return nil, false
 		}
-		if isOrderByItemScriptSymbol(ctx.astStmt, rs, obi, pe) && !isSelectAliasRefInGroupOrOrderBy(ctx.snap, pe, name) {
+		if isFlatOrderByItemScriptSymbol(ctx.astStmt, fr, targetID, pe) && !isSelectAliasRefInGroupOrOrderBy(ctx.snap, pe, name) {
 			return nil, false
 		}
 		return []Location{}, true
 	}
 
-	if len(ctx.st.InnerResults) > len(rsList) {
+	if len(ctx.st.InnerResults) > len(frList) {
 		return nil, false
 	}
 
-	if isGroupByScriptSymbol(ctx.astStmt, rsList, pe, name) && !isSelectAliasRefInGroupOrOrderBy(ctx.snap, pe, name) {
+	if isFlatGroupByScriptSymbol(frList, pe, name) && !isSelectAliasRefInGroupOrOrderBy(ctx.snap, pe, name) {
 		return nil, false
 	}
 
 	return []Location{}, true
 }
 
-func hasResolvedScriptSymbolAt(rsList []googlesql.ResolvedStatementNode, s, e int) bool {
-	for _, rs := range rsList {
-		if isNilNode(rs) {
+func hasFlatResolvedScriptSymbolAt(frList []*sqlir.FlatResolved, s, e int) bool {
+	for _, fr := range frList {
+		if fr == nil {
 			continue
 		}
-		found := false
-		walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-			if found {
-				return false
+		for i := uint32(0); int(i) < len(fr.Exprs); i++ {
+			if !isFlatResolvedScriptSymbol(fr, i) {
+				continue
 			}
-			if !isResolvedScriptSymbolNode(n) {
+			ex := fr.Exprs[i]
+			if ex.Start < ex.End && int(ex.Start) == s && int(ex.End) == e {
 				return true
 			}
-			ns, ne, hasLoc := resolvedNodeByteRange(n)
-			if hasLoc && ns == s && ne == e {
-				found = true
-				return false
-			}
-			return true
-		})
-		if found {
-			return true
 		}
 	}
 
 	return false
 }
 
-func isResolvedScriptSymbolNode(n googlesql.ResolvedNode) bool {
-	switch node := n.(type) {
-	case *googlesql.ResolvedParameter:
-		return !isNilNode(node)
-	case *googlesql.ResolvedConstant:
-		return !isNilNode(node)
-	case *googlesql.ResolvedSystemVariable:
-		return !isNilNode(node)
+func isFlatResolvedScriptSymbol(fr *sqlir.FlatResolved, exprID uint32) bool {
+	if fr == nil || int(exprID) >= len(fr.Exprs) {
+		return false
+	}
+
+	switch googlesql.ResolvedNodeKind(fr.Exprs[exprID].Kind) {
+	case googlesql.ResolvedNodeKindResolvedParameter,
+		googlesql.ResolvedNodeKindResolvedConstant,
+		googlesql.ResolvedNodeKindResolvedSystemVariable:
+		return true
 	default:
 		return false
 	}
 }
 
-func findResolvedOrderByItemAt(
-	rsList []googlesql.ResolvedStatementNode,
+func findFlatResolvedOrderByItemAt(
+	frList []*sqlir.FlatResolved,
 	s, e int,
-) (googlesql.ResolvedStatementNode, *googlesql.ResolvedOrderByItem, bool) {
-	for _, rs := range rsList {
-		if isNilNode(rs) {
+) (*sqlir.FlatResolved, int32, bool) {
+	for _, fr := range frList {
+		if fr == nil {
 			continue
 		}
-		var matched *googlesql.ResolvedOrderByItem
-		walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-			if !isNilNode(matched) {
-				return false
+		for i := range fr.Exprs {
+			ex := fr.Exprs[i]
+			if googlesql.ResolvedNodeKind(ex.Kind) != googlesql.ResolvedNodeKindResolvedOrderByItem {
+				continue
 			}
-			obi, ok := n.(*googlesql.ResolvedOrderByItem)
-			if !ok || isNilNode(obi) {
-				return true
+			if ex.Start < ex.End && int(ex.Start) <= s && e <= int(ex.End) {
+				return fr, ex.ColID, true
 			}
-			os, oe, hasLoc := resolvedNodeByteRange(obi)
-			if hasLoc && os <= s && e <= oe {
-				matched = obi
-				return false
-			}
-			return true
-		})
-		if !isNilNode(matched) {
-			return rs, matched, true
 		}
 	}
 
-	return nil, nil, false
+	return nil, 0, false
 }
 
-func isOrderByItemScriptSymbol(
+func isFlatOrderByItemScriptSymbol(
 	astStmt googlesql.ASTStatementNode,
-	rs googlesql.ResolvedStatementNode,
-	obi *googlesql.ResolvedOrderByItem,
+	fr *sqlir.FlatResolved,
+	targetID int32,
 	pe *googlesql.ASTPathExpression,
 ) bool {
-	if isNilNode(rs) || isNilNode(obi) {
+	if fr == nil || targetID == 0 {
 		return false
 	}
 
-	cr, err := obi.ColumnRef()
-	if err != nil || isNilNode(cr) {
-		return false
-	}
-
-	col, err := cr.Column()
-	if err != nil || isNilNode(col) {
-		return false
-	}
-
-	targetID, err := col.ColumnId()
-	if err != nil {
-		return false
-	}
-
-	symExpr, ok := traceResolvedColScriptSymbol(rs, targetID)
+	symExprID, ok := traceFlatResolvedColScriptSymbol(fr, targetID)
 	if !ok {
 		return false
 	}
 
-	return isScriptSymbolInQueryScope(astStmt, pe, symExpr)
+	return isFlatScriptSymbolInQueryScope(astStmt, pe, fr, symExprID)
 }
 
-func isGroupByScriptSymbol(
-	astStmt googlesql.ASTStatementNode,
-	rsList []googlesql.ResolvedStatementNode,
+func isFlatGroupByScriptSymbol(
+	frList []*sqlir.FlatResolved,
 	pe *googlesql.ASTPathExpression,
 	name string,
 ) bool {
@@ -482,11 +366,11 @@ func isGroupByScriptSymbol(
 		return false
 	}
 
-	for _, rs := range rsList {
-		if isNilNode(rs) {
+	for _, fr := range frList {
+		if fr == nil {
 			continue
 		}
-		if stmtHasGroupByScriptSymbol(astStmt, rs, enclosingSel, name) {
+		if flatStmtHasGroupByScriptSymbol(fr, enclosingSel, name) {
 			return true
 		}
 	}
@@ -504,118 +388,100 @@ func enclosingSelectForGroupBy(pe *googlesql.ASTPathExpression) *googlesql.ASTSe
 	return nil
 }
 
-func stmtHasGroupByScriptSymbol(
-	astStmt googlesql.ASTStatementNode,
-	rs googlesql.ResolvedStatementNode,
+func flatStmtHasGroupByScriptSymbol(
+	fr *sqlir.FlatResolved,
 	enclosingSel *googlesql.ASTSelect,
 	name string,
 ) bool {
-	_ = astStmt
-	ccByID := collectComputedColumnsByID(rs)
-	found := false
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if found {
-			return false
+	ccExprByID, _ := buildFlatColLineageMaps(fr)
+	for i := range fr.ComputedCols {
+		cc := &fr.ComputedCols[i]
+		if !cc.IsAggregateGroup {
+			continue
 		}
-		agg, ok := n.(*googlesql.ResolvedAggregateScan)
-		if !ok || isNilNode(agg) {
+		if isFlatGroupByComputedColScriptSymbol(fr, ccExprByID, enclosingSel, cc, name) {
 			return true
 		}
-		gbList, err := agg.GroupByList()
-		if err != nil {
-			return true
-		}
-		for _, cc := range gbList {
-			if isGroupByComputedColScriptSymbol(ccByID, enclosingSel, cc, name) {
-				found = true
-				return false
-			}
-		}
-		return true
-	})
+	}
 
-	return found
+	return false
 }
 
-func isGroupByComputedColScriptSymbol(
-	ccByID map[int32]*googlesql.ResolvedComputedColumn,
+func isFlatGroupByComputedColScriptSymbol(
+	fr *sqlir.FlatResolved,
+	ccExprByID map[int32]uint32,
 	enclosingSel *googlesql.ASTSelect,
-	cc *googlesql.ResolvedComputedColumn,
+	cc *sqlir.ComputedColInfo,
 	name string,
 ) bool {
-	if isNilNode(cc) {
+	symExprID := resolveFlatGroupByComputedExpr(fr, ccExprByID, cc.ExprID)
+	if symExprID == sqlir.InvalidNode {
 		return false
 	}
 
-	symExpr := resolveGroupByComputedExpr(ccByID, cc)
-	if isNilNode(symExpr) {
+	if !matchesFlatGroupByScriptSymbolName(fr, cc, symExprID, name) {
 		return false
 	}
 
-	if !matchesGroupByScriptSymbolName(cc, symExpr, name) {
+	ex := fr.Exprs[symExprID]
+	if ex.Start >= ex.End {
 		return false
 	}
 
-	symS, symE, hasLoc := resolvedNodeByteRange(symExpr)
-	if !hasLoc {
-		return false
-	}
-
-	return isByteRangeDirectlyInSelect(enclosingSel, symS, symE)
+	return isByteRangeDirectlyInSelect(enclosingSel, int(ex.Start), int(ex.End))
 }
 
-func resolveGroupByComputedExpr(
-	ccByID map[int32]*googlesql.ResolvedComputedColumn,
-	cc *googlesql.ResolvedComputedColumn,
-) googlesql.ResolvedNode {
-	expr, _ := cc.Expr()
-	if isResolvedScriptSymbolNode(expr) {
-		return expr
+func resolveFlatGroupByComputedExpr(
+	fr *sqlir.FlatResolved,
+	ccExprByID map[int32]uint32,
+	exprID uint32,
+) uint32 {
+	if isFlatResolvedScriptSymbol(fr, exprID) {
+		return exprID
 	}
 
 	visited := make(map[int32]bool)
 	for {
-		cr, ok := expr.(*googlesql.ResolvedColumnRef)
-		if !ok || isNilNode(cr) {
-			return nil
+		if exprID == sqlir.InvalidNode || int(exprID) >= len(fr.Exprs) {
+			return sqlir.InvalidNode
 		}
-		col, err := cr.Column()
-		if err != nil || isNilNode(col) {
-			return nil
+		ex := fr.Exprs[exprID]
+		if googlesql.ResolvedNodeKind(ex.Kind) != googlesql.ResolvedNodeKindResolvedColumnRef || ex.ColID == 0 {
+			return sqlir.InvalidNode
 		}
-		colID, idErr := col.ColumnId()
-		if idErr != nil || visited[colID] {
-			return nil
+		if visited[ex.ColID] {
+			return sqlir.InvalidNode
 		}
-		visited[colID] = true
-		nextCC, ok := ccByID[colID]
-		if !ok || isNilNode(nextCC) {
-			return nil
+		visited[ex.ColID] = true
+
+		nextExprID, ok := ccExprByID[ex.ColID]
+		if !ok {
+			return sqlir.InvalidNode
 		}
-		expr, _ = nextCC.Expr()
-		if isResolvedScriptSymbolNode(expr) {
-			return expr
+		exprID = nextExprID
+		if isFlatResolvedScriptSymbol(fr, exprID) {
+			return exprID
 		}
 	}
 }
 
-func matchesGroupByScriptSymbolName(
-	cc *googlesql.ResolvedComputedColumn,
-	symExpr googlesql.ResolvedNode,
+func matchesFlatGroupByScriptSymbolName(
+	fr *sqlir.FlatResolved,
+	cc *sqlir.ComputedColInfo,
+	symExprID uint32,
 	name string,
 ) bool {
-	col, err := cc.Column()
-	if err == nil && !isNilNode(col) {
-		if colName, nErr := col.Name(); nErr == nil && strings.EqualFold(colName, name) {
-			return true
-		}
+	if col, ok := fr.ColumnByID(cc.ColID); ok && strings.EqualFold(col.Name, name) {
+		return true
 	}
 
-	if rc, ok := symExpr.(*googlesql.ResolvedConstant); ok && !isNilNode(rc) {
-		if cn, cErr := rc.Constant(); cErr == nil && !isNilNode(cn) {
-			if cnName, nErr := cn.Name(); nErr == nil && strings.EqualFold(cnName, name) {
-				return true
-			}
+	if fr.ExprKind(symExprID) == googlesql.ResolvedNodeKindResolvedConstant {
+		cnName := fr.ExprFunc(symExprID)
+		if strings.EqualFold(cnName, name) {
+			return true
+		}
+		if idx := strings.LastIndexByte(cnName, '.'); idx >= 0 && strings.EqualFold(cnName[idx+1:], name) {
+			return true
 		}
 	}
 
@@ -652,85 +518,27 @@ func isByteRangeDirectlyInSelect(sel *googlesql.ASTSelect, symS, symE int) bool 
 	return !nested
 }
 
-func stmtHasArrayOffsetColumnID(rs googlesql.ResolvedStatementNode, targetID int32) bool {
-	found := false
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if found {
-			return false
-		}
-
-		if offID, ok := arrayOffsetColumnID(n); ok && offID == targetID {
-			found = true
-			return false
-		}
-
-		return true
-	})
-
-	return found
-}
-
-func arrayOffsetColumnID(n googlesql.ResolvedNode) (int32, bool) {
-	var holder *googlesql.ResolvedColumnHolder
-	switch node := n.(type) {
-	case *googlesql.ResolvedArrayScan:
-		holder, _ = node.ArrayOffsetColumn()
-	case *googlesql.ResolvedDeleteStmt:
-		holder, _ = node.ArrayOffsetColumn()
-	case *googlesql.ResolvedUpdateStmt:
-		holder, _ = node.ArrayOffsetColumn()
-	default:
-		return 0, false
-	}
-
-	if isNilNode(holder) {
-		return 0, false
-	}
-
-	col, err := holder.Column()
-	if err != nil || isNilNode(col) {
-		return 0, false
-	}
-
-	id, err := col.ColumnId()
-	if err != nil {
-		return 0, false
-	}
-
-	return id, true
-}
-
-func isRangeVarMakeStructAtNode(rs googlesql.ResolvedStatementNode, idNode *googlesql.ASTIdentifier) bool {
-	if isNilNode(rs) {
+func flatStmtHasArrayOffsetColumnID(fr *sqlir.FlatResolved, targetID int32) bool {
+	if fr == nil || targetID == 0 {
 		return false
 	}
 
-	s, e, ok := astNodeByteRange(idNode)
-	if !ok || s >= e {
-		return false
-	}
-
-	found := false
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if found {
-			return false
-		}
-
-		ms, isMS := n.(*googlesql.ResolvedMakeStruct)
-		if !isMS || isNilNode(ms) {
+	for i := range fr.ArrayScans {
+		if fr.ArrayScans[i].OffsetColID == targetID {
 			return true
 		}
+	}
 
-		msS, msE, hasLoc := resolvedNodeByteRange(ms)
-		if hasLoc && msS == s && msE == e {
-			found = true
-			return false
+	for i := range fr.Exprs {
+		ex := fr.Exprs[i]
+		kind := googlesql.ResolvedNodeKind(ex.Kind)
+		if (kind == googlesql.ResolvedNodeKindResolvedDeleteStmt ||
+			kind == googlesql.ResolvedNodeKindResolvedUpdateStmt) && ex.ColID == targetID {
+			return true
 		}
+	}
 
-		return true
-	})
-
-	return found
+	return false
 }
 
 func isIdentOrBacktick(tok syntax.Token) bool {
@@ -744,7 +552,7 @@ func (e *Engine) definitionFromRepairedASTWASM(
 	origOff int,
 	localOff int,
 ) ([]Location, bool, int) {
-	repairedSQL, edits, changed := repairSQLForDefinition(st.SQL)
+	repairedSQL, edits, changed := repairSQLForAST(st.SQL)
 	if !changed && st.ParseErr != nil {
 		return nil, false, 0
 	}
@@ -768,131 +576,6 @@ func (e *Engine) definitionFromRepairedASTWASM(
 	locs, handled := definitionFromAST(ctx, repairedOff)
 
 	return locs, handled, len(repairedSQL)
-}
-
-func repairSQLForDefinition(stmtSQL string) (repaired string, edits []sqlInsertEdit, changed bool) {
-	tokens := syntax.Scan(stmtSQL)
-	nonTrivia := collectNonTriviaTokens(tokens)
-
-	for i, t := range nonTrivia {
-		if isDanglingDotForDef(stmtSQL, nonTrivia, i, t) {
-			edits = append(edits, sqlInsertEdit{
-				origPos: t.End,
-				length:  len(phantomCursorIdent),
-			})
-		}
-	}
-
-	if len(edits) == 0 {
-		closed := closeOpenDelimiters(stmtSQL)
-
-		return closed, nil, closed != stmtSQL
-	}
-
-	var b strings.Builder
-	b.Grow(len(stmtSQL) + len(edits)*len(phantomCursorIdent))
-
-	cursor := 0
-	for _, ed := range edits {
-		b.WriteString(stmtSQL[cursor:ed.origPos])
-		b.WriteString(phantomCursorIdent)
-		cursor = ed.origPos
-	}
-	b.WriteString(stmtSQL[cursor:])
-
-	closed := closeOpenDelimiters(b.String())
-
-	return closed, edits, true
-}
-
-func collectNonTriviaTokens(tokens []syntax.Token) []syntax.Token {
-	nonTrivia := make([]syntax.Token, 0, len(tokens))
-	for _, t := range tokens {
-		if !t.IsTrivia() {
-			nonTrivia = append(nonTrivia, t)
-		}
-	}
-
-	return nonTrivia
-}
-
-func isDanglingDotForDef(src string, nonTrivia []syntax.Token, i int, t syntax.Token) bool {
-	if t.Kind != syntax.TokenPunct || t.Text(src) != "." || i == 0 {
-		return false
-	}
-
-	if !isIdentOrBacktick(nonTrivia[i-1]) {
-		return false
-	}
-
-	if i+1 >= len(nonTrivia) {
-		return true
-	}
-
-	next := nonTrivia[i+1]
-	if next.Kind == syntax.TokenOperator && next.Text(src) == "*" {
-		return false
-	}
-
-	if !isIdentOrBacktick(next) {
-		return true
-	}
-
-	if next.Start > t.End && next.Kind == syntax.TokenIdent {
-		_, isKW := sqlKeywordSet[strings.ToUpper(next.Text(src))]
-
-		return isKW
-	}
-
-	return false
-}
-
-func mapOrigToRepaired(localOff int, edits []sqlInsertEdit) int {
-	repairedOff := localOff
-	for _, ed := range edits {
-		if ed.origPos <= localOff {
-			repairedOff += ed.length
-		}
-	}
-
-	return repairedOff
-}
-
-func makeRepairedSpanUnmapper(origLen int, edits []sqlInsertEdit) func(s, e int) (int, int, bool) {
-	totalInserted := 0
-	for _, ed := range edits {
-		totalInserted += ed.length
-	}
-	baseLimit := origLen + totalInserted
-
-	return func(repS, repE int) (int, int, bool) {
-		if repS < 0 || repS >= repE || repE > baseLimit {
-			return 0, 0, false
-		}
-
-		origS, origE := repS, repE
-		cumShift := 0
-		for _, ed := range edits {
-			edStart := ed.origPos + cumShift
-			edEnd := edStart + ed.length
-			cumShift += ed.length
-
-			if repS < edEnd && edStart < repE {
-				return 0, 0, false
-			}
-
-			if edEnd <= repS {
-				origS -= ed.length
-				origE -= ed.length
-			}
-		}
-
-		if origS < 0 || origS >= origE || origE > origLen {
-			return 0, 0, false
-		}
-
-		return origS, origE, true
-	}
 }
 
 type tokenScope struct {

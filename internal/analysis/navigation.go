@@ -116,18 +116,6 @@ func nextNonTriviaJinjaToken(tokens []syntax.Token, from, limit int) (syntax.Tok
 	return syntax.Token{}, -1, false
 }
 
-// Definition returns go-to-definition locations for the symbol at pos in uri.
-func stmtNeedsEphemeralWASM(st *AnalyzedStatement) bool {
-	if st == nil || st.ParseErr != nil {
-		return false
-	}
-	if isNilNode(st.ASTStmt) {
-		return true
-	}
-
-	return len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt) && len(st.FlatResolved) > 0
-}
-
 // Definition returns the declaration locations for the symbol at pos in uri.
 func (e *Engine) Definition(ctx context.Context, uri string, pos syntax.Position) ([]Location, error) {
 	if err := ctx.Err(); err != nil {
@@ -192,16 +180,22 @@ func (s *Snapshot) Definition(ctx context.Context, pos syntax.Position) ([]Locat
 		return []Location{}, nil
 	}
 
-	reparse := stmtNeedsEphemeralWASM(st)
+	needsAST := isNilNode(st.ASTStmt) && st.ParseErr == nil && st.SQL != ""
 	var (
 		locs      []Location
 		workBytes int
 	)
 	wasm.WithLock(func() {
-		if reparse {
-			e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
-				locs, workBytes = e.definitionInSQLWASM(uri, snap, freshSt, tok, origOff, localOff)
-			})
+		if needsAST {
+			// FlatResolved stays resident past 64 statements / 64 KiB, so only an
+			// ephemeral parser AST is needed — never a full script re-analysis.
+			parseOut, parsedStmt, parseErr := e.parseSingleStatementWASM(st.SQL)
+			tmpSt := *st
+			if parseErr == nil && !isNilNode(parsedStmt) {
+				defer runtime.KeepAlive(parseOut)
+				tmpSt.ASTStmt = parsedStmt
+			}
+			locs, workBytes = e.definitionInSQLWASM(uri, snap, &tmpSt, tok, origOff, localOff)
 			workBytes += len(st.SQL)
 
 			return
@@ -812,9 +806,9 @@ func definitionFromSingleIdentPath(
 		return []Location{loc}
 	}
 
-	rsList := resolvedStmtList(ctx.st)
+	frList := ctx.st.FlatResolved
 	s, e, hasRange := astNodeByteRange(idNode)
-	resolvedAsScriptSymbol := len(rsList) > 0 && hasRange && hasResolvedScriptSymbolAt(rsList, s, e)
+	resolvedAsScriptSymbol := len(frList) > 0 && hasRange && hasFlatResolvedScriptSymbolAt(frList, s, e)
 	if !resolvedAsScriptSymbol && isSelectAliasRefInGroupOrOrderBy(ctx.snap, pe, name) {
 		return []Location{}
 	}
@@ -3543,14 +3537,14 @@ func resolvedColumnRefDef(
 	idNode *googlesql.ASTIdentifier,
 	name string,
 ) ([]Location, bool) {
-	rsList := resolvedStmtList(ctx.st)
-	if len(rsList) == 0 || isDotStarQualifier(pe) {
+	frList := ctx.st.FlatResolved
+	if len(frList) == 0 || isDotStarQualifier(pe) {
 		return nil, false
 	}
 
-	rs, colID, hasColID, matchedCR, isOffsetCol := classifyResolvedColumnRefInListWithID(rsList, idNode)
+	fr, colID, hasColID, matchedCR, isOffsetCol := classifyResolvedColumnRefInFlatWithID(frList, idNode)
 	if !matchedCR {
-		return resolvedOrderOrGroupColDef(ctx, rsList, pe, idNode, name)
+		return resolvedOrderOrGroupColDefFlat(ctx, frList, pe, idNode, name)
 	}
 
 	if isOffsetCol {
@@ -3559,7 +3553,7 @@ func resolvedColumnRefDef(
 		}
 	}
 
-	if hasColID && isColumnRefScriptSymbol(ctx, rs, colID, pe, name) {
+	if hasColID && isColumnRefScriptSymbolFlat(ctx, fr, colID, pe, name) {
 		return nil, false
 	}
 
@@ -3774,16 +3768,16 @@ func canResolveRangeVarAlias(
 		return true
 	}
 
-	rsList := resolvedStmtList(st)
-	if len(rsList) == 0 {
+	frList := st.FlatResolved
+	if len(frList) == 0 {
 		return true
 	}
 
-	if isRangeVarMakeStructInList(rsList, idNode) {
+	if isRangeVarMakeStructInFlat(frList, idNode) {
 		return true
 	}
 
-	return len(st.InnerResults) > len(rsList) && !isResolvedColumnRefInList(rsList, idNode)
+	return len(st.InnerResults) > len(frList) && !isResolvedColumnRefInFlat(frList, idNode)
 }
 
 func isDotStarQualifier(pe *googlesql.ASTPathExpression) bool {
@@ -3839,6 +3833,10 @@ func definitionFromQualifierSegment(
 
 	if loc, ok := findEnclosingAliasDefinition(ctx, pe, name, false); ok {
 		return []Location{loc}
+	}
+
+	if _, ok := findEnclosingWithOffsetDefinition(ctx, pe, name); ok {
+		return []Location{}
 	}
 
 	if loc, ok := findEnclosingForInVarDefinition(ctx, pe, name); ok {
