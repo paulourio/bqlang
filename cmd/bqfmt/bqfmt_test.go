@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -576,87 +579,138 @@ func TestBqfmtWalkSymlinksAndWriteSafety(t *testing.T) {
 	})
 }
 
-func TestBackupFileUsesSiblingDirForBareFilename(t *testing.T) {
+func TestWriteFileAtomicUsesSiblingDirForBareFilename(t *testing.T) {
 	// Uses t.Chdir, so this test intentionally runs sequentially.
 	dir := t.TempDir()
 	t.Chdir(dir)
 
+	require.NoError(t, os.WriteFile("query.sql", []byte("select 1"), 0o600))
+
 	runner := &cliRunner{fdSem: make(chan struct{}, 2)}
 
-	bakname, err := runner.backupFile("query.sql", []byte("SELECT 1\n"), 0o600)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(bakname) })
+	require.NoError(t, runner.writeFile("query.sql", []byte("SELECT 1\n"), 0o600))
 
-	assert.Equal(t, ".", filepath.Dir(bakname))
-
-	info, err := os.Stat(bakname)
+	info, err := os.Stat("query.sql")
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 
-	data, err := os.ReadFile(bakname)
+	data, err := os.ReadFile("query.sql")
 	require.NoError(t, err)
 	assert.Equal(t, "SELECT 1\n", string(data))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1)
 }
 
-func TestRestoreOriginalAndReadSizeMismatch(t *testing.T) {
+func TestAtomicWriteReadBoundsFIFOAndCancellation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("restoreOriginal restores shorter original bytes and removes backup", func(t *testing.T) {
+	t.Run("writeFile resolves cross-directory symlink parent and preserves symlink", func(t *testing.T) {
 		t.Parallel()
 
-		dir := t.TempDir()
-		target := filepath.Join(dir, "query.sql")
-		bak := filepath.Join(dir, "query.sql.bak")
-		orig := []byte("SELECT 1\n")
-		longer := []byte("SELECT 1, 2, 3, 4, 5\n")
+		targetDir := t.TempDir()
+		linkDir := t.TempDir()
+		realPath := filepath.Join(targetDir, "real.sql")
+		linkPath := filepath.Join(linkDir, "link.sql")
 
-		require.NoError(t, os.WriteFile(target, longer, 0o600))
-		require.NoError(t, os.WriteFile(bak, orig, 0o600))
+		require.NoError(t, os.WriteFile(realPath, []byte("select 1"), 0o640))
+		require.NoError(t, os.Symlink(realPath, linkPath))
 
-		fout, err := os.OpenFile(target, os.O_WRONLY, 0o600)
+		runner := &cliRunner{fdSem: make(chan struct{}, 2)}
+		require.NoError(t, runner.writeFile(linkPath, []byte("SELECT 1\n"), 0o640))
+
+		linkInfo, err := os.Lstat(linkPath)
 		require.NoError(t, err)
+		assert.Equal(t, os.ModeSymlink, linkInfo.Mode().Type())
 
-		var restoreErr error
-
-		restoreOriginal(fout, orig, len(longer), bak, func(rerr error) {
-			restoreErr = rerr
-		})
-
-		require.NoError(t, restoreErr)
-
-		got, err := os.ReadFile(target)
+		got, err := os.ReadFile(realPath)
 		require.NoError(t, err)
-		assert.Equal(t, string(orig), string(got))
+		assert.Equal(t, "SELECT 1\n", string(got))
 
-		_, statErr := os.Stat(bak)
-		assert.True(t, os.IsNotExist(statErr), "backup should be removed after successful restore")
+		targetEntries, err := os.ReadDir(targetDir)
+		require.NoError(t, err)
+		assert.Len(t, targetEntries, 1)
+
+		linkEntries, err := os.ReadDir(linkDir)
+		require.NoError(t, err)
+		assert.Len(t, linkEntries, 1)
 	})
 
-	t.Run("restoreOriginal preserves backup and invokes callback on write failure", func(t *testing.T) {
+	t.Run("readFile enforces maxInputBytes on regular files and stdin", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		target := filepath.Join(dir, "query.sql")
-		bak := filepath.Join(dir, "query.sql.bak")
-		orig := []byte("SELECT 1\n")
+		f := filepath.Join(dir, "big.sql")
+		require.NoError(t, os.WriteFile(f, []byte("SELECT 1234567890"), 0o600))
 
-		require.NoError(t, os.WriteFile(target, orig, 0o600))
-		require.NoError(t, os.WriteFile(bak, orig, 0o600))
-
-		fout, err := os.OpenFile(target, os.O_WRONLY, 0o600)
+		info, err := os.Stat(f)
 		require.NoError(t, err)
-		require.NoError(t, fout.Close()) // force WriteAt failure
 
-		var restoreErr error
+		runner := &cliRunner{
+			fdSem:         make(chan struct{}, 2),
+			maxInputBytes: 8,
+		}
 
-		restoreOriginal(fout, orig, len(orig), bak, func(rerr error) {
-			restoreErr = rerr
+		_, err = runner.readFile(f, info, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed")
+
+		_, err = runner.readFile("<standard input>", nil, strings.NewReader("SELECT 1234567890"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed")
+
+		okData, err := runner.readFile("<standard input>", nil, strings.NewReader("SELECT 1"))
+		require.NoError(t, err)
+		assert.Equal(t, "SELECT 1", string(okData))
+	})
+
+	t.Run("directory walk skips non-regular .sql FIFOs and symlinks to FIFOs", func(t *testing.T) {
+		t.Parallel()
+
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFOs are Unix-specific")
+		}
+
+		dir := t.TempDir()
+		fifoPath := filepath.Join(dir, "pipe.sql")
+		require.NoError(t, syscall.Mkfifo(fifoPath, 0o600))
+		require.NoError(t, os.Symlink(fifoPath, filepath.Join(dir, "link_pipe.sql")))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ok.sql"), []byte("select 1"), 0o600))
+
+		var stdout, stderr bytes.Buffer
+
+		code := run([]string{dir}, strings.NewReader(""), &stdout, &stderr)
+		require.Equal(t, 0, code, stderr.String())
+		assert.Equal(t, "SELECT 1\n", stdout.String())
+	})
+
+	t.Run("canceled context stops execute, walkDirectory, processFile, and sequencer.Add", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		f := filepath.Join(dir, "query.sql")
+		require.NoError(t, os.WriteFile(f, []byte("select 1"), 0o600))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var stdout, stderr bytes.Buffer
+
+		code := runWithContext(ctx, []string{"-workers", "1", dir}, strings.NewReader(""), &stdout, &stderr)
+		assert.Equal(t, 2, code)
+		assert.Empty(t, stdout.String())
+
+		// Verify sequencer.Add drops new work and GetExitCode does not deadlock.
+		seq := newSequencer(ctx, 1024, &stdout, &stderr)
+		ran := false
+		seq.Add(1, func(*reporter) error {
+			ran = true
+
+			return nil
 		})
-
-		require.Error(t, restoreErr)
-
-		_, statErr := os.Stat(bak)
-		require.NoError(t, statErr, "backup must be preserved when restore fails")
+		assert.Equal(t, 0, seq.GetExitCode())
+		assert.False(t, ran)
 	})
 
 	t.Run("readFile detects shrinking and growing files during read", func(t *testing.T) {

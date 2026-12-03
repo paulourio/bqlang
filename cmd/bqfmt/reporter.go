@@ -13,6 +13,7 @@ import (
 // A sequencer performs concurrent tasks that may write output, emitting that
 // output in a deterministic order.
 type sequencer struct {
+	ctx       context.Context //nolint:containedctx // run-scoped signal context for bounded semaphore acquisition
 	maxWeight int64
 	sem       *semaphore.Weighted
 	prev      <-chan *reporterState
@@ -36,13 +37,18 @@ const exclusive = -1
 
 // newSequencer returns a sequencer that allows concurrent tasks up to maxWeight
 // and writes tasks' output to out and errOut.
-func newSequencer(maxWeight int64, out, errOut io.Writer) *sequencer {
+func newSequencer(ctx context.Context, maxWeight int64, out, errOut io.Writer) *sequencer {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	sem := semaphore.NewWeighted(maxWeight)
 
 	prev := make(chan *reporterState, 1)
 	prev <- &reporterState{out: out, errOut: errOut}
 
 	return &sequencer{
+		ctx:       ctx,
 		maxWeight: maxWeight,
 		sem:       sem,
 		prev:      prev,
@@ -71,12 +77,22 @@ func fileWeight(path string, info fs.FileInfo) int64 {
 }
 
 // Add blocks until the sequencer has enough weight to spare, then runs f.
+// When the sequencer's context is canceled, Add returns immediately without
+// scheduling new work.
 func (s *sequencer) Add(weight int64, f func(*reporter) error) {
+	if s.ctx.Err() != nil {
+		return
+	}
+
 	if weight < 0 || weight > s.maxWeight {
 		weight = s.maxWeight
 	}
 
-	if err := s.sem.Acquire(context.Background(), weight); err != nil {
+	if err := s.sem.Acquire(s.ctx, weight); err != nil {
+		if s.ctx.Err() != nil {
+			return
+		}
+
 		weight = 0
 		f = func(*reporter) error { return fmt.Errorf("acquire semaphore: %w", err) }
 	}
@@ -101,17 +117,15 @@ func (s *sequencer) AddReport(err error) {
 	s.Add(0, func(*reporter) error { return err })
 }
 
-// GetExitCode waits for all tasks to complete and returns the process exit code.
+// GetExitCode waits for all scheduled tasks to complete and returns the
+// accumulated process exit code without scheduling new work.
 func (s *sequencer) GetExitCode() int {
-	c := make(chan int, 1)
+	st := <-s.prev
+	next := make(chan *reporterState, 1)
+	next <- st
+	s.prev = next
 
-	s.Add(0, func(r *reporter) error {
-		c <- r.ExitCode()
-
-		return nil
-	})
-
-	return <-c
+	return st.exitCode
 }
 
 func (r *reporter) getState() *reporterState {

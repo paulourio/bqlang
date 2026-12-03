@@ -75,4 +75,24 @@ func TestBqdumpCLI(t *testing.T) {
 		assert.Equal(t, 2, code)
 		assert.Contains(t, stderr.String(), "mode must be script or statement")
 	})
+
+	t.Run("readInputWithLimit rejects oversized stdin and files", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := readInputWithLimit("", strings.NewReader("SELECT 1234567890"), 8)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed")
+
+		dir := t.TempDir()
+		bigFile := filepath.Join(dir, "big.sql")
+		require.NoError(t, os.WriteFile(bigFile, []byte("SELECT 1234567890"), 0o600))
+
+		_, err = readInputWithLimit(bigFile, strings.NewReader(""), 8)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds maximum allowed")
+
+		ok, err := readInputWithLimit(bigFile, strings.NewReader(""), 64)
+		require.NoError(t, err)
+		assert.Equal(t, "SELECT 1234567890", ok)
+	})
 }

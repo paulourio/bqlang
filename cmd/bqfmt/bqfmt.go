@@ -35,10 +35,11 @@ type cliRunner struct {
 	cfg           *configLoader
 	fdSem         chan struct{}
 	stdin         io.Reader
+	maxInputBytes int64
 	// pool spreads formatting over this process's parser and worker
 	// processes; nil formats every file here.
 	pool *workerpool.Pool
-	ctx  context.Context //nolint:containedctx // run-scoped signal context for workerpool calls
+	ctx  context.Context //nolint:containedctx // run-scoped signal context for cancellation and workerpool calls
 }
 
 const maxOpenFiles = 200
@@ -48,9 +49,19 @@ func main() {
 		os.Exit(serveFormatWorker(os.Stdin, os.Stdout, os.Stderr))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+
+	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		// Restore default signal disposition on first signal so a second
+		// SIGINT/SIGTERM terminates immediately if a parser call is in flight.
+		stop()
+	}()
+
 	code := runWithContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	stop()
+	cancelBase()
 	os.Exit(code)
 }
 
@@ -59,6 +70,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 }
 
 func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	if len(args) > 0 && args[0] == "config" {
 		return runConfigCommand(args[1:], stdout, stderr)
 	}
@@ -152,12 +167,16 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 
 	maxWeight := (2 << 20) * int64(runtime.GOMAXPROCS(0))
-	seq := newSequencer(maxWeight, stdout, stderr)
+	seq := newSequencer(ctx, maxWeight, stdout, stderr)
 	runner.execute(seq, flagSet.Args())
 
 	code := seq.GetExitCode()
 	if runner.pool != nil {
 		workersStarted.Store(int64(runner.pool.Started()))
+	}
+
+	if ctx.Err() != nil && code == 0 {
+		return 2
 	}
 
 	return code
@@ -171,7 +190,27 @@ func versionString() string {
 	return buildinfo.Version(version)
 }
 
+func (c *cliRunner) ctxErr() error {
+	if c.ctx == nil {
+		return nil
+	}
+
+	return c.ctx.Err()
+}
+
+func (c *cliRunner) ctxDone() <-chan struct{} {
+	if c.ctx == nil {
+		return nil
+	}
+
+	return c.ctx.Done()
+}
+
 func (c *cliRunner) execute(s *sequencer, paths []string) {
+	if c.ctxErr() != nil {
+		return
+	}
+
 	if len(paths) == 0 {
 		if c.write {
 			s.AddReport(errors.New("error: cannot use -w with standard input"))
@@ -192,6 +231,10 @@ func (c *cliRunner) execute(s *sequencer, paths []string) {
 	}
 
 	for _, target := range paths {
+		if c.ctxErr() != nil {
+			return
+		}
+
 		info, err := os.Stat(target)
 		if err != nil {
 			s.AddReport(err)
@@ -213,6 +256,10 @@ func (c *cliRunner) execute(s *sequencer, paths []string) {
 
 func (c *cliRunner) walkDirectory(s *sequencer, target string) {
 	walkErr := filepath.WalkDir(target, func(path string, entry fs.DirEntry, werr error) error {
+		if c.ctxErr() != nil {
+			return filepath.SkipAll
+		}
+
 		if werr != nil {
 			s.AddReport(werr)
 
@@ -260,16 +307,24 @@ func resolveWalkEntry(path string, entry fs.DirEntry) (fs.FileInfo, bool, error)
 			return nil, false, err
 		}
 
-		if info.IsDir() {
+		if !info.Mode().IsRegular() {
 			return nil, false, nil
 		}
 
 		return info, true, nil
 	}
 
+	if !entry.Type().IsRegular() {
+		return nil, false, nil
+	}
+
 	info, err := entry.Info()
 	if err != nil {
 		return nil, false, err
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, false, nil
 	}
 
 	return info, true, nil
@@ -287,8 +342,16 @@ func isBQLFile(f fs.DirEntry) bool {
 
 // processFile formats a single file or standard input (when info == nil).
 func (c *cliRunner) processFile(filename string, info fs.FileInfo, in io.Reader, r *reporter) error {
+	if err := c.ctxErr(); err != nil {
+		return err
+	}
+
 	src, err := c.readFile(filename, info, in)
 	if err != nil {
+		return err
+	}
+
+	if err = c.ctxErr(); err != nil {
 		return err
 	}
 
@@ -318,13 +381,16 @@ func (c *cliRunner) processFile(filename string, info fs.FileInfo, in io.Reader,
 		return err
 	}
 
-	return c.emitResult(filename, info, src, input, resp.Result, r)
+	if err := c.ctxErr(); err != nil {
+		return err
+	}
+
+	return c.emitResult(filename, info, input, resp.Result, r)
 }
 
 func (c *cliRunner) emitResult(
 	filename string,
 	info fs.FileInfo,
-	src []byte,
 	input string,
 	result string,
 	r *reporter,
@@ -361,7 +427,7 @@ func (c *cliRunner) emitResult(
 		}
 
 		perm := info.Mode().Perm()
-		if werr := c.writeFile(filename, src, []byte(result), perm, r); werr != nil {
+		if werr := c.writeFile(filename, []byte(result), perm); werr != nil {
 			return werr
 		}
 	}

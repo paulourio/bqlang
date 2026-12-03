@@ -59,19 +59,43 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
+const defaultMaxInputBytes int64 = 64 << 20
+
 func readInput(filename string, stdin io.Reader) (string, error) {
+	return readInputWithLimit(filename, stdin, defaultMaxInputBytes)
+}
+
+func readInputWithLimit(filename string, stdin io.Reader, limit int64) (string, error) {
 	if filename == "" {
-		data, err := io.ReadAll(stdin)
+		data, err := io.ReadAll(io.LimitReader(stdin, limit+1))
 		if err != nil {
 			return "", fmt.Errorf("read stdin: %w", err)
+		}
+
+		if int64(len(data)) > limit {
+			return "", fmt.Errorf("read stdin: input exceeds maximum allowed %d bytes", limit)
 		}
 
 		return string(data), nil
 	}
 
-	data, err := os.ReadFile(filename)
+	f, err := os.Open(filename)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", filename, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size() > limit {
+		return "", fmt.Errorf("read %s: file size %d exceeds maximum allowed %d bytes", filename, info.Size(), limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", filename, err)
+	}
+
+	if int64(len(data)) > limit {
+		return "", fmt.Errorf("read %s: input exceeds maximum allowed %d bytes", filename, limit)
 	}
 
 	return string(data), nil

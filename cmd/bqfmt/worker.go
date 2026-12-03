@@ -118,6 +118,10 @@ func serveFormatWorker(in io.Reader, out, stderr io.Writer) int {
 // through the pool's local slot, or a worker's. Without a pool, or when the
 // pool cannot run the request, it formats here.
 func (c *cliRunner) format(input string, opts *formatter.PrintOptions) formatResponse {
+	if err := c.ctxErr(); err != nil {
+		return formatResponse{Stage: stageFormat, Err: err.Error()}
+	}
+
 	if c.pool == nil {
 		return formatChecked(input, opts, nil)
 	}
