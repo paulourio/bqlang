@@ -13,6 +13,16 @@ This file tracks open work for `bqlang`. Delivered optimizations, benchmark hist
 
   Done when each upstream RPC is either landed with a pinned idle P-core A/B improvement (with golden and corpus tests unchanged) or closed with its measured reason.
 
+## Requested by `bqui` (View Partition Discovery)
+
+The `bqui` app previews a view that reads a table with `require_partition_filter` by filtering the view's partition column to its most recent data. Its first version (2026-12-03, branch `worktree-preview-partitioned`, `internal/app/previewfilter.go`) finds the latest partition through `INFORMATION_SCHEMA.PARTITIONS` on the base table. Most such views are authorized views, so the caller cannot read the base table and that lookup fails. The search for recent data moves into `catalog.Store`, which already holds each view's partition column, its dry-run client and `cache.db`. The `bqui` app then only calls the Store when its Preview tab opens, shows "Finding the most recent partition…", and builds the preview's `WHERE` clause from the answer.
+
+- [x] **Run single-identity view-partition engine checks in `e2e/bqverify_partitions_test.go`.** Verified live against `ff-homelab` (`US`, 2026-12-03) and cited in `docs/view-partition-discovery.md` (unfiltered view rejection naming base table and column, dry-run byte drop + `referencedTables`, string literals on `DATE`/`DATETIME`/hourly `TIMESTAMP`, `DATE_ADD` pruning vs `FORMAT_DATE` non-pruning, stepped dry-run widening `15 -> 31 -> 61`, and live `Store.LatestPartition` via `INFORMATION_SCHEMA.PARTITIONS`). A second restricted service account (`BQLANG_VERIFY_RESTRICTED_SA`) was rejected; `Store.LatestPartition` tries `INFORMATION_SCHEMA.PARTITIONS` directly and silently falls back through the view on failure.
+- [ ] **Adopt `Store.LatestPartition` in `bqui` (implemented and live-verified in `bqlang`).** Shipped `Store.WaitForViewPartition`, `Store.LatestPartition`, `Store.CachedLatestPartition`, and `RestClient.QuerySingleCell` (`catalog/latest_partition.go`, `catalog/view_probe.go`, `catalog/diskcache.go`) with unit, bound, concurrency, cache-TTL, and live `bigquery_verify` coverage.
+
+  Done when `bqui` bumps `bqlang` and replaces `internal/app/previewfilter.go` with `Store.LatestPartition`.
+- [x] **Pin the lifetime of discovered view partitioning.** Covered by `TestViewPartitionLifetimeProjectTTLAndRefresh` in `catalog/view_probe_test.go` (probed partitioning survives restart via `cache.db` past base `cache_ttl_seconds` up to `project_cache_ttl_seconds`, expires after the project TTL, and drops on `RefreshTable` / `RefreshAll`) and documented in `docs/config.md`.
+
 ## Blocked on `bqui` (Adoption & Verification)
 
 All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`v1.15.0`; remaining exit criteria execute in the `bqui` repository.
