@@ -371,7 +371,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 			return nil, fmt.Errorf("NewServer default LSP options: %w", err)
 		}
 
-		defaultLSPOpts = cloneLSPOptions(opts.DefaultLSPOptions)
+		defaultLSPOpts = bqconfig.CloneOrDefaultLSPOptions(opts.DefaultLSPOptions)
 	}
 
 	loader := opts.Loader
@@ -423,20 +423,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	return s, nil
 }
 
-func cloneLSPOptions(opts *bqconfig.LSPOptions) *bqconfig.LSPOptions {
-	if opts == nil {
-		return bqconfig.DefaultLSPOptions()
-	}
-
-	return opts.Clone()
-}
-
 func (s *Server) baseLSPOptions() *bqconfig.LSPOptions {
-	if s.defaultLSPOptions != nil {
-		return s.defaultLSPOptions.Clone()
-	}
-
-	return bqconfig.DefaultLSPOptions()
+	return bqconfig.CloneOrDefaultLSPOptions(s.defaultLSPOptions)
 }
 
 func (s *Server) loadInitialDefaultConfig() *bqconfig.LoadedConfig {
@@ -2506,7 +2494,7 @@ func (s *Server) effectiveClientLSP() (*bqconfig.LSPOptions, bqconfig.LSPDefined
 			return nil, bqconfig.LSPDefinedFields{}
 		}
 
-		return cloneLSPOptions(clientLSP), clientDef
+		return bqconfig.CloneOrDefaultLSPOptions(clientLSP), clientDef
 	}
 
 	effLSP := bqconfig.MergeLSPOptionsOver(s.defaultLSPOptions, clientLSP, clientDef, nil, bqconfig.LSPDefinedFields{})

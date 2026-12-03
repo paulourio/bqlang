@@ -709,7 +709,7 @@ type projectedSplit struct {
 
 // NewEngine creates an incremental analysis Engine using defaultStore and defaultOpts.
 func NewEngine(defaultStore *catalog.Store, defaultOpts *bqconfig.LSPOptions) (*Engine, error) {
-	opts := cloneLSPOptions(defaultOpts)
+	opts := bqconfig.CloneOrDefaultLSPOptions(defaultOpts)
 	if defaultStore == nil {
 		var err error
 		defaultStore, err = catalog.NewStore(opts)
@@ -746,14 +746,6 @@ func NewEngine(defaultStore *catalog.Store, defaultOpts *bqconfig.LSPOptions) (*
 		linter:       l,
 		docs:         make(map[string]*docEntry),
 	}, nil
-}
-
-func cloneLSPOptions(opts *bqconfig.LSPOptions) *bqconfig.LSPOptions {
-	if opts == nil {
-		return bqconfig.DefaultLSPOptions()
-	}
-
-	return opts.Clone()
 }
 
 func cloneOptionalLSPOptions(opts *bqconfig.LSPOptions) *bqconfig.LSPOptions {
@@ -831,7 +823,7 @@ func (e *Engine) buildPreparedLintInputs(
 func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 	out := DocumentConfig{
 		Store:        e.defaultStore,
-		Options:      cloneLSPOptions(e.defaultOpts),
+		Options:      bqconfig.CloneOrDefaultLSPOptions(e.defaultOpts),
 		PrintOptions: formatter.DefaultPrintOptions(),
 	}
 	if cfg == nil {
@@ -857,7 +849,7 @@ func (e *Engine) normalizeConfig(cfg *DocumentConfig) normalizedConfig {
 
 	hasExplicitOptions := false
 	if cfg.Options != nil {
-		out.Options = cloneLSPOptions(cfg.Options)
+		out.Options = bqconfig.CloneOrDefaultLSPOptions(cfg.Options)
 		hasExplicitOptions = true
 	} else {
 		var (
@@ -1307,7 +1299,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		Text:                 entry.text,
 		FilePath:             entry.cfg.FilePath,
 		Options:              entry.cfg.Options,
-		DefaultOptions:       cloneLSPOptions(e.defaultOpts),
+		DefaultOptions:       bqconfig.CloneOrDefaultLSPOptions(e.defaultOpts),
 		HasExplicitOptions:   entry.hasExplicitOptions,
 		PrintOptions:         entry.cfg.PrintOptions,
 		LoadedConfig:         entry.cfg.LoadedConfig,

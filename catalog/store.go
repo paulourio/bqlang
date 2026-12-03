@@ -196,7 +196,7 @@ type Store struct {
 // NewStore creates a Store initialized with opts, loading static schemas from
 // opts.SchemaDirs and starting background fetch workers when BigQueryAPIEnabled is true.
 func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, error) {
-	cfg := cloneLSPOptions(opts)
+	cfg := *bqconfig.CloneOrDefaultLSPOptions(opts)
 	policy := buildCacheTTLPolicy(&cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -282,14 +282,6 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 	}
 
 	return s, nil
-}
-
-func cloneLSPOptions(opts *bqconfig.LSPOptions) bqconfig.LSPOptions {
-	if opts == nil {
-		return *bqconfig.DefaultLSPOptions()
-	}
-
-	return *opts.Clone()
 }
 
 // Subscribe registers fn to run after each async table fetch completes
