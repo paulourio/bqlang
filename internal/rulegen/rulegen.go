@@ -147,7 +147,7 @@ func Write(root string, files Files) error {
 			return fmt.Errorf("rulegen: create directory for %s: %w", rel, err)
 		}
 
-		if err := os.WriteFile(dst, files[rel], 0o600); err != nil {
+		if err := os.WriteFile(dst, files[rel], 0o644); err != nil { //nolint:gosec // G306: umask-respecting permissions for generated docs and schema
 			return fmt.Errorf("rulegen: write %s: %w", rel, err)
 		}
 	}

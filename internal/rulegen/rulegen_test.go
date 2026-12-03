@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -244,6 +245,15 @@ func TestWriteAndStale(t *testing.T) {
 	_, err = os.Stat(orphan)
 	require.ErrorIs(t, err, os.ErrNotExist, "Write must remove pages for rules that no longer exist")
 
+	// Generated files must use umask-respecting 0o644 permissions rather than 0o600.
+	probePath := filepath.Join(root, "probe-0644")
+	require.NoError(t, os.WriteFile(probePath, []byte("x"), 0o644))
+	probeInfo, err := os.Stat(probePath)
+	require.NoError(t, err)
+	schemaInfo, err := os.Stat(filepath.Join(root, filepath.FromSlash(SchemaPath)))
+	require.NoError(t, err)
+	assert.Equal(t, probeInfo.Mode().Perm(), schemaInfo.Mode().Perm())
+
 	stale, err = Stale(root, files)
 	require.NoError(t, err)
 	assert.Empty(t, stale)
@@ -258,4 +268,20 @@ func TestWriteAndStale(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, stale, path.Join(RulesDocDir, "zz99.md")+" (not generated)")
 	assert.True(t, strings.HasSuffix(stale[0], "(differs)"))
+}
+
+func TestCaseInsensitiveEscapesRegexMeta(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "[Aa][Ll]01", caseInsensitive("AL01"))
+	assert.Equal(t, "@[Aa][Ss][Tt]-[Oo][Nn][Ll][Yy]", caseInsensitive("@ast-only"))
+
+	meta := `a.b+c*d?e(f)[g]{h}^i$j|k\l`
+	pat := caseInsensitive(meta)
+	re, err := regexp.Compile("^" + pat + "$")
+	require.NoError(t, err, "pattern %q must compile", pat)
+
+	assert.True(t, re.MatchString(meta))
+	assert.True(t, re.MatchString(strings.ToUpper(meta)))
+	assert.False(t, re.MatchString(`aXb+c*d?e(f)[g]{h}^i$j|k\l`), "dot must be escaped and not match arbitrary runes")
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/paulourio/bqlang/bqconfig"
@@ -272,7 +273,7 @@ func caseInsensitive(s string) string {
 		case r >= 'A' && r <= 'Z':
 			fmt.Fprintf(&b, "[%c%c]", r, r-'A'+'a')
 		default:
-			b.WriteRune(r)
+			b.WriteString(regexp.QuoteMeta(string(r)))
 		}
 	}
 
