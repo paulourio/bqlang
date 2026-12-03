@@ -25,8 +25,8 @@ import (
 
 const (
 	// indentMarkerTag follows the sentinel prefix in a marker; the prefix
-	// followed by "1" to "4" names the other sentinels.
-	indentMarkerTag = "5"
+	// followed by "1" to "7" names the other sentinels.
+	indentMarkerTag = "8"
 	// indentMarkerDigits is the length of a marker's hexadecimal count.
 	indentMarkerDigits = 4
 	// indentMarkerMax is the largest count one marker holds; a longer run

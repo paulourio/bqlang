@@ -91,3 +91,50 @@ func assertSameWithMarkers(t *testing.T, bqf *formatter.SQLFormatter, input, lab
 		assert.Equal(t, want, got, "%s, minRun %d: output", label, minRun)
 	}
 }
+
+// TestIndentSentinelDoesNotCollideWithTab guards against regression of C1:
+// horizontalTab uses tag "5", so indentMarkerTag must be distinct ("8") or
+// literal "\t<4-hex>\x1f" inside strings/comments decodes as an indent run.
+func TestIndentSentinelDoesNotCollideWithTab(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "string literal with tab hex and unit separator",
+			in:   "SELECT '\t0020\x1f'\n",
+			want: "SELECT '\t0020\x1f'\n",
+		},
+		{
+			name: "nested expression with tab hex and unit separator",
+			in:   "SELECT CASE WHEN x = 1 THEN '\t0020\x1f' ELSE '\t000a\x1f' END FROM t\n",
+			want: "SELECT CASE\n         WHEN x = 1 THEN '\t0020\x1f'\n                    ELSE '\t000a\x1f'\n       END\n  FROM t\n",
+		},
+		{
+			name: "comment with tab hex and unit separator",
+			in:   "SELECT 1 -- \t0020\x1f\n",
+			want: "SELECT 1  -- \t0020\x1f\n",
+		},
+	}
+
+	bqf := formatter.NewBigQueryFormatter()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := bqf.Format(tc.in)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			got2, err := bqf.Format(got)
+			require.NoError(t, err)
+			assert.Equal(t, got, got2, "must be idempotent")
+
+			assertSameWithMarkers(t, bqf, tc.in, tc.name)
+		})
+	}
+}
