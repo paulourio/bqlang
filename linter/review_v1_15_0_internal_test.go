@@ -13,6 +13,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 	"github.com/paulourio/bqlang/linter/rules"
@@ -263,9 +264,10 @@ func TestM8LazyCatalogRebuildOverlayAndPureGoTableRefs(t *testing.T) {
 
 		var builds uint64
 		wasm.WithLock(func() {
-			ss, sErr := newResolveScriptState(store, ao)
+			sa, sErr := sqlir.NewScriptAnalyzer(store, ao, sqlir.ScriptAnalyzerOptions{
+				ParserOpts: po,
+			})
 			require.NoError(t, sErr)
-			ss.parserOpts = po
 
 			for i := range parsed.stmts {
 				st := &parsed.stmts[i]
@@ -273,10 +275,10 @@ func TestM8LazyCatalogRebuildOverlayAndPureGoTableRefs(t *testing.T) {
 					continue
 				}
 
-				processResolvedStatementLocked(st.sql, st.astStmt, parsed.Prepared.Statements[i].FlatAST, ss, &parsed.Prepared.Statements[i])
+				analyzePreparedStatementLocked(st.sql, st.astStmt, parsed.Prepared.Statements[i].FlatAST, sa, &parsed.Prepared.Statements[i])
 				runtime.KeepAlive(st.out)
 			}
-			builds = ss.catalogBuilds
+			builds = sa.CatalogBuilds()
 		})
 
 		assert.Equal(t, uint64(2), builds, "200 DECLAREs + 1 SELECT must build catalog twice (initial + 1 lazy rebuild)")
@@ -305,18 +307,19 @@ func TestM8LazyCatalogRebuildOverlayAndPureGoTableRefs(t *testing.T) {
 
 		var altered *catalog.TableMeta
 		wasm.WithLock(func() {
-			ss, sErr := newResolveScriptState(store, ao)
+			sa, sErr := sqlir.NewScriptAnalyzer(store, ao, sqlir.ScriptAnalyzerOptions{
+				ParserOpts: po,
+			})
 			require.NoError(t, sErr)
-			ss.parserOpts = po
 			for i := range parsed.stmts {
 				st := &parsed.stmts[i]
 				if isNilNode(st.astStmt) {
 					continue
 				}
-				processResolvedStatementLocked(st.sql, st.astStmt, parsed.Prepared.Statements[i].FlatAST, ss, &parsed.Prepared.Statements[i])
+				analyzePreparedStatementLocked(st.sql, st.astStmt, parsed.Prepared.Statements[i].FlatAST, sa, &parsed.Prepared.Statements[i])
 				runtime.KeepAlive(st.out)
 			}
-			altered = ss.overlayTables[baseTable.Ref.NormalizedKey()]
+			altered = sa.OverlayTable(baseTable.Ref.NormalizedKey())
 		})
 
 		require.NotNil(t, altered)
@@ -336,7 +339,7 @@ func TestM8LazyCatalogRebuildOverlayAndPureGoTableRefs(t *testing.T) {
 		defer parsed.Release()
 		require.Len(t, parsed.Prepared.Statements, 1)
 
-		keys := collectStatementTableRefKeys(parsed.Prepared.Statements[0].FlatAST, "p", "d")
+		keys := sqlir.CollectStatementTableRefKeys(parsed.Prepared.Statements[0].FlatAST, "p", "d")
 		assert.Contains(t, keys, "p.d.target_tbl")
 		assert.Contains(t, keys, "p.d.src_tbl")
 	})

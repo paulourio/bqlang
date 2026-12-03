@@ -344,12 +344,12 @@ func (l *Linter) AnalyzeParsed(
 	}
 
 	wasm.WithLock(func() {
-		ss, _ := newResolveScriptState(store, analyzerOpts)
-		if ss == nil {
+		sa, _ := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+			ParserOpts: parserOpts,
+		})
+		if sa == nil {
 			return
 		}
-
-		ss.parserOpts = parserOpts
 
 		for i := range p.stmts {
 			st := &p.stmts[i]
@@ -357,11 +357,11 @@ func (l *Linter) AnalyzeParsed(
 				continue
 			}
 
-			processResolvedStatementLocked(
+			analyzePreparedStatementLocked(
 				st.sql,
 				st.astStmt,
 				p.Prepared.Statements[i].FlatAST,
-				ss,
+				sa,
 				&p.Prepared.Statements[i],
 			)
 			runtime.KeepAlive(st.out)
