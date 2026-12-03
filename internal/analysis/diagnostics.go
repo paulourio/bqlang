@@ -118,6 +118,11 @@ func preparedInputFor(snap *DocumentSnapshot) linter.PreparedInput {
 
 	clientLSP, clientLSPDef := preparedClientLSP(snap)
 
+	var resolveMode bqconfig.ResolveMode
+	if snap.Store != nil {
+		resolveMode = bqconfig.ResolveModeTrue
+	}
+
 	return linter.PreparedInput{
 		Filename:          filename,
 		Source:            snap.Text,
@@ -133,6 +138,8 @@ func preparedInputFor(snap *DocumentSnapshot) linter.PreparedInput {
 		ClientLintDefined: snap.ClientLintDefined,
 		ClientLSP:         clientLSP,
 		ClientLSPDefined:  clientLSPDef,
+		Store:             snap.Store,
+		ResolveMode:       resolveMode,
 	}
 }
 

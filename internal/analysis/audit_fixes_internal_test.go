@@ -77,6 +77,55 @@ func TestSnapshotFixAllPassesStoreAndResolveMode(t *testing.T) {
 	assert.Contains(t, res.Fixed, "customers.name")
 }
 
+// TestPreparedInputForForwardsStoreAndResolveModeForBQL001 checks C5 end-to-end
+// across internal/analysis and linter: Diagnostics -> CheckPrepared must flag
+// an unused `-- noqa: BQP001` directive when a catalog store is attached.
+func TestPreparedInputForForwardsStoreAndResolveModeForBQL001(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "p"
+	opts.DefaultDataset = "d"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(&catalog.TableMeta{
+		Ref:    catalog.TableRef{Project: "p", Dataset: "d", Table: "t"},
+		Type:   catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{{Name: "id", Type: "INT64"}},
+	})
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	loadedCfg := &bqconfig.LoadedConfig{
+		LSP: opts,
+		Lint: &bqconfig.LintOptions{
+			Select:  []string{"BQP001", "BQL001"},
+			Resolve: bqconfig.ResolveModeTrue,
+		},
+	}
+
+	const uri = "file:///c5_bql001.sql"
+	const src = "SELECT id FROM `p.d.t` -- noqa: BQP001\n"
+	require.NoError(t, eng.OpenDocument(uri, src, 1, &DocumentConfig{
+		Store:        store,
+		Options:      opts,
+		LoadedConfig: loadedCfg,
+	}))
+
+	diags, err := eng.Diagnostics(t.Context(), uri)
+	require.NoError(t, err)
+
+	var codes []string
+	for _, d := range diags {
+		codes = append(codes, d.Code)
+	}
+	assert.Contains(t, codes, "BQL001", "CheckPrepared via preparedInputFor must verify ResolutionRequired noqa targets")
+}
+
 // TestCachePassReleaseReportsSQLBytes checks C7/M1-analysis:
 // releaseWASMIfPresent and capPinnedWASMHandles report actual SQL byte lengths
 // rather than hardcoded 512.
