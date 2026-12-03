@@ -105,7 +105,7 @@ func sfaPrevCodeTokenIsWord(tokens []syntax.Token, src string, idx int, word str
 			continue
 		}
 
-		return sfaIsSQLWord(tokens[j], src, word)
+		return tokens[j].IsSQLWord(src, word)
 	}
 
 	return false
@@ -174,9 +174,9 @@ func checkCV07Node(ctx *ASTContext, stmtID uint32) {
 
 	var edits []EditSpec
 	for {
-		open, okOpen := sfaFirstCodeToken(a.Tokens, start, innerStart)
-		closeTok, okClose := sfaLastCodeToken(a.Tokens, innerEnd, end)
-		if !okOpen || !okClose || !sfaIsSQLPunct(open, a.SQL, "(") || !sfaIsSQLPunct(closeTok, a.SQL, ")") {
+		open, okOpen := syntax.FirstCodeToken(a.Tokens, start, innerStart)
+		closeTok, okClose := syntax.LastCodeToken(a.Tokens, innerEnd, end)
+		if !okOpen || !okClose || !open.IsSQLPunct(a.SQL, "(") || !closeTok.IsSQLPunct(a.SQL, ")") {
 			break
 		}
 
@@ -210,7 +210,7 @@ func checkCV07Node(ctx *ASTContext, stmtID uint32) {
 // sfaMatchingParen returns the token closing the "(" token open.
 func sfaMatchingParen(tokens []syntax.Token, sql string, open syntax.Token) (syntax.Token, bool) {
 	depth := 0
-	for i := sfaTokenIndexFrom(tokens, open.Start); i < len(tokens); i++ {
+	for i := syntax.TokenIndexFrom(tokens, open.Start); i < len(tokens); i++ {
 		tok := tokens[i]
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenPunct {
 			continue
@@ -236,7 +236,7 @@ func sfaMatchingParen(tokens []syntax.Token, sql string, open syntax.Token) (syn
 // when deletion would glue two identifier characters together.
 func sfaDeleteTokenEdit(tokens []syntax.Token, sql string, tok syntax.Token, opening bool) EditSpec {
 	start, end := tok.Start, tok.End
-	idx := sfaTokenIndexFrom(tokens, tok.Start)
+	idx := syntax.TokenIndexFrom(tokens, tok.Start)
 	if opening {
 		for i := idx + 1; i < len(tokens) && sfaIsBlank(tokens[i]); i++ {
 			end = tokens[i].End
@@ -759,11 +759,11 @@ func sfaCV12JoinEdits(ctx *ASTContext, a *sqlir.FlatAST, j *sfaCondlessJoin) []E
 	switch j.kind {
 	case "COMMA":
 		text := innerJoin
-		if j.keyword.Start > 0 && !sfaIsSpaceByte(sql[j.keyword.Start-1]) {
+		if j.keyword.Start > 0 && !isASCIISpaceByte(sql[j.keyword.Start-1]) {
 			text = " " + text
 		}
 
-		if j.keyword.End < len(sql) && !sfaIsSpaceByte(sql[j.keyword.End]) {
+		if j.keyword.End < len(sql) && !isASCIISpaceByte(sql[j.keyword.End]) {
 			text += " "
 		}
 
@@ -775,7 +775,7 @@ func sfaCV12JoinEdits(ctx *ASTContext, a *sqlir.FlatAST, j *sfaCondlessJoin) []E
 
 	texts := make([]string, 0, len(j.preds))
 	for _, p := range j.preds {
-		texts = append(texts, sfaParenExprText(a, p))
+		texts = append(texts, m3bOuterText(a, a.SQL, p))
 	}
 
 	rhsEnd := int(a.Nodes[j.rhs].End)
@@ -793,13 +793,13 @@ func sfaCV12WhereEdit(ctx *ASTContext, a *sqlir.FlatAST, where uint32, conjuncts
 	var remaining []string
 	for _, c := range conjuncts {
 		if !slices.Contains(moved, c) {
-			remaining = append(remaining, sfaParenExprText(a, c))
+			remaining = append(remaining, m3bOuterText(a, a.SQL, c))
 		}
 	}
 
 	if len(remaining) == 0 {
 		start := int(a.Nodes[where].Start)
-		for start > 0 && sfaIsSpaceByte(a.SQL[start-1]) {
+		for start > 0 && isASCIISpaceByte(a.SQL[start-1]) {
 			start--
 		}
 
@@ -844,13 +844,7 @@ func sfaMergeTouchingEdits(edits []EditSpec) []EditSpec {
 	return out
 }
 
-func sfaParenExprText(a *sqlir.FlatAST, id uint32) string {
-	s, e := expandParenSpan(a, id, int(a.Nodes[id].Start), int(a.Nodes[id].End))
-
-	return a.SQL[s:e]
-}
-
-func sfaIsSpaceByte(b byte) bool {
+func isASCIISpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 

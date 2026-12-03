@@ -9,6 +9,7 @@ import (
 
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // --- ST05: Derived-table subqueries in FROM / JOIN -> CTE ---
@@ -138,13 +139,13 @@ func st05HoistEdits(ctx *ASTContext, subID uint32) ([]EditSpec, bool) {
 		return nil, false
 	}
 
-	openIdx := prevNonTriviaSQLToken(a.Tokens, int(a.Nodes[qID].Start), int(a.Nodes[subID].Start))
-	closeIdx := nextNonTriviaSQLToken(a.Tokens, int(a.Nodes[qID].End), int(a.Nodes[subID].End))
+	openIdx := syntax.PrevNonTriviaToken(a.Tokens, int(a.Nodes[qID].Start), int(a.Nodes[subID].Start))
+	closeIdx := syntax.NextNonTriviaToken(a.Tokens, int(a.Nodes[qID].End), int(a.Nodes[subID].End))
 	if openIdx < 0 || closeIdx < 0 || a.Tokens[openIdx].Text(ctx.StmtSQL) != "(" || a.Tokens[closeIdx].Text(ctx.StmtSQL) != ")" {
 		return nil, false
 	}
 
-	name := m3bQuoteIdentIfNeeded(alias)
+	name := syntax.QuoteIdentIfNeeded(alias)
 	body := ctx.StmtSQL[a.Nodes[qID].Start:a.Nodes[qID].End]
 	cte := name + " " + formatter.FormatKeyword("AS", ctx.PrintOpts) + " (" + body + ")"
 	insert, ok := st05InsertEdit(ctx, rootQuery, subID, cte)
@@ -374,7 +375,7 @@ func checkST06Node(ctx *ASTContext, nodeIdx uint32) {
 }
 
 func st06Band(a *sqlir.FlatAST, colID uint32) int {
-	expr := m3bExprChild(a, colID)
+	expr := selectColExprNode(a, colID)
 	if expr == sqlir.InvalidNode {
 		return 2
 	}
@@ -586,10 +587,10 @@ func st07Edits(ctx *ASTContext, joinID, usingID uint32) ([]EditSpec, bool) {
 		return nil, false
 	}
 
-	l, r := m3bQuoteIdentIfNeeded(left[0].alias), m3bQuoteIdentIfNeeded(right[0].alias)
+	l, r := syntax.QuoteIdentIfNeeded(left[0].alias), syntax.QuoteIdentIfNeeded(right[0].alias)
 	preds := make([]string, 0, len(cols))
 	for _, c := range cols {
-		name := m3bQuoteIdentIfNeeded(identValue(a, c))
+		name := syntax.QuoteIdentIfNeeded(identValue(a, c))
 		preds = append(preds, l+"."+name+" = "+r+"."+name)
 	}
 

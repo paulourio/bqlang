@@ -78,11 +78,9 @@ func TestC6DomainScopedTablePathPartsAndQuoting(t *testing.T) {
 		require.Len(t, sources, 1)
 		assert.Equal(t, "`select`", formatQualifierFromSource(a, sources[0]))
 
-		assert.Equal(t, "`a\\\\n`", m3bQuoteIdentIfNeeded(`a\n`))
-		assert.Equal(t, "`a\\\\n`", m3cQuoteIdent(`a\n`))
-		assert.Equal(t, "`a\\\\n`", sfaQuoteIdent(`a\n`))
-		assert.Equal(t, "`select`", m3bQuoteIdentIfNeeded("select"))
-		assert.Equal(t, "`current_date`", sfaQuoteIdent("current_date"))
+		assert.Equal(t, "`a\\\\n`", syntax.QuoteIdentIfNeeded(`a\n`))
+		assert.Equal(t, "`select`", syntax.QuoteIdentIfNeeded("select"))
+		assert.Equal(t, "`current_date`", syntax.QuoteIdentIfNeeded("current_date"))
 	})
 }
 

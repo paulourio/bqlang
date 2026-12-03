@@ -256,15 +256,13 @@ func expandParenSpan(a *sqlir.FlatAST, nodeID uint32, start, end int) (int, int)
 func expandParenSpanWithBounds(a *sqlir.FlatAST, start, end, minLeft, maxRight int) (int, int) {
 	curStart, curEnd := start, end
 	for {
-		leftIdx := prevNonTriviaSQLToken(a.Tokens, curStart, minLeft)
-		if leftIdx < 0 || a.Tokens[leftIdx].Mode != syntax.ModeSQL ||
-			a.Tokens[leftIdx].Kind != syntax.TokenPunct || a.Tokens[leftIdx].Text(a.SQL) != "(" {
+		leftIdx := syntax.PrevNonTriviaToken(a.Tokens, curStart, minLeft)
+		if leftIdx < 0 || !a.Tokens[leftIdx].IsSQLPunct(a.SQL, "(") {
 			break
 		}
 
-		rightIdx := nextNonTriviaSQLToken(a.Tokens, curEnd, maxRight)
-		if rightIdx < 0 || a.Tokens[rightIdx].Mode != syntax.ModeSQL ||
-			a.Tokens[rightIdx].Kind != syntax.TokenPunct || a.Tokens[rightIdx].Text(a.SQL) != ")" {
+		rightIdx := syntax.NextNonTriviaToken(a.Tokens, curEnd, maxRight)
+		if rightIdx < 0 || !a.Tokens[rightIdx].IsSQLPunct(a.SQL, ")") {
 			break
 		}
 
@@ -290,61 +288,12 @@ func parenSearchBounds(a *sqlir.FlatAST, nodeID uint32) (int, int) {
 
 	if a.Kind(parent) == googlesql.ASTNodeKindAstFunctionCall {
 		if callee := pNode.FirstChild; callee != sqlir.InvalidNode {
-			openIdx := nextNonTriviaSQLToken(a.Tokens, int(a.Nodes[callee].End), maxRight)
-			if openIdx >= 0 && a.Tokens[openIdx].Mode == syntax.ModeSQL &&
-				a.Tokens[openIdx].Kind == syntax.TokenPunct && a.Tokens[openIdx].Text(a.SQL) == "(" {
+			openIdx := syntax.NextNonTriviaToken(a.Tokens, int(a.Nodes[callee].End), maxRight)
+			if openIdx >= 0 && a.Tokens[openIdx].IsSQLPunct(a.SQL, "(") {
 				minLeft = a.Tokens[openIdx].End
 			}
 		}
 	}
 
 	return minLeft, maxRight
-}
-
-func prevNonTriviaSQLToken(tokens []syntax.Token, beforeOff, minOff int) int {
-	if beforeOff <= minOff || len(tokens) == 0 {
-		return -1
-	}
-
-	_, idx, ok := syntax.TokenBefore(tokens, beforeOff-1)
-	if !ok {
-		return -1
-	}
-
-	for i := idx; i >= 0; i-- {
-		tok := tokens[i]
-		if tok.Start < minOff {
-			break
-		}
-
-		if tok.End <= beforeOff && !tok.IsTrivia() {
-			return i
-		}
-	}
-
-	return -1
-}
-
-func nextNonTriviaSQLToken(tokens []syntax.Token, afterOff, maxOff int) int {
-	if afterOff >= maxOff || len(tokens) == 0 {
-		return -1
-	}
-
-	_, idx, ok := syntax.TokenAt(tokens, afterOff)
-	if !ok {
-		return -1
-	}
-
-	for i := idx; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.End > maxOff {
-			break
-		}
-
-		if tok.Start >= afterOff && !tok.IsTrivia() {
-			return i
-		}
-	}
-
-	return -1
 }

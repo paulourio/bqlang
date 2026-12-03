@@ -215,7 +215,7 @@ func bqc013TargetColumnNames(fr *sqlir.FlatResolved, ins sqlir.InsertStmtInfo) (
 			return nil, false
 		}
 
-		names = append(names, m3cQuoteIdent(col.Name))
+		names = append(names, syntax.QuoteIdentIfNeeded(col.Name))
 	}
 
 	return names, true

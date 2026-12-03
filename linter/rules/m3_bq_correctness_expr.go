@@ -217,7 +217,7 @@ func bqc006SafeDivideFix(ctx *StmtContext, a *sqlir.FlatAST, divID, num, den uin
 	divSp := nodeSpan(a, divID)
 	numSp := m3cParenSpan(a, num)
 	denSp := m3cParenSpan(a, den)
-	op, ok := m3cFindSQLToken(a, numSp.End, denSp.Start, "/")
+	op, ok := syntax.FindSQLCodeToken(a.Tokens, a.SQL, numSp.End, denSp.Start, "/")
 	if !ok || numSp.Start < divSp.Start || denSp.End > divSp.End {
 		return FixSpec{}, false
 	}
@@ -287,7 +287,7 @@ func checkBQC007Node(ctx *ASTContext, id uint32) {
 	specSp := nodeSpan(a, specID)
 	if specSp.End > specSp.Start && a.SQL[specSp.End-1] == ')' {
 		insertAt := specSp.End - 1
-		for insertAt > specSp.Start && isM3CSpace(a.SQL[insertAt-1]) {
+		for insertAt > specSp.Start && isASCIISpaceByte(a.SQL[insertAt-1]) {
 			insertAt--
 		}
 

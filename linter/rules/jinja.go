@@ -30,24 +30,15 @@ func checkJJ01(ctx *LexicalContext) {
 		tok := tokens[i]
 		switch tok.Kind {
 		case syntax.TokenJinjaComment:
-			if tok.Unclosed {
+			innerStart, innerEnd, ok := tok.JinjaCommentInnerSpan(src)
+			if !ok {
 				continue
 			}
 
-			openLen, closeLen := jinjaCommentDelimiterLens(tok.Text(src))
-			if openLen == 0 || closeLen == 0 || tok.End-closeLen < tok.Start+openLen {
-				continue
-			}
-
-			checkJJ01InnerSpan(ctx, tok.Start, tok.End, tok.Start+openLen, tok.End-closeLen)
+			checkJJ01InnerSpan(ctx, tok.Start, tok.End, innerStart, innerEnd)
 
 		case syntax.TokenJinjaExprOpen, syntax.TokenJinjaBlockOpen:
-			closeKind := syntax.TokenJinjaExprClose
-			if tok.Kind == syntax.TokenJinjaBlockOpen {
-				closeKind = syntax.TokenJinjaBlockClose
-			}
-
-			closeIdx := findMatchingJinjaClose(tokens, i, tok.Kind, closeKind)
+			closeIdx := syntax.FindMatchingJinjaClose(tokens, i)
 			if closeIdx < 0 {
 				continue
 			}
@@ -58,44 +49,6 @@ func checkJJ01(ctx *LexicalContext) {
 		default:
 		}
 	}
-}
-
-func findMatchingJinjaClose(tokens []syntax.Token, openIdx int, openKind, closeKind syntax.TokenKind) int {
-	for j := openIdx + 1; j < len(tokens); j++ {
-		k := tokens[j].Kind
-		if k == closeKind {
-			return j
-		}
-
-		if k == openKind || k == syntax.TokenJinjaExprOpen || k == syntax.TokenJinjaBlockOpen {
-			return -1
-		}
-	}
-
-	return -1
-}
-
-func jinjaCommentDelimiterLens(raw string) (openLen, closeLen int) {
-	switch {
-	case strings.HasPrefix(raw, "{#-"), strings.HasPrefix(raw, "{#+"):
-		openLen = 3
-	case strings.HasPrefix(raw, "{#"):
-		openLen = 2
-	default:
-		return 0, 0
-	}
-
-	rest := raw[openLen:]
-	switch {
-	case strings.HasSuffix(rest, "-#}"), strings.HasSuffix(rest, "+#}"):
-		closeLen = 3
-	case strings.HasSuffix(rest, "#}"):
-		closeLen = 2
-	default:
-		return 0, 0
-	}
-
-	return openLen, closeLen
 }
 
 func checkJJ01InnerSpan(ctx *LexicalContext, tagStart, tagEnd, innerStart, innerEnd int) {

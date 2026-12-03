@@ -145,12 +145,12 @@ func m3cParenSpan(a *sqlir.FlatAST, id uint32) syntax.ByteSpan {
 	}
 
 	l := sp.Start - 1
-	for l >= 0 && isM3CSpace(a.SQL[l]) {
+	for l >= 0 && isASCIISpaceByte(a.SQL[l]) {
 		l--
 	}
 
 	r := sp.End
-	for r < len(a.SQL) && isM3CSpace(a.SQL[r]) {
+	for r < len(a.SQL) && isASCIISpaceByte(a.SQL[r]) {
 		r++
 	}
 
@@ -159,34 +159,6 @@ func m3cParenSpan(a *sqlir.FlatAST, id uint32) syntax.ByteSpan {
 	}
 
 	return syntax.ByteSpan{Start: l, End: r + 1}
-}
-
-func isM3CSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-// m3cFindSQLToken returns the first non-trivia SQL token whose text equals want
-// within [start, end) of the statement SQL.
-func m3cFindSQLToken(a *sqlir.FlatAST, start, end int, want string) (syntax.Token, bool) {
-	for _, tok := range a.Tokens {
-		if tok.End <= start {
-			continue
-		}
-
-		if tok.Start >= end {
-			break
-		}
-
-		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
-			continue
-		}
-
-		if strings.EqualFold(tok.Text(a.SQL), want) {
-			return tok, true
-		}
-	}
-
-	return syntax.Token{}, false
 }
 
 // m3cIsNumericLiteral reports whether id is a numeric literal, optionally
@@ -254,12 +226,6 @@ func m3cCastTarget(a *sqlir.FlatAST, castID uint32) (uint32, string) {
 	}
 
 	return inner, typ
-}
-
-// m3cQuoteIdent renders name as a GoogleSQL identifier, backtick-quoting it
-// when it is not a simple identifier or collides with a reserved keyword.
-func m3cQuoteIdent(name string) string {
-	return syntax.QuoteIdentIfNeeded(name)
 }
 
 // m3cResolvedFuncAt returns the resolved function call whose span starts at

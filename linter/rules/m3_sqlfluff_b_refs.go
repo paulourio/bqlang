@@ -130,7 +130,7 @@ func m3bQueryOutputNames(a *sqlir.FlatAST, qID uint32) (map[string]struct{}, boo
 			continue
 		}
 
-		expr := m3bExprChild(a, col)
+		expr := selectColExprNode(a, col)
 		if expr != sqlir.InvalidNode && a.Kind(expr) == googlesql.ASTNodeKindAstPathExpression {
 			out[strings.ToLower(pathTail(a.PathParts(expr)))] = struct{}{}
 		}
@@ -515,7 +515,7 @@ func rf03ScopeRefs(a *sqlir.FlatAST, selID uint32) []sqlir.ColRefEntry {
 // m3bIsOpaqueName reports pseudo-columns and Jinja placeholders whose
 // qualification style is not the author's choice.
 func m3bIsOpaqueName(name string) bool {
-	return m3bInSet(m3bPseudoColumns, name) || strings.HasPrefix(name, "__bqpls_expr_")
+	return syntax.IsPseudoColumn(name) || strings.HasPrefix(name, "__bqpls_expr_")
 }
 
 func m3bInsideExpressionSubquery(a *sqlir.FlatAST, id uint32) bool {
@@ -545,7 +545,7 @@ func reportRF03(
 
 	if want == "qualified" {
 		start := int(a.Nodes[r.node].Start)
-		edit = EditSpec{Start: start, End: start, NewText: m3bQuoteIdentIfNeeded(src.alias) + "."}
+		edit = EditSpec{Start: start, End: start, NewText: syntax.QuoteIdentIfNeeded(src.alias) + "."}
 		msg = fmt.Sprintf("column %q should be qualified with %q in this single-table query", r.name, src.alias)
 	} else {
 		second := a.Nodes[a.Nodes[r.node].FirstChild].NextSibling
@@ -702,7 +702,7 @@ func checkRF04(ctx *StmtContext) {
 		}
 
 		name := identValue(a, id)
-		if !m3bIsKeyword(name) || p.ignored(name) {
+		if !syntax.IsKeyword(name) || p.ignored(name) {
 			continue
 		}
 
@@ -814,8 +814,8 @@ func rf06Eligible(a *sqlir.FlatAST, colRefPaths map[uint32]struct{}, id uint32, 
 }
 
 func rf06Unquotable(name string, o rf06Options) bool {
-	if !m3bIsSimpleIdentifier(name) || m3bIsKeyword(name) || m3bInSet(m3bNiladicFunctions, name) ||
-		m3bInSet(m3bPseudoColumns, name) || strings.HasPrefix(name, "__") {
+	if !syntax.IsSimpleIdent(name) || syntax.IsKeyword(name) || syntax.IsNiladicFunction(name) ||
+		syntax.IsPseudoColumn(name) || strings.HasPrefix(name, "__") {
 		return false
 	}
 

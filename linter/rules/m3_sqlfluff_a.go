@@ -2,7 +2,6 @@ package rules
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -120,76 +119,7 @@ func m3SQLFluffARuleBindings() []RuleBinding {
 	}
 }
 
-// --- Shared token and alias helpers for the SQLFluff parity pack A ---
-
-// sfaTokenIndexFrom returns the index of the first token ending after off.
-func sfaTokenIndexFrom(tokens []syntax.Token, off int) int {
-	return sort.Search(len(tokens), func(i int) bool { return tokens[i].End > off })
-}
-
-// sfaFirstCodeToken returns the first non-trivia token fully inside [start, end).
-func sfaFirstCodeToken(tokens []syntax.Token, start, end int) (syntax.Token, bool) {
-	for i := sfaTokenIndexFrom(tokens, start); i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Start >= end {
-			break
-		}
-
-		if tok.Start >= start && !tok.IsTrivia() {
-			return tok, tok.End <= end
-		}
-	}
-
-	return syntax.Token{}, false
-}
-
-// sfaLastCodeToken returns the last non-trivia token fully inside [start, end).
-func sfaLastCodeToken(tokens []syntax.Token, start, end int) (syntax.Token, bool) {
-	idx := sfaTokenIndexFrom(tokens, start)
-	var (
-		last  syntax.Token
-		found bool
-	)
-	for i := idx; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.End > end {
-			break
-		}
-
-		if tok.Start >= start && !tok.IsTrivia() {
-			last = tok
-			found = true
-		}
-	}
-
-	return last, found
-}
-
-// sfaIsSQLWord reports whether tok is an unquoted SQL identifier or keyword equal to word.
-func sfaIsSQLWord(tok syntax.Token, sql, word string) bool {
-	return tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), word)
-}
-
-// sfaIsSQLPunct reports whether tok is the SQL punctuation p.
-func sfaIsSQLPunct(tok syntax.Token, sql, p string) bool {
-	return tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenPunct && tok.Text(sql) == p
-}
-
-// sfaFindWordToken returns the first SQL keyword token equal to word inside [start, end).
-func sfaFindWordToken(tokens []syntax.Token, sql string, start, end int, word string) (syntax.Token, bool) {
-	for i := sfaTokenIndexFrom(tokens, start); i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Start >= end {
-			break
-		}
-
-		if tok.Start >= start && sfaIsSQLWord(tok, sql, word) {
-			return tok, true
-		}
-	}
-
-	return syntax.Token{}, false
-}
+// --- Shared alias helpers for the SQLFluff parity pack A ---
 
 // sfaIsPlaceholderName reports whether name is a projected Jinja expression placeholder.
 func sfaIsPlaceholderName(name string) bool {
@@ -203,7 +133,7 @@ func sfaIsIdentByte(b byte) bool {
 // sfaAliasHasAS reports whether the alias node span contains an explicit AS keyword.
 func sfaAliasHasAS(a *sqlir.FlatAST, aliasID uint32) bool {
 	n := a.Nodes[aliasID]
-	_, found := sfaFindWordToken(a.Tokens, a.SQL, int(n.Start), int(n.End), "AS")
+	_, found := syntax.FindSQLWord(a.Tokens, a.SQL, int(n.Start), int(n.End), "AS")
 
 	return found
 }

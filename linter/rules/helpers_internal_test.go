@@ -213,16 +213,16 @@ func TestFunctionCallNameAndArgsAllocatesOnlyArgs(t *testing.T) {
 	require.InDelta(t, float64(calls), allocs, 0.5)
 }
 
-// TestKeywordLookupDoesNotAllocate guards m3bInSet, which rules call per
-// identifier: folding the word must not allocate.
+// TestKeywordLookupDoesNotAllocate guards syntax.IsKeyword, which rules call
+// per identifier: folding the word must not allocate.
 func TestKeywordLookupDoesNotAllocate(t *testing.T) {
-	require.True(t, m3bIsKeyword("select"))
-	require.False(t, m3bIsKeyword("user_id"))
+	require.True(t, syntax.IsKeyword("select"))
+	require.False(t, syntax.IsKeyword("user_id"))
 
 	allocs := testing.AllocsPerRun(100, func() {
-		_ = m3bIsKeyword("select")
-		_ = m3bIsKeyword("user_id")
-		_ = m3bIsKeyword("SELECT")
+		_ = syntax.IsKeyword("select")
+		_ = syntax.IsKeyword("user_id")
+		_ = syntax.IsKeyword("SELECT")
 	})
 	require.Zero(t, allocs)
 }

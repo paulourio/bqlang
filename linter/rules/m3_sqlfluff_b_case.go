@@ -278,7 +278,7 @@ func st04Edits(ctx *ASTContext, outerKids, innerKids []uint32, inner uint32, whe
 		return nil, false
 	}
 
-	whenTok, found := m3bFindKeywordToken(a.Tokens, ctx.StmtSQL, "WHEN", whenSearchStart, int(a.Nodes[inner].End))
+	whenTok, found := syntax.FindSQLWord(a.Tokens, ctx.StmtSQL, whenSearchStart, int(a.Nodes[inner].End), "WHEN")
 	if !found {
 		return nil, false
 	}
@@ -311,7 +311,7 @@ func checkST08Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	expr := m3bExprChild(a, a.Nodes[listID].FirstChild)
+	expr := selectColExprNode(a, a.Nodes[listID].FirstChild)
 	if expr == sqlir.InvalidNode || a.Nodes[expr].Flags&sqlir.FlagParenthesized == 0 ||
 		a.Kind(expr) == googlesql.ASTNodeKindAstExpressionSubquery {
 		return
@@ -322,9 +322,8 @@ func checkST08Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	distinctIdx := prevNonTriviaSQLToken(a.Tokens, outerStart, int(a.Nodes[nodeIdx].Start))
-	if distinctIdx < 0 || a.Tokens[distinctIdx].Kind != syntax.TokenIdent ||
-		!equalFoldASCII(a.Tokens[distinctIdx].Text(ctx.StmtSQL), "DISTINCT") {
+	distinctIdx := syntax.PrevNonTriviaToken(a.Tokens, outerStart, int(a.Nodes[nodeIdx].Start))
+	if distinctIdx < 0 || !a.Tokens[distinctIdx].IsSQLWord(ctx.StmtSQL, "DISTINCT") {
 		return
 	}
 

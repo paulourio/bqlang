@@ -5652,17 +5652,3 @@ func lineIndentAt(sql string, offset int) string {
 
 	return sql[ls:indEnd]
 }
-
-func firstNonTriviaTokenAfter(tokens []syntax.Token, sql string, offset int, want string) (syntax.Token, bool) {
-	_, idx, _ := syntax.TokenAt(tokens, offset)
-	for i := idx; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Start < offset || tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
-			continue
-		}
-
-		return tok, tok.Text(sql) == want
-	}
-
-	return syntax.Token{}, false
-}

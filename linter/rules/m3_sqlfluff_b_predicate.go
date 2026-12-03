@@ -7,6 +7,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // --- ST09: JOIN ON operand order follows table appearance order ---
@@ -348,7 +349,7 @@ func st09SwapEdits(ctx *StmtContext, lhs, rhs uint32, op, mirrored string) ([]Ed
 		return edits, true
 	}
 
-	opIdx := nextNonTriviaSQLToken(a.Tokens, le, rs)
+	opIdx := syntax.NextNonTriviaToken(a.Tokens, le, rs)
 	if opIdx < 0 || a.Tokens[opIdx].Text(ctx.StmtSQL) != op {
 		return nil, false
 	}
@@ -426,8 +427,7 @@ func st10IsLiteral(a *sqlir.FlatAST, id uint32) bool {
 // st10IsTemplated reports literal text produced by Jinja substitution, whose
 // rendered value is unknown until templating ('{{ target.name }}' = 'prod').
 func st10IsTemplated(text string) bool {
-	return strings.Contains(text, "{{") || strings.Contains(text, "{%") || strings.Contains(text, "{#") ||
-		strings.Contains(text, "__bqpls_expr_")
+	return syntax.HasJinjaDelimiters(text) || strings.Contains(text, "__bqpls_expr_")
 }
 
 // st10IsColumnish restricts self-comparison findings to column references and

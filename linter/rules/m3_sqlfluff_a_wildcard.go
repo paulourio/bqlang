@@ -491,13 +491,8 @@ func sfaExpansionNames(cols []sqlir.OutputColumnInfo, prefix string) ([]string, 
 		}
 
 		seen[lower] = struct{}{}
-		names = append(names, prefix+sfaQuoteIdent(col.Name))
+		names = append(names, prefix+syntax.QuoteIdentIfNeeded(col.Name))
 	}
 
 	return names, true
-}
-
-// sfaQuoteIdent backtick-quotes name unless it is a plain non-reserved identifier.
-func sfaQuoteIdent(name string) string {
-	return syntax.QuoteIdentIfNeeded(name)
 }

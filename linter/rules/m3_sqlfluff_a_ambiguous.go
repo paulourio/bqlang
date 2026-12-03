@@ -34,7 +34,7 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 		searchEnd = min(searchEnd, int(a.Nodes[as].Start))
 	}
 
-	distinctTok, found := sfaFindWordToken(a.Tokens, a.SQL, int(a.Nodes[selID].Start), searchEnd, "DISTINCT")
+	distinctTok, found := syntax.FindSQLWord(a.Tokens, a.SQL, int(a.Nodes[selID].Start), searchEnd, "DISTINCT")
 	span := nodeSpan(a, selID)
 	if found {
 		span = syntax.ByteSpan{Start: distinctTok.Start, End: distinctTok.End}
@@ -55,7 +55,7 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 	var fixes []FixSpec
 	if found {
 		end := distinctTok.End
-		for i := sfaTokenIndexFrom(a.Tokens, end); i < len(a.Tokens); i++ {
+		for i := syntax.TokenIndexFrom(a.Tokens, end); i < len(a.Tokens); i++ {
 			tok := a.Tokens[i]
 			if tok.Kind != syntax.TokenWhitespace && tok.Kind != syntax.TokenNewline {
 				break
@@ -168,7 +168,7 @@ func checkAM03Node(ctx *ASTContext, orderID uint32) {
 		var fixes []FixSpec
 		// A trailing Jinja expression may render its own direction
 		// ({{ sort_col }} -> "x DESC"), so no ASC is appended after it.
-		if last, ok := sfaLastCodeToken(a.Tokens, int(a.Nodes[item].Start), limit); ok && last.Mode == syntax.ModeSQL &&
+		if last, ok := syntax.LastCodeToken(a.Tokens, int(a.Nodes[item].Start), limit); ok && last.Mode == syntax.ModeSQL &&
 			!strings.Contains(last.Text(a.SQL), jinjaExprMarker) {
 			fixes = []FixSpec{{
 				Description:   "Add explicit ASC",
@@ -253,7 +253,7 @@ func sfaInnerJoinFix(ctx *ASTContext, a *sqlir.FlatAST, locID uint32) []FixSpec 
 		return nil
 	}
 
-	first, ok := sfaFirstCodeToken(a.Tokens, int(a.Nodes[locID].Start), int(a.Nodes[locID].End))
+	first, ok := syntax.FirstCodeToken(a.Tokens, int(a.Nodes[locID].Start), int(a.Nodes[locID].End))
 	if !ok || first.Mode != syntax.ModeSQL || first.Kind != syntax.TokenIdent {
 		return nil
 	}

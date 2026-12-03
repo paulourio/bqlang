@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // --- BQI001: outer WHERE over a window-function subquery -> QUALIFY ---
@@ -476,10 +477,12 @@ func checkBQI009Node(ctx *ASTContext, nodeIdx uint32) {
 		}
 	}
 
-	comma, isComma := firstNonTriviaTokenAfter(a.Tokens, a.SQL, int(a.Nodes[items[0]].End), ",")
-	if !isComma {
+	commaIdx := syntax.NextNonTriviaToken(a.Tokens, int(a.Nodes[items[0]].End), len(a.SQL))
+	if commaIdx < 0 || !a.Tokens[commaIdx].IsSQLPunct(a.SQL, ",") {
 		return
 	}
+
+	comma := a.Tokens[commaIdx]
 
 	kw := formatter.FormatKeyword("EXTEND", ctx.PrintOpts)
 	if comma.End < len(a.SQL) && !unicode.IsSpace(rune(a.SQL[comma.End])) {

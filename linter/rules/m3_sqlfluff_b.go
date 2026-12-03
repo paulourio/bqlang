@@ -99,21 +99,6 @@ func m3SQLFluffBRuleBindings() []RuleBinding {
 
 // --- Shared helpers for the M3 SQLFluff parity pack B ---
 
-// m3bExprChild returns the first child of a SELECT column that is not its
-// alias or grouping-order decoration.
-func m3bExprChild(a *sqlir.FlatAST, colID uint32) uint32 {
-	for c := a.Nodes[colID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		switch a.Kind(c) {
-		case googlesql.ASTNodeKindAstAlias, googlesql.ASTNodeKindAstGroupingItemOrder:
-			continue
-		default:
-			return c
-		}
-	}
-
-	return sqlir.InvalidNode
-}
-
 // m3bChildren returns the direct children of id in parse order.
 func m3bChildren(a *sqlir.FlatAST, id uint32) []uint32 {
 	var out []uint32
@@ -284,28 +269,6 @@ func m3bApplicability(tokens []syntax.Token, base Applicability, edits []EditSpe
 	}
 
 	return base
-}
-
-// m3bFindKeywordToken returns the first SQL identifier token equal to kw
-// (case-insensitive) whose start lies in [start, end).
-func m3bFindKeywordToken(tokens []syntax.Token, sql, kw string, start, end int) (syntax.Token, bool) {
-	_, idx, ok := syntax.TokenAt(tokens, start)
-	if !ok {
-		idx = 0
-	}
-
-	for i := max(idx, 0); i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Start >= end {
-			break
-		}
-
-		if tok.Start >= start && tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), kw) {
-			return tok, true
-		}
-	}
-
-	return syntax.Token{}, false
 }
 
 // m3bIsIdentByte reports whether b may continue an identifier or literal token,
