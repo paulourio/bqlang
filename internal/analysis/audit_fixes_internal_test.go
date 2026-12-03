@@ -13,6 +13,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 	_ "github.com/paulourio/bqlang/linter/rules"
@@ -454,24 +455,25 @@ func TestShadowedCTELineageAndUnionCycleGuard(t *testing.T) {
 		require.NoError(t, rsErr)
 		require.False(t, isNilNode(rs))
 
-		lin := buildResolvedLineage(rs, map[int32]colOrigin{})
-		outerSub := lin.lookupWithDef("c", outerDefOff+1, strings.Index(shadowedSQL, "SELECT 1"), strings.Index(shadowedSQL, "),"))
-		innerSub := lin.lookupWithDef("c", innerDefOff+1, strings.Index(shadowedSQL, "SELECT 'hi'"), strings.Index(shadowedSQL, "inner_col)")+len("inner_col"))
-		require.False(t, isNilNode(outerSub))
-		require.False(t, isNilNode(innerSub))
+		fr, frErr := sqlir.ExtractFlatResolvedLocked(shadowedSQL, nil, rs, nil)
+		require.NoError(t, frErr)
+		require.NotNil(t, fr)
 
-		outerCols := scanColumnList(outerSub)
-		innerCols := scanColumnList(innerSub)
+		lin := buildFlatResolvedLineage(fr)
+		outerCols := lin.lookupWithDef("c", outerDefOff+1, strings.Index(shadowedSQL, "SELECT 1"), strings.Index(shadowedSQL, "),"))
+		innerCols := lin.lookupWithDef("c", innerDefOff+1, strings.Index(shadowedSQL, "SELECT 'hi'"), strings.Index(shadowedSQL, "inner_col)")+len("inner_col"))
 		require.Len(t, outerCols, 1)
 		require.Len(t, innerCols, 1)
 
-		outerColName, _ := outerCols[0].Name()
-		innerColName, _ := innerCols[0].Name()
-		assert.Equal(t, "outer_col", outerColName, "outer WITH c must keep outer_col")
-		assert.Equal(t, "inner_col", innerColName, "inner WITH c must keep inner_col")
+		outerColInfo, okOuter := fr.ColumnByID(outerCols[0])
+		innerColInfo, okInner := fr.ColumnByID(innerCols[0])
+		require.True(t, okOuter)
+		require.True(t, okInner)
+		assert.Equal(t, "outer_col", outerColInfo.Name, "outer WITH c must keep outer_col")
+		assert.Equal(t, "inner_col", innerColInfo.Name, "inner WITH c must keep inner_col")
 
-		outerColID, _ := outerCols[0].ColumnId()
-		innerColID, _ := innerCols[0].ColumnId()
+		outerColID := outerCols[0]
+		innerColID := innerCols[0]
 		// Every outer ResolvedWithRefScan to c must link to outerColID, not innerColID.
 		foundOuterLink := false
 		for _, targets := range lin.colLinks {
@@ -486,15 +488,15 @@ func TestShadowedCTELineageAndUnionCycleGuard(t *testing.T) {
 	})
 
 	// 3. collectBranchDep must guard against cycles in colLinks via seenCols.
-	lin := &resolvedLineage{
-		origins:  map[int32]colOrigin{},
-		computed: map[int32]*computedColInfo{},
+	lin := &flatResolvedLineage{
+		fr:       &sqlir.FlatResolved{},
+		computed: map[int32]*sqlir.ComputedColInfo{},
 		colLinks: map[int32][]int32{
 			1: {2},
 			2: {1},
 		},
 	}
-	dc := &depCollector{
+	dc := &flatDepCollector{
 		lineage:  lin,
 		seenIdx:  map[string]int{},
 		seenCols: map[int32]bool{},

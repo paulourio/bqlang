@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang/internal/sqlir"
 )
 
 // maxSelectHoverFields bounds the column table of a SELECT hover. A
@@ -18,57 +20,55 @@ type selectHoverField struct {
 	typ  string
 }
 
-// hoverSelectKeyword describes what the SELECT whose keyword is at localOff
+// hoverSelectKeywordFlat describes what the SELECT whose keyword is at localOff
 // produces: its columns, the STRUCT of SELECT AS STRUCT, the value type of
 // SELECT AS VALUE, and, when the SELECT is the whole query of a subquery
 // expression, the type of that expression, such as ARRAY<...> for
 // ARRAY(SELECT ...). A SELECT that is one input of a set operation shows
 // its own columns. It returns nil when the cursor is not on a SELECT
 // keyword or the statement did not resolve.
-func hoverSelectKeyword(snap *DocumentSnapshot, st *AnalyzedStatement, rs googlesql.ResolvedStatementNode, localOff int) *Hover {
-	if isNilNode(rs) || isNilNode(st.ASTStmt) {
+func hoverSelectKeywordFlat(snap *DocumentSnapshot, st *AnalyzedStatement, fr *sqlir.FlatResolved, localOff int) *Hover {
+	if fr == nil || st.FlatAST == nil {
 		return nil
 	}
 
-	sel, s, e, ok := selectAtKeyword(st.ASTStmt, st.SQL, localOff)
+	selID, s, e, ok := selectAtKeywordFlat(st.FlatAST, st.SQL, localOff)
 	if !ok {
 		return nil
 	}
 
-	ctx := selectContextOf(sel)
+	ctx := selectContextOfFlat(st.FlatAST, selID)
 
 	var (
-		cols []*googlesql.ResolvedColumn
-		sub  *googlesql.ResolvedSubqueryExpr
+		colIDs []int32
+		sub    *sqlir.SubqueryInfo
 	)
 
 	switch {
-	case ctx.setOp != nil:
+	case ctx.setOp != sqlir.InvalidNode:
 		// The scans of set operation branches carry no source range, so
 		// the branch is found by its position among the inputs.
-		cols, ok = setOperationBranchColumns(rs, ctx.setOp, ctx.branch)
-	case ctx.subquery != nil:
-		if sub = subqueryExprAt(rs, ctx.query); sub == nil {
+		colIDs, ok = setOperationBranchColumnsFlat(st.FlatAST, fr, ctx.setOp, ctx.branch)
+	case ctx.subquery != sqlir.InvalidNode:
+		sub = subqueryExprAtFlat(st.FlatAST, fr, ctx.query)
+		if sub == nil {
 			return nil
 		}
 
 		// IN and LIKE compare with the SELECT's column, so the card shows
 		// it next to the BOOL the expression yields.
-		if scan, found := smallestScanCovering(rs, s, e); found {
-			cols = scanColumnList(scan)
+		if cols, found := smallestScanCoveringFlat(fr, s, e); found {
+			colIDs = cols
 		}
 	default:
-		var scan googlesql.ResolvedScanNode
-		if scan, ok = smallestScanCovering(rs, s, e); ok {
-			cols = scanColumnList(scan)
-		}
+		colIDs, ok = smallestScanCoveringFlat(fr, s, e)
 	}
 
 	if !ok {
 		return nil
 	}
 
-	md := renderSelectHover(selectAsMode(sel), cols, sub)
+	md := renderSelectHoverFlat(fr, selectAsModeFlat(st.FlatAST, selID), colIDs, sub)
 	if md == "" {
 		return nil
 	}
@@ -76,223 +76,211 @@ func hoverSelectKeyword(snap *DocumentSnapshot, st *AnalyzedStatement, rs google
 	return makeHoverAtLocalSpan(snap, st, md, s, s+len("SELECT"))
 }
 
-// selectContext places a SELECT within its query: as one input of a set
-// operation, as the whole query of a subquery expression, or neither.
-type selectContext struct {
-	setOp  *googlesql.ASTSetOperation
-	branch int
-	// subquery is the subquery expression, or IN expression, whose query
-	// is the SELECT with any ORDER BY or LIMIT of its own; query is that
-	// query.
-	subquery googlesql.ASTNode
-	query    googlesql.ASTNode
+// selectContextFlat places a SELECT within its FlatAST query: as one input of a
+// set operation, as the whole query of a subquery expression, or neither.
+type selectContextFlat struct {
+	setOp    uint32
+	branch   int
+	subquery uint32
+	query    uint32
 }
 
-// selectContextOf climbs from sel through the queries that consist of it,
+func emptySelectContextFlat() selectContextFlat {
+	return selectContextFlat{
+		setOp:    sqlir.InvalidNode,
+		subquery: sqlir.InvalidNode,
+		query:    sqlir.InvalidNode,
+	}
+}
+
+// selectContextOfFlat climbs from selID through the queries that consist of it,
 // as parentheses and a trailing ORDER BY or LIMIT add, to the node that
 // gives it a context.
-func selectContextOf(sel *googlesql.ASTSelect) selectContext {
-	var cur googlesql.ASTNode = sel
+func selectContextOfFlat(flat *sqlir.FlatAST, selID uint32) selectContextFlat {
+	cur := selID
 	for range 64 {
-		parent, err := cur.Parent()
-		if err != nil || isNilNode(parent) {
-			return selectContext{}
+		parent := flat.Nodes[cur].Parent
+		if parent == sqlir.InvalidNode {
+			return emptySelectContextFlat()
 		}
 
-		switch p := parent.(type) {
-		case *googlesql.ASTQuery:
-			expr, err := p.QueryExpr()
-			if err != nil || !sameASTRange(expr, cur) {
-				return selectContext{}
+		switch flat.Kind(parent) {
+		case googlesql.ASTNodeKindAstQuery:
+			if !isQueryExprChild(flat, parent, cur) {
+				return emptySelectContextFlat()
 			}
 
-			cur = p
-		case *googlesql.ASTSetOperation:
-			if i, ok := setOperationInputIndex(p, cur); ok {
-				return selectContext{setOp: p, branch: i}
+			cur = parent
+		case googlesql.ASTNodeKindAstSetOperation:
+			if i, ok := setOperationInputIndexFlat(flat, parent, cur); ok {
+				return selectContextFlat{
+					setOp:    parent,
+					branch:   i,
+					subquery: sqlir.InvalidNode,
+					query:    sqlir.InvalidNode,
+				}
 			}
 
-			return selectContext{}
-		case *googlesql.ASTExpressionSubquery, *googlesql.ASTInExpression:
-			return selectContext{subquery: p, query: cur}
+			return emptySelectContextFlat()
+		case googlesql.ASTNodeKindAstExpressionSubquery, googlesql.ASTNodeKindAstInExpression:
+			return selectContextFlat{
+				setOp:    sqlir.InvalidNode,
+				subquery: parent,
+				query:    cur,
+			}
 		default:
-			return selectContext{}
+			return emptySelectContextFlat()
 		}
 	}
 
-	return selectContext{}
+	return emptySelectContextFlat()
 }
 
-func sameASTRange(a, b googlesql.ASTNode) bool {
-	as, ae, aok := astNodeByteRange(a)
-	bs, be, bok := astNodeByteRange(b)
+func isQueryExprChild(flat *sqlir.FlatAST, queryID, childID uint32) bool {
+	// The query_expr of an ASTQuery is its first child that is not ASTWithClause.
+	for c := flat.Nodes[queryID].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) == googlesql.ASTNodeKindAstWithClause {
+			continue
+		}
 
-	return aok && bok && as == bs && ae == be
+		return c == childID
+	}
+
+	return false
 }
 
-func setOperationInputIndex(op *googlesql.ASTSetOperation, input googlesql.ASTNode) (int, bool) {
-	n := astNumChildren(op)
-	for i := int32(0); int(i) < n; i++ {
-		in, err := op.Inputs(i)
-		if err != nil || isNilNode(in) {
-			break
+func setOperationInputIndexFlat(flat *sqlir.FlatAST, opID, inputID uint32) (int, bool) {
+	idx := 0
+	for c := flat.Nodes[opID].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) == googlesql.ASTNodeKindAstSetOperationMetadataList {
+			continue
 		}
 
-		if sameASTRange(in, input) {
-			return int(i), true
+		if c == inputID {
+			return idx, true
 		}
+
+		idx++
 	}
 
 	return 0, false
 }
 
-// setOperationBranchColumns returns the columns of input branch of the
-// resolved set operation that op parsed to, matched by source range.
-func setOperationBranchColumns(rs googlesql.ResolvedNode, op *googlesql.ASTSetOperation, branch int) ([]*googlesql.ResolvedColumn, bool) {
-	s, e, ok := astNodeByteRange(op)
+// setOperationBranchColumnsFlat returns the column IDs of input branch of the
+// resolved set operation that opID parsed to, matched by source range.
+func setOperationBranchColumnsFlat(flat *sqlir.FlatAST, fr *sqlir.FlatResolved, opID uint32, branch int) ([]int32, bool) {
+	s, e, ok := flat.NodeSpan(opID)
 	if !ok {
 		return nil, false
 	}
 
-	var cols []*googlesql.ResolvedColumn
-
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if cols != nil {
-			return false
+	for i := range fr.SetOps {
+		so := &fr.SetOps[i]
+		if int(so.NodeIdx) >= len(fr.Exprs) {
+			continue
 		}
 
-		scan, ok := n.(*googlesql.ResolvedSetOperationScan)
-		if !ok || isNilNode(scan) {
-			return true
+		expr := fr.Exprs[so.NodeIdx]
+		if int(expr.Start) != s || int(expr.End) != e {
+			continue
 		}
 
-		if ns, ne, has := resolvedNodeByteRange(scan); !has || ns != s || ne != e {
-			return true
+		if branch < 0 || branch >= len(so.InputColIDLists) || len(so.InputColIDLists[branch]) == 0 {
+			return nil, false
 		}
 
-		items, err := scan.InputItemList()
-		if err != nil || branch >= len(items) || isNilNode(items[branch]) {
-			return false
-		}
+		return so.InputColIDLists[branch], true
+	}
 
-		if out, err := items[branch].OutputColumnList(); err == nil && len(out) > 0 {
-			cols = out
-		}
-
-		return false
-	})
-
-	return cols, cols != nil
+	return nil, false
 }
 
-// selectAtKeyword returns the SELECT whose SELECT keyword covers off, with
-// its statement-local span.
-func selectAtKeyword(root googlesql.ASTNode, sql string, off int) (*googlesql.ASTSelect, int, int, bool) {
-	var (
-		found      *googlesql.ASTSelect
-		start, end int
-	)
-
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		if found != nil {
-			return false
-		}
-
-		if s, e, has := astNodeByteRange(n); has && (off < s || off >= e) {
-			return false
-		}
-
-		sel, ok := n.(*googlesql.ASTSelect)
-		if !ok {
-			return true
-		}
-
-		s, e, ok := astNodeByteRange(sel)
-		if ok && s <= off && off < s+len("SELECT") && s+len("SELECT") <= len(sql) && strings.EqualFold(sql[s:s+len("SELECT")], "SELECT") {
-			found, start, end = sel, s, e
-		}
-
-		return true
-	})
-
-	return found, start, end, found != nil
-}
-
-// selectAsMode returns "STRUCT" for SELECT AS STRUCT, "VALUE" for SELECT AS
+// selectAsModeFlat returns "STRUCT" for SELECT AS STRUCT, "VALUE" for SELECT AS
 // VALUE, "TYPE" for SELECT AS <type name>, and "" otherwise.
-func selectAsMode(sel *googlesql.ASTSelect) string {
-	as, err := sel.SelectAs()
-	if err != nil || isNilNode(as) {
+func selectAsModeFlat(flat *sqlir.FlatAST, selID uint32) string {
+	asID := flat.ChildByKind(selID, googlesql.ASTNodeKindAstSelectAs)
+	if asID == sqlir.InvalidNode {
 		return ""
 	}
 
-	if ok, err := as.IsSelectAsStruct(); err == nil && ok {
+	payload := strings.ToUpper(flat.Payload(asID))
+	switch {
+	case strings.Contains(payload, "STRUCT"):
 		return "STRUCT"
-	}
-
-	if ok, err := as.IsSelectAsValue(); err == nil && ok {
+	case strings.Contains(payload, "VALUE"):
 		return "VALUE"
+	case payload != "":
+		return "TYPE"
 	}
 
-	return "TYPE"
+	if flat.ChildByKind(asID, googlesql.ASTNodeKindAstPathExpression) != sqlir.InvalidNode {
+		return "TYPE"
+	}
+
+	upper := strings.ToUpper(strings.TrimSpace(flat.Text(asID)))
+	switch {
+	case strings.HasSuffix(upper, "STRUCT"):
+		return "STRUCT"
+	case strings.HasSuffix(upper, "VALUE"):
+		return "VALUE"
+	default:
+		return "TYPE"
+	}
 }
 
-// smallestScanCovering returns the innermost scan whose parse range covers
-// [s, e): the scan that produces that SELECT's rows.
-func smallestScanCovering(rs googlesql.ResolvedNode, s, e int) (googlesql.ResolvedScanNode, bool) {
+// smallestScanCoveringFlat returns the output column IDs of the innermost
+// resolved scan whose parse range covers [s, e).
+func smallestScanCoveringFlat(fr *sqlir.FlatResolved, s, e int) ([]int32, bool) {
 	var (
-		best    googlesql.ResolvedScanNode
+		best    []int32
 		bestLen = int(^uint(0) >> 1)
+		found   bool
 	)
 
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		scan, ok := n.(googlesql.ResolvedScanNode)
-		if !ok || isNilNode(scan) {
-			return true
+	for i := range fr.ScanOutputs {
+		so := fr.ScanOutputs[i]
+		if int(so.NodeIdx) >= len(fr.Exprs) {
+			continue
 		}
 
-		ns, ne, has := resolvedNodeByteRange(scan)
-		if has && ns <= s && ne >= e && ne-ns < bestLen {
-			best, bestLen = scan, ne-ns
+		expr := fr.Exprs[so.NodeIdx]
+		if expr.Start >= expr.End {
+			continue
 		}
 
-		return true
-	})
+		ns, ne := int(expr.Start), int(expr.End)
+		if ns <= s && ne >= e && ne-ns < bestLen {
+			end := uint64(so.ColStart) + uint64(so.ColLen)
+			if end <= uint64(len(fr.ScanColIDs)) {
+				best = fr.ScanColIDs[so.ColStart:end]
+				bestLen = ne - ns
+				found = true
+			}
+		}
+	}
 
-	return best, !isNilNode(best)
+	return best, found
 }
 
-// subqueryExprAt returns the resolved subquery expression whose query is
-// the AST query q, matched by source range, or nil.
-func subqueryExprAt(rs googlesql.ResolvedNode, q googlesql.ASTNode) *googlesql.ResolvedSubqueryExpr {
-	s, e, ok := astNodeByteRange(q)
+// subqueryExprAtFlat returns the resolved subquery expression whose query is
+// the FlatAST query qID, matched by source range, or nil.
+func subqueryExprAtFlat(flat *sqlir.FlatAST, fr *sqlir.FlatResolved, qID uint32) *sqlir.SubqueryInfo {
+	s, e, ok := flat.NodeSpan(qID)
 	if !ok {
 		return nil
 	}
 
-	var found *googlesql.ResolvedSubqueryExpr
-
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if found != nil {
-			return false
+	for i := range fr.Subqueries {
+		sq := &fr.Subqueries[i]
+		if int(sq.Start) == s && int(sq.End) == e {
+			return sq
 		}
+	}
 
-		sq, ok := n.(*googlesql.ResolvedSubqueryExpr)
-		if !ok || isNilNode(sq) {
-			return true
-		}
-
-		if ns, ne, has := resolvedNodeByteRange(sq); has && ns == s && ne == e {
-			found = sq
-		}
-
-		return true
-	})
-
-	return found
+	return nil
 }
 
-func renderSelectHover(asMode string, cols []*googlesql.ResolvedColumn, sub *googlesql.ResolvedSubqueryExpr) string {
+func renderSelectHoverFlat(fr *sqlir.FlatResolved, asMode string, colIDs []int32, sub *sqlir.SubqueryInfo) string {
 	label := "SELECT"
 	if asMode == "STRUCT" || asMode == "VALUE" {
 		label = "SELECT AS " + asMode
@@ -301,44 +289,49 @@ func renderSelectHover(asMode string, cols []*googlesql.ResolvedColumn, sub *goo
 	var b strings.Builder
 
 	if sub != nil {
-		typ, err := sub.Type()
-		if err != nil || isNilNode(typ) {
+		if int(sub.ExprID) >= len(fr.Exprs) {
 			return ""
 		}
 
-		kind, _ := sub.SubqueryType()
-		fmt.Fprintf(&b, "**`%s`** → `%s`\n", subqueryLabel(kind, label), formatGoogleSQLType(typ))
+		typeID := fr.Exprs[sub.ExprID].TypeID
+		ti, ok := fr.TypeByID(typeID)
+		if !ok || ti.Name == "" {
+			return ""
+		}
 
-		switch kind {
+		fmt.Fprintf(&b, "**`%s`** → `%s`\n", subqueryLabel(sub.SubqueryType, label), ti.Name)
+
+		switch sub.SubqueryType {
 		case googlesql.ResolvedSubqueryExprEnums_SubqueryTypeScalar:
-			writeSelectFields(&b, structFields(typ))
+			writeSelectFields(&b, flatStructFields(fr, typeID))
 		case googlesql.ResolvedSubqueryExprEnums_SubqueryTypeArray:
-			writeSelectFields(&b, structFields(arrayElementType(typ)))
+			writeSelectFields(&b, flatStructFields(fr, ti.ElemTypeID))
 		case googlesql.ResolvedSubqueryExprEnums_SubqueryTypeExists:
 		default:
-			writeSelectFields(&b, columnFields(cols))
+			writeSelectFields(&b, flatColumnFields(fr, colIDs))
 		}
 
 		return b.String()
 	}
 
 	if asMode == "STRUCT" || asMode == "VALUE" {
-		if len(cols) != 1 || isNilNode(cols[0]) {
+		if len(colIDs) != 1 {
 			return ""
 		}
 
-		typ, err := cols[0].Type()
-		if err != nil || isNilNode(typ) {
+		col, ok := fr.ColumnByID(colIDs[0])
+		if !ok {
 			return ""
 		}
 
-		fmt.Fprintf(&b, "**`%s`** → one `%s` per row\n", label, formatGoogleSQLType(typ))
-		writeSelectFields(&b, structFields(typ))
+		typeName := fr.TypeName(col.TypeID)
+		fmt.Fprintf(&b, "**`%s`** → one `%s` per row\n", label, typeName)
+		writeSelectFields(&b, flatStructFields(fr, col.TypeID))
 
 		return b.String()
 	}
 
-	fields := columnFields(cols)
+	fields := flatColumnFields(fr, colIDs)
 
 	noun := "columns"
 	if len(fields) == 1 {
@@ -351,16 +344,18 @@ func renderSelectHover(asMode string, cols []*googlesql.ResolvedColumn, sub *goo
 	return b.String()
 }
 
-func columnFields(cols []*googlesql.ResolvedColumn) []selectHoverField {
-	fields := make([]selectHoverField, 0, len(cols))
-	for _, c := range cols {
-		if isNilNode(c) {
+func flatColumnFields(fr *sqlir.FlatResolved, colIDs []int32) []selectHoverField {
+	fields := make([]selectHoverField, 0, len(colIDs))
+	for _, id := range colIDs {
+		col, ok := fr.ColumnByID(id)
+		if !ok {
 			continue
 		}
 
-		name, _ := c.Name()
-		typ, _ := c.Type()
-		fields = append(fields, selectHoverField{name: name, typ: formatGoogleSQLType(typ)})
+		fields = append(fields, selectHoverField{
+			name: col.Name,
+			typ:  fr.TypeName(col.TypeID),
+		})
 	}
 
 	return fields
@@ -385,47 +380,18 @@ func subqueryLabel(kind googlesql.ResolvedSubqueryExprEnums_SubqueryType, label 
 	}
 }
 
-func arrayElementType(t googlesql.Googlesql_TypeNode) googlesql.Googlesql_TypeNode {
-	if ok, err := t.IsArray(); err != nil || !ok {
+func flatStructFields(fr *sqlir.FlatResolved, typeID uint32) []selectHoverField {
+	ti, ok := fr.TypeByID(typeID)
+	if !ok || ti.Kind != googlesql.TypeKindTypeStruct || len(ti.Fields) == 0 {
 		return nil
 	}
 
-	at, err := t.AsArray()
-	if err != nil || at == nil {
-		return nil
-	}
-
-	elem, err := at.ElementType()
-	if err != nil {
-		return nil
-	}
-
-	return elem
-}
-
-// structFields returns the fields of a STRUCT type, or nil for any other.
-func structFields(t googlesql.Googlesql_TypeNode) []selectHoverField {
-	if isNilNode(t) {
-		return nil
-	}
-
-	if ok, err := t.IsStruct(); err != nil || !ok {
-		return nil
-	}
-
-	st, err := t.AsStruct()
-	if err != nil || st == nil {
-		return nil
-	}
-
-	fields, err := st.Fields()
-	if err != nil {
-		return nil
-	}
-
-	out := make([]selectHoverField, 0, len(fields))
-	for _, f := range fields {
-		out = append(out, selectHoverField{name: f.Name, typ: formatGoogleSQLType(f.Type_)})
+	out := make([]selectHoverField, 0, len(ti.Fields))
+	for _, f := range ti.Fields {
+		out = append(out, selectHoverField{
+			name: f.Name,
+			typ:  fr.TypeName(f.TypeID),
+		})
 	}
 
 	return out

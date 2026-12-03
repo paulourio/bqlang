@@ -27,17 +27,6 @@ func escapeMarkdownTableCell(s string) string {
 	return s
 }
 
-func stmtNeedsEphemeralWASM(st *AnalyzedStatement) bool {
-	if st == nil || st.ParseErr != nil {
-		return false
-	}
-	if isNilNode(st.ASTStmt) {
-		return true
-	}
-
-	return len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt) && len(st.FlatResolved) > 0
-}
-
 // Hover returns Markdown hover documentation for the symbol at pos in uri,
 // or (nil, nil) when pos is on whitespace, comments, or literals.
 func (e *Engine) Hover(ctx context.Context, uri string, pos syntax.Position) (*Hover, error) {
@@ -106,8 +95,8 @@ func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, erro
 	// As in Complete, note the pending tables before evaluating, so a fetch
 	// that completes meanwhile still triggers the retry.
 	pending := pendingCompletionTableRefs(snap, st.SQL)
-	h := e.evalStatementHoverWASM(snap, st, tok, localOff)
-	needsResolved := len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt) && len(st.FlatResolved) == 0
+	h := e.evalStatementHover(snap, st, tok, localOff)
+	needsResolved := len(st.FlatResolved) == 0
 	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
 		for _, ref := range pending {
 			e.InvalidateCatalog(ref)
@@ -118,45 +107,62 @@ func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, erro
 	return h, nil
 }
 
-func (e *Engine) evalStatementHoverWASM(
+// evalStatementHover evaluates hover directly from pure-Go FlatAST and
+// FlatResolved without acquiring wasm.WithLock. It only enters WASM when
+// the cursor sits on a pipe operator / FROM / SELECT-before-pipes prefix
+// whose intermediate row shape requires prefix analysis.
+func (e *Engine) evalStatementHover(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	tok syntax.Token,
 	localOff int,
 ) *Hover {
-	reparse := stmtNeedsEphemeralWASM(st)
-	isPrefix := isQueryPrefixHoverToken(snap.Text, tok)
-
-	h := wasm.WithLockResult(func() *Hover {
-		if reparse {
-			var res *Hover
-			e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
-				res = e.hoverInStatementWithPrefixWASM(snap, freshSt, tok, localOff)
+	if isQueryPrefixHoverToken(snap.Text, tok) && st.FlatAST != nil {
+		if prefix, label, s, ok := queryPrefixAt(st.FlatAST, st.SQL, localOff); ok {
+			cols := wasm.WithLockResult(func() []pipeColumnInfo {
+				return e.analyzePipePrefixColumnsWASM(snap, prefix)
 			})
-
-			return res
+			wasm.MaybeReclaim(len(prefix))
+			if h := formatQueryPrefixHover(snap, st, label, s, cols); h != nil {
+				return h
+			}
 		}
-
-		return e.hoverInStatementWithPrefixWASM(snap, st, tok, localOff)
-	})
-	if reparse || isPrefix {
-		wasm.MaybeReclaim(len(st.SQL))
 	}
 
-	return h
+	return hoverInStatementFlat(snap, st, tok, localOff)
 }
 
-// hoverInStatementWithPrefixWASM tries the rows at a pipe operator or FROM
-// keyword first, which need the engine to analyze a query prefix, then the
-// hovers of hoverInStatementWASM.
-func (e *Engine) hoverInStatementWithPrefixWASM(snap *DocumentSnapshot, st *AnalyzedStatement, tok syntax.Token, localOff int) *Hover {
-	if isQueryPrefixHoverToken(snap.Text, tok) {
-		if h := e.hoverQueryPrefixWASM(snap, st, localOff); h != nil {
-			return h
-		}
+func formatQueryPrefixHover(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	label string,
+	s int,
+	cols []pipeColumnInfo,
+) *Hover {
+	if len(cols) == 0 {
+		return nil
 	}
 
-	return hoverInStatementWASM(snap, st, tok, localOff)
+	fields := make([]selectHoverField, len(cols))
+	for i, c := range cols {
+		fields[i] = selectHoverField(c)
+	}
+
+	noun := "columns"
+	if len(fields) == 1 {
+		noun = "column"
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "**`%s`** → %d %s per row\n", label, len(fields), noun)
+	writeSelectFields(&b, fields)
+
+	head := len(label)
+	if label != "FROM" {
+		head = pipeOperatorHeadLen(st.SQL[s:])
+	}
+
+	return makeHoverAtLocalSpan(snap, st, b.String(), s, s+head)
 }
 
 func (s *Snapshot) retryHoverAfterFetch(
@@ -180,17 +186,26 @@ func (s *Snapshot) retryHoverAfterFetch(
 	}
 	entry.mu.Unlock()
 
-	h := wasm.WithLockResult(func() *Hover {
-		var res *Hover
-		e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
-			res = e.hoverInStatementWithPrefixWASM(snap, freshSt, tok, localOff)
+	var freshSt *AnalyzedStatement
+	wasm.WithLock(func() {
+		e.withReanalyzedStatementWASM(snap, st, func(reanalyzed *AnalyzedStatement) {
+			freshSt = &AnalyzedStatement{
+				ShadowSpan:   reanalyzed.ShadowSpan,
+				OrigSpan:     reanalyzed.OrigSpan,
+				SQL:          reanalyzed.SQL,
+				Hash:         reanalyzed.Hash,
+				FlatAST:      reanalyzed.FlatAST,
+				FlatResolved: reanalyzed.FlatResolved,
+				ParseErr:     reanalyzed.ParseErr,
+			}
 		})
-
-		return res
 	})
 	wasm.MaybeReclaim(len(st.SQL))
+	if freshSt == nil {
+		return nil, nil //nolint:nilnil // statement could not be reanalyzed
+	}
 
-	return h, nil
+	return e.evalStatementHover(snap, freshSt, tok, localOff), nil
 }
 
 func (e *Engine) evalRefreshedHover(snap *DocumentSnapshot, pos syntax.Position) *Hover {
@@ -211,7 +226,7 @@ func (e *Engine) evalRefreshedHover(snap *DocumentSnapshot, pos syntax.Position)
 		return nil
 	}
 
-	return e.evalStatementHoverWASM(snap, st, tok, localOff)
+	return e.evalStatementHover(snap, st, tok, localOff)
 }
 
 func (e *Engine) withReanalyzedStatementWASM(
@@ -242,6 +257,10 @@ func (e *Engine) withReanalyzedStatementWASM(
 	}
 
 	freshSt.ASTStmt = astStmt
+	if freshSt.FlatAST == nil {
+		toks, mask := syntax.ScanWithFlags(freshSt.SQL)
+		freshSt.FlatAST, _ = sqlir.ExtractFlatASTLocked(freshSt.SQL, astStmt, toks, mask)
+	}
 	if strings.Contains(freshSt.SQL, "__bqpls_expr_") {
 		freshSt.HasExprPlaceholder = true
 		fn(freshSt)
@@ -327,7 +346,7 @@ func (e *Engine) hoverInBranchWASM(
 	if parseErr != nil || isNilNode(astStmt) {
 		brSt.ParseErr = parseErr
 
-		return e.hoverInStatementWithPrefixWASM(&branchSnap, brSt, tok, localOff), len(brSt.SQL)
+		return hoverInStatementFlat(&branchSnap, brSt, tok, localOff), len(brSt.SQL)
 	}
 	defer runtime.KeepAlive(parseOut)
 
@@ -345,7 +364,13 @@ func (e *Engine) hoverInBranchWASM(
 		}
 	}
 
-	return e.hoverInStatementWithPrefixWASM(&branchSnap, brSt, tok, localOff), len(brSt.SQL)
+	if isQueryPrefixHoverToken(branchSnap.Text, tok) {
+		if h := e.hoverQueryPrefixWASM(&branchSnap, brSt, localOff); h != nil {
+			return h, len(brSt.SQL)
+		}
+	}
+
+	return hoverInStatementFlat(&branchSnap, brSt, tok, localOff), len(brSt.SQL)
 }
 
 func hoverTokenAndOffset(tokens []syntax.Token, off, textLen int) (tok syntax.Token, effOff int, ok bool) {
@@ -443,81 +468,69 @@ var dbtSymbolDocs = map[string]string{
 	"env_var":        "**`env_var(name, default=None)`** — environment variable lookup",
 }
 
-func hoverInStatementWASM(
+func hoverInStatementFlat(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	tok syntax.Token,
 	localOff int,
 ) *Hover {
-	rsList := st.ResolvedStmts
-	if len(rsList) == 0 && !isNilNode(st.ResolvedStmt) {
-		rsList = []googlesql.ResolvedStatementNode{st.ResolvedStmt}
-	}
-
 	if strings.EqualFold(tok.Text(snap.Text), "SELECT") {
-		for _, rs := range rsList {
-			if h := hoverSelectKeyword(snap, st, rs, localOff); h != nil {
+		for _, fr := range st.FlatResolved {
+			if h := hoverSelectKeywordFlat(snap, st, fr, localOff); h != nil {
 				return h
 			}
 		}
 	}
 
-	for _, rs := range rsList {
-		if h := hoverFromResolvedAST(snap, st, rs, localOff); h != nil {
+	for _, fr := range st.FlatResolved {
+		if h := hoverFromFlatResolved(snap, st, fr, localOff); h != nil {
 			return h
 		}
 	}
 
-	return hoverFromParserAST(snap, st, tok, localOff)
+	return hoverFromFlatParserAST(snap, st, tok, localOff)
 }
 
-type resolvedCandidate struct {
-	node  googlesql.ResolvedNode
-	start int
-	end   int
-	rank  int
+type flatResolvedCandidate struct {
+	exprID uint32
+	start  int
+	end    int
+	rank   int
 }
 
-func hoverFromResolvedAST(
+func hoverFromFlatResolved(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
+	fr *sqlir.FlatResolved,
 	localOff int,
 ) *Hover {
-	if isNilNode(rs) {
+	if fr == nil {
 		return nil
 	}
 
-	cat := st.Catalog
-	if cat == nil {
-		var err error
-		cat, err = catalogForHover(snap)
-		if err != nil {
-			return nil
+	var candidates []flatResolvedCandidate
+	for i := uint32(0); int(i) < len(fr.Exprs); i++ {
+		e := fr.Exprs[i]
+		if e.Start >= e.End || localOff < int(e.Start) || localOff >= int(e.End) {
+			continue
+		}
+
+		if r := flatCandidateSpecificityRank(googlesql.ResolvedNodeKind(e.Kind)); r > 0 {
+			candidates = append(candidates, flatResolvedCandidate{
+				exprID: i,
+				start:  int(e.Start),
+				end:    int(e.End),
+				rank:   r,
+			})
 		}
 	}
 
-	var candidates []resolvedCandidate
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		s, e, ok := resolvedNodeByteRange(n)
-		if !ok || localOff < s || localOff >= e {
-			return true
-		}
-
-		if r := candidateSpecificityRank(n); r > 0 {
-			candidates = append(candidates, resolvedCandidate{node: n, start: s, end: e, rank: r})
-		}
-
-		return true
-	})
-
-	origins := buildColumnOriginMap(rs, cat)
-	lineage := buildResolvedLineage(rs, origins)
-	if h := hoverIfOnAliasPrefix(snap, st, rs, candidates, origins, cat, localOff); h != nil {
+	lineage := buildFlatResolvedLineage(fr)
+	if h := hoverIfOnAliasPrefixFlat(snap, st, fr, candidates, lineage, localOff); h != nil {
 		return h
 	}
 
-	if h := hoverResultAliasFromResolvedAST(snap, st, rs, lineage, cat, localOff); h != nil {
+	if h := hoverResultAliasFromFlatResolved(snap, st, fr, lineage, localOff); h != nil {
 		return h
 	}
 
@@ -536,7 +549,7 @@ func hoverFromResolvedAST(
 	})
 
 	for _, c := range candidates {
-		if h := renderResolvedHover(snap, st, c.node, lineage, cat, localOff); h != nil {
+		if h := renderFlatResolvedHover(snap, st, fr, c.exprID, lineage, localOff); h != nil {
 			return h
 		}
 	}
@@ -544,140 +557,120 @@ func hoverFromResolvedAST(
 	return nil
 }
 
-func catalogForHover(snap *DocumentSnapshot) (*catalog.Catalog, error) {
-	tf, err := googlesql.NewTypeFactory()
-	if err != nil {
-		return nil, err
-	}
-
-	overlay, err := catalog.NewScriptOverlay(tf)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, tt := range snap.TempTables {
-		if tt.Meta != nil {
-			_ = overlay.AddTableMeta(tt.Meta)
-		}
-	}
-
-	return catalog.NewCatalogForAnalysis(snap.Store, nil, overlay)
-}
-
-func candidateSpecificityRank(n googlesql.ResolvedNode) int {
-	switch n.(type) {
-	case *googlesql.ResolvedGetStructField:
+func flatCandidateSpecificityRank(kind googlesql.ResolvedNodeKind) int {
+	switch kind {
+	case googlesql.ResolvedNodeKindResolvedGetStructField:
 		return 6
-	case *googlesql.ResolvedColumnRef:
+	case googlesql.ResolvedNodeKindResolvedColumnRef:
 		return 5
-	case *googlesql.ResolvedConstant, *googlesql.ResolvedSystemVariable, *googlesql.ResolvedParameter, *googlesql.ResolvedOrderByItem:
+	case googlesql.ResolvedNodeKindResolvedConstant,
+		googlesql.ResolvedNodeKindResolvedSystemVariable,
+		googlesql.ResolvedNodeKindResolvedParameter,
+		googlesql.ResolvedNodeKindResolvedOrderByItem:
 		return 4
-	case *googlesql.ResolvedFunctionCall, *googlesql.ResolvedAggregateFunctionCall, *googlesql.ResolvedAnalyticFunctionCall, *googlesql.ResolvedTVFScan:
+	case googlesql.ResolvedNodeKindResolvedFunctionCall,
+		googlesql.ResolvedNodeKindResolvedAggregateFunctionCall,
+		googlesql.ResolvedNodeKindResolvedAnalyticFunctionCall,
+		googlesql.ResolvedNodeKindResolvedTvfscan:
 		return 3
-	case *googlesql.ResolvedTableScan, *googlesql.ResolvedWithRefScan:
+	case googlesql.ResolvedNodeKindResolvedTableScan,
+		googlesql.ResolvedNodeKindResolvedWithRefScan:
 		return 2
 	default:
 		return 0
 	}
 }
 
-func renderResolvedHover(
+func renderFlatResolvedHover(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	n googlesql.ResolvedNode,
-	lineage *resolvedLineage,
-	cat *catalog.Catalog,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
+	lineage *flatResolvedLineage,
 	localOff int,
 ) *Hover {
-	switch node := n.(type) {
-	case *googlesql.ResolvedGetStructField:
-		return hoverResolvedStructField(snap, st, node, lineage.origins)
-	case *googlesql.ResolvedColumnRef:
-		return hoverResolvedColumnRef(snap, st, node, lineage, cat)
-	case *googlesql.ResolvedOrderByItem:
-		return hoverResolvedOrderByItem(snap, st, node, lineage, cat, localOff)
-	case *googlesql.ResolvedTableScan:
-		return hoverResolvedTableScan(snap, st, node, cat)
-	case *googlesql.ResolvedWithRefScan:
-		return hoverResolvedWithRef(snap, st, node)
-	case *googlesql.ResolvedConstant:
-		return hoverResolvedConstant(snap, st, node)
-	case *googlesql.ResolvedSystemVariable:
-		return hoverResolvedSysVar(snap, st, node)
-	case *googlesql.ResolvedParameter:
-		return hoverResolvedParam(snap, st, node)
-	case *googlesql.ResolvedTVFScan:
-		return hoverResolvedTVFScan(snap, st, node)
+	switch fr.ExprKind(exprID) {
+	case googlesql.ResolvedNodeKindResolvedGetStructField:
+		return hoverFlatStructField(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedColumnRef:
+		return hoverFlatColumnRef(snap, st, fr, exprID, lineage)
+	case googlesql.ResolvedNodeKindResolvedOrderByItem:
+		return hoverFlatOrderByItem(snap, st, fr, exprID, lineage, localOff)
+	case googlesql.ResolvedNodeKindResolvedTableScan:
+		return hoverFlatTableScan(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedWithRefScan:
+		return hoverFlatWithRef(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedConstant:
+		return hoverFlatConstant(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedSystemVariable:
+		return hoverFlatSysVar(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedParameter:
+		return hoverFlatParam(snap, st, fr, exprID)
+	case googlesql.ResolvedNodeKindResolvedTvfscan:
+		return hoverFlatTVFScan(snap, st, fr, exprID)
 	default:
-		return hoverResolvedFunction(snap, st, n)
+		return hoverFlatFunction(snap, st, fr, exprID)
 	}
 }
 
-func hoverIfOnAliasPrefix(
+func hoverIfOnAliasPrefixFlat(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
-	cat *catalog.Catalog,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
 	localOff int,
 ) *Hover {
-	if isNilNode(st.ASTStmt) {
+	flat := st.FlatAST
+	if flat == nil {
 		return nil
 	}
 
-	pe := findPathExprAtOffset(st.ASTStmt, localOff)
-	if isNilNode(pe) {
+	pe := findFlatPathExprAtOffset(flat, localOff)
+	if pe == sqlir.InvalidNode || flat.PathPartCount(pe) < 2 {
 		return nil
 	}
 
-	num, err := pe.NumNames()
-	if err != nil || num < 2 {
+	firstID := flat.ChildByKind(pe, googlesql.ASTNodeKindAstIdentifier)
+	if firstID == sqlir.InvalidNode {
 		return nil
 	}
 
-	firstID, err := pe.Name(0)
-	if err != nil || isNilNode(firstID) {
-		return nil
-	}
-
-	s, e, ok := astNodeByteRange(firstID)
+	s, e, ok := flat.NodeSpan(firstID)
 	if !ok || localOff < s || localOff >= e {
 		return nil
 	}
 
-	// Cursor is on the qualifier `u` of `u.col`: check if `u` is a table/CTE/UNNEST alias.
-	aliasName, _ := firstID.GetAsString()
+	aliasName := flat.IdentName(firstID)
 	if aliasName == "" {
 		return nil
 	}
 
-	return hoverAliasByName(snap, st, rs, candidates, origins, pe, aliasName, s, e, cat)
+	return hoverAliasByNameFlat(snap, st, fr, candidates, lineage, pe, aliasName, s, e)
 }
 
-func hoverAliasByName(
+func hoverAliasByNameFlat(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
-	pe *googlesql.ASTPathExpression,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
+	pe uint32,
 	aliasName string,
 	localStart, localEnd int,
-	cat *catalog.Catalog,
 ) *Hover {
-	if h := hoverEnclosingScopeAlias(snap, st, rs, candidates, origins, pe, aliasName, localStart, localEnd); h != nil {
+	if h := hoverEnclosingScopeAliasFlat(snap, st, fr, candidates, lineage, pe, aliasName, localStart, localEnd); h != nil {
 		return h
 	}
 
-	if !isNilNode(rs) {
-		if h := hoverTableScanAlias(snap, st, rs, aliasName, localStart, localEnd, cat); h != nil {
+	if fr != nil {
+		if h := hoverFlatTableScanAlias(snap, st, fr, aliasName, localStart, localEnd); h != nil {
 			return h
 		}
 	}
 
-	if !isNilNode(st.ASTStmt) {
-		if cols := findCTEOrSubqueryColsForAlias(st.ASTStmt, aliasName); len(cols) > 0 {
+	if st.FlatAST != nil {
+		if cols := findCTEOrSubqueryColsForAliasFlat(st.FlatAST, aliasName); len(cols) > 0 {
 			return makeHoverAtLocalSpan(
 				snap, st,
 				fmt.Sprintf("### Alias `%s`\n\nColumns: %s", aliasName, strings.Join(cols, ", ")),
@@ -689,24 +682,28 @@ func hoverAliasByName(
 	return nil
 }
 
-func hoverEnclosingScopeAlias(
+func hoverEnclosingScopeAliasFlat(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
-	fromNode googlesql.ASTNode,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
+	fromNode uint32,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
-	for cur := fromNode; !isNilNode(cur); cur = astParent(cur) {
-		sel, ok := cur.(*googlesql.ASTSelect)
-		if !ok || isNilNode(sel) {
+	flat := st.FlatAST
+	for cur := fromNode; cur != sqlir.InvalidNode; cur = flat.Nodes[cur].Parent {
+		if flat.Kind(cur) != googlesql.ASTNodeKindAstSelect {
 			continue
 		}
 
-		fc, _ := sel.FromClause()
-		if h := hoverAliasInFromClause(snap, st, rs, candidates, origins, fc, aliasName, localStart, localEnd); h != nil {
+		fc := flat.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause)
+		if fc == sqlir.InvalidNode {
+			continue
+		}
+
+		if h := hoverAliasInFlatFromClause(snap, st, fr, candidates, lineage, fc, aliasName, localStart, localEnd); h != nil {
 			return h
 		}
 	}
@@ -714,367 +711,280 @@ func hoverEnclosingScopeAlias(
 	return nil
 }
 
-func hoverAliasInFromClause(
+func hoverAliasInFlatFromClause(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
-	fromClause googlesql.ASTNode,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
+	fromClause uint32,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
-	if isNilNode(fromClause) {
-		return nil
+	flat := st.FlatAST
+	end := flat.Nodes[fromClause].SubtreeEnd
+	for i := fromClause; i < end; {
+		h, descend := hoverFlatFromItemNode(snap, st, fr, candidates, lineage, i, aliasName, localStart, localEnd)
+		if h != nil {
+			return h
+		}
+		if !descend {
+			i = flat.Nodes[i].SubtreeEnd
+		} else {
+			i++
+		}
 	}
 
-	var matched *Hover
-	walkASTNodes(fromClause, func(n googlesql.ASTNode) bool {
-		if matched != nil {
-			return false
-		}
-
-		h, descend := hoverFromItemNode(snap, st, rs, candidates, origins, n, aliasName, localStart, localEnd)
-		if h != nil {
-			matched = h
-			return false
-		}
-
-		return descend
-	})
-
-	return matched
+	return nil
 }
 
-func hoverFromItemNode(
+func hoverFlatFromItemNode(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
-	n googlesql.ASTNode,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
+	id uint32,
 	aliasName string,
 	localStart, localEnd int,
 ) (h *Hover, descend bool) {
-	switch node := n.(type) {
-	case *googlesql.ASTTablePathExpression:
-		if !tablePathMatchesAlias(node, aliasName) {
+	flat := st.FlatAST
+	switch flat.Kind(id) {
+	case googlesql.ASTNodeKindAstTablePathExpression:
+		if !flatTablePathMatchesAlias(flat, id, aliasName) {
 			return nil, true
 		}
 
-		if unnest, _ := node.UnnestExpr(); !isNilNode(unnest) {
-			return hoverUnnestAlias(snap, st, rs, candidates, origins, aliasName, localStart, localEnd), false
+		if flat.ChildByKind(id, googlesql.ASTNodeKindAstUnnestExpression) != sqlir.InvalidNode {
+			return hoverUnnestAliasFlat(snap, st, fr, candidates, lineage, aliasName, localStart, localEnd), false
 		}
 
-		if tpPath, _ := node.PathExpr(); !isNilNode(tpPath) {
-			parts, _ := tpPath.ToIdentifierVector()
-			return hoverTableOrCTEByPath(snap, st, parts, localStart, localEnd), false
-		}
-
-		return nil, false
-	case *googlesql.ASTTableSubquery:
-		if al, _ := node.Alias(); !isNilNode(al) {
-			if id, _ := al.Identifier(); matchesIdentName(id, aliasName) {
-				q, _ := node.Subquery()
-				if cols := extractSelectAliasesFromQuery(q); len(cols) > 0 {
-					return makeHoverAtLocalSpan(
-						snap, st,
-						fmt.Sprintf("### Alias `%s`\n\nColumns: %s", aliasName, strings.Join(cols, ", ")),
-						localStart, localEnd,
-					), false
-				}
-			}
+		if tpPath := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression); tpPath != sqlir.InvalidNode {
+			return hoverTableOrCTEByPathFlat(snap, st, flat.PathParts(tpPath), localStart, localEnd), false
 		}
 
 		return nil, false
+	case googlesql.ASTNodeKindAstTableSubquery:
+		return hoverFlatTableSubqueryAlias(snap, st, id, aliasName, localStart, localEnd), false
 	default:
 		return nil, true
 	}
 }
 
-func hoverUnnestAlias(
+func hoverFlatTableSubqueryAlias(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
+	id uint32,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
-	if h := hoverUnnestFromCandidates(snap, st, candidates, origins, aliasName, localStart, localEnd); h != nil {
+	flat := st.FlatAST
+	al := flat.ChildByKind(id, googlesql.ASTNodeKindAstAlias)
+	if al == sqlir.InvalidNode {
+		return nil
+	}
+
+	ident := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier)
+	if ident == sqlir.InvalidNode || !strings.EqualFold(flat.IdentName(ident), aliasName) {
+		return nil
+	}
+
+	q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
+	if q == sqlir.InvalidNode {
+		return nil
+	}
+
+	cols := extractSelectAliasesFromFlatQuery(flat, q)
+	if len(cols) == 0 {
+		return nil
+	}
+
+	return makeHoverAtLocalSpan(
+		snap, st,
+		fmt.Sprintf("### Alias `%s`\n\nColumns: %s", aliasName, strings.Join(cols, ", ")),
+		localStart, localEnd,
+	)
+}
+
+func hoverUnnestAliasFlat(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	lineage *flatResolvedLineage,
+	aliasName string,
+	localStart, localEnd int,
+) *Hover {
+	if h := hoverUnnestFromFlatCandidates(snap, st, fr, candidates, lineage, aliasName, localStart, localEnd); h != nil {
 		return h
 	}
 
-	return hoverUnnestFromArrayScan(snap, st, rs, origins, aliasName, localStart, localEnd)
+	return hoverUnnestFromFlatArrayScan(snap, st, fr, aliasName, localStart, localEnd)
 }
 
-func hoverUnnestFromCandidates(
+func hoverUnnestFromFlatCandidates(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	candidates []resolvedCandidate,
-	origins map[int32]colOrigin,
+	fr *sqlir.FlatResolved,
+	candidates []flatResolvedCandidate,
+	_ *flatResolvedLineage,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
 	for _, c := range candidates {
-		ref := unwrapCandidateColumnRef(c.node)
-		rc := resolvedRefColumn(ref)
-		if isNilNode(rc) {
+		colID := unwrapFlatCandidateColID(fr, c.exprID)
+		if colID == 0 {
 			continue
 		}
 
-		colName, _ := rc.Name()
-		if !strings.EqualFold(colName, aliasName) {
+		col, ok := fr.ColumnByID(colID)
+		if !ok || !strings.EqualFold(col.Name, aliasName) {
 			continue
 		}
 
-		return hoverUnnestColumn(snap, st, rc, origins, aliasName, localStart, localEnd)
+		return hoverFlatUnnestColumn(snap, st, fr, col, aliasName, localStart, localEnd)
 	}
 
 	return nil
 }
 
-func hoverUnnestColumn(
+func unwrapFlatCandidateColID(fr *sqlir.FlatResolved, exprID uint32) int32 {
+	switch fr.ExprKind(exprID) {
+	case googlesql.ResolvedNodeKindResolvedColumnRef:
+		return fr.Exprs[exprID].ColID
+	case googlesql.ResolvedNodeKindResolvedGetStructField:
+		aux := fr.Exprs[exprID].AuxIdx
+		if int(aux) < len(fr.StructFields) {
+			return fr.StructFields[aux].BaseColID
+		}
+	default:
+	}
+
+	return 0
+}
+
+func hoverFlatUnnestColumn(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rc *googlesql.ResolvedColumn,
-	origins map[int32]colOrigin,
+	fr *sqlir.FlatResolved,
+	col sqlir.ResolvedColumnInfo,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
-	colID, _ := rc.ColumnId()
-	if orig, ok := origins[colID]; ok && orig.meta != nil {
+	if orig, ok := flatColOrigin(fr, col.ColumnID); ok && orig.meta != nil {
 		if colMeta, found := orig.meta.FindField(orig.path...); found {
 			return makeColumnHover(snap, st, colMeta, strings.Join(orig.path, "."), orig.meta, orig.isPseudo, localStart, localEnd)
 		}
 	}
 
-	typ, _ := rc.Type()
-
-	return makeSimpleTypeHover(snap, st, aliasName, formatGoogleSQLType(typ), localStart, localEnd)
+	return makeSimpleTypeHover(snap, st, aliasName, fr.TypeName(col.TypeID), localStart, localEnd)
 }
 
-func resolvedRefColumn(ref *googlesql.ResolvedColumnRef) *googlesql.ResolvedColumn {
-	if isNilNode(ref) {
-		return nil
-	}
-
-	rc, _ := ref.Column()
-
-	return rc
-}
-
-func hoverUnnestFromArrayScan(
+func hoverUnnestFromFlatArrayScan(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
-	origins map[int32]colOrigin,
+	fr *sqlir.FlatResolved,
 	aliasName string,
 	localStart, localEnd int,
 ) *Hover {
-	var matched *Hover
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if matched != nil {
-			return false
+	for i := range fr.ArrayScans {
+		as := &fr.ArrayScans[i]
+		elemIDs := as.ElementColIDs
+		if len(elemIDs) == 0 && as.ElemColID != 0 {
+			elemIDs = []int32{as.ElemColID}
 		}
 
-		arr, ok := n.(*googlesql.ResolvedArrayScan)
-		if !ok || isNilNode(arr) {
-			return true
-		}
-
-		elemCol, _ := arr.ElementColumn()
-		if isNilNode(elemCol) {
-			return true
-		}
-
-		nm, _ := elemCol.Name()
-		if strings.EqualFold(nm, aliasName) {
-			matched = hoverUnnestColumn(snap, st, elemCol, origins, aliasName, localStart, localEnd)
-			return false
-		}
-
-		return true
-	})
-
-	return matched
-}
-
-func unwrapCandidateColumnRef(n googlesql.ResolvedNode) *googlesql.ResolvedColumnRef {
-	switch node := n.(type) {
-	case *googlesql.ResolvedColumnRef:
-		return node
-	case *googlesql.ResolvedGetStructField:
-		_, base, ok := unwrapStructFieldIndices(node)
-		if ok {
-			if ref, isRef := base.(*googlesql.ResolvedColumnRef); isRef {
-				return ref
+		for _, id := range elemIDs {
+			col, ok := fr.ColumnByID(id)
+			if ok && strings.EqualFold(col.Name, aliasName) {
+				return hoverFlatUnnestColumn(snap, st, fr, col, aliasName, localStart, localEnd)
 			}
 		}
-	default:
 	}
 
 	return nil
 }
 
-func hoverTableScanAlias(
+func hoverFlatTableScanAlias(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	rs googlesql.ResolvedStatementNode,
+	fr *sqlir.FlatResolved,
 	aliasName string,
 	localStart, localEnd int,
-	cat *catalog.Catalog,
 ) *Hover {
-	var matched *Hover
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if matched != nil {
-			return false
-		}
-		ts, ok := n.(*googlesql.ResolvedTableScan)
-		if !ok || isNilNode(ts) {
-			return true
+	for i := range fr.TableScans {
+		ts := &fr.TableScans[i]
+		if ts.Meta == nil {
+			continue
 		}
 
-		al, _ := ts.Alias()
-		tbl, _ := ts.Table()
-		meta, found := cat.LookupTable(tbl)
-		if found && (strings.EqualFold(al, aliasName) || (al == "" && strings.EqualFold(meta.Ref.Table, aliasName))) {
-			matched = makeTableHover(snap, st, meta, localStart, localEnd)
-			return false
+		if strings.EqualFold(ts.Alias, aliasName) || (ts.Alias == "" && strings.EqualFold(ts.Meta.Ref.Table, aliasName)) {
+			return makeTableHover(snap, st, ts.Meta, localStart, localEnd)
 		}
+	}
 
-		return true
-	})
-
-	return matched
+	return nil
 }
 
-func hoverResolvedStructField(
+func hoverFlatStructField(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	outer *googlesql.ResolvedGetStructField,
-	origins map[int32]colOrigin,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
 ) *Hover {
-	fieldIdxs, cur, ok := unwrapStructFieldIndices(outer)
+	e := fr.Exprs[exprID]
+	s, end := int(e.Start), int(e.End)
+	sqlType := fr.TypeName(e.TypeID)
+
+	if int(e.AuxIdx) < len(fr.StructFields) {
+		sf := &fr.StructFields[e.AuxIdx]
+		if orig, ok := flatStructFieldOrigin(fr, sf); ok && orig.meta != nil {
+			fullPath := strings.Join(orig.path, ".")
+			if fieldMeta, found := orig.meta.FindField(orig.path...); found {
+				return makeColumnHover(snap, st, fieldMeta, fullPath, orig.meta, orig.isPseudo, s, end)
+			}
+		}
+	}
+
+	return makeSimpleTypeHover(snap, st, "field", sqlType, s, end)
+}
+
+func hoverFlatColumnRef(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
+	lineage *flatResolvedLineage,
+) *Hover {
+	e := fr.Exprs[exprID]
+
+	return hoverFlatColumnRefByID(snap, st, fr, e.ColID, lineage, int(e.Start), int(e.End))
+}
+
+func hoverFlatColumnRefByID(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	colID int32,
+	lineage *flatResolvedLineage,
+	s, e int,
+) *Hover {
+	col, ok := fr.ColumnByID(colID)
 	if !ok {
 		return nil
 	}
 
-	s, e, _ := resolvedNodeByteRange(outer)
-	typ, _ := outer.Type()
-	sqlType := formatGoogleSQLType(typ)
-
-	if ref, isRef := cur.(*googlesql.ResolvedColumnRef); isRef && !isNilNode(ref) {
-		if h := hoverStructFieldFromOrigin(snap, st, ref, fieldIdxs, origins, s, e); h != nil {
-			return h
-		}
-	}
-
-	return makeSimpleTypeHover(snap, st, "field", sqlType, s, e)
-}
-
-func unwrapStructFieldIndices(outer *googlesql.ResolvedGetStructField) ([]int32, googlesql.ResolvedExprNode, bool) {
-	var fieldIdxs []int32
-	var cur googlesql.ResolvedExprNode = outer
-	for !isNilNode(cur) {
-		gsf, ok := cur.(*googlesql.ResolvedGetStructField)
-		if !ok {
-			break
-		}
-
-		idx, err := gsf.FieldIdx()
-		if err != nil {
-			return nil, nil, false
-		}
-
-		fieldIdxs = append(fieldIdxs, idx)
-		cur, _ = gsf.Expr()
-	}
-
-	return fieldIdxs, cur, true
-}
-
-func hoverStructFieldFromOrigin(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	ref *googlesql.ResolvedColumnRef,
-	fieldIdxs []int32,
-	origins map[int32]colOrigin,
-	s, e int,
-) *Hover {
-	rc, _ := ref.Column()
-	if isNilNode(rc) {
-		return nil
-	}
-
-	colID, _ := rc.ColumnId()
-	orig, hasOrig := origins[colID]
-	if !hasOrig || orig.meta == nil {
-		return nil
-	}
-
-	reversed := append([]int32(nil), fieldIdxs...)
-	reverseInt32s(reversed)
-	fullPath := resolveFieldPathFromIndices(orig, reversed)
-	if fullPath == "" {
-		return nil
-	}
-
-	fieldMeta, found := orig.meta.FindField(strings.Split(fullPath, ".")...)
-	if !found {
-		return nil
-	}
-
-	return makeColumnHover(snap, st, fieldMeta, fullPath, orig.meta, orig.isPseudo, s, e)
-}
-
-func reverseInt32s(s []int32) {
-	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
-		s[i], s[j] = s[j], s[i]
-	}
-}
-
-func hoverResolvedColumnRef(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	ref *googlesql.ResolvedColumnRef,
-	lineage *resolvedLineage,
-	cat *catalog.Catalog,
-) *Hover {
-	s, e, _ := resolvedNodeByteRange(ref)
-
-	return hoverResolvedColumnRefAtSpan(snap, st, ref, lineage, cat, s, e)
-}
-
-func hoverResolvedColumnRefAtSpan(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	ref *googlesql.ResolvedColumnRef,
-	lineage *resolvedLineage,
-	cat *catalog.Catalog,
-	s, e int,
-) *Hover {
-	rc, err := ref.Column()
-	if err != nil || isNilNode(rc) {
-		return nil
-	}
-
-	colID, _ := rc.ColumnId()
-	colName, _ := rc.Name()
-
-	if orig, ok := lineage.origins[colID]; ok && orig.meta != nil {
+	if orig, hasOrig := flatColOrigin(fr, colID); hasOrig && orig.meta != nil {
 		if h := makeOriginColumnHover(snap, st, orig, s, e); h != nil {
 			return h
 		}
 	}
 
-	if h := hoverComputedColumnRef(snap, st, lineage, cat, rc, s, e); h != nil {
+	if h := hoverFlatComputedColumnRef(snap, st, fr, lineage, col, s, e); h != nil {
 		return h
 	}
 
-	typ, _ := rc.Type()
-
-	return makeSimpleTypeHover(snap, st, colName, formatGoogleSQLType(typ), s, e)
+	return makeSimpleTypeHover(snap, st, col.Name, fr.TypeName(col.TypeID), s, e)
 }
 
 func pseudoColumnSQLType(name string) string {
@@ -1090,150 +1000,146 @@ func pseudoColumnSQLType(name string) string {
 	}
 }
 
-func hoverResolvedTableScan(
+func hoverFlatTableScan(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	scan *googlesql.ResolvedTableScan,
-	cat *catalog.Catalog,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
 ) *Hover {
-	tbl, err := scan.Table()
-	if err != nil || isNilNode(tbl) {
+	e := fr.Exprs[exprID]
+	if int(e.AuxIdx) >= len(fr.TableScans) {
 		return nil
 	}
 
-	meta, ok := cat.LookupTable(tbl)
-	if !ok {
+	ts := &fr.TableScans[e.AuxIdx]
+	if ts.Meta == nil {
 		return nil
 	}
 
-	s, e, _ := resolvedNodeByteRange(scan)
-
-	return makeTableHover(snap, st, meta, s, e)
+	return makeTableHover(snap, st, ts.Meta, int(e.Start), int(e.End))
 }
 
-func hoverResolvedWithRef(
+func hoverFlatWithRef(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	ref *googlesql.ResolvedWithRefScan,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
 ) *Hover {
-	qname, _ := ref.WithQueryName()
-	cols, _ := ref.ColumnList()
-	s, e, _ := resolvedNodeByteRange(ref)
-
-	return renderCTEHoverCard(snap, st, qname, cols, s, e)
-}
-
-func hoverResolvedConstant(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	c *googlesql.ResolvedConstant,
-) *Hover {
-	cn, err := c.Constant()
-	if err != nil || isNilNode(cn) {
+	e := fr.Exprs[exprID]
+	if int(e.AuxIdx) >= len(fr.WithRefs) {
 		return nil
 	}
 
-	name, _ := cn.FullName()
-	typ, _ := cn.Type()
-	s, e, _ := resolvedNodeByteRange(c)
+	ref := &fr.WithRefs[e.AuxIdx]
 
-	return makeSimpleTypeHover(snap, st, name, formatGoogleSQLType(typ), s, e)
+	return renderFlatCTEHoverCard(snap, st, fr, ref.Name, ref.ColIDs, int(e.Start), int(e.End))
 }
 
-func hoverResolvedSysVar(
+func hoverFlatConstant(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	sv *googlesql.ResolvedSystemVariable,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
 ) *Hover {
-	parts, _ := sv.NamePath()
-	typ, _ := sv.Type()
-	s, e, _ := resolvedNodeByteRange(sv)
-
-	return makeSimpleTypeHover(snap, st, "@@"+strings.Join(parts, "."), formatGoogleSQLType(typ), s, e)
-}
-
-func hoverResolvedParam(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	p *googlesql.ResolvedParameter,
-) *Hover {
-	name, _ := p.Name()
-	typ, _ := p.Type()
-	s, e, _ := resolvedNodeByteRange(p)
-
-	return makeSimpleTypeHover(snap, st, "@"+name, formatGoogleSQLType(typ), s, e)
-}
-
-func hoverResolvedTVFScan(
-	snap *DocumentSnapshot,
-	st *AnalyzedStatement,
-	scan *googlesql.ResolvedTVFScan,
-) *Hover {
-	tvf, err := scan.Tvf()
-	if err != nil || isNilNode(tvf) {
-		return nil
-	}
-
-	name, _ := tvf.FullName(false)
+	e := fr.Exprs[exprID]
+	name := fr.ExprFunc(exprID)
 	if name == "" {
 		return nil
 	}
 
-	s, e, _ := resolvedNodeByteRange(scan)
-	if doc, isSafe, found := funcdocs.LookupWithSafe(name); found {
-		return makeHoverAtLocalSpan(snap, st, funcdocs.FormatHoverMarkdown(doc, isSafe, ""), s, e)
-	}
-
-	return makeHoverAtLocalSpan(snap, st, fmt.Sprintf("### Table Function `%s`", name), s, e)
+	return makeSimpleTypeHover(snap, st, name, fr.TypeName(e.TypeID), int(e.Start), int(e.End))
 }
 
-func hoverResolvedFunction(
+func hoverFlatSysVar(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
-	n googlesql.ResolvedNode,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
 ) *Hover {
-	fnNode, ok := n.(interface {
-		Function() (*googlesql.Function, error)
-	})
-	if !ok {
+	e := fr.Exprs[exprID]
+	name := fr.ExprFunc(exprID)
+	if name == "" {
 		return nil
 	}
 
-	fn, err := fnNode.Function()
-	if err != nil || isNilNode(fn) {
+	return makeSimpleTypeHover(snap, st, name, fr.TypeName(e.TypeID), int(e.Start), int(e.End))
+}
+
+func hoverFlatParam(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
+) *Hover {
+	e := fr.Exprs[exprID]
+	name := fr.ExprFunc(exprID)
+
+	return makeSimpleTypeHover(snap, st, "@"+name, fr.TypeName(e.TypeID), int(e.Start), int(e.End))
+}
+
+func hoverFlatTVFScan(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
+) *Hover {
+	e := fr.Exprs[exprID]
+	name := fr.ExprFunc(exprID)
+	if name == "" {
 		return nil
 	}
 
-	s, e, _ := resolvedNodeByteRange(n)
-	name, _ := fn.SQLName()
-	sigs, _ := fn.GetSupportedSignaturesUserFacingText(
-		catalog.DefaultLSPLanguageOptions(),
-		googlesql.NamePrintingStyleKIfNamedOnly,
-		false,
-	)
+	s, end := int(e.Start), int(e.End)
+	if doc, isSafe, found := funcdocs.LookupWithSafe(name); found {
+		return makeHoverAtLocalSpan(snap, st, funcdocs.FormatHoverMarkdown(doc, isSafe, ""), s, end)
+	}
 
-	isSafeCall := s >= 0 && e <= len(st.SQL) && strings.HasPrefix(strings.ToUpper(st.SQL[s:e]), "SAFE.")
+	return makeHoverAtLocalSpan(snap, st, fmt.Sprintf("### Table Function `%s`", name), s, end)
+}
+
+func hoverFlatFunction(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	fr *sqlir.FlatResolved,
+	exprID uint32,
+) *Hover {
+	e := fr.Exprs[exprID]
+	if int(e.AuxIdx) >= len(fr.FunctionCalls) {
+		return nil
+	}
+
+	fc := &fr.FunctionCalls[e.AuxIdx]
+	name := fc.SQLName
+	if name == "" {
+		name = fc.FullName
+	}
+	if name == "" {
+		return nil
+	}
+
+	s, end := int(e.Start), int(e.End)
+	isSafeCall := fc.IsSafeErrorMode || (s >= 0 && end <= len(st.SQL) && strings.HasPrefix(strings.ToUpper(st.SQL[s:end]), "SAFE."))
 	if doc, docSafe, found := funcdocs.LookupWithSafe(name); found {
-		return makeHoverAtLocalSpan(snap, st, funcdocs.FormatHoverMarkdown(doc, isSafeCall || docSafe, sigs), s, e)
+		return makeHoverAtLocalSpan(snap, st, funcdocs.FormatHoverMarkdown(doc, isSafeCall || docSafe, fc.Signatures), s, end)
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Function `%s`\n", name)
-	if sigs != "" {
-		fmt.Fprintf(&b, "\n```sql\n%s\n```", sigs)
+	if fc.Signatures != "" {
+		fmt.Fprintf(&b, "\n```sql\n%s\n```", fc.Signatures)
 	}
 
-	return makeHoverAtLocalSpan(snap, st, b.String(), s, e)
+	return makeHoverAtLocalSpan(snap, st, b.String(), s, end)
 }
 
-func hoverFromParserAST(
+func hoverFromFlatParserAST(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	tok syntax.Token,
 	localOff int,
 ) *Hover {
-	if !isNilNode(st.ASTStmt) {
-		if h := hoverFromStatementASTNodes(snap, st, localOff); h != nil {
+	if st.FlatAST != nil {
+		if h := hoverFromFlatStatementASTNodes(snap, st, localOff); h != nil {
 			return h
 		}
 	}
@@ -1391,22 +1297,22 @@ func dottedNameAroundOffset(sql string, off int) (name string, start, end int) {
 	return strings.Join(parts, "."), toks[lo].Start, toks[hi].End
 }
 
-func hoverFromStatementASTNodes(snap *DocumentSnapshot, st *AnalyzedStatement, localOff int) *Hover {
-	if tp := findTablePathAtOffset(st.ASTStmt, localOff); !isNilNode(tp) {
-		if pe, _ := tp.PathExpr(); !isNilNode(pe) {
-			parts, _ := pe.ToIdentifierVector()
-			s, e, _ := astNodeByteRange(pe)
-			if h := hoverTableOrCTEByPath(snap, st, parts, s, e); h != nil {
+func hoverFromFlatStatementASTNodes(snap *DocumentSnapshot, st *AnalyzedStatement, localOff int) *Hover {
+	flat := st.FlatAST
+	if tp := findFlatTablePathAtOffset(flat, localOff); tp != sqlir.InvalidNode {
+		if pe := flat.ChildByKind(tp, googlesql.ASTNodeKindAstPathExpression); pe != sqlir.InvalidNode {
+			parts := flat.PathParts(pe)
+			s, e, _ := flat.NodeSpan(pe)
+			if h := hoverTableOrCTEByPathFlat(snap, st, parts, s, e); h != nil {
 				return h
 			}
 		}
 	}
 
-	if fn := findFuncCallAtOffset(st.ASTStmt, localOff); !isNilNode(fn) {
-		if pe, _ := fn.Function(); !isNilNode(pe) {
-			parts, _ := pe.ToIdentifierVector()
-			full := strings.ToUpper(strings.Join(parts, "."))
-			s, e, _ := astNodeByteRange(pe)
+	if fn := findFlatFuncCallAtOffset(flat, localOff); fn != sqlir.InvalidNode {
+		if pe := flat.Nodes[fn].FirstChild; pe != sqlir.InvalidNode && flat.Kind(pe) == googlesql.ASTNodeKindAstPathExpression {
+			full := strings.ToUpper(strings.Join(flat.PathParts(pe), "."))
+			s, e, _ := flat.NodeSpan(pe)
 			if doc, isSafe, found := funcdocs.LookupWithSafe(full); found {
 				return makeHoverAtLocalSpan(snap, st, funcdocs.FormatHoverMarkdown(doc, isSafe, ""), s, e)
 			}
@@ -1416,18 +1322,18 @@ func hoverFromStatementASTNodes(snap *DocumentSnapshot, st *AnalyzedStatement, l
 		}
 	}
 
-	if h := hoverResultAliasFromParserAST(snap, st, localOff); h != nil {
+	if h := hoverResultAliasFromFlatParserAST(snap, st, localOff); h != nil {
 		return h
 	}
 
-	if h := hoverColumnRefFromParserAST(snap, st, localOff); h != nil {
+	if h := hoverColumnRefFromFlatParserAST(snap, st, localOff); h != nil {
 		return h
 	}
 
 	return nil
 }
 
-func hoverTableOrCTEByPath(
+func hoverTableOrCTEByPathFlat(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	parts []string,
@@ -1437,8 +1343,8 @@ func hoverTableOrCTEByPath(
 		return nil
 	}
 
-	if len(parts) == 1 && !isNilNode(st.ASTStmt) {
-		if cteCols := findCTEColumnsInAST(st.ASTStmt, parts[0]); len(cteCols) > 0 {
+	if len(parts) == 1 && st.FlatAST != nil {
+		if cteCols := findCTEColumnsInFlatAST(st.FlatAST, parts[0]); len(cteCols) > 0 {
 			return makeHoverAtLocalSpan(
 				snap, st,
 				fmt.Sprintf("### CTE `%s`\n\nColumns: %s", parts[0], strings.Join(cteCols, ", ")),
@@ -1464,98 +1370,75 @@ func hoverTableOrCTEByPath(
 	return nil
 }
 
-func findPathExprAtOffset(root googlesql.ASTNode, off int) *googlesql.ASTPathExpression {
-	var best *googlesql.ASTPathExpression
-	bestLen := int(^uint(0) >> 1)
+func findFlatPathExprAtOffset(flat *sqlir.FlatAST, off int) uint32 {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstPathExpression) {
+		return sqlir.InvalidNode
+	}
 
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		pe, ok := n.(*googlesql.ASTPathExpression)
-		if !ok || isNilNode(pe) {
-			return true
+	best := sqlir.InvalidNode
+	bestLen := int(^uint(0) >> 1)
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstPathExpression {
+			continue
 		}
 
-		s, e, has := astNodeByteRange(pe)
+		s, e, has := flat.NodeSpan(i)
 		if has && off >= s && off < e && (e-s) < bestLen {
-			best = pe
+			best = i
 			bestLen = e - s
 		}
-
-		return true
-	})
+	}
 
 	return best
 }
 
-func findTablePathAtOffset(root googlesql.ASTNode, off int) *googlesql.ASTTablePathExpression {
-	var best *googlesql.ASTTablePathExpression
-	bestLen := int(^uint(0) >> 1)
+func findFlatTablePathAtOffset(flat *sqlir.FlatAST, off int) uint32 {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstTablePathExpression) {
+		return sqlir.InvalidNode
+	}
 
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		tp, ok := n.(*googlesql.ASTTablePathExpression)
-		if !ok || isNilNode(tp) {
-			return true
+	best := sqlir.InvalidNode
+	bestLen := int(^uint(0) >> 1)
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstTablePathExpression {
+			continue
 		}
 
-		s, e, has := astNodeByteRange(tp)
+		s, e, has := flat.NodeSpan(i)
 		if has && off >= s && off < e && (e-s) < bestLen {
-			best = tp
+			best = i
 			bestLen = e - s
 		}
-
-		return true
-	})
+	}
 
 	return best
 }
 
-func findFuncCallAtOffset(root googlesql.ASTNode, off int) *googlesql.ASTFunctionCall {
-	var best *googlesql.ASTFunctionCall
-	bestLen := int(^uint(0) >> 1)
+func findFlatFuncCallAtOffset(flat *sqlir.FlatAST, off int) uint32 {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstFunctionCall) {
+		return sqlir.InvalidNode
+	}
 
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		fc, ok := n.(*googlesql.ASTFunctionCall)
-		if !ok || isNilNode(fc) {
-			return true
+	best := sqlir.InvalidNode
+	bestLen := int(^uint(0) >> 1)
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstFunctionCall {
+			continue
 		}
 
-		pe, _ := fc.Function()
-		s, e, has := astNodeByteRange(pe)
+		pe := flat.Nodes[i].FirstChild
+		if pe == sqlir.InvalidNode {
+			continue
+		}
+
+		s, e, has := flat.NodeSpan(pe)
 		if has && off >= s && off < e && (e-s) < bestLen {
-			best = fc
+			best = i
 			bestLen = e - s
 		}
-
-		return true
-	})
+	}
 
 	return best
-}
-
-func findCTEColumnsInAST(root googlesql.ASTNode, cteName string) []string {
-	var cols []string
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		aq, ok := n.(*googlesql.ASTAliasedQuery)
-		if !ok || isNilNode(aq) {
-			return true
-		}
-
-		al, _ := aq.Alias()
-		if isNilNode(al) {
-			return true
-		}
-
-		name, _ := al.GetAsString()
-		if !strings.EqualFold(name, cteName) {
-			return true
-		}
-
-		q, _ := aq.Query()
-		cols = extractSelectAliasesFromQuery(q)
-
-		return false
-	})
-
-	return cols
 }
 
 func makeTableHover(snap *DocumentSnapshot, st *AnalyzedStatement, meta *catalog.TableMeta, s, e int) *Hover {

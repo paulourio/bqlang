@@ -232,3 +232,52 @@ func groupingColumnIndex(cc *googlesql.ResolvedComputedColumn, cols []selectColu
 
 	return 0, false
 }
+
+func isStarExpr(ex googlesql.ASTNode) bool {
+	if isNilNode(ex) {
+		return false
+	}
+
+	switch ex.(type) {
+	case *googlesql.ASTStar, *googlesql.ASTDotStar, *googlesql.ASTStarWithModifiers:
+		return true
+	default:
+		return false
+	}
+}
+
+func identText(id *googlesql.ASTIdentifier) string {
+	if isNilNode(id) {
+		return ""
+	}
+	name, _ := id.GetAsString()
+
+	return name
+}
+
+func resolvedSubtreeByteRange(n googlesql.ResolvedNode) (start, end int, ok bool) {
+	if s, e, has := resolvedNodeByteRange(n); has && e > s {
+		return s, e, true
+	}
+
+	minS := int(^uint(0) >> 1)
+	maxE := -1
+	walkResolvedNodes(n, func(cur googlesql.ResolvedNode) bool {
+		if s, e, has := resolvedNodeByteRange(cur); has && e > s {
+			if s < minS {
+				minS = s
+			}
+			if e > maxE {
+				maxE = e
+			}
+		}
+
+		return true
+	})
+
+	if maxE > minS {
+		return minS, maxE, true
+	}
+
+	return 0, 0, false
+}

@@ -449,20 +449,3 @@ func shadowSpanToOrig(om *syntax.OffsetMap, sStart, sEnd int) (oStart, oEnd int,
 
 	return os, oe, true
 }
-
-func scanColumnList(scan googlesql.ResolvedScanNode) []*googlesql.ResolvedColumn {
-	if isNilNode(scan) {
-		return nil
-	}
-
-	if cl, ok := scan.(interface {
-		ColumnList() ([]*googlesql.ResolvedColumn, error)
-	}); ok {
-		cols, _ := cl.ColumnList()
-		return cols
-	}
-
-	cols, _ := scan.MutableColumnList()
-
-	return cols
-}

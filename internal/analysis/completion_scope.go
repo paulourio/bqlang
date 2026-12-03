@@ -530,46 +530,6 @@ func findCTEColumnsInFlatAST(flat *sqlir.FlatAST, cteName string) []string {
 	return nil
 }
 
-func findCTEOrSubqueryColsForAlias(astStmt googlesql.ASTNode, alias string) []string {
-	var cols []string
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		if len(cols) > 0 {
-			return false
-		}
-
-		cols = matchNodeColsForAlias(astStmt, n, alias)
-
-		return len(cols) == 0
-	})
-
-	return cols
-}
-
-func matchNodeColsForAlias(astStmt, n googlesql.ASTNode, alias string) []string {
-	switch node := n.(type) {
-	case *googlesql.ASTTablePathExpression:
-		if !tablePathMatchesAlias(node, alias) {
-			return nil
-		}
-
-		if pe, _ := node.PathExpr(); !isNilNode(pe) {
-			if parts, _ := pe.ToIdentifierVector(); len(parts) == 1 {
-				return findCTEColumnsInAST(astStmt, parts[0])
-			}
-		}
-	case *googlesql.ASTTableSubquery:
-		if al, _ := node.Alias(); !isNilNode(al) {
-			if name, _ := al.GetAsString(); strings.EqualFold(name, alias) {
-				q, _ := node.Subquery()
-				return extractSelectAliasesFromQuery(q)
-			}
-		}
-	default:
-	}
-
-	return nil
-}
-
 func completeColumnsOfTableMeta(meta *catalog.TableMeta, subPath []string) []CompletionItem {
 	if len(subPath) > 0 {
 		field, ok := meta.FindField(subPath...)
@@ -1128,54 +1088,6 @@ func flatSelectColumnName(flat *sqlir.FlatAST, sc uint32) string {
 	if ex != sqlir.InvalidNode && flat.Kind(ex) == googlesql.ASTNodeKindAstPathExpression {
 		if parts := flat.PathParts(ex); len(parts) > 0 && parts[len(parts)-1] != "" {
 			return parts[len(parts)-1]
-		}
-	}
-
-	return ""
-}
-
-func extractSelectAliasesFromQuery(q *googlesql.ASTQuery) []string {
-	if isNilNode(q) {
-		return nil
-	}
-
-	expr, _ := q.QueryExpr()
-	sel, ok := expr.(*googlesql.ASTSelect)
-	if !ok || isNilNode(sel) {
-		return nil
-	}
-
-	sl, _ := sel.SelectList()
-	if isNilNode(sl) {
-		return nil
-	}
-
-	var cols []string
-	n := astNumChildren(sl)
-	for i := range n {
-		if sc, isSC := astChild(sl, i).(*googlesql.ASTSelectColumn); isSC && !isNilNode(sc) {
-			if name := selectColumnName(sc); name != "" {
-				cols = append(cols, name)
-			}
-		}
-	}
-
-	return cols
-}
-
-func selectColumnName(sc *googlesql.ASTSelectColumn) string {
-	if al, _ := sc.Alias(); !isNilNode(al) {
-		if name, _ := al.GetAsString(); name != "" {
-			return name
-		}
-	}
-
-	ex, _ := sc.Expression()
-	if pe, ok := ex.(*googlesql.ASTPathExpression); ok && !isNilNode(pe) {
-		if last, _ := pe.LastName(); !isNilNode(last) {
-			if name, _ := last.GetAsString(); name != "" {
-				return name
-			}
 		}
 	}
 

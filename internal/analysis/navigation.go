@@ -117,6 +117,18 @@ func nextNonTriviaJinjaToken(tokens []syntax.Token, from, limit int) (syntax.Tok
 }
 
 // Definition returns go-to-definition locations for the symbol at pos in uri.
+func stmtNeedsEphemeralWASM(st *AnalyzedStatement) bool {
+	if st == nil || st.ParseErr != nil {
+		return false
+	}
+	if isNilNode(st.ASTStmt) {
+		return true
+	}
+
+	return len(st.ResolvedStmts) == 0 && isNilNode(st.ResolvedStmt) && len(st.FlatResolved) > 0
+}
+
+// Definition returns the declaration locations for the symbol at pos in uri.
 func (e *Engine) Definition(ctx context.Context, uri string, pos syntax.Position) ([]Location, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
