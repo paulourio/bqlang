@@ -36,7 +36,7 @@
 // clustering_filter_severity, cost_estimation_enabled, cost_codelens_enabled,
 // cost_status_bar_enabled, cost_hover_enabled, cost_diagnostic_severity,
 // cost_warning_threshold_bytes, cost_warning_threshold_usd,
-// cost_price_per_tib_usd, cost_dry_run_debounce_ms) or camelCase
+// cost_price_per_tib_usd, cost_currency_symbol, cost_dry_run_debounce_ms) or camelCase
 // (defaultProject, defaultDataset, bigqueryApiEnabled, ...). The object may
 // optionally be wrapped under a top-level "bqpls" or "lsp" key.
 //

@@ -122,13 +122,13 @@ func TestParseClientLintOptionsBounds(t *testing.T) {
 			return strings.Repeat(`{"`+wrapper+`": `, depth) + `{"defaultProject": "my-proj"}` + strings.Repeat(`}`, depth)
 		}
 
-		lspOpts, lspDef, lspErr := parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth)), "")
+		lspOpts, lspDef, _, lspErr := parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth)), "")
 		require.NoError(t, lspErr, "%s control at depth %d", wrapper, maxClientSettingsDepth)
 		require.NotNil(t, lspOpts)
 		assert.True(t, lspDef.DefaultProject)
 		assert.Equal(t, "my-proj", lspOpts.DefaultProject)
 
-		_, _, lspErr = parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth+1)), "")
+		_, _, _, lspErr = parseClientLSPOptions(json.RawMessage(nestedLSP(maxClientSettingsDepth+1)), "")
 		require.Error(t, lspErr, "%s over depth %d must fail", wrapper, maxClientSettingsDepth)
 		assert.Contains(t, lspErr.Error(), fmt.Sprintf("more than %d deep", maxClientSettingsDepth))
 	}

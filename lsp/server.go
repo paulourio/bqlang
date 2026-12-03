@@ -1235,9 +1235,12 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 	}
 
 	rootDir := extractWorkspaceRoot(params)
-	clientLSP, clientLSPDef, clientCfgErr := parseClientLSPOptions(params.InitializationOptions, rootDir)
+	clientLSP, clientLSPDef, clientWarnings, clientCfgErr := parseClientLSPOptions(params.InitializationOptions, rootDir)
 	if clientCfgErr != nil {
 		s.logger.WarnContext(ctx, "ignoring invalid initializationOptions", slog.Any("error", clientCfgErr))
+	}
+	for _, w := range clientWarnings {
+		s.logger.WarnContext(ctx, "configuration", slog.String("warning", w))
 	}
 
 	clientLint, clientLintDef, clientLintErr := parseClientLintOptions(params.InitializationOptions)
@@ -1771,10 +1774,13 @@ func (s *Server) handleDidChangeConfiguration(ctx context.Context, tr *Transport
 	rootDir := s.rootDir
 	s.docsMu.RUnlock()
 
-	clientLSP, clientLSPDef, err := parseClientLSPOptions(params.Settings, rootDir)
+	clientLSP, clientLSPDef, clientWarnings, err := parseClientLSPOptions(params.Settings, rootDir)
 	if err != nil {
 		s.logger.WarnContext(ctx, "ignoring invalid workspace/didChangeConfiguration settings", slog.Any("error", err))
 		return
+	}
+	for _, w := range clientWarnings {
+		s.logger.WarnContext(ctx, "configuration", slog.String("warning", w))
 	}
 
 	clientLint, clientLintDef, err := parseClientLintOptions(params.Settings)
@@ -2369,6 +2375,8 @@ func (s *Server) loadRawConfigForURI(ctx context.Context, rawURI string) *bqconf
 	if rootDir != "" {
 		loaded, err := s.loader.ConfigFor(filepath.Join(rootDir, "untitled.sql"), false)
 		if err == nil && loaded != nil {
+			s.logConfigWarnings(ctx, loaded.Warnings)
+
 			return s.normalizeLoadedConfig(loaded)
 		}
 	}

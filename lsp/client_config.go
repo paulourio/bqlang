@@ -37,6 +37,7 @@ type rawClientLSPSettings struct {
 	CostWarningThresholdBytesCamel      *int64          `json:"costWarningThresholdBytes,omitempty"`
 	CostWarningThresholdUSDCamel        *float64        `json:"costWarningThresholdUsd,omitempty"`
 	CostPricePerTiBUSDCamel             *float64        `json:"costPricePerTibUsd,omitempty"`
+	CostCurrencySymbolCamel             *string         `json:"costCurrencySymbol,omitempty"`
 	CostDryRunDebounceMsCamel           *int            `json:"costDryRunDebounceMs,omitempty"`
 
 	// snake_case (legacy .bqfmt.toml [lsp] / Neovim convention)
@@ -60,6 +61,7 @@ type rawClientLSPSettings struct {
 	CostWarningThresholdBytesSnake      *int64          `json:"cost_warning_threshold_bytes,omitempty"`
 	CostWarningThresholdUSDSnake        *float64        `json:"cost_warning_threshold_usd,omitempty"`
 	CostPricePerTiBUSDSnake             *float64        `json:"cost_price_per_tib_usd,omitempty"`
+	CostCurrencySymbolSnake             *string         `json:"cost_currency_symbol,omitempty"`
 	CostDryRunDebounceMsSnake           *int            `json:"cost_dry_run_debounce_ms,omitempty"`
 }
 
@@ -68,25 +70,25 @@ type rawClientLSPSettings struct {
 // Both camelCase and snake_case keys are accepted, optionally wrapped in a
 // top-level "bqpls" or "lsp" object (nested at most maxClientSettingsDepth
 // deep). Unrelated keys are ignored.
-func parseClientLSPOptions(raw json.RawMessage, rootDir string) (*bqconfig.LSPOptions, bqconfig.LSPDefinedFields, error) {
+func parseClientLSPOptions(raw json.RawMessage, rootDir string) (*bqconfig.LSPOptions, bqconfig.LSPDefinedFields, []string, error) {
 	unwrapped, err := unwrapClientSettings(raw)
 	if err != nil || len(unwrapped) == 0 {
-		return nil, bqconfig.LSPDefinedFields{}, err
+		return nil, bqconfig.LSPDefinedFields{}, nil, err
 	}
 
 	var payload rawClientLSPSettings
 	if err := json.Unmarshal(unwrapped, &payload); err != nil {
-		return nil, bqconfig.LSPDefinedFields{}, fmt.Errorf("decode client settings: %w", err)
+		return nil, bqconfig.LSPDefinedFields{}, nil, fmt.Errorf("decode client settings: %w", err)
 	}
 
 	opts := bqconfig.DefaultLSPOptions()
 	var def bqconfig.LSPDefinedFields
 
 	applyClientStringFields(&payload, opts, &def)
-	applyClientScalarFields(&payload, opts, &def)
+	warnings := applyClientScalarFields(&payload, opts, &def)
 
 	if err := opts.Validate(); err != nil {
-		return nil, bqconfig.LSPDefinedFields{}, err
+		return nil, bqconfig.LSPDefinedFields{}, nil, err
 	}
 
 	opts.ProjectCacheTTLSeconds = bqconfig.NormalizeProjectCacheTTLs(opts.ProjectCacheTTLSeconds)
@@ -95,7 +97,7 @@ func parseClientLSPOptions(raw json.RawMessage, rootDir string) (*bqconfig.LSPOp
 		bqconfig.ResolveLSPPaths(opts, rootDir)
 	}
 
-	return opts, def, nil
+	return opts, def, warnings, nil
 }
 
 func applyClientStringFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) {
@@ -133,7 +135,7 @@ func applyClientStringFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions,
 	}
 }
 
-func applyClientScalarFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) {
+func applyClientScalarFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) []string {
 	if v, ok := pickBool(p.BigQueryAPIEnabledCamel, p.BigQueryAPIEnabledSnake); ok {
 		opts.BigQueryAPIEnabled = v
 		def.BigQueryAPIEnabled = true
@@ -155,7 +157,8 @@ func applyClientScalarFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions,
 	}
 
 	applyClientLintFields(p, opts, def)
-	applyClientCostFields(p, opts, def)
+
+	return applyClientCostFields(p, opts, def)
 }
 
 func applyClientLintFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) {
@@ -175,7 +178,9 @@ func applyClientLintFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, d
 	}
 }
 
-func applyClientCostFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) {
+func applyClientCostFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, def *bqconfig.LSPDefinedFields) []string {
+	var warnings []string
+
 	if v, ok := pickBool(p.CostEstimationEnabledCamel, p.CostEstimationEnabledSnake); ok {
 		opts.CostEstimationEnabled = v
 		def.CostEstimationEnabled = true
@@ -216,10 +221,37 @@ func applyClientCostFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions, d
 		def.CostPricePerTiBUSD = true
 	}
 
+	if rawSym, ok := pickRawString(p.CostCurrencySymbolCamel, p.CostCurrencySymbolSnake); ok {
+		keyName := "costCurrencySymbol"
+		if p.CostCurrencySymbolCamel == nil {
+			keyName = "cost_currency_symbol"
+		}
+		sym, symErr := bqconfig.NormalizeCurrencySymbol(rawSym)
+		if symErr != nil {
+			warnings = append(warnings, fmt.Sprintf("client settings %s: %v; using %q", keyName, symErr, bqconfig.DefaultCostCurrencySymbol))
+		}
+		opts.CostCurrencySymbol = sym
+		def.CostCurrencySymbol = true
+	}
+
 	if v, ok := pickInt(p.CostDryRunDebounceMsCamel, p.CostDryRunDebounceMsSnake); ok {
 		opts.CostDryRunDebounceMs = v
 		def.CostDryRunDebounceMs = true
 	}
+
+	return warnings
+}
+
+func pickRawString(primary, fallback *string) (string, bool) {
+	if primary != nil {
+		return *primary, true
+	}
+
+	if fallback != nil {
+		return *fallback, true
+	}
+
+	return "", false
 }
 
 func pickNonEmptyString(primary, fallback *string) (string, bool) {

@@ -382,7 +382,7 @@ func costConfigKey(opts *bqconfig.LSPOptions) string {
 	}
 
 	return fmt.Sprintf(
-		"%t\x00%t\x00%t\x00%t\x00%s\x00%d\x00%.6f\x00%.6f\x00%d",
+		"%t\x00%t\x00%t\x00%t\x00%s\x00%d\x00%.6f\x00%.6f\x00%s\x00%d",
 		opts.CostEstimationEnabled,
 		opts.CostCodeLensEnabled,
 		opts.CostStatusBarEnabled,
@@ -391,6 +391,7 @@ func costConfigKey(opts *bqconfig.LSPOptions) string {
 		opts.CostWarningThresholdBytes,
 		opts.CostWarningThresholdUSD,
 		opts.CostPricePerTiBUSD,
+		opts.CostCurrencySymbol,
 		opts.CostDryRunDebounceMs,
 	)
 }

@@ -1,14 +1,18 @@
 package lsp_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/lsp"
@@ -756,4 +761,280 @@ func hasSemanticTokenWithModifier(data []uint32, wantLine, wantChar, wantMod uin
 	}
 
 	return false
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func (c *testClient) serverRequestCount(method string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	n := 0
+	for _, req := range c.serverRequests {
+		if req.Method == method {
+			n++
+		}
+	}
+
+	return n
+}
+
+func (c *testClient) waitServerRequestCount(method string, want int) {
+	c.t.Helper()
+
+	deadline := time.After(10 * time.Second)
+	for {
+		if c.serverRequestCount(method) >= want {
+			return
+		}
+
+		select {
+		case <-c.reqSig:
+		case <-deadline:
+			c.t.Fatalf("timed out waiting for %d %s requests (got %d)", want, method, c.serverRequestCount(method))
+			return
+		}
+	}
+}
+
+func TestLSPCurrencySymbolLiveUpdateViaClientAndFileConfig(t *testing.T) {
+	t.Parallel()
+
+	wsDir := t.TempDir()
+	schemaDir := filepath.Join(wsDir, "schemas")
+	require.NoError(t, os.MkdirAll(schemaDir, 0o755))
+
+	// 1 TiB table => 6.25 at default 6.25/TiB, 10.00 at 10.0/TiB, 8.00 at 8.0/TiB.
+	schemaJSON := `{
+		"tableReference": {"projectId": "proj", "datasetId": "ds", "tableId": "big_events"},
+		"type": "TABLE",
+		"numRows": "5000000",
+		"numBytes": "1099511627776",
+		"schema": {"fields": [{"name": "id", "type": "INT64", "mode": "REQUIRED"}]}
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(schemaDir, "proj.ds.big_events.json"), []byte(schemaJSON), 0o600))
+
+	var logBuf lockedLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	loader, err := bqconfig.NewLoader("", bqconfig.WithUserConfig(""))
+	require.NoError(t, err)
+
+	c := startTestServer(t, lsp.ServerOptions{
+		Logger: logger,
+		Loader: loader,
+	})
+
+	initOpts, err := json.Marshal(map[string]any{
+		"defaultProject":          "proj",
+		"defaultDataset":          "ds",
+		"schemaDirs":              []string{schemaDir},
+		"bigqueryApiEnabled":      false,
+		"costWarningThresholdUsd": 5.0,
+		"costDiagnosticSeverity":  "warning",
+	})
+	require.NoError(t, err)
+
+	initResp := c.call("initialize", lsp.InitializeParams{
+		RootURI:               costFileURI(wsDir),
+		InitializationOptions: initOpts,
+		Capabilities: lsp.ClientCapabilities{
+			Workspace: &lsp.WorkspaceClientCapabilities{
+				CodeLens: &lsp.CodeLensWorkspaceClientCapabilities{RefreshSupport: true},
+			},
+			TextDocument: &lsp.TextDocumentClientCapabilities{
+				PublishDiagnostics: &lsp.PublishDiagnosticsClientCapabilities{VersionSupport: true},
+			},
+		},
+	})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	sqlPath := filepath.Join(wsDir, "query.sql")
+	uri := costFileURI(sqlPath)
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        uri,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT id FROM proj.ds.big_events",
+		},
+	})
+
+	// 1. Default symbol "$" reaches queryCost, codeLens, hover, and threshold diagnostics.
+	cost1 := c.waitQueryCost(uri, func(s analysis.DocumentCostSummary) bool {
+		return s.FormattedCost == "$6.25"
+	})
+	require.Len(t, cost1.Statements, 1)
+	assert.Equal(t, "$6.25", cost1.Statements[0].FormattedCost)
+	assert.Contains(t, cost1.Statements[0].Label, "$6.25")
+	assert.Contains(t, cost1.Summary, "$6.25")
+
+	c.waitDiagMatching(uri, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeEstimatedCost && strings.Contains(d.Message, "$6.25") && strings.Contains(d.Message, "$5.00") {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	// 2. Client workspace/didChangeConfiguration (camelCase) updates all surfaces without reopening.
+	prevRefresh := c.serverRequestCount("workspace/codeLens/refresh")
+	cfgEuro, err := json.Marshal(map[string]any{
+		"defaultProject":          "proj",
+		"defaultDataset":          "ds",
+		"schemaDirs":              []string{schemaDir},
+		"bigqueryApiEnabled":      false,
+		"costWarningThresholdUsd": 5.0,
+		"costDiagnosticSeverity":  "warning",
+		"costCurrencySymbol":      "€",
+	})
+	require.NoError(t, err)
+	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{Settings: cfgEuro})
+
+	costEuro := c.waitQueryCost(uri, func(s analysis.DocumentCostSummary) bool {
+		return s.FormattedCost == "€6.25"
+	})
+	require.Len(t, costEuro.Statements, 1)
+	assert.Equal(t, "€6.25", costEuro.Statements[0].FormattedCost)
+	assert.Contains(t, costEuro.Statements[0].Label, "€6.25")
+	assert.Contains(t, costEuro.Summary, "€6.25")
+	assert.NotContains(t, costEuro.Summary, "$")
+
+	c.waitServerRequestCount("workspace/codeLens/refresh", prevRefresh+1)
+
+	lensEuroResp := c.call("textDocument/codeLens", lsp.CodeLensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	})
+	require.Nil(t, lensEuroResp.Error)
+	var lensesEuro []analysis.CodeLens
+	require.NoError(t, json.Unmarshal(lensEuroResp.Result, &lensesEuro))
+	require.Len(t, lensesEuro, 1)
+	assert.Contains(t, lensesEuro[0].Command.Title, "€6.25")
+
+	hoverEuroResp := c.call("textDocument/hover", lsp.HoverParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.Position{Line: 0, Character: 25},
+	})
+	require.Nil(t, hoverEuroResp.Error)
+	var hoverEuro analysis.Hover
+	require.NoError(t, json.Unmarshal(hoverEuroResp.Result, &hoverEuro))
+	assert.Contains(t, hoverEuro.Contents.Value, "full scan €6.25")
+
+	c.waitDiagMatching(uri, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeEstimatedCost && strings.Contains(d.Message, "€6.25") && strings.Contains(d.Message, "€5.00") {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	// 3. Client snake_case cost_currency_symbol works identically without reopening.
+	cfgBRL, err := json.Marshal(map[string]any{
+		"default_project":            "proj",
+		"default_dataset":            "ds",
+		"schema_dirs":                []string{schemaDir},
+		"bigquery_api_enabled":       false,
+		"cost_warning_threshold_usd": 5.0,
+		"cost_diagnostic_severity":   "warning",
+		"cost_currency_symbol":       "R$",
+	})
+	require.NoError(t, err)
+	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{Settings: cfgBRL})
+
+	costBRL := c.waitQueryCost(uri, func(s analysis.DocumentCostSummary) bool {
+		return s.FormattedCost == "R$6.25"
+	})
+	assert.Contains(t, costBRL.Summary, "R$6.25")
+
+	// 4. Folder .bqlang/config.toml overrides client settings via bqpls/reloadConfig without reopening.
+	prevRefresh = c.serverRequestCount("workspace/codeLens/refresh")
+	cfgPath := bqconfig.FolderConfigPath(wsDir)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfgPath), 0o755))
+	require.NoError(t, os.WriteFile(cfgPath, []byte(`
+[cost]
+currency_symbol = "£"
+price_per_tib = 10.0
+warn_above = "$5"
+`), 0o600))
+	c.notify("bqpls/reloadConfig", nil)
+
+	costGBP := c.waitQueryCost(uri, func(s analysis.DocumentCostSummary) bool {
+		return s.FormattedCost == "£10.00"
+	})
+	require.Len(t, costGBP.Statements, 1)
+	assert.Equal(t, "£10.00", costGBP.Statements[0].FormattedCost)
+	assert.Contains(t, costGBP.Statements[0].Label, "£10.00")
+	assert.Contains(t, costGBP.Summary, "£10.00")
+	c.waitServerRequestCount("workspace/codeLens/refresh", prevRefresh+1)
+
+	lensGBPResp := c.call("textDocument/codeLens", lsp.CodeLensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	})
+	require.Nil(t, lensGBPResp.Error)
+	var lensesGBP []analysis.CodeLens
+	require.NoError(t, json.Unmarshal(lensGBPResp.Result, &lensesGBP))
+	require.Len(t, lensesGBP, 1)
+	assert.Contains(t, lensesGBP[0].Command.Title, "£10.00")
+
+	hoverGBPResp := c.call("textDocument/hover", lsp.HoverParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.Position{Line: 0, Character: 25},
+	})
+	require.Nil(t, hoverGBPResp.Error)
+	var hoverGBP analysis.Hover
+	require.NoError(t, json.Unmarshal(hoverGBPResp.Result, &hoverGBP))
+	assert.Contains(t, hoverGBP.Contents.Value, "full scan £10.00")
+
+	c.waitDiagMatching(uri, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeEstimatedCost && strings.Contains(d.Message, "£10.00") && strings.Contains(d.Message, "£5.00") {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	// 5. Invalid client symbol falls back to "$" with a configuration warning and preserves sibling settings.
+	require.NoError(t, os.Remove(cfgPath))
+	cfgBadSym, err := json.Marshal(map[string]any{
+		"defaultProject":          "proj",
+		"defaultDataset":          "ds",
+		"schemaDirs":              []string{schemaDir},
+		"bigqueryApiEnabled":      false,
+		"costWarningThresholdUsd": 5.0,
+		"costDiagnosticSeverity":  "warning",
+		"costPricePerTibUsd":      8.0,
+		"costCurrencySymbol":      "BAD\n",
+	})
+	require.NoError(t, err)
+	c.notify("workspace/didChangeConfiguration", lsp.DidChangeConfigurationParams{Settings: cfgBadSym})
+
+	costFallback := c.waitQueryCost(uri, func(s analysis.DocumentCostSummary) bool {
+		return s.FormattedCost == "$8.00"
+	})
+	assert.Contains(t, costFallback.Summary, "$8.00")
+	assert.Contains(t, logBuf.String(), "costCurrencySymbol")
 }

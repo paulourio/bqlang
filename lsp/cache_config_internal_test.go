@@ -31,7 +31,7 @@ func TestClientAndTOMLProjectCacheTTLAdditiveResolution(t *testing.T) {
 			}
 		}`)
 
-		opts, def, err := parseClientLSPOptions(raw, "")
+		opts, def, _, err := parseClientLSPOptions(raw, "")
 		require.NoError(t, err)
 		assert.True(t, def.CacheTTLSeconds)
 		assert.True(t, def.ProjectCacheTTLSeconds)
@@ -42,10 +42,10 @@ func TestClientAndTOMLProjectCacheTTLAdditiveResolution(t *testing.T) {
 			"shared-proj":          172800,
 		}, opts.ProjectCacheTTLSeconds)
 
-		_, _, errNeg := parseClientLSPOptions(json.RawMessage(`{"projectCacheTtlSeconds":{"bad":-5}}`), "")
+		_, _, _, errNeg := parseClientLSPOptions(json.RawMessage(`{"projectCacheTtlSeconds":{"bad":-5}}`), "")
 		require.ErrorIs(t, errNeg, bqconfig.ErrInvalidLSPOption)
 
-		_, _, errEmpty := parseClientLSPOptions(json.RawMessage(`{"projectCacheTtlSeconds":{"  ":100}}`), "")
+		_, _, _, errEmpty := parseClientLSPOptions(json.RawMessage(`{"projectCacheTtlSeconds":{"  ":100}}`), "")
 		require.ErrorIs(t, errEmpty, bqconfig.ErrInvalidLSPOption)
 	})
 
