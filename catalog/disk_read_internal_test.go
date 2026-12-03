@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"runtime/debug"
 	"runtime/metrics"
 	"testing"
 	"time"
@@ -31,6 +32,9 @@ func TestDiskCacheReadsSpawnNoGoroutines(t *testing.T) {
 	missing := TableRef{Project: "proj", Dataset: "ds", Table: "missing"}
 	_, _, ok := s.disk.getTable(missing, now)
 	require.False(t, ok)
+
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
 
 	before := goroutinesCreated(t)
 	for range 100 {

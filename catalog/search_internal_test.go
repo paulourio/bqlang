@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 	"time"
 
@@ -221,6 +222,9 @@ func TestDiskCacheSearchSpawnsNoGoroutines(t *testing.T) {
 
 	got := s.disk.searchTables("ord", 20, true, now, 0)
 	require.Len(t, got, 2)
+
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
 
 	before := goroutinesCreated(t)
 	for range 100 {
