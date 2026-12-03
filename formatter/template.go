@@ -2,7 +2,6 @@ package formatter
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -93,6 +92,22 @@ func containsFoldASCII(s, lowerSub string) bool {
 	return false
 }
 
+// hasPrefixFoldASCII reports whether s starts with lowerPrefix using ASCII
+// case-folding without allocating. lowerPrefix must be lowercase ASCII.
+func hasPrefixFoldASCII(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+
+	for i := range len(lowerPrefix) {
+		if toLowerASCIIByte(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
 func toLowerASCIIByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')
@@ -148,8 +163,8 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 			r = newInlinePlaceholder(e, tok)
 		}
 	default:
-		panic(fmt.Sprintf("templatePlaceholders.newWithInput: unexpected kind %v (%v)",
-			e.Kind.String(), reflect.TypeOf(e)))
+		panic(fmt.Sprintf("templatePlaceholders.newWithInput: unexpected kind %v (%T)",
+			e.Kind.String(), e))
 	}
 
 	t.Placeholders = append(t.Placeholders, r)
@@ -369,6 +384,10 @@ type templateReverter struct {
 // single lexical pass over the formatted SQL, preserving any SQL or Jinja
 // comments that the formatter placed adjacent to synthetic commas or keywords.
 func (t *templatePlaceholders) RevertAll(result string) string {
+	if t == nil {
+		return result
+	}
+
 	byKey := t.recoverablePlaceholderMap()
 	if len(byKey) == 0 {
 		return result
@@ -385,12 +404,25 @@ func (t *templatePlaceholders) RevertAll(result string) string {
 			continue
 		}
 
-		if ph, ok := byKey[strings.ToLower(tok.Text(result))]; ok {
+		txt := tok.Text(result)
+		if !t.couldBePlaceholder(tok.Kind, txt) {
+			continue
+		}
+
+		if ph, ok := byKey[strings.ToLower(txt)]; ok {
 			rev.revertAt(ni, ph)
 		}
 	}
 
 	return applyTemplateEdits(result, rev.edits)
+}
+
+func (t *templatePlaceholders) couldBePlaceholder(kind syntax.TokenKind, txt string) bool {
+	if kind == syntax.TokenParam {
+		return len(txt) > len(t.prefix) && txt[0] == '@' && hasPrefixFoldASCII(txt[1:], t.prefix)
+	}
+
+	return hasPrefixFoldASCII(txt, t.prefix)
 }
 
 func (t *templatePlaceholders) recoverablePlaceholderMap() map[string]*placeholderInfo {

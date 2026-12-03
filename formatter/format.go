@@ -112,9 +112,13 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		return input, fmt.Errorf("Format: %w", extErr)
 	}
 
-	placeholders := newTemplatePlaceholders(input)
+	var placeholders *templatePlaceholders
+
 	inputOriginal := input
-	input = placeholders.ApplyAll(input, elems, comms)
+	if len(elems) > 0 {
+		placeholders = newTemplatePlaceholders(input)
+		input = placeholders.ApplyAll(input, elems, comms)
+	}
 	sentinels := newFormatSentinels(input, indentMinRun)
 
 	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels)
