@@ -111,10 +111,21 @@ func TestSchemaEntriesDecode(t *testing.T) {
 			below := *s.Min - 1
 			if s.Kind == KindInt {
 				require.NoError(t, s.Validate(int64(*s.Min)), "%s at its minimum", s.Path)
-				assert.Error(t, s.Validate(int64(below)), "%s below its minimum", s.Path)
+				require.Error(t, s.Validate(int64(below)), "%s below its minimum", s.Path)
 			} else {
 				require.NoError(t, s.Validate(*s.Min), "%s at its minimum", s.Path)
-				assert.Error(t, s.Validate(below), "%s below its minimum", s.Path)
+				require.Error(t, s.Validate(below), "%s below its minimum", s.Path)
+			}
+		}
+
+		if s.Max != nil {
+			above := *s.Max + 1
+			if s.Kind == KindInt {
+				require.NoError(t, s.Validate(int64(*s.Max)), "%s at its maximum", s.Path)
+				require.Error(t, s.Validate(int64(above)), "%s above its maximum", s.Path)
+			} else {
+				require.NoError(t, s.Validate(*s.Max), "%s at its maximum", s.Path)
+				require.Error(t, s.Validate(above), "%s above its maximum", s.Path)
 			}
 		}
 	}

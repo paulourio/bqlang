@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // keyPos is a 1-based line and column.
@@ -293,14 +295,16 @@ func (s *keyScanner) inlineTable(path []string) {
 	}
 }
 
-// str reads a basic, literal or multi-line string and returns its raw text;
-// escapes are left as written.
+// str reads a basic, literal or multi-line TOML string and returns its
+// decoded text so key lookups match BurntSushi/toml's unescaped keys.
 func (s *keyScanner) str() string {
 	q := s.src[s.i]
 	delim := string(q)
+	multiline := false
 
 	if strings.HasPrefix(s.src[s.i:], strings.Repeat(delim, 3)) {
 		delim = strings.Repeat(delim, 3)
+		multiline = true
 	}
 
 	s.i += len(delim)
@@ -308,25 +312,153 @@ func (s *keyScanner) str() string {
 
 	for s.i < len(s.src) {
 		if q == '"' && s.src[s.i] == '\\' {
-			s.i += 2
+			if s.i+1 < len(s.src) {
+				s.i += 2
+			} else {
+				s.i++
+			}
 
 			continue
 		}
 
 		if strings.HasPrefix(s.src[s.i:], delim) {
-			text := s.src[start:s.i]
+			end := s.i
 			s.i += len(delim)
 
-			// A multi-line string may end with up to two extra quotes.
-			for len(delim) == 3 && s.peek() == q {
-				s.i++
+			// A multi-line string may end with up to two extra quotes that
+			// belong to the string content right before the closing triple quote.
+			if multiline {
+				extra := 0
+				for extra < 2 && s.peek() == q {
+					s.i++
+					extra++
+				}
+
+				end += extra
 			}
 
-			return text
+			return decodeTOMLString(s.src[start:end], q == '"', multiline)
 		}
 
 		s.i++
 	}
 
-	return s.src[start:]
+	return decodeTOMLString(s.src[start:], q == '"', multiline)
+}
+
+func decodeTOMLString(raw string, basic, multiline bool) string {
+	if multiline {
+		raw = strings.TrimPrefix(raw, "\r\n")
+		raw = strings.TrimPrefix(raw, "\n")
+	}
+
+	if !basic || !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw))
+
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			b.WriteByte(raw[i])
+
+			continue
+		}
+
+		i = writeTOMLEscape(&b, raw, i+1, multiline)
+	}
+
+	return b.String()
+}
+
+func writeTOMLEscape(b *strings.Builder, raw string, i int, multiline bool) int {
+	switch raw[i] {
+	case 'b':
+		b.WriteByte('\b')
+	case 't':
+		b.WriteByte('\t')
+	case 'n':
+		b.WriteByte('\n')
+	case 'f':
+		b.WriteByte('\f')
+	case 'r':
+		b.WriteByte('\r')
+	case 'e':
+		b.WriteByte('\x1b')
+	case '"', '\\':
+		b.WriteByte(raw[i])
+	case 'x', 'u', 'U':
+		return writeTOMLHexEscape(b, raw, i)
+	case ' ', '\t', '\r', '\n':
+		if multiline {
+			if next, ok := skipLineEndingBackslash(raw, i); ok {
+				return next - 1
+			}
+		}
+
+		b.WriteByte('\\')
+		b.WriteByte(raw[i])
+	default:
+		b.WriteByte('\\')
+		b.WriteByte(raw[i])
+	}
+
+	return i
+}
+
+func writeTOMLHexEscape(b *strings.Builder, raw string, i int) int {
+	digits := 4
+	switch raw[i] {
+	case 'x':
+		digits = 2
+	case 'U':
+		digits = 8
+	}
+
+	if r, n, ok := parseHexEscape(raw[i+1:], digits); ok {
+		b.WriteRune(r)
+
+		return i + n
+	}
+
+	b.WriteByte('\\')
+	b.WriteByte(raw[i])
+
+	return i
+}
+
+func parseHexEscape(s string, digits int) (rune, int, bool) {
+	if len(s) < digits {
+		return 0, 0, false
+	}
+
+	v, err := strconv.ParseUint(s[:digits], 16, 32)
+	if err != nil || v > utf8.MaxRune {
+		return 0, 0, false
+	}
+
+	r := rune(v)
+	if !utf8.ValidRune(r) {
+		return 0, 0, false
+	}
+
+	return r, digits, true
+}
+
+func skipLineEndingBackslash(raw string, i int) (int, bool) {
+	j := i
+	for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+		j++
+	}
+
+	if j >= len(raw) || (raw[j] != '\n' && raw[j] != '\r') {
+		return 0, false
+	}
+
+	for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\r' || raw[j] == '\n') {
+		j++
+	}
+
+	return j, true
 }

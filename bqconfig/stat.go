@@ -26,10 +26,20 @@ type fileInfo struct {
 	owned bool
 }
 
-// statPath stats path without following a final symlink's target type
-// tricks: config files are regular files and directories are directories.
+// statPath stats path, following symlinks.
 func statPath(path string) (fileInfo, error) {
 	info, err := os.Stat(path)
+	if err != nil {
+		return fileInfo{}, err
+	}
+
+	return infoFromStat(info), nil
+}
+
+// lstatPath stats path without following a final symlink, so callers can
+// inspect the link's own ownership before opening its target.
+func lstatPath(path string) (fileInfo, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
 		return fileInfo{}, err
 	}

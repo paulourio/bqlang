@@ -71,6 +71,8 @@ type Setting struct {
 	Enum []string
 	// Min is the smallest accepted number, when there is one.
 	Min *float64
+	// Max is the largest accepted number, when there is one.
+	Max *float64
 	// Default is the built-in value as the file would spell it: bool, int64,
 	// float64, string or []string. It is nil when the key has no default, or
 	// when the default depends on the machine (lint.cache_dir).
@@ -126,6 +128,7 @@ type settingDoc struct {
 	kind              SettingKind
 	enum              []string
 	min               *float64
+	max               *float64
 }
 
 var (
@@ -139,6 +142,7 @@ var (
 )
 
 func minimum(v float64) *float64 { return new(v) }
+func maximum(v float64) *float64 { return new(v) }
 
 // settingDocs is in Schema order. The [lint] descriptions are also the
 // descriptions of docs/schemas/bqlang-lint.schema.json, which internal/rulegen
@@ -311,7 +315,7 @@ var settingDocs = []settingDoc{
 		desc: "Reformat with bqfmt after applying fixes: true, false, or \"auto\".",
 	},
 	{
-		path: "lint.max_fix_iterations", title: "Fix Passes", kind: KindInt, min: minimum(1),
+		path: "lint.max_fix_iterations", title: "Fix Passes", kind: KindInt, min: minimum(1), max: maximum(maxAllowedFixIterations),
 		desc: "Upper bound on fix passes per file.",
 	},
 	{
@@ -408,7 +412,7 @@ func buildSchema() []Setting {
 
 		out = append(out, Setting{
 			Path: d.path, Title: d.title, Description: d.desc, Kind: d.kind,
-			Enum: d.enum, Min: d.min, Default: defaults[d.path], Combine: combine,
+			Enum: d.enum, Min: d.min, Max: d.max, Default: defaults[d.path], Combine: combine,
 		})
 	}
 

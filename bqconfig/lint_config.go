@@ -19,6 +19,7 @@ import (
 
 const (
 	defaultMaxFixIterations = 32
+	maxAllowedFixIterations = 100
 	defaultCacheMaxMB       = 256
 )
 
@@ -462,8 +463,8 @@ func (o *LintOptions) validateScalars() error {
 		return fmt.Errorf("Validate format_after_fix=%q: %w", o.FormatAfterFix, ErrInvalidLintOption)
 	}
 
-	if o.MaxFixIterations < 1 {
-		return fmt.Errorf("Validate max_fix_iterations=%d: %w", o.MaxFixIterations, ErrInvalidLintOption)
+	if o.MaxFixIterations < 1 || o.MaxFixIterations > maxAllowedFixIterations {
+		return fmt.Errorf("Validate max_fix_iterations=%d (must be between 1 and %d): %w", o.MaxFixIterations, maxAllowedFixIterations, ErrInvalidLintOption)
 	}
 
 	if o.CacheMaxMB < 0 {
@@ -1112,39 +1113,66 @@ func rebaseGlob(pattern string, dirSegs []string) []string {
 	return rebaseGlobSegments(patSegs, dirSegs)
 }
 
+type globRebaser struct {
+	patSegs []string
+	dirSegs []string
+	memo    map[[2]int][]string
+}
+
 func rebaseGlobSegments(patSegs, dirSegs []string) []string {
-	if len(dirSegs) == 0 {
-		if len(patSegs) == 0 {
+	r := globRebaser{
+		patSegs: patSegs,
+		dirSegs: dirSegs,
+		memo:    make(map[[2]int][]string),
+	}
+
+	return r.visit(0, 0)
+}
+
+func (r *globRebaser) visit(pi, di int) []string {
+	if di >= len(r.dirSegs) {
+		if pi >= len(r.patSegs) {
 			return nil
 		}
 
-		return []string{strings.Join(patSegs, "/")}
+		return []string{strings.Join(r.patSegs[pi:], "/")}
 	}
 
-	if len(patSegs) == 0 {
+	if pi >= len(r.patSegs) {
 		return nil
 	}
 
-	if patSegs[0] == "**" {
-		if len(patSegs) == 1 {
-			return []string{"**"}
-		}
-
-		out := []string{strings.Join(patSegs, "/")}
-		for i := range dirSegs {
-			if matchSegment(patSegs[1], dirSegs[i]) {
-				out = appendUniqueStrings(out, rebaseGlobSegments(patSegs[2:], dirSegs[i+1:]))
-			}
-		}
-
-		return out
+	key := [2]int{pi, di}
+	if cached, ok := r.memo[key]; ok {
+		return cached
 	}
 
-	if matchSegment(patSegs[0], dirSegs[0]) {
-		return rebaseGlobSegments(patSegs[1:], dirSegs[1:])
+	var out []string
+	switch {
+	case r.patSegs[pi] == "**":
+		out = r.visitDoubleStar(pi, di)
+	case matchSegment(r.patSegs[pi], r.dirSegs[di]):
+		out = r.visit(pi+1, di+1)
 	}
 
-	return nil
+	r.memo[key] = out
+
+	return out
+}
+
+func (r *globRebaser) visitDoubleStar(pi, di int) []string {
+	if pi+1 >= len(r.patSegs) {
+		return []string{"**"}
+	}
+
+	out := []string{strings.Join(r.patSegs[pi:], "/")}
+	for i := di; i < len(r.dirSegs); i++ {
+		if matchSegment(r.patSegs[pi+1], r.dirSegs[i]) {
+			out = appendUniqueStrings(out, r.visit(pi+2, i+1))
+		}
+	}
+
+	return out
 }
 
 func applyDefinedLintOptions(dst, src *LintOptions, def LintDefinedFields) {

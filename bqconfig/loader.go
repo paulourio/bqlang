@@ -406,7 +406,7 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 	}
 
 	if user != nil {
-		out.UI = user.ui
+		out.UI = deepMerge(nil, user.ui)
 		out.MaxBytesBilled = user.maxBytes
 		labels.user, labels.userBilling = user.labels, user.billing
 		warnings = append(warnings, user.warnings...)
@@ -423,6 +423,7 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 	}
 
 	out.Labels = labels
+	slices.Sort(warnings)
 	out.Warnings = slices.Compact(warnings)
 
 	return out
@@ -536,6 +537,17 @@ func (l *Loader) scanDir(dir string, id statID) dirEntry {
 	entry := dirEntry{id: id}
 
 	path := FolderConfigPath(dir)
+	linfo, err := lstatPath(path)
+	if err != nil {
+		return entry
+	}
+
+	if linfo.owned && l.uid >= 0 && linfo.uid != uint32(l.uid) { //nolint:gosec // uid fits
+		entry.warning = fmt.Sprintf("config %s: skipped, owned by another user (uid %d)", path, linfo.uid)
+
+		return entry
+	}
+
 	info, err := statPath(path)
 	if err != nil || info.isDir {
 		return entry
@@ -623,6 +635,7 @@ func checkCachedChainBounds(path string, seen []string, deps []fileDep) error {
 }
 
 func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, error) {
+	linfo, lerr := lstatPath(path)
 	dep, info, data, err := readDep(path)
 	e := &fileEntry{deps: []fileDep{dep}}
 
@@ -632,12 +645,10 @@ func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, erro
 		return e, false, err
 	}
 
-	if len(seen) > 1 && dep.exists {
-		if info.owned && l.uid >= 0 && info.uid != uint32(l.uid) { //nolint:gosec // uid fits
-			e.err = fmt.Errorf("config %s: owned by another user (uid %d); refusing to extend it", path, info.uid)
+	if ownErr := l.checkFileOwnership(path, dep.exists, linfo, lerr, info, len(seen)); ownErr != nil {
+		e.err = ownErr
 
-			return e, false, e.err
-		}
+		return e, false, e.err
 	}
 
 	cfg, err := parseAnyFile(path, data)
@@ -677,6 +688,28 @@ func (l *Loader) buildLocked(path string, seen []string) (*fileEntry, bool, erro
 	e.cfg, e.err = mergeChild(parent, cfg)
 
 	return e, false, e.err
+}
+
+func (l *Loader) checkFileOwnership(path string, exists bool, linfo fileInfo, lerr error, info fileInfo, seenLen int) error {
+	if !exists || l.uid < 0 {
+		return nil
+	}
+
+	action := "load"
+	if seenLen > 1 {
+		action = "extend"
+	}
+
+	wantUID := uint32(l.uid) //nolint:gosec // checked >= 0 above
+	if lerr == nil && linfo.owned && linfo.uid != wantUID {
+		return fmt.Errorf("config %s: owned by another user (uid %d); refusing to %s it", path, linfo.uid, action)
+	}
+
+	if info.owned && info.uid != wantUID {
+		return fmt.Errorf("config %s: owned by another user (uid %d); refusing to %s it", path, info.uid, action)
+	}
+
+	return nil
 }
 
 // validLocked reports whether every file an entry depends on is unchanged.
