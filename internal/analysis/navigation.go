@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"runtime"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -140,7 +141,6 @@ func (s *Snapshot) Definition(ctx context.Context, pos syntax.Position) ([]Locat
 	}
 
 	e := s.engine
-	entry := s.entry
 	snap := s.snap
 	uri := snap.URI
 
@@ -155,13 +155,16 @@ func (s *Snapshot) Definition(ctx context.Context, pos syntax.Position) ([]Locat
 	}
 
 	if br, inBranch := findBranchAtOffset(snap.Branches, origOff); inBranch {
-		entry.mu.Lock()
-		defer entry.mu.Unlock()
-
-		locs := wasm.WithLockResult(func() []Location {
-			return e.definitionInBranchWASM(uri, snap, br, tok, origOff)
+		var (
+			locs      []Location
+			workBytes int
+		)
+		wasm.WithLock(func() {
+			locs, workBytes = e.definitionInBranchWASM(uri, snap, br, tok, origOff)
 		})
-		wasm.MaybeNudgeGC()
+		if workBytes > 0 {
+			wasm.MaybeReclaim(workBytes)
+		}
 
 		return locs, nil
 	}
@@ -177,12 +180,28 @@ func (s *Snapshot) Definition(ctx context.Context, pos syntax.Position) ([]Locat
 		return []Location{}, nil
 	}
 
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	reparse := stmtNeedsEphemeralWASM(st)
+	var (
+		locs      []Location
+		workBytes int
+	)
+	wasm.WithLock(func() {
+		if reparse {
+			e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
+				locs, workBytes = e.definitionInSQLWASM(uri, snap, freshSt, tok, origOff, localOff)
+			})
+			workBytes += len(st.SQL)
 
-	return wasm.WithLockResult(func() []Location {
-		return e.definitionInSQLWASM(uri, snap, st, tok, origOff, localOff)
-	}), nil
+			return
+		}
+
+		locs, workBytes = e.definitionInSQLWASM(uri, snap, st, tok, origOff, localOff)
+	})
+	if workBytes > 0 {
+		wasm.MaybeReclaim(workBytes)
+	}
+
+	return locs, nil
 }
 
 func definitionInJinja(uri string, snap *DocumentSnapshot, tok syntax.Token) []Location {
@@ -244,19 +263,19 @@ func (e *Engine) definitionInBranchWASM(
 	br syntax.BranchSpan,
 	tok syntax.Token,
 	origOff int,
-) []Location {
+) ([]Location, int) {
 	brProj := syntax.ProjectBranch(snap.Text, snap.Tokens, br)
 	brSpans := syntax.SplitStatements(brProj.SQL, nil)
 	shadowOff := brProj.OffsetMap.OrigByteToShadow(origOff)
 
 	sp, ok := statementSpanForBranchOffset(brProj.SQL, brSpans, shadowOff)
 	if !ok {
-		return []Location{}
+		return []Location{}, 0
 	}
 
 	localOff := shadowOff - sp.Start
 	if localOff < 0 || localOff > sp.End-sp.Start {
-		return []Location{}
+		return []Location{}, 0
 	}
 
 	origStart, origEnd := shadowSpanToBestOrig(brProj.OffsetMap, sp.Start, sp.End)
@@ -269,14 +288,17 @@ func (e *Engine) definitionInBranchWASM(
 		SQL:        brProj.SQL[sp.Start:sp.End],
 	}
 
-	_, astStmt, parseErr := e.parseSingleStatementWASM(brSt.SQL)
+	parseOut, astStmt, parseErr := e.parseSingleStatementWASM(brSt.SQL)
 	if parseErr == nil && !isNilNode(astStmt) {
+		defer runtime.KeepAlive(parseOut)
 		brSt.ASTStmt = astStmt
 	} else {
 		brSt.ParseErr = parseErr
 	}
 
-	return e.definitionInSQLWASM(uri, &branchSnap, brSt, tok, origOff, localOff)
+	locs, extra := e.definitionInSQLWASM(uri, &branchSnap, brSt, tok, origOff, localOff)
+
+	return locs, len(brSt.SQL) + extra
 }
 
 func statementSpanForBranchOffset(sqlText string, spans []syntax.StatementSpan, shadowOff int) (syntax.StatementSpan, bool) {
@@ -308,7 +330,7 @@ func (e *Engine) definitionInSQLWASM(
 	tok syntax.Token,
 	origOff int,
 	localOff int,
-) []Location {
+) ([]Location, int) {
 	lookupOff := localOff
 	if lookupOff > 0 && origOff == len(snap.Text) && isIdentOrBacktick(tok) && tok.End == origOff {
 		lookupOff--
@@ -325,39 +347,40 @@ func (e *Engine) definitionInSQLWASM(
 		}
 		if locs, handled := definitionFromAST(ctx, lookupOff); handled {
 			if locs == nil {
-				return []Location{}
+				return []Location{}, 0
 			}
 
-			return locs
+			return locs, 0
 		}
 
-		return []Location{}
+		return []Location{}, 0
 	}
 
 	if isNilNode(st.ASTStmt) && isIdentOrBacktick(tok) {
-		if locs, handled := e.definitionFromRepairedASTWASM(uri, snap, st, origOff, lookupOff); handled {
+		locs, handled, workBytes := e.definitionFromRepairedASTWASM(uri, snap, st, origOff, lookupOff)
+		if handled {
 			if locs == nil {
-				return []Location{}
+				return []Location{}, workBytes
 			}
 
-			return locs
+			return locs, workBytes
 		}
 
-		if locs := definitionFromTokens(uri, snap, st, lookupOff); len(locs) > 0 {
-			return locs
+		if tokLocs := definitionFromTokens(uri, snap, st, lookupOff); len(tokLocs) > 0 {
+			return tokLocs, workBytes
 		}
 
-		return []Location{}
+		return []Location{}, workBytes
 	}
 
 	word := strings.Trim(tok.Text(snap.Text), "`")
 	if word != "" {
 		if locs := lookupScriptSymbolDefinition(uri, snap, word, origOff); len(locs) > 0 {
-			return locs
+			return locs, 0
 		}
 	}
 
-	return []Location{}
+	return []Location{}, 0
 }
 
 func definitionFromAST(ctx defASTContext, localOff int) ([]Location, bool) {

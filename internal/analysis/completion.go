@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -55,7 +56,6 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	}
 
 	e := s.engine
-	entry := s.entry
 	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
@@ -102,11 +102,11 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	// during it is no longer pending afterwards, and the retry must still
 	// see it.
 	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
-	items := e.runSQLCompletion(entry, branchSnap, stmtSQL, origOff, localOff)
+	items := e.runSQLCompletion(branchSnap, stmtSQL, origOff, localOff)
 	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
 		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
-		items = e.runSQLCompletion(entry, branchSnap, stmtSQL, origOff, localOff)
+		items = e.runSQLCompletion(branchSnap, stmtSQL, origOff, localOff)
 	}
 
 	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, stmtSQL)
@@ -124,26 +124,25 @@ func (s *Snapshot) refreshSnapshotAfterTableFetch(pending []catalog.TableRef) *D
 	}
 
 	s.entry.mu.Lock()
-	defer s.entry.mu.Unlock()
-
 	curEntry, open := s.engine.lookupEntry(s.snap.URI)
 	if open && curEntry == s.entry && s.entry.version == s.snap.Version && s.entry.text == s.snap.Text && s.entry.cfg.Store == s.snap.Store {
-		return s.engine.ensureEntrySnapshotLocked(s.entry)
+		refreshed := s.engine.ensureEntrySnapshotLocked(s.entry)
+		s.entry.mu.Unlock()
+		s.engine.enforceRetainedCacheBudget(s.snap.URI)
+
+		return refreshed
 	}
+	s.entry.mu.Unlock()
 
 	return s.snap
 }
 
 func (e *Engine) runSQLCompletion(
-	entry *docEntry,
 	branchSnap *DocumentSnapshot,
 	stmtSQL string,
 	origOff int,
 	localOff int,
 ) []CompletionItem {
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	items := wasm.WithLockResult(func() []CompletionItem {
 		if pipePrefix, isAtPipe := detectPipeCompletionPrefix(stmtSQL, localOff); isAtPipe {
 			return e.completeAfterPipeWASM(branchSnap, pipePrefix)
@@ -157,7 +156,7 @@ func (e *Engine) runSQLCompletion(
 
 		return completeTokenFallback(branchSnap, stmtSQL, origOff, localOff, pipeCols)
 	})
-	wasm.MaybeNudgeGC()
+	wasm.MaybeReclaim(len(stmtSQL))
 
 	return items
 }
@@ -543,12 +542,13 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 	if err != nil || isNilNode(stmt) {
 		return nil
 	}
-	_ = out
+	defer runtime.KeepAlive(out)
 
 	ss, err := newScriptState(snap.Store, e.analyzerOpts)
 	if err != nil {
 		return nil
 	}
+	defer runtime.KeepAlive(ss)
 
 	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
 
@@ -562,6 +562,7 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 	if aErr != nil || resOut == nil {
 		return nil
 	}
+	defer runtime.KeepAlive(resOut)
 
 	rs, rErr := resOut.ResolvedStatement()
 	if rErr != nil || isNilNode(rs) {
@@ -648,7 +649,7 @@ func (e *Engine) completeViaPhantomASTWASM(
 		}
 		spliced = closed
 	}
-	_ = out
+	defer runtime.KeepAlive(out)
 
 	cursorID := findPhantomIdentifier(astStmt, prefixStart)
 	if isNilNode(cursorID) {

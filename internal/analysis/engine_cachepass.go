@@ -51,9 +51,10 @@ func releaseWASMIfPresent(v wasmReleaser) int {
 	if !v.hasWASM() {
 		return 0
 	}
+	sz := v.wasmSQLBytes()
 	v.releaseWASM()
 
-	return 512
+	return sz
 }
 
 func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
@@ -125,6 +126,7 @@ func pruneStmtCacheByPassLocked[K comparable, V cachePassEntry](
 
 type wasmReleaser interface {
 	hasWASM() bool
+	wasmSQLBytes() int
 	releaseWASM()
 }
 
@@ -152,8 +154,8 @@ func capPinnedWASMHandles[K comparable, V wasmReleaser](cache map[K]V, order []K
 		}
 
 		if v, ok := cache[k]; ok && v.hasWASM() {
+			released += v.wasmSQLBytes()
 			v.releaseWASM()
-			released += 512
 			toRelease--
 		}
 	}

@@ -52,7 +52,6 @@ func (s *Snapshot) SignatureHelp(
 	}
 
 	e := s.engine
-	entry := s.entry
 	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
@@ -92,7 +91,7 @@ func (s *Snapshot) SignatureHelp(
 			return buildFuncDocSignatureHelp(udf, false, argIdx, totalArgs, frame.namedArg, labelOffsetSupport), nil
 		}
 
-		if sh := e.signatureHelpFromResolvedWASM(entry, branchSnap, origOff, frame.funcName, argIdx, labelOffsetSupport); sh != nil {
+		if sh := e.signatureHelpFromResolvedWASM(branchSnap, origOff, frame.funcName, argIdx, labelOffsetSupport); sh != nil {
 			return sh, nil
 		}
 	}
@@ -849,7 +848,6 @@ func collapseSpaces(s string) string {
 }
 
 func (e *Engine) signatureHelpFromResolvedWASM(
-	entry *docEntry,
 	snap *DocumentSnapshot,
 	origOff int,
 	funcName string,
@@ -862,15 +860,13 @@ func (e *Engine) signatureHelpFromResolvedWASM(
 	}
 
 	rsList := resolvedStatementsForStmt(st)
-	if len(rsList) == 0 {
+	reparse := len(rsList) == 0 && stmtNeedsEphemeralWASM(st)
+	if len(rsList) == 0 && !reparse {
 		return nil
 	}
 
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
-	return wasm.WithLockResult(func() *SignatureHelp {
-		matchedFn := findResolvedFunctionByName(rsList, funcName)
+	eval := func(list []googlesql.ResolvedStatementNode) *SignatureHelp {
+		matchedFn := findResolvedFunctionByName(list, funcName)
 		if isNilNode(matchedFn) {
 			return nil
 		}
@@ -887,7 +883,25 @@ func (e *Engine) signatureHelpFromResolvedWASM(
 		doc := buildFallbackGoogleSQLFuncDoc(funcName, sigText)
 
 		return buildFuncDocSignatureHelp(doc, false, argIdx, argIdx+1, "", labelOffsetSupport)
+	}
+
+	sh := wasm.WithLockResult(func() *SignatureHelp {
+		if reparse {
+			var res *SignatureHelp
+			e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
+				res = eval(resolvedStatementsForStmt(freshSt))
+			})
+
+			return res
+		}
+
+		return eval(rsList)
 	})
+	if reparse {
+		wasm.MaybeReclaim(len(st.SQL))
+	}
+
+	return sh
 }
 
 func resolvedStatementsForStmt(st *AnalyzedStatement) []googlesql.ResolvedStatementNode {

@@ -13,6 +13,7 @@ import (
 // byte offsets of Text) computed for exactly that text.
 type LintState struct {
 	Version     int
+	ContentGen  uint64
 	Text        string
 	LineIndex   *syntax.LineIndex
 	Diagnostics []Diagnostic
@@ -48,6 +49,7 @@ func (s *Snapshot) LintState(ctx context.Context) (LintState, error) {
 
 	return LintState{
 		Version:     snap.Version,
+		ContentGen:  snap.ContentGen,
 		Text:        snap.Text,
 		LineIndex:   lineIndexOf(snap),
 		Diagnostics: cloneAnalysisDiagnostics(snap.Diagnostics),
@@ -57,12 +59,13 @@ func (s *Snapshot) LintState(ctx context.Context) (LintState, error) {
 // FixAllResult is the outcome of running the safe multi-pass fixer over one
 // document version.
 type FixAllResult struct {
-	Version   int
-	Original  string
-	LineIndex *syntax.LineIndex
-	Fixed     string
-	Changed   bool
-	Applied   int
+	Version    int
+	ContentGen uint64
+	Original   string
+	LineIndex  *syntax.LineIndex
+	Fixed      string
+	Changed    bool
+	Applied    int
 }
 
 // FixAll runs the linter's multi-pass autofix engine with safe fixes only over
@@ -95,10 +98,11 @@ func (s *Snapshot) FixAll(ctx context.Context) (FixAllResult, error) {
 
 	snap := s.snap
 	base := FixAllResult{
-		Version:   snap.Version,
-		Original:  snap.Text,
-		LineIndex: lineIndexOf(snap),
-		Fixed:     snap.Text,
+		Version:    snap.Version,
+		ContentGen: snap.ContentGen,
+		Original:   snap.Text,
+		LineIndex:  lineIndexOf(snap),
+		Fixed:      snap.Text,
 	}
 
 	if snap.Options != nil && !snap.Options.DiagnosticsEnabled {
@@ -111,9 +115,12 @@ func (s *Snapshot) FixAll(ctx context.Context) (FixAllResult, error) {
 	}
 
 	safeOnly := false
+	resolveMode := bqconfig.ResolveModeTrue
 	res, err := l.FixPrepared(ctx, preparedInputFor(snap), linter.FixOptions{
 		CheckOptions: linter.CheckOptions{
 			Overrides: &bqconfig.LintOverrides{UnsafeFixes: &safeOnly},
+			Store:     snap.Store,
+			Resolve:   &resolveMode,
 		},
 	})
 	if err != nil {

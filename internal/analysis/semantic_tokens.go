@@ -777,6 +777,39 @@ func (e *Engine) SemanticTokensFull(ctx context.Context, uri string) (*SemanticT
 	return snap.SemanticTokensFull(ctx)
 }
 
+func (s *Snapshot) recordLocalDelta(resultID string, paged pagedSemTokens) {
+	s.deltaMu.Lock()
+	defer s.deltaMu.Unlock()
+
+	s.localDeltas = append(s.localDeltas, tokenDeltaEntry{
+		resultID: resultID,
+		paged:    paged,
+	})
+	if len(s.localDeltas) > maxDeltaHistory {
+		drop := len(s.localDeltas) - maxDeltaHistory
+		copy(s.localDeltas, s.localDeltas[drop:])
+		clear(s.localDeltas[maxDeltaHistory:])
+		s.localDeltas = s.localDeltas[:maxDeltaHistory]
+	}
+}
+
+func (s *Snapshot) findLocalDelta(resultID string) (pagedSemTokens, bool) {
+	if resultID == "" {
+		return pagedSemTokens{}, false
+	}
+
+	s.deltaMu.Lock()
+	defer s.deltaMu.Unlock()
+
+	for _, item := range slices.Backward(s.localDeltas) {
+		if item.resultID == resultID {
+			return item.paged, true
+		}
+	}
+
+	return pagedSemTokens{}, false
+}
+
 // SemanticTokensFull returns full relative-encoded semantic tokens for this snapshot.
 func (s *Snapshot) SemanticTokensFull(ctx context.Context) (*SemanticTokensResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -793,6 +826,8 @@ func (s *Snapshot) SemanticTokensFull(ctx context.Context) (*SemanticTokensResul
 	if data == nil {
 		data = []uint32{}
 	}
+
+	s.recordLocalDelta(resultID, paged)
 
 	s.entry.mu.Lock()
 	recordDeltaSnapshotLocked(s.entry, resultID, paged)
@@ -845,6 +880,11 @@ func (s *Snapshot) SemanticTokensFullDelta(
 	prevPaged, ok := findDeltaSnapshotLocked(s.entry, previousResultID)
 	recordDeltaSnapshotLocked(s.entry, resultID, nextPaged)
 	s.entry.mu.Unlock()
+
+	if !ok {
+		prevPaged, ok = s.findLocalDelta(previousResultID)
+	}
+	s.recordLocalDelta(resultID, nextPaged)
 
 	if !ok {
 		nextData := nextPaged.encodeFull()

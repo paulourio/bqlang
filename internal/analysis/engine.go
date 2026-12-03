@@ -41,6 +41,7 @@ const (
 
 	maxIdleStmtCacheEntries    = 8
 	maxDeltaHistory            = 4
+	maxLKGEdits                = 256
 	maxPinnedWASMHandlesPerDoc = 64
 	// maxPinnedWASMSQLBytesPerDoc caps the total SQL text bytes whose C++/WASM
 	// ParserOutput+AnalyzerOutput pairs stay pinned per document (~2-3 MiB of
@@ -72,6 +73,7 @@ type Engine struct {
 	catalogLogDrops atomic.Uint64
 	costGen         atomic.Uint64
 	resultSeq       atomic.Uint64
+	contentGen      atomic.Uint64
 
 	// freshParses and freshAnalyses count statement cache misses; tests and
 	// benchmarks read them to measure work per document change.
@@ -139,6 +141,10 @@ func (e *Engine) RetainedCacheBytes() int64 {
 
 func (e *Engine) nextAccessSeq() uint64 {
 	return e.accessSeq.Add(1)
+}
+
+func (e *Engine) nextContentGen() uint64 {
+	return e.contentGen.Add(1)
 }
 
 func (e *Engine) setEntryRetainedBytesLocked(entry *docEntry, next int64) {
@@ -243,6 +249,7 @@ type docEntry struct {
 	mu                   sync.Mutex
 	uri                  string
 	version              int
+	contentGen           uint64
 	text                 string
 	cfg                  DocumentConfig
 	hasExplicitOptions   bool
@@ -313,6 +320,17 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 		total += int64(len(entry.snapshot.Branches)) * 96
 		total += int64(len(entry.snapshot.lintBranches)) * 128
 	}
+	if entry.lkgSnap != nil {
+		total += int64(len(entry.lkgSnap.Text))
+		if entry.lkgSnap.LineIndex != nil {
+			total += int64(entry.lkgSnap.LineIndex.EstimatedBytes())
+		}
+		total += int64(cap(entry.lkgSnap.Tokens)) * 24
+		total += int64(len(entry.lkgSnap.Statements)) * 448
+		total += int64(len(entry.lkgSnap.Branches)) * 96
+		total += int64(len(entry.lkgSnap.lintBranches)) * 128
+	}
+	total += int64(cap(entry.lkgEdits)) * 24
 	total += entry.costCache.estimatedBytes()
 	for _, dh := range entry.deltaHistory {
 		total += int64(cap(dh.paged.pages)) * 32
@@ -333,13 +351,13 @@ func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
 	releasedWASMBytes := 0
 	for _, c := range entry.astCache {
 		if c.hasWASM() {
-			releasedWASMBytes += max(len(c.sql), 256)
+			releasedWASMBytes += c.wasmSQLBytes()
 		}
 		c.releaseWASM()
 	}
 	for _, r := range entry.resolvedCache {
 		if r.hasWASM() {
-			releasedWASMBytes += 512
+			releasedWASMBytes += r.wasmSQLBytes()
 		}
 		r.releaseWASM()
 	}
@@ -453,6 +471,14 @@ func (c *cachedAST) hasWASM() bool {
 	return c != nil && (c.parserOut != nil || !isNilNode(c.astStmt))
 }
 
+func (c *cachedAST) wasmSQLBytes() int {
+	if c == nil {
+		return 0
+	}
+
+	return len(c.sql)
+}
+
 func (c *cachedAST) releaseWASM() {
 	if c == nil {
 		return
@@ -505,8 +531,10 @@ type cachedResolved struct {
 	catalogDepsAll bool
 	suggestTargets []string
 
-	lastPass uint64
-	estBytes int
+	lastPass      uint64
+	estBytes      int
+	sqlBytes      int
+	wasWASMBacked bool
 }
 
 func (r *cachedResolved) lastUsedPass() uint64 {
@@ -547,6 +575,14 @@ func (r *cachedResolved) computeBytes() int {
 func (r *cachedResolved) hasWASM() bool {
 	return r != nil && (r.analyzerOut != nil || len(r.analyzerOuts) > 0 || !isNilNode(r.resolvedStmt) ||
 		len(r.resolvedStmts) > 0 || len(r.loopQueries) > 0 || r.catalog != nil)
+}
+
+func (r *cachedResolved) wasmSQLBytes() int {
+	if r == nil {
+		return 0
+	}
+
+	return r.sqlBytes
 }
 
 func (r *cachedResolved) releaseWASM() {
@@ -647,6 +683,7 @@ type BranchAnalysis struct {
 type DocumentSnapshot struct {
 	URI                  string
 	Version              int
+	ContentGen           uint64
 	Text                 string
 	FilePath             string
 	Options              *bqconfig.LSPOptions
@@ -897,6 +934,7 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 	entry := &docEntry{
 		uri:                  uri,
 		version:              version,
+		contentGen:           e.nextContentGen(),
 		text:                 text,
 		cfg:                  norm.doc,
 		hasExplicitOptions:   norm.hasExplicitOptions,
@@ -955,6 +993,9 @@ func (e *Engine) ChangeDocument(uri string, version int, changes []syntax.TextCh
 		entry.mu.Unlock()
 
 		return err
+	}
+	if len(changes) > 0 {
+		entry.contentGen = e.nextContentGen()
 	}
 
 	e.analyzeEntryLocked(entry)
@@ -1040,7 +1081,7 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	releasedWASMBytes := 0
 	for _, r := range entry.resolvedCache {
 		if r.hasWASM() {
-			releasedWASMBytes += 512
+			releasedWASMBytes += r.wasmSQLBytes()
 		}
 		r.releaseWASM()
 	}
@@ -1054,7 +1095,13 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	if entry.snapshot != nil && entry.snapshot.cost != nil {
 		entry.snapshot.cost.clear()
 	}
+	if entry.lkgSnap != nil && entry.lkgSnap.cost != nil {
+		entry.lkgSnap.cost.clear()
+	}
 	entry.snapshot = nil
+	entry.lkgSnap = nil
+	entry.lkgEdits = nil
+	entry.deltaHistory = nil
 	entry.semCache = nil
 
 	e.analyzeEntryLocked(entry)
@@ -1106,6 +1153,20 @@ func (e *Engine) DocumentText(uri string) (string, bool) {
 	entry.mu.Unlock()
 
 	return text, true
+}
+
+// DocumentContentGen returns the current monotonic content generation for uri.
+func (e *Engine) DocumentContentGen(uri string) (uint64, bool) {
+	entry, ok := e.lookupEntry(uri)
+	if !ok {
+		return 0, false
+	}
+
+	entry.mu.Lock()
+	gen := entry.contentGen
+	entry.mu.Unlock()
+
+	return gen, true
 }
 
 // LineIndex returns the latest UTF-16 LineIndex for uri.
@@ -1440,6 +1501,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		split:                projectedSplit{sql: proj.SQL, spans: spans},
 		URI:                  entry.uri,
 		Version:              entry.version,
+		ContentGen:           entry.contentGen,
 		Text:                 entry.text,
 		FilePath:             entry.cfg.FilePath,
 		Options:              entry.cfg.Options,
@@ -1594,9 +1656,13 @@ func (e *Engine) analyzeStatementsLocked(
 			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}, freshWASMBytes
 		}
 
+		releaseHandles := len(stmts) >= maxPinned ||
+			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
+		wantHandles := !releaseHandles
+
 		stmtHash := sha256String(hasher, stmtSQL, hashScratch[:])
 		prevParses := e.freshParses.Load()
-		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash)
+		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, stmtHash, wantHandles)
 		freshParse := e.freshParses.Load() != prevParses
 
 		// SQL takes the cache entry's copy of the same text, not stmtSQL:
@@ -1626,14 +1692,12 @@ func (e *Engine) analyzeStatementsLocked(
 		)
 		prevAnalyses := e.freshAnalyses.Load()
 		if cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt)) {
-			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss); hasRes {
+			if cachedRes, hasRes = e.analyzeCachedStatementLocked(entry, proj.OffsetMap, sp.Start, st, gen, ss, wantHandles); hasRes {
 				entry.markResolvedActive(cachedRes)
 			}
 		}
 		freshAnalyze := e.freshAnalyses.Load() != prevAnalyses
 
-		releaseHandles := len(stmts) >= maxPinned ||
-			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
 		deltaPinned, deltaFresh := manageStmtWASMHandlesLocked(
 			st, cachedAST, cachedRes, hasRes, len(stmtSQL), releaseHandles, freshParse || freshAnalyze,
 		)
@@ -1697,8 +1761,15 @@ func shadowSpanToBestOrig(om *syntax.OffsetMap, sStart, sEnd int) (int, int) {
 	return os, oe
 }
 
-func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte) *cachedAST {
+func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [32]byte, wantHandles bool) *cachedAST {
 	if c, ok := entry.astCache[stmtHash]; ok {
+		if wantHandles && c.parseErr == nil && c.parsedOK && isNilNode(c.astStmt) {
+			e.freshParses.Add(1)
+			if out, astStmt, parseErr := e.parseSingleStatementWASM(c.sql); parseErr == nil && !isNilNode(astStmt) {
+				c.parserOut = out
+				c.astStmt = astStmt
+			}
+		}
 		entry.markASTActive(c)
 
 		return c
@@ -1799,6 +1870,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 	st *AnalyzedStatement,
 	gen uint64,
 	ss *scriptState,
+	wantHandles bool,
 ) (*cachedResolved, bool) {
 	key := resolvedCacheKey{
 		stmtHash:       st.Hash,
@@ -1808,7 +1880,8 @@ func (e *Engine) analyzeCachedStatementLocked(
 	}
 
 	if cached, ok := entry.resolvedCache[key]; ok && !ss.catalogChanges.stale(cached) &&
-		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
+		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) &&
+		(!wantHandles || !cached.wasWASMBacked || cached.hasWASM()) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
 		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables, cached.routines)
@@ -1823,7 +1896,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 	}
 
 	e.freshAnalyses.Add(1)
-	res := &cachedResolved{}
+	res := &cachedResolved{sqlBytes: len(st.SQL)}
 	astStmt := st.ASTStmt
 	var tmpOut *googlesql.ParserOutput
 	if isNilNode(astStmt) {
@@ -1833,6 +1906,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 		e.processParsedStatementWASM(st.SQL, om, shadowStart, astStmt, st.FlatAST, ss, res)
 	}
 	runtime.KeepAlive(tmpOut)
+	res.wasWASMBacked = res.hasWASM()
 	res.analyzedGen = gen
 	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	res.estBytes = res.computeBytes()
@@ -2407,7 +2481,7 @@ func analyzeSQLStatementWASM(
 		registerRoutineFromDeclaration(flatAST, ss, res)
 	}
 
-	stmtRefs := collectStatementTableRefKeys(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	stmtRefs := collectStatementTableRefKeys(flatAST, ss.store.DefaultProject(), ss.store.DefaultDataset())
 	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
 	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
 	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
@@ -2523,87 +2597,25 @@ func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {
 	return out
 }
 
-func collectStatementTableRefKeys(astStmt googlesql.ASTNode, defProj, defDS string) map[string]struct{} {
-	if isNilNode(astStmt) {
+func collectStatementTableRefKeys(flatAST *sqlir.FlatAST, defProj, defDS string) map[string]struct{} {
+	if flatAST == nil {
 		return nil
 	}
 
-	keys := make(map[string]struct{})
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		pe := extractTableOrDMLPathExpr(n)
-		if isNilNode(pe) {
-			return true
-		}
+	refs := flatAST.Scope().TableRefs()
+	if len(refs) == 0 {
+		return nil
+	}
 
-		parts, _ := pe.ToIdentifierVector()
-		ref := tableRefFromPath(normalizeASTTableParts(parts), defProj, defDS)
+	keys := make(map[string]struct{}, len(refs))
+	for _, tr := range refs {
+		ref := tableRefFromPath(normalizeASTTableParts(tr.Parts), defProj, defDS)
 		if ref.Table != "" {
 			keys[strings.ToLower(ref.FullName())] = struct{}{}
 		}
-
-		return true
-	})
+	}
 
 	return keys
-}
-
-func extractTableOrDMLPathExpr(n googlesql.ASTNode) *googlesql.ASTPathExpression {
-	switch node := n.(type) {
-	case *googlesql.ASTTablePathExpression:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.PathExpr()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	case *googlesql.ASTInsertStatement:
-		return dmlGeneralizedTargetPath(node, node.TargetPath)
-	case *googlesql.ASTDeleteStatement:
-		return dmlGeneralizedTargetPath(node, node.TargetPath)
-	case *googlesql.ASTUpdateStatement:
-		return dmlGeneralizedTargetPath(node, node.TargetPath)
-	case *googlesql.ASTMergeStatement:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.TargetPath()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	case *googlesql.ASTTruncateStatement:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.TargetPath()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	default:
-		return nil
-	}
-}
-
-func dmlGeneralizedTargetPath(
-	node googlesql.ASTNode,
-	getter func() (googlesql.ASTGeneralizedPathExpressionNode, error),
-) *googlesql.ASTPathExpression {
-	if isNilNode(node) {
-		return nil
-	}
-	target, err := getter()
-	if err != nil || isNilNode(target) {
-		return nil
-	}
-	pe, _ := target.(*googlesql.ASTPathExpression)
-
-	return pe
 }
 
 func normalizeASTTableParts(parts []string) []string {
@@ -2758,17 +2770,18 @@ func applyAlterTableToOverlay(
 		return
 	}
 
-	updated := *base
+	updated := base.Clone()
 	updated.Schema = cols
+	updated.IsOverlay = true
 	if ss.overlayTables == nil {
 		ss.overlayTables = make(map[string]*catalog.TableMeta)
 	}
-	ss.overlayTables[key] = &updated
-	if err := ss.overlay.AddTableMeta(&updated); err != nil {
+	ss.overlayTables[key] = updated
+	if err := ss.overlay.AddTableMeta(updated); err != nil {
 		return
 	}
 
-	info := TempTableInfo{Ref: ref, Meta: &updated}
+	info := TempTableInfo{Ref: ref, Meta: updated}
 	ss.allTempTbls = append(ss.allTempTbls, info)
 	res.tempTables = append(res.tempTables, info)
 	ss.updateOverlayDigest()
@@ -3034,9 +3047,9 @@ func (e *Engine) analyzeBranchesLocked(
 	hasher := sha256.New()
 	var hashScratch [1024]byte
 	resolved := syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
-		c := e.getOrParseASTLocked(entry, stmtSQL, sha256String(hasher, stmtSQL, hashScratch[:]))
+		c := e.getOrParseASTLocked(entry, stmtSQL, sha256String(hasher, stmtSQL, hashScratch[:]), false)
 
-		return c, c.parseErr == nil && !isNilNode(c.astStmt)
+		return c, c.parseErr == nil && (c.parsedOK || !isNilNode(c.astStmt))
 	})
 
 	out := make([]BranchAnalysis, 0, len(resolved))

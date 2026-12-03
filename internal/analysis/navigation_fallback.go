@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -742,16 +743,17 @@ func (e *Engine) definitionFromRepairedASTWASM(
 	st *AnalyzedStatement,
 	origOff int,
 	localOff int,
-) ([]Location, bool) {
+) ([]Location, bool, int) {
 	repairedSQL, edits, changed := repairSQLForDefinition(st.SQL)
-	if !changed {
-		return nil, false
+	if !changed && st.ParseErr != nil {
+		return nil, false, 0
 	}
 
-	_, astStmt, parseErr := e.parseSingleStatementWASM(repairedSQL)
+	parseOut, astStmt, parseErr := e.parseSingleStatementWASM(repairedSQL)
 	if parseErr != nil || isNilNode(astStmt) {
-		return nil, false
+		return nil, false, len(repairedSQL)
 	}
+	defer runtime.KeepAlive(parseOut)
 
 	repairedOff := mapOrigToRepaired(localOff, edits)
 	ctx := defASTContext{
@@ -763,7 +765,9 @@ func (e *Engine) definitionFromRepairedASTWASM(
 		unmap:   makeRepairedSpanUnmapper(len(st.SQL), edits),
 	}
 
-	return definitionFromAST(ctx, repairedOff)
+	locs, handled := definitionFromAST(ctx, repairedOff)
+
+	return locs, handled, len(repairedSQL)
 }
 
 func repairSQLForDefinition(stmtSQL string) (repaired string, edits []sqlInsertEdit, changed bool) {

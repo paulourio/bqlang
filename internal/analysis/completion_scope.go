@@ -29,7 +29,7 @@ func completeFromPhantomNode(
 		}
 
 		if len(segs) > 0 {
-			return completeQualifiedPath(snap, astStmt, cursorID, segs)
+			return completeQualifiedPath(snap, astStmt, cursorID, segs, origOff)
 		}
 	}
 
@@ -38,7 +38,7 @@ func completeFromPhantomNode(
 		if pe, isPE := ex.(*googlesql.ASTPathExpression); isPE && !isNilNode(pe) {
 			segs, _ := pe.ToIdentifierVector()
 			if len(segs) > 0 {
-				return completeQualifiedPath(snap, astStmt, cursorID, segs)
+				return completeQualifiedPath(snap, astStmt, cursorID, segs, origOff)
 			}
 		}
 	}
@@ -167,12 +167,13 @@ func completeQualifiedPath(
 	astStmt googlesql.ASTNode,
 	cursorID *googlesql.ASTIdentifier,
 	segs []string,
+	origOff int,
 ) []CompletionItem {
 	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
 		return fnItems
 	}
 
-	if items := resolveAliasOrSubqueryCompletion(snap, astStmt, cursorID, segs); len(items) > 0 {
+	if items := resolveAliasOrSubqueryCompletion(snap, astStmt, cursorID, segs, origOff); len(items) > 0 {
 		return items
 	}
 
@@ -295,6 +296,7 @@ func resolveAliasOrSubqueryCompletion(
 	astStmt googlesql.ASTNode,
 	cursorID googlesql.ASTNode,
 	segs []string,
+	origOff int,
 ) []CompletionItem {
 	targetAlias := segs[0]
 
@@ -304,7 +306,7 @@ func resolveAliasOrSubqueryCompletion(
 	}
 
 	// 2. Check CTEs matching alias or referenced via alias.
-	if cteCols := findTypedCTEOrSubqueryColsForAlias(snap, astStmt, targetAlias); len(cteCols) > 0 && len(segs) == 1 {
+	if cteCols := findTypedCTEOrSubqueryColsForAlias(snap, astStmt, targetAlias, origOff); len(cteCols) > 0 && len(segs) == 1 {
 		return typedColsToCompletionItems(cteCols, "CTE / subquery column")
 	}
 
@@ -646,6 +648,7 @@ func findTypedCTEOrSubqueryColsForAlias(
 	snap *DocumentSnapshot,
 	astStmt googlesql.ASTNode,
 	alias string,
+	origOff int,
 ) []typedColInfo {
 	names := findCTEOrSubqueryColsForAlias(astStmt, alias)
 	if len(names) == 0 {
@@ -653,7 +656,7 @@ func findTypedCTEOrSubqueryColsForAlias(
 	}
 
 	cteName := resolveCTENameForAlias(astStmt, alias)
-	typeByLower := collectResolvedCTETypes(snap, astStmt, cteName)
+	typeByLower := collectResolvedCTETypes(snap, astStmt, cteName, origOff)
 	out := make([]typedColInfo, 0, len(names))
 	for _, nm := range names {
 		out = append(out, typedColInfo{
@@ -690,12 +693,12 @@ func resolveCTENameForAlias(astStmt googlesql.ASTNode, alias string) string {
 	return resolved
 }
 
-func collectResolvedCTETypes(snap *DocumentSnapshot, astStmt googlesql.ASTNode, alias string) map[string]string {
+func collectResolvedCTETypes(snap *DocumentSnapshot, astStmt googlesql.ASTNode, alias string, origOff int) map[string]string {
 	types := make(map[string]string)
 
-	for _, st := range snap.Statements {
-		if st != nil && !isNilNode(st.ResolvedStmt) {
-			collectCTETypesFromResolvedStmt(st.ResolvedStmt, alias, types)
+	if st, ok := snap.StatementAtByte(origOff); ok && st != nil {
+		for _, rs := range resolvedStatementsForStmt(st) {
+			collectCTETypesFromResolvedStmt(rs, alias, types)
 		}
 	}
 
@@ -893,7 +896,7 @@ func completeGeneralScope(
 		}
 
 		for _, cte := range collectAllCTENames(astStmt) {
-			typeByLower := collectResolvedCTETypes(snap, astStmt, cte)
+			typeByLower := collectResolvedCTETypes(snap, astStmt, cte, origOff)
 			for _, c := range findCTEColumnsInAST(astStmt, cte) {
 				typ := typeByLower[strings.ToLower(c)]
 				detail := "CTE " + cte

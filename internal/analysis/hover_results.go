@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/goccy/go-googlesql"
 
@@ -42,6 +43,13 @@ type setOpColInfo struct {
 	branchIDs []int32
 }
 
+type withEntryRecord struct {
+	lowerName string
+	sub       googlesql.ResolvedScanNode
+	start     int
+	end       int
+}
+
 type resolvedLineage struct {
 	origins     map[int32]colOrigin
 	computed    map[int32]*computedColInfo
@@ -49,6 +57,7 @@ type resolvedLineage struct {
 	colLinks    map[int32][]int32
 	cteOwner    map[int32]string
 	withEntries map[string]googlesql.ResolvedScanNode
+	withDefs    []withEntryRecord
 }
 
 type aliasTargetKind int
@@ -107,44 +116,124 @@ func buildResolvedLineage(rs googlesql.ResolvedNode, origins map[int32]colOrigin
 		withEntries: make(map[string]googlesql.ResolvedScanNode),
 	}
 
-	var withRefs []*googlesql.ResolvedWithRefScan
-
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		switch node := n.(type) {
-		case *googlesql.ResolvedProjectScan:
-			exprs, _ := node.ExprList()
-			recordComputedCols(lin, exprs, computedKindExpr, nil, nil)
-		case *googlesql.ResolvedAggregateScan:
-			groups, _ := node.GroupByList()
-			recordComputedCols(lin, groups, computedKindExpr, nil, nil)
-			aggs, _ := node.AggregateList()
-			recordComputedBaseCols(lin, aggs, computedKindAggregate, nil, node)
-		case *googlesql.ResolvedAnalyticScan:
-			groups, _ := node.FunctionGroupList()
-			for _, grp := range groups {
-				if isNilNode(grp) {
-					continue
-				}
-				fns, _ := grp.AnalyticFunctionList()
-				recordComputedBaseCols(lin, fns, computedKindWindow, grp, nil)
-			}
-		case *googlesql.ResolvedWithEntry:
-			recordWithEntryLineage(lin, node)
-		case *googlesql.ResolvedWithRefScan:
-			withRefs = append(withRefs, node)
-		case *googlesql.ResolvedSetOperationScan:
-			recordSetOpLineage(lin, node)
-		default:
-		}
-
-		return true
-	})
-
-	for _, ref := range withRefs {
-		recordWithRefLineage(lin, ref)
-	}
+	walkLineageNode(lin, rs)
 
 	return lin
+}
+
+func walkLineageNode(lin *resolvedLineage, n googlesql.ResolvedNode) {
+	if isNilNode(n) {
+		return
+	}
+
+	switch node := n.(type) {
+	case *googlesql.ResolvedWithScan:
+		walkWithScanLineage(lin, node)
+		return
+	case *googlesql.ResolvedProjectScan:
+		exprs, _ := node.ExprList()
+		recordComputedCols(lin, exprs, computedKindExpr, nil, nil)
+	case *googlesql.ResolvedAggregateScan:
+		groups, _ := node.GroupByList()
+		recordComputedCols(lin, groups, computedKindExpr, nil, nil)
+		aggs, _ := node.AggregateList()
+		recordComputedBaseCols(lin, aggs, computedKindAggregate, nil, node)
+	case *googlesql.ResolvedAnalyticScan:
+		groups, _ := node.FunctionGroupList()
+		for _, grp := range groups {
+			if isNilNode(grp) {
+				continue
+			}
+			fns, _ := grp.AnalyticFunctionList()
+			recordComputedBaseCols(lin, fns, computedKindWindow, grp, nil)
+		}
+	case *googlesql.ResolvedWithEntry:
+		recordWithEntryLineage(lin, node)
+	case *googlesql.ResolvedWithRefScan:
+		recordWithRefLineage(lin, node)
+	case *googlesql.ResolvedSetOperationScan:
+		recordSetOpLineage(lin, node)
+	default:
+	}
+
+	children, err := n.GetChildNodes()
+	if err != nil {
+		return
+	}
+
+	for _, c := range children {
+		walkLineageNode(lin, c)
+	}
+}
+
+type savedWithBinding struct {
+	key  string
+	prev googlesql.ResolvedScanNode
+	had  bool
+}
+
+func walkWithScanLineage(lin *resolvedLineage, ws *googlesql.ResolvedWithScan) {
+	recursive, _ := ws.Recursive()
+	entries, _ := ws.WithEntryList()
+
+	saved := make([]savedWithBinding, 0, len(entries))
+	defer restoreWithBindings(lin, &saved)
+
+	if recursive {
+		for _, entry := range entries {
+			bindWithEntry(lin, entry, &saved)
+		}
+		walkWithEntrySubqueries(lin, entries)
+	} else {
+		for _, entry := range entries {
+			walkWithEntrySubquery(lin, entry)
+			bindWithEntry(lin, entry, &saved)
+		}
+	}
+
+	if q, _ := ws.Query(); !isNilNode(q) {
+		walkLineageNode(lin, q)
+	}
+}
+
+func restoreWithBindings(lin *resolvedLineage, saved *[]savedWithBinding) {
+	for _, sb := range slices.Backward(*saved) {
+		if sb.had {
+			lin.withEntries[sb.key] = sb.prev
+		} else {
+			delete(lin.withEntries, sb.key)
+		}
+	}
+}
+
+func bindWithEntry(lin *resolvedLineage, entry *googlesql.ResolvedWithEntry, saved *[]savedWithBinding) {
+	if isNilNode(entry) {
+		return
+	}
+	qname, _ := entry.WithQueryName()
+	sub, _ := entry.WithSubquery()
+	if qname == "" || isNilNode(sub) {
+		return
+	}
+	key := strings.ToLower(qname)
+	prev, had := lin.withEntries[key]
+	*saved = append(*saved, savedWithBinding{key: key, prev: prev, had: had})
+	recordWithEntryLineage(lin, entry)
+}
+
+func walkWithEntrySubqueries(lin *resolvedLineage, entries []*googlesql.ResolvedWithEntry) {
+	for _, entry := range entries {
+		walkWithEntrySubquery(lin, entry)
+	}
+}
+
+func walkWithEntrySubquery(lin *resolvedLineage, entry *googlesql.ResolvedWithEntry) {
+	if isNilNode(entry) {
+		return
+	}
+	if sub, _ := entry.WithSubquery(); !isNilNode(sub) {
+		walkLineageNode(lin, sub)
+	}
 }
 
 func recordComputedCols(
@@ -199,7 +288,15 @@ func recordWithEntryLineage(lin *resolvedLineage, entry *googlesql.ResolvedWithE
 		return
 	}
 
-	lin.withEntries[strings.ToLower(qname)] = sub
+	key := strings.ToLower(qname)
+	lin.withEntries[key] = sub
+	subStart, subEnd, _ := resolvedSubtreeByteRange(sub)
+	lin.withDefs = append(lin.withDefs, withEntryRecord{
+		lowerName: key,
+		sub:       sub,
+		start:     subStart,
+		end:       subEnd,
+	})
 	for _, c := range scanColumnList(sub) {
 		if isNilNode(c) {
 			continue
@@ -526,11 +623,19 @@ func aliasTargetFromCTE(aq *googlesql.ASTAliasedQuery, off int) (aliasTarget, bo
 		return aliasTarget{}, false
 	}
 
+	var es, ee int
+	if q, _ := aq.Query(); !isNilNode(q) {
+		es, ee, _ = astNodeByteRange(q)
+	}
+
 	return aliasTarget{
 		kind:       aliasTargetCTE,
 		name:       name,
 		aliasStart: s,
 		aliasEnd:   e,
+		exprNode:   aq,
+		exprStart:  es,
+		exprEnd:    ee,
 		selectIdx:  -1,
 	}, true
 }
@@ -670,12 +775,83 @@ func hoverCTEDefinition(
 	lineage *resolvedLineage,
 	target aliasTarget,
 ) *Hover {
-	sub, ok := lineage.withEntries[strings.ToLower(target.name)]
-	if !ok || isNilNode(sub) {
+	sub := lineage.lookupWithDef(target.name, target.aliasEnd, target.exprStart, target.exprEnd)
+	if isNilNode(sub) {
 		return nil
 	}
 
 	return renderCTEHoverCard(snap, st, target.name, scanColumnList(sub), target.aliasStart, target.aliasEnd)
+}
+
+func matchesCTEDefName(recName, key string) bool {
+	if recName == key {
+		return true
+	}
+	// GoogleSQL disambiguates shadowed CTE names by appending "_<N>".
+	if len(recName) <= len(key)+1 || !strings.HasPrefix(recName, key) || recName[len(key)] != '_' {
+		return false
+	}
+	for i := len(key) + 1; i < len(recName); i++ {
+		if recName[i] < '0' || recName[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (lin *resolvedLineage) lookupWithDefBySpan(key string, exprStart, exprEnd int) googlesql.ResolvedScanNode {
+	if exprStart >= exprEnd {
+		return nil
+	}
+
+	var (
+		spanBest googlesql.ResolvedScanNode
+		bestLen  = int(^uint(0) >> 1)
+	)
+	for _, rec := range lin.withDefs {
+		if !matchesCTEDefName(rec.lowerName, key) || isNilNode(rec.sub) {
+			continue
+		}
+		if rec.start >= exprStart && rec.end <= exprEnd && rec.end > rec.start {
+			if spanLen := rec.end - rec.start; spanLen < bestLen {
+				bestLen = spanLen
+				spanBest = rec.sub
+			}
+		}
+	}
+
+	return spanBest
+}
+
+func (lin *resolvedLineage) lookupWithDef(name string, aliasEnd, exprStart, exprEnd int) googlesql.ResolvedScanNode {
+	key := strings.ToLower(name)
+	if sub := lin.lookupWithDefBySpan(key, exprStart, exprEnd); !isNilNode(sub) {
+		return sub
+	}
+
+	var (
+		bestSub  googlesql.ResolvedScanNode
+		bestDist = int(^uint(0) >> 1)
+		fallback googlesql.ResolvedScanNode
+	)
+	for _, rec := range lin.withDefs {
+		if !matchesCTEDefName(rec.lowerName, key) || isNilNode(rec.sub) {
+			continue
+		}
+		if isNilNode(fallback) && rec.lowerName == key {
+			fallback = rec.sub
+		}
+		if rec.start >= aliasEnd && rec.start-aliasEnd < bestDist {
+			bestDist = rec.start - aliasEnd
+			bestSub = rec.sub
+		}
+	}
+	if !isNilNode(bestSub) {
+		return bestSub
+	}
+
+	return fallback
 }
 
 func renderCTEHoverCard(
@@ -689,13 +865,28 @@ func renderCTEHoverCard(
 	fmt.Fprintf(&b, "### CTE `%s`\n", qname)
 	if len(cols) > 0 {
 		b.WriteString("\n| Column | Type |\n|---|---|\n")
+		shown := 0
+		totalValid := 0
 		for _, c := range cols {
 			if isNilNode(c) {
 				continue
 			}
+			totalValid++
+			if shown >= maxHoverTableRows {
+				continue
+			}
 			cn, _ := c.Name()
 			ct, _ := c.Type()
-			fmt.Fprintf(&b, "| `%s` | `%s` |\n", cn, formatGoogleSQLType(ct))
+			fmt.Fprintf(
+				&b,
+				"| `%s` | `%s` |\n",
+				escapeMarkdownTableCell(cn),
+				escapeMarkdownTableCell(formatGoogleSQLType(ct)),
+			)
+			shown++
+		}
+		if rem := totalValid - shown; rem > 0 {
+			fmt.Fprintf(&b, "\n*... +%d more columns*\n", rem)
 		}
 	}
 
@@ -1748,6 +1939,11 @@ func renderSetOpColumnHover(
 }
 
 func (dc *depCollector) collectBranchDep(branchID int32) {
+	if dc.seenCols[branchID] {
+		return
+	}
+	dc.seenCols[branchID] = true
+
 	if info, ok := dc.lineage.computed[branchID]; ok && info != nil && !isNilNode(info.cc) {
 		expr, _ := info.cc.Expr()
 		dc.walkExpr(expr, false)
@@ -1881,7 +2077,16 @@ func hoverResultAliasFromParserAST(snap *DocumentSnapshot, st *AnalyzedStatement
 	}
 
 	if target.kind == aliasTargetCTE {
-		if cols := findCTEColumnsInAST(st.ASTStmt, target.name); len(cols) > 0 {
+		var cols []string
+		if aq, isAQ := target.exprNode.(*googlesql.ASTAliasedQuery); isAQ && !isNilNode(aq) {
+			if q, _ := aq.Query(); !isNilNode(q) {
+				cols = extractSelectAliasesFromQuery(q)
+			}
+		}
+		if len(cols) == 0 {
+			cols = findCTEColumnsInAST(st.ASTStmt, target.name)
+		}
+		if len(cols) > 0 {
 			return makeHoverAtLocalSpan(
 				snap, st,
 				fmt.Sprintf("### CTE `%s`\n\nColumns: %s", target.name, strings.Join(cols, ", ")),
@@ -2178,7 +2383,11 @@ func formatExprSnippet(stmtSQL string, start, end int) string {
 
 	out := strings.Join(lines, "\n")
 	if len(out) > maxExprSnippetChars {
-		out = strings.TrimRight(out[:maxExprSnippetChars], " \t\n")
+		cut := maxExprSnippetChars
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = strings.TrimRight(out[:cut], " \t\n")
 		truncated = true
 	}
 

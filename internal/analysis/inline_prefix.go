@@ -38,20 +38,16 @@ func (s *Snapshot) uniquePrefixSuggestion(ctx context.Context, pos syntax.Positi
 	var match string
 
 	for _, it := range list.Items {
-		text := it.Label
-		if it.TextEdit != nil {
-			text = it.TextEdit.NewText
-		}
-
-		if len(text) <= len(typed) || !strings.EqualFold(text[:len(typed)], typed) {
+		cand, ok := completionPrefixCandidate(snap, it, start, off, typed)
+		if !ok {
 			continue
 		}
 
-		if match != "" && !strings.EqualFold(match, text) {
+		if match != "" && !strings.EqualFold(match, cand) {
 			return nil // more than one candidate
 		}
 
-		match = text
+		match = cand
 	}
 
 	if rest, ok := restInTypedCase(match, typed); ok {
@@ -59,6 +55,64 @@ func (s *Snapshot) uniquePrefixSuggestion(ctx context.Context, pos syntax.Positi
 	}
 
 	return nil
+}
+
+// completionPrefixCandidate returns the candidate word/suffix starting with
+// typed for it, respecting multi-word or path-extended TextEdit ranges so a
+// multi-word completion (such as "INNER JOIN" after "INNER JO") matches its
+// trailing word instead of failing or duplicating leading words.
+func completionPrefixCandidate(snap *DocumentSnapshot, it CompletionItem, start, off int, typed string) (string, bool) {
+	text := it.Label
+	if it.TextEdit != nil {
+		text = it.TextEdit.NewText
+		editStart, editEnd := snap.LineIndex.ByteRange(it.TextEdit.Range)
+		if editEnd != off || editStart > start {
+			return "", false
+		}
+		if editStart < start {
+			replaced := snap.Text[editStart:off]
+			if len(text) > len(replaced) && strings.EqualFold(text[:len(replaced)], replaced) {
+				return text[len(replaced)-len(typed):], true
+			}
+			leading := strings.Fields(snap.Text[editStart:start])
+			if len(leading) == 0 {
+				return "", false
+			}
+			tail, ok := trimLeadingWordsFold(text, leading)
+			if !ok || len(tail) <= len(typed) || !strings.EqualFold(tail[:len(typed)], typed) {
+				return "", false
+			}
+
+			return tail, true
+		}
+	}
+
+	if len(text) <= len(typed) || !strings.EqualFold(text[:len(typed)], typed) {
+		return "", false
+	}
+
+	return text, true
+}
+
+func trimLeadingWordsFold(text string, leading []string) (string, bool) {
+	pos := 0
+	for _, w := range leading {
+		for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t') {
+			pos++
+		}
+		if pos+len(w) > len(text) || !strings.EqualFold(text[pos:pos+len(w)], w) {
+			return "", false
+		}
+		pos += len(w)
+		if pos >= len(text) || (text[pos] != ' ' && text[pos] != '\t') {
+			return "", false
+		}
+		for pos < len(text) && (text[pos] == ' ' || text[pos] == '\t') {
+			pos++
+		}
+	}
+
+	return text[pos:], true
 }
 
 // restInTypedCase returns the part of match after typed, in a case that

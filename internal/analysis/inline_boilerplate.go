@@ -242,19 +242,29 @@ func joinColumn(snap *DocumentSnapshot, r inlineToks, off int) string {
 	return quoteName(owner.qual) + "." + quoteName(shared) + " = " + quoteName(right.qual) + "." + quoteName(shared)
 }
 
+func findMatchingFromBefore(r inlineToks, tail int) int {
+	relDepth := 0
+	for i := tail - 1; i >= 0; i-- {
+		switch r.text(i) {
+		case ")", "]":
+			relDepth++
+		case "(", "[":
+			relDepth--
+		default:
+			if relDepth == 0 && r.word(i) == "FROM" {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
 // joinSides reads the FROM clause that ends with JOIN <path> [[AS] alias]
 // just before toks[tail], returning the tables before the join and the
 // joined one. Every item of the clause must be a cached table.
 func joinSides(snap *DocumentSnapshot, r inlineToks, tail int) ([]inlineTable, inlineTable, bool) {
-	from := -1
-	for i := tail - 1; i >= 0; i-- {
-		if r.word(i) == "FROM" && openBracketsAt(r.src, r.toks[:i]) == openBracketsAt(r.src, r.toks[:tail]) {
-			from = i
-
-			break
-		}
-	}
-
+	from := findMatchingFromBefore(r, tail)
 	if from < 0 {
 		return nil, inlineTable{}, false
 	}
@@ -436,9 +446,19 @@ func mergeTables(snap *DocumentSnapshot, r inlineToks) (target, source inlineTab
 // mergeOnKeys returns the lower-case names between ON, at index on, and the
 // first top-level WHEN, and the index of the last top-level WHEN, or -1.
 func mergeOnKeys(r inlineToks, on int) (map[string]bool, int) {
+	depth := openBracketsAt(r.src, r.toks[:on+1])
 	first, last := -1, -1
 	for j := on + 1; j < len(r.toks); j++ {
-		if r.word(j) == "WHEN" && openBracketsAt(r.src, r.toks[:j]) == 0 {
+		txt := r.text(j)
+		switch txt {
+		case "(", "[":
+			depth++
+			continue
+		case ")", "]":
+			depth--
+			continue
+		}
+		if depth == 0 && strings.EqualFold(txt, "WHEN") {
 			if first < 0 {
 				first = j
 			}

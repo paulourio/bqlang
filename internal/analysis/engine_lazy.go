@@ -15,6 +15,9 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
 	err := entry.applyChangesLocked(version, changes, e.maxDocumentBytes())
+	if err == nil && len(changes) > 0 {
+		entry.contentGen = e.nextContentGen()
+	}
 	entry.mu.Unlock()
 
 	return err
@@ -58,13 +61,21 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	}
 
 	// Capture last-known-good snapshot lazily without cloning or shifting
-	// full-document token slices on every keystroke.
+	// full-document token slices on every keystroke. Strip C++/WASM handles
+	// from the retained LKG copy since LKG is only used for pure-Go semantic
+	// token reprojection, and cap the edit log so long broken-syntax sessions
+	// stay bounded.
 	if entry.snapshot != nil && (allStatementsParsed(entry.snapshot.Statements) || entry.lkgSnap == nil) {
-		entry.lkgSnap = entry.snapshot
+		entry.lkgSnap = stripSnapshotWASMForLKG(entry.snapshot)
 		entry.lkgEdits = entry.lkgEdits[:0]
 	}
 	if entry.lkgSnap != nil {
-		entry.lkgEdits = append(entry.lkgEdits, pendingEdits...)
+		if len(entry.lkgEdits)+len(pendingEdits) > maxLKGEdits {
+			entry.lkgSnap = nil
+			entry.lkgEdits = nil
+		} else {
+			entry.lkgEdits = append(entry.lkgEdits, pendingEdits...)
+		}
 	}
 
 	entry.sameHead = sameHead
@@ -78,6 +89,39 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	entry.snapshot = nil
 
 	return nil
+}
+
+// stripSnapshotWASMForLKG returns a shallow copy of snap whose statement slices
+// have all C++/WASM handles cleared so retaining an LKG snapshot across syntax
+// errors never pins WASM linear memory arenas. The original snap is never mutated.
+func stripSnapshotWASMForLKG(snap *DocumentSnapshot) *DocumentSnapshot {
+	if snap == nil {
+		return nil
+	}
+
+	cp := *snap
+	cp.cost = nil
+	cp.sem = &semanticSnapshot{snap: &cp}
+
+	if len(snap.Statements) > 0 {
+		stmts := make([]*AnalyzedStatement, len(snap.Statements))
+		slab := make([]AnalyzedStatement, len(snap.Statements))
+		for i, st := range snap.Statements {
+			if st == nil {
+				continue
+			}
+			slab[i] = *st
+			slab[i].ASTStmt = nil
+			slab[i].ResolvedStmt = nil
+			slab[i].ResolvedStmts = nil
+			slab[i].Catalog = nil
+			slab[i].astEntry = nil
+			stmts[i] = &slab[i]
+		}
+		cp.Statements = stmts
+	}
+
+	return &cp
 }
 
 // rescanIfDirtyLocked rebuilds tokens and the projected SQL after text

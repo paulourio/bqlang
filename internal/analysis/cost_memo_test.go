@@ -80,13 +80,27 @@ func TestDocumentCostMemo(t *testing.T) {
 	query := "SELECT id FROM proj.ds.small_users"
 	eng.OpenDocument(uri, query+";\n", 1, &DocumentConfig{Store: store, Options: opts})
 
+	snap, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	memo1 := snap.snap.documentCost()
+	memo2 := snap.snap.documentCost()
+	assert.Same(t, memo1, memo2, "an unchanged snapshot reuses its memoized summary")
+
 	first, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
 	again, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
-	assert.Same(t, first, again, "an unchanged snapshot reuses its summary")
+	assert.Equal(t, first, again, "cloned summaries match")
+	assert.NotSame(t, first, again, "DocumentCost returns an isolated clone")
 	require.Len(t, first.Statements, 1)
 	assert.Equal(t, CostSourceOffline, first.Statements[0].Source)
+
+	// Mutating the returned clone must not corrupt the memoized summary.
+	first.Statements[0].Label = "mutated"
+	first.Statements[0].ReferencedTables = nil
+	checkAfterMut, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	assert.Equal(t, again, checkAfterMut)
 
 	// A dry-run result arrives; nothing calls InvalidateCost.
 	store.PutDryRun("proj", "ds", query, &catalog.DryRunResult{
@@ -104,9 +118,11 @@ func TestDocumentCostMemo(t *testing.T) {
 	// Just before the result expires the memo holds; past it, the offline
 	// estimate is back although no cache entry changed.
 	advance(5*time.Minute - time.Second)
+	heldMemo := snap.snap.documentCost()
 	held, err := eng.DocumentCost(t.Context(), uri)
 	require.NoError(t, err)
-	assert.Same(t, fresh, held)
+	assert.Equal(t, fresh, held)
+	assert.Same(t, heldMemo, snap.snap.documentCost())
 
 	advance(2 * time.Second)
 	expired, err := eng.DocumentCost(t.Context(), uri)

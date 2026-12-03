@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"runtime"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -15,7 +16,7 @@ import (
 // GROUP BY ALL on the same query: no list of aggregate function names
 // covers every aggregate, such as ST_UNION_AGG or HLL_COUNT.MERGE, and an
 // aggregate in the suggestion would be an error.
-func (e *Engine) groupBySuggestions(entry *docEntry, snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
+func (e *Engine) groupBySuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
 	r := inlineToks{src: snap.Text, toks: st.before}
 
 	n := len(r.toks)
@@ -28,12 +29,11 @@ func (e *Engine) groupBySuggestions(entry *docEntry, snap *DocumentSnapshot, st 
 		return nil // a Jinja template does not analyze as written
 	}
 
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
+	probeSQL := text + " ALL"
 	items := wasm.WithLockResult(func() []string {
-		return e.groupByItemsWASM(snap, text+" ALL")
+		return e.groupByItemsWASM(snap, probeSQL)
 	})
+	wasm.MaybeReclaim(len(probeSQL))
 	if len(items) == 0 {
 		return nil
 	}
@@ -47,10 +47,11 @@ func (e *Engine) groupBySuggestions(entry *docEntry, snap *DocumentSnapshot, st 
 // groupByItemsWASM analyzes sql, which ends in GROUP BY ALL, and returns
 // the select items that GROUP BY ALL groups by.
 func (e *Engine) groupByItemsWASM(snap *DocumentSnapshot, sql string) []string {
-	_, stmt, err := e.parseSingleStatementWASM(sql)
+	parseOut, stmt, err := e.parseSingleStatementWASM(sql)
 	if err != nil || isNilNode(stmt) {
 		return nil
 	}
+	defer runtime.KeepAlive(parseOut)
 
 	cols, ok := selectColumnsEndingAt(stmt, sql, len(sql)-1)
 	if !ok {
@@ -61,6 +62,7 @@ func (e *Engine) groupByItemsWASM(snap *DocumentSnapshot, sql string) []string {
 	if err != nil {
 		return nil
 	}
+	defer runtime.KeepAlive(ss)
 
 	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
 
@@ -68,6 +70,7 @@ func (e *Engine) groupByItemsWASM(snap *DocumentSnapshot, sql string) []string {
 	if err != nil || out == nil {
 		return nil
 	}
+	defer runtime.KeepAlive(out)
 
 	rs, err := out.ResolvedStatement()
 	if err != nil || isNilNode(rs) {

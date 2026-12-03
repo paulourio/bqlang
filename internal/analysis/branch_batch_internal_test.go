@@ -39,10 +39,10 @@ func (e *Engine) oracleAnalyzeSingleBranchLocked(entry *docEntry, br syntax.Bran
 			continue
 		}
 
-		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
+		cachedAST := e.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)), false)
 		appendBranchTokens(&ba, brProj.OffsetMap, sp.Start, br, cachedAST.parserTokens)
 		recordBranchParseError(&ba, brProj.OffsetMap, sp.Start, br, stmtSQL, cachedAST)
-		clean = clean && cachedAST.parseErr == nil && !isNilNode(cachedAST.astStmt)
+		clean = clean && cachedAST.parseErr == nil && (cachedAST.parsedOK || !isNilNode(cachedAST.astStmt))
 	}
 
 	return ba, clean
@@ -86,9 +86,9 @@ func compareEngineBranches(t *testing.T, eng *Engine, uri string, c jinjacorpus.
 	wasm.WithLock(func() {
 		got, _ = eng.analyzeBranchesLocked(entry, proj)
 		resolved = syntax.ResolveBranches(entry.text, entry.tokens, proj.Branches, func(stmtSQL string) (*cachedAST, bool) {
-			ca := eng.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)))
+			ca := eng.getOrParseASTLocked(entry, stmtSQL, sha256.Sum256([]byte(stmtSQL)), false)
 
-			return ca, ca.parseErr == nil && !isNilNode(ca.astStmt)
+			return ca, ca.parseErr == nil && (ca.parsedOK || !isNilNode(ca.astStmt))
 		})
 		for _, br := range proj.Branches {
 			ba, clean := eng.oracleAnalyzeSingleBranchLocked(entry, br)

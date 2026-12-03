@@ -233,7 +233,25 @@ func (s *Snapshot) DocumentCost(ctx context.Context) (*DocumentCostSummary, erro
 		return nil, ErrDocumentNotOpen
 	}
 
-	return s.snap.documentCost(), nil
+	return cloneDocumentCostSummary(s.snap.documentCost()), nil
+}
+
+func cloneDocumentCostSummary(src *DocumentCostSummary) *DocumentCostSummary {
+	if src == nil {
+		return nil
+	}
+
+	cp := *src
+	cp.Errors = slices.Clone(src.Errors)
+	if src.Statements != nil {
+		cp.Statements = make([]StatementCostEstimate, len(src.Statements))
+		for i, st := range src.Statements {
+			st.ReferencedTables = slices.Clone(st.ReferencedTables)
+			cp.Statements[i] = st
+		}
+	}
+
+	return &cp
 }
 
 const (

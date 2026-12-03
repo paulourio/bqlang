@@ -57,7 +57,6 @@ func (s *Snapshot) InlineComplete(ctx context.Context, pos syntax.Position) ([]I
 	}
 
 	e := s.engine
-	entry := s.entry
 	snap := s.snap
 
 	off := snap.LineIndex.ByteOffset(pos)
@@ -87,7 +86,7 @@ func (s *Snapshot) InlineComplete(ctx context.Context, pos syntax.Position) ([]I
 		return s, nil
 	}
 
-	if s := e.groupBySuggestions(entry, snap, st, off); s != nil {
+	if s := e.groupBySuggestions(snap, st, off); s != nil {
 		return s, nil
 	}
 
@@ -127,9 +126,17 @@ func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
 		return inlineStatement{}
 	}
 
+	tokIdx, _ := slices.BinarySearchFunc(snap.Tokens, start+1, func(t syntax.Token, target int) int {
+		return cmp.Compare(t.End, target)
+	})
+	stop := max(off, end)
+
 	var st inlineStatement
-	for _, t := range snap.Tokens {
-		if t.IsTrivia() || t.IsJinja() || t.End <= start {
+	for _, t := range snap.Tokens[tokIdx:] {
+		if t.Start >= stop {
+			break
+		}
+		if t.IsTrivia() || t.IsJinja() {
 			continue
 		}
 
@@ -138,6 +145,7 @@ func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
 			st.before = append(st.before, t)
 		case t.Start >= off && t.Start < end && t.Text(snap.Text) != ";":
 			st.continues = true
+			return st
 		}
 	}
 
@@ -468,13 +476,23 @@ func conditionComplete(src string, toks []syntax.Token, simple bool) bool {
 		return w == "TRUE" || w == "FALSE"
 	}
 
+	depth := 0
 	predicate, between := false, false
-	for i, t := range toks {
-		if openBracketsAt(src, toks[:i]) != 0 {
+	for _, t := range toks {
+		txt := t.Text(src)
+		switch txt {
+		case "(", "[":
+			depth++
+			continue
+		case ")", "]":
+			depth--
+			continue
+		}
+		if depth != 0 {
 			continue
 		}
 
-		w := strings.ToUpper(t.Text(src))
+		w := strings.ToUpper(txt)
 		switch {
 		case t.Kind == syntax.TokenOperator && comparisonOperators[w]:
 			predicate = true
@@ -730,30 +748,50 @@ func partitionFilterScope(r inlineToks) (partitionScope, bool) {
 // lastTopLevelWord returns the index of the last word outside brackets, or
 // -1.
 func lastTopLevelWord(r inlineToks, word string) int {
-	for i := range slices.Backward(r.toks) {
-		if r.word(i) == word && openBracketsAt(r.src, r.toks[:i]) == 0 {
-			return i
+	depth := 0
+	last := -1
+	for i := range r.toks {
+		txt := r.text(i)
+		switch txt {
+		case "(", "[":
+			depth++
+		case ")", "]":
+			depth--
+		default:
+			if depth == 0 && strings.EqualFold(txt, word) {
+				last = i
+			}
 		}
 	}
 
-	return -1
+	return last
 }
 
 // whereAfterFrom returns the index of the one top-level WHERE after FROM,
 // or -1 for none. It reports false when another clause, a second WHERE or
 // a pipe operator follows the FROM clause.
 func whereAfterFrom(r inlineToks, from int) (int, bool) {
+	depth := 0
 	where := -1
 	for i := from + 1; i < len(r.toks); i++ {
-		if r.text(i) == "|>" {
+		txt := r.text(i)
+		if txt == "|>" {
 			return -1, false
 		}
 
-		if openBracketsAt(r.src, r.toks[:i]) != 0 {
+		switch txt {
+		case "(", "[":
+			depth++
+			continue
+		case ")", "]":
+			depth--
+			continue
+		}
+		if depth != 0 {
 			continue
 		}
 
-		switch r.word(i) {
+		switch strings.ToUpper(txt) {
 		case "WHERE":
 			if where >= 0 {
 				return -1, false
@@ -772,10 +810,31 @@ func whereAfterFrom(r inlineToks, from int) (int, bool) {
 // clause in toks[from+1:end], unless a CROSS JOIN, has its ON or USING: a
 // JOIN without one is not finished.
 func lastJoinHasCondition(r inlineToks, from, end int) bool {
+	depth := 0
 	join := -1
+	hasCond := false
 	for i := from + 1; i < end; i++ {
-		if r.word(i) == "JOIN" && openBracketsAt(r.src, r.toks[from+1:i]) == 0 {
+		txt := r.text(i)
+		switch txt {
+		case "(", "[":
+			depth++
+			continue
+		case ")", "]":
+			depth--
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+
+		switch strings.ToUpper(txt) {
+		case "JOIN":
 			join = i
+			hasCond = false
+		case "ON", "USING":
+			if join >= 0 {
+				hasCond = true
+			}
 		}
 	}
 
@@ -783,13 +842,7 @@ func lastJoinHasCondition(r inlineToks, from, end int) bool {
 		return true
 	}
 
-	for i := join + 1; i < end; i++ {
-		if (r.word(i) == "ON" || r.word(i) == "USING") && openBracketsAt(r.src, r.toks[from+1:i]) == 0 {
-			return true
-		}
-	}
-
-	return false
+	return hasCond
 }
 
 // fromClauseItems reads the table items of the FROM clause in

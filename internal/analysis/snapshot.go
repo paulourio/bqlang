@@ -1,6 +1,8 @@
 package analysis
 
 import (
+	"sync"
+
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
@@ -8,9 +10,11 @@ import (
 
 // Snapshot is an immutable point-in-time view of an analyzed open document.
 type Snapshot struct {
-	engine *Engine
-	entry  *docEntry
-	snap   *DocumentSnapshot
+	engine      *Engine
+	entry       *docEntry
+	snap        *DocumentSnapshot
+	deltaMu     sync.Mutex
+	localDeltas []tokenDeltaEntry
 }
 
 // Snapshot returns a point-in-time analyzed Snapshot for uri, materializing
@@ -44,6 +48,15 @@ func (s *Snapshot) Version() int {
 	}
 
 	return s.snap.Version
+}
+
+// ContentGen returns the monotonic content generation captured in the snapshot.
+func (s *Snapshot) ContentGen() uint64 {
+	if s == nil || s.snap == nil {
+		return 0
+	}
+
+	return s.snap.ContentGen
 }
 
 // PrintOptions returns the formatter print options captured in the snapshot.
