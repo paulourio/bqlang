@@ -152,6 +152,11 @@ func (p *printer) formatRowPattern(n googlesql.ASTRowPatternExpressionNode, d pr
 		return ""
 	}
 
+	if !p.enterVisit(n) {
+		return ""
+	}
+	defer func() { p.visitDepth-- }()
+
 	var body string
 
 	switch pat := n.(type) {
@@ -178,7 +183,7 @@ func (p *printer) formatRowPattern(n googlesql.ASTRowPatternExpressionNode, d pr
 		body = p.formatRowPattern(op, d) + p.formatQuantifier(q, d)
 	}
 
-	if paren, _ := n.Parenthesized(); paren {
+	if p.tree.isParenthesized(n) {
 		return "(" + body + ")"
 	}
 

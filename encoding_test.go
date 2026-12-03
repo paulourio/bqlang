@@ -160,3 +160,30 @@ func TestNewASTNodeAsksParserForNoDebugString(t *testing.T) {
 	assert.Contains(t, an.DebugString, "IntLiteral(1)")
 	assert.Zero(t, calls)
 }
+
+// TestNewASTNodeBoundsPreventCubicMemoryBlowup guards against M7: deeply
+// nested SQL must return an explicit depth or byte-budget error instead of
+// allocating cubic O(D^3) memory.
+func TestNewASTNodeBoundsPreventCubicMemoryBlowup(t *testing.T) {
+	require.NoError(t, bqlang.Init())
+
+	// 400-deep left-recursive binary expression exceeds the 32 MiB cumulative
+	// DebugString budget (~50 MiB uncapped) before hitting the depth cap.
+	deepExpr := "SELECT " + strings.Repeat("1 + ", 400) + "1"
+	root := parseScriptRoot(t, deepExpr)
+	require.NotNil(t, root)
+
+	_, err := bqlang.NewASTNode(root)
+	require.ErrorIs(t, err, bqlang.ErrASTDebugStringLimitExceeded)
+
+	_, err = bqlang.MarshalJSON(root)
+	require.ErrorIs(t, err, bqlang.ErrASTDebugStringLimitExceeded)
+
+	// 550-deep expression exceeds maxASTExportDepth (512).
+	tooDeep := "SELECT " + strings.Repeat("1 + ", 550) + "1"
+	rootDeep := parseScriptRoot(t, tooDeep)
+	require.NotNil(t, rootDeep)
+
+	_, err = bqlang.NewASTNode(rootDeep)
+	require.ErrorIs(t, err, bqlang.ErrASTDepthExceeded)
+}

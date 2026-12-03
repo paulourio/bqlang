@@ -841,9 +841,7 @@ func needsInnerParenBeforeDot(tree *treeCache, n googlesql.ASTExpressionNode) bo
 		googlesql.ASTNodeKindAstFloatLiteral:
 		return true
 	case googlesql.ASTNodeKindAstSystemVariableExpr:
-		paren, _ := n.Parenthesized()
-
-		return !paren
+		return !tree.isParenthesized(n)
 	default:
 		return false
 	}
@@ -1902,7 +1900,7 @@ func isUnaryParenNeeded(tree *treeCache, n *googlesql.ASTUnaryExpression) bool {
 		return true
 	}
 
-	if paren, _ := n.Parenthesized(); paren {
+	if tree.isParenthesized(n) {
 		switch tree.kind(parent) {
 		case googlesql.ASTNodeKindAstDotIdentifier,
 			googlesql.ASTNodeKindAstDotGeneralizedField,
@@ -2030,9 +2028,7 @@ func needsChainedBaseParens(tree *treeCache, n googlesql.ASTExpressionNode) bool
 		googlesql.ASTNodeKindAstBooleanLiteral,
 		googlesql.ASTNodeKindAstNullLiteral,
 		googlesql.ASTNodeKindAstParameterExpr:
-		paren, _ := n.Parenthesized()
-
-		return paren
+		return tree.isParenthesized(n)
 	default:
 		return false
 	}
@@ -2225,7 +2221,7 @@ func (p *printer) visitReplaceFieldsExpression(n *googlesql.ASTReplaceFieldsExpr
 		pp.printReplaceFieldsArg(arg, simple, d)
 	}
 
-	paren, _ := n.Parenthesized()
+	paren := p.tree.isParenthesized(n)
 	if !paren {
 		pp.movePast(n)
 	}

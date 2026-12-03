@@ -33,11 +33,20 @@ func isSimpleType(tree *treeCache, n googlesql.ASTTypeNode) bool {
 	}
 }
 
+const maxComplexityDepth = 512
+
 // isSimpleExpr determines whether an expression fits cleanly on a single line.
 func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 	if !nodeDefined(n) || isSimpleAtomKind(p.tree.kind(n)) {
 		return true
 	}
+
+	if p.exprCheckDepth >= maxComplexityDepth {
+		return false
+	}
+
+	p.exprCheckDepth++
+	defer func() { p.exprCheckDepth-- }()
 
 	switch b := n.(type) {
 	case *googlesql.ASTAndExpr:
@@ -137,6 +146,13 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 		return true
 	}
 
+	if p.exprCheckDepth >= maxComplexityDepth {
+		return false
+	}
+
+	p.exprCheckDepth++
+	defer func() { p.exprCheckDepth-- }()
+
 	switch k {
 	case googlesql.ASTNodeKindAstBytesLiteral, googlesql.ASTNodeKindAstStringLiteral:
 		return !strings.Contains(p.nodeInput(n), "\n")
@@ -168,6 +184,13 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 // simple. Nested binary, concatenation and unary operators are looked
 // through, so x + y * z is judged by x, y and z alone.
 func (p *printer) hasSimpleOperands(n googlesql.ASTExpressionNode) bool {
+	if p.exprCheckDepth >= maxComplexityDepth {
+		return false
+	}
+
+	p.exprCheckDepth++
+	defer func() { p.exprCheckDepth-- }()
+
 	switch b := n.(type) {
 	case *googlesql.ASTBinaryExpression:
 		lhs, rhs := p.tree.binaryOperands(b)
@@ -273,8 +296,16 @@ func (p *printer) isSimpleOrExpr(n *googlesql.ASTOrExpr) bool {
 }
 
 func isSimpleColumnSchema(tree *treeCache, n googlesql.ASTColumnSchemaNode) bool {
+	return isSimpleColumnSchemaDepth(tree, n, 0)
+}
+
+func isSimpleColumnSchemaDepth(tree *treeCache, n googlesql.ASTColumnSchemaNode, depth int) bool {
 	if !nodeDefined(n) {
 		return true
+	}
+
+	if depth >= maxComplexityDepth {
+		return false
 	}
 
 	switch tree.kind(n) {
@@ -285,7 +316,7 @@ func isSimpleColumnSchema(tree *treeCache, n googlesql.ASTColumnSchemaNode) bool
 			return false
 		}
 
-		return isSimpleColumnSchema2(tree, tree.child(n, 0))
+		return isSimpleColumnSchema2Depth(tree, tree.child(n, 0), depth+1)
 	case googlesql.ASTNodeKindAstInferredTypeColumnSchema, googlesql.ASTNodeKindAstMapColumnSchema:
 		return false
 	case googlesql.ASTNodeKindAstSimpleColumnSchema:
@@ -295,8 +326,8 @@ func isSimpleColumnSchema(tree *treeCache, n googlesql.ASTColumnSchemaNode) bool
 	}
 }
 
-func isSimpleColumnSchema2(tree *treeCache, n googlesql.ASTNode) bool {
-	if !nodeDefined(n) {
+func isSimpleColumnSchema2Depth(tree *treeCache, n googlesql.ASTNode, depth int) bool {
+	if !nodeDefined(n) || depth >= maxComplexityDepth {
 		return false
 	}
 
@@ -311,13 +342,13 @@ func isSimpleColumnSchema2(tree *treeCache, n googlesql.ASTNode) bool {
 	case *googlesql.ASTStructColumnField:
 		schema, _ := cs.Schema()
 
-		return isSimpleColumnSchema(tree, schema)
+		return isSimpleColumnSchemaDepth(tree, schema, depth+1)
 	case *googlesql.ASTStructColumnSchema:
 		if tree.numChildren(n) > 1 {
 			return false
 		}
 
-		return isSimpleColumnSchema2(tree, tree.child(cs, 0))
+		return isSimpleColumnSchema2Depth(tree, tree.child(cs, 0), depth+1)
 	default:
 		return false
 	}

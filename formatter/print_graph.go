@@ -812,8 +812,7 @@ func (p *printer) formatGraphPathPattern(n *googlesql.ASTGraphPathPattern, d pri
 }
 
 func isExplicitlyParenthesizedGraphPath(tree *treeCache, n *googlesql.ASTGraphPathPattern) bool {
-	paren, _ := n.Parenthesized()
-	if !paren {
+	if !tree.isParenthesized(n) {
 		return false
 	}
 
@@ -1123,6 +1122,11 @@ func (p *printer) formatGraphLabelExpr(n googlesql.ASTGraphLabelExpressionNode, 
 		return ""
 	}
 
+	if !p.enterVisit(n) {
+		return ""
+	}
+	defer func() { p.visitDepth-- }()
+
 	var body string
 
 	switch le := n.(type) {
@@ -1135,7 +1139,7 @@ func (p *printer) formatGraphLabelExpr(n googlesql.ASTGraphLabelExpressionNode, 
 		body = p.formatGraphLabelOp(le, d)
 	}
 
-	if paren, _ := n.Parenthesized(); paren {
+	if p.tree.isParenthesized(n) {
 		return "(" + body + ")"
 	}
 

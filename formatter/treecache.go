@@ -2,6 +2,7 @@ package formatter
 
 import (
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/goccy/go-googlesql"
@@ -761,19 +762,28 @@ func (c *treeCache) childrenFor(n googlesql.ASTNode, f *nodeFacts) []googlesql.A
 }
 
 // walk calls cb for n and then for each of its descendants, depth first in
-// child order, stopping at the first error.
+// child order, stopping at the first error. Uses an explicit stack so deeply
+// nested ASTs cannot overflow the Go call stack.
 func (c *treeCache) walk(n googlesql.ASTNode, cb func(googlesql.ASTNode) error) error {
 	if !nodeDefined(n) {
 		return nil
 	}
 
-	if err := cb(n); err != nil {
-		return err
-	}
+	stack := []googlesql.ASTNode{n}
 
-	for _, k := range c.children(n) {
-		if err := c.walk(k, cb); err != nil {
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		if err := cb(cur); err != nil {
 			return err
+		}
+
+		kids := c.children(cur)
+		for _, k := range slices.Backward(kids) {
+			if nodeDefined(k) {
+				stack = append(stack, k)
+			}
 		}
 	}
 

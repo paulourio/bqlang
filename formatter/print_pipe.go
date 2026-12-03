@@ -68,7 +68,7 @@ func (p *printer) visitSubpipelineStatement(n *googlesql.ASTSubpipelineStatement
 
 func (p *printer) visitSubpipeline(n *googlesql.ASTSubpipeline, d printerData) {
 	p.moveBefore(n)
-	paren, _ := n.Parenthesized()
+	paren := p.tree.isParenthesized(n)
 	ops := selectChildrenOfType[googlesql.ASTPipeOperatorNode](p.tree, n)
 
 	if paren {

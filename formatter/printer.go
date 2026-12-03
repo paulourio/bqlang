@@ -26,7 +26,13 @@ type printer struct {
 	// tree caches what the printer asks about each node (range, kind,
 	// parent, children, operands, memoized decisions) for the whole Format.
 	tree *treeCache
+	// visitDepth bounds AST traversal recursion across nested printers.
+	visitDepth int
+	// exprCheckDepth bounds complexity-predicate recursion on deep expressions.
+	exprCheckDepth int
 }
+
+const maxVisitDepth = 2048
 
 type printerData struct {
 	alignBinaryOpBudget  int
@@ -149,10 +155,31 @@ func makeVisitor[T googlesql.ASTNode](fn func(*printer, T, printerData)) nodeVis
 	}
 }
 
+func (p *printer) enterVisit(n googlesql.ASTNode) bool {
+	if p.visitDepth >= maxVisitDepth {
+		p.addError(&PrinterError{
+			Msg:   fmt.Sprintf("AST nesting exceeds maximum depth (%d)", maxVisitDepth),
+			Node:  n,
+			Input: &p.input,
+		})
+
+		return false
+	}
+
+	p.visitDepth++
+
+	return true
+}
+
 func (p *printer) visit(n googlesql.ASTNode, newline bool, d printerData) {
 	if !nodeDefined(n) {
 		return
 	}
+
+	if !p.enterVisit(n) {
+		return
+	}
+	defer func() { p.visitDepth-- }()
 
 	if newline {
 		p.println("")
@@ -793,6 +820,7 @@ func (p *printer) nest() *printer {
 		errs:                p.errs,
 		subtreeCommentLimit: p.subtreeCommentLimit,
 		tree:                p.tree,
+		visitDepth:          p.visitDepth,
 	}
 }
 

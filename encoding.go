@@ -9,8 +9,16 @@ import (
 	"github.com/goccy/go-googlesql"
 )
 
-// ErrNilASTNode is returned when NewASTNode is called with a nil AST node.
-var ErrNilASTNode = errors.New("nil AST node")
+var (
+	// ErrNilASTNode is returned when NewASTNode is called with a nil AST node.
+	ErrNilASTNode = errors.New("nil AST node")
+	// ErrASTDepthExceeded is returned when NewASTNode encounters an AST deeper
+	// than maxASTExportDepth.
+	ErrASTDepthExceeded = errors.New("AST depth limit exceeded")
+	// ErrASTDebugStringLimitExceeded is returned when cumulative DebugString
+	// bytes across exported AST nodes exceed maxASTDebugStringBytes.
+	ErrASTDebugStringLimitExceeded = errors.New("AST debug string byte limit exceeded")
+)
 
 // ASTNode exports a GoogleSQL AST subtree to a language-independent JSON structure.
 type ASTNode struct {
@@ -71,19 +79,25 @@ func NewASTNode(n googlesql.ASTNode) (*ASTNode, error) {
 		return nil, ErrNilASTNode
 	}
 
-	var b astBuilder
-
-	return b.build(n, 0)
+	return newASTBuilder().build(n, 0)
 }
 
-// debugStringMaxDepth is the depth limit of each node's DebugString.
-const debugStringMaxDepth = 10000
+const (
+	// debugStringMaxDepth is the depth limit of each node's DebugString.
+	debugStringMaxDepth = 10000
+	// maxASTExportDepth caps recursion depth during NewASTNode traversal.
+	maxASTExportDepth = 512
+	// maxASTDebugStringBytes caps cumulative DebugString bytes across all
+	// exported nodes in one NewASTNode call to prevent O(D^3) memory blowup.
+	maxASTDebugStringBytes = 32 << 20
+)
 
 // dumpLine is one node's line of a GoogleSQL AST DebugString, without its
 // indentation: SingleNodeDebugString followed by the bracketed location.
 type dumpLine struct {
-	depth int
-	text  string
+	depth       int
+	text        string
+	hasChildren bool
 }
 
 // astBuilder converts a tree while recording the DebugString line of every
@@ -92,7 +106,19 @@ type dumpLine struct {
 // renders every subtree once per ancestor inside the parser: one extra call
 // per node, each returning O(subtree) bytes.
 type astBuilder struct {
-	lines []dumpLine
+	lines        []dumpLine
+	debugBytes   int
+	maxDepth     int
+	maxBytes     int
+	maxTreeDepth int
+}
+
+func newASTBuilder() *astBuilder {
+	return &astBuilder{
+		maxDepth:     maxASTExportDepth,
+		maxBytes:     maxASTDebugStringBytes,
+		maxTreeDepth: debugStringMaxDepth,
+	}
 }
 
 func (b *astBuilder) build(n googlesql.ASTNode, depth int) (*ASTNode, error) {
@@ -100,15 +126,19 @@ func (b *astBuilder) build(n googlesql.ASTNode, depth int) (*ASTNode, error) {
 		return nil, ErrNilASTNode
 	}
 
+	if depth > b.maxDepth {
+		return nil, fmt.Errorf("NewASTNode: %w (limit %d)", ErrASTDepthExceeded, b.maxDepth)
+	}
+
 	numChildren32, err := n.NumChildren()
 	if err != nil {
 		return nil, fmt.Errorf("NewASTNode: NumChildren: %w", err)
 	}
 
-	first := len(b.lines)
-	b.lines = append(b.lines, dumpLine{depth: depth})
-
 	numChildren := int(numChildren32)
+	first := len(b.lines)
+	b.lines = append(b.lines, dumpLine{depth: depth, hasChildren: numChildren > 0})
+
 	children := make([]*ASTNode, 0, numChildren)
 
 	for i := range numChildren32 {
@@ -131,16 +161,25 @@ func (b *astBuilder) build(n googlesql.ASTNode, depth int) (*ASTNode, error) {
 	}
 
 	b.lines[first].text = an.SingleNodeDebugString + " [" + an.Location + "]"
-	an.DebugString = debugString(b.lines[first:], depth)
+
+	ds, dsLen, err := debugStringBounded(b.lines[first:], depth, b.maxTreeDepth, b.maxBytes-b.debugBytes)
+	if err != nil {
+		return nil, fmt.Errorf("NewASTNode: %w (limit %d bytes)", err, b.maxBytes)
+	}
+
+	b.debugBytes += dsLen
+	an.DebugString = ds
 
 	return an, nil
 }
 
-// debugString renders lines, the preorder lines of a subtree rooted at
-// depth, as GoogleSQL's ASTNode::DebugString(debugStringMaxDepth) does: two
-// spaces of indentation per level below the root, and a marker in place of
-// the children of nodes at the depth limit.
-func debugString(lines []dumpLine, depth int) string {
+// debugStringBounded renders lines, the preorder lines of a subtree rooted at
+// depth, as GoogleSQL's ASTNode::DebugString(maxDepth) does: two spaces of
+// indentation per level below the root, and a marker in place of the children
+// of non-leaf nodes at the depth limit. Returns ErrASTDebugStringLimitExceeded
+// without allocating if the rendered string would exceed remainingBytes.
+func debugStringBounded(lines []dumpLine, depth, maxDepth, remainingBytes int) (string, int, error) {
+	skippedSuffix := fmt.Sprintf("  Subtree skipped (reached max depth %d)\n", maxDepth)
 	size := 0
 	end := len(lines)
 
@@ -152,8 +191,15 @@ func debugString(lines []dumpLine, depth int) string {
 			break
 		}
 
-		if rel <= debugStringMaxDepth {
+		if rel <= maxDepth {
 			size += 2*rel + len(l.text) + 1
+			if rel == maxDepth && l.hasChildren {
+				size += 2*rel + len(skippedSuffix)
+			}
+
+			if size > remainingBytes {
+				return "", 0, ErrASTDebugStringLimitExceeded
+			}
 		}
 	}
 
@@ -162,7 +208,7 @@ func debugString(lines []dumpLine, depth int) string {
 
 	for _, l := range lines[:end] {
 		rel := l.depth - depth
-		if rel > debugStringMaxDepth {
+		if rel > maxDepth {
 			continue
 		}
 
@@ -170,18 +216,27 @@ func debugString(lines []dumpLine, depth int) string {
 		sb.WriteString(l.text)
 		sb.WriteByte('\n')
 
-		if rel == debugStringMaxDepth {
+		if rel == maxDepth && l.hasChildren {
 			writeIndent(&sb, 2*rel)
-			fmt.Fprintf(&sb, "  Subtree skipped (reached max depth %d)\n", debugStringMaxDepth)
+			sb.WriteString(skippedSuffix)
 		}
 	}
 
-	return sb.String()
+	out := sb.String()
+
+	return out, len(out), nil
 }
 
+const spaces64 = "                                                                "
+
 func writeIndent(sb *strings.Builder, n int) {
-	for range n {
-		sb.WriteByte(' ')
+	for n > len(spaces64) {
+		sb.WriteString(spaces64)
+		n -= len(spaces64)
+	}
+
+	if n > 0 {
+		sb.WriteString(spaces64[:n])
 	}
 }
 

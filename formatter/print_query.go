@@ -148,13 +148,17 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 }
 
 func countJoins(tree *treeCache, n googlesql.ASTNode) int {
-	if j, ok := n.(*googlesql.ASTJoin); ok && nodeDefined(j) {
-		lhs, _ := tree.joinOperands(j)
+	count := 0
 
-		return 1 + countJoins(tree, lhs)
+	for {
+		j, ok := n.(*googlesql.ASTJoin)
+		if !ok || !nodeDefined(j) {
+			return count
+		}
+
+		count++
+		n, _ = tree.joinOperands(j)
 	}
-
-	return 0
 }
 
 func (p *printer) visitGroupBy(n *googlesql.ASTGroupBy, d printerData) {
