@@ -340,7 +340,7 @@ func (s *Store) CachedLatestPartition(ref TableRef) (*LatestPartitionResult, boo
 		return nil, false
 	}
 
-	res, fetchedAt, ok := disk.getLatestPartition(resolved, now, defaultLatestPartitionTTL)
+	res, fetchedAt, ok := disk.getLatestPartition(resolved, now)
 	if !ok || res == nil || s.isStaleFetch(fetchedAt) {
 		return nil, false
 	}

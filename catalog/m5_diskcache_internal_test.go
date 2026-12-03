@@ -105,10 +105,10 @@ func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
 	}
 
 	// Oldest entry must be evicted while newest stays.
-	_, _, oldestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_000"}, clock.Now(), defaultLatestPartitionTTL)
+	_, _, oldestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_000"}, clock.Now())
 	assert.False(t, oldestOK, "oldest latest_partition_cache row should be evicted under byte cap")
 
-	_, _, newestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_089"}, clock.Now(), defaultLatestPartitionTTL)
+	_, _, newestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_089"}, clock.Now())
 	assert.True(t, newestOK, "newest latest_partition_cache row should remain cached")
 }
 

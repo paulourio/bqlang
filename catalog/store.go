@@ -1607,13 +1607,8 @@ func inferRefFromSchemaRelPath(rel string) TableRef {
 	}
 
 	base := trimJSONSuffix(filepath.Base(rel))
-	dotParts := strings.Split(base, ".")
-	if len(dotParts) >= 3 {
-		return TableRef{
-			Project: strings.Join(dotParts[:len(dotParts)-2], "."),
-			Dataset: dotParts[len(dotParts)-2],
-			Table:   dotParts[len(dotParts)-1],
-		}
+	if ref, err := ParseTableRef(base); err == nil && ref.IsComplete() {
+		return ref
 	}
 
 	return TableRef{Table: base}
