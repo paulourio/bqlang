@@ -464,49 +464,13 @@ func (c *treeCache) selectColumns(n *googlesql.ASTSelectList) []*googlesql.ASTSe
 		}
 	}
 
-	cols := c.loadSelectColumns(n)
+	cols := childSliceOf(c, n, 0, (*googlesql.ASTSelectList).Columns)
 	if ok {
 		if c.selectCols == nil {
 			c.selectCols = make(map[uint64][]*googlesql.ASTSelectColumn)
 		}
 
 		c.selectCols[addr] = cols
-	}
-
-	return cols
-}
-
-func (c *treeCache) loadSelectColumns(n *googlesql.ASTSelectList) []*googlesql.ASTSelectColumn {
-	if f := c.facts(n); f != nil && f.known&knowChildren != 0 {
-		return filterSelectColumns(f.children)
-	}
-
-	num, err := n.NumChildren()
-	if err != nil || num <= 0 {
-		return nil
-	}
-
-	cols := make([]*googlesql.ASTSelectColumn, 0, num)
-
-	for i := range num {
-		col, cerr := n.Columns(i)
-		if cerr != nil || !nodeDefined(col) {
-			continue
-		}
-
-		cols = append(cols, col)
-		c.setParent(col, n)
-	}
-
-	return cols
-}
-
-func filterSelectColumns(children []googlesql.ASTNode) []*googlesql.ASTSelectColumn {
-	cols := make([]*googlesql.ASTSelectColumn, 0, len(children))
-	for _, ch := range children {
-		if col, isCol := ch.(*googlesql.ASTSelectColumn); isCol && nodeDefined(col) {
-			cols = append(cols, col)
-		}
 	}
 
 	return cols

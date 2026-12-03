@@ -3,9 +3,7 @@ package formatter
 import (
 	"fmt"
 	"log"
-	"reflect"
 	"strings"
-	"sync"
 	"text/tabwriter"
 
 	"github.com/goccy/go-googlesql"
@@ -47,7 +45,7 @@ type printerData struct {
 	unpivotInItemSimple  bool
 }
 
-type nodeVisitorFunc func(*printer, googlesql.ASTNode, printerData)
+type nodeVisitorFunc func(*printer, googlesql.ASTNode, printerData) bool
 
 type parenthesizableNode interface {
 	googlesql.ASTNode
@@ -119,22 +117,6 @@ func containsTabwriterControlByte(s string) bool {
 	return false
 }
 
-// Initialized via sync.Once to break the visitor -> visit -> newVisitorMap cycle.
-var (
-	nodeVisitorsOnce sync.Once
-	nodeVisitors     map[reflect.Type]nodeVisitorFunc
-)
-
-func lookupVisitor(t reflect.Type) (nodeVisitorFunc, bool) {
-	nodeVisitorsOnce.Do(func() {
-		nodeVisitors = newVisitorMap()
-	})
-
-	fn, ok := nodeVisitors[t]
-
-	return fn, ok
-}
-
 func (p *printer) acceptClause(n googlesql.ASTNode, d printerData) {
 	p.visit(n, p.fmt.opts.NewlineBeforeClause, d)
 }
@@ -148,10 +130,14 @@ func (p *printer) lnaccept(n googlesql.ASTNode, d printerData) {
 }
 
 func makeVisitor[T googlesql.ASTNode](fn func(*printer, T, printerData)) nodeVisitorFunc {
-	return func(p *printer, n googlesql.ASTNode, d printerData) {
+	return func(p *printer, n googlesql.ASTNode, d printerData) bool {
 		if typed, ok := n.(T); ok {
 			fn(p, typed, d)
+
+			return true
 		}
+
+		return false
 	}
 }
 
@@ -185,9 +171,7 @@ func (p *printer) visit(n googlesql.ASTNode, newline bool, d printerData) {
 		p.println("")
 	}
 
-	if handler, ok := lookupVisitor(reflect.TypeOf(n)); ok {
-		handler(p, n, d)
-
+	if getNodeRegistry().dispatch(p, n, d) {
 		return
 	}
 
@@ -196,450 +180,6 @@ func (p *printer) visit(n googlesql.ASTNode, newline bool, d printerData) {
 		Node:  n,
 		Input: &p.input,
 	})
-}
-
-func newVisitorMap() map[reflect.Type]nodeVisitorFunc {
-	rowPatternVisitor := makeVisitor((*printer).visitRowPattern)
-	quantifierVisitor := makeVisitor((*printer).visitQuantifier)
-	graphLabelVisitor := makeVisitor((*printer).visitGraphLabelExpr)
-
-	return map[reflect.Type]nodeVisitorFunc{
-		reflect.TypeFor[*googlesql.ASTAbortBatchStatement]():                   makeVisitor((*printer).visitAbortBatchStatement),
-		reflect.TypeFor[*googlesql.ASTAddColumnAction]():                       makeVisitor((*printer).visitAddColumnAction),
-		reflect.TypeFor[*googlesql.ASTAddConstraintAction]():                   makeVisitor((*printer).visitAddConstraintAction),
-		reflect.TypeFor[*googlesql.ASTAddSubEntityAction]():                    makeVisitor((*printer).visitAddSubEntityAction),
-		reflect.TypeFor[*googlesql.ASTAddToRestricteeListClause]():             makeVisitor((*printer).visitAddToRestricteeListClause),
-		reflect.TypeFor[*googlesql.ASTAfterMatchSkipClause]():                  makeVisitor((*printer).visitAfterMatchSkipClause),
-		reflect.TypeFor[*googlesql.ASTAlias]():                                 makeVisitor((*printer).visitAlias),
-		reflect.TypeFor[*googlesql.ASTAliasedQuery]():                          makeVisitor((*printer).visitAliasedQuery),
-		reflect.TypeFor[*googlesql.ASTAliasedQueryExpression]():                makeVisitor((*printer).visitAliasedQueryExpression),
-		reflect.TypeFor[*googlesql.ASTAlterActionList]():                       makeVisitor((*printer).visitAlterActionList),
-		reflect.TypeFor[*googlesql.ASTAlterAllRowAccessPoliciesStatement]():    makeVisitor((*printer).visitAlterAllRowAccessPoliciesStatement),
-		reflect.TypeFor[*googlesql.ASTAlterApproxViewStatement]():              makeVisitor((*printer).visitAlterApproxViewStatement),
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropDefaultAction]():          makeVisitor((*printer).visitAlterColumnDropDefaultAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropGeneratedAction]():        makeVisitor((*printer).visitAlterColumnDropGeneratedAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropNotNullAction]():          makeVisitor((*printer).visitAlterColumnDropNotNullAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnOptionsAction]():              makeVisitor((*printer).visitAlterColumnOptionsAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnSetDefaultAction]():           makeVisitor((*printer).visitAlterColumnSetDefaultAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnSetGeneratedAction]():         makeVisitor((*printer).visitAlterColumnSetGeneratedAction),
-		reflect.TypeFor[*googlesql.ASTAlterColumnTypeAction]():                 makeVisitor((*printer).visitAlterColumnTypeAction),
-		reflect.TypeFor[*googlesql.ASTAlterConnectionStatement]():              makeVisitor((*printer).visitAlterConnectionStatement),
-		reflect.TypeFor[*googlesql.ASTAlterConstraintEnforcementAction]():      makeVisitor((*printer).visitAlterConstraintEnforcementAction),
-		reflect.TypeFor[*googlesql.ASTAlterConstraintSetOptionsAction]():       makeVisitor((*printer).visitAlterConstraintSetOptionsAction),
-		reflect.TypeFor[*googlesql.ASTAlterDatabaseStatement]():                makeVisitor((*printer).visitAlterDatabaseStatement),
-		reflect.TypeFor[*googlesql.ASTAlterEntityStatement]():                  makeVisitor((*printer).visitAlterEntityStatement),
-		reflect.TypeFor[*googlesql.ASTAlterExternalSchemaStatement]():          makeVisitor((*printer).visitAlterExternalSchemaStatement),
-		reflect.TypeFor[*googlesql.ASTAlterIndexStatement]():                   makeVisitor((*printer).visitAlterIndexStatement),
-		reflect.TypeFor[*googlesql.ASTAlterMaterializedViewStatement]():        makeVisitor((*printer).visitAlterMaterializedViewStatement),
-		reflect.TypeFor[*googlesql.ASTAlterModelStatement]():                   makeVisitor((*printer).visitAlterModelStatement),
-		reflect.TypeFor[*googlesql.ASTAlterPrivilegeRestrictionStatement]():    makeVisitor((*printer).visitAlterPrivilegeRestrictionStatement),
-		reflect.TypeFor[*googlesql.ASTAlterRowAccessPolicyStatement]():         makeVisitor((*printer).visitAlterRowAccessPolicyStatement),
-		reflect.TypeFor[*googlesql.ASTAlterSchemaStatement]():                  makeVisitor((*printer).visitAlterSchemaStatement),
-		reflect.TypeFor[*googlesql.ASTAlterSequenceStatement]():                makeVisitor((*printer).visitAlterSequenceStatement),
-		reflect.TypeFor[*googlesql.ASTAlterSubEntityAction]():                  makeVisitor((*printer).visitAlterSubEntityAction),
-		reflect.TypeFor[*googlesql.ASTAlterTableStatement]():                   makeVisitor((*printer).visitAlterTableStatement),
-		reflect.TypeFor[*googlesql.ASTAlterViewStatement]():                    makeVisitor((*printer).visitAlterViewStatement),
-		reflect.TypeFor[*googlesql.ASTAnalyticFunctionCall]():                  makeVisitor((*printer).visitAnalyticFunctionCall),
-		reflect.TypeFor[*googlesql.ASTAnalyzeStatement]():                      makeVisitor((*printer).visitAnalyzeStatement),
-		reflect.TypeFor[*googlesql.ASTAndExpr]():                               makeVisitor((*printer).visitAndExpr),
-		reflect.TypeFor[*googlesql.ASTArrayColumnSchema]():                     makeVisitor((*printer).visitArrayColumnSchema),
-		reflect.TypeFor[*googlesql.ASTArrayConstructor]():                      makeVisitor((*printer).visitArrayConstructor),
-		reflect.TypeFor[*googlesql.ASTArrayElement]():                          makeVisitor((*printer).visitArrayElement),
-		reflect.TypeFor[*googlesql.ASTArrayType]():                             makeVisitor((*printer).visitArrayType),
-		reflect.TypeFor[*googlesql.ASTAssertStatement]():                       makeVisitor((*printer).visitAssertStatement),
-		reflect.TypeFor[*googlesql.ASTAssignmentFromStruct]():                  makeVisitor((*printer).visitAssignmentFromStruct),
-		reflect.TypeFor[*googlesql.ASTAuxLoadDataPartitionsClause]():           makeVisitor((*printer).visitAuxLoadDataPartitionsClause),
-		reflect.TypeFor[*googlesql.ASTAuxLoadDataStatement]():                  makeVisitor((*printer).visitAuxLoadDataStatement),
-		reflect.TypeFor[*googlesql.ASTBeginEndBlock]():                         makeVisitor((*printer).visitBeginEndBlock),
-		reflect.TypeFor[*googlesql.ASTBeginStatement]():                        makeVisitor((*printer).visitBeginStatement),
-		reflect.TypeFor[*googlesql.ASTBetweenExpression]():                     makeVisitor((*printer).visitBetweenExpression),
-		reflect.TypeFor[*googlesql.ASTBigNumericLiteral]():                     makeVisitor((*printer).visitBigNumericLiteral),
-		reflect.TypeFor[*googlesql.ASTBinaryExpression]():                      makeVisitor((*printer).visitBinaryExpression),
-		reflect.TypeFor[*googlesql.ASTBitwiseShiftExpression]():                makeVisitor((*printer).visitBitwiseShiftExpression),
-		reflect.TypeFor[*googlesql.ASTBooleanLiteral]():                        makeVisitor((*printer).visitBoolLiteral),
-		reflect.TypeFor[*googlesql.ASTBoundedQuantifier]():                     quantifierVisitor,
-		reflect.TypeFor[*googlesql.ASTBreakStatement]():                        makeVisitor((*printer).visitBreakStatement),
-		reflect.TypeFor[*googlesql.ASTBytesLiteral]():                          makeVisitor((*printer).visitBytesLiteral),
-		reflect.TypeFor[*googlesql.ASTCallStatement]():                         makeVisitor((*printer).visitCallStatement),
-		reflect.TypeFor[*googlesql.ASTCaseNoValueExpression]():                 makeVisitor((*printer).visitCaseNoValueExpression),
-		reflect.TypeFor[*googlesql.ASTCaseStatement]():                         makeVisitor((*printer).visitCaseStatement),
-		reflect.TypeFor[*googlesql.ASTCaseValueExpression]():                   makeVisitor((*printer).visitCaseValueExpression),
-		reflect.TypeFor[*googlesql.ASTCastExpression]():                        makeVisitor((*printer).visitCastExpression),
-		reflect.TypeFor[*googlesql.ASTChainedBaseExpr]():                       makeVisitor((*printer).visitChainedBaseExpr),
-		reflect.TypeFor[*googlesql.ASTCheckConstraint]():                       makeVisitor((*printer).visitCheckConstraint),
-		reflect.TypeFor[*googlesql.ASTClampedBetweenModifier]():                makeVisitor((*printer).visitClampedBetweenModifier),
-		reflect.TypeFor[*googlesql.ASTCloneDataSource]():                       makeVisitor((*printer).visitCloneDataSource),
-		reflect.TypeFor[*googlesql.ASTCloneDataStatement]():                    makeVisitor((*printer).visitCloneDataStatement),
-		reflect.TypeFor[*googlesql.ASTClusterBy]():                             makeVisitor((*printer).visitClusterBy),
-		reflect.TypeFor[*googlesql.ASTCollate]():                               makeVisitor((*printer).visitCollate),
-		reflect.TypeFor[*googlesql.ASTColumnAttributeList]():                   makeVisitor((*printer).visitColumnAttributeList),
-		reflect.TypeFor[*googlesql.ASTColumnDefinition]():                      makeVisitor((*printer).visitColumnDefinition),
-		reflect.TypeFor[*googlesql.ASTColumnList]():                            makeVisitor((*printer).visitColumnList),
-		reflect.TypeFor[*googlesql.ASTColumnSchema]():                          makeVisitor((*printer).visitColumnSchema),
-		reflect.TypeFor[*googlesql.ASTColumnWithOptions]():                     makeVisitor((*printer).visitColumnWithOptions),
-		reflect.TypeFor[*googlesql.ASTColumnWithOptionsList]():                 makeVisitor((*printer).visitColumnWithOptionsList),
-		reflect.TypeFor[*googlesql.ASTCommitStatement]():                       makeVisitor((*printer).visitCommitStatement),
-		reflect.TypeFor[*googlesql.ASTConcatExpr]():                            makeVisitor((*printer).visitConcatExpr),
-		reflect.TypeFor[*googlesql.ASTConnectionClause]():                      makeVisitor((*printer).visitConnectionClause),
-		reflect.TypeFor[*googlesql.ASTContinueStatement]():                     makeVisitor((*printer).visitContinueStatement),
-		reflect.TypeFor[*googlesql.ASTCopyDataSource]():                        makeVisitor((*printer).visitCopyDataSource),
-		reflect.TypeFor[*googlesql.ASTCreateApproxViewStatement]():             makeVisitor((*printer).visitCreateApproxViewStatement),
-		reflect.TypeFor[*googlesql.ASTCreateConnectionStatement]():             makeVisitor((*printer).visitCreateConnectionStatement),
-		reflect.TypeFor[*googlesql.ASTCreateConstantStatement]():               makeVisitor((*printer).visitCreateConstantStatement),
-		reflect.TypeFor[*googlesql.ASTCreateDatabaseStatement]():               makeVisitor((*printer).visitCreateDatabaseStatement),
-		reflect.TypeFor[*googlesql.ASTCreateEntityStatement]():                 makeVisitor((*printer).visitCreateEntityStatement),
-		reflect.TypeFor[*googlesql.ASTCreateExternalSchemaStatement]():         makeVisitor((*printer).visitCreateExternalSchemaStatement),
-		reflect.TypeFor[*googlesql.ASTCreateExternalTableStatement]():          makeVisitor((*printer).visitCreateExternalTableStatement),
-		reflect.TypeFor[*googlesql.ASTCreateFunctionStatement]():               makeVisitor((*printer).visitCreateFunctionStatement),
-		reflect.TypeFor[*googlesql.ASTCreateIndexStatement]():                  makeVisitor((*printer).visitCreateIndexStatement),
-		reflect.TypeFor[*googlesql.ASTCreateMaterializedViewStatement]():       makeVisitor((*printer).visitCreateMaterializedViewStatement),
-		reflect.TypeFor[*googlesql.ASTCreateModelStatement]():                  makeVisitor((*printer).visitCreateModelStatement),
-		reflect.TypeFor[*googlesql.ASTCreateProcedureStatement]():              makeVisitor((*printer).visitCreateProcedureStatement),
-		reflect.TypeFor[*googlesql.ASTCreatePropertyGraphStatement]():          makeVisitor((*printer).visitCreatePropertyGraphStatement),
-		reflect.TypeFor[*googlesql.ASTCreateRowAccessPolicyStatement]():        makeVisitor((*printer).visitCreateRowAccessPolicyStatement),
-		reflect.TypeFor[*googlesql.ASTCreateSchemaStatement]():                 makeVisitor((*printer).visitCreateSchemaStatement),
-		reflect.TypeFor[*googlesql.ASTCreateSequenceStatement]():               makeVisitor((*printer).visitCreateSequenceStatement),
-		reflect.TypeFor[*googlesql.ASTCreateSnapshotTableStatement]():          makeVisitor((*printer).visitCreateSnapshotTableStatement),
-		reflect.TypeFor[*googlesql.ASTCreateTableFunctionStatement]():          makeVisitor((*printer).visitCreateTableFunctionStatement),
-		reflect.TypeFor[*googlesql.ASTCreateTableStatement]():                  makeVisitor((*printer).visitCreateTableStatement),
-		reflect.TypeFor[*googlesql.ASTCreateViewStatement]():                   makeVisitor((*printer).visitCreateViewStatement),
-		reflect.TypeFor[*googlesql.ASTCube]():                                  makeVisitor((*printer).visitCube),
-		reflect.TypeFor[*googlesql.ASTDateOrTimeLiteral]():                     makeVisitor((*printer).visitDateOrTimeLiteral),
-		reflect.TypeFor[*googlesql.ASTDefaultLiteral]():                        makeVisitor((*printer).visitDefaultLiteral),
-		reflect.TypeFor[*googlesql.ASTDefineTableStatement]():                  makeVisitor((*printer).visitDefineTableStatement),
-		reflect.TypeFor[*googlesql.ASTDeleteStatement]():                       makeVisitor((*printer).visitDeleteStatement),
-		reflect.TypeFor[*googlesql.ASTDescribeStatement]():                     makeVisitor((*printer).visitDescribeStatement),
-		reflect.TypeFor[*googlesql.ASTDescriptor]():                            makeVisitor((*printer).visitDescriptor),
-		reflect.TypeFor[*googlesql.ASTDescriptorColumn]():                      makeVisitor((*printer).visitDescriptorColumn),
-		reflect.TypeFor[*googlesql.ASTDescriptorColumnList]():                  makeVisitor((*printer).visitDescriptorColumnList),
-		reflect.TypeFor[*googlesql.ASTDotGeneralizedField]():                   makeVisitor((*printer).visitDotGeneralizedField),
-		reflect.TypeFor[*googlesql.ASTDotIdentifier]():                         makeVisitor((*printer).visitDotIdentifier),
-		reflect.TypeFor[*googlesql.ASTDotStar]():                               makeVisitor((*printer).visitDotStar),
-		reflect.TypeFor[*googlesql.ASTDotStarWithModifiers]():                  makeVisitor((*printer).visitDotStarWithModifiers),
-		reflect.TypeFor[*googlesql.ASTDropAllRowAccessPoliciesStatement]():     makeVisitor((*printer).visitDropAllRowAccessPoliciesStatement),
-		reflect.TypeFor[*googlesql.ASTDropColumnAction]():                      makeVisitor((*printer).visitDropColumnAction),
-		reflect.TypeFor[*googlesql.ASTDropConstraintAction]():                  makeVisitor((*printer).visitDropConstraintAction),
-		reflect.TypeFor[*googlesql.ASTDropEntityStatement]():                   makeVisitor((*printer).visitDropEntityStatement),
-		reflect.TypeFor[*googlesql.ASTDropFunctionStatement]():                 makeVisitor((*printer).visitDropFunctionStatement),
-		reflect.TypeFor[*googlesql.ASTDropIndexStatement]():                    makeVisitor((*printer).visitDropIndexStatement),
-		reflect.TypeFor[*googlesql.ASTDropMaterializedViewStatement]():         makeVisitor((*printer).visitDropMaterializedViewStatement),
-		reflect.TypeFor[*googlesql.ASTDropPrimaryKeyAction]():                  makeVisitor((*printer).visitDropPrimaryKeyAction),
-		reflect.TypeFor[*googlesql.ASTDropPrivilegeRestrictionStatement]():     makeVisitor((*printer).visitDropPrivilegeRestrictionStatement),
-		reflect.TypeFor[*googlesql.ASTDropRowAccessPolicyStatement]():          makeVisitor((*printer).visitDropRowAccessPolicyStatement),
-		reflect.TypeFor[*googlesql.ASTDropSearchIndexStatement]():              makeVisitor((*printer).visitDropSearchIndexStatement),
-		reflect.TypeFor[*googlesql.ASTDropSnapshotTableStatement]():            makeVisitor((*printer).visitDropSnapshotTableStatement),
-		reflect.TypeFor[*googlesql.ASTDropStatement]():                         makeVisitor((*printer).visitDropStatement),
-		reflect.TypeFor[*googlesql.ASTDropSubEntityAction]():                   makeVisitor((*printer).visitDropSubEntityAction),
-		reflect.TypeFor[*googlesql.ASTDropTableFunctionStatement]():            makeVisitor((*printer).visitDropTableFunctionStatement),
-		reflect.TypeFor[*googlesql.ASTDropVectorIndexStatement]():              makeVisitor((*printer).visitDropVectorIndexStatement),
-		reflect.TypeFor[*googlesql.ASTEmptyRowPattern]():                       rowPatternVisitor,
-		reflect.TypeFor[*googlesql.ASTExceptionHandler]():                      makeVisitor((*printer).visitExceptionHandler),
-		reflect.TypeFor[*googlesql.ASTExceptionHandlerList]():                  makeVisitor((*printer).visitExceptionHandlerList),
-		reflect.TypeFor[*googlesql.ASTExecuteImmediateStatement]():             makeVisitor((*printer).visitExecuteImmediateStatement),
-		reflect.TypeFor[*googlesql.ASTExecuteIntoClause]():                     makeVisitor((*printer).visitExecuteIntoClause),
-		reflect.TypeFor[*googlesql.ASTExecuteUsingArgument]():                  makeVisitor((*printer).visitExecuteUsingArgument),
-		reflect.TypeFor[*googlesql.ASTExecuteUsingClause]():                    makeVisitor((*printer).visitExecuteUsingClause),
-		reflect.TypeFor[*googlesql.ASTExplainStatement]():                      makeVisitor((*printer).visitExplainStatement),
-		reflect.TypeFor[*googlesql.ASTExportDataStatement]():                   makeVisitor((*printer).visitExportDataStatement),
-		reflect.TypeFor[*googlesql.ASTExportModelStatement]():                  makeVisitor((*printer).visitExportModelStatement),
-		reflect.TypeFor[*googlesql.ASTExpressionSubquery]():                    makeVisitor((*printer).visitExpressionSubquery),
-		reflect.TypeFor[*googlesql.ASTExpressionWithAlias]():                   makeVisitor((*printer).visitExpressionWithAlias),
-		reflect.TypeFor[*googlesql.ASTExpressionWithOptAlias]():                makeVisitor((*printer).visitExpressionWithOptAlias),
-		reflect.TypeFor[*googlesql.ASTExtendedPathExpression]():                makeVisitor((*printer).visitExtendedPathExpression),
-		reflect.TypeFor[*googlesql.ASTExtractExpression]():                     makeVisitor((*printer).visitExtractExpression),
-		reflect.TypeFor[*googlesql.ASTFilterUsingClause]():                     makeVisitor((*printer).visitFilterUsingClause),
-		reflect.TypeFor[*googlesql.ASTFixedQuantifier]():                       quantifierVisitor,
-		reflect.TypeFor[*googlesql.ASTFloatLiteral]():                          makeVisitor((*printer).visitFloatLiteral),
-		reflect.TypeFor[*googlesql.ASTForInStatement]():                        makeVisitor((*printer).visitForInStatement),
-		reflect.TypeFor[*googlesql.ASTForSystemTime]():                         makeVisitor((*printer).visitForSystemTime),
-		reflect.TypeFor[*googlesql.ASTForeignKey]():                            makeVisitor((*printer).visitForeignKey),
-		reflect.TypeFor[*googlesql.ASTForeignKeyColumnAttribute]():             makeVisitor((*printer).visitForeignKeyColumnAttribute),
-		reflect.TypeFor[*googlesql.ASTForeignKeyReference]():                   makeVisitor((*printer).visitForeignKeyReference),
-		reflect.TypeFor[*googlesql.ASTFormatClause]():                          makeVisitor((*printer).visitFormatClause),
-		reflect.TypeFor[*googlesql.ASTFromClause]():                            makeVisitor((*printer).visitFromClause),
-		reflect.TypeFor[*googlesql.ASTFromQuery]():                             makeVisitor((*printer).visitFromQuery),
-		reflect.TypeFor[*googlesql.ASTFunctionCall]():                          makeVisitor((*printer).visitFunctionCall),
-		reflect.TypeFor[*googlesql.ASTFunctionDeclaration]():                   makeVisitor((*printer).visitFunctionDeclaration),
-		reflect.TypeFor[*googlesql.ASTFunctionParameter]():                     makeVisitor((*printer).visitFunctionParameter),
-		reflect.TypeFor[*googlesql.ASTFunctionParameters]():                    makeVisitor((*printer).visitFunctionParameters),
-		reflect.TypeFor[*googlesql.ASTFunctionType]():                          makeVisitor((*printer).visitFunctionType),
-		reflect.TypeFor[*googlesql.ASTGeneratedColumnInfo]():                   makeVisitor((*printer).visitGeneratedColumnInfo),
-		reflect.TypeFor[*googlesql.ASTGqlFilter]():                             makeVisitor((*printer).visitGqlFilter),
-		reflect.TypeFor[*googlesql.ASTGqlFor]():                                makeVisitor((*printer).visitGqlFor),
-		reflect.TypeFor[*googlesql.ASTGqlGraphPatternQuery]():                  makeVisitor((*printer).visitGqlGraphPatternQuery),
-		reflect.TypeFor[*googlesql.ASTGqlInlineSubqueryCall]():                 makeVisitor((*printer).visitGqlInlineSubqueryCall),
-		reflect.TypeFor[*googlesql.ASTGqlLet]():                                makeVisitor((*printer).visitGqlLet),
-		reflect.TypeFor[*googlesql.ASTGqlLetVariableDefinition]():              makeVisitor((*printer).visitGqlLetVariableDefinition),
-		reflect.TypeFor[*googlesql.ASTGqlLetVariableDefinitionList]():          makeVisitor((*printer).visitGqlLetVariableDefinitionList),
-		reflect.TypeFor[*googlesql.ASTGqlLinearOpsQuery]():                     makeVisitor((*printer).visitGqlLinearOpsQuery),
-		reflect.TypeFor[*googlesql.ASTGqlMatch]():                              makeVisitor((*printer).visitGqlMatch),
-		reflect.TypeFor[*googlesql.ASTGqlNamedCall]():                          makeVisitor((*printer).visitGqlNamedCall),
-		reflect.TypeFor[*googlesql.ASTGqlOperatorList]():                       makeVisitor((*printer).visitGqlOperatorList),
-		reflect.TypeFor[*googlesql.ASTGqlOrderByAndPage]():                     makeVisitor((*printer).visitGqlOrderByAndPage),
-		reflect.TypeFor[*googlesql.ASTGqlPage]():                               makeVisitor((*printer).visitGqlPage),
-		reflect.TypeFor[*googlesql.ASTGqlPageLimit]():                          makeVisitor((*printer).visitGqlPageLimit),
-		reflect.TypeFor[*googlesql.ASTGqlPageOffset]():                         makeVisitor((*printer).visitGqlPageOffset),
-		reflect.TypeFor[*googlesql.ASTGqlQuery]():                              makeVisitor((*printer).visitGqlQuery),
-		reflect.TypeFor[*googlesql.ASTGqlReturn]():                             makeVisitor((*printer).visitGqlReturn),
-		reflect.TypeFor[*googlesql.ASTGqlSample]():                             makeVisitor((*printer).visitGqlSample),
-		reflect.TypeFor[*googlesql.ASTGqlSetOperation]():                       makeVisitor((*printer).visitGqlSetOperation),
-		reflect.TypeFor[*googlesql.ASTGqlWith]():                               makeVisitor((*printer).visitGqlWith),
-		reflect.TypeFor[*googlesql.ASTGrantStatement]():                        makeVisitor((*printer).visitGrantStatement),
-		reflect.TypeFor[*googlesql.ASTGrantToClause]():                         makeVisitor((*printer).visitGrantToClause),
-		reflect.TypeFor[*googlesql.ASTGranteeList]():                           makeVisitor((*printer).visitGranteeList),
-		reflect.TypeFor[*googlesql.ASTGraphDerivedProperty]():                  makeVisitor((*printer).visitGraphDerivedProperty),
-		reflect.TypeFor[*googlesql.ASTGraphDerivedPropertyList]():              makeVisitor((*printer).visitGraphDerivedPropertyList),
-		reflect.TypeFor[*googlesql.ASTGraphDynamicLabel]():                     makeVisitor((*printer).visitGraphDynamicLabel),
-		reflect.TypeFor[*googlesql.ASTGraphDynamicProperties]():                makeVisitor((*printer).visitGraphDynamicProperties),
-		reflect.TypeFor[*googlesql.ASTGraphEdgePattern]():                      makeVisitor((*printer).visitGraphEdgePattern),
-		reflect.TypeFor[*googlesql.ASTGraphElementLabel]():                     graphLabelVisitor,
-		reflect.TypeFor[*googlesql.ASTGraphElementLabelAndProperties]():        makeVisitor((*printer).visitGraphElementLabelAndProperties),
-		reflect.TypeFor[*googlesql.ASTGraphElementLabelAndPropertiesList]():    makeVisitor((*printer).visitGraphElementLabelAndPropertiesList),
-		reflect.TypeFor[*googlesql.ASTGraphElementPatternFiller]():             makeVisitor((*printer).visitGraphElementPatternFiller),
-		reflect.TypeFor[*googlesql.ASTGraphElementTable]():                     makeVisitor((*printer).visitGraphElementTable),
-		reflect.TypeFor[*googlesql.ASTGraphElementTableList]():                 makeVisitor((*printer).visitGraphElementTableList),
-		reflect.TypeFor[*googlesql.ASTGraphIsLabeledPredicate]():               makeVisitor((*printer).visitGraphIsLabeledPredicate),
-		reflect.TypeFor[*googlesql.ASTGraphLabelFilter]():                      makeVisitor((*printer).visitGraphLabelFilter),
-		reflect.TypeFor[*googlesql.ASTGraphLabelOperation]():                   graphLabelVisitor,
-		reflect.TypeFor[*googlesql.ASTGraphLhsHint]():                          makeVisitor((*printer).visitGraphLHSHint),
-		reflect.TypeFor[*googlesql.ASTGraphNodePattern]():                      makeVisitor((*printer).visitGraphNodePattern),
-		reflect.TypeFor[*googlesql.ASTGraphNodeTableReference]():               makeVisitor((*printer).visitGraphNodeTableReference),
-		reflect.TypeFor[*googlesql.ASTGraphPathMode]():                         makeVisitor((*printer).visitGraphPathMode),
-		reflect.TypeFor[*googlesql.ASTGraphPathPattern]():                      makeVisitor((*printer).visitGraphPathPattern),
-		reflect.TypeFor[*googlesql.ASTGraphPathSearchPrefix]():                 makeVisitor((*printer).visitGraphPathSearchPrefix),
-		reflect.TypeFor[*googlesql.ASTGraphPathSearchPrefixCount]():            makeVisitor((*printer).visitGraphPathSearchPrefixCount),
-		reflect.TypeFor[*googlesql.ASTGraphPattern]():                          makeVisitor((*printer).visitGraphPattern),
-		reflect.TypeFor[*googlesql.ASTGraphProperties]():                       makeVisitor((*printer).visitGraphProperties),
-		reflect.TypeFor[*googlesql.ASTGraphPropertyNameAndValue]():             makeVisitor((*printer).visitGraphPropertyNameAndValue),
-		reflect.TypeFor[*googlesql.ASTGraphPropertySpecification]():            makeVisitor((*printer).visitGraphPropertySpecification),
-		reflect.TypeFor[*googlesql.ASTGraphRhsHint]():                          makeVisitor((*printer).visitGraphRHSHint),
-		reflect.TypeFor[*googlesql.ASTGraphTableQuery]():                       makeVisitor((*printer).visitGraphTableQuery),
-		reflect.TypeFor[*googlesql.ASTGraphWildcardLabel]():                    graphLabelVisitor,
-		reflect.TypeFor[*googlesql.ASTGroupBy]():                               makeVisitor((*printer).visitGroupBy),
-		reflect.TypeFor[*googlesql.ASTGroupingItem]():                          makeVisitor((*printer).visitGroupingItem),
-		reflect.TypeFor[*googlesql.ASTGroupingItemOrder]():                     makeVisitor((*printer).visitGroupingItemOrder),
-		reflect.TypeFor[*googlesql.ASTGroupingSet]():                           makeVisitor((*printer).visitGroupingSet),
-		reflect.TypeFor[*googlesql.ASTGroupingSetList]():                       makeVisitor((*printer).visitGroupingSetList),
-		reflect.TypeFor[*googlesql.ASTHaving]():                                makeVisitor((*printer).visitHaving),
-		reflect.TypeFor[*googlesql.ASTHavingModifier]():                        makeVisitor((*printer).visitHavingModifier),
-		reflect.TypeFor[*googlesql.ASTHiddenColumnAttribute]():                 makeVisitor((*printer).visitHiddenColumnAttribute),
-		reflect.TypeFor[*googlesql.ASTHint]():                                  makeVisitor((*printer).visitHint),
-		reflect.TypeFor[*googlesql.ASTHintedStatement]():                       makeVisitor((*printer).visitHintedStatement),
-		reflect.TypeFor[*googlesql.ASTIdentifier]():                            makeVisitor((*printer).visitIdentifier),
-		reflect.TypeFor[*googlesql.ASTIdentifierList]():                        makeVisitor((*printer).visitIdentifierList),
-		reflect.TypeFor[*googlesql.ASTIdentityColumnIncrementBy]():             makeVisitor((*printer).visitIdentityColumnIncrementBy),
-		reflect.TypeFor[*googlesql.ASTIdentityColumnInfo]():                    makeVisitor((*printer).visitIdentityColumnInfo),
-		reflect.TypeFor[*googlesql.ASTIdentityColumnMaxValue]():                makeVisitor((*printer).visitIdentityColumnMaxValue),
-		reflect.TypeFor[*googlesql.ASTIdentityColumnMinValue]():                makeVisitor((*printer).visitIdentityColumnMinValue),
-		reflect.TypeFor[*googlesql.ASTIdentityColumnStartWith]():               makeVisitor((*printer).visitIdentityColumnStartWith),
-		reflect.TypeFor[*googlesql.ASTIfStatement]():                           makeVisitor((*printer).visitIfStatement),
-		reflect.TypeFor[*googlesql.ASTImportStatement]():                       makeVisitor((*printer).visitImportStatement),
-		reflect.TypeFor[*googlesql.ASTInExpression]():                          makeVisitor((*printer).visitInExpression),
-		reflect.TypeFor[*googlesql.ASTInList]():                                makeVisitor((*printer).visitInList),
-		reflect.TypeFor[*googlesql.ASTIndexAllColumns]():                       makeVisitor((*printer).visitIndexAllColumns),
-		reflect.TypeFor[*googlesql.ASTIndexItemList]():                         makeVisitor((*printer).visitIndexItemList),
-		reflect.TypeFor[*googlesql.ASTIndexStoringExpressionList]():            makeVisitor((*printer).visitIndexStoringExpressionList),
-		reflect.TypeFor[*googlesql.ASTIndexUnnestExpressionList]():             makeVisitor((*printer).visitIndexUnnestExpressionList),
-		reflect.TypeFor[*googlesql.ASTInferredTypeColumnSchema]():              makeVisitor((*printer).visitInferredTypeColumnSchema),
-		reflect.TypeFor[*googlesql.ASTInputTableArgument]():                    makeVisitor((*printer).visitInputTableArgument),
-		reflect.TypeFor[*googlesql.ASTInsertStatement]():                       makeVisitor((*printer).visitInsertStatement),
-		reflect.TypeFor[*googlesql.ASTInsertValuesRow]():                       makeVisitor((*printer).visitInsertValuesRow),
-		reflect.TypeFor[*googlesql.ASTInsertValuesRowList]():                   makeVisitor((*printer).visitInsertValuesRowList),
-		reflect.TypeFor[*googlesql.ASTIntLiteral]():                            makeVisitor((*printer).visitIntLiteral),
-		reflect.TypeFor[*googlesql.ASTIntervalExpr]():                          makeVisitor((*printer).visitIntervalExpr),
-		reflect.TypeFor[*googlesql.ASTIntoAlias]():                             makeVisitor((*printer).visitIntoAlias),
-		reflect.TypeFor[*googlesql.ASTJSONLiteral]():                           makeVisitor((*printer).visitJSONLiteral),
-		reflect.TypeFor[*googlesql.ASTJoin]():                                  makeVisitor((*printer).visitJoin),
-		reflect.TypeFor[*googlesql.ASTLabel]():                                 makeVisitor((*printer).visitLabel),
-		reflect.TypeFor[*googlesql.ASTLambda]():                                makeVisitor((*printer).visitLambda),
-		reflect.TypeFor[*googlesql.ASTLikeExpression]():                        makeVisitor((*printer).visitLikeExpression),
-		reflect.TypeFor[*googlesql.ASTLimitOffset]():                           makeVisitor((*printer).visitLimitOffset),
-		reflect.TypeFor[*googlesql.ASTLockMode]():                              makeVisitor((*printer).visitLockMode),
-		reflect.TypeFor[*googlesql.ASTMapColumnSchema]():                       makeVisitor((*printer).visitMapColumnSchema),
-		reflect.TypeFor[*googlesql.ASTMapType]():                               makeVisitor((*printer).visitMapType),
-		reflect.TypeFor[*googlesql.ASTMatchRecognizeClause]():                  makeVisitor((*printer).visitMatchRecognizeClause),
-		reflect.TypeFor[*googlesql.ASTMaxLiteral]():                            makeVisitor((*printer).visitMaxLiteral),
-		reflect.TypeFor[*googlesql.ASTMergeAction]():                           makeVisitor((*printer).visitMergeAction),
-		reflect.TypeFor[*googlesql.ASTMergeStatement]():                        makeVisitor((*printer).visitMergeStatement),
-		reflect.TypeFor[*googlesql.ASTMergeWhenClause]():                       makeVisitor((*printer).visitMergeWhenClause),
-		reflect.TypeFor[*googlesql.ASTMergeWhenClauseList]():                   makeVisitor((*printer).visitMergeWhenClauseList),
-		reflect.TypeFor[*googlesql.ASTModelClause]():                           makeVisitor((*printer).visitModelClause),
-		reflect.TypeFor[*googlesql.ASTModuleStatement]():                       makeVisitor((*printer).visitModuleStatement),
-		reflect.TypeFor[*googlesql.ASTNamedArgument]():                         makeVisitor((*printer).visitNamedArgument),
-		reflect.TypeFor[*googlesql.ASTNewConstructor]():                        makeVisitor((*printer).visitNewConstructor),
-		reflect.TypeFor[*googlesql.ASTNewConstructorArg]():                     makeVisitor((*printer).visitNewConstructorArg),
-		reflect.TypeFor[*googlesql.ASTNotNullColumnAttribute]():                makeVisitor((*printer).visitNotNullColumnAttribute),
-		reflect.TypeFor[*googlesql.ASTNullLiteral]():                           makeVisitor((*printer).visitNullLiteral),
-		reflect.TypeFor[*googlesql.ASTNullOrder]():                             makeVisitor((*printer).visitNullOrder),
-		reflect.TypeFor[*googlesql.ASTNumericLiteral]():                        makeVisitor((*printer).visitNumericLiteral),
-		reflect.TypeFor[*googlesql.ASTOnClause]():                              makeVisitor((*printer).visitOnClause),
-		reflect.TypeFor[*googlesql.ASTOptionsEntry]():                          makeVisitor((*printer).visitOptionsEntry),
-		reflect.TypeFor[*googlesql.ASTOptionsList]():                           makeVisitor((*printer).visitOptionsList),
-		reflect.TypeFor[*googlesql.ASTOrExpr]():                                makeVisitor((*printer).visitOrExpr),
-		reflect.TypeFor[*googlesql.ASTOrderBy]():                               makeVisitor((*printer).visitOrderBy),
-		reflect.TypeFor[*googlesql.ASTOrderingExpression]():                    makeVisitor((*printer).visitOrderingExpression),
-		reflect.TypeFor[*googlesql.ASTParameterAssignment]():                   makeVisitor((*printer).visitParameterAssignment),
-		reflect.TypeFor[*googlesql.ASTParameterExpr]():                         makeVisitor((*printer).visitParameterExpr),
-		reflect.TypeFor[*googlesql.ASTParenthesizedJoin]():                     makeVisitor((*printer).visitParenthesizedJoin),
-		reflect.TypeFor[*googlesql.ASTPartitionBy]():                           makeVisitor((*printer).visitPartitionBy),
-		reflect.TypeFor[*googlesql.ASTPathExpression]():                        makeVisitor((*printer).visitPathExpression),
-		reflect.TypeFor[*googlesql.ASTPathExpressionList]():                    makeVisitor((*printer).visitPathExpressionList),
-		reflect.TypeFor[*googlesql.ASTPipeAggregate]():                         makeVisitor((*printer).visitPipeAggregate),
-		reflect.TypeFor[*googlesql.ASTPipeAs]():                                makeVisitor((*printer).visitPipeAs),
-		reflect.TypeFor[*googlesql.ASTPipeAssert]():                            makeVisitor((*printer).visitPipeAssert),
-		reflect.TypeFor[*googlesql.ASTPipeCall]():                              makeVisitor((*printer).visitPipeCall),
-		reflect.TypeFor[*googlesql.ASTPipeCreateTable]():                       makeVisitor((*printer).visitPipeCreateTable),
-		reflect.TypeFor[*googlesql.ASTPipeDescribe]():                          makeVisitor((*printer).visitPipeDescribe),
-		reflect.TypeFor[*googlesql.ASTPipeDistinct]():                          makeVisitor((*printer).visitPipeDistinct),
-		reflect.TypeFor[*googlesql.ASTPipeDrop]():                              makeVisitor((*printer).visitPipeDrop),
-		reflect.TypeFor[*googlesql.ASTPipeExportData]():                        makeVisitor((*printer).visitPipeExportData),
-		reflect.TypeFor[*googlesql.ASTPipeExtend]():                            makeVisitor((*printer).visitPipeExtend),
-		reflect.TypeFor[*googlesql.ASTPipeFork]():                              makeVisitor((*printer).visitPipeFork),
-		reflect.TypeFor[*googlesql.ASTPipeIf]():                                makeVisitor((*printer).visitPipeIf),
-		reflect.TypeFor[*googlesql.ASTPipeInsert]():                            makeVisitor((*printer).visitPipeInsert),
-		reflect.TypeFor[*googlesql.ASTPipeJoin]():                              makeVisitor((*printer).visitPipeJoin),
-		reflect.TypeFor[*googlesql.ASTPipeJoinLhsPlaceholder]():                makeVisitor((*printer).visitPipeJoinLHSPlaceholder),
-		reflect.TypeFor[*googlesql.ASTPipeLimitOffset]():                       makeVisitor((*printer).visitPipeLimitOffset),
-		reflect.TypeFor[*googlesql.ASTPipeLog]():                               makeVisitor((*printer).visitPipeLog),
-		reflect.TypeFor[*googlesql.ASTPipeMatchRecognize]():                    makeVisitor((*printer).visitPipeMatchRecognize),
-		reflect.TypeFor[*googlesql.ASTPipeOrderBy]():                           makeVisitor((*printer).visitPipeOrderBy),
-		reflect.TypeFor[*googlesql.ASTPipePivot]():                             makeVisitor((*printer).visitPipePivot),
-		reflect.TypeFor[*googlesql.ASTPipeRecursiveUnion]():                    makeVisitor((*printer).visitPipeRecursiveUnion),
-		reflect.TypeFor[*googlesql.ASTPipeRename]():                            makeVisitor((*printer).visitPipeRename),
-		reflect.TypeFor[*googlesql.ASTPipeRenameItem]():                        makeVisitor((*printer).visitPipeRenameItem),
-		reflect.TypeFor[*googlesql.ASTPipeSelect]():                            makeVisitor((*printer).visitPipeSelect),
-		reflect.TypeFor[*googlesql.ASTPipeSet]():                               makeVisitor((*printer).visitPipeSet),
-		reflect.TypeFor[*googlesql.ASTPipeSetItem]():                           makeVisitor((*printer).visitPipeSetItem),
-		reflect.TypeFor[*googlesql.ASTPipeSetOperation]():                      makeVisitor((*printer).visitPipeSetOperation),
-		reflect.TypeFor[*googlesql.ASTPipeStaticDescribe]():                    makeVisitor((*printer).visitPipeStaticDescribe),
-		reflect.TypeFor[*googlesql.ASTPipeTablesample]():                       makeVisitor((*printer).visitPipeTablesample),
-		reflect.TypeFor[*googlesql.ASTPipeTee]():                               makeVisitor((*printer).visitPipeTee),
-		reflect.TypeFor[*googlesql.ASTPipeUnpivot]():                           makeVisitor((*printer).visitPipeUnpivot),
-		reflect.TypeFor[*googlesql.ASTPipeWhere]():                             makeVisitor((*printer).visitPipeWhere),
-		reflect.TypeFor[*googlesql.ASTPipeWindow]():                            makeVisitor((*printer).visitPipeWindow),
-		reflect.TypeFor[*googlesql.ASTPipeWith]():                              makeVisitor((*printer).visitPipeWith),
-		reflect.TypeFor[*googlesql.ASTPivotClause]():                           makeVisitor((*printer).visitPivotClause),
-		reflect.TypeFor[*googlesql.ASTPivotExpression]():                       makeVisitor((*printer).visitPivotExpression),
-		reflect.TypeFor[*googlesql.ASTPivotExpressionList]():                   makeVisitor((*printer).visitPivotExpressionList),
-		reflect.TypeFor[*googlesql.ASTPivotValue]():                            makeVisitor((*printer).visitPivotValue),
-		reflect.TypeFor[*googlesql.ASTPivotValueList]():                        makeVisitor((*printer).visitPivotValueList),
-		reflect.TypeFor[*googlesql.ASTPrimaryKey]():                            makeVisitor((*printer).visitPrimaryKey),
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyColumnAttribute]():             makeVisitor((*printer).visitPrimaryKeyColumnAttribute),
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyElement]():                     makeVisitor((*printer).visitPrimaryKeyElement),
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyElementList]():                 makeVisitor((*printer).visitPrimaryKeyElementList),
-		reflect.TypeFor[*googlesql.ASTQualify]():                               makeVisitor((*printer).visitQualify),
-		reflect.TypeFor[*googlesql.ASTQuantifiedComparisonExpression]():        makeVisitor((*printer).visitQuantifiedComparisonExpression),
-		reflect.TypeFor[*googlesql.ASTQuantifierBound]():                       makeVisitor((*printer).visitQuantifierBound),
-		reflect.TypeFor[*googlesql.ASTQuery]():                                 makeVisitor((*printer).visitQuery),
-		reflect.TypeFor[*googlesql.ASTQueryStatement]():                        makeVisitor((*printer).visitQueryStatement),
-		reflect.TypeFor[*googlesql.ASTRaiseStatement]():                        makeVisitor((*printer).visitRaiseStatement),
-		reflect.TypeFor[*googlesql.ASTRangeColumnSchema]():                     makeVisitor((*printer).visitRangeColumnSchema),
-		reflect.TypeFor[*googlesql.ASTRangeLiteral]():                          makeVisitor((*printer).visitRangeLiteral),
-		reflect.TypeFor[*googlesql.ASTRangeType]():                             makeVisitor((*printer).visitRangeType),
-		reflect.TypeFor[*googlesql.ASTRebuildAction]():                         makeVisitor((*printer).visitRebuildAction),
-		reflect.TypeFor[*googlesql.ASTRemoveFromRestricteeListClause]():        makeVisitor((*printer).visitRemoveFromRestricteeListClause),
-		reflect.TypeFor[*googlesql.ASTRenameColumnAction]():                    makeVisitor((*printer).visitRenameColumnAction),
-		reflect.TypeFor[*googlesql.ASTRenameStatement]():                       makeVisitor((*printer).visitRenameStatement),
-		reflect.TypeFor[*googlesql.ASTRenameToClause]():                        makeVisitor((*printer).visitRenameToClause),
-		reflect.TypeFor[*googlesql.ASTRepeatStatement]():                       makeVisitor((*printer).visitRepeatStatement),
-		reflect.TypeFor[*googlesql.ASTRepeatableClause]():                      makeVisitor((*printer).visitRepeatableClause),
-		reflect.TypeFor[*googlesql.ASTReplaceFieldsExpression]():               makeVisitor((*printer).visitReplaceFieldsExpression),
-		reflect.TypeFor[*googlesql.ASTRestrictToClause]():                      makeVisitor((*printer).visitRestrictToClause),
-		reflect.TypeFor[*googlesql.ASTReturnStatement]():                       makeVisitor((*printer).visitReturnStatement),
-		reflect.TypeFor[*googlesql.ASTReturningClause]():                       makeVisitor((*printer).visitReturningClause),
-		reflect.TypeFor[*googlesql.ASTRevokeFromClause]():                      makeVisitor((*printer).visitRevokeFromClause),
-		reflect.TypeFor[*googlesql.ASTRevokeStatement]():                       makeVisitor((*printer).visitRevokeStatement),
-		reflect.TypeFor[*googlesql.ASTRollbackStatement]():                     makeVisitor((*printer).visitRollbackStatement),
-		reflect.TypeFor[*googlesql.ASTRollup]():                                makeVisitor((*printer).visitRollup),
-		reflect.TypeFor[*googlesql.ASTRowPatternAnchor]():                      rowPatternVisitor,
-		reflect.TypeFor[*googlesql.ASTRowPatternOperation]():                   rowPatternVisitor,
-		reflect.TypeFor[*googlesql.ASTRowPatternQuantification]():              rowPatternVisitor,
-		reflect.TypeFor[*googlesql.ASTRowPatternVariable]():                    rowPatternVisitor,
-		reflect.TypeFor[*googlesql.ASTRunBatchStatement]():                     makeVisitor((*printer).visitRunBatchStatement),
-		reflect.TypeFor[*googlesql.ASTSampleClause]():                          makeVisitor((*printer).visitSampleClause),
-		reflect.TypeFor[*googlesql.ASTSampleSize]():                            makeVisitor((*printer).visitSampleSize),
-		reflect.TypeFor[*googlesql.ASTSampleSuffix]():                          makeVisitor((*printer).visitSampleSuffix),
-		reflect.TypeFor[*googlesql.ASTScript]():                                makeVisitor((*printer).visitScript),
-		reflect.TypeFor[*googlesql.ASTSelect]():                                makeVisitor((*printer).visitSelect),
-		reflect.TypeFor[*googlesql.ASTSelectAs]():                              makeVisitor((*printer).visitSelectAs),
-		reflect.TypeFor[*googlesql.ASTSelectColumn]():                          makeVisitor((*printer).visitSelectColumn),
-		reflect.TypeFor[*googlesql.ASTSelectList]():                            makeVisitor((*printer).visitSelectList),
-		reflect.TypeFor[*googlesql.ASTSequenceArg]():                           makeVisitor((*printer).visitSequenceArg),
-		reflect.TypeFor[*googlesql.ASTSetAsAction]():                           makeVisitor((*printer).visitSetAsAction),
-		reflect.TypeFor[*googlesql.ASTSetCollateClause]():                      makeVisitor((*printer).visitSetCollateClause),
-		reflect.TypeFor[*googlesql.ASTSetOperation]():                          makeVisitor((*printer).visitSetOperation),
-		reflect.TypeFor[*googlesql.ASTSetOptionsAction]():                      makeVisitor((*printer).visitSetOptionsAction),
-		reflect.TypeFor[*googlesql.ASTSetTransactionStatement]():               makeVisitor((*printer).visitSetTransactionStatement),
-		reflect.TypeFor[*googlesql.ASTShowStatement]():                         makeVisitor((*printer).visitShowStatement),
-		reflect.TypeFor[*googlesql.ASTSimpleColumnSchema]():                    makeVisitor((*printer).visitSimpleColumnSchema),
-		reflect.TypeFor[*googlesql.ASTSimpleType]():                            makeVisitor((*printer).visitSimpleType),
-		reflect.TypeFor[*googlesql.ASTSingleAssignment]():                      makeVisitor((*printer).visitSingleAssignment),
-		reflect.TypeFor[*googlesql.ASTSqlFunctionBody]():                       makeVisitor((*printer).visitSQLFunctionBody),
-		reflect.TypeFor[*googlesql.ASTStar]():                                  makeVisitor((*printer).visitStar),
-		reflect.TypeFor[*googlesql.ASTStarModifiers]():                         makeVisitor((*printer).visitStarModifiers),
-		reflect.TypeFor[*googlesql.ASTStarReplaceItem]():                       makeVisitor((*printer).visitStarReplaceItem),
-		reflect.TypeFor[*googlesql.ASTStarWithModifiers]():                     makeVisitor((*printer).visitStarWithModifiers),
-		reflect.TypeFor[*googlesql.ASTStartBatchStatement]():                   makeVisitor((*printer).visitStartBatchStatement),
-		reflect.TypeFor[*googlesql.ASTStatementList]():                         makeVisitor((*printer).visitStatementList),
-		reflect.TypeFor[*googlesql.ASTStatementWithPipeOperators]():            makeVisitor((*printer).visitStatementWithPipeOperators),
-		reflect.TypeFor[*googlesql.ASTStringLiteral]():                         makeVisitor((*printer).visitStringLiteral),
-		reflect.TypeFor[*googlesql.ASTStructColumnField]():                     makeVisitor((*printer).visitStructColumnField),
-		reflect.TypeFor[*googlesql.ASTStructColumnSchema]():                    makeVisitor((*printer).visitStructColumnSchema),
-		reflect.TypeFor[*googlesql.ASTStructConstructorArg]():                  makeVisitor((*printer).visitStructConstructorArg),
-		reflect.TypeFor[*googlesql.ASTStructConstructorWithKeyword]():          makeVisitor((*printer).visitStructConstructorWithKeyword),
-		reflect.TypeFor[*googlesql.ASTStructConstructorWithParens]():           makeVisitor((*printer).visitStructConstructorWithParens),
-		reflect.TypeFor[*googlesql.ASTStructField]():                           makeVisitor((*printer).visitStructField),
-		reflect.TypeFor[*googlesql.ASTStructType]():                            makeVisitor((*printer).visitStructType),
-		reflect.TypeFor[*googlesql.ASTSubpipeline]():                           makeVisitor((*printer).visitSubpipeline),
-		reflect.TypeFor[*googlesql.ASTSubpipelineStatement]():                  makeVisitor((*printer).visitSubpipelineStatement),
-		reflect.TypeFor[*googlesql.ASTSymbolQuantifier]():                      quantifierVisitor,
-		reflect.TypeFor[*googlesql.ASTSystemVariableAssignment]():              makeVisitor((*printer).visitSystemVariableAssignment),
-		reflect.TypeFor[*googlesql.ASTSystemVariableExpr]():                    makeVisitor((*printer).visitSystemVariableExpr),
-		reflect.TypeFor[*googlesql.ASTTVF]():                                   makeVisitor((*printer).visitTVF),
-		reflect.TypeFor[*googlesql.ASTTVFArgument]():                           makeVisitor((*printer).visitTVFArgument),
-		reflect.TypeFor[*googlesql.ASTTVFSchema]():                             makeVisitor((*printer).visitTVFSchema),
-		reflect.TypeFor[*googlesql.ASTTVFSchemaColumn]():                       makeVisitor((*printer).visitTVFSchemaColumn),
-		reflect.TypeFor[*googlesql.ASTTableAndColumnInfo]():                    makeVisitor((*printer).visitTableAndColumnInfo),
-		reflect.TypeFor[*googlesql.ASTTableAndColumnInfoList]():                makeVisitor((*printer).visitTableAndColumnInfoList),
-		reflect.TypeFor[*googlesql.ASTTableClause]():                           makeVisitor((*printer).visitTableClause),
-		reflect.TypeFor[*googlesql.ASTTableConstraint]():                       makeVisitor((*printer).visitTableConstraint),
-		reflect.TypeFor[*googlesql.ASTTableElementList]():                      makeVisitor((*printer).visitTableElementList),
-		reflect.TypeFor[*googlesql.ASTTablePathExpression]():                   makeVisitor((*printer).visitTablePathExpression),
-		reflect.TypeFor[*googlesql.ASTTableSubquery]():                         makeVisitor((*printer).visitTableSubquery),
-		reflect.TypeFor[*googlesql.ASTTemplatedParameterType]():                makeVisitor((*printer).visitTemplatedParameterType),
-		reflect.TypeFor[*googlesql.ASTTruncateStatement]():                     makeVisitor((*printer).visitTruncateStatement),
-		reflect.TypeFor[*googlesql.ASTTypeParameterList]():                     makeVisitor((*printer).visitTypeParameterList),
-		reflect.TypeFor[*googlesql.ASTUnaryExpression]():                       makeVisitor((*printer).visitUnaryExpression),
-		reflect.TypeFor[*googlesql.ASTUndropStatement]():                       makeVisitor((*printer).visitUndropStatement),
-		reflect.TypeFor[*googlesql.ASTUnnestExpression]():                      makeVisitor((*printer).visitUnnestExpression),
-		reflect.TypeFor[*googlesql.ASTUnnestExpressionWithOptAliasAndOffset](): makeVisitor((*printer).visitUnnestExpressionWithOptAliasAndOffset),
-		reflect.TypeFor[*googlesql.ASTUnpivotClause]():                         makeVisitor((*printer).visitUnpivotClause),
-		reflect.TypeFor[*googlesql.ASTUnpivotInItem]():                         makeVisitor((*printer).visitUnpivotInItem),
-		reflect.TypeFor[*googlesql.ASTUnpivotInItemLabel]():                    makeVisitor((*printer).visitUnpivotInItemLabel),
-		reflect.TypeFor[*googlesql.ASTUnpivotInItemList]():                     makeVisitor((*printer).visitUnpivotInItemList),
-		reflect.TypeFor[*googlesql.ASTUpdateItem]():                            makeVisitor((*printer).visitUpdateItem),
-		reflect.TypeFor[*googlesql.ASTUpdateItemList]():                        makeVisitor((*printer).visitUpdateItemList),
-		reflect.TypeFor[*googlesql.ASTUpdateSetValue]():                        makeVisitor((*printer).visitUpdateSetValue),
-		reflect.TypeFor[*googlesql.ASTUpdateStatement]():                       makeVisitor((*printer).visitUpdateStatement),
-		reflect.TypeFor[*googlesql.ASTUsingClause]():                           makeVisitor((*printer).visitUsingClause),
-		reflect.TypeFor[*googlesql.ASTVariableDeclaration]():                   makeVisitor((*printer).visitVariableDeclaration),
-		reflect.TypeFor[*googlesql.ASTWhereClause]():                           makeVisitor((*printer).visitWhereClause),
-		reflect.TypeFor[*googlesql.ASTWhileStatement]():                        makeVisitor((*printer).visitWhileStatement),
-		reflect.TypeFor[*googlesql.ASTWindowClause]():                          makeVisitor((*printer).visitWindowClause),
-		reflect.TypeFor[*googlesql.ASTWindowFrame]():                           makeVisitor((*printer).visitWindowFrame),
-		reflect.TypeFor[*googlesql.ASTWindowFrameExpr]():                       makeVisitor((*printer).visitWindowFrameExpr),
-		reflect.TypeFor[*googlesql.ASTWindowSpecification]():                   makeVisitor((*printer).visitWindowSpecification),
-		reflect.TypeFor[*googlesql.ASTWithClause]():                            makeVisitor((*printer).visitWithClause),
-		reflect.TypeFor[*googlesql.ASTWithClauseEntry]():                       makeVisitor((*printer).visitWithClauseEntry),
-		reflect.TypeFor[*googlesql.ASTWithConnectionClause]():                  makeVisitor((*printer).visitWithConnectionClause),
-		reflect.TypeFor[*googlesql.ASTWithExpression]():                        makeVisitor((*printer).visitWithExpression),
-		reflect.TypeFor[*googlesql.ASTWithModifier]():                          makeVisitor((*printer).visitWithModifier),
-		reflect.TypeFor[*googlesql.ASTWithOffset]():                            makeVisitor((*printer).visitWithOffset),
-		reflect.TypeFor[*googlesql.ASTWithPartitionColumnsClause]():            makeVisitor((*printer).visitWithPartitionColumnsClause),
-		reflect.TypeFor[*googlesql.ASTWithReportModifier]():                    makeVisitor((*printer).visitWithReportModifier),
-		reflect.TypeFor[*googlesql.ASTWithWeight]():                            makeVisitor((*printer).visitWithWeight),
-		reflect.TypeFor[*googlesql.ASTYieldItemList]():                         makeVisitor((*printer).visitYieldItemList),
-	}
 }
 
 func (p *printer) addError(err error) {
@@ -839,6 +379,56 @@ func (p *printer) unnestWithDepth(d int) string {
 	return strings.ReplaceAll(aligned, "\n", "\n"+alignment)
 }
 
+type commaListItemMode uint8
+
+const (
+	commaItemAccept commaListItemMode = iota
+	commaItemAcceptNested
+	commaItemAcceptNestedString
+)
+
+type commaListOpts struct {
+	multiline     bool
+	itemMode      commaListItemMode
+	moveBefore    bool
+	flushComments bool
+}
+
+func printCommaList[T googlesql.ASTNode](p *printer, items []T, d printerData, opts commaListOpts) {
+	var prev googlesql.ASTNode
+
+	for i, item := range items {
+		if i > 0 {
+			p.print(",")
+
+			if opts.flushComments {
+				p.movePastLine(prev)
+			}
+
+			if opts.multiline {
+				p.println("")
+			}
+		}
+
+		if opts.moveBefore {
+			p.moveBefore(item)
+		}
+
+		switch opts.itemMode {
+		case commaItemAccept:
+			p.accept(item, d)
+		case commaItemAcceptNested:
+			p.acceptNested(item, d)
+		case commaItemAcceptNestedString:
+			p.acceptNestedString(item, d)
+		}
+
+		if opts.flushComments {
+			prev = item
+		}
+	}
+}
+
 func printNestedWithSep[T googlesql.ASTNode](p *printer, items []T, d printerData, sep string) {
 	pp := p.nest()
 
@@ -865,17 +455,7 @@ func printParenBody[T googlesql.ASTNode](p *printer, items []T, simple bool, d p
 		p.incDepth()
 	}
 
-	for i, item := range items {
-		if i > 0 {
-			p.print(",")
-
-			if !simple {
-				p.println("")
-			}
-		}
-
-		p.accept(item, d)
-	}
+	printCommaList(p, items, d, commaListOpts{multiline: !simple})
 
 	if !simple {
 		p.println("")

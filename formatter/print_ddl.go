@@ -72,14 +72,10 @@ func (p *printer) printConstraintName(cn *googlesql.ASTIdentifier, parent google
 func (p *printer) visitAlterActionList(n *googlesql.ASTAlterActionList, d printerData) {
 	p.moveBefore(n)
 	p.println("")
-
-	for i, a := range selectChildrenOfType[googlesql.ASTAlterActionNode](p.tree, n) {
-		if i > 0 {
-			p.println(",")
-		}
-
-		p.acceptNested(a, d)
-	}
+	printCommaList(p, selectChildrenOfType[googlesql.ASTAlterActionNode](p.tree, n), d, commaListOpts{
+		multiline: true,
+		itemMode:  commaItemAcceptNested,
+	})
 }
 
 func (p *printer) visitAlterAllRowAccessPoliciesStatement(
@@ -636,15 +632,7 @@ func (p *printer) visitCreateModelStatement(n *googlesql.ASTCreateModelStatement
 		p.println("")
 		p.println(p.keyword("AS") + " (")
 		p.incDepth()
-
-		for i, aq := range selectChildrenOfType[*googlesql.ASTAliasedQuery](p.tree, aql) {
-			if i > 0 {
-				p.println(",")
-			}
-
-			p.accept(aq, d)
-		}
-
+		printCommaList(p, selectChildrenOfType[*googlesql.ASTAliasedQuery](p.tree, aql), d, commaListOpts{multiline: true})
 		p.println("")
 		p.decDepth()
 		p.print(")")
@@ -1054,15 +1042,7 @@ func (p *printer) printPrivileges(privs *googlesql.ASTPrivileges, d printerData)
 		if nodeDefined(paths) {
 			p.moveBefore(paths)
 			p.print("(")
-
-			for j, path := range selectChildrenOfType[*googlesql.ASTPathExpression](p.tree, paths) {
-				if j > 0 {
-					p.print(",")
-				}
-
-				p.accept(path, d)
-			}
-
+			printCommaList(p, selectChildrenOfType[*googlesql.ASTPathExpression](p.tree, paths), d, commaListOpts{})
 			p.print(")")
 			p.movePast(paths)
 		}
@@ -1556,17 +1536,7 @@ func (p *printer) visitFunctionParameters(n *googlesql.ASTFunctionParameters, d 
 		pp.incDepth()
 	}
 
-	for i, e := range entries {
-		if i > 0 {
-			pp.print(",")
-
-			if !simple {
-				pp.println("")
-			}
-		}
-
-		pp.accept(e, d)
-	}
+	printCommaList(pp, entries, d, commaListOpts{multiline: !simple})
 
 	if simple {
 		pp.print(")")
@@ -1594,22 +1564,9 @@ func (p *printer) visitGranteeList(n *googlesql.ASTGranteeList, d printerData) {
 	if simple {
 		p.print(p.toString(exprs[0], d))
 	} else {
-		var prev googlesql.ASTNode
-
 		p.println("")
 		p.incDepth()
-
-		for i, e := range exprs {
-			if i > 0 {
-				p.print(",")
-				p.movePastLine(prev)
-				p.println("")
-			}
-
-			p.accept(e, d)
-			prev = e
-		}
-
+		printCommaList(p, exprs, d, commaListOpts{multiline: true, flushComments: true})
 		p.println("")
 		p.decDepth()
 	}
@@ -2110,16 +2067,7 @@ func (p *printer) visitRebuildAction(n *googlesql.ASTRebuildAction, _ printerDat
 func (p *printer) visitIndexItemList(n *googlesql.ASTIndexItemList, d printerData) {
 	p.moveBefore(n)
 	p.print("(")
-
-	items := selectChildrenOfType[*googlesql.ASTOrderingExpression](p.tree, n)
-	for i, item := range items {
-		if i > 0 {
-			p.print(",")
-		}
-
-		p.accept(item, d)
-	}
-
+	printCommaList(p, selectChildrenOfType[*googlesql.ASTOrderingExpression](p.tree, n), d, commaListOpts{})
 	p.print(")")
 	p.movePast(n)
 }
@@ -2405,16 +2353,7 @@ func (p *printer) visitAnalyzeStatement(n *googlesql.ASTAnalyzeStatement, d prin
 
 func (p *printer) visitTableAndColumnInfoList(n *googlesql.ASTTableAndColumnInfoList, d printerData) {
 	p.moveBefore(n)
-
-	entries := selectChildrenOfType[*googlesql.ASTTableAndColumnInfo](p.tree, n)
-	for i, entry := range entries {
-		if i > 0 {
-			p.print(",")
-		}
-
-		p.accept(entry, d)
-	}
-
+	printCommaList(p, selectChildrenOfType[*googlesql.ASTTableAndColumnInfo](p.tree, n), d, commaListOpts{})
 	p.movePast(n)
 }
 

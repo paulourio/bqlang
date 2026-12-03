@@ -173,6 +173,74 @@ func selectChildrenOfType[T googlesql.ASTNode](tree *treeCache, n googlesql.ASTN
 	return r
 }
 
+// childSliceOf loads typed children of parent using a concrete indexed getter
+// (avoiding abstract Child + WasmifyGetTypeName WASM calls). When parent's
+// children are already cached in tree, it filters the cached slice instead.
+// Pass a method expression (e.g. (*googlesql.ASTWithClause).Entries) so no
+// closure allocates.
+func childSliceOf[P, T googlesql.ASTNode](
+	tree *treeCache,
+	parent P,
+	skip int32,
+	get func(P, int32) (T, error),
+) []T {
+	return childSliceOfCount(tree, parent, nil, skip, get)
+}
+
+func childSliceOfCount[P, T googlesql.ASTNode](
+	tree *treeCache,
+	parent P,
+	countFn func(P) (int32, error),
+	skip int32,
+	get func(P, int32) (T, error),
+) []T {
+	if f := tree.facts(parent); f != nil && f.known&knowChildren != 0 {
+		return selectChildrenOfType[T](tree, parent)
+	}
+
+	var (
+		num int32
+		err error
+	)
+
+	if countFn != nil {
+		num, err = countFn(parent)
+	} else {
+		num, err = parent.NumChildren()
+	}
+
+	if err != nil {
+		return nil
+	}
+
+	num -= skip
+	if num <= 0 {
+		return nil
+	}
+
+	items := make([]T, 0, num)
+
+	for i := range num {
+		item, ierr := get(parent, i)
+		if ierr != nil || !nodeDefined(item) {
+			continue
+		}
+
+		items = append(items, item)
+		tree.setParent(item, parent)
+	}
+
+	return items
+}
+
+func boolInt32(b bool) int32 {
+	if b {
+		return 1
+	}
+
+	return 0
+}
+
 // functionCallArgs extracts expression arguments of an ASTFunctionCall,
 // skipping child 0 (which is the function name ASTPathExpression).
 func functionCallArgs(tree *treeCache, n *googlesql.ASTFunctionCall) []googlesql.ASTExpressionNode {

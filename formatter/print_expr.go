@@ -281,15 +281,7 @@ func (p *printer) visitArrayConstructor(n *googlesql.ASTArrayConstructor, d prin
 		pp1.incDepth()
 
 		pp12 := pp1.nest()
-
-		for i, elem := range elems {
-			if i > 0 {
-				pp12.println(",")
-			}
-
-			pp12.acceptNested(elem, d)
-		}
-
+		printCommaList(pp12, elems, d, commaListOpts{multiline: true, itemMode: commaItemAcceptNested})
 		pp1.print(pp12.unnestLeft())
 		pp1.println("")
 		pp1.decDepth()
@@ -1579,27 +1571,13 @@ func isSimpleDottedPath(s string) bool {
 }
 
 func pathIdentifiers(tree *treeCache, n *googlesql.ASTPathExpression) []*googlesql.ASTIdentifier {
-	if f := tree.facts(n); f != nil && f.known&knowChildren != 0 {
-		return selectChildrenOfType[*googlesql.ASTIdentifier](tree, n)
-	}
-
-	num, err := n.NumNames()
-	if err != nil || num <= 0 {
-		return nil
-	}
-
-	names := make([]*googlesql.ASTIdentifier, 0, num)
-	for i := range num {
-		id, nerr := n.Name(i)
-		if nerr != nil || !nodeDefined(id) {
-			continue
-		}
-
-		names = append(names, id)
-		tree.setParent(id, n)
-	}
-
-	return names
+	return childSliceOfCount(
+		tree,
+		n,
+		(*googlesql.ASTPathExpression).NumNames,
+		0,
+		(*googlesql.ASTPathExpression).Name,
+	)
 }
 
 func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool) {
@@ -1695,13 +1673,7 @@ func (p *printer) visitPathExpressionList(n *googlesql.ASTPathExpressionList, d 
 		p.print("(")
 	}
 
-	for i, name := range exprs {
-		if i > 0 {
-			p.print(",")
-		}
-
-		p.accept(name, d)
-	}
+	printCommaList(p, exprs, d, commaListOpts{})
 
 	if parens {
 		p.print(")")
@@ -1718,15 +1690,7 @@ func (p *printer) visitStarModifiers(n *googlesql.ASTStarModifiers, d printerDat
 	if el, _ := n.ExceptList(); nodeDefined(el) {
 		p.print(p.keyword("EXCEPT"))
 		p.print("(")
-
-		for i, e := range selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, el) {
-			if i > 0 {
-				p.print(",")
-			}
-
-			p.accept(e, d)
-		}
-
+		printCommaList(p, selectChildrenOfType[*googlesql.ASTIdentifier](p.tree, el), d, commaListOpts{})
 		p.print(")")
 	}
 
@@ -1736,16 +1700,7 @@ func (p *printer) visitStarModifiers(n *googlesql.ASTStarModifiers, d printerDat
 		p.print(p.keyword("REPLACE"))
 		p.println("(")
 		p.incDepth()
-
-		for i, e := range items {
-			if i > 0 {
-				p.print(",")
-				p.println("")
-			}
-
-			p.accept(e, d)
-		}
-
+		printCommaList(p, items, d, commaListOpts{multiline: true})
 		p.decDepth()
 		p.println("")
 		p.print(")")
@@ -1921,13 +1876,7 @@ func (p *printer) visitUnnestExpression(n *googlesql.ASTUnnestExpression, d prin
 	p.print(p.keyword("UNNEST") + "(")
 
 	exprs := selectChildrenOfType[*googlesql.ASTExpressionWithOptAlias](p.tree, n)
-	for i, e := range exprs {
-		if i > 0 {
-			p.print(",")
-		}
-
-		p.accept(e, d)
-	}
+	printCommaList(p, exprs, d, commaListOpts{})
 
 	if zm, _ := n.ArrayZipMode(); nodeDefined(zm) {
 		if len(exprs) > 0 {

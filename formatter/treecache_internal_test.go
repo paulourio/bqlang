@@ -338,3 +338,27 @@ func TestLocationTrackerMultilineLeafFallback(t *testing.T) {
 	_, ok = parseDebugStringStartPositions("Script [0-50]\n  StringLiteralComponent('unclosed [10-20]\n", 50)
 	require.False(t, ok)
 }
+
+func TestNodeRegistryInvariants(t *testing.T) {
+	t.Parallel()
+
+	reg := getNodeRegistry()
+	require.Len(t, reg.kindByType, 499)
+	require.Len(t, reg.abstractVisitors, 3)
+
+	seenKinds := make(map[googlesql.ASTNodeKind]bool, len(reg.kindByType))
+	registeredVisitors := 0
+
+	for typ, kind := range reg.kindByType {
+		require.Positive(t, int(kind), "invalid kind for %v", typ)
+		require.LessOrEqual(t, int(kind), maxASTNodeKind, "out-of-range kind for %v", typ)
+		require.False(t, seenKinds[kind], "duplicate kind %v for %v", kind, typ)
+		seenKinds[kind] = true
+
+		if reg.visitorByKind[kind] != nil {
+			registeredVisitors++
+		}
+	}
+
+	require.Equal(t, 432, registeredVisitors)
+}

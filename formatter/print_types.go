@@ -14,6 +14,39 @@ func (p *printer) visitRangeColumnSchema(n *googlesql.ASTRangeColumnSchema, d pr
 	p.visitElementTypeColumnSchema("RANGE", n, d)
 }
 
+func (p *printer) printAngleBlock(kw, body string, simple, nestedLeft bool) {
+	if simple {
+		p.print(p.keyword(kw) + "<" + body + ">")
+
+		return
+	}
+
+	if nestedLeft {
+		inner := p.nest()
+		inner.println(inner.keyword(kw) + "<")
+		inner.incDepth()
+		inner.println(body)
+		inner.decDepth()
+		inner.print(">")
+		p.print(inner.unnestLeft())
+
+		return
+	}
+
+	p.println(p.keyword(kw) + "<")
+	p.incDepth()
+	p.print(body)
+	p.println("")
+	p.decDepth()
+	p.print(">")
+}
+
+func (p *printer) printMapBody(key, val googlesql.ASTNode, d printerData) {
+	keyStr := p.toString(key, d)
+	valStr := p.toString(val, d)
+	p.print(p.keyword("MAP") + "<" + keyStr + ", " + valStr + ">")
+}
+
 func (p *printer) visitElementTypeColumnSchema(
 	kw string,
 	n googlesql.ASTElementTypeColumnSchemaNode,
@@ -27,20 +60,8 @@ func (p *printer) visitElementTypeColumnSchema(
 	elem, _ := n.ElementSchema()
 	p2 := pp.nest()
 	p2.accept(elem, d)
-	typ := p2.unnestLeft()
 
-	if simple {
-		pp.print(p.keyword(kw) + "<" + typ + ">")
-	} else {
-		p1 := pp.nest()
-		p1.println(p1.keyword(kw) + "<")
-		p1.incDepth()
-		p1.println(typ)
-		p1.decDepth()
-		p1.print(">")
-		pp.print(p1.unnestLeft())
-	}
-
+	pp.printAngleBlock(kw, p2.unnestLeft(), simple, true)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -73,17 +94,14 @@ func (p *printer) visitParameterizedContainerType(
 	pp2 := pp.nest()
 	pp2.accept(et, d)
 
+	var body string
 	if simple {
-		pp.print(pp.keyword(kw) + "<" + pp2.String() + ">")
+		body = pp2.String()
 	} else {
-		pp.println(pp.keyword(kw) + "<")
-		pp.incDepth()
-		pp.print(pp2.unnest())
-		pp.println("")
-		pp.decDepth()
-		pp.print(">")
+		body = pp2.unnest()
 	}
 
+	pp.printAngleBlock(kw, body, simple, false)
 	pp.accept(collate, d)
 	p.print(pp.encoded())
 }
@@ -96,9 +114,7 @@ func (p *printer) visitMapType(n *googlesql.ASTMapType, d printerData) {
 	vt, _ := n.ValueType()
 	collate, _ := n.Collate()
 
-	keyStr := pp.toString(kt, d)
-	valStr := pp.toString(vt, d)
-	pp.print(pp.keyword("MAP") + "<" + keyStr + ", " + valStr + ">")
+	pp.printMapBody(kt, vt, d)
 	pp.accept(collate, d)
 	p.print(pp.encoded())
 }
@@ -157,10 +173,7 @@ func (p *printer) visitMapColumnSchema(n *googlesql.ASTMapColumnSchema, d printe
 	vs, _ := n.ValueSchema()
 
 	pp := p.nest()
-	keyStr := pp.toString(ks, d)
-	valStr := pp.toString(vs, d)
-
-	pp.print(pp.keyword("MAP") + "<" + keyStr + ", " + valStr + ">")
+	pp.printMapBody(ks, vs, d)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -209,26 +222,9 @@ func (p *printer) visitStructColumnSchema(n *googlesql.ASTStructColumnSchema, d 
 	p1 := pp.nest()
 
 	fields := selectChildrenOfType[*googlesql.ASTStructColumnField](p.tree, n)
-	for i, f := range fields {
-		if i > 0 {
-			p1.println(",")
-		}
+	printCommaList(p1, fields, d, commaListOpts{multiline: true})
 
-		p1.accept(f, d)
-	}
-
-	if !simple {
-		p2 := pp.nest()
-		p2.println(p2.keyword("STRUCT") + "<")
-		p2.incDepth()
-		p2.println(p1.unnestLeft())
-		p2.decDepth()
-		p2.print(">")
-		pp.print(p2.unnestLeft())
-	} else {
-		pp.print(pp.keyword("STRUCT") + "<" + p1.unnestLeft() + ">")
-	}
-
+	pp.printAngleBlock("STRUCT", p1.unnestLeft(), simple, true)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -252,31 +248,8 @@ func (p *printer) visitStructType(n *googlesql.ASTStructType, d printerData) {
 	simple := areSimpleStructFields(p.tree, fields)
 	pp2 := pp.nest()
 
-	for i, f := range fields {
-		if i > 0 {
-			pp2.print(",")
-
-			if !simple {
-				pp2.println("")
-			}
-		}
-
-		pp2.accept(f, d)
-	}
-
-	elemType := pp2.unnestLeft()
-
-	if simple {
-		pp.print(pp.keyword("STRUCT") + "<" + elemType + ">")
-	} else {
-		pp.print(pp.keyword("STRUCT") + "<")
-		pp.println("")
-		pp.incDepth()
-		pp.print(elemType)
-		pp.println("")
-		pp.decDepth()
-		pp.print(">")
-	}
+	printCommaList(pp2, fields, d, commaListOpts{multiline: !simple})
+	pp.printAngleBlock("STRUCT", pp2.unnestLeft(), simple, false)
 
 	tp, _ := n.TypeParameters()
 	collate, _ := n.Collate()
@@ -317,43 +290,23 @@ func (p *printer) visitTVFSchema(n *googlesql.ASTTVFSchema, d printerData) {
 	pp.moveBefore(n)
 
 	p1 := pp.nest()
-
-	for i, e := range cols {
-		if i > 0 {
-			p1.print(",")
-
-			if !simple {
-				p1.println("")
-			}
-		}
-
-		p1.accept(e, d)
-	}
+	printCommaList(p1, cols, d, commaListOpts{multiline: !simple})
 
 	parent := p.tree.parent(n)
 	isReturnSchema := nodeDefined(parent) && p.tree.kind(parent) == googlesql.ASTNodeKindAstCreateTableFunctionStatement
 
 	if isReturnSchema {
 		pp.print(pp.keyword("RETURNS"))
-	}
-
-	if simple {
-		pp.print(pp.keyword("TABLE") + "<" + p1.unnestLeft() + ">")
-	} else {
-		if isReturnSchema {
+		if !simple {
 			pp.println("")
 			pp.incDepth()
 		}
+	}
 
-		pp.println(pp.keyword("TABLE") + "<")
-		pp.incDepth()
-		pp.println(p1.unnestLeft())
+	pp.printAngleBlock("TABLE", p1.unnestLeft(), simple, false)
+
+	if isReturnSchema && !simple {
 		pp.decDepth()
-		pp.print(">")
-
-		if isReturnSchema {
-			pp.decDepth()
-		}
 	}
 
 	p.print(pp.unnestLeft())

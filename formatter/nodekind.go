@@ -7,10 +7,26 @@ import (
 	"github.com/goccy/go-googlesql"
 )
 
+const maxASTNodeKind = int(googlesql.ASTNodeKindKLastAstNodeKind)
+
+type nodeRegistry struct {
+	kindByType       map[reflect.Type]googlesql.ASTNodeKind
+	visitorByKind    [maxASTNodeKind + 1]nodeVisitorFunc
+	abstractVisitors map[reflect.Type]nodeVisitorFunc
+}
+
 var (
-	astNodeKindsOnce sync.Once
-	astNodeKinds     map[reflect.Type]googlesql.ASTNodeKind
+	nodeRegistryOnce sync.Once
+	globalRegistry   nodeRegistry
 )
+
+func getNodeRegistry() *nodeRegistry {
+	nodeRegistryOnce.Do(func() {
+		globalRegistry = buildNodeRegistry()
+	})
+
+	return &globalRegistry
+}
 
 // astNodeKindFromType returns the ASTNodeKind corresponding to the concrete
 // *googlesql.AST* type of n without crossing the WASM boundary. It returns
@@ -21,515 +37,570 @@ func astNodeKindFromType(n googlesql.ASTNode) (googlesql.ASTNodeKind, bool) {
 		return googlesql.ASTNodeKindKUnknownAstNodeKind, false
 	}
 
-	astNodeKindsOnce.Do(func() {
-		astNodeKinds = newASTNodeKindMap()
-	})
-
-	k, ok := astNodeKinds[reflect.TypeOf(n)]
+	k, ok := getNodeRegistry().kindByType[reflect.TypeOf(n)]
 
 	return k, ok
 }
 
-func newASTNodeKindMap() map[reflect.Type]googlesql.ASTNodeKind {
-	return map[reflect.Type]googlesql.ASTNodeKind{
-		reflect.TypeFor[*googlesql.ASTAbortBatchStatement]():                   googlesql.ASTNodeKindAstAbortBatchStatement,
-		reflect.TypeFor[*googlesql.ASTAddColumnAction]():                       googlesql.ASTNodeKindAstAddColumnAction,
-		reflect.TypeFor[*googlesql.ASTAddColumnIdentifierAction]():             googlesql.ASTNodeKindAstAddColumnIdentifierAction,
-		reflect.TypeFor[*googlesql.ASTAddConstraintAction]():                   googlesql.ASTNodeKindAstAddConstraintAction,
-		reflect.TypeFor[*googlesql.ASTAddSubEntityAction]():                    googlesql.ASTNodeKindAstAddSubEntityAction,
-		reflect.TypeFor[*googlesql.ASTAddToRestricteeListClause]():             googlesql.ASTNodeKindAstAddToRestricteeListClause,
-		reflect.TypeFor[*googlesql.ASTAddTtlAction]():                          googlesql.ASTNodeKindAstAddTtlAction,
-		reflect.TypeFor[*googlesql.ASTAfterMatchSkipClause]():                  googlesql.ASTNodeKindAstAfterMatchSkipClause,
-		reflect.TypeFor[*googlesql.ASTAlias]():                                 googlesql.ASTNodeKindAstAlias,
-		reflect.TypeFor[*googlesql.ASTAliasedGroupRows]():                      googlesql.ASTNodeKindAstAliasedGroupRows,
-		reflect.TypeFor[*googlesql.ASTAliasedQuery]():                          googlesql.ASTNodeKindAstAliasedQuery,
-		reflect.TypeFor[*googlesql.ASTAliasedQueryExpression]():                googlesql.ASTNodeKindAstAliasedQueryExpression,
-		reflect.TypeFor[*googlesql.ASTAliasedQueryList]():                      googlesql.ASTNodeKindAstAliasedQueryList,
-		reflect.TypeFor[*googlesql.ASTAliasedQueryModifiers]():                 googlesql.ASTNodeKindAstAliasedQueryModifiers,
-		reflect.TypeFor[*googlesql.ASTAlterActionList]():                       googlesql.ASTNodeKindAstAlterActionList,
-		reflect.TypeFor[*googlesql.ASTAlterAllRowAccessPoliciesStatement]():    googlesql.ASTNodeKindAstAlterAllRowAccessPoliciesStatement,
-		reflect.TypeFor[*googlesql.ASTAlterApproxViewStatement]():              googlesql.ASTNodeKindAstAlterApproxViewStatement,
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropDefaultAction]():          googlesql.ASTNodeKindAstAlterColumnDropDefaultAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropGeneratedAction]():        googlesql.ASTNodeKindAstAlterColumnDropGeneratedAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnDropNotNullAction]():          googlesql.ASTNodeKindAstAlterColumnDropNotNullAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnOptionsAction]():              googlesql.ASTNodeKindAstAlterColumnOptionsAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnSetDefaultAction]():           googlesql.ASTNodeKindAstAlterColumnSetDefaultAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnSetGeneratedAction]():         googlesql.ASTNodeKindAstAlterColumnSetGeneratedAction,
-		reflect.TypeFor[*googlesql.ASTAlterColumnTypeAction]():                 googlesql.ASTNodeKindAstAlterColumnTypeAction,
-		reflect.TypeFor[*googlesql.ASTAlterConnectionStatement]():              googlesql.ASTNodeKindAstAlterConnectionStatement,
-		reflect.TypeFor[*googlesql.ASTAlterConstraintEnforcementAction]():      googlesql.ASTNodeKindAstAlterConstraintEnforcementAction,
-		reflect.TypeFor[*googlesql.ASTAlterConstraintSetOptionsAction]():       googlesql.ASTNodeKindAstAlterConstraintSetOptionsAction,
-		reflect.TypeFor[*googlesql.ASTAlterDatabaseStatement]():                googlesql.ASTNodeKindAstAlterDatabaseStatement,
-		reflect.TypeFor[*googlesql.ASTAlterEntityStatement]():                  googlesql.ASTNodeKindAstAlterEntityStatement,
-		reflect.TypeFor[*googlesql.ASTAlterExternalSchemaStatement]():          googlesql.ASTNodeKindAstAlterExternalSchemaStatement,
-		reflect.TypeFor[*googlesql.ASTAlterIndexStatement]():                   googlesql.ASTNodeKindAstAlterIndexStatement,
-		reflect.TypeFor[*googlesql.ASTAlterMaterializedViewStatement]():        googlesql.ASTNodeKindAstAlterMaterializedViewStatement,
-		reflect.TypeFor[*googlesql.ASTAlterModelStatement]():                   googlesql.ASTNodeKindAstAlterModelStatement,
-		reflect.TypeFor[*googlesql.ASTAlterPrivilegeRestrictionStatement]():    googlesql.ASTNodeKindAstAlterPrivilegeRestrictionStatement,
-		reflect.TypeFor[*googlesql.ASTAlterRowAccessPolicyStatement]():         googlesql.ASTNodeKindAstAlterRowAccessPolicyStatement,
-		reflect.TypeFor[*googlesql.ASTAlterSchemaStatement]():                  googlesql.ASTNodeKindAstAlterSchemaStatement,
-		reflect.TypeFor[*googlesql.ASTAlterSequenceStatement]():                googlesql.ASTNodeKindAstAlterSequenceStatement,
-		reflect.TypeFor[*googlesql.ASTAlterSubEntityAction]():                  googlesql.ASTNodeKindAstAlterSubEntityAction,
-		reflect.TypeFor[*googlesql.ASTAlterTableStatement]():                   googlesql.ASTNodeKindAstAlterTableStatement,
-		reflect.TypeFor[*googlesql.ASTAlterViewStatement]():                    googlesql.ASTNodeKindAstAlterViewStatement,
-		reflect.TypeFor[*googlesql.ASTAnalyticFunctionCall]():                  googlesql.ASTNodeKindAstAnalyticFunctionCall,
-		reflect.TypeFor[*googlesql.ASTAnalyzeStatement]():                      googlesql.ASTNodeKindAstAnalyzeStatement,
-		reflect.TypeFor[*googlesql.ASTAndExpr]():                               googlesql.ASTNodeKindAstAndExpr,
-		reflect.TypeFor[*googlesql.ASTAnySomeAllOp]():                          googlesql.ASTNodeKindAstAnySomeAllOp,
-		reflect.TypeFor[*googlesql.ASTArrayColumnSchema]():                     googlesql.ASTNodeKindAstArrayColumnSchema,
-		reflect.TypeFor[*googlesql.ASTArrayConstructor]():                      googlesql.ASTNodeKindAstArrayConstructor,
-		reflect.TypeFor[*googlesql.ASTArrayElement]():                          googlesql.ASTNodeKindAstArrayElement,
-		reflect.TypeFor[*googlesql.ASTArrayType]():                             googlesql.ASTNodeKindAstArrayType,
-		reflect.TypeFor[*googlesql.ASTAssertRowsModified]():                    googlesql.ASTNodeKindAstAssertRowsModified,
-		reflect.TypeFor[*googlesql.ASTAssertStatement]():                       googlesql.ASTNodeKindAstAssertStatement,
-		reflect.TypeFor[*googlesql.ASTAssignmentFromStruct]():                  googlesql.ASTNodeKindAstAssignmentFromStruct,
-		reflect.TypeFor[*googlesql.ASTAuxLoadDataFromFilesOptionsList]():       googlesql.ASTNodeKindAstAuxLoadDataFromFilesOptionsList,
-		reflect.TypeFor[*googlesql.ASTAuxLoadDataPartitionsClause]():           googlesql.ASTNodeKindAstAuxLoadDataPartitionsClause,
-		reflect.TypeFor[*googlesql.ASTAuxLoadDataStatement]():                  googlesql.ASTNodeKindAstAuxLoadDataStatement,
-		reflect.TypeFor[*googlesql.ASTBeginEndBlock]():                         googlesql.ASTNodeKindAstBeginEndBlock,
-		reflect.TypeFor[*googlesql.ASTBeginStatement]():                        googlesql.ASTNodeKindAstBeginStatement,
-		reflect.TypeFor[*googlesql.ASTBetweenExpression]():                     googlesql.ASTNodeKindAstBetweenExpression,
-		reflect.TypeFor[*googlesql.ASTBigNumericLiteral]():                     googlesql.ASTNodeKindAstBignumericLiteral,
-		reflect.TypeFor[*googlesql.ASTBinaryExpression]():                      googlesql.ASTNodeKindAstBinaryExpression,
-		reflect.TypeFor[*googlesql.ASTBitwiseShiftExpression]():                googlesql.ASTNodeKindAstBitwiseShiftExpression,
-		reflect.TypeFor[*googlesql.ASTBooleanLiteral]():                        googlesql.ASTNodeKindAstBooleanLiteral,
-		reflect.TypeFor[*googlesql.ASTBoundedQuantifier]():                     googlesql.ASTNodeKindAstBoundedQuantifier,
-		reflect.TypeFor[*googlesql.ASTBracedConstructor]():                     googlesql.ASTNodeKindAstBracedConstructor,
-		reflect.TypeFor[*googlesql.ASTBracedConstructorField]():                googlesql.ASTNodeKindAstBracedConstructorField,
-		reflect.TypeFor[*googlesql.ASTBracedConstructorFieldValue]():           googlesql.ASTNodeKindAstBracedConstructorFieldValue,
-		reflect.TypeFor[*googlesql.ASTBracedConstructorLhs]():                  googlesql.ASTNodeKindAstBracedConstructorLhs,
-		reflect.TypeFor[*googlesql.ASTBracedNewConstructor]():                  googlesql.ASTNodeKindAstBracedNewConstructor,
-		reflect.TypeFor[*googlesql.ASTBreakStatement]():                        googlesql.ASTNodeKindAstBreakStatement,
-		reflect.TypeFor[*googlesql.ASTBytesLiteral]():                          googlesql.ASTNodeKindAstBytesLiteral,
-		reflect.TypeFor[*googlesql.ASTBytesLiteralComponent]():                 googlesql.ASTNodeKindAstBytesLiteralComponent,
-		reflect.TypeFor[*googlesql.ASTCallStatement]():                         googlesql.ASTNodeKindAstCallStatement,
-		reflect.TypeFor[*googlesql.ASTCaseNoValueExpression]():                 googlesql.ASTNodeKindAstCaseNoValueExpression,
-		reflect.TypeFor[*googlesql.ASTCaseStatement]():                         googlesql.ASTNodeKindAstCaseStatement,
-		reflect.TypeFor[*googlesql.ASTCaseValueExpression]():                   googlesql.ASTNodeKindAstCaseValueExpression,
-		reflect.TypeFor[*googlesql.ASTCastExpression]():                        googlesql.ASTNodeKindAstCastExpression,
-		reflect.TypeFor[*googlesql.ASTChainedBaseExpr]():                       googlesql.ASTNodeKindAstChainedBaseExpr,
-		reflect.TypeFor[*googlesql.ASTCheckConstraint]():                       googlesql.ASTNodeKindAstCheckConstraint,
-		reflect.TypeFor[*googlesql.ASTClampedBetweenModifier]():                googlesql.ASTNodeKindAstClampedBetweenModifier,
-		reflect.TypeFor[*googlesql.ASTCloneDataSource]():                       googlesql.ASTNodeKindAstCloneDataSource,
-		reflect.TypeFor[*googlesql.ASTCloneDataSourceList]():                   googlesql.ASTNodeKindAstCloneDataSourceList,
-		reflect.TypeFor[*googlesql.ASTCloneDataStatement]():                    googlesql.ASTNodeKindAstCloneDataStatement,
-		reflect.TypeFor[*googlesql.ASTClusterBy]():                             googlesql.ASTNodeKindAstClusterBy,
-		reflect.TypeFor[*googlesql.ASTCollate]():                               googlesql.ASTNodeKindAstCollate,
-		reflect.TypeFor[*googlesql.ASTColumnAttributeList]():                   googlesql.ASTNodeKindAstColumnAttributeList,
-		reflect.TypeFor[*googlesql.ASTColumnDefinition]():                      googlesql.ASTNodeKindAstColumnDefinition,
-		reflect.TypeFor[*googlesql.ASTColumnList]():                            googlesql.ASTNodeKindAstColumnList,
-		reflect.TypeFor[*googlesql.ASTColumnPosition]():                        googlesql.ASTNodeKindAstColumnPosition,
-		reflect.TypeFor[*googlesql.ASTColumnWithOptions]():                     googlesql.ASTNodeKindAstColumnWithOptions,
-		reflect.TypeFor[*googlesql.ASTColumnWithOptionsList]():                 googlesql.ASTNodeKindAstColumnWithOptionsList,
-		reflect.TypeFor[*googlesql.ASTCommitStatement]():                       googlesql.ASTNodeKindAstCommitStatement,
-		reflect.TypeFor[*googlesql.ASTConcatExpr]():                            googlesql.ASTNodeKindAstConcatExpr,
-		reflect.TypeFor[*googlesql.ASTConnectionClause]():                      googlesql.ASTNodeKindAstConnectionClause,
-		reflect.TypeFor[*googlesql.ASTContinueStatement]():                     googlesql.ASTNodeKindAstContinueStatement,
-		reflect.TypeFor[*googlesql.ASTCopyDataSource]():                        googlesql.ASTNodeKindAstCopyDataSource,
-		reflect.TypeFor[*googlesql.ASTCreateApproxViewStatement]():             googlesql.ASTNodeKindAstCreateApproxViewStatement,
-		reflect.TypeFor[*googlesql.ASTCreateConnectionStatement]():             googlesql.ASTNodeKindAstCreateConnectionStatement,
-		reflect.TypeFor[*googlesql.ASTCreateConstantStatement]():               googlesql.ASTNodeKindAstCreateConstantStatement,
-		reflect.TypeFor[*googlesql.ASTCreateDatabaseStatement]():               googlesql.ASTNodeKindAstCreateDatabaseStatement,
-		reflect.TypeFor[*googlesql.ASTCreateEntityStatement]():                 googlesql.ASTNodeKindAstCreateEntityStatement,
-		reflect.TypeFor[*googlesql.ASTCreateExternalSchemaStatement]():         googlesql.ASTNodeKindAstCreateExternalSchemaStatement,
-		reflect.TypeFor[*googlesql.ASTCreateExternalTableStatement]():          googlesql.ASTNodeKindAstCreateExternalTableStatement,
-		reflect.TypeFor[*googlesql.ASTCreateFunctionStatement]():               googlesql.ASTNodeKindAstCreateFunctionStatement,
-		reflect.TypeFor[*googlesql.ASTCreateIndexStatement]():                  googlesql.ASTNodeKindAstCreateIndexStatement,
-		reflect.TypeFor[*googlesql.ASTCreateLocalityGroupStatement]():          googlesql.ASTNodeKindAstCreateLocalityGroupStatement,
-		reflect.TypeFor[*googlesql.ASTCreateMaterializedViewStatement]():       googlesql.ASTNodeKindAstCreateMaterializedViewStatement,
-		reflect.TypeFor[*googlesql.ASTCreateModelStatement]():                  googlesql.ASTNodeKindAstCreateModelStatement,
-		reflect.TypeFor[*googlesql.ASTCreatePrivilegeRestrictionStatement]():   googlesql.ASTNodeKindAstCreatePrivilegeRestrictionStatement,
-		reflect.TypeFor[*googlesql.ASTCreateProcedureStatement]():              googlesql.ASTNodeKindAstCreateProcedureStatement,
-		reflect.TypeFor[*googlesql.ASTCreatePropertyGraphStatement]():          googlesql.ASTNodeKindAstCreatePropertyGraphStatement,
-		reflect.TypeFor[*googlesql.ASTCreateRowAccessPolicyStatement]():        googlesql.ASTNodeKindAstCreateRowAccessPolicyStatement,
-		reflect.TypeFor[*googlesql.ASTCreateSchemaStatement]():                 googlesql.ASTNodeKindAstCreateSchemaStatement,
-		reflect.TypeFor[*googlesql.ASTCreateSequenceStatement]():               googlesql.ASTNodeKindAstCreateSequenceStatement,
-		reflect.TypeFor[*googlesql.ASTCreateSnapshotStatement]():               googlesql.ASTNodeKindAstCreateSnapshotStatement,
-		reflect.TypeFor[*googlesql.ASTCreateSnapshotTableStatement]():          googlesql.ASTNodeKindAstCreateSnapshotTableStatement,
-		reflect.TypeFor[*googlesql.ASTCreateTableFunctionStatement]():          googlesql.ASTNodeKindAstCreateTableFunctionStatement,
-		reflect.TypeFor[*googlesql.ASTCreateTableStatement]():                  googlesql.ASTNodeKindAstCreateTableStatement,
-		reflect.TypeFor[*googlesql.ASTCreateViewStatement]():                   googlesql.ASTNodeKindAstCreateViewStatement,
-		reflect.TypeFor[*googlesql.ASTCube]():                                  googlesql.ASTNodeKindAstCube,
-		reflect.TypeFor[*googlesql.ASTDateOrTimeLiteral]():                     googlesql.ASTNodeKindAstDateOrTimeLiteral,
-		reflect.TypeFor[*googlesql.ASTDefaultLiteral]():                        googlesql.ASTNodeKindAstDefaultLiteral,
-		reflect.TypeFor[*googlesql.ASTDefineMacroStatement]():                  googlesql.ASTNodeKindAstDefineMacroStatement,
-		reflect.TypeFor[*googlesql.ASTDefineTableStatement]():                  googlesql.ASTNodeKindAstDefineTableStatement,
-		reflect.TypeFor[*googlesql.ASTDeleteStatement]():                       googlesql.ASTNodeKindAstDeleteStatement,
-		reflect.TypeFor[*googlesql.ASTDescribeStatement]():                     googlesql.ASTNodeKindAstDescribeStatement,
-		reflect.TypeFor[*googlesql.ASTDescriptor]():                            googlesql.ASTNodeKindAstDescriptor,
-		reflect.TypeFor[*googlesql.ASTDescriptorColumn]():                      googlesql.ASTNodeKindAstDescriptorColumn,
-		reflect.TypeFor[*googlesql.ASTDescriptorColumnList]():                  googlesql.ASTNodeKindAstDescriptorColumnList,
-		reflect.TypeFor[*googlesql.ASTDotGeneralizedField]():                   googlesql.ASTNodeKindAstDotGeneralizedField,
-		reflect.TypeFor[*googlesql.ASTDotIdentifier]():                         googlesql.ASTNodeKindAstDotIdentifier,
-		reflect.TypeFor[*googlesql.ASTDotStar]():                               googlesql.ASTNodeKindAstDotStar,
-		reflect.TypeFor[*googlesql.ASTDotStarWithModifiers]():                  googlesql.ASTNodeKindAstDotStarWithModifiers,
-		reflect.TypeFor[*googlesql.ASTDropAllRowAccessPoliciesStatement]():     googlesql.ASTNodeKindAstDropAllRowAccessPoliciesStatement,
-		reflect.TypeFor[*googlesql.ASTDropColumnAction]():                      googlesql.ASTNodeKindAstDropColumnAction,
-		reflect.TypeFor[*googlesql.ASTDropConstraintAction]():                  googlesql.ASTNodeKindAstDropConstraintAction,
-		reflect.TypeFor[*googlesql.ASTDropEntityStatement]():                   googlesql.ASTNodeKindAstDropEntityStatement,
-		reflect.TypeFor[*googlesql.ASTDropFunctionStatement]():                 googlesql.ASTNodeKindAstDropFunctionStatement,
-		reflect.TypeFor[*googlesql.ASTDropMaterializedViewStatement]():         googlesql.ASTNodeKindAstDropMaterializedViewStatement,
-		reflect.TypeFor[*googlesql.ASTDropPrimaryKeyAction]():                  googlesql.ASTNodeKindAstDropPrimaryKeyAction,
-		reflect.TypeFor[*googlesql.ASTDropPrivilegeRestrictionStatement]():     googlesql.ASTNodeKindAstDropPrivilegeRestrictionStatement,
-		reflect.TypeFor[*googlesql.ASTDropRowAccessPolicyStatement]():          googlesql.ASTNodeKindAstDropRowAccessPolicyStatement,
-		reflect.TypeFor[*googlesql.ASTDropSearchIndexStatement]():              googlesql.ASTNodeKindAstDropSearchIndexStatement,
-		reflect.TypeFor[*googlesql.ASTDropSnapshotTableStatement]():            googlesql.ASTNodeKindAstDropSnapshotTableStatement,
-		reflect.TypeFor[*googlesql.ASTDropStatement]():                         googlesql.ASTNodeKindAstDropStatement,
-		reflect.TypeFor[*googlesql.ASTDropSubEntityAction]():                   googlesql.ASTNodeKindAstDropSubEntityAction,
-		reflect.TypeFor[*googlesql.ASTDropTableFunctionStatement]():            googlesql.ASTNodeKindAstDropTableFunctionStatement,
-		reflect.TypeFor[*googlesql.ASTDropTtlAction]():                         googlesql.ASTNodeKindAstDropTtlAction,
-		reflect.TypeFor[*googlesql.ASTDropVectorIndexStatement]():              googlesql.ASTNodeKindAstDropVectorIndexStatement,
-		reflect.TypeFor[*googlesql.ASTElseifClause]():                          googlesql.ASTNodeKindAstElseifClause,
-		reflect.TypeFor[*googlesql.ASTElseifClauseList]():                      googlesql.ASTNodeKindAstElseifClauseList,
-		reflect.TypeFor[*googlesql.ASTEmptyRowPattern]():                       googlesql.ASTNodeKindAstEmptyRowPattern,
-		reflect.TypeFor[*googlesql.ASTExceptionHandler]():                      googlesql.ASTNodeKindAstExceptionHandler,
-		reflect.TypeFor[*googlesql.ASTExceptionHandlerList]():                  googlesql.ASTNodeKindAstExceptionHandlerList,
-		reflect.TypeFor[*googlesql.ASTExecuteImmediateStatement]():             googlesql.ASTNodeKindAstExecuteImmediateStatement,
-		reflect.TypeFor[*googlesql.ASTExecuteIntoClause]():                     googlesql.ASTNodeKindAstExecuteIntoClause,
-		reflect.TypeFor[*googlesql.ASTExecuteUsingArgument]():                  googlesql.ASTNodeKindAstExecuteUsingArgument,
-		reflect.TypeFor[*googlesql.ASTExecuteUsingClause]():                    googlesql.ASTNodeKindAstExecuteUsingClause,
-		reflect.TypeFor[*googlesql.ASTExplainStatement]():                      googlesql.ASTNodeKindAstExplainStatement,
-		reflect.TypeFor[*googlesql.ASTExportDataStatement]():                   googlesql.ASTNodeKindAstExportDataStatement,
-		reflect.TypeFor[*googlesql.ASTExportMetadataStatement]():               googlesql.ASTNodeKindAstExportMetadataStatement,
-		reflect.TypeFor[*googlesql.ASTExportModelStatement]():                  googlesql.ASTNodeKindAstExportModelStatement,
-		reflect.TypeFor[*googlesql.ASTExpressionSubquery]():                    googlesql.ASTNodeKindAstExpressionSubquery,
-		reflect.TypeFor[*googlesql.ASTExpressionWithAlias]():                   googlesql.ASTNodeKindAstExpressionWithAlias,
-		reflect.TypeFor[*googlesql.ASTExpressionWithOptAlias]():                googlesql.ASTNodeKindAstExpressionWithOptAlias,
-		reflect.TypeFor[*googlesql.ASTExtendedPathExpression]():                googlesql.ASTNodeKindAstExtendedPathExpression,
-		reflect.TypeFor[*googlesql.ASTExtractExpression]():                     googlesql.ASTNodeKindAstExtractExpression,
-		reflect.TypeFor[*googlesql.ASTFilterFieldsArg]():                       googlesql.ASTNodeKindAstFilterFieldsArg,
-		reflect.TypeFor[*googlesql.ASTFilterUsingClause]():                     googlesql.ASTNodeKindAstFilterUsingClause,
-		reflect.TypeFor[*googlesql.ASTFixedQuantifier]():                       googlesql.ASTNodeKindAstFixedQuantifier,
-		reflect.TypeFor[*googlesql.ASTFloatLiteral]():                          googlesql.ASTNodeKindAstFloatLiteral,
-		reflect.TypeFor[*googlesql.ASTForInStatement]():                        googlesql.ASTNodeKindAstForInStatement,
-		reflect.TypeFor[*googlesql.ASTForSystemTime]():                         googlesql.ASTNodeKindAstForSystemTime,
-		reflect.TypeFor[*googlesql.ASTForeignKey]():                            googlesql.ASTNodeKindAstForeignKey,
-		reflect.TypeFor[*googlesql.ASTForeignKeyActions]():                     googlesql.ASTNodeKindAstForeignKeyActions,
-		reflect.TypeFor[*googlesql.ASTForeignKeyColumnAttribute]():             googlesql.ASTNodeKindAstForeignKeyColumnAttribute,
-		reflect.TypeFor[*googlesql.ASTForeignKeyReference]():                   googlesql.ASTNodeKindAstForeignKeyReference,
-		reflect.TypeFor[*googlesql.ASTFormatClause]():                          googlesql.ASTNodeKindAstFormatClause,
-		reflect.TypeFor[*googlesql.ASTFromClause]():                            googlesql.ASTNodeKindAstFromClause,
-		reflect.TypeFor[*googlesql.ASTFromQuery]():                             googlesql.ASTNodeKindAstFromQuery,
-		reflect.TypeFor[*googlesql.ASTFunctionCall]():                          googlesql.ASTNodeKindAstFunctionCall,
-		reflect.TypeFor[*googlesql.ASTFunctionDeclaration]():                   googlesql.ASTNodeKindAstFunctionDeclaration,
-		reflect.TypeFor[*googlesql.ASTFunctionParameter]():                     googlesql.ASTNodeKindAstFunctionParameter,
-		reflect.TypeFor[*googlesql.ASTFunctionParameters]():                    googlesql.ASTNodeKindAstFunctionParameters,
-		reflect.TypeFor[*googlesql.ASTFunctionType]():                          googlesql.ASTNodeKindAstFunctionType,
-		reflect.TypeFor[*googlesql.ASTFunctionTypeArgList]():                   googlesql.ASTNodeKindAstFunctionTypeArgList,
-		reflect.TypeFor[*googlesql.ASTGeneratedColumnInfo]():                   googlesql.ASTNodeKindAstGeneratedColumnInfo,
-		reflect.TypeFor[*googlesql.ASTGqlFilter]():                             googlesql.ASTNodeKindAstGqlFilter,
-		reflect.TypeFor[*googlesql.ASTGqlFor]():                                googlesql.ASTNodeKindAstGqlFor,
-		reflect.TypeFor[*googlesql.ASTGqlGraphPatternQuery]():                  googlesql.ASTNodeKindAstGqlGraphPatternQuery,
-		reflect.TypeFor[*googlesql.ASTGqlInlineSubqueryCall]():                 googlesql.ASTNodeKindAstGqlInlineSubqueryCall,
-		reflect.TypeFor[*googlesql.ASTGqlLet]():                                googlesql.ASTNodeKindAstGqlLet,
-		reflect.TypeFor[*googlesql.ASTGqlLetVariableDefinition]():              googlesql.ASTNodeKindAstGqlLetVariableDefinition,
-		reflect.TypeFor[*googlesql.ASTGqlLetVariableDefinitionList]():          googlesql.ASTNodeKindAstGqlLetVariableDefinitionList,
-		reflect.TypeFor[*googlesql.ASTGqlLinearOpsQuery]():                     googlesql.ASTNodeKindAstGqlLinearOpsQuery,
-		reflect.TypeFor[*googlesql.ASTGqlMatch]():                              googlesql.ASTNodeKindAstGqlMatch,
-		reflect.TypeFor[*googlesql.ASTGqlNamedCall]():                          googlesql.ASTNodeKindAstGqlNamedCall,
-		reflect.TypeFor[*googlesql.ASTGqlOperatorList]():                       googlesql.ASTNodeKindAstGqlOperatorList,
-		reflect.TypeFor[*googlesql.ASTGqlOrderByAndPage]():                     googlesql.ASTNodeKindAstGqlOrderByAndPage,
-		reflect.TypeFor[*googlesql.ASTGqlPage]():                               googlesql.ASTNodeKindAstGqlPage,
-		reflect.TypeFor[*googlesql.ASTGqlPageLimit]():                          googlesql.ASTNodeKindAstGqlPageLimit,
-		reflect.TypeFor[*googlesql.ASTGqlPageOffset]():                         googlesql.ASTNodeKindAstGqlPageOffset,
-		reflect.TypeFor[*googlesql.ASTGqlQuery]():                              googlesql.ASTNodeKindAstGqlQuery,
-		reflect.TypeFor[*googlesql.ASTGqlReturn]():                             googlesql.ASTNodeKindAstGqlReturn,
-		reflect.TypeFor[*googlesql.ASTGqlSample]():                             googlesql.ASTNodeKindAstGqlSample,
-		reflect.TypeFor[*googlesql.ASTGqlSetOperation]():                       googlesql.ASTNodeKindAstGqlSetOperation,
-		reflect.TypeFor[*googlesql.ASTGqlWith]():                               googlesql.ASTNodeKindAstGqlWith,
-		reflect.TypeFor[*googlesql.ASTGrantStatement]():                        googlesql.ASTNodeKindAstGrantStatement,
-		reflect.TypeFor[*googlesql.ASTGrantToClause]():                         googlesql.ASTNodeKindAstGrantToClause,
-		reflect.TypeFor[*googlesql.ASTGranteeList]():                           googlesql.ASTNodeKindAstGranteeList,
-		reflect.TypeFor[*googlesql.ASTGraphDerivedProperty]():                  googlesql.ASTNodeKindAstGraphDerivedProperty,
-		reflect.TypeFor[*googlesql.ASTGraphDerivedPropertyList]():              googlesql.ASTNodeKindAstGraphDerivedPropertyList,
-		reflect.TypeFor[*googlesql.ASTGraphDynamicLabel]():                     googlesql.ASTNodeKindAstGraphDynamicLabel,
-		reflect.TypeFor[*googlesql.ASTGraphDynamicProperties]():                googlesql.ASTNodeKindAstGraphDynamicProperties,
-		reflect.TypeFor[*googlesql.ASTGraphEdgePattern]():                      googlesql.ASTNodeKindAstGraphEdgePattern,
-		reflect.TypeFor[*googlesql.ASTGraphElementLabel]():                     googlesql.ASTNodeKindAstGraphElementLabel,
-		reflect.TypeFor[*googlesql.ASTGraphElementLabelAndProperties]():        googlesql.ASTNodeKindAstGraphElementLabelAndProperties,
-		reflect.TypeFor[*googlesql.ASTGraphElementLabelAndPropertiesList]():    googlesql.ASTNodeKindAstGraphElementLabelAndPropertiesList,
-		reflect.TypeFor[*googlesql.ASTGraphElementPatternFiller]():             googlesql.ASTNodeKindAstGraphElementPatternFiller,
-		reflect.TypeFor[*googlesql.ASTGraphElementTable]():                     googlesql.ASTNodeKindAstGraphElementTable,
-		reflect.TypeFor[*googlesql.ASTGraphElementTableList]():                 googlesql.ASTNodeKindAstGraphElementTableList,
-		reflect.TypeFor[*googlesql.ASTGraphIsLabeledPredicate]():               googlesql.ASTNodeKindAstGraphIsLabeledPredicate,
-		reflect.TypeFor[*googlesql.ASTGraphLabelFilter]():                      googlesql.ASTNodeKindAstGraphLabelFilter,
-		reflect.TypeFor[*googlesql.ASTGraphLabelOperation]():                   googlesql.ASTNodeKindAstGraphLabelOperation,
-		reflect.TypeFor[*googlesql.ASTGraphLhsHint]():                          googlesql.ASTNodeKindAstGraphLhsHint,
-		reflect.TypeFor[*googlesql.ASTGraphNodePattern]():                      googlesql.ASTNodeKindAstGraphNodePattern,
-		reflect.TypeFor[*googlesql.ASTGraphNodeTableReference]():               googlesql.ASTNodeKindAstGraphNodeTableReference,
-		reflect.TypeFor[*googlesql.ASTGraphPathMode]():                         googlesql.ASTNodeKindAstGraphPathMode,
-		reflect.TypeFor[*googlesql.ASTGraphPathPattern]():                      googlesql.ASTNodeKindAstGraphPathPattern,
-		reflect.TypeFor[*googlesql.ASTGraphPathSearchPrefix]():                 googlesql.ASTNodeKindAstGraphPathSearchPrefix,
-		reflect.TypeFor[*googlesql.ASTGraphPathSearchPrefixCount]():            googlesql.ASTNodeKindAstGraphPathSearchPrefixCount,
-		reflect.TypeFor[*googlesql.ASTGraphPattern]():                          googlesql.ASTNodeKindAstGraphPattern,
-		reflect.TypeFor[*googlesql.ASTGraphProperties]():                       googlesql.ASTNodeKindAstGraphProperties,
-		reflect.TypeFor[*googlesql.ASTGraphPropertyNameAndValue]():             googlesql.ASTNodeKindAstGraphPropertyNameAndValue,
-		reflect.TypeFor[*googlesql.ASTGraphPropertySpecification]():            googlesql.ASTNodeKindAstGraphPropertySpecification,
-		reflect.TypeFor[*googlesql.ASTGraphRhsHint]():                          googlesql.ASTNodeKindAstGraphRhsHint,
-		reflect.TypeFor[*googlesql.ASTGraphTableQuery]():                       googlesql.ASTNodeKindAstGraphTableQuery,
-		reflect.TypeFor[*googlesql.ASTGraphWildcardLabel]():                    googlesql.ASTNodeKindAstGraphWildcardLabel,
-		reflect.TypeFor[*googlesql.ASTGroupBy]():                               googlesql.ASTNodeKindAstGroupBy,
-		reflect.TypeFor[*googlesql.ASTGroupByAll]():                            googlesql.ASTNodeKindAstGroupByAll,
-		reflect.TypeFor[*googlesql.ASTGroupingItem]():                          googlesql.ASTNodeKindAstGroupingItem,
-		reflect.TypeFor[*googlesql.ASTGroupingItemOrder]():                     googlesql.ASTNodeKindAstGroupingItemOrder,
-		reflect.TypeFor[*googlesql.ASTGroupingSet]():                           googlesql.ASTNodeKindAstGroupingSet,
-		reflect.TypeFor[*googlesql.ASTGroupingSetList]():                       googlesql.ASTNodeKindAstGroupingSetList,
-		reflect.TypeFor[*googlesql.ASTHaving]():                                googlesql.ASTNodeKindAstHaving,
-		reflect.TypeFor[*googlesql.ASTHavingModifier]():                        googlesql.ASTNodeKindAstHavingModifier,
-		reflect.TypeFor[*googlesql.ASTHiddenColumnAttribute]():                 googlesql.ASTNodeKindAstHiddenColumnAttribute,
-		reflect.TypeFor[*googlesql.ASTHint]():                                  googlesql.ASTNodeKindAstHint,
-		reflect.TypeFor[*googlesql.ASTHintEntry]():                             googlesql.ASTNodeKindAstHintEntry,
-		reflect.TypeFor[*googlesql.ASTHintedStatement]():                       googlesql.ASTNodeKindAstHintedStatement,
-		reflect.TypeFor[*googlesql.ASTIdentifier]():                            googlesql.ASTNodeKindAstIdentifier,
-		reflect.TypeFor[*googlesql.ASTIdentifierList]():                        googlesql.ASTNodeKindAstIdentifierList,
-		reflect.TypeFor[*googlesql.ASTIdentityColumnIncrementBy]():             googlesql.ASTNodeKindAstIdentityColumnIncrementBy,
-		reflect.TypeFor[*googlesql.ASTIdentityColumnInfo]():                    googlesql.ASTNodeKindAstIdentityColumnInfo,
-		reflect.TypeFor[*googlesql.ASTIdentityColumnMaxValue]():                googlesql.ASTNodeKindAstIdentityColumnMaxValue,
-		reflect.TypeFor[*googlesql.ASTIdentityColumnMinValue]():                googlesql.ASTNodeKindAstIdentityColumnMinValue,
-		reflect.TypeFor[*googlesql.ASTIdentityColumnStartWith]():               googlesql.ASTNodeKindAstIdentityColumnStartWith,
-		reflect.TypeFor[*googlesql.ASTIfStatement]():                           googlesql.ASTNodeKindAstIfStatement,
-		reflect.TypeFor[*googlesql.ASTImportStatement]():                       googlesql.ASTNodeKindAstImportStatement,
-		reflect.TypeFor[*googlesql.ASTInExpression]():                          googlesql.ASTNodeKindAstInExpression,
-		reflect.TypeFor[*googlesql.ASTInList]():                                googlesql.ASTNodeKindAstInList,
-		reflect.TypeFor[*googlesql.ASTIndexAllColumns]():                       googlesql.ASTNodeKindAstIndexAllColumns,
-		reflect.TypeFor[*googlesql.ASTIndexItemList]():                         googlesql.ASTNodeKindAstIndexItemList,
-		reflect.TypeFor[*googlesql.ASTIndexStoringExpressionList]():            googlesql.ASTNodeKindAstIndexStoringExpressionList,
-		reflect.TypeFor[*googlesql.ASTIndexUnnestExpressionList]():             googlesql.ASTNodeKindAstIndexUnnestExpressionList,
-		reflect.TypeFor[*googlesql.ASTInferredTypeColumnSchema]():              googlesql.ASTNodeKindAstInferredTypeColumnSchema,
-		reflect.TypeFor[*googlesql.ASTInputOutputClause]():                     googlesql.ASTNodeKindAstInputOutputClause,
-		reflect.TypeFor[*googlesql.ASTInputTableArgument]():                    googlesql.ASTNodeKindAstInputTableArgument,
-		reflect.TypeFor[*googlesql.ASTInsertStatement]():                       googlesql.ASTNodeKindAstInsertStatement,
-		reflect.TypeFor[*googlesql.ASTInsertValuesRow]():                       googlesql.ASTNodeKindAstInsertValuesRow,
-		reflect.TypeFor[*googlesql.ASTInsertValuesRowList]():                   googlesql.ASTNodeKindAstInsertValuesRowList,
-		reflect.TypeFor[*googlesql.ASTIntLiteral]():                            googlesql.ASTNodeKindAstIntLiteral,
-		reflect.TypeFor[*googlesql.ASTIntOrUnbounded]():                        googlesql.ASTNodeKindAstIntOrUnbounded,
-		reflect.TypeFor[*googlesql.ASTIntervalExpr]():                          googlesql.ASTNodeKindAstIntervalExpr,
-		reflect.TypeFor[*googlesql.ASTIntoAlias]():                             googlesql.ASTNodeKindAstIntoAlias,
-		reflect.TypeFor[*googlesql.ASTJSONLiteral]():                           googlesql.ASTNodeKindAstJsonLiteral,
-		reflect.TypeFor[*googlesql.ASTJoin]():                                  googlesql.ASTNodeKindAstJoin,
-		reflect.TypeFor[*googlesql.ASTLabel]():                                 googlesql.ASTNodeKindAstLabel,
-		reflect.TypeFor[*googlesql.ASTLambda]():                                googlesql.ASTNodeKindAstLambda,
-		reflect.TypeFor[*googlesql.ASTLikeExpression]():                        googlesql.ASTNodeKindAstLikeExpression,
-		reflect.TypeFor[*googlesql.ASTLimit]():                                 googlesql.ASTNodeKindAstLimit,
-		reflect.TypeFor[*googlesql.ASTLimitAll]():                              googlesql.ASTNodeKindAstLimitAll,
-		reflect.TypeFor[*googlesql.ASTLimitOffset]():                           googlesql.ASTNodeKindAstLimitOffset,
-		reflect.TypeFor[*googlesql.ASTLocation]():                              googlesql.ASTNodeKindAstLocation,
-		reflect.TypeFor[*googlesql.ASTLockMode]():                              googlesql.ASTNodeKindAstLockMode,
-		reflect.TypeFor[*googlesql.ASTMacroBody]():                             googlesql.ASTNodeKindAstMacroBody,
-		reflect.TypeFor[*googlesql.ASTMapColumnSchema]():                       googlesql.ASTNodeKindAstMapColumnSchema,
-		reflect.TypeFor[*googlesql.ASTMapType]():                               googlesql.ASTNodeKindAstMapType,
-		reflect.TypeFor[*googlesql.ASTMatchRecognizeClause]():                  googlesql.ASTNodeKindAstMatchRecognizeClause,
-		reflect.TypeFor[*googlesql.ASTMaxLiteral]():                            googlesql.ASTNodeKindAstMaxLiteral,
-		reflect.TypeFor[*googlesql.ASTMergeAction]():                           googlesql.ASTNodeKindAstMergeAction,
-		reflect.TypeFor[*googlesql.ASTMergeStatement]():                        googlesql.ASTNodeKindAstMergeStatement,
-		reflect.TypeFor[*googlesql.ASTMergeWhenClause]():                       googlesql.ASTNodeKindAstMergeWhenClause,
-		reflect.TypeFor[*googlesql.ASTMergeWhenClauseList]():                   googlesql.ASTNodeKindAstMergeWhenClauseList,
-		reflect.TypeFor[*googlesql.ASTModelClause]():                           googlesql.ASTNodeKindAstModelClause,
-		reflect.TypeFor[*googlesql.ASTModuleStatement]():                       googlesql.ASTNodeKindAstModuleStatement,
-		reflect.TypeFor[*googlesql.ASTNamedArgument]():                         googlesql.ASTNodeKindAstNamedArgument,
-		reflect.TypeFor[*googlesql.ASTNewConstructor]():                        googlesql.ASTNodeKindAstNewConstructor,
-		reflect.TypeFor[*googlesql.ASTNewConstructorArg]():                     googlesql.ASTNodeKindAstNewConstructorArg,
-		reflect.TypeFor[*googlesql.ASTNotNullColumnAttribute]():                googlesql.ASTNodeKindAstNotNullColumnAttribute,
-		reflect.TypeFor[*googlesql.ASTNullLiteral]():                           googlesql.ASTNodeKindAstNullLiteral,
-		reflect.TypeFor[*googlesql.ASTNullOrder]():                             googlesql.ASTNodeKindAstNullOrder,
-		reflect.TypeFor[*googlesql.ASTNumericLiteral]():                        googlesql.ASTNodeKindAstNumericLiteral,
-		reflect.TypeFor[*googlesql.ASTOnClause]():                              googlesql.ASTNodeKindAstOnClause,
-		reflect.TypeFor[*googlesql.ASTOnConflictClause]():                      googlesql.ASTNodeKindAstOnConflictClause,
-		reflect.TypeFor[*googlesql.ASTOnOrUsingClauseList]():                   googlesql.ASTNodeKindAstOnOrUsingClauseList,
-		reflect.TypeFor[*googlesql.ASTOptionsEntry]():                          googlesql.ASTNodeKindAstOptionsEntry,
-		reflect.TypeFor[*googlesql.ASTOptionsList]():                           googlesql.ASTNodeKindAstOptionsList,
-		reflect.TypeFor[*googlesql.ASTOrExpr]():                                googlesql.ASTNodeKindAstOrExpr,
-		reflect.TypeFor[*googlesql.ASTOrderBy]():                               googlesql.ASTNodeKindAstOrderBy,
-		reflect.TypeFor[*googlesql.ASTOrderingExpression]():                    googlesql.ASTNodeKindAstOrderingExpression,
-		reflect.TypeFor[*googlesql.ASTParameterAssignment]():                   googlesql.ASTNodeKindAstParameterAssignment,
-		reflect.TypeFor[*googlesql.ASTParameterExpr]():                         googlesql.ASTNodeKindAstParameterExpr,
-		reflect.TypeFor[*googlesql.ASTParenthesizedJoin]():                     googlesql.ASTNodeKindAstParenthesizedJoin,
-		reflect.TypeFor[*googlesql.ASTPartitionBy]():                           googlesql.ASTNodeKindAstPartitionBy,
-		reflect.TypeFor[*googlesql.ASTPathExpression]():                        googlesql.ASTNodeKindAstPathExpression,
-		reflect.TypeFor[*googlesql.ASTPathExpressionList]():                    googlesql.ASTNodeKindAstPathExpressionList,
-		reflect.TypeFor[*googlesql.ASTPipeAggregate]():                         googlesql.ASTNodeKindAstPipeAggregate,
-		reflect.TypeFor[*googlesql.ASTPipeAs]():                                googlesql.ASTNodeKindAstPipeAs,
-		reflect.TypeFor[*googlesql.ASTPipeAssert]():                            googlesql.ASTNodeKindAstPipeAssert,
-		reflect.TypeFor[*googlesql.ASTPipeCall]():                              googlesql.ASTNodeKindAstPipeCall,
-		reflect.TypeFor[*googlesql.ASTPipeCreateTable]():                       googlesql.ASTNodeKindAstPipeCreateTable,
-		reflect.TypeFor[*googlesql.ASTPipeDescribe]():                          googlesql.ASTNodeKindAstPipeDescribe,
-		reflect.TypeFor[*googlesql.ASTPipeDistinct]():                          googlesql.ASTNodeKindAstPipeDistinct,
-		reflect.TypeFor[*googlesql.ASTPipeDrop]():                              googlesql.ASTNodeKindAstPipeDrop,
-		reflect.TypeFor[*googlesql.ASTPipeExportData]():                        googlesql.ASTNodeKindAstPipeExportData,
-		reflect.TypeFor[*googlesql.ASTPipeExtend]():                            googlesql.ASTNodeKindAstPipeExtend,
-		reflect.TypeFor[*googlesql.ASTPipeFork]():                              googlesql.ASTNodeKindAstPipeFork,
-		reflect.TypeFor[*googlesql.ASTPipeIf]():                                googlesql.ASTNodeKindAstPipeIf,
-		reflect.TypeFor[*googlesql.ASTPipeIfCase]():                            googlesql.ASTNodeKindAstPipeIfCase,
-		reflect.TypeFor[*googlesql.ASTPipeInsert]():                            googlesql.ASTNodeKindAstPipeInsert,
-		reflect.TypeFor[*googlesql.ASTPipeJoin]():                              googlesql.ASTNodeKindAstPipeJoin,
-		reflect.TypeFor[*googlesql.ASTPipeJoinLhsPlaceholder]():                googlesql.ASTNodeKindAstPipeJoinLhsPlaceholder,
-		reflect.TypeFor[*googlesql.ASTPipeLimitOffset]():                       googlesql.ASTNodeKindAstPipeLimitOffset,
-		reflect.TypeFor[*googlesql.ASTPipeLog]():                               googlesql.ASTNodeKindAstPipeLog,
-		reflect.TypeFor[*googlesql.ASTPipeMatchRecognize]():                    googlesql.ASTNodeKindAstPipeMatchRecognize,
-		reflect.TypeFor[*googlesql.ASTPipeOrderBy]():                           googlesql.ASTNodeKindAstPipeOrderBy,
-		reflect.TypeFor[*googlesql.ASTPipePivot]():                             googlesql.ASTNodeKindAstPipePivot,
-		reflect.TypeFor[*googlesql.ASTPipeRecursiveUnion]():                    googlesql.ASTNodeKindAstPipeRecursiveUnion,
-		reflect.TypeFor[*googlesql.ASTPipeRename]():                            googlesql.ASTNodeKindAstPipeRename,
-		reflect.TypeFor[*googlesql.ASTPipeRenameItem]():                        googlesql.ASTNodeKindAstPipeRenameItem,
-		reflect.TypeFor[*googlesql.ASTPipeSelect]():                            googlesql.ASTNodeKindAstPipeSelect,
-		reflect.TypeFor[*googlesql.ASTPipeSet]():                               googlesql.ASTNodeKindAstPipeSet,
-		reflect.TypeFor[*googlesql.ASTPipeSetItem]():                           googlesql.ASTNodeKindAstPipeSetItem,
-		reflect.TypeFor[*googlesql.ASTPipeSetOperation]():                      googlesql.ASTNodeKindAstPipeSetOperation,
-		reflect.TypeFor[*googlesql.ASTPipeStaticDescribe]():                    googlesql.ASTNodeKindAstPipeStaticDescribe,
-		reflect.TypeFor[*googlesql.ASTPipeTablesample]():                       googlesql.ASTNodeKindAstPipeTablesample,
-		reflect.TypeFor[*googlesql.ASTPipeTee]():                               googlesql.ASTNodeKindAstPipeTee,
-		reflect.TypeFor[*googlesql.ASTPipeUnpivot]():                           googlesql.ASTNodeKindAstPipeUnpivot,
-		reflect.TypeFor[*googlesql.ASTPipeWhere]():                             googlesql.ASTNodeKindAstPipeWhere,
-		reflect.TypeFor[*googlesql.ASTPipeWindow]():                            googlesql.ASTNodeKindAstPipeWindow,
-		reflect.TypeFor[*googlesql.ASTPipeWith]():                              googlesql.ASTNodeKindAstPipeWith,
-		reflect.TypeFor[*googlesql.ASTPivotClause]():                           googlesql.ASTNodeKindAstPivotClause,
-		reflect.TypeFor[*googlesql.ASTPivotExpression]():                       googlesql.ASTNodeKindAstPivotExpression,
-		reflect.TypeFor[*googlesql.ASTPivotExpressionList]():                   googlesql.ASTNodeKindAstPivotExpressionList,
-		reflect.TypeFor[*googlesql.ASTPivotValue]():                            googlesql.ASTNodeKindAstPivotValue,
-		reflect.TypeFor[*googlesql.ASTPivotValueList]():                        googlesql.ASTNodeKindAstPivotValueList,
-		reflect.TypeFor[*googlesql.ASTPrimaryKey]():                            googlesql.ASTNodeKindAstPrimaryKey,
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyColumnAttribute]():             googlesql.ASTNodeKindAstPrimaryKeyColumnAttribute,
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyElement]():                     googlesql.ASTNodeKindAstPrimaryKeyElement,
-		reflect.TypeFor[*googlesql.ASTPrimaryKeyElementList]():                 googlesql.ASTNodeKindAstPrimaryKeyElementList,
-		reflect.TypeFor[*googlesql.ASTPrivilege]():                             googlesql.ASTNodeKindAstPrivilege,
-		reflect.TypeFor[*googlesql.ASTPrivileges]():                            googlesql.ASTNodeKindAstPrivileges,
-		reflect.TypeFor[*googlesql.ASTQualify]():                               googlesql.ASTNodeKindAstQualify,
-		reflect.TypeFor[*googlesql.ASTQuantifiedComparisonExpression]():        googlesql.ASTNodeKindAstQuantifiedComparisonExpression,
-		reflect.TypeFor[*googlesql.ASTQuantifierBound]():                       googlesql.ASTNodeKindAstQuantifierBound,
-		reflect.TypeFor[*googlesql.ASTQuery]():                                 googlesql.ASTNodeKindAstQuery,
-		reflect.TypeFor[*googlesql.ASTQueryStatement]():                        googlesql.ASTNodeKindAstQueryStatement,
-		reflect.TypeFor[*googlesql.ASTRaiseStatement]():                        googlesql.ASTNodeKindAstRaiseStatement,
-		reflect.TypeFor[*googlesql.ASTRangeColumnSchema]():                     googlesql.ASTNodeKindAstRangeColumnSchema,
-		reflect.TypeFor[*googlesql.ASTRangeLiteral]():                          googlesql.ASTNodeKindAstRangeLiteral,
-		reflect.TypeFor[*googlesql.ASTRangeType]():                             googlesql.ASTNodeKindAstRangeType,
-		reflect.TypeFor[*googlesql.ASTRebuildAction]():                         googlesql.ASTNodeKindAstRebuildAction,
-		reflect.TypeFor[*googlesql.ASTRecursionDepthModifier]():                googlesql.ASTNodeKindAstRecursionDepthModifier,
-		reflect.TypeFor[*googlesql.ASTRemoveFromRestricteeListClause]():        googlesql.ASTNodeKindAstRemoveFromRestricteeListClause,
-		reflect.TypeFor[*googlesql.ASTRenameColumnAction]():                    googlesql.ASTNodeKindAstRenameColumnAction,
-		reflect.TypeFor[*googlesql.ASTRenameStatement]():                       googlesql.ASTNodeKindAstRenameStatement,
-		reflect.TypeFor[*googlesql.ASTRenameToClause]():                        googlesql.ASTNodeKindAstRenameToClause,
-		reflect.TypeFor[*googlesql.ASTRepeatStatement]():                       googlesql.ASTNodeKindAstRepeatStatement,
-		reflect.TypeFor[*googlesql.ASTRepeatableClause]():                      googlesql.ASTNodeKindAstRepeatableClause,
-		reflect.TypeFor[*googlesql.ASTReplaceFieldsArg]():                      googlesql.ASTNodeKindAstReplaceFieldsArg,
-		reflect.TypeFor[*googlesql.ASTReplaceFieldsExpression]():               googlesql.ASTNodeKindAstReplaceFieldsExpression,
-		reflect.TypeFor[*googlesql.ASTReplaceTtlAction]():                      googlesql.ASTNodeKindAstReplaceTtlAction,
-		reflect.TypeFor[*googlesql.ASTRestrictToClause]():                      googlesql.ASTNodeKindAstRestrictToClause,
-		reflect.TypeFor[*googlesql.ASTReturnStatement]():                       googlesql.ASTNodeKindAstReturnStatement,
-		reflect.TypeFor[*googlesql.ASTReturningClause]():                       googlesql.ASTNodeKindAstReturningClause,
-		reflect.TypeFor[*googlesql.ASTRevokeFromClause]():                      googlesql.ASTNodeKindAstRevokeFromClause,
-		reflect.TypeFor[*googlesql.ASTRevokeStatement]():                       googlesql.ASTNodeKindAstRevokeStatement,
-		reflect.TypeFor[*googlesql.ASTRollbackStatement]():                     googlesql.ASTNodeKindAstRollbackStatement,
-		reflect.TypeFor[*googlesql.ASTRollup]():                                googlesql.ASTNodeKindAstRollup,
-		reflect.TypeFor[*googlesql.ASTRowPatternAnchor]():                      googlesql.ASTNodeKindAstRowPatternAnchor,
-		reflect.TypeFor[*googlesql.ASTRowPatternOperation]():                   googlesql.ASTNodeKindAstRowPatternOperation,
-		reflect.TypeFor[*googlesql.ASTRowPatternQuantification]():              googlesql.ASTNodeKindAstRowPatternQuantification,
-		reflect.TypeFor[*googlesql.ASTRowPatternVariable]():                    googlesql.ASTNodeKindAstRowPatternVariable,
-		reflect.TypeFor[*googlesql.ASTRunBatchStatement]():                     googlesql.ASTNodeKindAstRunBatchStatement,
-		reflect.TypeFor[*googlesql.ASTRunStatement]():                          googlesql.ASTNodeKindAstRunStatement,
-		reflect.TypeFor[*googlesql.ASTSampleClause]():                          googlesql.ASTNodeKindAstSampleClause,
-		reflect.TypeFor[*googlesql.ASTSampleSize]():                            googlesql.ASTNodeKindAstSampleSize,
-		reflect.TypeFor[*googlesql.ASTSampleSuffix]():                          googlesql.ASTNodeKindAstSampleSuffix,
-		reflect.TypeFor[*googlesql.ASTScript]():                                googlesql.ASTNodeKindAstScript,
-		reflect.TypeFor[*googlesql.ASTSelect]():                                googlesql.ASTNodeKindAstSelect,
-		reflect.TypeFor[*googlesql.ASTSelectAs]():                              googlesql.ASTNodeKindAstSelectAs,
-		reflect.TypeFor[*googlesql.ASTSelectColumn]():                          googlesql.ASTNodeKindAstSelectColumn,
-		reflect.TypeFor[*googlesql.ASTSelectList]():                            googlesql.ASTNodeKindAstSelectList,
-		reflect.TypeFor[*googlesql.ASTSequenceArg]():                           googlesql.ASTNodeKindAstSequenceArg,
-		reflect.TypeFor[*googlesql.ASTSetAsAction]():                           googlesql.ASTNodeKindAstSetAsAction,
-		reflect.TypeFor[*googlesql.ASTSetCollateClause]():                      googlesql.ASTNodeKindAstSetCollateClause,
-		reflect.TypeFor[*googlesql.ASTSetOperation]():                          googlesql.ASTNodeKindAstSetOperation,
-		reflect.TypeFor[*googlesql.ASTSetOperationAllOrDistinct]():             googlesql.ASTNodeKindAstSetOperationAllOrDistinct,
-		reflect.TypeFor[*googlesql.ASTSetOperationColumnMatchMode]():           googlesql.ASTNodeKindAstSetOperationColumnMatchMode,
-		reflect.TypeFor[*googlesql.ASTSetOperationColumnPropagationMode]():     googlesql.ASTNodeKindAstSetOperationColumnPropagationMode,
-		reflect.TypeFor[*googlesql.ASTSetOperationMetadata]():                  googlesql.ASTNodeKindAstSetOperationMetadata,
-		reflect.TypeFor[*googlesql.ASTSetOperationMetadataList]():              googlesql.ASTNodeKindAstSetOperationMetadataList,
-		reflect.TypeFor[*googlesql.ASTSetOperationType]():                      googlesql.ASTNodeKindAstSetOperationType,
-		reflect.TypeFor[*googlesql.ASTSetOptionsAction]():                      googlesql.ASTNodeKindAstSetOptionsAction,
-		reflect.TypeFor[*googlesql.ASTSetTransactionStatement]():               googlesql.ASTNodeKindAstSetTransactionStatement,
-		reflect.TypeFor[*googlesql.ASTShowStatement]():                         googlesql.ASTNodeKindAstShowStatement,
-		reflect.TypeFor[*googlesql.ASTSimpleColumnSchema]():                    googlesql.ASTNodeKindAstSimpleColumnSchema,
-		reflect.TypeFor[*googlesql.ASTSimpleType]():                            googlesql.ASTNodeKindAstSimpleType,
-		reflect.TypeFor[*googlesql.ASTSingleAssignment]():                      googlesql.ASTNodeKindAstSingleAssignment,
-		reflect.TypeFor[*googlesql.ASTSpannerAlterColumnAction]():              googlesql.ASTNodeKindAstSpannerAlterColumnAction,
-		reflect.TypeFor[*googlesql.ASTSpannerInterleaveClause]():               googlesql.ASTNodeKindAstSpannerInterleaveClause,
-		reflect.TypeFor[*googlesql.ASTSpannerSetOnDeleteAction]():              googlesql.ASTNodeKindAstSpannerSetOnDeleteAction,
-		reflect.TypeFor[*googlesql.ASTSpannerTableOptions]():                   googlesql.ASTNodeKindAstSpannerTableOptions,
-		reflect.TypeFor[*googlesql.ASTSqlFunctionBody]():                       googlesql.ASTNodeKindAstSqlFunctionBody,
-		reflect.TypeFor[*googlesql.ASTStar]():                                  googlesql.ASTNodeKindAstStar,
-		reflect.TypeFor[*googlesql.ASTStarExceptList]():                        googlesql.ASTNodeKindAstStarExceptList,
-		reflect.TypeFor[*googlesql.ASTStarModifiers]():                         googlesql.ASTNodeKindAstStarModifiers,
-		reflect.TypeFor[*googlesql.ASTStarReplaceItem]():                       googlesql.ASTNodeKindAstStarReplaceItem,
-		reflect.TypeFor[*googlesql.ASTStarWithModifiers]():                     googlesql.ASTNodeKindAstStarWithModifiers,
-		reflect.TypeFor[*googlesql.ASTStartBatchStatement]():                   googlesql.ASTNodeKindAstStartBatchStatement,
-		reflect.TypeFor[*googlesql.ASTStatementList]():                         googlesql.ASTNodeKindAstStatementList,
-		reflect.TypeFor[*googlesql.ASTStatementWithPipeOperators]():            googlesql.ASTNodeKindAstStatementWithPipeOperators,
-		reflect.TypeFor[*googlesql.ASTStringLiteral]():                         googlesql.ASTNodeKindAstStringLiteral,
-		reflect.TypeFor[*googlesql.ASTStringLiteralComponent]():                googlesql.ASTNodeKindAstStringLiteralComponent,
-		reflect.TypeFor[*googlesql.ASTStructBracedConstructor]():               googlesql.ASTNodeKindAstStructBracedConstructor,
-		reflect.TypeFor[*googlesql.ASTStructColumnField]():                     googlesql.ASTNodeKindAstStructColumnField,
-		reflect.TypeFor[*googlesql.ASTStructColumnSchema]():                    googlesql.ASTNodeKindAstStructColumnSchema,
-		reflect.TypeFor[*googlesql.ASTStructConstructorArg]():                  googlesql.ASTNodeKindAstStructConstructorArg,
-		reflect.TypeFor[*googlesql.ASTStructConstructorWithKeyword]():          googlesql.ASTNodeKindAstStructConstructorWithKeyword,
-		reflect.TypeFor[*googlesql.ASTStructConstructorWithParens]():           googlesql.ASTNodeKindAstStructConstructorWithParens,
-		reflect.TypeFor[*googlesql.ASTStructField]():                           googlesql.ASTNodeKindAstStructField,
-		reflect.TypeFor[*googlesql.ASTStructType]():                            googlesql.ASTNodeKindAstStructType,
-		reflect.TypeFor[*googlesql.ASTSubpipeline]():                           googlesql.ASTNodeKindAstSubpipeline,
-		reflect.TypeFor[*googlesql.ASTSubpipelineStatement]():                  googlesql.ASTNodeKindAstSubpipelineStatement,
-		reflect.TypeFor[*googlesql.ASTSymbolQuantifier]():                      googlesql.ASTNodeKindAstSymbolQuantifier,
-		reflect.TypeFor[*googlesql.ASTSystemVariableAssignment]():              googlesql.ASTNodeKindAstSystemVariableAssignment,
-		reflect.TypeFor[*googlesql.ASTSystemVariableExpr]():                    googlesql.ASTNodeKindAstSystemVariableExpr,
-		reflect.TypeFor[*googlesql.ASTTVF]():                                   googlesql.ASTNodeKindAstTvf,
-		reflect.TypeFor[*googlesql.ASTTVFArgument]():                           googlesql.ASTNodeKindAstTvfArgument,
-		reflect.TypeFor[*googlesql.ASTTVFSchema]():                             googlesql.ASTNodeKindAstTvfSchema,
-		reflect.TypeFor[*googlesql.ASTTVFSchemaColumn]():                       googlesql.ASTNodeKindAstTvfSchemaColumn,
-		reflect.TypeFor[*googlesql.ASTTableAndColumnInfo]():                    googlesql.ASTNodeKindAstTableAndColumnInfo,
-		reflect.TypeFor[*googlesql.ASTTableAndColumnInfoList]():                googlesql.ASTNodeKindAstTableAndColumnInfoList,
-		reflect.TypeFor[*googlesql.ASTTableClause]():                           googlesql.ASTNodeKindAstTableClause,
-		reflect.TypeFor[*googlesql.ASTTableElementList]():                      googlesql.ASTNodeKindAstTableElementList,
-		reflect.TypeFor[*googlesql.ASTTablePathExpression]():                   googlesql.ASTNodeKindAstTablePathExpression,
-		reflect.TypeFor[*googlesql.ASTTableSubquery]():                         googlesql.ASTNodeKindAstTableSubquery,
-		reflect.TypeFor[*googlesql.ASTTemplatedParameterType]():                googlesql.ASTNodeKindAstTemplatedParameterType,
-		reflect.TypeFor[*googlesql.ASTTransactionIsolationLevel]():             googlesql.ASTNodeKindAstTransactionIsolationLevel,
-		reflect.TypeFor[*googlesql.ASTTransactionModeList]():                   googlesql.ASTNodeKindAstTransactionModeList,
-		reflect.TypeFor[*googlesql.ASTTransactionReadWriteMode]():              googlesql.ASTNodeKindAstTransactionReadWriteMode,
-		reflect.TypeFor[*googlesql.ASTTransformClause]():                       googlesql.ASTNodeKindAstTransformClause,
-		reflect.TypeFor[*googlesql.ASTTruncateStatement]():                     googlesql.ASTNodeKindAstTruncateStatement,
-		reflect.TypeFor[*googlesql.ASTTtlClause]():                             googlesql.ASTNodeKindAstTtlClause,
-		reflect.TypeFor[*googlesql.ASTTypeParameterList]():                     googlesql.ASTNodeKindAstTypeParameterList,
-		reflect.TypeFor[*googlesql.ASTUnaryExpression]():                       googlesql.ASTNodeKindAstUnaryExpression,
-		reflect.TypeFor[*googlesql.ASTUndropStatement]():                       googlesql.ASTNodeKindAstUndropStatement,
-		reflect.TypeFor[*googlesql.ASTUnnestExpression]():                      googlesql.ASTNodeKindAstUnnestExpression,
-		reflect.TypeFor[*googlesql.ASTUnnestExpressionWithOptAliasAndOffset](): googlesql.ASTNodeKindAstUnnestExpressionWithOptAliasAndOffset,
-		reflect.TypeFor[*googlesql.ASTUnpivotClause]():                         googlesql.ASTNodeKindAstUnpivotClause,
-		reflect.TypeFor[*googlesql.ASTUnpivotInItem]():                         googlesql.ASTNodeKindAstUnpivotInItem,
-		reflect.TypeFor[*googlesql.ASTUnpivotInItemLabel]():                    googlesql.ASTNodeKindAstUnpivotInItemLabel,
-		reflect.TypeFor[*googlesql.ASTUnpivotInItemList]():                     googlesql.ASTNodeKindAstUnpivotInItemList,
-		reflect.TypeFor[*googlesql.ASTUntilClause]():                           googlesql.ASTNodeKindAstUntilClause,
-		reflect.TypeFor[*googlesql.ASTUpdateConstructor]():                     googlesql.ASTNodeKindAstUpdateConstructor,
-		reflect.TypeFor[*googlesql.ASTUpdateItem]():                            googlesql.ASTNodeKindAstUpdateItem,
-		reflect.TypeFor[*googlesql.ASTUpdateItemList]():                        googlesql.ASTNodeKindAstUpdateItemList,
-		reflect.TypeFor[*googlesql.ASTUpdateSetValue]():                        googlesql.ASTNodeKindAstUpdateSetValue,
-		reflect.TypeFor[*googlesql.ASTUpdateStatement]():                       googlesql.ASTNodeKindAstUpdateStatement,
-		reflect.TypeFor[*googlesql.ASTUsingClause]():                           googlesql.ASTNodeKindAstUsingClause,
-		reflect.TypeFor[*googlesql.ASTVariableDeclaration]():                   googlesql.ASTNodeKindAstVariableDeclaration,
-		reflect.TypeFor[*googlesql.ASTWhenThenClause]():                        googlesql.ASTNodeKindAstWhenThenClause,
-		reflect.TypeFor[*googlesql.ASTWhenThenClauseList]():                    googlesql.ASTNodeKindAstWhenThenClauseList,
-		reflect.TypeFor[*googlesql.ASTWhereClause]():                           googlesql.ASTNodeKindAstWhereClause,
-		reflect.TypeFor[*googlesql.ASTWhileStatement]():                        googlesql.ASTNodeKindAstWhileStatement,
-		reflect.TypeFor[*googlesql.ASTWindowClause]():                          googlesql.ASTNodeKindAstWindowClause,
-		reflect.TypeFor[*googlesql.ASTWindowDefinition]():                      googlesql.ASTNodeKindAstWindowDefinition,
-		reflect.TypeFor[*googlesql.ASTWindowFrame]():                           googlesql.ASTNodeKindAstWindowFrame,
-		reflect.TypeFor[*googlesql.ASTWindowFrameExpr]():                       googlesql.ASTNodeKindAstWindowFrameExpr,
-		reflect.TypeFor[*googlesql.ASTWindowSpecification]():                   googlesql.ASTNodeKindAstWindowSpecification,
-		reflect.TypeFor[*googlesql.ASTWithClause]():                            googlesql.ASTNodeKindAstWithClause,
-		reflect.TypeFor[*googlesql.ASTWithClauseEntry]():                       googlesql.ASTNodeKindAstWithClauseEntry,
-		reflect.TypeFor[*googlesql.ASTWithConnectionClause]():                  googlesql.ASTNodeKindAstWithConnectionClause,
-		reflect.TypeFor[*googlesql.ASTWithExpression]():                        googlesql.ASTNodeKindAstWithExpression,
-		reflect.TypeFor[*googlesql.ASTWithModifier]():                          googlesql.ASTNodeKindAstWithModifier,
-		reflect.TypeFor[*googlesql.ASTWithOffset]():                            googlesql.ASTNodeKindAstWithOffset,
-		reflect.TypeFor[*googlesql.ASTWithPartitionColumnsClause]():            googlesql.ASTNodeKindAstWithPartitionColumnsClause,
-		reflect.TypeFor[*googlesql.ASTWithReportModifier]():                    googlesql.ASTNodeKindAstWithReportModifier,
-		reflect.TypeFor[*googlesql.ASTWithWeight]():                            googlesql.ASTNodeKindAstWithWeight,
-		reflect.TypeFor[*googlesql.ASTYieldItemList]():                         googlesql.ASTNodeKindAstYieldItemList,
+func (r *nodeRegistry) dispatch(p *printer, n googlesql.ASTNode, d printerData) bool {
+	if k := int(p.tree.kind(n)); k >= 0 && k < len(r.visitorByKind) {
+		if handler := r.visitorByKind[k]; handler != nil && handler(p, n, d) {
+			return true
+		}
 	}
+
+	if handler, ok := r.abstractVisitors[reflect.TypeOf(n)]; ok {
+		return handler(p, n, d)
+	}
+
+	return false
+}
+
+func registerNode[T googlesql.ASTNode](
+	r *nodeRegistry,
+	kind googlesql.ASTNodeKind,
+	fn func(*printer, T, printerData),
+) {
+	r.kindByType[reflect.TypeFor[T]()] = kind
+	r.visitorByKind[kind] = makeVisitor(fn)
+}
+
+func registerNodeVisitor[T googlesql.ASTNode](
+	r *nodeRegistry,
+	kind googlesql.ASTNodeKind,
+	fn nodeVisitorFunc,
+) {
+	r.kindByType[reflect.TypeFor[T]()] = kind
+	r.visitorByKind[kind] = fn
+}
+
+func registerNodeKind[T googlesql.ASTNode](
+	r *nodeRegistry,
+	kind googlesql.ASTNodeKind,
+) {
+	r.kindByType[reflect.TypeFor[T]()] = kind
+}
+
+func registerAbstractVisitor[T googlesql.ASTNode](
+	r *nodeRegistry,
+	fn func(*printer, T, printerData),
+) {
+	r.abstractVisitors[reflect.TypeFor[T]()] = makeVisitor(fn)
+}
+
+func buildNodeRegistry() nodeRegistry {
+	r := nodeRegistry{
+		kindByType:       make(map[reflect.Type]googlesql.ASTNodeKind, 512),
+		abstractVisitors: make(map[reflect.Type]nodeVisitorFunc, 4),
+	}
+
+	rowPatternVisitor := makeVisitor((*printer).visitRowPattern)
+	quantifierVisitor := makeVisitor((*printer).visitQuantifier)
+	graphLabelVisitor := makeVisitor((*printer).visitGraphLabelExpr)
+
+	registerNode(&r, googlesql.ASTNodeKindAstAbortBatchStatement, (*printer).visitAbortBatchStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAddColumnAction, (*printer).visitAddColumnAction)
+	registerNodeKind[*googlesql.ASTAddColumnIdentifierAction](&r, googlesql.ASTNodeKindAstAddColumnIdentifierAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAddConstraintAction, (*printer).visitAddConstraintAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAddSubEntityAction, (*printer).visitAddSubEntityAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAddToRestricteeListClause, (*printer).visitAddToRestricteeListClause)
+	registerNodeKind[*googlesql.ASTAddTtlAction](&r, googlesql.ASTNodeKindAstAddTtlAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAfterMatchSkipClause, (*printer).visitAfterMatchSkipClause)
+	registerNode(&r, googlesql.ASTNodeKindAstAlias, (*printer).visitAlias)
+	registerNodeKind[*googlesql.ASTAliasedGroupRows](&r, googlesql.ASTNodeKindAstAliasedGroupRows)
+	registerNode(&r, googlesql.ASTNodeKindAstAliasedQuery, (*printer).visitAliasedQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstAliasedQueryExpression, (*printer).visitAliasedQueryExpression)
+	registerNodeKind[*googlesql.ASTAliasedQueryList](&r, googlesql.ASTNodeKindAstAliasedQueryList)
+	registerNodeKind[*googlesql.ASTAliasedQueryModifiers](&r, googlesql.ASTNodeKindAstAliasedQueryModifiers)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterActionList, (*printer).visitAlterActionList)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterAllRowAccessPoliciesStatement, (*printer).visitAlterAllRowAccessPoliciesStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterApproxViewStatement, (*printer).visitAlterApproxViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnDropDefaultAction, (*printer).visitAlterColumnDropDefaultAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnDropGeneratedAction, (*printer).visitAlterColumnDropGeneratedAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnDropNotNullAction, (*printer).visitAlterColumnDropNotNullAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnOptionsAction, (*printer).visitAlterColumnOptionsAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnSetDefaultAction, (*printer).visitAlterColumnSetDefaultAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnSetGeneratedAction, (*printer).visitAlterColumnSetGeneratedAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterColumnTypeAction, (*printer).visitAlterColumnTypeAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterConnectionStatement, (*printer).visitAlterConnectionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterConstraintEnforcementAction, (*printer).visitAlterConstraintEnforcementAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterConstraintSetOptionsAction, (*printer).visitAlterConstraintSetOptionsAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterDatabaseStatement, (*printer).visitAlterDatabaseStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterEntityStatement, (*printer).visitAlterEntityStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterExternalSchemaStatement, (*printer).visitAlterExternalSchemaStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterIndexStatement, (*printer).visitAlterIndexStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterMaterializedViewStatement, (*printer).visitAlterMaterializedViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterModelStatement, (*printer).visitAlterModelStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterPrivilegeRestrictionStatement, (*printer).visitAlterPrivilegeRestrictionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterRowAccessPolicyStatement, (*printer).visitAlterRowAccessPolicyStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterSchemaStatement, (*printer).visitAlterSchemaStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterSequenceStatement, (*printer).visitAlterSequenceStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterSubEntityAction, (*printer).visitAlterSubEntityAction)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterTableStatement, (*printer).visitAlterTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAlterViewStatement, (*printer).visitAlterViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAnalyticFunctionCall, (*printer).visitAnalyticFunctionCall)
+	registerNode(&r, googlesql.ASTNodeKindAstAnalyzeStatement, (*printer).visitAnalyzeStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAndExpr, (*printer).visitAndExpr)
+	registerNodeKind[*googlesql.ASTAnySomeAllOp](&r, googlesql.ASTNodeKindAstAnySomeAllOp)
+	registerNode(&r, googlesql.ASTNodeKindAstArrayColumnSchema, (*printer).visitArrayColumnSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstArrayConstructor, (*printer).visitArrayConstructor)
+	registerNode(&r, googlesql.ASTNodeKindAstArrayElement, (*printer).visitArrayElement)
+	registerNode(&r, googlesql.ASTNodeKindAstArrayType, (*printer).visitArrayType)
+	registerNodeKind[*googlesql.ASTAssertRowsModified](&r, googlesql.ASTNodeKindAstAssertRowsModified)
+	registerNode(&r, googlesql.ASTNodeKindAstAssertStatement, (*printer).visitAssertStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstAssignmentFromStruct, (*printer).visitAssignmentFromStruct)
+	registerNodeKind[*googlesql.ASTAuxLoadDataFromFilesOptionsList](&r, googlesql.ASTNodeKindAstAuxLoadDataFromFilesOptionsList)
+	registerNode(&r, googlesql.ASTNodeKindAstAuxLoadDataPartitionsClause, (*printer).visitAuxLoadDataPartitionsClause)
+	registerNode(&r, googlesql.ASTNodeKindAstAuxLoadDataStatement, (*printer).visitAuxLoadDataStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstBeginEndBlock, (*printer).visitBeginEndBlock)
+	registerNode(&r, googlesql.ASTNodeKindAstBeginStatement, (*printer).visitBeginStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstBetweenExpression, (*printer).visitBetweenExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstBignumericLiteral, (*printer).visitBigNumericLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstBinaryExpression, (*printer).visitBinaryExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstBitwiseShiftExpression, (*printer).visitBitwiseShiftExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstBooleanLiteral, (*printer).visitBoolLiteral)
+	registerNodeVisitor[*googlesql.ASTBoundedQuantifier](&r, googlesql.ASTNodeKindAstBoundedQuantifier, quantifierVisitor)
+	registerNodeKind[*googlesql.ASTBracedConstructor](&r, googlesql.ASTNodeKindAstBracedConstructor)
+	registerNodeKind[*googlesql.ASTBracedConstructorField](&r, googlesql.ASTNodeKindAstBracedConstructorField)
+	registerNodeKind[*googlesql.ASTBracedConstructorFieldValue](&r, googlesql.ASTNodeKindAstBracedConstructorFieldValue)
+	registerNodeKind[*googlesql.ASTBracedConstructorLhs](&r, googlesql.ASTNodeKindAstBracedConstructorLhs)
+	registerNodeKind[*googlesql.ASTBracedNewConstructor](&r, googlesql.ASTNodeKindAstBracedNewConstructor)
+	registerNode(&r, googlesql.ASTNodeKindAstBreakStatement, (*printer).visitBreakStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstBytesLiteral, (*printer).visitBytesLiteral)
+	registerNodeKind[*googlesql.ASTBytesLiteralComponent](&r, googlesql.ASTNodeKindAstBytesLiteralComponent)
+	registerNode(&r, googlesql.ASTNodeKindAstCallStatement, (*printer).visitCallStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCaseNoValueExpression, (*printer).visitCaseNoValueExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstCaseStatement, (*printer).visitCaseStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCaseValueExpression, (*printer).visitCaseValueExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstCastExpression, (*printer).visitCastExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstChainedBaseExpr, (*printer).visitChainedBaseExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstCheckConstraint, (*printer).visitCheckConstraint)
+	registerNode(&r, googlesql.ASTNodeKindAstClampedBetweenModifier, (*printer).visitClampedBetweenModifier)
+	registerNode(&r, googlesql.ASTNodeKindAstCloneDataSource, (*printer).visitCloneDataSource)
+	registerNodeKind[*googlesql.ASTCloneDataSourceList](&r, googlesql.ASTNodeKindAstCloneDataSourceList)
+	registerNode(&r, googlesql.ASTNodeKindAstCloneDataStatement, (*printer).visitCloneDataStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstClusterBy, (*printer).visitClusterBy)
+	registerNode(&r, googlesql.ASTNodeKindAstCollate, (*printer).visitCollate)
+	registerNode(&r, googlesql.ASTNodeKindAstColumnAttributeList, (*printer).visitColumnAttributeList)
+	registerNode(&r, googlesql.ASTNodeKindAstColumnDefinition, (*printer).visitColumnDefinition)
+	registerNode(&r, googlesql.ASTNodeKindAstColumnList, (*printer).visitColumnList)
+	registerNodeKind[*googlesql.ASTColumnPosition](&r, googlesql.ASTNodeKindAstColumnPosition)
+	registerNode(&r, googlesql.ASTNodeKindAstColumnWithOptions, (*printer).visitColumnWithOptions)
+	registerNode(&r, googlesql.ASTNodeKindAstColumnWithOptionsList, (*printer).visitColumnWithOptionsList)
+	registerNode(&r, googlesql.ASTNodeKindAstCommitStatement, (*printer).visitCommitStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstConcatExpr, (*printer).visitConcatExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstConnectionClause, (*printer).visitConnectionClause)
+	registerNode(&r, googlesql.ASTNodeKindAstContinueStatement, (*printer).visitContinueStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCopyDataSource, (*printer).visitCopyDataSource)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateApproxViewStatement, (*printer).visitCreateApproxViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateConnectionStatement, (*printer).visitCreateConnectionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateConstantStatement, (*printer).visitCreateConstantStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateDatabaseStatement, (*printer).visitCreateDatabaseStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateEntityStatement, (*printer).visitCreateEntityStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateExternalSchemaStatement, (*printer).visitCreateExternalSchemaStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateExternalTableStatement, (*printer).visitCreateExternalTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateFunctionStatement, (*printer).visitCreateFunctionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateIndexStatement, (*printer).visitCreateIndexStatement)
+	registerNodeKind[*googlesql.ASTCreateLocalityGroupStatement](&r, googlesql.ASTNodeKindAstCreateLocalityGroupStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateMaterializedViewStatement, (*printer).visitCreateMaterializedViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateModelStatement, (*printer).visitCreateModelStatement)
+	registerNodeKind[*googlesql.ASTCreatePrivilegeRestrictionStatement](&r, googlesql.ASTNodeKindAstCreatePrivilegeRestrictionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateProcedureStatement, (*printer).visitCreateProcedureStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreatePropertyGraphStatement, (*printer).visitCreatePropertyGraphStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateRowAccessPolicyStatement, (*printer).visitCreateRowAccessPolicyStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateSchemaStatement, (*printer).visitCreateSchemaStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateSequenceStatement, (*printer).visitCreateSequenceStatement)
+	registerNodeKind[*googlesql.ASTCreateSnapshotStatement](&r, googlesql.ASTNodeKindAstCreateSnapshotStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateSnapshotTableStatement, (*printer).visitCreateSnapshotTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateTableFunctionStatement, (*printer).visitCreateTableFunctionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateTableStatement, (*printer).visitCreateTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCreateViewStatement, (*printer).visitCreateViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstCube, (*printer).visitCube)
+	registerNode(&r, googlesql.ASTNodeKindAstDateOrTimeLiteral, (*printer).visitDateOrTimeLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstDefaultLiteral, (*printer).visitDefaultLiteral)
+	registerNodeKind[*googlesql.ASTDefineMacroStatement](&r, googlesql.ASTNodeKindAstDefineMacroStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDefineTableStatement, (*printer).visitDefineTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDeleteStatement, (*printer).visitDeleteStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDescribeStatement, (*printer).visitDescribeStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDescriptor, (*printer).visitDescriptor)
+	registerNode(&r, googlesql.ASTNodeKindAstDescriptorColumn, (*printer).visitDescriptorColumn)
+	registerNode(&r, googlesql.ASTNodeKindAstDescriptorColumnList, (*printer).visitDescriptorColumnList)
+	registerNode(&r, googlesql.ASTNodeKindAstDotGeneralizedField, (*printer).visitDotGeneralizedField)
+	registerNode(&r, googlesql.ASTNodeKindAstDotIdentifier, (*printer).visitDotIdentifier)
+	registerNode(&r, googlesql.ASTNodeKindAstDotStar, (*printer).visitDotStar)
+	registerNode(&r, googlesql.ASTNodeKindAstDotStarWithModifiers, (*printer).visitDotStarWithModifiers)
+	registerNode(&r, googlesql.ASTNodeKindAstDropAllRowAccessPoliciesStatement, (*printer).visitDropAllRowAccessPoliciesStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropColumnAction, (*printer).visitDropColumnAction)
+	registerNode(&r, googlesql.ASTNodeKindAstDropConstraintAction, (*printer).visitDropConstraintAction)
+	registerNode(&r, googlesql.ASTNodeKindAstDropEntityStatement, (*printer).visitDropEntityStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropFunctionStatement, (*printer).visitDropFunctionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropMaterializedViewStatement, (*printer).visitDropMaterializedViewStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropPrimaryKeyAction, (*printer).visitDropPrimaryKeyAction)
+	registerNode(&r, googlesql.ASTNodeKindAstDropPrivilegeRestrictionStatement, (*printer).visitDropPrivilegeRestrictionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropRowAccessPolicyStatement, (*printer).visitDropRowAccessPolicyStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropSearchIndexStatement, (*printer).visitDropSearchIndexStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropSnapshotTableStatement, (*printer).visitDropSnapshotTableStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropStatement, (*printer).visitDropStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstDropSubEntityAction, (*printer).visitDropSubEntityAction)
+	registerNode(&r, googlesql.ASTNodeKindAstDropTableFunctionStatement, (*printer).visitDropTableFunctionStatement)
+	registerNodeKind[*googlesql.ASTDropTtlAction](&r, googlesql.ASTNodeKindAstDropTtlAction)
+	registerNode(&r, googlesql.ASTNodeKindAstDropVectorIndexStatement, (*printer).visitDropVectorIndexStatement)
+	registerNodeKind[*googlesql.ASTElseifClause](&r, googlesql.ASTNodeKindAstElseifClause)
+	registerNodeKind[*googlesql.ASTElseifClauseList](&r, googlesql.ASTNodeKindAstElseifClauseList)
+	registerNodeVisitor[*googlesql.ASTEmptyRowPattern](&r, googlesql.ASTNodeKindAstEmptyRowPattern, rowPatternVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstExceptionHandler, (*printer).visitExceptionHandler)
+	registerNode(&r, googlesql.ASTNodeKindAstExceptionHandlerList, (*printer).visitExceptionHandlerList)
+	registerNode(&r, googlesql.ASTNodeKindAstExecuteImmediateStatement, (*printer).visitExecuteImmediateStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstExecuteIntoClause, (*printer).visitExecuteIntoClause)
+	registerNode(&r, googlesql.ASTNodeKindAstExecuteUsingArgument, (*printer).visitExecuteUsingArgument)
+	registerNode(&r, googlesql.ASTNodeKindAstExecuteUsingClause, (*printer).visitExecuteUsingClause)
+	registerNode(&r, googlesql.ASTNodeKindAstExplainStatement, (*printer).visitExplainStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstExportDataStatement, (*printer).visitExportDataStatement)
+	registerNodeKind[*googlesql.ASTExportMetadataStatement](&r, googlesql.ASTNodeKindAstExportMetadataStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstExportModelStatement, (*printer).visitExportModelStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstExpressionSubquery, (*printer).visitExpressionSubquery)
+	registerNode(&r, googlesql.ASTNodeKindAstExpressionWithAlias, (*printer).visitExpressionWithAlias)
+	registerNode(&r, googlesql.ASTNodeKindAstExpressionWithOptAlias, (*printer).visitExpressionWithOptAlias)
+	registerNode(&r, googlesql.ASTNodeKindAstExtendedPathExpression, (*printer).visitExtendedPathExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstExtractExpression, (*printer).visitExtractExpression)
+	registerNodeKind[*googlesql.ASTFilterFieldsArg](&r, googlesql.ASTNodeKindAstFilterFieldsArg)
+	registerNode(&r, googlesql.ASTNodeKindAstFilterUsingClause, (*printer).visitFilterUsingClause)
+	registerNodeVisitor[*googlesql.ASTFixedQuantifier](&r, googlesql.ASTNodeKindAstFixedQuantifier, quantifierVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstFloatLiteral, (*printer).visitFloatLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstForInStatement, (*printer).visitForInStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstForSystemTime, (*printer).visitForSystemTime)
+	registerNode(&r, googlesql.ASTNodeKindAstForeignKey, (*printer).visitForeignKey)
+	registerNodeKind[*googlesql.ASTForeignKeyActions](&r, googlesql.ASTNodeKindAstForeignKeyActions)
+	registerNode(&r, googlesql.ASTNodeKindAstForeignKeyColumnAttribute, (*printer).visitForeignKeyColumnAttribute)
+	registerNode(&r, googlesql.ASTNodeKindAstForeignKeyReference, (*printer).visitForeignKeyReference)
+	registerNode(&r, googlesql.ASTNodeKindAstFormatClause, (*printer).visitFormatClause)
+	registerNode(&r, googlesql.ASTNodeKindAstFromClause, (*printer).visitFromClause)
+	registerNode(&r, googlesql.ASTNodeKindAstFromQuery, (*printer).visitFromQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstFunctionCall, (*printer).visitFunctionCall)
+	registerNode(&r, googlesql.ASTNodeKindAstFunctionDeclaration, (*printer).visitFunctionDeclaration)
+	registerNode(&r, googlesql.ASTNodeKindAstFunctionParameter, (*printer).visitFunctionParameter)
+	registerNode(&r, googlesql.ASTNodeKindAstFunctionParameters, (*printer).visitFunctionParameters)
+	registerNode(&r, googlesql.ASTNodeKindAstFunctionType, (*printer).visitFunctionType)
+	registerNodeKind[*googlesql.ASTFunctionTypeArgList](&r, googlesql.ASTNodeKindAstFunctionTypeArgList)
+	registerNode(&r, googlesql.ASTNodeKindAstGeneratedColumnInfo, (*printer).visitGeneratedColumnInfo)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlFilter, (*printer).visitGqlFilter)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlFor, (*printer).visitGqlFor)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlGraphPatternQuery, (*printer).visitGqlGraphPatternQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlInlineSubqueryCall, (*printer).visitGqlInlineSubqueryCall)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlLet, (*printer).visitGqlLet)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlLetVariableDefinition, (*printer).visitGqlLetVariableDefinition)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlLetVariableDefinitionList, (*printer).visitGqlLetVariableDefinitionList)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlLinearOpsQuery, (*printer).visitGqlLinearOpsQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlMatch, (*printer).visitGqlMatch)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlNamedCall, (*printer).visitGqlNamedCall)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlOperatorList, (*printer).visitGqlOperatorList)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlOrderByAndPage, (*printer).visitGqlOrderByAndPage)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlPage, (*printer).visitGqlPage)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlPageLimit, (*printer).visitGqlPageLimit)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlPageOffset, (*printer).visitGqlPageOffset)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlQuery, (*printer).visitGqlQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlReturn, (*printer).visitGqlReturn)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlSample, (*printer).visitGqlSample)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlSetOperation, (*printer).visitGqlSetOperation)
+	registerNode(&r, googlesql.ASTNodeKindAstGqlWith, (*printer).visitGqlWith)
+	registerNode(&r, googlesql.ASTNodeKindAstGrantStatement, (*printer).visitGrantStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstGrantToClause, (*printer).visitGrantToClause)
+	registerNode(&r, googlesql.ASTNodeKindAstGranteeList, (*printer).visitGranteeList)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphDerivedProperty, (*printer).visitGraphDerivedProperty)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphDerivedPropertyList, (*printer).visitGraphDerivedPropertyList)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphDynamicLabel, (*printer).visitGraphDynamicLabel)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphDynamicProperties, (*printer).visitGraphDynamicProperties)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphEdgePattern, (*printer).visitGraphEdgePattern)
+	registerNodeVisitor[*googlesql.ASTGraphElementLabel](&r, googlesql.ASTNodeKindAstGraphElementLabel, graphLabelVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphElementLabelAndProperties, (*printer).visitGraphElementLabelAndProperties)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphElementLabelAndPropertiesList, (*printer).visitGraphElementLabelAndPropertiesList)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphElementPatternFiller, (*printer).visitGraphElementPatternFiller)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphElementTable, (*printer).visitGraphElementTable)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphElementTableList, (*printer).visitGraphElementTableList)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphIsLabeledPredicate, (*printer).visitGraphIsLabeledPredicate)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphLabelFilter, (*printer).visitGraphLabelFilter)
+	registerNodeVisitor[*googlesql.ASTGraphLabelOperation](&r, googlesql.ASTNodeKindAstGraphLabelOperation, graphLabelVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphLhsHint, (*printer).visitGraphLHSHint)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphNodePattern, (*printer).visitGraphNodePattern)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphNodeTableReference, (*printer).visitGraphNodeTableReference)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPathMode, (*printer).visitGraphPathMode)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPathPattern, (*printer).visitGraphPathPattern)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPathSearchPrefix, (*printer).visitGraphPathSearchPrefix)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPathSearchPrefixCount, (*printer).visitGraphPathSearchPrefixCount)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPattern, (*printer).visitGraphPattern)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphProperties, (*printer).visitGraphProperties)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPropertyNameAndValue, (*printer).visitGraphPropertyNameAndValue)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphPropertySpecification, (*printer).visitGraphPropertySpecification)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphRhsHint, (*printer).visitGraphRHSHint)
+	registerNode(&r, googlesql.ASTNodeKindAstGraphTableQuery, (*printer).visitGraphTableQuery)
+	registerNodeVisitor[*googlesql.ASTGraphWildcardLabel](&r, googlesql.ASTNodeKindAstGraphWildcardLabel, graphLabelVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstGroupBy, (*printer).visitGroupBy)
+	registerNodeKind[*googlesql.ASTGroupByAll](&r, googlesql.ASTNodeKindAstGroupByAll)
+	registerNode(&r, googlesql.ASTNodeKindAstGroupingItem, (*printer).visitGroupingItem)
+	registerNode(&r, googlesql.ASTNodeKindAstGroupingItemOrder, (*printer).visitGroupingItemOrder)
+	registerNode(&r, googlesql.ASTNodeKindAstGroupingSet, (*printer).visitGroupingSet)
+	registerNode(&r, googlesql.ASTNodeKindAstGroupingSetList, (*printer).visitGroupingSetList)
+	registerNode(&r, googlesql.ASTNodeKindAstHaving, (*printer).visitHaving)
+	registerNode(&r, googlesql.ASTNodeKindAstHavingModifier, (*printer).visitHavingModifier)
+	registerNode(&r, googlesql.ASTNodeKindAstHiddenColumnAttribute, (*printer).visitHiddenColumnAttribute)
+	registerNode(&r, googlesql.ASTNodeKindAstHint, (*printer).visitHint)
+	registerNodeKind[*googlesql.ASTHintEntry](&r, googlesql.ASTNodeKindAstHintEntry)
+	registerNode(&r, googlesql.ASTNodeKindAstHintedStatement, (*printer).visitHintedStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentifier, (*printer).visitIdentifier)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentifierList, (*printer).visitIdentifierList)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentityColumnIncrementBy, (*printer).visitIdentityColumnIncrementBy)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentityColumnInfo, (*printer).visitIdentityColumnInfo)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentityColumnMaxValue, (*printer).visitIdentityColumnMaxValue)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentityColumnMinValue, (*printer).visitIdentityColumnMinValue)
+	registerNode(&r, googlesql.ASTNodeKindAstIdentityColumnStartWith, (*printer).visitIdentityColumnStartWith)
+	registerNode(&r, googlesql.ASTNodeKindAstIfStatement, (*printer).visitIfStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstImportStatement, (*printer).visitImportStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstInExpression, (*printer).visitInExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstInList, (*printer).visitInList)
+	registerNode(&r, googlesql.ASTNodeKindAstIndexAllColumns, (*printer).visitIndexAllColumns)
+	registerNode(&r, googlesql.ASTNodeKindAstIndexItemList, (*printer).visitIndexItemList)
+	registerNode(&r, googlesql.ASTNodeKindAstIndexStoringExpressionList, (*printer).visitIndexStoringExpressionList)
+	registerNode(&r, googlesql.ASTNodeKindAstIndexUnnestExpressionList, (*printer).visitIndexUnnestExpressionList)
+	registerNode(&r, googlesql.ASTNodeKindAstInferredTypeColumnSchema, (*printer).visitInferredTypeColumnSchema)
+	registerNodeKind[*googlesql.ASTInputOutputClause](&r, googlesql.ASTNodeKindAstInputOutputClause)
+	registerNode(&r, googlesql.ASTNodeKindAstInputTableArgument, (*printer).visitInputTableArgument)
+	registerNode(&r, googlesql.ASTNodeKindAstInsertStatement, (*printer).visitInsertStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstInsertValuesRow, (*printer).visitInsertValuesRow)
+	registerNode(&r, googlesql.ASTNodeKindAstInsertValuesRowList, (*printer).visitInsertValuesRowList)
+	registerNode(&r, googlesql.ASTNodeKindAstIntLiteral, (*printer).visitIntLiteral)
+	registerNodeKind[*googlesql.ASTIntOrUnbounded](&r, googlesql.ASTNodeKindAstIntOrUnbounded)
+	registerNode(&r, googlesql.ASTNodeKindAstIntervalExpr, (*printer).visitIntervalExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstIntoAlias, (*printer).visitIntoAlias)
+	registerNode(&r, googlesql.ASTNodeKindAstJsonLiteral, (*printer).visitJSONLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstJoin, (*printer).visitJoin)
+	registerNode(&r, googlesql.ASTNodeKindAstLabel, (*printer).visitLabel)
+	registerNode(&r, googlesql.ASTNodeKindAstLambda, (*printer).visitLambda)
+	registerNode(&r, googlesql.ASTNodeKindAstLikeExpression, (*printer).visitLikeExpression)
+	registerNodeKind[*googlesql.ASTLimit](&r, googlesql.ASTNodeKindAstLimit)
+	registerNodeKind[*googlesql.ASTLimitAll](&r, googlesql.ASTNodeKindAstLimitAll)
+	registerNode(&r, googlesql.ASTNodeKindAstLimitOffset, (*printer).visitLimitOffset)
+	registerNodeKind[*googlesql.ASTLocation](&r, googlesql.ASTNodeKindAstLocation)
+	registerNode(&r, googlesql.ASTNodeKindAstLockMode, (*printer).visitLockMode)
+	registerNodeKind[*googlesql.ASTMacroBody](&r, googlesql.ASTNodeKindAstMacroBody)
+	registerNode(&r, googlesql.ASTNodeKindAstMapColumnSchema, (*printer).visitMapColumnSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstMapType, (*printer).visitMapType)
+	registerNode(&r, googlesql.ASTNodeKindAstMatchRecognizeClause, (*printer).visitMatchRecognizeClause)
+	registerNode(&r, googlesql.ASTNodeKindAstMaxLiteral, (*printer).visitMaxLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstMergeAction, (*printer).visitMergeAction)
+	registerNode(&r, googlesql.ASTNodeKindAstMergeStatement, (*printer).visitMergeStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstMergeWhenClause, (*printer).visitMergeWhenClause)
+	registerNode(&r, googlesql.ASTNodeKindAstMergeWhenClauseList, (*printer).visitMergeWhenClauseList)
+	registerNode(&r, googlesql.ASTNodeKindAstModelClause, (*printer).visitModelClause)
+	registerNode(&r, googlesql.ASTNodeKindAstModuleStatement, (*printer).visitModuleStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstNamedArgument, (*printer).visitNamedArgument)
+	registerNode(&r, googlesql.ASTNodeKindAstNewConstructor, (*printer).visitNewConstructor)
+	registerNode(&r, googlesql.ASTNodeKindAstNewConstructorArg, (*printer).visitNewConstructorArg)
+	registerNode(&r, googlesql.ASTNodeKindAstNotNullColumnAttribute, (*printer).visitNotNullColumnAttribute)
+	registerNode(&r, googlesql.ASTNodeKindAstNullLiteral, (*printer).visitNullLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstNullOrder, (*printer).visitNullOrder)
+	registerNode(&r, googlesql.ASTNodeKindAstNumericLiteral, (*printer).visitNumericLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstOnClause, (*printer).visitOnClause)
+	registerNodeKind[*googlesql.ASTOnConflictClause](&r, googlesql.ASTNodeKindAstOnConflictClause)
+	registerNodeKind[*googlesql.ASTOnOrUsingClauseList](&r, googlesql.ASTNodeKindAstOnOrUsingClauseList)
+	registerNode(&r, googlesql.ASTNodeKindAstOptionsEntry, (*printer).visitOptionsEntry)
+	registerNode(&r, googlesql.ASTNodeKindAstOptionsList, (*printer).visitOptionsList)
+	registerNode(&r, googlesql.ASTNodeKindAstOrExpr, (*printer).visitOrExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstOrderBy, (*printer).visitOrderBy)
+	registerNode(&r, googlesql.ASTNodeKindAstOrderingExpression, (*printer).visitOrderingExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstParameterAssignment, (*printer).visitParameterAssignment)
+	registerNode(&r, googlesql.ASTNodeKindAstParameterExpr, (*printer).visitParameterExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstParenthesizedJoin, (*printer).visitParenthesizedJoin)
+	registerNode(&r, googlesql.ASTNodeKindAstPartitionBy, (*printer).visitPartitionBy)
+	registerNode(&r, googlesql.ASTNodeKindAstPathExpression, (*printer).visitPathExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstPathExpressionList, (*printer).visitPathExpressionList)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeAggregate, (*printer).visitPipeAggregate)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeAs, (*printer).visitPipeAs)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeAssert, (*printer).visitPipeAssert)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeCall, (*printer).visitPipeCall)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeCreateTable, (*printer).visitPipeCreateTable)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeDescribe, (*printer).visitPipeDescribe)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeDistinct, (*printer).visitPipeDistinct)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeDrop, (*printer).visitPipeDrop)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeExportData, (*printer).visitPipeExportData)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeExtend, (*printer).visitPipeExtend)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeFork, (*printer).visitPipeFork)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeIf, (*printer).visitPipeIf)
+	registerNodeKind[*googlesql.ASTPipeIfCase](&r, googlesql.ASTNodeKindAstPipeIfCase)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeInsert, (*printer).visitPipeInsert)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeJoin, (*printer).visitPipeJoin)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeJoinLhsPlaceholder, (*printer).visitPipeJoinLHSPlaceholder)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeLimitOffset, (*printer).visitPipeLimitOffset)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeLog, (*printer).visitPipeLog)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeMatchRecognize, (*printer).visitPipeMatchRecognize)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeOrderBy, (*printer).visitPipeOrderBy)
+	registerNode(&r, googlesql.ASTNodeKindAstPipePivot, (*printer).visitPipePivot)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeRecursiveUnion, (*printer).visitPipeRecursiveUnion)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeRename, (*printer).visitPipeRename)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeRenameItem, (*printer).visitPipeRenameItem)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeSelect, (*printer).visitPipeSelect)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeSet, (*printer).visitPipeSet)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeSetItem, (*printer).visitPipeSetItem)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeSetOperation, (*printer).visitPipeSetOperation)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeStaticDescribe, (*printer).visitPipeStaticDescribe)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeTablesample, (*printer).visitPipeTablesample)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeTee, (*printer).visitPipeTee)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeUnpivot, (*printer).visitPipeUnpivot)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeWhere, (*printer).visitPipeWhere)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeWindow, (*printer).visitPipeWindow)
+	registerNode(&r, googlesql.ASTNodeKindAstPipeWith, (*printer).visitPipeWith)
+	registerNode(&r, googlesql.ASTNodeKindAstPivotClause, (*printer).visitPivotClause)
+	registerNode(&r, googlesql.ASTNodeKindAstPivotExpression, (*printer).visitPivotExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstPivotExpressionList, (*printer).visitPivotExpressionList)
+	registerNode(&r, googlesql.ASTNodeKindAstPivotValue, (*printer).visitPivotValue)
+	registerNode(&r, googlesql.ASTNodeKindAstPivotValueList, (*printer).visitPivotValueList)
+	registerNode(&r, googlesql.ASTNodeKindAstPrimaryKey, (*printer).visitPrimaryKey)
+	registerNode(&r, googlesql.ASTNodeKindAstPrimaryKeyColumnAttribute, (*printer).visitPrimaryKeyColumnAttribute)
+	registerNode(&r, googlesql.ASTNodeKindAstPrimaryKeyElement, (*printer).visitPrimaryKeyElement)
+	registerNode(&r, googlesql.ASTNodeKindAstPrimaryKeyElementList, (*printer).visitPrimaryKeyElementList)
+	registerNodeKind[*googlesql.ASTPrivilege](&r, googlesql.ASTNodeKindAstPrivilege)
+	registerNodeKind[*googlesql.ASTPrivileges](&r, googlesql.ASTNodeKindAstPrivileges)
+	registerNode(&r, googlesql.ASTNodeKindAstQualify, (*printer).visitQualify)
+	registerNode(&r, googlesql.ASTNodeKindAstQuantifiedComparisonExpression, (*printer).visitQuantifiedComparisonExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstQuantifierBound, (*printer).visitQuantifierBound)
+	registerNode(&r, googlesql.ASTNodeKindAstQuery, (*printer).visitQuery)
+	registerNode(&r, googlesql.ASTNodeKindAstQueryStatement, (*printer).visitQueryStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRaiseStatement, (*printer).visitRaiseStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRangeColumnSchema, (*printer).visitRangeColumnSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstRangeLiteral, (*printer).visitRangeLiteral)
+	registerNode(&r, googlesql.ASTNodeKindAstRangeType, (*printer).visitRangeType)
+	registerNode(&r, googlesql.ASTNodeKindAstRebuildAction, (*printer).visitRebuildAction)
+	registerNodeKind[*googlesql.ASTRecursionDepthModifier](&r, googlesql.ASTNodeKindAstRecursionDepthModifier)
+	registerNode(&r, googlesql.ASTNodeKindAstRemoveFromRestricteeListClause, (*printer).visitRemoveFromRestricteeListClause)
+	registerNode(&r, googlesql.ASTNodeKindAstRenameColumnAction, (*printer).visitRenameColumnAction)
+	registerNode(&r, googlesql.ASTNodeKindAstRenameStatement, (*printer).visitRenameStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRenameToClause, (*printer).visitRenameToClause)
+	registerNode(&r, googlesql.ASTNodeKindAstRepeatStatement, (*printer).visitRepeatStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRepeatableClause, (*printer).visitRepeatableClause)
+	registerNodeKind[*googlesql.ASTReplaceFieldsArg](&r, googlesql.ASTNodeKindAstReplaceFieldsArg)
+	registerNode(&r, googlesql.ASTNodeKindAstReplaceFieldsExpression, (*printer).visitReplaceFieldsExpression)
+	registerNodeKind[*googlesql.ASTReplaceTtlAction](&r, googlesql.ASTNodeKindAstReplaceTtlAction)
+	registerNode(&r, googlesql.ASTNodeKindAstRestrictToClause, (*printer).visitRestrictToClause)
+	registerNode(&r, googlesql.ASTNodeKindAstReturnStatement, (*printer).visitReturnStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstReturningClause, (*printer).visitReturningClause)
+	registerNode(&r, googlesql.ASTNodeKindAstRevokeFromClause, (*printer).visitRevokeFromClause)
+	registerNode(&r, googlesql.ASTNodeKindAstRevokeStatement, (*printer).visitRevokeStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRollbackStatement, (*printer).visitRollbackStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstRollup, (*printer).visitRollup)
+	registerNodeVisitor[*googlesql.ASTRowPatternAnchor](&r, googlesql.ASTNodeKindAstRowPatternAnchor, rowPatternVisitor)
+	registerNodeVisitor[*googlesql.ASTRowPatternOperation](&r, googlesql.ASTNodeKindAstRowPatternOperation, rowPatternVisitor)
+	registerNodeVisitor[*googlesql.ASTRowPatternQuantification](&r, googlesql.ASTNodeKindAstRowPatternQuantification, rowPatternVisitor)
+	registerNodeVisitor[*googlesql.ASTRowPatternVariable](&r, googlesql.ASTNodeKindAstRowPatternVariable, rowPatternVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstRunBatchStatement, (*printer).visitRunBatchStatement)
+	registerNodeKind[*googlesql.ASTRunStatement](&r, googlesql.ASTNodeKindAstRunStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstSampleClause, (*printer).visitSampleClause)
+	registerNode(&r, googlesql.ASTNodeKindAstSampleSize, (*printer).visitSampleSize)
+	registerNode(&r, googlesql.ASTNodeKindAstSampleSuffix, (*printer).visitSampleSuffix)
+	registerNode(&r, googlesql.ASTNodeKindAstScript, (*printer).visitScript)
+	registerNode(&r, googlesql.ASTNodeKindAstSelect, (*printer).visitSelect)
+	registerNode(&r, googlesql.ASTNodeKindAstSelectAs, (*printer).visitSelectAs)
+	registerNode(&r, googlesql.ASTNodeKindAstSelectColumn, (*printer).visitSelectColumn)
+	registerNode(&r, googlesql.ASTNodeKindAstSelectList, (*printer).visitSelectList)
+	registerNode(&r, googlesql.ASTNodeKindAstSequenceArg, (*printer).visitSequenceArg)
+	registerNode(&r, googlesql.ASTNodeKindAstSetAsAction, (*printer).visitSetAsAction)
+	registerNode(&r, googlesql.ASTNodeKindAstSetCollateClause, (*printer).visitSetCollateClause)
+	registerNode(&r, googlesql.ASTNodeKindAstSetOperation, (*printer).visitSetOperation)
+	registerNodeKind[*googlesql.ASTSetOperationAllOrDistinct](&r, googlesql.ASTNodeKindAstSetOperationAllOrDistinct)
+	registerNodeKind[*googlesql.ASTSetOperationColumnMatchMode](&r, googlesql.ASTNodeKindAstSetOperationColumnMatchMode)
+	registerNodeKind[*googlesql.ASTSetOperationColumnPropagationMode](&r, googlesql.ASTNodeKindAstSetOperationColumnPropagationMode)
+	registerNodeKind[*googlesql.ASTSetOperationMetadata](&r, googlesql.ASTNodeKindAstSetOperationMetadata)
+	registerNodeKind[*googlesql.ASTSetOperationMetadataList](&r, googlesql.ASTNodeKindAstSetOperationMetadataList)
+	registerNodeKind[*googlesql.ASTSetOperationType](&r, googlesql.ASTNodeKindAstSetOperationType)
+	registerNode(&r, googlesql.ASTNodeKindAstSetOptionsAction, (*printer).visitSetOptionsAction)
+	registerNode(&r, googlesql.ASTNodeKindAstSetTransactionStatement, (*printer).visitSetTransactionStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstShowStatement, (*printer).visitShowStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstSimpleColumnSchema, (*printer).visitSimpleColumnSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstSimpleType, (*printer).visitSimpleType)
+	registerNode(&r, googlesql.ASTNodeKindAstSingleAssignment, (*printer).visitSingleAssignment)
+	registerNodeKind[*googlesql.ASTSpannerAlterColumnAction](&r, googlesql.ASTNodeKindAstSpannerAlterColumnAction)
+	registerNodeKind[*googlesql.ASTSpannerInterleaveClause](&r, googlesql.ASTNodeKindAstSpannerInterleaveClause)
+	registerNodeKind[*googlesql.ASTSpannerSetOnDeleteAction](&r, googlesql.ASTNodeKindAstSpannerSetOnDeleteAction)
+	registerNodeKind[*googlesql.ASTSpannerTableOptions](&r, googlesql.ASTNodeKindAstSpannerTableOptions)
+	registerNode(&r, googlesql.ASTNodeKindAstSqlFunctionBody, (*printer).visitSQLFunctionBody)
+	registerNode(&r, googlesql.ASTNodeKindAstStar, (*printer).visitStar)
+	registerNodeKind[*googlesql.ASTStarExceptList](&r, googlesql.ASTNodeKindAstStarExceptList)
+	registerNode(&r, googlesql.ASTNodeKindAstStarModifiers, (*printer).visitStarModifiers)
+	registerNode(&r, googlesql.ASTNodeKindAstStarReplaceItem, (*printer).visitStarReplaceItem)
+	registerNode(&r, googlesql.ASTNodeKindAstStarWithModifiers, (*printer).visitStarWithModifiers)
+	registerNode(&r, googlesql.ASTNodeKindAstStartBatchStatement, (*printer).visitStartBatchStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstStatementList, (*printer).visitStatementList)
+	registerNode(&r, googlesql.ASTNodeKindAstStatementWithPipeOperators, (*printer).visitStatementWithPipeOperators)
+	registerNode(&r, googlesql.ASTNodeKindAstStringLiteral, (*printer).visitStringLiteral)
+	registerNodeKind[*googlesql.ASTStringLiteralComponent](&r, googlesql.ASTNodeKindAstStringLiteralComponent)
+	registerNodeKind[*googlesql.ASTStructBracedConstructor](&r, googlesql.ASTNodeKindAstStructBracedConstructor)
+	registerNode(&r, googlesql.ASTNodeKindAstStructColumnField, (*printer).visitStructColumnField)
+	registerNode(&r, googlesql.ASTNodeKindAstStructColumnSchema, (*printer).visitStructColumnSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstStructConstructorArg, (*printer).visitStructConstructorArg)
+	registerNode(&r, googlesql.ASTNodeKindAstStructConstructorWithKeyword, (*printer).visitStructConstructorWithKeyword)
+	registerNode(&r, googlesql.ASTNodeKindAstStructConstructorWithParens, (*printer).visitStructConstructorWithParens)
+	registerNode(&r, googlesql.ASTNodeKindAstStructField, (*printer).visitStructField)
+	registerNode(&r, googlesql.ASTNodeKindAstStructType, (*printer).visitStructType)
+	registerNode(&r, googlesql.ASTNodeKindAstSubpipeline, (*printer).visitSubpipeline)
+	registerNode(&r, googlesql.ASTNodeKindAstSubpipelineStatement, (*printer).visitSubpipelineStatement)
+	registerNodeVisitor[*googlesql.ASTSymbolQuantifier](&r, googlesql.ASTNodeKindAstSymbolQuantifier, quantifierVisitor)
+	registerNode(&r, googlesql.ASTNodeKindAstSystemVariableAssignment, (*printer).visitSystemVariableAssignment)
+	registerNode(&r, googlesql.ASTNodeKindAstSystemVariableExpr, (*printer).visitSystemVariableExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstTvf, (*printer).visitTVF)
+	registerNode(&r, googlesql.ASTNodeKindAstTvfArgument, (*printer).visitTVFArgument)
+	registerNode(&r, googlesql.ASTNodeKindAstTvfSchema, (*printer).visitTVFSchema)
+	registerNode(&r, googlesql.ASTNodeKindAstTvfSchemaColumn, (*printer).visitTVFSchemaColumn)
+	registerNode(&r, googlesql.ASTNodeKindAstTableAndColumnInfo, (*printer).visitTableAndColumnInfo)
+	registerNode(&r, googlesql.ASTNodeKindAstTableAndColumnInfoList, (*printer).visitTableAndColumnInfoList)
+	registerNode(&r, googlesql.ASTNodeKindAstTableClause, (*printer).visitTableClause)
+	registerNode(&r, googlesql.ASTNodeKindAstTableElementList, (*printer).visitTableElementList)
+	registerNode(&r, googlesql.ASTNodeKindAstTablePathExpression, (*printer).visitTablePathExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstTableSubquery, (*printer).visitTableSubquery)
+	registerNode(&r, googlesql.ASTNodeKindAstTemplatedParameterType, (*printer).visitTemplatedParameterType)
+	registerNodeKind[*googlesql.ASTTransactionIsolationLevel](&r, googlesql.ASTNodeKindAstTransactionIsolationLevel)
+	registerNodeKind[*googlesql.ASTTransactionModeList](&r, googlesql.ASTNodeKindAstTransactionModeList)
+	registerNodeKind[*googlesql.ASTTransactionReadWriteMode](&r, googlesql.ASTNodeKindAstTransactionReadWriteMode)
+	registerNodeKind[*googlesql.ASTTransformClause](&r, googlesql.ASTNodeKindAstTransformClause)
+	registerNode(&r, googlesql.ASTNodeKindAstTruncateStatement, (*printer).visitTruncateStatement)
+	registerNodeKind[*googlesql.ASTTtlClause](&r, googlesql.ASTNodeKindAstTtlClause)
+	registerNode(&r, googlesql.ASTNodeKindAstTypeParameterList, (*printer).visitTypeParameterList)
+	registerNode(&r, googlesql.ASTNodeKindAstUnaryExpression, (*printer).visitUnaryExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstUndropStatement, (*printer).visitUndropStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstUnnestExpression, (*printer).visitUnnestExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstUnnestExpressionWithOptAliasAndOffset, (*printer).visitUnnestExpressionWithOptAliasAndOffset)
+	registerNode(&r, googlesql.ASTNodeKindAstUnpivotClause, (*printer).visitUnpivotClause)
+	registerNode(&r, googlesql.ASTNodeKindAstUnpivotInItem, (*printer).visitUnpivotInItem)
+	registerNode(&r, googlesql.ASTNodeKindAstUnpivotInItemLabel, (*printer).visitUnpivotInItemLabel)
+	registerNode(&r, googlesql.ASTNodeKindAstUnpivotInItemList, (*printer).visitUnpivotInItemList)
+	registerNodeKind[*googlesql.ASTUntilClause](&r, googlesql.ASTNodeKindAstUntilClause)
+	registerNodeKind[*googlesql.ASTUpdateConstructor](&r, googlesql.ASTNodeKindAstUpdateConstructor)
+	registerNode(&r, googlesql.ASTNodeKindAstUpdateItem, (*printer).visitUpdateItem)
+	registerNode(&r, googlesql.ASTNodeKindAstUpdateItemList, (*printer).visitUpdateItemList)
+	registerNode(&r, googlesql.ASTNodeKindAstUpdateSetValue, (*printer).visitUpdateSetValue)
+	registerNode(&r, googlesql.ASTNodeKindAstUpdateStatement, (*printer).visitUpdateStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstUsingClause, (*printer).visitUsingClause)
+	registerNode(&r, googlesql.ASTNodeKindAstVariableDeclaration, (*printer).visitVariableDeclaration)
+	registerNodeKind[*googlesql.ASTWhenThenClause](&r, googlesql.ASTNodeKindAstWhenThenClause)
+	registerNodeKind[*googlesql.ASTWhenThenClauseList](&r, googlesql.ASTNodeKindAstWhenThenClauseList)
+	registerNode(&r, googlesql.ASTNodeKindAstWhereClause, (*printer).visitWhereClause)
+	registerNode(&r, googlesql.ASTNodeKindAstWhileStatement, (*printer).visitWhileStatement)
+	registerNode(&r, googlesql.ASTNodeKindAstWindowClause, (*printer).visitWindowClause)
+	registerNodeKind[*googlesql.ASTWindowDefinition](&r, googlesql.ASTNodeKindAstWindowDefinition)
+	registerNode(&r, googlesql.ASTNodeKindAstWindowFrame, (*printer).visitWindowFrame)
+	registerNode(&r, googlesql.ASTNodeKindAstWindowFrameExpr, (*printer).visitWindowFrameExpr)
+	registerNode(&r, googlesql.ASTNodeKindAstWindowSpecification, (*printer).visitWindowSpecification)
+	registerNode(&r, googlesql.ASTNodeKindAstWithClause, (*printer).visitWithClause)
+	registerNode(&r, googlesql.ASTNodeKindAstWithClauseEntry, (*printer).visitWithClauseEntry)
+	registerNode(&r, googlesql.ASTNodeKindAstWithConnectionClause, (*printer).visitWithConnectionClause)
+	registerNode(&r, googlesql.ASTNodeKindAstWithExpression, (*printer).visitWithExpression)
+	registerNode(&r, googlesql.ASTNodeKindAstWithModifier, (*printer).visitWithModifier)
+	registerNode(&r, googlesql.ASTNodeKindAstWithOffset, (*printer).visitWithOffset)
+	registerNode(&r, googlesql.ASTNodeKindAstWithPartitionColumnsClause, (*printer).visitWithPartitionColumnsClause)
+	registerNode(&r, googlesql.ASTNodeKindAstWithReportModifier, (*printer).visitWithReportModifier)
+	registerNode(&r, googlesql.ASTNodeKindAstWithWeight, (*printer).visitWithWeight)
+	registerNode(&r, googlesql.ASTNodeKindAstYieldItemList, (*printer).visitYieldItemList)
+
+	registerAbstractVisitor(&r, (*printer).visitColumnSchema)
+	registerAbstractVisitor(&r, (*printer).visitDropIndexStatement)
+	registerAbstractVisitor(&r, (*printer).visitTableConstraint)
+
+	return r
 }
