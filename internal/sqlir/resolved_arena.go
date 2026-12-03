@@ -2980,6 +2980,16 @@ func (b *rawResolvedBuilder) extractCastLocked(idx uint32, node *googlesql.Resol
 	})
 }
 
+var cachedSigLangOpts *googlesql.LanguageOptions
+
+func sigLangOptsLocked() *googlesql.LanguageOptions {
+	if cachedSigLangOpts == nil {
+		cachedSigLangOpts = catalog.DefaultLSPLanguageOptions()
+	}
+
+	return cachedSigLangOpts
+}
+
 func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase) (funcKey, fullName, sqlName, sigs string) {
 	fn, err := base.Function()
 	if err != nil || isNilResolvedNode(fn) {
@@ -2998,10 +3008,12 @@ func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase) (funcKe
 		sqlName = fullName
 	}
 
-	if sqlName != "" && !strings.HasPrefix(sqlName, "$") {
+	// Skip internal operators ($equal, $greater_or_equal, $and, $add, etc.)
+	// whose SQLName ("=", ">=", "+") does not start with "$".
+	if funcKey != "" && !strings.HasPrefix(funcKey, "$") && sqlName != "" && !strings.HasPrefix(sqlName, "$") {
 		if doc, _, ok := funcdocs.LookupWithSafe(sqlName); !ok || len(doc.Signatures) == 0 {
 			if sigText, sigErr := fn.GetSupportedSignaturesUserFacingText(
-				catalog.DefaultLSPLanguageOptions(),
+				sigLangOptsLocked(),
 				googlesql.NamePrintingStyleKIfNamedOnly,
 				false,
 			); sigErr == nil {
