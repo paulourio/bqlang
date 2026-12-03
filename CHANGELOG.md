@@ -4,6 +4,33 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-03
+
+### Fixed
+
+- **Formatter, Extensions, & CLI**:
+  - Eliminated sentinel tag collision between `indentMarkerTag` (`"5"` -> `"8"`) and `horizontalTab` (`prefix + "5"`) so literal `\t<4-hex>\x1f` sequences round-trip losslessly.
+  - Preserved escape sequences (`\U`, `\u`, `\x`) inside `NUMERIC`/`BIGNUMERIC` string literals across both `LowerCase` and `UpperCase` numeric styles.
+  - Backed `extensions` comment and Jinja extraction with `internal/syntax.ScanWithFlags` (supporting `+` trim markers, all standard Jinja block tags, and `\x00` in comments) and made `formatter/template.go` placeholder naming collision-free and lossless across comment-adjacent Jinja blocks, col-0 multi-line expressions, `//` comments, and quoted tags.
+  - Bounded `bqlang.NewASTNode` recursion depth and cumulative `DebugString` bytes (`ErrASTDepthExceeded`, `ErrASTDebugStringLimitExceeded`), converted `countJoins` to an iterative loop, guarded formatter walker depth, routed all 8 uncached `Parenthesized()` calls through `treeCache.isParenthesized`, and asserted idempotency in `FuzzFormatArbitraryInput`.
+  - Hardened `bqfmt` and `bqdump` CLI I/O: honor `SIGINT`/`SIGTERM` cancellation in single-process and pool modes, skip non-regular `.sql` files (FIFOs), use synced atomic temp-file writes with symlink parent resolution, and enforce explicit read bounds.
+- **Linter, SQLIR, Syntax, & `lintcli`**:
+  - Enforced Fix Safety Invariant I2 on `TokenJinjaComment` (`{# ... #}`) and guarded out-of-span `a.Text` splices so autofixes and Quick Fixes never wipe Jinja comments into spaces.
+  - Carried `Store` and `ResolveMode` on `linter.PreparedInput` across `ParseInput`, `AnalyzeParsed`, `CheckPrepared`, `FixPrepared`, and `internal/analysis` (`preparedInputFor`, `Snapshot.FixAll`), restoring I4 semantic rollback on save and `BQL001` unused-`noqa` checks in resolved mode.
+  - Added canonical `syntax.QuoteBacktick` / `syntax.QuoteIdentIfNeeded` (escaping `\`, `` ` ``, `\n`, `\r`, control bytes, and reserved keywords) and domain-scoped project preservation in `normalizeTablePathParts`.
+  - Tracked `FlatAST.Truncated` when `DebugString(512)` skips deep subtrees (gating absence-based rules/fixes), added `lastChild` for $O(1)$ `FlatResolved` sibling appends, made `noqa` `isExplanationStart` and `andConjuncts` linear, added lazy `catStale` and `IsOverlay = true` on `ALTER TABLE` overlays in `linter`, and replaced `linter`'s WASM `collectStatementTableRefKeysLocked` walk with `flatAST.Scope().TableRefs()`.
+  - Fixed `lintcli` worker-pool `E2BIG` cliff (serializing flag options only into `BQLANG_LINT_WORKER_ARGS`), bypassed duplicate JSON/store work on the parent `local` slot, isolated per-request worker prefetch stores, skipped FIFOs during discovery, and added `SchemaDirs` + `SuggestTableName` targets to `lint_cache.db` digests.
+- **WASM, Workerpool, `bqconfig`, & Catalog**:
+  - Removed the `reclaimGen` check in `internal/wasm` that could skip C++ arena reclamation for concurrent callers crossing the reclaim budget during `drainFinalizers()`.
+  - Fixed `RestClient.doGET` to check `errHTTPUnauthorized` (HTTP 401 only) instead of hijacking global ADC on HTTP 403 IAM denials, and scoped `gcloudToken` fallback per OAuth scope.
+  - Fixed `Store.RefreshAll` resurrecting stale SQLite `latest_partition_cache` rows (and cleared `latestParts` on 404, `dryRuns` on `RefreshAll`, and `models`/`routines` on `RefreshTable`), lowercased `s.pending` lookup in `anyRefPendingLocked`, allowed stale disk reads into memory while offline/in backoff, unified `ParseTableRef` empty-segment rejection and domain-scoped project parsing, recorded pending ML models in `PredictOutput`/`missLog`, and upgraded `GetModel`/`GetRoutine` hits to `RLock`.
+  - Batched `diskCache.enforceByteCap` deletions into 64-row transactions across all tables by oldest `fetched_at` and pooled `*gzip.Writer` via `sync.Pool`.
+  - Deep-cloned `LoadedConfig.UI`, hardened symlink ownership checks in `bqconfig`, bounded `max_fix_iterations`, memoized `rebaseGlobSegments`, fixed TOML key unescaping in `keypos`, eliminated non-ASCII `levenshtein` churn in `SuggestTableName`, and closed child `Stdin` pipes on `workerpool` spawn errors.
+- **LSP, Analysis, & Editor Clients**:
+  - Preserved client-authoritative `doc.version` across `didSave` (using internal `contentGen` for fix staleness), guarded async `codeAction`/`codeAction/resolve` edits against version drift, fixed CRLF splits in `minimalReplacementBounds`, fixed mid-rune UTF-8 slicing in `formatExprSnippet`, decoupled workspace pull-refresh notifications from `didSave`/reload republishing, and bounded sync command queues and hover column tables.
+  - Added `runtime.KeepAlive` and `wasm.MaybeReclaim` in ephemeral WASM completion/hover/navigation/GROUP BY helpers, restored Hover/SignatureHelp/Definition on valid statements past the 64-statement / 64 KiB pinned WASM handle cap, stripped WASM handles from `lkgSnap` (with bounded `lkgEdits` and config-reload clearing), dropped read-only `entry.mu.Lock()` across `wasm.WithLock`, set `IsOverlay = true` on `ALTER TABLE`, replaced `collectStatementTableRefKeys` with `flatAST.Scope().TableRefs()`, and made inline-completion scanning linear.
+  - Hardened VS Code (`docVersions` deduplicating startup `didChange` replays, $O(N)$ bounded stdout framing, post-`didClose` diagnostic/cost filtering, preserving `item.command`, folder empty overrides, and currency-symbol hover formatting), Neovim (`handle_query_cost` checking existing loaded buffers without `bufadd()`), rollback-safe `atomicInstallDir`, bounded `fsbound.ReadFile` on `extensions.json`, `0o644` permissions in `editors.Export`/`rulegen.Write`, and `regexp.QuoteMeta` in `rulegen`.
+
 ## [1.15.0] - 2026-12-03
 
 ### Added
