@@ -913,9 +913,57 @@ func isMultilineLiteralOrCommentKind(kind syntax.TokenKind) bool {
 }
 
 func containsNoqaOrBqlint(raw string) bool {
-	lower := strings.ToLower(raw)
+	return containsASCIIFold(raw, "noqa") || containsASCIIFold(raw, "bqlint:")
+}
 
-	return strings.Contains(lower, "noqa") || strings.Contains(lower, "bqlint:")
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+
+	for i := range len(lowerPrefix) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+
+	if len(s) < n {
+		return false
+	}
+
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+
+		if hasASCIIPrefixFold(s[i:], lowerNeedle) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func stripCommentDelimiters(raw string, tok syntax.Token) (string, int) {
@@ -1312,9 +1360,7 @@ func isExplanationStart(s string) bool {
 		return true
 	}
 
-	lower := strings.ToLower(s)
-
-	return strings.HasPrefix(lower, "reason=")
+	return hasASCIIPrefixFold(s, "reason=")
 }
 
 func hasWordBoundary(lower, kw string) bool {

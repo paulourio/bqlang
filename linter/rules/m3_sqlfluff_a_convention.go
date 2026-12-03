@@ -715,6 +715,7 @@ func sfaBuildCV12Fix(
 	joins []*sfaCondlessJoin,
 ) []FixSpec {
 	var edits []EditSpec
+	var sourceSpans []syntax.ByteSpan
 	for _, j := range joins {
 		if len(j.preds) == 0 {
 			continue
@@ -725,6 +726,17 @@ func sfaBuildCV12Fix(
 		}
 
 		edits = append(edits, sfaCV12JoinEdits(ctx, a, j)...)
+		for _, p := range j.preds {
+			s, e := expandParenSpan(a, p, int(a.Nodes[p].Start), int(a.Nodes[p].End))
+			sourceSpans = append(sourceSpans, syntax.ByteSpan{Start: s, End: e})
+		}
+	}
+
+	for _, c := range conjuncts {
+		if !slices.Contains(moved, c) {
+			s, e := expandParenSpan(a, c, int(a.Nodes[c].Start), int(a.Nodes[c].End))
+			sourceSpans = append(sourceSpans, syntax.ByteSpan{Start: s, End: e})
+		}
 	}
 
 	edits = append(edits, sfaCV12WhereEdit(ctx, a, where, conjuncts, moved))
@@ -733,6 +745,7 @@ func sfaBuildCV12Fix(
 		Description:   "Move join conditions from WHERE into INNER JOIN ... ON",
 		Applicability: ApplicabilityUnsafe,
 		Edits:         sfaMergeTouchingEdits(edits),
+		SourceSpans:   sourceSpans,
 	}}
 }
 

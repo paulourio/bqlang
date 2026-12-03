@@ -13,7 +13,7 @@ import (
 // --- ST11: Unused outer join (catalog-resolved) ---
 
 func checkST11(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil || len(ctx.Resolved) == 0 || !ctx.FlatAST.HasKind(googlesql.ASTNodeKindAstJoin) {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated || len(ctx.Resolved) == 0 || !ctx.FlatAST.HasKind(googlesql.ASTNodeKindAstJoin) {
 		return
 	}
 

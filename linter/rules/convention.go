@@ -211,6 +211,7 @@ func checkCV05Node(ctx *ASTContext, nodeIdx uint32) {
 	rhsStart, rhsEnd := expandParenSpan(a, rhs, int(a.Nodes[rhs].Start), int(a.Nodes[rhs].End))
 
 	var edit EditSpec
+	var sourceSpans []syntax.ByteSpan
 	if rhsIsNull {
 		edit = EditSpec{
 			Start:   lhsEnd,
@@ -224,6 +225,7 @@ func checkCV05Node(ctx *ASTContext, nodeIdx uint32) {
 			End:     rhsEnd,
 			NewText: rhsText + " " + formattedKW,
 		}
+		sourceSpans = []syntax.ByteSpan{{Start: rhsStart, End: rhsEnd}}
 	}
 
 	ctx.Report(Finding{
@@ -235,6 +237,7 @@ func checkCV05Node(ctx *ASTContext, nodeIdx uint32) {
 				Description:   "Replace NULL comparison with " + formattedKW,
 				Applicability: ApplicabilityUnsafe,
 				Edits:         []EditSpec{edit},
+				SourceSpans:   sourceSpans,
 			},
 		},
 	})

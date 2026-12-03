@@ -50,60 +50,127 @@ func pathTail(parts []string) string {
 	return parts[len(parts)-1]
 }
 
-// normalizeTablePathParts splits a single backticked BigQuery dotted table
-// path (e.g. `proj.ds.users` -> ["proj", "ds", "users"]) so pathTail yields
-// BigQuery's implicit range variable ("users") rather than the full dotted path.
+// normalizeTablePathParts splits backticked BigQuery dotted table paths
+// (e.g. `proj.ds.users` -> ["proj", "ds", "users"]) while preserving
+// domain-scoped project prefixes (e.g. `example.com:proj.ds.tbl` or
+// `example.com:proj`.ds.tbl -> ["example.com:proj", "ds", "tbl"]).
 func normalizeTablePathParts(parts []string) []string {
-	if len(parts) != 1 {
+	if len(parts) == 0 {
 		return parts
 	}
 
-	s := parts[0]
-	if !strings.Contains(s, ".") {
+	if len(parts) == 1 {
+		if !tablePathSegmentNeedsSplit(parts[0]) {
+			return parts
+		}
+
+		return splitTablePathSegment(parts[0])
+	}
+
+	if !slices.ContainsFunc(parts, tablePathSegmentNeedsSplit) {
 		return parts
 	}
 
-	count := 0
-	for rest := s; ; {
-		idx := strings.IndexByte(rest, '.')
-		if idx < 0 {
-			if rest != "" {
-				count++
-			}
-
-			break
-		}
-
-		if idx > 0 {
-			count++
-		}
-
-		rest = rest[idx+1:]
-	}
-
-	if count == 0 {
-		return parts
-	}
-
-	out := make([]string, 0, count)
-	for rest := s; ; {
-		idx := strings.IndexByte(rest, '.')
-		if idx < 0 {
-			if rest != "" {
-				out = append(out, rest)
-			}
-
-			break
-		}
-
-		if idx > 0 {
-			out = append(out, rest[:idx])
-		}
-
-		rest = rest[idx+1:]
+	out := make([]string, 0, len(parts)+2)
+	for _, p := range parts {
+		out = append(out, splitTablePathSegment(p)...)
 	}
 
 	return out
+}
+
+func tablePathSegmentNeedsSplit(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	_, after, hasColon := strings.Cut(s, ":")
+	if !hasColon {
+		return strings.Contains(s, ".")
+	}
+
+	return strings.ContainsAny(after, ".:")
+}
+
+// splitTablePathSegment splits one BigQuery table path segment into its
+// constituent identifiers while keeping domain-scoped project IDs
+// (`example.com:proj`) intact.
+func splitTablePathSegment(s string) []string {
+	if !tablePathSegmentNeedsSplit(s) {
+		if s == "" {
+			return nil
+		}
+
+		return []string{s}
+	}
+
+	colon := strings.IndexByte(s, ':')
+	if colon >= 0 {
+		before := s[:colon]
+		after := s[colon+1:]
+		if colon2 := strings.IndexByte(after, ':'); colon2 >= 0 {
+			proj := s[:colon+1+colon2]
+			rest := after[colon2+1:]
+			out := make([]string, 0, 3)
+			if proj != "" {
+				out = append(out, proj)
+			}
+
+			return appendDotSegments(out, rest)
+		}
+
+		if strings.Contains(before, ".") {
+			// Domain-scoped project: example.com:proj.ds.tbl ->
+			// ["example.com:proj", "ds", "tbl"].
+			restSegs := appendDotSegments(nil, after)
+			if len(restSegs) == 0 {
+				return []string{s}
+			}
+
+			out := make([]string, 0, len(restSegs))
+			out = append(out, before+":"+restSegs[0])
+
+			return append(out, restSegs[1:]...)
+		}
+
+		// Legacy colon separator: proj:ds.tbl -> ["proj", "ds", "tbl"].
+		if strings.Contains(after, ".") {
+			out := make([]string, 0, 3)
+			if before != "" {
+				out = append(out, before)
+			}
+
+			return appendDotSegments(out, after)
+		}
+
+		return []string{s}
+	}
+
+	out := appendDotSegments(nil, s)
+	if len(out) == 0 {
+		return []string{s}
+	}
+
+	return out
+}
+
+func appendDotSegments(dst []string, s string) []string {
+	for rest := s; ; {
+		idx := strings.IndexByte(rest, '.')
+		if idx < 0 {
+			if rest != "" {
+				dst = append(dst, rest)
+			}
+
+			return dst
+		}
+
+		if idx > 0 {
+			dst = append(dst, rest[:idx])
+		}
+
+		rest = rest[idx+1:]
+	}
 }
 
 // collectEnclosingRoutineAndLoopVars returns lower-cased parameter names of
@@ -284,7 +351,7 @@ func splitQualifiedParts(parts []string) []string {
 			continue
 		}
 
-		for seg := range strings.SplitSeq(p, ".") {
+		for _, seg := range splitTablePathSegment(p) {
 			seg = strings.Trim(strings.TrimSpace(seg), "`")
 			if seg != "" {
 				out = append(out, seg)
@@ -2350,8 +2417,25 @@ func queryHasPipeOperator(a *sqlir.FlatAST, queryID uint32) bool {
 	return false
 }
 
+var pipeStageKindMask = func() [8]uint64 {
+	var mask [8]uint64
+	for k := googlesql.ASTNodeKind(0); int(k) < sqlir.NumASTNodeKinds; k++ {
+		if strings.HasPrefix(k.String(), "ASTNodeKindAstPipe") {
+			sqlir.SetKindMask(&mask, k)
+		}
+	}
+
+	return mask
+}()
+
 func isPipeStageKind(k googlesql.ASTNodeKind) bool {
-	return strings.HasPrefix(k.String(), "ASTNodeKindAstPipe")
+	if k < 0 || int(k) >= sqlir.NumASTNodeKinds {
+		return false
+	}
+
+	uk := uint32(k)
+
+	return pipeStageKindMask[uk>>6]&(uint64(1)<<(uk&63)) != 0
 }
 
 func isPipeStageNode(a *sqlir.FlatAST, id uint32) bool {

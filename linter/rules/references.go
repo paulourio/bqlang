@@ -86,7 +86,7 @@ type rf02Candidate struct {
 }
 
 func checkRF02(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 
@@ -2552,11 +2552,11 @@ func formatQualifierFromSource(a *sqlir.FlatAST, src fromSourceInfo) string {
 		exposed = pathTail(normalizeTablePathParts([]string{exposed}))
 	}
 
-	if exposed == "" || isSimpleIdent(exposed) {
-		return exposed
+	if exposed == "" {
+		return ""
 	}
 
-	return "`" + strings.ReplaceAll(exposed, "`", "\\`") + "`"
+	return syntax.QuoteIdentIfNeeded(exposed)
 }
 
 func formatPipeAsQualifier(a *sqlir.FlatAST, pipeAsNode uint32) string {
@@ -2571,23 +2571,6 @@ func formatPipeAsQualifier(a *sqlir.FlatAST, pipeAsNode uint32) string {
 	}
 
 	return ""
-}
-
-func isSimpleIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-
-	for i := range len(s) {
-		b := s[i]
-		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-		isDigit := b >= '0' && b <= '9'
-		if !isAlpha && (!isDigit || i == 0) {
-			return false
-		}
-	}
-
-	return true
 }
 
 // --- RF05: Special characters in backticked identifiers ---

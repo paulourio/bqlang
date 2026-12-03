@@ -117,6 +117,15 @@ func (l *Linter) FixPrepared(ctx context.Context, input PreparedInput, opts FixO
 		opts.ClientLSPDefined = input.ClientLSPDefined
 	}
 
+	if opts.Store == nil {
+		opts.Store = input.Store
+	}
+
+	if opts.Resolve == nil && input.ResolveMode != "" {
+		rm := input.ResolveMode
+		opts.Resolve = &rm
+	}
+
 	return l.runFixLoop(ctx, input.Source, &input, opts)
 }
 

@@ -127,7 +127,7 @@ func TestASTDispatcherPruneAndDispatch(t *testing.T) {
 	}
 
 	var reported []rules.Finding
-	ctx := rules.NewASTContext("", flatAST.SQL, flatAST, nil, nil, nil, func(f rules.Finding) {
+	ctx := rules.NewASTContext(flatAST.SQL, flatAST, nil, nil, nil, func(f rules.Finding) {
 		reported = append(reported, f)
 	})
 	disp.Dispatch(ctx, flatAST, prunedFull)

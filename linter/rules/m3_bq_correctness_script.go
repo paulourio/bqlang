@@ -175,7 +175,7 @@ type bqc005State struct {
 }
 
 func checkBQC005(ctx *ScriptContext) {
-	if ctx == nil || len(ctx.Statements) == 0 {
+	if ctx == nil || len(ctx.Statements) == 0 || scriptHasTruncatedAST(ctx.Statements) {
 		return
 	}
 
@@ -574,8 +574,18 @@ func bqg004HasVariableDecl(stmts []ScriptStmt) bool {
 	return false
 }
 
+func scriptHasTruncatedAST(stmts []ScriptStmt) bool {
+	for i := range stmts {
+		if stmts[i].FlatAST != nil && stmts[i].FlatAST.Truncated {
+			return true
+		}
+	}
+
+	return false
+}
+
 func checkBQG004Script(ctx *ScriptContext) {
-	if ctx == nil || len(ctx.Statements) == 0 || !bqg004HasVariableDecl(ctx.Statements) {
+	if ctx == nil || len(ctx.Statements) == 0 || scriptHasTruncatedAST(ctx.Statements) || !bqg004HasVariableDecl(ctx.Statements) {
 		return
 	}
 
@@ -778,7 +788,7 @@ func bqg004DeclareRemovalFix(src string, spans *m3cScriptSpans, st ScriptStmt, a
 // --- BQG004 (AST part): unreferenced GQL LET variables ---
 
 func checkBQG004LetNode(ctx *ASTContext, defID uint32) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 

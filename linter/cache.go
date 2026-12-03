@@ -127,6 +127,7 @@ type CacheConfigInput struct {
 	DefaultProject     string
 	DefaultDataset     string
 	BigQueryAPIEnabled bool
+	SchemaDirs         []string
 	PrintOptions       *formatter.PrintOptions
 	UnsafeFixes        bool
 	FormatAfterFix     bqconfig.FormatAfterFixMode
@@ -148,6 +149,7 @@ func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 		writeHashString(h, in.DefaultProject)
 		writeHashString(h, in.DefaultDataset)
 		writeHashBool(h, in.BigQueryAPIEnabled)
+		writeSchemaDirsHash(h, in.SchemaDirs)
 	}
 
 	writeHashJSON(h, in.PrintOptions)
@@ -173,6 +175,63 @@ func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 	copy(out[:], h.Sum(nil))
 
 	return out
+}
+
+func writeSchemaDirsHash(h *hashBuf, dirs []string) {
+	norm := normalizeSchemaDirs(dirs)
+	writeHashInt64(h, int64(len(norm)))
+	for _, d := range norm {
+		writeHashString(h, d)
+	}
+}
+
+// normalizeSchemaDirs cleans, deduplicates, and sorts schema directories into
+// a new slice without mutating the caller's slice.
+func normalizeSchemaDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+
+		out = append(out, filepath.Clean(d))
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	slices.Sort(out)
+
+	return slices.Compact(out)
+}
+
+func effectiveSchemaDirs(eff effectiveConfig) []string {
+	if !eff.resolve {
+		return nil
+	}
+
+	if eff.store != nil {
+		if getter, ok := any(eff.store).(interface{ SchemaDirs() []string }); ok {
+			return normalizeSchemaDirs(getter.SchemaDirs())
+		}
+	}
+
+	var combined []string
+	if eff.loaded != nil && eff.loaded.LSP != nil && len(eff.loaded.LSP.SchemaDirs) > 0 {
+		combined = append(combined, eff.loaded.LSP.SchemaDirs...)
+	}
+
+	if eff.precInput.ClientLSP != nil && eff.precInput.ClientLSPDefined.SchemaDirs && len(eff.precInput.ClientLSP.SchemaDirs) > 0 {
+		combined = append(combined, eff.precInput.ClientLSP.SchemaDirs...)
+	}
+
+	return normalizeSchemaDirs(combined)
 }
 
 func writeRuleOptionsHash(h *hashBuf, opts map[string]bqconfig.RuleOptions) {
@@ -250,6 +309,7 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 		DefaultProject:     defProj,
 		DefaultDataset:     defDS,
 		BigQueryAPIEnabled: bqAPI,
+		SchemaDirs:         effectiveSchemaDirs(eff),
 		PrintOptions:       printOpts,
 		UnsafeFixes:        unsafeFixes,
 		FormatAfterFix:     formatAfterFix,
@@ -313,6 +373,7 @@ func ComputeSchemaDigestWithCatalog(
 		meta, ok := lookupRefForSchemaDigest(ctx, store, ref, waitTimeout)
 		if !ok || meta == nil {
 			writeHashString(h, "missing")
+			hashMissingTableSuggestions(h, store, ref)
 
 			continue
 		}
@@ -325,6 +386,20 @@ func ComputeSchemaDigestWithCatalog(
 	hashRoutineDigestSection(ctx, h, store, routineRefs, waitTimeout)
 
 	return h.Sum(nil)
+}
+
+func hashMissingTableSuggestions(h *hashBuf, store *catalog.Store, ref catalog.TableRef) {
+	if store == nil || ref.Table == "" {
+		return
+	}
+
+	writeHashString(h, store.SuggestTableName([]string{ref.Table}))
+	if ref.Dataset != "" {
+		writeHashString(h, store.SuggestTableName([]string{ref.Dataset, ref.Table}))
+		if ref.Project != "" {
+			writeHashString(h, store.SuggestTableName([]string{ref.Project, ref.Dataset, ref.Table}))
+		}
+	}
 }
 
 func hashModelDigestSection(

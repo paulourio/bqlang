@@ -135,7 +135,7 @@ func TestBQI006ClassifyMatchesPerNodePredicates(t *testing.T) {
 func TestBQI006ScalesLinearlyWithNesting(t *testing.T) {
 	measure := func(depth int) float64 {
 		a := parseDupFlatAST(t, strings.TrimSuffix(benchdata.DeepNesting(depth), ";\n"))
-		ctx := NewASTContext("d.sql", a.SQL, a, nil, nil, nil, func(Finding) {})
+		ctx := NewASTContext(a.SQL, a, nil, nil, nil, func(Finding) {})
 		var selCols []uint32
 		for i := range a.Nodes {
 			if a.Kind(uint32(i)) == googlesql.ASTNodeKindAstSelectColumn {

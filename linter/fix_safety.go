@@ -104,11 +104,53 @@ func mapSingleFindingFix(
 		allContiguous = false
 	}
 
+	// Guard rules that splice a.Text(otherNode) from Projected.SQL: hidden
+	// {# ... #} or {% ... %} tokens were projected to spaces and would be
+	// silently corrupted if copied from outside the edit spans.
+	srcContiguous, keep := checkFixSourceSpansI2(input, st, code, fx.SourceSpans, mapped.Edits, isOrigSpan)
+	if !keep {
+		return Fix{}, false
+	}
+
+	if !srcContiguous {
+		allContiguous = false
+	}
+
 	if !allContiguous && (mapped.Applicability == ApplicabilitySafe || mapped.Applicability == ApplicabilityUnsafe) {
 		mapped.Applicability = ApplicabilityDisplayOnly
 	}
 
 	return mapped, true
+}
+
+func checkFixSourceSpansI2(
+	input PreparedInput,
+	st *PreparedStatement,
+	code string,
+	sourceSpans []syntax.ByteSpan,
+	mappedEdits []Edit,
+	isOrigSpan bool,
+) (contiguous, keep bool) {
+	contiguous = true
+	for _, srcSpan := range sourceSpans {
+		mappedSrc, ok, valid := mapFixEdit(input, st, rules.EditSpec{
+			Start: srcSpan.Start,
+			End:   srcSpan.End,
+		}, isOrigSpan)
+		if !valid {
+			return false, false
+		}
+
+		if !ok || editViolatesJinjaI2(input, code, mappedSrc) {
+			if !fixViolatesJinjaI2(input, code, mappedEdits) && !fixLeaksJinjaPlaceholder(mappedEdits) {
+				return false, false
+			}
+
+			contiguous = false
+		}
+	}
+
+	return contiguous, true
 }
 
 // textIntroducesComment reports whether text scans to at least one SQL or Jinja
@@ -256,39 +298,63 @@ func editViolatesJinjaI2(input PreparedInput, code string, ed Edit) bool {
 }
 
 func isInsideSingleJinjaDelimiters(tokens []syntax.Token, src string, ed Edit) bool {
-	for i := range tokens {
+	if len(tokens) == 0 {
+		return false
+	}
+
+	idx := sort.Search(len(tokens), func(i int) bool {
+		return tokens[i].End > ed.Start
+	})
+	if idx < len(tokens) && tokens[idx].Kind == syntax.TokenJinjaComment {
+		return isInsideJinjaCommentDelims(tokens[idx], src, ed)
+	}
+
+	for i := jinjaDelimBackscanStart(tokens, idx, ed.Start); i >= 0; i-- {
 		tok := tokens[i]
-		if tok.Start > ed.Start {
-			break
-		}
-
-		if tok.Kind == syntax.TokenJinjaComment {
-			openLen, closeLen := jinjaCommentDelimLens(tok.Text(src))
-			if openLen > 0 && closeLen > 0 &&
-				ed.Start >= tok.Start+openLen && ed.End <= tok.End-closeLen {
-				return true
-			}
-
-			continue
-		}
-
-		if tok.Kind != syntax.TokenJinjaExprOpen && tok.Kind != syntax.TokenJinjaBlockOpen {
-			continue
-		}
-
-		closeKind := syntax.TokenJinjaExprClose
-		if tok.Kind == syntax.TokenJinjaBlockOpen {
-			closeKind = syntax.TokenJinjaBlockClose
-		}
-
-		if closeTok, ok := findMatchingJinjaCloseToken(tokens, i, tok.Kind, closeKind); ok {
-			if ed.Start >= tok.End && ed.End <= closeTok.Start {
-				return true
+		switch tok.Kind {
+		case syntax.TokenJinjaExprOpen, syntax.TokenJinjaBlockOpen:
+			return matchesEnclosingJinjaClose(tokens, i, tok, ed)
+		case syntax.TokenJinjaExprClose, syntax.TokenJinjaBlockClose, syntax.TokenJinjaComment:
+			return false
+		default:
+			if tok.Mode != syntax.ModeJinjaExpr && tok.Mode != syntax.ModeJinjaTag {
+				return false
 			}
 		}
 	}
 
 	return false
+}
+
+func isInsideJinjaCommentDelims(tok syntax.Token, src string, ed Edit) bool {
+	openLen, closeLen := jinjaCommentDelimLens(tok.Text(src))
+
+	return openLen > 0 && closeLen > 0 &&
+		ed.Start >= tok.Start+openLen && ed.End <= tok.End-closeLen
+}
+
+func jinjaDelimBackscanStart(tokens []syntax.Token, idx, edStart int) int {
+	if idx == len(tokens) || tokens[idx].Start > edStart {
+		return idx - 1
+	}
+
+	if tokens[idx].Start == edStart &&
+		(tokens[idx].Kind == syntax.TokenJinjaExprClose || tokens[idx].Kind == syntax.TokenJinjaBlockClose) {
+		return idx - 1
+	}
+
+	return idx
+}
+
+func matchesEnclosingJinjaClose(tokens []syntax.Token, openIdx int, openTok syntax.Token, ed Edit) bool {
+	closeKind := syntax.TokenJinjaExprClose
+	if openTok.Kind == syntax.TokenJinjaBlockOpen {
+		closeKind = syntax.TokenJinjaBlockClose
+	}
+
+	closeTok, ok := findMatchingJinjaCloseToken(tokens, openIdx, openTok.Kind, closeKind)
+
+	return ok && ed.Start >= openTok.End && ed.End <= closeTok.Start
 }
 
 func findMatchingJinjaCloseToken(
@@ -367,10 +433,6 @@ func isBQL001JinjaCommentEdit(input PreparedInput, ed Edit) bool {
 	return sawComment
 }
 
-func isNonCommentJinjaToken(tok syntax.Token) bool {
-	return tok.IsJinja() && tok.Kind != syntax.TokenJinjaComment
-}
-
 func editOverlapsJinjaToken(tokens []syntax.Token, ed Edit) bool {
 	if len(tokens) == 0 {
 		return false
@@ -386,7 +448,7 @@ func editOverlapsJinjaToken(tokens []syntax.Token, ed Edit) bool {
 				break
 			}
 
-			if isNonCommentJinjaToken(tok) && tok.Start < ed.Start && ed.Start < tok.End {
+			if tok.IsJinja() && tok.Start < ed.Start && ed.Start < tok.End {
 				return true
 			}
 
@@ -397,7 +459,7 @@ func editOverlapsJinjaToken(tokens []syntax.Token, ed Edit) bool {
 			break
 		}
 
-		if isNonCommentJinjaToken(tok) && tok.Start < ed.End && ed.Start < tok.End {
+		if tok.IsJinja() && tok.Start < ed.End && ed.Start < tok.End {
 			return true
 		}
 	}

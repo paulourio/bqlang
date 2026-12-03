@@ -160,7 +160,7 @@ const rf01UnrecognizedPrefix = "Unrecognized name: "
 // The analyzer stops at its first error, so RF01 reports at most one
 // qualifier per analyzed statement.
 func checkRF01(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil || len(ctx.AnalyzeErrors) == 0 {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated || len(ctx.AnalyzeErrors) == 0 {
 		return
 	}
 
@@ -246,7 +246,7 @@ type rf03Shadows struct {
 }
 
 func checkRF03Node(ctx *ASTContext, selID uint32) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 

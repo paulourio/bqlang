@@ -145,7 +145,7 @@ func runSingleRuleWithScriptVars(
 	require.NotNil(t, binding.CheckASTNode)
 
 	var findings []rules.Finding
-	astCtx := rules.NewASTContext("test.sql", stmtSQL, ir.flatAST, ir.fr, nil, func(c string) bqconfig.RuleOptions {
+	astCtx := rules.NewASTContext(stmtSQL, ir.flatAST, ir.fr, nil, func(c string) bqconfig.RuleOptions {
 		if strings.EqualFold(c, code) {
 			return opts
 		}

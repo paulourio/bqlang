@@ -10,6 +10,7 @@ import (
 
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // --- BQI006: duplicated composite subexpressions -> WITH(v AS expr, ...) ---
@@ -125,6 +126,7 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 			Description:   "Factor the repeated subexpression into an inline WITH() binding",
 			Applicability: ApplicabilityDisplayOnly,
 			Edits:         []EditSpec{{Start: rootStart, End: rootEnd, NewText: newText}},
+			SourceSpans:   []syntax.ByteSpan{{Start: rootStart, End: rootEnd}},
 		}},
 	})
 }
@@ -343,6 +345,7 @@ func checkBQI007Node(ctx *ASTContext, nodeIdx uint32) {
 			Description:   fmt.Sprintf("Name the window %s in a WINDOW clause and reference it with OVER %s", name, name),
 			Applicability: ApplicabilityUnsafe,
 			Edits:         edits,
+			SourceSpans:   []syntax.ByteSpan{nodeSpan(a, group[0])},
 		}},
 	})
 }

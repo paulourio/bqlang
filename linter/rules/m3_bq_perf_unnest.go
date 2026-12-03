@@ -26,7 +26,7 @@ type bqp018Target struct {
 }
 
 func checkBQP018Node(ctx *ASTContext, nodeIdx uint32) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 

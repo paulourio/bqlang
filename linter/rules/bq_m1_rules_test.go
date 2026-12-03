@@ -111,7 +111,7 @@ func runSingleRuleOnSQL(
 	}
 
 	if binding.CheckASTNode != nil && flatAST != nil && flatAST.TriggerMask.Has(binding.RequiredTokens) {
-		astCtx := rules.NewASTContext("test.sql", stmtSQL, flatAST, fr, nil, ruleOptsFn, func(f rules.Finding) {
+		astCtx := rules.NewASTContext(stmtSQL, flatAST, fr, nil, ruleOptsFn, func(f rules.Finding) {
 			if f.Code == "" {
 				f.Code = code
 			}
@@ -131,7 +131,6 @@ func runSingleRuleOnSQL(
 			resolved = []*sqlir.FlatResolved{fr}
 		}
 		stmtCtx := &rules.StmtContext{
-			FilePath:         "test.sql",
 			StmtSQL:          stmtSQL,
 			FlatAST:          flatAST,
 			Resolved:         resolved,

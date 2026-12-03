@@ -331,12 +331,14 @@ func TestM12Wave1Regressions(t *testing.T) {
 		commentQueries := []struct {
 			code string
 			sql  string
+			want linter.Applicability
 		}{
-			{code: "AL09", sql: "SELECT user_id /* keep */ AS user_id FROM users;\n"},
-			{code: "AL09", sql: "SELECT user_id AS /* keep */ user_id FROM users;\n"},
-			{code: "AL05", sql: "SELECT 1 AS c FROM users AS /* keep */ u;\n"},
-			{code: "ST01", sql: "SELECT CASE WHEN user_id > 0 THEN 1 ELSE /* keep */ NULL END AS f FROM users;\n"},
-			{code: "ST01", sql: "SELECT CASE WHEN user_id > 0 THEN 1 ELSE {# keep #} NULL END AS f FROM users;\n"},
+			{code: "AL09", sql: "SELECT user_id /* keep */ AS user_id FROM users;\n", want: linter.ApplicabilityUnsafe},
+			{code: "AL09", sql: "SELECT user_id AS /* keep */ user_id FROM users;\n", want: linter.ApplicabilityUnsafe},
+			{code: "AL05", sql: "SELECT 1 AS c FROM users AS /* keep */ u;\n", want: linter.ApplicabilityUnsafe},
+			{code: "ST01", sql: "SELECT CASE WHEN user_id > 0 THEN 1 ELSE /* keep */ NULL END AS f FROM users;\n", want: linter.ApplicabilityUnsafe},
+			// Jinja comments are projected to blank spaces, so I2 blocks fixes overlapping them as DisplayOnly.
+			{code: "ST01", sql: "SELECT CASE WHEN user_id > 0 THEN 1 ELSE {# keep #} NULL END AS f FROM users;\n", want: linter.ApplicabilityDisplayOnly},
 		}
 
 		for _, tc := range commentQueries {
@@ -353,7 +355,7 @@ func TestM12Wave1Regressions(t *testing.T) {
 			}
 			require.NotNil(t, matched, "expected %s on %s", tc.code, tc.sql)
 			require.NotEmpty(t, matched.Fixes)
-			assert.Equal(t, linter.ApplicabilityUnsafe, matched.Fixes[0].Applicability, "expected Unsafe for %s on %s", tc.code, tc.sql)
+			assert.Equal(t, tc.want, matched.Fixes[0].Applicability, "expected %v for %s on %s", tc.want, tc.code, tc.sql)
 
 			res, fixErr := lRes.Fix(t.Context(), tc.sql, linter.FixOptions{
 				CheckOptions: linter.CheckOptions{Filename: "i1_comment.sql.j2"},

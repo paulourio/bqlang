@@ -1,9 +1,8 @@
 package rules
 
 import (
-	"strings"
-
 	"github.com/paulourio/bqlang/internal/foldkey"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // m3bReservedKeywords lists the GoogleSQL reserved keywords (plus the
@@ -115,11 +114,7 @@ func m3bIsSimpleIdentifier(s string) bool {
 }
 
 // m3bQuoteIdentIfNeeded renders name as an identifier, backtick-quoting it
-// when it is not a simple identifier or is a keyword.
+// when it is not a simple identifier or is a reserved keyword/niladic function.
 func m3bQuoteIdentIfNeeded(name string) string {
-	if m3bIsSimpleIdentifier(name) && !m3bIsKeyword(name) && !m3bInSet(m3bNiladicFunctions, name) {
-		return name
-	}
-
-	return "`" + strings.ReplaceAll(name, "`", "\\`") + "`"
+	return syntax.QuoteIdentIfNeeded(name)
 }

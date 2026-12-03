@@ -275,7 +275,7 @@ func fromSourceAliasSpan(a *sqlir.FlatAST, src fromSourceInfo) syntax.ByteSpan {
 // --- AL05: Unused table alias (TierHybrid) ---
 
 func checkAL05(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 

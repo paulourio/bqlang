@@ -266,6 +266,7 @@ func cloneFindings(src []rules.Finding) []rules.Finding {
 			fixes := make([]rules.FixSpec, len(f.Fixes))
 			for j, fx := range f.Fixes {
 				fx.Edits = slices.Clone(fx.Edits)
+				fx.SourceSpans = slices.Clone(fx.SourceSpans)
 				fixes[j] = fx
 			}
 
@@ -285,7 +286,7 @@ func estimateStmtLintEntryBytes(findings []rules.Finding, restCount int) int64 {
 		total += 96 + int64(len(f.Code)) + int64(len(f.Message)) + int64(len(f.Tags))
 		for j := range f.Fixes {
 			fx := &f.Fixes[j]
-			total += 56 + int64(len(fx.Description))
+			total += 56 + int64(len(fx.Description)) + int64(len(fx.SourceSpans))*16
 			for k := range fx.Edits {
 				total += 32 + int64(len(fx.Edits[k].NewText))
 			}

@@ -154,7 +154,7 @@ func isOnlyHorizWSToLineEnd(sql string, off int) bool {
 // --- ST03: Unused CTE in WITH / Pipe |> WITH ---
 
 func checkST03(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil {
+	if ctx == nil || ctx.FlatAST == nil || ctx.FlatAST.Truncated {
 		return
 	}
 

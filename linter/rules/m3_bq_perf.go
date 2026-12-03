@@ -217,7 +217,8 @@ func subtreeHasKind(a *sqlir.FlatAST, rootID uint32, kinds ...googlesql.ASTNodeK
 	return false
 }
 
-// andConjuncts flattens top-level AND chains of exprID into their operands.
+// andConjuncts flattens top-level AND chains of exprID into their operands
+// iteratively in left-to-right source order.
 func andConjuncts(a *sqlir.FlatAST, exprID uint32) []uint32 {
 	if exprID == sqlir.InvalidNode {
 		return nil
@@ -227,12 +228,26 @@ func andConjuncts(a *sqlir.FlatAST, exprID uint32) []uint32 {
 		return []uint32{exprID}
 	}
 
-	var out []uint32
-	a.ForEachChild(exprID, func(c uint32) bool {
-		out = append(out, andConjuncts(a, c)...)
+	var (
+		out   []uint32
+		stack = []uint32{exprID}
+	)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if a.Kind(cur) != googlesql.ASTNodeKindAstAndExpr {
+			out = append(out, cur)
 
-		return true
-	})
+			continue
+		}
+
+		base := len(stack)
+		for c := a.Nodes[cur].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+			stack = append(stack, c)
+		}
+
+		slices.Reverse(stack[base:])
+	}
 
 	return out
 }

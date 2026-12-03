@@ -253,6 +253,7 @@ func freshPreparedInput(in PreparedInput) PreparedInput {
 			Tokens:       a.Tokens,
 			TriggerMask:  a.TriggerMask,
 			UsedFallback: a.UsedFallback,
+			Truncated:    a.Truncated,
 		}
 	}
 
@@ -271,6 +272,6 @@ func TestFreshPreparedInputCopiesEveryField(t *testing.T) {
 
 	require.Equal(t, []string{
 		"SQL", "Nodes", "ExprHashes", "KindPresent", "AuxPayloads",
-		"Strings", "Tokens", "TriggerMask", "UsedFallback",
+		"Strings", "Tokens", "TriggerMask", "UsedFallback", "Truncated",
 	}, exported)
 }

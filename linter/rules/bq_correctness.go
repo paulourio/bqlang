@@ -503,16 +503,22 @@ func containsSubquery(a *sqlir.FlatAST, rootID uint32) bool {
 func collectNotInLHSColumnRefs(a *sqlir.FlatAST, inNodeID, lhsID uint32) ([][]string, bool) {
 	boundVars := make(map[string]int)
 	var refs [][]string
-	if !walkExprColRefs(a, inNodeID, lhsID, boundVars, &refs) {
+	if !walkExprColRefs(a, inNodeID, lhsID, boundVars, &refs, 0) {
 		return nil, false
 	}
 
 	return refs, true
 }
 
-func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
+const maxExprColRefDepth = 512
+
+func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	if a == nil || id == sqlir.InvalidNode {
 		return true
+	}
+
+	if depth >= maxExprColRefDepth {
+		return false
 	}
 
 	switch a.Kind(id) {
@@ -528,13 +534,13 @@ func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string
 		return false
 
 	case googlesql.ASTNodeKindAstDotIdentifier:
-		return walkDotIdentColRefs(a, inNodeID, id, boundVars, refs)
+		return walkDotIdentColRefs(a, inNodeID, id, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstDotGeneralizedField,
 		googlesql.ASTNodeKindAstIntervalExpr,
 		googlesql.ASTNodeKindAstStructConstructorArg,
 		googlesql.ASTNodeKindAstNewConstructorArg:
-		return walkExprColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs)
+		return walkExprColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstPathExpression:
 		return walkPathExprColRefs(a, inNodeID, id, boundVars, refs)
@@ -544,11 +550,11 @@ func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string
 		return name == "" || boundVars[strings.ToLower(name)] > 0
 
 	case googlesql.ASTNodeKindAstFunctionCall:
-		return walkFuncCallColRefs(a, inNodeID, id, boundVars, refs)
+		return walkFuncCallColRefs(a, inNodeID, id, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstCastExpression:
 		first := a.Nodes[id].FirstChild
-		if !walkExprColRefs(a, inNodeID, first, boundVars, refs) {
+		if !walkExprColRefs(a, inNodeID, first, boundVars, refs, depth+1) {
 			return false
 		}
 		if first == sqlir.InvalidNode {
@@ -559,7 +565,7 @@ func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string
 			return true
 		}
 
-		return walkChildrenColRefs(a, inNodeID, a.Nodes[typeNode].NextSibling, boundVars, refs)
+		return walkChildrenColRefs(a, inNodeID, a.Nodes[typeNode].NextSibling, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstNamedArgument,
 		googlesql.ASTNodeKindAstExtractExpression,
@@ -569,13 +575,13 @@ func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string
 			return true
 		}
 
-		return walkChildrenColRefs(a, inNodeID, a.Nodes[first].NextSibling, boundVars, refs)
+		return walkChildrenColRefs(a, inNodeID, a.Nodes[first].NextSibling, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstLambda:
-		return walkLambdaColRefs(a, inNodeID, id, boundVars, refs)
+		return walkLambdaColRefs(a, inNodeID, id, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstWithExpression:
-		return walkWithExprColRefs(a, inNodeID, id, boundVars, refs)
+		return walkWithExprColRefs(a, inNodeID, id, boundVars, refs, depth+1)
 
 	case googlesql.ASTNodeKindAstBracedConstructorLhs,
 		googlesql.ASTNodeKindAstSystemVariableExpr,
@@ -592,13 +598,13 @@ func walkExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string
 		return true
 
 	default:
-		return walkChildrenColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs)
+		return walkChildrenColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs, depth+1)
 	}
 }
 
-func walkChildrenColRefs(a *sqlir.FlatAST, inNodeID, startChild uint32, boundVars map[string]int, refs *[][]string) bool {
+func walkChildrenColRefs(a *sqlir.FlatAST, inNodeID, startChild uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	for c := startChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		if !walkExprColRefs(a, inNodeID, c, boundVars, refs) {
+		if !walkExprColRefs(a, inNodeID, c, boundVars, refs, depth) {
 			return false
 		}
 	}
@@ -606,7 +612,7 @@ func walkChildrenColRefs(a *sqlir.FlatAST, inNodeID, startChild uint32, boundVar
 	return true
 }
 
-func walkDotIdentColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
+func walkDotIdentColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	if parts, ok := columnRefParts(a, id); ok {
 		if boundVars[strings.ToLower(parts[0])] > 0 {
 			return true
@@ -619,7 +625,7 @@ func walkDotIdentColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[st
 		return true
 	}
 
-	return walkExprColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs)
+	return walkExprColRefs(a, inNodeID, a.Nodes[id].FirstChild, boundVars, refs, depth)
 }
 
 func walkPathExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
@@ -638,7 +644,7 @@ func walkPathExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[st
 	return true
 }
 
-func walkFuncCallColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
+func walkFuncCallColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	if fnName, _ := functionCallNameAndArgs(a, id); isAggregateFunctionName(fnName) {
 		return false
 	}
@@ -648,10 +654,10 @@ func walkFuncCallColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[st
 		return true
 	}
 
-	return walkChildrenColRefs(a, inNodeID, a.Nodes[first].NextSibling, boundVars, refs)
+	return walkChildrenColRefs(a, inNodeID, a.Nodes[first].NextSibling, boundVars, refs, depth)
 }
 
-func walkLambdaColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
+func walkLambdaColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	argList := a.Nodes[id].FirstChild
 	if argList == sqlir.InvalidNode {
 		return true
@@ -676,10 +682,10 @@ func walkLambdaColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[stri
 
 	body := a.Nodes[argList].NextSibling
 
-	return walkExprColRefs(a, inNodeID, body, boundVars, refs)
+	return walkExprColRefs(a, inNodeID, body, boundVars, refs, depth)
 }
 
-func walkWithExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string) bool {
+func walkWithExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[string]int, refs *[][]string, depth int) bool {
 	varList := a.Nodes[id].FirstChild
 	if varList == sqlir.InvalidNode {
 		return true
@@ -697,7 +703,7 @@ func walkWithExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[st
 			if a.Kind(c) == googlesql.ASTNodeKindAstAlias {
 				continue
 			}
-			if !walkExprColRefs(a, inNodeID, c, boundVars, refs) {
+			if !walkExprColRefs(a, inNodeID, c, boundVars, refs, depth) {
 				return false
 			}
 		}
@@ -711,7 +717,7 @@ func walkWithExprColRefs(a *sqlir.FlatAST, inNodeID, id uint32, boundVars map[st
 
 	body := a.Nodes[varList].NextSibling
 
-	return walkExprColRefs(a, inNodeID, body, boundVars, refs)
+	return walkExprColRefs(a, inNodeID, body, boundVars, refs, depth)
 }
 
 func enclosingScopesExposeParts(a *sqlir.FlatAST, fromNode uint32, parts []string) bool {

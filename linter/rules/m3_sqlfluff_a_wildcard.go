@@ -8,6 +8,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // --- AM04: wildcard projections with an unknown output column count ---
@@ -498,41 +499,5 @@ func sfaExpansionNames(cols []sqlir.OutputColumnInfo, prefix string) ([]string, 
 
 // sfaQuoteIdent backtick-quotes name unless it is a plain non-reserved identifier.
 func sfaQuoteIdent(name string) string {
-	plain := name != ""
-	for i := 0; i < len(name) && plain; i++ {
-		b := name[i]
-		switch {
-		case b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'):
-		case b >= '0' && b <= '9' && i > 0:
-		default:
-			plain = false
-		}
-	}
-
-	if plain {
-		if _, reserved := sfaReservedKeywords[strings.ToUpper(name)]; !reserved {
-			return name
-		}
-	}
-
-	return "`" + strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), "`", "\\`") + "`"
-}
-
-// sfaReservedKeywords lists GoogleSQL reserved keywords that cannot appear as
-// unquoted identifiers.
-var sfaReservedKeywords = map[string]struct{}{
-	"ALL": {}, "AND": {}, "ANY": {}, "ARRAY": {}, "AS": {}, "ASC": {}, "ASSERT_ROWS_MODIFIED": {},
-	"AT": {}, "BETWEEN": {}, "BY": {}, "CASE": {}, "CAST": {}, "COLLATE": {}, "CONTAINS": {},
-	"CREATE": {}, "CROSS": {}, "CUBE": {}, "CURRENT": {}, "DEFAULT": {}, "DEFINE": {}, "DESC": {},
-	"DISTINCT": {}, "ELSE": {}, "END": {}, "ENUM": {}, "ESCAPE": {}, "EXCEPT": {}, "EXCLUDE": {},
-	"EXISTS": {}, "EXTRACT": {}, "FALSE": {}, "FETCH": {}, "FOLLOWING": {}, "FOR": {}, "FROM": {},
-	"FULL": {}, "GROUP": {}, "GROUPING": {}, "GROUPS": {}, "HASH": {}, "HAVING": {}, "IF": {},
-	"IGNORE": {}, "IN": {}, "INNER": {}, "INTERSECT": {}, "INTERVAL": {}, "INTO": {}, "IS": {},
-	"JOIN": {}, "LATERAL": {}, "LEFT": {}, "LIKE": {}, "LIMIT": {}, "LOOKUP": {}, "MERGE": {},
-	"NATURAL": {}, "NEW": {}, "NO": {}, "NOT": {}, "NULL": {}, "NULLS": {}, "OF": {}, "ON": {},
-	"OR": {}, "ORDER": {}, "OUTER": {}, "OVER": {}, "PARTITION": {}, "PRECEDING": {}, "PROTO": {},
-	"QUALIFY": {}, "RANGE": {}, "RECURSIVE": {}, "RESPECT": {}, "RIGHT": {}, "ROLLUP": {},
-	"ROWS": {}, "SELECT": {}, "SET": {}, "SOME": {}, "STRUCT": {}, "TABLESAMPLE": {}, "THEN": {},
-	"TO": {}, "TREAT": {}, "TRUE": {}, "UNBOUNDED": {}, "UNION": {}, "UNNEST": {}, "USING": {},
-	"WHEN": {}, "WHERE": {}, "WINDOW": {}, "WITH": {}, "WITHIN": {},
+	return syntax.QuoteIdentIfNeeded(name)
 }

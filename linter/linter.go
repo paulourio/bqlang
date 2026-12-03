@@ -193,6 +193,8 @@ type PreparedInput struct {
 	ClientLintDefined bqconfig.LintDefinedFields
 	ClientLSP         *bqconfig.LSPOptions
 	ClientLSPDefined  bqconfig.LSPDefinedFields
+	Store             *catalog.Store
+	ResolveMode       bqconfig.ResolveMode
 }
 
 // Linter evaluates SQL diagnostics and autofixes using pure-Go flat IR and
@@ -355,6 +357,12 @@ func (l *Linter) CheckPrepared(ctx context.Context, input PreparedInput) ([]Diag
 		return nil, err
 	}
 
+	var resolvePtr *bqconfig.ResolveMode
+	if input.ResolveMode != "" {
+		rm := input.ResolveMode
+		resolvePtr = &rm
+	}
+
 	eff, err := l.resolveEffectiveConfig(CheckOptions{
 		Filename:          input.Filename,
 		Config:            input.Config,
@@ -363,6 +371,8 @@ func (l *Linter) CheckPrepared(ctx context.Context, input PreparedInput) ([]Diag
 		ClientLintDefined: input.ClientLintDefined,
 		ClientLSP:         input.ClientLSP,
 		ClientLSPDefined:  input.ClientLSPDefined,
+		Store:             input.Store,
+		Resolve:           resolvePtr,
 	})
 	if err != nil {
 		return nil, err
@@ -384,6 +394,7 @@ type effectiveConfig struct {
 	severities       [MaxRules]bqconfig.Severity
 	stmtConfigDigest [32]byte
 	resolve          bool
+	resolveMode      bqconfig.ResolveMode
 	store            *catalog.Store
 }
 
@@ -432,6 +443,7 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 		severities:       table.sevs,
 		stmtConfigDigest: combineStmtConfigDigest(table.stmtRuleDigest, printOpts),
 		resolve:          shouldResolve,
+		resolveMode:      resolveMode,
 		store:            store,
 	}, nil
 }
@@ -623,6 +635,11 @@ type resolveScriptState struct {
 	analyzerOpts  *googlesql.AnalyzerOptions
 	parserOpts    *googlesql.ParserOptions
 	cat           *catalog.Catalog
+	// catStale is set when the overlay gained or unbound variables since cat
+	// was built; catalog() lazily rebuilds cat before its next use so runs of
+	// DECLARE statements rebuild the catalog once instead of O(N) times.
+	catStale      bool
+	catalogBuilds uint64
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
 	loopUntyped []string
@@ -648,7 +665,7 @@ func (s *resolveScriptState) popBlockScope() {
 	}
 
 	if len(frame) > 0 {
-		s.rebuildCatalog()
+		s.catStale = true
 	}
 }
 
@@ -669,18 +686,26 @@ func newResolveScriptState(store *catalog.Store, analyzerOpts *googlesql.Analyze
 	}
 
 	return &resolveScriptState{
-		store:        store,
-		tf:           tf,
-		overlay:      overlay,
-		analyzerOpts: analyzerOpts,
-		cat:          cat,
+		store:         store,
+		tf:            tf,
+		overlay:       overlay,
+		analyzerOpts:  analyzerOpts,
+		cat:           cat,
+		catalogBuilds: 1,
 	}, nil
 }
 
-func (s *resolveScriptState) rebuildCatalog() {
-	if cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay); err == nil {
-		s.cat = cat
+func (s *resolveScriptState) catalog() *catalog.Catalog {
+	if s.catStale {
+		s.catStale = false
+		s.catalogBuilds++
+
+		if cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay); err == nil {
+			s.cat = cat
+		}
 	}
+
+	return s.cat
 }
 
 func processResolvedStatementLocked(
@@ -881,11 +906,11 @@ func bindForInVariableLocked(
 		return noop
 	}
 
-	ss.rebuildCatalog()
+	ss.catStale = true
 
 	return func() {
 		unbind()
-		ss.rebuildCatalog()
+		ss.catStale = true
 	}
 }
 
@@ -1050,7 +1075,7 @@ func registerDeclaredVarsLocked(stmtSQL string, decl *googlesql.ASTVariableDecla
 	})
 
 	if added {
-		ss.rebuildCatalog()
+		ss.catStale = true
 	}
 }
 
@@ -1093,36 +1118,38 @@ func analyzeSQLNodeLocked(
 		return nil
 	}
 
+	cat := ss.catalog()
+
 	// Query arguments of table-valued functions analyze first, before the
 	// mark, so their misses are not the statement's.
 	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
-		return ss.cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
+		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
 	})
-	scriptTVFs := sqlir.TVFOutputs(flatAST, ss.cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
-		return ss.cat.TVFCallOutput(call, ss.analyzerOpts)
+	scriptTVFs := sqlir.TVFOutputs(flatAST, cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
+		return cat.TVFCallOutput(call, ss.analyzerOpts)
 	})
-	mark := ss.cat.Mark()
+	mark := cat.Mark()
 
-	ss.cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, ss.cat.TableColumns, queryArgs))
-	ss.cat.SetTVFOutputs(scriptTVFs)
-	ss.cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
+	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
+	cat.SetTVFOutputs(scriptTVFs)
+	cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
 	out, err := googlesql.AnalyzeStatementFromParserAST(
 		astStmt,
 		ss.analyzerOpts,
 		stmtSQL,
-		ss.cat.GoogleSQLCatalog(),
+		cat.GoogleSQLCatalog(),
 		ss.tf,
 	)
 	// A stub's named arguments stop GoogleSQL before the rest of the
 	// statement; the retry checks that rest.
-	err = sqlir.RetryWithoutStubNames(ss.cat, mark, err, flatAST, ss.analyzerOpts, ss.tf, func(e error) catalog.ApproximationContext {
+	err = sqlir.RetryWithoutStubNames(cat, mark, err, flatAST, ss.analyzerOpts, ss.tf, func(e error) catalog.ApproximationContext {
 		line, col, _ := parseGoogleSQLError(e)
 
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames, queryArgs)
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
 	})
-	ss.cat.SetTVFInputs(nil)
-	ss.cat.SetTVFOutputs(nil)
-	ss.cat.SetCallArguments(-1)
+	cat.SetTVFInputs(nil)
+	cat.SetTVFOutputs(nil)
+	cat.SetCallArguments(-1)
 
 	if err != nil && ss.overlay != nil {
 		// A routine whose CREATE fails still declares its signature; later
@@ -1134,18 +1161,18 @@ func analyzeSQLNodeLocked(
 		}
 	}
 
-	stmtRefs := collectStatementTableRefKeysLocked(astStmt, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	stmtUnresolved, stmtPending := ss.cat.MissedRefs(mark, stmtRefs)
+	stmtRefs := collectStatementTableRefKeys(flatAST, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
 	ps.UnresolvedRefs = appendUniqueRefs(ps.UnresolvedRefs, stmtUnresolved)
 	ps.PendingRefs = appendUniqueRefs(ps.PendingRefs, stmtPending)
 
 	approxCtx := func() catalog.ApproximationContext {
 		line, col, _ := parseGoogleSQLError(err)
 
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, ss.cat.OpaqueFunctionsSince(mark), ss.cat.TableColumnNames, queryArgs)
+		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
 	}
 
-	if ss.cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
+	if cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
 		ps.InnerAnalyzeErrs = append(ps.InnerAnalyzeErrs, InnerAnalyzeErr{
 			UnresolvedRefs: stmtUnresolved,
 			PendingRefs:    stmtPending,
@@ -1181,7 +1208,7 @@ func analyzeSQLNodeLocked(
 		PendingRefs:    stmtPending,
 	})
 
-	fr, frErr := sqlir.ExtractFlatResolvedOutputLocked(stmtSQL, flatAST, out, ss.cat)
+	fr, frErr := sqlir.ExtractFlatResolvedOutputLocked(stmtSQL, flatAST, out, cat)
 	if frErr == nil && fr != nil {
 		ps.Resolved = append(ps.Resolved, fr)
 	}
@@ -1299,14 +1326,15 @@ func applyAlterTableToOverlayLocked(stmt *googlesql.ResolvedAlterTableStmt, ss *
 		return
 	}
 
-	updated := *base
+	updated := base.Clone()
+	updated.IsOverlay = true
 	updated.Schema = cols
 	if ss.overlayTables == nil {
 		ss.overlayTables = make(map[string]*catalog.TableMeta)
 	}
 
-	ss.overlayTables[key] = &updated
-	_ = ss.overlay.AddTableMeta(&updated)
+	ss.overlayTables[key] = updated
+	_ = ss.overlay.AddTableMeta(updated)
 }
 
 func applyAlterColumnActionLocked(
@@ -1645,7 +1673,7 @@ func (l *Linter) evalCachedStatementFindings(
 	scratch.rawFindings = scratch.rawFindings[:0]
 	scratch.hasOrigSpan = false
 	l.runStatementRulesWithState(
-		input.Filename, eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn,
+		eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn,
 		jinjaCF, analyzeErrs, &scratch.astCtx, &scratch.stmtCtx, scratch.collector(),
 	)
 
@@ -1990,7 +2018,6 @@ func (l *Linter) runStatementRules(
 	}
 
 	l.runStatementRulesWithState(
-		input.Filename,
 		eff,
 		st,
 		scriptTempTables,
@@ -2006,7 +2033,6 @@ func (l *Linter) runStatementRules(
 }
 
 func (l *Linter) runStatementASTRules(
-	filename string,
 	eff effectiveConfig,
 	st *PreparedStatement,
 	scriptVars map[string]struct{},
@@ -2040,7 +2066,6 @@ func (l *Linter) runStatementASTRules(
 	}
 
 	astCtx.Reset(
-		filename,
 		st.SQL,
 		st.FlatAST,
 		primaryResolved,
@@ -2054,7 +2079,6 @@ func (l *Linter) runStatementASTRules(
 }
 
 func (l *Linter) runStatementRulesWithState(
-	filename string,
 	eff effectiveConfig,
 	st *PreparedStatement,
 	scriptTempTables, scriptVars map[string]struct{},
@@ -2067,7 +2091,7 @@ func (l *Linter) runStatementRulesWithState(
 	reportFn func(rules.Finding),
 ) {
 	l.runStatementASTRules(
-		filename, eff, st, scriptVars, printOpts, ruleOptsFn, jinjaControlFlow, astCtx, reportFn,
+		eff, st, scriptVars, printOpts, ruleOptsFn, jinjaControlFlow, astCtx, reportFn,
 	)
 
 	stmtHandlers := eff.enabledRules
@@ -2078,7 +2102,6 @@ func (l *Linter) runStatementRulesWithState(
 		}
 	}
 
-	stmtCtx.FilePath = filename
 	stmtCtx.StmtSQL = st.SQL
 	stmtCtx.FlatAST = st.FlatAST
 	stmtCtx.Resolved = st.Resolved
@@ -2668,105 +2691,25 @@ func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {
 	return out
 }
 
-func collectStatementTableRefKeysLocked(astStmt googlesql.ASTNode, defProj, defDS string) map[string]struct{} {
-	if isNilNode(astStmt) {
+func collectStatementTableRefKeys(flatAST *sqlir.FlatAST, defProj, defDS string) map[string]struct{} {
+	if flatAST == nil {
 		return nil
 	}
 
-	keys := make(map[string]struct{})
-	walkASTNodesLocked(astStmt, func(n googlesql.ASTNode) bool {
-		pe := extractTableOrDMLPathExprLocked(n)
-		if isNilNode(pe) {
-			return true
-		}
+	refs := flatAST.Scope().TableRefs()
+	if len(refs) == 0 {
+		return nil
+	}
 
-		parts, _ := pe.ToIdentifierVector()
-		ref := catalog.TableRefFromPath(parts, defProj, defDS)
+	keys := make(map[string]struct{}, len(refs))
+	for _, tr := range refs {
+		ref := catalog.TableRefFromPath(tr.Parts, defProj, defDS)
 		if ref.Table != "" {
 			keys[strings.ToLower(ref.FullName())] = struct{}{}
 		}
-
-		return true
-	})
+	}
 
 	return keys
-}
-
-func extractTableOrDMLPathExprLocked(n googlesql.ASTNode) *googlesql.ASTPathExpression {
-	switch node := n.(type) {
-	case *googlesql.ASTTablePathExpression:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.PathExpr()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	case *googlesql.ASTInsertStatement:
-		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
-	case *googlesql.ASTDeleteStatement:
-		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
-	case *googlesql.ASTUpdateStatement:
-		return dmlGeneralizedTargetPathLocked(node, node.TargetPath)
-	case *googlesql.ASTMergeStatement:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.TargetPath()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	case *googlesql.ASTTruncateStatement:
-		if isNilNode(node) {
-			return nil
-		}
-		pe, err := node.TargetPath()
-		if err != nil {
-			return nil
-		}
-
-		return pe
-	default:
-		return nil
-	}
-}
-
-func dmlGeneralizedTargetPathLocked(
-	node googlesql.ASTNode,
-	getter func() (googlesql.ASTGeneralizedPathExpressionNode, error),
-) *googlesql.ASTPathExpression {
-	if isNilNode(node) {
-		return nil
-	}
-	target, err := getter()
-	if err != nil || isNilNode(target) {
-		return nil
-	}
-	pe, _ := target.(*googlesql.ASTPathExpression)
-
-	return pe
-}
-
-func walkASTNodesLocked(node googlesql.ASTNode, fn func(googlesql.ASTNode) bool) {
-	if isNilNode(node) || !fn(node) {
-		return
-	}
-
-	n, err := node.NumChildren()
-	if err != nil || n <= 0 {
-		return
-	}
-
-	for i := range n {
-		child, childErr := node.Child(i)
-		if childErr == nil && !isNilNode(child) {
-			walkASTNodesLocked(child, fn)
-		}
-	}
 }
 
 func appendUniqueRefs(dst, add []catalog.TableRef) []catalog.TableRef {

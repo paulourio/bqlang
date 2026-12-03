@@ -1548,6 +1548,7 @@ func bqc014Report(ctx *StmtContext, a *sqlir.FlatAST, colID, expr uint32) {
 			Description:   fmt.Sprintf("Round the persisted FLOAT64 output to %d decimal places", scale),
 			Applicability: ApplicabilityDisplayOnly,
 			Edits:         []EditSpec{{Start: sp.Start, End: sp.End, NewText: fmt.Sprintf("%s(%s, %d)", fn, a.SQL[sp.Start:sp.End], scale)}},
+			SourceSpans:   []syntax.ByteSpan{sp},
 		}},
 	})
 }

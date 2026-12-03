@@ -9,6 +9,7 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
@@ -316,11 +317,17 @@ func (l *Linter) AnalyzeParsed(
 		store = p.eff.store
 	}
 
+	if store != nil {
+		p.Prepared.Store = store
+	}
+
 	if !p.allowRes || store == nil || !hasPendingASTStmts(p.stmts) {
 		p.Release()
 
 		return p.Prepared, nil
 	}
+
+	p.Prepared.ResolveMode = effectivePreparedResolveMode(p.Prepared.ResolveMode, p.eff.resolveMode)
 
 	analyzerOpts, err := l.ensureAnalyzerOptions()
 	if err != nil {
@@ -367,6 +374,18 @@ func (l *Linter) AnalyzeParsed(
 	wasm.MaybeReclaim(len(p.Prepared.Source))
 
 	return p.Prepared, nil
+}
+
+func effectivePreparedResolveMode(cur, eff bqconfig.ResolveMode) bqconfig.ResolveMode {
+	if cur != "" && cur != bqconfig.ResolveModeFalse {
+		return cur
+	}
+
+	if eff != "" && eff != bqconfig.ResolveModeFalse {
+		return eff
+	}
+
+	return bqconfig.ResolveModeTrue
 }
 
 // tvfTableArgRefs returns the tables passed as TABLE arguments of the
@@ -570,6 +589,14 @@ func (l *Linter) parseInputWithMode(
 	li := syntax.NewLineIndex(src)
 	proj := syntax.ProjectSQL(src, tokens)
 
+	var prepStore *catalog.Store
+	prepResolveMode := eff.resolveMode
+	if allowResolve {
+		prepStore = eff.store
+	} else {
+		prepResolveMode = bqconfig.ResolveModeFalse
+	}
+
 	in := PreparedInput{
 		Filename:          opts.Filename,
 		Source:            src,
@@ -583,6 +610,8 @@ func (l *Linter) parseInputWithMode(
 		ClientLintDefined: eff.precInput.ClientLintDefined,
 		ClientLSP:         eff.precInput.ClientLSP,
 		ClientLSPDefined:  eff.precInput.ClientLSPDefined,
+		Store:             prepStore,
+		ResolveMode:       prepResolveMode,
 	}
 
 	keepParserAST := allowResolve && eff.store != nil

@@ -44,6 +44,11 @@ type FixSpec struct {
 	IsolationLevel uint32
 	Cosmetic       bool
 	Edits          []EditSpec
+	// SourceSpans lists statement-local byte spans whose text from projected
+	// SQL was spliced into Edits[*].NewText. The fixer checks them against
+	// Jinja safety invariant I2 so hidden {# ... #} or {% ... %} tokens blanked
+	// out in Projected.SQL are never silently overwritten or duplicated.
+	SourceSpans []syntax.ByteSpan
 }
 
 // Finding represents a raw rule diagnostic before span mapping and severity resolution.
@@ -124,8 +129,9 @@ func (c *LexicalContext) RuleOptions(code string) bqconfig.RuleOptions {
 }
 
 // ASTContext provides per-statement flat IR inputs to single-pass AST node handlers.
+// It intentionally omits FilePath because per-statement findings are cached
+// across files by statement SQL and config digest.
 type ASTContext struct {
-	FilePath     string
 	StmtSQL      string
 	FlatAST      *sqlir.FlatAST
 	FlatResolved *sqlir.FlatResolved
@@ -144,7 +150,7 @@ type ASTContext struct {
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.
 func NewASTContext(
-	filePath, stmtSQL string,
+	stmtSQL string,
 	flatAST *sqlir.FlatAST,
 	flatResolved *sqlir.FlatResolved,
 	printOpts *formatter.PrintOptions,
@@ -152,7 +158,6 @@ func NewASTContext(
 	reportFn func(Finding),
 ) *ASTContext {
 	return &ASTContext{
-		FilePath:     filePath,
 		StmtSQL:      stmtSQL,
 		FlatAST:      flatAST,
 		FlatResolved: flatResolved,
@@ -164,7 +169,7 @@ func NewASTContext(
 
 // Reset reinitializes c for a new statement without allocating a new ASTContext.
 func (c *ASTContext) Reset(
-	filePath, stmtSQL string,
+	stmtSQL string,
 	flatAST *sqlir.FlatAST,
 	flatResolved *sqlir.FlatResolved,
 	printOpts *formatter.PrintOptions,
@@ -173,7 +178,6 @@ func (c *ASTContext) Reset(
 	scriptVars map[string]struct{},
 	reportFn func(Finding),
 ) {
-	c.FilePath = filePath
 	c.StmtSQL = stmtSQL
 	c.FlatAST = flatAST
 	c.FlatResolved = flatResolved
@@ -220,8 +224,9 @@ type scanTargetEntry struct {
 }
 
 // StmtContext provides statement-level AST and FlatResolved arenas to rules.
+// It intentionally omits FilePath because per-statement findings are cached
+// across files by statement SQL and config digest.
 type StmtContext struct {
-	FilePath           string
 	StmtSQL            string
 	FlatAST            *sqlir.FlatAST
 	Resolved           []*sqlir.FlatResolved

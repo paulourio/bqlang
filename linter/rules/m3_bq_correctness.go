@@ -256,33 +256,10 @@ func m3cCastTarget(a *sqlir.FlatAST, castID uint32) (uint32, string) {
 	return inner, typ
 }
 
-// m3cReservedKeywords lists GoogleSQL reserved keywords that must be
-// backtick-quoted when used as identifiers.
-var m3cReservedKeywords = map[string]struct{}{
-	"ALL": {}, "AND": {}, "ANY": {}, "ARRAY": {}, "AS": {}, "ASC": {}, "ASSERT_ROWS_MODIFIED": {}, "AT": {},
-	"BETWEEN": {}, "BY": {}, "CASE": {}, "CAST": {}, "COLLATE": {}, "CONTAINS": {}, "CREATE": {}, "CROSS": {},
-	"CUBE": {}, "CURRENT": {}, "DEFAULT": {}, "DEFINE": {}, "DESC": {}, "DISTINCT": {}, "ELSE": {}, "END": {},
-	"ENUM": {}, "ESCAPE": {}, "EXCEPT": {}, "EXCLUDE": {}, "EXISTS": {}, "EXTRACT": {}, "FALSE": {}, "FETCH": {},
-	"FOLLOWING": {}, "FOR": {}, "FROM": {}, "FULL": {}, "GROUP": {}, "GROUPING": {}, "GROUPS": {}, "HASH": {},
-	"HAVING": {}, "IF": {}, "IGNORE": {}, "IN": {}, "INNER": {}, "INTERSECT": {}, "INTERVAL": {}, "INTO": {},
-	"IS": {}, "JOIN": {}, "LATERAL": {}, "LEFT": {}, "LIKE": {}, "LIMIT": {}, "LOOKUP": {}, "MERGE": {},
-	"NATURAL": {}, "NEW": {}, "NO": {}, "NOT": {}, "NULL": {}, "NULLS": {}, "OF": {}, "ON": {}, "OR": {},
-	"ORDER": {}, "OUTER": {}, "OVER": {}, "PARTITION": {}, "PRECEDING": {}, "PROTO": {}, "QUALIFY": {},
-	"RANGE": {}, "RECURSIVE": {}, "RESPECT": {}, "RIGHT": {}, "ROLLUP": {}, "ROWS": {}, "SELECT": {}, "SET": {},
-	"SOME": {}, "STRUCT": {}, "TABLESAMPLE": {}, "THEN": {}, "TO": {}, "TREAT": {}, "TRUE": {}, "UNBOUNDED": {},
-	"UNION": {}, "UNNEST": {}, "USING": {}, "WHEN": {}, "WHERE": {}, "WINDOW": {}, "WITH": {}, "WITHIN": {},
-}
-
 // m3cQuoteIdent renders name as a GoogleSQL identifier, backtick-quoting it
 // when it is not a simple identifier or collides with a reserved keyword.
 func m3cQuoteIdent(name string) string {
-	if isSimpleIdent(name) {
-		if _, reserved := m3cReservedKeywords[strings.ToUpper(name)]; !reserved {
-			return name
-		}
-	}
-
-	return "`" + strings.ReplaceAll(strings.ReplaceAll(name, `\`, `\\`), "`", "\\`") + "`"
+	return syntax.QuoteIdentIfNeeded(name)
 }
 
 // m3cResolvedFuncAt returns the resolved function call whose span starts at
