@@ -495,7 +495,7 @@ func (c *RestClient) abandonFlight(key string, fl *restFlight) {
 
 func (c *RestClient) doGET(ctx context.Context, endpoint string) ([]byte, error) {
 	body, err := c.doGETOnce(ctx, endpoint, c.tokenProvider)
-	if err != nil && errors.Is(err, ErrUnauthorized) && !c.customAuth && c.defaultAuth != nil {
+	if err != nil && errors.Is(err, errHTTPUnauthorized) && !c.customAuth && c.defaultAuth != nil {
 		if retryTok, ok := c.defaultAuth.fallbackAfterUnauthorized(ctx, false); ok {
 			return c.doGETOnce(ctx, endpoint, func(context.Context) (string, error) {
 				return retryTok, nil
@@ -578,7 +578,7 @@ func (c *RestClient) readBoundedResponse(r io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-// errHTTPUnauthorized marks HTTP 401 responses so DryRunQuery can distinguish
+// errHTTPUnauthorized marks HTTP 401 responses so REST callers can distinguish
 // authentication failures (eligible for gcloud fallback) from HTTP 403 IAM
 // permission denials (which must not hijack global ADC credentials).
 var errHTTPUnauthorized = errors.New("http 401 unauthorized")
@@ -829,12 +829,19 @@ func (d *defaultTokenCache) fallbackAfterUnauthorized(ctx context.Context, fullS
 	}
 
 	d.mu.Lock()
-	alreadyUsingGcloud := d.gcloudToken != "" && now.Before(d.gcloudExp) && d.preferUserGcloud
-	d.scopeStateLocked(key).retryAt = now.Add(gcloudTokenTTL)
+	st := d.scopeStateLocked(key)
+	scopeUsedGcloud := now.Before(st.retryAt)
+	hasValidUserGcloud := d.gcloudToken != "" && now.Before(d.gcloudExp) && d.preferUserGcloud
+	cachedTok := d.gcloudToken
+	st.retryAt = now.Add(gcloudTokenTTL)
 	d.mu.Unlock()
 
-	if alreadyUsingGcloud {
+	if scopeUsedGcloud && hasValidUserGcloud {
 		return "", false
+	}
+
+	if hasValidUserGcloud {
+		return cachedTok, true
 	}
 
 	cmdCtx, cancel := context.WithTimeout(ctx, d.gcloudTimeout())
@@ -854,15 +861,16 @@ func (d *defaultTokenCache) cachedOrSkipADC(now time.Time, key string) (tok stri
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	st, ok := d.adcByScope[key]
+	if !ok || !now.Before(st.retryAt) {
+		return "", false, false
+	}
+
 	if d.gcloudToken != "" && now.Before(d.gcloudExp) {
-		return d.gcloudToken, false, true
+		return d.gcloudToken, true, true
 	}
 
-	if st, ok := d.adcByScope[key]; ok {
-		return "", now.Before(st.retryAt), false
-	}
-
-	return "", false, false
+	return "", true, false
 }
 
 func (d *defaultTokenCache) tryADCToken(scopes []string, key string) (string, error) {
