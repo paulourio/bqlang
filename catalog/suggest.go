@@ -60,6 +60,11 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 	return false
 }
 
+type suggestRuneBuf struct {
+	targetRunes []rune
+	candRunes   []rune
+}
+
 // suggestMatcher measures edit distances from one lower-case target to the
 // names of cached tables. It holds 2 KiB of match masks, so a caller that
 // builds one per call, as SuggestionMayChange does for every cached
@@ -68,8 +73,7 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 type suggestMatcher struct {
 	target      string
 	targetASCII bool
-	targetRunes []rune
-	candRunes   []rune
+	runeBuf     *suggestRuneBuf
 	// peq[c] has bit i set when target[i] is c, for an ASCII target of up to
 	// 64 bytes (see myersDistance).
 	peq        [256]uint64
@@ -97,9 +101,10 @@ func (m *suggestMatcher) setTarget(target string) {
 	}
 
 	m.target, m.targetASCII = target, isASCII(target)
-	m.targetRunes = m.targetRunes[:0]
-
 	if m.targetASCII {
+		if m.runeBuf != nil {
+			m.runeBuf.targetRunes = m.runeBuf.targetRunes[:0]
+		}
 		if len(target) <= 64 {
 			for i := range len(target) {
 				m.peq[target[i]] |= 1 << i
@@ -109,75 +114,134 @@ func (m *suggestMatcher) setTarget(target string) {
 		return
 	}
 
+	rb := m.ensureRuneBuf()
+	rb.targetRunes = rb.targetRunes[:0]
 	for _, r := range target {
-		m.targetRunes = append(m.targetRunes, r)
+		rb.targetRunes = append(rb.targetRunes, r)
 	}
 }
 
-// canImprove reports whether a candidate of candBytes bytes can possibly
-// achieve edit distance <= bound. Since each UTF-8 rune is 1..4 bytes,
-// candBytes < targetRunes-bound cannot reach even with 1-byte runes, and
-// candBytes > 4*(targetRunes+bound) cannot reach even with 4-byte runes; for
-// ASCII targets with intermediate byte lengths above len(target)+bound,
-// asciiCand confirms 1-byte runes.
-func (m *suggestMatcher) canImprove(candBytes, bound int, asciiCand func() bool) bool {
-	if bound < 0 {
-		return false
+func (m *suggestMatcher) ensureRuneBuf() *suggestRuneBuf {
+	if m.runeBuf == nil {
+		m.runeBuf = &suggestRuneBuf{}
 	}
 
-	if !m.targetASCII {
-		tRunes := len(m.targetRunes)
-		if candBytes < tRunes-bound || candBytes > 4*(tRunes+bound) {
-			return false
+	return m.runeBuf
+}
+
+// asciiRefCache lazily checks ASCII-ness of TableRef segments at most once per
+// refDistance call, avoiding repeated scans when multiple forms exceed len+bound.
+type asciiRefCache struct {
+	ref   TableRef
+	state [3]uint8 // 0=unknown, 1=non-ASCII, 2=ASCII
+}
+
+func (c *asciiRefCache) isSegASCII(idx int, s string) bool {
+	if c.state[idx] == 0 {
+		if isASCII(s) {
+			c.state[idx] = 2
+		} else {
+			c.state[idx] = 1
 		}
-
-		return true
 	}
 
+	return c.state[idx] == 2
+}
+
+func (c *asciiRefCache) tableASCII() bool { return c.isSegASCII(0, c.ref.Table) }
+
+func (c *asciiRefCache) dsTblASCII() bool {
+	return c.isSegASCII(0, c.ref.Table) && c.isSegASCII(1, c.ref.Dataset)
+}
+
+func (c *asciiRefCache) fullASCII() bool {
+	return c.isSegASCII(0, c.ref.Table) && c.isSegASCII(1, c.ref.Dataset) && c.isSegASCII(2, c.ref.Project)
+}
+
+func (m *suggestMatcher) canImproveASCII(candBytes, bound int) (maybe, needASCIICheck bool) {
 	tLen := len(m.target)
 	if candBytes < tLen-bound {
-		return false
+		return false, false
 	}
 
 	if candBytes <= tLen+bound {
-		return true
+		return true, false
 	}
 
 	if candBytes > 4*(tLen+bound) {
-		return false
+		return false, false
 	}
 
-	return !asciiCand()
+	return true, true
+}
+
+func (m *suggestMatcher) canImproveNonASCII(candBytes, bound int) bool {
+	tRunes := len(m.runeBuf.targetRunes)
+
+	return candBytes >= tRunes-bound && candBytes <= 4*(tRunes+bound)
 }
 
 // refDistance returns the smallest distance from the target to the table
 // name, dataset.table and full name of ref, or a value above bound when
 // none is within bound.
 func (m *suggestMatcher) refDistance(ref TableRef, bound int) int {
-	var buf [suggestBufLen]byte
+	if bound < 0 {
+		return bound + 1
+	}
 
+	if !m.targetASCII {
+		return m.refDistanceNonASCII(ref, bound)
+	}
+
+	return m.refDistanceASCII(ref, bound)
+}
+
+func (m *suggestMatcher) refDistanceNonASCII(ref TableRef, bound int) int {
+	var buf [suggestBufLen]byte
 	best := bound + 1
-	if m.canImprove(len(ref.Table), bound, func() bool { return isASCII(ref.Table) }) {
-		cand := appendLower(buf[:0], ref.Table)
-		best = m.distance(cand, bound)
+
+	if m.canImproveNonASCII(len(ref.Table), bound) {
+		best = m.runeDistance(appendLower(buf[:0], ref.Table), bound)
 	}
 
 	curBound := min(bound, best-1)
-	if m.canImprove(fullNameLen(ref), curBound, func() bool {
-		return isASCII(ref.Table) && isASCII(ref.Dataset) && isASCII(ref.Project)
-	}) {
-		cand := appendFullName(buf[:0], ref, true)
-		best = min(best, m.distance(cand, curBound))
+	if curBound >= 0 && m.canImproveNonASCII(fullNameLen(ref), curBound) {
+		best = min(best, m.runeDistance(appendFullName(buf[:0], ref, true), curBound))
 	}
 
 	if ref.Dataset != "" {
 		curBound = min(bound, best-1)
-		dsTblLen := len(ref.Dataset) + 1 + len(ref.Table)
-		if m.canImprove(dsTblLen, curBound, func() bool {
-			return isASCII(ref.Table) && isASCII(ref.Dataset)
-		}) {
-			cand := appendSep2(buf[:0], ref.Dataset, ref.Table, true)
-			best = min(best, m.distance(cand, curBound))
+		if curBound >= 0 && m.canImproveNonASCII(len(ref.Dataset)+1+len(ref.Table), curBound) {
+			best = min(best, m.runeDistance(appendSep2(buf[:0], ref.Dataset, ref.Table, true), curBound))
+		}
+	}
+
+	return best
+}
+
+func (m *suggestMatcher) refDistanceASCII(ref TableRef, bound int) int {
+	var buf [suggestBufLen]byte
+	ac := asciiRefCache{ref: ref}
+	best := bound + 1
+
+	if maybe, check := m.canImproveASCII(len(ref.Table), bound); maybe && (!check || !ac.tableASCII()) {
+		best = m.distance(appendLower(buf[:0], ref.Table), bound)
+	}
+
+	curBound := min(bound, best-1)
+	if curBound >= 0 {
+		if maybe, check := m.canImproveASCII(fullNameLen(ref), curBound); maybe && (!check || !ac.fullASCII()) {
+			best = min(best, m.distance(appendFullName(buf[:0], ref, true), curBound))
+		}
+	}
+
+	if ref.Dataset != "" {
+		curBound = min(bound, best-1)
+		if curBound >= 0 {
+			dsTblLen := len(ref.Dataset) + 1 + len(ref.Table)
+			if maybe, check := m.canImproveASCII(dsTblLen, curBound); maybe && (!check || !ac.dsTblASCII()) {
+				best = min(best, m.distance(appendSep2(buf[:0], ref.Dataset, ref.Table, true), curBound))
+			}
 		}
 	}
 
@@ -192,20 +256,38 @@ func (m *suggestMatcher) distance(cand []byte, bound int) int {
 		return bound + 1
 	}
 
-	if !m.targetASCII || !isASCIIBytes(cand) {
+	if !m.targetASCII {
 		return m.runeDistance(cand, bound)
 	}
 
-	if abs(len(m.target)-len(cand)) > bound {
+	tLen := len(m.target)
+	cLen := len(cand)
+	if cLen < tLen-bound {
 		return bound + 1
 	}
 
+	if cLen > tLen+bound {
+		if cLen > 4*(tLen+bound) || isASCIIBytes(cand) {
+			return bound + 1
+		}
+
+		return m.runeDistance(cand, bound)
+	}
+
 	switch {
-	case len(m.target) == 0:
-		return len(cand)
-	case len(m.target) <= 64:
+	case tLen == 0:
+		if isASCIIBytes(cand) {
+			return cLen
+		}
+
+		return m.runeDistance(cand, bound)
+	case tLen <= 64:
 		return m.myersDistance(cand, bound)
 	default:
+		if !isASCIIBytes(cand) {
+			return m.runeDistance(cand, bound)
+		}
+
 		return m.tableDistance(cand, bound)
 	}
 }
@@ -218,12 +300,21 @@ func (m *suggestMatcher) distance(cand []byte, bound int) int {
 // of mv when it is one less, so a few word operations per byte of cand
 // replace a column of cells. score is the value of the last row: the
 // distance from the whole target to the bytes of cand read so far.
+//
+// Checking c >= 0x80 inline avoids a separate upfront ASCII scan: if a
+// non-ASCII byte is encountered it falls back to runeDistance, while an early
+// exit remains sound even if later bytes are multi-byte UTF-8 because the
+// remaining rune count cannot exceed the remaining byte count.
 func (m *suggestMatcher) myersDistance(cand []byte, bound int) int {
 	last := uint64(1) << (len(m.target) - 1)
 	pv, mv := ^uint64(0), uint64(0)
 	score := len(m.target)
 
 	for j, c := range cand {
+		if c >= utf8.RuneSelf {
+			return m.runeDistance(cand, bound)
+		}
+
 		eq := m.peq[c]
 		xv := eq | mv
 		xh := (((eq & pv) + pv) ^ pv) | eq
@@ -243,7 +334,7 @@ func (m *suggestMatcher) myersDistance(cand []byte, bound int) int {
 		pv = mh | ^(xv | ph)
 		mv = ph & xv
 
-		// Each byte left can lower the score by at most one.
+		// Each remaining rune (at most one per remaining byte) can lower score by at most one.
 		if score-(len(cand)-1-j) > bound {
 			return bound + 1
 		}
@@ -293,9 +384,10 @@ func (m *suggestMatcher) tableDistance(cand []byte, bound int) int {
 // using reusable buffers, length-bound pruning, and per-row early exit so
 // non-ASCII lookups do not churn heap allocations while holding s.mu.RLock.
 func (m *suggestMatcher) runeDistance(cand []byte, bound int) int {
-	a := m.ensureTargetRunes()
-	b := appendLowerRunes(m.candRunes[:0], cand)
-	m.candRunes = b
+	rb := m.ensureRuneBuf()
+	a := m.ensureTargetRunes(rb)
+	b := appendLowerRunes(rb.candRunes[:0], cand)
+	rb.candRunes = b
 
 	if abs(len(a)-len(b)) > bound {
 		return bound + 1
@@ -315,17 +407,17 @@ func (m *suggestMatcher) runeDistance(cand []byte, bound int) int {
 	return boundedRuneLevenshtein(a, b, bound, m.prev, m.curr)
 }
 
-func (m *suggestMatcher) ensureTargetRunes() []rune {
-	if !m.targetASCII || len(m.targetRunes) == len(m.target) {
-		return m.targetRunes
+func (m *suggestMatcher) ensureTargetRunes(rb *suggestRuneBuf) []rune {
+	if !m.targetASCII || len(rb.targetRunes) == len(m.target) {
+		return rb.targetRunes
 	}
 
-	m.targetRunes = m.targetRunes[:0]
+	rb.targetRunes = rb.targetRunes[:0]
 	for i := range len(m.target) {
-		m.targetRunes = append(m.targetRunes, rune(m.target[i]))
+		rb.targetRunes = append(rb.targetRunes, rune(m.target[i]))
 	}
 
-	return m.targetRunes
+	return rb.targetRunes
 }
 
 func appendLowerRunes(dst []rune, src []byte) []rune {

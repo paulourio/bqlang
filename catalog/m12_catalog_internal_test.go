@@ -25,6 +25,11 @@ func TestM12NonASCIISuggestDistanceMatchesLevenshteinAndZeroAllocs(t *testing.T)
 		{"注文テーブル", "注文テーブ", 2},
 		{"注文テーブル", "まったく別の名前", 2},
 		{"orders", "ordérs", 2},
+		{"abcdefg", "abcdeé", 2},
+		{"abcdefg", "xxxxxé", 2},
+		{"abcdefg", "abcdfé", 2},
+		{"", "é", 1},
+		{"", "éé", 1},
 		{"άλφα", "ΆΛΦΑ", 2},
 		{"short", "very_long_non_ascii_テーブル_name", 2},
 	}
@@ -55,13 +60,7 @@ func TestM12NonASCIISuggestDistanceMatchesLevenshteinAndZeroAllocs(t *testing.T)
 }
 
 func stringLower(s string) string {
-	var m suggestMatcher
-	m.setTarget(s)
-	out := make([]rune, 0, len(s))
-	_ = m.runeDistance([]byte(s), 0)
-	out = append(out, m.candRunes...)
-
-	return string(out)
+	return string(appendLowerRunes(nil, []byte(s)))
 }
 
 func TestM12PredictOutputRecordsPendingModelAndMissLogRecoversPreMarkPending(t *testing.T) {
