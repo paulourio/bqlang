@@ -53,8 +53,9 @@ var (
 	pendingOps   atomic.Uint64
 	pendingBytes atomic.Uint64
 	reclaimCount atomic.Uint64
-	reclaimGen   atomic.Uint64
 	reclaimMu    sync.Mutex
+
+	drainFinalizersFn = drainFinalizers
 )
 
 // WithLock executes fn while holding the process-wide WASM mutex.
@@ -153,20 +154,13 @@ func Reclaim() {
 
 	pendingOps.Store(0)
 	pendingBytes.Store(0)
-	drainFinalizers()
+	drainFinalizersFn()
 	reclaimCount.Add(1)
-	reclaimGen.Add(1)
 }
 
 func reclaimCoalesced() {
-	startGen := reclaimGen.Load()
-
 	reclaimMu.Lock()
 	defer reclaimMu.Unlock()
-
-	if reclaimGen.Load() != startGen {
-		return
-	}
 
 	if pendingOps.Load() < DefaultGCOpsInterval && pendingBytes.Load() < DefaultReclaimBytes {
 		return
@@ -174,9 +168,8 @@ func reclaimCoalesced() {
 
 	pendingOps.Store(0)
 	pendingBytes.Store(0)
-	drainFinalizers()
+	drainFinalizersFn()
 	reclaimCount.Add(1)
-	reclaimGen.Add(1)
 }
 
 //go:noinline

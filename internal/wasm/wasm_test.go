@@ -304,6 +304,64 @@ func TestMaybeNudgeGCAndByteReclaim(t *testing.T) {
 	assert.GreaterOrEqual(t, reclaimCount.Load(), beforeReclaims+1)
 }
 
+func TestMaybeReclaimDoesNotSkipConcurrentThresholdCrossDuringDrain(t *testing.T) {
+	Reclaim()
+
+	origDrain := drainFinalizersFn
+	t.Cleanup(func() {
+		reclaimMu.Lock()
+		drainFinalizersFn = origDrain
+		reclaimMu.Unlock()
+	})
+
+	enteredFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+
+	reclaimMu.Lock()
+	drainFinalizersFn = func() {
+		if calls.Add(1) == 1 {
+			close(enteredFirst)
+			<-releaseFirst
+		}
+	}
+	reclaimMu.Unlock()
+
+	beforeReclaims := reclaimCount.Load()
+
+	// Goroutine A triggers a reclaim and blocks inside drainFinalizersFn after
+	// pendingOps and pendingBytes have been zeroed.
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		MaybeReclaim(DefaultReclaimBytes)
+	}()
+
+	<-enteredFirst
+
+	// While A is draining, Goroutine B crosses DefaultReclaimBytes with newly
+	// dropped C++ arena work and blocks on reclaimMu.
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		MaybeReclaim(DefaultReclaimBytes)
+	}()
+
+	// Wait until B has recorded its pendingBytes before letting A finish.
+	for pendingBytes.Load() < DefaultReclaimBytes {
+		runtime.Gosched()
+	}
+
+	close(releaseFirst)
+	<-doneA
+	<-doneB
+
+	assert.Equal(t, int32(2), calls.Load(), "B must run a second drain for work dropped after A's snapshot")
+	assert.Equal(t, beforeReclaims+2, reclaimCount.Load())
+	assert.Zero(t, pendingBytes.Load())
+	assert.Zero(t, pendingOps.Load())
+}
+
 func TestLockedParseHelpers(t *testing.T) {
 	t.Parallel()
 
