@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
 //go:embed assets/vscode
@@ -39,7 +41,9 @@ const (
 	versionSentinel    = `"__BQPLS_VERSION__"`
 
 	dirPerm  = 0o750
-	filePerm = 0o600
+	filePerm = 0o644
+
+	maxExtensionsJSONBytes int64 = 16 << 20 // 16 MiB
 )
 
 var vsixEpoch = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -426,7 +430,7 @@ func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
 
 func upsertExtensionsJSON(extensionsRoot, extFolder, ver string) error {
 	manifestPath := filepath.Join(extensionsRoot, "extensions.json")
-	data, err := os.ReadFile(manifestPath)
+	data, err := fsbound.ReadFile(manifestPath, maxExtensionsJSONBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -503,6 +507,41 @@ func resolveXDGDataHome() (string, error) {
 }
 
 func atomicInstallDir(targetDir string, files []archiveEntry) error {
+	return atomicInstallDirWithRename(targetDir, files, os.Rename)
+}
+
+func backupExistingDir(
+	parentDir, targetDir string,
+	renameFn func(oldpath, newpath string) error,
+) (backupParent, backupPath string, err error) {
+	if _, statErr := os.Lstat(targetDir); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", "", nil
+		}
+
+		return "", "", fmt.Errorf("stat previous installation: %w", statErr)
+	}
+
+	backupParent, err = os.MkdirTemp(parentDir, ".bqpls-backup-*")
+	if err != nil {
+		return "", "", fmt.Errorf("create backup directory: %w", err)
+	}
+
+	backupPath = filepath.Join(backupParent, "prev")
+	if err := renameFn(targetDir, backupPath); err != nil {
+		_ = os.RemoveAll(backupParent)
+
+		return "", "", fmt.Errorf("backup previous installation: %w", err)
+	}
+
+	return backupParent, backupPath, nil
+}
+
+func atomicInstallDirWithRename(
+	targetDir string,
+	files []archiveEntry,
+	renameFn func(oldpath, newpath string) error,
+) error {
 	parentDir := filepath.Dir(targetDir)
 	if err := os.MkdirAll(parentDir, dirPerm); err != nil {
 		return fmt.Errorf("create parent directory: %w", err)
@@ -520,19 +559,31 @@ func atomicInstallDir(targetDir string, files []archiveEntry) error {
 		}
 	}()
 
-	if err := writeFileTree(stageDir, files); err != nil {
+	if writeErr := writeFileTree(stageDir, files); writeErr != nil {
+		return writeErr
+	}
+
+	backupParent, backupPath, err := backupExistingDir(parentDir, targetDir, renameFn)
+	if err != nil {
 		return err
 	}
 
-	if err := os.RemoveAll(targetDir); err != nil {
-		return fmt.Errorf("remove previous installation: %w", err)
-	}
+	if activateErr := renameFn(stageDir, targetDir); activateErr != nil {
+		if backupPath != "" {
+			if rbErr := renameFn(backupPath, targetDir); rbErr != nil {
+				return fmt.Errorf("activate staged installation: %w (rollback failed: %w)", activateErr, rbErr)
+			}
 
-	if err := os.Rename(stageDir, targetDir); err != nil {
-		return fmt.Errorf("activate staged installation: %w", err)
+			_ = os.RemoveAll(backupParent)
+		}
+
+		return fmt.Errorf("activate staged installation: %w", activateErr)
 	}
 
 	cleanupStage = false
+	if backupParent != "" {
+		_ = os.RemoveAll(backupParent)
+	}
 
 	return nil
 }
