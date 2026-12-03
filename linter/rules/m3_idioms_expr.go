@@ -240,17 +240,7 @@ func bqi005Edits(a *sqlir.FlatAST, spine []uint32) []EditSpec {
 }
 
 func bqi005Thresholds(ctx *ASTContext) (int, int) {
-	minNesting, minChain := bqi005DefaultMinNestingDepth, bqi005DefaultMinChainDepth
-	opts := ctx.RuleOptions("BQI005")
-	if v, ok := opts.Int("min_nesting_depth"); ok && v >= 1 {
-		minNesting = v
-	}
-
-	if v, ok := opts.Int("min_chain_depth"); ok && v >= 1 {
-		minChain = v
-	}
-
-	return minNesting, minChain
+	return ctx.bqi005Thresholds()
 }
 
 // --- BQI008: CASE WHEN c THEN a ELSE b END -> IF(c, a, b) ---

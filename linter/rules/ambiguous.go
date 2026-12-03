@@ -56,10 +56,7 @@ func checkAM06Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	hasOrdinal, hasNamed := classifyGroupOrderItems(a, nodeIdx, kind)
-	style, _ := ctx.RuleOptions("AM06").String("group_by_and_order_by_style")
-	if style == "" {
-		style = "consistent"
-	}
+	style := ctx.am06Style()
 
 	clauseName := "ORDER BY"
 	if kind == googlesql.ASTNodeKindAstGroupBy {
@@ -232,7 +229,7 @@ func checkAM09Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	a := ctx.FlatAST
-	reqNoOffset, _ := ctx.RuleOptions("AM09").Bool("require_order_by_without_offset")
+	reqNoOffset := ctx.am09RequireOrderByWithoutOffset()
 
 	switch a.Kind(nodeIdx) {
 	case googlesql.ASTNodeKindAstLimitOffset:

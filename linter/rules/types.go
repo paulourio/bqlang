@@ -143,9 +143,11 @@ type ASTContext struct {
 	JinjaControlFlow bool
 	// ScriptVars holds the lower-cased names of variables DECLAREd by earlier
 	// statements of the script (nil when unknown).
-	ScriptVars  map[string]struct{}
-	currentCode string
-	reportFn    func(Finding)
+	ScriptVars    map[string]struct{}
+	currentCode   string
+	reportFn      func(Finding)
+	decodedMask   astOptBit
+	decodedCustom *astDecodedOpts
 }
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.
@@ -187,6 +189,10 @@ func (c *ASTContext) Reset(
 	c.ScriptVars = scriptVars
 	c.currentCode = ""
 	c.reportFn = reportFn
+	c.decodedMask = 0
+	if c.decodedCustom != nil && c.decodedCustom.customMask != 0 {
+		*c.decodedCustom = astDecodedOpts{}
+	}
 }
 
 // SetCurrentCode sets the rule code attributed to subsequent Report calls.

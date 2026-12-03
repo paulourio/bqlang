@@ -11,6 +11,7 @@ import (
 	"github.com/goccy/go-googlesql"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/internal/benchdata"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
@@ -271,6 +272,61 @@ func TestNodeVisitedSetInlineAndOverflow(t *testing.T) {
 			if i == 0 {
 				break
 			}
+		}
+	})
+	require.Zero(t, allocs)
+}
+
+func TestASTContextDecodesOptionsOncePerStatement(t *testing.T) {
+	a := parseInternalFlatAST(t, "SELECT `col_a`, `col_b`, `col_c`, `col_d`, `col_e` FROM t")
+
+	var idents []uint32
+	for id := range uint32(len(a.Nodes)) {
+		if a.Kind(id) == googlesql.ASTNodeKindAstIdentifier && a.IsQuoted(id) {
+			idents = append(idents, id)
+		}
+	}
+
+	require.GreaterOrEqual(t, len(idents), 5)
+
+	lookups := 0
+	opts := bqconfig.RuleOptions{
+		"ignore_words":       []string{"col_a", "col_b"},
+		"ignore_words_regex": "^col_[cd]$",
+	}
+	ctx := NewASTContext(a.SQL, a, nil, nil, func(code string) bqconfig.RuleOptions {
+		if code == "RF05" {
+			lookups++
+		}
+
+		return opts
+	}, func(Finding) {})
+
+	for _, id := range idents {
+		checkRF05Node(ctx, id)
+	}
+
+	require.Equal(t, 1, lookups, "RF05 options must be decoded once per statement, not per AST node")
+
+	// Resetting for a new statement clears the cached options so new config is observed.
+	ctx.Reset(a.SQL, a, nil, nil, func(code string) bqconfig.RuleOptions {
+		if code == "RF05" {
+			lookups++
+		}
+
+		return opts
+	}, false, nil, func(Finding) {})
+
+	for _, id := range idents {
+		checkRF05Node(ctx, id)
+	}
+
+	require.Equal(t, 2, lookups)
+
+	// Steady-state checks after options are decoded for the statement allocate 0 times.
+	allocs := testing.AllocsPerRun(50, func() {
+		for _, id := range idents {
+			checkRF05Node(ctx, id)
 		}
 	})
 	require.Zero(t, allocs)

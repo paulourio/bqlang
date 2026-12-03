@@ -10,6 +10,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
@@ -21,7 +22,7 @@ func checkBQ01Node(ctx *ASTContext, nodeID uint32) {
 		return
 	}
 
-	if forbid, ok := ctx.RuleOptions("BQ01").Bool("forbid_with_expressions"); ok && !forbid {
+	if !ctx.bq01ForbidWithExpressions() {
 		return
 	}
 
@@ -119,10 +120,7 @@ func checkCV02Node(ctx *ASTContext, callID uint32) {
 	}
 
 	a := ctx.FlatAST
-	ignoreChained := true
-	if v, ok := ctx.RuleOptions("CV02").Bool("ignore_chained_ifnull"); ok {
-		ignoreChained = v
-	}
+	ignoreChained := ctx.cv02IgnoreChained()
 
 	flags := a.Nodes[callID].Flags
 	if flags&sqlir.FlagDistinct != 0 || (ignoreChained && flags&sqlir.FlagChainedCall != 0) {
@@ -401,16 +399,20 @@ func checkCV09(ctx *LexicalContext) {
 
 func sfaBlockedMessage(raw string, quoted bool, blocked map[string]string, regexes []*regexp.Regexp) string {
 	if len(blocked) > 0 {
-		candidates := []string{raw}
-		if quoted && len(raw) >= 2 {
-			inner := raw[1 : len(raw)-1]
-			candidates = append(candidates, inner)
-			candidates = append(candidates, strings.Split(inner, ".")...)
+		if w, ok := foldkey.Lower(blocked, raw); ok {
+			return fmt.Sprintf("use of blocked word %q", w)
 		}
 
-		for _, c := range candidates {
-			if w, ok := blocked[strings.ToLower(c)]; ok {
+		if quoted && len(raw) >= 2 {
+			inner := raw[1 : len(raw)-1]
+			if w, ok := foldkey.Lower(blocked, inner); ok {
 				return fmt.Sprintf("use of blocked word %q", w)
+			}
+
+			for seg := range strings.SplitSeq(inner, ".") {
+				if w, ok := foldkey.Lower(blocked, seg); ok {
+					return fmt.Sprintf("use of blocked word %q", w)
+				}
 			}
 		}
 	}

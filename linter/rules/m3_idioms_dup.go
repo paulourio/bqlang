@@ -55,10 +55,7 @@ func checkBQI006Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	minNodes := bqi006DefaultMinNodes
-	if v, ok := ctx.RuleOptions("BQI006").Int("min_nodes"); ok && v >= 2 {
-		minNodes = v
-	}
+	minNodes := ctx.bqi006MinNodes()
 
 	if int(end-root) < 2*minNodes+1 {
 		return

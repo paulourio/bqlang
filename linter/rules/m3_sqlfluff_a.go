@@ -231,7 +231,7 @@ func sfaReportAliasStyle(ctx *ASTContext, aliasID uint32, code, noun string) {
 	}
 
 	hasAS := sfaAliasHasAS(a, aliasID)
-	style := sfaAliasingStyle(ctx.RuleOptions(code))
+	style := ctx.aliasStyleOption(code)
 	span := nodeSpan(a, aliasID)
 
 	if style == "implicit" {
@@ -344,12 +344,7 @@ func checkAL03Node(ctx *ASTContext, selID uint32) {
 		}
 	}
 
-	allowScalar := true
-	if v, ok := ctx.RuleOptions("AL03").Bool("allow_scalar"); ok {
-		allowScalar = v
-	}
-
-	if allowScalar && cols <= 1 {
+	if ctx.al03AllowScalar() && cols <= 1 {
 		return
 	}
 
@@ -494,10 +489,8 @@ func checkAL06Node(ctx *ASTContext, aliasID uint32) {
 		return
 	}
 
-	opts := ctx.RuleOptions("AL06")
-	minLen, hasMin := opts.Int("min_alias_length")
-	maxLen, hasMax := opts.Int("max_alias_length")
-	if (!hasMin || minLen <= 0) && (!hasMax || maxLen <= 0) {
+	al06 := ctx.al06Options()
+	if al06.minLen == 0 && al06.maxLen == 0 {
 		return
 	}
 
@@ -508,17 +501,17 @@ func checkAL06Node(ctx *ASTContext, aliasID uint32) {
 
 	n := utf8.RuneCountInString(name)
 	switch {
-	case hasMin && minLen > 0 && n < minLen:
+	case al06.minLen > 0 && n < al06.minLen:
 		ctx.Report(Finding{
 			Code:    "AL06",
 			Span:    nodeSpan(a, identID),
-			Message: fmt.Sprintf("table alias %q is %d characters; minimum is %d", name, n, minLen),
+			Message: fmt.Sprintf("table alias %q is %d characters; minimum is %d", name, n, al06.minLen),
 		})
-	case hasMax && maxLen > 0 && n > maxLen:
+	case al06.maxLen > 0 && n > al06.maxLen:
 		ctx.Report(Finding{
 			Code:    "AL06",
 			Span:    nodeSpan(a, identID),
-			Message: fmt.Sprintf("table alias %q is %d characters; maximum is %d", name, n, maxLen),
+			Message: fmt.Sprintf("table alias %q is %d characters; maximum is %d", name, n, al06.maxLen),
 		})
 	default:
 	}

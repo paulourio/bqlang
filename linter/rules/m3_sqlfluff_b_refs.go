@@ -9,6 +9,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
@@ -250,12 +251,7 @@ func checkRF03Node(ctx *ASTContext, selID uint32) {
 		return
 	}
 
-	policy := "consistent"
-	if v, ok := ctx.RuleOptions("RF03").String("single_table_references"); ok && v != "" {
-		policy = strings.ToLower(v)
-	}
-
-	checkRF03Select(ctx, selID, policy)
+	checkRF03Select(ctx, selID, ctx.rf03Policy())
 }
 
 func checkRF03Select(ctx *ASTContext, selID uint32, policy string) {
@@ -611,7 +607,7 @@ type rf04Policy struct {
 }
 
 func loadRF04Policy(opts bqconfig.RuleOptions) rf04Policy {
-	p := rf04Policy{unquoted: "aliases", quoted: "none", ignoreWords: make(map[string]struct{})}
+	p := rf04Policy{unquoted: "aliases", quoted: "none"}
 	if v, ok := opts.String("unquoted_identifiers_policy"); ok && v != "" {
 		p.unquoted = strings.ToLower(v)
 	}
@@ -620,16 +616,15 @@ func loadRF04Policy(opts bqconfig.RuleOptions) rf04Policy {
 		p.quoted = strings.ToLower(v)
 	}
 
-	if words, ok := opts.Strings("ignore_words"); ok {
+	if words, ok := opts.Strings("ignore_words"); ok && len(words) > 0 {
+		p.ignoreWords = make(map[string]struct{}, len(words))
 		for _, w := range words {
 			p.ignoreWords[strings.ToLower(strings.TrimSpace(w))] = struct{}{}
 		}
 	}
 
 	if pat, ok := opts.String("ignore_words_regex"); ok && pat != "" {
-		if re, err := regexp.Compile(pat); err == nil {
-			p.ignoreRe = re
-		}
+		p.ignoreRe = sfaCompileRegex(pat)
 	}
 
 	return p
@@ -725,8 +720,10 @@ func checkRF04(ctx *StmtContext) {
 }
 
 func (p rf04Policy) ignored(name string) bool {
-	if _, ok := p.ignoreWords[strings.ToLower(name)]; ok {
-		return true
+	if len(p.ignoreWords) > 0 {
+		if _, ok := foldkey.Lower(p.ignoreWords, name); ok {
+			return true
+		}
 	}
 
 	return p.ignoreRe != nil && p.ignoreRe.MatchString(name)
@@ -741,7 +738,7 @@ type rf06Options struct {
 }
 
 func loadRF06Options(opts bqconfig.RuleOptions) rf06Options {
-	o := rf06Options{preserveTablePaths: true, ignoreWords: make(map[string]struct{})}
+	o := rf06Options{preserveTablePaths: true}
 	if v, ok := opts.Bool("preserve_table_path_backticks"); ok {
 		o.preserveTablePaths = v
 	}
@@ -750,7 +747,8 @@ func loadRF06Options(opts bqconfig.RuleOptions) rf06Options {
 		o.caseSensitive = v
 	}
 
-	if words, ok := opts.Strings("ignore_words"); ok {
+	if words, ok := opts.Strings("ignore_words"); ok && len(words) > 0 {
+		o.ignoreWords = make(map[string]struct{}, len(words))
 		for _, w := range words {
 			o.ignoreWords[strings.ToLower(strings.TrimSpace(w))] = struct{}{}
 		}
@@ -819,8 +817,10 @@ func rf06Unquotable(name string, o rf06Options) bool {
 		return false
 	}
 
-	if _, ignored := o.ignoreWords[strings.ToLower(name)]; ignored {
-		return false
+	if len(o.ignoreWords) > 0 {
+		if _, ignored := foldkey.Lower(o.ignoreWords, name); ignored {
+			return false
+		}
 	}
 
 	return !o.caseSensitive || strings.ToLower(name) == name

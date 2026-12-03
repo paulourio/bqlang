@@ -49,7 +49,7 @@ func checkBQG001Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	maxBound := loadBQG001MaxBound(ctx.RuleOptions("BQG001"))
+	maxBound := ctx.bqg001MaxBound()
 	reason, flagged := evaluateQuantifierViolation(a, nodeIdx, maxBound)
 	if !flagged {
 		return

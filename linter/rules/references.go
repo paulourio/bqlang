@@ -9,6 +9,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
@@ -54,7 +55,7 @@ func loadRF02IgnoreFilter(opts bqconfig.RuleOptions) (rf02IgnoreFilter, bool) {
 	}
 
 	if pat, ok := opts.String("ignore_words_regex"); ok && pat != "" {
-		f.re, _ = regexp.Compile(pat)
+		f.re = sfaCompileRegex(pat)
 	}
 
 	subqIgnore, _ := opts.Bool("subqueries_ignore_external_references")
@@ -67,8 +68,10 @@ func (f rf02IgnoreFilter) matches(name string) bool {
 		return true
 	}
 
-	if _, ok := f.words[strings.ToLower(name)]; ok {
-		return true
+	if len(f.words) > 0 {
+		if _, ok := foldkey.Lower(f.words, name); ok {
+			return true
+		}
 	}
 
 	if f.re != nil && f.re.MatchString(name) {
@@ -2597,17 +2600,13 @@ func checkRF05Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	opts := ctx.RuleOptions("RF05")
-	ignoreFilter, _ := loadRF02IgnoreFilter(opts)
-	if ignoreFilter.matches(name) {
+	rf05 := ctx.rf05Options()
+	if rf05.ignore.matches(name) {
 		return
 	}
 
-	allowSpace, _ := opts.Bool("allow_space_in_identifier")
-	extraChars, _ := opts.String("additional_allowed_characters")
-
 	for _, r := range name {
-		if isRF05AllowedRune(r, allowSpace, extraChars) {
+		if isRF05AllowedRune(r, rf05.allowSpace, rf05.extraChars) {
 			continue
 		}
 

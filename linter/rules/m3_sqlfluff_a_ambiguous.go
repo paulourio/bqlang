@@ -198,10 +198,7 @@ func checkAM05Node(ctx *ASTContext, joinID uint32) {
 		return
 	}
 
-	mode := "inner"
-	if v, ok := ctx.RuleOptions("AM05").String("fully_qualify_join_types"); ok {
-		mode = strings.ToLower(strings.TrimSpace(v))
-	}
+	mode := ctx.am05Mode()
 
 	hasType, isOuterType := sfaJoinTypeInfo(a.Payload(joinID))
 	locID := a.ChildByKind(joinID, googlesql.ASTNodeKindAstLocation)

@@ -453,7 +453,7 @@ func checkBQG002Node(ctx *ASTContext, qID uint32) {
 	}
 
 	upper, ok := bqg002UpperBound(a, qID)
-	if !ok || upper <= int64(loadBQG002MaxUnguardedHops(ctx.RuleOptions("BQG002"))) {
+	if !ok || upper <= int64(ctx.bqg002MaxUnguardedHops()) {
 		return
 	}
 

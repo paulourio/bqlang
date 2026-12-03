@@ -94,7 +94,7 @@ func checkCV04Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	preferred := resolveCV04PreferredStyle(ctx.RuleOptions("CV04"))
+	preferred := ctx.cv04PreferredStyle()
 	if curStyle == preferred {
 		return
 	}
