@@ -4,6 +4,21 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-03
+
+### Added
+
+- Configurable currency symbol for query cost estimates (`cost.currency_symbol`, default `"$"`):
+  - Added `[cost].currency_symbol` in `.bqlang/config.toml` (`LSPOptions.CostCurrencySymbol`), `bqconfig.DefaultCostCurrencySymbol`, and `bqconfig.NormalizeCurrencySymbol`, with `unset`, `Explain`, `Schema`, `CheckFile`, and `MergeLSPOptions` support. Invalid string values fall back to `"$"` with a configuration warning rather than rejecting the file.
+  - Added `analysis.FormatCost` and `analysis.DefaultCurrencySymbol` (with `FormatUSD` delegating to `FormatCost`), applying the effective currency symbol across dry-run and offline statement `FormattedCost` values, CodeLens `Label`s, `DocumentCostSummary` (`FormattedCost` and `Summary`), table hover full-scan stats, and monetary threshold diagnostics, while keying `stmtCostCache` on the currency symbol so updates invalidate cached estimates immediately.
+  - Accepted `costCurrencySymbol` and `cost_currency_symbol` in LSP client settings (`initialize` and `workspace/didChangeConfiguration`), logging a warning and falling back to `"$"` on invalid symbols without discarding sibling settings, and triggering live `bqpls/queryCost`, diagnostic, and `workspace/codeLens/refresh` updates without reopening documents.
+  - Exposed `bqpls.costCurrencySymbol` in the bundled VS Code extension (`package.json` and `extension.js`).
+
+### Changed
+
+- Updated `cost.price_per_tib`'s schema description, VS Code cost descriptions, `docs/config.md`, `lsp/PROTOCOL.md`, and `README.md` so `price_per_tib` is read in `cost.currency_symbol` rather than hard-coded US dollars.
+- Upgraded Go module dependencies (`modernc.org/sqlite` `v1.64.0`, `golang.org/x/sys` `v0.50.0`, `cloud.google.com/go/compute/metadata` `v0.10.0`, `github.com/ncruces/go-strftime` `v1.2.0`, `modernc.org/libc` `v1.82.14`, and `modernc.org/memory` `v1.13.1`).
+
 ## [1.14.0] - 2026-12-02
 
 ### Added
