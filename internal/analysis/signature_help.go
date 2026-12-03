@@ -8,6 +8,7 @@ import (
 
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 // SignatureHelp returns LSP 3.17 signature help for the innermost callable
@@ -158,44 +159,16 @@ func applyCallStackPunct(stack []callFrame, prefix string, toks []syntax.Token, 
 }
 
 func extractCalleeBeforeOpenParen(src string, toks []syntax.Token, openIdx int) string {
-	idx := prevNonTrivia(toks, openIdx-1)
-	if idx < 0 || !isIdentLikeToken(toks[idx]) {
+	parts, _ := tokscan.ReadDottedPathBackward(src, toks, openIdx-1)
+	if len(parts) == 0 {
 		return ""
 	}
-
-	var parts []string
-	parts = append(parts, strings.Trim(toks[idx].Text(src), "`"))
-
-	for {
-		dotIdx := prevNonTrivia(toks, idx-1)
-		if dotIdx < 0 || toks[dotIdx].Kind != syntax.TokenPunct || toks[dotIdx].Text(src) != "." {
-			break
-		}
-
-		segIdx := prevNonTrivia(toks, dotIdx-1)
-		if segIdx < 0 || !isIdentLikeToken(toks[segIdx]) {
-			break
-		}
-
-		parts = append(parts, strings.Trim(toks[segIdx].Text(src), "`"))
-		idx = segIdx
-	}
-
-	reverseStrings(parts)
 
 	return strings.Join(parts, ".")
 }
 
 func isIdentLikeToken(tok syntax.Token) bool {
-	return tok.Kind == syntax.TokenIdent || tok.Kind == syntax.TokenBacktickIdent
-}
-
-func prevNonTrivia(toks []syntax.Token, idx int) int {
-	for idx >= 0 && toks[idx].IsTrivia() {
-		idx--
-	}
-
-	return idx
+	return tokscan.IsIdentOrBacktick(tok)
 }
 
 func detectNamedArgAt(src string, toks []syntax.Token, startIdx int) string {
@@ -636,7 +609,7 @@ func extractLocalUDFs(snap *DocumentSnapshot) map[string]*funcdocs.FuncDoc {
 
 func parseCreateFunctionHeader(sql string) *funcdocs.FuncDoc {
 	toks := syntax.Scan(sql)
-	nonTrivia := collectNonTriviaTokens(toks)
+	nonTrivia := tokscan.NonTrivia(toks)
 	if len(nonTrivia) < 4 {
 		return nil
 	}
@@ -654,17 +627,21 @@ func parseCreateFunctionHeader(sql string) *funcdocs.FuncDoc {
 	idx++
 
 	idx = skipOptionalIfNotExists(sql, nonTrivia, idx)
-	name, nextIdx := readDottedIdentFromTokens(sql, nonTrivia, idx)
-	if len(name) == 0 || nextIdx >= len(nonTrivia) {
+	cur := tokscan.NewCursor(sql, nonTrivia)
+	cur.SetPos(idx)
+	dp, ok := tokscan.ReadDottedPath(&cur, nil)
+	if !ok || len(dp.Parts) == 0 || dp.NextIdx >= len(nonTrivia) {
 		return nil
 	}
+	name, nextIdx := dp.Parts, dp.NextIdx
 
 	if nonTrivia[nextIdx].Kind != syntax.TokenPunct || nonTrivia[nextIdx].Text(sql) != "(" {
 		return nil
 	}
 
-	closeIdx := findMatchingCloseParen(sql, nonTrivia, nextIdx)
-	if closeIdx < 0 {
+	pIdx := tokscan.BuildParenScopeIndex(sql, nonTrivia)
+	closeIdx, ok := pIdx.CloseIdx(nextIdx)
+	if !ok {
 		return nil
 	}
 
@@ -721,28 +698,6 @@ func skipOptionalIfNotExists(sql string, toks []syntax.Token, idx int) int {
 	}
 
 	return idx
-}
-
-func findMatchingCloseParen(sql string, toks []syntax.Token, openIdx int) int {
-	depth := 0
-	for i := openIdx; i < len(toks); i++ {
-		if toks[i].Kind != syntax.TokenPunct {
-			continue
-		}
-
-		switch toks[i].Text(sql) {
-		case "(":
-			depth++
-		case ")":
-			depth--
-			if depth == 0 {
-				return i
-			}
-		default:
-		}
-	}
-
-	return -1
 }
 
 func readOptionalReturnsType(sql string, toks []syntax.Token, startIdx int) string {
@@ -956,7 +911,7 @@ func signatureHelpInJinja(src string, tokens []syntax.Token, origOff int, labelO
 }
 
 func extractJinjaCalleeBeforeOpenParen(src string, toks []syntax.Token, openIdx int) string {
-	idx := prevNonTrivia(toks, openIdx-1)
+	idx := tokscan.PrevNonTrivia(toks, openIdx-1)
 	if idx < 0 || toks[idx].Kind != syntax.TokenJinjaIdent {
 		return ""
 	}

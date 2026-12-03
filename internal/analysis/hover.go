@@ -13,6 +13,7 @@ import (
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
 
@@ -1281,19 +1282,7 @@ func hoverFunctionTokenFallback(
 }
 
 func isFollowedByOpenParen(sql string, byteEnd int) bool {
-	if byteEnd < 0 || byteEnd >= len(sql) {
-		return false
-	}
-
-	for _, t := range syntax.Scan(sql[byteEnd:]) {
-		if t.IsTrivia() {
-			continue
-		}
-
-		return t.Kind == syntax.TokenPunct && t.Text(sql[byteEnd:]) == "("
-	}
-
-	return false
+	return tokscan.IsFollowedByOpenParen(sql, byteEnd)
 }
 
 func hasParenlessOverload(doc *funcdocs.FuncDoc) bool {
@@ -1311,42 +1300,12 @@ func hasParenlessOverload(doc *funcdocs.FuncDoc) bool {
 }
 
 func dottedNameAroundOffset(sql string, off int) (name string, start, end int) {
-	if off < 0 || off > len(sql) {
+	dp, ok := tokscan.ReadDottedPathAround(sql, syntax.Scan(sql), off)
+	if !ok || len(dp.Parts) == 0 {
 		return "", 0, 0
 	}
 
-	toks := syntax.Scan(sql)
-	curIdx := -1
-	for i, t := range toks {
-		if off >= t.Start && off < t.End {
-			curIdx = i
-			break
-		}
-	}
-	if curIdx < 0 || !isIdentLikeToken(toks[curIdx]) {
-		return "", 0, 0
-	}
-
-	lo := curIdx
-	for lo >= 2 &&
-		toks[lo-1].Kind == syntax.TokenPunct && toks[lo-1].Text(sql) == "." &&
-		isIdentLikeToken(toks[lo-2]) {
-		lo -= 2
-	}
-
-	hi := curIdx
-	for hi+2 < len(toks) &&
-		toks[hi+1].Kind == syntax.TokenPunct && toks[hi+1].Text(sql) == "." &&
-		isIdentLikeToken(toks[hi+2]) {
-		hi += 2
-	}
-
-	var parts []string
-	for i := lo; i <= hi; i += 2 {
-		parts = append(parts, strings.Trim(toks[i].Text(sql), "`"))
-	}
-
-	return strings.Join(parts, "."), toks[lo].Start, toks[hi].End
+	return strings.Join(dp.Parts, "."), dp.Start, dp.End
 }
 
 func hoverFromFlatStatementASTNodes(snap *DocumentSnapshot, st *AnalyzedStatement, localOff int) *Hover {

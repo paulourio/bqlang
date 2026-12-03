@@ -9,6 +9,7 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 const (
@@ -45,7 +46,7 @@ func detectTablePathContext(stmtSQL string, localOff int) (tablePathContext, boo
 	// Case 2: cursor is after whitespace (e.g. "FROM |").
 	last := toks[len(toks)-1]
 	if last.IsTrivia() {
-		kwIdx := prevNonTrivia(toks, len(toks)-1)
+		kwIdx := tokscan.PrevNonTrivia(toks, len(toks)-1)
 		if kwIdx >= 0 && isTableIntroKeywordAt(prefix, toks, kwIdx) {
 			return tablePathContext{}, true
 		}
@@ -71,7 +72,7 @@ func detectUnclosedBacktickTablePath(prefix string, toks []syntax.Token) (tableP
 	inner := raw[1:]
 	innerSegs, partial := splitBacktickCompletedSegments(inner)
 
-	prevIdx := prevNonTrivia(toks, lastIdx-1)
+	prevIdx := tokscan.PrevNonTrivia(toks, lastIdx-1)
 	if prevIdx < 0 {
 		return tablePathContext{}, false
 	}
@@ -231,7 +232,7 @@ func splitDottedNumberSeg(prefix string, toks []syntax.Token, endIdx int) (seg, 
 
 	raw := prefix[toks[startIdx].Start : toks[endIdx].Start+dotOff]
 
-	return raw, txt[dotOff+1:], prevNonTrivia(toks, startIdx-1), true
+	return raw, txt[dotOff+1:], tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
 
 func walkPrecedingDottedPath(prefix string, toks []syntax.Token, dotIdx int) (segs []string, kwIdx int, ok bool) {
@@ -243,7 +244,7 @@ func collectPrecedingDottedPath(prefix string, toks []syntax.Token, startIdx int
 
 	for idx >= 0 {
 		if toks[idx].Kind == syntax.TokenPunct && toks[idx].Text(prefix) == "." {
-			segIdx := prevNonTrivia(toks, idx-1)
+			segIdx := tokscan.PrevNonTrivia(toks, idx-1)
 			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx)
 			if !segOK || rawSeg == "" {
 				return nil, -1, false
@@ -314,7 +315,7 @@ func walkBackwardDotTerminatedNumberSeg(prefix string, toks []syntax.Token, endI
 
 	raw := prefix[toks[startIdx].Start : toks[endIdx].End-1]
 
-	return raw, prevNonTrivia(toks, startIdx-1), true
+	return raw, tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
 
 func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (seg string, prevIdx int, ok bool) {
@@ -328,7 +329,7 @@ func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (s
 			return "", -1, false
 		}
 
-		return trimmed, prevNonTrivia(toks, endIdx-1), true
+		return trimmed, tokscan.PrevNonTrivia(toks, endIdx-1), true
 	}
 
 	if !isUnquotedPathSegPart(prefix, toks[endIdx]) {
@@ -342,7 +343,7 @@ func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (s
 
 	raw := prefix[toks[startIdx].Start:toks[endIdx].End]
 
-	return raw, prevNonTrivia(toks, startIdx-1), true
+	return raw, tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
 
 func mergeColonProjectSegments(segs []string) []string {
@@ -843,60 +844,22 @@ func tableSummaryCompletionItem(store *catalog.Store, ts catalog.TableSummary, s
 // collectCTENamesFromTokens extracts CTE names from WITH clauses even when the
 // statement is incomplete and cannot be parsed into a full AST yet.
 func collectCTENamesFromTokens(sql string) []string {
-	toks := collectNonTriviaTokens(syntax.Scan(sql))
+	toks := tokscan.NonTrivia(syntax.Scan(sql))
+	pIdx := tokscan.BuildParenScopeIndex(sql, toks)
+	ctes := tokscan.ScanCTEs(sql, toks, &pIdx, nil)
+
 	var names []string
-	seen := make(map[string]struct{})
-	depth := 0
-
-	for i := range toks {
-		if toks[i].Kind == syntax.TokenPunct {
-			depth = adjustParenDepth(depth, toks[i].Text(sql))
+	seen := make(map[string]struct{}, len(ctes))
+	for _, cte := range ctes {
+		if cte.Depth != 0 {
 			continue
 		}
-
-		if depth != 0 {
-			continue
-		}
-
-		if name, ok := cteNameAtToken(sql, toks, i); ok {
-			key := strings.ToLower(name)
-			if _, exists := seen[key]; !exists {
-				seen[key] = struct{}{}
-				names = append(names, name)
-			}
+		key := strings.ToLower(cte.Name)
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			names = append(names, cte.Name)
 		}
 	}
 
 	return names
-}
-
-func adjustParenDepth(depth int, punct string) int {
-	switch punct {
-	case "(":
-		return depth + 1
-	case ")":
-		return max(0, depth-1)
-	default:
-		return depth
-	}
-}
-
-func cteNameAtToken(sql string, toks []syntax.Token, i int) (string, bool) {
-	if !isIdentLikeToken(toks[i]) || i+2 >= len(toks) {
-		return "", false
-	}
-
-	if !strings.EqualFold(toks[i+1].Text(sql), "AS") ||
-		toks[i+2].Kind != syntax.TokenPunct ||
-		toks[i+2].Text(sql) != "(" {
-		return "", false
-	}
-
-	name := strings.Trim(toks[i].Text(sql), "`")
-	key := strings.ToLower(name)
-	if name == "" || key == "with" || key == "recursive" {
-		return "", false
-	}
-
-	return name, true
 }

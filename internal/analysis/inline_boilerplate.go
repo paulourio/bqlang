@@ -6,6 +6,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 // Boilerplate the catalog determines: the column lists of INSERT and
@@ -446,19 +447,10 @@ func mergeTables(snap *DocumentSnapshot, r inlineToks) (target, source inlineTab
 // mergeOnKeys returns the lower-case names between ON, at index on, and the
 // first top-level WHEN, and the index of the last top-level WHEN, or -1.
 func mergeOnKeys(r inlineToks, on int) (map[string]bool, int) {
-	depth := openBracketsAt(r.src, r.toks[:on+1])
+	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
 	first, last := -1, -1
 	for j := on + 1; j < len(r.toks); j++ {
-		txt := r.text(j)
-		switch txt {
-		case "(", "[":
-			depth++
-			continue
-		case ")", "]":
-			depth--
-			continue
-		}
-		if depth == 0 && strings.EqualFold(txt, "WHEN") {
+		if pIdx.DepthAt(j) == 0 && strings.EqualFold(r.text(j), "WHEN") {
 			if first < 0 {
 				first = j
 			}

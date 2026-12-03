@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 // minUniquePrefix is the shortest typed word that ghost text completes: a
@@ -149,30 +150,28 @@ func unreferencedCTESuggestion(snap *DocumentSnapshot, st inlineStatement, off i
 
 	// The final query starts at the first top-level SELECT or FROM after
 	// the WITH clause; FROM must be at its top level.
-	if openBracketsAt(r.src, r.toks) != 0 {
+	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
+	if pIdx.OpenDepthEnd != 0 {
 		return nil
 	}
 
-	names, ends := cteNames(r)
-	if len(names) == 0 {
+	topCTEs := topLevelInlineCTEs(r, &pIdx)
+	if len(topCTEs) == 0 {
 		return nil
+	}
+
+	// Single O(M) pass recording the last index where each identifier appears.
+	lastRef := make(map[string]int, len(topCTEs))
+	for j := range r.toks {
+		if r.isName(j) {
+			lastRef[strings.ToLower(strings.Trim(r.text(j), "`"))] = j
+		}
 	}
 
 	var unused []string
-
-	for i, name := range names {
-		used := false
-
-		for j := ends[i]; j < n; j++ {
-			if r.isName(j) && strings.EqualFold(strings.Trim(r.text(j), "`"), name) {
-				used = true
-
-				break
-			}
-		}
-
-		if !used {
-			unused = append(unused, name)
+	for _, c := range topCTEs {
+		if lastRef[strings.ToLower(c.Name)] <= c.BodyCloseIdx {
+			unused = append(unused, c.Name)
 		}
 	}
 
@@ -183,50 +182,29 @@ func unreferencedCTESuggestion(snap *DocumentSnapshot, st inlineStatement, off i
 	return []InlineSuggestion{{Text: quoteName(unused[0])}}
 }
 
-// cteNames returns the names a top-level WITH clause defines, and for each
-// the index after its definition, where references to it may start.
-func cteNames(r inlineToks) ([]string, []int) {
-	var (
-		names []string
-		ends  []int
-	)
+func topLevelInlineCTEs(r inlineToks, pIdx *tokscan.ParenScopeIndex) []tokscan.CTE {
+	allCTEs := tokscan.ScanCTEs(r.src, r.toks, pIdx, func(tok syntax.Token) bool {
+		if tok.Kind == syntax.TokenBacktickIdent {
+			return strings.Trim(tok.Text(r.src), "`") != ""
+		}
+		if tok.Kind != syntax.TokenIdent {
+			return false
+		}
+		upper := strings.ToUpper(tok.Text(r.src))
 
-	i := 1
-	if r.word(i) == "RECURSIVE" {
-		i++
+		return !continuationKeywords[upper] && !isTablePathReservedKeyword(r.src, tok)
+	})
+
+	var topCTEs []tokscan.CTE
+	for _, c := range allCTEs {
+		if c.Depth != 0 {
+			continue
+		}
+		if c.BodyCloseIdx < 0 {
+			return nil
+		}
+		topCTEs = append(topCTEs, c)
 	}
 
-	for i+2 < len(r.toks) && r.isName(i) && r.word(i+1) == "AS" && r.text(i+2) == "(" {
-		name := strings.Trim(r.text(i), "`")
-
-		// Skip to the bracket that closes the definition.
-		depth, j := 0, i+2
-		for ; j < len(r.toks); j++ {
-			switch r.text(j) {
-			case "(":
-				depth++
-			case ")":
-				depth--
-			}
-
-			if depth == 0 {
-				break
-			}
-		}
-
-		if j >= len(r.toks) {
-			return nil, nil
-		}
-
-		names = append(names, name)
-		ends = append(ends, j+1)
-
-		if r.text(j+1) != "," {
-			break
-		}
-
-		i = j + 2
-	}
-
-	return names, ends
+	return topCTEs
 }

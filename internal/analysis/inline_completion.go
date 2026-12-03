@@ -10,6 +10,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 	"github.com/paulourio/bqlang/linter"
 )
 
@@ -462,7 +463,12 @@ var comparisonOperators = map[string]bool{"=": true, "!=": true, "<>": true, "<"
 // TRUE or FALSE. A bare name or call is not enough, since WHEN x usually
 // goes on as WHEN x = 1; the value of a simple CASE needs only to end.
 func conditionComplete(src string, toks []syntax.Token, simple bool) bool {
-	if len(toks) == 0 || !operandEnd(src, toks, len(toks)-1) || openBracketsAt(src, toks) != 0 {
+	if len(toks) == 0 || !operandEnd(src, toks, len(toks)-1) {
+		return false
+	}
+
+	pIdx := tokscan.BuildParenScopeIndex(src, toks)
+	if pIdx.OpenDepthEnd != 0 {
 		return false
 	}
 
@@ -476,23 +482,13 @@ func conditionComplete(src string, toks []syntax.Token, simple bool) bool {
 		return w == "TRUE" || w == "FALSE"
 	}
 
-	depth := 0
 	predicate, between := false, false
-	for _, t := range toks {
-		txt := t.Text(src)
-		switch txt {
-		case "(", "[":
-			depth++
-			continue
-		case ")", "]":
-			depth--
-			continue
-		}
-		if depth != 0 {
+	for i, t := range toks {
+		if pIdx.DepthAt(i) != 0 {
 			continue
 		}
 
-		w := strings.ToUpper(txt)
+		w := strings.ToUpper(t.Text(src))
 		switch {
 		case t.Kind == syntax.TokenOperator && comparisonOperators[w]:
 			predicate = true
@@ -592,10 +588,20 @@ func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off 
 		return nil
 	}
 
+	var cteNames map[string]struct{}
+	for _, cte := range tokscan.ScanCTEs(snap.Text, st.before, &scope.parenIdx, nil) {
+		if cteNames == nil {
+			cteNames = make(map[string]struct{})
+		}
+		cteNames[strings.ToLower(cte.Name)] = struct{}{}
+	}
+
 	var tables []inlineTable
 	for _, it := range scope.items {
-		if statementDefinesCTE(snap.Text, st.before, it.parts) {
-			continue
+		if len(it.parts) == 1 {
+			if _, isCTE := cteNames[strings.ToLower(it.parts[0])]; isCTE {
+				continue
+			}
 		}
 
 		if t, ok := cachedTable(snap, it.parts, it.alias); ok && t.meta.TimePartitioning != nil && !scope.filters(t.meta) {
@@ -678,11 +684,12 @@ func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, q
 // partitionScope is the FROM clause the cursor ends, or the WHERE
 // condition after it.
 type partitionScope struct {
-	from  int // index of FROM
-	where int // index of WHERE, or -1 at the end of the FROM clause
-	items []fromItem
-	r     inlineToks
-	end   int
+	from     int // index of FROM
+	where    int // index of WHERE, or -1 at the end of the FROM clause
+	items    []fromItem
+	r        inlineToks
+	parenIdx tokscan.ParenScopeIndex
+	end      int
 }
 
 type fromItem struct {
@@ -718,16 +725,21 @@ func (s partitionScope) filters(meta *catalog.TableMeta) bool {
 // after it, with a complete operand.
 func partitionFilterScope(r inlineToks) (partitionScope, bool) {
 	n := len(r.toks)
-	if n < 2 || openBracketsAt(r.src, r.toks) != 0 || !operandEnd(r.src, r.toks, n-1) {
+	if n < 2 {
 		return partitionScope{}, false
 	}
 
-	from := lastTopLevelWord(r, "FROM")
+	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
+	if pIdx.OpenDepthEnd != 0 || !operandEnd(r.src, r.toks, n-1) {
+		return partitionScope{}, false
+	}
+
+	from := lastTopLevelWord(r, &pIdx, "FROM")
 	if from < 0 {
 		return partitionScope{}, false
 	}
 
-	where, ok := whereAfterFrom(r, from)
+	where, ok := whereAfterFrom(r, &pIdx, from)
 	if !ok {
 		return partitionScope{}, false
 	}
@@ -737,30 +749,21 @@ func partitionFilterScope(r inlineToks) (partitionScope, bool) {
 		clauseEnd = where
 	}
 
-	items, ok := fromClauseItems(r, from, clauseEnd)
-	if !ok || !lastJoinHasCondition(r, from, clauseEnd) {
+	items, ok := fromClauseItems(r, &pIdx, from, clauseEnd)
+	if !ok || !lastJoinHasCondition(r, &pIdx, from, clauseEnd) {
 		return partitionScope{}, false
 	}
 
-	return partitionScope{from: from, where: where, items: items, r: r, end: n}, true
+	return partitionScope{from: from, where: where, items: items, r: r, parenIdx: pIdx, end: n}, true
 }
 
 // lastTopLevelWord returns the index of the last word outside brackets, or
 // -1.
-func lastTopLevelWord(r inlineToks, word string) int {
-	depth := 0
+func lastTopLevelWord(r inlineToks, pIdx *tokscan.ParenScopeIndex, word string) int {
 	last := -1
 	for i := range r.toks {
-		txt := r.text(i)
-		switch txt {
-		case "(", "[":
-			depth++
-		case ")", "]":
-			depth--
-		default:
-			if depth == 0 && strings.EqualFold(txt, word) {
-				last = i
-			}
+		if pIdx.DepthAt(i) == 0 && strings.EqualFold(r.text(i), word) {
+			last = i
 		}
 	}
 
@@ -770,24 +773,14 @@ func lastTopLevelWord(r inlineToks, word string) int {
 // whereAfterFrom returns the index of the one top-level WHERE after FROM,
 // or -1 for none. It reports false when another clause, a second WHERE or
 // a pipe operator follows the FROM clause.
-func whereAfterFrom(r inlineToks, from int) (int, bool) {
-	depth := 0
+func whereAfterFrom(r inlineToks, pIdx *tokscan.ParenScopeIndex, from int) (int, bool) {
 	where := -1
 	for i := from + 1; i < len(r.toks); i++ {
 		txt := r.text(i)
 		if txt == "|>" {
 			return -1, false
 		}
-
-		switch txt {
-		case "(", "[":
-			depth++
-			continue
-		case ")", "]":
-			depth--
-			continue
-		}
-		if depth != 0 {
+		if pIdx.DepthAt(i) != 0 {
 			continue
 		}
 
@@ -809,25 +802,15 @@ func whereAfterFrom(r inlineToks, from int) (int, bool) {
 // lastJoinHasCondition reports whether the last top-level JOIN of the FROM
 // clause in toks[from+1:end], unless a CROSS JOIN, has its ON or USING: a
 // JOIN without one is not finished.
-func lastJoinHasCondition(r inlineToks, from, end int) bool {
-	depth := 0
+func lastJoinHasCondition(r inlineToks, pIdx *tokscan.ParenScopeIndex, from, end int) bool {
 	join := -1
 	hasCond := false
 	for i := from + 1; i < end; i++ {
-		txt := r.text(i)
-		switch txt {
-		case "(", "[":
-			depth++
-			continue
-		case ")", "]":
-			depth--
-			continue
-		}
-		if depth != 0 {
+		if pIdx.DepthAt(i) != 0 {
 			continue
 		}
 
-		switch strings.ToUpper(txt) {
+		switch strings.ToUpper(r.text(i)) {
 		case "JOIN":
 			join = i
 			hasCond = false
@@ -849,68 +832,28 @@ func lastJoinHasCondition(r inlineToks, from, end int) bool {
 // toks[from+1:end]: the paths after FROM, after top-level commas and after
 // JOIN, with their aliases. Subqueries and UNNEST are not tables and are
 // left out; a clause that does not read as items returns false.
-func fromClauseItems(r inlineToks, from, end int) ([]fromItem, bool) {
-	var items []fromItem
-
-	depth := 0
-	for i := from + 1; i < end; {
-		atItem := i == from+1 || (depth == 0 && (r.text(i-1) == "," || r.word(i-1) == "JOIN"))
-		if !atItem || r.text(i) == "(" || r.word(i) == "UNNEST" {
-			switch r.text(i) {
-			case "(", "[":
-				depth++
-			case ")", "]":
-				depth--
-			}
-
-			i++
-
-			continue
-		}
-
-		parts, next, ok := r.path(i)
-		if !ok {
-			return nil, false
-		}
-
-		alias, next := r.alias(next)
-		items = append(items, fromItem{parts: parts, alias: alias})
-		i = next
-	}
-
-	return items, len(items) > 0
-}
-
-func openBracketsAt(src string, toks []syntax.Token) int {
-	depth := 0
-
-	for _, t := range toks {
-		switch t.Text(src) {
-		case "(", "[":
-			depth++
-		case ")", "]":
-			depth--
-		}
-	}
-
-	return depth
-}
-
-// statementDefinesCTE reports a WITH entry named like a one-part path, which
-// would shadow a catalog table of the same name.
-func statementDefinesCTE(src string, toks []syntax.Token, parts []string) bool {
-	if len(parts) != 1 {
-		return false
-	}
-
-	for i := 0; i+2 < len(toks); i++ {
-		if strings.EqualFold(strings.Trim(toks[i].Text(src), "`"), parts[0]) &&
-			strings.EqualFold(toks[i+1].Text(src), "AS") && toks[i+2].Text(src) == "(" {
+func fromClauseItems(r inlineToks, pIdx *tokscan.ParenScopeIndex, from, end int) ([]fromItem, bool) {
+	isStop := func(w string) bool {
+		upper := strings.ToUpper(w)
+		if continuationKeywords[upper] {
 			return true
 		}
+		_, reserved := tablePathReservedKeywords[upper]
+
+		return reserved
 	}
 
-	return false
+	scanned, ok := tokscan.ScanFromItems(r.src, r.toks, pIdx, from+1, end, isStop, isStop)
+	if !ok {
+		return nil, false
+	}
+
+	items := make([]fromItem, len(scanned))
+	for i, it := range scanned {
+		items[i] = fromItem{parts: it.Parts, alias: it.Alias}
+	}
+
+	return items, true
 }
 
 // partitionZoneUTC returns the zone argument when BQC011, which reports an

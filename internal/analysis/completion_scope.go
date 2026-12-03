@@ -11,6 +11,7 @@ import (
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 func completeFromPhantomFlatAST(
@@ -1105,22 +1106,11 @@ func completeQualifiedFromTokens(snap *DocumentSnapshot, stmtSQL, prefix string)
 		return nil, false
 	}
 
-	var segs []string
-	for i >= 1 && toks[i].Kind == syntax.TokenPunct && toks[i].Text(prefix) == "." {
-		i--
-		if i >= 0 && (toks[i].Kind == syntax.TokenIdent || toks[i].Kind == syntax.TokenBacktickIdent) {
-			segs = append(segs, strings.Trim(toks[i].Text(prefix), "`"))
-			i--
-		} else {
-			break
-		}
-	}
-
+	segs, _ := tokscan.ReadDottedPathBackward(prefix, toks, i-1)
 	if len(segs) == 0 {
 		return nil, false
 	}
 
-	reverseStrings(segs)
 	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
 		return fnItems, true
 	}
@@ -1171,69 +1161,13 @@ func reverseStrings(s []string) {
 }
 
 func findTablePartsForAliasInTokens(src string, toks []syntax.Token, alias string) []string {
-	var nonTrivia []syntax.Token
-	for _, t := range toks {
-		if !t.IsTrivia() {
-			nonTrivia = append(nonTrivia, t)
-		}
-	}
+	nonTrivia := tokscan.NonTrivia(toks)
 
-	for i := range nonTrivia {
-		kw := strings.ToUpper(nonTrivia[i].Text(src))
-		if kw != "FROM" && kw != "JOIN" {
-			continue
-		}
+	return tokscan.FindTablePartsForAlias(src, nonTrivia, alias, func(word string) bool {
+		_, isKW := sqlKeywordSet[strings.ToUpper(word)]
 
-		parts, nextIdx := readDottedIdentFromTokens(src, nonTrivia, i+1)
-		if len(parts) == 0 {
-			continue
-		}
-
-		tblAlias := parts[len(parts)-1]
-		if nextIdx < len(nonTrivia) && strings.EqualFold(nonTrivia[nextIdx].Text(src), "AS") && nextIdx+1 < len(nonTrivia) {
-			tblAlias = strings.Trim(nonTrivia[nextIdx+1].Text(src), "`")
-		} else if nextIdx < len(nonTrivia) && nonTrivia[nextIdx].Kind == syntax.TokenIdent {
-			cand := strings.ToUpper(nonTrivia[nextIdx].Text(src))
-			if _, isKW := sqlKeywordSet[cand]; !isKW {
-				tblAlias = nonTrivia[nextIdx].Text(src)
-			}
-		}
-
-		if strings.EqualFold(tblAlias, alias) {
-			return parts
-		}
-	}
-
-	return nil
-}
-
-func readDottedIdentFromTokens(src string, nonTrivia []syntax.Token, start int) ([]string, int) {
-	if start >= len(nonTrivia) {
-		return nil, start
-	}
-
-	tok := nonTrivia[start]
-	if tok.Kind == syntax.TokenBacktickIdent {
-		inner := strings.Trim(tok.Text(src), "`")
-		return strings.Split(inner, "."), start + 1
-	}
-
-	if tok.Kind != syntax.TokenIdent {
-		return nil, start
-	}
-
-	parts := []string{tok.Text(src)}
-	idx := start + 1
-	for idx+1 < len(nonTrivia) && nonTrivia[idx].Kind == syntax.TokenPunct && nonTrivia[idx].Text(src) == "." {
-		if nonTrivia[idx+1].Kind == syntax.TokenIdent || nonTrivia[idx+1].Kind == syntax.TokenBacktickIdent {
-			parts = append(parts, strings.Trim(nonTrivia[idx+1].Text(src), "`"))
-			idx += 2
-		} else {
-			break
-		}
-	}
-
-	return parts, idx
+		return isKW
+	})
 }
 
 func isAfterTableKeyword(prefix string) bool {
@@ -1243,10 +1177,7 @@ func isAfterTableKeyword(prefix string) bool {
 		i--
 	}
 
-	for i >= 0 && toks[i].IsTrivia() {
-		i--
-	}
-
+	i = tokscan.PrevNonTrivia(toks, i)
 	if i < 0 {
 		return false
 	}

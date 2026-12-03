@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 type sqlInsertEdit struct {
@@ -18,7 +19,7 @@ type sqlInsertEdit struct {
 // and Hover without corrupting original byte spans.
 func repairSQLForAST(stmtSQL string) (repaired string, edits []sqlInsertEdit, changed bool) {
 	tokens := syntax.Scan(stmtSQL)
-	nonTrivia := collectNonTriviaTokens(tokens)
+	nonTrivia := tokscan.NonTrivia(tokens)
 	if len(nonTrivia) == 0 {
 		return stmtSQL, nil, false
 	}
@@ -67,17 +68,6 @@ func repairSQLForAST(stmtSQL string) (repaired string, edits []sqlInsertEdit, ch
 type sqlRepairInsert struct {
 	origPos int
 	text    string
-}
-
-func collectNonTriviaTokens(tokens []syntax.Token) []syntax.Token {
-	nonTrivia := make([]syntax.Token, 0, len(tokens))
-	for _, t := range tokens {
-		if !t.IsTrivia() {
-			nonTrivia = append(nonTrivia, t)
-		}
-	}
-
-	return nonTrivia
 }
 
 func isDanglingDotForRepair(src string, nonTrivia []syntax.Token, i int, t syntax.Token) bool {

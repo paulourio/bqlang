@@ -11,6 +11,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 type defASTContext struct {
@@ -542,7 +543,7 @@ func flatStmtHasArrayOffsetColumnID(fr *sqlir.FlatResolved, targetID int32) bool
 }
 
 func isIdentOrBacktick(tok syntax.Token) bool {
-	return tok.Kind == syntax.TokenIdent || tok.Kind == syntax.TokenBacktickIdent
+	return tokscan.IsIdentOrBacktick(tok)
 }
 
 func (e *Engine) definitionFromRepairedASTWASM(
@@ -659,6 +660,7 @@ type tokenAliasCollector struct {
 	snap                   *DocumentSnapshot
 	src                    string
 	nonTrivia              []syntax.Token
+	parenIdx               *tokscan.ParenScopeIndex
 	scopes                 []tokenScope
 	tokScopeIDs            []int
 	decls                  []tokenDecl
@@ -711,8 +713,9 @@ func definitionFromTokens(
 	st *AnalyzedStatement,
 	localOff int,
 ) []Location {
-	nonTrivia := collectNonTriviaTokens(syntax.Scan(st.SQL))
-	tokIdx, ok := findNonTriviaAtOffset(nonTrivia, localOff, len(st.SQL))
+	nonTrivia := tokscan.NonTrivia(syntax.Scan(st.SQL))
+	cur := tokscan.NewCursor(st.SQL, nonTrivia)
+	tokIdx, ok := cur.TokenAtOffset(localOff)
 	if !ok || !isIdentOrBacktick(nonTrivia[tokIdx]) {
 		return []Location{}
 	}
@@ -727,9 +730,11 @@ func definitionFromTokens(
 		return []Location{}
 	}
 
-	scopes, tokScopeIDs := computeTokenScopes(st.SQL, nonTrivia)
-	ctes := collectCTEDeclsFromTokens(st.SQL, nonTrivia, scopes, tokScopeIDs)
-	info := collectAliasDeclsFromTokens(snap, st.SQL, nonTrivia, scopes, tokScopeIDs)
+	parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
+	scopes := tokenScopesFromParenIndex(&parenIdx)
+	tokScopeIDs := parenIdx.TokScopeID
+	ctes := collectCTEDeclsFromTokens(st.SQL, nonTrivia, &parenIdx, scopes)
+	info := collectAliasDeclsFromTokens(snap, st.SQL, nonTrivia, &parenIdx, scopes, tokScopeIDs)
 
 	if isDeclTokenAt(ctes, curTok) ||
 		isExplicitAliasDeclAt(info.aliases, curTok) ||
@@ -913,77 +918,18 @@ func bestExplicitScopeDecl(
 	}
 }
 
-func findNonTriviaAtOffset(nonTrivia []syntax.Token, off, sqlLen int) (int, bool) {
-	for i, t := range nonTrivia {
-		if off >= t.Start && off < t.End {
-			return i, true
+func tokenScopesFromParenIndex(idx *tokscan.ParenScopeIndex) []tokenScope {
+	scopes := make([]tokenScope, len(idx.Scopes))
+	for i, sc := range idx.Scopes {
+		scopes[i] = tokenScope{
+			depth:        sc.Depth,
+			start:        sc.Start,
+			end:          sc.End,
+			isCallClause: sc.IsCallClause,
 		}
 	}
 
-	if off == sqlLen && len(nonTrivia) > 0 && nonTrivia[len(nonTrivia)-1].End == off {
-		return len(nonTrivia) - 1, true
-	}
-
-	return -1, false
-}
-
-func computeTokenScopes(src string, nonTrivia []syntax.Token) ([]tokenScope, []int) {
-	scopes := []tokenScope{{depth: 0, start: 0, end: len(src)}}
-	tokScopeIDs := make([]int, len(nonTrivia))
-	stack := []int{0}
-
-	for i, t := range nonTrivia {
-		curID := stack[len(stack)-1]
-		if t.Kind != syntax.TokenPunct {
-			tokScopeIDs[i] = curID
-			continue
-		}
-
-		switch t.Text(src) {
-		case "(":
-			tokScopeIDs[i] = curID
-			isCall := i > 0 && isSpecialClauseCallKeyword(src, nonTrivia[i-1])
-			newID := len(scopes)
-			scopes = append(scopes, tokenScope{
-				depth:        len(stack),
-				start:        t.Start,
-				end:          len(src),
-				isCallClause: isCall,
-			})
-			stack = append(stack, newID)
-		case ")":
-			if len(stack) > 1 {
-				popped := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				scopes[popped].end = t.End
-			}
-			tokScopeIDs[i] = stack[len(stack)-1]
-		case ";":
-			for len(stack) > 1 {
-				popped := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				scopes[popped].end = t.Start
-			}
-			tokScopeIDs[i] = stack[0]
-		default:
-			tokScopeIDs[i] = curID
-		}
-	}
-
-	return scopes, tokScopeIDs
-}
-
-func isSpecialClauseCallKeyword(src string, tok syntax.Token) bool {
-	if tok.Kind != syntax.TokenIdent {
-		return false
-	}
-
-	switch strings.ToUpper(tok.Text(src)) {
-	case "EXTRACT", "TRIM", "SUBSTRING":
-		return true
-	default:
-		return false
-	}
+	return scopes
 }
 
 func isPrecededByTableKeyword(
@@ -1182,78 +1128,29 @@ func isBareAliasIdent(src string, tok syntax.Token) bool {
 func collectCTEDeclsFromTokens(
 	src string,
 	nonTrivia []syntax.Token,
+	parenIdx *tokscan.ParenScopeIndex,
 	scopes []tokenScope,
-	tokScopeIDs []int,
 ) []tokenDecl {
-	var decls []tokenDecl
-	for i, t := range nonTrivia {
-		if t.Kind != syntax.TokenIdent || !strings.EqualFold(t.Text(src), "WITH") {
-			continue
-		}
-
-		decls = append(decls, parseWithClauseCTEs(src, nonTrivia, scopes, tokScopeIDs, i)...)
+	scanned := tokscan.ScanCTEs(src, nonTrivia, parenIdx, func(tok syntax.Token) bool {
+		return isTablePathIdent(src, tok)
+	})
+	if len(scanned) == 0 {
+		return nil
 	}
 
-	return decls
-}
-
-func parseWithClauseCTEs(
-	src string,
-	nonTrivia []syntax.Token,
-	scopes []tokenScope,
-	tokScopeIDs []int,
-	withIdx int,
-) []tokenDecl {
-	var decls []tokenDecl
-	j := withIdx + 1
-	isRecursive := false
-	if j < len(nonTrivia) && nonTrivia[j].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[j].Text(src), "RECURSIVE") {
-		isRecursive = true
-		j++
-	}
-
-	for j < len(nonTrivia) {
-		if !isTablePathIdent(src, nonTrivia[j]) {
-			break
-		}
-
-		nameTok := nonTrivia[j]
-		nameScopeID := tokScopeIDs[j]
-		nameScope := scopes[nameScopeID]
-		j++
-
-		if j < len(nonTrivia) && nonTrivia[j].Kind == syntax.TokenPunct && nonTrivia[j].Text(src) == "(" {
-			j = skipBalancedParens(src, nonTrivia, j)
-		}
-
-		if j+1 >= len(nonTrivia) || nonTrivia[j].Kind != syntax.TokenIdent || !strings.EqualFold(nonTrivia[j].Text(src), "AS") {
-			break
-		}
-		if nonTrivia[j+1].Kind != syntax.TokenPunct || nonTrivia[j+1].Text(src) != "(" {
-			break
-		}
-
-		closeIdx, closed := balancedParenCloseIdx(src, nonTrivia, j+1)
-		bodyEndIdx := len(nonTrivia)
-		if closed {
-			bodyEndIdx = closeIdx + 1
-		}
-		cteScope := nonRecursiveCTEScope(nonTrivia, nameScope, closeIdx, closed, isRecursive)
-
+	decls := make([]tokenDecl, 0, len(scanned))
+	for _, cte := range scanned {
+		nameScope := scopes[cte.ScopeID]
+		closed := cte.BodyCloseIdx >= 0
+		cteScope := nonRecursiveCTEScope(nonTrivia, nameScope, cte.BodyCloseIdx, closed, cte.Recursive)
 		decls = append(decls, tokenDecl{
-			name:      strings.Trim(nameTok.Text(src), "`"),
-			nameStart: nameTok.Start,
-			nameEnd:   nameTok.End,
+			name:      cte.Name,
+			nameStart: cte.NameStart,
+			nameEnd:   cte.NameEnd,
 			scope:     cteScope,
-			scopeID:   nameScopeID,
+			scopeID:   cte.ScopeID,
 			explicit:  true,
 		})
-
-		j = bodyEndIdx
-		if j >= len(nonTrivia) || nonTrivia[j].Kind != syntax.TokenPunct || nonTrivia[j].Text(src) != "," {
-			break
-		}
-		j++
 	}
 
 	return decls
@@ -1278,35 +1175,11 @@ func nonRecursiveCTEScope(
 	return nameScope
 }
 
-func balancedParenCloseIdx(src string, nonTrivia []syntax.Token, openIdx int) (int, bool) {
-	if openIdx >= len(nonTrivia) || nonTrivia[openIdx].Kind != syntax.TokenPunct || nonTrivia[openIdx].Text(src) != "(" {
-		return -1, false
-	}
-
-	depth := 0
-	for i := openIdx; i < len(nonTrivia); i++ {
-		if nonTrivia[i].Kind != syntax.TokenPunct {
-			continue
-		}
-		switch nonTrivia[i].Text(src) {
-		case "(":
-			depth++
-		case ")":
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		default:
-		}
-	}
-
-	return -1, false
-}
-
 func collectAliasDeclsFromTokens(
 	snap *DocumentSnapshot,
 	src string,
 	nonTrivia []syntax.Token,
+	parenIdx *tokscan.ParenScopeIndex,
 	scopes []tokenScope,
 	tokScopeIDs []int,
 ) tokenAliasInfo {
@@ -1314,6 +1187,7 @@ func collectAliasDeclsFromTokens(
 		snap:                   snap,
 		src:                    src,
 		nonTrivia:              nonTrivia,
+		parenIdx:               parenIdx,
 		scopes:                 scopes,
 		tokScopeIDs:            tokScopeIDs,
 		pipeSelectAliases:      make(map[int][]tokenDecl),
@@ -1800,13 +1674,13 @@ func (c *tokenAliasCollector) recordWithClauseOpenParens(withIdx int) {
 		cteName := strings.Trim(c.nonTrivia[j].Text(c.src), "`")
 		j++
 		if isPunctAt(c.src, c.nonTrivia, j, "(") {
-			j = skipBalancedParens(c.src, c.nonTrivia, j)
+			j = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, j)
 		}
 		if !isKeywordAt(c.src, c.nonTrivia, j, "AS") || !isPunctAt(c.src, c.nonTrivia, j+1, "(") {
 			break
 		}
 		c.withCTEOpenToInfo[j+1] = cteOpenMeta{name: cteName, scope: withScope}
-		j = skipBalancedParens(c.src, c.nonTrivia, j+1)
+		j = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, j+1)
 		if !isPunctAt(c.src, c.nonTrivia, j, ",") {
 			break
 		}
@@ -1831,7 +1705,7 @@ func (c *tokenAliasCollector) handleGraphTableKeyword(graphIdx int) {
 	openTok := c.nonTrivia[graphIdx+1]
 	scopeID := c.tokScopeIDs[graphIdx+1]
 	graphDepth := c.scopes[scopeID].depth + 1
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, graphIdx+1)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, graphIdx+1)
 	graphEnd := c.graphTableEndOffset(graphIdx, scopeID, afterParen)
 	state := graphMatchScanState{
 		afterParen:     afterParen,
@@ -2093,7 +1967,7 @@ func (c *tokenAliasCollector) scanSelectListAsAliases(selectIdx, scopeID int) ([
 			return topAliases, j
 		}
 		if isKeywordAt(c.src, c.nonTrivia, j, "MATCH_RECOGNIZE") && isPunctAt(c.src, c.nonTrivia, j+1, "(") {
-			j = skipBalancedParens(c.src, c.nonTrivia, j+1) - 1
+			j = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, j+1) - 1
 			continue
 		}
 		if nextJ, aliases, ok := c.tryConsumeStarReplaceAliases(j, &st); ok {
@@ -2128,7 +2002,7 @@ func (c *tokenAliasCollector) tryConsumeStarReplaceAliases(j int, st *updateSetS
 		return j, nil, false
 	}
 
-	afterRep := skipBalancedParens(c.src, c.nonTrivia, j+1)
+	afterRep := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, j+1)
 	repEnd := afterRep
 	if repEnd > j+2 && isPunctAt(c.src, c.nonTrivia, repEnd-1, ")") {
 		repEnd--
@@ -2225,7 +2099,7 @@ func (c *tokenAliasCollector) findSelectPostWhereRanges(
 			break
 		}
 		if st.inGroupBy && isPunctAt(c.src, c.nonTrivia, k, "(") && c.isSubqueryParen(k) {
-			afterParen := skipBalancedParens(c.src, c.nonTrivia, k)
+			afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k)
 			endTok := min(afterParen-1, len(c.nonTrivia)-1)
 			if endTok >= k {
 				st.groupBySubqSpans = append(st.groupBySubqSpans, syntax.ByteSpan{
@@ -2384,7 +2258,7 @@ func (c *tokenAliasCollector) updatePostWhereClauseBounds(k int, tok syntax.Toke
 func (c *tokenAliasCollector) isSubqueryParen(openIdx int) bool {
 	idx := openIdx + 1
 	for idx < len(c.nonTrivia) && isPunctAt(c.src, c.nonTrivia, idx, "(") {
-		afterInner := skipBalancedParens(c.src, c.nonTrivia, idx)
+		afterInner := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, idx)
 		if afterInner >= len(c.nonTrivia) || !isSubqueryContinuationToken(c.src, c.nonTrivia, afterInner) {
 			return false
 		}
@@ -2454,7 +2328,7 @@ func (c *tokenAliasCollector) scanWindowClauseAllSpans(startIdx, queryEndIdx int
 		if !isIdentOrBacktick(c.nonTrivia[k]) || !isKeywordAt(c.src, c.nonTrivia, k+1, "AS") || !isPunctAt(c.src, c.nonTrivia, k+2, "(") {
 			break
 		}
-		afterParen := skipBalancedParens(c.src, c.nonTrivia, k+2)
+		afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k+2)
 		endTokIdx := min(afterParen-1, queryEndIdx-1, len(c.nonTrivia)-1)
 		if endTokIdx >= k+2 {
 			spans = append(spans, syntax.ByteSpan{
@@ -2501,7 +2375,7 @@ func (c *tokenAliasCollector) scanWindowClauseQualifySpans(
 			break
 		}
 		winName := strings.ToLower(strings.Trim(c.nonTrivia[k].Text(c.src), "`"))
-		afterParen := skipBalancedParens(c.src, c.nonTrivia, k+2)
+		afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k+2)
 		if usedInQualify[winName] && !usedInSelect[winName] {
 			endTokIdx := min(afterParen-1, queryEndIdx-1, len(c.nonTrivia)-1)
 			if endTokIdx >= k+2 {
@@ -2644,7 +2518,7 @@ func (c *tokenAliasCollector) handleForInKeyword(forIdx int) {
 		return
 	}
 
-	afterQuery := skipBalancedParens(c.src, c.nonTrivia, forIdx+3)
+	afterQuery := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, forIdx+3)
 	if !isKeywordAt(c.src, c.nonTrivia, afterQuery, "DO") {
 		return
 	}
@@ -3439,7 +3313,7 @@ func (c *tokenAliasCollector) parseParenTableFactorOrJoin(openIdx, scopeID int, 
 }
 
 func (c *tokenAliasCollector) parseParenJoinFactorWithMeta(openIdx, scopeID int, mutate bool) (tableFactorMeta, int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 	interiorEnd := afterParen
 	if interiorEnd > openIdx+1 && isPunctAt(c.src, c.nonTrivia, interiorEnd-1, ")") {
 		interiorEnd--
@@ -3468,7 +3342,7 @@ func (c *tokenAliasCollector) parseParenJoinFactorWithMeta(openIdx, scopeID int,
 }
 
 func (c *tokenAliasCollector) parseParenTableFactor(idx int) ([]tokenDecl, int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, idx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, idx)
 	afterParen = skipTableFactorModifiers(c.src, c.nonTrivia, afterParen)
 	decls, nextIdx := readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 	nextIdx = skipTableFactorModifiers(c.src, c.nonTrivia, nextIdx)
@@ -3477,7 +3351,7 @@ func (c *tokenAliasCollector) parseParenTableFactor(idx int) ([]tokenDecl, int) 
 }
 
 func (c *tokenAliasCollector) parseUnnestTableFactorWithMutate(idx int, mutate bool) ([]tokenDecl, int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, idx+1)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, idx+1)
 	decls, nextIdx := readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 	offDecls, afterOff := readUnnestWithOffsetAlias(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, nextIdx)
 	if mutate {
@@ -3500,7 +3374,7 @@ func (c *tokenAliasCollector) parsePathOrTVFFactorWithMeta(idx, parentScopeID in
 	}
 
 	if !trailingDot && isPunctAt(c.src, c.nonTrivia, nextIdx, "(") {
-		afterParen := skipBalancedParens(c.src, c.nonTrivia, nextIdx)
+		afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, nextIdx)
 		afterParen = skipTableFactorModifiers(c.src, c.nonTrivia, afterParen)
 		fm.decls, nextIdx = readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 		nextIdx = skipTableFactorModifiers(c.src, c.nonTrivia, nextIdx)
@@ -3575,42 +3449,20 @@ func (c *tokenAliasCollector) lookupCTECols(name string, pos syntax.Token) ([]to
 }
 
 func readDottedPathParts(src string, nonTrivia []syntax.Token, start int) []string {
-	if start >= len(nonTrivia) || !isTablePathIdent(src, nonTrivia[start]) {
+	cur := tokscan.NewCursor(src, nonTrivia)
+	cur.SetPos(start)
+	dp, ok := tokscan.ReadDottedPath(&cur, isTablePathReservedName)
+	if !ok {
 		return nil
 	}
 
-	parts := appendPartsFromToken(nil, src, nonTrivia[start])
-	idx := start + 1
-	for idx+1 < len(nonTrivia) && nonTrivia[idx].Kind == syntax.TokenPunct && nonTrivia[idx].Text(src) == "." {
-		seg := nonTrivia[idx+1]
-		if !isIdentOrBacktick(seg) {
-			break
-		}
-		if seg.Start > nonTrivia[idx].End && isTablePathReservedKeyword(src, seg) {
-			break
-		}
-		parts = appendPartsFromToken(parts, src, seg)
-		idx += 2
-	}
-
-	return parts
+	return dp.Parts
 }
 
-func appendPartsFromToken(parts []string, src string, tok syntax.Token) []string {
-	if tok.Kind == syntax.TokenBacktickIdent {
-		raw := strings.Trim(tok.Text(src), "`")
-		if raw == "" {
-			return parts
-		}
-		for seg := range strings.SplitSeq(raw, ".") {
-			if seg != "" {
-				parts = append(parts, seg)
-			}
-		}
-		return parts
-	}
+func isTablePathReservedName(word string) bool {
+	_, isReserved := tablePathReservedKeywords[strings.ToUpper(word)]
 
-	return append(parts, tok.Text(src))
+	return isReserved
 }
 
 func tableMetaColDecls(meta *catalog.TableMeta, anchorTok syntax.Token, scopeID int) []tokenDecl {
@@ -4101,7 +3953,7 @@ func (c *tokenAliasCollector) parsePostfixTableAliases(decls []tokenDecl, idx in
 		}
 
 		hadPostfix = true
-		afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+		afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 		afterParen = skipHintIfPresent(c.src, c.nonTrivia, afterParen)
 		decls, idx = readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 	}
@@ -4213,7 +4065,7 @@ func (c *tokenAliasCollector) emitPipeParenExprRange(scopeID, openIdx int) {
 	if openIdx < 0 || openIdx >= len(c.nonTrivia) {
 		return
 	}
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 	endTok := min(afterParen-1, len(c.nonTrivia)-1)
 	if endTok >= openIdx {
 		c.emitPipeSelectAliasesRange(scopeID, c.nonTrivia[openIdx].Start, c.nonTrivia[endTok].End)
@@ -4283,7 +4135,7 @@ func (c *tokenAliasCollector) propagatePipeAliasesToBranches(startIdx, endIdx, s
 		}
 		if isPunctAt(c.src, c.nonTrivia, k, "(") {
 			c.copyPipeAliasesToParenScope(k, aliases)
-			k = skipBalancedParens(c.src, c.nonTrivia, k)
+			k = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k)
 			continue
 		}
 		k++
@@ -4361,7 +4213,7 @@ func (c *tokenAliasCollector) handlePipeIfBranchParen(
 		}
 	}
 
-	return branchOpens, hasElse, skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	return branchOpens, hasElse, c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 }
 
 func findPipeIfConditionEnd(
@@ -4408,7 +4260,7 @@ func (c *tokenAliasCollector) copyPipeAliasesToParenScope(openIdx int, aliases [
 }
 
 func (c *tokenAliasCollector) updatePipePivotAliases(openIdx, scopeID int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 	limit := min(afterParen-1, len(c.nonTrivia))
 	startIdx := openIdx + 1
 	if startIdx >= limit {
@@ -4428,7 +4280,7 @@ func (c *tokenAliasCollector) updatePipePivotAliases(openIdx, scopeID int) {
 	aggToks, hasUnaliasedAgg := c.collectPivotAggAliases(startIdx, aggEnd)
 
 	if inIdx >= 0 && isPunctAt(c.src, c.nonTrivia, inIdx+1, "(") {
-		inClose := skipBalancedParens(c.src, c.nonTrivia, inIdx+1)
+		inClose := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, inIdx+1)
 		valToks := c.markTopLevelAsAliases(inIdx+2, min(inClose-1, limit))
 		c.appendPivotOutputDecls(scopeID, aggToks, hasUnaliasedAgg, valToks)
 	}
@@ -4514,7 +4366,7 @@ func isPivotBareInputIdent(src string, nonTrivia []syntax.Token, idx int) bool {
 }
 
 func (c *tokenAliasCollector) updatePipeUnpivotAliases(openIdx, scopeID int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 	limit := min(afterParen-1, len(c.nonTrivia))
 	startIdx := openIdx + 1
 	if startIdx >= limit {
@@ -4574,7 +4426,7 @@ func (c *tokenAliasCollector) collectUnpivotConsumedCols(inIdx, limit int) []str
 		return nil
 	}
 
-	inClose := skipBalancedParens(c.src, c.nonTrivia, inIdx+1)
+	inClose := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, inIdx+1)
 	inLimit := min(inClose-1, limit)
 	var consumed []string
 	for m := inIdx + 2; m < inLimit; m++ {
@@ -4857,9 +4709,9 @@ func (c *tokenAliasCollector) parseStarModifiers(
 			for _, colIdx := range collectParenColumnListIndices(c.src, c.nonTrivia, k+1) {
 				exceptNames = append(exceptNames, strings.Trim(c.nonTrivia[colIdx].Text(c.src), "`"))
 			}
-			k = skipBalancedParens(c.src, c.nonTrivia, k+1)
+			k = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k+1)
 		case isKeywordAt(c.src, c.nonTrivia, k, "REPLACE") && isPunctAt(c.src, c.nonTrivia, k+1, "("):
-			afterRep := skipBalancedParens(c.src, c.nonTrivia, k+1)
+			afterRep := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k+1)
 			repEnd := min(afterRep-1, itemEnd)
 			decls, aliased := c.parseStarReplaceItems(k+2, repEnd, scopeID)
 			replaceDecls = append(replaceDecls, decls...)
@@ -5256,7 +5108,7 @@ func (c *tokenAliasCollector) markTopLevelAsAliases(startIdx, endIdx int) []int 
 		tok := c.nonTrivia[j]
 		txt := tok.Text(c.src)
 		if isKeywordAt(c.src, c.nonTrivia, j, "MATCH_RECOGNIZE") && isPunctAt(c.src, c.nonTrivia, j+1, "(") {
-			j = skipBalancedParens(c.src, c.nonTrivia, j+1) - 1
+			j = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, j+1) - 1
 			continue
 		}
 		if st.caseDepth == 0 && isKeywordAt(c.src, c.nonTrivia, j, "AS") &&
@@ -5307,7 +5159,7 @@ func (c *tokenAliasCollector) handlePipeAs(asIdx, scopeID int) {
 }
 
 func (c *tokenAliasCollector) handlePipePostfixOpAt(opIdx, openIdx, scopeID int) {
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, openIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, openIdx)
 	afterParen = skipHintIfPresent(c.src, c.nonTrivia, afterParen)
 	newDecls, afterAl := readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 	if len(newDecls) > 0 {
@@ -5329,7 +5181,7 @@ func (c *tokenAliasCollector) handlePipeCallOp(callIdx, scopeID int) {
 		return
 	}
 
-	afterParen := skipBalancedParens(c.src, c.nonTrivia, nextIdx)
+	afterParen := c.parenIdx.SkipBalanced(c.src, c.nonTrivia, nextIdx)
 	afterParen = skipHintIfPresent(c.src, c.nonTrivia, afterParen)
 	newDecls, afterAl := readExplicitAliasAfterFactor(c.src, c.nonTrivia, c.scopes, c.tokScopeIDs, afterParen)
 
@@ -5370,7 +5222,7 @@ func (c *tokenAliasCollector) findLastParenEndBeforePipe(startIdx, scopeID int) 
 			break
 		}
 		if isPunctAt(c.src, c.nonTrivia, k, "(") {
-			k = skipBalancedParens(c.src, c.nonTrivia, k)
+			k = c.parenIdx.SkipBalanced(c.src, c.nonTrivia, k)
 			lastParenEnd = k
 			continue
 		}
@@ -5611,52 +5463,20 @@ func readExplicitAliasAfterFactor(
 	return nil, idx
 }
 
-func extractIdentSpan(src string, tok syntax.Token) (name string, start, end int) {
-	if tok.Kind == syntax.TokenBacktickIdent {
-		parts := strings.Split(strings.Trim(tok.Text(src), "`"), ".")
-		return parts[len(parts)-1], tok.Start, tok.End
-	}
-
-	return tok.Text(src), tok.Start, tok.End
-}
-
 func readDottedIdentSpan(
 	src string,
 	nonTrivia []syntax.Token,
 	tokScopeIDs []int,
 	start int,
 ) (lastName string, lastStart, lastEnd, scopeID, nextIdx int, trailingDot bool) {
-	if start >= len(nonTrivia) {
+	cur := tokscan.NewCursor(src, nonTrivia)
+	cur.SetPos(start)
+	dp, ok := tokscan.ReadDottedPath(&cur, isTablePathReservedName)
+	if !ok {
 		return "", 0, 0, 0, start, false
 	}
 
-	tok := nonTrivia[start]
-	if !isTablePathIdent(src, tok) {
-		return "", 0, 0, 0, start, false
-	}
-
-	lastName, lastStart, lastEnd = extractIdentSpan(src, tok)
-	scopeID = tokScopeIDs[start]
-	idx := start + 1
-
-	for idx < len(nonTrivia) && nonTrivia[idx].Kind == syntax.TokenPunct && nonTrivia[idx].Text(src) == "." {
-		if idx+1 >= len(nonTrivia) || !isIdentOrBacktick(nonTrivia[idx+1]) {
-			trailingDot = true
-			break
-		}
-
-		seg := nonTrivia[idx+1]
-		if seg.Start > nonTrivia[idx].End && isTablePathReservedKeyword(src, seg) {
-			trailingDot = true
-			break
-		}
-
-		lastName, lastStart, lastEnd = extractIdentSpan(src, seg)
-		scopeID = tokScopeIDs[idx+1]
-		idx += 2
-	}
-
-	return lastName, lastStart, lastEnd, scopeID, idx, trailingDot
+	return dp.LastName, dp.LastStart, dp.LastEnd, tokScopeIDs[dp.LastTokIdx], dp.NextIdx, dp.TrailingDot
 }
 
 var fromTerminatorKeywords = buildFromTerminatorKeywords()

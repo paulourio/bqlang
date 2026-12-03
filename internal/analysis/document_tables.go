@@ -12,6 +12,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 )
 
 // Bounds of DocumentTables. Documents and extra refs come from the user, so
@@ -437,7 +438,7 @@ func addFlatASTTempTables(a *sqlir.FlatAST, temps map[string]struct{}) {
 // (TEMP|TEMPORARY) TABLE [IF NOT EXISTS] <name> and records the temp table
 // name so subsequent statements do not report it as a catalog table.
 func addUnparsedTempTables(sql string, temps map[string]struct{}) {
-	nonTrivia := collectNonTriviaTokens(syntax.Scan(sql))
+	nonTrivia := tokscan.NonTrivia(syntax.Scan(sql))
 	for i := 0; i < len(nonTrivia); i++ {
 		name, nextIdx, ok := matchCreateTempTableName(sql, nonTrivia, i)
 		if !ok {
@@ -483,7 +484,7 @@ func matchCreateTempTableName(sql string, nonTrivia []syntax.Token, i int) (stri
 		j += 3
 	}
 
-	parts, nextIdx, _ := readTablePathFromTokens(sql, nonTrivia, j)
+	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
 	if len(parts) == 1 || (len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION")) {
 		return strings.ToLower(parts[len(parts)-1]), nextIdx, true
 	}
@@ -509,6 +510,7 @@ type scopedCTE struct {
 type tokenTableScanner struct {
 	sql       string
 	nonTrivia []syntax.Token
+	parenIdx  tokscan.ParenScopeIndex
 	temps     map[string]struct{}
 	ctes      []scopedCTE
 	parenFunc []string
@@ -521,7 +523,7 @@ type tokenTableScanner struct {
 // statement's token stream after FROM, JOIN and TABLE, skipping CTE names
 // declared earlier in scope, script temp tables, TVF calls and DDL targets.
 func statementTablesFromTokens(sql string, temps map[string]struct{}) []statementTable {
-	nonTrivia := collectNonTriviaTokens(syntax.Scan(sql))
+	nonTrivia := tokscan.NonTrivia(syntax.Scan(sql))
 	if len(nonTrivia) == 0 {
 		return nil
 	}
@@ -529,6 +531,7 @@ func statementTablesFromTokens(sql string, temps map[string]struct{}) []statemen
 	s := tokenTableScanner{
 		sql:       sql,
 		nonTrivia: nonTrivia,
+		parenIdx:  tokscan.BuildParenScopeIndex(sql, nonTrivia),
 		temps:     temps,
 		withState: make(map[int]withParseState),
 	}
@@ -624,7 +627,7 @@ func (s *tokenTableScanner) stepWithExpectName(i int, tok syntax.Token) bool {
 		return true
 	}
 
-	if cteName, ok := tokenIdentValue(s.sql, tok); ok {
+	if cteName, ok := tokscan.IdentValue(s.sql, tok); ok {
 		if isCTE, hasColList := s.isCTEHeader(i); isCTE {
 			s.ctes = append(s.ctes, scopedCTE{name: strings.ToLower(cteName), depth: s.depth})
 			if hasColList {
@@ -649,22 +652,11 @@ func (s *tokenTableScanner) isCTEHeader(i int) (ok, hasColList bool) {
 	}
 
 	if s.nonTrivia[j].Kind == syntax.TokenPunct && s.nonTrivia[j].Text(s.sql) == "(" {
-		depth := 1
-		j++
-		for j < len(s.nonTrivia) && depth > 0 {
-			if s.nonTrivia[j].Kind == syntax.TokenPunct {
-				switch s.nonTrivia[j].Text(s.sql) {
-				case "(":
-					depth++
-				case ")":
-					depth--
-				}
-			}
-			j++
-		}
-		if depth != 0 {
+		closeIdx, closed := s.parenIdx.CloseIdx(j)
+		if !closed {
 			return false, false
 		}
+		j = closeIdx + 1
 		hasColList = true
 	}
 
@@ -679,7 +671,7 @@ func (s *tokenTableScanner) isCTEHeader(i int) (ok, hasColList bool) {
 }
 
 func (s *tokenTableScanner) recordTableAt(start int) {
-	parts, nextIdx, quoted := readTablePathFromTokens(s.sql, s.nonTrivia, start)
+	parts, nextIdx, quoted := tokscan.ReadTablePath(s.sql, s.nonTrivia, start, isNonTableKeyword)
 	if len(parts) == 0 {
 		return
 	}
@@ -769,165 +761,6 @@ func isDistinctFromKeyword(sql string, nonTrivia []syntax.Token, fromIdx int) bo
 	return fromIdx >= 3 &&
 		nonTrivia[fromIdx-2].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[fromIdx-2].Text(sql), "NOT") &&
 		nonTrivia[fromIdx-3].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[fromIdx-3].Text(sql), "IS")
-}
-
-func tokenIdentValue(sql string, tok syntax.Token) (string, bool) {
-	switch tok.Kind {
-	case syntax.TokenIdent:
-		return tok.Text(sql), true
-	case syntax.TokenBacktickIdent:
-		raw := tok.Text(sql)
-		if len(raw) < 2 || !strings.HasSuffix(raw, "`") {
-			return "", false
-		}
-
-		return raw[1 : len(raw)-1], true
-	default:
-		return "", false
-	}
-}
-
-// readTablePathFromTokens reads a dotted BigQuery table path starting at start,
-// supporting backtick-quoted multi-part names (`proj.ds.tbl`), separately
-// quoted segments (`proj`.`ds`.`tbl`), and contiguous unquoted hyphenated
-// project IDs (my-proj.ds.tbl, acme-analytics-419203.raw.events, corp-2a.raw.events).
-// Incomplete paths with a trailing dot (e.g. FROM my_ds. or FROM my_ds. WHERE x = 1)
-// return nil.
-func readTablePathFromTokens(sql string, nonTrivia []syntax.Token, start int) (parts []string, next int, firstQuoted bool) {
-	idx := start
-	afterDot := false
-
-	for idx < len(nonTrivia) {
-		segParts, nextIdx, quoted, endedWithDot, ok := readTablePathSegment(sql, nonTrivia, idx)
-		if !ok {
-			if idx == start || afterDot {
-				return nil, start, false
-			}
-
-			return parts, idx, firstQuoted
-		}
-
-		if afterDot && !quoted && len(segParts) == 1 && isNonTableKeyword(segParts[0]) {
-			return nil, start, false
-		}
-
-		if idx == start {
-			firstQuoted = quoted
-		}
-
-		parts = append(parts, segParts...)
-		idx = nextIdx
-
-		if endedWithDot {
-			afterDot = true
-			continue
-		}
-
-		if idx < len(nonTrivia) && nonTrivia[idx].Kind == syntax.TokenPunct && nonTrivia[idx].Text(sql) == "." {
-			idx++
-			afterDot = true
-
-			continue
-		}
-
-		afterDot = false
-		break
-	}
-
-	if afterDot {
-		return nil, start, false
-	}
-
-	return parts, idx, firstQuoted
-}
-
-func readTablePathSegment(sql string, nonTrivia []syntax.Token, idx int) (parts []string, next int, quoted, endedWithDot, ok bool) {
-	tok := nonTrivia[idx]
-	switch tok.Kind {
-	case syntax.TokenBacktickIdent:
-		inner, valid := tokenIdentValue(sql, tok)
-		if !valid || inner == "" {
-			return nil, idx, false, false, false
-		}
-
-		return strings.Split(inner, "."), idx + 1, true, false, true
-	case syntax.TokenIdent:
-		segParts, nextIdx, dotEnd := readHyphenatedIdent(sql, nonTrivia, idx)
-
-		return segParts, nextIdx, false, dotEnd, true
-	default:
-		return nil, idx, false, false, false
-	}
-}
-
-func readHyphenatedIdent(sql string, nonTrivia []syntax.Token, idx int) (parts []string, nextIdx int, endedWithDot bool) {
-	end := nonTrivia[idx].End
-	nextIdx = idx + 1
-	if !hasContiguousHyphenTail(sql, nonTrivia, nextIdx, end) {
-		return []string{nonTrivia[idx].Text(sql)}, nextIdx, false
-	}
-
-	var b strings.Builder
-	b.WriteString(nonTrivia[idx].Text(sql))
-
-	for hasContiguousHyphenTail(sql, nonTrivia, nextIdx, end) {
-		tail := nonTrivia[nextIdx+1]
-		tailText := tail.Text(sql)
-		end = tail.End
-		nextIdx += 2
-
-		b.WriteByte('-')
-
-		// scanSQLNumber consumes a trailing '.' (e.g. "419203." in
-		// acme-analytics-419203.raw.events) or an interior '.' (e.g. "419203.2026").
-		if tail.Kind == syntax.TokenNumber {
-			if before, rest, hasDot := strings.Cut(tailText, "."); hasDot {
-				b.WriteString(before)
-				if rest == "" {
-					return []string{b.String()}, nextIdx, true
-				}
-
-				firstSeg := b.String()
-				var second strings.Builder
-				second.WriteString(rest)
-				if nextIdx < len(nonTrivia) && nonTrivia[nextIdx].Kind == syntax.TokenIdent && nonTrivia[nextIdx].Start == end {
-					second.WriteString(nonTrivia[nextIdx].Text(sql))
-					nextIdx++
-				}
-
-				return []string{firstSeg, second.String()}, nextIdx, false
-			}
-		}
-
-		b.WriteString(tailText)
-
-		// Digit-leading segments like "corp-2a" scan as TokenNumber("2") + contiguous TokenIdent("a").
-		if tail.Kind == syntax.TokenNumber &&
-			nextIdx < len(nonTrivia) &&
-			nonTrivia[nextIdx].Kind == syntax.TokenIdent &&
-			nonTrivia[nextIdx].Start == end {
-			b.WriteString(nonTrivia[nextIdx].Text(sql))
-			end = nonTrivia[nextIdx].End
-			nextIdx++
-		}
-	}
-
-	return []string{b.String()}, nextIdx, false
-}
-
-func hasContiguousHyphenTail(sql string, nonTrivia []syntax.Token, idx, prevEnd int) bool {
-	if idx+1 >= len(nonTrivia) {
-		return false
-	}
-
-	dash := nonTrivia[idx]
-	tail := nonTrivia[idx+1]
-
-	return (dash.Kind == syntax.TokenOperator || dash.Kind == syntax.TokenPunct) &&
-		dash.Text(sql) == "-" &&
-		dash.Start == prevEnd &&
-		(tail.Kind == syntax.TokenIdent || tail.Kind == syntax.TokenNumber) &&
-		tail.Start == dash.End
 }
 
 func hasScopedCTE(ctes []scopedCTE, name string) bool {
