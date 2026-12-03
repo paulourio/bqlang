@@ -2,6 +2,7 @@ package lintcli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -121,22 +122,29 @@ func (s *session) addNoqaFile(ctx context.Context, entry WalkEntry) addNoqaResul
 	orig := string(raw)
 	src := orig
 
+	job := fileJob{
+		s:     s,
+		entry: WalkEntry{Path: entry.Path},
+	}
+	if err := job.loadConfig(entry.Path, false); err != nil {
+		res.err = err
+
+		return res
+	}
+
 	for range maxAddNoqaPasses {
-		prep, prepErr := s.prepareContent(ctx, entry.Path, entry.Path, false, src)
-		if prepErr != nil {
-			res.err = prepErr
+		job.src = src
+		job.parsed = nil
+		job.prewarmed = false
+
+		resp, _ := job.runLocal(ctx, false)
+		if resp.Err != "" {
+			res.err = errors.New(resp.Err)
 
 			return res
 		}
 
-		diags, checkErr := s.checkContent(ctx, prep, src)
-		if checkErr != nil {
-			res.err = checkErr
-
-			return res
-		}
-
-		plan := planNoqaBaseline(src, diags)
+		plan := planNoqaBaseline(src, resp.Diagnostics)
 		res.skipped = plan.Skipped
 		if plan.Source == src {
 			break

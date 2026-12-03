@@ -19,6 +19,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/buildinfo"
 	"github.com/paulourio/bqlang/internal/fsbound"
 	"github.com/paulourio/bqlang/internal/workerpool"
 	"github.com/paulourio/bqlang/linter"
@@ -150,7 +151,7 @@ func ParseArgs(
 	if profile == ProfileStandalone && len(args) > 0 {
 		switch args[0] {
 		case "version":
-			return Options{}, runVersionSubcommand(version, args[1:], stdout, stderr)
+			return Options{}, buildinfo.RunVersion("bqlint", version, args[1:], stdout, stderr)
 		case "rules":
 			return Options{}, runRulesSubcommand(args[1:], stdout, stderr)
 		case "clean":
@@ -163,33 +164,6 @@ func ParseArgs(
 	}
 
 	return parseLintFlagSet(profile, version, args, stdout, stderr)
-}
-
-func runVersionSubcommand(version string, args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("bqlint version", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: bqlint version")
-	}
-
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-
-		return 2
-	}
-
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "bqlint version: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
-		fs.Usage()
-
-		return 2
-	}
-
-	fmt.Fprintf(stdout, "bqlint %s\n", version)
-
-	return 0
 }
 
 type listFlag struct {
@@ -345,7 +319,7 @@ func parseLintFlagSet(
 			binName = "bqpls"
 		}
 
-		fmt.Fprintf(stdout, "%s %s\n", binName, version)
+		fmt.Fprintln(stdout, buildinfo.FormatVersion(binName, version))
 
 		return Options{}, 0
 	}
@@ -1140,23 +1114,85 @@ func anyFindingFails(findings []Finding, failOn bqconfig.Severity) bool {
 	return false
 }
 
-type chunkWorkItem struct {
-	idx             int
-	entry           WalkEntry
-	loaded          *bqconfig.LoadedConfig
-	resolveMode     bqconfig.ResolveMode
-	lspOpts         *bqconfig.LSPOptions
-	store           *catalog.Store
-	lintCache       *linter.LintCache
-	cfgDigest       [32]byte
-	stat            linter.FileStat
-	perm            os.FileMode
-	rawBytes        []byte
-	parsed          *linter.ParsedInput
-	tableRefs       []catalog.TableRef
-	modelRefs       []catalog.TableRef
-	routineRefs     []catalog.TableRef
-	usePrefetchPool bool
+type fileJobMode uint8
+
+const (
+	jobUnresolved fileJobMode = iota
+	jobPoolResolve
+	jobPrefetchResolve
+	jobLocalResolve
+)
+
+// fileJob tracks one file through config resolution, lint-cache lookup,
+// optional catalog prewarming, local or worker-pool execution, and final
+// cache/file/outcome handling.
+type fileJob struct {
+	s           *session
+	entry       WalkEntry
+	loaded      *bqconfig.LoadedConfig
+	resolveMode bqconfig.ResolveMode
+	lspOpts     *bqconfig.LSPOptions
+	store       *catalog.Store
+	lintCache   *linter.LintCache
+	cfgDigest   [32]byte
+	stat        linter.FileStat
+	perm        os.FileMode
+	rawBytes    []byte
+	src         string
+
+	mode        fileJobMode
+	parsed      *linter.ParsedInput
+	prewarmed   bool
+	tableRefs   []catalog.TableRef
+	modelRefs   []catalog.TableRef
+	routineRefs []catalog.TableRef
+}
+
+func (j *fileJob) loadConfig(configTarget string, isStdin bool) error {
+	loaded, err := j.s.loader.ConfigFor(configTarget, isStdin)
+	if err != nil {
+		return err
+	}
+
+	resolveMode := j.s.effectiveResolveMode(loaded)
+	if resolveMode == bqconfig.ResolveModeFalse {
+		j.s.warnRequiredRulesWithoutResolve()
+	}
+
+	store, lspOpts, err := j.s.resolveStoreForConfig(loaded, resolveMode)
+	if err != nil {
+		return err
+	}
+
+	j.loaded = loaded
+	j.resolveMode = resolveMode
+	j.store = store
+	j.lspOpts = lspOpts
+
+	return nil
+}
+
+func (j *fileJob) checkOptions() linter.CheckOptions {
+	return j.s.buildCheckOptions(j.entry.Path, j.loaded, j.resolveMode, j.store)
+}
+
+func (j *fileJob) fixOptions() linter.FixOptions {
+	return j.s.fixOptions(j.entry.Path, j.loaded, j.resolveMode, j.store)
+}
+
+func (j *fileJob) prewarmTarget() *prewarmTarget {
+	if j == nil || j.store == nil {
+		return nil
+	}
+
+	switch {
+	case j.parsed != nil:
+		return newPrewarmTarget(j.parsed, j.store, j.lspOpts)
+	case j.mode == jobPrefetchResolve:
+		return newPrewarmTargetFromRefs(j.tableRefs, j.modelRefs, j.routineRefs, j.store, j.lspOpts)
+	default:
+		return nil
+	}
 }
 
 func (s *session) processFilesChunked(ctx context.Context, files []WalkEntry) []fileOutcome {
@@ -1175,15 +1211,18 @@ func (s *session) processFilesChunked(ctx context.Context, files []WalkEntry) []
 
 func (s *session) processFileChunk(ctx context.Context, chunk []WalkEntry, out []fileOutcome) {
 	workers := min(len(chunk), max(1, runtime.GOMAXPROCS(0)))
-	items := s.runChunkPrepareWorkers(ctx, chunk, out, workers)
-	resolveIndices, resolveTargets := collectChunkPrewarmTargets(items)
+	jobs := s.runChunkPrepareWorkers(ctx, chunk, out, workers)
+	resolveIndices, resolveTargets := collectChunkPrewarmTargets(jobs)
 
 	if len(resolveTargets) > 0 {
 		prewarmBatch(ctx, resolveTargets, s.opts.FetchTimeout)
+		for _, idx := range resolveIndices {
+			jobs[idx].prewarmed = true
+		}
 	}
 
 	if len(resolveIndices) > 0 {
-		s.runChunkResolveWorkers(ctx, items, resolveIndices, out, workers)
+		s.runChunkResolveWorkers(ctx, jobs, resolveIndices, out, workers)
 	}
 }
 
@@ -1192,8 +1231,8 @@ func (s *session) runChunkPrepareWorkers(
 	chunk []WalkEntry,
 	out []fileOutcome,
 	workers int,
-) []*chunkWorkItem {
-	items := make([]*chunkWorkItem, len(chunk))
+) []*fileJob {
+	jobs := make([]*fileJob, len(chunk))
 	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1214,11 +1253,12 @@ func (s *session) runChunkPrepareWorkers(
 					continue
 				}
 
-				item, outcome, done := s.prepareChunkFile(ctx, idx, chunk[idx])
+				job := &fileJob{s: s, entry: chunk[idx]}
+				outcome, done := job.prepare(ctx)
 				if done {
 					out[idx] = outcome
 				} else {
-					items[idx] = item
+					jobs[idx] = job
 				}
 			}
 		}()
@@ -1226,25 +1266,17 @@ func (s *session) runChunkPrepareWorkers(
 
 	wg.Wait()
 
-	return items
+	return jobs
 }
 
-func collectChunkPrewarmTargets(items []*chunkWorkItem) ([]int, []*prewarmTarget) {
+func collectChunkPrewarmTargets(jobs []*fileJob) ([]int, []*prewarmTarget) {
 	var resolveTargets []*prewarmTarget
 	var resolveIndices []int
 
-	for idx, item := range items {
-		if item == nil || item.store == nil {
-			continue
-		}
-
-		switch {
-		case item.parsed != nil:
+	for idx, job := range jobs {
+		if target := job.prewarmTarget(); target != nil {
 			resolveIndices = append(resolveIndices, idx)
-			resolveTargets = append(resolveTargets, newPrewarmTarget(item.parsed, item.store, item.lspOpts))
-		case item.usePrefetchPool:
-			resolveIndices = append(resolveIndices, idx)
-			resolveTargets = append(resolveTargets, newPrewarmTargetFromRefs(item.tableRefs, item.modelRefs, item.routineRefs, item.store, item.lspOpts))
+			resolveTargets = append(resolveTargets, target)
 		}
 	}
 
@@ -1253,7 +1285,7 @@ func collectChunkPrewarmTargets(items []*chunkWorkItem) ([]int, []*prewarmTarget
 
 func (s *session) runChunkResolveWorkers(
 	ctx context.Context,
-	items []*chunkWorkItem,
+	jobs []*fileJob,
 	resolveIndices []int,
 	out []fileOutcome,
 	workers int,
@@ -1274,7 +1306,7 @@ func (s *session) runChunkResolveWorkers(
 				}
 
 				idx := resolveIndices[pos]
-				out[idx] = s.finishResolvedChunkFile(ctx, items[idx])
+				out[idx] = jobs[idx].finish(ctx)
 			}
 		}()
 	}
@@ -1282,339 +1314,321 @@ func (s *session) runChunkResolveWorkers(
 	wg.Wait()
 }
 
-func (s *session) prepareChunkFile(
-	ctx context.Context,
-	idx int,
-	entry WalkEntry,
-) (*chunkWorkItem, fileOutcome, bool) {
-	loaded, err := s.loader.ConfigFor(entry.Path, false)
+func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
+	if err := j.loadConfig(j.entry.Path, false); err != nil {
+		return fileOutcome{err: err}, true
+	}
+
+	stat, perm, err := fileStatMeta(j.entry)
 	if err != nil {
-		return nil, fileOutcome{err: err}, true
+		return fileOutcome{err: err}, true
 	}
 
-	resolveMode := s.effectiveResolveMode(loaded)
-	if resolveMode == bqconfig.ResolveModeFalse {
-		s.warnRequiredRulesWithoutResolve()
-	}
+	j.stat, j.perm = stat, perm
 
-	store, lspOpts, err := s.resolveStoreForConfig(loaded, resolveMode)
+	lintCache, err := j.s.lintCacheForConfig(j.loaded)
 	if err != nil {
-		return nil, fileOutcome{err: err}, true
+		return fileOutcome{err: err}, true
 	}
 
-	stat, perm, err := fileStatMeta(entry)
-	if err != nil {
-		return nil, fileOutcome{err: err}, true
-	}
+	j.lintCache = lintCache
 
-	fixMode := s.isFixMode()
-	lintCache, cacheErr := s.lintCacheForConfig(loaded)
-	if cacheErr != nil {
-		return nil, fileOutcome{err: cacheErr}, true
-	}
-
-	checkOpts := s.buildCheckOptions(entry.Path, loaded, resolveMode, store)
-	cfgDigest, shouldResolve, statOutcome, statHit, statErr := s.tryStatCacheHit(
-		ctx, entry, loaded, lintCache, checkOpts, stat, fixMode, store,
-	)
+	fixMode := j.s.isFixMode()
+	shouldResolve, statOutcome, statHit, statErr := j.tryStatCacheHit(ctx, fixMode)
 	if statErr != nil {
-		return nil, fileOutcome{err: statErr}, true
+		return fileOutcome{err: statErr}, true
 	}
 
 	if statHit {
-		return nil, statOutcome, true
+		return statOutcome, true
 	}
 
-	rawBytes, readErr := readBoundedFile(entry, s.fdSem)
+	rawBytes, readErr := readBoundedFile(j.entry, j.s.fdSem)
 	if readErr != nil {
-		return nil, fileOutcome{err: readErr}, true
+		return fileOutcome{err: readErr}, true
 	}
 
-	if lintCache != nil && !fixMode {
-		hit := lintCache.GetByContent(ctx, entry.AbsPath, cfgDigest, stat, rawBytes, shouldResolve, store, s.opts.FetchTimeout)
+	j.rawBytes = rawBytes
+	j.src = string(rawBytes)
+
+	if j.lintCache != nil && !fixMode {
+		hit := j.lintCache.GetByContent(ctx, j.entry.AbsPath, j.cfgDigest, j.stat, j.rawBytes, shouldResolve, j.store, j.s.opts.FetchTimeout)
 		if hit.Hit {
-			return nil, s.cachedOutcomeWithSrc(entry, loaded, hit.Diagnostics, string(rawBytes)), true
+			return j.s.buildCheckOutcome(j.entry.Path, j.src, j.loaded, hit.Diagnostics), true
 		}
 	}
 
-	return s.dispatchChunkMiss(
-		ctx, idx, entry, loaded, resolveMode, lspOpts, store,
-		lintCache, cfgDigest, stat, perm, rawBytes, checkOpts, fixMode,
-	)
-}
+	switch {
+	case j.store == nil:
+		j.mode = jobUnresolved
 
-func (s *session) tryStatCacheHit(
-	ctx context.Context,
-	entry WalkEntry,
-	loaded *bqconfig.LoadedConfig,
-	lintCache *linter.LintCache,
-	checkOpts linter.CheckOptions,
-	stat linter.FileStat,
-	fixMode bool,
-	store *catalog.Store,
-) (cfgDigest [32]byte, shouldResolve bool, outcome fileOutcome, hit bool, err error) {
-	if lintCache == nil {
-		return cfgDigest, false, fileOutcome{}, false, nil
-	}
+		return j.finish(ctx), true
+	case j.s.poolResolves(j.lspOpts):
+		j.mode = jobPoolResolve
 
-	cfgDigest, shouldResolve, err = s.linter.CacheConfigDigest(s.opts.Version, checkOpts)
-	if err != nil {
-		return cfgDigest, false, fileOutcome{}, false, err
-	}
-
-	if fixMode {
-		return cfgDigest, shouldResolve, fileOutcome{}, false, nil
-	}
-
-	res := lintCache.GetByStat(ctx, entry.AbsPath, cfgDigest, stat, shouldResolve, store, s.opts.FetchTimeout)
-	if !res.Hit {
-		return cfgDigest, shouldResolve, fileOutcome{}, false, nil
-	}
-
-	return cfgDigest, shouldResolve, s.cachedOutcome(entry, loaded, res.Diagnostics), true, nil
-}
-
-func (s *session) dispatchChunkMiss(
-	ctx context.Context,
-	idx int,
-	entry WalkEntry,
-	loaded *bqconfig.LoadedConfig,
-	resolveMode bqconfig.ResolveMode,
-	lspOpts *bqconfig.LSPOptions,
-	store *catalog.Store,
-	lintCache *linter.LintCache,
-	cfgDigest [32]byte,
-	stat linter.FileStat,
-	perm os.FileMode,
-	rawBytes []byte,
-	checkOpts linter.CheckOptions,
-	fixMode bool,
-) (*chunkWorkItem, fileOutcome, bool) {
-	src := string(rawBytes)
-	if store != nil && s.poolResolves(lspOpts) {
-		if fixMode {
-			outcome := s.runFixOnContent(ctx, entry.Path, entry.AbsPath, perm, src, loaded, resolveMode, store, lintCache, cfgDigest, stat, rawBytes, nil)
-
-			return nil, outcome, true
-		}
-
-		resp := s.resolveFile(ctx, entry.Path, src, false)
-		if resp.Err != "" {
-			return nil, fileOutcome{err: errors.New(resp.Err)}, true
-		}
-
-		s.putResolvedCheck(ctx, lintCache, entry, cfgDigest, stat, rawBytes, store, resp.TableRefs, resp.ModelRefs, resp.RoutineRefs, resp.Diagnostics)
-
-		return nil, s.buildCheckOutcome(entry.Path, src, loaded, resp.Diagnostics), true
-	}
-
-	if store != nil && s.poolPrefetchResolves(lspOpts) {
-		if resp, ok := s.extractRefsFile(ctx, entry.Path, src, resolveMode); ok {
+		return j.finish(ctx), true
+	case j.s.poolPrefetchResolves(j.lspOpts):
+		if resp, ok := j.extractRefs(ctx); ok {
 			if resp.Err != "" {
-				return nil, fileOutcome{err: errors.New(resp.Err)}, true
+				return fileOutcome{err: errors.New(resp.Err)}, true
 			}
 
-			return &chunkWorkItem{
-				idx:             idx,
-				entry:           entry,
-				loaded:          loaded,
-				resolveMode:     resolveMode,
-				lspOpts:         lspOpts,
-				store:           store,
-				lintCache:       lintCache,
-				cfgDigest:       cfgDigest,
-				stat:            stat,
-				perm:            perm,
-				rawBytes:        rawBytes,
-				tableRefs:       resp.TableRefs,
-				modelRefs:       resp.ModelRefs,
-				routineRefs:     resp.RoutineRefs,
-				usePrefetchPool: true,
-			}, fileOutcome{}, false
+			j.mode = jobPrefetchResolve
+			j.tableRefs = resp.TableRefs
+			j.modelRefs = resp.ModelRefs
+			j.routineRefs = resp.RoutineRefs
+
+			return fileOutcome{}, false
 		}
 	}
 
-	if store != nil {
-		parsed, parseErr := s.linter.ParseInput(ctx, src, checkOpts)
-		if parseErr != nil {
-			return nil, fileOutcome{err: parseErr}, true
-		}
-
-		return &chunkWorkItem{
-			idx:         idx,
-			entry:       entry,
-			loaded:      loaded,
-			resolveMode: resolveMode,
-			lspOpts:     lspOpts,
-			store:       store,
-			lintCache:   lintCache,
-			cfgDigest:   cfgDigest,
-			stat:        stat,
-			perm:        perm,
-			rawBytes:    rawBytes,
-			parsed:      parsed,
-		}, fileOutcome{}, false
+	parsed, parseErr := j.s.linter.ParseInput(ctx, j.src, j.checkOptions())
+	if parseErr != nil {
+		return fileOutcome{err: parseErr}, true
 	}
+
+	j.mode = jobLocalResolve
+	j.parsed = parsed
+
+	return fileOutcome{}, false
+}
+
+func (j *fileJob) tryStatCacheHit(ctx context.Context, fixMode bool) (shouldResolve bool, outcome fileOutcome, hit bool, err error) {
+	if j.lintCache == nil {
+		return false, fileOutcome{}, false, nil
+	}
+
+	cfgDigest, shouldResolve, err := j.s.linter.CacheConfigDigest(j.s.opts.Version, j.checkOptions())
+	if err != nil {
+		return false, fileOutcome{}, false, err
+	}
+
+	j.cfgDigest = cfgDigest
 
 	if fixMode {
-		outcome := s.runFixOnContent(ctx, entry.Path, entry.AbsPath, perm, src, loaded, resolveMode, nil, lintCache, cfgDigest, stat, rawBytes, nil)
-
-		return nil, outcome, true
+		return shouldResolve, fileOutcome{}, false, nil
 	}
 
-	diags, checkErr := s.checkFile(ctx, entry.Path, src, checkOpts)
-	if checkErr != nil {
-		return nil, fileOutcome{err: checkErr}, true
+	res := j.lintCache.GetByStat(ctx, j.entry.AbsPath, j.cfgDigest, j.stat, shouldResolve, j.store, j.s.opts.FetchTimeout)
+	if !res.Hit {
+		return shouldResolve, fileOutcome{}, false, nil
 	}
 
-	if lintCache != nil {
-		s.warnLintCache(lintCache.Put(
-			entry.AbsPath,
-			cfgDigest,
-			stat,
-			sha256.Sum256(rawBytes),
-			[]byte{},
-			nil,
-			diags,
-		))
-	}
-
-	return nil, s.buildCheckOutcome(entry.Path, src, loaded, diags), true
+	return shouldResolve, j.s.cachedOutcome(j.entry, j.loaded, res.Diagnostics), true, nil
 }
 
-func (s *session) finishResolvedChunkFile(ctx context.Context, item *chunkWorkItem) fileOutcome {
-	src := string(item.rawBytes)
-	if item.usePrefetchPool {
-		if out, handled := s.finishPrefetchedChunkFile(ctx, item, src); handled {
-			return out
+func (j *fileJob) finish(ctx context.Context) fileOutcome {
+	fix := j.s.isFixMode()
+
+	var (
+		resp       checkResponse
+		hasPending bool
+	)
+
+	switch j.mode {
+	case jobUnresolved:
+		resp, hasPending = j.dispatch(ctx, checkRequest{
+			Path:   j.entry.Path,
+			Source: j.src,
+			Fix:    fix,
+		}, fix)
+	case jobPoolResolve:
+		resp, hasPending = j.dispatch(ctx, checkRequest{
+			Path:    j.entry.Path,
+			Source:  j.src,
+			Fix:     fix,
+			Resolve: true,
+		}, fix)
+	case jobPrefetchResolve:
+		resp, hasPending = j.dispatchPrefetched(ctx, fix)
+	case jobLocalResolve:
+		resp, hasPending = j.runLocal(ctx, fix)
+	}
+
+	return j.finalizeResponse(ctx, resp, fix, hasPending)
+}
+
+func (j *fileJob) dispatch(ctx context.Context, req checkRequest, fix bool) (checkResponse, bool) {
+	if j.s.tryAcquireLocal(ctx) {
+		defer j.s.releaseLocal()
+
+		return j.runLocal(ctx, fix)
+	}
+
+	if resp, ok := j.s.callPool(ctx, req); ok {
+		return resp, false
+	}
+
+	return j.runLocal(ctx, fix)
+}
+
+func (j *fileJob) dispatchPrefetched(ctx context.Context, fix bool) (checkResponse, bool) {
+	if j.s.tryAcquireLocal(ctx) {
+		defer j.s.releaseLocal()
+
+		return j.runLocal(ctx, fix)
+	}
+
+	tables, models, routines, notFound := collectPrefetchedMeta(j.store, j.tableRefs, j.modelRefs, j.routineRefs)
+	req := checkRequest{
+		Path:               j.entry.Path,
+		Source:             j.src,
+		Fix:                fix,
+		Resolve:            true,
+		ResolveMode:        j.resolveMode,
+		Prefetched:         true,
+		PrefetchedTables:   tables,
+		PrefetchedModels:   models,
+		PrefetchedRoutines: routines,
+		NotFoundRoutines:   notFound,
+	}
+	if resp, ok := j.s.callPool(ctx, req); ok {
+		return resp, false
+	}
+
+	return j.runLocal(ctx, fix)
+}
+
+func (j *fileJob) extractRefs(ctx context.Context) (checkResponse, bool) {
+	if j.s.tryAcquireLocal(ctx) {
+		defer j.s.releaseLocal()
+
+		return j.extractRefsLocal(ctx), true
+	}
+
+	return j.s.callPool(ctx, checkRequest{
+		Path:        j.entry.Path,
+		Source:      j.src,
+		Resolve:     true,
+		ResolveMode: j.resolveMode,
+		ExtractRefs: true,
+	})
+}
+
+func (j *fileJob) extractRefsLocal(ctx context.Context) checkResponse {
+	lspOpts := j.lspOpts
+	if lspOpts == nil {
+		lspOpts = j.s.effectiveLSPOptions(j.loaded)
+	}
+
+	parsed, err := j.s.linter.ParseInput(ctx, j.src, j.s.buildCheckOptions(j.entry.Path, j.loaded, j.resolveMode, nil))
+	if err != nil {
+		return checkResponse{Err: err.Error()}
+	}
+
+	return checkResponse{
+		TableRefs:   parsed.TableRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		ModelRefs:   parsed.ModelRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+		RoutineRefs: parsed.RoutineRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
+	}
+}
+
+// runLocal executes the check or fix pipeline for j in this process using j's
+// resolved config and optional catalog store.
+func (j *fileJob) runLocal(ctx context.Context, fix bool) (checkResponse, bool) {
+	if j.store == nil {
+		if fix {
+			return fixCheckResponse(j.s.linter.Fix(ctx, j.src, j.fixOptions())), false
 		}
+
+		res, err := j.s.linter.CheckWithMeta(ctx, j.src, j.checkOptions())
+		if err != nil {
+			return checkResponse{Err: err.Error()}, false
+		}
+
+		return checkResponse{Diagnostics: res.Diagnostics}, false
 	}
 
-	return s.finishResolvedLocal(ctx, item, src)
-}
-
-func (s *session) finishResolvedLocal(ctx context.Context, item *chunkWorkItem, src string) fileOutcome {
-	parsed := item.parsed
+	parsed := j.parsed
 	if parsed == nil {
-		var parseErr error
-		parsed, parseErr = s.linter.ParseInput(ctx, src, s.buildCheckOptions(item.entry.Path, item.loaded, item.resolveMode, item.store))
-		if parseErr != nil {
-			return fileOutcome{err: parseErr}
+		var err error
+		parsed, err = j.s.linter.ParseInput(ctx, j.src, j.checkOptions())
+		if err != nil {
+			return checkResponse{Err: err.Error()}, false
 		}
 	}
 
-	prepared, err := s.linter.AnalyzeParsed(ctx, parsed, item.store)
+	if !j.prewarmed {
+		prewarmBatch(ctx, []*prewarmTarget{newPrewarmTarget(parsed, j.store, j.lspOpts)}, j.s.opts.FetchTimeout)
+	}
+
+	prepared, err := j.s.linter.AnalyzeParsed(ctx, parsed, j.store)
 	if err != nil {
-		return fileOutcome{err: err}
+		return checkResponse{Err: err.Error()}, false
 	}
 
-	if s.isFixMode() {
-		return s.runFixOnContent(
-			ctx,
-			item.entry.Path,
-			item.entry.AbsPath,
-			item.perm,
-			src,
-			item.loaded,
-			item.resolveMode,
-			item.store,
-			item.lintCache,
-			item.cfgDigest,
-			item.stat,
-			item.rawBytes,
-			&prepared,
-		)
+	if fix {
+		return fixCheckResponse(j.s.linter.FixPrepared(ctx, prepared, j.fixOptions())), false
 	}
 
-	diags, err := s.linter.CheckPrepared(ctx, prepared)
+	diags, err := j.s.linter.CheckPrepared(ctx, prepared)
 	if err != nil {
-		return fileOutcome{err: err}
+		return checkResponse{Err: err.Error()}, false
 	}
 
-	if item.lintCache != nil && !preparedHasPendingRefs(prepared) {
-		defProj := item.store.DefaultProject()
-		defDS := item.store.DefaultDataset()
-		refs := parsed.TableRefs(defProj, defDS)
-		modelRefs := parsed.ModelRefs(defProj, defDS)
-		routineRefs := parsed.RoutineRefs(defProj, defDS)
-		s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, refs, modelRefs, routineRefs, diags)
-	}
+	defProj := j.store.DefaultProject()
+	defDS := j.store.DefaultDataset()
 
-	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, diags)
+	return checkResponse{
+		Diagnostics: diags,
+		TableRefs:   parsed.TableRefs(defProj, defDS),
+		ModelRefs:   parsed.ModelRefs(defProj, defDS),
+		RoutineRefs: parsed.RoutineRefs(defProj, defDS),
+	}, preparedHasPendingRefs(prepared)
 }
 
-func (s *session) finishPrefetchedChunkFile(ctx context.Context, item *chunkWorkItem, src string) (fileOutcome, bool) {
-	if s.tryAcquireLocal(ctx) {
-		defer s.releaseLocal()
-
-		return s.finishResolvedLocal(ctx, item, src), true
-	}
-
-	tables, models, routines, notFoundRoutines := collectPrefetchedMeta(item.store, item.tableRefs, item.modelRefs, item.routineRefs)
-	resp, ok := s.resolvePrefetchedFile(ctx, item.entry.Path, src, item.resolveMode, s.isFixMode(), tables, models, routines, notFoundRoutines)
-	if !ok {
-		return fileOutcome{}, false
-	}
-
+func (j *fileJob) finalizeResponse(ctx context.Context, resp checkResponse, fix, hasPending bool) fileOutcome {
 	if resp.Err != "" {
-		return fileOutcome{err: errors.New(resp.Err)}, true
+		return fileOutcome{err: errors.New(resp.Err)}
 	}
 
-	if s.isFixMode() {
-		if resp.Fix == nil {
-			return fileOutcome{err: errors.New("worker returned no fix result")}, true
+	if fix {
+		res, err := resp.fixResult()
+		if err != nil {
+			return fileOutcome{err: err}
 		}
 
-		resp.Fix.TableRefs = resp.TableRefs
-		resp.Fix.ModelRefs = resp.ModelRefs
-		resp.Fix.RoutineRefs = resp.RoutineRefs
-
-		return s.finishFixResult(
-			ctx,
-			item.entry.Path,
-			item.entry.AbsPath,
-			item.perm,
-			src,
-			item.loaded,
-			item.store,
-			item.lintCache,
-			item.cfgDigest,
-			item.stat,
-			item.rawBytes,
-			resp.Fix,
-		), true
+		return j.finishFix(ctx, res)
 	}
 
-	s.putResolvedCheck(ctx, item.lintCache, item.entry, item.cfgDigest, item.stat, item.rawBytes, item.store, resp.TableRefs, resp.ModelRefs, resp.RoutineRefs, resp.Diagnostics)
+	if j.lintCache != nil && !hasPending {
+		if j.store != nil {
+			j.putResolvedCheck(ctx, resp.TableRefs, resp.ModelRefs, resp.RoutineRefs, resp.Diagnostics)
+		} else {
+			j.s.warnLintCache(j.lintCache.Put(
+				j.entry.AbsPath,
+				j.cfgDigest,
+				j.stat,
+				sha256.Sum256(j.rawBytes),
+				[]byte{},
+				nil,
+				resp.Diagnostics,
+			))
+		}
+	}
 
-	return s.buildCheckOutcome(item.entry.Path, src, item.loaded, resp.Diagnostics), true
+	return j.s.buildCheckOutcome(j.entry.Path, j.src, j.loaded, resp.Diagnostics)
 }
 
 // putResolvedCheck records the diagnostics of a file checked against store
 // in lintCache, keyed by the schemas of the tables, ML models, and routines referenced.
-func (s *session) putResolvedCheck(
+func (j *fileJob) putResolvedCheck(
 	ctx context.Context,
-	lintCache *linter.LintCache,
-	entry WalkEntry,
-	cfgDigest [32]byte,
-	stat linter.FileStat,
-	rawBytes []byte,
-	store *catalog.Store,
 	refs []catalog.TableRef,
 	modelRefs []catalog.TableRef,
 	routineRefs []catalog.TableRef,
 	diags []linter.Diagnostic,
 ) {
-	if lintCache == nil || hasPendingCatalogRefs(store, refs, modelRefs, routineRefs) {
+	if j.lintCache == nil || hasPendingCatalogRefs(j.store, refs, modelRefs, routineRefs) {
 		return
 	}
 
-	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, true, refs, modelRefs, routineRefs, s.opts.FetchTimeout)
-	if hasPendingCatalogRefs(store, refs, modelRefs, routineRefs) {
+	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, j.store, true, refs, modelRefs, routineRefs, j.s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(j.store, refs, modelRefs, routineRefs) {
 		return
 	}
 
-	s.warnLintCache(lintCache.PutWithCatalog(entry.AbsPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, refs, modelRefs, routineRefs, diags))
+	j.s.warnLintCache(j.lintCache.PutWithCatalog(j.entry.AbsPath, j.cfgDigest, j.stat, sha256.Sum256(j.rawBytes), schemaHash, refs, modelRefs, routineRefs, diags))
 }
 
 func preparedHasPendingRefs(prepared linter.PreparedInput) bool {
@@ -1643,176 +1657,62 @@ func (s *session) processSingleContent(
 	isStdin bool,
 	src string,
 ) fileOutcome {
-	prep, err := s.prepareContent(ctx, displayPath, configTarget, isStdin, src)
-	if err != nil {
+	job := fileJob{
+		s:     s,
+		entry: WalkEntry{Path: displayPath},
+		src:   src,
+		mode:  jobLocalResolve,
+	}
+	if err := job.loadConfig(configTarget, isStdin); err != nil {
 		return fileOutcome{err: err}
 	}
 
-	if s.isFixMode() {
-		return s.runFixOnContent(ctx, displayPath, "", 0, src, prep.loaded, prep.resolveMode, prep.store, nil, [32]byte{}, linter.FileStat{}, nil, prep.prepared)
+	if job.store == nil {
+		job.mode = jobUnresolved
 	}
 
-	diags, err := s.checkContent(ctx, prep, src)
-	if err != nil {
-		return fileOutcome{err: err}
-	}
-
-	return s.buildCheckOutcome(displayPath, src, prep.loaded, diags)
+	return job.finish(ctx)
 }
 
-// contentPrep holds the per-file configuration, catalog store, and optional
-// resolved IR needed to lint one in-memory source without the lint cache.
-type contentPrep struct {
-	loaded      *bqconfig.LoadedConfig
-	resolveMode bqconfig.ResolveMode
-	store       *catalog.Store
-	checkOpts   linter.CheckOptions
-	prepared    *linter.PreparedInput
-}
-
-func (s *session) prepareContent(
-	ctx context.Context,
-	displayPath, configTarget string,
-	isStdin bool,
-	src string,
-) (contentPrep, error) {
-	loaded, err := s.loader.ConfigFor(configTarget, isStdin)
-	if err != nil {
-		return contentPrep{}, err
-	}
-
-	resolveMode := s.effectiveResolveMode(loaded)
-	if resolveMode == bqconfig.ResolveModeFalse {
-		s.warnRequiredRulesWithoutResolve()
-	}
-
-	store, lspOpts, err := s.resolveStoreForConfig(loaded, resolveMode)
-	if err != nil {
-		return contentPrep{}, err
-	}
-
-	prep := contentPrep{
-		loaded:      loaded,
-		resolveMode: resolveMode,
-		store:       store,
-		checkOpts:   s.buildCheckOptions(displayPath, loaded, resolveMode, store),
-	}
-
-	if store != nil {
-		parsed, parseErr := s.linter.ParseInput(ctx, src, prep.checkOpts)
-		if parseErr != nil {
-			return contentPrep{}, parseErr
-		}
-
-		prewarmBatch(ctx, []*prewarmTarget{newPrewarmTarget(parsed, store, lspOpts)}, s.opts.FetchTimeout)
-
-		prepared, analyzeErr := s.linter.AnalyzeParsed(ctx, parsed, store)
-		if analyzeErr != nil {
-			return contentPrep{}, analyzeErr
-		}
-
-		prep.prepared = &prepared
-	}
-
-	return prep, nil
-}
-
-func (s *session) checkContent(ctx context.Context, prep contentPrep, src string) ([]linter.Diagnostic, error) {
-	if prep.prepared != nil {
-		return s.linter.CheckPrepared(ctx, *prep.prepared)
-	}
-
-	return s.linter.Check(ctx, src, prep.checkOpts)
-}
-
-func (s *session) runFixOnContent(
-	ctx context.Context,
-	displayPath, absPath string,
-	perm os.FileMode,
-	origSrc string,
-	loaded *bqconfig.LoadedConfig,
-	resolveMode bqconfig.ResolveMode,
-	store *catalog.Store,
-	lintCache *linter.LintCache,
-	cfgDigest [32]byte,
-	stat linter.FileStat,
-	rawBytes []byte,
-	prepared *linter.PreparedInput,
-) fileOutcome {
-	fixOpts := s.fixOptions(displayPath, loaded, resolveMode, store)
-
-	var (
-		res *linter.FixResult
-		err error
-	)
-
-	switch {
-	case prepared != nil:
-		res, err = s.linter.FixPrepared(ctx, *prepared, fixOpts)
-	case store == nil:
-		res, err = s.fixFile(ctx, displayPath, origSrc, fixOpts)
-	default:
-		res, err = s.resolveFixFile(ctx, displayPath, origSrc)
-	}
-
-	if err != nil {
-		return fileOutcome{err: err}
-	}
-
-	return s.finishFixResult(ctx, displayPath, absPath, perm, origSrc, loaded, store, lintCache, cfgDigest, stat, rawBytes, res)
-}
-
-func (s *session) finishFixResult(
-	ctx context.Context,
-	displayPath, absPath string,
-	perm os.FileMode,
-	origSrc string,
-	loaded *bqconfig.LoadedConfig,
-	store *catalog.Store,
-	lintCache *linter.LintCache,
-	cfgDigest [32]byte,
-	stat linter.FileStat,
-	rawBytes []byte,
-	res *linter.FixResult,
-) fileOutcome {
+func (j *fileJob) finishFix(ctx context.Context, res *linter.FixResult) fileOutcome {
 	var diffText string
-	if s.opts.Diff && res.Changed {
-		diffText = UnifiedDiff(displayPath, origSrc, res.Source)
-	} else if !s.opts.Diff && absPath != "" {
+	if j.s.opts.Diff && res.Changed {
+		diffText = UnifiedDiff(j.entry.Path, j.src, res.Source)
+	} else if !j.s.opts.Diff && j.entry.AbsPath != "" {
 		if res.Changed {
-			if writeErr := writeFileAtomic(displayPath, res.Source, perm, s.fdSem); writeErr != nil {
+			if writeErr := writeFileAtomic(j.entry.Path, res.Source, j.perm, j.s.fdSem); writeErr != nil {
 				return fileOutcome{err: writeErr}
 			}
 
-			if lintCache != nil {
-				s.cachePostFix(ctx, displayPath, absPath, res, lintCache, cfgDigest, store)
+			if j.lintCache != nil {
+				j.cachePostFix(ctx, res)
 			}
-		} else if lintCache != nil && rawBytes != nil && !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
-			schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, s.opts.FetchTimeout)
-			if !hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
-				s.warnLintCache(lintCache.PutWithCatalog(absPath, cfgDigest, stat, sha256.Sum256(rawBytes), schemaHash, res.TableRefs, res.ModelRefs, res.RoutineRefs, res.Remaining))
+		} else if j.lintCache != nil && j.rawBytes != nil && !hasPendingCatalogRefs(j.store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+			schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, j.store, j.store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, j.s.opts.FetchTimeout)
+			if !hasPendingCatalogRefs(j.store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+				j.s.warnLintCache(j.lintCache.PutWithCatalog(j.entry.AbsPath, j.cfgDigest, j.stat, sha256.Sum256(j.rawBytes), schemaHash, res.TableRefs, res.ModelRefs, res.RoutineRefs, res.Remaining))
 			}
 		}
 	}
 
-	outSrc := origSrc
+	outSrc := j.src
 	if res.Changed {
 		outSrc = res.Source
 	}
 
-	out := s.buildCheckOutcome(displayPath, outSrc, loaded, res.Remaining)
+	out := j.s.buildCheckOutcome(j.entry.Path, outSrc, j.loaded, res.Remaining)
 	out.changed = res.Changed
 	out.diffText = diffText
 	out.fixedSrc = res.Source
 	out.fixSummary = FileFixSummary{
-		File:          displayPath,
+		File:          j.entry.Path,
 		AppliedByRule: maps.Clone(res.AppliedByRule),
 	}
 
 	return out
 }
 
-// fixOptions builds the options runFixOnContent and the worker pool pass to
+// fixOptions builds the options fileJob and the worker pool pass to
 // linter.Fix, so both sides fix a file the same way.
 func (s *session) fixOptions(
 	filename string,
@@ -1827,32 +1727,25 @@ func (s *session) fixOptions(
 	}
 }
 
-func (s *session) cachePostFix(
-	ctx context.Context,
-	displayPath, absPath string,
-	res *linter.FixResult,
-	lintCache *linter.LintCache,
-	cfgDigest [32]byte,
-	store *catalog.Store,
-) {
-	info, err := os.Stat(displayPath)
+func (j *fileJob) cachePostFix(ctx context.Context, res *linter.FixResult) {
+	info, err := os.Stat(j.entry.Path)
 	if err != nil {
 		return
 	}
 
-	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+	if hasPendingCatalogRefs(j.store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
 		return
 	}
 
 	fixedBytes := []byte(res.Source)
-	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, store, store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, s.opts.FetchTimeout)
-	if hasPendingCatalogRefs(store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
+	schemaHash := linter.ComputeSchemaDigestWithCatalog(ctx, j.store, j.store != nil, res.TableRefs, res.ModelRefs, res.RoutineRefs, j.s.opts.FetchTimeout)
+	if hasPendingCatalogRefs(j.store, res.TableRefs, res.ModelRefs, res.RoutineRefs) {
 		return
 	}
 
-	s.warnLintCache(lintCache.PutWithCatalog(
-		absPath,
-		cfgDigest,
+	j.s.warnLintCache(j.lintCache.PutWithCatalog(
+		j.entry.AbsPath,
+		j.cfgDigest,
 		linter.FileStatOf(info),
 		sha256.Sum256(fixedBytes),
 		schemaHash,
@@ -1873,20 +1766,6 @@ func (s *session) cachedOutcome(
 		if raw, err := readBoundedFile(entry, s.fdSem); err == nil {
 			srcText = string(raw)
 		}
-	}
-
-	return s.buildCheckOutcome(entry.Path, srcText, loaded, diags)
-}
-
-func (s *session) cachedOutcomeWithSrc(
-	entry WalkEntry,
-	loaded *bqconfig.LoadedConfig,
-	diags []linter.Diagnostic,
-	src string,
-) fileOutcome {
-	srcText := ""
-	if s.opts.Format.needsSource() && len(diags) > 0 {
-		srcText = src
 	}
 
 	return s.buildCheckOutcome(entry.Path, srcText, loaded, diags)
@@ -1937,8 +1816,7 @@ func (s *session) resolveStoreForConfig(
 		return nil, nil, nil
 	}
 
-	lspOpts := cloneLSPOptions(loaded)
-	applyCLILSPOverrides(lspOpts, s.opts)
+	lspOpts := s.effectiveLSPOptions(loaded)
 
 	if resolveMode == bqconfig.ResolveModeTrue || (resolveMode == bqconfig.ResolveModeAuto && shouldAutoResolve(lspOpts)) {
 		store, err := s.getOrCreateStore(lspOpts)
@@ -2148,12 +2026,16 @@ func shouldAutoResolve(lspOpts *bqconfig.LSPOptions) bool {
 		lspOpts.DefaultDataset != ""
 }
 
-func cloneLSPOptions(loaded *bqconfig.LoadedConfig) *bqconfig.LSPOptions {
-	if loaded == nil || loaded.LSP == nil {
-		return bqconfig.DefaultLSPOptions()
+func (s *session) effectiveLSPOptions(loaded *bqconfig.LoadedConfig) *bqconfig.LSPOptions {
+	var base *bqconfig.LSPOptions
+	if loaded != nil {
+		base = loaded.LSP
 	}
 
-	return loaded.LSP.Clone()
+	lspOpts := bqconfig.CloneOrDefaultLSPOptions(base)
+	applyCLILSPOverrides(lspOpts, s.opts)
+
+	return lspOpts
 }
 
 func applyCLILSPOverrides(dst *bqconfig.LSPOptions, opts Options) {

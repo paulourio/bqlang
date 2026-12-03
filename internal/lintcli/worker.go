@@ -74,6 +74,35 @@ type checkResponse struct {
 	Err         string             `json:"err,omitempty"`
 }
 
+func fixCheckResponse(res *linter.FixResult, err error) checkResponse {
+	if err != nil {
+		return checkResponse{Err: err.Error()}
+	}
+
+	return checkResponse{
+		Fix:         res,
+		TableRefs:   res.TableRefs,
+		ModelRefs:   res.ModelRefs,
+		RoutineRefs: res.RoutineRefs,
+	}
+}
+
+func (r *checkResponse) fixResult() (*linter.FixResult, error) {
+	if r.Err != "" {
+		return nil, errors.New(r.Err)
+	}
+
+	if r.Fix == nil {
+		return nil, errors.New("worker returned no fix result")
+	}
+
+	r.Fix.TableRefs = r.TableRefs
+	r.Fix.ModelRefs = r.ModelRefs
+	r.Fix.RoutineRefs = r.RoutineRefs
+
+	return r.Fix, nil
+}
+
 // workerSessionOptions carries only the flag/configuration fields needed by a
 // worker subprocess to rebuild the parent's session. Positional Paths are
 // never serialized so large file lists never exceed Linux MAX_ARG_STRLEN
@@ -225,9 +254,7 @@ func ServeWorker(profile Profile, version string, stdin io.Reader, stdout, stder
 }
 
 // handleCheckRequest lints or fixes one file, resolving its configuration
-// the way prepareChunkFile does. Worker processes run it with a background
-// context; the pool's local slot runs handleCheckRequestContext with the
-// caller's context.
+// the way fileJob.prepare does.
 func (s *session) handleCheckRequest(req []byte) []byte {
 	return s.handleCheckRequestContext(context.Background(), req)
 }
@@ -267,8 +294,16 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 		resolveMode = r.ResolveMode
 	}
 
+	job := fileJob{
+		s:           s,
+		entry:       WalkEntry{Path: r.Path},
+		loaded:      loaded,
+		resolveMode: resolveMode,
+		src:         r.Source,
+	}
+
 	if r.ExtractRefs {
-		return s.extractRefsLocally(ctx, r, loaded, resolveMode)
+		return job.extractRefsLocal(ctx)
 	}
 
 	if r.Prefetched {
@@ -289,90 +324,13 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 		return checkResponse{Err: "worker opened a catalog store for a file the parent lints without one"}
 	case store == nil && r.Resolve:
 		return checkResponse{Err: "worker opened no catalog store for a file the parent resolves"}
-	case store != nil:
-		return s.resolveLocally(ctx, r, loaded, resolveMode, store, lspOpts)
 	}
 
-	if r.Fix {
-		res, fixErr := s.linter.Fix(ctx, r.Source, s.fixOptions(r.Path, loaded, resolveMode, nil))
-		if fixErr != nil {
-			return checkResponse{Err: fixErr.Error()}
-		}
+	job.store = store
+	job.lspOpts = lspOpts
+	resp, _ := job.runLocal(ctx, r.Fix)
 
-		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs, RoutineRefs: res.RoutineRefs}
-	}
-
-	res, err := s.linter.CheckWithMeta(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
-	if err != nil {
-		return checkResponse{Err: err.Error()}
-	}
-
-	return checkResponse{Diagnostics: res.Diagnostics}
-}
-
-// resolveLocally runs, for one file, the steps the serial --resolve path
-// runs: parse, prewarm, analyze, then check or fix.
-func (s *session) resolveLocally(
-	ctx context.Context,
-	r checkRequest,
-	loaded *bqconfig.LoadedConfig,
-	resolveMode bqconfig.ResolveMode,
-	store *catalog.Store,
-	lspOpts *bqconfig.LSPOptions,
-) checkResponse {
-	parsed, err := s.linter.ParseInput(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, store))
-	if err != nil {
-		return checkResponse{Err: err.Error()}
-	}
-
-	prewarmBatch(ctx, []*prewarmTarget{newPrewarmTarget(parsed, store, lspOpts)}, s.opts.FetchTimeout)
-	defProj := store.DefaultProject()
-	defDS := store.DefaultDataset()
-	refs := parsed.TableRefs(defProj, defDS)
-	modelRefs := parsed.ModelRefs(defProj, defDS)
-	routineRefs := parsed.RoutineRefs(defProj, defDS)
-
-	prepared, err := s.linter.AnalyzeParsed(ctx, parsed, store)
-	if err != nil {
-		return checkResponse{Err: err.Error()}
-	}
-
-	if r.Fix {
-		res, fixErr := s.linter.FixPrepared(ctx, prepared, s.fixOptions(r.Path, loaded, resolveMode, store))
-		if fixErr != nil {
-			return checkResponse{Err: fixErr.Error()}
-		}
-
-		return checkResponse{Fix: res, TableRefs: res.TableRefs, ModelRefs: res.ModelRefs, RoutineRefs: res.RoutineRefs}
-	}
-
-	diags, err := s.linter.CheckPrepared(ctx, prepared)
-	if err != nil {
-		return checkResponse{Err: err.Error()}
-	}
-
-	return checkResponse{Diagnostics: diags, TableRefs: refs, ModelRefs: modelRefs, RoutineRefs: routineRefs}
-}
-
-func (s *session) extractRefsLocally(
-	ctx context.Context,
-	r checkRequest,
-	loaded *bqconfig.LoadedConfig,
-	resolveMode bqconfig.ResolveMode,
-) checkResponse {
-	lspOpts := cloneLSPOptions(loaded)
-	applyCLILSPOverrides(lspOpts, s.opts)
-
-	parsed, err := s.linter.ParseInput(ctx, r.Source, s.buildCheckOptions(r.Path, loaded, resolveMode, nil))
-	if err != nil {
-		return checkResponse{Err: err.Error()}
-	}
-
-	return checkResponse{
-		TableRefs:   parsed.TableRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
-		ModelRefs:   parsed.ModelRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
-		RoutineRefs: parsed.RoutineRefs(lspOpts.DefaultProject, lspOpts.DefaultDataset),
-	}
+	return resp
 }
 
 func (s *session) resolvePrefetchedLocally(
@@ -381,10 +339,7 @@ func (s *session) resolvePrefetchedLocally(
 	loaded *bqconfig.LoadedConfig,
 	resolveMode bqconfig.ResolveMode,
 ) checkResponse {
-	lspOpts := cloneLSPOptions(loaded)
-	applyCLILSPOverrides(lspOpts, s.opts)
-
-	offlineOpts := lspOpts.Clone()
+	offlineOpts := s.effectiveLSPOptions(loaded)
 	offlineOpts.BigQueryAPIEnabled = false
 	offlineOpts.CacheDir = ""
 
@@ -419,12 +374,22 @@ func (s *session) resolvePrefetchedLocally(
 		}
 	}
 
-	return s.resolveLocally(ctx, r, loaded, resolveMode, store, offlineOpts)
+	job := fileJob{
+		s:           s,
+		entry:       WalkEntry{Path: r.Path},
+		loaded:      loaded,
+		resolveMode: resolveMode,
+		lspOpts:     offlineOpts,
+		store:       store,
+		src:         r.Source,
+	}
+	resp, _ := job.runLocal(ctx, r.Fix)
+
+	return resp
 }
 
-// callPool runs r on whichever parser frees first, this process's or a
-// worker's. It reports false when there is no pool or the pool could not
-// run the request; the caller then does the work here.
+// callPool sends r to a worker subprocess. It reports false when there is no
+// pool or the pool could not run the request; the caller then does the work here.
 func (s *session) callPool(ctx context.Context, r checkRequest) (checkResponse, bool) {
 	if s.pool == nil {
 		return checkResponse{}, false
@@ -471,101 +436,6 @@ func (s *session) releaseLocal() {
 	}
 }
 
-// checkFile lints src on whichever parser frees first, this process's or a
-// worker's. Without a pool, or when the pool cannot run the request, it
-// lints here with checkOpts.
-func (s *session) checkFile(ctx context.Context, path, src string, checkOpts linter.CheckOptions) ([]linter.Diagnostic, error) {
-	if s.tryAcquireLocal(ctx) {
-		defer s.releaseLocal()
-
-		res, err := s.linter.CheckWithMeta(ctx, src, checkOpts)
-		if err != nil {
-			return nil, err
-		}
-
-		return res.Diagnostics, nil
-	}
-
-	if resp, ok := s.callPool(ctx, checkRequest{Path: path, Source: src}); ok {
-		if resp.Err != "" {
-			return nil, errors.New(resp.Err)
-		}
-
-		return resp.Diagnostics, nil
-	}
-
-	res, err := s.linter.CheckWithMeta(ctx, src, checkOpts)
-	if err != nil {
-		return nil, err
-	}
-
-	return res.Diagnostics, nil
-}
-
-// fixFile runs linter.Fix on src on whichever parser frees first, this
-// process's or a worker's, for a file linted without a catalog store.
-// Without a pool, or when the pool cannot run the request, it fixes here
-// with fixOpts.
-func (s *session) fixFile(ctx context.Context, path, src string, fixOpts linter.FixOptions) (*linter.FixResult, error) {
-	if s.tryAcquireLocal(ctx) {
-		defer s.releaseLocal()
-
-		return s.linter.Fix(ctx, src, fixOpts)
-	}
-
-	if resp, ok := s.callPool(ctx, checkRequest{Path: path, Source: src, Fix: true}); ok {
-		if resp.Err != "" {
-			return nil, errors.New(resp.Err)
-		}
-
-		if resp.Fix != nil {
-			resp.Fix.TableRefs = resp.TableRefs
-			resp.Fix.ModelRefs = resp.ModelRefs
-			resp.Fix.RoutineRefs = resp.RoutineRefs
-
-			return resp.Fix, nil
-		}
-	}
-
-	return s.linter.Fix(ctx, src, fixOpts)
-}
-
-// resolveFile checks or fixes src against its catalog store on whichever
-// parser frees first. Without a pool, or when the pool cannot run the
-// request, it runs the same steps here on this process's store.
-func (s *session) resolveFile(ctx context.Context, path, src string, fix bool) checkResponse {
-	r := checkRequest{Path: path, Source: src, Fix: fix, Resolve: true}
-	if s.tryAcquireLocal(ctx) {
-		defer s.releaseLocal()
-
-		return s.checkLocally(ctx, r)
-	}
-
-	if resp, ok := s.callPool(ctx, r); ok {
-		return resp
-	}
-
-	return s.checkLocally(ctx, r)
-}
-
-// resolveFixFile fixes src against its catalog store through resolveFile.
-func (s *session) resolveFixFile(ctx context.Context, path, src string) (*linter.FixResult, error) {
-	resp := s.resolveFile(ctx, path, src, true)
-	if resp.Err != "" {
-		return nil, errors.New(resp.Err)
-	}
-
-	if resp.Fix == nil {
-		return nil, errors.New("worker returned no fix result")
-	}
-
-	resp.Fix.TableRefs = resp.TableRefs
-	resp.Fix.ModelRefs = resp.ModelRefs
-	resp.Fix.RoutineRefs = resp.RoutineRefs
-
-	return resp.Fix, nil
-}
-
 // poolResolves reports whether files linted against a store opened with
 // lspOpts go to the pool. A worker opens its own store from the same
 // schema_dirs and disk cache, and that store answers each lookup as the
@@ -584,47 +454,6 @@ func (s *session) poolResolves(lspOpts *bqconfig.LSPOptions) bool {
 // metadata seeded into an offline store.
 func (s *session) poolPrefetchResolves(lspOpts *bqconfig.LSPOptions) bool {
 	return s.pool != nil && lspOpts != nil && lspOpts.BigQueryAPIEnabled
-}
-
-func (s *session) extractRefsFile(ctx context.Context, path, src string, resolveMode bqconfig.ResolveMode) (checkResponse, bool) {
-	r := checkRequest{
-		Path:        path,
-		Source:      src,
-		Resolve:     true,
-		ResolveMode: resolveMode,
-		ExtractRefs: true,
-	}
-	if s.tryAcquireLocal(ctx) {
-		defer s.releaseLocal()
-
-		return s.checkLocally(ctx, r), true
-	}
-
-	return s.callPool(ctx, r)
-}
-
-func (s *session) resolvePrefetchedFile(
-	ctx context.Context,
-	path, src string,
-	resolveMode bqconfig.ResolveMode,
-	fix bool,
-	tables []*catalog.TableMeta,
-	models []*catalog.ModelMeta,
-	routines []*catalog.RoutineMeta,
-	notFoundRoutines []catalog.TableRef,
-) (checkResponse, bool) {
-	return s.callPool(ctx, checkRequest{
-		Path:               path,
-		Source:             src,
-		Fix:                fix,
-		Resolve:            true,
-		ResolveMode:        resolveMode,
-		Prefetched:         true,
-		PrefetchedTables:   tables,
-		PrefetchedModels:   models,
-		PrefetchedRoutines: routines,
-		NotFoundRoutines:   notFoundRoutines,
-	})
 }
 
 func collectPrefetchedMeta(
