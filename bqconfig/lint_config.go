@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -60,52 +61,50 @@ const (
 	ResolveModeAuto  ResolveMode = "auto"
 )
 
-func isValidResolveMode(m ResolveMode) bool {
+func isValidBoolOrAuto[T ~string](m T) bool {
 	switch m {
-	case ResolveModeFalse, ResolveModeTrue, ResolveModeAuto:
+	case "false", "true", "auto":
 		return true
 	default:
 		return false
 	}
 }
 
-// UnmarshalTOML decodes a TOML boolean or "auto"/"true"/"false" string into ResolveMode.
-func (m *ResolveMode) UnmarshalTOML(data any) error {
+func unmarshalBoolOrAutoTOML[T ~string](dst *T, field string, data any) error {
 	switch v := data.(type) {
 	case bool:
 		if v {
-			*m = ResolveModeTrue
+			*dst = "true"
 		} else {
-			*m = ResolveModeFalse
+			*dst = "false"
 		}
 
 		return nil
 	case string:
-		norm := ResolveMode(strings.ToLower(strings.TrimSpace(v)))
-		if !isValidResolveMode(norm) {
-			return fmt.Errorf("resolve=%q: %w", v, ErrInvalidLintOption)
+		norm := T(strings.ToLower(strings.TrimSpace(v)))
+		if !isValidBoolOrAuto(norm) {
+			return fmt.Errorf("%s=%q: %w", field, v, ErrInvalidLintOption)
 		}
 
-		*m = norm
+		*dst = norm
 
 		return nil
 	default:
-		return fmt.Errorf("resolve must be boolean or \"auto\", got %T: %w", data, ErrInvalidLintOption)
+		return fmt.Errorf("%s must be boolean or \"auto\", got %T: %w", field, data, ErrInvalidLintOption)
 	}
 }
 
-// UnmarshalJSON decodes a JSON boolean or string into ResolveMode.
-func (m *ResolveMode) UnmarshalJSON(data []byte) error {
+func unmarshalBoolOrAutoJSON[T ~string](dst *T, field string, data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return fmt.Errorf("resolve must not be null: %w", ErrInvalidLintOption)
+		return fmt.Errorf("%s must not be null: %w", field, ErrInvalidLintOption)
 	}
 
 	var b bool
 	if err := json.Unmarshal(data, &b); err == nil {
 		if b {
-			*m = ResolveModeTrue
+			*dst = "true"
 		} else {
-			*m = ResolveModeFalse
+			*dst = "false"
 		}
 
 		return nil
@@ -113,17 +112,27 @@ func (m *ResolveMode) UnmarshalJSON(data []byte) error {
 
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
-		norm := ResolveMode(strings.ToLower(strings.TrimSpace(s)))
-		if !isValidResolveMode(norm) {
-			return fmt.Errorf("resolve=%q: %w", s, ErrInvalidLintOption)
+		norm := T(strings.ToLower(strings.TrimSpace(s)))
+		if !isValidBoolOrAuto(norm) {
+			return fmt.Errorf("%s=%q: %w", field, s, ErrInvalidLintOption)
 		}
 
-		*m = norm
+		*dst = norm
 
 		return nil
 	}
 
-	return fmt.Errorf("resolve must be boolean or \"auto\": %w", ErrInvalidLintOption)
+	return fmt.Errorf("%s must be boolean or \"auto\": %w", field, ErrInvalidLintOption)
+}
+
+// UnmarshalTOML decodes a TOML boolean or "auto"/"true"/"false" string into ResolveMode.
+func (m *ResolveMode) UnmarshalTOML(data any) error {
+	return unmarshalBoolOrAutoTOML(m, "resolve", data)
+}
+
+// UnmarshalJSON decodes a JSON boolean or string into ResolveMode.
+func (m *ResolveMode) UnmarshalJSON(data []byte) error {
+	return unmarshalBoolOrAutoJSON(m, "resolve", data)
 }
 
 // FormatAfterFixMode controls bqfmt reformatting after autofix: "auto" | "true" | "false".
@@ -136,19 +145,10 @@ const (
 	FormatAfterFixFalse FormatAfterFixMode = "false"
 )
 
-func isValidFormatAfterFixMode(m FormatAfterFixMode) bool {
-	switch m {
-	case FormatAfterFixAuto, FormatAfterFixTrue, FormatAfterFixFalse:
-		return true
-	default:
-		return false
-	}
-}
-
 // ParseFormatAfterFixMode trims, lowercases, and validates a format_after_fix value.
 func ParseFormatAfterFixMode(raw string) (FormatAfterFixMode, error) {
 	norm := FormatAfterFixMode(strings.ToLower(strings.TrimSpace(raw)))
-	if !isValidFormatAfterFixMode(norm) {
+	if !isValidBoolOrAuto(norm) {
 		return "", fmt.Errorf("invalid format_after_fix %q (expected auto, true, or false): %w", raw, ErrInvalidLintOption)
 	}
 
@@ -157,59 +157,12 @@ func ParseFormatAfterFixMode(raw string) (FormatAfterFixMode, error) {
 
 // UnmarshalTOML decodes a TOML boolean or "auto"/"true"/"false" string into FormatAfterFixMode.
 func (m *FormatAfterFixMode) UnmarshalTOML(data any) error {
-	switch v := data.(type) {
-	case bool:
-		if v {
-			*m = FormatAfterFixTrue
-		} else {
-			*m = FormatAfterFixFalse
-		}
-
-		return nil
-	case string:
-		norm := FormatAfterFixMode(strings.ToLower(strings.TrimSpace(v)))
-		if !isValidFormatAfterFixMode(norm) {
-			return fmt.Errorf("format_after_fix=%q: %w", v, ErrInvalidLintOption)
-		}
-
-		*m = norm
-
-		return nil
-	default:
-		return fmt.Errorf("format_after_fix must be boolean or \"auto\", got %T: %w", data, ErrInvalidLintOption)
-	}
+	return unmarshalBoolOrAutoTOML(m, "format_after_fix", data)
 }
 
 // UnmarshalJSON decodes a JSON boolean or string into FormatAfterFixMode.
 func (m *FormatAfterFixMode) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return fmt.Errorf("format_after_fix must not be null: %w", ErrInvalidLintOption)
-	}
-
-	var b bool
-	if err := json.Unmarshal(data, &b); err == nil {
-		if b {
-			*m = FormatAfterFixTrue
-		} else {
-			*m = FormatAfterFixFalse
-		}
-
-		return nil
-	}
-
-	var s string
-	if err := json.Unmarshal(data, &s); err == nil {
-		norm := FormatAfterFixMode(strings.ToLower(strings.TrimSpace(s)))
-		if !isValidFormatAfterFixMode(norm) {
-			return fmt.Errorf("format_after_fix=%q: %w", s, ErrInvalidLintOption)
-		}
-
-		*m = norm
-
-		return nil
-	}
-
-	return fmt.Errorf("format_after_fix must be boolean or \"auto\": %w", ErrInvalidLintOption)
+	return unmarshalBoolOrAutoJSON(m, "format_after_fix", data)
 }
 
 // RuleOptions holds normalized per-rule configuration values from [lint.rules.*].
@@ -455,11 +408,11 @@ func (o *LintOptions) Validate() error {
 }
 
 func (o *LintOptions) validateScalars() error {
-	if !isValidResolveMode(o.Resolve) {
+	if !isValidBoolOrAuto(o.Resolve) {
 		return fmt.Errorf("Validate resolve=%q: %w", o.Resolve, ErrInvalidLintOption)
 	}
 
-	if !isValidFormatAfterFixMode(o.FormatAfterFix) {
+	if !isValidBoolOrAuto(o.FormatAfterFix) {
 		return fmt.Errorf("Validate format_after_fix=%q: %w", o.FormatAfterFix, ErrInvalidLintOption)
 	}
 
@@ -2376,8 +2329,47 @@ func findSeverityKey(sevMap map[string]Severity, target string) (Severity, bool)
 
 // --- 109-rule + "bqn" family schema registry for [lint.rules.*] ---
 
+// RuleOptionType is the TOML value type of one [lint.rules.<rule>] option.
+type RuleOptionType string
+
+// Option value types accepted by [lint.rules.<rule>] decoders.
+const (
+	RuleOptionBool        RuleOptionType = "boolean"
+	RuleOptionInt         RuleOptionType = "integer"
+	RuleOptionString      RuleOptionType = "string"
+	RuleOptionStringArray RuleOptionType = "array of strings"
+)
+
+// RuleOptionSpec declaratively describes one key of a [lint.rules.<rule>] table
+// for both runtime TOML/map validation and documentation/schema generation.
+type RuleOptionSpec struct {
+	Name          string
+	Type          RuleOptionType
+	Enum          []string // allowed string values; empty means unconstrained
+	Minimum       *int     // inclusive lower bound for integers
+	Regex         bool     // value must compile as a Go regular expression
+	NonEmptyItems bool     // array items must not be blank
+}
+
+func cloneRuleOptionSpecs(specs []RuleOptionSpec) []RuleOptionSpec {
+	out := make([]RuleOptionSpec, len(specs))
+	for i, s := range specs {
+		cp := s
+		cp.Enum = slices.Clone(s.Enum)
+		if s.Minimum != nil {
+			v := *s.Minimum
+			cp.Minimum = &v
+		}
+
+		out[i] = cp
+	}
+
+	return out
+}
+
 type ruleSchema struct {
 	canonicalKey string
+	options      []RuleOptionSpec
 	decode       func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error)
 	validateMap  func(opts RuleOptions) error
 }
@@ -2392,10 +2384,23 @@ type ruleEntryDef struct {
 var (
 	ruleSchemasByAlias   map[string]ruleSchema
 	canonicalCodeByAlias map[string]string
+	ruleOptionCatalog    map[string][]RuleOptionSpec
 )
 
 func init() {
-	ruleSchemasByAlias, canonicalCodeByAlias = buildRuleRegistry()
+	ruleSchemasByAlias, canonicalCodeByAlias, ruleOptionCatalog = buildRuleRegistry()
+}
+
+// RuleOptionCatalog returns a deep copy of the declarative per-rule option
+// schemas, keyed by upper-case canonical rule code (and the "BQN" family key),
+// in declaration order. A code mapped to an empty slice accepts an empty table only.
+func RuleOptionCatalog() map[string][]RuleOptionSpec {
+	out := make(map[string][]RuleOptionSpec, len(ruleOptionCatalog))
+	for code, specs := range ruleOptionCatalog {
+		out[code] = cloneRuleOptionSpecs(specs)
+	}
+
+	return out
 }
 
 func lookupRuleSchema(key string) (ruleSchema, bool) {
@@ -2404,10 +2409,11 @@ func lookupRuleSchema(key string) (ruleSchema, bool) {
 	return s, ok
 }
 
-func buildRuleRegistry() (map[string]ruleSchema, map[string]string) {
+func buildRuleRegistry() (map[string]ruleSchema, map[string]string, map[string][]RuleOptionSpec) {
 	entries := allRuleEntryDefs()
 	schemas := make(map[string]ruleSchema, len(entries)*3)
 	aliases := make(map[string]string, len(entries)*3)
+	catalog := make(map[string][]RuleOptionSpec, len(entries))
 
 	for _, e := range entries {
 		upperCode := strings.ToUpper(e.code)
@@ -2417,8 +2423,10 @@ func buildRuleRegistry() (map[string]ruleSchema, map[string]string) {
 		if e.schema != nil {
 			sch = *e.schema
 			sch.canonicalKey = lowerKey
+			catalog[upperCode] = cloneRuleOptionSpecs(sch.options)
 		} else {
 			sch = ruleSchema{canonicalKey: lowerKey}
+			catalog[upperCode] = []RuleOptionSpec{}
 		}
 
 		registerKey := func(k string) {
@@ -2441,58 +2449,90 @@ func buildRuleRegistry() (map[string]ruleSchema, map[string]string) {
 		}
 	}
 
-	return schemas, aliases
+	return schemas, aliases, catalog
 }
 
 func allRuleEntryDefs() []ruleEntryDef {
-	al01Schema := schemaAliasing()
-	forceEnableSchema := schemaForceEnable()
+	al01Schema := singleEnumRuleSchema("aliasing", "explicit", "implicit")
+	forceEnableSchema := singleBoolRuleSchema("force_enable")
 
 	return []ruleEntryDef{
 		// 46 SQLFluff-compatible rules
 		{code: "AL01", slug: "explicit-table-alias", schema: &al01Schema},
 		{code: "AL02", slug: "explicit-column-alias", schema: &al01Schema},
-		{code: "AL03", slug: "unaliased-expression", schema: new(schemaAL03())},
+		{code: "AL03", slug: "unaliased-expression", schema: new(singleBoolRuleSchema("allow_scalar"))},
 		{code: "AL04", slug: "duplicate-table-alias"},
-		{code: "AL05", slug: "unused-table-alias", schema: new(schemaAL05())},
-		{code: "AL06", slug: "table-alias-length", schema: new(schemaAL06())},
+		{code: "AL05", slug: "unused-table-alias", schema: new(singleEnumRuleSchema("alias_case_check", "dialect", "case_insensitive", "quoted_cs_sensitive"))},
+		{code: "AL06", slug: "table-alias-length", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			minIntOpt("min_alias_length", 1),
+			minIntOpt("max_alias_length", 1),
+		}, validateAL06Bounds))},
 		{code: "AL08", slug: "duplicate-column-alias"},
 		{code: "AL09", slug: "self-alias-column"},
 		{code: "AM01", slug: "distinct-with-group-by"},
 		{code: "AM03", slug: "ambiguous-order-by"},
-		{code: "AM04", slug: "unknown-column-count", schema: new(schemaAM04())},
-		{code: "AM05", slug: "unqualified-join", schema: new(schemaAM05())},
-		{code: "AM06", slug: "inconsistent-group-order-refs", schema: new(schemaAM06())},
+		{code: "AM04", slug: "unknown-column-count", schema: new(singleBoolRuleSchema("allow_cte_and_temp_star"))},
+		{code: "AM05", slug: "unqualified-join", schema: new(singleEnumRuleSchema("fully_qualify_join_types", "inner", "outer", "both"))},
+		{code: "AM06", slug: "inconsistent-group-order-refs", schema: new(singleEnumRuleSchema("group_by_and_order_by_style", "consistent", "explicit", "implicit"))},
 		{code: "AM07", slug: "mismatched-set-columns"},
 		{code: "AM08", slug: "implicit-cross-join"},
-		{code: "AM09", slug: "limit-offset-without-order-by", schema: new(schemaAM09())},
-		{code: "BQ01", slug: "forbid-with-expression", schema: new(schemaBQ01())},
-		{code: "CV01", slug: "not-equal-style", schema: new(schemaCV01())},
-		{code: "CV02", slug: "prefer-coalesce", schema: new(schemaCV02())},
-		{code: "CV04", slug: "count-rows-style", schema: new(schemaCV04())},
+		{code: "AM09", slug: "limit-offset-without-order-by", schema: new(singleBoolRuleSchema("require_order_by_without_offset"))},
+		{code: "BQ01", slug: "forbid-with-expression", schema: new(singleBoolRuleSchema("forbid_with_expressions"))},
+		{code: "CV01", slug: "not-equal-style", schema: new(singleEnumRuleSchema("preferred_not_equal_style", "c_style", "ansi", "consistent"))},
+		{code: "CV02", slug: "prefer-coalesce", schema: new(singleBoolRuleSchema("ignore_chained_ifnull"))},
+		{code: "CV04", slug: "count-rows-style", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			enumOpt("prefer_count", "star", "1", "0"),
+			boolOpt("prefer_count_1"),
+			boolOpt("prefer_count_0"),
+		}))},
 		{code: "CV05", slug: "null-comparison"},
 		{code: "CV07", slug: "top-level-statement-brackets"},
 		{code: "CV08", slug: "prefer-left-join"},
-		{code: "CV09", slug: "blocked-words", schema: new(schemaCV09())},
+		{code: "CV09", slug: "blocked-words", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			nonEmptyStringsOpt("blocked_words"),
+			regexOpt("blocked_regex"),
+			boolOpt("match_source"),
+		}))},
 		{code: "CV12", slug: "where-join-condition"},
 		{code: "CV13", slug: "final-cte-select-star", schema: &forceEnableSchema},
 		{code: "JJ01", slug: "jinja-tag-padding"},
 		{code: "RF01", slug: "undefined-table-qualifier", schema: &forceEnableSchema},
-		{code: "RF02", slug: "unqualified-column-multi-table", schema: new(schemaRF02())},
-		{code: "RF03", slug: "inconsistent-single-table-qual", schema: new(schemaRF03())},
-		{code: "RF04", slug: "keyword-as-identifier", schema: new(schemaRF04())},
-		{code: "RF05", slug: "special-chars-in-identifier", schema: new(schemaRF05())},
-		{code: "RF06", slug: "unnecessary-backticks", schema: new(schemaRF06())},
+		{code: "RF02", slug: "unqualified-column-multi-table", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			nonEmptyStringsOpt("ignore_words"),
+			regexOpt("ignore_words_regex"),
+			boolOpt("subqueries_ignore_external_references"),
+		}))},
+		{code: "RF03", slug: "inconsistent-single-table-qual", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			enumOpt("single_table_references", "consistent", "qualified", "unqualified"),
+			boolOpt("force_enable"),
+		}))},
+		{code: "RF04", slug: "keyword-as-identifier", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			enumOpt("unquoted_identifiers_policy", "all", "aliases", "column_aliases", "none"),
+			enumOpt("quoted_identifiers_policy", "all", "aliases", "column_aliases", "none"),
+			nonEmptyStringsOpt("ignore_words"),
+			regexOpt("ignore_words_regex"),
+		}))},
+		{code: "RF05", slug: "special-chars-in-identifier", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			boolOpt("allow_space_in_identifier"),
+			stringOpt("additional_allowed_characters"),
+			nonEmptyStringsOpt("ignore_words"),
+			regexOpt("ignore_words_regex"),
+		}))},
+		{code: "RF06", slug: "unnecessary-backticks", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			boolOpt("preserve_table_path_backticks"),
+			boolOpt("case_sensitive"),
+			nonEmptyStringsOpt("ignore_words"),
+		}))},
 		{code: "RF07", slug: "window-references-own-alias", schema: &forceEnableSchema},
 		{code: "ST01", slug: "redundant-else-null"},
 		{code: "ST02", slug: "unnecessary-case"},
 		{code: "ST03", slug: "unused-cte"},
 		{code: "ST04", slug: "nested-case-in-else"},
-		{code: "ST05", slug: "derived-table-subquery", schema: new(schemaST05())},
+		{code: "ST05", slug: "derived-table-subquery", schema: new(singleEnumRuleSchema("forbid_subquery_in", "both", "from", "join"))},
 		{code: "ST06", slug: "select-column-order"},
 		{code: "ST07", slug: "forbid-using-join"},
 		{code: "ST08", slug: "distinct-parentheses"},
-		{code: "ST09", slug: "join-condition-table-order", schema: new(schemaST09())},
+		{code: "ST09", slug: "join-condition-table-order", schema: new(singleEnumRuleSchema("preferred_first_table_in_join_clause", "earlier", "later"))},
 		{code: "ST10", slug: "constant-predicate"},
 		{code: "ST11", slug: "unused-join"},
 		{code: "ST12", slug: "consecutive-semicolons"},
@@ -2501,11 +2541,19 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQP001", slug: SlugRequirePartitionFilter, aliases: []string{LegacySlugRequirePartitionFilter}},
 		{code: "BQP002", slug: SlugMissingPartitionFilter, aliases: []string{LegacySlugMissingPartitionFilter}},
 		{code: "BQP003", slug: SlugClusteringFilter, aliases: []string{LegacySlugClusteringFilter}},
-		{code: "BQP004", slug: "select-star-persistent", schema: new(schemaBQP004())},
+		{code: "BQP004", slug: "select-star-persistent", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			boolOpt("allow_ctes"),
+			boolOpt("allow_temp_tables"),
+			boolOpt("allow_select_star_except"),
+			nonEmptyStringsOpt("exempt_tables"),
+		}))},
 		{code: "BQP005", slug: "select-star-external"},
 		{code: "BQP006", slug: "non-sargable-partition-predicate"},
 		{code: "BQP007", slug: "unbounded-information-schema"},
-		{code: "BQP008", slug: "multi-consumer-heavy-cte", schema: new(schemaBQP008())},
+		{code: "BQP008", slug: "multi-consumer-heavy-cte", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			minIntOpt("min_consumers", 1),
+			boolOpt("require_heavy_op"),
+		}))},
 		{code: "BQP009", slug: "self-join-dedup"},
 		{code: "BQP010", slug: "unfiltered-cross-join"},
 		{code: "BQP011", slug: "numeric-before-shuffle"},
@@ -2532,40 +2580,237 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQC011", slug: "implicit-timezone-temporal"},
 		{code: "BQC012", slug: "concat-nullable-arg"},
 		{code: "BQC013", slug: "insert-without-column-list"},
-		{code: "BQC014", slug: "unrounded-float64-output", schema: new(schemaBQC014())},
+		{code: "BQC014", slug: "unrounded-float64-output", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			minIntOpt("default_scale", 0),
+			minIntOpt("amount_scale", 0),
+			minIntOpt("rate_scale", 0),
+		}))},
 		{code: "BQC015", slug: "float64-column-equality"},
 		{code: "BQM001", slug: "ml-scaler-missing-over"},
 		{code: "BQM002", slug: "unbounded-ai-inference"},
 		{code: "BQM003", slug: "cte-inlined-ai-inference"},
 		{code: "BQM004", slug: "ml-external-feature-transform"},
 		{code: "BQM005", slug: "materialized-view-unsupported"},
-		{code: "BQG001", slug: "gql-unbounded-path-quantifier", schema: new(schemaBQG001())},
-		{code: "BQG002", slug: "gql-missing-acyclic-guard", schema: new(schemaBQG002())},
+		{code: "BQG001", slug: "gql-unbounded-path-quantifier", schema: new(singleMinIntRuleSchema("max_quantifier_bound", 1))},
+		{code: "BQG002", slug: "gql-missing-acyclic-guard", schema: new(singleMinIntRuleSchema("max_unguarded_hops", 1))},
 		{code: "BQG003", slug: "gql-raw-element-return"},
 		{code: "BQG004", slug: "gql-unused-declare-or-let"},
 		{code: "BQI001", slug: "prefer-qualify"},
 		{code: "BQI002", slug: "prefer-countif"},
 		{code: "BQI003", slug: "prefer-logical-agg"},
 		{code: "BQI004", slug: "prefer-group-by-all"},
-		{code: "BQI005", slug: "prefer-chained-calls", schema: new(schemaBQI005())},
-		{code: "BQI006", slug: "prefer-with-expression", schema: new(schemaBQI006())},
+		{code: "BQI005", slug: "prefer-chained-calls", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			minIntOpt("min_nesting_depth", 1),
+			minIntOpt("min_chain_depth", 1),
+		}))},
+		{code: "BQI006", slug: "prefer-with-expression", schema: new(singleMinIntRuleSchema("min_nodes", 2))},
 		{code: "BQI007", slug: "prefer-named-window"},
 		{code: "BQI008", slug: "prefer-if-over-case"},
 		{code: "BQI009", slug: "pipe-prefer-extend"},
 		{code: "BQI010", slug: "prefer-typed-literal"},
 		{code: "BQI011", slug: "legacy-sql-syntax"},
-		{code: "BQN001", slug: "dataset-naming-layer", schema: new(schemaBQN001())},
-		{code: "BQN002", slug: "table-naming-suffix", schema: new(schemaBQN002())},
-		{code: "BQN003", slug: "column-iso11179-class-word", schema: new(schemaBQN003())},
-		{code: "BQN004", slug: "class-word-type-mismatch", schema: new(schemaBQN004())},
-		{code: "BQN", schema: new(schemaBQNFamily())},
+		{code: "BQN001", slug: "dataset-naming-layer", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			regexOpt("dataset_pattern"),
+			nonEmptyStringsOpt("allowed_layers"),
+			nonEmptyStringsOpt("ignore_datasets"),
+		}))},
+		{code: "BQN002", slug: "table-naming-suffix", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			nonEmptyStringsOpt("table_suffixes"),
+		}))},
+		{code: "BQN003", slug: "column-iso11179-class-word", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			nonEmptyStringsOpt("column_class_words"),
+			nonEmptyStringsOpt("exempt_columns"),
+		}))},
+		{code: "BQN004", slug: "class-word-type-mismatch", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			nonEmptyStringsOpt("exempt_columns"),
+		}))},
+		{code: "BQN", schema: new(declarativeRuleSchema([]RuleOptionSpec{
+			regexOpt("dataset_pattern"),
+			nonEmptyStringsOpt("allowed_layers"),
+			nonEmptyStringsOpt("ignore_datasets"),
+			nonEmptyStringsOpt("table_suffixes"),
+			nonEmptyStringsOpt("column_class_words"),
+			nonEmptyStringsOpt("exempt_columns"),
+		}))},
 		{code: "BQL001", slug: "unused-noqa"},
 		{code: "BQL002", slug: "unknown-noqa-code"},
 		{code: "BQL003", slug: "format-drift"},
 	}
 }
 
-// --- Typed rule option decode/validate helpers ---
+// --- Declarative rule option decode/validate helpers ---
+
+func boolOpt(name string) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionBool}
+}
+
+func stringOpt(name string) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionString}
+}
+
+func enumOpt(name string, allowed ...string) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionString, Enum: allowed}
+}
+
+func regexOpt(name string) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionString, Regex: true}
+}
+
+func minIntOpt(name string, minVal int) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionInt, Minimum: &minVal}
+}
+
+func nonEmptyStringsOpt(name string) RuleOptionSpec {
+	return RuleOptionSpec{Name: name, Type: RuleOptionStringArray, NonEmptyItems: true}
+}
+
+func singleBoolRuleSchema(name string) ruleSchema {
+	return declarativeRuleSchema([]RuleOptionSpec{boolOpt(name)})
+}
+
+func singleEnumRuleSchema(name string, allowed ...string) ruleSchema {
+	return declarativeRuleSchema([]RuleOptionSpec{enumOpt(name, allowed...)})
+}
+
+func singleMinIntRuleSchema(name string, minVal int) ruleSchema {
+	return declarativeRuleSchema([]RuleOptionSpec{minIntOpt(name, minVal)})
+}
+
+func validateAL06Bounds(m RuleOptions) error {
+	minLen, hasMin := m.Int("min_alias_length")
+	maxLen, hasMax := m.Int("max_alias_length")
+	if hasMin && hasMax && maxLen < minLen {
+		return fmt.Errorf("max_alias_length=%d < min_alias_length=%d: %w", maxLen, minLen, ErrInvalidLintOption)
+	}
+
+	return nil
+}
+
+func declarativeRuleSchema(specs []RuleOptionSpec, extraValidate ...func(RuleOptions) error) ruleSchema {
+	structType := buildOptionStructType(specs)
+	validate := func(m RuleOptions) error {
+		for _, spec := range specs {
+			if err := validateRuleOptionSpec(m, spec); err != nil {
+				return err
+			}
+		}
+
+		for _, fn := range extraValidate {
+			if err := fn(m); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	return ruleSchema{
+		options: specs,
+		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
+			val := reflect.New(structType)
+			if err := md.PrimitiveDecode(prim, val.Interface()); err != nil {
+				return nil, err
+			}
+
+			elem := val.Elem()
+			out := make(RuleOptions, len(specs))
+			for i, spec := range specs {
+				extractOptionField(out, md, rawKey, spec, elem.Field(i))
+			}
+
+			return out, validate(out)
+		},
+		validateMap: validate,
+	}
+}
+
+func buildOptionStructType(specs []RuleOptionSpec) reflect.Type {
+	fields := make([]reflect.StructField, len(specs))
+	for i, spec := range specs {
+		fields[i] = reflect.StructField{
+			Name: fmt.Sprintf("F%d", i),
+			Type: optionFieldReflectType(spec.Type),
+			Tag:  reflect.StructTag(fmt.Sprintf("toml:%q", spec.Name)),
+		}
+	}
+
+	return reflect.StructOf(fields)
+}
+
+func optionFieldReflectType(t RuleOptionType) reflect.Type {
+	switch t {
+	case RuleOptionBool:
+		return reflect.TypeFor[*bool]()
+	case RuleOptionInt:
+		return reflect.TypeFor[*int]()
+	case RuleOptionStringArray:
+		return reflect.TypeFor[[]string]()
+	default:
+		return reflect.TypeFor[*string]()
+	}
+}
+
+func extractOptionField(dst RuleOptions, md toml.MetaData, rawKey string, spec RuleOptionSpec, field reflect.Value) {
+	switch spec.Type {
+	case RuleOptionBool:
+		if !field.IsNil() {
+			dst[spec.Name] = field.Elem().Bool()
+		}
+	case RuleOptionInt:
+		if !field.IsNil() {
+			dst[spec.Name] = int(field.Elem().Int())
+		}
+	case RuleOptionString:
+		if !field.IsNil() {
+			dst[spec.Name] = field.Elem().String()
+		}
+	case RuleOptionStringArray:
+		vals, _ := reflect.TypeAssert[[]string](field)
+		setSliceStrings(dst, md, rawKey, spec.Name, vals)
+	}
+}
+
+func validateRuleOptionSpec(m RuleOptions, spec RuleOptionSpec) error {
+	switch spec.Type {
+	case RuleOptionString:
+		return validateStringRuleOption(m, spec)
+	case RuleOptionInt:
+		if spec.Minimum != nil {
+			if v, ok := m.Int(spec.Name); ok && v < *spec.Minimum {
+				return fmt.Errorf("%s=%d: %w", spec.Name, v, ErrInvalidLintOption)
+			}
+		}
+	case RuleOptionStringArray:
+		if spec.NonEmptyItems {
+			if vals, ok := m.Strings(spec.Name); ok {
+				return validateNonEmptyStrings(spec.Name, vals)
+			}
+		}
+	case RuleOptionBool:
+		return nil
+	}
+
+	return nil
+}
+
+func validateStringRuleOption(m RuleOptions, spec RuleOptionSpec) error {
+	v, ok := m.String(spec.Name)
+	if !ok {
+		return nil
+	}
+
+	if len(spec.Enum) > 0 {
+		if err := validateEnumOption(spec.Name, v, spec.Enum...); err != nil {
+			return err
+		}
+	}
+
+	if spec.Regex {
+		return validateRegexOption(spec.Name, v)
+	}
+
+	return nil
+}
 
 func validateEnumOption(field, val string, allowed ...string) error {
 	if slices.Contains(allowed, val) {
@@ -2583,24 +2828,6 @@ func validateRegexOption(field, pattern string) error {
 	return nil
 }
 
-func setPtrBool(dst RuleOptions, key string, val *bool) {
-	if val != nil {
-		dst[key] = *val
-	}
-}
-
-func setPtrString(dst RuleOptions, key string, val *string) {
-	if val != nil {
-		dst[key] = *val
-	}
-}
-
-func setPtrInt(dst RuleOptions, key string, val *int) {
-	if val != nil {
-		dst[key] = *val
-	}
-}
-
 func setSliceStrings(dst RuleOptions, md toml.MetaData, rawKey, key string, vals []string) {
 	if vals != nil || md.IsDefined("lint", "rules", rawKey, key) {
 		if vals == nil {
@@ -2608,969 +2835,5 @@ func setSliceStrings(dst RuleOptions, md toml.MetaData, rawKey, key string, vals
 		} else {
 			dst[key] = slices.Clone(vals)
 		}
-	}
-}
-
-func schemaAliasing() ruleSchema {
-	type opts struct {
-		Aliasing *string `toml:"aliasing"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("aliasing"); ok {
-			return validateEnumOption("aliasing", v, "explicit", "implicit")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "aliasing", t.Aliasing)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaForceEnable() ruleSchema {
-	type opts struct {
-		ForceEnable *bool `toml:"force_enable"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "force_enable", t.ForceEnable)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaAL03() ruleSchema {
-	type opts struct {
-		AllowScalar *bool `toml:"allow_scalar"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "allow_scalar", t.AllowScalar)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaAL05() ruleSchema {
-	type opts struct {
-		AliasCaseCheck *string `toml:"alias_case_check"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("alias_case_check"); ok {
-			return validateEnumOption("alias_case_check", v, "dialect", "case_insensitive", "quoted_cs_sensitive")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "alias_case_check", t.AliasCaseCheck)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaAL06() ruleSchema {
-	type opts struct {
-		MinAliasLength *int `toml:"min_alias_length"`
-		MaxAliasLength *int `toml:"max_alias_length"`
-	}
-
-	validate := func(m RuleOptions) error {
-		minLen, hasMin := m.Int("min_alias_length")
-		maxLen, hasMax := m.Int("max_alias_length")
-		if hasMin && minLen < 1 {
-			return fmt.Errorf("min_alias_length=%d: %w", minLen, ErrInvalidLintOption)
-		}
-
-		if hasMax && maxLen < 1 {
-			return fmt.Errorf("max_alias_length=%d: %w", maxLen, ErrInvalidLintOption)
-		}
-
-		if hasMin && hasMax && maxLen < minLen {
-			return fmt.Errorf("max_alias_length=%d < min_alias_length=%d: %w", maxLen, minLen, ErrInvalidLintOption)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "min_alias_length", t.MinAliasLength)
-			setPtrInt(out, "max_alias_length", t.MaxAliasLength)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaAM04() ruleSchema {
-	type opts struct {
-		AllowCTEAndTempStar *bool `toml:"allow_cte_and_temp_star"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "allow_cte_and_temp_star", t.AllowCTEAndTempStar)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaAM05() ruleSchema {
-	type opts struct {
-		FullyQualifyJoinTypes *string `toml:"fully_qualify_join_types"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("fully_qualify_join_types"); ok {
-			return validateEnumOption("fully_qualify_join_types", v, "inner", "outer", "both")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "fully_qualify_join_types", t.FullyQualifyJoinTypes)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaAM06() ruleSchema {
-	type opts struct {
-		GroupByAndOrderByStyle *string `toml:"group_by_and_order_by_style"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("group_by_and_order_by_style"); ok {
-			return validateEnumOption("group_by_and_order_by_style", v, "consistent", "explicit", "implicit")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "group_by_and_order_by_style", t.GroupByAndOrderByStyle)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaAM09() ruleSchema {
-	type opts struct {
-		RequireOrderByWithoutOffset *bool `toml:"require_order_by_without_offset"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "require_order_by_without_offset", t.RequireOrderByWithoutOffset)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaBQ01() ruleSchema {
-	type opts struct {
-		ForbidWithExpressions *bool `toml:"forbid_with_expressions"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "forbid_with_expressions", t.ForbidWithExpressions)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaCV01() ruleSchema {
-	type opts struct {
-		PreferredNotEqualStyle *string `toml:"preferred_not_equal_style"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("preferred_not_equal_style"); ok {
-			return validateEnumOption("preferred_not_equal_style", v, "c_style", "ansi", "consistent")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "preferred_not_equal_style", t.PreferredNotEqualStyle)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaCV02() ruleSchema {
-	type opts struct {
-		IgnoreChainedIfnull *bool `toml:"ignore_chained_ifnull"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "ignore_chained_ifnull", t.IgnoreChainedIfnull)
-
-			return out, nil
-		},
-	}
-}
-
-func schemaCV04() ruleSchema {
-	type opts struct {
-		PreferCount  *string `toml:"prefer_count"`
-		PreferCount1 *bool   `toml:"prefer_count_1"`
-		PreferCount0 *bool   `toml:"prefer_count_0"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("prefer_count"); ok {
-			return validateEnumOption("prefer_count", v, "star", "1", "0")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "prefer_count", t.PreferCount)
-			setPtrBool(out, "prefer_count_1", t.PreferCount1)
-			setPtrBool(out, "prefer_count_0", t.PreferCount0)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaCV09() ruleSchema {
-	type opts struct {
-		BlockedWords []string `toml:"blocked_words"`
-		BlockedRegex *string  `toml:"blocked_regex"`
-		MatchSource  *bool    `toml:"match_source"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if words, ok := m.Strings("blocked_words"); ok {
-			if err := validateNonEmptyStrings("blocked_words", words); err != nil {
-				return err
-			}
-		}
-
-		if pat, ok := m.String("blocked_regex"); ok {
-			return validateRegexOption("blocked_regex", pat)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setSliceStrings(out, md, rawKey, "blocked_words", t.BlockedWords)
-			setPtrString(out, "blocked_regex", t.BlockedRegex)
-			setPtrBool(out, "match_source", t.MatchSource)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaRF02() ruleSchema {
-	type opts struct {
-		IgnoreWords                       []string `toml:"ignore_words"`
-		IgnoreWordsRegex                  *string  `toml:"ignore_words_regex"`
-		SubqueriesIgnoreExternalReference *bool    `toml:"subqueries_ignore_external_references"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if words, ok := m.Strings("ignore_words"); ok {
-			if err := validateNonEmptyStrings("ignore_words", words); err != nil {
-				return err
-			}
-		}
-
-		if pat, ok := m.String("ignore_words_regex"); ok {
-			return validateRegexOption("ignore_words_regex", pat)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setSliceStrings(out, md, rawKey, "ignore_words", t.IgnoreWords)
-			setPtrString(out, "ignore_words_regex", t.IgnoreWordsRegex)
-			setPtrBool(out, "subqueries_ignore_external_references", t.SubqueriesIgnoreExternalReference)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaRF03() ruleSchema {
-	type opts struct {
-		SingleTableReferences *string `toml:"single_table_references"`
-		ForceEnable           *bool   `toml:"force_enable"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("single_table_references"); ok {
-			return validateEnumOption("single_table_references", v, "consistent", "qualified", "unqualified")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "single_table_references", t.SingleTableReferences)
-			setPtrBool(out, "force_enable", t.ForceEnable)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaRF04() ruleSchema {
-	type opts struct {
-		UnquotedPolicy   *string  `toml:"unquoted_identifiers_policy"`
-		QuotedPolicy     *string  `toml:"quoted_identifiers_policy"`
-		IgnoreWords      []string `toml:"ignore_words"`
-		IgnoreWordsRegex *string  `toml:"ignore_words_regex"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("unquoted_identifiers_policy"); ok {
-			if err := validateEnumOption("unquoted_identifiers_policy", v, "all", "aliases", "column_aliases", "none"); err != nil {
-				return err
-			}
-		}
-
-		if v, ok := m.String("quoted_identifiers_policy"); ok {
-			if err := validateEnumOption("quoted_identifiers_policy", v, "all", "aliases", "column_aliases", "none"); err != nil {
-				return err
-			}
-		}
-
-		if words, ok := m.Strings("ignore_words"); ok {
-			if err := validateNonEmptyStrings("ignore_words", words); err != nil {
-				return err
-			}
-		}
-
-		if pat, ok := m.String("ignore_words_regex"); ok {
-			return validateRegexOption("ignore_words_regex", pat)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "unquoted_identifiers_policy", t.UnquotedPolicy)
-			setPtrString(out, "quoted_identifiers_policy", t.QuotedPolicy)
-			setSliceStrings(out, md, rawKey, "ignore_words", t.IgnoreWords)
-			setPtrString(out, "ignore_words_regex", t.IgnoreWordsRegex)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaRF05() ruleSchema {
-	type opts struct {
-		AllowSpaceInIdentifier      *bool    `toml:"allow_space_in_identifier"`
-		AdditionalAllowedCharacters *string  `toml:"additional_allowed_characters"`
-		IgnoreWords                 []string `toml:"ignore_words"`
-		IgnoreWordsRegex            *string  `toml:"ignore_words_regex"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if words, ok := m.Strings("ignore_words"); ok {
-			if err := validateNonEmptyStrings("ignore_words", words); err != nil {
-				return err
-			}
-		}
-
-		if pat, ok := m.String("ignore_words_regex"); ok {
-			return validateRegexOption("ignore_words_regex", pat)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "allow_space_in_identifier", t.AllowSpaceInIdentifier)
-			setPtrString(out, "additional_allowed_characters", t.AdditionalAllowedCharacters)
-			setSliceStrings(out, md, rawKey, "ignore_words", t.IgnoreWords)
-			setPtrString(out, "ignore_words_regex", t.IgnoreWordsRegex)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaRF06() ruleSchema {
-	type opts struct {
-		PreserveTablePathBackticks *bool    `toml:"preserve_table_path_backticks"`
-		CaseSensitive              *bool    `toml:"case_sensitive"`
-		IgnoreWords                []string `toml:"ignore_words"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if words, ok := m.Strings("ignore_words"); ok {
-			return validateNonEmptyStrings("ignore_words", words)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "preserve_table_path_backticks", t.PreserveTablePathBackticks)
-			setPtrBool(out, "case_sensitive", t.CaseSensitive)
-			setSliceStrings(out, md, rawKey, "ignore_words", t.IgnoreWords)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaST05() ruleSchema {
-	type opts struct {
-		ForbidSubqueryIn *string `toml:"forbid_subquery_in"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("forbid_subquery_in"); ok {
-			return validateEnumOption("forbid_subquery_in", v, "both", "from", "join")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "forbid_subquery_in", t.ForbidSubqueryIn)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaST09() ruleSchema {
-	type opts struct {
-		PreferredFirstTableInJoinClause *string `toml:"preferred_first_table_in_join_clause"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.String("preferred_first_table_in_join_clause"); ok {
-			return validateEnumOption("preferred_first_table_in_join_clause", v, "earlier", "later")
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "preferred_first_table_in_join_clause", t.PreferredFirstTableInJoinClause)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQP004() ruleSchema {
-	type opts struct {
-		AllowCTEs             *bool    `toml:"allow_ctes"`
-		AllowTempTables       *bool    `toml:"allow_temp_tables"`
-		AllowSelectStarExcept *bool    `toml:"allow_select_star_except"`
-		ExemptTables          []string `toml:"exempt_tables"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if tables, ok := m.Strings("exempt_tables"); ok {
-			return validateNonEmptyStrings("exempt_tables", tables)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrBool(out, "allow_ctes", t.AllowCTEs)
-			setPtrBool(out, "allow_temp_tables", t.AllowTempTables)
-			setPtrBool(out, "allow_select_star_except", t.AllowSelectStarExcept)
-			setSliceStrings(out, md, rawKey, "exempt_tables", t.ExemptTables)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQP008() ruleSchema {
-	type opts struct {
-		MinConsumers   *int  `toml:"min_consumers"`
-		RequireHeavyOp *bool `toml:"require_heavy_op"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.Int("min_consumers"); ok && v < 1 {
-			return fmt.Errorf("min_consumers=%d: %w", v, ErrInvalidLintOption)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "min_consumers", t.MinConsumers)
-			setPtrBool(out, "require_heavy_op", t.RequireHeavyOp)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQC014() ruleSchema {
-	type opts struct {
-		DefaultScale *int `toml:"default_scale"`
-		AmountScale  *int `toml:"amount_scale"`
-		RateScale    *int `toml:"rate_scale"`
-	}
-
-	validate := func(m RuleOptions) error {
-		for _, k := range []string{"default_scale", "amount_scale", "rate_scale"} {
-			if v, ok := m.Int(k); ok && v < 0 {
-				return fmt.Errorf("%s=%d: %w", k, v, ErrInvalidLintOption)
-			}
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "default_scale", t.DefaultScale)
-			setPtrInt(out, "amount_scale", t.AmountScale)
-			setPtrInt(out, "rate_scale", t.RateScale)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQG001() ruleSchema {
-	type opts struct {
-		MaxQuantifierBound *int `toml:"max_quantifier_bound"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.Int("max_quantifier_bound"); ok && v < 1 {
-			return fmt.Errorf("max_quantifier_bound=%d: %w", v, ErrInvalidLintOption)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "max_quantifier_bound", t.MaxQuantifierBound)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQG002() ruleSchema {
-	type opts struct {
-		MaxUnguardedHops *int `toml:"max_unguarded_hops"`
-	}
-
-	validate := func(m RuleOptions) error {
-		if v, ok := m.Int("max_unguarded_hops"); ok && v < 1 {
-			return fmt.Errorf("max_unguarded_hops=%d: %w", v, ErrInvalidLintOption)
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "max_unguarded_hops", t.MaxUnguardedHops)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func schemaBQI005() ruleSchema {
-	type opts struct {
-		MinNestingDepth *int `toml:"min_nesting_depth"`
-		MinChainDepth   *int `toml:"min_chain_depth"`
-	}
-
-	validate := func(m RuleOptions) error {
-		for _, k := range []string{"min_nesting_depth", "min_chain_depth"} {
-			if v, ok := m.Int(k); ok && v < 1 {
-				return fmt.Errorf("%s=%d: %w", k, v, ErrInvalidLintOption)
-			}
-		}
-
-		return nil
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, _ string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrInt(out, "min_nesting_depth", t.MinNestingDepth)
-			setPtrInt(out, "min_chain_depth", t.MinChainDepth)
-
-			return out, validate(out)
-		},
-		validateMap: validate,
-	}
-}
-
-func validateBQNRuleOptions(m RuleOptions) error {
-	if pat, ok := m.String("dataset_pattern"); ok {
-		if err := validateRegexOption("dataset_pattern", pat); err != nil {
-			return err
-		}
-	}
-
-	for _, key := range []string{"allowed_layers", "ignore_datasets", "table_suffixes", "column_class_words", "exempt_columns"} {
-		if vals, ok := m.Strings(key); ok {
-			if err := validateNonEmptyStrings(key, vals); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-func schemaBQN001() ruleSchema {
-	type opts struct {
-		DatasetPattern *string  `toml:"dataset_pattern"`
-		AllowedLayers  []string `toml:"allowed_layers"`
-		IgnoreDatasets []string `toml:"ignore_datasets"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "dataset_pattern", t.DatasetPattern)
-			setSliceStrings(out, md, rawKey, "allowed_layers", t.AllowedLayers)
-			setSliceStrings(out, md, rawKey, "ignore_datasets", t.IgnoreDatasets)
-
-			return out, validateBQNRuleOptions(out)
-		},
-		validateMap: validateBQNRuleOptions,
-	}
-}
-
-func schemaBQN002() ruleSchema {
-	type opts struct {
-		TableSuffixes []string `toml:"table_suffixes"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setSliceStrings(out, md, rawKey, "table_suffixes", t.TableSuffixes)
-
-			return out, validateBQNRuleOptions(out)
-		},
-		validateMap: validateBQNRuleOptions,
-	}
-}
-
-func schemaBQN003() ruleSchema {
-	type opts struct {
-		ColumnClassWords []string `toml:"column_class_words"`
-		ExemptColumns    []string `toml:"exempt_columns"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setSliceStrings(out, md, rawKey, "column_class_words", t.ColumnClassWords)
-			setSliceStrings(out, md, rawKey, "exempt_columns", t.ExemptColumns)
-
-			return out, validateBQNRuleOptions(out)
-		},
-		validateMap: validateBQNRuleOptions,
-	}
-}
-
-func schemaBQN004() ruleSchema {
-	type opts struct {
-		ExemptColumns []string `toml:"exempt_columns"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setSliceStrings(out, md, rawKey, "exempt_columns", t.ExemptColumns)
-
-			return out, validateBQNRuleOptions(out)
-		},
-		validateMap: validateBQNRuleOptions,
-	}
-}
-
-func schemaBQNFamily() ruleSchema {
-	type opts struct {
-		DatasetPattern   *string  `toml:"dataset_pattern"`
-		AllowedLayers    []string `toml:"allowed_layers"`
-		IgnoreDatasets   []string `toml:"ignore_datasets"`
-		TableSuffixes    []string `toml:"table_suffixes"`
-		ColumnClassWords []string `toml:"column_class_words"`
-		ExemptColumns    []string `toml:"exempt_columns"`
-	}
-
-	return ruleSchema{
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			var t opts
-			if err := md.PrimitiveDecode(prim, &t); err != nil {
-				return nil, err
-			}
-
-			out := make(RuleOptions)
-			setPtrString(out, "dataset_pattern", t.DatasetPattern)
-			setSliceStrings(out, md, rawKey, "allowed_layers", t.AllowedLayers)
-			setSliceStrings(out, md, rawKey, "ignore_datasets", t.IgnoreDatasets)
-			setSliceStrings(out, md, rawKey, "table_suffixes", t.TableSuffixes)
-			setSliceStrings(out, md, rawKey, "column_class_words", t.ColumnClassWords)
-			setSliceStrings(out, md, rawKey, "exempt_columns", t.ExemptColumns)
-
-			return out, validateBQNRuleOptions(out)
-		},
-		validateMap: validateBQNRuleOptions,
 	}
 }

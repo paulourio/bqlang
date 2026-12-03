@@ -25,9 +25,8 @@ const (
 	RulesDocDir = "docs/rules"
 	SchemaPath  = "docs/schemas/bqlang-lint.schema.json"
 
-	optionSourceDir = "bqconfig"
-	indexName       = "README.md"
-	familyBQN       = "BQN"
+	indexName = "README.md"
+	familyBQN = "BQN"
 )
 
 // GenerateCommand is the command that refreshes every generated artifact.
@@ -48,19 +47,10 @@ type Input struct {
 	Docs map[string]RuleDocPage
 }
 
-// Generate loads the canonical inputs from the repository at root, lints the
+// Generate loads the canonical inputs from linter.Rules and bqconfig, lints the
 // documented rule examples, and renders every artifact.
-func Generate(root string) (Files, error) {
-	sources, err := readOptionSources(root)
-	if err != nil {
-		return nil, err
-	}
-
-	opts, err := ParseOptionCatalog(sources)
-	if err != nil {
-		return nil, err
-	}
-
+func Generate(_ string) (Files, error) {
+	opts := LoadOptionCatalog()
 	rules := linter.Rules()
 
 	docs, err := checkRuleDocs(context.Background(), rules)
@@ -69,33 +59,6 @@ func Generate(root string) (Files, error) {
 	}
 
 	return Render(Input{Rules: rules, Options: opts, Docs: docs})
-}
-
-// readOptionSources reads the non-test Go files of package bqconfig.
-func readOptionSources(root string) (map[string][]byte, error) {
-	dir := filepath.Join(root, optionSourceDir)
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("rulegen: list option schema sources: %w", err)
-	}
-
-	out := make(map[string][]byte, len(entries))
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return nil, fmt.Errorf("rulegen: read option schema source: %w", err)
-		}
-
-		out[name] = data
-	}
-
-	return out, nil
 }
 
 // Render produces every generated artifact from in.

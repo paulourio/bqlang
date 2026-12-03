@@ -1383,3 +1383,21 @@ func TestParseFormatAfterFixMode(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidLintOption, "bad=%q", bad)
 	}
 }
+
+func TestRuleOptionCatalogReturnsIsolatedCopy(t *testing.T) {
+	t.Parallel()
+
+	catA := RuleOptionCatalog()
+	require.NotEmpty(t, catA["AL01"])
+	require.NotEmpty(t, catA["AL06"])
+
+	catA["AL01"][0].Enum[0] = "mutated"
+	*catA["AL06"][0].Minimum = 999
+	delete(catA, "BQN")
+
+	catB := RuleOptionCatalog()
+	assert.Equal(t, []string{"explicit", "implicit"}, catB["AL01"][0].Enum)
+	require.NotNil(t, catB["AL06"][0].Minimum)
+	assert.Equal(t, 1, *catB["AL06"][0].Minimum)
+	assert.Len(t, catB["BQN"], 6)
+}

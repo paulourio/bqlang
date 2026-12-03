@@ -19,18 +19,10 @@ import (
 	"github.com/paulourio/bqlang/linter"
 )
 
-const repoRoot = "../.."
-
 func realInput(t *testing.T) Input {
 	t.Helper()
 
-	sources, err := readOptionSources(repoRoot)
-	require.NoError(t, err)
-
-	opts, err := ParseOptionCatalog(sources)
-	require.NoError(t, err)
-
-	return Input{Rules: linter.Rules(), Options: opts}
+	return Input{Rules: linter.Rules(), Options: LoadOptionCatalog()}
 }
 
 func findOption(t *testing.T, cat OptionCatalog, code, name string) Option {
@@ -42,34 +34,34 @@ func findOption(t *testing.T, cat OptionCatalog, code, name string) Option {
 		}
 	}
 
-	t.Fatalf("option %s.%s not parsed; got %+v", code, name, cat[code])
+	t.Fatalf("option %s.%s not found; got %+v", code, name, cat[code])
 
 	return Option{}
 }
 
-// TestParseOptionCatalogReadsBqconfigSchemas checks each constraint shape the
-// parser supports against the real bqconfig source.
-func TestParseOptionCatalogReadsBqconfigSchemas(t *testing.T) {
+// TestLoadOptionCatalogReadsBqconfigSchemas checks each declarative constraint
+// shape exposed by bqconfig.RuleOptionCatalog.
+func TestLoadOptionCatalogReadsBqconfigSchemas(t *testing.T) {
 	t.Parallel()
 
 	cat := realInput(t).Options
 
 	assert.Empty(t, cat["AL04"], "AL04 has no options")
 
-	al01 := findOption(t, cat, "AL01", "aliasing") // shared local `al01Schema := schemaAliasing()`
+	al01 := findOption(t, cat, "AL01", "aliasing")
 	assert.Equal(t, []string{"explicit", "implicit"}, al01.Enum)
 	assert.Equal(t, cat["AL01"], cat["AL02"])
 
-	minLen := findOption(t, cat, "AL06", "min_alias_length") // `x, ok := m.Int(...)` then `ok && x < 1`
+	minLen := findOption(t, cat, "AL06", "min_alias_length")
 	assert.Equal(t, OptionInt, minLen.Type)
 	require.NotNil(t, minLen.Minimum)
 	assert.Equal(t, 1, *minLen.Minimum)
 
-	scale := findOption(t, cat, "BQC014", "rate_scale") // range over a string-slice literal
+	scale := findOption(t, cat, "BQC014", "rate_scale")
 	require.NotNil(t, scale.Minimum)
 	assert.Equal(t, 0, *scale.Minimum)
 
-	nodes := findOption(t, cat, "BQI006", "min_nodes") // schema in a separate bqconfig file
+	nodes := findOption(t, cat, "BQI006", "min_nodes")
 	require.NotNil(t, nodes.Minimum)
 	assert.Equal(t, 2, *nodes.Minimum)
 
@@ -81,7 +73,7 @@ func TestParseOptionCatalogReadsBqconfigSchemas(t *testing.T) {
 	assert.Equal(t, OptionStringArray, words.Type)
 	assert.True(t, words.NonEmptyItems)
 
-	pattern := findOption(t, cat, familyBQN, "dataset_pattern") // constraint in a called helper
+	pattern := findOption(t, cat, familyBQN, "dataset_pattern")
 	assert.True(t, pattern.Regex)
 	assert.Len(t, cat[familyBQN], 6)
 
