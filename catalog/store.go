@@ -150,11 +150,8 @@ type Store struct {
 	maxMemTables          int
 
 	mu                    sync.RWMutex
-	nextSubID             uint64
-	updateSubs            map[uint64]func(TableRef)
-	legacyUpdateSubID     uint64
-	dryRunSubs            map[uint64]func()
-	legacyDryRunSubID     uint64
+	updateSubs            subRegistry[func(TableRef)]
+	dryRunSubs            subRegistry[func()]
 	mem                   map[string]cacheEntry // exact FullName -> entry
 	memLower              map[string]string     // lowercase FullName -> exact FullName
 	memOrder              []memOrderEntry
@@ -175,7 +172,7 @@ type Store struct {
 	viewProbeNeg          map[string]negCacheEntry
 	latestParts           map[string]*latestPartitionCacheEntry
 	latestPartSeq         uint64
-	latestPartFlights     map[string]*latestPartitionFlight
+	latestPartFlights     flightGroup
 	latestPartMaxEntries  int
 	// models caches models.get metadata for ML.PREDICT; see GetModel.
 	models boundedEntityCache[*ModelMeta]
@@ -211,8 +208,6 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		viewProbeThresholdBytes: defaultViewPartitionProbeThresholdBytes,
 		pruneInterval:           defaultPruneInterval,
 		maxMemTables:            maxMemTables,
-		updateSubs:              make(map[uint64]func(TableRef)),
-		dryRunSubs:              make(map[uint64]func()),
 		mem:                     make(map[string]cacheEntry),
 		memLower:                make(map[string]string),
 		pending:                 make(map[string]struct{}),
@@ -227,7 +222,6 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		viewProbePending:        make(map[string]struct{}),
 		viewProbeNeg:            make(map[string]negCacheEntry),
 		latestParts:             make(map[string]*latestPartitionCacheEntry),
-		latestPartFlights:       make(map[string]*latestPartitionFlight),
 		latestPartMaxEntries:    maxLatestPartitionEntries,
 		fetchDoneCh:             make(chan struct{}),
 		viewProbeDoneCh:         make(chan struct{}),
@@ -307,19 +301,7 @@ func (s *Store) Subscribe(fn func(TableRef)) (unsubscribe func()) {
 		return func() {}
 	}
 
-	s.mu.Lock()
-	id := s.addUpdateSubscriberLocked(fn)
-	s.mu.Unlock()
-
-	var once sync.Once
-
-	return func() {
-		once.Do(func() {
-			s.mu.Lock()
-			delete(s.updateSubs, id)
-			s.mu.Unlock()
-		})
-	}
+	return s.updateSubs.subscribe(&s.mu, fn)
 }
 
 // OnUpdate sets or replaces the legacy single asynchronous fetch completion
@@ -332,46 +314,20 @@ func (s *Store) OnUpdate(fn func(TableRef)) {
 	}
 
 	s.mu.Lock()
-	if s.legacyUpdateSubID != 0 {
-		delete(s.updateSubs, s.legacyUpdateSubID)
-		s.legacyUpdateSubID = 0
-	}
-
-	if fn != nil {
-		s.legacyUpdateSubID = s.addUpdateSubscriberLocked(fn)
-	}
+	s.updateSubs.setLegacyLocked(fn, fn != nil)
 	s.mu.Unlock()
 }
 
-func (s *Store) addUpdateSubscriberLocked(fn func(TableRef)) uint64 {
-	if s.updateSubs == nil {
-		s.updateSubs = make(map[uint64]func(TableRef))
-	}
-
-	s.nextSubID++
-	id := s.nextSubID
-	s.updateSubs[id] = fn
-
-	return id
+func (s *Store) snapshotUpdateSubscribersLocked() []func(TableRef) {
+	return s.updateSubs.snapshotLocked()
 }
 
-func (s *Store) snapshotUpdateSubscribersLocked() []func(TableRef) {
-	if len(s.updateSubs) == 0 {
-		return nil
-	}
+func (s *Store) isClosed() bool {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
 
-	ids := make([]uint64, 0, len(s.updateSubs))
-	for id := range s.updateSubs {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	subs := make([]func(TableRef), 0, len(ids))
-	for _, id := range ids {
-		subs = append(subs, s.updateSubs[id])
-	}
-
-	return subs
+	return closed
 }
 
 func notifyUpdateSubscribers(subs []func(TableRef), ref TableRef) {

@@ -98,7 +98,7 @@ func (c *RestClient) FetchRoutine(ctx context.Context, ref TableRef) (*RoutineMe
 		return nil, fmt.Errorf("%w: %q", ErrInvalidTableRef, ref.FullName())
 	}
 
-	val, err := c.doFlight(ctx, "routine:"+ref.FullName(), func(flightCtx context.Context) (any, error) {
+	meta, err := restDoFlight(ctx, c, "routine:"+ref.FullName(), func(flightCtx context.Context) (*RoutineMeta, error) {
 		endpoint := fmt.Sprintf(
 			"%sprojects/%s/datasets/%s/routines/%s",
 			c.baseURL,
@@ -116,11 +116,6 @@ func (c *RestClient) FetchRoutine(ctx context.Context, ref TableRef) (*RoutineMe
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	meta, ok := val.(*RoutineMeta)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected result type %T", ErrAPIError, val)
 	}
 
 	return cloneRoutineMeta(meta), nil

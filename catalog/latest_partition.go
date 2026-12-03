@@ -112,15 +112,6 @@ type latestPartitionCacheEntry struct {
 	lastUsedSeq uint64
 }
 
-type latestPartitionFlight struct {
-	doneCh  chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	done    bool
-	res     *LatestPartitionResult
-	err     error
-}
-
 // QueryJobRequest configures a lightweight single-cell BigQuery jobs.query call.
 type QueryJobRequest struct {
 	Project        string
@@ -427,91 +418,47 @@ func (s *Store) LatestPartition(
 	opts.BillingProject = billingProject
 	opts.MaxWait = maxWait
 
-	fl, err := s.acquireLatestPartitionFlight(key, resolved, opts)
+	if s.isClosed() {
+		return nil, ErrStoreClosed
+	}
+
+	flightBudget := max(opts.MaxWait, defaultLatestPartitionMaxWait)
+	res, err := doFlight(
+		callCtx,
+		&s.latestPartFlights,
+		key,
+		func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(s.ctx, flightBudget)
+		},
+		func(flightCtx context.Context) (*LatestPartitionResult, error) {
+			return s.computeAndCacheLatestPartition(flightCtx, key, resolved, opts)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	select {
-	case <-fl.doneCh:
-		if fl.err != nil {
-			return nil, fl.err
-		}
-
-		return fl.res.Clone(), nil
-	case <-callCtx.Done():
-		s.abandonLatestPartitionFlight(key, fl)
-
-		return nil, callCtx.Err()
-	}
+	return res.Clone(), nil
 }
 
-func (s *Store) acquireLatestPartitionFlight(
+func (s *Store) computeAndCacheLatestPartition(
+	flightCtx context.Context,
 	key string,
 	resolved TableRef,
 	opts LatestPartitionOptions,
-) (*latestPartitionFlight, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-
-		return nil, ErrStoreClosed
-	}
-
-	if fl, exists := s.latestPartFlights[key]; exists {
-		fl.waiters++
-		s.mu.Unlock()
-
-		return fl, nil
-	}
-
-	flightBudget := max(opts.MaxWait, defaultLatestPartitionMaxWait)
-	flightCtx, flightCancel := context.WithTimeout(s.ctx, flightBudget)
-	fl := &latestPartitionFlight{
-		doneCh:  make(chan struct{}),
-		cancel:  flightCancel,
-		waiters: 1,
-	}
-	s.latestPartFlights[key] = fl
-	s.mu.Unlock()
-
-	go func() {
-		fetchStarted := s.fetchStartTime()
-		res, err := s.computeLatestPartition(flightCtx, resolved, opts)
-		if err == nil && res != nil {
-			now := s.now()
-			res.FetchedAt = fetchStarted
-			s.putLatestPartitionMemory(key, res, fetchStarted, now)
-			if s.disk != nil && !isTempDataset(resolved.Dataset) {
-				s.disk.putLatestPartition(resolved, res, fetchStarted)
-			}
+) (*LatestPartitionResult, error) {
+	fetchStarted := s.fetchStartTime()
+	computed, err := s.computeLatestPartition(flightCtx, resolved, opts)
+	if err == nil && computed != nil {
+		now := s.now()
+		computed.FetchedAt = fetchStarted
+		s.putLatestPartitionMemory(key, computed, fetchStarted, now)
+		if s.disk != nil && !isTempDataset(resolved.Dataset) {
+			s.disk.putLatestPartition(resolved, computed, fetchStarted)
 		}
-
-		s.mu.Lock()
-		fl.res = res
-		fl.err = err
-		fl.done = true
-		if s.latestPartFlights[key] == fl {
-			delete(s.latestPartFlights, key)
-		}
-		fl.cancel()
-		close(fl.doneCh)
-		s.mu.Unlock()
-	}()
-
-	return fl, nil
-}
-
-func (s *Store) abandonLatestPartitionFlight(key string, fl *latestPartitionFlight) {
-	s.mu.Lock()
-	fl.waiters--
-	if fl.waiters <= 0 && !fl.done {
-		if s.latestPartFlights[key] == fl {
-			delete(s.latestPartFlights, key)
-		}
-		fl.cancel()
 	}
-	s.mu.Unlock()
+
+	return computed, err
 }
 
 type resolvedPartitionTarget struct {

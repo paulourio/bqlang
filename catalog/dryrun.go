@@ -152,16 +152,11 @@ func (c *RestClient) DryRunQuery(ctx context.Context, projectID, defaultDataset,
 
 	key := dryRunFlightKey(projectID, defaultDataset, querySQL)
 
-	val, err := c.doFlight(ctx, key, func(flightCtx context.Context) (any, error) {
+	res, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) (*DryRunResult, error) {
 		return c.executeDryRun(flightCtx, projectID, defaultDataset, querySQL)
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	res, ok := val.(*DryRunResult)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected dry-run result type %T", ErrAPIError, val)
 	}
 
 	return res.Clone(), nil
@@ -448,19 +443,7 @@ func (s *Store) SubscribeDryRun(fn func()) (unsubscribe func()) {
 		return func() {}
 	}
 
-	s.mu.Lock()
-	id := s.addDryRunSubscriberLocked(fn)
-	s.mu.Unlock()
-
-	var once sync.Once
-
-	return func() {
-		once.Do(func() {
-			s.mu.Lock()
-			delete(s.dryRunSubs, id)
-			s.mu.Unlock()
-		})
-	}
+	return s.dryRunSubs.subscribe(&s.mu, fn)
 }
 
 // OnDryRunUpdate sets or replaces the legacy single asynchronous dry-run completion callback.
@@ -470,46 +453,8 @@ func (s *Store) OnDryRunUpdate(fn func()) {
 	}
 
 	s.mu.Lock()
-	if s.legacyDryRunSubID != 0 {
-		delete(s.dryRunSubs, s.legacyDryRunSubID)
-		s.legacyDryRunSubID = 0
-	}
-
-	if fn != nil {
-		s.legacyDryRunSubID = s.addDryRunSubscriberLocked(fn)
-	}
+	s.dryRunSubs.setLegacyLocked(fn, fn != nil)
 	s.mu.Unlock()
-}
-
-func (s *Store) addDryRunSubscriberLocked(fn func()) uint64 {
-	if s.dryRunSubs == nil {
-		s.dryRunSubs = make(map[uint64]func())
-	}
-
-	s.nextSubID++
-	id := s.nextSubID
-	s.dryRunSubs[id] = fn
-
-	return id
-}
-
-func (s *Store) snapshotDryRunSubscribersLocked() []func() {
-	if len(s.dryRunSubs) == 0 {
-		return nil
-	}
-
-	ids := make([]uint64, 0, len(s.dryRunSubs))
-	for id := range s.dryRunSubs {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	subs := make([]func(), 0, len(ids))
-	for _, id := range ids {
-		subs = append(subs, s.dryRunSubs[id])
-	}
-
-	return subs
 }
 
 // EffectiveBillingProject returns the GCP project ID used for BigQuery dry-run
@@ -957,7 +902,7 @@ func (s *Store) processDryRun(item dryRunRequestItem) {
 		updated = true
 	}
 
-	dryRunSubs := s.snapshotDryRunSubscribersLocked()
+	dryRunSubs := s.dryRunSubs.snapshotLocked()
 	updateSubs := s.snapshotUpdateSubscribersLocked()
 	closed := s.closed
 	s.broadcastViewProbeDoneIfLocked(len(enriched) > 0)

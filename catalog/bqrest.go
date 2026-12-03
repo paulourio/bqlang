@@ -128,15 +128,6 @@ func withRestLogger(logger *slog.Logger) RestClientOption {
 	}
 }
 
-type restFlight struct {
-	cancel  context.CancelFunc
-	doneCh  chan struct{}
-	waiters int
-	done    bool
-	val     any
-	err     error
-}
-
 // RestClient fetches BigQuery metadata via the BigQuery REST v2 HTTP API.
 type RestClient struct {
 	baseURL             string
@@ -148,8 +139,7 @@ type RestClient struct {
 	logger              *slog.Logger
 	maxListPages        int
 	maxResponseSize     int64
-	flightsMu           sync.Mutex
-	flights             map[string]*restFlight
+	flights             flightGroup
 	defaultAuth         *defaultTokenCache
 }
 
@@ -163,7 +153,6 @@ func NewRestClient(opts ...RestClientOption) *RestClient {
 		logger:          slog.New(slog.DiscardHandler),
 		maxListPages:    maxListPages,
 		maxResponseSize: defaultMaxResponseSize,
-		flights:         make(map[string]*restFlight),
 		defaultAuth:     &defaultTokenCache{},
 	}
 	c.tokenProvider = c.defaultAuth.Token
@@ -192,7 +181,7 @@ func (c *RestClient) FetchTable(ctx context.Context, ref TableRef) (*TableMeta, 
 
 	key := "table:" + ref.FullName()
 
-	val, err := c.doFlight(ctx, key, func(flightCtx context.Context) (any, error) {
+	meta, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) (*TableMeta, error) {
 		endpoint := fmt.Sprintf(
 			"%sprojects/%s/datasets/%s/tables/%s",
 			c.baseURL,
@@ -212,11 +201,6 @@ func (c *RestClient) FetchTable(ctx context.Context, ref TableRef) (*TableMeta, 
 		return nil, err
 	}
 
-	meta, ok := val.(*TableMeta)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected result type %T", ErrAPIError, val)
-	}
-
 	return meta.Clone(), nil
 }
 
@@ -232,16 +216,11 @@ func (c *RestClient) ListDatasets(ctx context.Context, projectID string) ([]Data
 
 	key := "datasets:" + projectID
 
-	val, err := c.doFlight(ctx, key, func(flightCtx context.Context) (any, error) {
+	datasets, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) ([]DatasetRef, error) {
 		return c.fetchAllDatasets(flightCtx, projectID)
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	datasets, ok := val.([]DatasetRef)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected dataset list type %T", ErrAPIError, val)
 	}
 
 	return slices.Clone(datasets), nil
@@ -334,16 +313,11 @@ func (c *RestClient) ListTables(ctx context.Context, projectID, datasetID string
 
 	key := "tables:" + projectID + "." + datasetID
 
-	val, err := c.doFlight(ctx, key, func(flightCtx context.Context) (any, error) {
+	tables, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) ([]TableSummary, error) {
 		return c.fetchAllTables(flightCtx, projectID, datasetID)
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	tables, ok := val.([]TableSummary)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected table list type %T", ErrAPIError, val)
 	}
 
 	return slices.Clone(tables), nil
@@ -410,87 +384,22 @@ func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID st
 	return all, nil
 }
 
-func (c *RestClient) doFlight(
+func restDoFlight[T any](
 	ctx context.Context,
+	c *RestClient,
 	key string,
-	fn func(context.Context) (any, error),
-) (any, error) {
-	fl := c.acquireFlight(key, fn)
+	fn func(context.Context) (T, error),
+) (T, error) {
+	val, err := doFlight(ctx, &c.flights, key, func() (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.Background())
+	}, fn)
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		var zero T
 
-	select {
-	case <-ctx.Done():
-		c.abandonFlight(key, fl)
-
-		return nil, fmt.Errorf("request canceled: %w", ctx.Err())
-	case <-fl.doneCh:
-		return fl.val, fl.err
-	}
-}
-
-func (c *RestClient) acquireFlight(
-	key string,
-	fn func(context.Context) (any, error),
-) *restFlight {
-	c.flightsMu.Lock()
-	defer c.flightsMu.Unlock()
-
-	if c.flights == nil {
-		c.flights = make(map[string]*restFlight)
+		return zero, fmt.Errorf("request canceled: %w", err)
 	}
 
-	if fl, ok := c.flights[key]; ok {
-		fl.waiters++
-
-		return fl
-	}
-
-	flightCtx, cancel := context.WithCancel(context.Background())
-	fl := &restFlight{
-		cancel:  cancel,
-		doneCh:  make(chan struct{}),
-		waiters: 1,
-	}
-	c.flights[key] = fl
-
-	go func() {
-		var (
-			val any
-			err error
-		)
-
-		defer func() {
-			c.finishFlight(key, fl, val, err)
-		}()
-
-		val, err = fn(flightCtx)
-	}()
-
-	return fl
-}
-
-func (c *RestClient) finishFlight(key string, fl *restFlight, val any, err error) {
-	c.flightsMu.Lock()
-	fl.val = val
-	fl.err = err
-	fl.done = true
-	if c.flights[key] == fl {
-		delete(c.flights, key)
-	}
-	fl.cancel()
-	close(fl.doneCh)
-	c.flightsMu.Unlock()
-}
-
-func (c *RestClient) abandonFlight(key string, fl *restFlight) {
-	c.flightsMu.Lock()
-	fl.waiters--
-	if fl.waiters <= 0 && !fl.done {
-		if c.flights[key] == fl {
-			delete(c.flights, key)
-		}
-		fl.cancel()
-	}
-	c.flightsMu.Unlock()
+	return val, err
 }
 
 func (c *RestClient) doGET(ctx context.Context, endpoint string) ([]byte, error) {

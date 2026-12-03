@@ -139,7 +139,7 @@ func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, 
 		return nil, fmt.Errorf("%w: %q", ErrInvalidTableRef, ref.FullName())
 	}
 
-	val, err := c.doFlight(ctx, "model:"+ref.FullName(), func(flightCtx context.Context) (any, error) {
+	meta, err := restDoFlight(ctx, c, "model:"+ref.FullName(), func(flightCtx context.Context) (*ModelMeta, error) {
 		endpoint := fmt.Sprintf(
 			"%sprojects/%s/datasets/%s/models/%s",
 			c.baseURL,
@@ -157,11 +157,6 @@ func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, 
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	meta, ok := val.(*ModelMeta)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected result type %T", ErrAPIError, val)
 	}
 
 	cp := *meta

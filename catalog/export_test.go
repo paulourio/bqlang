@@ -5,12 +5,5 @@ package catalog
 // none is in flight. Tests wait on it instead of sleeping until concurrent
 // callers have joined one request.
 func (c *RestClient) FlightWaiters(key string) int {
-	c.flightsMu.Lock()
-	defer c.flightsMu.Unlock()
-
-	if fl, ok := c.flights[key]; ok {
-		return fl.waiters
-	}
-
-	return 0
+	return c.flights.waiters(key)
 }
