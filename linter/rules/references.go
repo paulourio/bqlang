@@ -1022,7 +1022,7 @@ func stepPipeModifiersUpTo(
 	exposes bool,
 	candName string,
 ) bool {
-	q := &colBindingQuery{visited: make(map[uint32]bool), strictExplicit: true}
+	q := colBindingQuery{strictExplicit: true}
 	for c := firstStage; c != sqlir.InvalidNode && c != stopStage; c = a.Nodes[c].NextSibling {
 		switch a.Kind(c) {
 		case googlesql.ASTNodeKindAstPipeExtend,
@@ -1030,7 +1030,7 @@ func stepPipeModifiersUpTo(
 			googlesql.ASTNodeKindAstPipeDrop,
 			googlesql.ASTNodeKindAstPipeRename,
 			googlesql.ASTNodeKindAstPipeSet:
-			exposes = stepPipeExposesColumnAST(a, c, exposes, candName, q)
+			exposes = stepPipeExposesAST(a, c, exposes, candName, &q)
 		default:
 		}
 	}
@@ -1116,7 +1116,7 @@ func pipeStageSourceExposesCol(
 	candName string,
 ) bool {
 	exposes := false
-	strictQ := &colBindingQuery{visited: make(map[uint32]bool), strictExplicit: true}
+	strictQ := colBindingQuery{strictExplicit: true}
 
 	switch a.Kind(src.nodeID) {
 	case googlesql.ASTNodeKindAstPipeSelect:
@@ -1128,13 +1128,13 @@ func pipeStageSourceExposesCol(
 				prevExposes = len(collectPassThroughMatchingSources(fr, a, pipeFromSources(a, src.nodeID), candName)) > 0
 			}
 
-			exposes = selectExposesColumnAST(a, selID, prevExposes, candName, strictQ)
+			exposes = selectExposesColumnAST(a, selID, prevExposes, candName, &strictQ)
 		}
 
 	case googlesql.ASTNodeKindAstPipeAggregate:
 		selID := a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstSelect)
 		if selID != sqlir.InvalidNode {
-			exposes = selectExposesColumnAST(a, selID, false, candName, strictQ) ||
+			exposes = selectExposesColumnAST(a, selID, false, candName, &strictQ) ||
 				pipeAggregateGroupByExposesColumnAST(a, selID, candName)
 		}
 
@@ -1142,7 +1142,7 @@ func pipeStageSourceExposesCol(
 		exposes = setOpsInSpanExposeCol(fr, srcSp, candName) || columnsTableNameExposesCol(fr, a, src, candName)
 
 	default:
-		exposes = stepPipeExposesColumnAST(a, src.nodeID, false, candName, strictQ) ||
+		exposes = stepPipeExposesAST(a, src.nodeID, false, candName, &strictQ) ||
 			columnsTableNameExposesCol(fr, a, src, candName)
 	}
 
@@ -1164,11 +1164,14 @@ func subqueryExplicitSelectExposesCol(a *sqlir.FlatAST, src fromSourceInfo, cand
 	}
 
 	if queryHasPipeStageChild(a, qID) {
-		if queryExposesColumnAST(a, qID, candName, &colBindingQuery{visited: make(map[uint32]bool), strictExplicit: true}) {
+		var strictQ colBindingQuery
+		strictQ.strictExplicit = true
+		if queryExposesAST(a, qID, candName, &strictQ) {
 			return true, true
 		}
 
-		if !queryExposesColumnAST(a, qID, candName, &colBindingQuery{visited: make(map[uint32]bool)}) {
+		var permissiveQ colBindingQuery
+		if !queryExposesAST(a, qID, candName, &permissiveQ) {
 			return false, true
 		}
 

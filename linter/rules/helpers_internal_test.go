@@ -226,3 +226,52 @@ func TestKeywordLookupDoesNotAllocate(t *testing.T) {
 	})
 	require.Zero(t, allocs)
 }
+
+func TestNodeVisitedSetInlineAndOverflow(t *testing.T) {
+	var set nodeVisitedSet
+
+	// Fill inline buffer (16 entries) without allocating overflow map.
+	for i := range uint32(16) {
+		require.True(t, set.enter(i+100))
+		require.False(t, set.enter(i+100))
+	}
+
+	require.Nil(t, set.overflow)
+
+	// Overflow past 16 falls back to map and detects duplicates across both.
+	for i := uint32(16); i < 24; i++ {
+		require.True(t, set.enter(i+100))
+		require.False(t, set.enter(i+100))
+	}
+
+	require.NotNil(t, set.overflow)
+	require.False(t, set.enter(100))
+
+	// Leaving entries allows re-entering them cleanly.
+	for i := uint32(23); ; i-- {
+		set.leave(i + 100)
+		if i == 0 {
+			break
+		}
+	}
+
+	require.Equal(t, 0, set.n)
+	require.Empty(t, set.overflow)
+	require.True(t, set.enter(100))
+	set.leave(100)
+
+	// Steady-state inline enter/leave must allocate 0 times.
+	allocs := testing.AllocsPerRun(100, func() {
+		var s nodeVisitedSet
+		for i := range uint32(16) {
+			_ = s.enter(i)
+		}
+		for i := uint32(15); ; i-- {
+			s.leave(i)
+			if i == 0 {
+				break
+			}
+		}
+	})
+	require.Zero(t, allocs)
+}

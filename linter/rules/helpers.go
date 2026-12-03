@@ -443,32 +443,45 @@ func pipeContainerSources(a *sqlir.FlatAST, containerID, stopStageID uint32) []f
 	return sources
 }
 
-func subpipelineInitialSources(a *sqlir.FlatAST, subID uint32) []fromSourceInfo {
+// subpipelineParentTargetStage resolves the enclosing stage whose incoming
+// table feeds subID, or sqlir.InvalidNode if subID is not fed by an enclosing
+// pipe stage.
+func subpipelineParentTargetStage(a *sqlir.FlatAST, subID uint32) uint32 {
 	cp := a.Nodes[subID].Parent
 	if cp == sqlir.InvalidNode {
-		return nil
+		return sqlir.InvalidNode
 	}
 
 	switch a.Kind(cp) {
 	case googlesql.ASTNodeKindAstPipeFork,
 		googlesql.ASTNodeKindAstPipeTee,
 		googlesql.ASTNodeKindAstPipeIf,
-		googlesql.ASTNodeKindAstPipeLog:
-		return pipeFromSources(a, cp)
-	case googlesql.ASTNodeKindAstPipeRecursiveUnion:
-		sources := pipeFromSources(a, cp)
+		googlesql.ASTNodeKindAstPipeLog,
+		googlesql.ASTNodeKindAstPipeRecursiveUnion:
+		return cp
+	case googlesql.ASTNodeKindAstPipeIfCase:
+		return a.Nodes[cp].Parent
+	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
+		return subID
+	default:
+		return sqlir.InvalidNode
+	}
+}
+
+func subpipelineInitialSources(a *sqlir.FlatAST, subID uint32) []fromSourceInfo {
+	targetStage := subpipelineParentTargetStage(a, subID)
+	if targetStage == sqlir.InvalidNode {
+		return nil
+	}
+
+	sources := pipeFromSources(a, targetStage)
+	if cp := a.Nodes[subID].Parent; cp != sqlir.InvalidNode && a.Kind(cp) == googlesql.ASTNodeKindAstPipeRecursiveUnion {
 		if alias := extractNodeAlias(a, cp); alias != "" {
 			return aliasPipeSources(sources, cp, alias)
 		}
-
-		return sources
-	case googlesql.ASTNodeKindAstPipeIfCase:
-		return pipeFromSources(a, a.Nodes[cp].Parent)
-	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
-		return pipeFromSources(a, subID)
-	default:
-		return nil
 	}
+
+	return sources
 }
 
 func stepPipeSources(a *sqlir.FlatAST, c uint32, prev []fromSourceInfo) []fromSourceInfo {
@@ -1719,7 +1732,7 @@ func subqueryBlocksWithVisited(
 	a *sqlir.FlatAST,
 	subqID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	st := subqueryNonAIBoundState(a, subqID, isDirectAICall, visited)
 	if st.hasNonAIBound {
@@ -1733,7 +1746,7 @@ func subqueryNonAIBoundState(
 	a *sqlir.FlatAST,
 	subqID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	if a == nil || subqID == sqlir.InvalidNode {
 		return nonAIBoundState{}
@@ -1781,7 +1794,7 @@ func selectNonAIBoundState(
 	a *sqlir.FlatAST,
 	selID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	if selectFromIntroducesUnboundedAI(a, selID, isDirectAICall, visited) {
 		return nonAIBoundState{hasUnboundedAI: true}
@@ -1798,7 +1811,7 @@ func selectFromIntroducesUnboundedAI(
 	a *sqlir.FlatAST,
 	selID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if fromID := a.ChildByKind(selID, googlesql.ASTNodeKindAstFromClause); fromID != sqlir.InvalidNode {
 		return fromNodeIntroducesUnboundedAI(a, selID, fromID, isDirectAICall, visited)
@@ -1811,7 +1824,7 @@ func tableClauseNonAIBoundState(
 	a *sqlir.FlatAST,
 	tcID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	if tableClauseIntroducesUnboundedAI(a, tcID, isDirectAICall, visited) {
 		return nonAIBoundState{hasUnboundedAI: true}
@@ -1828,7 +1841,7 @@ func tableClauseIntroducesUnboundedAI(
 	a *sqlir.FlatAST,
 	tcID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if pathID := a.ChildByKind(tcID, googlesql.ASTNodeKindAstPathExpression); pathID != sqlir.InvalidNode {
 		parts := a.PathParts(pathID)
@@ -1852,7 +1865,7 @@ func fromNodeIntroducesUnboundedAI(
 	a *sqlir.FlatAST,
 	scopeID, fromOrJoinID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if fromOrJoinID == sqlir.InvalidNode {
 		return false
@@ -1866,7 +1879,7 @@ func joinOnClausesHaveUnboundedAI(
 	a *sqlir.FlatAST,
 	rootID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if a == nil || rootID == sqlir.InvalidNode || isDirectAICall == nil || !a.HasKind(googlesql.ASTNodeKindAstOnClause) {
 		return false
@@ -1903,7 +1916,7 @@ func exprContainsUnboundedAI(
 	a *sqlir.FlatAST,
 	exprID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if a == nil || exprID == sqlir.InvalidNode || isDirectAICall == nil {
 		return false
@@ -1937,7 +1950,7 @@ func fromSourcesIntroduceUnboundedAI(
 	scopeID uint32,
 	sources []fromSourceInfo,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	for _, src := range sources {
 		if fromSourceIntroducesUnboundedAI(a, scopeID, src, isDirectAICall, visited) {
@@ -1953,7 +1966,7 @@ func fromSourceIntroducesUnboundedAI(
 	scopeID uint32,
 	src fromSourceInfo,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	switch src.kind {
 	case fromSourceSubquery:
@@ -1982,16 +1995,17 @@ func cteIntroducesUnboundedAI(
 	a *sqlir.FlatAST,
 	queryID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if visited == nil {
-		visited = make(map[uint32]bool)
+		var local nodeVisitedSet
+		visited = &local
 	}
-	if visited[queryID] {
+
+	if !visited.enter(queryID) {
 		return false
 	}
-	visited[queryID] = true
-	defer delete(visited, queryID)
+	defer visited.leave(queryID)
 
 	st := subqueryNonAIBoundState(a, queryID, isDirectAICall, visited)
 
@@ -2002,7 +2016,7 @@ func queryContainerNonAIBoundState(
 	a *sqlir.FlatAST,
 	containerID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	var st nonAIBoundState
 	for c := a.Nodes[containerID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
@@ -2017,7 +2031,7 @@ func stepContainerNonAIBoundState(
 	c uint32,
 	st nonAIBoundState,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	ck := a.Kind(c)
 	switch {
@@ -2054,7 +2068,7 @@ func pipeIfNonAIBoundState(
 	pipeIfID uint32,
 	st nonAIBoundState,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	if st.hasUnboundedAI {
 		return st
@@ -2135,7 +2149,7 @@ func pipeSetOpBranchesHaveUnboundedAI(
 	a *sqlir.FlatAST,
 	setOpID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	for c := a.Nodes[setOpID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		ck := a.Kind(c)
@@ -2174,7 +2188,7 @@ func setOpBranchesNonAIBoundState(
 	a *sqlir.FlatAST,
 	setOpID uint32,
 	isDirectAICall func(*sqlir.FlatAST, uint32) bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) nonAIBoundState {
 	hasBranch := false
 	allBounded := true
@@ -2202,24 +2216,25 @@ func setOpBranchesNonAIBoundState(
 	return nonAIBoundState{hasUnboundedAI: anyUnboundedAI}
 }
 
-func queryIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, queryID uint32, visited map[uint32]bool) bool {
+func queryIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, queryID uint32, visited *nodeVisitedSet) bool {
 	if a == nil || queryID == sqlir.InvalidNode {
 		return false
 	}
 
 	if visited == nil {
-		visited = make(map[uint32]bool)
+		var local nodeVisitedSet
+		visited = &local
 	}
-	if visited[queryID] {
+
+	if !visited.enter(queryID) {
 		return false
 	}
-	visited[queryID] = true
-	defer delete(visited, queryID)
+	defer visited.leave(queryID)
 
 	return pipelineStateIsBounded(a, scriptTemps, queryID, sqlir.InvalidNode, sqlir.InvalidNode, visited)
 }
 
-func queryExprIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, exprID uint32, visited map[uint32]bool) bool {
+func queryExprIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, exprID uint32, visited *nodeVisitedSet) bool {
 	if a == nil || exprID == sqlir.InvalidNode {
 		return false
 	}
@@ -2261,7 +2276,7 @@ func isQueryExprKind(k googlesql.ASTNodeKind) bool {
 	}
 }
 
-func setOperationIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, setOpID uint32, visited map[uint32]bool) bool {
+func setOperationIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, setOpID uint32, visited *nodeVisitedSet) bool {
 	hasInput := false
 	for c := a.Nodes[setOpID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		switch a.Kind(c) {
@@ -2279,7 +2294,7 @@ func setOperationIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, se
 	return hasInput
 }
 
-func fromQueryIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, fqID uint32, visited map[uint32]bool) bool {
+func fromQueryIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, fqID uint32, visited *nodeVisitedSet) bool {
 	fromID := a.ChildByKind(fqID, googlesql.ASTNodeKindAstFromClause)
 	if fromID == sqlir.InvalidNode {
 		return true
@@ -2292,7 +2307,7 @@ func tableClauseIsBoundedForTarget(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
 	tcID, targetNode uint32,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if a == nil || tcID == sqlir.InvalidNode {
 		return false
@@ -2326,7 +2341,7 @@ func selectIsBoundedForTarget(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
 	selID, targetNode uint32,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) (locallyBounded, hasSources bool) {
 	if a == nil || selID == sqlir.InvalidNode {
 		return false, false
@@ -2460,7 +2475,7 @@ func pipeStageIsBoundedForTarget(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
 	stageID, targetNode uint32,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if a == nil || stageID == sqlir.InvalidNode {
 		return false
@@ -2478,7 +2493,7 @@ func pipelineStateIsBounded(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
 	containerID, stopBeforeStageID, targetInStopStage uint32,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	if a == nil || containerID == sqlir.InvalidNode {
 		return false
@@ -2514,28 +2529,14 @@ func subpipelineInitialBounded(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
 	subID uint32,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
-	cp := a.Nodes[subID].Parent
-	if cp == sqlir.InvalidNode {
+	targetStage := subpipelineParentTargetStage(a, subID)
+	if targetStage == sqlir.InvalidNode {
 		return false
 	}
 
-	switch a.Kind(cp) {
-	case googlesql.ASTNodeKindAstPipeFork,
-		googlesql.ASTNodeKindAstPipeTee,
-		googlesql.ASTNodeKindAstPipeIf,
-		googlesql.ASTNodeKindAstPipeLog,
-		googlesql.ASTNodeKindAstPipeRecursiveUnion:
-		return pipeStageIsBoundedForTarget(a, scriptTemps, cp, sqlir.InvalidNode, visited)
-	case googlesql.ASTNodeKindAstPipeIfCase:
-		ifNode := a.Nodes[cp].Parent
-		return pipeStageIsBoundedForTarget(a, scriptTemps, ifNode, sqlir.InvalidNode, visited)
-	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
-		return pipeStageIsBoundedForTarget(a, scriptTemps, subID, sqlir.InvalidNode, visited)
-	default:
-		return false
-	}
+	return pipeStageIsBoundedForTarget(a, scriptTemps, targetStage, sqlir.InvalidNode, visited)
 }
 
 func stageEntryBoundedness(
@@ -2543,7 +2544,7 @@ func stageEntryBoundedness(
 	scriptTemps map[string]struct{},
 	stageID, targetInStopStage uint32,
 	prevBounded bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	switch a.Kind(stageID) {
 	case googlesql.ASTNodeKindAstPipeWhere:
@@ -2573,7 +2574,7 @@ func stepPipeBoundedness(
 	scriptTemps map[string]struct{},
 	stageID uint32,
 	prevBounded bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	switch a.Kind(stageID) {
 	case googlesql.ASTNodeKindAstPipeWhere, googlesql.ASTNodeKindAstPipeLimitOffset:
@@ -2596,7 +2597,7 @@ func stepPipeIfBoundedness(
 	scriptTemps map[string]struct{},
 	pipeIfID uint32,
 	prevBounded bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	hasBranch := false
 	hasElse := false
@@ -2635,7 +2636,7 @@ func stepSubpipelineBoundedness(
 	scriptTemps map[string]struct{},
 	subID uint32,
 	bounded bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	for c := a.Nodes[subID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		ck := a.Kind(c)
@@ -2654,7 +2655,7 @@ func stepSubpipelineBoundedness(
 	return bounded
 }
 
-func joinNodeRHSIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, joinID uint32, visited map[uint32]bool) bool {
+func joinNodeRHSIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, joinID uint32, visited *nodeVisitedSet) bool {
 	if joinID == sqlir.InvalidNode {
 		return false
 	}
@@ -2664,7 +2665,7 @@ func joinNodeRHSIsBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, joi
 	return len(sources) > 0 && fromSourcesAreBounded(a, scriptTemps, joinID, sources, visited)
 }
 
-func pipeSetOpInputsAreBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, setOpID uint32, visited map[uint32]bool) bool {
+func pipeSetOpInputsAreBounded(a *sqlir.FlatAST, scriptTemps map[string]struct{}, setOpID uint32, visited *nodeVisitedSet) bool {
 	for c := a.Nodes[setOpID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		if isQueryExprKind(a.Kind(c)) && !queryExprIsBounded(a, scriptTemps, c, visited) {
 			return false
@@ -2679,7 +2680,7 @@ func pipeRecursiveUnionInputsAreBounded(
 	scriptTemps map[string]struct{},
 	recID uint32,
 	prevBounded bool,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	for c := a.Nodes[recID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		ck := a.Kind(c)
@@ -2703,7 +2704,7 @@ func fromSourcesAreBounded(
 	scriptTemps map[string]struct{},
 	scopeID uint32,
 	sources []fromSourceInfo,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	for _, src := range sources {
 		if !fromSourceIsBounded(a, scriptTemps, scopeID, src, visited) {
@@ -2719,7 +2720,7 @@ func fromSourceIsBounded(
 	scriptTemps map[string]struct{},
 	scopeID uint32,
 	src fromSourceInfo,
-	visited map[uint32]bool,
+	visited *nodeVisitedSet,
 ) bool {
 	switch src.kind {
 	case fromSourceUnnest:
@@ -3028,8 +3029,73 @@ func selectAliasesContainBefore(a *sqlir.FlatAST, aliases []sqlir.SelectAliasEnt
 	return false
 }
 
+// nodeVisitedSet tracks active query/CTE node IDs during recursive AST walks
+// using an inline stack buffer up to 16 active entries before falling back to
+// a map, avoiding per-lookup heap allocations in the common case.
+type nodeVisitedSet struct {
+	inline   [16]uint32
+	n        int
+	overflow map[uint32]struct{}
+}
+
+func (v *nodeVisitedSet) enter(id uint32) bool {
+	for i := range v.n {
+		if v.inline[i] == id {
+			return false
+		}
+	}
+
+	if v.overflow != nil {
+		if _, seen := v.overflow[id]; seen {
+			return false
+		}
+	}
+
+	if v.n < len(v.inline) {
+		v.inline[v.n] = id
+		v.n++
+
+		return true
+	}
+
+	if v.overflow == nil {
+		v.overflow = make(map[uint32]struct{})
+	}
+
+	v.overflow[id] = struct{}{}
+
+	return true
+}
+
+func (v *nodeVisitedSet) leave(id uint32) {
+	if v.overflow != nil {
+		if _, ok := v.overflow[id]; ok {
+			delete(v.overflow, id)
+
+			return
+		}
+	}
+
+	for i := v.n - 1; i >= 0; i-- {
+		if v.inline[i] == id {
+			v.n--
+			v.inline[i] = v.inline[v.n]
+
+			return
+		}
+	}
+}
+
+type bindingTarget uint8
+
+const (
+	bindColumn bindingTarget = iota
+	bindRangeVar
+)
+
 type colBindingQuery struct {
-	visited        map[uint32]bool
+	visited        nodeVisitedSet
+	target         bindingTarget
 	strictExplicit bool
 }
 
@@ -3038,22 +3104,46 @@ func (q *colBindingQuery) opaqueDefault() bool {
 }
 
 func hasInnerBindingForRef(a *sqlir.FlatAST, qID, refNode uint32, name string, strictExplicit bool) bool {
-	q := &colBindingQuery{
-		visited:        make(map[uint32]bool),
+	q := colBindingQuery{
+		target:         bindColumn,
 		strictExplicit: strictExplicit,
 	}
-	skippingTableSubquery := false
-	effectiveRef := refNode
-	prev := sqlir.InvalidNode
 
-	for cur := refNode; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+	return bindingInAncestorChain(a, refNode, qID, refNode, sqlir.InvalidNode, name, &q)
+}
+
+func qualBoundInQuerySubtree(a *sqlir.FlatAST, qID, refNode uint32, qual string) bool {
+	q := colBindingQuery{target: bindRangeVar}
+
+	return bindingInAncestorChain(a, refNode, qID, refNode, sqlir.InvalidNode, qual, &q)
+}
+
+func outerScopeHasTableAlias(a *sqlir.FlatAST, qID uint32, qual string) bool {
+	if a == nil || qID == sqlir.InvalidNode {
+		return false
+	}
+
+	q := colBindingQuery{target: bindRangeVar}
+
+	return bindingInAncestorChain(a, a.Nodes[qID].Parent, sqlir.InvalidNode, qID, qID, qual, &q)
+}
+
+func bindingInAncestorChain(
+	a *sqlir.FlatAST,
+	startNode, stopAnc, effectiveRef, prev uint32,
+	name string,
+	q *colBindingQuery,
+) bool {
+	skippingTableSubquery := false
+	for cur := startNode; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
 		switch a.Kind(cur) {
 		case googlesql.ASTNodeKindAstTableSubquery,
 			googlesql.ASTNodeKindAstTablePathExpression,
 			googlesql.ASTNodeKindAstTvf:
-			if !skippingTableSubquery && postfixOperatorInputBindsColumn(a, cur, prev, name, q) {
+			if q.target == bindColumn && !skippingTableSubquery && postfixOperatorInputBindsColumn(a, cur, prev, name, q) {
 				return true
 			}
+
 			if a.Kind(cur) == googlesql.ASTNodeKindAstTableSubquery {
 				skippingTableSubquery = true
 			}
@@ -3065,14 +3155,15 @@ func hasInnerBindingForRef(a *sqlir.FlatAST, qID, refNode uint32, name string, s
 				effectiveRef = cur
 			}
 		default:
-			if !skippingTableSubquery && nodeBindsColumnForRef(a, cur, effectiveRef, name, q) {
+			if !skippingTableSubquery && nodeBindsForRef(a, cur, effectiveRef, name, q) {
 				return true
 			}
 		}
 
-		if cur == qID {
+		if cur == stopAnc {
 			break
 		}
+
 		prev = cur
 	}
 
@@ -3091,7 +3182,8 @@ func postfixOperatorInputBindsColumn(
 
 	if a.Kind(tableExprID) == googlesql.ASTNodeKindAstTableSubquery {
 		qChild := a.ChildByKind(tableExprID, googlesql.ASTNodeKindAstQuery)
-		return qChild != sqlir.InvalidNode && queryExposesColumnAST(a, qChild, name, q)
+
+		return qChild != sqlir.InvalidNode && queryExposesAST(a, qChild, name, q)
 	}
 
 	return tableExprBaseExposesColumnAST(a, tableExprID, name, q)
@@ -3130,7 +3222,7 @@ func isExprSubqueryQueryChild(a *sqlir.FlatAST, wrapperID, prev uint32) bool {
 	return qChild != sqlir.InvalidNode && (prev == qChild || a.Contains(qChild, prev))
 }
 
-func nodeBindsColumnForRef(a *sqlir.FlatAST, cur, refNode uint32, name string, q *colBindingQuery) bool {
+func nodeBindsForRef(a *sqlir.FlatAST, cur, refNode uint32, name string, q *colBindingQuery) bool {
 	switch a.Kind(cur) {
 	case googlesql.ASTNodeKindAstSelect:
 		if parent := a.Nodes[cur].Parent; parent != sqlir.InvalidNode && isPipeStageNode(a, parent) {
@@ -3142,7 +3234,7 @@ func nodeBindsColumnForRef(a *sqlir.FlatAST, cur, refNode uint32, name string, q
 			return false
 		}
 
-		return fromClauseOrJoinBindsColumnForRef(a, cur, fromID, refNode, name, q)
+		return fromClauseOrJoinBindsForRef(a, cur, fromID, refNode, name, q)
 
 	case googlesql.ASTNodeKindAstFromQuery:
 		fromID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause)
@@ -3150,30 +3242,53 @@ func nodeBindsColumnForRef(a *sqlir.FlatAST, cur, refNode uint32, name string, q
 			return false
 		}
 
-		return fromClauseOrJoinBindsColumnForRef(a, cur, fromID, refNode, name, q)
+		return fromClauseOrJoinBindsForRef(a, cur, fromID, refNode, name, q)
 
 	case googlesql.ASTNodeKindAstTableClause:
-		return tableClauseExposesColumnAST(a, cur, name, q)
+		return q.target == bindColumn && tableClauseExposesColumnAST(a, cur, name, q)
 
 	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
 		return pipeContainerBindsRefAST(a, cur, refNode, name, q)
+
+	case googlesql.ASTNodeKindAstForInStatement, googlesql.ASTNodeKindAstGqlFor:
+		return q.target == bindRangeVar && forLoopExposesAliasForRef(a, cur, refNode, name)
+
+	case googlesql.ASTNodeKindAstGraphTableQuery:
+		if q.target != bindRangeVar {
+			return false
+		}
+
+		_, ok := collectGraphElementVars(a, cur)[strings.ToLower(name)]
+
+		return ok
+
+	case googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstMergeStatement:
+		if q.target != bindRangeVar {
+			return false
+		}
+
+		_, ok := a.Scope().LookupTableAlias(name, cur)
+
+		return ok
 
 	default:
 		return false
 	}
 }
 
-func fromClauseOrJoinBindsColumnForRef(
+func fromClauseOrJoinBindsForRef(
 	a *sqlir.FlatAST,
 	scopeID, fromOrJoinID, refNode uint32,
 	name string,
 	q *colBindingQuery,
 ) bool {
-	if fromSourcesBindColumnForRef(a, scopeID, collectFromSources(a, fromOrJoinID), refNode, name, q) {
+	if fromSourcesBindForRef(a, scopeID, collectFromSources(a, fromOrJoinID), refNode, name, q) {
 		return true
 	}
 
-	return usingClausesBindColumnForRef(a, scopeID, fromOrJoinID, refNode, name)
+	return q.target == bindColumn && usingClausesBindColumnForRef(a, scopeID, fromOrJoinID, refNode, name)
 }
 
 func usingClausesBindColumnForRef(
@@ -3251,7 +3366,7 @@ func usingClauseHasColumn(a *sqlir.FlatAST, usingID uint32, name string) bool {
 	return false
 }
 
-func fromSourcesBindColumnForRef(
+func fromSourcesBindForRef(
 	a *sqlir.FlatAST,
 	scopeID uint32,
 	sources []fromSourceInfo,
@@ -3266,10 +3381,16 @@ func fromSourcesBindColumnForRef(
 			// (e.g. UNNEST(arr)), nor can subsequent FROM items.
 			return false
 		}
+
 		if onJoin != sqlir.InvalidNode && !a.Contains(onJoin, src.nodeID) {
 			continue
 		}
-		if fromSourceExposesColumnAST(a, scopeID, src, name, q) {
+
+		if q.target == bindRangeVar {
+			if fromSourceExposesAlias(a, src, name, q) {
+				return true
+			}
+		} else if fromSourceExposesColumnAST(a, scopeID, src, name, q) {
 			return true
 		}
 	}
@@ -3297,7 +3418,7 @@ func fromSourceExposesColumnAST(
 
 	case fromSourceSubquery:
 		qID := a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstQuery)
-		baseExposes := queryExposesColumnAST(a, qID, name, q)
+		baseExposes := queryExposesAST(a, qID, name, q)
 
 		return applyPostfixModifiersExposesColumnAST(a, src.nodeID, baseExposes, name, q)
 
@@ -3327,7 +3448,7 @@ func aliasedQueryExposesColumnAST(a *sqlir.FlatAST, cte sqlir.CTEEntry, name str
 		}
 	}
 
-	return queryExposesColumnAST(a, cte.QueryNode, name, q)
+	return queryExposesAST(a, cte.QueryNode, name, q)
 }
 
 func applyPostfixModifiersExposesColumnAST(
@@ -3630,7 +3751,7 @@ func tableClauseExposesColumnAST(a *sqlir.FlatAST, tcID uint32, name string, q *
 func pipeContainerBindsRefAST(a *sqlir.FlatAST, containerID, refNode uint32, name string, q *colBindingQuery) bool {
 	exposes := false
 	if a.Kind(containerID) == googlesql.ASTNodeKindAstSubpipeline {
-		exposes = subpipelineInitialExposesColumnAST(a, containerID, name, q)
+		exposes = subpipelineInitialExposesAST(a, containerID, name, q)
 	}
 
 	prevQueryExpr := sqlir.InvalidNode
@@ -3641,7 +3762,7 @@ func pipeContainerBindsRefAST(a *sqlir.FlatAST, containerID, refNode uint32, nam
 		if isQueryExprKind(a.Kind(c)) {
 			prevQueryExpr = c
 		}
-		exposes = stepPipeExposesColumnAST(a, c, exposes, name, q)
+		exposes = stepPipeExposesAST(a, c, exposes, name, q)
 	}
 
 	return false
@@ -3657,7 +3778,7 @@ func refInContainerChildIsBound(
 	switch a.Kind(childID) {
 	case googlesql.ASTNodeKindAstFromQuery:
 		fromID := a.ChildByKind(childID, googlesql.ASTNodeKindAstFromClause)
-		return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsColumnForRef(a, childID, fromID, refNode, name, q)
+		return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, childID, fromID, refNode, name, q)
 
 	case googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstTableClause, googlesql.ASTNodeKindAstSubpipeline:
 		return false
@@ -3670,7 +3791,7 @@ func refInContainerChildIsBound(
 			a.Kind(prevQueryExpr) == googlesql.ASTNodeKindAstSelect &&
 			(a.Nodes[prevQueryExpr].Flags&sqlir.FlagDistinct) == 0 {
 			fromID := a.ChildByKind(prevQueryExpr, googlesql.ASTNodeKindAstFromClause)
-			return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsColumnForRef(a, prevQueryExpr, fromID, refNode, name, q)
+			return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, prevQueryExpr, fromID, refNode, name, q)
 		}
 
 		return false
@@ -3700,7 +3821,7 @@ func refInContainerChildIsBound(
 		}
 		joinID := a.ChildByKind(childID, googlesql.ASTNodeKindAstJoin)
 
-		return joinID != sqlir.InvalidNode && fromClauseOrJoinBindsColumnForRef(a, childID, joinID, refNode, name, q)
+		return joinID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, childID, joinID, refNode, name, q)
 
 	default:
 		return incomingExposes
@@ -3726,25 +3847,17 @@ func pipeIfContainsInBranchSubpipeline(a *sqlir.FlatAST, pipeIfID, targetNode ui
 	return false
 }
 
-func subpipelineInitialExposesColumnAST(a *sqlir.FlatAST, subID uint32, name string, q *colBindingQuery) bool {
-	cp := a.Nodes[subID].Parent
-	if cp == sqlir.InvalidNode {
-		return false
+func subpipelineInitialExposesAST(a *sqlir.FlatAST, subID uint32, name string, q *colBindingQuery) bool {
+	if q.target == bindRangeVar {
+		if cp := a.Nodes[subID].Parent; cp != sqlir.InvalidNode && a.Kind(cp) == googlesql.ASTNodeKindAstPipeRecursiveUnion {
+			if alias := extractNodeAlias(a, cp); alias != "" {
+				return strings.EqualFold(alias, name)
+			}
+		}
 	}
 
-	var targetStage uint32
-	switch a.Kind(cp) {
-	case googlesql.ASTNodeKindAstPipeFork,
-		googlesql.ASTNodeKindAstPipeTee,
-		googlesql.ASTNodeKindAstPipeIf,
-		googlesql.ASTNodeKindAstPipeLog,
-		googlesql.ASTNodeKindAstPipeRecursiveUnion:
-		targetStage = cp
-	case googlesql.ASTNodeKindAstPipeIfCase:
-		targetStage = a.Nodes[cp].Parent
-	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
-		targetStage = subID
-	default:
+	targetStage := subpipelineParentTargetStage(a, subID)
+	if targetStage == sqlir.InvalidNode {
 		return false
 	}
 
@@ -3763,17 +3876,17 @@ func pipeStageIncomingExposesAST(a *sqlir.FlatAST, stageID uint32, name string, 
 
 	exposes := false
 	if a.Kind(container) == googlesql.ASTNodeKindAstSubpipeline {
-		exposes = subpipelineInitialExposesColumnAST(a, container, name, q)
+		exposes = subpipelineInitialExposesAST(a, container, name, q)
 	}
 
 	for c := a.Nodes[container].FirstChild; c != sqlir.InvalidNode && c != stageID; c = a.Nodes[c].NextSibling {
-		exposes = stepPipeExposesColumnAST(a, c, exposes, name, q)
+		exposes = stepPipeExposesAST(a, c, exposes, name, q)
 	}
 
 	return exposes
 }
 
-func stepPipeExposesColumnAST(
+func stepPipeExposesAST(
 	a *sqlir.FlatAST,
 	c uint32,
 	prevExposes bool,
@@ -3781,39 +3894,92 @@ func stepPipeExposesColumnAST(
 	q *colBindingQuery,
 ) bool {
 	ck := a.Kind(c)
-	switch {
-	case isQueryExprKind(ck):
-		return queryExprExposesColumnAST(a, c, name, q)
-	case ck == googlesql.ASTNodeKindAstSubpipeline:
+	switch ck {
+	case googlesql.ASTNodeKindAstSubpipeline:
 		exposes := prevExposes
 		for sc := a.Nodes[c].FirstChild; sc != sqlir.InvalidNode; sc = a.Nodes[sc].NextSibling {
-			exposes = stepPipeExposesColumnAST(a, sc, exposes, name, q)
+			exposes = stepPipeExposesAST(a, sc, exposes, name, q)
 		}
 
 		return exposes
+	case googlesql.ASTNodeKindAstPipeJoin:
+		if prevExposes {
+			return true
+		}
+
+		joinID := a.ChildByKind(c, googlesql.ASTNodeKindAstJoin)
+
+		return joinID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, c, joinID, sqlir.InvalidNode, name, q)
+	case googlesql.ASTNodeKindAstPipeDrop:
+		return prevExposes && !pipeDropDropsColumnAST(a, c, name)
+	case googlesql.ASTNodeKindAstPipeIf:
+		return stepPipeIfExposesAST(a, c, prevExposes, name, q)
+	default:
+	}
+
+	if q.target == bindRangeVar {
+		return stepPipeExposesRangeVarStage(a, c, ck, prevExposes, name, q)
+	}
+
+	return stepPipeExposesColumnStage(a, c, ck, prevExposes, name, q)
+}
+
+func stepPipeExposesRangeVarStage(
+	a *sqlir.FlatAST,
+	c uint32,
+	ck googlesql.ASTNodeKind,
+	prevExposes bool,
+	qual string,
+	q *colBindingQuery,
+) bool {
+	switch {
+	case ck == googlesql.ASTNodeKindAstFromQuery:
+		fromID := a.ChildByKind(c, googlesql.ASTNodeKindAstFromClause)
+
+		return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, c, fromID, sqlir.InvalidNode, qual, q)
+	case ck == googlesql.ASTNodeKindAstQuery:
+		return queryExposesAST(a, c, qual, q)
+	case ck == googlesql.ASTNodeKindAstAliasedQueryExpression:
+		return queryExposesAST(a, a.ChildByKind(c, googlesql.ASTNodeKindAstQuery), qual, q)
+	case ck == googlesql.ASTNodeKindAstPipeAs:
+		return strings.EqualFold(extractNodeAlias(a, c), qual)
+	case ck == googlesql.ASTNodeKindAstPipeSet:
+		return prevExposes && !pipeSetSetsColumnAST(a, c, qual)
+	case pipeStageResetsAliasScope(ck):
+		return pipeStageOutputAliasMatches(a, c, qual)
+	default:
+		return prevExposes
+	}
+}
+
+func stepPipeExposesColumnStage(
+	a *sqlir.FlatAST,
+	c uint32,
+	ck googlesql.ASTNodeKind,
+	prevExposes bool,
+	name string,
+	q *colBindingQuery,
+) bool {
+	switch {
+	case isQueryExprKind(ck):
+		return queryExprExposesColumnAST(a, c, name, q)
 	case ck == googlesql.ASTNodeKindAstPipeSelect:
 		selID := a.ChildByKind(c, googlesql.ASTNodeKindAstSelect)
+
 		return selectExposesColumnAST(a, selID, prevExposes, name, q)
 	case ck == googlesql.ASTNodeKindAstPipeAggregate:
 		selID := a.ChildByKind(c, googlesql.ASTNodeKindAstSelect)
+
 		return selectExposesColumnAST(a, selID, prevExposes, name, q) ||
 			pipeAggregateGroupByExposesColumnAST(a, selID, name)
 	case ck == googlesql.ASTNodeKindAstPipeExtend || ck == googlesql.ASTNodeKindAstPipeWindow:
 		if prevExposes {
 			return true
 		}
+
 		selID := a.ChildByKind(c, googlesql.ASTNodeKindAstSelect)
 
 		return selectExposesColumnAST(a, selID, false, name, q)
-	case ck == googlesql.ASTNodeKindAstPipeJoin:
-		if prevExposes {
-			return true
-		}
-		joinID := a.ChildByKind(c, googlesql.ASTNodeKindAstJoin)
-
-		return joinID != sqlir.InvalidNode && fromClauseOrJoinBindsColumnForRef(a, c, joinID, sqlir.InvalidNode, name, q)
-	case ck == googlesql.ASTNodeKindAstPipeDrop:
-		return prevExposes && !pipeDropDropsColumnAST(a, c, name)
 	case ck == googlesql.ASTNodeKindAstPipeRename:
 		return pipeRenameExposesColumnAST(a, c, prevExposes, name, q)
 	case ck == googlesql.ASTNodeKindAstPipeSet:
@@ -3830,8 +3996,6 @@ func stepPipeExposesColumnAST(
 		}
 
 		return prevExposes
-	case ck == googlesql.ASTNodeKindAstPipeIf:
-		return stepPipeIfExposesColumnAST(a, c, prevExposes, name, q)
 	case ck == googlesql.ASTNodeKindAstPipeRecursiveUnion:
 		return prevExposes || pipeRecursiveUnionDepthExposesColumnAST(a, c, name)
 	case ck == googlesql.ASTNodeKindAstPipePivot:
@@ -3982,7 +4146,7 @@ func pipeRecursiveUnionDepthExposesColumnAST(a *sqlir.FlatAST, recID uint32, nam
 	return strings.EqualFold(depthName, name)
 }
 
-func stepPipeIfExposesColumnAST(
+func stepPipeIfExposesAST(
 	a *sqlir.FlatAST,
 	pipeIfID uint32,
 	prevExposes bool,
@@ -4001,13 +4165,13 @@ func stepPipeIfExposesColumnAST(
 			}
 
 			hasBranch = true
-			if !stepPipeExposesColumnAST(a, subID, prevExposes, name, q) {
+			if !stepPipeExposesAST(a, subID, prevExposes, name, q) {
 				return false
 			}
 		case googlesql.ASTNodeKindAstSubpipeline:
 			hasElse = true
 			hasBranch = true
-			if !stepPipeExposesColumnAST(a, ch, prevExposes, name, q) {
+			if !stepPipeExposesAST(a, ch, prevExposes, name, q) {
 				return false
 			}
 		default:
@@ -4169,25 +4333,24 @@ func renameItemSourceExposes(
 	return pipeStageIncomingExposesAST(a, renameID, oldName, q)
 }
 
-func queryExposesColumnAST(a *sqlir.FlatAST, qID uint32, name string, q *colBindingQuery) bool {
+func queryExposesAST(a *sqlir.FlatAST, qID uint32, name string, q *colBindingQuery) bool {
 	if a == nil || qID == sqlir.InvalidNode || name == "" {
 		return false
 	}
 
 	if q == nil {
-		q = &colBindingQuery{visited: make(map[uint32]bool)}
-	} else if q.visited == nil {
-		q.visited = make(map[uint32]bool)
+		var local colBindingQuery
+		q = &local
 	}
-	if q.visited[qID] {
+
+	if !q.visited.enter(qID) {
 		return false
 	}
-	q.visited[qID] = true
-	defer delete(q.visited, qID)
+	defer q.visited.leave(qID)
 
 	exposes := false
 	for c := a.Nodes[qID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		exposes = stepPipeExposesColumnAST(a, c, exposes, name, q)
+		exposes = stepPipeExposesAST(a, c, exposes, name, q)
 	}
 
 	return exposes
@@ -4200,12 +4363,12 @@ func queryExprExposesColumnAST(a *sqlir.FlatAST, exprID uint32, name string, q *
 
 	switch a.Kind(exprID) {
 	case googlesql.ASTNodeKindAstQuery:
-		return queryExposesColumnAST(a, exprID, name, q)
+		return queryExposesAST(a, exprID, name, q)
 	case googlesql.ASTNodeKindAstSelect:
 		return selectExposesColumnAST(a, exprID, false, name, q)
 	case googlesql.ASTNodeKindAstFromQuery:
 		fromID := a.ChildByKind(exprID, googlesql.ASTNodeKindAstFromClause)
-		return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsColumnForRef(a, exprID, fromID, sqlir.InvalidNode, name, q)
+		return fromID != sqlir.InvalidNode && fromClauseOrJoinBindsForRef(a, exprID, fromID, sqlir.InvalidNode, name, q)
 	case googlesql.ASTNodeKindAstTableClause:
 		return tableClauseExposesColumnAST(a, exprID, name, q)
 	case googlesql.ASTNodeKindAstSetOperation:
@@ -4217,7 +4380,7 @@ func queryExprExposesColumnAST(a *sqlir.FlatAST, exprID uint32, name string, q *
 
 		return q.opaqueDefault()
 	case googlesql.ASTNodeKindAstAliasedQueryExpression:
-		return queryExposesColumnAST(a, a.ChildByKind(exprID, googlesql.ASTNodeKindAstQuery), name, q)
+		return queryExposesAST(a, a.ChildByKind(exprID, googlesql.ASTNodeKindAstQuery), name, q)
 	default:
 		return q.opaqueDefault()
 	}
@@ -4423,7 +4586,7 @@ func scalarSubqueryCanExposeFieldAST(a *sqlir.FlatAST, exprSubqID uint32, name s
 	}
 
 	if a.ChildByKind(selID, googlesql.ASTNodeKindAstSelectAs) != sqlir.InvalidNode {
-		return queryExposesColumnAST(a, subQ, name, q)
+		return queryExposesAST(a, subQ, name, q)
 	}
 
 	selListID := a.ChildByKind(selID, googlesql.ASTNodeKindAstSelectList)
@@ -4567,7 +4730,7 @@ func starSourceExposesColumnAST(
 	q *colBindingQuery,
 ) bool {
 	if fromID := a.ChildByKind(selID, googlesql.ASTNodeKindAstFromClause); fromID != sqlir.InvalidNode {
-		return fromClauseOrJoinBindsColumnForRef(a, selID, fromID, sqlir.InvalidNode, name, q)
+		return fromClauseOrJoinBindsForRef(a, selID, fromID, sqlir.InvalidNode, name, q)
 	}
 	if parent := a.Nodes[selID].Parent; parent != sqlir.InvalidNode && isPipeStageNode(a, parent) {
 		return pipeIncomingExposes
@@ -4691,10 +4854,10 @@ func fromSourceColumnsExposeAST(
 			a.Kind(src.nodeID) == googlesql.ASTNodeKindAstPipeMatchRecognize {
 			prevExposes := pipeStageIncomingExposesAST(a, src.nodeID, name, q)
 
-			return stepPipeExposesColumnAST(a, src.nodeID, prevExposes, name, q)
+			return stepPipeExposesAST(a, src.nodeID, prevExposes, name, q)
 		}
 		qID := a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstQuery)
-		baseExposes := queryExposesColumnAST(a, qID, name, q)
+		baseExposes := queryExposesAST(a, qID, name, q)
 
 		return applyPostfixModifiersExposesColumnAST(a, src.nodeID, baseExposes, name, q)
 
@@ -5087,89 +5250,6 @@ func structTypeHasField(a *sqlir.FlatAST, stID uint32, name string) bool {
 	return false
 }
 
-func qualBoundInQuerySubtree(a *sqlir.FlatAST, qID, refNode uint32, qual string) bool {
-	return aliasBoundInAncestorChain(a, refNode, qID, refNode, sqlir.InvalidNode, false, qual)
-}
-
-func outerScopeHasTableAlias(a *sqlir.FlatAST, qID uint32, qual string) bool {
-	if a == nil || qID == sqlir.InvalidNode {
-		return false
-	}
-
-	return aliasBoundInAncestorChain(a, a.Nodes[qID].Parent, sqlir.InvalidNode, qID, qID, false, qual)
-}
-
-func aliasBoundInAncestorChain(
-	a *sqlir.FlatAST,
-	startNode, stopAnc, effectiveRef, prev uint32,
-	skippingTableSubquery bool,
-	qual string,
-) bool {
-	for cur := startNode; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
-		switch a.Kind(cur) {
-		case googlesql.ASTNodeKindAstTableSubquery:
-			skippingTableSubquery = true
-		case googlesql.ASTNodeKindAstExpressionSubquery,
-			googlesql.ASTNodeKindAstInExpression,
-			googlesql.ASTNodeKindAstQuantifiedComparisonExpression:
-			if skippingTableSubquery && isExprSubqueryQueryChild(a, cur, prev) {
-				skippingTableSubquery = false
-				effectiveRef = cur
-			}
-		default:
-			if !skippingTableSubquery && scopeNodeExposesAliasForRef(a, cur, effectiveRef, qual) {
-				return true
-			}
-		}
-
-		if cur == stopAnc {
-			break
-		}
-
-		prev = cur
-	}
-
-	return false
-}
-
-func scopeNodeExposesAliasForRef(a *sqlir.FlatAST, cur, effectiveRef uint32, qual string) bool {
-	switch a.Kind(cur) {
-	case googlesql.ASTNodeKindAstSelect:
-		if parent := a.Nodes[cur].Parent; parent != sqlir.InvalidNode && isPipeStageNode(a, parent) {
-			return false
-		}
-
-		return fromSourcesExposeAliasForRef(a, cur, selectFromSources(a, cur), effectiveRef, qual)
-
-	case googlesql.ASTNodeKindAstFromQuery:
-		fromID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause)
-
-		return fromID != sqlir.InvalidNode &&
-			fromSourcesExposeAliasForRef(a, cur, collectFromSources(a, fromID), effectiveRef, qual)
-
-	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
-		return pipeContainerExposesAliasForRef(a, cur, effectiveRef, qual)
-
-	case googlesql.ASTNodeKindAstForInStatement, googlesql.ASTNodeKindAstGqlFor:
-		return forLoopExposesAliasForRef(a, cur, effectiveRef, qual)
-
-	case googlesql.ASTNodeKindAstGraphTableQuery:
-		_, ok := collectGraphElementVars(a, cur)[strings.ToLower(qual)]
-
-		return ok
-
-	case googlesql.ASTNodeKindAstDeleteStatement,
-		googlesql.ASTNodeKindAstUpdateStatement,
-		googlesql.ASTNodeKindAstMergeStatement:
-		_, ok := a.Scope().LookupTableAlias(qual, cur)
-
-		return ok
-
-	default:
-		return false
-	}
-}
-
 func forLoopExposesAliasForRef(a *sqlir.FlatAST, cur, effectiveRef uint32, qual string) bool {
 	if a.Kind(cur) == googlesql.ASTNodeKindAstForInStatement {
 		bodyID := a.ChildByKind(cur, googlesql.ASTNodeKindAstStatementList)
@@ -5195,31 +5275,6 @@ func forLoopExposesAliasForRef(a *sqlir.FlatAST, cur, effectiveRef uint32, qual 
 	return strings.EqualFold(identValue(a, varID), qual)
 }
 
-func fromSourcesExposeAliasForRef(
-	a *sqlir.FlatAST,
-	scopeID uint32,
-	sources []fromSourceInfo,
-	effectiveRef uint32,
-	qual string,
-) bool {
-	onJoin := enclosingJoinOfOnClause(a, scopeID, effectiveRef)
-	for _, src := range sources {
-		if effectiveRef != sqlir.InvalidNode && (src.nodeID == effectiveRef || a.Contains(src.nodeID, effectiveRef)) {
-			return false
-		}
-
-		if onJoin != sqlir.InvalidNode && !a.Contains(onJoin, src.nodeID) {
-			continue
-		}
-
-		if fromSourceExposesAlias(a, src, qual) {
-			return true
-		}
-	}
-
-	return false
-}
-
 func enclosingJoinOfOnClause(a *sqlir.FlatAST, scopeID, ref uint32) uint32 {
 	for cur := ref; cur != sqlir.InvalidNode && cur != scopeID; cur = a.Nodes[cur].Parent {
 		ck := a.Kind(cur)
@@ -5240,7 +5295,7 @@ func enclosingJoinOfOnClause(a *sqlir.FlatAST, scopeID, ref uint32) uint32 {
 	return sqlir.InvalidNode
 }
 
-func fromSourceExposesAlias(a *sqlir.FlatAST, src fromSourceInfo, qual string) bool {
+func fromSourceExposesAlias(a *sqlir.FlatAST, src fromSourceInfo, qual string, q *colBindingQuery) bool {
 	if postAlias, hasModifier := postfixSchemaModifierAlias(a, src.nodeID); hasModifier {
 		return postAlias != "" && strings.EqualFold(postAlias, qual)
 	}
@@ -5255,7 +5310,7 @@ func fromSourceExposesAlias(a *sqlir.FlatAST, src fromSourceInfo, qual string) b
 			return false
 		}
 
-		return queryExposesAliasAST(a, a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstQuery), qual)
+		return queryExposesAST(a, a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstQuery), qual, q)
 
 	case fromSourceUnnest:
 		return unnestSourceExposesAlias(a, src.nodeID, qual)
@@ -5320,246 +5375,6 @@ func unnestSourceExposesAlias(a *sqlir.FlatAST, unnestNode uint32, qual string) 
 	}
 
 	return false
-}
-
-func queryExposesAliasAST(a *sqlir.FlatAST, qID uint32, qual string) bool {
-	if a == nil || qID == sqlir.InvalidNode || qual == "" {
-		return false
-	}
-
-	exposes := false
-	for c := a.Nodes[qID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		exposes = stepPipeExposesAliasAST(a, c, exposes, qual)
-	}
-
-	return exposes
-}
-
-func pipeContainerExposesAliasForRef(a *sqlir.FlatAST, containerID, effectiveRef uint32, qual string) bool {
-	exposes := false
-	if a.Kind(containerID) == googlesql.ASTNodeKindAstSubpipeline {
-		exposes = subpipelineInitialExposesAliasAST(a, containerID, qual)
-	}
-
-	prevQueryExpr := sqlir.InvalidNode
-	for c := a.Nodes[containerID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
-		if c == effectiveRef || a.Contains(c, effectiveRef) {
-			return refInContainerChildAliasExposed(a, c, prevQueryExpr, effectiveRef, exposes, qual)
-		}
-
-		if isQueryExprKind(a.Kind(c)) {
-			prevQueryExpr = c
-		}
-
-		exposes = stepPipeExposesAliasAST(a, c, exposes, qual)
-	}
-
-	return false
-}
-
-func refInContainerChildAliasExposed(
-	a *sqlir.FlatAST,
-	childID, prevQueryExpr, effectiveRef uint32,
-	incomingExposes bool,
-	qual string,
-) bool {
-	switch a.Kind(childID) {
-	case googlesql.ASTNodeKindAstFromQuery:
-		fromID := a.ChildByKind(childID, googlesql.ASTNodeKindAstFromClause)
-
-		return fromID != sqlir.InvalidNode &&
-			fromSourcesExposeAliasForRef(a, childID, collectFromSources(a, fromID), effectiveRef, qual)
-
-	case googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstTableClause, googlesql.ASTNodeKindAstSubpipeline:
-		return false
-
-	case googlesql.ASTNodeKindAstOrderBy:
-		if incomingExposes {
-			return true
-		}
-
-		if prevQueryExpr != sqlir.InvalidNode &&
-			a.Kind(prevQueryExpr) == googlesql.ASTNodeKindAstSelect &&
-			(a.Nodes[prevQueryExpr].Flags&sqlir.FlagDistinct) == 0 {
-			return fromSourcesExposeAliasForRef(a, prevQueryExpr, selectFromSources(a, prevQueryExpr), effectiveRef, qual)
-		}
-
-		return false
-
-	case googlesql.ASTNodeKindAstLimitOffset,
-		googlesql.ASTNodeKindAstPipeLimitOffset,
-		googlesql.ASTNodeKindAstPipeCall,
-		googlesql.ASTNodeKindAstPipeFork,
-		googlesql.ASTNodeKindAstPipeTee,
-		googlesql.ASTNodeKindAstPipeLog,
-		googlesql.ASTNodeKindAstPipeSetOperation,
-		googlesql.ASTNodeKindAstPipeRecursiveUnion,
-		googlesql.ASTNodeKindAstSetOperation,
-		googlesql.ASTNodeKindAstAliasedQueryExpression:
-		return false
-
-	case googlesql.ASTNodeKindAstPipeIf:
-		if pipeIfContainsInBranchSubpipeline(a, childID, effectiveRef) {
-			return false
-		}
-
-		return incomingExposes
-
-	case googlesql.ASTNodeKindAstPipeJoin:
-		if incomingExposes {
-			return true
-		}
-
-		joinID := a.ChildByKind(childID, googlesql.ASTNodeKindAstJoin)
-
-		return joinID != sqlir.InvalidNode &&
-			fromSourcesExposeAliasForRef(a, childID, collectFromSources(a, joinID), effectiveRef, qual)
-
-	default:
-		return incomingExposes
-	}
-}
-
-func subpipelineInitialExposesAliasAST(a *sqlir.FlatAST, subID uint32, qual string) bool {
-	cp := a.Nodes[subID].Parent
-	if cp == sqlir.InvalidNode {
-		return false
-	}
-
-	var targetStage uint32
-	switch a.Kind(cp) {
-	case googlesql.ASTNodeKindAstPipeFork,
-		googlesql.ASTNodeKindAstPipeTee,
-		googlesql.ASTNodeKindAstPipeIf,
-		googlesql.ASTNodeKindAstPipeLog:
-		targetStage = cp
-	case googlesql.ASTNodeKindAstPipeRecursiveUnion:
-		if alias := extractNodeAlias(a, cp); alias != "" {
-			return strings.EqualFold(alias, qual)
-		}
-
-		targetStage = cp
-	case googlesql.ASTNodeKindAstPipeIfCase:
-		targetStage = a.Nodes[cp].Parent
-	case googlesql.ASTNodeKindAstQuery, googlesql.ASTNodeKindAstSubpipeline:
-		targetStage = subID
-	default:
-		return false
-	}
-
-	return pipeStageIncomingExposesAliasAST(a, targetStage, qual)
-}
-
-func pipeStageIncomingExposesAliasAST(a *sqlir.FlatAST, stageID uint32, qual string) bool {
-	if stageID == sqlir.InvalidNode {
-		return false
-	}
-
-	container := a.Nodes[stageID].Parent
-	if container == sqlir.InvalidNode {
-		return false
-	}
-
-	exposes := false
-	if a.Kind(container) == googlesql.ASTNodeKindAstSubpipeline {
-		exposes = subpipelineInitialExposesAliasAST(a, container, qual)
-	}
-
-	for c := a.Nodes[container].FirstChild; c != sqlir.InvalidNode && c != stageID; c = a.Nodes[c].NextSibling {
-		exposes = stepPipeExposesAliasAST(a, c, exposes, qual)
-	}
-
-	return exposes
-}
-
-func stepPipeExposesAliasAST(a *sqlir.FlatAST, c uint32, prevExposes bool, qual string) bool {
-	ck := a.Kind(c)
-	switch {
-	case ck == googlesql.ASTNodeKindAstFromQuery:
-		fromID := a.ChildByKind(c, googlesql.ASTNodeKindAstFromClause)
-
-		return fromID != sqlir.InvalidNode &&
-			fromSourcesExposeAliasForRef(a, c, collectFromSources(a, fromID), sqlir.InvalidNode, qual)
-
-	case ck == googlesql.ASTNodeKindAstQuery:
-		return queryExposesAliasAST(a, c, qual)
-
-	case ck == googlesql.ASTNodeKindAstAliasedQueryExpression:
-		return queryExposesAliasAST(a, a.ChildByKind(c, googlesql.ASTNodeKindAstQuery), qual)
-
-	case ck == googlesql.ASTNodeKindAstSubpipeline:
-		exposes := prevExposes
-		for sc := a.Nodes[c].FirstChild; sc != sqlir.InvalidNode; sc = a.Nodes[sc].NextSibling {
-			exposes = stepPipeExposesAliasAST(a, sc, exposes, qual)
-		}
-
-		return exposes
-
-	case ck == googlesql.ASTNodeKindAstPipeJoin:
-		if prevExposes {
-			return true
-		}
-
-		joinID := a.ChildByKind(c, googlesql.ASTNodeKindAstJoin)
-
-		return joinID != sqlir.InvalidNode &&
-			fromSourcesExposeAliasForRef(a, c, collectFromSources(a, joinID), sqlir.InvalidNode, qual)
-
-	case ck == googlesql.ASTNodeKindAstPipeAs:
-		return strings.EqualFold(extractNodeAlias(a, c), qual)
-
-	case ck == googlesql.ASTNodeKindAstPipeDrop:
-		return prevExposes && !pipeDropDropsColumnAST(a, c, qual)
-
-	case ck == googlesql.ASTNodeKindAstPipeSet:
-		return prevExposes && !pipeSetSetsColumnAST(a, c, qual)
-
-	case ck == googlesql.ASTNodeKindAstPipeIf:
-		return stepPipeIfExposesAliasAST(a, c, prevExposes, qual)
-
-	case pipeStageResetsAliasScope(ck):
-		return pipeStageOutputAliasMatches(a, c, qual)
-
-	default:
-		return prevExposes
-	}
-}
-
-func stepPipeIfExposesAliasAST(a *sqlir.FlatAST, pipeIfID uint32, prevExposes bool, qual string) bool {
-	hasBranch := false
-	hasElse := false
-
-	for ch := a.Nodes[pipeIfID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
-		switch a.Kind(ch) {
-		case googlesql.ASTNodeKindAstPipeIfCase:
-			subID := a.ChildByKind(ch, googlesql.ASTNodeKindAstSubpipeline)
-			if subID == sqlir.InvalidNode {
-				continue
-			}
-
-			hasBranch = true
-			if !stepPipeExposesAliasAST(a, subID, prevExposes, qual) {
-				return false
-			}
-		case googlesql.ASTNodeKindAstSubpipeline:
-			hasElse = true
-			hasBranch = true
-			if !stepPipeExposesAliasAST(a, ch, prevExposes, qual) {
-				return false
-			}
-		default:
-		}
-	}
-
-	if !hasBranch {
-		return prevExposes
-	}
-
-	if !hasElse && !prevExposes {
-		return false
-	}
-
-	return true
 }
 
 func pipeStageResetsAliasScope(ck googlesql.ASTNodeKind) bool {
