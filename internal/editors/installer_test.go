@@ -155,6 +155,7 @@ func TestBuildVSIXDeterministicAndValid(t *testing.T) {
 		"bqpls.costWarningThresholdBytes",
 		"bqpls.costWarningThresholdUsd",
 		"bqpls.costPricePerTibUsd",
+		"bqpls.costCurrencySymbol",
 		"bqpls.costDryRunDebounceMs",
 		"bqpls.refreshCost",
 		"bqpls.fixAll",

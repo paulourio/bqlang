@@ -339,13 +339,18 @@
           "type": "number",
           "minimum": 0,
           "default": 0,
-          "description": "Emit a diagnostic when a statement's estimated USD cost exceeds this limit (0 disables USD threshold). Overridden by [cost].warn_above in .bqlang/config.toml."
+          "description": "Emit a diagnostic when a statement's estimated monetary cost exceeds this limit (0 disables monetary threshold). Overridden by [cost].warn_above in .bqlang/config.toml."
         },
         "bqpls.costPricePerTibUsd": {
           "type": "number",
           "minimum": 0,
           "default": 6.25,
-          "description": "BigQuery on-demand query price in USD per TiB used for cost calculations. Overridden by [cost].price_per_tib in .bqlang/config.toml."
+          "description": "BigQuery on-demand query price per TiB (in the configured currency) used for cost calculations. Overridden by [cost].price_per_tib in .bqlang/config.toml."
+        },
+        "bqpls.costCurrencySymbol": {
+          "type": "string",
+          "default": "$",
+          "description": "Currency symbol prepended to formatted cost estimates (label only, no exchange rate conversion). Overridden by [cost].currency_symbol in .bqlang/config.toml."
         },
         "bqpls.costDryRunDebounceMs": {
           "type": "integer",

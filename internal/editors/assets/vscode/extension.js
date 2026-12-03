@@ -294,6 +294,7 @@ const LSP_SETTING_KEYS = [
   'costWarningThresholdBytes',
   'costWarningThresholdUsd',
   'costPricePerTibUsd',
+  'costCurrencySymbol',
   'costDryRunDebounceMs'
 ];
 
