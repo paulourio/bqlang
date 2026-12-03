@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/extensions"
+	"github.com/paulourio/bqlang/extensions/ast"
 )
 
 func TestComments(t *testing.T) {
@@ -203,6 +204,44 @@ func TestExtractAllRegressions(t *testing.T) {
 				assert.Len(t, elems, tc.wantElems)
 			})
 		}
+	})
+
+	t.Run("nested Jinja blocks, unicode spaces, and triple-quoted embedded comments", func(t *testing.T) {
+		t.Parallel()
+
+		comms, elems, err := extensions.ExtractAll(" \u0009\u000A\u000D\u0020\u2000\u2001\u2003\u2004 ")
+		require.NoError(t, err)
+		assert.Empty(t, comms)
+		assert.Empty(t, elems)
+
+		tripleQuoted := "CREATE TEMP FUNCTION\nAS '''\n// embed comment\n/* embed comment */\n# embed comment\n-- embed comment\n''';\n\nSELECT b''' /* comment */\n'''\n"
+		comms, elems, err = extensions.ExtractAll(tripleQuoted)
+		require.NoError(t, err)
+		assert.Empty(t, comms)
+		assert.Empty(t, elems)
+
+		nested := strings.Join([]string{
+			"{%- set abc = path.to.value -%}",
+			"{{ statement }}",
+			"WITH t AS (",
+			"{% for a in list %}",
+			"  {% for b in list %}",
+			"    SELECT 1",
+			"    {% if not loop.last %}  {% endif %}",
+			"  {% endfor -%}",
+			"  {%- if not loop.last %} value {% else %} {% endif %}",
+			"{% endfor %}",
+			")",
+			"SELECT * FROM {{ abc }}",
+		}, "\n")
+		comms, elems, err = extensions.ExtractAll(nested)
+		require.NoError(t, err)
+		assert.Empty(t, comms)
+		require.Len(t, elems, 4)
+		assert.Equal(t, ast.TemplateSetBlock, elems[0].Kind)
+		assert.Equal(t, ast.TemplateVariable, elems[1].Kind)
+		assert.Equal(t, ast.TemplateForBlock, elems[2].Kind)
+		assert.Equal(t, ast.TemplateVariable, elems[3].Kind)
 	})
 }
 

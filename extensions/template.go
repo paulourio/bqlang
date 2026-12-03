@@ -2,7 +2,6 @@ package extensions
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/paulourio/bqlang/extensions/ast"
 )
@@ -43,7 +42,7 @@ func NewTemplateElement(
 		End:         end,
 		Image:       img,
 		Kind:        kind,
-		atLineBegin: computeBeginsLine(input, start),
+		atLineBegin: beginsLineAt(input, start),
 		atLineEnd:   endsLineAt(input, end),
 	}
 
@@ -58,15 +57,4 @@ func (t *TemplateElement) AtLineBegin() bool {
 // AtLineEnd reports whether only horizontal whitespace follows the element on its line.
 func (t *TemplateElement) AtLineEnd() bool {
 	return t.atLineEnd
-}
-
-func computeBeginsLine(input string, start int) bool {
-	start = max(0, min(start, len(input)))
-	i := start
-
-	for i > 0 && input[i-1] != '\n' {
-		i--
-	}
-
-	return strings.TrimSpace(input[i:start]) == ""
 }

@@ -76,6 +76,10 @@ func ExtractComments(input string) ([]*Comment, error) {
 // EraseComments returns script without comments without changing any of token
 // positions. Comments are replaced by whitespace.
 func EraseComments(script string, comments []*Comment) string {
+	if len(comments) == 0 {
+		return script
+	}
+
 	buf := []byte(script)
 
 	for _, c := range comments {
@@ -220,7 +224,11 @@ func (c *Comment) containsLineBreaks() bool {
 // beginsLine scans the bytes before the comment until a line break or
 // the start of the input to check whether the comment starts a line.
 func (c *Comment) beginsLine(input string) bool {
-	start := max(0, min(c.Start, len(input)))
+	return beginsLineAt(input, c.Start)
+}
+
+func beginsLineAt(input string, start int) bool {
+	start = max(0, min(start, len(input)))
 	i := start
 
 	for i > 0 && input[i-1] != '\n' {
