@@ -330,7 +330,7 @@ func (s *Store) CachedLatestPartition(ref TableRef) (*LatestPartitionResult, boo
 	s.mu.Lock()
 	if !s.closed {
 		if entry, ok := s.latestParts[key]; ok {
-			if !isCacheExpired(now, entry.fetchedAt.UnixNano(), defaultLatestPartitionTTL) {
+			if !isCacheExpired(now, entry.fetchedAt.UnixNano(), defaultLatestPartitionTTL) && !s.isStaleFetch(entry.fetchedAt) {
 				s.latestPartSeq++
 				entry.lastUsedSeq = s.latestPartSeq
 				res := entry.result.Clone()
@@ -350,7 +350,7 @@ func (s *Store) CachedLatestPartition(ref TableRef) (*LatestPartitionResult, boo
 	}
 
 	res, fetchedAt, ok := disk.getLatestPartition(resolved, now, defaultLatestPartitionTTL)
-	if !ok || res == nil {
+	if !ok || res == nil || s.isStaleFetch(fetchedAt) {
 		return nil, false
 	}
 
@@ -476,12 +476,14 @@ func (s *Store) acquireLatestPartitionFlight(
 	s.mu.Unlock()
 
 	go func() {
+		fetchStarted := s.fetchStartTime()
 		res, err := s.computeLatestPartition(flightCtx, resolved, opts)
 		if err == nil && res != nil {
 			now := s.now()
-			s.putLatestPartitionMemory(key, res, now, now)
+			res.FetchedAt = fetchStarted
+			s.putLatestPartitionMemory(key, res, fetchStarted, now)
 			if s.disk != nil && !isTempDataset(resolved.Dataset) {
-				s.disk.putLatestPartition(resolved, res, now)
+				s.disk.putLatestPartition(resolved, res, fetchStarted)
 			}
 		}
 

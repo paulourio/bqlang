@@ -21,9 +21,15 @@ func TestTableRefFromPathSplitsBacktickedNames(t *testing.T) {
 		{[]string{"p.d.m"}, catalog.TableRef{Project: "p", Dataset: "d", Table: "m"}},
 		{[]string{"d.m"}, catalog.TableRef{Project: "def", Dataset: "d", Table: "m"}},
 		{[]string{"example.com:proj.d.t"}, catalog.TableRef{Project: "example.com:proj", Dataset: "d", Table: "t"}},
+		{[]string{"example.com:proj:d.t"}, catalog.TableRef{Project: "example.com:proj", Dataset: "d", Table: "t"}},
 		{[]string{"m"}, catalog.TableRef{Project: "def", Dataset: "ds", Table: "m"}},
 		// Control: a path already in parts.
 		{[]string{"p", "d", "m"}, catalog.TableRef{Project: "p", Dataset: "d", Table: "m"}},
+		// Empty segments must be rejected rather than silently collapsed.
+		{[]string{"`p..t`"}, catalog.TableRef{}},
+		{[]string{".p.d.t"}, catalog.TableRef{}},
+		{[]string{"a..b.c"}, catalog.TableRef{}},
+		{[]string{"p", "", "t"}, catalog.TableRef{}},
 	} {
 		assert.Equal(t, tc.want, catalog.TableRefFromPath(tc.path, "def", "ds"), "%q", tc.path)
 	}

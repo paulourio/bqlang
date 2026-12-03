@@ -356,20 +356,20 @@ func (s *Store) runViewProbeStage2(
 }
 
 func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
-	if entry, ok := s.getEntryFromMemory(baseRef); ok && entry.meta != nil {
+	if entry, ok := s.getEntryFromMemory(baseRef); ok && entry.meta != nil && (entry.static || !s.isStaleFetch(entry.fetchedAt)) {
 		return entry.meta, true
 	}
 
 	if s.disk != nil && !isTempDataset(baseRef.Dataset) && s.ttlForProject(baseRef.Project) > 0 {
 		gen := s.diskGeneration()
-		if meta, fetchedAt, ok := s.disk.getTable(baseRef, s.now()); ok {
+		if meta, fetchedAt, ok := s.disk.getTable(baseRef, s.now()); ok && !s.isStaleFetch(fetchedAt) {
 			s.cacheDiskRead(meta, fetchedAt, gen)
 
 			return meta, true
 		}
 	}
 
-	fetchStarted := s.now()
+	fetchStarted := s.fetchStartTime()
 	meta, err := s.rest.FetchTable(s.ctx, baseRef)
 	if err != nil || meta == nil {
 		return nil, false
@@ -382,6 +382,7 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 	s.mu.Lock()
 	delete(s.negCache, strings.ToLower(baseRef.FullName()))
 	s.putLocked(meta, fetchStarted, false)
+	s.broadcastFetchDoneLocked()
 	s.mu.Unlock()
 
 	return meta, true

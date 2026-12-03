@@ -192,6 +192,32 @@ func (s *Store) GetModel(ref TableRef) (*ModelMeta, bool) {
 	key := strings.ToLower(ref.FullName())
 	now := s.now()
 
+	s.mu.RLock()
+	if e, ok := s.models[key]; ok && !s.modelExpiredLocked(e, now) {
+		s.mu.RUnlock()
+
+		return e.meta, true
+	}
+
+	if !s.opts.BigQueryAPIEnabled || s.closed {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+
+	if _, pending := s.modelPending[key]; pending {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+
+	if neg, ok := s.modelNeg[key]; ok && now.Before(neg.retryAt) {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	if e, ok := s.models[key]; ok && !s.modelExpiredLocked(e, now) {
 		s.mu.Unlock()
@@ -270,7 +296,7 @@ func (s *Store) runModelWorker() {
 }
 
 func (s *Store) processModelFetch(ref TableRef) {
-	fetchStarted := s.now()
+	fetchStarted := s.fetchStartTime()
 	meta, err := s.rest.FetchModel(s.ctx, ref)
 	key := strings.ToLower(ref.FullName())
 	now := s.now()

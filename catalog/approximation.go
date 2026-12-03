@@ -125,7 +125,7 @@ func (c *Catalog) Mark() AnalysisMark {
 	}
 
 	c.state.mu.Lock()
-	unresolved, pending := len(c.state.missLog.unresolved), len(c.state.missLog.pending)
+	unresolved, pending := len(c.state.missLog.unresolved.keys), len(c.state.missLog.pending.keys)
 	suggested := len(c.state.suggested)
 	c.state.mu.Unlock()
 

@@ -843,10 +843,6 @@ func (s *Store) cacheDiskRead(meta *TableMeta, fetchedAt time.Time, gen uint64) 
 		s.afterDiskRead(meta.Ref)
 	}
 
-	if s.isStaleFetch(fetchedAt) {
-		return
-	}
-
 	key := strings.ToLower(meta.Ref.FullName())
 	now := s.now()
 
@@ -942,7 +938,7 @@ func (s *Store) processFetch(ref TableRef) {
 		return
 	}
 
-	fetchStarted := s.now()
+	fetchStarted := s.fetchStartTime()
 	meta, err := s.rest.FetchTable(s.ctx, ref)
 	fullName := ref.FullName()
 	key := strings.ToLower(fullName)
@@ -953,9 +949,10 @@ func (s *Store) processFetch(ref TableRef) {
 		meta.Normalize(ref)
 		s.writeDiskCache(meta, fetchStarted)
 	} else if errors.Is(err, ErrTableNotFound) && s.disk != nil && ref.IsComplete() {
-		// Delete the disk row before clearing pending or releasing s.mu so a
-		// concurrent GetTable cannot resurrect the deleted table from disk.
+		// Delete the disk rows before clearing pending or releasing s.mu so a
+		// concurrent lookup cannot resurrect the deleted table from disk.
 		s.disk.deleteTable(ref)
+		s.disk.deleteLatestPartition(ref)
 	}
 
 	s.mu.Lock()
@@ -1012,6 +1009,7 @@ func (s *Store) applyTableFetchOutcomeLocked(
 			if entry, memKey, ok := s.getEntryFromMemoryLocked(ref, now); ok && !entry.static {
 				s.deleteMemEntryLocked(memKey)
 			}
+			delete(s.latestParts, ref.NormalizedKey())
 			s.invalidateDiskMissForLocked(ref)
 		}
 
@@ -1038,7 +1036,7 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 		s.cacheWildcardTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, listStarted)
 
 		if matchRef, matched := pickWildcardSummaryRef(summaries, prefix); matched {
-			fetchStarted = s.now()
+			fetchStarted = s.fetchStartTime()
 			meta, fetchErr = s.rest.FetchTable(s.ctx, matchRef)
 			if fetchErr == nil && meta != nil {
 				meta = meta.Clone()

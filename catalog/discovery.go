@@ -402,6 +402,8 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 		return nil, false
 	}
 
+	fetchStarted := s.fetchStartTime()
+
 	reqCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 
@@ -430,12 +432,11 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 	slices.Sort(out)
 
 	key := strings.ToLower(project)
-	now := s.now()
 
 	s.mu.Lock()
 	delete(s.negCache, negKey)
 	if len(out) > 0 {
-		s.putDatasetListLocked(key, out, now)
+		s.putDatasetListLocked(key, out, fetchStarted)
 	} else {
 		delete(s.datasetLists, key)
 	}
@@ -443,7 +444,7 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 
 	if s.disk != nil {
 		if len(out) > 0 {
-			s.disk.putDatasetList(project, out, now)
+			s.disk.putDatasetList(project, out, fetchStarted)
 		} else {
 			s.disk.deleteDatasetList(project)
 		}
@@ -457,6 +458,8 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 	if s.isInNegativeBackoff(negKey) {
 		return nil, false
 	}
+
+	fetchStarted := s.fetchStartTime()
 
 	reqCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
@@ -478,12 +481,11 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 	}
 
 	key := strings.ToLower(project + "." + dataset)
-	now := s.now()
 
 	s.mu.Lock()
 	delete(s.negCache, negKey)
 	if len(fetched) > 0 {
-		s.putTableListLocked(key, fetched, now)
+		s.putTableListLocked(key, fetched, fetchStarted)
 	} else {
 		delete(s.tableLists, key)
 	}
@@ -491,7 +493,7 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 
 	if s.disk != nil {
 		if len(fetched) > 0 {
-			s.disk.putTableList(project, dataset, fetched, now)
+			s.disk.putTableList(project, dataset, fetched, fetchStarted)
 		} else {
 			s.disk.deleteTableList(project, dataset)
 		}

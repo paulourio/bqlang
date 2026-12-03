@@ -3,6 +3,8 @@ package catalog
 import (
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // suggestTarget is the lower-case name SuggestTableName matches parts by.
@@ -66,6 +68,8 @@ func SuggestionMayChange(targets []string, ref TableRef) bool {
 type suggestMatcher struct {
 	target      string
 	targetASCII bool
+	targetRunes []rune
+	candRunes   []rune
 	// peq[c] has bit i set when target[i] is c, for an ASCII target of up to
 	// 64 bytes (see myersDistance).
 	peq        [256]uint64
@@ -86,30 +90,47 @@ func newSuggestMatcher(target string) *suggestMatcher {
 
 // setTarget makes target the name distances are measured from.
 func (m *suggestMatcher) setTarget(target string) {
-	for i := range min(len(m.target), 64) {
-		m.peq[m.target[i]] = 0
+	if m.targetASCII {
+		for i := range min(len(m.target), 64) {
+			m.peq[m.target[i]] = 0
+		}
 	}
 
 	m.target, m.targetASCII = target, isASCII(target)
-	if m.targetASCII && len(target) <= 64 {
-		for i := range len(target) {
-			m.peq[target[i]] |= 1 << i
+	m.targetRunes = m.targetRunes[:0]
+
+	if m.targetASCII {
+		if len(target) <= 64 {
+			for i := range len(target) {
+				m.peq[target[i]] |= 1 << i
+			}
 		}
+
+		return
+	}
+
+	for _, r := range target {
+		m.targetRunes = append(m.targetRunes, r)
 	}
 }
 
 // canImprove reports whether a candidate of candBytes bytes can possibly
-// achieve edit distance <= bound when m.target is ASCII. Since each UTF-8 rune
-// is 1..4 bytes, candBytes < len(target)-bound cannot reach even with 1-byte
-// runes, and candBytes > 4*(len(target)+bound) cannot reach even with 4-byte
-// runes; for intermediate lengths above len(target)+bound, asciiCand confirms
-// 1-byte runes.
+// achieve edit distance <= bound. Since each UTF-8 rune is 1..4 bytes,
+// candBytes < targetRunes-bound cannot reach even with 1-byte runes, and
+// candBytes > 4*(targetRunes+bound) cannot reach even with 4-byte runes; for
+// ASCII targets with intermediate byte lengths above len(target)+bound,
+// asciiCand confirms 1-byte runes.
 func (m *suggestMatcher) canImprove(candBytes, bound int, asciiCand func() bool) bool {
 	if bound < 0 {
 		return false
 	}
 
 	if !m.targetASCII {
+		tRunes := len(m.targetRunes)
+		if candBytes < tRunes-bound || candBytes > 4*(tRunes+bound) {
+			return false
+		}
+
 		return true
 	}
 
@@ -172,7 +193,7 @@ func (m *suggestMatcher) distance(cand []byte, bound int) int {
 	}
 
 	if !m.targetASCII || !isASCIIBytes(cand) {
-		return levenshtein(m.target, strings.ToLower(string(cand)))
+		return m.runeDistance(cand, bound)
 	}
 
 	if abs(len(m.target)-len(cand)) > bound {
@@ -245,6 +266,95 @@ func (m *suggestMatcher) tableDistance(cand []byte, bound int) int {
 	}
 
 	for i := range len(a) {
+		curr[0] = i + 1
+		rowMin := curr[0]
+
+		for j := range b {
+			cost := 1
+			if a[i] == b[j] {
+				cost = 0
+			}
+
+			curr[j+1] = min(prev[j+1]+1, curr[j]+1, prev[j]+cost)
+			rowMin = min(rowMin, curr[j+1])
+		}
+
+		if rowMin > bound {
+			return bound + 1
+		}
+
+		prev, curr = curr, prev
+	}
+
+	return prev[len(b)]
+}
+
+// runeDistance computes rune-level Levenshtein distance for non-ASCII names
+// using reusable buffers, length-bound pruning, and per-row early exit so
+// non-ASCII lookups do not churn heap allocations while holding s.mu.RLock.
+func (m *suggestMatcher) runeDistance(cand []byte, bound int) int {
+	a := m.ensureTargetRunes()
+	b := appendLowerRunes(m.candRunes[:0], cand)
+	m.candRunes = b
+
+	if abs(len(a)-len(b)) > bound {
+		return bound + 1
+	}
+
+	if len(a) == 0 {
+		return len(b)
+	}
+
+	if len(b) == 0 {
+		return len(a)
+	}
+
+	m.prev = growInts(m.prev, len(b)+1)
+	m.curr = growInts(m.curr, len(b)+1)
+
+	return boundedRuneLevenshtein(a, b, bound, m.prev, m.curr)
+}
+
+func (m *suggestMatcher) ensureTargetRunes() []rune {
+	if !m.targetASCII || len(m.targetRunes) == len(m.target) {
+		return m.targetRunes
+	}
+
+	m.targetRunes = m.targetRunes[:0]
+	for i := range len(m.target) {
+		m.targetRunes = append(m.targetRunes, rune(m.target[i]))
+	}
+
+	return m.targetRunes
+}
+
+func appendLowerRunes(dst []rune, src []byte) []rune {
+	for len(src) > 0 {
+		if src[0] < utf8.RuneSelf {
+			c := src[0]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst = append(dst, rune(c))
+			src = src[1:]
+
+			continue
+		}
+
+		r, size := utf8.DecodeRune(src)
+		dst = append(dst, unicode.ToLower(r))
+		src = src[size:]
+	}
+
+	return dst
+}
+
+func boundedRuneLevenshtein(a, b []rune, bound int, prev, curr []int) int {
+	for j := range prev {
+		prev[j] = j
+	}
+
+	for i := range a {
 		curr[0] = i + 1
 		rowMin := curr[0]
 

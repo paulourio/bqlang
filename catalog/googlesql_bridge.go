@@ -405,24 +405,22 @@ type catalogState struct {
 	bqFuncs   map[string]struct{}
 }
 
-// missLog records first misses in order, with a lower-case index for
-// MissedRefs' referenced names.
+// keyLog records first-seen keys in insertion order with a lower-case index
+// for MissedRefs' referenced names.
 //
 // The index holds positions, not keys: lowerLast maps a lower-case full name
-// to the position in unresolved of its newest key, and lowerPrev[i] is the
-// position of the previous key with the same lower-case name, or -1. A slice
+// to the position in keys of its newest entry, and lowerPrev[i] is the
+// position of the previous entry with the same lower-case name, or -1. A slice
 // of keys per name made one small object per miss, which the garbage
 // collector marks on every cycle while the catalog lives; at 3,000 misses
 // that made each editor keystroke about 4% slower.
-type missLog struct {
-	unresolved []string
-	pending    []string
-	lowerLast  map[string]int
-	lowerPrev  []int
+type keyLog struct {
+	keys      []string
+	lowerLast map[string]int
+	lowerPrev []int
 }
 
-// add appends key, a first unresolved miss, to the log.
-func (l *missLog) add(key string) {
+func (l *keyLog) add(key string) {
 	if l.lowerLast == nil {
 		l.lowerLast = make(map[string]int)
 	}
@@ -433,9 +431,44 @@ func (l *missLog) add(key string) {
 		prev = -1
 	}
 
-	l.lowerLast[lower] = len(l.unresolved)
-	l.unresolved = append(l.unresolved, key)
+	l.lowerLast[lower] = len(l.keys)
+	l.keys = append(l.keys, key)
 	l.lowerPrev = append(l.lowerPrev, prev)
+}
+
+func (l *keyLog) missedKeys(mark int, set map[string]TableRef, referenced map[string]struct{}) []string {
+	since := l.keys[min(mark, len(l.keys)):]
+	keys := make(map[string]struct{}, len(since))
+	for _, k := range since {
+		keys[k] = struct{}{}
+	}
+
+	for lower := range referenced {
+		i, ok := l.lowerLast[lower]
+		for ; ok && i >= 0; i = l.lowerPrev[i] {
+			k := l.keys[i]
+			if _, in := set[k]; in {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(keys))
+	for k := range keys {
+		out = append(out, k)
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+// missLog records first unresolved and pending refs in order, each with its
+// own lower-case index so MissedRefs recovers both unresolved and pending-only
+// refs recorded before a mark.
+type missLog struct {
+	unresolved keyLog
+	pending    keyLog
 }
 
 // NewCatalogForAnalysis builds a GoogleSQL catalog layer combining optional
@@ -593,8 +626,8 @@ func (c *Catalog) MissedRefs(mark AnalysisMark, referenced map[string]struct{}) 
 	st := c.state
 
 	st.mu.Lock()
-	unresolvedKeys := st.missLog.missedKeys(st.missLog.unresolved[min(mark.unresolved, len(st.missLog.unresolved)):], st.unresolved, referenced)
-	pendingKeys := st.missLog.missedKeys(st.missLog.pending[min(mark.pending, len(st.missLog.pending)):], st.pending, referenced)
+	unresolvedKeys := st.missLog.unresolved.missedKeys(mark.unresolved, st.unresolved, referenced)
+	pendingKeys := st.missLog.pending.missedKeys(mark.pending, st.pending, referenced)
 	unresolved = refsForKeys(unresolvedKeys, st.unresolved)
 	pendingAll := refsForKeys(pendingKeys, st.pending)
 	st.mu.Unlock()
@@ -606,34 +639,6 @@ func (c *Catalog) MissedRefs(mark AnalysisMark, referenced map[string]struct{}) 
 	}
 
 	return unresolved, pending
-}
-
-// missedKeys returns, sorted, the keys of set that are in since or whose
-// lower-case form is in referenced.
-func (l *missLog) missedKeys(since []string, set map[string]TableRef, referenced map[string]struct{}) []string {
-	keys := make(map[string]struct{}, len(since))
-	for _, k := range since {
-		keys[k] = struct{}{}
-	}
-
-	for lower := range referenced {
-		i, ok := l.lowerLast[lower]
-		for ; ok && i >= 0; i = l.lowerPrev[i] {
-			k := l.unresolved[i]
-			if _, in := set[k]; in {
-				keys[k] = struct{}{}
-			}
-		}
-	}
-
-	out := make([]string, 0, len(keys))
-	for k := range keys {
-		out = append(out, k)
-	}
-
-	slices.Sort(out)
-
-	return out
 }
 
 func refsForKeys(keys []string, set map[string]TableRef) []TableRef {
@@ -851,14 +856,14 @@ func (c *catalogState) recordMiss(ref TableRef) {
 
 	c.mu.Lock()
 	if _, seen := c.unresolved[key]; !seen {
-		c.missLog.add(key)
+		c.missLog.unresolved.add(key)
 	}
 
 	c.unresolved[key] = ref
 
 	if isPending {
 		if _, seen := c.pending[key]; !seen {
-			c.missLog.pending = append(c.missLog.pending, key)
+			c.missLog.pending.add(key)
 		}
 
 		c.pending[key] = ref
@@ -868,13 +873,15 @@ func (c *catalogState) recordMiss(ref TableRef) {
 
 // recordPending records ref as pending an asynchronous fetch without adding it
 // to c.unresolved. Used for stubbed lookups (such as in-flight stored procedure
-// fetches) so pending state is visible to MissedRefs/PendingRefs without
-// suppressing unrelated argument-expression diagnostics.
+// or ML model fetches) so pending state is visible to MissedRefs/PendingRefs
+// without suppressing unrelated argument-expression diagnostics.
 func (c *catalogState) recordPending(ref TableRef) {
 	key := ref.FullName()
 
 	c.mu.Lock()
-	c.missLog.pending = append(c.missLog.pending, key)
+	if _, seen := c.pending[key]; !seen {
+		c.missLog.pending.add(key)
+	}
 	c.pending[key] = ref
 	c.mu.Unlock()
 }
@@ -1912,16 +1919,22 @@ func buildBigQueryFuncSet() map[string]struct{} {
 }
 
 func normalizePathParts(path []string) []string {
-	cleaned := make([]string, 0, len(path))
-	for _, raw := range path {
-		seg := strings.Trim(raw, "`")
-		if seg != "" {
-			cleaned = append(cleaned, seg)
-		}
+	if len(path) == 0 {
+		return nil
 	}
 
-	if len(cleaned) == 0 {
-		return nil
+	cleaned := make([]string, 0, len(path))
+	for _, raw := range path {
+		seg := strings.TrimSpace(raw)
+		if len(seg) >= 2 && seg[0] == '`' && seg[len(seg)-1] == '`' {
+			seg = seg[1 : len(seg)-1]
+		}
+
+		if strings.TrimSpace(seg) == "" {
+			return nil
+		}
+
+		cleaned = append(cleaned, seg)
 	}
 
 	// A 2-segment path whose leading segment encodes `project.dataset`
@@ -1940,47 +1953,63 @@ func normalizePathParts(path []string) []string {
 		return cleaned
 	}
 
-	var parts []string
-	for seg := range strings.SplitSeq(cleaned[0], ".") {
-		seg = strings.Trim(seg, "`")
-		if seg != "" {
-			parts = append(parts, seg)
-		}
-	}
-
-	// Collapse dotted project prefixes (e.g., `example.com:my-proj.ds.tbl`)
-	// back into the leading Project segment, matching store.go:600-607.
-	if len(parts) > 3 {
-		return []string{
-			strings.Join(parts[:len(parts)-2], "."),
-			parts[len(parts)-2],
-			parts[len(parts)-1],
-		}
+	parts, ok := splitSingleRefSegment(cleaned[0])
+	if !ok {
+		return nil
 	}
 
 	return parts
 }
 
 func splitLeadingProjectDataset(seg string) (proj, ds string, ok bool) {
-	if colon := strings.IndexByte(seg, ':'); colon >= 0 {
-		dot := strings.LastIndexByte(seg, '.')
-		if dot <= colon+1 || dot >= len(seg)-1 {
+	seg = strings.TrimSpace(seg)
+	if seg == "" {
+		return "", "", false
+	}
+
+	switch strings.Count(seg, ":") {
+	case 2:
+		lastColon := strings.LastIndexByte(seg, ':')
+		p := strings.TrimSpace(seg[:lastColon])
+		d := strings.TrimSpace(seg[lastColon+1:])
+		if !isValidDomainProject(p) || d == "" || strings.ContainsAny(d, ".:") {
 			return "", "", false
 		}
 
-		return seg[:dot], seg[dot+1:], true
-	}
+		return p, d, true
+	case 1:
+		before, after, _ := strings.Cut(seg, ":")
+		before = strings.TrimSpace(before)
+		after = strings.TrimSpace(after)
+		if strings.Contains(after, ".") {
+			afterParts, valid := splitStrictDotSegments(after)
+			if !valid || len(afterParts) != 2 {
+				return "", "", false
+			}
 
-	if strings.Count(seg, ".") != 1 {
+			p := before + ":" + afterParts[0]
+			if !isValidDomainProject(p) {
+				return "", "", false
+			}
+
+			return p, afterParts[1], true
+		}
+
+		if before == "" || after == "" || strings.ContainsAny(before, ".:") {
+			return "", "", false
+		}
+
+		return before, after, true
+	case 0:
+		parts, valid := splitStrictDotSegments(seg)
+		if !valid || len(parts) != 2 {
+			return "", "", false
+		}
+
+		return parts[0], parts[1], true
+	default:
 		return "", "", false
 	}
-
-	proj, ds, ok = strings.Cut(seg, ".")
-	if !ok || proj == "" || ds == "" {
-		return "", "", false
-	}
-
-	return proj, ds, true
 }
 
 // TableRefFromPath resolves the name path of a table or model, split at

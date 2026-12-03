@@ -195,10 +195,17 @@ func (c *Catalog) PredictOutput(call TVFCall) ([]ColumnMeta, bool) {
 
 	if r, script := st.overlay.lookupRoutine(RoutineModel, call.Model, st.store.DefaultProject(), st.store.DefaultDataset()); script {
 		m, ok = predictModelFromScript(r)
-	} else if meta, cached := st.store.GetModel(TableRefFromPath(call.Model, st.store.DefaultProject(), st.store.DefaultDataset())); cached {
-		m, ok = predictModelFromAPI(meta)
 	} else {
-		ok = false
+		modelRef := TableRefFromPath(call.Model, st.store.DefaultProject(), st.store.DefaultDataset())
+		if meta, cached := st.store.GetModel(modelRef); cached {
+			m, ok = predictModelFromAPI(meta)
+		} else {
+			if st.store.IsModelPending(modelRef) {
+				st.recordPending(modelRef)
+			}
+
+			ok = false
+		}
 	}
 
 	if !ok || (given && m.family != "pca") {

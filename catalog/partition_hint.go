@@ -58,47 +58,13 @@ func ParseRequiredPartitionFilterError(msg string) (RequiredPartitionFilterError
 }
 
 func parseErrorTableRef(raw string) TableRef {
-	cleaned := strings.Trim(strings.TrimSpace(raw), "`'\"")
-	if cleaned == "" {
+	cleaned := strings.Trim(strings.TrimSpace(raw), "'\"")
+	ref, err := ParseTableRef(cleaned)
+	if err != nil {
 		return TableRef{}
 	}
 
-	if proj, rest, hasColon := strings.Cut(cleaned, ":"); hasColon {
-		ds, tbl, hasDot := strings.Cut(rest, ".")
-		if hasDot {
-			return TableRef{
-				Project: strings.TrimSpace(proj),
-				Dataset: strings.TrimSpace(ds),
-				Table:   strings.TrimSpace(tbl),
-			}
-		}
-
-		return TableRef{
-			Project: strings.TrimSpace(proj),
-			Table:   strings.TrimSpace(rest),
-		}
-	}
-
-	parts := strings.Split(cleaned, ".")
-	switch len(parts) {
-	case 3:
-		return TableRef{
-			Project: strings.TrimSpace(parts[0]),
-			Dataset: strings.TrimSpace(parts[1]),
-			Table:   strings.TrimSpace(parts[2]),
-		}
-	case 2:
-		return TableRef{
-			Dataset: strings.TrimSpace(parts[0]),
-			Table:   strings.TrimSpace(parts[1]),
-		}
-	case 1:
-		return TableRef{
-			Table: strings.TrimSpace(parts[0]),
-		}
-	default:
-		return TableRef{}
-	}
+	return ref
 }
 
 func parseErrorColumnList(raw string) []string {
@@ -475,7 +441,7 @@ func (s *Store) anyRefPendingLocked(refs []TableRef, now time.Time) bool {
 			continue
 		}
 
-		if _, pending := s.pending[r.FullName()]; pending {
+		if _, pending := s.pending[r.NormalizedKey()]; pending {
 			return true
 		}
 	}

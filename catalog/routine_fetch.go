@@ -147,6 +147,32 @@ func (s *Store) GetRoutine(ref TableRef) (*RoutineMeta, bool) {
 	key := strings.ToLower(ref.FullName())
 	now := s.now()
 
+	s.mu.RLock()
+	if e, ok := s.routines[key]; ok && !s.routineExpiredLocked(e, now) {
+		s.mu.RUnlock()
+
+		return e.meta, true
+	}
+
+	if !s.opts.BigQueryAPIEnabled || s.closed {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+
+	if _, pending := s.routinePending[key]; pending {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+
+	if neg, ok := s.routineNeg[key]; ok && now.Before(neg.retryAt) {
+		s.mu.RUnlock()
+
+		return nil, false
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	if e, ok := s.routines[key]; ok && !s.routineExpiredLocked(e, now) {
 		s.mu.Unlock()
@@ -343,7 +369,7 @@ func (s *Store) runRoutineWorker() {
 }
 
 func (s *Store) processRoutineFetch(ref TableRef) {
-	fetchStarted := s.now()
+	fetchStarted := s.fetchStartTime()
 	meta, err := s.rest.FetchRoutine(s.ctx, ref)
 	key := strings.ToLower(ref.FullName())
 	now := s.now()

@@ -40,6 +40,20 @@ func TestParseRequiredPartitionFilterError(t *testing.T) {
 			wantCols:  []string{"created_at"},
 		},
 		{
+			name:      "domain-scoped project with legacy colon separator",
+			msg:       "Cannot query over table 'example.com:proj:raw_ds.events' without a filter over column(s) 'dt' that can be used for partition elimination",
+			wantOK:    true,
+			wantTable: catalog.TableRef{Project: "example.com:proj", Dataset: "raw_ds", Table: "events"},
+			wantCols:  []string{"dt"},
+		},
+		{
+			name:      "domain-scoped project with dot separator",
+			msg:       "Cannot query over table 'example.com:proj.raw_ds.events' without a filter over column(s) 'dt' that can be used for partition elimination",
+			wantOK:    true,
+			wantTable: catalog.TableRef{Project: "example.com:proj", Dataset: "raw_ds", Table: "events"},
+			wantCols:  []string{"dt"},
+		},
+		{
 			name:      "ingestion-time multi-column pseudo fields",
 			msg:       "Cannot query over table 'p1.d1.t1' without a filter over column(s) '_PARTITION_LOAD_TIME', '_PARTITIONDATE', '_PARTITIONTIME' that can be used for partition elimination",
 			wantOK:    true,

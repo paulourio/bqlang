@@ -177,12 +177,19 @@ func TestParseTableRef(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]catalog.TableRef{
-		"t":                         {Table: "t"},
-		"d.t":                       {Dataset: "d", Table: "t"},
-		"p.d.t":                     {Project: "p", Dataset: "d", Table: "t"},
-		"`my-proj.d.t`":             {Project: "my-proj", Dataset: "d", Table: "t"},
-		"`my-proj`.`d`.t":           {Project: "my-proj", Dataset: "d", Table: "t"},
-		"example.com:proj.d.events": {Project: "example.com:proj", Dataset: "d", Table: "events"},
+		"t":                             {Table: "t"},
+		"d.t":                           {Dataset: "d", Table: "t"},
+		"p.d.t":                         {Project: "p", Dataset: "d", Table: "t"},
+		"p:d.t":                         {Project: "p", Dataset: "d", Table: "t"},
+		"`my-proj.d.t`":                 {Project: "my-proj", Dataset: "d", Table: "t"},
+		"`my-proj`.`d`.t":               {Project: "my-proj", Dataset: "d", Table: "t"},
+		"`my-proj.d`.t":                 {Project: "my-proj", Dataset: "d", Table: "t"},
+		"example.com:proj.d.events":     {Project: "example.com:proj", Dataset: "d", Table: "events"},
+		"example.com:proj:d.events":     {Project: "example.com:proj", Dataset: "d", Table: "events"},
+		"`example.com:proj`.d.events":   {Project: "example.com:proj", Dataset: "d", Table: "events"},
+		"`example.com:proj.d`.events":   {Project: "example.com:proj", Dataset: "d", Table: "events"},
+		"sub.example.com:proj:d.events": {Project: "sub.example.com:proj", Dataset: "d", Table: "events"},
+		"sub.example.com:proj.d.events": {Project: "sub.example.com:proj", Dataset: "d", Table: "events"},
 	}
 	for in, want := range cases {
 		got, err := catalog.ParseTableRef(in)
@@ -190,7 +197,23 @@ func TestParseTableRef(t *testing.T) {
 		assert.Equal(t, want, got, in)
 	}
 
-	for _, bad := range []string{"", "p..t", "`.`", "d."} {
+	for _, bad := range []string{
+		"",
+		"p..t",
+		"`p..t`",
+		".p.d.t",
+		"a..b.c",
+		"a.b.c.d",
+		"`.`",
+		"d.",
+		".t",
+		"example.com::d.t",
+		":proj.d.t",
+		".example.com:proj.d.t",
+		"example..com:proj.d.t",
+		"example.com:proj:d..t",
+		"`unterminated",
+	} {
 		_, err := catalog.ParseTableRef(bad)
 		assert.ErrorIs(t, err, catalog.ErrInvalidTableRef, bad)
 	}
