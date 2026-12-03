@@ -174,6 +174,8 @@ func (c *checker) checkSection(section string, v any) {
 			c.checkLintPerFileIgnores(table[k])
 		case "format.styles":
 			c.checkFormatStyles(table[k])
+		case "cost.currency_symbol":
+			c.checkCostCurrencySymbol(table[k])
 		default:
 			if _, ok := SettingFor(path); ok {
 				c.checkValue(path, table[k])
@@ -181,6 +183,19 @@ func (c *checker) checkSection(section string, v any) {
 				c.add(c.at(path, fmt.Sprintf("unknown option %q", path), false))
 			}
 		}
+	}
+}
+
+func (c *checker) checkCostCurrencySymbol(v any) {
+	rawSym, isStr := v.(string)
+	if !isStr {
+		c.checkValue("cost.currency_symbol", v)
+
+		return
+	}
+
+	if _, err := NormalizeCurrencySymbol(rawSym); err != nil {
+		c.add(c.at("cost.currency_symbol", fmt.Sprintf("%v; using %q", err, DefaultCostCurrencySymbol), true))
 	}
 }
 

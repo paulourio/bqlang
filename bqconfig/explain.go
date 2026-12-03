@@ -112,12 +112,16 @@ func explainFields(out map[string]Explained, prefix string, v reflect.Value, sou
 
 func explainCost(out map[string]Explained, r resolved, sources map[string]string) {
 	lsp := r.cfg.LSP
+	sym := lsp.CostCurrencySymbol
+	if sym == "" {
+		sym = DefaultCostCurrencySymbol
+	}
 
 	var warn any
 
 	switch {
 	case lsp.CostWarningThresholdUSD > 0:
-		warn = "$" + strconv.FormatFloat(lsp.CostWarningThresholdUSD, 'f', -1, 64)
+		warn = sym + strconv.FormatFloat(lsp.CostWarningThresholdUSD, 'f', -1, 64)
 	case lsp.CostWarningThresholdBytes > 0:
 		warn = FormatBytes(lsp.CostWarningThresholdBytes)
 	}
@@ -125,6 +129,7 @@ func explainCost(out map[string]Explained, r resolved, sources map[string]string
 	out["cost.warn_above"] = Explained{Value: warn, Source: sources["cost.warn_above"]}
 	out["cost.severity"] = Explained{Value: string(lsp.CostDiagnosticSeverity), Source: sources["cost.severity"]}
 	out["cost.price_per_tib"] = Explained{Value: lsp.CostPricePerTiBUSD, Source: sources["cost.price_per_tib"]}
+	out["cost.currency_symbol"] = Explained{Value: sym, Source: sources["cost.currency_symbol"]}
 
 	limit := Explained{Source: maxBytesSource(r.user, r.chain)}
 	if r.cfg.MaxBytesBilled > 0 {

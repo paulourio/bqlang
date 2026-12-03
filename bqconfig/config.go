@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
@@ -22,7 +24,38 @@ const (
 	defaultCacheTTLSeconds  = 86400
 	defaultPricePerTiBUSD   = 6.25
 	defaultDryRunDebounceMs = 800
+
+	// DefaultCostCurrencySymbol is the default symbol prefixed to formatted cost estimates.
+	DefaultCostCurrencySymbol = "$"
+	maxCurrencySymbolRunes    = 8
 )
+
+// NormalizeCurrencySymbol validates a configured cost currency symbol (valid
+// UTF-8, no control characters, non-empty after trimming outer whitespace, and
+// at most 8 runes) and returns either the trimmed symbol or
+// DefaultCostCurrencySymbol with a descriptive error.
+func NormalizeCurrencySymbol(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return DefaultCostCurrencySymbol, errors.New("currency_symbol: must be valid UTF-8")
+	}
+
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return DefaultCostCurrencySymbol, errors.New("currency_symbol: must not contain control characters")
+		}
+	}
+
+	sym := strings.TrimSpace(raw)
+	if sym == "" {
+		return DefaultCostCurrencySymbol, errors.New("currency_symbol: must not be empty")
+	}
+
+	if utf8.RuneCountInString(sym) > maxCurrencySymbolRunes {
+		return DefaultCostCurrencySymbol, fmt.Errorf("currency_symbol %q: must be at most %d characters", sym, maxCurrencySymbolRunes)
+	}
+
+	return sym, nil
+}
 
 // ErrInvalidLSPOption is returned when an [lsp] setting has an invalid value.
 var ErrInvalidLSPOption = errors.New("invalid lsp option")
@@ -72,6 +105,7 @@ type LSPOptions struct {
 	CostWarningThresholdBytes      int64          `toml:"cost_warning_threshold_bytes" json:"cost_warning_threshold_bytes"`
 	CostWarningThresholdUSD        float64        `toml:"cost_warning_threshold_usd" json:"cost_warning_threshold_usd"`
 	CostPricePerTiBUSD             float64        `toml:"cost_price_per_tib_usd" json:"cost_price_per_tib_usd"`
+	CostCurrencySymbol             string         `toml:"cost_currency_symbol" json:"cost_currency_symbol"`
 	CostDryRunDebounceMs           int            `toml:"cost_dry_run_debounce_ms" json:"cost_dry_run_debounce_ms"`
 }
 
@@ -90,6 +124,7 @@ func DefaultLSPOptions() *LSPOptions {
 		CostHoverEnabled:               true,
 		CostDiagnosticSeverity:         SeverityWarning,
 		CostPricePerTiBUSD:             defaultPricePerTiBUSD,
+		CostCurrencySymbol:             DefaultCostCurrencySymbol,
 		CostDryRunDebounceMs:           defaultDryRunDebounceMs,
 	}
 }
@@ -193,6 +228,17 @@ func (o *LSPOptions) validateCostOptions() error {
 			o.CostPricePerTiBUSD,
 			ErrInvalidLSPOption,
 		)
+	}
+
+	if o.CostCurrencySymbol != "" {
+		if _, err := NormalizeCurrencySymbol(o.CostCurrencySymbol); err != nil {
+			return fmt.Errorf(
+				"Validate cost_currency_symbol=%q (%w): %w",
+				o.CostCurrencySymbol,
+				err,
+				ErrInvalidLSPOption,
+			)
+		}
 	}
 
 	if o.CostDryRunDebounceMs < 0 {
@@ -305,6 +351,7 @@ type LSPDefinedFields struct {
 	CostWarningThresholdBytes      bool
 	CostWarningThresholdUSD        bool
 	CostPricePerTiBUSD             bool
+	CostCurrencySymbol             bool
 	CostDryRunDebounceMs           bool
 }
 
@@ -334,6 +381,7 @@ func (d LSPDefinedFields) anyCostField() bool {
 		d.CostWarningThresholdBytes ||
 		d.CostWarningThresholdUSD ||
 		d.CostPricePerTiBUSD ||
+		d.CostCurrencySymbol ||
 		d.CostDryRunDebounceMs
 }
 
@@ -464,6 +512,10 @@ func applyDefinedCostLSPOptions(dst, src *LSPOptions, def LSPDefinedFields) {
 
 	if def.CostPricePerTiBUSD {
 		dst.CostPricePerTiBUSD = src.CostPricePerTiBUSD
+	}
+
+	if def.CostCurrencySymbol {
+		dst.CostCurrencySymbol = src.CostCurrencySymbol
 	}
 
 	if def.CostDryRunDebounceMs {
@@ -604,6 +656,7 @@ func decodeLSPOptions(
 		CostWarningThresholdBytes:      md.IsDefined("lsp", "cost_warning_threshold_bytes"),
 		CostWarningThresholdUSD:        md.IsDefined("lsp", "cost_warning_threshold_usd"),
 		CostPricePerTiBUSD:             md.IsDefined("lsp", "cost_price_per_tib_usd"),
+		CostCurrencySymbol:             md.IsDefined("lsp", "cost_currency_symbol"),
 		CostDryRunDebounceMs:           md.IsDefined("lsp", "cost_dry_run_debounce_ms"),
 	}
 

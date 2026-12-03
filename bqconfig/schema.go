@@ -369,7 +369,11 @@ var settingDocs = []settingDoc{
 	},
 	{
 		path: "cost.price_per_tib", title: "Price per TiB", kind: KindFloat, min: minimum(0),
-		desc: "On-demand price in US dollars per TiB scanned, used to show query costs.",
+		desc: "On-demand price per TiB scanned in the configured currency, used to estimate query costs.",
+	},
+	{
+		path: "cost.currency_symbol", title: "Currency Symbol", kind: KindString,
+		desc: "Short symbol (such as \"$\" or \"€\") prefixed to formatted query cost estimates; label only, with price_per_tib read in the same currency.",
 	},
 	{
 		path: "cost.max_bytes_billed", title: "Maximum Bytes Billed", kind: KindSize,
@@ -438,6 +442,7 @@ func settingDefaults() map[string]any {
 	lsp := DefaultLSPOptions()
 	out["cost.severity"] = string(lsp.CostDiagnosticSeverity)
 	out["cost.price_per_tib"] = lsp.CostPricePerTiBUSD
+	out["cost.currency_symbol"] = lsp.CostCurrencySymbol
 
 	return out
 }
@@ -516,8 +521,13 @@ func validateSetting(cfgPath, path string, value any) error {
 		return &settingError{msg: fmt.Sprintf("encoded value exceeds the %d-byte config file limit", MaxFileBytes)}
 	}
 
-	if _, err := parseFile(cfgPath, buf.Bytes()); err != nil {
+	parsed, err := parseFile(cfgPath, buf.Bytes())
+	if err != nil {
 		return newSettingError(err, cfgPath)
+	}
+	if path == "cost.currency_symbol" && len(parsed.warnings) > 0 {
+		msg := strings.TrimPrefix(parsed.warnings[0], "config "+cfgPath+" [cost]: ")
+		return &settingError{msg: msg}
 	}
 
 	return nil

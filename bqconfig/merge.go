@@ -12,7 +12,7 @@ import (
 )
 
 // costKeys are the settable [cost] keys.
-var costKeys = []string{"warn_above", "severity", "price_per_tib", "max_bytes_billed"}
+var costKeys = []string{"warn_above", "severity", "price_per_tib", "currency_symbol", "max_bytes_billed"}
 
 // lintMapFields are [lint] tables whose own keys may be unset one by one.
 var lintMapFields = []string{"severity", "per_file_ignores", "rules"}
@@ -250,6 +250,7 @@ func (c *parsedConfig) ownSources() map[string]string {
 		"cost.warn_above":       c.lspDefined.CostWarningThresholdBytes || c.lspDefined.CostWarningThresholdUSD,
 		"cost.severity":         c.lspDefined.CostDiagnosticSeverity,
 		"cost.price_per_tib":    c.lspDefined.CostPricePerTiBUSD,
+		"cost.currency_symbol":  c.lspDefined.CostCurrencySymbol,
 		"cost.max_bytes_billed": c.maxBytes != 0,
 	}
 
@@ -356,6 +357,8 @@ func (c *parsedConfig) unsetCost(key string) {
 		c.lsp.CostDiagnosticSeverity, c.lspDefined.CostDiagnosticSeverity = def.CostDiagnosticSeverity, false
 	case "price_per_tib":
 		c.lsp.CostPricePerTiBUSD, c.lspDefined.CostPricePerTiBUSD = def.CostPricePerTiBUSD, false
+	case "currency_symbol":
+		c.lsp.CostCurrencySymbol, c.lspDefined.CostCurrencySymbol = def.CostCurrencySymbol, false
 	case "max_bytes_billed":
 		c.maxBytes = 0
 	}

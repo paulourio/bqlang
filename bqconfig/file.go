@@ -145,6 +145,7 @@ type rawCost struct {
 	WarnAbove      *string   `toml:"warn_above"`
 	Severity       *Severity `toml:"severity"`
 	PricePerTiB    *float64  `toml:"price_per_tib"`
+	CurrencySymbol *string   `toml:"currency_symbol"`
 	MaxBytesBilled *string   `toml:"max_bytes_billed"`
 }
 
@@ -384,6 +385,16 @@ func (c *parsedConfig) applyCost(cost rawCost) error {
 
 		c.lsp.CostPricePerTiBUSD = *cost.PricePerTiB
 		c.lspDefined.CostPricePerTiBUSD = true
+	}
+
+	if cost.CurrencySymbol != nil {
+		sym, symErr := NormalizeCurrencySymbol(*cost.CurrencySymbol)
+		if symErr != nil {
+			c.warnings = append(c.warnings, fmt.Sprintf("config %s [cost]: %v; using %q", c.configPath, symErr, DefaultCostCurrencySymbol))
+		}
+
+		c.lsp.CostCurrencySymbol = sym
+		c.lspDefined.CostCurrencySymbol = true
 	}
 
 	if cost.MaxBytesBilled != nil {
