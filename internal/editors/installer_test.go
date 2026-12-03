@@ -1394,3 +1394,698 @@ func TestInstallHeadlessPrunesStaleVersionsAndUpdatesExtensionsJSON(t *testing.T
 	require.NoError(t, err)
 	assert.Empty(t, leftover)
 }
+
+func TestVSCodeExtensionStartupDidChangeDeduplication(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not available on PATH")
+	}
+
+	extDir := t.TempDir()
+	require.NoError(t, editors.Export(editors.TargetVSCodeDir, extDir, editors.Options{
+		Version: "1.15.0",
+		BinPath: "/usr/local/bin/bqpls",
+	}))
+
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const { EventEmitter } = require('events');
+
+const extSource = fs.readFileSync(process.argv[1], 'utf8');
+
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+}
+class Range {
+  constructor(start, end) { this.start = start; this.end = end; }
+}
+
+let releaseInit = null;
+const sentMessages = [];
+function makeDelayedInitProc() {
+  const proc = new EventEmitter();
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.exitCode = null;
+  proc.signalCode = null;
+  proc.killed = false;
+  let buf = Buffer.alloc(0);
+  const reply = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const hdr = Buffer.from('Content-Length: ' + body.length + '\r\n\r\n', 'ascii');
+    proc.stdout.emit('data', Buffer.concat([hdr, body]));
+  };
+  proc.stdin = {
+    destroyed: false,
+    write(chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        const len = parseInt(/content-length:\s*(\d+)/i.exec(buf.slice(0, idx).toString('ascii'))[1], 10);
+        if (buf.length < idx + 4 + len) return;
+        const msg = JSON.parse(buf.slice(idx + 4, idx + 4 + len).toString('utf8'));
+        buf = buf.slice(idx + 4 + len);
+        sentMessages.push(msg);
+        if (msg.method === 'initialize') {
+          releaseInit = () => reply({ jsonrpc: '2.0', id: msg.id, result: { capabilities: {} } });
+        }
+      }
+    }
+  };
+  proc.kill = () => { proc.killed = true; proc.exitCode = 0; proc.emit('exit', 0, 'SIGTERM'); };
+  return proc;
+}
+
+const doc = {
+  uri: { toString: () => 'file:///workspace/q.sql' },
+  languageId: 'bqlang',
+  version: 1,
+  text: 'SELECT 1',
+  getText() { return this.text; }
+};
+
+let onDidChangeHandler = null;
+let onDidCloseHandler = null;
+let onDidOpenHandler = null;
+const vscodeMock = {
+  Position,
+  Range,
+  Uri: { parse: (s) => ({ toString: () => s }) },
+  CodeActionKind: {
+    Source: { value: 'source' },
+    Empty: { append: (s) => ({ value: s }) },
+    QuickFix: { value: 'quickfix', append: (s) => ({ value: 'quickfix.' + s }) },
+    SourceFixAll: { value: 'source.fixAll', append: (s) => ({ value: 'source.fixAll.' + s }) }
+  },
+  SemanticTokensLegend: function() {},
+  StatusBarAlignment: { Right: 2 },
+  EventEmitter: function() { return { event: () => {}, fire: () => {}, dispose: () => {} }; },
+  window: {
+    createOutputChannel: () => ({ appendLine: () => {}, dispose: () => {} }),
+    createStatusBarItem: () => ({ show: () => {}, hide: () => {}, dispose: () => {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
+    onDidChangeTextEditorSelection: () => ({ dispose: () => {} }),
+    activeTextEditor: null
+  },
+  commands: { registerCommand: () => ({ dispose: () => {} }) },
+  languages: {
+    createDiagnosticCollection: () => ({ set: () => {}, delete: () => {}, clear: () => {}, dispose: () => {} }),
+    registerDocumentSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerDocumentRangeSemanticTokensProvider: () => ({ dispose: () => {} }),
+    registerHoverProvider: () => ({ dispose: () => {} }),
+    registerCompletionItemProvider: () => ({ dispose: () => {} }),
+    registerInlineCompletionItemProvider: () => ({ dispose: () => {} }),
+    registerDefinitionProvider: () => ({ dispose: () => {} }),
+    registerDocumentSymbolProvider: () => ({ dispose: () => {} }),
+    registerSignatureHelpProvider: () => ({ dispose: () => {} }),
+    registerCodeLensProvider: () => ({ dispose: () => {} }),
+    registerCodeActionsProvider: () => ({ dispose: () => {} }),
+    registerDocumentFormattingEditProvider: () => ({ dispose: () => {} })
+  },
+  workspace: {
+    workspaceFolders: [],
+    textDocuments: [doc],
+    getConfiguration: () => ({ inspect: () => undefined, get: () => undefined }),
+    onDidOpenTextDocument: (fn) => { onDidOpenHandler = fn; return { dispose: () => {} }; },
+    onDidChangeTextDocument: (fn) => { onDidChangeHandler = fn; return { dispose: () => {} }; },
+    onWillSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidSaveTextDocument: () => ({ dispose: () => {} }),
+    onDidCloseTextDocument: (fn) => { onDidCloseHandler = fn; return { dispose: () => {} }; },
+    onDidChangeConfiguration: () => ({ dispose: () => {} })
+  }
+};
+
+const cpMock = { spawn: () => makeDelayedInitProc() };
+const sandbox = {
+  require: (mod) => {
+    if (mod === 'vscode') return vscodeMock;
+    if (mod === 'child_process') return cpMock;
+    return require(mod);
+  },
+  module: { exports: {} },
+  exports: {},
+  Buffer,
+  process,
+  setTimeout,
+  clearTimeout
+};
+
+vm.runInNewContext(extSource + '\nmodule.exports._activate = activate;', sandbox);
+
+(async () => {
+  sandbox.module.exports._activate({ subscriptions: [] });
+  await new Promise((r) => setImmediate(r));
+
+  // User types twice while initialize is still in flight.
+  doc.version = 2;
+  doc.text = 'SELECT 12';
+  onDidChangeHandler({
+    document: doc,
+    contentChanges: [{ range: new Range(new Position(0, 8), new Position(0, 8)), rangeLength: 0, text: '2' }]
+  });
+
+  doc.version = 3;
+  doc.text = 'SELECT 123';
+  onDidChangeHandler({
+    document: doc,
+    contentChanges: [{ range: new Range(new Position(0, 9), new Position(0, 9)), rangeLength: 0, text: '3' }]
+  });
+
+  // Complete initialize: didOpen sends v3, queued v2 & v3 didChange events must be dropped.
+  releaseInit();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const afterStartupOpens = sentMessages.filter((m) => m.method === 'textDocument/didOpen');
+  const afterStartupChanges = sentMessages.filter((m) => m.method === 'textDocument/didChange');
+
+  // Fire two synchronous edits after startup to verify captured eventVersion ordering.
+  doc.version = 4;
+  doc.text = 'SELECT 1234';
+  onDidChangeHandler({
+    document: doc,
+    contentChanges: [{ range: new Range(new Position(0, 10), new Position(0, 10)), rangeLength: 0, text: '4' }]
+  });
+  doc.version = 5;
+  doc.text = 'SELECT 12345';
+  onDidChangeHandler({
+    document: doc,
+    contentChanges: [{ range: new Range(new Position(0, 11), new Position(0, 11)), rangeLength: 0, text: '5' }]
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const postEditChanges = sentMessages
+    .filter((m) => m.method === 'textDocument/didChange')
+    .map((m) => ({ version: m.params.textDocument.version, text: m.params.contentChanges[0].text }));
+
+  // Close and reopen at version 1 to verify didClose clears docVersions.
+  onDidCloseHandler(doc);
+  doc.version = 1;
+  doc.text = 'SELECT 9';
+  onDidOpenHandler(doc);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const allOpens = sentMessages
+    .filter((m) => m.method === 'textDocument/didOpen')
+    .map((m) => ({ version: m.params.textDocument.version, text: m.params.textDocument.text }));
+
+  process.stdout.write(JSON.stringify({
+    startupOpenCount: afterStartupOpens.length,
+    startupOpenVersion: afterStartupOpens[0].params.textDocument.version,
+    startupOpenText: afterStartupOpens[0].params.textDocument.text,
+    startupDidChangeCount: afterStartupChanges.length,
+    postEditChanges,
+    allOpens
+  }));
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, filepath.Join(extDir, "extension.js"))
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "node execution failed: %s", string(out))
+
+	var got struct {
+		StartupOpenCount      int    `json:"startupOpenCount"`
+		StartupOpenVersion    int    `json:"startupOpenVersion"`
+		StartupOpenText       string `json:"startupOpenText"`
+		StartupDidChangeCount int    `json:"startupDidChangeCount"`
+		PostEditChanges       []struct {
+			Version int    `json:"version"`
+			Text    string `json:"text"`
+		} `json:"postEditChanges"`
+		AllOpens []struct {
+			Version int    `json:"version"`
+			Text    string `json:"text"`
+		} `json:"allOpens"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got), "raw output: %s", string(out))
+
+	assert.Equal(t, 1, got.StartupOpenCount)
+	assert.Equal(t, 3, got.StartupOpenVersion)
+	assert.Equal(t, "SELECT 123", got.StartupOpenText)
+	assert.Equal(t, 0, got.StartupDidChangeCount, "queued pre-init didChange events <= didOpen version must be dropped")
+	require.Len(t, got.PostEditChanges, 2)
+	assert.Equal(t, 4, got.PostEditChanges[0].Version)
+	assert.Equal(t, "4", got.PostEditChanges[0].Text)
+	assert.Equal(t, 5, got.PostEditChanges[1].Version)
+	assert.Equal(t, "5", got.PostEditChanges[1].Text)
+	require.Len(t, got.AllOpens, 2)
+	assert.Equal(t, 1, got.AllOpens[1].Version)
+	assert.Equal(t, "SELECT 9", got.AllOpens[1].Text)
+}
+
+func TestVSCodeExtensionFramingNotificationsCodeActionsSettingsAndCurrency(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not available on PATH")
+	}
+
+	extDir := t.TempDir()
+	require.NoError(t, editors.Export(editors.TargetVSCodeDir, extDir, editors.Options{
+		Version: "1.15.0",
+		BinPath: "/usr/local/bin/bqpls",
+	}))
+
+	script := `
+const fs = require('fs');
+const vm = require('vm');
+const { EventEmitter } = require('events');
+
+const extSource = fs.readFileSync(process.argv[1], 'utf8');
+
+class Position {
+  constructor(line, character) { this.line = line; this.character = character; }
+}
+class Range {
+  constructor(start, end) { this.start = start; this.end = end; }
+}
+class Diagnostic {
+  constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity; }
+}
+class CodeAction {
+  constructor(title, kind) { this.title = title; this.kind = kind; }
+}
+class MarkdownString {
+  constructor(val = '') {
+    this.parts = [];
+    if (val) this.parts.push(val);
+  }
+  appendMarkdown(val) { this.parts.push(val); }
+  appendText(val) { this.parts.push(val); }
+}
+
+let mockInspected = {};
+let mockValues = {};
+const vscodeMock = {
+  Position,
+  Range,
+  Diagnostic,
+  CodeAction,
+  MarkdownString,
+  DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  DiagnosticTag: { Unnecessary: 1, Deprecated: 2 },
+  Uri: { parse: (s) => ({ toString: () => s }) },
+  CodeActionKind: {
+    Source: { value: 'source' },
+    Empty: { append: (s) => ({ value: s }) },
+    QuickFix: { value: 'quickfix', append: (s) => ({ value: 'quickfix.' + s }) },
+    SourceFixAll: { value: 'source.fixAll', append: (s) => ({ value: 'source.fixAll.' + s }) }
+  },
+  SemanticTokensLegend: function() {},
+  workspace: {
+    textDocuments: [],
+    getConfiguration: () => ({
+      inspect: (k) => mockInspected[k],
+      get: (k) => mockValues[k]
+    })
+  }
+};
+
+const sandbox = {
+  require: (mod) => (mod === 'vscode' ? vscodeMock : require(mod)),
+  module: { exports: {} },
+  exports: {},
+  Buffer,
+  process,
+  setTimeout,
+  clearTimeout
+};
+
+vm.runInNewContext(
+  extSource + '\nmodule.exports._test = { BqplsClient, convertLspCodeAction, readLspSettings, formatPreciseUsd, buildCostTooltip };',
+  sandbox
+);
+const { BqplsClient, convertLspCodeAction, readLspSettings, formatPreciseUsd, buildCostTooltip } = sandbox.module.exports._test;
+
+function frame(obj) {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  return Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n', 'ascii'), body]);
+}
+
+function makeClient() {
+  const diagSets = [];
+  const costEvents = [];
+  const logs = [];
+  const client = new BqplsClient(
+    { appendLine: (line) => logs.push(line) },
+    { set: (uri, diags) => diagSets.push({ uri: uri.toString(), count: diags.length }), delete: () => {} },
+    { fire: () => {} },
+    { fire: () => {} },
+    (params) => costEvents.push(params)
+  );
+  const proc = new EventEmitter();
+  proc.killed = false;
+  proc.stdin = { destroyed: false, write: () => true };
+  proc.kill = () => { proc.killed = true; };
+  client.proc = proc;
+  client.initialized = true;
+  return { client, proc, diagSets, costEvents, logs };
+}
+
+(async () => {
+  // 1. Chunked framing: split header + multi-chunk large body + concatenated second frame.
+  const c1 = makeClient();
+  const docUri = 'file:///workspace/a.sql';
+  const doc = { uri: { toString: () => docUri }, languageId: 'bqlang', version: 3, getText: () => 'SELECT 1' };
+  c1.client.didOpen(doc);
+
+  const bigPayload = 'x'.repeat(20000);
+  const f1 = frame({ jsonrpc: '2.0', id: 1, result: { text: bigPayload } });
+  const f2 = frame({ jsonrpc: '2.0', id: 2, result: { ok: true } });
+  let res1 = null;
+  let res2 = null;
+  c1.client.pending.set(1, { resolve: (v) => { res1 = v; }, reject: () => {} });
+  c1.client.pending.set(2, { resolve: (v) => { res2 = v; }, reject: () => {} });
+
+  // Split header mid-delimiter and body across many chunks, ending with f2 concatenated.
+  c1.client._onStdoutData(f1.subarray(0, 8));
+  c1.client._onStdoutData(f1.subarray(8, 22));
+  for (let off = 22; off < f1.length; off += 1024) {
+    const end = Math.min(off + 1024, f1.length);
+    if (end === f1.length) {
+      c1.client._onStdoutData(Buffer.concat([f1.subarray(off, end), f2]));
+    } else {
+      c1.client._onStdoutData(f1.subarray(off, end));
+    }
+  }
+
+  // 2. Stale & post-didClose publishDiagnostics and bqpls/queryCost must be dropped.
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'textDocument/publishDiagnostics',
+    params: { uri: docUri, version: 2, diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: 'stale' }] }
+  }));
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'textDocument/publishDiagnostics',
+    params: { uri: docUri, version: 3, diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: 'current' }] }
+  }));
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'bqpls/queryCost',
+    params: { uri: docUri, version: 2, enabled: true, status: 'ok', summary: 'stale' }
+  }));
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'bqpls/queryCost',
+    params: { uri: docUri, version: 3, enabled: true, status: 'ok', summary: 'current' }
+  }));
+
+  c1.client.didClose(doc);
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'textDocument/publishDiagnostics',
+    params: { uri: docUri, version: 3, diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: 'post-close' }] }
+  }));
+  c1.client._onStdoutData(frame({
+    jsonrpc: '2.0',
+    method: 'bqpls/queryCost',
+    params: { uri: docUri, version: 3, enabled: true, status: 'ok', summary: 'post-close' }
+  }));
+
+  // 3. Malformed header must reset/kill connection and NEVER slice headerEnd+4 to deliver trailing frame.
+  const c2 = makeClient();
+  c2.client.didOpen(doc);
+  let c2Rejected = '';
+  c2.client.pending.set(1, { resolve: () => {}, reject: (e) => { c2Rejected = e.message; } });
+  const trailing = frame({
+    jsonrpc: '2.0',
+    method: 'bqpls/queryCost',
+    params: { uri: docUri, version: 3, enabled: true, status: 'ok', summary: 'leaked' }
+  });
+  c2.client._onStdoutData(Buffer.concat([Buffer.from('Malformed-Header-Line\r\n\r\n', 'ascii'), trailing]));
+
+  // 4. Oversized Content-Length (> 32 MiB) must reject and reset connection.
+  const c3 = makeClient();
+  let c3Rejected = '';
+  c3.client.pending.set(1, { resolve: () => {}, reject: (e) => { c3Rejected = e.message; } });
+  c3.client._onStdoutData(Buffer.from('Content-Length: 33554433\r\n\r\n', 'ascii'));
+
+  // 5. Unterminated oversized header (> 16 KiB) must reject and reset connection.
+  const c4 = makeClient();
+  let c4Rejected = '';
+  c4.client.pending.set(1, { resolve: () => {}, reject: (e) => { c4Rejected = e.message; } });
+  c4.client._onStdoutData(Buffer.alloc(16 * 1024 + 10, 'A'));
+
+  // 6. convertLspCodeAction preserves arbitrary item.command and maps bqpls.applyFixAll -> bqpls.fixAll.
+  const bareCustom = convertLspCodeAction({ title: 'Refresh cost', command: 'bqpls.refreshCost', arguments: [docUri] }, []);
+  const bareFixAll = convertLspCodeAction({ title: 'Fix all', command: 'bqpls.applyFixAll', arguments: [docUri] }, []);
+  const literalCustom = convertLspCodeAction({
+    title: 'Explain rule',
+    kind: 'quickfix',
+    command: { title: 'Explain', command: 'bqpls.explainRule', arguments: ['AL01'] }
+  }, []);
+
+  // 7. readLspSettings sends explicit workspace/folder empty "" and [] overrides, skips global-only empty.
+  mockInspected = {
+    defaultProject: { globalValue: 'global-proj', workspaceFolderValue: '' },
+    defaultDataset: { globalValue: '' },
+    schemaDirs: { globalValue: ['./global-schemas'], workspaceValue: [] },
+    gcloudPath: { globalValue: '   ' }
+  };
+  mockValues = {
+    defaultProject: '',
+    defaultDataset: '',
+    schemaDirs: [],
+    gcloudPath: '   '
+  };
+  const settings = readLspSettings();
+
+  // 8. formatPreciseUsd and buildCostTooltip honor bqpls.costCurrencySymbol.
+  mockInspected = { costCurrencySymbol: { workspaceValue: '€' } };
+  mockValues = { costCurrencySymbol: '€' };
+  const euroZero = formatPreciseUsd(0);
+  const euroSmall = formatPreciseUsd(0.005);
+  const euroBig = formatPreciseUsd(1.25);
+  const euroTooltip = buildCostTooltip({
+    uri: docUri,
+    enabled: true,
+    status: 'ok',
+    source: 'dry_run',
+    formattedBytes: '1.00 GiB',
+    totalEstimatedCostUsd: 0.005,
+    statements: [
+      { formattedBytes: '512 MiB', estimatedCostUsd: 0.0025 },
+      { formattedBytes: '512 MiB', estimatedCostUsd: 0.0025 }
+    ]
+  }, { formattedBytes: '512 MiB', estimatedCostUsd: 0.0025 }).parts.join('');
+
+  // Fallback to formattedCost symbol when VS Code costCurrencySymbol is unconfigured.
+  mockInspected = {};
+  mockValues = {};
+  const poundTooltip = buildCostTooltip({
+    uri: docUri,
+    enabled: true,
+    status: 'ok',
+    source: 'offline',
+    formattedBytes: '2.00 GiB',
+    formattedCost: '£0.01',
+    totalEstimatedCostUsd: 0.012,
+    statements: [{ formattedBytes: '2.00 GiB', estimatedCostUsd: 0.012 }]
+  }, null).parts.join('');
+
+  process.stdout.write(JSON.stringify({
+    chunkedLen: res1 ? res1.text.length : -1,
+    concatOk: Boolean(res2 && res2.ok),
+    bufferedAfterParse: c1.client._bufferedBytes,
+    diagSets: c1.diagSets,
+    costSummaries: c1.costEvents.map((e) => e.summary),
+    malformedKilled: c2.proc.killed,
+    malformedProcCleared: c2.client.proc === null,
+    malformedRejected: c2Rejected,
+    malformedLeakedCosts: c2.costEvents.length,
+    oversizeFrameKilled: c3.proc.killed,
+    oversizeFrameRejected: c3Rejected,
+    oversizeHeaderKilled: c4.proc.killed,
+    oversizeHeaderRejected: c4Rejected,
+    bareCustomCmd: bareCustom.command.command,
+    bareCustomArgs: bareCustom.command.arguments,
+    bareFixAllCmd: bareFixAll.command.command,
+    literalCustomCmd: literalCustom.command.command,
+    settings,
+    euroZero,
+    euroSmall,
+    euroBig,
+    euroTooltip,
+    poundTooltip
+  }));
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+`
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, filepath.Join(extDir, "extension.js"))
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "node execution failed: %s", string(out))
+
+	var got struct {
+		ChunkedLen         int  `json:"chunkedLen"`
+		ConcatOk           bool `json:"concatOk"`
+		BufferedAfterParse int  `json:"bufferedAfterParse"`
+		DiagSets           []struct {
+			URI   string `json:"uri"`
+			Count int    `json:"count"`
+		} `json:"diagSets"`
+		CostSummaries          []string       `json:"costSummaries"`
+		MalformedKilled        bool           `json:"malformedKilled"`
+		MalformedProcCleared   bool           `json:"malformedProcCleared"`
+		MalformedRejected      string         `json:"malformedRejected"`
+		MalformedLeakedCosts   int            `json:"malformedLeakedCosts"`
+		OversizeFrameKilled    bool           `json:"oversizeFrameKilled"`
+		OversizeFrameRejected  string         `json:"oversizeFrameRejected"`
+		OversizeHeaderKilled   bool           `json:"oversizeHeaderKilled"`
+		OversizeHeaderRejected string         `json:"oversizeHeaderRejected"`
+		BareCustomCmd          string         `json:"bareCustomCmd"`
+		BareCustomArgs         []string       `json:"bareCustomArgs"`
+		BareFixAllCmd          string         `json:"bareFixAllCmd"`
+		LiteralCustomCmd       string         `json:"literalCustomCmd"`
+		Settings               map[string]any `json:"settings"`
+		EuroZero               string         `json:"euroZero"`
+		EuroSmall              string         `json:"euroSmall"`
+		EuroBig                string         `json:"euroBig"`
+		EuroTooltip            string         `json:"euroTooltip"`
+		PoundTooltip           string         `json:"poundTooltip"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got), "raw output: %s", string(out))
+
+	// Framing & notifications.
+	assert.Equal(t, 20000, got.ChunkedLen)
+	assert.True(t, got.ConcatOk)
+	assert.Equal(t, 0, got.BufferedAfterParse)
+	require.Len(t, got.DiagSets, 1, "stale and post-didClose publishDiagnostics must be dropped")
+	assert.Equal(t, "file:///workspace/a.sql", got.DiagSets[0].URI)
+	assert.Equal(t, []string{"current"}, got.CostSummaries, "stale and post-didClose queryCost must be dropped")
+
+	// Malformed & oversized framing errors.
+	assert.True(t, got.MalformedKilled)
+	assert.True(t, got.MalformedProcCleared)
+	assert.Contains(t, got.MalformedRejected, "invalid LSP header")
+	assert.Equal(t, 0, got.MalformedLeakedCosts, "malformed header must not slice headerEnd+4 and parse trailing bytes")
+	assert.True(t, got.OversizeFrameKilled)
+	assert.Contains(t, got.OversizeFrameRejected, "exceeds")
+	assert.True(t, got.OversizeHeaderKilled)
+	assert.Contains(t, got.OversizeHeaderRejected, "header exceeds")
+
+	// convertLspCodeAction.
+	assert.Equal(t, "bqpls.refreshCost", got.BareCustomCmd)
+	assert.Equal(t, []string{"file:///workspace/a.sql"}, got.BareCustomArgs)
+	assert.Equal(t, "bqpls.fixAll", got.BareFixAllCmd)
+	assert.Equal(t, "bqpls.explainRule", got.LiteralCustomCmd)
+
+	// readLspSettings workspace/folder empty overrides.
+	assert.Contains(t, got.Settings, "defaultProject")
+	assert.IsType(t, "", got.Settings["defaultProject"])
+	assert.Empty(t, got.Settings["defaultProject"])
+	assert.Contains(t, got.Settings, "schemaDirs")
+	assert.Equal(t, []any{}, got.Settings["schemaDirs"])
+	assert.NotContains(t, got.Settings, "defaultDataset")
+	assert.NotContains(t, got.Settings, "gcloudPath")
+
+	// formatPreciseUsd & buildCostTooltip currency symbol.
+	assert.Equal(t, "€0.00", got.EuroZero)
+	assert.Equal(t, "€0.0050", got.EuroSmall)
+	assert.Equal(t, "€1.25", got.EuroBig)
+	assert.Contains(t, got.EuroTooltip, "€0.0025")
+	assert.Contains(t, got.EuroTooltip, "€0.0050")
+	assert.NotContains(t, got.EuroTooltip, "$")
+	assert.Contains(t, got.PoundTooltip, "£0.01")
+}
+
+func TestInstallNeovimQueryCostDoesNotResurrectWipedBuffer(t *testing.T) {
+	nvimBin, err := exec.LookPath("nvim")
+	if err != nil {
+		t.Skip("nvim not installed in PATH")
+	}
+
+	home := t.TempDir()
+	xdgData := t.TempDir()
+	xdgCfg := t.TempDir()
+	xdgState := t.TempDir()
+	xdgCache := t.TempDir()
+
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+	t.Setenv("XDG_CACHE_HOME", xdgCache)
+
+	// Provide a fake executable bqpls binary so M.attach reaches vim.lsp.start.
+	fakeBin := filepath.Join(t.TempDir(), "bqpls")
+	require.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	require.NoError(t, editors.InstallNeovim(editors.Options{BinPath: fakeBin}))
+
+	ws := t.TempDir()
+	fileA := filepath.Join(ws, "query.sql")
+	fileABak := filepath.Join(ws, "query.sql.bak")
+	fileUnloaded := filepath.Join(ws, "unloaded.sql")
+	for _, p := range []string{fileA, fileABak, fileUnloaded} {
+		require.NoError(t, os.WriteFile(p, []byte("SELECT 1;\n"), 0o644))
+	}
+
+	checkLua := filepath.Join(ws, "check_query_cost.lua")
+	script := fmt.Sprintf(`
+local ok, err = xpcall(function()
+  local bqpls = require("bqpls")
+  local captured_handler = nil
+  local orig_start = vim.lsp.start
+  vim.lsp.start = function(cfg)
+    captured_handler = cfg.handlers and cfg.handlers["bqpls/queryCost"]
+    return 1
+  end
+
+  vim.cmd.edit(vim.fn.fnameescape(%q))
+  local buf_bak = vim.api.nvim_get_current_buf()
+
+  vim.cmd.edit(vim.fn.fnameescape(%q))
+  local buf_a = vim.api.nvim_get_current_buf()
+  local uri_a = vim.uri_from_bufnr(buf_a)
+
+  bqpls.attach(buf_a)
+  assert(type(captured_handler) == "function", "expected bqpls/queryCost handler")
+
+  -- Loaded buffer receives query cost.
+  captured_handler(nil, { uri = uri_a, enabled = true, status = "ok", summary = "Est. 1 GiB ($0.01)" })
+  assert(bqpls._costs[buf_a] and bqpls._costs[buf_a].summary == "Est. 1 GiB ($0.01)", "expected cost for loaded buffer")
+
+  -- Wipe query.sql and ensure late notification neither resurrects it nor hits query.sql.bak.
+  vim.cmd("bwipeout! " .. buf_a)
+  assert(bqpls._costs[buf_a] == nil, "BufWipeout autocmd must clear cost")
+  local count_before = #vim.api.nvim_list_bufs()
+
+  captured_handler(nil, { uri = uri_a, enabled = true, status = "ok", summary = "Est. 9 GiB ($0.05)" })
+  assert(#vim.api.nvim_list_bufs() == count_before, "handle_query_cost must not resurrect wiped buffer")
+  assert(bqpls._costs[buf_a] == nil, "wiped buffer must not get cost")
+  assert(bqpls._costs[buf_bak] == nil, "prefix-similar open buffer must not receive wiped buffer cost")
+
+  -- Unloaded buffer (bufadd without bufload) must also be ignored.
+  local buf_unloaded = vim.fn.bufadd(%q)
+  assert(not vim.api.nvim_buf_is_loaded(buf_unloaded), "expected unloaded buffer")
+  local uri_unloaded = vim.uri_from_bufnr(buf_unloaded)
+  captured_handler(nil, { uri = uri_unloaded, enabled = true, status = "ok", summary = "Est. 2 GiB ($0.02)" })
+  assert(bqpls._costs[buf_unloaded] == nil, "unloaded buffer must not get cost")
+
+  vim.lsp.start = orig_start
+end, debug.traceback)
+if not ok then
+  io.stderr:write(tostring(err) .. "\n")
+  vim.cmd("cquit 1")
+end
+vim.cmd("qa!")
+`, fileABak, fileA, fileUnloaded)
+	require.NoError(t, os.WriteFile(checkLua, []byte(script), 0o600))
+
+	cmd := exec.CommandContext(t.Context(), nvimBin, "--headless", "-u", "NORC", "-i", "NONE", "-S", checkLua)
+	out, runErr := cmd.CombinedOutput()
+	require.NoError(t, runErr, "nvim --headless failed:\n%s", string(out))
+}

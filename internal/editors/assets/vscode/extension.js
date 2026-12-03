@@ -177,12 +177,19 @@ function textEditsFor(lspEdit, uriStr) {
   return edits.map((ed) => vscode.TextEdit.replace(fromLspRange(ed.range), ed.newText || ''));
 }
 
+const MAX_LSP_HEADER_BYTES = 16 * 1024;
+const MAX_LSP_FRAME_BYTES = 32 * 1024 * 1024;
+
+function mapLspCommandName(commandName) {
+  return commandName === 'bqpls.applyFixAll' ? 'bqpls.fixAll' : commandName;
+}
+
 function convertLspCodeAction(item, vscodeDiags) {
   if (typeof item.command === 'string') {
     const cmdAction = new vscode.CodeAction(item.title || '', vscode.CodeActionKind.Source);
     cmdAction.command = {
       title: item.title || '',
-      command: 'bqpls.fixAll',
+      command: mapLspCommandName(item.command),
       arguments: Array.isArray(item.arguments) ? item.arguments : []
     };
     return cmdAction;
@@ -198,13 +205,14 @@ function convertLspCodeAction(item, vscodeDiags) {
   }
   if (item.edit) {
     action.edit = toWorkspaceEdit(item.edit);
-  } else if (item.command && item.command.command === 'bqpls.applyFixAll') {
+  }
+  if (item.command && typeof item.command.command === 'string') {
     action.command = {
       title: item.command.title || item.title || '',
-      command: 'bqpls.fixAll',
+      command: mapLspCommandName(item.command.command),
       arguments: Array.isArray(item.command.arguments) ? item.command.arguments : []
     };
-  } else {
+  } else if (!item.edit) {
     rawCodeActions.set(action, item);
   }
   return action;
@@ -312,6 +320,18 @@ function isExplicitlyConfigured(inspected) {
   );
 }
 
+function hasWorkspaceOverride(inspected) {
+  if (!inspected) {
+    return false;
+  }
+  return (
+    inspected.workspaceFolderLanguageValue !== undefined ||
+    inspected.workspaceLanguageValue !== undefined ||
+    inspected.workspaceFolderValue !== undefined ||
+    inspected.workspaceValue !== undefined
+  );
+}
+
 function mergeProjectTtlScope(dst, rawObj) {
   if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
     return false;
@@ -414,10 +434,11 @@ function readLspSettings() {
     if (val === undefined || val === null) {
       continue;
     }
-    if (typeof val === 'string' && val.trim() === '') {
+    const workspaceOverride = hasWorkspaceOverride(inspected);
+    if (typeof val === 'string' && val.trim() === '' && !workspaceOverride) {
       continue;
     }
-    if (Array.isArray(val) && val.length === 0) {
+    if (Array.isArray(val) && val.length === 0 && !workspaceOverride) {
       continue;
     }
     settings[key] = val;
@@ -437,11 +458,16 @@ class BqplsClient {
     this.codeLensRefreshEmitter = codeLensRefreshEmitter;
     this.onQueryCost = onQueryCost;
     this.proc = null;
-    this.buffer = Buffer.alloc(0);
+    this.maxHeaderBytes = MAX_LSP_HEADER_BYTES;
+    this.maxFrameBytes = MAX_LSP_FRAME_BYTES;
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._expectedLength = null;
     this.nextId = 1;
     this.pending = new Map();
     this.resultIds = new Map();
     this.openDocs = new Set();
+    this.docVersions = new Map();
     this.initialized = false;
     this.startPromise = null;
     this.disposed = false;
@@ -485,7 +511,7 @@ class BqplsClient {
       stdio: ['pipe', 'pipe', 'pipe']
     });
     this.proc = proc;
-    this.buffer = Buffer.alloc(0);
+    this._resetReadBuffer();
     this.initialized = false;
 
     proc.stdout.on('data', (chunk) => {
@@ -510,8 +536,10 @@ class BqplsClient {
       this.output.appendLine(`bqpls process error: ${err.message}`);
       this._rejectAllPending(err);
       this.proc = null;
+      this._resetReadBuffer();
       this.initialized = false;
       this.openDocs.clear();
+      this.docVersions.clear();
       this.resultIds.clear();
     });
     proc.on('exit', (code, signal) => {
@@ -521,8 +549,10 @@ class BqplsClient {
       this.output.appendLine(`bqpls exited (code=${code}, signal=${signal})`);
       this._rejectAllPending(new Error(`bqpls exited (${code})`));
       this.proc = null;
+      this._resetReadBuffer();
       this.initialized = false;
       this.openDocs.clear();
+      this.docVersions.clear();
       this.resultIds.clear();
     });
 
@@ -656,27 +686,118 @@ class BqplsClient {
     return true;
   }
 
+  _resetReadBuffer() {
+    this._chunks = [];
+    this._bufferedBytes = 0;
+    this._expectedLength = null;
+  }
+
+  _handleFramingError(reason) {
+    this.output.appendLine(`bqpls LSP framing error (${reason}); resetting connection`);
+    this._resetReadBuffer();
+    const proc = this.proc;
+    this.proc = null;
+    this.initialized = false;
+    this.openDocs.clear();
+    this.docVersions.clear();
+    this.resultIds.clear();
+    this._rejectAllPending(new Error(`bqpls LSP framing error: ${reason}`));
+    if (proc && !proc.killed) {
+      try {
+        proc.kill();
+      } catch (_err) {
+        // Ignore kill errors during framing reset.
+      }
+    }
+  }
+
+  _parseContentLength(headerStr) {
+    const lines = headerStr.split('\r\n');
+    let contentLength = null;
+    for (const line of lines) {
+      if (!/^[A-Za-z0-9-]+:\s*/.test(line)) {
+        return null;
+      }
+      const match = /^content-length:\s*(\d+)\s*$/im.exec(line);
+      if (match) {
+        if (contentLength !== null) {
+          return null;
+        }
+        const parsed = Number.parseInt(match[1], 10);
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+          return null;
+        }
+        contentLength = parsed;
+      }
+    }
+    return contentLength;
+  }
+
   _onStdoutData(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (true) {
-      const headerEnd = this.buffer.indexOf('\r\n\r\n');
-      if (headerEnd < 0) {
+    const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (bufChunk.length === 0) {
+      return;
+    }
+    const maxBufferBytes = this.maxFrameBytes + this.maxHeaderBytes;
+    if (this._bufferedBytes + bufChunk.length > maxBufferBytes) {
+      this._handleFramingError(`incoming buffer exceeds ${maxBufferBytes} byte limit`);
+      return;
+    }
+    this._chunks.push(bufChunk);
+    this._bufferedBytes += bufChunk.length;
+
+    const activeProc = this.proc;
+    while (this._bufferedBytes > 0) {
+      if (activeProc && this.proc !== activeProc) {
         return;
       }
-      const headerStr = this.buffer.slice(0, headerEnd).toString('ascii');
-      const match = /^content-length:\s*(\d+)\s*$/im.exec(headerStr);
-      if (!match) {
-        this.output.appendLine(`Invalid LSP header: ${headerStr}`);
-        this.buffer = this.buffer.slice(headerEnd + 4);
-        continue;
+      if (this._expectedLength === null) {
+        const combined =
+          this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
+        this._chunks = [combined];
+        const headerEnd = combined.indexOf('\r\n\r\n');
+        if (headerEnd < 0) {
+          if (combined.length > this.maxHeaderBytes) {
+            this._handleFramingError(`LSP header exceeds ${this.maxHeaderBytes} byte limit`);
+          }
+          return;
+        }
+        if (headerEnd > this.maxHeaderBytes) {
+          this._handleFramingError(`LSP header exceeds ${this.maxHeaderBytes} byte limit`);
+          return;
+        }
+        const headerStr = combined.subarray(0, headerEnd).toString('ascii');
+        const contentLength = this._parseContentLength(headerStr);
+        if (contentLength === null) {
+          this._handleFramingError(`invalid LSP header: ${headerStr}`);
+          return;
+        }
+        if (contentLength > this.maxFrameBytes) {
+          this._handleFramingError(`Content-Length ${contentLength} exceeds ${this.maxFrameBytes} byte limit`);
+          return;
+        }
+        const rest = combined.subarray(headerEnd + 4);
+        this._chunks = rest.length > 0 ? [rest] : [];
+        this._bufferedBytes = rest.length;
+        this._expectedLength = contentLength;
       }
-      const contentLength = parseInt(match[1], 10);
-      const frameStart = headerEnd + 4;
-      if (this.buffer.length < frameStart + contentLength) {
+
+      if (this._bufferedBytes < this._expectedLength) {
         return;
       }
-      const bodyStr = this.buffer.slice(frameStart, frameStart + contentLength).toString('utf8');
-      this.buffer = this.buffer.slice(frameStart + contentLength);
+
+      const full =
+        this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._bufferedBytes);
+      const bodyLen = this._expectedLength;
+      const bodyStr = full.subarray(0, bodyLen).toString('utf8');
+      let rem = full.subarray(bodyLen);
+      if (rem.length > 0 && full.length - rem.length >= 65536) {
+        rem = Buffer.from(rem);
+      }
+      this._chunks = rem.length > 0 ? [rem] : [];
+      this._bufferedBytes = rem.length;
+      this._expectedLength = null;
+
       this.trace('verbose', `<- ${bodyStr}`);
       try {
         const msg = JSON.parse(bodyStr);
@@ -755,6 +876,19 @@ class BqplsClient {
   _handleNotification(msg) {
     this.trace('messages', `<- notification ${msg.method}`);
     if (msg.method === 'bqpls/queryCost' && msg.params) {
+      const uriStr = msg.params.uri;
+      if (!uriStr || !this.openDocs.has(uriStr)) {
+        return;
+      }
+      const syncedVersion = this.docVersions.get(uriStr);
+      if (
+        Number.isInteger(msg.params.version) &&
+        msg.params.version > 0 &&
+        Number.isInteger(syncedVersion) &&
+        msg.params.version < syncedVersion
+      ) {
+        return;
+      }
       if (typeof this.onQueryCost === 'function') {
         this.onQueryCost(msg.params);
       }
@@ -762,7 +896,15 @@ class BqplsClient {
     }
     if (msg.method === 'textDocument/publishDiagnostics' && msg.params) {
       const uriStr = msg.params.uri;
-      if (!uriStr) {
+      if (!uriStr || !this.openDocs.has(uriStr)) {
+        return;
+      }
+      const syncedVersion = this.docVersions.get(uriStr);
+      if (
+        Number.isInteger(msg.params.version) &&
+        Number.isInteger(syncedVersion) &&
+        msg.params.version < syncedVersion
+      ) {
         return;
       }
       const uri = vscode.Uri.parse(uriStr);
@@ -833,7 +975,7 @@ class BqplsClient {
   }
 
   didOpen(doc) {
-    if (!this.proc || !this.initialized) {
+    if (!this.proc || !this.initialized || doc.isClosed) {
       return;
     }
     const uri = doc.uri.toString();
@@ -841,6 +983,7 @@ class BqplsClient {
       return;
     }
     this.openDocs.add(uri);
+    this.docVersions.set(uri, doc.version);
     this.sendNotification('textDocument/didOpen', {
       textDocument: {
         uri,
@@ -851,8 +994,11 @@ class BqplsClient {
     });
   }
 
-  didChange(event) {
+  didChange(event, eventVersion) {
     if (!this.proc || !this.initialized) {
+      return;
+    }
+    if (!event || !event.document || event.document.isClosed) {
       return;
     }
     if (!event.contentChanges || event.contentChanges.length === 0) {
@@ -863,10 +1009,16 @@ class BqplsClient {
       this.didOpen(event.document);
       return;
     }
+    const version = Number.isInteger(eventVersion) ? eventVersion : event.document.version;
+    const syncedVersion = this.docVersions.get(uri);
+    if (Number.isInteger(syncedVersion) && Number.isInteger(version) && version <= syncedVersion) {
+      return;
+    }
+    this.docVersions.set(uri, version);
     this.sendNotification('textDocument/didChange', {
       textDocument: {
         uri,
-        version: event.document.version
+        version
       },
       contentChanges: event.contentChanges.map((ch) => ({
         range: toLspRange(ch.range),
@@ -887,6 +1039,7 @@ class BqplsClient {
   didClose(doc) {
     const uri = doc.uri.toString();
     this.openDocs.delete(uri);
+    this.docVersions.delete(uri);
     this.resultIds.delete(uri);
     this.diagnostics.delete(doc.uri);
     this.sendNotification('textDocument/didClose', {
@@ -933,8 +1086,10 @@ class BqplsClient {
     if (this.proc === proc) {
       this.proc = null;
     }
+    this._resetReadBuffer();
     this.initialized = false;
     this.openDocs.clear();
+    this.docVersions.clear();
     this.resultIds.clear();
     this._rejectAllPending(new Error('bqpls stopped'));
 
@@ -979,14 +1134,58 @@ class BqplsClient {
   }
 }
 
-function formatPreciseUsd(usd) {
+function normalizeCurrencySymbol(raw) {
+  if (typeof raw !== 'string') {
+    return '$';
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return '$';
+  }
+  return trimmed;
+}
+
+function inferSymbolFromFormattedCost(formatted) {
+  if (typeof formatted !== 'string') {
+    return '';
+  }
+  const m = /^<?([^0-9\s]+)\d/.exec(formatted.trim());
+  return m ? normalizeCurrencySymbol(m[1]) : '';
+}
+
+function getEffectiveCurrencySymbol(resource, cost, activeStmt) {
+  const cfg = vscode.workspace && typeof vscode.workspace.getConfiguration === 'function'
+    ? vscode.workspace.getConfiguration('bqpls', resource)
+    : null;
+  const raw = cfg && typeof cfg.get === 'function' ? cfg.get('costCurrencySymbol') : undefined;
+  const inspected = cfg && typeof cfg.inspect === 'function' ? cfg.inspect('costCurrencySymbol') : undefined;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const normalized = normalizeCurrencySymbol(raw);
+    if (normalized !== '$' || isExplicitlyConfigured(inspected)) {
+      return normalized;
+    }
+  }
+  const inferred =
+    inferSymbolFromFormattedCost(activeStmt && activeStmt.formattedCost) ||
+    inferSymbolFromFormattedCost(cost && cost.formattedCost);
+  if (inferred) {
+    return inferred;
+  }
+  return '$';
+}
+
+function formatPreciseUsd(usd, currencySymbol) {
+  const sym =
+    currencySymbol !== undefined
+      ? normalizeCurrencySymbol(currencySymbol)
+      : getEffectiveCurrencySymbol();
   if (typeof usd !== 'number' || !Number.isFinite(usd) || usd <= 0) {
-    return '$0.00';
+    return `${sym}0.00`;
   }
   if (usd < 0.01) {
-    return `$${usd.toFixed(4)}`;
+    return `${sym}${usd.toFixed(4)}`;
   }
-  return `$${usd.toFixed(2)}`;
+  return `${sym}${usd.toFixed(2)}`;
 }
 
 function findStatementAtLine(statements, line) {
@@ -1070,16 +1269,21 @@ function buildCostTooltip(cost, activeStmt) {
   md.isTrusted = false;
   const sourceLabel = cost.source === 'dry_run' ? 'BigQuery Dry Run' : 'Offline table-size upper bound';
   md.appendMarkdown(`**Estimated Query Cost** (${sourceLabel})\n\n`);
+  const resource =
+    cost && cost.uri && vscode.Uri && typeof vscode.Uri.parse === 'function'
+      ? vscode.Uri.parse(cost.uri)
+      : undefined;
+  const currencySymbol = getEffectiveCurrencySymbol(resource, cost, activeStmt);
   if (activeStmt && cost.statements.length > 1) {
     md.appendMarkdown(
-      `Active statement: **${activeStmt.formattedBytes}** (${formatPreciseUsd(activeStmt.estimatedCostUsd)})\n\n`
+      `Active statement: **${activeStmt.formattedBytes}** (${formatPreciseUsd(activeStmt.estimatedCostUsd, currencySymbol)})\n\n`
     );
     md.appendMarkdown(
-      `Document total (${cost.statements.length} statements): **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd)})\n\n`
+      `Document total (${cost.statements.length} statements): **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd, currencySymbol)})\n\n`
     );
   } else {
     md.appendMarkdown(
-      `Scan: **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd)})\n\n`
+      `Scan: **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd, currencySymbol)})\n\n`
     );
   }
   if (cost.exceedsThreshold) {
@@ -1524,7 +1728,7 @@ function activate(context) {
           textDocument: { uri: uriStr }
         });
         if (res && res.uri) {
-          if (hasDisplayableCost(res)) {
+          if (client.openDocs.has(res.uri) && hasDisplayableCost(res)) {
             costByUri.set(res.uri, res);
           } else {
             costByUri.delete(res.uri);
@@ -1695,7 +1899,8 @@ function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.document.languageId === LANGUAGE_ID) {
-        client.ensureStarted().then(() => client.didChange(event)).catch((err) => {
+        const eventVersion = event.document.version;
+        client.ensureStarted().then(() => client.didChange(event, eventVersion)).catch((err) => {
           output.appendLine(`Failed to sync change to bqpls: ${err.message}`);
         });
       }
@@ -1754,6 +1959,9 @@ function activate(context) {
         LSP_SETTING_KEYS.some((key) => event.affectsConfiguration(`bqpls.${key}`)) ||
         LINT_SERVER_SETTING_KEYS.some((key) => event.affectsConfiguration(`bqpls.lint.${key}`))
       ) {
+        if (event.affectsConfiguration('bqpls.costCurrencySymbol')) {
+          updateCostStatusBar();
+        }
         client.ensureStarted().then(() => {
           client.sendNotification('workspace/didChangeConfiguration', {
             settings: readLspSettings()

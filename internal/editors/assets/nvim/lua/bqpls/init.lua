@@ -52,8 +52,16 @@ local function handle_query_cost(_, result)
     return
   end
 
-  local ok, bufnr = pcall(vim.uri_to_bufnr, result.uri)
-  if not ok or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+  local ok, fname = pcall(vim.uri_to_fname, result.uri)
+  if not ok or type(fname) ~= "string" or fname == "" then
+    return
+  end
+
+  local bufnr = vim.fn.bufnr(fname)
+  if bufnr == -1 or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(bufnr)) ~= vim.fs.normalize(fname) then
     return
   end
 
