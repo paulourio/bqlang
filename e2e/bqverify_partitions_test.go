@@ -8,6 +8,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/catalog"
 )
 
 // The partition-filter checks hold one row per partition, dated relative to
@@ -186,4 +190,172 @@ func bqvCheckPartitionFilters(t *testing.T, e *bqvEnv) {
 			}
 		})
 	}
+
+	bqvCheckViewPartitions(t, e)
+}
+
+func bqvCheckViewPartitions(t *testing.T, e *bqvEnv) {
+	t.Helper()
+
+	var days []string
+	for i, o := range bqvDayOffsets {
+		days = append(days, fmt.Sprintf("STRUCT(DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY) AS d, %d AS n)", o, bqvPayloads[i]))
+	}
+	src := "FROM UNNEST([" + strings.Join(days, ", ") + "])"
+
+	for _, s := range []string{
+		"CREATE TABLE " + e.table("t_req_date") + " (dt DATE, payload STRING) PARTITION BY dt OPTIONS(require_partition_filter=true)",
+		"INSERT INTO " + e.table("t_req_date") + " (dt, payload) SELECT d, REPEAT('x', n) " + src,
+		"CREATE VIEW " + e.table("v_req_date") + " AS SELECT dt, payload FROM " + e.table("t_req_date"),
+		"CREATE TABLE " + e.table("t_req_dtm") + " (dtm DATETIME, payload STRING) PARTITION BY DATE(dtm) OPTIONS(require_partition_filter=true)",
+		"INSERT INTO " + e.table("t_req_dtm") + " (dtm, payload) SELECT DATETIME_ADD(DATETIME(CURRENT_DATE()), INTERVAL 12 HOUR), REPEAT('x', 1000)",
+		"CREATE TABLE " + e.table("t_req_ts_hr") + " (ts TIMESTAMP, payload STRING) PARTITION BY TIMESTAMP_TRUNC(ts, HOUR) OPTIONS(require_partition_filter=true)",
+		"INSERT INTO " + e.table("t_req_ts_hr") + " (ts, payload) SELECT TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 HOUR), REPEAT('x', 1000)",
+	} {
+		e.mustQuery(t, s, bqvRun{})
+	}
+
+	t.Run("view partition: unfiltered dry run names base table and column", func(t *testing.T) {
+		job := e.run(t, "SELECT * FROM "+e.table("v_req_date"), bqvRun{Dry: true})
+		if job.Err == "" {
+			t.Fatalf("expected unfiltered dry run over require_partition_filter view to fail")
+		}
+
+		parsed, ok := catalog.ParseRequiredPartitionFilterError(job.Err)
+		if !ok {
+			t.Fatalf("ParseRequiredPartitionFilterError did not match: %s", job.Err)
+		}
+
+		t.Logf("parsed table=%s columns=%v", parsed.Table.FullName(), parsed.Columns)
+		if parsed.Table.Table != "t_req_date" {
+			t.Errorf("error named table %q, want base table t_req_date", parsed.Table.FullName())
+		}
+
+		if !slices.Contains(parsed.Columns, "dt") {
+			t.Errorf("error named columns %v, want dt", parsed.Columns)
+		}
+	})
+
+	t.Run("view partition: dry run totalBytesProcessed drops past newest partition and reports referencedTables", func(t *testing.T) {
+		recent := e.mustQuery(t, "SELECT * FROM "+e.table("v_req_date")+" WHERE dt >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)", bqvRun{Dry: true})
+		newest := e.mustQuery(t, "SELECT * FROM "+e.table("v_req_date")+" WHERE dt >= DATE_ADD(CURRENT_DATE(), INTERVAL 1 DAY)", bqvRun{Dry: true})
+		pastNewest := e.mustQuery(t, "SELECT * FROM "+e.table("v_req_date")+" WHERE dt >= DATE_ADD(CURRENT_DATE(), INTERVAL 2 DAY)", bqvRun{Dry: true})
+		twoYears := e.mustQuery(t, "SELECT * FROM "+e.table("v_req_date")+" WHERE dt >= DATE_ADD(CURRENT_DATE(), INTERVAL 730 DAY)", bqvRun{Dry: true})
+
+		t.Logf("dry-run bytes: recent=%d newest=%d pastNewest=%d twoYears=%d referencedTables=%+v",
+			recent.Processed, newest.Processed, pastNewest.Processed, twoYears.Processed, recent.ReferencedTables)
+
+		if recent.Processed <= newest.Processed || newest.Processed <= pastNewest.Processed {
+			t.Errorf("expected bytes to fall past newest partition: recent=%d newest=%d pastNewest=%d",
+				recent.Processed, newest.Processed, pastNewest.Processed)
+		}
+
+		if pastNewest.Processed != twoYears.Processed {
+			t.Errorf("past-newest dry run processed %d bytes, want equal to 2-years-ahead %d bytes",
+				pastNewest.Processed, twoYears.Processed)
+		}
+
+		if len(recent.ReferencedTables) == 0 {
+			t.Errorf("expected dry run with satisfying filter to report referencedTables")
+		} else if !slices.ContainsFunc(recent.ReferencedTables, func(r bqvTableRef) bool { return r.TableID == "t_req_date" }) {
+			t.Errorf("referencedTables = %+v, want base table t_req_date", recent.ReferencedTables)
+		}
+	})
+
+	t.Run("view partition: string literals satisfy require_partition_filter", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sql  string
+		}{
+			{"DATE", "SELECT * FROM " + e.table("t_req_date") + " WHERE dt >= '2026-11-30'"},
+			{"DATETIME", "SELECT * FROM " + e.table("t_req_dtm") + " WHERE dtm >= '2026-11-30 11:00:00'"},
+			{"hourly TIMESTAMP", "SELECT * FROM " + e.table("t_req_ts_hr") + " WHERE ts >= '2026-11-30 11:00:00'"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e.mustQuery(t, tc.sql, bqvRun{Dry: true})
+			})
+		}
+	})
+
+	t.Run("view partition: DATE_ADD prunes while FORMAT_DATE stops pruning", func(t *testing.T) {
+		// SELECT * holds column projection constant (payload + dt) across unfiltered and filtered runs.
+		full := e.mustQuery(t, "SELECT * FROM "+e.table("t_date"), bqvRun{Dry: true}).Processed
+		dateAdd := e.mustQuery(t, "SELECT * FROM "+e.table("t_date")+" WHERE DATE_ADD(dt, INTERVAL 0 DAY) = CURRENT_DATE()", bqvRun{Dry: true}).Processed
+		formatDate := e.mustQuery(t, "SELECT * FROM "+e.table("t_date")+" WHERE FORMAT_DATE('%F', dt) = FORMAT_DATE('%F', CURRENT_DATE())", bqvRun{Dry: true}).Processed
+
+		t.Logf("t_date dry-run bytes: full=%d DATE_ADD=%d FORMAT_DATE=%d", full, dateAdd, formatDate)
+		if dateAdd >= full {
+			t.Errorf("expected DATE_ADD(dt, INTERVAL 0 DAY) to prune: got %d bytes vs full %d", dateAdd, full)
+		}
+
+		if formatDate != full {
+			t.Errorf("expected FORMAT_DATE('%%F', dt) to stop pruning: got %d bytes, want full %d", formatDate, full)
+		}
+	})
+
+	t.Run("view partition: LatestPartition dry-run search against real partitions", func(t *testing.T) {
+		// Create a table and view whose newest partition is 40 days old so the
+		// stepped dry-run search exercises widening (15 -> 31 -> 61).
+		for _, s := range []string{
+			"CREATE TABLE " + e.table("t_old_date") + " (dt DATE, payload STRING) PARTITION BY dt OPTIONS(require_partition_filter=true)",
+			"INSERT INTO " + e.table("t_old_date") + " (dt, payload) SELECT DATE_SUB(CURRENT_DATE(), INTERVAL 40 DAY), REPEAT('x', 4000)",
+			"CREATE VIEW " + e.table("v_old_date") + " AS SELECT dt, payload FROM " + e.table("t_old_date"),
+		} {
+			e.mustQuery(t, s, bqvRun{})
+		}
+
+		baseline := e.mustQuery(t, "SELECT * FROM "+e.table("v_old_date")+" WHERE dt >= DATE_ADD(CURRENT_DATE(), INTERVAL 730 DAY)", bqvRun{Dry: true}).Processed
+		for _, tc := range []struct {
+			days     int
+			wantData bool
+		}{
+			{15, false},
+			{31, false},
+			{61, true},
+		} {
+			sql := fmt.Sprintf("SELECT * FROM %s WHERE dt >= DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY)", e.table("v_old_date"), tc.days)
+			got := e.mustQuery(t, sql, bqvRun{Dry: true}).Processed
+			hasData := got > baseline
+			t.Logf("v_old_date window=%dd bytes=%d baseline=%d hasData=%v", tc.days, got, baseline, hasData)
+			if hasData != tc.wantData {
+				t.Errorf("window %dd: hasData=%v (bytes=%d, baseline=%d), want %v", tc.days, hasData, got, baseline, tc.wantData)
+			}
+		}
+
+		// End-to-end Store.LatestPartition against real BigQuery (metadata + view probe +
+		// baseline dry run + INFORMATION_SCHEMA.PARTITIONS via RestClient.QuerySingleCell).
+		opts := bqconfig.DefaultLSPOptions()
+		opts.DefaultProject = e.c.project
+		opts.BigQueryAPIEnabled = true
+		opts.CacheDir = t.TempDir()
+
+		store, err := catalog.NewStore(opts)
+		if err != nil {
+			t.Fatalf("catalog.NewStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		viewRef := catalog.TableRef{Project: e.c.project, Dataset: e.ds.ID, Table: "v_old_date"}
+		res, err := store.LatestPartition(t.Context(), viewRef, catalog.LatestPartitionOptions{
+			BillingProject: e.c.project,
+			Location:       e.c.location,
+			MaxBytesBilled: 10 * mib,
+			Labels:         map[string]string{bqvLabelKey: bqvLabelValue},
+			MaxWait:        30 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Store.LatestPartition(%s): %v", viewRef.FullName(), err)
+		}
+
+		t.Logf("Store.LatestPartition: source=%s col=%s since=%s filter=%s partID=%s",
+			res.Source, res.Column, res.Since, res.FilterSQL, res.PartitionID)
+		if !res.HasPartition || !res.HasData || res.Column != "dt" {
+			t.Errorf("unexpected LatestPartition result: %+v", res)
+		}
+
+		if res.Source != catalog.LatestPartitionSourceInformationSchema {
+			t.Errorf("source = %q, want %q when base table INFORMATION_SCHEMA is accessible",
+				res.Source, catalog.LatestPartitionSourceInformationSchema)
+		}
+	})
 }

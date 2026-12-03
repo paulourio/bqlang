@@ -70,8 +70,15 @@ type bqvJob struct {
 	Err string
 	// Rows holds the result rows by column name: a scalar as BigQuery's
 	// string form, a repeated field as []any, a record as map[string]any.
-	Rows   []map[string]any
-	Schema []bqvField
+	Rows             []map[string]any
+	Schema           []bqvField
+	ReferencedTables []bqvTableRef
+}
+
+type bqvTableRef struct {
+	ProjectID string `json:"projectId"`
+	DatasetID string `json:"datasetId"`
+	TableID   string `json:"tableId"`
 }
 
 type bqvField struct {
@@ -190,6 +197,7 @@ type bqvJobDoc struct {
 			Schema           struct {
 				Fields []bqvField `json:"fields"`
 			} `json:"schema"`
+			ReferencedTables []bqvTableRef `json:"referencedTables"`
 		} `json:"query"`
 	} `json:"statistics"`
 }
@@ -259,7 +267,11 @@ func (c *bqvClient) query(ctx context.Context, sql string, o bqvRun) (*bqvJob, e
 		}
 	}
 
-	job := &bqvJob{ID: doc.JobReference.JobID, Schema: doc.Statistics.Query.Schema.Fields}
+	job := &bqvJob{
+		ID:               doc.JobReference.JobID,
+		Schema:           doc.Statistics.Query.Schema.Fields,
+		ReferencedTables: doc.Statistics.Query.ReferencedTables,
+	}
 	job.Processed, _ = strconv.ParseInt(doc.Statistics.TotalBytesProcessed, 10, 64)
 	job.Billed, _ = strconv.ParseInt(doc.Statistics.Query.TotalBytesBilled, 10, 64)
 
