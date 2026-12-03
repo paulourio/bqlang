@@ -153,6 +153,13 @@ func TestFormatLiterals(t *testing.T) {
 	assert.Equal(t, "1.5e-2", formatter.FormatNumeric("1.5E-2", &formatter.PrintOptions{}))
 	assert.Equal(t, "1.5E-2", formatter.FormatNumeric("1.5e-2", &formatter.PrintOptions{NumericStyle: formatter.UpperCase}))
 	assert.Equal(t, "1.5E-2", formatter.FormatNumeric("1.5E-2", &formatter.PrintOptions{NumericStyle: formatter.AsIs}))
+	assert.Equal(t, `'\U00000031'`, formatter.FormatNumeric(`'\U00000031'`, nil))
+	assert.Equal(t, `'\U0000003E'`, formatter.FormatNumeric(`'\U0000003E'`, nil))
+	assert.Equal(t, `'\x31'`, formatter.FormatNumeric(`'\x31'`, &formatter.PrintOptions{NumericStyle: formatter.UpperCase}))
+	assert.Equal(t, `'\x3e'`, formatter.FormatNumeric(`'\x3e'`, &formatter.PrintOptions{NumericStyle: formatter.UpperCase}))
+	assert.Equal(t, `'\x31E2'`, formatter.FormatNumeric(`'\x31e2'`, &formatter.PrintOptions{NumericStyle: formatter.UpperCase}))
+	assert.Equal(t, `r'1.5e2'`, formatter.FormatNumeric(`r'1.5E2'`, nil))
+	assert.Equal(t, `r'1.5E2'`, formatter.FormatNumeric(`r'1.5e2'`, &formatter.PrintOptions{NumericStyle: formatter.UpperCase}))
 
 	assert.Equal(t, "0x1A2B", formatter.FormatHex("0X1a2b", nil))
 	assert.Equal(t, "0x1a2b", formatter.FormatHex("0X1A2B", &formatter.PrintOptions{HexStyle: formatter.LowerCase}))
@@ -348,4 +355,66 @@ func TestIsBuiltinFunctionDoesNotAllocate(t *testing.T) {
 		_ = formatter.IsBuiltinFunction("NOT_A_FUNCTION")
 	})
 	assert.Zero(t, allocs)
+}
+
+// TestNumericStringLiteralEscapesPreserved guards against regression of C3:
+// formatting NUMERIC/BIGNUMERIC string literals must never corrupt backslash
+// escape sequences (\U, \u, \x) under LowerCase or UpperCase NumericStyle.
+func TestNumericStringLiteralEscapesPreserved(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		in    string
+		style formatter.PrintCase
+		want  string
+	}{
+		{
+			name:  "default lowercase preserves \\U escape",
+			in:    `SELECT NUMERIC '\U00000031'`,
+			style: formatter.LowerCase,
+			want:  "SELECT NUMERIC '\\U00000031'\n",
+		},
+		{
+			name:  "uppercase preserves \\x escape",
+			in:    `SELECT NUMERIC '\x31'`,
+			style: formatter.UpperCase,
+			want:  "SELECT NUMERIC '\\x31'\n",
+		},
+		{
+			name:  "uppercase preserves \\x hex digit e while folding exponent",
+			in:    `SELECT NUMERIC '\x31e2'`,
+			style: formatter.UpperCase,
+			want:  "SELECT NUMERIC '\\x31E2'\n",
+		},
+		{
+			name:  "lowercase preserves \\u hex digit E while folding exponent",
+			in:    `SELECT BIGNUMERIC '\u0031E+5'`,
+			style: formatter.LowerCase,
+			want:  "SELECT BIGNUMERIC '\\u0031e+5'\n",
+		},
+		{
+			name:  "uppercase preserves raw string prefix while folding exponent",
+			in:    `SELECT NUMERIC r'1.5e2'`,
+			style: formatter.UpperCase,
+			want:  "SELECT NUMERIC r'1.5E2'\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := formatter.DefaultPrintOptions()
+			opts.NumericStyle = tc.style
+
+			got, err := formatter.Format(tc.in, opts)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			got2, err := formatter.Format(got, opts)
+			require.NoError(t, err)
+			assert.Equal(t, got, got2, "must be idempotent")
+		})
+	}
 }

@@ -215,17 +215,102 @@ func FormatNull(text string, opts *PrintOptions) string {
 
 // FormatNumeric formats a numeric or float exponent literal according to
 // NumericStyle in opts, defaulting Unspecified to LowerCase.
+// When text is a quoted numeric string literal (e.g. NUMERIC '...'), only
+// exponent 'e'/'E' characters outside backslash escape sequences and raw
+// string prefixes are case-folded so escape sequences like \U00000031 and \x31
+// are never corrupted.
 func FormatNumeric(text string, opts *PrintOptions) string {
+	var from, to byte
+
 	switch effectivePrintOptions(opts).NumericStyle {
 	case UpperCase:
-		return strings.ToUpper(text)
+		from, to = 'e', 'E'
+	case LowerCase, Unspecified:
+		from, to = 'E', 'e'
 	case AsIs:
 		return text
-	case LowerCase, Unspecified:
-		return strings.ToLower(text)
 	default:
 		return text
 	}
+
+	if strings.IndexByte(text, from) < 0 {
+		return text
+	}
+
+	if maybeRawStringLiteral(text) {
+		return foldNumericExponent(text, 1, from, to, true)
+	}
+
+	return foldNumericExponent(text, 0, from, to, false)
+}
+
+func foldNumericExponent(text string, start int, from, to byte, isRaw bool) string {
+	var b strings.Builder
+
+	changed := false
+
+	for i := start; i < len(text); i++ {
+		if !isRaw && text[i] == '\\' && i+1 < len(text) {
+			skip := escapeSequenceLen(text, i)
+			if changed {
+				b.WriteString(text[i : i+skip])
+			}
+
+			i += skip - 1
+
+			continue
+		}
+
+		if text[i] == from {
+			if !changed {
+				b.Grow(len(text))
+				b.WriteString(text[:i])
+				changed = true
+			}
+
+			b.WriteByte(to)
+
+			continue
+		}
+
+		if changed {
+			b.WriteByte(text[i])
+		}
+	}
+
+	if !changed {
+		return text
+	}
+
+	return b.String()
+}
+
+// escapeSequenceLen returns the byte length of the GoogleSQL backslash escape
+// sequence starting at text[i] (where text[i] == '\\' and i+1 < len(text)).
+func escapeSequenceLen(text string, i int) int {
+	var maxHex int
+
+	switch text[i+1] {
+	case 'x', 'X':
+		maxHex = 2
+	case 'u':
+		maxHex = 4
+	case 'U':
+		maxHex = 8
+	default:
+		return 2
+	}
+
+	end := i + 2
+	for count := 0; count < maxHex && end < len(text) && isHexDigitByte(text[end]); count++ {
+		end++
+	}
+
+	return end - i
+}
+
+func isHexDigitByte(b byte) bool {
+	return ('0' <= b && b <= '9') || ('a' <= b && b <= 'f') || ('A' <= b && b <= 'F')
 }
 
 // FormatHex formats a hexadecimal integer literal using a lowercase "0x" prefix

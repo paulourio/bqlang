@@ -115,7 +115,12 @@ func (p *printer) printScaledNumericLiteral(
 
 func (p *printer) printNumericStringLiteral(sl *googlesql.ASTStringLiteral) {
 	p.printStringLiteralWith(sl, func(raw string) (string, error) {
-		return FormatString(FormatNumeric(raw, p.fmt.opts), p.fmt.opts.StringStyle)
+		formatted, err := FormatString(raw, p.fmt.opts.StringStyle)
+		if err != nil {
+			return "", err
+		}
+
+		return FormatNumeric(formatted, p.fmt.opts), nil
 	})
 }
 
