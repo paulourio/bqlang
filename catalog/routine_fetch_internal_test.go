@@ -198,7 +198,7 @@ func TestStoreRoutineCacheBoundsAndRefresh(t *testing.T) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
 
-		store.putRoutineLocked(strings.ToLower(ref.FullName()), &RoutineMeta{
+		store.routines.putLocked(store, strings.ToLower(ref.FullName()), ref, &RoutineMeta{
 			Ref:         ref,
 			RoutineType: "PROCEDURE",
 		}, now, false)
@@ -208,12 +208,12 @@ func TestStoreRoutineCacheBoundsAndRefresh(t *testing.T) {
 		putDynamic(TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("proc_%03d", i)})
 	}
 
-	assert.Len(t, store.routines, maxCachedRoutines)
+	assert.Len(t, store.routines.entries, maxCachedRoutines)
 
 	// Over-limit crossing while all entries are fresh: keeps existing, does not grow.
 	overRef := TableRef{Project: "p", Dataset: "d", Table: "proc_over"}
 	putDynamic(overRef)
-	assert.Len(t, store.routines, maxCachedRoutines)
+	assert.Len(t, store.routines.entries, maxCachedRoutines)
 	_, ok := store.GetRoutine(overRef)
 	assert.False(t, ok, "full fresh routine cache must not exceed maxCachedRoutines")
 

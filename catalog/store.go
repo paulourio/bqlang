@@ -46,8 +46,9 @@ type memOrderEntry struct {
 }
 
 type negCacheEntry struct {
-	failures int
 	retryAt  time.Time
+	failures int32
+	notFound bool
 }
 
 // StoreOption configures a Store.
@@ -138,17 +139,15 @@ type Store struct {
 	getTableCalls           atomic.Uint64
 	// refreshAt is the UnixNano time of the last RefreshAll with the API
 	// enabled (0 if none); metadata fetched before it is refetched on lookup.
-	refreshAt              atomic.Int64
-	fetchQueueFullWarned   atomic.Bool
-	modelQueueFullWarned   atomic.Bool
-	routineQueueFullWarned atomic.Bool
-	diskMissesNotMemoized  atomic.Uint64
-	costGen                atomic.Uint64
-	dryRunEntries          atomic.Int64
-	dryRunNegEntries       atomic.Int64
-	dryRunPendingEntries   atomic.Int64
-	pruneInterval          time.Duration
-	maxMemTables           int
+	refreshAt             atomic.Int64
+	fetchQueueFullWarned  atomic.Bool
+	diskMissesNotMemoized atomic.Uint64
+	costGen               atomic.Uint64
+	dryRunEntries         atomic.Int64
+	dryRunNegEntries      atomic.Int64
+	dryRunPendingEntries  atomic.Int64
+	pruneInterval         time.Duration
+	maxMemTables          int
 
 	mu                    sync.RWMutex
 	nextSubID             uint64
@@ -178,32 +177,22 @@ type Store struct {
 	latestPartSeq         uint64
 	latestPartFlights     map[string]*latestPartitionFlight
 	latestPartMaxEntries  int
-	// models caches models.get metadata for ML.PREDICT; see GetModel. It
-	// holds at most maxCachedModels entries.
-	models               map[string]modelCacheEntry
-	modelPending         map[string]struct{}
-	modelNeg             map[string]negCacheEntry
-	modelCacheFullWarned bool
+	// models caches models.get metadata for ML.PREDICT; see GetModel.
+	models boundedEntityCache[*ModelMeta]
 	// routines caches routines.get metadata for stored procedure CALL
-	// validation; see GetRoutine. It holds at most maxCachedRoutines entries.
-	routines               map[string]routineCacheEntry
-	routinePending         map[string]struct{}
-	routineNeg             map[string]negCacheEntry
-	routineNotFound        map[string]time.Time
-	routineCacheFullWarned bool
-	diskMisses             diskMissMemo
-	diskGen                uint64
-	fetchDoneCh            chan struct{}
-	viewProbeDoneCh        chan struct{}
-	closed                 bool
+	// validation; see GetRoutine.
+	routines        boundedEntityCache[*RoutineMeta]
+	diskMisses      diskMissMemo
+	diskGen         uint64
+	fetchDoneCh     chan struct{}
+	viewProbeDoneCh chan struct{}
+	closed          bool
 
 	ctx         context.Context //nolint:containedctx // lifecycle context canceled by Close()
 	cancel      context.CancelFunc
 	fetchCh     chan TableRef
 	dryRunCh    chan dryRunRequestItem
 	viewProbeCh chan TableRef
-	modelCh     chan TableRef
-	routineCh   chan TableRef
 	wg          sync.WaitGroup
 }
 
@@ -240,13 +229,6 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		latestParts:             make(map[string]*latestPartitionCacheEntry),
 		latestPartFlights:       make(map[string]*latestPartitionFlight),
 		latestPartMaxEntries:    maxLatestPartitionEntries,
-		models:                  make(map[string]modelCacheEntry),
-		modelPending:            make(map[string]struct{}),
-		modelNeg:                make(map[string]negCacheEntry),
-		routines:                make(map[string]routineCacheEntry),
-		routinePending:          make(map[string]struct{}),
-		routineNeg:              make(map[string]negCacheEntry),
-		routineNotFound:         make(map[string]time.Time),
 		fetchDoneCh:             make(chan struct{}),
 		viewProbeDoneCh:         make(chan struct{}),
 		ctx:                     ctx,
@@ -254,9 +236,9 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		fetchCh:                 make(chan TableRef, fetchQueueSize),
 		dryRunCh:                make(chan dryRunRequestItem, dryRunQueueSize),
 		viewProbeCh:             make(chan TableRef, viewProbeQueueSize),
-		modelCh:                 make(chan TableRef, modelQueueSize),
-		routineCh:               make(chan TableRef, routineQueueSize),
 	}
+	s.models.init("model", maxCachedModels, modelQueueSize)
+	s.routines.init("routine", maxCachedRoutines, routineQueueSize)
 
 	for _, opt := range storeOpts {
 		if opt != nil {
@@ -469,9 +451,8 @@ func (s *Store) ClearNegativeCache() {
 	s.bumpDryRunGenLocked()
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
-	clear(s.modelNeg)
-	clear(s.routineNeg)
-	clear(s.routineNotFound)
+	clear(s.models.neg)
+	clear(s.routines.neg)
 	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
 }
@@ -553,32 +534,8 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 }
 
 func (s *Store) pruneModelMemoryLocked(now time.Time) {
-	for key, entry := range s.models {
-		if s.modelExpiredLocked(entry, now) {
-			delete(s.models, key)
-		}
-	}
-	if len(s.models) < maxCachedModels {
-		s.modelCacheFullWarned = false
-	}
-
-	pruneExpiredNegMap(s.modelNeg, now)
-
-	for key, entry := range s.routines {
-		if s.routineExpiredLocked(entry, now) {
-			delete(s.routines, key)
-		}
-	}
-	if len(s.routines) < maxCachedRoutines {
-		s.routineCacheFullWarned = false
-	}
-
-	pruneExpiredNegMap(s.routineNeg, now)
-	for key, retryAt := range s.routineNotFound {
-		if !now.Before(retryAt) {
-			delete(s.routineNotFound, key)
-		}
-	}
+	s.models.pruneLocked(s, now)
+	s.routines.pruneLocked(s, now)
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
@@ -1119,24 +1076,52 @@ func (s *Store) recordNegativeLocked(key string) {
 }
 
 func recordNegBackoff(m map[string]negCacheEntry, key string, now time.Time) {
+	recordNegBackoffStatus(m, key, now, false)
+}
+
+func recordNegBackoffStatus(m map[string]negCacheEntry, key string, now time.Time, notFound bool) {
+	ensureNegMapCapacity(m, key, now)
+
+	entry := m[key]
+	shift := min(entry.failures, 4)
+	backoff := min(baseNegBackoff<<shift, maxNegBackoff)
+	if entry.failures < 4 {
+		entry.failures++
+	}
+	entry.retryAt = now.Add(backoff)
+	entry.notFound = notFound
+	m[key] = entry
+}
+
+func markNegNotFound(m map[string]negCacheEntry, key string, now time.Time) {
+	ensureNegMapCapacity(m, key, now)
+	m[key] = negCacheEntry{notFound: true}
+}
+
+func ensureNegMapCapacity(m map[string]negCacheEntry, key string, now time.Time) {
 	if _, exists := m[key]; !exists && len(m) >= maxNegCacheEntries {
 		pruneExpiredNegMap(m, now)
 		if len(m) >= maxNegCacheEntries {
 			evictEarliestNegEntry(m)
 		}
 	}
+}
 
-	entry := m[key]
-	shift := min(entry.failures, 4)
-	backoff := min(baseNegBackoff<<shift, maxNegBackoff)
-	entry.failures++
-	entry.retryAt = now.Add(backoff)
-	m[key] = entry
+func isNegActive(m map[string]negCacheEntry, key string, now time.Time) bool {
+	neg, ok := m[key]
+
+	return ok && now.Before(neg.retryAt)
+}
+
+func isNegNotFound(m map[string]negCacheEntry, key string, now time.Time) bool {
+	neg, ok := m[key]
+
+	return ok && neg.notFound && (neg.retryAt.IsZero() || now.Before(neg.retryAt))
 }
 
 func pruneExpiredNegMap(m map[string]negCacheEntry, now time.Time) {
 	for key, neg := range m {
-		if !now.Before(neg.retryAt) {
+		if !neg.retryAt.IsZero() && !now.Before(neg.retryAt) {
 			delete(m, key)
 		}
 	}
@@ -1198,15 +1183,12 @@ func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Dur
 
 	key := strings.ToLower(resolved.FullName())
 
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
-
-	for {
+	return waitForCond(ctx, maxWait, func() (*TableMeta, bool, bool, <-chan struct{}) {
 		s.mu.RLock()
 		if meta, ok := s.getFromMemoryLocked(resolved, s.now()); ok {
 			s.mu.RUnlock()
 
-			return meta, true
+			return meta, true, true, nil
 		}
 		_, pending := s.pending[key]
 		ch := s.fetchDoneCh
@@ -1214,17 +1196,11 @@ func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Dur
 		s.mu.RUnlock()
 
 		if !pending || closed || ch == nil {
-			return nil, false
+			return nil, false, true, nil
 		}
 
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-timer.C:
-			return nil, false
-		case <-ch:
-		}
-	}
+		return nil, false, false, ch
+	})
 }
 
 func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, maxWait time.Duration) (*TableMeta, bool) {
@@ -1235,12 +1211,9 @@ func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, max
 
 	key := strings.ToLower(resolved.FullName())
 
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
-
-	for {
+	return waitForCond(ctx, maxWait, func() (*TableMeta, bool, bool, <-chan struct{}) {
 		if meta, ok := s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix); ok {
-			return meta, true
+			return meta, true, true, nil
 		}
 
 		s.mu.RLock()
@@ -1250,17 +1223,13 @@ func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, max
 		s.mu.RUnlock()
 
 		if !pending || closed || ch == nil {
-			return s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix)
+			meta, ok := s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix)
+
+			return meta, ok, true, nil
 		}
 
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-timer.C:
-			return nil, false
-		case <-ch:
-		}
-	}
+		return nil, false, false, ch
+	})
 }
 
 func (s *Store) matchWildcardMemory(project, dataset, tablePrefix string) (*TableMeta, bool) {

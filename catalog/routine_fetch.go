@@ -3,9 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -30,12 +28,6 @@ type RoutineMeta struct {
 	RoutineType string `json:"routineType,omitempty"`
 	// Args lists the routine's declared parameters in positional order.
 	Args []RoutineArg `json:"args,omitempty"`
-}
-
-type routineCacheEntry struct {
-	meta      *RoutineMeta
-	fetchedAt time.Time
-	static    bool
 }
 
 // routineJSON is the subset of a routines.get response that RoutineMeta reads.
@@ -139,76 +131,7 @@ func (c *RestClient) FetchRoutine(ctx context.Context, ref TableRef) (*RoutineMe
 // fetch when the BigQuery API is enabled and returns false immediately; the
 // update subscribers are notified when the fetch completes. It never blocks.
 func (s *Store) GetRoutine(ref TableRef) (*RoutineMeta, bool) {
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	if !ref.IsComplete() {
-		return nil, false
-	}
-
-	key := strings.ToLower(ref.FullName())
-	now := s.now()
-
-	s.mu.RLock()
-	if e, ok := s.routines[key]; ok && !s.routineExpiredLocked(e, now) {
-		s.mu.RUnlock()
-
-		return e.meta, true
-	}
-
-	if !s.opts.BigQueryAPIEnabled || s.closed {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-
-	if _, pending := s.routinePending[key]; pending {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-
-	if neg, ok := s.routineNeg[key]; ok && now.Before(neg.retryAt) {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	if e, ok := s.routines[key]; ok && !s.routineExpiredLocked(e, now) {
-		s.mu.Unlock()
-
-		return e.meta, true
-	}
-
-	queue := s.opts.BigQueryAPIEnabled && !s.closed
-	if _, pending := s.routinePending[key]; pending {
-		queue = false
-	}
-
-	if neg, ok := s.routineNeg[key]; ok && now.Before(neg.retryAt) {
-		queue = false
-	}
-
-	if queue {
-		s.routinePending[key] = struct{}{}
-	}
-	s.mu.Unlock()
-
-	if !queue {
-		return nil, false
-	}
-
-	select {
-	case s.routineCh <- ref:
-		s.routineQueueFullWarned.Store(false)
-	default:
-		s.mu.Lock()
-		delete(s.routinePending, key)
-		s.mu.Unlock()
-		s.warnRoutineQueueFull(ref)
-	}
-
-	return nil, false
+	return s.routines.getOrQueue(s, ref)
 }
 
 // PutRoutine inserts or updates meta in the store's in-memory routine cache.
@@ -229,9 +152,8 @@ func (s *Store) PutRoutine(meta *RoutineMeta) {
 	now := s.now()
 
 	s.mu.Lock()
-	delete(s.routineNeg, key)
-	delete(s.routineNotFound, key)
-	s.putRoutineLocked(key, cp, now, true)
+	delete(s.routines.neg, key)
+	s.routines.putLocked(s, key, ref, cp, now, true)
 	s.mu.Unlock()
 }
 
@@ -245,25 +167,19 @@ func (s *Store) MarkRoutineNotFound(ref TableRef) {
 	}
 
 	key := strings.ToLower(ref.FullName())
+	now := s.now()
 
 	s.mu.Lock()
-	delete(s.routines, key)
-	s.routineCacheFullWarned = false
-	s.routineNotFound[key] = time.Time{}
+	delete(s.routines.entries, key)
+	s.routines.fullWarned = false
+	markNegNotFound(s.routines.neg, key, now)
 	s.mu.Unlock()
 }
 
 // IsRoutinePending reports whether an asynchronous fetch for routine ref is
 // currently queued or in flight.
 func (s *Store) IsRoutinePending(ref TableRef) bool {
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(ref.FullName())
-
-	s.mu.RLock()
-	_, ok := s.routinePending[key]
-	s.mu.RUnlock()
-
-	return ok
+	return s.routines.isPending(s, ref)
 }
 
 // IsRoutineNotFound reports whether a recent routines.get call (or
@@ -279,10 +195,10 @@ func (s *Store) IsRoutineNotFound(ref TableRef) bool {
 	now := s.now()
 
 	s.mu.RLock()
-	retryAt, ok := s.routineNotFound[key]
+	found := isNegNotFound(s.routines.neg, key, now)
 	s.mu.RUnlock()
 
-	return ok && (retryAt.IsZero() || now.Before(retryAt))
+	return found
 }
 
 // WaitForRoutine returns the routine's cached metadata immediately if the store
@@ -290,153 +206,14 @@ func (s *Store) IsRoutineNotFound(ref TableRef) bool {
 // ends) for it to complete. It never waits when the BigQuery API is disabled or
 // no fetch is pending.
 func (s *Store) WaitForRoutine(ctx context.Context, ref TableRef, maxWait time.Duration) (*RoutineMeta, bool) {
-	if meta, ok := s.GetRoutine(ref); ok || maxWait <= 0 {
-		return meta, ok
-	}
-
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(ref.FullName())
-
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
-
-	for {
-		now := s.now()
-
-		s.mu.RLock()
-		e, cached := s.routines[key]
-		fresh := cached && !s.routineExpiredLocked(e, now)
-		_, pending := s.routinePending[key]
-		ch := s.fetchDoneCh
-		closed := s.closed
-		s.mu.RUnlock()
-
-		if fresh {
-			return e.meta, true
-		}
-
-		if !pending || closed || ch == nil {
-			return nil, false
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-timer.C:
-			return nil, false
-		case <-ch:
-		}
-	}
-}
-
-func (s *Store) warnRoutineQueueFull(ref TableRef) {
-	if s.routineQueueFullWarned.CompareAndSwap(false, true) {
-		s.logger.LogAttrs(context.Background(), slog.LevelWarn,
-			"bigquery routine fetch queue is full; the routine is fetched on a later lookup",
-			slog.String("routine", ref.FullName()), slog.Int("queue_size", routineQueueSize))
-	}
-}
-
-func (s *Store) routineExpiredLocked(e routineCacheEntry, now time.Time) bool {
-	if e.static {
-		return false
-	}
-
-	if s.isStaleFetch(e.fetchedAt) {
-		return true
-	}
-
-	ttl := s.ttlForProject(e.meta.Ref.Project)
-
-	return ttl > 0 && now.Sub(e.fetchedAt) > ttl
+	return s.routines.wait(ctx, s, ref, maxWait)
 }
 
 func (s *Store) runRoutineWorker() {
-	defer s.wg.Done()
-
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case ref := <-s.routineCh:
-			if s.ctx.Err() != nil {
-				return
-			}
-
-			s.processRoutineFetch(ref)
-		}
-	}
-}
-
-func (s *Store) processRoutineFetch(ref TableRef) {
-	fetchStarted := s.fetchStartTime()
-	meta, err := s.rest.FetchRoutine(s.ctx, ref)
-	key := strings.ToLower(ref.FullName())
-	now := s.now()
-
-	s.mu.Lock()
-	delete(s.routinePending, key)
-
-	notify := false
-
-	switch {
-	case err == nil && meta != nil:
-		delete(s.routineNeg, key)
-		delete(s.routineNotFound, key)
-		s.putRoutineLocked(key, meta, fetchStarted, false)
-		notify = true
-	case !errors.Is(err, context.Canceled):
-		recordNegBackoff(s.routineNeg, key, now)
-
-		if errors.Is(err, ErrTableNotFound) {
-			if existing, existed := s.routines[key]; existed && !existing.static {
-				delete(s.routines, key)
-				s.routineCacheFullWarned = false
-			}
-
-			if neg, ok := s.routineNeg[key]; ok {
-				s.routineNotFound[key] = neg.retryAt
-			}
-		}
-
-		notify = true
-
-		s.logger.Warn("bigquery routine metadata fetch failed", slog.String("routine", ref.FullName()), slog.Any("error", err))
-	}
-
-	subs := s.snapshotUpdateSubscribersLocked()
-	closed := s.closed
-	s.broadcastFetchDoneLocked()
-	s.mu.Unlock()
-
-	if notify && !closed && s.ctx.Err() == nil {
-		notifyUpdateSubscribers(subs, ref)
-	}
-}
-
-// putRoutineLocked caches meta, dropping expired entries first. A full cache
-// of fresh entries keeps them, caches nothing and warns once until it has
-// room again.
-func (s *Store) putRoutineLocked(key string, meta *RoutineMeta, fetchedAt time.Time, static bool) {
-	now := s.now()
-	if _, ok := s.routines[key]; !ok && len(s.routines) >= maxCachedRoutines {
-		for k, e := range s.routines {
-			if s.routineExpiredLocked(e, now) {
-				delete(s.routines, k)
-			}
-		}
-	}
-
-	if _, ok := s.routines[key]; !ok && len(s.routines) >= maxCachedRoutines {
-		if !s.routineCacheFullWarned {
-			s.routineCacheFullWarned = true
-			s.logger.Warn("routine metadata cache is full; further routines are not cached until older ones expire",
-				slog.Int("limit", maxCachedRoutines), slog.String("routine", meta.Ref.FullName()))
-		}
-
-		return
-	}
-
-	s.routineCacheFullWarned = false
-	s.routines[key] = routineCacheEntry{meta: meta, fetchedAt: fetchedAt, static: static}
+	s.routines.runWorker(
+		s,
+		s.rest.FetchRoutine,
+		func(m *RoutineMeta) bool { return m != nil },
+		entityFetchPolicy{trackNotFound: true, notifyAlways: true},
+	)
 }

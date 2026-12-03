@@ -3,9 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -36,12 +34,6 @@ type ModelMeta struct {
 	// Components is the number of principal components a PCA model kept,
 	// from its last training run; 0 for other models.
 	Components int `json:"components,omitempty"`
-}
-
-type modelCacheEntry struct {
-	meta      *ModelMeta
-	fetchedAt time.Time
-	static    bool
 }
 
 // modelJSON is the part of a models.get response that ModelMeta reads.
@@ -184,154 +176,16 @@ func (c *RestClient) FetchModel(ctx context.Context, ref TableRef) (*ModelMeta, 
 // when the BigQuery API is enabled, and returns false at once; the update
 // subscribers hear of the model when the fetch completes. It never blocks.
 func (s *Store) GetModel(ref TableRef) (*ModelMeta, bool) {
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	if !ref.IsComplete() {
-		return nil, false
-	}
-
-	key := strings.ToLower(ref.FullName())
-	now := s.now()
-
-	s.mu.RLock()
-	if e, ok := s.models[key]; ok && !s.modelExpiredLocked(e, now) {
-		s.mu.RUnlock()
-
-		return e.meta, true
-	}
-
-	if !s.opts.BigQueryAPIEnabled || s.closed {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-
-	if _, pending := s.modelPending[key]; pending {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-
-	if neg, ok := s.modelNeg[key]; ok && now.Before(neg.retryAt) {
-		s.mu.RUnlock()
-
-		return nil, false
-	}
-	s.mu.RUnlock()
-
-	s.mu.Lock()
-	if e, ok := s.models[key]; ok && !s.modelExpiredLocked(e, now) {
-		s.mu.Unlock()
-
-		return e.meta, true
-	}
-
-	queue := s.opts.BigQueryAPIEnabled && !s.closed
-	if _, pending := s.modelPending[key]; pending {
-		queue = false
-	}
-
-	if neg, ok := s.modelNeg[key]; ok && now.Before(neg.retryAt) {
-		queue = false
-	}
-
-	if queue {
-		s.modelPending[key] = struct{}{}
-	}
-	s.mu.Unlock()
-
-	if !queue {
-		return nil, false
-	}
-
-	select {
-	case s.modelCh <- ref:
-		s.modelQueueFullWarned.Store(false)
-	default:
-		s.mu.Lock()
-		delete(s.modelPending, key)
-		s.mu.Unlock()
-		s.warnModelQueueFull(ref)
-	}
-
-	return nil, false
-}
-
-func (s *Store) warnModelQueueFull(ref TableRef) {
-	if s.modelQueueFullWarned.CompareAndSwap(false, true) {
-		s.logger.LogAttrs(context.Background(), slog.LevelWarn,
-			"bigquery model fetch queue is full; the model is fetched on a later lookup",
-			slog.String("model", ref.FullName()), slog.Int("queue_size", modelQueueSize))
-	}
-}
-
-func (s *Store) modelExpiredLocked(e modelCacheEntry, now time.Time) bool {
-	if e.static {
-		return false
-	}
-
-	if s.isStaleFetch(e.fetchedAt) {
-		return true
-	}
-
-	ttl := s.ttlForProject(e.meta.Ref.Project)
-
-	return ttl > 0 && now.Sub(e.fetchedAt) > ttl
+	return s.models.getOrQueue(s, ref)
 }
 
 func (s *Store) runModelWorker() {
-	defer s.wg.Done()
-
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case ref := <-s.modelCh:
-			if s.ctx.Err() != nil {
-				return
-			}
-
-			s.processModelFetch(ref)
-		}
-	}
-}
-
-func (s *Store) processModelFetch(ref TableRef) {
-	fetchStarted := s.fetchStartTime()
-	meta, err := s.rest.FetchModel(s.ctx, ref)
-	key := strings.ToLower(ref.FullName())
-	now := s.now()
-
-	s.mu.Lock()
-	delete(s.modelPending, key)
-
-	stored := false
-	deleted := false
-
-	switch {
-	case err == nil && meta != nil:
-		delete(s.modelNeg, key)
-		stored = s.putModelLocked(key, meta, fetchStarted, false)
-	case !errors.Is(err, context.Canceled):
-		if errors.Is(err, ErrTableNotFound) {
-			if existing, existed := s.models[key]; existed && !existing.static {
-				delete(s.models, key)
-				s.modelCacheFullWarned = false
-				deleted = true
-			}
-		}
-
-		s.logger.Warn("bigquery model metadata fetch failed", slog.String("model", ref.FullName()), slog.Any("error", err))
-		recordNegBackoff(s.modelNeg, key, now)
-	}
-
-	subs := s.snapshotUpdateSubscribersLocked()
-	closed := s.closed
-	s.broadcastFetchDoneLocked()
-	s.mu.Unlock()
-
-	if (stored || deleted) && !closed && s.ctx.Err() == nil {
-		notifyUpdateSubscribers(subs, ref)
-	}
+	s.models.runWorker(
+		s,
+		s.rest.FetchModel,
+		func(m *ModelMeta) bool { return m != nil },
+		entityFetchPolicy{trackNotFound: false, notifyAlways: false},
+	)
 }
 
 // PutModel inserts or updates meta in the store's in-memory model cache.
@@ -354,22 +208,15 @@ func (s *Store) PutModel(meta *ModelMeta) {
 	now := s.now()
 
 	s.mu.Lock()
-	delete(s.modelNeg, key)
-	s.putModelLocked(key, &cp, now, true)
+	delete(s.models.neg, key)
+	s.models.putLocked(s, key, ref, &cp, now, true)
 	s.mu.Unlock()
 }
 
 // IsModelPending reports whether an asynchronous fetch for model ref is
 // currently queued or in flight.
 func (s *Store) IsModelPending(ref TableRef) bool {
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(ref.FullName())
-
-	s.mu.RLock()
-	_, ok := s.modelPending[key]
-	s.mu.RUnlock()
-
-	return ok
+	return s.models.isPending(s, ref)
 }
 
 // WaitForModel returns the model's cached metadata at once if the store has
@@ -377,70 +224,5 @@ func (s *Store) IsModelPending(ref TableRef) bool {
 // complete, as a CLI does before analysis. It never waits when the BigQuery
 // API is disabled or no fetch is pending.
 func (s *Store) WaitForModel(ctx context.Context, ref TableRef, maxWait time.Duration) (*ModelMeta, bool) {
-	if meta, ok := s.GetModel(ref); ok || maxWait <= 0 {
-		return meta, ok
-	}
-
-	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(ref.FullName())
-
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
-
-	for {
-		now := s.now()
-
-		s.mu.RLock()
-		e, cached := s.models[key]
-		fresh := cached && !s.modelExpiredLocked(e, now)
-		_, pending := s.modelPending[key]
-		ch := s.fetchDoneCh
-		closed := s.closed
-		s.mu.RUnlock()
-
-		if fresh {
-			return e.meta, true
-		}
-
-		if !pending || closed || ch == nil {
-			return nil, false
-		}
-
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-timer.C:
-			return nil, false
-		case <-ch:
-		}
-	}
-}
-
-// putModelLocked caches meta, dropping expired entries first. A full cache
-// of fresh entries keeps them, caches nothing and warns once until it has
-// room again.
-func (s *Store) putModelLocked(key string, meta *ModelMeta, fetchedAt time.Time, static bool) bool {
-	now := s.now()
-	if _, ok := s.models[key]; !ok && len(s.models) >= maxCachedModels {
-		for k, e := range s.models {
-			if s.modelExpiredLocked(e, now) {
-				delete(s.models, k)
-			}
-		}
-	}
-
-	if _, ok := s.models[key]; !ok && len(s.models) >= maxCachedModels {
-		if !s.modelCacheFullWarned {
-			s.modelCacheFullWarned = true
-			s.logger.Warn("model metadata cache is full; further models are not cached until older ones expire",
-				slog.Int("limit", maxCachedModels), slog.String("model", meta.Ref.FullName()))
-		}
-
-		return false
-	}
-
-	s.modelCacheFullWarned = false
-	s.models[key] = modelCacheEntry{meta: meta, fetchedAt: fetchedAt, static: static}
-
-	return true
+	return s.models.wait(ctx, s, ref, maxWait)
 }

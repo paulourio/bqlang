@@ -319,17 +319,8 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 	delete(s.negCache, lowerKey)
 	delete(s.viewProbeNeg, lowerKey)
 	delete(s.latestParts, lowerKey)
-	if m, ok := s.models[lowerKey]; ok && !m.static {
-		delete(s.models, lowerKey)
-		s.modelCacheFullWarned = false
-	}
-	delete(s.modelNeg, lowerKey)
-	if r, ok := s.routines[lowerKey]; ok && !r.static {
-		delete(s.routines, lowerKey)
-		s.routineCacheFullWarned = false
-	}
-	delete(s.routineNeg, lowerKey)
-	delete(s.routineNotFound, lowerKey)
+	s.models.refreshOneLocked(lowerKey)
+	s.routines.refreshOneLocked(lowerKey)
 	s.invalidateDiskMissForLocked(resolved)
 
 	if !s.opts.BigQueryAPIEnabled {
@@ -421,21 +412,8 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.liveRecheckAt)
 	clear(s.viewProbeNeg)
 	clear(s.latestParts)
-	for k, e := range s.models {
-		if !e.static {
-			delete(s.models, k)
-		}
-	}
-	s.modelCacheFullWarned = false
-	clear(s.modelNeg)
-	for k, e := range s.routines {
-		if !e.static {
-			delete(s.routines, k)
-		}
-	}
-	s.routineCacheFullWarned = false
-	clear(s.routineNeg)
-	clear(s.routineNotFound)
+	s.models.refreshAllLocked()
+	s.routines.refreshAllLocked()
 	clear(s.dryRuns)
 	s.dryRunOrder = s.dryRunOrder[:0]
 	clear(s.dryRunNeg)

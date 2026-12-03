@@ -119,12 +119,13 @@ func TestModelCacheBound(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	put := func(i int) bool {
-		meta := &ModelMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("m%d", i)}, ModelType: "KMEANS"}
+		ref := TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("m%d", i)}
+		meta := &ModelMeta{Ref: ref, ModelType: "KMEANS"}
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		return s.putModelLocked(fmt.Sprintf("p.d.m%d", i), meta, clock.Now(), false)
+		return s.models.putLocked(s, fmt.Sprintf("p.d.m%d", i), ref, meta, clock.Now(), false)
 	}
 
 	for i := range maxCachedModels {
@@ -136,11 +137,11 @@ func TestModelCacheBound(t *testing.T) {
 	assert.False(t, put(maxCachedModels), "one past the limit")
 	assert.False(t, put(maxCachedModels+1))
 	assert.Equal(t, 1, bytes.Count(logs.Bytes(), []byte("model metadata cache is full")), "one warning")
-	assert.Len(t, s.models, maxCachedModels)
+	assert.Len(t, s.models.entries, maxCachedModels)
 
 	clock.Advance(2 * time.Minute)
 	assert.True(t, put(maxCachedModels+2), "expired entries make room")
-	assert.Len(t, s.models, 1)
+	assert.Len(t, s.models.entries, 1)
 }
 
 // TestGetModelFetchesOnceAndNotifies checks the lookup path: a miss queues
@@ -200,7 +201,7 @@ func TestGetModelFetchesOnceAndNotifies(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		_, pending := s.modelPending["my-proj.analytics.gone"]
+		_, pending := s.models.pending["my-proj.analytics.gone"]
 
 		return !pending
 	}, 5*time.Second, 10*time.Millisecond)

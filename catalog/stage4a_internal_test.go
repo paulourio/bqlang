@@ -136,17 +136,17 @@ func TestWaitForModelRefetchesExpiredAnd404EvictsAndRefreshAllClears(t *testing.
 	require.True(t, ok)
 	assert.Equal(t, 3, meta.Components, "WaitForModel must wait for refetch instead of returning expired entry")
 
-	// RefreshAll must clear s.models, s.modelNeg, and s.dryRunNeg.
+	// RefreshAll must clear s.models, s.models.neg, and s.dryRunNeg.
 	s.mu.Lock()
-	recordNegBackoff(s.modelNeg, "my-proj.analytics.missing", clock.Now())
+	recordNegBackoff(s.models.neg, "my-proj.analytics.missing", clock.Now())
 	s.recordDryRunNegativeLocked(dryRunDigest("p", "d", "dr-key"), clock.Now(), errors.New("boom"))
 	s.mu.Unlock()
 
 	s.RefreshAll()
 
 	s.mu.RLock()
-	assert.Empty(t, s.models, "RefreshAll must clear s.models")
-	assert.Empty(t, s.modelNeg, "RefreshAll must clear s.modelNeg")
+	assert.Empty(t, s.models.entries, "RefreshAll must clear s.models")
+	assert.Empty(t, s.models.neg, "RefreshAll must clear s.models.neg")
 	assert.Empty(t, s.dryRunNeg, "RefreshAll must clear s.dryRunNeg")
 	s.mu.RUnlock()
 
@@ -165,28 +165,29 @@ func TestWaitForModelRefetchesExpiredAnd404EvictsAndRefreshAllClears(t *testing.
 	assert.False(t, ok)
 
 	s.mu.RLock()
-	assert.NotContains(t, s.models, "my-proj.analytics.emb", "HTTP 404 must evict deleted model from s.models")
-	assert.Contains(t, s.modelNeg, "my-proj.analytics.emb", "HTTP 404 records negative backoff")
+	assert.NotContains(t, s.models.entries, "my-proj.analytics.emb", "HTTP 404 must evict deleted model from s.models")
+	assert.Contains(t, s.models.neg, "my-proj.analytics.emb", "HTTP 404 records negative backoff")
 	s.mu.RUnlock()
 
-	// ClearNegativeCache must clear s.modelNeg.
+	// ClearNegativeCache must clear s.models.neg.
 	s.ClearNegativeCache()
 	s.mu.RLock()
-	assert.Empty(t, s.modelNeg, "ClearNegativeCache must clear s.modelNeg")
+	assert.Empty(t, s.models.neg, "ClearNegativeCache must clear s.models.neg")
 	s.mu.RUnlock()
 
-	// PruneExpired must evict expired s.models and s.modelNeg.
+	// PruneExpired must evict expired s.models and s.models.neg.
+	oldRef := TableRef{Project: "my-proj", Dataset: "analytics", Table: "old"}
 	s.mu.Lock()
-	s.putModelLocked("my-proj.analytics.old", &ModelMeta{Ref: TableRef{Project: "my-proj", Dataset: "analytics", Table: "old"}}, clock.Now(), false)
-	recordNegBackoff(s.modelNeg, "my-proj.analytics.oldneg", clock.Now())
+	s.models.putLocked(s, "my-proj.analytics.old", oldRef, &ModelMeta{Ref: oldRef}, clock.Now(), false)
+	recordNegBackoff(s.models.neg, "my-proj.analytics.oldneg", clock.Now())
 	s.mu.Unlock()
 
 	clock.Advance(10 * time.Minute)
 	s.PruneExpired()
 
 	s.mu.RLock()
-	assert.Empty(t, s.models, "PruneExpired must prune expired s.models")
-	assert.Empty(t, s.modelNeg, "PruneExpired must prune expired s.modelNeg")
+	assert.Empty(t, s.models.entries, "PruneExpired must prune expired s.models")
+	assert.Empty(t, s.models.neg, "PruneExpired must prune expired s.models.neg")
 	s.mu.RUnlock()
 }
 
@@ -599,12 +600,12 @@ func TestStoreMemoryAndNegativeCacheBounds(t *testing.T) {
 	for i := range maxNegCacheEntries + 5 {
 		k := fmt.Sprintf("k_%05d", i)
 		recordNegBackoff(s.negCache, k, clock.Now())
-		recordNegBackoff(s.modelNeg, k, clock.Now())
+		recordNegBackoff(s.models.neg, k, clock.Now())
 		recordNegBackoff(s.viewProbeNeg, k, clock.Now())
 		s.recordDryRunNegativeLocked(dryRunDigest("p", "d", k), clock.Now(), errors.New("fail"))
 	}
 	assert.Len(t, s.negCache, maxNegCacheEntries)
-	assert.Len(t, s.modelNeg, maxNegCacheEntries)
+	assert.Len(t, s.models.neg, maxNegCacheEntries)
 	assert.Len(t, s.viewProbeNeg, maxNegCacheEntries)
 	assert.Len(t, s.dryRunNeg, maxNegCacheEntries)
 
@@ -641,11 +642,12 @@ func TestStorePeriodicPrunerRunsAndClosesCleanly(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	t0 := clock.Now()
+	mRef := TableRef{Project: "p", Dataset: "d", Table: "m"}
 	s.mu.Lock()
 	s.putLocked(&TableMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "t"}, Type: TableTypeTable}, t0, false)
-	s.putModelLocked("p.d.m", &ModelMeta{Ref: TableRef{Project: "p", Dataset: "d", Table: "m"}}, t0, false)
+	s.models.putLocked(s, "p.d.m", mRef, &ModelMeta{Ref: mRef}, t0, false)
 	recordNegBackoff(s.negCache, "p.d.neg", t0)
-	recordNegBackoff(s.modelNeg, "p.d.mneg", t0)
+	recordNegBackoff(s.models.neg, "p.d.mneg", t0)
 	s.putDryRunLocked(dryRunDigest("p", "d", "dr1"), &DryRunResult{TotalBytesProcessed: 42}, t0)
 	s.recordDryRunNegativeLocked(dryRunDigest("p", "d", "drneg"), t0, errors.New("err"))
 	s.mu.Unlock()
@@ -657,9 +659,9 @@ func TestStorePeriodicPrunerRunsAndClosesCleanly(t *testing.T) {
 		defer s.mu.RUnlock()
 
 		return len(s.mem) == 0 &&
-			len(s.models) == 0 &&
+			len(s.models.entries) == 0 &&
 			len(s.negCache) == 0 &&
-			len(s.modelNeg) == 0 &&
+			len(s.models.neg) == 0 &&
 			len(s.dryRuns) == 0 &&
 			len(s.dryRunOrder) == 0 &&
 			len(s.dryRunNeg) == 0

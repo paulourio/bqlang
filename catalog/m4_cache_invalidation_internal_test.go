@@ -164,8 +164,8 @@ func TestM4RefreshTableInvalidatesDynamicModelsAndRoutines(t *testing.T) {
 	staticRef := TableRef{Project: "p", Dataset: "d", Table: "pinned_item"}
 
 	store.mu.Lock()
-	store.putModelLocked(dynRef.NormalizedKey(), &ModelMeta{Ref: dynRef, ModelType: "KMEANS"}, clock.Now(), false)
-	store.putRoutineLocked(dynRef.NormalizedKey(), &RoutineMeta{Ref: dynRef, RoutineType: "SCALAR_FUNCTION"}, clock.Now(), false)
+	store.models.putLocked(store, dynRef.NormalizedKey(), dynRef, &ModelMeta{Ref: dynRef, ModelType: "KMEANS"}, clock.Now(), false)
+	store.routines.putLocked(store, dynRef.NormalizedKey(), dynRef, &RoutineMeta{Ref: dynRef, RoutineType: "SCALAR_FUNCTION"}, clock.Now(), false)
 	store.mu.Unlock()
 
 	store.PutModel(&ModelMeta{Ref: staticRef, ModelType: "KMEANS"})
@@ -177,10 +177,10 @@ func TestM4RefreshTableInvalidatesDynamicModelsAndRoutines(t *testing.T) {
 	require.NoError(t, err)
 
 	store.mu.RLock()
-	assert.NotContains(t, store.models, dynRef.NormalizedKey(), "dynamic model must be invalidated by RefreshTable")
-	assert.NotContains(t, store.routines, dynRef.NormalizedKey(), "dynamic routine must be invalidated by RefreshTable")
-	assert.Contains(t, store.models, staticRef.NormalizedKey(), "static model must survive RefreshTable")
-	assert.Contains(t, store.routines, staticRef.NormalizedKey(), "static routine must survive RefreshTable")
+	assert.NotContains(t, store.models.entries, dynRef.NormalizedKey(), "dynamic model must be invalidated by RefreshTable")
+	assert.NotContains(t, store.routines.entries, dynRef.NormalizedKey(), "dynamic routine must be invalidated by RefreshTable")
+	assert.Contains(t, store.models.entries, staticRef.NormalizedKey(), "static model must survive RefreshTable")
+	assert.Contains(t, store.routines.entries, staticRef.NormalizedKey(), "static routine must survive RefreshTable")
 	store.mu.RUnlock()
 }
 

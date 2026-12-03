@@ -156,10 +156,9 @@ func (s *Store) waitForViewProbeLoop(
 	remaining time.Duration,
 ) (*TableMeta, bool) {
 	key := resolved.NormalizedKey()
-	timer := time.NewTimer(remaining)
-	defer timer.Stop()
+	latest := meta
 
-	for {
+	return waitForCond(ctx, remaining, func() (*TableMeta, bool, bool, <-chan struct{}) {
 		s.mu.RLock()
 		entry, _, found := s.getEntryFromMemoryLocked(resolved, s.now())
 		_, pending := s.viewProbePending[key]
@@ -168,24 +167,18 @@ func (s *Store) waitForViewProbeLoop(
 		s.mu.RUnlock()
 
 		if found && entry.meta != nil {
-			meta = entry.meta
-			if isViewPartitionResolved(meta) {
-				return meta, true
+			latest = entry.meta
+			if isViewPartitionResolved(latest) {
+				return latest, true, true, nil
 			}
 		}
 
 		if !pending || closed || ch == nil {
-			return meta, false
+			return latest, false, true, nil
 		}
 
-		select {
-		case <-ctx.Done():
-			return meta, false
-		case <-timer.C:
-			return meta, false
-		case <-ch:
-		}
-	}
+		return latest, false, false, ch
+	})
 }
 
 func isViewPartitionResolved(meta *TableMeta) bool {

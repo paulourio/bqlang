@@ -348,7 +348,7 @@ func TestMinor6_CatalogCacheConsistencyEdges(t *testing.T) {
 		// Dynamic model entry is marked stale by RefreshAll via isStaleFetch.
 		dynRef := TableRef{Project: "p", Dataset: "d", Table: "dyn_m"}
 		store.mu.Lock()
-		store.putModelLocked(strings.ToLower(dynRef.FullName()), &ModelMeta{Ref: dynRef, ModelType: "KMEANS"}, now, false)
+		store.models.putLocked(store, strings.ToLower(dynRef.FullName()), dynRef, &ModelMeta{Ref: dynRef, ModelType: "KMEANS"}, now, false)
 		store.mu.Unlock()
 
 		now = now.Add(time.Second)
@@ -358,10 +358,11 @@ func TestMinor6_CatalogCacheConsistencyEdges(t *testing.T) {
 		assert.True(t, ok, "static PutModel must survive RefreshAll")
 
 		store.mu.RLock()
-		assert.True(t, store.modelExpiredLocked(modelCacheEntry{
+		assert.True(t, store.models.isExpired(store, entityCacheEntry[*ModelMeta]{
 			meta:      &ModelMeta{Ref: dynRef},
+			project:   dynRef.Project,
 			fetchedAt: now.Add(-time.Second),
-		}, now), "modelExpiredLocked must respect isStaleFetch after RefreshAll")
+		}, now), "models.isExpired must respect isStaleFetch after RefreshAll")
 		store.mu.RUnlock()
 	})
 
