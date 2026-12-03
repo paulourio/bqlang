@@ -6,12 +6,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/goccy/go-googlesql"
-
-	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
-	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 // SignatureHelp returns LSP 3.17 signature help for the innermost callable
@@ -51,7 +47,6 @@ func (s *Snapshot) SignatureHelp(
 		return nil, ErrDocumentNotOpen
 	}
 
-	e := s.engine
 	snap := s.snap
 
 	origOff := snap.LineIndex.ByteOffset(pos)
@@ -91,7 +86,7 @@ func (s *Snapshot) SignatureHelp(
 			return buildFuncDocSignatureHelp(udf, false, argIdx, totalArgs, frame.namedArg, labelOffsetSupport), nil
 		}
 
-		if sh := e.signatureHelpFromResolvedWASM(branchSnap, origOff, frame.funcName, argIdx, labelOffsetSupport); sh != nil {
+		if sh := signatureHelpFromFlatResolved(branchSnap, origOff, frame.funcName, argIdx, labelOffsetSupport); sh != nil {
 			return sh, nil
 		}
 	}
@@ -847,7 +842,7 @@ func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-func (e *Engine) signatureHelpFromResolvedWASM(
+func signatureHelpFromFlatResolved(
 	snap *DocumentSnapshot,
 	origOff int,
 	funcName string,
@@ -855,107 +850,32 @@ func (e *Engine) signatureHelpFromResolvedWASM(
 	labelOffsetSupport bool,
 ) *SignatureHelp {
 	st, ok := snap.StatementAtByte(origOff)
-	if !ok || st == nil {
+	if !ok || st == nil || len(st.FlatResolved) == 0 {
 		return nil
 	}
 
-	rsList := resolvedStatementsForStmt(st)
-	reparse := len(rsList) == 0 && stmtNeedsEphemeralWASM(st)
-	if len(rsList) == 0 && !reparse {
-		return nil
-	}
-
-	eval := func(list []googlesql.ResolvedStatementNode) *SignatureHelp {
-		matchedFn := findResolvedFunctionByName(list, funcName)
-		if isNilNode(matchedFn) {
-			return nil
+	for _, fr := range st.FlatResolved {
+		if fr == nil {
+			continue
 		}
 
-		sigText, err := matchedFn.GetSupportedSignaturesUserFacingText(
-			catalog.DefaultLSPLanguageOptions(),
-			googlesql.NamePrintingStyleKIfNamedOnly,
-			false,
-		)
-		if err != nil || strings.TrimSpace(sigText) == "" {
-			return nil
+		for i := range fr.FunctionCalls {
+			fc := &fr.FunctionCalls[i]
+			if !strings.EqualFold(fc.SQLName, funcName) && !strings.EqualFold(fc.FullName, funcName) {
+				continue
+			}
+
+			if strings.TrimSpace(fc.Signatures) == "" {
+				continue
+			}
+
+			doc := buildFallbackGoogleSQLFuncDoc(funcName, fc.Signatures)
+
+			return buildFuncDocSignatureHelp(doc, false, argIdx, argIdx+1, "", labelOffsetSupport)
 		}
-
-		doc := buildFallbackGoogleSQLFuncDoc(funcName, sigText)
-
-		return buildFuncDocSignatureHelp(doc, false, argIdx, argIdx+1, "", labelOffsetSupport)
-	}
-
-	sh := wasm.WithLockResult(func() *SignatureHelp {
-		if reparse {
-			var res *SignatureHelp
-			e.withReanalyzedStatementWASM(snap, st, func(freshSt *AnalyzedStatement) {
-				res = eval(resolvedStatementsForStmt(freshSt))
-			})
-
-			return res
-		}
-
-		return eval(rsList)
-	})
-	if reparse {
-		wasm.MaybeReclaim(len(st.SQL))
-	}
-
-	return sh
-}
-
-func resolvedStatementsForStmt(st *AnalyzedStatement) []googlesql.ResolvedStatementNode {
-	if len(st.ResolvedStmts) > 0 {
-		return st.ResolvedStmts
-	}
-
-	if !isNilNode(st.ResolvedStmt) {
-		return []googlesql.ResolvedStatementNode{st.ResolvedStmt}
 	}
 
 	return nil
-}
-
-func findResolvedFunctionByName(rsList []googlesql.ResolvedStatementNode, funcName string) *googlesql.Function {
-	var matched *googlesql.Function
-	for _, rs := range rsList {
-		walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-			if !isNilNode(matched) {
-				return false
-			}
-
-			fn := resolvedNodeFunction(n)
-			if isNilNode(fn) {
-				return true
-			}
-
-			sqlName, _ := fn.SQLName()
-			if strings.EqualFold(sqlName, funcName) {
-				matched = fn
-				return false
-			}
-
-			return true
-		})
-	}
-
-	return matched
-}
-
-func resolvedNodeFunction(n googlesql.ResolvedNode) *googlesql.Function {
-	fnNode, isFn := n.(interface {
-		Function() (*googlesql.Function, error)
-	})
-	if !isFn {
-		return nil
-	}
-
-	fn, err := fnNode.Function()
-	if err != nil || isNilNode(fn) {
-		return nil
-	}
-
-	return fn
 }
 
 func buildFallbackGoogleSQLFuncDoc(funcName, sigText string) *funcdocs.FuncDoc {

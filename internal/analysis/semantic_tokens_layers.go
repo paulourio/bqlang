@@ -715,124 +715,149 @@ type colOrigin struct {
 	path     []string
 }
 
-// extractResolvedTokens walks ResolvedAST and returns statement-relative leaf tokens.
-func extractResolvedTokens(
-	stmtSQL string,
-	rs googlesql.ResolvedStatementNode,
-	cat *catalog.Catalog,
-) []ByteSemanticToken {
-	if isNilNode(rs) || cat == nil {
+// extractFlatResolvedTokens produces statement-relative semantic tokens from
+// a FlatResolved arena without re-crossing the WASM boundary.
+func extractFlatResolvedTokens(flatAST *sqlir.FlatAST, fr *sqlir.FlatResolved) []ByteSemanticToken {
+	if fr == nil {
 		return nil
 	}
 
-	origins := buildColumnOriginMap(rs, cat)
-	stmtTokens := syntax.Scan(stmtSQL)
-	visited := make(map[googlesql.ResolvedNode]bool)
-	var out []ByteSemanticToken
+	var stmtTokens []syntax.Token
+	if flatAST != nil && flatAST.SQL == fr.SQL && len(flatAST.Tokens) > 0 {
+		stmtTokens = flatAST.Tokens
+	} else {
+		stmtTokens = syntax.Scan(fr.SQL)
+	}
 
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		if visited[n] {
-			return false
+	out := make([]ByteSemanticToken, 0, len(fr.ColRefs)+len(fr.StructFields))
+
+	for i := range fr.StructFields {
+		sf := &fr.StructFields[i]
+		if int(sf.ExprID) < len(fr.Exprs) &&
+			fr.ExprKind(fr.Exprs[sf.ExprID].Parent) == googlesql.ResolvedNodeKindResolvedGetStructField {
+			continue
 		}
 
-		tok, descend, ok := extractResolvedSingleToken(stmtSQL, stmtTokens, n, origins, visited)
-		if ok {
+		if tok, ok := resolveFlatStructFieldToken(fr, stmtTokens, sf); ok {
 			out = append(out, tok)
 		}
+	}
 
-		return descend
-	})
+	for i := range fr.ColRefs {
+		ref := &fr.ColRefs[i]
+		if int(ref.ExprID) < len(fr.Exprs) &&
+			fr.ExprKind(fr.Exprs[ref.ExprID].Parent) == googlesql.ResolvedNodeKindResolvedGetStructField {
+			continue
+		}
+
+		if tok, ok := resolveFlatColumnRefToken(fr, stmtTokens, ref); ok {
+			out = append(out, tok)
+		}
+	}
+
+	return appendFlatResolvedConstantTokens(fr, stmtTokens, out)
+}
+
+func appendFlatResolvedConstantTokens(
+	fr *sqlir.FlatResolved,
+	stmtTokens []syntax.Token,
+	out []ByteSemanticToken,
+) []ByteSemanticToken {
+	for i := range fr.Exprs {
+		if googlesql.ResolvedNodeKind(fr.Exprs[i].Kind) != googlesql.ResolvedNodeKindResolvedConstant {
+			continue
+		}
+
+		e := fr.Exprs[i]
+		if s, end, has := resolvedLeafIdentSpanBytes(fr.SQL, stmtTokens, int(e.Start), int(e.End)); has {
+			out = append(out, ByteSemanticToken{Start: s, End: end, Type: TokenVariable, Priority: priorityResolved})
+		}
+	}
 
 	return out
 }
 
-func extractResolvedSingleToken(
-	stmtSQL string,
+func resolveFlatStructFieldToken(
+	fr *sqlir.FlatResolved,
 	stmtTokens []syntax.Token,
-	n googlesql.ResolvedNode,
-	origins map[int32]colOrigin,
-	visited map[googlesql.ResolvedNode]bool,
-) (tok ByteSemanticToken, descend, ok bool) {
-	switch node := n.(type) {
-	case *googlesql.ResolvedGetStructField:
-		t, found := resolveStructFieldToken(stmtSQL, stmtTokens, node, origins, visited)
-		return t, false, found
-	case *googlesql.ResolvedColumnRef:
-		visited[node] = true
-		t, found := resolveColumnRefToken(stmtSQL, stmtTokens, node, origins)
-		return t, false, found
-	case *googlesql.ResolvedConstant:
-		if s, e, has := resolvedLeafIdentSpan(stmtSQL, stmtTokens, node); has {
-			return ByteSemanticToken{Start: s, End: e, Type: TokenVariable, Priority: priorityResolved}, false, true
-		}
-
-		return ByteSemanticToken{}, false, false
-	default:
-		return ByteSemanticToken{}, true, false
-	}
-}
-
-func resolveStructFieldToken(
-	stmtSQL string,
-	stmtTokens []syntax.Token,
-	outer *googlesql.ResolvedGetStructField,
-	origins map[int32]colOrigin,
-	visited map[googlesql.ResolvedNode]bool,
+	sf *sqlir.StructFieldRef,
 ) (ByteSemanticToken, bool) {
-	var fieldIdxs []int32
-	var cur googlesql.ResolvedExprNode = outer
+	if sf.BaseColID == 0 {
+		return ByteSemanticToken{}, false
+	}
 
-	for !isNilNode(cur) {
-		visited[cur] = true
-		gsf, ok := cur.(*googlesql.ResolvedGetStructField)
-		if !ok {
-			break
+	var (
+		meta     *catalog.TableMeta
+		fullPath string
+		isPseudo bool
+	)
+
+	if sf.ScanID != 0 && sf.FieldPath != "" {
+		if sc, ok := fr.ScanByID(sf.ScanID); ok && sc.Meta != nil {
+			meta = sc.Meta
+			fullPath = sf.FieldPath
 		}
-
-		idx, err := gsf.FieldIdx()
-		if err != nil {
-			return ByteSemanticToken{}, false
+		if origins := fr.OriginsForColumn(sf.BaseColID); len(origins) > 0 {
+			isPseudo = origins[0].IsPseudo
 		}
-
-		fieldIdxs = append(fieldIdxs, idx)
-		cur, _ = gsf.Expr()
+	} else if origins := fr.OriginsForColumn(sf.BaseColID); len(origins) > 0 {
+		orig := origins[0]
+		if sc, ok := fr.ScanByID(orig.ScanID); ok && sc.Meta != nil && orig.ColPath != "" {
+			meta = sc.Meta
+			isPseudo = orig.IsPseudo
+			fullPath = resolveFieldPathFromIndices(colOrigin{
+				meta:     sc.Meta,
+				colName:  orig.ColPath,
+				isPseudo: orig.IsPseudo,
+				path:     strings.Split(orig.ColPath, "."),
+			}, sf.FieldIdxs)
+		}
 	}
 
-	ref, ok := cur.(*googlesql.ResolvedColumnRef)
-	if !ok || isNilNode(ref) {
+	if meta == nil || fullPath == "" {
 		return ByteSemanticToken{}, false
 	}
 
-	visited[ref] = true
-	rc, err := ref.Column()
-	if err != nil || isNilNode(rc) {
-		return ByteSemanticToken{}, false
-	}
-
-	colID, _ := rc.ColumnId()
-	origin, hasOrigin := origins[colID]
-	if !hasOrigin || origin.meta == nil {
-		return ByteSemanticToken{}, false
-	}
-
-	slices.Reverse(fieldIdxs)
-	fullPath := resolveFieldPathFromIndices(origin, fieldIdxs)
-	if fullPath == "" {
-		return ByteSemanticToken{}, false
-	}
-
-	s, e, hasLoc := resolvedLeafIdentSpan(stmtSQL, stmtTokens, outer)
+	s, e, hasLoc := resolvedLeafIdentSpanBytes(fr.SQL, stmtTokens, int(sf.Start), int(sf.End))
 	if !hasLoc {
 		return ByteSemanticToken{}, false
 	}
-
-	mods := modifiersForColumn(origin.meta, fullPath, origin.isPseudo)
 
 	return ByteSemanticToken{
 		Start:     s,
 		End:       e,
 		Type:      TokenProperty,
-		Modifiers: mods,
+		Modifiers: modifiersForColumn(meta, fullPath, isPseudo),
+		Priority:  priorityResolved,
+	}, true
+}
+
+func resolveFlatColumnRefToken(
+	fr *sqlir.FlatResolved,
+	stmtTokens []syntax.Token,
+	ref *sqlir.ResolvedColRefInfo,
+) (ByteSemanticToken, bool) {
+	origins := fr.OriginsForColumn(ref.ColumnID)
+	if len(origins) == 0 {
+		return ByteSemanticToken{}, false
+	}
+
+	orig := origins[0]
+	var meta *catalog.TableMeta
+	if sc, ok := fr.ScanByID(orig.ScanID); ok {
+		meta = sc.Meta
+	}
+
+	s, e, hasLoc := resolvedLeafIdentSpanBytes(fr.SQL, stmtTokens, int(ref.Start), int(ref.End))
+	if !hasLoc {
+		return ByteSemanticToken{}, false
+	}
+
+	return ByteSemanticToken{
+		Start:     s,
+		End:       e,
+		Type:      TokenProperty,
+		Modifiers: modifiersForColumn(meta, orig.ColPath, orig.IsPseudo),
 		Priority:  priorityResolved,
 	}, true
 }
@@ -858,44 +883,6 @@ func resolveFieldPathFromIndices(origin colOrigin, fieldIdxs []int32) string {
 	return strings.Join(parts, ".")
 }
 
-func resolveColumnRefToken(
-	stmtSQL string,
-	stmtTokens []syntax.Token,
-	ref *googlesql.ResolvedColumnRef,
-	origins map[int32]colOrigin,
-) (ByteSemanticToken, bool) {
-	rc, err := ref.Column()
-	if err != nil || isNilNode(rc) {
-		return ByteSemanticToken{}, false
-	}
-
-	colID, _ := rc.ColumnId()
-	origin, ok := origins[colID]
-	if !ok {
-		return ByteSemanticToken{}, false
-	}
-
-	s, e, hasLoc := resolvedLeafIdentSpan(stmtSQL, stmtTokens, ref)
-	if !hasLoc {
-		return ByteSemanticToken{}, false
-	}
-
-	colPath := origin.colName
-	if len(origin.path) > 0 {
-		colPath = strings.Join(origin.path, ".")
-	}
-
-	mods := modifiersForColumn(origin.meta, colPath, origin.isPseudo)
-
-	return ByteSemanticToken{
-		Start:     s,
-		End:       e,
-		Type:      TokenProperty,
-		Modifiers: mods,
-		Priority:  priorityResolved,
-	}, true
-}
-
 func modifiersForColumn(meta *catalog.TableMeta, colPath string, isPseudo bool) SemanticTokenModifier {
 	var mods SemanticTokenModifier
 	if isPseudo || strings.EqualFold(colPath, "_PARTITIONTIME") ||
@@ -919,9 +906,8 @@ func modifiersForColumn(meta *catalog.TableMeta, colPath string, isPseudo bool) 
 
 const maxOriginPropIters = 64
 
-func resolvedLeafIdentSpan(stmtSQL string, stmtTokens []syntax.Token, n googlesql.ResolvedNode) (int, int, bool) {
-	s, e, ok := resolvedNodeByteRange(n)
-	if !ok || e > len(stmtSQL) || s >= e {
+func resolvedLeafIdentSpanBytes(stmtSQL string, stmtTokens []syntax.Token, s, e int) (int, int, bool) {
+	if s < 0 || e > len(stmtSQL) || s >= e {
 		return 0, 0, false
 	}
 

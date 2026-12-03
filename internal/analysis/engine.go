@@ -2541,9 +2541,9 @@ func analyzeSQLStatementWASM(
 
 	res.resolvedStmt = rs
 	res.resolvedStmts = append(res.resolvedStmts, rs)
-	res.resolvedTokens = append(res.resolvedTokens, extractResolvedTokens(stmtSQL, rs, cat)...)
 	if flatResolved, flatErr := sqlir.ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, cat); flatErr == nil && flatResolved != nil {
 		res.flatResolved = append(res.flatResolved, flatResolved)
+		res.resolvedTokens = append(res.resolvedTokens, extractFlatResolvedTokens(flatAST, flatResolved)...)
 		res.scannedTables = append(res.scannedTables, collectScannedTablesFromFlatResolved(flatResolved)...)
 	}
 	registerTempTableFromResolved(om, shadowStart, astStmt, rs, ss, res)
