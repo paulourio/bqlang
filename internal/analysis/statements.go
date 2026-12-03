@@ -9,6 +9,7 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -370,69 +371,87 @@ func stepJinjaBlockStack(stack []string, kw string, hasAssign bool) []string {
 	}
 }
 
-func classifyASTStatement(astStmt googlesql.ASTStatementNode) StatementKind {
-	if isNilNode(astStmt) {
+func classifyFlatASTStatement(flat *sqlir.FlatAST) StatementKind {
+	if flat == nil || len(flat.Nodes) == 0 {
 		return StatementKindOther
 	}
 
-	if hinted, ok := astStmt.(*googlesql.ASTHintedStatement); ok {
-		if inner, err := hinted.Statement(); err == nil && !isNilNode(inner) {
-			astStmt = inner
+	return classifyFlatASTStatementNode(flat, 0)
+}
+
+func classifyFlatASTStatementNode(flat *sqlir.FlatAST, nodeID uint32) StatementKind {
+	if nodeID == sqlir.InvalidNode || int(nodeID) >= len(flat.Nodes) {
+		return StatementKindOther
+	}
+
+	if flat.Kind(nodeID) == googlesql.ASTNodeKindAstHintedStatement {
+		for c := flat.Nodes[nodeID].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+			if flat.Kind(c) != googlesql.ASTNodeKindAstHint {
+				nodeID = c
+				break
+			}
 		}
 	}
 
-	if kind, ok := classifyQueryOrPipeStatement(astStmt); ok {
+	if kind, ok := classifyFlatQueryOrPipeStatement(flat, nodeID); ok {
 		return kind
 	}
 
-	switch astStmt.(type) {
-	case *googlesql.ASTInsertStatement,
-		*googlesql.ASTUpdateStatement,
-		*googlesql.ASTDeleteStatement,
-		*googlesql.ASTMergeStatement,
-		*googlesql.ASTTruncateStatement:
+	kind := flat.Kind(nodeID)
+	switch kind {
+	case googlesql.ASTNodeKindAstInsertStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstMergeStatement,
+		googlesql.ASTNodeKindAstTruncateStatement:
 		return StatementKindDML
-	case *googlesql.ASTCallStatement:
+	case googlesql.ASTNodeKindAstCallStatement:
 		return StatementKindCall
-	case *googlesql.ASTExportDataStatement,
-		*googlesql.ASTExportModelStatement,
-		*googlesql.ASTExportMetadataStatement:
+	case googlesql.ASTNodeKindAstExportDataStatement,
+		googlesql.ASTNodeKindAstExportModelStatement,
+		googlesql.ASTNodeKindAstExportMetadataStatement:
 		return StatementKindExport
-	case *googlesql.ASTAuxLoadDataStatement:
+	case googlesql.ASTNodeKindAstAuxLoadDataStatement:
 		return StatementKindLoad
-	case *googlesql.ASTGrantStatement,
-		*googlesql.ASTRevokeStatement,
-		*googlesql.ASTRenameStatement,
-		*googlesql.ASTUndropStatement:
+	case googlesql.ASTNodeKindAstGrantStatement,
+		googlesql.ASTNodeKindAstRevokeStatement,
+		googlesql.ASTNodeKindAstRenameStatement,
+		googlesql.ASTNodeKindAstUndropStatement:
 		return StatementKindDDL
-	case *googlesql.ASTBeginStatement,
-		*googlesql.ASTCommitStatement,
-		*googlesql.ASTRollbackStatement,
-		*googlesql.ASTExecuteImmediateStatement:
+	case googlesql.ASTNodeKindAstBeginStatement,
+		googlesql.ASTNodeKindAstCommitStatement,
+		googlesql.ASTNodeKindAstRollbackStatement,
+		googlesql.ASTNodeKindAstExecuteImmediateStatement:
 		return StatementKindScript
 	default:
 	}
 
-	if isDDL, err := astStmt.IsDdlStatement(); err == nil && isDDL {
+	if sqlir.IsDDLStatementKind(kind) {
 		return StatementKindDDL
 	}
 
-	if isScript, err := astStmt.IsScriptStatement(); err == nil && isScript {
+	if sqlir.IsScriptStatementKind(kind) {
 		return StatementKindScript
 	}
 
 	return StatementKindOther
 }
 
-func classifyQueryOrPipeStatement(astStmt googlesql.ASTStatementNode) (StatementKind, bool) {
-	switch s := astStmt.(type) {
-	case *googlesql.ASTQueryStatement:
-		return classifyQueryWithOptionalPipeSink(s), true
-	case *googlesql.ASTStatementWithPipeOperators:
-		return classifyPipeWrappedStatement(s), true
-	case *googlesql.ASTSubpipelineStatement:
-		if sub, err := s.Subpipeline(); err == nil && !isNilNode(sub) {
-			if sinkKind, ok := classifyTrailingPipeSink(sub); ok {
+func classifyFlatQueryOrPipeStatement(flat *sqlir.FlatAST, nodeID uint32) (StatementKind, bool) {
+	switch flat.Kind(nodeID) {
+	case googlesql.ASTNodeKindAstQueryStatement:
+		if q := flat.ChildByKind(nodeID, googlesql.ASTNodeKindAstQuery); q != sqlir.InvalidNode {
+			if sinkKind, ok := classifyFlatTrailingPipeSink(flat, q); ok {
+				return sinkKind, true
+			}
+		}
+
+		return StatementKindQuery, true
+	case googlesql.ASTNodeKindAstStatementWithPipeOperators:
+		return classifyFlatPipeWrappedStatement(flat, nodeID), true
+	case googlesql.ASTNodeKindAstSubpipelineStatement:
+		if sub := flat.ChildByKind(nodeID, googlesql.ASTNodeKindAstSubpipeline); sub != sqlir.InvalidNode {
+			if sinkKind, ok := classifyFlatTrailingPipeSink(flat, sub); ok {
 				return sinkKind, true
 			}
 		}
@@ -443,60 +462,54 @@ func classifyQueryOrPipeStatement(astStmt googlesql.ASTStatementNode) (Statement
 	}
 }
 
-func classifyQueryWithOptionalPipeSink(s *googlesql.ASTQueryStatement) StatementKind {
-	if q, err := s.Query(); err == nil && !isNilNode(q) {
-		if sinkKind, ok := classifyTrailingPipeSink(q); ok {
-			return sinkKind
-		}
-	}
-
-	return StatementKindQuery
-}
-
-func classifyPipeWrappedStatement(s *googlesql.ASTStatementWithPipeOperators) StatementKind {
-	if suffix, err := s.PipeOperatorSuffix(); err == nil && !isNilNode(suffix) {
-		if sub, subErr := suffix.Subpipeline(); subErr == nil && !isNilNode(sub) {
-			if sinkKind, ok := classifyTrailingPipeSink(sub); ok {
+func classifyFlatPipeWrappedStatement(flat *sqlir.FlatAST, nodeID uint32) StatementKind {
+	if suffix := flat.ChildByKind(nodeID, googlesql.ASTNodeKindAstSubpipelineStatement); suffix != sqlir.InvalidNode {
+		if sub := flat.ChildByKind(suffix, googlesql.ASTNodeKindAstSubpipeline); sub != sqlir.InvalidNode {
+			if sinkKind, ok := classifyFlatTrailingPipeSink(flat, sub); ok {
 				return sinkKind
 			}
 		}
 	}
 
-	if inner, err := s.Statement(); err == nil && !isNilNode(inner) {
-		return classifyASTStatement(inner)
+	for c := flat.Nodes[nodeID].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) != googlesql.ASTNodeKindAstSubpipelineStatement {
+			return classifyFlatASTStatementNode(flat, c)
+		}
 	}
 
 	return StatementKindQuery
 }
 
-func classifyTrailingPipeSink(parent googlesql.ASTNode) (StatementKind, bool) {
-	if isNilNode(parent) {
+func classifyFlatTrailingPipeSink(flat *sqlir.FlatAST, parent uint32) (StatementKind, bool) {
+	if parent == sqlir.InvalidNode || int(parent) >= len(flat.Nodes) {
 		return "", false
 	}
 
-	for i := astNumChildren(parent) - 1; i >= 0; i-- {
-		ch := astChild(parent, i)
-		if isNilNode(ch) {
-			continue
-		}
-
-		switch ch.(type) {
-		case *googlesql.ASTPipeInsert:
-			return StatementKindDML, true
-		case *googlesql.ASTPipeCreateTable:
-			return StatementKindDDL, true
-		case *googlesql.ASTPipeExportData:
-			return StatementKindExport, true
-		case *googlesql.ASTPipeAssert,
-			*googlesql.ASTPipeDescribe,
-			*googlesql.ASTPipeStaticDescribe:
-			return StatementKindOther, true
-		case googlesql.ASTPipeOperatorNode:
-			return "", false
+	lastPipe := sqlir.InvalidNode
+	for c := flat.Nodes[parent].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if sqlir.IsPipeOperatorKind(flat.Kind(c)) {
+			lastPipe = c
 		}
 	}
 
-	return "", false
+	if lastPipe == sqlir.InvalidNode {
+		return "", false
+	}
+
+	switch flat.Kind(lastPipe) {
+	case googlesql.ASTNodeKindAstPipeInsert:
+		return StatementKindDML, true
+	case googlesql.ASTNodeKindAstPipeCreateTable:
+		return StatementKindDDL, true
+	case googlesql.ASTNodeKindAstPipeExportData:
+		return StatementKindExport, true
+	case googlesql.ASTNodeKindAstPipeAssert,
+		googlesql.ASTNodeKindAstPipeDescribe,
+		googlesql.ASTNodeKindAstPipeStaticDescribe:
+		return StatementKindOther, true
+	default:
+		return "", false
+	}
 }
 
 func classifyStatementFromTokens(src string, tokens []syntax.Token, start, end int) StatementKind {

@@ -14,6 +14,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/funcdocs"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
@@ -143,22 +144,38 @@ func (e *Engine) runSQLCompletion(
 	origOff int,
 	localOff int,
 ) []CompletionItem {
-	items := wasm.WithLockResult(func() []CompletionItem {
-		if pipePrefix, isAtPipe := detectPipeCompletionPrefix(stmtSQL, localOff); isAtPipe {
-			return e.completeAfterPipeWASM(branchSnap, pipePrefix)
+	var (
+		isAtPipe    bool
+		pipeItems   []CompletionItem
+		pipeCols    []pipeColumnInfo
+		phantomAST  *sqlir.FlatAST
+		prefixStart int
+	)
+
+	wasm.WithLock(func() {
+		if pipePrefix, ok := detectPipeCompletionPrefix(stmtSQL, localOff); ok {
+			isAtPipe = true
+			pipeItems = e.completeAfterPipeWASM(branchSnap, pipePrefix)
+
+			return
 		}
 
-		pipeCols := e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
-
-		if items, ok := e.completeViaPhantomASTWASM(branchSnap, stmtSQL, origOff, localOff, pipeCols); ok {
-			return items
-		}
-
-		return completeTokenFallback(branchSnap, stmtSQL, origOff, localOff, pipeCols)
+		pipeCols = e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
+		phantomAST, prefixStart = e.parsePhantomFlatASTWASM(stmtSQL, localOff)
 	})
 	wasm.MaybeReclaim(len(stmtSQL))
 
-	return items
+	if isAtPipe {
+		return pipeItems
+	}
+
+	if phantomAST != nil {
+		if cursorID := findPhantomIdentifierFlat(phantomAST, prefixStart); cursorID != sqlir.InvalidNode {
+			return completeFromPhantomFlatAST(branchSnap, phantomAST, cursorID, origOff, pipeCols)
+		}
+	}
+
+	return completeTokenFallback(branchSnap, stmtSQL, origOff, localOff, pipeCols)
 }
 
 func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string) []catalog.TableRef {
@@ -619,15 +636,12 @@ func convertResolvedOutputColumns(outCols []*googlesql.ResolvedOutputColumn) []p
 	return cols
 }
 
-func (e *Engine) completeViaPhantomASTWASM(
-	snap *DocumentSnapshot,
+func (e *Engine) parsePhantomFlatASTWASM(
 	stmtSQL string,
-	origOff int,
 	localOff int,
-	pipeCols []pipeColumnInfo,
-) ([]CompletionItem, bool) {
+) (*sqlir.FlatAST, int) {
 	if localOff < 0 || localOff > len(stmtSQL) {
-		return nil, false
+		return nil, 0
 	}
 
 	prefixStart := localOff
@@ -640,23 +654,24 @@ func (e *Engine) completeViaPhantomASTWASM(
 	if parseErr != nil || isNilNode(astStmt) {
 		closed := closeOpenDelimiters(spliced)
 		if closed == spliced {
-			return nil, false
+			return nil, 0
 		}
 
 		out, astStmt, parseErr = e.parseSingleStatementWASM(closed)
 		if parseErr != nil || isNilNode(astStmt) {
-			return nil, false
+			return nil, 0
 		}
 		spliced = closed
 	}
 	defer runtime.KeepAlive(out)
 
-	cursorID := findPhantomIdentifier(astStmt, prefixStart)
-	if isNilNode(cursorID) {
-		return nil, false
+	toks, mask := syntax.ScanWithFlags(spliced)
+	flatAST, err := sqlir.ExtractFlatASTLocked(spliced, astStmt, toks, mask)
+	if err != nil || flatAST == nil {
+		return nil, 0
 	}
 
-	return completeFromPhantomNode(snap, astStmt, cursorID, spliced, origOff, pipeCols), true
+	return flatAST, prefixStart
 }
 
 func closeOpenDelimiters(sql string) string {
@@ -694,31 +709,28 @@ func closeOpenDelimiters(sql string) string {
 	return b.String()
 }
 
-func findPhantomIdentifier(root googlesql.ASTNode, targetStart int) *googlesql.ASTIdentifier {
-	var best *googlesql.ASTIdentifier
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		if best != nil {
-			return false
+func findPhantomIdentifierFlat(flat *sqlir.FlatAST, targetStart int) uint32 {
+	if flat == nil {
+		return sqlir.InvalidNode
+	}
+
+	best := sqlir.InvalidNode
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstIdentifier {
+			continue
 		}
 
-		id, ok := n.(*googlesql.ASTIdentifier)
-		if !ok || isNilNode(id) {
-			return true
+		if flat.IdentName(i) != phantomCursorIdent {
+			continue
 		}
 
-		name, err := id.GetAsString()
-		if err != nil || name != phantomCursorIdent {
-			return true
+		if s, _, hasLoc := flat.NodeSpan(i); hasLoc && (s == targetStart || best == sqlir.InvalidNode) {
+			best = i
+			if s == targetStart {
+				return best
+			}
 		}
-
-		s, _, hasLoc := astNodeByteRange(id)
-		if hasLoc && (s == targetStart || best == nil) {
-			best = id
-			return false
-		}
-
-		return true
-	})
+	}
 
 	return best
 }
@@ -740,7 +752,7 @@ func completeTokenFallback(
 	}
 
 	if isAfterTableKeyword(prefix) {
-		return completeTablePaths(snap, nil, nil)
+		return completeTablePathsFlat(snap, nil, nil)
 	}
 
 	var items []CompletionItem

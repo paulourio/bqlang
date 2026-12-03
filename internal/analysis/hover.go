@@ -11,6 +11,7 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/funcdocs"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
@@ -331,13 +332,15 @@ func (e *Engine) hoverInBranchWASM(
 	defer runtime.KeepAlive(parseOut)
 
 	brSt.ASTStmt = astStmt
+	brTokens, brMask := syntax.ScanWithFlags(brSt.SQL)
+	brSt.FlatAST, _ = sqlir.ExtractFlatASTLocked(brSt.SQL, astStmt, brTokens, brMask)
 	if !strings.Contains(brSt.SQL, "__bqpls_expr_") {
 		if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
 			defer runtime.KeepAlive(ss)
 			replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
 			res := &cachedResolved{}
 			defer runtime.KeepAlive(res)
-			e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, nil, ss, res)
+			e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, brSt.FlatAST, ss, res)
 			applyCachedResolvedToStmt(brSt, res)
 		}
 	}

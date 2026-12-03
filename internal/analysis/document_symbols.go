@@ -2,23 +2,21 @@ package analysis
 
 import (
 	"context"
-	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
-	"github.com/paulourio/bqlang/internal/wasm"
 )
 
-// Walking a statement's AST for its outline crosses into WASM once per
-// node, so walking every statement on each documentSymbol request made the
-// outline the largest per-keystroke cost of a long document. The walk only
-// depends on the statement text, so each AST cache entry keeps its outline
-// in statement-local byte offsets and a request only maps those offsets to
-// the document. The outline lives in the AST cache entry, which the
-// statement caches already bound and evict.
+// Walking a statement's FlatAST for its outline is pure Go (zero WASM FFI
+// crossings) and depends only on the statement text, so each AST cache entry
+// keeps its outline in statement-local byte offsets and a request only maps
+// those offsets to the document. Because FlatAST remains resident past
+// maxPinnedWASMHandlesPerDoc / maxPinnedWASMSQLBytesPerDoc, outlines stay
+// complete on large documents without re-parsing.
 
 // stmtSymbolShape selects how a stmtSymbol becomes DocumentSymbols.
 type stmtSymbolShape uint8
@@ -42,9 +40,9 @@ type localSpan struct {
 	ok         bool
 }
 
-func astLocalSpan(n googlesql.ASTNode) localSpan {
-	s, e, ok := astNodeByteRange(n)
-	if !ok || s >= e {
+func flatLocalSpan(flat *sqlir.FlatAST, id uint32) localSpan {
+	s, e, ok := flat.NodeSpan(id)
+	if !ok {
 		return localSpan{}
 	}
 
@@ -97,15 +95,12 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	entry := s.entry
 	snap := s.snap
 
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-
 	symbols := make([]DocumentSymbol, 0)
 	symbols = append(symbols, collectJinjaDocSymbols(snap)...)
 
 	for _, st := range snap.Statements {
-		if st.ParseErr == nil && (!isNilNode(st.ASTStmt) || (st.astEntry != nil && (st.astEntry.symbolsDone || st.astEntry.parsedOK))) {
-			symbols = append(symbols, placeStmtSymbols(snap, st, e.statementSymbolsLocked(st))...)
+		if st.ParseErr == nil && (st.FlatAST != nil || (st.astEntry != nil && st.astEntry.symbolsDone)) {
+			symbols = append(symbols, placeStmtSymbols(snap, st, e.statementSymbols(entry, st))...)
 		}
 	}
 
@@ -116,44 +111,38 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	return symbols, nil
 }
 
-// statementSymbolsLocked returns the outline of st, walking its AST only
-// the first time its AST cache entry is asked. When st's WASM parse handle was
-// unpinned to honor maxPinnedWASMHandlesPerDoc, it re-parses st.SQL ephemerally
-// and reclaims the C++ arena outside the WASM lock. The caller holds entry.mu,
-// which guards the cache entry.
-func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
+// statementSymbols returns the outline of st, walking its pure-Go FlatAST only
+// the first time its AST cache entry is asked. entry.mu is held only for the
+// cache lookup/store, never across any WASM lock.
+func (e *Engine) statementSymbols(entry *docEntry, st *AnalyzedStatement) []stmtSymbol {
 	c := st.astEntry
-	if c != nil && c.symbolsDone {
-		return c.symbols
+	if c != nil {
+		entry.mu.Lock()
+		if c.symbolsDone {
+			syms := c.symbols
+			entry.mu.Unlock()
+
+			return syms
+		}
+		entry.mu.Unlock()
 	}
 
 	e.symbolWalks.Add(1)
 
-	var (
-		syms      []stmtSymbol
-		reparsed  bool
-		reparseSz int
-	)
-	wasm.WithLock(func() {
-		astStmt := st.ASTStmt
-		var tmpOut *googlesql.ParserOutput
-		if isNilNode(astStmt) {
-			tmpOut, astStmt, _ = e.parseSingleStatementWASM(st.SQL)
-			reparsed = true
-			reparseSz = len(st.SQL)
-		}
-		if !isNilNode(astStmt) {
-			syms = collectStmtSymbols(astStmt)
-		}
-		runtime.KeepAlive(tmpOut)
-	})
-	if reparsed {
-		wasm.MaybeReclaim(reparseSz)
+	var syms []stmtSymbol
+	if st.FlatAST != nil && len(st.FlatAST.Nodes) > 0 {
+		syms = collectFlatStmtSymbols(st.FlatAST, 0)
 	}
 
 	if c != nil {
-		c.symbols = syms
-		c.symbolsDone = true
+		entry.mu.Lock()
+		if !c.symbolsDone {
+			c.symbols = syms
+			c.symbolsDone = true
+		} else {
+			syms = c.symbols
+		}
+		entry.mu.Unlock()
 	}
 
 	return syms
@@ -178,57 +167,62 @@ func collectJinjaDocSymbols(snap *DocumentSnapshot) []DocumentSymbol {
 	return out
 }
 
-func collectStmtSymbols(n googlesql.ASTNode) []stmtSymbol {
-	if isNilNode(n) {
+func collectFlatStmtSymbols(flat *sqlir.FlatAST, id uint32) []stmtSymbol {
+	if flat == nil || id == sqlir.InvalidNode || int(id) >= len(flat.Nodes) {
 		return nil
 	}
 
-	switch node := n.(type) {
-	case *googlesql.ASTCreateTableStatement:
-		nm, _ := node.Name()
-		q, _ := node.Query()
-		return namedStmtSymbol(node, nm, "TABLE", SymbolKindClass, collectStmtSymbols(q))
-	case *googlesql.ASTCreateViewStatement:
-		nm, _ := node.Name()
-		q, _ := node.Query()
-		return namedStmtSymbol(node, nm, "VIEW", SymbolKindInterface, collectStmtSymbols(q))
-	case *googlesql.ASTCreateFunctionStatement:
-		fd, _ := node.FunctionDeclaration()
-		var nm *googlesql.ASTPathExpression
-		if !isNilNode(fd) {
-			nm, _ = fd.Name()
+	switch flat.Kind(id) {
+	case googlesql.ASTNodeKindAstCreateTableStatement:
+		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
+		return namedFlatStmtSymbol(flat, id, nm, "TABLE", SymbolKindClass, collectFlatStmtSymbols(flat, q))
+	case googlesql.ASTNodeKindAstCreateViewStatement:
+		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
+		return namedFlatStmtSymbol(flat, id, nm, "VIEW", SymbolKindInterface, collectFlatStmtSymbols(flat, q))
+	case googlesql.ASTNodeKindAstCreateFunctionStatement:
+		fd := flat.ChildByKind(id, googlesql.ASTNodeKindAstFunctionDeclaration)
+		nm := sqlir.InvalidNode
+		if fd != sqlir.InvalidNode {
+			nm = flat.ChildByKind(fd, googlesql.ASTNodeKindAstPathExpression)
 		}
-		return namedStmtSymbol(node, nm, "FUNCTION", SymbolKindFunction, nil)
-	case *googlesql.ASTCreateProcedureStatement:
-		nm, _ := node.Name()
-		body, _ := node.Body()
-		return namedStmtSymbol(node, nm, "PROCEDURE", SymbolKindFunction, collectStmtSymbols(body))
-	case *googlesql.ASTVariableDeclaration:
-		return varDeclStmtSymbols(node)
-	case *googlesql.ASTBeginEndBlock:
-		return beginEndStmtSymbols(node)
-	case *googlesql.ASTQuery:
-		return queryCTEStmtSymbols(node)
-	case *googlesql.ASTStatementWithPipeOperators:
-		inner, _ := node.Statement()
-		return collectStmtSymbols(inner)
+		return namedFlatStmtSymbol(flat, id, nm, "FUNCTION", SymbolKindFunction, nil)
+	case googlesql.ASTNodeKindAstCreateProcedureStatement:
+		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		body := flat.ChildByKind(id, googlesql.ASTNodeKindAstScript)
+		return namedFlatStmtSymbol(flat, id, nm, "PROCEDURE", SymbolKindFunction, collectFlatStmtSymbols(flat, body))
+	case googlesql.ASTNodeKindAstVariableDeclaration:
+		return varDeclFlatStmtSymbols(flat, id)
+	case googlesql.ASTNodeKindAstBeginEndBlock:
+		return beginEndFlatStmtSymbols(flat, id)
+	case googlesql.ASTNodeKindAstQuery:
+		return queryCTEFlatStmtSymbols(flat, id)
+	case googlesql.ASTNodeKindAstStatementWithPipeOperators:
+		for c := flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+			if flat.Kind(c) != googlesql.ASTNodeKindAstSubpipelineStatement {
+				return collectFlatStmtSymbols(flat, c)
+			}
+		}
+		return nil
 	default:
-		return childrenStmtSymbols(n)
+		return childrenFlatStmtSymbols(flat, id)
 	}
 }
 
-func namedStmtSymbol(
-	fullNode googlesql.ASTNode,
-	nameNode googlesql.ASTNode,
+func namedFlatStmtSymbol(
+	flat *sqlir.FlatAST,
+	fullID uint32,
+	nameID uint32,
 	detail string,
 	kind SymbolKind,
 	children []stmtSymbol,
 ) []stmtSymbol {
-	if isNilNode(nameNode) {
+	if nameID == sqlir.InvalidNode {
 		return children
 	}
 
-	name := extractNodeName(nameNode)
+	name := extractFlatNodeName(flat, nameID)
 	if name == "" {
 		return children
 	}
@@ -238,33 +232,31 @@ func namedStmtSymbol(
 		name:     name,
 		detail:   detail,
 		kind:     kind,
-		full:     astLocalSpan(fullNode),
-		sel:      astLocalSpan(nameNode),
+		full:     flatLocalSpan(flat, fullID),
+		sel:      flatLocalSpan(flat, nameID),
 		children: children,
 	}}
 }
 
-func varDeclStmtSymbols(decl *googlesql.ASTVariableDeclaration) []stmtSymbol {
-	vl, _ := decl.VariableList()
-	if isNilNode(vl) {
+func varDeclFlatStmtSymbols(flat *sqlir.FlatAST, declID uint32) []stmtSymbol {
+	vl := flat.ChildByKind(declID, googlesql.ASTNodeKindAstIdentifierList)
+	if vl == sqlir.InvalidNode {
 		return nil
 	}
 
-	full := astLocalSpan(decl)
+	full := flatLocalSpan(flat, declID)
 	if !full.ok {
 		return nil
 	}
 
 	var vars []stmtSymbolVar
-	n := astNumChildren(vl)
-	for i := range n {
-		id, ok := astChild(vl, i).(*googlesql.ASTIdentifier)
-		if !ok || isNilNode(id) {
+	for c := flat.Nodes[vl].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
 			continue
 		}
 
-		name, _ := id.GetAsString()
-		sel := astLocalSpan(id)
+		name := flat.IdentName(c)
+		sel := flatLocalSpan(flat, c)
 		if name != "" && sel.ok {
 			vars = append(vars, stmtSymbolVar{name: name, sel: sel})
 		}
@@ -277,17 +269,17 @@ func varDeclStmtSymbols(decl *googlesql.ASTVariableDeclaration) []stmtSymbol {
 	return []stmtSymbol{{shape: stmtSymbolVarDecl, full: full, vars: vars}}
 }
 
-func beginEndStmtSymbols(blk *googlesql.ASTBeginEndBlock) []stmtSymbol {
-	sl, _ := blk.StatementListNode()
-	children := childrenStmtSymbols(sl)
+func beginEndFlatStmtSymbols(flat *sqlir.FlatAST, blkID uint32) []stmtSymbol {
+	sl := flat.ChildByKind(blkID, googlesql.ASTNodeKindAstStatementList)
+	children := childrenFlatStmtSymbols(flat, sl)
 
-	hl, _ := blk.HandlerList()
-	children = append(children, childrenStmtSymbols(hl)...)
+	hl := flat.ChildByKind(blkID, googlesql.ASTNodeKindAstExceptionHandlerList)
+	children = append(children, childrenFlatStmtSymbols(flat, hl)...)
 
-	label, _ := blk.Label()
-	if !isNilNode(label) {
-		if id, _ := label.Name(); !isNilNode(id) {
-			return namedStmtSymbol(blk, id, "BEGIN...END", SymbolKindNamespace, children)
+	label := flat.ChildByKind(blkID, googlesql.ASTNodeKindAstLabel)
+	if label != sqlir.InvalidNode {
+		if id := flat.ChildByKind(label, googlesql.ASTNodeKindAstIdentifier); id != sqlir.InvalidNode {
+			return namedFlatStmtSymbol(flat, blkID, id, "BEGIN...END", SymbolKindNamespace, children)
 		}
 	}
 
@@ -295,59 +287,58 @@ func beginEndStmtSymbols(blk *googlesql.ASTBeginEndBlock) []stmtSymbol {
 		return nil
 	}
 
-	return []stmtSymbol{{shape: stmtSymbolBlock, full: astLocalSpan(blk), children: children}}
+	return []stmtSymbol{{shape: stmtSymbolBlock, full: flatLocalSpan(flat, blkID), children: children}}
 }
 
-func queryCTEStmtSymbols(q *googlesql.ASTQuery) []stmtSymbol {
+func queryCTEFlatStmtSymbols(flat *sqlir.FlatAST, qID uint32) []stmtSymbol {
 	var out []stmtSymbol
-	wc, _ := q.WithClause()
-	if !isNilNode(wc) {
-		n := astNumChildren(wc)
-		for i := range n {
-			entry, ok := astChild(wc, i).(*googlesql.ASTWithClauseEntry)
-			if !ok || isNilNode(entry) {
+	wc := flat.ChildByKind(qID, googlesql.ASTNodeKindAstWithClause)
+	if wc != sqlir.InvalidNode {
+		for entry := flat.Nodes[wc].FirstChild; entry != sqlir.InvalidNode; entry = flat.Nodes[entry].NextSibling {
+			if flat.Kind(entry) != googlesql.ASTNodeKindAstWithClauseEntry {
 				continue
 			}
 
-			aq, _ := entry.AliasedQuery()
-			if isNilNode(aq) {
+			aq := flat.ChildByKind(entry, googlesql.ASTNodeKindAstAliasedQuery)
+			if aq == sqlir.InvalidNode {
 				continue
 			}
 
-			al, _ := aq.Alias()
-			subQ, _ := aq.Query()
-			out = append(out, namedStmtSymbol(aq, al, "CTE", SymbolKindStruct, collectStmtSymbols(subQ))...)
+			al := flat.ChildByKind(aq, googlesql.ASTNodeKindAstIdentifier)
+			subQ := flat.ChildByKind(aq, googlesql.ASTNodeKindAstQuery)
+			out = append(out, namedFlatStmtSymbol(flat, aq, al, "CTE", SymbolKindStruct, collectFlatStmtSymbols(flat, subQ))...)
 		}
 	}
 
-	qe, _ := q.QueryExpr()
-	out = append(out, childrenStmtSymbols(qe)...)
+	for c := flat.Nodes[qID].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if c == wc {
+			continue
+		}
+		out = append(out, childrenFlatStmtSymbols(flat, c)...)
+	}
 
 	return out
 }
 
-func childrenStmtSymbols(n googlesql.ASTNode) []stmtSymbol {
-	if isNilNode(n) {
+func childrenFlatStmtSymbols(flat *sqlir.FlatAST, id uint32) []stmtSymbol {
+	if id == sqlir.InvalidNode || int(id) >= len(flat.Nodes) {
 		return nil
 	}
 
 	var out []stmtSymbol
-	num := astNumChildren(n)
-	for i := range num {
-		out = append(out, collectStmtSymbols(astChild(n, i))...)
+	for c := flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		out = append(out, collectFlatStmtSymbols(flat, c)...)
 	}
 
 	return out
 }
 
-func extractNodeName(n googlesql.ASTNode) string {
-	switch v := n.(type) {
-	case *googlesql.ASTIdentifier:
-		s, _ := v.GetAsString()
-		return s
-	case *googlesql.ASTPathExpression:
-		parts, _ := v.ToIdentifierVector()
-		return strings.Join(parts, ".")
+func extractFlatNodeName(flat *sqlir.FlatAST, id uint32) string {
+	switch flat.Kind(id) {
+	case googlesql.ASTNodeKindAstIdentifier:
+		return flat.IdentName(id)
+	case googlesql.ASTNodeKindAstPathExpression:
+		return strings.Join(flat.PathParts(id), ".")
 	default:
 		return ""
 	}

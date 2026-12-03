@@ -9,45 +9,44 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/funcdocs"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
-func completeFromPhantomNode(
+func completeFromPhantomFlatAST(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTStatementNode,
-	cursorID *googlesql.ASTIdentifier,
-	_ string,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	origOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
-	parent := astParent(cursorID)
-	if pe, ok := parent.(*googlesql.ASTPathExpression); ok && !isNilNode(pe) {
-		peParent := astParent(pe)
-		segs := pathSegmentsBeforeCursor(pe)
-		if _, isTablePath := peParent.(*googlesql.ASTTablePathExpression); isTablePath {
-			return completeTablePaths(snap, astStmt, segs)
+	parent := flat.Nodes[cursorID].Parent
+	if parent != sqlir.InvalidNode && flat.Kind(parent) == googlesql.ASTNodeKindAstPathExpression {
+		peParent := flat.Nodes[parent].Parent
+		segs := flatPathSegmentsBeforeCursor(flat, parent)
+		if peParent != sqlir.InvalidNode && flat.Kind(peParent) == googlesql.ASTNodeKindAstTablePathExpression {
+			return completeTablePathsFlat(snap, flat, segs)
 		}
 
 		if len(segs) > 0 {
-			return completeQualifiedPath(snap, astStmt, cursorID, segs, origOff)
+			return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff)
 		}
 	}
 
-	if dotID, ok := parent.(*googlesql.ASTDotIdentifier); ok && !isNilNode(dotID) {
-		ex, _ := dotID.Expr()
-		if pe, isPE := ex.(*googlesql.ASTPathExpression); isPE && !isNilNode(pe) {
-			segs, _ := pe.ToIdentifierVector()
-			if len(segs) > 0 {
-				return completeQualifiedPath(snap, astStmt, cursorID, segs, origOff)
+	if parent != sqlir.InvalidNode && flat.Kind(parent) == googlesql.ASTNodeKindAstDotIdentifier {
+		ex := flat.Nodes[parent].FirstChild
+		if ex != sqlir.InvalidNode && flat.Kind(ex) == googlesql.ASTNodeKindAstPathExpression {
+			if segs := flat.PathParts(ex); len(segs) > 0 {
+				return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff)
 			}
 		}
 	}
 
-	return completeGeneralScope(snap, astStmt, cursorID, origOff, pipeCols)
+	return completeGeneralScopeFlat(snap, flat, cursorID, origOff, pipeCols)
 }
 
-func pathSegmentsBeforeCursor(pe *googlesql.ASTPathExpression) []string {
-	parts, _ := pe.ToIdentifierVector()
+func flatPathSegmentsBeforeCursor(flat *sqlir.FlatAST, pe uint32) []string {
+	parts := flat.PathParts(pe)
 	var segs []string
 	for _, p := range parts {
 		if p == phantomCursorIdent {
@@ -59,10 +58,10 @@ func pathSegmentsBeforeCursor(pe *googlesql.ASTPathExpression) []string {
 	return segs
 }
 
-func completeTablePaths(snap *DocumentSnapshot, astStmt googlesql.ASTNode, segs []string) []CompletionItem {
+func completeTablePathsFlat(snap *DocumentSnapshot, flat *sqlir.FlatAST, segs []string) []CompletionItem {
 	var items []CompletionItem
 	if len(segs) == 0 {
-		for _, cte := range collectAllCTENames(astStmt) {
+		for _, cte := range collectAllCTENamesFlat(flat) {
 			items = append(items, CompletionItem{
 				Label:    cte,
 				Kind:     CompletionKindStruct,
@@ -162,10 +161,10 @@ func tableMetaCompletionItem(meta *catalog.TableMeta, label, sortPrefix string) 
 	}
 }
 
-func completeQualifiedPath(
+func completeQualifiedPathFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID *googlesql.ASTIdentifier,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	segs []string,
 	origOff int,
 ) []CompletionItem {
@@ -173,11 +172,11 @@ func completeQualifiedPath(
 		return fnItems
 	}
 
-	if items := resolveAliasOrSubqueryCompletion(snap, astStmt, cursorID, segs, origOff); len(items) > 0 {
+	if items := resolveAliasOrSubqueryCompletionFlat(snap, flat, cursorID, segs, origOff); len(items) > 0 {
 		return items
 	}
 
-	return resolveStructColumnFallback(snap, astStmt, cursorID, segs)
+	return resolveStructColumnFallbackFlat(snap, flat, cursorID, segs)
 }
 
 // completeFunctionPath lists the functions that can follow a qualifier: a
@@ -291,35 +290,35 @@ func completeFunctionNamespace(ns string) []CompletionItem {
 	return items
 }
 
-func resolveAliasOrSubqueryCompletion(
+func resolveAliasOrSubqueryCompletionFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID googlesql.ASTNode,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	segs []string,
 	origOff int,
 ) []CompletionItem {
 	targetAlias := segs[0]
 
 	// 1. Check enclosing SELECT FROM clauses (innermost first), then statement-wide fallback.
-	if meta := findTableMetaForAlias(snap, astStmt, cursorID, targetAlias); meta != nil {
+	if meta := findTableMetaForAliasFlat(snap, flat, cursorID, targetAlias); meta != nil {
 		return completeColumnsOfTableMeta(meta, segs[1:])
 	}
 
 	// 2. Check CTEs matching alias or referenced via alias.
-	if cteCols := findTypedCTEOrSubqueryColsForAlias(snap, astStmt, targetAlias, origOff); len(cteCols) > 0 && len(segs) == 1 {
+	if cteCols := findTypedCTEOrSubqueryColsForAliasFlat(snap, flat, targetAlias, origOff); len(cteCols) > 0 && len(segs) == 1 {
 		return typedColsToCompletionItems(cteCols, "CTE / subquery column")
 	}
 
 	return nil
 }
 
-func resolveStructColumnFallback(
+func resolveStructColumnFallbackFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID googlesql.ASTNode,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	segs []string,
 ) []CompletionItem {
-	for _, meta := range collectInScopeTableMetas(snap, astStmt, cursorID) {
+	for _, meta := range collectInScopeTableMetasFlat(snap, flat, cursorID) {
 		if field, ok := meta.FindField(segs...); ok && len(field.Fields) > 0 {
 			return structFieldsToCompletionItems(meta, segs, field.Fields)
 		}
@@ -328,82 +327,88 @@ func resolveStructColumnFallback(
 	return nil
 }
 
-func findTableMetaForAlias(
+func findTableMetaForAliasFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID googlesql.ASTNode,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	alias string,
 ) *catalog.TableMeta {
-	for cur := cursorID; !isNilNode(cur); cur = astParent(cur) {
-		if sel, ok := cur.(*googlesql.ASTSelect); ok && !isNilNode(sel) {
-			fc, _ := sel.FromClause()
-			if meta := matchAliasInTableExpr(snap, astStmt, fc, alias); meta != nil {
-				return meta
+	for cur := cursorID; cur != sqlir.InvalidNode; cur = flat.Nodes[cur].Parent {
+		if flat.Kind(cur) == googlesql.ASTNodeKindAstSelect {
+			if fc := flat.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause); fc != sqlir.InvalidNode {
+				if meta := matchAliasInFlatTableExpr(snap, flat, fc, alias); meta != nil {
+					return meta
+				}
 			}
 		}
 	}
 
 	// Statement-wide ASTTablePathExpression fallback (e.g., unclosed subquery parens).
-	var found *catalog.TableMeta
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		if found != nil {
-			return false
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstTablePathExpression {
+			continue
 		}
-
-		if tp, ok := n.(*googlesql.ASTTablePathExpression); ok && !isNilNode(tp) {
-			if tablePathMatchesAlias(tp, alias) {
-				if meta := tableMetaFromTablePath(snap, tp); meta != nil {
-					found = meta
-					return false
-				}
+		if flatTablePathMatchesAlias(flat, i, alias) {
+			if meta := tableMetaFromFlatTablePath(snap, flat, i); meta != nil {
+				return meta
 			}
 		}
+	}
 
-		return true
-	})
-
-	return found
+	return nil
 }
 
-func matchAliasInTableExpr(
+func matchAliasInFlatTableExpr(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	root googlesql.ASTNode,
+	flat *sqlir.FlatAST,
+	root uint32,
 	alias string,
 ) *catalog.TableMeta {
-	if isNilNode(root) {
+	if root == sqlir.InvalidNode || int(root) >= len(flat.Nodes) {
 		return nil
 	}
 
-	var found *catalog.TableMeta
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		if found != nil {
-			return false
-		}
-
-		switch node := n.(type) {
-		case *googlesql.ASTTablePathExpression:
-			if tablePathMatchesAlias(node, alias) {
-				if meta := tableMetaFromTablePath(snap, node); meta != nil {
-					found = meta
-					return false
+	end := flat.Nodes[root].SubtreeEnd
+	for i := root; i < end; {
+		switch flat.Kind(i) {
+		case googlesql.ASTNodeKindAstTablePathExpression:
+			if flatTablePathMatchesAlias(flat, i, alias) {
+				if meta := tableMetaFromFlatTablePath(snap, flat, i); meta != nil {
+					return meta
 				}
 			}
-		case *googlesql.ASTTableSubquery:
-			if al, _ := node.Alias(); !isNilNode(al) {
-				if name, _ := al.GetAsString(); strings.EqualFold(name, alias) {
-					return false
+		case googlesql.ASTNodeKindAstTableSubquery:
+			if al := flat.ChildByKind(i, googlesql.ASTNodeKindAstAlias); al != sqlir.InvalidNode {
+				if id := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier); id != sqlir.InvalidNode &&
+					strings.EqualFold(flat.IdentName(id), alias) {
+					return nil
 				}
 			}
 		default:
 		}
+		i++
+	}
 
-		return true
-	})
+	return nil
+}
 
-	_ = astStmt
+func flatTablePathMatchesAlias(flat *sqlir.FlatAST, tp uint32, alias string) bool {
+	if al := flat.ChildByKind(tp, googlesql.ASTNodeKindAstAlias); al != sqlir.InvalidNode {
+		if id := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier); id != sqlir.InvalidNode {
+			if strings.EqualFold(flat.IdentName(id), alias) {
+				return true
+			}
+		}
+	}
 
-	return found
+	if pe := flat.ChildByKind(tp, googlesql.ASTNodeKindAstPathExpression); pe != sqlir.InvalidNode {
+		norm := normalizeASTTableParts(flat.PathParts(pe))
+		if len(norm) > 0 && strings.EqualFold(norm[len(norm)-1], alias) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func tablePathMatchesAlias(tp *googlesql.ASTTablePathExpression, alias string) bool {
@@ -442,6 +447,20 @@ func storeDefaultProjectDataset(snap *DocumentSnapshot) (project, dataset string
 	return project, dataset
 }
 
+func tableMetaFromFlatTablePath(snap *DocumentSnapshot, flat *sqlir.FlatAST, tp uint32) *catalog.TableMeta {
+	pe := flat.ChildByKind(tp, googlesql.ASTNodeKindAstPathExpression)
+	if pe == sqlir.InvalidNode {
+		return nil
+	}
+
+	parts := flat.PathParts(pe)
+	if len(parts) == 0 {
+		return nil
+	}
+
+	return lookupTableMetaByParts(snap, parts)
+}
+
 func tableMetaFromTablePath(snap *DocumentSnapshot, tp *googlesql.ASTTablePathExpression) *catalog.TableMeta {
 	pe, err := tp.PathExpr()
 	if err != nil || isNilNode(pe) {
@@ -453,22 +472,58 @@ func tableMetaFromTablePath(snap *DocumentSnapshot, tp *googlesql.ASTTablePathEx
 		return nil
 	}
 
-	norm := normalizeASTTableParts(parts)
-	if len(norm) == 0 {
+	return lookupTableMetaByParts(snap, parts)
+}
+
+func findCTEOrSubqueryColsForAliasFlat(flat *sqlir.FlatAST, alias string) []string {
+	if flat == nil {
 		return nil
 	}
 
-	for _, tt := range snap.TempTables {
-		if strings.EqualFold(tt.Ref.Table, norm[len(norm)-1]) && tt.Meta != nil {
-			return tt.Meta
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if cols := matchFlatNodeColsForAlias(flat, i, alias); len(cols) > 0 {
+			return cols
 		}
 	}
 
-	if snap.Store != nil {
-		defProj, defDS := storeDefaultProjectDataset(snap)
-		ref := tableRefFromPath(norm, defProj, defDS)
-		if meta, ok := snap.Store.GetTable(ref); ok {
-			return meta
+	return nil
+}
+
+func matchFlatNodeColsForAlias(flat *sqlir.FlatAST, id uint32, alias string) []string {
+	switch flat.Kind(id) {
+	case googlesql.ASTNodeKindAstTablePathExpression:
+		if !flatTablePathMatchesAlias(flat, id, alias) {
+			return nil
+		}
+
+		if pe := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression); pe != sqlir.InvalidNode {
+			if name, ok := flat.SinglePathPart(pe); ok {
+				return findCTEColumnsInFlatAST(flat, name)
+			}
+		}
+	case googlesql.ASTNodeKindAstTableSubquery:
+		if al := flat.ChildByKind(id, googlesql.ASTNodeKindAstAlias); al != sqlir.InvalidNode {
+			if ident := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier); ident != sqlir.InvalidNode &&
+				strings.EqualFold(flat.IdentName(ident), alias) {
+				if q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery); q != sqlir.InvalidNode {
+					return extractSelectAliasesFromFlatQuery(flat, q)
+				}
+			}
+		}
+	default:
+	}
+
+	return nil
+}
+
+func findCTEColumnsInFlatAST(flat *sqlir.FlatAST, cteName string) []string {
+	if flat == nil {
+		return nil
+	}
+
+	for _, cte := range flat.Scope().CTEs() {
+		if strings.EqualFold(cte.Name, cteName) {
+			return extractSelectAliasesFromFlatQuery(flat, cte.QueryNode)
 		}
 	}
 
@@ -644,19 +699,19 @@ type typedColInfo struct {
 	typ  string
 }
 
-func findTypedCTEOrSubqueryColsForAlias(
+func findTypedCTEOrSubqueryColsForAliasFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
+	flat *sqlir.FlatAST,
 	alias string,
 	origOff int,
 ) []typedColInfo {
-	names := findCTEOrSubqueryColsForAlias(astStmt, alias)
+	names := findCTEOrSubqueryColsForAliasFlat(flat, alias)
 	if len(names) == 0 {
 		return nil
 	}
 
-	cteName := resolveCTENameForAlias(astStmt, alias)
-	typeByLower := collectResolvedCTETypes(snap, astStmt, cteName, origOff)
+	cteName := resolveCTENameForAliasFlat(flat, alias)
+	typeByLower := collectResolvedCTETypesFlat(snap, flat, cteName, origOff)
 	out := make([]typedColInfo, 0, len(names))
 	for _, nm := range names {
 		out = append(out, typedColInfo{
@@ -668,169 +723,156 @@ func findTypedCTEOrSubqueryColsForAlias(
 	return out
 }
 
-func resolveCTENameForAlias(astStmt googlesql.ASTNode, alias string) string {
-	if isNilNode(astStmt) {
+func resolveCTENameForAliasFlat(flat *sqlir.FlatAST, alias string) string {
+	if flat == nil {
 		return alias
 	}
 
-	resolved := alias
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		tp, ok := n.(*googlesql.ASTTablePathExpression)
-		if !ok || isNilNode(tp) || !tablePathMatchesAlias(tp, alias) {
-			return true
+	for i := uint32(0); int(i) < len(flat.Nodes); i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstTablePathExpression || !flatTablePathMatchesAlias(flat, i, alias) {
+			continue
 		}
 
-		if pe, _ := tp.PathExpr(); !isNilNode(pe) {
-			if parts, _ := pe.ToIdentifierVector(); len(parts) == 1 && parts[0] != "" {
-				resolved = parts[0]
-				return false
+		if pe := flat.ChildByKind(i, googlesql.ASTNodeKindAstPathExpression); pe != sqlir.InvalidNode {
+			if name, ok := flat.SinglePathPart(pe); ok && name != "" {
+				return name
 			}
 		}
+	}
 
-		return true
-	})
-
-	return resolved
+	return alias
 }
 
-func collectResolvedCTETypes(snap *DocumentSnapshot, astStmt googlesql.ASTNode, alias string, origOff int) map[string]string {
+func collectResolvedCTETypesFlat(snap *DocumentSnapshot, flat *sqlir.FlatAST, alias string, origOff int) map[string]string {
 	types := make(map[string]string)
 
 	if st, ok := snap.StatementAtByte(origOff); ok && st != nil {
-		for _, rs := range resolvedStatementsForStmt(st) {
-			collectCTETypesFromResolvedStmt(rs, alias, types)
+		for _, fr := range st.FlatResolved {
+			collectCTETypesFromFlatResolved(fr, alias, types)
 		}
 	}
 
-	if len(types) > 0 || isNilNode(astStmt) {
+	if len(types) > 0 || flat == nil {
 		return types
 	}
 
-	inferCTETypesFromASTTables(snap, astStmt, alias, types)
+	inferCTETypesFromFlatASTTables(snap, flat, alias, types)
 
 	return types
 }
 
-func collectCTETypesFromResolvedStmt(rs googlesql.ResolvedStatementNode, alias string, out map[string]string) {
-	walkResolvedNodes(rs, func(n googlesql.ResolvedNode) bool {
-		we, ok := n.(*googlesql.ResolvedWithEntry)
-		if !ok || isNilNode(we) {
-			return true
+func collectCTETypesFromFlatResolved(fr *sqlir.FlatResolved, alias string, out map[string]string) {
+	if fr == nil {
+		return
+	}
+
+	target := strings.ToLower(alias)
+	for _, we := range fr.WithEntries {
+		if we.LowerName != target {
+			continue
 		}
 
-		wName, _ := we.WithQueryName()
-		if !strings.EqualFold(wName, alias) {
-			return true
-		}
-
-		sub, _ := we.WithSubquery()
-		for _, rc := range scanColumnList(sub) {
-			if isNilNode(rc) {
+		for _, colID := range we.OutputColIDs {
+			idx, ok := fr.ColByID[colID]
+			if !ok || int(idx) >= len(fr.Columns) {
 				continue
 			}
 
-			cn, _ := rc.Name()
-			ct, _ := rc.Type()
-			if cn != "" {
-				out[strings.ToLower(cn)] = formatGoogleSQLType(ct)
+			col := fr.Columns[idx]
+			if col.Name == "" {
+				continue
 			}
+
+			typeName := "UNKNOWN"
+			if int(col.TypeID) < len(fr.Types) && fr.Types[col.TypeID].Name != "" {
+				typeName = fr.Types[col.TypeID].Name
+			}
+			out[strings.ToLower(col.Name)] = typeName
 		}
 
-		return false
-	})
+		return
+	}
 }
 
-func inferCTETypesFromASTTables(snap *DocumentSnapshot, astStmt googlesql.ASTNode, cteName string, out map[string]string) {
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		aq, ok := n.(*googlesql.ASTAliasedQuery)
-		if !ok || isNilNode(aq) {
-			return true
+func inferCTETypesFromFlatASTTables(snap *DocumentSnapshot, flat *sqlir.FlatAST, cteName string, out map[string]string) {
+	for _, cte := range flat.Scope().CTEs() {
+		if !strings.EqualFold(cte.Name, cteName) {
+			continue
 		}
 
-		al, _ := aq.Alias()
-		if isNilNode(al) {
-			return true
-		}
+		inferFlatQuerySelectColumnTypes(snap, flat, cte.QueryNode, out)
 
-		name, _ := al.GetAsString()
-		if !strings.EqualFold(name, cteName) {
-			return true
-		}
-
-		q, _ := aq.Query()
-		inferQuerySelectColumnTypes(snap, q, out)
-
-		return false
-	})
+		return
+	}
 }
 
-func inferQuerySelectColumnTypes(snap *DocumentSnapshot, q *googlesql.ASTQuery, out map[string]string) {
-	if isNilNode(q) {
+func inferFlatQuerySelectColumnTypes(snap *DocumentSnapshot, flat *sqlir.FlatAST, qID uint32, out map[string]string) {
+	if qID == sqlir.InvalidNode {
 		return
 	}
 
-	expr, _ := q.QueryExpr()
-	sel, ok := expr.(*googlesql.ASTSelect)
-	if !ok || isNilNode(sel) {
+	sel := flat.ChildByKind(qID, googlesql.ASTNodeKindAstSelect)
+	if sel == sqlir.InvalidNode {
 		return
 	}
 
-	metas := collectFromClauseTableMetas(snap, sel)
+	metas := collectFlatFromClauseTableMetas(snap, flat, sel)
 	if len(metas) == 0 {
 		return
 	}
 
-	sl, _ := sel.SelectList()
-	if isNilNode(sl) {
+	sl := flat.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList)
+	if sl == sqlir.InvalidNode {
 		return
 	}
 
-	for i := range astNumChildren(sl) {
-		sc, isSC := astChild(sl, i).(*googlesql.ASTSelectColumn)
-		if !isSC || isNilNode(sc) {
+	for c := flat.Nodes[sl].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) != googlesql.ASTNodeKindAstSelectColumn {
 			continue
 		}
 
-		if outName, sqlType, found := inferSelectColumnType(sc, metas); found {
+		if outName, sqlType, found := inferFlatSelectColumnType(flat, c, metas); found {
 			out[strings.ToLower(outName)] = sqlType
 		}
 	}
 }
 
-func collectFromClauseTableMetas(snap *DocumentSnapshot, sel *googlesql.ASTSelect) []*catalog.TableMeta {
-	fc, _ := sel.FromClause()
+func collectFlatFromClauseTableMetas(snap *DocumentSnapshot, flat *sqlir.FlatAST, sel uint32) []*catalog.TableMeta {
+	fc := flat.ChildByKind(sel, googlesql.ASTNodeKindAstFromClause)
+	if fc == sqlir.InvalidNode {
+		return nil
+	}
+
 	var metas []*catalog.TableMeta
-	walkASTNodes(fc, func(n googlesql.ASTNode) bool {
-		if tp, isTP := n.(*googlesql.ASTTablePathExpression); isTP && !isNilNode(tp) {
-			if m := tableMetaFromTablePath(snap, tp); m != nil {
+	end := flat.Nodes[fc].SubtreeEnd
+	for i := fc; i < end; i++ {
+		if flat.Kind(i) == googlesql.ASTNodeKindAstTablePathExpression {
+			if m := tableMetaFromFlatTablePath(snap, flat, i); m != nil {
 				metas = append(metas, m)
 			}
 		}
-
-		return true
-	})
+	}
 
 	return metas
 }
 
-func inferSelectColumnType(sc *googlesql.ASTSelectColumn, metas []*catalog.TableMeta) (outName, sqlType string, ok bool) {
-	outName = selectColumnName(sc)
+func inferFlatSelectColumnType(flat *sqlir.FlatAST, sc uint32, metas []*catalog.TableMeta) (outName, sqlType string, ok bool) {
+	outName = flatSelectColumnName(flat, sc)
 	if outName == "" {
 		return "", "", false
 	}
 
-	ex, _ := sc.Expression()
-	pe, isPE := ex.(*googlesql.ASTPathExpression)
-	if !isPE || isNilNode(pe) {
+	ex := flat.Nodes[sc].FirstChild
+	if ex == sqlir.InvalidNode || flat.Kind(ex) != googlesql.ASTNodeKindAstPathExpression {
 		return "", "", false
 	}
 
-	last, _ := pe.LastName()
-	if isNilNode(last) {
+	parts := flat.PathParts(ex)
+	if len(parts) == 0 {
 		return "", "", false
 	}
 
-	srcCol, _ := last.GetAsString()
+	srcCol := parts[len(parts)-1]
 	for _, m := range metas {
 		if cm, found := m.FindColumn(srcCol); found {
 			return outName, cm.SQLType(), true
@@ -862,16 +904,16 @@ func typedColsToCompletionItems(cols []typedColInfo, fallbackDetail string) []Co
 	return items
 }
 
-func completeGeneralScope(
+func completeGeneralScopeFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID *googlesql.ASTIdentifier,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 	origOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
 	var items []CompletionItem
 
-	if fnUnits := completeFunctionPositionalUnits(cursorID); len(fnUnits) > 0 {
+	if fnUnits := completeFunctionPositionalUnitsFlat(flat, cursorID); len(fnUnits) > 0 {
 		items = append(items, fnUnits...)
 	}
 
@@ -891,13 +933,13 @@ func completeGeneralScope(
 	}
 
 	if len(pipeCols) == 0 {
-		for _, meta := range collectInScopeTableMetas(snap, astStmt, cursorID) {
+		for _, meta := range collectInScopeTableMetasFlat(snap, flat, cursorID) {
 			items = append(items, completeColumnsOfTableMeta(meta, nil)...)
 		}
 
-		for _, cte := range collectAllCTENames(astStmt) {
-			typeByLower := collectResolvedCTETypes(snap, astStmt, cte, origOff)
-			for _, c := range findCTEColumnsInAST(astStmt, cte) {
+		for _, cte := range collectAllCTENamesFlat(flat) {
+			typeByLower := collectResolvedCTETypesFlat(snap, flat, cte, origOff)
+			for _, c := range findCTEColumnsInFlatAST(flat, cte) {
 				typ := typeByLower[strings.ToLower(c)]
 				detail := "CTE " + cte
 				var ld *CompletionItemLabelDetails
@@ -923,18 +965,18 @@ func completeGeneralScope(
 	return items
 }
 
-func completeFunctionPositionalUnits(cursorID *googlesql.ASTIdentifier) []CompletionItem {
-	fnCall := findEnclosingFuncCall(cursorID)
-	if isNilNode(fnCall) {
+func completeFunctionPositionalUnitsFlat(flat *sqlir.FlatAST, cursorID uint32) []CompletionItem {
+	fnCall := findEnclosingFuncCallFlat(flat, cursorID)
+	if fnCall == sqlir.InvalidNode {
 		return nil
 	}
 
-	fnPath, _ := fnCall.Function()
-	if isNilNode(fnPath) {
+	fnPath := flat.Nodes[fnCall].FirstChild
+	if fnPath == sqlir.InvalidNode || flat.Kind(fnPath) != googlesql.ASTNodeKindAstPathExpression {
 		return nil
 	}
 
-	parts, _ := fnPath.ToIdentifierVector()
+	parts := flat.PathParts(fnPath)
 	fnName := strings.ToUpper(strings.Join(parts, "."))
 	unitArg := positionalUnitArgIndex(fnName)
 	if unitArg < 0 && !strings.HasPrefix(fnName, "DATE_") && !strings.HasPrefix(fnName, "DATETIME_") &&
@@ -963,80 +1005,133 @@ func completeFunctionPositionalUnits(cursorID *googlesql.ASTIdentifier) []Comple
 	return items
 }
 
-func findEnclosingFuncCall(n googlesql.ASTNode) *googlesql.ASTFunctionCall {
-	for cur := astParent(n); !isNilNode(cur); cur = astParent(cur) {
-		if fc, ok := cur.(*googlesql.ASTFunctionCall); ok {
-			return fc
+func findEnclosingFuncCallFlat(flat *sqlir.FlatAST, id uint32) uint32 {
+	for cur := flat.Nodes[id].Parent; cur != sqlir.InvalidNode; cur = flat.Nodes[cur].Parent {
+		if flat.Kind(cur) == googlesql.ASTNodeKindAstFunctionCall {
+			return cur
 		}
 	}
 
-	return nil
+	return sqlir.InvalidNode
 }
 
-func collectInScopeTableMetas(
+func collectInScopeTableMetasFlat(
 	snap *DocumentSnapshot,
-	astStmt googlesql.ASTNode,
-	cursorID googlesql.ASTNode,
+	flat *sqlir.FlatAST,
+	cursorID uint32,
 ) []*catalog.TableMeta {
 	seen := make(map[string]struct{})
 	var metas []*catalog.TableMeta
 
-	addTP := func(tp *googlesql.ASTTablePathExpression) {
-		meta := tableMetaFromTablePath(snap, tp)
-		if meta == nil {
-			return
+	for cur := cursorID; cur != sqlir.InvalidNode; cur = flat.Nodes[cur].Parent {
+		if flat.Kind(cur) != googlesql.ASTNodeKindAstSelect {
+			continue
 		}
-		key := strings.ToLower(meta.Ref.FullName())
-		if _, exists := seen[key]; exists {
-			return
-		}
-		seen[key] = struct{}{}
-		metas = append(metas, meta)
-	}
-
-	for cur := cursorID; !isNilNode(cur); cur = astParent(cur) {
-		if sel, ok := cur.(*googlesql.ASTSelect); ok && !isNilNode(sel) {
-			fc, _ := sel.FromClause()
-			walkASTNodes(fc, func(n googlesql.ASTNode) bool {
-				if tp, ok := n.(*googlesql.ASTTablePathExpression); ok && !isNilNode(tp) {
-					addTP(tp)
-				}
-				return true
-			})
+		if fc := flat.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause); fc != sqlir.InvalidNode {
+			metas = appendSubtreeTableMetasFlat(snap, flat, fc, seen, metas)
 		}
 	}
 
-	if len(metas) == 0 && !isNilNode(astStmt) {
-		walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-			if tp, ok := n.(*googlesql.ASTTablePathExpression); ok && !isNilNode(tp) {
-				addTP(tp)
-			}
-			return true
-		})
+	if len(metas) == 0 && flat != nil && len(flat.Nodes) > 0 {
+		metas = appendSubtreeTableMetasFlat(snap, flat, 0, seen, metas)
 	}
 
 	return metas
 }
 
-func collectAllCTENames(astStmt googlesql.ASTNode) []string {
-	if isNilNode(astStmt) {
+func appendSubtreeTableMetasFlat(
+	snap *DocumentSnapshot,
+	flat *sqlir.FlatAST,
+	root uint32,
+	seen map[string]struct{},
+	metas []*catalog.TableMeta,
+) []*catalog.TableMeta {
+	end := flat.Nodes[root].SubtreeEnd
+	for i := root; i < end; i++ {
+		if flat.Kind(i) != googlesql.ASTNodeKindAstTablePathExpression {
+			continue
+		}
+
+		meta := tableMetaFromFlatTablePath(snap, flat, i)
+		if meta == nil {
+			continue
+		}
+
+		key := strings.ToLower(meta.Ref.FullName())
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		metas = append(metas, meta)
+	}
+
+	return metas
+}
+
+func collectAllCTENamesFlat(flat *sqlir.FlatAST) []string {
+	if flat == nil {
 		return nil
 	}
 
-	var names []string
-	walkASTNodes(astStmt, func(n googlesql.ASTNode) bool {
-		if aq, ok := n.(*googlesql.ASTAliasedQuery); ok && !isNilNode(aq) {
-			if al, _ := aq.Alias(); !isNilNode(al) {
-				if name, _ := al.GetAsString(); name != "" {
-					names = append(names, name)
-				}
-			}
-		}
+	ctes := flat.Scope().CTEs()
+	if len(ctes) == 0 {
+		return nil
+	}
 
-		return true
-	})
+	names := make([]string, 0, len(ctes))
+	for _, cte := range ctes {
+		if cte.Name != "" {
+			names = append(names, cte.Name)
+		}
+	}
 
 	return names
+}
+
+func extractSelectAliasesFromFlatQuery(flat *sqlir.FlatAST, qID uint32) []string {
+	if flat == nil || qID == sqlir.InvalidNode || int(qID) >= len(flat.Nodes) {
+		return nil
+	}
+
+	sel := flat.ChildByKind(qID, googlesql.ASTNodeKindAstSelect)
+	if sel == sqlir.InvalidNode {
+		return nil
+	}
+
+	sl := flat.ChildByKind(sel, googlesql.ASTNodeKindAstSelectList)
+	if sl == sqlir.InvalidNode {
+		return nil
+	}
+
+	var cols []string
+	for c := flat.Nodes[sl].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) == googlesql.ASTNodeKindAstSelectColumn {
+			if name := flatSelectColumnName(flat, c); name != "" {
+				cols = append(cols, name)
+			}
+		}
+	}
+
+	return cols
+}
+
+func flatSelectColumnName(flat *sqlir.FlatAST, sc uint32) string {
+	if al := flat.ChildByKind(sc, googlesql.ASTNodeKindAstAlias); al != sqlir.InvalidNode {
+		if id := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier); id != sqlir.InvalidNode {
+			if name := flat.IdentName(id); name != "" {
+				return name
+			}
+		}
+	}
+
+	ex := flat.Nodes[sc].FirstChild
+	if ex != sqlir.InvalidNode && flat.Kind(ex) == googlesql.ASTNodeKindAstPathExpression {
+		if parts := flat.PathParts(ex); len(parts) > 0 && parts[len(parts)-1] != "" {
+			return parts[len(parts)-1]
+		}
+	}
+
+	return ""
 }
 
 func extractSelectAliasesFromQuery(q *googlesql.ASTQuery) []string {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -20,14 +21,18 @@ import (
 // The text keeps the WITH entries it may reference: a query's own WITH
 // clause, or the statement's WITH entries that end before a nested query,
 // since BigQuery allows WITH only on the outermost query.
-func queryPrefixAt(root googlesql.ASTNode, sql string, off int) (prefix, label string, s int, ok bool) {
-	if op, os, oe, found := pipeOperatorAt(root, sql, off); found {
-		q, err := op.Parent()
-		if err != nil || isNilNode(q) {
+func queryPrefixAt(flat *sqlir.FlatAST, sql string, off int) (prefix, label string, s int, ok bool) {
+	if flat == nil || len(flat.Nodes) == 0 {
+		return "", "", 0, false
+	}
+
+	if op, os, oe, found := pipeOperatorAtFlat(flat, sql, off); found {
+		q := flat.Nodes[op].Parent
+		if q == sqlir.InvalidNode {
 			return "", "", 0, false
 		}
 
-		qs, qe, has := astNodeByteRange(q)
+		qs, qe, has := flat.NodeSpan(q)
 		if !has || qs > os {
 			return "", "", 0, false
 		}
@@ -38,36 +43,32 @@ func queryPrefixAt(root googlesql.ASTNode, sql string, off int) (prefix, label s
 			qs++
 		}
 
-		return withEntriesBefore(q, sql, qs) + sql[qs:oe], pipeOperatorLabel(sql[os:oe]), os, true
+		return withEntriesBeforeFlat(flat, q, sql, qs) + sql[qs:oe], pipeOperatorLabel(sql[os:oe]), os, true
 	}
 
-	if from, fs, fe, found := fromKeywordAt(root, sql, off); found {
-		return withEntriesBefore(from, sql, fs) + sql[fs:fe], "FROM", fs, true
+	if from, fs, fe, found := fromKeywordAtFlat(flat, sql, off); found {
+		return withEntriesBeforeFlat(flat, from, sql, fs) + sql[fs:fe], "FROM", fs, true
 	}
 
 	// A SELECT that pipe operators follow: its scan has no parse range of
 	// its own, so only its text, analyzed alone, gives its rows.
-	if sel, ss, se, found := selectAtKeyword(root, sql, off); found && followedByPipes(sel) {
-		return withEntriesBefore(sel, sql, ss) + sql[ss:se], "SELECT", ss, true
+	if sel, ss, se, found := selectAtKeywordFlat(flat, sql, off); found && followedByPipesFlat(flat, sel) {
+		return withEntriesBeforeFlat(flat, sel, sql, ss) + sql[ss:se], "SELECT", ss, true
 	}
 
 	return "", "", 0, false
 }
 
-// followedByPipes reports whether sel is the query expression of a query
+// followedByPipesFlat reports whether sel is the query expression of a query
 // with pipe operators.
-func followedByPipes(sel *googlesql.ASTSelect) bool {
-	parent, err := sel.Parent()
-	if err != nil || isNilNode(parent) {
+func followedByPipesFlat(flat *sqlir.FlatAST, sel uint32) bool {
+	parent := flat.Nodes[sel].Parent
+	if parent == sqlir.InvalidNode || flat.Kind(parent) != googlesql.ASTNodeKindAstQuery {
 		return false
 	}
 
-	if _, ok := parent.(*googlesql.ASTQuery); !ok {
-		return false
-	}
-
-	for i := range astNumChildren(parent) {
-		if strings.HasPrefix(fmt.Sprintf("%T", astChild(parent, i)), "*googlesql.ASTPipe") {
+	for c := flat.Nodes[parent].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if sqlir.IsPipeOperatorKind(flat.Kind(c)) {
 			return true
 		}
 	}
@@ -105,40 +106,28 @@ func wrapsInParens(sql string, s, e int) bool {
 	return false
 }
 
-// pipeOperatorAt returns the pipe operator whose "|>" or first keyword
+// pipeOperatorAtFlat returns the pipe operator whose "|>" or first keyword
 // covers off.
-func pipeOperatorAt(root googlesql.ASTNode, sql string, off int) (googlesql.ASTNode, int, int, bool) {
-	var (
-		found      googlesql.ASTNode
-		start, end int
-	)
+func pipeOperatorAtFlat(flat *sqlir.FlatAST, sql string, off int) (uint32, int, int, bool) {
+	for i := uint32(0); int(i) < len(flat.Nodes); {
+		n := flat.Nodes[i]
+		if n.Start < n.End {
+			s, e := int(n.Start), int(n.End)
+			if off < s || off >= e {
+				i = n.SubtreeEnd
+				continue
+			}
 
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		if found != nil {
-			return false
+			if sqlir.IsPipeOperatorKind(googlesql.ASTNodeKind(n.Kind)) &&
+				e <= len(sql) && strings.HasPrefix(sql[s:e], "|>") &&
+				off < s+pipeOperatorHeadLen(sql[s:e]) {
+				return i, s, e, true
+			}
 		}
+		i++
+	}
 
-		s, e, ok := astNodeByteRange(n)
-		if !ok {
-			return true
-		}
-
-		if off < s || off >= e {
-			return false // a node not covering off holds no operator that does
-		}
-
-		if !strings.HasPrefix(fmt.Sprintf("%T", n), "*googlesql.ASTPipe") || !strings.HasPrefix(sql[s:e], "|>") {
-			return true
-		}
-
-		if off < s+pipeOperatorHeadLen(sql[s:e]) {
-			found, start, end = n, s, e
-		}
-
-		return true
-	})
-
-	return found, start, end, found != nil
+	return sqlir.InvalidNode, 0, 0, false
 }
 
 // pipeOperatorHeadLen is the length of "|>" and the operator's first word.
@@ -190,59 +179,80 @@ func isJoinKindWord(w string) bool {
 	}
 }
 
-// fromKeywordAt returns the FROM clause whose FROM keyword covers off.
-func fromKeywordAt(root googlesql.ASTNode, sql string, off int) (*googlesql.ASTFromClause, int, int, bool) {
-	var (
-		found      *googlesql.ASTFromClause
-		start, end int
-	)
+// fromKeywordAtFlat returns the FROM clause whose FROM keyword covers off.
+func fromKeywordAtFlat(flat *sqlir.FlatAST, sql string, off int) (uint32, int, int, bool) {
+	if !flat.HasKind(googlesql.ASTNodeKindAstFromClause) {
+		return sqlir.InvalidNode, 0, 0, false
+	}
 
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		if found != nil {
-			return false
+	for i := uint32(0); int(i) < len(flat.Nodes); {
+		n := flat.Nodes[i]
+		if n.Start < n.End {
+			s, e := int(n.Start), int(n.End)
+			if off < s || off >= e {
+				i = n.SubtreeEnd
+				continue
+			}
+
+			if googlesql.ASTNodeKind(n.Kind) == googlesql.ASTNodeKindAstFromClause &&
+				s <= off && off < s+len("FROM") && s+len("FROM") <= len(sql) &&
+				strings.EqualFold(sql[s:s+len("FROM")], "FROM") {
+				return i, s, e, true
+			}
 		}
+		i++
+	}
 
-		if s, e, has := astNodeByteRange(n); has && (off < s || off >= e) {
-			return false
-		}
-
-		from, ok := n.(*googlesql.ASTFromClause)
-		if !ok {
-			return true
-		}
-
-		s, e, has := astNodeByteRange(from)
-		if has && s <= off && off < s+len("FROM") && s+len("FROM") <= len(sql) && strings.EqualFold(sql[s:s+len("FROM")], "FROM") {
-			found, start, end = from, s, e
-		}
-
-		return true
-	})
-
-	return found, start, end, found != nil
+	return sqlir.InvalidNode, 0, 0, false
 }
 
-// withEntriesBefore returns "WITH <entries> " for the WITH clauses of the
-// queries enclosing n, keeping the entries that end before pos, or "" when
-// there are none. A query whose own text from pos includes its WITH clause
-// needs nothing more.
-func withEntriesBefore(n googlesql.ASTNode, sql string, pos int) string {
+// selectAtKeywordFlat returns the ASTSelect node whose SELECT keyword covers off.
+func selectAtKeywordFlat(flat *sqlir.FlatAST, sql string, off int) (uint32, int, int, bool) {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstSelect) {
+		return sqlir.InvalidNode, 0, 0, false
+	}
+
+	for i := uint32(0); int(i) < len(flat.Nodes); {
+		n := flat.Nodes[i]
+		if n.Start < n.End {
+			s, e := int(n.Start), int(n.End)
+			if off < s || off >= e {
+				i = n.SubtreeEnd
+				continue
+			}
+
+			if googlesql.ASTNodeKind(n.Kind) == googlesql.ASTNodeKindAstSelect &&
+				s <= off && off < s+len("SELECT") && s+len("SELECT") <= len(sql) &&
+				strings.EqualFold(sql[s:s+len("SELECT")], "SELECT") {
+				return i, s, e, true
+			}
+		}
+		i++
+	}
+
+	return sqlir.InvalidNode, 0, 0, false
+}
+
+// withEntriesBeforeFlat returns "WITH <entries> " for the WITH clauses of the
+// queries enclosing nodeID, keeping the entries that end before pos, or "" when
+// there are none.
+func withEntriesBeforeFlat(flat *sqlir.FlatAST, nodeID uint32, sql string, pos int) string {
 	var (
 		entries   []string
 		recursive bool
 	)
 
-	cur := n
+	cur := nodeID
 	for range 64 {
-		parent, err := cur.Parent()
-		if err != nil || isNilNode(parent) {
+		parent := flat.Nodes[cur].Parent
+		if parent == sqlir.InvalidNode {
 			break
 		}
 
 		cur = parent
 
-		if q, ok := parent.(*googlesql.ASTQuery); ok {
-			kept, rec := withEntriesOf(q, sql, pos)
+		if flat.Kind(parent) == googlesql.ASTNodeKindAstQuery {
+			kept, rec := withEntriesOfFlat(flat, parent, sql, pos)
 			entries = append(kept, entries...)
 			recursive = recursive || rec
 		}
@@ -260,27 +270,23 @@ func withEntriesBefore(n googlesql.ASTNode, sql string, pos int) string {
 	return head + strings.Join(entries, ", ") + " "
 }
 
-// withEntriesOf returns the text of the entries of q's WITH clause that end
-// before pos, and whether the clause is recursive. A clause at or after pos
-// is part of the prefix already.
-func withEntriesOf(q *googlesql.ASTQuery, sql string, pos int) ([]string, bool) {
-	with, err := q.WithClause()
-	if err != nil || isNilNode(with) {
+// withEntriesOfFlat returns the text of the entries of qID's WITH clause that end
+// before pos, and whether the clause is recursive.
+func withEntriesOfFlat(flat *sqlir.FlatAST, qID uint32, sql string, pos int) ([]string, bool) {
+	with := flat.ChildByKind(qID, googlesql.ASTNodeKindAstWithClause)
+	if with == sqlir.InvalidNode {
 		return nil, false
 	}
 
-	if ws, _, has := astNodeByteRange(with); has && ws >= pos {
+	if ws, _, has := flat.NodeSpan(with); has && ws >= pos {
 		return nil, false
 	}
 
-	recursive, err := with.Recursive()
-	if err != nil {
-		recursive = false
-	}
+	recursive := flat.Nodes[with].Flags&sqlir.FlagRecursive != 0
 
 	var kept []string
-	for i := range astNumChildren(with) {
-		if es, ee, has := astNodeByteRange(astChild(with, i)); has && ee <= pos {
+	for c := flat.Nodes[with].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if es, ee, has := flat.NodeSpan(c); has && ee <= pos {
 			kept = append(kept, sql[es:ee])
 		}
 	}
@@ -293,11 +299,11 @@ func withEntriesOf(q *googlesql.ASTQuery, sql string, pos int) ([]string, bool) 
 // the cursor is elsewhere or the prefix does not analyze on its own, as a
 // correlated subquery does not.
 func (e *Engine) hoverQueryPrefixWASM(snap *DocumentSnapshot, st *AnalyzedStatement, localOff int) *Hover {
-	if isNilNode(st.ASTStmt) {
+	if st.FlatAST == nil {
 		return nil
 	}
 
-	prefix, label, s, ok := queryPrefixAt(st.ASTStmt, st.SQL, localOff)
+	prefix, label, s, ok := queryPrefixAt(st.FlatAST, st.SQL, localOff)
 	if !ok {
 		return nil
 	}
@@ -330,8 +336,7 @@ func (e *Engine) hoverQueryPrefixWASM(snap *DocumentSnapshot, st *AnalyzedStatem
 }
 
 // isQueryPrefixHoverToken reports whether a hover on tok may show a query
-// prefix's rows: tok is "|>", FROM, SELECT, or the word right after "|>". It saves
-// the AST walk, one WASM call per node, on every other token.
+// prefix's rows: tok is "|>", FROM, SELECT, or the word right after "|>".
 func isQueryPrefixHoverToken(text string, tok syntax.Token) bool {
 	word := tok.Text(text)
 	if word == "|>" || strings.EqualFold(word, "FROM") || strings.EqualFold(word, "SELECT") {

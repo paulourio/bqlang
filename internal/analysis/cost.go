@@ -1875,56 +1875,58 @@ func mapCostDiagnosticSeverity(opts *bqconfig.LSPOptions) (DiagnosticSeverity, b
 	return mapConfigSeverity(opts.CostDiagnosticSeverity)
 }
 
-func isDryRunEligibleAST(astStmt googlesql.ASTStatementNode) bool {
-	if isNilNode(astStmt) {
+func isDryRunEligibleFlatAST(flat *sqlir.FlatAST) bool {
+	if flat == nil || len(flat.Nodes) == 0 {
 		return false
 	}
 
-	switch s := astStmt.(type) {
-	case *googlesql.ASTQueryStatement,
-		*googlesql.ASTStatementWithPipeOperators,
-		*googlesql.ASTInsertStatement,
-		*googlesql.ASTUpdateStatement,
-		*googlesql.ASTDeleteStatement,
-		*googlesql.ASTMergeStatement,
-		*googlesql.ASTCreateViewStatement,
-		*googlesql.ASTCreateMaterializedViewStatement,
-		*googlesql.ASTExportDataStatement:
-		return true
-	case *googlesql.ASTCreateTableStatement:
-		q, err := s.Query()
+	root := uint32(0)
+	if flat.Kind(root) == googlesql.ASTNodeKindAstHintedStatement {
+		if inner := flat.Nodes[root].FirstChild; inner != sqlir.InvalidNode {
+			for c := inner; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+				if flat.Kind(c) != googlesql.ASTNodeKindAstHint {
+					root = c
+					break
+				}
+			}
+		}
+	}
 
-		return err == nil && !isNilNode(q)
+	switch flat.Kind(root) {
+	case googlesql.ASTNodeKindAstQueryStatement,
+		googlesql.ASTNodeKindAstStatementWithPipeOperators,
+		googlesql.ASTNodeKindAstInsertStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstMergeStatement,
+		googlesql.ASTNodeKindAstCreateViewStatement,
+		googlesql.ASTNodeKindAstCreateMaterializedViewStatement,
+		googlesql.ASTNodeKindAstExportDataStatement:
+		return true
+	case googlesql.ASTNodeKindAstCreateTableStatement:
+		return flat.ChildByKind(root, googlesql.ASTNodeKindAstQuery) != sqlir.InvalidNode
 	default:
 		return false
 	}
 }
 
-func collectASTTablePartsList(root googlesql.ASTNode) [][]string {
-	if isNilNode(root) {
+func collectFlatASTTablePartsList(flat *sqlir.FlatAST) [][]string {
+	if flat == nil || !flat.HasKind(googlesql.ASTNodeKindAstTablePathExpression) {
 		return nil
 	}
 
-	var out [][]string
-	walkASTNodes(root, func(n googlesql.ASTNode) bool {
-		tp, ok := n.(*googlesql.ASTTablePathExpression)
-		if !ok || isNilNode(tp) {
-			return true
-		}
+	raw := flat.TablePaths()
+	if len(raw) == 0 {
+		return nil
+	}
 
-		pe, err := tp.PathExpr()
-		if err != nil || isNilNode(pe) {
-			return true
-		}
-
-		parts, _ := pe.ToIdentifierVector()
+	out := make([][]string, 0, len(raw))
+	for _, parts := range raw {
 		norm := normalizeASTTableParts(parts)
 		if len(norm) > 0 {
 			out = append(out, norm)
 		}
-
-		return true
-	})
+	}
 
 	return out
 }

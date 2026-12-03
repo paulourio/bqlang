@@ -10,6 +10,7 @@ import (
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/foldkey"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -254,26 +255,26 @@ func prevNonTriviaToken(tokens []syntax.Token, from int) (syntax.Token, bool) {
 	return syntax.Token{}, false
 }
 
-// extractASTTokens walks a parsed statement AST and returns statement-relative tokens.
-func extractASTTokens(stmtSQL string, root googlesql.ASTStatementNode) []ByteSemanticToken {
-	if isNilNode(root) {
+// extractFlatASTTokens walks a FlatAST and returns statement-relative semantic tokens.
+func extractFlatASTTokens(flat *sqlir.FlatAST) []ByteSemanticToken {
+	if flat == nil || len(flat.Nodes) == 0 {
 		return nil
 	}
 
-	w := &astTokenWalker{stmtSQL: stmtSQL}
-	w.walk(root)
+	w := flatASTTokenWalker{flat: flat}
+	w.walk(0)
 
 	return w.out
 }
 
-type astTokenWalker struct {
-	stmtSQL string
-	out     []ByteSemanticToken
+type flatASTTokenWalker struct {
+	flat *sqlir.FlatAST
+	out  []ByteSemanticToken
 }
 
-func (w *astTokenWalker) emitNode(n googlesql.ASTNode, typ SemanticTokenType, mods SemanticTokenModifier) {
-	s, e, ok := astNodeByteRange(n)
-	if !ok || s >= e || e > len(w.stmtSQL) {
+func (w *flatASTTokenWalker) emitNode(id uint32, typ SemanticTokenType, mods SemanticTokenModifier) {
+	s, e, ok := w.flat.NodeSpan(id)
+	if !ok {
 		return
 	}
 
@@ -286,166 +287,150 @@ func (w *astTokenWalker) emitNode(n googlesql.ASTNode, typ SemanticTokenType, mo
 	})
 }
 
-func (w *astTokenWalker) walk(n googlesql.ASTNode) {
-	if isNilNode(n) {
+func (w *flatASTTokenWalker) walk(id uint32) {
+	if id == sqlir.InvalidNode || int(id) >= len(w.flat.Nodes) {
 		return
 	}
 
-	if w.handleSpecificNode(n) {
+	if w.handleSpecificNode(id) {
 		return
 	}
 
-	num := astNumChildren(n)
-	for i := range num {
-		w.walk(astChild(n, i))
+	for c := w.flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		w.walk(c)
 	}
 }
 
-func (w *astTokenWalker) handleSpecificNode(n googlesql.ASTNode) bool {
-	switch node := n.(type) {
-	case *googlesql.ASTSystemVariableExpr, *googlesql.ASTParameterExpr:
+func (w *flatASTTokenWalker) walkChildrenExcept(id, skip uint32) {
+	for c := w.flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if c != skip {
+			w.walk(c)
+		}
+	}
+}
+
+func (w *flatASTTokenWalker) handleSpecificNode(id uint32) bool {
+	switch w.flat.Kind(id) {
+	case googlesql.ASTNodeKindAstSystemVariableExpr, googlesql.ASTNodeKindAstParameterExpr:
 		return true
-	case *googlesql.ASTAliasedQuery:
-		alias, _ := node.Alias()
+	case googlesql.ASTNodeKindAstAliasedQuery:
+		alias := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(alias, TokenClass, ModDeclaration)
-		q, _ := node.Query()
-		w.walk(q)
+		w.walkChildrenExcept(id, alias)
 		return true
-	case *googlesql.ASTTablePathExpression:
-		w.handleTablePathExpr(node)
+	case googlesql.ASTNodeKindAstTablePathExpression:
+		w.handleTablePathExpr(id)
 		return true
-	case *googlesql.ASTAlias:
-		w.handleAlias(node)
+	case googlesql.ASTNodeKindAstAlias:
+		w.handleAlias(id)
 		return true
-	case *googlesql.ASTFunctionCall:
-		w.handleFunctionCall(node)
+	case googlesql.ASTNodeKindAstFunctionCall:
+		w.handleFunctionCall(id)
 		return true
-	case *googlesql.ASTExtractExpression:
-		w.handleExtractExpr(node)
+	case googlesql.ASTNodeKindAstExtractExpression:
+		w.handleExtractExpr(id)
 		return true
-	case *googlesql.ASTIntervalExpr:
-		w.handleIntervalExpr(node)
+	case googlesql.ASTNodeKindAstIntervalExpr:
+		w.handleIntervalExpr(id)
 		return true
-	case *googlesql.ASTNamedArgument:
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstNamedArgument:
+		nm := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(nm, TokenParameter, 0)
-		ex, _ := node.Expr()
-		w.walk(ex)
+		w.walkChildrenExcept(id, nm)
 		return true
-	case *googlesql.ASTSimpleType:
-		tn, _ := node.TypeName()
+	case googlesql.ASTNodeKindAstSimpleType:
+		tn := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 		w.emitPathExpr(tn, TokenType, ModDefaultLibrary)
 		return true
-	case *googlesql.ASTStructField:
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstStructField:
+		nm := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(nm, TokenProperty, ModDeclaration)
-		tp, _ := node.Type()
-		w.walk(tp)
+		w.walkChildrenExcept(id, nm)
 		return true
-	case *googlesql.ASTVariableDeclaration:
-		w.handleVarDeclAST(node)
+	case googlesql.ASTNodeKindAstVariableDeclaration:
+		w.handleVarDeclAST(id)
 		return true
-	case *googlesql.ASTSingleAssignment:
-		v, _ := node.Variable()
+	case googlesql.ASTNodeKindAstSingleAssignment:
+		v := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(v, TokenVariable, ModModification)
-		ex, _ := node.Expression()
-		w.walk(ex)
+		w.walkChildrenExcept(id, v)
 		return true
-	case *googlesql.ASTAssignmentFromStruct:
-		w.handleAssignmentFromStruct(node)
+	case googlesql.ASTNodeKindAstAssignmentFromStruct:
+		w.handleAssignmentFromStruct(id)
 		return true
-	case *googlesql.ASTColumnDefinition:
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstColumnDefinition:
+		nm := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(nm, TokenProperty, ModDeclaration)
-		sc, _ := node.Schema()
-		w.walk(sc)
+		w.walkChildrenExcept(id, nm)
 		return true
-	case *googlesql.ASTGraphElementLabel:
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstGraphElementLabel:
+		nm := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
 		w.emitNode(nm, TokenClass, 0)
 		return true
-	case *googlesql.ASTPathExpression:
-		w.handleGenericPathExpr(node)
+	case googlesql.ASTNodeKindAstPathExpression:
+		w.handleGenericPathExpr(id)
 		return true
-	case *googlesql.ASTDotIdentifier:
-		ex, _ := node.Expr()
-		w.walk(ex)
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstDotIdentifier:
+		w.handleDotIdentifier(id)
+		return true
+	default:
+		return w.handleTypeOrDMLNode(id)
+	}
+}
+
+func (w *flatASTTokenWalker) handleDotIdentifier(id uint32) {
+	first := w.flat.Nodes[id].FirstChild
+	if first == sqlir.InvalidNode {
+		return
+	}
+
+	w.walk(first)
+	if nm := w.flat.Nodes[first].NextSibling; nm != sqlir.InvalidNode {
 		w.emitNode(nm, TokenProperty, 0)
-		return true
-	default:
-		return w.handleTypeOrDMLNode(n)
 	}
 }
 
-func (w *astTokenWalker) handleTypeOrDMLNode(n googlesql.ASTNode) bool {
-	switch node := n.(type) {
-	case *googlesql.ASTArrayType:
-		w.emitLeadingTypeKeyword(node)
-		et, _ := node.ElementType()
-		w.walk(et)
-		return true
-	case *googlesql.ASTStructType:
-		w.emitLeadingTypeKeyword(node)
+func (w *flatASTTokenWalker) handleTypeOrDMLNode(id uint32) bool {
+	switch w.flat.Kind(id) {
+	case googlesql.ASTNodeKindAstArrayType,
+		googlesql.ASTNodeKindAstStructType,
+		googlesql.ASTNodeKindAstRangeType,
+		googlesql.ASTNodeKindAstMapType:
+		w.emitLeadingTypeKeyword(id)
 		return false
-	case *googlesql.ASTRangeType:
-		w.emitLeadingTypeKeyword(node)
-		et, _ := node.ElementType()
-		w.walk(et)
-		return true
-	case *googlesql.ASTMapType:
-		w.emitLeadingTypeKeyword(node)
-		kt, _ := node.KeyType()
-		vt, _ := node.ValueType()
-		w.walk(kt)
-		w.walk(vt)
-		return true
-	case *googlesql.ASTCreateTableStatement:
-		nm, _ := node.Name()
+	case googlesql.ASTNodeKindAstCreateTableStatement,
+		googlesql.ASTNodeKindAstCreateViewStatement:
+		nm := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 		w.emitPathExpr(nm, TokenClass, ModDeclaration)
-		return false
-	case *googlesql.ASTCreateViewStatement:
-		nm, _ := node.Name()
-		w.emitPathExpr(nm, TokenClass, ModDeclaration)
-		return false
-	case *googlesql.ASTInsertStatement:
-		tp, _ := node.GetTargetPathForNonNested()
+		w.walkChildrenExcept(id, nm)
+		return true
+	case googlesql.ASTNodeKindAstInsertStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstMergeStatement,
+		googlesql.ASTNodeKindAstDropStatement:
+		tp := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 		w.emitPathExpr(tp, TokenClass, ModModification)
-		return false
-	case *googlesql.ASTUpdateStatement:
-		tp, _ := node.GetTargetPathForNonNested()
-		w.emitPathExpr(tp, TokenClass, ModModification)
-		return false
-	case *googlesql.ASTDeleteStatement:
-		tp, _ := node.GetTargetPathForNonNested()
-		w.emitPathExpr(tp, TokenClass, ModModification)
-		return false
-	case *googlesql.ASTMergeStatement:
-		tp, _ := node.TargetPath()
-		w.emitPathExpr(tp, TokenClass, ModModification)
-		return false
-	case *googlesql.ASTDropStatement:
-		tp, _ := node.Name()
-		w.emitPathExpr(tp, TokenClass, ModModification)
-		return false
+		w.walkChildrenExcept(id, tp)
+		return true
 	default:
 		return false
 	}
 }
 
-func (w *astTokenWalker) emitLeadingTypeKeyword(n googlesql.ASTNode) {
-	s, e, ok := astNodeByteRange(n)
-	if !ok || e > len(w.stmtSQL) {
+func (w *flatASTTokenWalker) emitLeadingTypeKeyword(id uint32) {
+	s, e, ok := w.flat.NodeSpan(id)
+	if !ok {
 		return
 	}
 
 	end := s
-	for end < e && isIdentChar(w.stmtSQL[end]) {
+	for end < e && isIdentChar(w.flat.SQL[end]) {
 		end++
 	}
 
 	if end > s {
-		if _, isType := builtinTypeSet[strings.ToUpper(w.stmtSQL[s:end])]; isType {
+		if _, isType := builtinTypeSet[strings.ToUpper(w.flat.SQL[s:end])]; isType {
 			w.out = append(w.out, ByteSemanticToken{
 				Start:     s,
 				End:       end,
@@ -457,97 +442,96 @@ func (w *astTokenWalker) emitLeadingTypeKeyword(n googlesql.ASTNode) {
 	}
 }
 
-func (w *astTokenWalker) handleTablePathExpr(n *googlesql.ASTTablePathExpression) {
-	pe, _ := n.PathExpr()
+func (w *flatASTTokenWalker) handleTablePathExpr(id uint32) {
+	pe := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 	w.emitTablePath(pe)
 
-	unnest, _ := n.UnnestExpr()
-	w.walk(unnest)
-
-	alias, _ := n.Alias()
-	if !isNilNode(alias) {
-		id, _ := alias.Identifier()
-		w.emitNode(id, TokenVariable, ModDeclaration)
+	alias := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstAlias)
+	if alias != sqlir.InvalidNode {
+		w.emitNode(w.flat.ChildByKind(alias, googlesql.ASTNodeKindAstIdentifier), TokenVariable, ModDeclaration)
 	}
 
-	forSys, _ := n.ForSystemTime()
-	w.walk(forSys)
-
-	hint, _ := n.Hint()
-	w.walk(hint)
-
-	withOff, _ := n.WithOffset()
-	w.walk(withOff)
-}
-
-func (w *astTokenWalker) emitTablePath(pe *googlesql.ASTPathExpression) {
-	if isNilNode(pe) {
-		return
-	}
-
-	num, err := pe.NumNames()
-	if err != nil || num <= 0 {
-		return
-	}
-
-	for i := range num {
-		id, _ := pe.Name(i)
-		if i < num-1 {
-			w.emitNode(id, TokenNamespace, 0)
-		} else {
-			w.emitNode(id, TokenClass, 0)
-		}
-	}
-}
-
-func (w *astTokenWalker) emitPathExpr(pe *googlesql.ASTPathExpression, leafType SemanticTokenType, mods SemanticTokenModifier) {
-	if isNilNode(pe) {
-		return
-	}
-
-	num, err := pe.NumNames()
-	if err != nil || num <= 0 {
-		return
-	}
-
-	for i := range num {
-		id, _ := pe.Name(i)
-		if i < num-1 {
-			w.emitNode(id, TokenNamespace, mods)
-		} else {
-			w.emitNode(id, leafType, mods)
-		}
-	}
-}
-
-func (w *astTokenWalker) handleAlias(n *googlesql.ASTAlias) {
-	id, _ := n.Identifier()
-	parent := astParent(n)
-	if _, isSelectCol := parent.(*googlesql.ASTSelectColumn); isSelectCol {
-		w.emitNode(id, TokenProperty, ModDeclaration)
-
-		return
-	}
-
-	w.emitNode(id, TokenVariable, ModDeclaration)
-}
-
-func (w *astTokenWalker) handleFunctionCall(n *googlesql.ASTFunctionCall) {
-	fnPath, _ := n.Function()
-	fnName := w.emitFunctionPath(fnPath)
-
-	unitArgIdx := positionalUnitArgIndex(fnName)
-	num := astNumChildren(n)
-	argIdx := 0
-	for i := 1; i < num; i++ {
-		c := astChild(n, i)
-		if isNilNode(c) {
+	for c := w.flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if c == pe || c == alias {
 			continue
 		}
+		w.walk(c)
+	}
+}
 
-		isExpr, err := c.IsExpression()
-		if err == nil && isExpr {
-			if argIdx == unitArgIdx && isUnitIdentifierNode(c) {
+func (w *flatASTTokenWalker) emitTablePath(pe uint32) {
+	if pe == sqlir.InvalidNode {
+		return
+	}
+
+	num := w.flat.PathPartCount(pe)
+	if num <= 0 {
+		return
+	}
+
+	i := 0
+	for c := w.flat.Nodes[pe].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if w.flat.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
+			continue
+		}
+		if i < num-1 {
+			w.emitNode(c, TokenNamespace, 0)
+		} else {
+			w.emitNode(c, TokenClass, 0)
+		}
+		i++
+	}
+}
+
+func (w *flatASTTokenWalker) emitPathExpr(pe uint32, leafType SemanticTokenType, mods SemanticTokenModifier) {
+	if pe == sqlir.InvalidNode {
+		return
+	}
+
+	num := w.flat.PathPartCount(pe)
+	if num <= 0 {
+		return
+	}
+
+	i := 0
+	for c := w.flat.Nodes[pe].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if w.flat.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
+			continue
+		}
+		if i < num-1 {
+			w.emitNode(c, TokenNamespace, mods)
+		} else {
+			w.emitNode(c, leafType, mods)
+		}
+		i++
+	}
+}
+
+func (w *flatASTTokenWalker) handleAlias(id uint32) {
+	ident := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifier)
+	parent := w.flat.Nodes[id].Parent
+	if w.flat.Kind(parent) == googlesql.ASTNodeKindAstSelectColumn {
+		w.emitNode(ident, TokenProperty, ModDeclaration)
+
+		return
+	}
+
+	w.emitNode(ident, TokenVariable, ModDeclaration)
+}
+
+func (w *flatASTTokenWalker) handleFunctionCall(id uint32) {
+	fnPath := w.flat.Nodes[id].FirstChild
+	if fnPath == sqlir.InvalidNode {
+		return
+	}
+
+	fnName := w.emitFunctionPath(fnPath)
+	unitArgIdx := positionalUnitArgIndex(fnName)
+	argIdx := 0
+
+	for c := w.flat.Nodes[fnPath].NextSibling; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if sqlir.IsExpressionKind(w.flat.Kind(c)) {
+			if argIdx == unitArgIdx && isFlatUnitIdent(w.flat, c) {
 				w.emitNode(c, TokenEnumMember, 0)
 			} else {
 				w.walk(c)
@@ -561,53 +545,56 @@ func (w *astTokenWalker) handleFunctionCall(n *googlesql.ASTFunctionCall) {
 	}
 }
 
-func (w *astTokenWalker) emitFunctionPath(pe *googlesql.ASTPathExpression) string {
-	if isNilNode(pe) {
+func (w *flatASTTokenWalker) emitFunctionPath(pe uint32) string {
+	if pe == sqlir.InvalidNode || w.flat.Kind(pe) != googlesql.ASTNodeKindAstPathExpression {
 		return ""
 	}
 
-	parts, _ := pe.ToIdentifierVector()
-	full := strings.Join(parts, ".")
-	_, isBuiltin := builtinFuncSet[strings.ToUpper(full)]
-
-	num, _ := pe.NumNames()
-	if num >= 2 && strings.EqualFold(parts[0], "SAFE") {
-		n0, _ := pe.Name(0)
-		w.emitNode(n0, TokenKeyword, 0)
-
-		rest := strings.Join(parts[1:], ".")
-		var mods SemanticTokenModifier
-		if _, ok := builtinFuncSet[strings.ToUpper(rest)]; ok {
-			mods = ModDefaultLibrary
-		}
-
-		for i := int32(1); i < num; i++ {
-			id, _ := pe.Name(i)
-			if i < num-1 {
-				w.emitNode(id, TokenNamespace, mods)
-			} else {
-				w.emitNode(id, TokenFunction, mods)
-			}
-		}
-
-		return rest
+	parts := w.flat.PathParts(pe)
+	if len(parts) == 0 {
+		return ""
 	}
 
+	if len(parts) >= 2 && strings.EqualFold(parts[0], "SAFE") {
+		return w.emitSafeFunctionPath(pe, parts)
+	}
+
+	full := strings.Join(parts, ".")
 	var mods SemanticTokenModifier
-	if isBuiltin {
+	if _, isBuiltin := builtinFuncSet[strings.ToUpper(full)]; isBuiltin {
 		mods = ModDefaultLibrary
 	}
 
-	for i := range num {
-		id, _ := pe.Name(i)
-		if i < num-1 {
-			w.emitNode(id, TokenNamespace, mods)
-		} else {
-			w.emitNode(id, TokenFunction, mods)
-		}
-	}
+	w.emitPathExpr(pe, TokenFunction, mods)
 
 	return full
+}
+
+func (w *flatASTTokenWalker) emitSafeFunctionPath(pe uint32, parts []string) string {
+	rest := strings.Join(parts[1:], ".")
+	var mods SemanticTokenModifier
+	if _, ok := builtinFuncSet[strings.ToUpper(rest)]; ok {
+		mods = ModDefaultLibrary
+	}
+
+	num := len(parts)
+	i := 0
+	for c := w.flat.Nodes[pe].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if w.flat.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
+			continue
+		}
+		switch {
+		case i == 0:
+			w.emitNode(c, TokenKeyword, 0)
+		case i < num-1:
+			w.emitNode(c, TokenNamespace, mods)
+		default:
+			w.emitNode(c, TokenFunction, mods)
+		}
+		i++
+	}
+
+	return rest
 }
 
 func positionalUnitArgIndex(fnName string) int {
@@ -624,89 +611,100 @@ func positionalUnitArgIndex(fnName string) int {
 	}
 }
 
-func isUnitIdentifierNode(n googlesql.ASTNode) bool {
-	switch v := n.(type) {
-	case *googlesql.ASTIdentifier:
+func isFlatUnitIdent(flat *sqlir.FlatAST, id uint32) bool {
+	switch flat.Kind(id) {
+	case googlesql.ASTNodeKindAstIdentifier:
 		return true
-	case *googlesql.ASTPathExpression:
-		num, err := v.NumNames()
-		return err == nil && num == 1
+	case googlesql.ASTNodeKindAstPathExpression:
+		return flat.PathPartCount(id) == 1
 	default:
 		return false
 	}
 }
 
-func (w *astTokenWalker) handleExtractExpr(n *googlesql.ASTExtractExpression) {
-	lhs, _ := n.LhsExpr()
-	if isUnitIdentifierNode(lhs) {
-		w.emitNode(lhs, TokenEnumMember, 0)
+func (w *flatASTTokenWalker) handleExtractExpr(id uint32) {
+	first := w.flat.Nodes[id].FirstChild
+	if first == sqlir.InvalidNode {
+		return
+	}
+
+	if isFlatUnitIdent(w.flat, first) {
+		w.emitNode(first, TokenEnumMember, 0)
 	} else {
-		w.walk(lhs)
+		w.walk(first)
 	}
 
-	rhs, _ := n.RhsExpr()
-	w.walk(rhs)
-
-	tz, _ := n.TimeZoneExpr()
-	w.walk(tz)
+	for c := w.flat.Nodes[first].NextSibling; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		w.walk(c)
+	}
 }
 
-func (w *astTokenWalker) handleIntervalExpr(n *googlesql.ASTIntervalExpr) {
-	iv, _ := n.IntervalValue()
-	w.walk(iv)
-
-	dp1, _ := n.DatePartName()
-	w.emitNode(dp1, TokenEnumMember, 0)
-
-	dp2, _ := n.DatePartNameTo()
-	w.emitNode(dp2, TokenEnumMember, 0)
-}
-
-func (w *astTokenWalker) handleVarDeclAST(n *googlesql.ASTVariableDeclaration) {
-	vl, _ := n.VariableList()
-	num := astNumChildren(vl)
-	for i := range num {
-		w.emitNode(astChild(vl, i), TokenVariable, ModDeclaration)
+func (w *flatASTTokenWalker) handleIntervalExpr(id uint32) {
+	first := w.flat.Nodes[id].FirstChild
+	if first == sqlir.InvalidNode {
+		return
 	}
 
-	tp, _ := n.Type()
-	w.walk(tp)
-
-	dv, _ := n.DefaultValue()
-	w.walk(dv)
+	w.walk(first)
+	for c := w.flat.Nodes[first].NextSibling; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if w.flat.Kind(c) == googlesql.ASTNodeKindAstIdentifier {
+			w.emitNode(c, TokenEnumMember, 0)
+		} else {
+			w.walk(c)
+		}
+	}
 }
 
-func (w *astTokenWalker) handleAssignmentFromStruct(n *googlesql.ASTAssignmentFromStruct) {
-	vl, _ := n.Variables()
-	num := astNumChildren(vl)
-	for i := range num {
-		w.emitNode(astChild(vl, i), TokenVariable, ModModification)
+func (w *flatASTTokenWalker) handleVarDeclAST(id uint32) {
+	vl := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifierList)
+	if vl != sqlir.InvalidNode {
+		for c := w.flat.Nodes[vl].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+			w.emitNode(c, TokenVariable, ModDeclaration)
+		}
 	}
 
-	ex, _ := n.StructExpression()
-	w.walk(ex)
+	w.walkChildrenExcept(id, vl)
 }
 
-func (w *astTokenWalker) handleGenericPathExpr(pe *googlesql.ASTPathExpression) {
-	num, err := pe.NumNames()
-	if err != nil || num <= 0 {
+func (w *flatASTTokenWalker) handleAssignmentFromStruct(id uint32) {
+	vl := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstIdentifierList)
+	if vl != sqlir.InvalidNode {
+		for c := w.flat.Nodes[vl].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+			w.emitNode(c, TokenVariable, ModModification)
+		}
+	}
+
+	w.walkChildrenExcept(id, vl)
+}
+
+func (w *flatASTTokenWalker) handleGenericPathExpr(pe uint32) {
+	num := w.flat.PathPartCount(pe)
+	if num <= 0 {
 		return
 	}
 
 	if num == 1 {
-		id, _ := pe.Name(0)
-		w.emitNode(id, TokenProperty, 0)
+		for c := w.flat.Nodes[pe].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+			if w.flat.Kind(c) == googlesql.ASTNodeKindAstIdentifier {
+				w.emitNode(c, TokenProperty, 0)
+				return
+			}
+		}
 
 		return
 	}
 
-	for i := range num {
-		id, _ := pe.Name(i)
-		if i == 0 {
-			w.emitNode(id, TokenVariable, 0)
-		} else {
-			w.emitNode(id, TokenProperty, 0)
+	i := 0
+	for c := w.flat.Nodes[pe].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+		if w.flat.Kind(c) != googlesql.ASTNodeKindAstIdentifier {
+			continue
 		}
+		if i == 0 {
+			w.emitNode(c, TokenVariable, 0)
+		} else {
+			w.emitNode(c, TokenProperty, 0)
+		}
+		i++
 	}
 }
 

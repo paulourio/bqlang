@@ -319,6 +319,26 @@ func (a *FlatAST) PathPartCount(pathID uint32) int {
 	return n
 }
 
+// IdentName returns the canonical unescaped identifier text for node id.
+func (a *FlatAST) IdentName(id uint32) string {
+	return a.pathPart(id)
+}
+
+// NodeSpan returns the statement-local byte range [start, end) for node id,
+// or ok=false if id is invalid or carries no non-empty range.
+func (a *FlatAST) NodeSpan(id uint32) (start, end int, ok bool) {
+	if a == nil || int(id) >= len(a.Nodes) {
+		return 0, 0, false
+	}
+
+	n := a.Nodes[id]
+	if n.Start >= n.End || int(n.End) > len(a.SQL) {
+		return 0, 0, false
+	}
+
+	return int(n.Start), int(n.End), true
+}
+
 // pathPart returns the canonical text of identifier id within a path.
 func (a *FlatAST) pathPart(id uint32) string {
 	if name := a.Payload(id); name != "" {

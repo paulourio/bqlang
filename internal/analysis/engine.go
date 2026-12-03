@@ -1796,12 +1796,12 @@ func (e *Engine) getOrParseASTLocked(entry *docEntry, stmtSQL string, stmtHash [
 	if parseErr != nil {
 		errLine, errCol, errMsg = parseGoogleSQLError(parseErr)
 	} else if !isNilNode(astStmt) {
-		parserTokens = extractASTTokens(stmtSQL, astStmt)
-		dryRunEligible = isDryRunEligibleAST(astStmt)
-		stmtKind = classifyASTStatement(astStmt)
-		astTableRefs = collectASTTablePartsList(astStmt)
 		stmtTokens, stmtMask := syntax.ScanWithFlags(stmtSQL)
 		flatAST, _ = sqlir.ExtractFlatASTLocked(stmtSQL, astStmt, stmtTokens, stmtMask)
+		parserTokens = extractFlatASTTokens(flatAST)
+		dryRunEligible = isDryRunEligibleFlatAST(flatAST)
+		stmtKind = classifyFlatASTStatement(flatAST)
+		astTableRefs = collectFlatASTTablePartsList(flatAST)
 	}
 
 	c := &cachedAST{
