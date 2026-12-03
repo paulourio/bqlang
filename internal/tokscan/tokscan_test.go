@@ -105,6 +105,35 @@ func TestParenScopeIndexO1LookupAndCallClause(t *testing.T) {
 	assert.Equal(t, 1, idx.OpenDepthEnd)
 }
 
+func TestParenScopeIndexMismatchedBracketsStayInSync(t *testing.T) {
+	t.Parallel()
+
+	sql := "SELECT [(a]) b"
+	nt := tokscan.NonTrivia(syntax.Scan(sql))
+	idx := tokscan.BuildParenScopeIndex(sql, nt)
+
+	// Tokens: SELECT(0) [(1) ((2) a(3) ](4) )(5) b(6)
+	require.Len(t, nt, 7)
+
+	// ']' at 4 matches '[' at 1 and closes the discarded '(' scope at 2.
+	closeBrk, ok := idx.CloseIdx(1)
+	require.True(t, ok)
+	assert.Equal(t, 4, closeBrk)
+
+	// Inner '(' scope at 2 was closed at ']' (End == nt[4].End) without CloseIdx.
+	innerScope := idx.ScopeOf(3)
+	assert.Equal(t, 1, innerScope.Depth)
+	assert.Equal(t, nt[4].End, innerScope.End)
+	assert.Equal(t, -1, innerScope.CloseIdx)
+
+	// After ']' and unmatched ')', scopeStack is back at root (scope 0, depth 0).
+	assert.Equal(t, 0, idx.TokScopeID[4])
+	assert.Equal(t, 0, idx.TokScopeID[5])
+	assert.Equal(t, 0, idx.TokScopeID[6])
+	assert.Equal(t, 0, idx.DepthAt(6))
+	assert.Equal(t, 0, idx.OpenDepthEnd)
+}
+
 func TestReadDottedPathsAndTablePath(t *testing.T) {
 	t.Parallel()
 

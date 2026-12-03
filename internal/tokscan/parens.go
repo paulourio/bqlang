@@ -124,22 +124,32 @@ func popMatchingDelim(
 	delimStack *[]delimFrame,
 ) {
 	ds := *delimStack
-	if want == '(' && len(*scopeStack) > 1 {
-		popped := (*scopeStack)[len(*scopeStack)-1]
-		*scopeStack = (*scopeStack)[:len(*scopeStack)-1]
-		scopes[popped].End = closeEnd
-		scopes[popped].CloseIdx = closeIdx
-	}
-
 	for j, frame := range slices.Backward(ds) {
-		if frame.ch == want {
-			openIdx := frame.openIdx
-			match[openIdx] = closeIdx
-			match[closeIdx] = openIdx
-			*delimStack = ds[:j]
-
-			return
+		if frame.ch != want {
+			continue
 		}
+
+		// Close any '(' scopes discarded at or above j so scopeStack stays in
+		// sync with delimStack on mismatched brackets such as [(a]).
+		for rel, f := range slices.Backward(ds[j:]) {
+			if f.ch != '(' || f.scopeID <= 0 {
+				continue
+			}
+			scopes[f.scopeID].End = closeEnd
+			if rel == 0 {
+				scopes[f.scopeID].CloseIdx = closeIdx
+			}
+			if ss := *scopeStack; len(ss) > 1 && ss[len(ss)-1] == f.scopeID {
+				*scopeStack = ss[:len(ss)-1]
+			}
+		}
+
+		openIdx := frame.openIdx
+		match[openIdx] = closeIdx
+		match[closeIdx] = openIdx
+		*delimStack = ds[:j]
+
+		return
 	}
 }
 
