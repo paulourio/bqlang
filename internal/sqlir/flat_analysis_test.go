@@ -85,4 +85,8 @@ func TestFlatResolvedAnalysisExtensions(t *testing.T) {
 	s, e, ok := fr.SubtreeByteRange(0)
 	assert.True(t, ok)
 	assert.Greater(t, e, s)
+
+	// Verify literal expression kinds including BIGNUMERIC and JSON literals.
+	assert.True(t, sqlir.IsExpressionKind(googlesql.ASTNodeKindAstBignumericLiteral))
+	assert.True(t, sqlir.IsExpressionKind(googlesql.ASTNodeKindAstJsonLiteral))
 }
