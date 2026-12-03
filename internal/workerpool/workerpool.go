@@ -390,6 +390,10 @@ func startWorker(exe, role string, env []string) (*worker, error) {
 	cmd.Env = append(append(os.Environ(), env...), EnvRole+"="+role)
 	cmd.Stderr = os.Stderr
 
+	return startWorkerCmd(cmd)
+}
+
+func startWorkerCmd(cmd *exec.Cmd) (*worker, error) {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -398,12 +402,22 @@ func startWorker(exe, role string, env []string) (*worker, error) {
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = in.Close()
+		if c, ok := cmd.Stdin.(io.Closer); ok {
+			_ = c.Close()
+		}
 
 		return nil, err
 	}
 
 	if err := cmd.Start(); err != nil {
 		_ = in.Close()
+		_ = out.Close()
+		if c, ok := cmd.Stdin.(io.Closer); ok {
+			_ = c.Close()
+		}
+		if c, ok := cmd.Stdout.(io.Closer); ok {
+			_ = c.Close()
+		}
 
 		return nil, err
 	}
