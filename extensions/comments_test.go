@@ -157,6 +157,53 @@ func TestExtractAllRegressions(t *testing.T) {
 		assert.True(t, strings.HasPrefix(elems[0].Image, "{% set q | replace(old='a', new='b') %}"))
 		assert.True(t, strings.HasSuffix(elems[0].Image, "{% endset %}"))
 	})
+
+	t.Run("M13 Jinja2 plus trim markers, standard tags, quoted delimiters, and NUL in comments", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name      string
+			input     string
+			wantComms int
+			wantElems int
+		}{
+			{
+				name:      "plus trim markers",
+				input:     "{%+ if cond +%}SELECT {{+ col }} FROM t{%+ endif +%}",
+				wantComms: 0,
+				wantElems: 1,
+			},
+			{
+				name:      "standard block and standalone tags",
+				input:     "{% import 'macros.sql' as m %}\n{% with x = 1 %}\n  {% block content %}\n    {% filter upper %}SELECT 1{% endfilter %}\n  {% endblock %}\n{% endwith %}\nSELECT 2",
+				wantComms: 0,
+				wantElems: 2,
+			},
+			{
+				name:      "quoted close delimiter inside Jinja tag",
+				input:     "SELECT a {% if delim == '%}' %}, b{% endif %} FROM t",
+				wantComms: 0,
+				wantElems: 1,
+			},
+			{
+				name:      "NUL byte inside SQL comments",
+				input:     "-- comment\x00with nul\nSELECT /* block\x00nul */ 1\n",
+				wantComms: 2,
+				wantElems: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				comms, elems, err := extensions.ExtractAll(tc.input)
+				require.NoError(t, err)
+				assert.Len(t, comms, tc.wantComms)
+				assert.Len(t, elems, tc.wantElems)
+			})
+		}
+	})
 }
 
 type TestDataFile struct {

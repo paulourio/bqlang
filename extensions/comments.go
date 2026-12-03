@@ -4,10 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/paulourio/bqlang/extensions/ast"
-	"github.com/paulourio/bqlang/extensions/errors"
-	"github.com/paulourio/bqlang/extensions/parser"
 )
 
 // Comment represents an extracted SQL or Jinja2 comment and its line-context flags.
@@ -59,86 +55,22 @@ func (k CommentKind) String() string {
 // ExtractAll parses input once and extracts both top-level comments and
 // top-level Jinja2 template elements.
 func ExtractAll(input string) ([]*Comment, []*TemplateElement, error) {
-	n, ok, err := parseExtensionAST(input)
-	if err != nil {
-		return nil, nil, fmt.Errorf("ExtractAll: %w", err)
-	}
-
-	if !ok {
-		return nil, nil, nil
-	}
-
-	comms, err := extractCommentsFromNode(n, input)
+	comms, elems, err := extractAllFromSyntax(input)
 	if err != nil {
 		return comms, nil, fmt.Errorf("ExtractAll: %w", err)
 	}
-
-	elems := extractTemplatesFromNode(n, input)
 
 	return comms, elems, nil
 }
 
 // ExtractComments parses input and extracts all top-level SQL and Jinja2 comments.
 func ExtractComments(input string) ([]*Comment, error) {
-	n, ok, err := parseExtensionAST(input)
-	if err != nil {
-		return nil, fmt.Errorf("ExtractComments: %w", err)
-	}
-
-	if !ok {
-		return nil, nil
-	}
-
-	comms, err := extractCommentsFromNode(n, input)
+	comms, _, err := extractAllFromSyntax(input)
 	if err != nil {
 		return comms, fmt.Errorf("ExtractComments: %w", err)
 	}
 
 	return comms, nil
-}
-
-func parseExtensionAST(input string) (ast.NodeHandler, bool, error) {
-	if strings.TrimSpace(input) == "" {
-		return nil, false, nil
-	}
-
-	l := newExtensionScanner(input)
-	p := parser.NewParser()
-
-	s, err := p.Parse(l)
-	if err != nil {
-		msg := errors.FormatError(err, input)
-
-		return nil, false, fmt.Errorf("%w: %s", ErrParseExtension, msg)
-	}
-
-	n, ok := s.(ast.NodeHandler)
-	if !ok {
-		return nil, false, nil
-	}
-
-	return n, true, nil
-}
-
-func extractCommentsFromNode(n ast.NodeHandler, input string) ([]*Comment, error) {
-	children := n.Children()
-	r := make([]*Comment, 0, len(children))
-
-	for _, child := range children {
-		switch child.(type) {
-		case *ast.CommentNode, *ast.TemplateCommentNode:
-			if leaf, ok := child.(ast.LeafHandler); ok {
-				nc, err := NewComment(leaf.StartLoc(), leaf.EndLoc(), leaf.Image(), input)
-				if err != nil {
-					return r, err
-				}
-
-				r = append(r, nc)
-			}
-		}
-	}
-
-	return r, nil
 }
 
 // EraseComments returns script without comments without changing any of token

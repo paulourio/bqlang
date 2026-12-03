@@ -24,31 +24,12 @@ type TemplateElement struct {
 
 // ExtractTemplateElements parses input and extracts all top-level Jinja2 template elements.
 func ExtractTemplateElements(input string) ([]*TemplateElement, error) {
-	n, ok, err := parseExtensionAST(input)
+	_, elems, err := extractAllFromSyntax(input)
 	if err != nil {
 		return nil, fmt.Errorf("ExtractTemplateElements: %w", err)
 	}
 
-	if !ok {
-		return nil, nil
-	}
-
-	return extractTemplatesFromNode(n, input), nil
-}
-
-func extractTemplatesFromNode(n ast.NodeHandler, input string) []*TemplateElement {
-	children := n.Children()
-	r := make([]*TemplateElement, 0, len(children))
-
-	for _, child := range children {
-		switch child.(type) {
-		case *ast.TemplateBlockNode, *ast.TemplateVariableNode, *ast.TemplateCommentNode:
-			a, b := child.StartLoc(), child.EndLoc()
-			r = append(r, NewTemplateElement(child.Kind(), a, b, input[a:b], input))
-		}
-	}
-
-	return r
+	return elems, nil
 }
 
 // NewTemplateElement returns an initialized template element.
