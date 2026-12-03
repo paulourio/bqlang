@@ -1,14 +1,17 @@
 package sqlir
 
 import (
+	"cmp"
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
@@ -46,6 +49,8 @@ const (
 	ResolvedRoleCastExpr
 	ResolvedRoleStructExpr
 	ResolvedRoleArrayExpr
+	ResolvedRoleWindowPartition
+	ResolvedRoleWindowOrder
 	ResolvedRoleOther
 )
 
@@ -364,13 +369,34 @@ type InsertStmtInfo struct {
 	RowCount           int
 }
 
+// ComputedColKind classifies whether a ComputedColInfo comes from a regular
+// projection/GROUP BY expression, an aggregate call, or a window/analytic call.
+type ComputedColKind uint8
+
+// ComputedColKind values for ComputedColInfo.Kind.
+const (
+	ComputedColKindExpr ComputedColKind = iota
+	ComputedColKindAggregate
+	ComputedColKindWindow
+)
+
 // ComputedColInfo describes a ResolvedComputedColumn or ResolvedDeferredComputedColumn.
 type ComputedColInfo struct {
 	NodeIdx                uint32
 	ColID                  int32
 	ExprID                 uint32
+	OwnerNodeIdx           uint32
+	Kind                   ComputedColKind
 	IsAggregateGroup       bool
 	IsGroupingSetNullified bool
+}
+
+// ScanOutputInfo records the output column IDs of a ResolvedScanNode inside the
+// flat FlatResolved.ScanColIDs backing slice. Entries are sorted by NodeIdx.
+type ScanOutputInfo struct {
+	NodeIdx  uint32
+	ColStart uint32
+	ColLen   uint32
 }
 
 // FunctionCallInfo describes a scalar, aggregate, or analytic resolved function call.
@@ -378,6 +404,8 @@ type FunctionCallInfo struct {
 	ExprID          uint32
 	FuncKey         string
 	FullName        string
+	SQLName         string
+	Signatures      string
 	IsAggregate     bool
 	IsAnalytic      bool
 	IsSafeErrorMode bool
@@ -467,6 +495,8 @@ type FlatResolved struct {
 	WithExprs      []WithExprInfo
 	PredicateRoots []PredicateRootInfo
 	GraphPathScans []GraphPathScanInfo
+	ScanOutputs    []ScanOutputInfo
+	ScanColIDs     []int32
 	IsValueTable   bool
 
 	predicatesEvaluated bool
@@ -501,12 +531,14 @@ func (r *FlatResolved) EstimatedBytes() int {
 		cap(r.MergeStmts)*64 +
 		cap(r.InsertStmts)*64 +
 		cap(r.ComputedCols)*64 +
-		cap(r.FunctionCalls)*80 +
+		cap(r.FunctionCalls)*112 +
 		cap(r.Casts)*48 +
 		cap(r.Literals)*64 +
 		cap(r.WithExprs)*48 +
 		cap(r.PredicateRoots)*48 +
-		cap(r.GraphPathScans)*64
+		cap(r.GraphPathScans)*64 +
+		cap(r.ScanOutputs)*12 +
+		cap(r.ScanColIDs)*4
 
 	for _, s := range r.Strings {
 		total += len(s)
@@ -534,6 +566,90 @@ func (r *FlatResolved) OriginsForColumn(colID int32) []ColOrigin {
 	}
 
 	return r.ColOrigins[colID]
+}
+
+// ColumnByID returns the ResolvedColumnInfo for colID, if present.
+func (r *FlatResolved) ColumnByID(colID int32) (ResolvedColumnInfo, bool) {
+	if r == nil || colID == 0 {
+		return ResolvedColumnInfo{}, false
+	}
+
+	idx, ok := r.ColByID[colID]
+	if !ok || uint64(idx) >= uint64(len(r.Columns)) {
+		return ResolvedColumnInfo{}, false
+	}
+
+	return r.Columns[idx], true
+}
+
+// TypeByID returns the ResolvedTypeInfo for typeID, if present.
+func (r *FlatResolved) TypeByID(typeID uint32) (ResolvedTypeInfo, bool) {
+	if r == nil || typeID == 0 || uint64(typeID) >= uint64(len(r.Types)) {
+		return ResolvedTypeInfo{}, false
+	}
+
+	return r.Types[typeID], true
+}
+
+// TypeName returns the formatted type name for typeID, or "UNKNOWN".
+func (r *FlatResolved) TypeName(typeID uint32) string {
+	if ti, ok := r.TypeByID(typeID); ok && ti.Name != "" {
+		return ti.Name
+	}
+
+	return "UNKNOWN"
+}
+
+// ScanOutputCols returns the output column IDs of the ResolvedScanNode at
+// nodeIdx (empty slice if nodeIdx is not a scan or has no columns).
+func (r *FlatResolved) ScanOutputCols(nodeIdx uint32) []int32 {
+	if r == nil || len(r.ScanOutputs) == 0 {
+		return nil
+	}
+
+	i, found := slices.BinarySearchFunc(r.ScanOutputs, nodeIdx, func(so ScanOutputInfo, target uint32) int {
+		return cmp.Compare(so.NodeIdx, target)
+	})
+	if !found {
+		return nil
+	}
+
+	so := r.ScanOutputs[i]
+	end := uint64(so.ColStart) + uint64(so.ColLen)
+	if end > uint64(len(r.ScanColIDs)) {
+		return nil
+	}
+
+	return r.ScanColIDs[so.ColStart:end]
+}
+
+// SubtreeByteRange computes the minimal covering byte range [start, end) across
+// nodeIdx and all of its descendants that carry a non-empty source range.
+func (r *FlatResolved) SubtreeByteRange(nodeIdx uint32) (start, end int, ok bool) {
+	if r == nil || nodeIdx == InvalidNode || int(nodeIdx) >= len(r.Exprs) {
+		return 0, 0, false
+	}
+
+	subEnd := min(int(r.Exprs[nodeIdx].SubtreeEnd), len(r.Exprs))
+	minStart := math.MaxInt
+	maxEnd := -1
+	for i := int(nodeIdx); i < subEnd; i++ {
+		e := r.Exprs[i]
+		if e.Start < e.End && int(e.End) <= len(r.SQL) {
+			if int(e.Start) < minStart {
+				minStart = int(e.Start)
+			}
+			if int(e.End) > maxEnd {
+				maxEnd = int(e.End)
+			}
+		}
+	}
+
+	if maxEnd <= minStart {
+		return 0, 0, false
+	}
+
+	return minStart, maxEnd, true
 }
 
 // ColumnMode returns the catalog FieldMode for colID if known.
@@ -921,6 +1037,8 @@ type rawResolvedBuilder struct {
 	withExprs      []WithExprInfo
 	predicateRoots []PredicateRootInfo
 	graphPathScans []GraphPathScanInfo
+	scanOutputs    []ScanOutputInfo
+	scanColIDs     []int32
 	isValueTable   bool
 }
 
@@ -983,6 +1101,8 @@ func extractRawResolvedLocked(
 		WithExprs:      compactSlice(b.withExprs),
 		PredicateRoots: compactSlice(b.predicateRoots),
 		GraphPathScans: compactSlice(b.graphPathScans),
+		ScanOutputs:    compactSlice(b.scanOutputs),
+		ScanColIDs:     compactSlice(b.scanColIDs),
 		IsValueTable:   b.isValueTable,
 	}, nil
 }
@@ -1068,11 +1188,37 @@ func (b *rawResolvedBuilder) visitNodeLocked(
 	}
 
 	idx := b.allocNode(kind, parent, role, start, end, typeID)
+	if scan, isScan := n.(googlesql.ResolvedScanNode); isScan {
+		b.recordScanOutputColsLocked(idx, scan)
+	}
 	b.dispatchNodeLocked(n, idx, kind)
 	b.finishNode(idx)
 	b.depth--
 
 	return idx
+}
+
+func (b *rawResolvedBuilder) recordScanOutputColsLocked(idx uint32, scan googlesql.ResolvedScanNode) {
+	cols := scanColumnListLocked(scan)
+	if len(cols) == 0 {
+		return
+	}
+
+	colStart := intToUint32(len(b.scanColIDs))
+	for _, rc := range cols {
+		if id := b.internColLocked(rc); id != 0 {
+			b.scanColIDs = append(b.scanColIDs, id)
+		}
+	}
+
+	colLen := intToUint32(len(b.scanColIDs)) - colStart
+	if colLen > 0 {
+		b.scanOutputs = append(b.scanOutputs, ScanOutputInfo{
+			NodeIdx:  idx,
+			ColStart: colStart,
+			ColLen:   colLen,
+		})
+	}
 }
 
 func (b *rawResolvedBuilder) dispatchNodeLocked(
@@ -1114,6 +1260,8 @@ func (b *rawResolvedBuilder) dispatchScanOrStmtLocked(
 		b.extractProjectScanLocked(idx, node)
 	case *googlesql.ResolvedAggregateScan:
 		b.extractAggregateScanLocked(idx, node)
+	case *googlesql.ResolvedAnalyticScan:
+		b.extractAnalyticScanLocked(idx, node)
 	case *googlesql.ResolvedWithScan:
 		b.extractWithScanLocked(idx, node)
 	case *googlesql.ResolvedWithEntry:
@@ -1204,7 +1352,15 @@ func (b *rawResolvedBuilder) dispatchExprOrAuxLocked(n googlesql.ResolvedNode, i
 	case *googlesql.ResolvedLiteral:
 		b.extractLiteralLocked(idx, node)
 	case *googlesql.ResolvedConstant:
-		b.exprs[idx].Flags |= ResolvedExprFlagIsConstant
+		b.extractConstantLocked(idx, node)
+	case *googlesql.ResolvedSystemVariable:
+		b.extractSysVarLocked(idx, node)
+	case *googlesql.ResolvedParameter:
+		b.extractParameterLocked(idx, node)
+	case *googlesql.ResolvedOrderByItem:
+		b.extractOrderByItemLocked(idx, node)
+	case *googlesql.ResolvedAnalyticFunctionGroup:
+		b.extractAnalyticFunctionGroupLocked(idx, node)
 	case *googlesql.ResolvedComputedColumn:
 		b.extractComputedColLocked(idx, node, false)
 	case *googlesql.ResolvedDeferredComputedColumn:
@@ -1462,7 +1618,81 @@ func (b *rawResolvedBuilder) visitAggregateCallsLocked(
 	aggs []googlesql.ResolvedComputedColumnBaseNode,
 ) {
 	for _, cc := range aggs {
-		b.visitNodeLocked(cc, idx, ResolvedRoleComputedExpr)
+		ccIdx := b.visitNodeLocked(cc, idx, ResolvedRoleComputedExpr)
+		if ccIdx != InvalidNode {
+			aux := b.exprs[ccIdx].AuxIdx
+			if aux != InvalidNode && int(aux) < len(b.computedCols) {
+				b.computedCols[aux].Kind = ComputedColKindAggregate
+				b.computedCols[aux].OwnerNodeIdx = idx
+			}
+		}
+	}
+}
+
+func (b *rawResolvedBuilder) extractAnalyticScanLocked(idx uint32, node *googlesql.ResolvedAnalyticScan) {
+	if inScan, err := node.InputScan(); err == nil && !isNilResolvedNode(inScan) {
+		b.visitNodeLocked(inScan, idx, ResolvedRoleInputScan)
+	}
+
+	if groups, err := node.FunctionGroupList(); err == nil {
+		for _, grp := range groups {
+			b.visitNodeLocked(grp, idx, ResolvedRoleOther)
+		}
+	}
+}
+
+func (b *rawResolvedBuilder) extractAnalyticFunctionGroupLocked(idx uint32, grp *googlesql.ResolvedAnalyticFunctionGroup) {
+	if pb, err := grp.PartitionBy(); err == nil && !isNilResolvedNode(pb) {
+		b.visitNodeLocked(pb, idx, ResolvedRoleWindowPartition)
+	}
+
+	if ob, err := grp.OrderBy(); err == nil && !isNilResolvedNode(ob) {
+		b.visitNodeLocked(ob, idx, ResolvedRoleWindowOrder)
+	}
+
+	if fns, err := grp.AnalyticFunctionList(); err == nil {
+		for _, cc := range fns {
+			ccIdx := b.visitNodeLocked(cc, idx, ResolvedRoleComputedExpr)
+			if ccIdx != InvalidNode {
+				aux := b.exprs[ccIdx].AuxIdx
+				if aux != InvalidNode && int(aux) < len(b.computedCols) {
+					b.computedCols[aux].Kind = ComputedColKindWindow
+					b.computedCols[aux].OwnerNodeIdx = idx
+				}
+			}
+		}
+	}
+}
+
+func (b *rawResolvedBuilder) extractConstantLocked(idx uint32, node *googlesql.ResolvedConstant) {
+	b.exprs[idx].Flags |= ResolvedExprFlagIsConstant
+	if cn, err := node.Constant(); err == nil && !isNilResolvedNode(cn) {
+		if name, nErr := cn.FullName(); nErr == nil && name != "" {
+			b.exprs[idx].StrIdx = b.internString(name)
+		}
+	}
+}
+
+func (b *rawResolvedBuilder) extractSysVarLocked(idx uint32, node *googlesql.ResolvedSystemVariable) {
+	if parts, err := node.NamePath(); err == nil && len(parts) > 0 {
+		b.exprs[idx].StrIdx = b.internString("@@" + strings.Join(parts, "."))
+	}
+}
+
+func (b *rawResolvedBuilder) extractParameterLocked(idx uint32, node *googlesql.ResolvedParameter) {
+	if name, err := node.Name(); err == nil && name != "" {
+		b.exprs[idx].StrIdx = b.internString(name)
+	} else {
+		b.exprs[idx].Flags |= ResolvedExprFlagPositional
+	}
+}
+
+func (b *rawResolvedBuilder) extractOrderByItemLocked(idx uint32, node *googlesql.ResolvedOrderByItem) {
+	if cr, err := node.ColumnRef(); err == nil && !isNilResolvedNode(cr) {
+		crIdx := b.visitNodeLocked(cr, idx, ResolvedRoleOther)
+		if crIdx != InvalidNode {
+			b.exprs[idx].ColID = b.exprs[crIdx].ColID
+		}
 	}
 }
 
@@ -1942,6 +2172,12 @@ func (b *rawResolvedBuilder) extractGraphTableScanLocked(idx uint32, node *googl
 }
 
 func (b *rawResolvedBuilder) extractTVFScanLocked(idx uint32, node *googlesql.ResolvedTVFScan) {
+	if tvf, err := node.Tvf(); err == nil && !isNilResolvedNode(tvf) {
+		if name, nErr := tvf.FullName(false); nErr == nil && name != "" {
+			b.exprs[idx].StrIdx = b.internString(name)
+		}
+	}
+
 	args, err := node.ArgumentList()
 	if err != nil {
 		return
@@ -2731,6 +2967,39 @@ func (b *rawResolvedBuilder) extractCastLocked(idx uint32, node *googlesql.Resol
 	})
 }
 
+func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase) (funcKey, fullName, sqlName, sigs string) {
+	fn, err := base.Function()
+	if err != nil || isNilResolvedNode(fn) {
+		return "", "", "", ""
+	}
+
+	if n, nErr := fn.Name(); nErr == nil {
+		funcKey = strings.ToLower(n)
+	}
+	if fnFull, fErr := fn.FullName(false); fErr == nil {
+		fullName = fnFull
+	}
+	if sn, sErr := fn.SQLName(); sErr == nil && sn != "" {
+		sqlName = sn
+	} else {
+		sqlName = fullName
+	}
+
+	if sqlName != "" && !strings.HasPrefix(sqlName, "$") {
+		if doc, _, ok := funcdocs.LookupWithSafe(sqlName); !ok || len(doc.Signatures) == 0 {
+			if sigText, sigErr := fn.GetSupportedSignaturesUserFacingText(
+				catalog.DefaultLSPLanguageOptions(),
+				googlesql.NamePrintingStyleKIfNamedOnly,
+				false,
+			); sigErr == nil {
+				sigs = sigText
+			}
+		}
+	}
+
+	return funcKey, fullName, sqlName, sigs
+}
+
 func (b *rawResolvedBuilder) extractFunctionCallLocked(
 	idx uint32,
 	base *googlesql.ResolvedFunctionCallBase,
@@ -2740,15 +3009,7 @@ func (b *rawResolvedBuilder) extractFunctionCallLocked(
 		return
 	}
 
-	var funcKey, fullName string
-	if fn, err := base.Function(); err == nil && !isNilResolvedNode(fn) {
-		if n, nErr := fn.Name(); nErr == nil {
-			funcKey = strings.ToLower(n)
-		}
-		if fnFull, fErr := fn.FullName(false); fErr == nil {
-			fullName = fnFull
-		}
-	}
+	funcKey, fullName, sqlName, sigs := extractFunctionMetaLocked(base)
 
 	isSafe := false
 	if mode, err := base.ErrorMode(); err == nil &&
@@ -2778,6 +3039,8 @@ func (b *rawResolvedBuilder) extractFunctionCallLocked(
 		ExprID:          idx,
 		FuncKey:         funcKey,
 		FullName:        fullName,
+		SQLName:         sqlName,
+		Signatures:      sigs,
 		IsAggregate:     isAgg,
 		IsAnalytic:      isAnalytic,
 		IsSafeErrorMode: isSafe,
@@ -2961,9 +3224,10 @@ func (b *rawResolvedBuilder) extractComputedColLocked(
 	b.exprs[idx].ColID = colID
 	b.exprs[idx].AuxIdx = intToUint32(len(b.computedCols))
 	b.computedCols = append(b.computedCols, ComputedColInfo{
-		NodeIdx: idx,
-		ColID:   colID,
-		ExprID:  exprID,
+		NodeIdx:      idx,
+		ColID:        colID,
+		ExprID:       exprID,
+		OwnerNodeIdx: InvalidNode,
 	})
 }
 
@@ -3336,6 +3600,16 @@ func knownResolvedKind(n googlesql.ResolvedNode) (googlesql.ResolvedNodeKind, bo
 		return googlesql.ResolvedNodeKindResolvedLiteral, true
 	case *googlesql.ResolvedConstant:
 		return googlesql.ResolvedNodeKindResolvedConstant, true
+	case *googlesql.ResolvedSystemVariable:
+		return googlesql.ResolvedNodeKindResolvedSystemVariable, true
+	case *googlesql.ResolvedParameter:
+		return googlesql.ResolvedNodeKindResolvedParameter, true
+	case *googlesql.ResolvedOrderByItem:
+		return googlesql.ResolvedNodeKindResolvedOrderByItem, true
+	case *googlesql.ResolvedMakeStruct:
+		return googlesql.ResolvedNodeKindResolvedMakeStruct, true
+	case *googlesql.ResolvedAnalyticFunctionGroup:
+		return googlesql.ResolvedNodeKindResolvedAnalyticFunctionGroup, true
 	case *googlesql.ResolvedComputedColumn:
 		return googlesql.ResolvedNodeKindResolvedComputedColumn, true
 	case *googlesql.ResolvedDeferredComputedColumn:
@@ -3357,6 +3631,8 @@ func knownResolvedScanOrStmtKind(n googlesql.ResolvedNode) (googlesql.ResolvedNo
 		return googlesql.ResolvedNodeKindResolvedProjectScan, true
 	case *googlesql.ResolvedAggregateScan:
 		return googlesql.ResolvedNodeKindResolvedAggregateScan, true
+	case *googlesql.ResolvedAnalyticScan:
+		return googlesql.ResolvedNodeKindResolvedAnalyticScan, true
 	case *googlesql.ResolvedWithScan:
 		return googlesql.ResolvedNodeKindResolvedWithScan, true
 	case *googlesql.ResolvedWithEntry:
