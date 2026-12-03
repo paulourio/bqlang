@@ -85,33 +85,46 @@ func EqualSubtreeAcross(a *FlatAST, idx1 uint32, b *FlatAST, idx2 uint32) bool {
 }
 
 func equalSubtreeExact(a *FlatAST, idx1 uint32, b *FlatAST, idx2 uint32) bool {
-	n1 := a.Nodes[idx1]
-	n2 := b.Nodes[idx2]
-
-	if n1.Kind != n2.Kind || n1.Reserved != n2.Reserved {
-		return false
+	type nodePair struct {
+		n1, n2 uint32
 	}
 
-	if (n1.Flags &^ cosmeticFlagMask) != (n2.Flags &^ cosmeticFlagMask) {
-		return false
-	}
+	var inline [16]nodePair
+	stack := append(inline[:0], nodePair{n1: idx1, n2: idx2})
 
-	if normalizedNodePayload(a, idx1) != normalizedNodePayload(b, idx2) {
-		return false
-	}
+	for len(stack) > 0 {
+		p := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 
-	c1 := n1.FirstChild
-	c2 := n2.FirstChild
-	for c1 != InvalidNode && c2 != InvalidNode {
-		if !equalSubtreeExact(a, c1, b, c2) {
+		n1 := a.Nodes[p.n1]
+		n2 := b.Nodes[p.n2]
+
+		if n1.Kind != n2.Kind || n1.Reserved != n2.Reserved {
 			return false
 		}
 
-		c1 = a.Nodes[c1].NextSibling
-		c2 = b.Nodes[c2].NextSibling
+		if (n1.Flags &^ cosmeticFlagMask) != (n2.Flags &^ cosmeticFlagMask) {
+			return false
+		}
+
+		if normalizedNodePayload(a, p.n1) != normalizedNodePayload(b, p.n2) {
+			return false
+		}
+
+		c1 := n1.FirstChild
+		c2 := n2.FirstChild
+		for c1 != InvalidNode && c2 != InvalidNode {
+			stack = append(stack, nodePair{n1: c1, n2: c2})
+			c1 = a.Nodes[c1].NextSibling
+			c2 = b.Nodes[c2].NextSibling
+		}
+
+		if c1 != InvalidNode || c2 != InvalidNode {
+			return false
+		}
 	}
 
-	return c1 == InvalidNode && c2 == InvalidNode
+	return true
 }
 
 // isDotIdentRHS reports whether id is the RHS field identifier of an

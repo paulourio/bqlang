@@ -86,6 +86,10 @@ type FlatAST struct {
 	Tokens       []syntax.Token
 	TriggerMask  syntax.TokenTriggerMask
 	UsedFallback bool
+	// Truncated reports that AST extraction hit a depth bound and skipped one
+	// or more nested subtrees ("Subtree skipped"). Absence-based rules must
+	// skip when Truncated is true to avoid false-positive removals.
+	Truncated bool
 
 	scopeOnce  sync.Once
 	scopeBuilt atomic.Bool
@@ -364,6 +368,7 @@ func (a *FlatAST) Equal(other *FlatAST) bool {
 	return a.SQL == other.SQL &&
 		a.KindPresent == other.KindPresent &&
 		a.TriggerMask == other.TriggerMask &&
+		a.Truncated == other.Truncated &&
 		slices.Equal(a.Nodes, other.Nodes) &&
 		slices.Equal(a.ExprHashes, other.ExprHashes) &&
 		slices.Equal(a.AuxPayloads, other.AuxPayloads) &&
@@ -393,6 +398,7 @@ type arenaBuilder struct {
 	kindPresent [8]uint64
 	stack       []uint32
 	lastChild   []uint32
+	truncated   bool
 }
 
 func compactSlice[S ~[]E, E any](s S) S {
@@ -527,6 +533,7 @@ func (b *arenaBuilder) finish(
 		Tokens:       syntax.CompactTokens(tokens),
 		TriggerMask:  mask,
 		UsedFallback: usedFallback,
+		Truncated:    b.truncated,
 	}
 
 	disambiguateWithTokens(ast)

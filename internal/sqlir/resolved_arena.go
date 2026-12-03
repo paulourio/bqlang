@@ -879,13 +879,17 @@ type typeCacheKey struct {
 	name string
 }
 
+const maxResolvedVisitDepth = 4096
+
 type rawResolvedBuilder struct {
 	sql          string
 	sqlLen       uint32
 	cat          *catalog.Catalog
 	recScanStack []uint32
+	depth        int
 
 	exprs        []FlatResolvedExpr
+	lastChild    []uint32
 	strings      []string
 	strIndex     map[string]uint32
 	types        []ResolvedTypeInfo
@@ -934,6 +938,7 @@ func extractRawResolvedLocked(
 		sqlLen:       intToUint32(len(stmtSQL)),
 		cat:          cat,
 		exprs:        make([]FlatResolvedExpr, 0, 16),
+		lastChild:    make([]uint32, 0, 16),
 		strings:      []string{""},
 		strIndex:     make(map[string]uint32, 8),
 		types:        []ResolvedTypeInfo{{}},
@@ -1020,16 +1025,16 @@ func (b *rawResolvedBuilder) allocNode(
 		AuxIdx:      InvalidNode,
 	})
 
+	b.lastChild = append(b.lastChild, InvalidNode)
+
 	if parent != InvalidNode && int(parent) < len(b.exprs) {
 		if b.exprs[parent].FirstChild == InvalidNode {
 			b.exprs[parent].FirstChild = idx
 		} else {
-			cur := b.exprs[parent].FirstChild
-			for b.exprs[cur].NextSibling != InvalidNode {
-				cur = b.exprs[cur].NextSibling
-			}
-			b.exprs[cur].NextSibling = idx
+			b.exprs[b.lastChild[parent]].NextSibling = idx
 		}
+
+		b.lastChild[parent] = idx
 	}
 
 	return idx
@@ -1046,9 +1051,11 @@ func (b *rawResolvedBuilder) visitNodeLocked(
 	parent uint32,
 	role FlatResolvedNodeRole,
 ) uint32 {
-	if isNilResolvedNode(n) {
+	if isNilResolvedNode(n) || b.depth >= maxResolvedVisitDepth {
 		return InvalidNode
 	}
+
+	b.depth++
 
 	kind := resolvedKindForNodeLocked(n)
 	start, end, _ := resolvedNodeByteRangeLocked(n, b.sqlLen)
@@ -1063,6 +1070,7 @@ func (b *rawResolvedBuilder) visitNodeLocked(
 	idx := b.allocNode(kind, parent, role, start, end, typeID)
 	b.dispatchNodeLocked(n, idx, kind)
 	b.finishNode(idx)
+	b.depth--
 
 	return idx
 }

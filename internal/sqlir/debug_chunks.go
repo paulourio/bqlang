@@ -24,6 +24,11 @@ import (
 // SQL on the single-RPC path while capping indentation at 128 bytes per line.
 const debugChunkDepth = 64
 
+// maxASTExtractDepth bounds the total AST nesting depth expanded across chunks
+// or fallback recursion. Any subtree skipped beyond this bound sets
+// FlatAST.Truncated = true instead of exhausting memory or stack space.
+const maxASTExtractDepth = 16384
+
 // debugSkippedMarker starts the line DebugString(maxDepth) prints as the only
 // child of every node at depth maxDepth, whether or not that node has children.
 const debugSkippedMarker = "Subtree skipped (reached max depth "
@@ -64,6 +69,18 @@ func extractChunked(
 	chunkDepth int32,
 	access wasmAccess,
 ) (*FlatAST, error) {
+	return extractChunkedWithMaxDepth(stmtSQL, root, tokens, mask, chunkDepth, maxASTExtractDepth, access)
+}
+
+func extractChunkedWithMaxDepth(
+	stmtSQL string,
+	root googlesql.ASTNode,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	chunkDepth int32,
+	maxTotalDepth int,
+	access wasmAccess,
+) (*FlatAST, error) {
 	if chunkDepth < 1 {
 		return nil, fmt.Errorf("%w: chunk depth %d < 1", ErrInvalidDebugString, chunkDepth)
 	}
@@ -79,11 +96,12 @@ func extractChunked(
 
 	b := newArenaBuilder(strings.Count(ds, "\n") + 1)
 	d := chunkDecoder{
-		stmtSQL:    stmtSQL,
-		sqlLen:     intToUint32(len(stmtSQL)),
-		maxDepth:   chunkDepth,
-		chunkDepth: int(chunkDepth),
-		access:     access,
+		stmtSQL:       stmtSQL,
+		sqlLen:        intToUint32(len(stmtSQL)),
+		maxDepth:      chunkDepth,
+		chunkDepth:    int(chunkDepth),
+		maxTotalDepth: maxTotalDepth,
+		access:        access,
 	}
 	if err := d.decode(b, ds, root); err != nil {
 		return nil, err
@@ -101,11 +119,20 @@ func extractChunked(
 // storing it next to stmtSQL (whose bytes outlive the call) would move every
 // builder to the heap.
 type chunkDecoder struct {
-	stmtSQL    string
-	sqlLen     uint32
-	maxDepth   int32 // DebugString maxDepth of every chunk
-	chunkDepth int   // maxDepth as an int, for depth arithmetic
-	access     wasmAccess
+	stmtSQL       string
+	sqlLen        uint32
+	maxDepth      int32 // DebugString maxDepth of every chunk
+	chunkDepth    int   // maxDepth as an int, for depth arithmetic
+	maxTotalDepth int   // total depth cap; 0 defaults to maxASTExtractDepth
+	access        wasmAccess
+}
+
+func (d *chunkDecoder) effectiveMaxTotalDepth() int {
+	if d.maxTotalDepth > 0 {
+		return d.maxTotalDepth
+	}
+
+	return maxASTExtractDepth
 }
 
 // chunkFrame is the decoding state of one DebugString chunk: ds is the
@@ -225,11 +252,18 @@ func (d *chunkDecoder) expandCut(b *arenaBuilder, f *chunkFrame, afterIndent, re
 		return chunkFrame{}, fmt.Errorf("%w: misplaced subtree marker at depth %d", ErrInvalidDebugString, rel)
 	}
 
+	base, cutAbs := f.base, f.base+d.chunkDepth
+	if cutAbs >= d.effectiveMaxTotalDepth() {
+		b.truncated = true
+		f.pos = nextPos
+
+		return chunkFrame{}, nil
+	}
+
 	if f.handles == nil {
 		f.handles = &chunkHandles{}
 	}
 
-	base, cutAbs := f.base, f.base+d.chunkDepth
 	handles, root := f.handles, f.root
 	maxDepth := d.maxDepth
 

@@ -69,6 +69,12 @@ func walkNodeRecursive(
 		return nil
 	}
 
+	if depth >= maxASTExtractDepth {
+		b.truncated = true
+
+		return nil
+	}
+
 	kind, err := resolveWalkNodeKind(node)
 	if err != nil {
 		return err
