@@ -818,3 +818,25 @@ exempt_columns = ["record_source"]
 		assert.Equal(t, filepath.Join(dir, ".bqlint-cache"), relLoaded.Lint.CacheDir)
 	})
 }
+
+func TestCloneOrDefaultLSPOptions(t *testing.T) {
+	t.Parallel()
+
+	def := CloneOrDefaultLSPOptions(nil)
+	require.NotNil(t, def)
+	assert.Equal(t, DefaultLSPOptions(), def)
+
+	orig := DefaultLSPOptions()
+	orig.DefaultProject = "proj-a"
+	orig.SchemaDirs = []string{"/schemas/a"}
+	orig.ProjectCacheTTLSeconds = map[string]int{"proj-a": 60}
+
+	cloned := CloneOrDefaultLSPOptions(orig)
+	cloned.DefaultProject = "proj-b"
+	cloned.SchemaDirs[0] = "/schemas/b"
+	cloned.ProjectCacheTTLSeconds["proj-a"] = 120
+
+	assert.Equal(t, "proj-a", orig.DefaultProject)
+	assert.Equal(t, []string{"/schemas/a"}, orig.SchemaDirs)
+	assert.Equal(t, 60, orig.ProjectCacheTTLSeconds["proj-a"])
+}

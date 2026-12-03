@@ -193,7 +193,7 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 	out.warnings = append(slices.Clone(out.warnings), child.warnings...)
 
 	if parent == nil {
-		out.lsp, out.lspDefined = cloneLSPOptions(child.lsp), child.lspDefined
+		out.lsp, out.lspDefined = CloneOrDefaultLSPOptions(child.lsp), child.lspDefined
 		out.lint, out.lintDefined = cloneLintOptions(child.lint), child.lintDefined
 	} else if err := out.lint.Validate(); err != nil {
 		if !errors.Is(err, ErrInvalidLintOption) {
@@ -272,7 +272,7 @@ func (c *parsedConfig) cloneLayers() *parsedConfig {
 		format:      maps.Clone(c.format),
 		styleDefs:   slices.Clone(c.styleDefs),
 		stylesSet:   c.stylesSet,
-		lsp:         cloneLSPOptions(c.lsp),
+		lsp:         CloneOrDefaultLSPOptions(c.lsp),
 		lspDefined:  c.lspDefined,
 		lint:        cloneLintOptions(c.lint),
 		lintDefined: c.lintDefined,

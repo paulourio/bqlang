@@ -392,7 +392,7 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 	out.src = builtinDefaults
 	if sql != nil {
 		out.PrintOptions = sql.selectOptions(target, isStdin)
-		out.LSP, out.LSPDefined = cloneLSPOptions(sql.lsp), sql.lspDefined
+		out.LSP, out.LSPDefined = CloneOrDefaultLSPOptions(sql.lsp), sql.lspDefined
 		out.Lint, out.LintDefined = cloneLintOptions(sql.lint), sql.lintDefined
 		out.BaseDir, out.ConfigPath = sql.baseDir, sql.configPath
 		out.src = sql

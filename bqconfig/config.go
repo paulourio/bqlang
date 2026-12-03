@@ -394,7 +394,7 @@ func MergeLSPOptions(
 	clientDefined LSPDefinedFields,
 ) *LSPOptions {
 	if clientOpts == nil || !clientDefined.Any() {
-		return cloneLSPOptions(fileOpts)
+		return CloneOrDefaultLSPOptions(fileOpts)
 	}
 
 	return MergeLSPOptionsOver(DefaultLSPOptions(), fileOpts, fileDefined, clientOpts, clientDefined)
@@ -410,7 +410,7 @@ func MergeLSPOptionsOver(
 	clientOpts *LSPOptions,
 	clientDefined LSPDefinedFields,
 ) *LSPOptions {
-	out := cloneLSPOptions(base)
+	out := CloneOrDefaultLSPOptions(base)
 	if clientOpts != nil && clientDefined.Any() {
 		applyDefinedLSPOptions(out, clientOpts, clientDefined)
 	}
@@ -607,7 +607,9 @@ func clonePrintOptions(src *formatter.PrintOptions) *formatter.PrintOptions {
 	return src.Clone()
 }
 
-func cloneLSPOptions(src *LSPOptions) *LSPOptions {
+// CloneOrDefaultLSPOptions returns a deep copy of src, or DefaultLSPOptions
+// when src is nil.
+func CloneOrDefaultLSPOptions(src *LSPOptions) *LSPOptions {
 	if src == nil {
 		return DefaultLSPOptions()
 	}
