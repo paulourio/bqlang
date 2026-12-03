@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 
+	"github.com/paulourio/bqlang/internal/analysis"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
@@ -13,6 +14,9 @@ const (
 	methodDidChange = "textDocument/didChange"
 	methodDidClose  = "textDocument/didClose"
 	methodDidSave   = "textDocument/didSave"
+
+	maxCoalescedDidChanges     = 4096
+	maxCoalescedDidChangeBytes = analysis.MaxDocumentBytes
 )
 
 func isDocumentSyncNotification(method string) bool {
@@ -43,8 +47,9 @@ func parseDidChangeNotification(msg RPCMessage) (string, *DidChangeTextDocumentP
 
 // mergeDidChangeParams appends next's incremental edits onto dst and advances
 // dst's version. If next contains a full-document replacement (Range == nil),
-// all preceding edits are superseded and discarded.
-func mergeDidChangeParams(dst, next *DidChangeTextDocumentParams) {
+// all preceding edits are superseded and discarded. Returns false when merging
+// would exceed maxCoalescedDidChanges or maxCoalescedDidChangeBytes.
+func mergeDidChangeParams(dst, next *DidChangeTextDocumentParams) bool {
 	lastFull := -1
 	for i, ch := range next.ContentChanges {
 		if ch.Range == nil {
@@ -53,11 +58,36 @@ func mergeDidChangeParams(dst, next *DidChangeTextDocumentParams) {
 	}
 
 	if lastFull >= 0 {
-		dst.ContentChanges = append([]TextDocumentContentChangeEvent(nil), next.ContentChanges[lastFull:]...)
-	} else {
-		dst.ContentChanges = append(dst.ContentChanges, next.ContentChanges...)
+		tail := next.ContentChanges[lastFull:]
+		if len(tail) > maxCoalescedDidChanges || contentChangesTextBytes(tail) > maxCoalescedDidChangeBytes {
+			return false
+		}
+		dst.ContentChanges = append([]TextDocumentContentChangeEvent(nil), tail...)
+		dst.TextDocument.Version = next.TextDocument.Version
+
+		return true
 	}
+
+	if len(dst.ContentChanges)+len(next.ContentChanges) > maxCoalescedDidChanges {
+		return false
+	}
+	if contentChangesTextBytes(dst.ContentChanges)+contentChangesTextBytes(next.ContentChanges) > maxCoalescedDidChangeBytes {
+		return false
+	}
+
+	dst.ContentChanges = append(dst.ContentChanges, next.ContentChanges...)
 	dst.TextDocument.Version = next.TextDocument.Version
+
+	return true
+}
+
+func contentChangesTextBytes(changes []TextDocumentContentChangeEvent) int {
+	total := 0
+	for _, ch := range changes {
+		total += len(ch.Text)
+	}
+
+	return total
 }
 
 // hasPendingDidChange reports whether a didChange for uri is still queued.
@@ -129,9 +159,13 @@ func (s *Server) applySupersededDidChangeParams(ctx context.Context, params *Did
 		return
 	}
 
+	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	if doc, ok := s.docs[uri]; ok {
 		doc.version = params.TextDocument.Version
+		if gen != 0 {
+			doc.contentGen = gen
+		}
 	}
 	s.docsMu.Unlock()
 }

@@ -81,32 +81,17 @@ func (s *Server) publishDocCost(ctx context.Context, tr *Transport, uri string) 
 	s.costMu.Lock()
 	defer s.costMu.Unlock()
 
-	version, statusEnabled, wasPublished, ok := s.readDocCostState(uri)
+	version, contentGen, costKey, statusEnabled, wasPublished, ok := s.readDocCostState(uri)
 	if !ok {
 		return
 	}
 
-	var payload *analysis.DocumentCostSummary
-	if statusEnabled {
-		var err error
-		payload, err = s.engine.DocumentCost(ctx, uri)
-		if err != nil {
-			if !errors.Is(err, analysis.ErrDocumentNotOpen) && !errors.Is(err, context.Canceled) {
-				s.logger.WarnContext(ctx, "cost computation failed", slog.String("uri", uri), slog.Any("error", err))
-			}
-
-			return
-		}
-	} else {
-		payload = &analysis.DocumentCostSummary{
-			URI:        uri,
-			Version:    version,
-			Enabled:    false,
-			Statements: []analysis.StatementCostEstimate{},
-		}
+	payload, version, contentGen, ok := s.buildDocCostPayload(ctx, uri, version, contentGen, statusEnabled)
+	if !ok {
+		return
 	}
 
-	if !s.isDocCostStateCurrent(uri, version, statusEnabled) {
+	if !s.isDocCostStateCurrent(uri, version, contentGen, costKey, statusEnabled) {
 		return
 	}
 
@@ -124,6 +109,46 @@ func (s *Server) publishDocCost(ctx context.Context, tr *Transport, uri string) 
 	s.setDocCostPublished(uri, hasData)
 }
 
+func (s *Server) buildDocCostPayload(
+	ctx context.Context,
+	uri string,
+	version int,
+	contentGen uint64,
+	statusEnabled bool,
+) (*analysis.DocumentCostSummary, int, uint64, bool) {
+	if !statusEnabled {
+		return &analysis.DocumentCostSummary{
+			URI:        uri,
+			Version:    version,
+			Enabled:    false,
+			Statements: []analysis.StatementCostEstimate{},
+		}, version, contentGen, true
+	}
+
+	snap, err := s.engine.Snapshot(uri)
+	if err != nil {
+		if !errors.Is(err, analysis.ErrDocumentNotOpen) && !errors.Is(err, context.Canceled) {
+			s.logger.WarnContext(ctx, "cost snapshot failed", slog.String("uri", uri), slog.Any("error", err))
+		}
+
+		return nil, 0, 0, false
+	}
+
+	payload, err := snap.DocumentCost(ctx)
+	if err != nil {
+		if !errors.Is(err, analysis.ErrDocumentNotOpen) && !errors.Is(err, context.Canceled) {
+			s.logger.WarnContext(ctx, "cost computation failed", slog.String("uri", uri), slog.Any("error", err))
+		}
+
+		return nil, 0, 0, false
+	}
+
+	snapVer := snap.Version()
+	payload.Version = snapVer
+
+	return payload, snapVer, snap.ContentGen(), true
+}
+
 func (s *Server) publishEmptyDocCost(ctx context.Context, tr *Transport, uri string) {
 	s.costMu.Lock()
 	defer s.costMu.Unlock()
@@ -137,17 +162,19 @@ func (s *Server) publishEmptyDocCost(ctx context.Context, tr *Transport, uri str
 	}
 }
 
-func (s *Server) readDocCostState(uri string) (version int, statusEnabled, wasPublished, ok bool) {
+func (s *Server) readDocCostState(uri string) (version int, contentGen uint64, costKey string, statusEnabled, wasPublished, ok bool) {
 	s.docsMu.RLock()
 	doc, exists := s.docs[uri]
 	if exists {
 		version = doc.version
+		contentGen = doc.contentGen
+		costKey = doc.costKey
 		statusEnabled = doc.costStatusBarEnabled
 		wasPublished = doc.hasPublishedCost
 	}
 	s.docsMu.RUnlock()
 
-	return version, statusEnabled, wasPublished, exists
+	return version, contentGen, costKey, statusEnabled, wasPublished, exists
 }
 
 func (s *Server) setDocCostPublished(uri string, published bool) {
@@ -158,10 +185,11 @@ func (s *Server) setDocCostPublished(uri string, published bool) {
 	s.docsMu.Unlock()
 }
 
-func (s *Server) isDocCostStateCurrent(uri string, version int, statusEnabled bool) bool {
+func (s *Server) isDocCostStateCurrent(uri string, version int, contentGen uint64, costKey string, statusEnabled bool) bool {
 	s.docsMu.RLock()
 	cur, ok := s.docs[uri]
-	current := ok && cur.version == version && cur.costStatusBarEnabled == statusEnabled
+	genMatch := cur != nil && (cur.contentGen == 0 || contentGen == 0 || cur.contentGen == contentGen)
+	current := ok && cur.version == version && genMatch && cur.costKey == costKey && cur.costStatusBarEnabled == statusEnabled
 	s.docsMu.RUnlock()
 
 	return current

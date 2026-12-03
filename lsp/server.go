@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	serverName            = "bqpls"
-	defaultServerVersion  = "dev"
-	semanticRefreshPeriod = 5 * time.Second
-	maxCommandQueueLen    = 2048
-	maxConcurrentRequests = 64
-	maxWarnedEntries      = 1024
+	serverName             = "bqpls"
+	defaultServerVersion   = "dev"
+	semanticRefreshPeriod  = 5 * time.Second
+	maxCommandQueueLen     = 2048
+	maxSyncCommandQueueLen = 4096
+	maxConcurrentRequests  = 64
+	maxWarnedEntries       = 1024
 )
 
 var errCancelledByClient = errors.New("request cancelled by client")
@@ -82,6 +83,7 @@ type ServerOptions struct {
 type openDocState struct {
 	uri                  string
 	version              int
+	contentGen           uint64
 	diagnosticsEnabled   bool
 	costStatusBarEnabled bool
 	hasPublishedCost     bool
@@ -129,6 +131,7 @@ type commandQueue struct {
 	items      []queuedMessage
 	head       int
 	maxLen     int
+	maxSyncLen int
 	didChanges map[string]int
 	closed     bool
 }
@@ -142,8 +145,20 @@ func newBoundedCommandQueue(maxLen int) *commandQueue {
 		maxLen = maxCommandQueueLen
 	}
 
+	return newBoundedCommandQueueWithSyncLimit(maxLen, max(maxLen*4, maxSyncCommandQueueLen))
+}
+
+func newBoundedCommandQueueWithSyncLimit(maxLen, maxSyncLen int) *commandQueue {
+	if maxLen <= 0 {
+		maxLen = maxCommandQueueLen
+	}
+	if maxSyncLen < maxLen {
+		maxSyncLen = maxLen
+	}
+
 	q := &commandQueue{
 		maxLen:     maxLen,
+		maxSyncLen: maxSyncLen,
 		didChanges: make(map[string]int),
 	}
 	q.cond = sync.NewCond(&q.mu)
@@ -173,9 +188,11 @@ func (q *commandQueue) Push(item queuedMessage) queuePushResult {
 }
 
 // PushSync enqueues a document-synchronization notification (didOpen,
-// didChange, didClose, didSave) without ever dropping it at maxLen. Adjacent
-// didChange notifications for the same URI at the tail of the queue are
-// coalesced in place so bursts stay bounded while preserving exact edit order.
+// didChange, didClose, didSave) past the regular maxLen cap, up to maxSyncLen.
+// Adjacent didChange notifications for the same URI at the tail of the queue
+// are coalesced in place (bounded by maxCoalescedDidChanges /
+// maxCoalescedDidChangeBytes) so bursts stay bounded while preserving exact
+// edit order.
 func (q *commandQueue) PushSync(item queuedMessage) queuePushResult {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -187,9 +204,14 @@ func (q *commandQueue) PushSync(item queuedMessage) queuePushResult {
 	if item.didChange != nil && item.uri != "" && len(q.items) > q.head {
 		tail := &q.items[len(q.items)-1]
 		if tail.didChange != nil && tail.uri == item.uri {
-			mergeDidChangeParams(tail.didChange, item.didChange)
-			return queuePushed
+			if mergeDidChangeParams(tail.didChange, item.didChange) {
+				return queuePushed
+			}
 		}
+	}
+
+	if q.maxSyncLen > 0 && len(q.items)-q.head >= q.maxSyncLen {
+		return queueFull
 	}
 
 	q.items = append(q.items, item)
@@ -309,6 +331,7 @@ type Server struct {
 	reqSem     chan struct{}
 
 	refreshCh     chan struct{}
+	pullRefreshCh chan struct{}
 	costRefreshCh chan struct{}
 
 	dryRunTimersMu     sync.Mutex
@@ -371,6 +394,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		inflight:          make(map[string]inflightEntry),
 		reqSem:            make(chan struct{}, maxConcurrentRequests),
 		refreshCh:         make(chan struct{}, 1),
+		pullRefreshCh:     make(chan struct{}, 1),
 		costRefreshCh:     make(chan struct{}, 1),
 		dryRunTimers:      make(map[string]*time.Timer),
 	}
@@ -689,6 +713,12 @@ func (s *Server) runRefreshWorker(
 			}
 
 			s.refreshOpenDocuments(ctx, tr, cmdQueue)
+		case <-s.pullRefreshCh:
+			if ctx.Err() != nil || s.currentState() != stateInitialized {
+				continue
+			}
+
+			s.sendWorkspacePullRefresh(ctx, tr)
 		case <-s.costRefreshCh:
 			if ctx.Err() != nil || s.currentState() != stateInitialized {
 				continue
@@ -718,6 +748,10 @@ func (s *Server) refreshOpenDocuments(ctx context.Context, tr *Transport, cmdQue
 		return
 	}
 
+	s.sendWorkspacePullRefresh(ctx, tr)
+}
+
+func (s *Server) sendWorkspacePullRefresh(ctx context.Context, tr *Transport) {
 	if ctx.Err() != nil || s.currentState() != stateInitialized {
 		return
 	}
@@ -834,7 +868,15 @@ func (s *Server) routeInboundMessage(
 
 		if isDocumentSyncNotification(msg.Method) {
 			uri, didChange := parseDidChangeNotification(msg)
-			_ = cmdQueue.PushSync(queuedMessage{msg: msg, kind: kind, uri: uri, didChange: didChange})
+			if res := cmdQueue.PushSync(queuedMessage{msg: msg, kind: kind, uri: uri, didChange: didChange}); res == queueFull {
+				s.logger.WarnContext(
+					ctx,
+					"dropping document sync notification: sync queue full",
+					slog.String("method", msg.Method),
+					slog.String("uri", uri),
+					slog.Int("limit", cmdQueue.maxSyncLen),
+				)
+			}
 			return false
 		}
 
@@ -1457,10 +1499,12 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 		return
 	}
 
+	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	s.docs[uri] = &openDocState{
 		uri:                  uri,
 		version:              params.TextDocument.Version,
+		contentGen:           gen,
 		diagnosticsEnabled:   loaded.LSP.DiagnosticsEnabled,
 		costStatusBarEnabled: docCostStatusEnabled(loaded.LSP),
 		costDryRunDebounceMs: loaded.LSP.CostDryRunDebounceMs,
@@ -1500,9 +1544,13 @@ func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, param
 		return
 	}
 
+	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	if doc, ok := s.docs[uri]; ok {
 		doc.version = params.TextDocument.Version
+		if gen != 0 {
+			doc.contentGen = gen
+		}
 	}
 	s.docsMu.Unlock()
 
@@ -1550,24 +1598,29 @@ func (s *Server) applySavedTextIfChanged(ctx context.Context, uri string, savedT
 		return
 	}
 
-	nextVersion := 1
+	// Keep the client-authoritative LSP document version unchanged; the engine
+	// advances its internal monotonic contentGen so stale quick-fix byte
+	// offsets can never splice into a later edit at the same LSP version.
+	curVersion := 0
 	s.docsMu.RLock()
 	if doc, exists := s.docs[uri]; exists {
-		nextVersion = doc.version + 1
+		curVersion = doc.version
 	}
 	s.docsMu.RUnlock()
 
-	if err := s.engine.ChangeDocument(uri, nextVersion, []syntax.TextChange{{Text: *savedText}}); err != nil {
+	if err := s.engine.ChangeDocument(uri, curVersion, []syntax.TextChange{{Text: *savedText}}); err != nil {
 		s.logger.WarnContext(ctx, "didSave text sync failed", slog.String("uri", uri), slog.Any("error", err))
 
 		return
 	}
 
-	s.docsMu.Lock()
-	if doc, exists := s.docs[uri]; exists {
-		doc.version = nextVersion
+	if gen, hasGen := s.engine.DocumentContentGen(uri); hasGen {
+		s.docsMu.Lock()
+		if doc, exists := s.docs[uri]; exists {
+			doc.contentGen = gen
+		}
+		s.docsMu.Unlock()
 	}
-	s.docsMu.Unlock()
 }
 
 func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) bool {
@@ -1631,7 +1684,7 @@ func (s *Server) reloadAllOpenDocs(ctx context.Context, tr *Transport) {
 
 func (s *Server) triggerSemanticRefresh() {
 	select {
-	case s.refreshCh <- struct{}{}:
+	case s.pullRefreshCh <- struct{}{}:
 	default:
 	}
 }
@@ -1836,7 +1889,7 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 }
 
 func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri string) {
-	version, diagEnabled, ok := s.readDocDiagState(uri)
+	version, contentGen, diagEnabled, ok := s.readDocDiagState(uri)
 	if !ok {
 		return
 	}
@@ -1852,11 +1905,13 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 			return
 		}
 
-		diags = toLSPDiagnostics(state.Diagnostics, state.Version, s.features())
+		version = state.Version
+		contentGen = state.ContentGen
+		diags = toLSPDiagnostics(state.Diagnostics, state.Version, state.ContentGen, s.features())
 	}
 
 	s.diagMu.Lock()
-	current := s.isDocDiagStateCurrent(uri, version, diagEnabled)
+	current := s.isDocDiagStateCurrent(uri, version, contentGen, diagEnabled)
 	s.diagMu.Unlock()
 	if !current {
 		return
@@ -1876,22 +1931,34 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 	}
 }
 
-func (s *Server) readDocDiagState(uri string) (version int, diagEnabled, ok bool) {
+func (s *Server) readDocDiagState(uri string) (version int, contentGen uint64, diagEnabled, ok bool) {
 	s.docsMu.RLock()
 	doc, exists := s.docs[uri]
 	if exists {
 		version = doc.version
+		contentGen = doc.contentGen
 		diagEnabled = doc.diagnosticsEnabled
 	}
 	s.docsMu.RUnlock()
 
-	return version, diagEnabled, exists
+	return version, contentGen, diagEnabled, exists
 }
 
-func (s *Server) isDocDiagStateCurrent(uri string, version int, diagEnabled bool) bool {
+func (s *Server) isDocDiagStateCurrent(uri string, version int, contentGen uint64, diagEnabled bool) bool {
 	s.docsMu.RLock()
 	cur, ok := s.docs[uri]
-	current := ok && cur.version == version && cur.diagnosticsEnabled == diagEnabled
+	genMatch := cur != nil && (cur.contentGen == 0 || contentGen == 0 || cur.contentGen == contentGen)
+	current := ok && cur.version == version && genMatch && cur.diagnosticsEnabled == diagEnabled
+	s.docsMu.RUnlock()
+
+	return current
+}
+
+func (s *Server) isDocAtVersion(uri string, version int, contentGen uint64) bool {
+	s.docsMu.RLock()
+	cur, ok := s.docs[uri]
+	genMatch := cur != nil && (cur.contentGen == 0 || contentGen == 0 || cur.contentGen == contentGen)
+	current := ok && cur.version == version && genMatch
 	s.docsMu.RUnlock()
 
 	return current

@@ -72,7 +72,7 @@ func (f clientFeatures) supportsTag(tag linter.DiagnosticTag) bool {
 
 // toLSPDiagnostics converts analysis diagnostics of document version into wire
 // diagnostics, emitting tags, codeDescription, and data only when negotiated.
-func toLSPDiagnostics(diags []analysis.Diagnostic, version int, f clientFeatures) []Diagnostic {
+func toLSPDiagnostics(diags []analysis.Diagnostic, version int, contentGen uint64, f clientFeatures) []Diagnostic {
 	if len(diags) == 0 {
 		return []Diagnostic{}
 	}
@@ -98,7 +98,7 @@ func toLSPDiagnostics(diags []analysis.Diagnostic, version int, f clientFeatures
 		}
 
 		if f.diagData {
-			out[i].Data = encodeFixData(version, d)
+			out[i].Data = encodeFixData(version, contentGen, d)
 		}
 	}
 
@@ -153,7 +153,7 @@ func fixTitle(code string, fx linter.Fix) string {
 	return title
 }
 
-func encodeFixData(version int, d analysis.Diagnostic) json.RawMessage {
+func encodeFixData(version int, contentGen uint64, d analysis.Diagnostic) json.RawMessage {
 	df := fixesFromAnalysis(d)
 	if len(df.fixes) == 0 && df.noqa == nil {
 		return nil
@@ -162,6 +162,7 @@ func encodeFixData(version int, d analysis.Diagnostic) json.RawMessage {
 	raw, err := json.Marshal(DiagnosticFixData{
 		Schema:     DiagnosticFixDataVersion,
 		DocVersion: version,
+		ContentGen: contentGen,
 		Code:       d.Code,
 		Fixes:      df.fixes,
 		Noqa:       df.noqa,
@@ -228,8 +229,8 @@ func resolveDiagFixes(cd clientDiagnostic, st analysis.LintState, reqRange Range
 		return diagFixes{}, false
 	}
 
-	if data, ok := decodeFixData(cd.Data); ok && data.DocVersion == st.Version && data.Code == cd.Code &&
-		fixDataInBounds(data, len(st.Text)) {
+	if data, ok := decodeFixData(cd.Data); ok && data.DocVersion == st.Version && data.ContentGen == st.ContentGen &&
+		data.Code == cd.Code && fixDataInBounds(data, len(st.Text)) {
 		return diagFixes{code: data.Code, fixes: data.Fixes, noqa: data.Noqa}, true
 	}
 
@@ -563,7 +564,8 @@ func minimalReplacementBounds(oldText, newText string) (start, oldEnd, newEnd in
 		start++
 	}
 
-	for start > 0 && (splitsRune(oldText, start) || splitsRune(newText, start) || splitsCRLF(oldText, start)) {
+	for start > 0 && (splitsRune(oldText, start) || splitsRune(newText, start) ||
+		splitsCRLF(oldText, start) || splitsCRLF(newText, start)) {
 		start--
 	}
 
@@ -573,7 +575,8 @@ func minimalReplacementBounds(oldText, newText string) (start, oldEnd, newEnd in
 		suffix++
 	}
 
-	for suffix > 0 && (splitsRune(oldText, len(oldText)-suffix) || splitsCRLF(oldText, len(oldText)-suffix)) {
+	for suffix > 0 && (splitsRune(oldText, len(oldText)-suffix) || splitsRune(newText, len(newText)-suffix) ||
+		splitsCRLF(oldText, len(oldText)-suffix) || splitsCRLF(newText, len(newText)-suffix)) {
 		suffix--
 	}
 
@@ -624,12 +627,13 @@ func isEmptyWorkspaceEdit(we *WorkspaceEdit) bool {
 
 const fixAllTitle = "Fix all auto-fixable bqlint problems"
 
-func encodeFixAllData(uri string, version int) json.RawMessage {
+func encodeFixAllData(uri string, version int, contentGen uint64) json.RawMessage {
 	raw, _ := json.Marshal(CodeActionData{
 		Schema:     DiagnosticFixDataVersion,
 		Kind:       "fixAll",
 		URI:        uri,
 		DocVersion: version,
+		ContentGen: contentGen,
 	})
 
 	return raw

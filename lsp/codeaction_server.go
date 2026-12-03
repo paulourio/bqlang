@@ -101,7 +101,7 @@ func (s *Server) runCodeAction(
 	}
 
 	if wantFixAll {
-		action, ok, rpcErr := s.fixAllAction(ctx, snap, st.Version, len(only) > 0, f)
+		action, ok, rpcErr := s.fixAllAction(ctx, snap, st.Version, st.ContentGen, len(only) > 0, f)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -109,6 +109,10 @@ func (s *Server) runCodeAction(
 		if ok {
 			actions = append(actions, action)
 		}
+	}
+
+	if !f.documentChanges && !s.isDocAtVersion(uri, st.Version, st.ContentGen) {
+		return []CodeAction{}, nil
 	}
 
 	return actions, nil
@@ -124,13 +128,14 @@ func (s *Server) fixAllAction(
 	ctx context.Context,
 	snap *analysis.Snapshot,
 	version int,
+	contentGen uint64,
 	explicit bool,
 	f clientFeatures,
 ) (CodeAction, bool, *ResponseError) {
 	uri := snap.URI()
 	action := CodeAction{Title: fixAllTitle, Kind: CodeActionKindSourceFixAllBQPLS}
 	if f.actionResolveEdit {
-		action.Data = encodeFixAllData(uri, version)
+		action.Data = encodeFixAllData(uri, version, contentGen)
 
 		return action, true, nil
 	}
@@ -214,10 +219,30 @@ func (s *Server) prepareCodeActionResolve(
 
 	f := s.features()
 
+	// Reject stale deferred actions when the client cannot enforce versioned
+	// DocumentChanges, or when didSave changed the buffer at the same LSP
+	// version (so a client's DocumentChanges version guard could not detect
+	// the content change). When the client supports DocumentChanges and the
+	// LSP version advanced, resolving computes a fresh edit stamped with the
+	// current snapshot version.
+	staleVersion := data.DocVersion != snap.Version()
+	staleContentGen := data.ContentGen != 0 && data.ContentGen != snap.ContentGen()
+	if (!f.documentChanges && (staleVersion || staleContentGen)) || (!staleVersion && staleContentGen) {
+		action.Edit = &WorkspaceEdit{}
+		return func(context.Context, *Transport) (any, *ResponseError) {
+			return action, nil
+		}, nil
+	}
+
 	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
 		edit, rpcErr := s.computeFixAllEdit(ctx, snap, f)
 		if rpcErr != nil {
 			return nil, rpcErr
+		}
+
+		if !f.documentChanges && !s.isDocAtVersion(snap.URI(), snap.Version(), snap.ContentGen()) {
+			action.Edit = &WorkspaceEdit{}
+			return action, nil
 		}
 
 		action.Edit = edit
@@ -301,14 +326,8 @@ func (s *Server) runApplyFixAll(
 		return nil, nil
 	}
 
-	if !f.documentChanges {
-		s.docsMu.RLock()
-		doc, open := s.docs[snap.URI()]
-		current := open && doc.version == snap.Version()
-		s.docsMu.RUnlock()
-		if !current {
-			return ApplyWorkspaceEditResult{Applied: false}, nil
-		}
+	if !f.documentChanges && !s.isDocAtVersion(snap.URI(), snap.Version(), snap.ContentGen()) {
+		return ApplyWorkspaceEditResult{Applied: false}, nil
 	}
 
 	resp, err := tr.SendRequest(ctx, "workspace/applyEdit", ApplyWorkspaceEditParams{

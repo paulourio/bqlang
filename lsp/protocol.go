@@ -550,6 +550,7 @@ type FixData struct {
 type DiagnosticFixData struct {
 	Schema     int       `json:"v"`
 	DocVersion int       `json:"docVersion"`
+	ContentGen uint64    `json:"contentGen,omitempty"`
 	Code       string    `json:"code"`
 	Fixes      []FixData `json:"fixes,omitempty"`
 	Noqa       *ByteEdit `json:"noqa,omitempty"`
@@ -949,6 +950,7 @@ type CodeActionData struct {
 	Kind       string `json:"kind"`
 	URI        string `json:"uri"`
 	DocVersion int    `json:"docVersion"`
+	ContentGen uint64 `json:"contentGen,omitempty"`
 }
 
 // ExecuteCommandParams carries parameters for workspace/executeCommand.

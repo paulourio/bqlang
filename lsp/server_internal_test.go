@@ -207,10 +207,10 @@ func TestPublishDocDiagnosticsSkipsStaleVersionAndClosedDoc(t *testing.T) {
 	}
 	srv.docsMu.Unlock()
 
-	assert.True(t, srv.isDocDiagStateCurrent(uri, 1, true))
-	assert.False(t, srv.isDocDiagStateCurrent(uri, 2, true))
-	assert.False(t, srv.isDocDiagStateCurrent(uri, 1, false))
-	assert.False(t, srv.isDocDiagStateCurrent("file:///tmp/missing.sql", 1, true))
+	assert.True(t, srv.isDocDiagStateCurrent(uri, 1, 0, true))
+	assert.False(t, srv.isDocDiagStateCurrent(uri, 2, 0, true))
+	assert.False(t, srv.isDocDiagStateCurrent(uri, 1, 0, false))
+	assert.False(t, srv.isDocDiagStateCurrent("file:///tmp/missing.sql", 1, 0, true))
 
 	// Calling publishDocDiagnostics when engine doesn't have the doc returns silently without emitting.
 	srv.publishDocDiagnostics(t.Context(), tr, uri)
@@ -901,7 +901,7 @@ func TestSnapshotAtDispatchAllFeaturesDeterministic(t *testing.T) {
 				lintState, lErr := srv.engine.LintState(t.Context(), uri)
 				require.NoError(t, lErr)
 				var rawDiags []json.RawMessage
-				for _, d := range toLSPDiagnostics(lintState.Diagnostics, lintState.Version, srv.features()) {
+				for _, d := range toLSPDiagnostics(lintState.Diagnostics, lintState.Version, lintState.ContentGen, srv.features()) {
 					rawDiags = append(rawDiags, mustMarshalParams(t, d))
 				}
 				require.NotEmpty(t, rawDiags)
@@ -934,7 +934,7 @@ func TestSnapshotAtDispatchAllFeaturesDeterministic(t *testing.T) {
 					Params: mustMarshalParams(t, CodeAction{
 						Title: fixAllTitle,
 						Kind:  CodeActionKindSourceFixAllBQPLS,
-						Data:  encodeFixAllData(uri, 1),
+						Data:  encodeFixAllData(uri, 1, lintState.ContentGen),
 					}),
 				})
 				require.Nil(t, rpcErr)
