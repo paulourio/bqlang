@@ -4,36 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/paulourio/bqlang/internal/foldkey"
 )
-
-// reservedIdentKeywords lists GoogleSQL reserved keywords (plus conditionally
-// reserved QUALIFY, MATCH_RECOGNIZE, GRAPH_TABLE) and niladic functions that
-// must be backtick-quoted when emitted as identifiers.
-var reservedIdentKeywords = map[string]struct{}{
-	"ALL": {}, "AND": {}, "ANY": {}, "ARRAY": {}, "AS": {}, "ASC": {},
-	"ASSERT_ROWS_MODIFIED": {}, "AT": {}, "BETWEEN": {}, "BY": {}, "CASE": {},
-	"CAST": {}, "COLLATE": {}, "CONTAINS": {}, "CREATE": {}, "CROSS": {},
-	"CUBE": {}, "CURRENT": {}, "CURRENT_DATE": {}, "CURRENT_DATETIME": {},
-	"CURRENT_TIME": {}, "CURRENT_TIMESTAMP": {}, "CURRENT_USER": {},
-	"DEFAULT": {}, "DEFINE": {}, "DESC": {}, "DISTINCT": {}, "ELSE": {},
-	"END": {}, "ENUM": {}, "ESCAPE": {}, "EXCEPT": {}, "EXCLUDE": {},
-	"EXISTS": {}, "EXTRACT": {}, "FALSE": {}, "FETCH": {}, "FOLLOWING": {},
-	"FOR": {}, "FROM": {}, "FULL": {}, "GRAPH_TABLE": {}, "GROUP": {},
-	"GROUPING": {}, "GROUPS": {}, "HASH": {}, "HAVING": {}, "IF": {},
-	"IGNORE": {}, "IN": {}, "INNER": {}, "INTERSECT": {}, "INTERVAL": {},
-	"INTO": {}, "IS": {}, "JOIN": {}, "LATERAL": {}, "LEFT": {}, "LIKE": {},
-	"LIMIT": {}, "LOOKUP": {}, "MATCH_RECOGNIZE": {}, "MERGE": {},
-	"NATURAL": {}, "NEW": {}, "NO": {}, "NOT": {}, "NULL": {}, "NULLS": {},
-	"OF": {}, "ON": {}, "OR": {}, "ORDER": {}, "OUTER": {}, "OVER": {},
-	"PARTITION": {}, "PRECEDING": {}, "PROTO": {}, "QUALIFY": {}, "RANGE": {},
-	"RECURSIVE": {}, "RESPECT": {}, "RIGHT": {}, "ROLLUP": {}, "ROWS": {},
-	"SELECT": {}, "SESSION_USER": {}, "SET": {}, "SOME": {}, "STRUCT": {},
-	"TABLESAMPLE": {}, "THEN": {}, "TO": {}, "TREAT": {}, "TRUE": {},
-	"UNBOUNDED": {}, "UNION": {}, "UNNEST": {}, "USING": {}, "WHEN": {},
-	"WHERE": {}, "WINDOW": {}, "WITH": {}, "WITHIN": {},
-}
 
 // QuoteBacktick encloses ident in backticks, escaping backslashes, backticks,
 // line breaks, and ASCII control bytes so UnquoteBacktick round-trips ident
@@ -99,31 +70,11 @@ func QuoteBacktick(ident string) string {
 // GoogleSQL identifier that is neither a reserved keyword nor a niladic
 // function; otherwise it returns QuoteBacktick(ident).
 func QuoteIdentIfNeeded(ident string) string {
-	if isSimpleUnquotedIdent(ident) {
-		if _, reserved := foldkey.Upper(reservedIdentKeywords, ident); !reserved {
-			return ident
-		}
+	if IsSimpleIdent(ident) && !IsReservedKeyword(ident) && !IsNiladicFunction(ident) {
+		return ident
 	}
 
 	return QuoteBacktick(ident)
-}
-
-func isSimpleUnquotedIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-
-	for i := range len(s) {
-		c := s[i]
-		switch {
-		case c == '_', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
-		case c >= '0' && c <= '9' && i > 0:
-		default:
-			return false
-		}
-	}
-
-	return true
 }
 
 // UnquoteBacktick strips surrounding backticks and decodes GoogleSQL escape
