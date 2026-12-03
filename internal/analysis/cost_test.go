@@ -27,6 +27,15 @@ func TestCostFormattingHelpers(t *testing.T) {
 	assert.Equal(t, "$0.01", analysis.FormatUSD(0.006))
 	assert.Equal(t, "$6.25", analysis.FormatUSD(6.25))
 
+	assert.Equal(t, "€0.00", analysis.FormatCost(0, "€"))
+	assert.Equal(t, "<€0.01", analysis.FormatCost(0.0007, "€"))
+	assert.Equal(t, "€6.25", analysis.FormatCost(6.25, "€"))
+	assert.Equal(t, "R$6.25", analysis.FormatCost(6.25, "R$"))
+	assert.Equal(t, "CHF6.25", analysis.FormatCost(6.25, "  CHF  "))
+	assert.Equal(t, "$6.25", analysis.FormatCost(6.25, ""))
+	assert.Equal(t, "$6.25", analysis.FormatCost(6.25, "€\n"))
+	assert.Equal(t, "$6.25", analysis.FormatCost(6.25, "123456789"))
+
 	assert.InDelta(t, 6.25, analysis.EstimateCostUSD(analysis.BytesPerTiB, 6.25), 1e-9)
 	assert.InDelta(t, 0.0, analysis.EstimateCostUSD(0, 6.25), 1e-9)
 
@@ -241,4 +250,80 @@ func TestDocumentCostReportsInvalidSQLError(t *testing.T) {
 	require.Len(t, summary.Errors, 1)
 	assert.Equal(t, "syntax", summary.Errors[0].Source)
 	assert.Equal(t, 1, summary.Errors[0].Line)
+}
+
+func TestCurrencySymbolReachesAllSurfacesAndInvalidatesCache(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.CostWarningThresholdUSD = 5.0
+	opts.CostDiagnosticSeverity = bqconfig.SeverityWarning
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1 TiB table => 6.25 full scan (exceeds 5.00 threshold).
+	store.PutTable(makeSizedTable("big_events", 5000000, analysis.BytesPerTiB, false))
+	// 1 GiB table => 0.01 full scan.
+	store.PutTable(makeSizedTable("small_users", 1000, 1<<30, false))
+
+	eng, err := analysis.NewEngine(store, opts)
+	require.NoError(t, err)
+
+	uri := "file:///queries/currency.sql"
+	sqlText := "SELECT id FROM proj.ds.big_events;\nSELECT id FROM proj.ds.small_users;\n"
+	eng.OpenDocument(uri, sqlText, 1, &analysis.DocumentConfig{Store: store, Options: opts})
+
+	// Initial estimate uses default "$".
+	summary1, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.Len(t, summary1.Statements, 2)
+	assert.Equal(t, "$6.26", summary1.FormattedCost)
+	assert.Equal(t, "$6.25", summary1.Statements[0].FormattedCost)
+	assert.Contains(t, summary1.Statements[0].Label, "$6.25")
+	assert.Contains(t, summary1.Summary, "$6.26")
+
+	// Update ONLY CostCurrencySymbol without reopening the document.
+	euroOpts := opts.Clone()
+	euroOpts.CostCurrencySymbol = "€"
+	require.NoError(t, eng.UpdateDocumentConfig(uri, &analysis.DocumentConfig{Store: store, Options: euroOpts}))
+
+	summary2, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.Len(t, summary2.Statements, 2)
+	assert.Equal(t, "€6.26", summary2.FormattedCost)
+	assert.Equal(t, "€6.25", summary2.Statements[0].FormattedCost)
+	assert.Equal(t, "€0.01", summary2.Statements[1].FormattedCost)
+	assert.Contains(t, summary2.Statements[0].Label, "€6.25")
+	assert.Contains(t, summary2.Statements[1].Label, "€0.01")
+	assert.Contains(t, summary2.Summary, "€6.26")
+	assert.NotContains(t, summary2.Summary, "$")
+
+	lenses, err := eng.CodeLenses(t.Context(), uri)
+	require.NoError(t, err)
+	require.Len(t, lenses, 2)
+	assert.Contains(t, lenses[0].Command.Title, "€6.25")
+	assert.Contains(t, lenses[1].Command.Title, "€0.01")
+
+	diags, err := eng.Diagnostics(t.Context(), uri)
+	require.NoError(t, err)
+	var costDiags []analysis.Diagnostic
+	for _, d := range diags {
+		if d.Code == analysis.DiagCodeEstimatedCost {
+			costDiags = append(costDiags, d)
+		}
+	}
+	require.Len(t, costDiags, 1)
+	assert.Contains(t, costDiags[0].Message, "€6.25")
+	assert.Contains(t, costDiags[0].Message, "€5.00")
+	assert.NotContains(t, costDiags[0].Message, "$")
+
+	hover, err := eng.Hover(t.Context(), uri, syntax.Position{Line: 0, Character: 24})
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	assert.Contains(t, hover.Contents.Value, "full scan €6.25")
+	assert.NotContains(t, hover.Contents.Value, "$")
 }

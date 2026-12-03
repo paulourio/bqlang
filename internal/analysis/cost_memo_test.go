@@ -408,6 +408,26 @@ func TestCostMemoInvalidatesOnConfigChanges(t *testing.T) {
 	assert.Equal(t, 4*BytesPerTiB, sum2.Statements[0].BytesProcessed)
 	assert.InDelta(t, 40.0, sum2.Statements[0].EstimatedCostUSD, 1e-6)
 	assert.True(t, sum2.Statements[0].ExceedsThreshold)
+	assert.Equal(t, "$40.00", sum2.FormattedCost)
+	assert.Equal(t, "$20.00", sum2.Statements[0].ThresholdReason)
+
+	// Changing ONLY CostCurrencySymbol must invalidate stmtCostCache entries
+	// even when the same store and stmtCostCache are carried forward.
+	opts3 := opts2.Clone()
+	opts3.CostCurrencySymbol = "€"
+	require.NoError(t, eng.UpdateDocumentConfig(uri, &DocumentConfig{Store: store2, Options: opts3}))
+	s3, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	cp3 := *s3.snap
+	cp3.cost = newCostMemo(cp2.cost)
+
+	sum3 := cp3.documentCost()
+	require.Len(t, sum3.Statements, 1)
+	assert.Equal(t, "€40.00", sum3.FormattedCost)
+	assert.Equal(t, "€40.00", sum3.Statements[0].FormattedCost)
+	assert.Contains(t, sum3.Statements[0].Label, "€40.00")
+	assert.Contains(t, sum3.Summary, "€40.00")
+	assert.Equal(t, "€20.00", sum3.Statements[0].ThresholdReason)
 }
 
 // TestCostMemoBoundsAndClear verifies strict max-entry and max-byte eviction
