@@ -7,6 +7,7 @@ import (
 	"github.com/goccy/go-googlesql"
 
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
 
@@ -58,15 +59,15 @@ func (e *Engine) groupByItemsWASM(snap *DocumentSnapshot, sql string) []string {
 		return nil
 	}
 
-	ss, err := newScriptState(snap.Store, e.analyzerOpts)
+	sa, err := sqlir.NewScriptAnalyzer(snap.Store, e.analyzerOpts, sqlir.ScriptAnalyzerOptions{})
 	if err != nil {
 		return nil
 	}
-	defer runtime.KeepAlive(ss)
+	defer runtime.KeepAlive(sa)
 
-	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
+	sa.ReplayOverlay(snap.DeclaredVars, snap.TempTables, snap.Routines)
 
-	out, err := googlesql.AnalyzeStatementFromParserAST(stmt, ss.analyzerOpts, sql, ss.catalog().GoogleSQLCatalog(), ss.tf)
+	out, err := googlesql.AnalyzeStatementFromParserAST(stmt, sa.AnalyzerOptions(), sql, sa.Catalog().GoogleSQLCatalog(), sa.TypeFactory())
 	if err != nil || out == nil {
 		return nil
 	}

@@ -561,20 +561,20 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 	}
 	defer runtime.KeepAlive(out)
 
-	ss, err := newScriptState(snap.Store, e.analyzerOpts)
+	sa, err := sqlir.NewScriptAnalyzer(snap.Store, e.analyzerOpts, sqlir.ScriptAnalyzerOptions{})
 	if err != nil {
 		return nil
 	}
-	defer runtime.KeepAlive(ss)
+	defer runtime.KeepAlive(sa)
 
-	replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
+	sa.ReplayOverlay(snap.DeclaredVars, snap.TempTables, snap.Routines)
 
 	resOut, aErr := googlesql.AnalyzeStatementFromParserAST(
 		stmt,
-		ss.analyzerOpts,
+		sa.AnalyzerOptions(),
 		prefixSQL,
-		ss.catalog().GoogleSQLCatalog(),
-		ss.tf,
+		sa.Catalog().GoogleSQLCatalog(),
+		sa.TypeFactory(),
 	)
 	if aErr != nil || resOut == nil {
 		return nil

@@ -826,7 +826,6 @@ type docCostPass struct {
 	thresholdUSDBits uint64
 	apiEnabled       bool
 	isScript         bool
-	hasOverlay       bool
 }
 
 type docDryRunAccum struct {
@@ -876,7 +875,6 @@ func newDocCostPass(
 		priceBits:      math.Float64bits(price),
 		apiEnabled:     snap.Options != nil && snap.Options.BigQueryAPIEnabled,
 		isScript:       isScriptDocument(snap),
-		hasOverlay:     len(snap.TempTables) > 0 || len(snap.DeclaredVars) > 0 || len(snap.Routines) > 0,
 	}
 	if p.store != nil {
 		p.billingProject = p.store.EffectiveBillingProject()
@@ -891,13 +889,13 @@ func newDocCostPass(
 	return p
 }
 
-func (p *docCostPass) evalStatement(st *AnalyzedStatement, overlayDigest [32]byte) cachedStmtCost {
+func (p *docCostPass) evalStatement(st *AnalyzedStatement) cachedStmtCost {
 	if p.cache == nil {
 		return computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, p.price, p.dryRunVer)
 	}
 
 	key := buildStmtCostKey(
-		st, overlayDigest, p.store, p.storeCostGen,
+		st, st.OverlayDigest, p.store, p.storeCostGen,
 		p.billingProject, p.defProj, p.defDS, p.storeDefaultDS,
 		p.currencySymbol,
 		p.priceBits, p.thresholdBytes, p.thresholdUSDBits, p.apiEnabled,
@@ -922,14 +920,10 @@ func (p *docCostPass) evalStatements(summary *DocumentCostSummary) docDryRunAccu
 		}
 	}
 
-	var (
-		overlayDigest  [32]byte
-		overlayScratch [1024]byte
-		accum          docDryRunAccum
-	)
+	var accum docDryRunAccum
 
 	for i, st := range p.snap.Statements {
-		entry := p.evalStatement(st, overlayDigest)
+		entry := p.evalStatement(st)
 		if entry.hasEstimate {
 			est := entry.est
 			est.Index = i
@@ -939,10 +933,6 @@ func (p *docCostPass) evalStatements(summary *DocumentCostSummary) docDryRunAccu
 
 		if !p.isScript && p.apiEnabled && entry.dryRunEligibleQuery {
 			accum.record(&entry)
-		}
-
-		if p.hasOverlay {
-			overlayDigest = advanceCostOverlayDigest(overlayDigest, st, overlayScratch[:0])
 		}
 	}
 
@@ -1071,132 +1061,6 @@ func hashSQLString(s string) [32]byte {
 	return sha256.Sum256([]byte(s))
 }
 
-func advanceCostOverlayDigest(prev [32]byte, st *AnalyzedStatement, scratch []byte) [32]byte {
-	if len(st.DeclaredVars) == 0 && len(st.TempTables) == 0 && len(st.Routines) == 0 {
-		return prev
-	}
-
-	digest := hashCostDeclVars(prev, st.DeclaredVars, scratch)
-	digest = hashCostTempTables(digest, st.TempTables, scratch)
-
-	return hashCostRoutines(digest, st.Routines, scratch)
-}
-
-func hashCostDeclVars(digest [32]byte, vars []DeclaredVarInfo, scratch []byte) [32]byte {
-	for i := range vars {
-		dv := &vars[i]
-		if dv.BlockScoped {
-			continue
-		}
-		scratch = append(scratch[:0], digest[:]...)
-		scratch = append(scratch, 'V', ':')
-		scratch = appendLowerBytes(scratch, dv.Name)
-		scratch = append(scratch, '=')
-		scratch = append(scratch, dv.TypeSQL...)
-		scratch = append(scratch, 0)
-		digest = sha256.Sum256(scratch)
-	}
-
-	return digest
-}
-
-func hashCostTempTables(digest [32]byte, temps []TempTableInfo, scratch []byte) [32]byte {
-	for i := range temps {
-		tt := &temps[i]
-		scratch = append(scratch[:0], digest[:]...)
-		scratch = append(scratch, 'T', ':')
-		scratch = appendLowerBytes(scratch, tt.Ref.Project)
-		scratch = append(scratch, '.')
-		scratch = appendLowerBytes(scratch, tt.Ref.Dataset)
-		scratch = append(scratch, '.')
-		scratch = appendLowerBytes(scratch, tt.Ref.Table)
-		scratch = appendTempTableMetaDigest(scratch, tt.Meta)
-		scratch = append(scratch, 0)
-		digest = sha256.Sum256(scratch)
-	}
-
-	return digest
-}
-
-func appendTempTableMetaDigest(buf []byte, meta *catalog.TableMeta) []byte {
-	if meta == nil {
-		return buf
-	}
-
-	if meta.IsTemp {
-		buf = append(buf, ':', '1')
-	} else {
-		buf = append(buf, ':', '0')
-	}
-	if meta.NumBytes != nil {
-		buf = append(buf, ':', 'B')
-		buf = strconv.AppendInt(buf, meta.NumBytes.Int64(), 10)
-	}
-	if p := meta.EffectivePartitioning(); p != nil {
-		buf = append(buf, ':', 'P')
-		buf = append(buf, string(p.Kind)...)
-		buf = append(buf, ':')
-		buf = appendLowerBytes(buf, p.Field)
-	}
-	for j := range meta.Schema {
-		buf = append(buf, ':')
-		buf = appendColumnMetaDigest(buf, &meta.Schema[j])
-	}
-
-	return buf
-}
-
-func hashCostRoutines(digest [32]byte, routines []catalog.ScriptRoutine, scratch []byte) [32]byte {
-	for i := range routines {
-		r := &routines[i]
-		scratch = append(scratch[:0], digest[:]...)
-		scratch = append(scratch, 'R', ':')
-		scratch = append(scratch, r.Fingerprint()...)
-		scratch = append(scratch, 0)
-		digest = sha256.Sum256(scratch)
-	}
-
-	return digest
-}
-
-func appendColumnMetaDigest(buf []byte, col *catalog.ColumnMeta) []byte {
-	buf = appendLowerBytes(buf, col.Name)
-	buf = append(buf, '/')
-	buf = appendLowerBytes(buf, col.Type)
-	buf = append(buf, '/')
-	buf = appendLowerBytes(buf, string(col.Mode))
-	if col.MaxLength > 0 {
-		buf = append(buf, 'L')
-		buf = strconv.AppendInt(buf, col.MaxLength.Int64(), 10)
-	}
-	if col.Precision > 0 || col.Scale > 0 {
-		buf = append(buf, 'P')
-		buf = strconv.AppendInt(buf, col.Precision.Int64(), 10)
-		buf = append(buf, ',')
-		buf = strconv.AppendInt(buf, col.Scale.Int64(), 10)
-	}
-	if col.TimestampPrecision > 0 {
-		buf = append(buf, 'T')
-		buf = strconv.AppendInt(buf, col.TimestampPrecision.Int64(), 10)
-	}
-	if col.RangeElementType != nil && col.RangeElementType.Type != "" {
-		buf = append(buf, 'R')
-		buf = appendLowerBytes(buf, col.RangeElementType.Type)
-	}
-	if len(col.Fields) > 0 {
-		buf = append(buf, '<')
-		for i := range col.Fields {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendColumnMetaDigest(buf, &col.Fields[i])
-		}
-		buf = append(buf, '>')
-	}
-
-	return buf
-}
-
 func computeStatementCostEntry(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
@@ -1298,8 +1162,8 @@ func appendStatementSQLErrors(errs []CostErrorDetail, snap *DocumentSnapshot, st
 	}
 
 	for _, ir := range st.InnerResults {
-		if ir.AnalyzeErr != nil && !shouldSuppressInnerErr(ir) {
-			if d, ok := buildSyntaxOrSemanticDiag(snap, st, ir.ErrLine, ir.ErrCol, ir.ErrMsg, "semantic"); ok {
+		if ir.Err != nil && !shouldSuppressInnerErr(ir) {
+			if d, ok := buildSyntaxOrSemanticDiag(snap, st, ir.Line, ir.Col, ir.Message, "semantic"); ok {
 				errs = append(errs, CostErrorDetail{
 					Line:    d.Range.Start.Line + 1,
 					Column:  d.Range.Start.Character + 1,

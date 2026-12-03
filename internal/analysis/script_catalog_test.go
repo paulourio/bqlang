@@ -484,3 +484,50 @@ func TestBlockScopedDeclareDefinitionHoverAndCompletion(t *testing.T) {
 	require.Len(t, blkVarItems, 1, "blk_var should appear once in Block 2 completion")
 	assert.Contains(t, blkVarItems[0].Detail, "STRING")
 }
+
+func TestStatementOverlayDigestPropagatesToCostCache(t *testing.T) {
+	t.Parallel()
+
+	eng := newScriptCatalogTestEngine(t)
+	const uri = "untitled:overlay_digest_cost.sql"
+
+	sql1 := strings.Join([]string{
+		"SELECT id FROM orders;",
+		"BEGIN DECLARE local_x INT64; SELECT local_x; END;",
+		"SELECT id FROM orders;",
+		"CREATE TEMP TABLE tmp AS SELECT id FROM orders;",
+		"SELECT id FROM tmp;",
+	}, "\n")
+	require.NoError(t, eng.OpenDocument(uri, sql1, 1, nil))
+
+	_, snap1, err := eng.ensureSnapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, snap1.Statements, 5)
+	assert.Equal(t, [32]byte{}, snap1.Statements[0].OverlayDigest)
+	assert.Equal(t, [32]byte{}, snap1.Statements[2].OverlayDigest, "block-scoped DECLARE must not alter top-level OverlayDigest")
+	assert.NotEqual(t, [32]byte{}, snap1.Statements[4].OverlayDigest, "CREATE TEMP TABLE must advance subsequent statement OverlayDigest")
+
+	cost1, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.NotNil(t, cost1)
+
+	// Changing the temp table schema must change Statement[4].OverlayDigest
+	// even though Statement[4]'s own SQL text is unchanged.
+	sql2 := strings.Join([]string{
+		"SELECT id FROM orders;",
+		"BEGIN DECLARE local_x INT64; SELECT local_x; END;",
+		"SELECT id FROM orders;",
+		"CREATE TEMP TABLE tmp AS SELECT id, amount FROM orders;",
+		"SELECT id FROM tmp;",
+	}, "\n")
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{Text: sql2}}))
+
+	_, snap2, err := eng.ensureSnapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, snap2.Statements, 5)
+	assert.NotEqual(t, snap1.Statements[4].OverlayDigest, snap2.Statements[4].OverlayDigest, "schema change must change precomputed OverlayDigest")
+
+	cost2, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.NotNil(t, cost2)
+}

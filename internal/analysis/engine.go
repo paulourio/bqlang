@@ -3,7 +3,6 @@ package analysis
 import (
 	"cmp"
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"hash"
 	"runtime"
@@ -593,36 +592,13 @@ func (r *cachedResolved) releaseWASM() {
 
 // InnerAnalyzeResult records per-statement analysis errors and ref resolution
 // within a top-level statement or procedural script block.
-type InnerAnalyzeResult struct {
-	AnalyzeErr         error
-	ErrLine            int
-	ErrCol             int
-	ErrMsg             string
-	UnresolvedRefs     []catalog.TableRef
-	PendingRefs        []catalog.TableRef
-	HasExprPlaceholder bool
-}
+type InnerAnalyzeResult = sqlir.InnerAnalyzeResult
 
 // DeclaredVarInfo records a DECLARE variable extracted from a script statement.
-type DeclaredVarInfo struct {
-	Name          string
-	TypeSQL       string
-	TypeName      string
-	LocalStart    int
-	LocalEnd      int
-	LocalScopeEnd int
-	OrigSpan      syntax.ByteSpan
-	BlockScoped   bool
-	ScopeSpan     syntax.ByteSpan
-}
+type DeclaredVarInfo = sqlir.DeclaredVarInfo
 
 // TempTableInfo records a CREATE [TEMP] TABLE schema extracted from a statement.
-type TempTableInfo struct {
-	Ref       catalog.TableRef
-	Meta      *catalog.TableMeta
-	LocalSpan syntax.ByteSpan
-	OrigSpan  syntax.ByteSpan
-}
+type TempTableInfo = sqlir.TempTableInfo
 
 // AnalyzedStatement holds cached AST and ResolvedAST products for one statement.
 type AnalyzedStatement struct {
@@ -630,6 +606,7 @@ type AnalyzedStatement struct {
 	OrigSpan           syntax.ByteSpan
 	SQL                string
 	Hash               [32]byte
+	OverlayDigest      [32]byte
 	ASTStmt            googlesql.ASTStatementNode
 	FlatAST            *sqlir.FlatAST
 	ParseErr           error
@@ -1244,194 +1221,29 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 	return entry.snapshot
 }
 
-type blockVarRestore struct {
-	lower   string
-	prev    DeclaredVarInfo
-	hadPrev bool
-}
-
-type blockScopeFrame struct {
-	localEnd int
-	origEnd  int
-	unbinds  []func()
-	restores []blockVarRestore
-}
-
 type scriptState struct {
-	store            *catalog.Store
-	tf               *googlesql.TypeFactory
-	overlay          *catalog.ScriptOverlay
-	analyzerOpts     *googlesql.AnalyzerOptions
-	cat              *catalog.Catalog
-	declaredVars     map[string]DeclaredVarInfo
-	allDeclVars      []DeclaredVarInfo
-	topLevelDeclVars uint64
-	blockScopes      []blockScopeFrame
-	overlayTables    map[string]*catalog.TableMeta
-	allTempTbls      []TempTableInfo
-	allRoutines      []catalog.ScriptRoutine
-	varHash          [32]byte
-	tblHash          [32]byte
-	routineHash      [32]byte
-	hashedDeclVars   int
-	hashedTempTbls   int
-	hashedRoutines   int
-	overlayHash      [32]byte
-	// loopUntyped names the variables of enclosing FOR ... IN loops whose
-	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
-	loopUntyped []string
-	probe       map[string]bool
+	*sqlir.ScriptAnalyzer
+	probe map[string]bool
 	// catalogChanges tells which cached analyses catalog updates made
 	// stale; nil outside a document pass.
 	catalogChanges *catalogChangeView
-
-	// catStale is set when the overlay gained variables since cat was
-	// built. A catalog copies the overlay's variables when it is built, so
-	// catalog() rebuilds it before its next use. Rebuilding at every
-	// DECLARE instead made a pass over a script with D cached DECLAREs
-	// build D catalogs of up to D constants each, on every keystroke.
-	catStale bool
-	// catalogBuilds counts catalogs built for this state.
-	catalogBuilds uint64
 }
 
-func newScriptState(store *catalog.Store, analyzerOpts *googlesql.AnalyzerOptions) (*scriptState, error) {
-	tf, err := googlesql.NewTypeFactory()
+func newScriptState(
+	store *catalog.Store,
+	analyzerOpts *googlesql.AnalyzerOptions,
+	parserOpts *googlesql.ParserOptions,
+) (*scriptState, error) {
+	sa, err := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+		ParserOpts:        parserOpts,
+		TrackDeclarations: true,
+		KeepWASMOutputs:   true,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	overlay, err := catalog.NewScriptOverlay(tf)
-	if err != nil {
-		return nil, err
-	}
-
-	cat, err := catalog.NewCatalogForAnalysis(store, nil, overlay)
-	if err != nil {
-		return nil, err
-	}
-
-	return &scriptState{
-		store:         store,
-		tf:            tf,
-		overlay:       overlay,
-		analyzerOpts:  analyzerOpts,
-		cat:           cat,
-		declaredVars:  make(map[string]DeclaredVarInfo),
-		catalogBuilds: 1,
-	}, nil
-}
-
-// catalog returns the analysis catalog with every variable the overlay
-// holds, rebuilding it first if variables were added since it was built.
-// If the rebuild fails, the previous catalog stays in use.
-func (s *scriptState) catalog() *catalog.Catalog {
-	if s.catStale {
-		s.catStale = false
-		s.catalogBuilds++
-
-		if cat, err := catalog.NewCatalogForAnalysis(s.store, nil, s.overlay); err == nil {
-			s.cat = cat
-		}
-	}
-
-	return s.cat
-}
-
-func appendLowerUnicode(dst []byte, s string) []byte {
-	return append(dst, strings.ToLower(s)...)
-}
-
-func appendLowerBytes(dst []byte, s string) []byte {
-	for i := range len(s) {
-		c := s[i]
-		if c >= 0x80 {
-			return appendLowerUnicode(dst[:len(dst)-i], s)
-		}
-
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-
-		dst = append(dst, c)
-	}
-
-	return dst
-}
-
-func hashTempTableOverlay(prev [32]byte, tt *TempTableInfo, scratch []byte) [32]byte {
-	scratch = append(scratch[:0], prev[:]...)
-	scratch = append(scratch, 'T', ':')
-	scratch = appendLowerBytes(scratch, tt.Ref.FullName())
-	if tt.Meta != nil {
-		if tt.Meta.IsTemp {
-			scratch = append(scratch, ':', '1')
-		} else {
-			scratch = append(scratch, ':', '0')
-		}
-
-		for j := range tt.Meta.Schema {
-			scratch = append(scratch, ':')
-			scratch = appendLowerBytes(scratch, tt.Meta.Schema[j].Name)
-			scratch = append(scratch, '/')
-			scratch = append(scratch, tt.Meta.Schema[j].SQLType()...)
-		}
-	}
-
-	scratch = append(scratch, 0)
-
-	return sha256.Sum256(scratch)
-}
-
-func (s *scriptState) updateOverlayDigest() {
-	var stackBuf [256]byte
-
-	if s.hashedDeclVars < len(s.allDeclVars) {
-		newVars := s.allDeclVars[s.hashedDeclVars:]
-		s.hashedDeclVars = len(s.allDeclVars)
-		for i := range newVars {
-			dv := &newVars[i]
-			if dv.BlockScoped {
-				continue
-			}
-			s.topLevelDeclVars++
-			buf := append(stackBuf[:0], s.varHash[:]...)
-			buf = append(buf, 'V', ':')
-			buf = appendLowerBytes(buf, dv.Name)
-			buf = append(buf, '=')
-			buf = append(buf, dv.TypeSQL...)
-			buf = append(buf, 0)
-			s.varHash = sha256.Sum256(buf)
-		}
-	}
-
-	if s.hashedTempTbls < len(s.allTempTbls) {
-		newTbls := s.allTempTbls[s.hashedTempTbls:]
-		s.hashedTempTbls = len(s.allTempTbls)
-		for i := range newTbls {
-			s.tblHash = hashTempTableOverlay(s.tblHash, &newTbls[i], stackBuf[:0])
-		}
-	}
-
-	if s.hashedRoutines < len(s.allRoutines) {
-		newRoutines := s.allRoutines[s.hashedRoutines:]
-		s.hashedRoutines = len(s.allRoutines)
-		for i := range newRoutines {
-			r := &newRoutines[i]
-			buf := append(stackBuf[:0], s.routineHash[:]...)
-			buf = append(buf, 'R', ':')
-			buf = append(buf, r.Fingerprint()...)
-			buf = append(buf, 0)
-			s.routineHash = sha256.Sum256(buf)
-		}
-	}
-
-	var combined [32*3 + 8]byte
-	copy(combined[0:32], s.varHash[:])
-	copy(combined[32:64], s.tblHash[:])
-	copy(combined[64:96], s.routineHash[:])
-	binary.LittleEndian.PutUint64(combined[96:104], s.topLevelDeclVars+uint64(len(s.allTempTbls))+uint64(len(s.allRoutines)))
-	s.overlayHash = sha256.Sum256(combined[:])
+	return &scriptState{ScriptAnalyzer: sa}, nil
 }
 
 func (e *Engine) analyzeEntryLocked(entry *docEntry) {
@@ -1458,7 +1270,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 
 	wasm.WithLock(func() {
 		var err error
-		ss, err = newScriptState(entry.cfg.Store, e.analyzerOpts)
+		ss, err = newScriptState(entry.cfg.Store, e.analyzerOpts, e.parserOpts)
 		stmts = make([]*AnalyzedStatement, 0, min(len(spans), maxStmts))
 		if err == nil {
 			ss.catalogChanges = e.catalogChangesAt(gen)
@@ -1469,7 +1281,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		freshWASMBytes += entry.endCachePass(maxPinned)
 		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
 		if ss != nil {
-			e.catalogBuilds.Add(ss.catalogBuilds)
+			e.catalogBuilds.Add(ss.CatalogBuilds())
 		}
 	})
 
@@ -1514,9 +1326,9 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		Statements:           stmts,
 		Branches:             branches,
 		lintBranches:         lintBranches,
-		DeclaredVars:         ssVars(ss),
-		TempTables:           ssTables(ss),
-		Routines:             ssRoutines(ss),
+		DeclaredVars:         ss.DeclaredVars(),
+		TempTables:           ss.TempTables(),
+		Routines:             ss.Routines(),
 		HasPendingTables:     hasPending,
 		HasUnresolvedRefs:    hasUnresolved,
 		StatementsTruncated:  truncated,
@@ -1550,36 +1362,14 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	wasm.MaybeReclaim(freshWASMBytes)
 }
 
-func ssVars(ss *scriptState) []DeclaredVarInfo {
-	if ss == nil {
-		return nil
-	}
-
-	return append([]DeclaredVarInfo(nil), ss.allDeclVars...)
-}
-
-func ssTables(ss *scriptState) []TempTableInfo {
-	if ss == nil {
-		return nil
-	}
-
-	return append([]TempTableInfo(nil), ss.allTempTbls...)
-}
-
-func ssRoutines(ss *scriptState) []catalog.ScriptRoutine {
-	if ss == nil {
-		return nil
-	}
-
-	return append([]catalog.ScriptRoutine(nil), ss.allRoutines...)
-}
-
 func collectCatalogStatus(ss *scriptState, stmts []*AnalyzedStatement) (pending, unresolved bool) {
 	// A stale catalog would be rebuilt before any lookup, and a catalog
 	// that made no lookups has no pending or unresolved tables.
-	if ss != nil && ss.cat != nil && !ss.catStale {
-		pending = ss.cat.HasPendingTables()
-		unresolved = len(ss.cat.UnresolvedRefs()) > 0
+	if ss != nil {
+		if cat := ss.CatalogIfFresh(); cat != nil {
+			pending = cat.HasPendingTables()
+			unresolved = len(cat.UnresolvedRefs()) > 0
+		}
 	}
 
 	for _, st := range stmts {
@@ -1662,6 +1452,7 @@ func (e *Engine) analyzeStatementsLocked(
 			OrigSpan:       syntax.ByteSpan{Start: origStart, End: origEnd},
 			SQL:            cachedAST.sql,
 			Hash:           stmtHash,
+			OverlayDigest:  ss.OverlayDigest(),
 			ASTStmt:        cachedAST.astStmt,
 			FlatAST:        cachedAST.flatAST,
 			ParseErr:       cachedAST.parseErr,
@@ -1855,7 +1646,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 ) (*cachedResolved, bool) {
 	key := resolvedCacheKey{
 		stmtHash:       st.Hash,
-		overlayDigest:  ss.overlayHash,
+		overlayDigest:  ss.OverlayDigest(),
 		defaultProject: entry.cfg.Options.DefaultProject,
 		defaultDataset: entry.cfg.Options.DefaultDataset,
 	}
@@ -1864,7 +1655,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
-		replayScriptOverlay(ss, st.DeclaredVars, st.TempTables, cached.routines)
+		ss.ReplayOverlay(st.DeclaredVars, st.TempTables, cached.routines)
 
 		return cached, true
 	}
@@ -1887,7 +1678,7 @@ func (e *Engine) analyzeCachedStatementLocked(
 	}
 	runtime.KeepAlive(tmpOut)
 	res.analyzedGen = gen
-	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.store.DefaultProject(), ss.store.DefaultDataset())
+	res.catalogDeps, res.catalogDepsAll = statementCatalogDeps(st.FlatAST, res, ss.Store().DefaultProject(), ss.Store().DefaultDataset())
 	res.estBytes = res.computeBytes()
 	putResolvedCacheLocked(entry, key, res)
 	applyCachedResolvedToStmt(st, res)
@@ -1915,48 +1706,6 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.HasExprPlaceholder = res.hasExprPlaceholder
 }
 
-func replayScriptOverlay(ss *scriptState, vars []DeclaredVarInfo, tables []TempTableInfo, routines []catalog.ScriptRoutine) {
-	changedVar := false
-	for _, dv := range vars {
-		if dv.BlockScoped {
-			ss.allDeclVars = append(ss.allDeclVars, dv)
-			continue
-		}
-		typNode, err := catalog.AnalyzeType(dv.TypeSQL, ss.analyzerOpts, ss.tf)
-		if err == nil && !isNilNode(typNode) {
-			if addErr := ss.overlay.AddVariable(dv.Name, typNode); addErr == nil {
-				ss.declaredVars[strings.ToLower(dv.Name)] = dv
-				ss.allDeclVars = append(ss.allDeclVars, dv)
-				changedVar = true
-			}
-		}
-	}
-
-	for _, tt := range tables {
-		if tt.Meta != nil {
-			_ = ss.overlay.AddTableMeta(tt.Meta)
-			if ss.overlayTables == nil {
-				ss.overlayTables = make(map[string]*catalog.TableMeta)
-			}
-			ss.overlayTables[tt.Ref.NormalizedKey()] = tt.Meta
-			ss.allTempTbls = append(ss.allTempTbls, tt)
-		}
-	}
-
-	for _, r := range routines {
-		ss.overlay.AddRoutine(r)
-		ss.allRoutines = append(ss.allRoutines, r)
-	}
-
-	if len(vars) > 0 || len(tables) > 0 || len(routines) > 0 {
-		ss.updateOverlayDigest()
-	}
-
-	if changedVar {
-		ss.catStale = true
-	}
-}
-
 func putResolvedCacheLocked(entry *docEntry, key resolvedCacheKey, val *cachedResolved) {
 	if entry.resolvedCache == nil {
 		entry.resolvedCache = make(map[resolvedCacheKey]*cachedResolved)
@@ -1977,590 +1726,38 @@ func (e *Engine) processParsedStatementWASM(
 	ss *scriptState,
 	res *cachedResolved,
 ) {
-	if isNilNode(astStmt) {
-		return
-	}
-
-	if varDecl, ok := astStmt.(*googlesql.ASTVariableDeclaration); ok {
-		handleVariableDeclaration(stmtSQL, om, shadowStart, varDecl, ss, res)
-
-		return
-	}
-
-	if handled := e.recurseScriptControlStmtWASM(stmtSQL, om, shadowStart, astStmt, ss, res); handled {
-		return
-	}
-
-	isSQL, err := astStmt.IsSqlStatement()
-	if err != nil || !isSQL {
-		return
-	}
-
-	analyzeSQLStatementWASM(stmtSQL, om, shadowStart, astStmt, flatAST, ss, res)
-}
-
-func (e *Engine) recurseScriptControlStmtWASM(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	astStmt googlesql.ASTStatementNode,
-	ss *scriptState,
-	res *cachedResolved,
-) bool {
-	switch s := astStmt.(type) {
-	case *googlesql.ASTBeginEndBlock:
-		e.walkBeginEndBlock(stmtSQL, om, shadowStart, s, ss, res)
-		return true
-	case *googlesql.ASTIfStatement:
-		e.walkIfStatement(stmtSQL, om, shadowStart, s, ss, res)
-		return true
-	case *googlesql.ASTCaseStatement:
-		e.walkCaseStatement(stmtSQL, om, shadowStart, s, ss, res)
-		return true
-	case *googlesql.ASTWhileStatement:
-		body, _ := s.Body()
-		e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-		return true
-	case *googlesql.ASTRepeatStatement:
-		body, _ := s.Body()
-		e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-		return true
-	case *googlesql.ASTForInStatement:
-		e.walkForIn(stmtSQL, om, shadowStart, s, ss, res)
-		return true
-	case *googlesql.ASTLoopStatement:
-		body, _ := s.Body()
-		e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-		return true
-	default:
-		return false
-	}
-}
-
-// walkForIn analyzes the query of a FOR ... IN loop, binds the loop variable
-// to a STRUCT of its output columns for the body, and walks the body.
-func (e *Engine) walkForIn(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	forIn *googlesql.ASTForInStatement,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	body, _ := forIn.Body()
-	unbind := e.bindForInVariable(stmtSQL, om, shadowStart, forIn, ss, res)
-	e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-	unbind()
-}
-
-func (e *Engine) bindForInVariable(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	forIn *googlesql.ASTForInStatement,
-	ss *scriptState,
-	res *cachedResolved,
-) func() {
-	noop := func() {}
-
-	variable, _ := forIn.Variable()
-	query, _ := forIn.Query()
-	if isNilNode(variable) || isNilNode(query) {
-		return noop
-	}
-
-	name, err := variable.GetAsString()
-	qs, qe, ok := astNodeByteRange(query)
-	if err != nil || name == "" || !ok || qe > len(stmtSQL) {
-		return noop
-	}
-
-	// Analyze the query on its own, at its own offsets, so its errors and
-	// tokens map back to the statement.
-	querySQL := syntax.MaskOutside(stmtSQL, qs, qe)
-	parsed, parseErr := googlesql.ParseStatement(querySQL, e.parserOpts)
-	if parseErr != nil {
-		return noop
-	}
-
-	queryStmt, stmtErr := parsed.Statement()
-	if stmtErr != nil || isNilNode(queryStmt) {
-		return noop
-	}
-
-	res.loopQueries = append(res.loopQueries, parsed)
-	resolvedBefore := len(res.resolvedStmts)
-	analyzeSQLStatementWASM(querySQL, om, shadowStart, queryStmt, nil, ss, res)
-
-	var (
-		recType googlesql.Googlesql_TypeNode
-		typed   bool
-	)
-	if len(res.resolvedStmts) > resolvedBefore {
-		recType, typed = catalog.LoopRecordType(ss.tf, res.resolvedStmts[len(res.resolvedStmts)-1])
-	}
-
-	if !typed {
-		// The query's error, if any, is reported; references to the
-		// variable in the body would only repeat it.
-		prevUntyped := ss.loopUntyped
-		ss.loopUntyped = append(slices.Clip(ss.loopUntyped), name)
-
-		return func() { ss.loopUntyped = prevUntyped }
-	}
-
-	unbind, bindErr := ss.overlay.BindVariable(name, recType)
-	if bindErr != nil {
-		return noop
-	}
-
-	ss.catStale = true
-
-	return func() {
-		unbind()
-		ss.catStale = true
-	}
-}
-
-func (s *scriptState) pushBlockScope(localEnd, origEnd int) {
-	s.blockScopes = append(s.blockScopes, blockScopeFrame{
-		localEnd: localEnd,
-		origEnd:  origEnd,
-	})
-}
-
-func (s *scriptState) popBlockScope() {
-	if len(s.blockScopes) == 0 {
-		return
-	}
-
-	frame := s.blockScopes[len(s.blockScopes)-1]
-	s.blockScopes = s.blockScopes[:len(s.blockScopes)-1]
-
-	for _, unbind := range slices.Backward(frame.unbinds) {
-		unbind()
-	}
-
-	for _, r := range slices.Backward(frame.restores) {
-		if r.hadPrev {
-			s.declaredVars[r.lower] = r.prev
-		} else {
-			delete(s.declaredVars, r.lower)
-		}
-	}
-
-	if len(frame.unbinds) > 0 {
-		s.catStale = true
-	}
-}
-
-func (e *Engine) walkBeginEndBlock(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	blk *googlesql.ASTBeginEndBlock,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	bs, be, hasSpan := astNodeByteRange(blk)
-	hl, _ := blk.HandlerList()
-
-	bodyEnd := be
-	bodyHasSpan := hasSpan
-	if !isNilNode(hl) {
-		if hs, _, hasHSpan := astNodeByteRange(hl); hasHSpan && (!bodyHasSpan || hs < bodyEnd) {
-			bodyEnd = hs
-			bodyHasSpan = true
-		}
-	}
-
-	bodyOrigEnd := 0
-	if bodyHasSpan {
-		_, bodyOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+bodyEnd)
-	}
-
-	sl, _ := blk.StatementListNode()
-	ss.pushBlockScope(bodyEnd, bodyOrigEnd)
-	e.walkStatementList(stmtSQL, om, shadowStart, sl, ss, res)
-	ss.popBlockScope()
-
-	if isNilNode(hl) {
-		return
-	}
-
-	n := astNumChildren(hl)
-	for i := range n {
-		if h, ok := astChild(hl, i).(*googlesql.ASTExceptionHandler); ok && !isNilNode(h) {
-			hLocalEnd := be
-			hOrigEnd := 0
-			if hs, he, hasHSpan := astNodeByteRange(h); hasHSpan {
-				hLocalEnd = he
-				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+hs, shadowStart+he)
-			} else if hasSpan {
-				_, hOrigEnd = shadowSpanToBestOrig(om, shadowStart+bs, shadowStart+be)
-			}
-
-			hsl, _ := h.StatementList()
-			ss.pushBlockScope(hLocalEnd, hOrigEnd)
-			e.walkStatementList(stmtSQL, om, shadowStart, hsl, ss, res)
-			ss.popBlockScope()
-		}
-	}
-}
-
-func (e *Engine) walkIfStatement(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	ifStmt *googlesql.ASTIfStatement,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	thenList, _ := ifStmt.ThenList()
-	e.walkStatementList(stmtSQL, om, shadowStart, thenList, ss, res)
-
-	elseifs, _ := ifStmt.ElseifClauses()
-	if !isNilNode(elseifs) {
-		n := astNumChildren(elseifs)
-		for i := range n {
-			if ec, ok := astChild(elseifs, i).(*googlesql.ASTElseifClause); ok && !isNilNode(ec) {
-				body, _ := ec.Body()
-				e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-			}
-		}
-	}
-
-	elseList, _ := ifStmt.ElseList()
-	e.walkStatementList(stmtSQL, om, shadowStart, elseList, ss, res)
-}
-
-func (e *Engine) walkCaseStatement(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	caseStmt *googlesql.ASTCaseStatement,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	whens, _ := caseStmt.WhenThenClauses()
-	if !isNilNode(whens) {
-		n := astNumChildren(whens)
-		for i := range n {
-			if wc, ok := astChild(whens, i).(*googlesql.ASTWhenThenClause); ok && !isNilNode(wc) {
-				body, _ := wc.Body()
-				e.walkStatementList(stmtSQL, om, shadowStart, body, ss, res)
-			}
-		}
-	}
-
-	elseList, _ := caseStmt.ElseList()
-	e.walkStatementList(stmtSQL, om, shadowStart, elseList, ss, res)
-}
-
-func (e *Engine) walkStatementList(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	sl *googlesql.ASTStatementList,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	if isNilNode(sl) {
-		return
-	}
-
-	n := astNumChildren(sl)
-	for i := range n {
-		if childStmt, ok := astChild(sl, i).(googlesql.ASTStatementNode); ok && !isNilNode(childStmt) {
-			e.processParsedStatementWASM(stmtSQL, om, shadowStart, childStmt, nil, ss, res)
-		}
-	}
-}
-
-func handleVariableDeclaration(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	decl *googlesql.ASTVariableDeclaration,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	varList, err := decl.VariableList()
-	if err != nil || isNilNode(varList) {
-		return
-	}
-
-	typeSQL, typeName, resolvedType := resolveDeclaredVarType(stmtSQL, decl, ss)
-	added := false
-	n := astNumChildren(varList)
-	for i := range n {
-		id, ok := astChild(varList, i).(*googlesql.ASTIdentifier)
-		if !ok || isNilNode(id) {
-			continue
-		}
-
-		if registerSingleDeclaredVar(om, shadowStart, id, typeSQL, typeName, resolvedType, ss, res) {
-			added = true
-		}
-	}
-
-	if added {
-		ss.updateOverlayDigest()
-		ss.catStale = true
-	}
-}
-
-func resolveDeclaredVarType(
-	stmtSQL string,
-	decl *googlesql.ASTVariableDeclaration,
-	ss *scriptState,
-) (typeSQL, typeName string, resolvedType googlesql.Googlesql_TypeNode) {
-	typeNode, err := decl.Type()
-	if err == nil && !isNilNode(typeNode) {
-		if ts, te, ok := astNodeByteRange(typeNode); ok && te <= len(stmtSQL) {
-			typeSQL = strings.TrimSpace(stmtSQL[ts:te])
-		}
-	}
-
-	if typeSQL != "" {
-		rt, rtErr := catalog.AnalyzeType(typeSQL, ss.analyzerOpts, ss.tf)
-		if rtErr == nil && !isNilNode(rt) {
-			resolvedType = rt
-			typeName = formatGoogleSQLType(rt)
-		}
-	}
-	if typeName == "" {
-		typeName = typeSQL
-	}
-
-	return typeSQL, typeName, resolvedType
-}
-
-func registerSingleDeclaredVar(
-	om *syntax.OffsetMap,
-	shadowStart int,
-	id *googlesql.ASTIdentifier,
-	typeSQL, typeName string,
-	resolvedType googlesql.Googlesql_TypeNode,
-	ss *scriptState,
-	res *cachedResolved,
-) bool {
-	name, err := id.GetAsString()
-	if err != nil || name == "" {
-		return false
-	}
-
-	ls, le, _ := astNodeByteRange(id)
-	os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
-	info := DeclaredVarInfo{
-		Name:       name,
-		TypeSQL:    typeSQL,
-		TypeName:   typeName,
-		LocalStart: ls,
-		LocalEnd:   le,
-		OrigSpan:   syntax.ByteSpan{Start: os, End: oe},
-	}
-
-	inBlock := len(ss.blockScopes) > 0
-	added := false
-	if inBlock {
-		frame := &ss.blockScopes[len(ss.blockScopes)-1]
-		info.BlockScoped = true
-		info.LocalScopeEnd = frame.localEnd
-		info.ScopeSpan = syntax.ByteSpan{Start: os, End: frame.origEnd}
-
-		if !isNilNode(resolvedType) {
-			if unbind, bindErr := ss.overlay.BindVariable(name, resolvedType); bindErr == nil {
-				frame.unbinds = append(frame.unbinds, unbind)
-				added = true
-			}
-		}
-
-		lower := strings.ToLower(name)
-		prev, hadPrev := ss.declaredVars[lower]
-		frame.restores = append(frame.restores, blockVarRestore{
-			lower:   lower,
-			prev:    prev,
-			hadPrev: hadPrev,
-		})
-		ss.declaredVars[lower] = info
-	} else {
-		if !isNilNode(resolvedType) {
-			if addErr := ss.overlay.AddVariable(name, resolvedType); addErr == nil {
-				added = true
-			}
-		}
-
-		ss.declaredVars[strings.ToLower(name)] = info
-	}
-
-	ss.allDeclVars = append(ss.allDeclVars, info)
-	res.declaredVars = append(res.declaredVars, info)
-
-	return added
-}
-
-func analyzeSQLStatementWASM(
-	stmtSQL string,
-	om *syntax.OffsetMap,
-	shadowStart int,
-	astStmt googlesql.ASTStatementNode,
-	flatAST *sqlir.FlatAST,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	// Inner statements of procedural blocks (BEGIN...END, IF, CASE, FOR,
-	// WHILE, LOOP, REPEAT) arrive with flatAST == nil so they get a masked
-	// stmtSQL and per-statement FlatAST rooted at astStmt (preserving exact
-	// byte/line offsets in the outer block). That lets CallArgumentCount,
-	// RoutineFromDeclaration, and RetryWithoutStubNames operate on the inner
-	// statement alone instead of the enclosing procedural block.
-	if flatAST == nil {
-		if s, e, ok := astNodeByteRange(astStmt); ok && e <= len(stmtSQL) {
-			stmtSQL = syntax.MaskOutside(stmtSQL, s, e)
-		}
-
-		stmtTokens, stmtMask := syntax.ScanWithFlags(stmtSQL)
-		flatAST, _ = sqlir.ExtractFlatASTLocked(stmtSQL, astStmt, stmtTokens, stmtMask)
-	}
-
-	cat := ss.catalog()
-	// Query arguments of table-valued functions analyze first, before the
-	// mark, so their misses are not the statement's.
-	queryArgs := sqlir.AnalyzeTVFQueryArgs(flatAST, func(sql string) ([]catalog.ColumnMeta, bool) {
-		return cat.QueryColumns(sql, ss.analyzerOpts, ss.tf)
-	})
-	scriptTVFs := sqlir.TVFOutputs(flatAST, cat.TableColumns, queryArgs, func(call sqlir.TVFCall) ([]catalog.ColumnMeta, bool) {
-		return cat.TVFCallOutput(call, ss.analyzerOpts)
-	})
-	mark := cat.Mark()
-
-	cat.SetTVFInputs(sqlir.TVFTableInputs(flatAST, cat.TableColumns, queryArgs))
-	cat.SetTVFOutputs(scriptTVFs)
-	cat.SetCallArguments(sqlir.CallArgumentCount(flatAST))
-	out, err := googlesql.AnalyzeStatementFromParserAST(
-		astStmt,
-		ss.analyzerOpts,
-		stmtSQL,
-		cat.GoogleSQLCatalog(),
-		ss.tf,
-	)
-	// A stub's named arguments stop GoogleSQL before the rest of the
-	// statement; the retry checks that rest.
-	err = sqlir.RetryWithoutStubNames(cat, mark, err, flatAST, ss.analyzerOpts, ss.tf, func(e error) catalog.ApproximationContext {
-		line, col, _ := parseGoogleSQLError(e)
-
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
-	})
-	cat.SetTVFInputs(nil)
-	cat.SetTVFOutputs(nil)
-	cat.SetCallArguments(-1)
-
-	if err != nil {
-		registerRoutineFromDeclaration(flatAST, ss, res)
-	}
-
-	stmtRefs := collectStatementTableRefKeys(flatAST, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
-	res.unresolvedRefs = appendUniqueTableRefs(res.unresolvedRefs, stmtUnresolved)
-	res.pendingRefs = appendUniqueTableRefs(res.pendingRefs, stmtPending)
-	if targets := cat.SuggestTargets(mark); len(targets) > 0 {
-		res.suggestTargets = slices.Compact(slices.Sorted(slices.Values(append(res.suggestTargets, targets...))))
-	}
-
-	approxCtx := func() catalog.ApproximationContext {
-		line, col, _ := parseGoogleSQLError(err)
-
-		return sqlir.ApproximationContext(flatAST, stmtSQL, line, col, cat.OpaqueFunctionsSince(mark), cat.TableColumnNames, queryArgs)
-	}
-
-	if cat.IsApproximationError(mark, err, approxCtx) || catalog.IsUntypedLoopVariableError(err, ss.loopUntyped) {
-		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
-			UnresolvedRefs: stmtUnresolved,
-			PendingRefs:    stmtPending,
-		})
-
-		return
-	}
-
-	if err != nil {
-		line, col, msg := parseGoogleSQLError(err)
-		if res.analyzeErr == nil {
-			res.analyzeErr = err
-			res.errLine = line
-			res.errCol = col
-			res.errMsg = msg
-		}
-
-		res.innerResults = append(res.innerResults, InnerAnalyzeResult{
-			AnalyzeErr:         err,
-			ErrLine:            line,
-			ErrCol:             col,
-			ErrMsg:             msg,
-			UnresolvedRefs:     stmtUnresolved,
-			PendingRefs:        stmtPending,
-			HasExprPlaceholder: strings.Contains(msg, "__bqpls_expr_"),
-		})
-
-		return
-	}
-
-	res.innerResults = append(res.innerResults, InnerAnalyzeResult{
-		UnresolvedRefs: stmtUnresolved,
-		PendingRefs:    stmtPending,
-	})
-	res.analyzerOut = out
-	res.analyzerOuts = append(res.analyzerOuts, out)
-	res.catalog = cat
-
-	rs, rsErr := out.ResolvedStatement()
-	if rsErr != nil || isNilNode(rs) {
-		return
-	}
-
-	res.resolvedStmt = rs
-	res.resolvedStmts = append(res.resolvedStmts, rs)
-	if flatResolved, flatErr := sqlir.ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, cat); flatErr == nil && flatResolved != nil {
-		res.flatResolved = append(res.flatResolved, flatResolved)
-		res.resolvedTokens = append(res.resolvedTokens, extractFlatResolvedTokens(flatAST, flatResolved)...)
-		res.scannedTables = append(res.scannedTables, collectScannedTablesFromFlatResolved(flatResolved)...)
-	}
-	registerTempTableFromResolved(om, shadowStart, astStmt, rs, ss, res)
-	registerRoutineFromResolved(rs, ss, res)
-}
-
-// registerRoutineFromResolved makes a function, table function, or procedure
-// that rs defines visible to the statements after it.
-func registerRoutineFromResolved(rs googlesql.ResolvedStatementNode, ss *scriptState, res *cachedResolved) {
-	r, ok := catalog.RoutineFromResolved(rs)
-	if !ok {
-		return
-	}
-
-	r = r.WithFingerprint()
-	ss.overlay.AddRoutine(r)
-	ss.allRoutines = append(ss.allRoutines, r)
-	res.routines = append(res.routines, r)
-	ss.updateOverlayDigest()
-}
-
-// registerRoutineFromDeclaration makes a routine whose CREATE statement
-// failed to analyze visible to later statements, with the signature the
-// statement declares, so its calls are checked against that signature
-// instead of failing with "function not found".
-func registerRoutineFromDeclaration(flatAST *sqlir.FlatAST, ss *scriptState, res *cachedResolved) {
-	r, ok := sqlir.RoutineFromDeclaration(flatAST, func(name, typeSQL string) (catalog.ColumnMeta, bool) {
-		return catalog.DeclaredColumn(name, typeSQL, ss.analyzerOpts, ss.tf)
-	})
-	if !ok {
-		return
-	}
-
-	r = r.WithFingerprint()
-	ss.overlay.AddRoutine(r)
-	ss.allRoutines = append(ss.allRoutines, r)
-	res.routines = append(res.routines, r)
-	ss.updateOverlayDigest()
+	var out sqlir.ScriptStatementResult
+	ss.ProcessStatementLocked(sqlir.ScriptStatementInput{
+		SQL:         stmtSQL,
+		ASTStmt:     astStmt,
+		FlatAST:     flatAST,
+		OffsetMap:   om,
+		ShadowStart: shadowStart,
+		OnResolved: func(nodeFlat *sqlir.FlatAST, fr *sqlir.FlatResolved) {
+			res.resolvedTokens = append(res.resolvedTokens, extractFlatResolvedTokens(nodeFlat, fr)...)
+			res.scannedTables = append(res.scannedTables, collectScannedTablesFromFlatResolved(fr)...)
+		},
+	}, &out)
+
+	res.analyzerOut = out.AnalyzerOut
+	res.analyzerOuts = out.AnalyzerOuts
+	res.catalog = out.Catalog
+	res.resolvedStmt = out.ResolvedStmt
+	res.resolvedStmts = out.ResolvedStmts
+	res.loopQueries = out.LoopQueries
+	res.flatResolved = out.FlatResolved
+	res.innerResults = out.InnerResults
+	res.analyzeErr = out.AnalyzeErr
+	res.errLine = out.AnalyzeErrLine
+	res.errCol = out.AnalyzeErrCol
+	res.errMsg = out.AnalyzeErrMsg
+	res.unresolvedRefs = out.UnresolvedRefs
+	res.pendingRefs = out.PendingRefs
+	res.suggestTargets = out.SuggestTargets
+	res.declaredVars = out.DeclaredVars
+	res.tempTables = out.TempTables
+	res.routines = out.Routines
+	res.hasExprPlaceholder = out.HasExprPlaceholder
 }
 
 func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {
@@ -2574,27 +1771,6 @@ func tableRefKeySet(refs []catalog.TableRef) map[string]struct{} {
 	}
 
 	return out
-}
-
-func collectStatementTableRefKeys(flatAST *sqlir.FlatAST, defProj, defDS string) map[string]struct{} {
-	if flatAST == nil {
-		return nil
-	}
-
-	refs := flatAST.Scope().TableRefs()
-	if len(refs) == 0 {
-		return nil
-	}
-
-	keys := make(map[string]struct{}, len(refs))
-	for _, tr := range refs {
-		ref := tableRefFromPath(normalizeASTTableParts(tr.Parts), defProj, defDS)
-		if ref.Table != "" {
-			keys[strings.ToLower(ref.FullName())] = struct{}{}
-		}
-	}
-
-	return keys
 }
 
 func normalizeASTTableParts(parts []string) []string {
@@ -2648,214 +1824,6 @@ func appendUniqueTableRefs(dst, add []catalog.TableRef) []catalog.TableRef {
 	}
 
 	return dst
-}
-
-func registerTempTableFromResolved(
-	om *syntax.OffsetMap,
-	shadowStart int,
-	astStmt googlesql.ASTStatementNode,
-	rs googlesql.ResolvedStatementNode,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	if alterStmt, ok := rs.(*googlesql.ResolvedAlterTableStmt); ok && !isNilNode(alterStmt) {
-		applyAlterTableToOverlay(alterStmt, ss, res)
-		return
-	}
-
-	namePath, cols, isTemp, isReplace, ok := extractCreateTableColumns(rs)
-	if !ok {
-		return
-	}
-
-	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	if ref.Table == "" {
-		return
-	}
-
-	meta := buildTempTableMeta(ref, cols, isTemp)
-	if isTemp {
-		if err := ss.overlay.AddTempTable(ref, cols); err != nil {
-			return
-		}
-	} else {
-		if !isReplace {
-			if _, exists := ss.store.GetTable(ref); exists {
-				return
-			}
-		}
-		if err := ss.overlay.AddTableMeta(meta); err != nil {
-			return
-		}
-	}
-
-	if ss.overlayTables == nil {
-		ss.overlayTables = make(map[string]*catalog.TableMeta)
-	}
-	ss.overlayTables[ref.NormalizedKey()] = meta
-
-	var localSpan, origSpan syntax.ByteSpan
-	if nameNode := ddlTargetNameNode(astStmt); !isNilNode(nameNode) {
-		if ls, le, ok := astNodeByteRange(nameNode); ok {
-			os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
-			localSpan = syntax.ByteSpan{Start: ls, End: le}
-			origSpan = syntax.ByteSpan{Start: os, End: oe}
-		}
-	}
-
-	info := TempTableInfo{Ref: ref, Meta: meta, LocalSpan: localSpan, OrigSpan: origSpan}
-	ss.allTempTbls = append(ss.allTempTbls, info)
-	res.tempTables = append(res.tempTables, info)
-	ss.updateOverlayDigest()
-}
-
-func applyAlterTableToOverlay(
-	stmt *googlesql.ResolvedAlterTableStmt,
-	ss *scriptState,
-	res *cachedResolved,
-) {
-	namePath, _ := stmt.NamePath()
-	ref := tableRefFromPath(namePath, ss.store.DefaultProject(), ss.store.DefaultDataset())
-	if ref.Table == "" {
-		return
-	}
-
-	key := ref.NormalizedKey()
-	base := ss.overlayTables[key]
-	if base == nil {
-		if tm, ok := ss.store.GetTable(ref); ok {
-			base = tm
-		}
-	}
-	if base == nil {
-		return
-	}
-
-	actions, err := stmt.AlterActionList()
-	if err != nil || len(actions) == 0 {
-		return
-	}
-
-	cols := slices.Clone(base.Schema)
-	changed := false
-	for _, act := range actions {
-		var ok bool
-		cols, ok = applyAlterColumnAction(ref, cols, act)
-		if ok {
-			changed = true
-		}
-	}
-	if !changed {
-		return
-	}
-
-	updated := base.Clone()
-	updated.Schema = cols
-	updated.IsOverlay = true
-	if ss.overlayTables == nil {
-		ss.overlayTables = make(map[string]*catalog.TableMeta)
-	}
-	ss.overlayTables[key] = updated
-	if err := ss.overlay.AddTableMeta(updated); err != nil {
-		return
-	}
-
-	info := TempTableInfo{Ref: ref, Meta: updated}
-	ss.allTempTbls = append(ss.allTempTbls, info)
-	res.tempTables = append(res.tempTables, info)
-	ss.updateOverlayDigest()
-}
-
-func applyAlterColumnAction(
-	ref catalog.TableRef,
-	cols []catalog.ColumnMeta,
-	act googlesql.ResolvedAlterActionNode,
-) ([]catalog.ColumnMeta, bool) {
-	switch a := act.(type) {
-	case *googlesql.ResolvedAddColumnAction:
-		cd, err := a.ColumnDefinition()
-		if err != nil || isNilNode(cd) {
-			return cols, false
-		}
-		nm, _ := cd.Name()
-		tp, _ := cd.Type()
-		if nm == "" || slices.ContainsFunc(cols, func(c catalog.ColumnMeta) bool {
-			return strings.EqualFold(c.Name, nm)
-		}) {
-			return cols, false
-		}
-		addedMeta := catalog.NewOverlayTableMeta(ref, []catalog.OverlayColumn{{Name: nm, Type: tp}}, false)
-		if len(addedMeta.Schema) == 0 {
-			return cols, false
-		}
-		return append(cols, addedMeta.Schema[0]), true
-	case *googlesql.ResolvedDropColumnAction:
-		nm, _ := a.Name()
-		if nm == "" {
-			return cols, false
-		}
-		prevLen := len(cols)
-		cols = slices.DeleteFunc(cols, func(c catalog.ColumnMeta) bool {
-			return strings.EqualFold(c.Name, nm)
-		})
-		return cols, len(cols) != prevLen
-	default:
-		return cols, false
-	}
-}
-
-func extractCreateTableColumns(rs googlesql.ResolvedStatementNode) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {
-	switch stmt := rs.(type) {
-	case *googlesql.ResolvedCreateTableAsSelectStmt:
-		scope, scopeErr := stmt.CreateScope()
-		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
-		mode, modeErr := stmt.CreateMode()
-		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
-		namePath, _ = stmt.NamePath()
-		outCols, _ := stmt.OutputColumnList()
-		for _, oc := range outCols {
-			if isNilNode(oc) {
-				continue
-			}
-			nm, _ := oc.Name()
-			rc, _ := oc.Column()
-			if !isNilNode(rc) {
-				tp, _ := rc.Type()
-				cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
-			}
-		}
-
-		return namePath, cols, isTemp, isReplace, true
-	case *googlesql.ResolvedCreateTableStmt:
-		scope, scopeErr := stmt.CreateScope()
-		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
-		mode, modeErr := stmt.CreateMode()
-		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
-		namePath, _ = stmt.NamePath()
-		colDefs, _ := stmt.ColumnDefinitionList()
-		for _, cd := range colDefs {
-			if isNilNode(cd) {
-				continue
-			}
-			nm, _ := cd.Name()
-			tp, _ := cd.Type()
-			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
-		}
-
-		return namePath, cols, isTemp, isReplace, true
-	default:
-		return nil, nil, false, false, false
-	}
-}
-
-func ddlTargetNameNode(astStmt googlesql.ASTStatementNode) googlesql.ASTNode {
-	if ct, ok := astStmt.(*googlesql.ASTCreateTableStatement); ok && !isNilNode(ct) {
-		n, _ := ct.Name()
-
-		return n
-	}
-
-	return astStmt
 }
 
 func tableRefFromPath(parts []string, defaultProj, defaultDS string) catalog.TableRef {
@@ -2931,88 +1899,6 @@ func extractTableRefsFromTokensWithTemps(sql, defProj, defDS string, temps map[s
 	}
 
 	return refs
-}
-
-func buildTempTableMeta(ref catalog.TableRef, cols []catalog.OverlayColumn, isTemp bool) *catalog.TableMeta {
-	meta := &catalog.TableMeta{
-		Ref:       ref,
-		Type:      catalog.TableTypeTable,
-		IsTemp:    isTemp,
-		IsOverlay: true,
-	}
-
-	for _, col := range cols {
-		meta.Schema = append(meta.Schema, googleSQLTypeToColumnMeta(col.Name, col.Type))
-	}
-
-	return meta
-}
-
-func googleSQLTypeToColumnMeta(name string, t googlesql.Googlesql_TypeNode) catalog.ColumnMeta {
-	col := catalog.ColumnMeta{Name: name, Type: "STRING", Mode: catalog.ModeNullable}
-	if isNilNode(t) {
-		return col
-	}
-
-	if ok, err := t.IsArray(); err == nil && ok {
-		if elem, elemErr := t.GetElementType(); elemErr == nil {
-			inner := googleSQLTypeToColumnMeta(name, elem)
-			inner.Mode = catalog.ModeRepeated
-
-			return inner
-		}
-	}
-
-	if ok, err := t.IsStruct(); err == nil && ok {
-		return structTypeToColumnMeta(name, t)
-	}
-
-	if ok, err := t.IsRange(); err == nil && ok {
-		return rangeTypeToColumnMeta(name, t)
-	}
-
-	if s := formatGoogleSQLType(t); s != "" && s != "UNKNOWN" {
-		col.Type = strings.ToUpper(s)
-	}
-
-	return col
-}
-
-func structTypeToColumnMeta(name string, t googlesql.Googlesql_TypeNode) catalog.ColumnMeta {
-	col := catalog.ColumnMeta{Name: name, Type: "STRUCT", Mode: catalog.ModeNullable}
-	st, err := t.AsStruct()
-	if err != nil || st == nil {
-		return col
-	}
-
-	fields, err := st.Fields()
-	if err != nil {
-		return col
-	}
-
-	for _, f := range fields {
-		col.Fields = append(col.Fields, googleSQLTypeToColumnMeta(f.Name, f.Type_))
-	}
-
-	return col
-}
-
-func rangeTypeToColumnMeta(name string, t googlesql.Googlesql_TypeNode) catalog.ColumnMeta {
-	col := catalog.ColumnMeta{Name: name, Type: "RANGE", Mode: catalog.ModeNullable}
-	rt, err := t.AsRange()
-	if err != nil || rt == nil {
-		return col
-	}
-
-	elem, err := rt.ElementType()
-	if err != nil {
-		return col
-	}
-
-	elemMeta := googleSQLTypeToColumnMeta("", elem)
-	col.RangeElementType = &catalog.RangeElementType{Type: elemMeta.Type}
-
-	return col
 }
 
 func (e *Engine) analyzeBranchesLocked(

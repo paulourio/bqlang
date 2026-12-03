@@ -11,7 +11,8 @@ import (
 // result. Each distinct ref is looked up at most once per analysis pass, so
 // many cached statements that share a missing table cost one lookup.
 func (s *scriptState) anyUnresolvedNowCached(refs []catalog.TableRef) bool {
-	if s.store == nil || len(refs) == 0 {
+	store := s.Store()
+	if store == nil || len(refs) == 0 {
 		return false
 	}
 
@@ -19,7 +20,7 @@ func (s *scriptState) anyUnresolvedNowCached(refs []catalog.TableRef) bool {
 		key := strings.ToLower(ref.FullName())
 		found, probed := s.probe[key]
 		if !probed {
-			_, found = s.store.GetTable(ref)
+			_, found = store.GetTable(ref)
 			if s.probe == nil {
 				s.probe = make(map[string]bool)
 			}

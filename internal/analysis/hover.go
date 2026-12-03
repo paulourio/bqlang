@@ -321,10 +321,10 @@ func (e *Engine) withReanalyzedStatementWASM(
 		return
 	}
 
-	if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
+	if ss, err := newScriptState(snap.Store, e.analyzerOpts, e.parserOpts); err == nil {
 		defer runtime.KeepAlive(ss)
 		vars, tables, routines := scriptOverlayBefore(snap, st.OrigSpan.Start)
-		replayScriptOverlay(ss, vars, tables, routines)
+		ss.ReplayOverlay(vars, tables, routines)
 		res := &cachedResolved{}
 		defer runtime.KeepAlive(res)
 		e.processParsedStatementWASM(freshSt.SQL, snap.Projected.OffsetMap, freshSt.ShadowSpan.Start, astStmt, freshSt.FlatAST, ss, res)
@@ -407,9 +407,9 @@ func (e *Engine) hoverInBranchWASM(
 	brTokens, brMask := syntax.ScanWithFlags(brSt.SQL)
 	brSt.FlatAST, _ = sqlir.ExtractFlatASTLocked(brSt.SQL, astStmt, brTokens, brMask)
 	if !strings.Contains(brSt.SQL, "__bqpls_expr_") {
-		if ss, err := newScriptState(snap.Store, e.analyzerOpts); err == nil {
+		if ss, err := newScriptState(snap.Store, e.analyzerOpts, e.parserOpts); err == nil {
 			defer runtime.KeepAlive(ss)
-			replayScriptOverlay(ss, snap.DeclaredVars, snap.TempTables, snap.Routines)
+			ss.ReplayOverlay(snap.DeclaredVars, snap.TempTables, snap.Routines)
 			res := &cachedResolved{}
 			defer runtime.KeepAlive(res)
 			e.processParsedStatementWASM(brSt.SQL, brProj.OffsetMap, sp.Start, astStmt, brSt.FlatAST, ss, res)

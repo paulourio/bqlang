@@ -150,22 +150,6 @@ func buildPreparedStatements(stmts []*AnalyzedStatement) []linter.PreparedStatem
 
 	out := make([]linter.PreparedStatement, len(stmts))
 	for i, st := range stmts {
-		var innerErrs []linter.InnerAnalyzeErr
-		if len(st.InnerResults) > 0 {
-			innerErrs = make([]linter.InnerAnalyzeErr, len(st.InnerResults))
-			for j, ir := range st.InnerResults {
-				innerErrs[j] = linter.InnerAnalyzeErr{
-					Err:                ir.AnalyzeErr,
-					Line:               ir.ErrLine,
-					Col:                ir.ErrCol,
-					Message:            ir.ErrMsg,
-					HasExprPlaceholder: ir.HasExprPlaceholder,
-					UnresolvedRefs:     ir.UnresolvedRefs,
-					PendingRefs:        ir.PendingRefs,
-				}
-			}
-		}
-
 		out[i] = linter.PreparedStatement{
 			ShadowSpan:         st.ShadowSpan,
 			OrigSpan:           st.OrigSpan,
@@ -178,7 +162,7 @@ func buildPreparedStatements(stmts []*AnalyzedStatement) []linter.PreparedStatem
 			AnalyzeErrLine:     st.AnalyzeErrLine,
 			AnalyzeErrCol:      st.AnalyzeErrCol,
 			AnalyzeErrMsg:      st.AnalyzeErrMsg,
-			InnerAnalyzeErrs:   innerErrs,
+			InnerAnalyzeErrs:   st.InnerResults,
 			FlatAST:            st.FlatAST,
 			Resolved:           st.FlatResolved,
 			HasExprPlaceholder: st.HasExprPlaceholder,
@@ -351,7 +335,7 @@ func shouldSuppressAnalyzeErr(st *AnalyzedStatement) bool {
 }
 
 func shouldSuppressInnerErr(ir InnerAnalyzeResult) bool {
-	return shouldSuppressRefs(ir.HasExprPlaceholder, ir.ErrMsg, ir.PendingRefs, ir.UnresolvedRefs)
+	return shouldSuppressRefs(ir.HasExprPlaceholder, ir.Message, ir.PendingRefs, ir.UnresolvedRefs)
 }
 
 func shouldSuppressRefs(
