@@ -19,7 +19,7 @@ var version = "dev"
 
 func main() {
 	if workerpool.Role() == lintcli.WorkerRole {
-		os.Exit(lintcli.ServeWorker(lintcli.ProfileStandalone, versionString(), os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(lintcli.ServeWorker(lintcli.ProfileStandalone, buildinfo.Version(version), os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -35,9 +35,5 @@ func run(
 	stdout, stderr io.Writer,
 	storeOpts ...catalog.StoreOption,
 ) int {
-	return lintcli.Run(ctx, lintcli.ProfileStandalone, versionString(), args, stdin, stdout, stderr, storeOpts...)
-}
-
-func versionString() string {
-	return buildinfo.Version(version)
+	return lintcli.Run(ctx, lintcli.ProfileStandalone, buildinfo.Version(version), args, stdin, stdout, stderr, storeOpts...)
 }

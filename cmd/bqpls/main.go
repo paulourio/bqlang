@@ -29,7 +29,7 @@ var version = "dev"
 
 func main() {
 	if workerpool.Role() == lintcli.WorkerRole {
-		os.Exit(lintcli.ServeWorker(lintcli.ProfileBQPLS, versionString(), os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(lintcli.ServeWorker(lintcli.ProfileBQPLS, buildinfo.Version(version), os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -57,7 +57,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "export":
 		return runExport(args[1:], stdout, stderr)
 	case "version":
-		return runVersion(args[1:], stdout, stderr)
+		return buildinfo.RunVersion("bqpls", version, args[1:], stdout, stderr)
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return runServe(ctx, args, stdin, stdout, stderr)
@@ -122,7 +122,7 @@ func runServe(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	srv, err := lsp.NewServer(lsp.ServerOptions{
 		ConfigPath: *configFlag,
 		Logger:     logger,
-		Version:    versionString(),
+		Version:    buildinfo.Version(version),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "bqpls serve: %v\n", err)
@@ -188,7 +188,7 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	opts := editors.Options{
-		Version: versionString(),
+		Version: buildinfo.Version(version),
 		BinPath: binPath,
 	}
 
@@ -371,7 +371,7 @@ func runExport(args []string, stdout, stderr io.Writer) int {
 	}
 
 	err = editors.Export(target, *outputFlag, editors.Options{
-		Version: versionString(),
+		Version: buildinfo.Version(version),
 		BinPath: *binFlag,
 	})
 	if err != nil {
@@ -385,33 +385,6 @@ func runExport(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runVersion(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("bqpls version", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: bqpls version")
-	}
-
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-
-		return 2
-	}
-
-	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "bqpls version: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
-		fs.Usage()
-
-		return 2
-	}
-
-	fmt.Fprintf(stdout, "bqpls %s\n", versionString())
-
-	return 0
-}
-
 func resolveExecutablePath() string {
 	exe, err := os.Executable()
 	if err != nil || strings.TrimSpace(exe) == "" {
@@ -419,8 +392,4 @@ func resolveExecutablePath() string {
 	}
 
 	return exe
-}
-
-func versionString() string {
-	return buildinfo.Version(version)
 }

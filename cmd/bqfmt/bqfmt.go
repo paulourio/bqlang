@@ -113,7 +113,7 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	}
 
 	if *versionFlag {
-		fmt.Fprintf(stdout, "bqfmt %s\n", versionString())
+		fmt.Fprintln(stdout, buildinfo.FormatVersion("bqfmt", version))
 
 		return 0
 	}
@@ -185,10 +185,6 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 // workersStarted records how many worker processes the last run started, so
 // tests can tell a parallel run from one that formatted everything here.
 var workersStarted atomic.Int64
-
-func versionString() string {
-	return buildinfo.Version(version)
-}
 
 func (c *cliRunner) ctxErr() error {
 	if c.ctx == nil {
