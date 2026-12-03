@@ -27,26 +27,14 @@ The `bqui` app previews a view that reads a table with `require_partition_filter
 
 All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`v1.15.0`; remaining exit criteria execute in the `bqui` repository.
 
-- [ ] **Adopt `cost.currency_symbol` for editor cost estimates (`v1.15.0`).** Release `v1.15.0` shipped `[cost].currency_symbol` and LSP `costCurrencySymbol` / `cost_currency_symbol` with live `bqpls/queryCost`, CodeLens, hover, and diagnostic updates.
+- [x] **Adopt `cost.currency_symbol` for editor cost estimates (`v1.15.0`).** `bqui` keeps `[ui.usage].currency_symbol` as the setting its users edit and forwards it as `cost_currency_symbol`, again on every change; a project's `[cost].currency_symbol` still wins. Covered by `bqui`'s `TestBridgeCostCurrencySymbol` and the smoke check `editor-cost-currency-symbol` (`bqui` `6a8c250`, branch `feat/bqlang-1.15`, 2026-12-03).
 
-  Done when `bqui` wires its currency symbol setting through (and decides whether `[cost].currency_symbol` replaces `[ui.usage].currency_symbol` as the single setting or `bqui` keeps its own and forwards it).
-
-- [ ] **Decide on delta `publishDiagnostics` and `bqpls/queryCost` protocol.** Currently, `bqpls` republishes full notifications (`~488 KB` diagnostics + `1.15 MB` query cost on a 3,042-statement corpus, serialized in `3.7 ms`). Measure JSON parse and UI redraw cost in `bqui` to determine whether a position-keyed delta protocol pays despite newline edits shifting later line ranges (~50% resend).
-
-  Done when `bqui` reports client-side full-publish cost and decides for or against a delta protocol.
-- [ ] **Verify `v1.14.0` allocation, retained-heap, and WASM bounds in `bqui`.** Bump `bqlang` to `>= v1.14.0`, migrate `bqui`'s `internal/sqlorder` to `bqlang.ParseScriptLocked` / `WithWASMLock*`, and re-run `vm-profile` plus multi-window stress audits to confirm:
-  1. Keystroke allocations in the `editor` phase drop by at least 50%.
-  2. Steady-state retained Go heap stays bounded across 60 workbook document switches and multi-window closes.
-  3. WASM linear memory stays within the initial `43.52 MiB` reserve (or `87.03 MiB`) under 3-window `695 KB` stress.
-
-  Done when `bqui` switches `internal/sqlorder` and records passing `vm-profile` and stress measurements.
-- [ ] **Adopt shipped `bqpls` and `bqconfig` features and run smoke check:**
-  - Send `omitColumns` on `bqpls/documentTables` from the Workbooks sidebar (`v1.7.0`, [`lsp/PROTOCOL.md`](../lsp/PROTOCOL.md) §3.5).
-  - Enforce `bqconfig.MaxFileBytes` (`1 MiB`) when writing configuration files (`v1.8.0`, [`docs/config.md`](config.md) §3, §8).
-  - Remove client-side `compose.QueryRefs` fallback scan now that `DocumentTables` extracts tables from unparseable statements (`v1.13.0`).
-  - Run `bqui`'s smoke harness against the completion `textEdit` typed-prefix fix (`bc7d02b`).
-
-  Done when `bqui` finishes those client updates and smoke verification.
+- [x] **Decide on delta `publishDiagnostics` and `bqpls/queryCost` protocol.** Decided against (`bqui`, 2026-12-03): a full republish costs the client a few milliseconds. On a Mac Mini M4, typing into the 1.4 MB corpus document republishes a 369 KB diagnostics frame per key; the `bqui` page spends about 0.5 ms parsing each (a `JSON.parse` stand-in), 0.2 ms from arrival to Monaco's marker change and 0.1 ms in its receive handler, and its thread never stalls over 29 ms (23–24 ms with 560-byte frames). `bqui`'s Go side takes 2.7 ms to route a 226 KiB frame and 4.5–7 ms to decode a 765 KiB `bqpls/queryCost`, off the main thread. Measured with `bqui`'s `editor-corpus` profile phase (`cf3064a`) and `TestPublishCostProbe` (`7f2d6a8`).
+- [x] **Verify `v1.14.0` allocation, retained-heap, and WASM bounds in `bqui`.** `bqui`'s `internal/sqlorder` parses through `bqlang.ParseScriptLocked` (`6c50fad`). Measured on a Mac Mini M4 with `make vm-profile` (`bqui` `ba7a6dd`, recorded in `bqui` `docs/ROADMAP.md`, 2026-12-03):
+  1. `editor` phase, 300 inserts into the 3,000-line document, two alternating runs per side on builds that differ only in the `bqlang` version: v1.13.2 6,255 MB and 36.0 M objects, v1.14.0 2,508 MB and 7.80 M objects (−60% bytes, −78% objects).
+  2. `doc-switch` phase, 60 switches among four 240 KiB workbook queries: live heap 67–91 MB, no growth. Closing two of three windows drops it from 246 MB to 115 MB.
+  3. `wasm-stress` phase, three windows on a 695 KiB document: `NewWithWASIReserve` reads 44,848 KiB and `base.MemoryGrow` 0 before, during and after.
+- [x] **Adopt shipped `bqpls` and `bqconfig` features and run smoke check.** `omitColumns`, `bqconfig.MaxFileBytes` and the completion `textEdit` smoke check were already in `bqui`; `compose.QueryRefs` is removed (`bqui` `f26aa52`).
 
 ## Deferred
 
