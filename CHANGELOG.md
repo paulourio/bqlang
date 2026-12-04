@@ -4,6 +4,12 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-04
+
+### Added
+
+- Extended `BQI002` (`prefer-countif`) to suggest and autofix non-`NULL` count patterns directly to `COUNT(expr)`: `SUM(IF(expr IS NOT NULL, 1, 0))`, `SUM(CASE WHEN expr IS NOT NULL THEN 1 [ELSE 0|NULL] END)`, `COUNT(IF|CASE ... expr IS NOT NULL ...)`, flipped two-valued `IS NULL` forms (`SUM(IF(expr IS NULL, 0, 1))`, `COUNT(IF(expr IS NULL, NULL, 1))`), unary `NOT` wrappers, and `COUNTIF(expr IS NOT NULL)`. `SUM` rewrites keep the existing empty-input safety guard (`Safe` when coalesced to 0 or under plain non-empty `GROUP BY` with a 0 branch; `Unsafe` otherwise), and edits overlapping comments downgrade to `Unsafe`.
+
 ## [1.16.0] - 2026-12-03
 
 ### Added
