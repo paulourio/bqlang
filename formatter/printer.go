@@ -28,6 +28,8 @@ type printer struct {
 	visitDepth int
 	// exprCheckDepth bounds complexity-predicate recursion on deep expressions.
 	exprCheckDepth int
+	// directives holds parsed `-- bqlang:` formatter directives for top-level statements.
+	directives *formatDirectives
 }
 
 const maxVisitDepth = 2048
@@ -344,11 +346,19 @@ func (p *printer) decDepth() {
 
 // nest returns a child printer sharing comment and error queues with p.
 func (p *printer) nest() *printer {
-	capacity := max(p.fmt.opts.SoftMaxColumns-p.fmt.currentLineLen(), 40)
+	return p.nestWithOptions(p.fmt.opts)
+}
+
+func (p *printer) nestWithOptions(opts *PrintOptions) *printer {
+	if opts == nil {
+		opts = p.fmt.opts
+	}
+
+	capacity := max(opts.SoftMaxColumns-p.fmt.currentLineLen(), 40)
 
 	return &printer{
 		fmt: &formatterState{
-			opts:      p.fmt.opts,
+			opts:      opts,
 			comments:  p.fmt.comments,
 			sentinels: p.fmt.sentinels,
 			maxLength: capacity,

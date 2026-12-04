@@ -240,3 +240,184 @@ func isValidCatalog(c FunctionCatalog) bool {
 		return false
 	}
 }
+
+// SetOption applies one named formatting option (key without the "format."
+// prefix, such as "identifier_style" or "soft_max_cols") to p. Invalid keys or
+// values leave p unchanged and return a descriptive error.
+func (p *PrintOptions) SetOption(key string, val any) error {
+	if p == nil {
+		return fmt.Errorf("cannot set %q on nil PrintOptions: %w", key, ErrInvalidPrintOption)
+	}
+
+	cand := *p
+	if err := setPrintOptionField(&cand, key, val); err != nil {
+		return err
+	}
+
+	if err := cand.Validate(); err != nil {
+		return err
+	}
+
+	*p = cand
+
+	return nil
+}
+
+func setPrintOptionField(p *PrintOptions, key string, val any) error {
+	if ptr := intOptionField(p, key); ptr != nil {
+		iv, err := asOptionInt(key, val)
+		if err != nil {
+			return err
+		}
+
+		*ptr = iv
+
+		return nil
+	}
+
+	if ptr := boolOptionField(p, key); ptr != nil {
+		bv, err := asOptionBool(key, val)
+		if err != nil {
+			return err
+		}
+
+		*ptr = bv
+
+		return nil
+	}
+
+	return setStringOptionField(p, key, val)
+}
+
+func intOptionField(p *PrintOptions, key string) *int {
+	switch key {
+	case "soft_max_cols":
+		return &p.SoftMaxColumns
+	case "indentation":
+		return &p.Indentation
+	case "min_joins_to_separate_in_blocks":
+		return &p.MinJoinsToSeparateInBlocks
+	case "max_cols_for_single_line_select":
+		return &p.MaxColumnsForSingleLineSelect
+	case "max_params_for_single_line_function":
+		return &p.MaxParamsForSingleLineFunction
+	default:
+		return nil
+	}
+}
+
+func boolOptionField(p *PrintOptions, key string) *bool {
+	switch key {
+	case "newline_before_clause":
+		return &p.NewlineBeforeClause
+	case "align_logical_with_clauses":
+		return &p.AlignLogicalWithClauses
+	case "align_trailing_comments":
+		return &p.AlignTrailingComments
+	case "indent_case_when":
+		return &p.IndentCaseWhen
+	case "indent_with_clause":
+		return &p.IndentWithClause
+	case "indent_with_entries":
+		return &p.IndentWithEntries
+	default:
+		return nil
+	}
+}
+
+func setStringOptionField(p *PrintOptions, key string, val any) error {
+	sv, ok := val.(string)
+	if !ok {
+		return fmt.Errorf("format.%s expects a string, got %T: %w", key, val, ErrInvalidPrintOption)
+	}
+
+	if ptr, allowEmpty := printCaseOptionField(p, key); ptr != nil {
+		if sv == "" && !allowEmpty {
+			return fmt.Errorf("format.%s must be AS_IS, LOWER_CASE, or UPPER_CASE: %w", key, ErrInvalidPrintOption)
+		}
+
+		*ptr = PrintCase(sv)
+
+		return nil
+	}
+
+	switch key {
+	case "column_list_trailing_comma":
+		if sv == "" {
+			return fmt.Errorf("format.%s must be ALWAYS, NEVER, or AUTO: %w", key, ErrInvalidPrintOption)
+		}
+
+		p.ColumnListTrailingComma = When(sv)
+	case "function_catalog":
+		p.FunctionCatalog = FunctionCatalog(sv)
+	case "bytes_style":
+		if sv == "" {
+			return fmt.Errorf("format.%s must be AS_IS, PREFER_SINGLE_QUOTE, or PREFER_DOUBLE_QUOTE: %w", key, ErrInvalidPrintOption)
+		}
+
+		p.BytesStyle = StringStyle(sv)
+	case "string_style":
+		if sv == "" {
+			return fmt.Errorf("format.%s must be AS_IS, PREFER_SINGLE_QUOTE, or PREFER_DOUBLE_QUOTE: %w", key, ErrInvalidPrintOption)
+		}
+
+		p.StringStyle = StringStyle(sv)
+	default:
+		return fmt.Errorf("unknown format option %q: %w", key, ErrInvalidPrintOption)
+	}
+
+	return nil
+}
+
+func printCaseOptionField(p *PrintOptions, key string) (*PrintCase, bool) {
+	switch key {
+	case "builtin_function_name_style":
+		return &p.BuiltinFunctionNameStyle, false
+	case "function_name_style":
+		return &p.FunctionNameStyle, false
+	case "identifier_style":
+		return &p.IdentifierStyle, false
+	case "keyword_style":
+		return &p.KeywordStyle, false
+	case "type_style":
+		return &p.TypeStyle, false
+	case "bool_style":
+		return &p.BoolStyle, false
+	case "hex_style":
+		return &p.HexStyle, false
+	case "numeric_style":
+		return &p.NumericStyle, false
+	case "null_style":
+		return &p.NullStyle, false
+	case "pseudo_column_style":
+		return &p.PseudoColumnStyle, true
+	case "table_name_style":
+		return &p.TableNameStyle, true
+	case "query_parameter_style":
+		return &p.QueryParameterStyle, true
+	case "system_variable_style":
+		return &p.SystemVariableStyle, true
+	default:
+		return nil, false
+	}
+}
+
+func asOptionInt(key string, val any) (int, error) {
+	switch v := val.(type) {
+	case int:
+		return v, nil
+	case int64:
+		return int(v), nil
+	default:
+		return 0, fmt.Errorf("format.%s expects an integer, got %T: %w", key, val, ErrInvalidPrintOption)
+	}
+}
+
+func asOptionBool(key string, val any) (bool, error) {
+	bv, ok := val.(bool)
+	if !ok {
+		return false, fmt.Errorf("format.%s expects a boolean, got %T: %w", key, val, ErrInvalidPrintOption)
+	}
+
+	return bv, nil
+}

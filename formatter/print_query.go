@@ -1074,6 +1074,7 @@ func (p *printer) visitScript(n *googlesql.ASTScript, d printerData) {
 	sl, err := n.StatementListNode()
 	if err == nil && nodeDefined(sl) {
 		p.tree.setParent(sl, n)
+		p.flushHeaderBeforeStmt0Directive()
 		p.moveBefore(sl)
 		p.accept(sl, d)
 
@@ -1476,34 +1477,42 @@ func (p *printer) visitSetOperation(n *googlesql.ASTSetOperation, d printerData)
 }
 
 func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerData) {
+	parent := p.tree.parent(n)
+	topLevel := !nodeDefined(parent) || p.tree.kind(parent) == googlesql.ASTNodeKindAstScript
+
 	var prev googlesql.ASTNode
+	prevVerbatim := false
+	prevHadSemi := false
 
 	num := p.tree.numChildren(n)
 	p.moveBefore(n)
 
-	for i := range num {
+	for i := 0; i < num; i++ {
 		c := p.tree.child(n, i)
 		curr := p.tree.kind(c)
 
 		if i > 0 {
-			p.print(";")
-			p.movePastLine(prev)
-			p.println("")
-
-			if !canGroupStatements(p.tree.kind(prev), curr) {
-				p.printBlankLine()
-			}
+			p.emitStatementSeparator(prev, curr, i, prevVerbatim, prevHadSemi)
 		}
 
-		p.acceptStatementNested(c, d)
+		if topLevel && p.isStatementSkipped(i) {
+			endIdx := p.lastSkippedInRun(i, num)
+			prev, prevHadSemi = p.emitVerbatimStatements(n, i, endIdx)
+			prevVerbatim = true
+			p.flushFormatOnForStmt(i)
+			i = endIdx
+
+			continue
+		}
+
+		p.acceptStatementNestedWithOpts(c, d, p.topLevelStmtPrintOptions(topLevel, i))
 		p.movePast(c)
 		prev = c
+		prevVerbatim = false
+		prevHadSemi = false
 	}
 
-	parent := p.tree.parent(n)
-	topLevel := !nodeDefined(parent) || p.tree.kind(parent) == googlesql.ASTNodeKindAstScript
-
-	if num > 1 || (num > 0 && !topLevel) {
+	if (num > 1 || (num > 0 && !topLevel)) && !prevVerbatim {
 		p.println(";")
 
 		if nodeDefined(prev) {
@@ -1514,8 +1523,87 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 	p.movePastLine(n)
 }
 
-func (p *printer) acceptStatementNested(stmt googlesql.ASTNode, d printerData) {
+func (p *printer) emitStatementSeparator(
+	prev googlesql.ASTNode,
+	curr googlesql.ASTNodeKind,
+	stmtIdx int,
+	prevVerbatim bool,
+	prevHadSemi bool,
+) {
+	if prevVerbatim {
+		if !prevHadSemi {
+			p.print(";")
+			p.println("")
+		}
+
+		p.printBlankLine()
+
+		return
+	}
+
+	p.print(";")
+	p.movePastLine(prev)
+	p.println("")
+
+	if !canGroupStatements(p.tree.kind(prev), curr) || p.stmtHasDirective(stmtIdx) {
+		p.printBlankLine()
+	}
+}
+
+func (p *printer) flushFormatOnForStmt(idx int) {
+	if regIdx, ok := p.directives.stmtRegion[idx]; ok && regIdx >= 0 && p.directives.regionClosed[regIdx] {
+		p.flushMatchingFormatOn()
+	}
+}
+
+func (p *printer) topLevelStmtPrintOptions(topLevel bool, idx int) *PrintOptions {
+	if !topLevel {
+		return nil
+	}
+
+	return p.stmtPrintOptions(idx)
+}
+
+func (p *printer) stmtHasDirective(idx int) bool {
+	return p.directives != nil && p.directives.stmtHasDirective[idx]
+}
+
+func (p *printer) stmtPrintOptions(idx int) *PrintOptions {
+	if p.directives == nil {
+		return nil
+	}
+
+	return p.directives.stmtOpts[idx]
+}
+
+func (p *printer) isStatementSkipped(idx int) bool {
+	return p.directives != nil && p.directives.stmtSkipped[idx]
+}
+
+func (p *printer) lastSkippedInRun(startIdx, num int) int {
+	if p.directives == nil {
+		return startIdx
+	}
+
+	regIdx, ok := p.directives.stmtRegion[startIdx]
+	if !ok || regIdx < 0 {
+		return startIdx
+	}
+
+	endIdx := startIdx
+	for endIdx+1 < num && p.directives.stmtSkipped[endIdx+1] && p.directives.stmtRegion[endIdx+1] == regIdx {
+		endIdx++
+	}
+
+	return endIdx
+}
+
+func (p *printer) acceptStatementNestedWithOpts(stmt googlesql.ASTNode, d printerData, opts *PrintOptions) {
 	pp := p.nest()
+	if opts != nil {
+		pp.fmt.opts = opts
+		pp.fmt.maxLength = opts.SoftMaxColumns
+	}
 
 	if p.hasComments() {
 		_, stmtEnd := p.tree.span(stmt)

@@ -373,6 +373,10 @@ func (c *cliRunner) processFile(filename string, info fs.FileInfo, in io.Reader,
 		resp = c.format(input, printOpts)
 	}
 
+	for _, w := range resp.Warnings {
+		r.Warnf("bqfmt: warning: %s: %s\n", filename, w)
+	}
+
 	if err := resp.err(filename); err != nil {
 		return err
 	}

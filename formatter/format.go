@@ -21,6 +21,7 @@ type SQLFormatter struct {
 	Logger        *log.Logger
 	PrintOptions  *PrintOptions
 	ParserOptions *googlesql.ParserOptions
+	WarningFunc   func(string)
 }
 
 // Option configures a SQLFormatter instance.
@@ -55,6 +56,15 @@ func WithPrintOptions(p *PrintOptions) Option {
 func WithLogger(logger *log.Logger) Option {
 	return func(f *SQLFormatter) {
 		f.Logger = logger
+	}
+}
+
+// WithWarningFunc registers a callback invoked for non-fatal formatting
+// warnings such as invalid `-- bqlang: format.*` directives that fall back to
+// the base configuration.
+func WithWarningFunc(fn func(string)) Option {
+	return func(f *SQLFormatter) {
+		f.WarningFunc = fn
 	}
 }
 
@@ -95,6 +105,11 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		opts = DefaultPrintOptions()
 	}
 
+	dirPlan, opts, skipped := f.prepareDirectivePlan(input, opts)
+	if skipped {
+		return input, nil
+	}
+
 	if f.Logger != nil {
 		f.log(strings.Repeat("\n", 4))
 		f.log("# BigQuery Format\n\n")
@@ -118,10 +133,13 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	if len(elems) > 0 {
 		placeholders = newTemplatePlaceholders(input)
 		input = placeholders.ApplyAll(input, elems, comms)
+		if dirPlan != nil && dirPlan.stmt0SeparatedFromHeader {
+			dirPlan.stmt0SplitByte = findStmt0SplitByteInPreprocessed(input)
+		}
 	}
 	sentinels := newFormatSentinels(input, indentMinRun)
 
-	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels)
+	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels, dirPlan)
 	wasm.MaybeReclaim(len(input))
 	if err != nil {
 		return "", err
@@ -165,6 +183,7 @@ func (f *SQLFormatter) parseAndPrint(
 	elems []*extensions.TemplateElement,
 	opts *PrintOptions,
 	sentinels *formatSentinels,
+	dirPlan *formatDirectives,
 ) (printed string, printErr, fatalErr error) {
 	var out string
 	var pErr error
@@ -212,6 +231,7 @@ func (f *SQLFormatter) parseAndPrint(
 			logger:      f.Logger,
 			errs:        errs,
 			tree:        tree,
+			directives:  dirPlan,
 		}
 
 		p.accept(root, printerData{})
@@ -296,6 +316,30 @@ func Format(script string, opts *PrintOptions) (string, error) {
 	bqf := NewBigQueryFormatter(WithPrintOptions(opts))
 
 	return bqf.Format(script)
+}
+
+func (f *SQLFormatter) prepareDirectivePlan(input string, opts *PrintOptions) (*formatDirectives, *PrintOptions, bool) {
+	dirPlan := resolveFormatDirectives(input, input, opts)
+	if dirPlan == nil {
+		return nil, opts, false
+	}
+
+	for _, w := range dirPlan.warnings {
+		f.warn(w)
+		if f.WarningFunc != nil {
+			f.WarningFunc(w)
+		}
+	}
+
+	if dirPlan.skipFile {
+		return dirPlan, opts, true
+	}
+
+	if dirPlan.fileOpts != nil {
+		opts = dirPlan.fileOpts
+	}
+
+	return dirPlan, opts, false
 }
 
 func rowsTrimRight(s string) string {

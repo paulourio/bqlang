@@ -26,9 +26,10 @@ type formatRequest struct {
 // formatResponse is the outcome of formatChecked. Stage names the step that
 // failed; it is empty on success.
 type formatResponse struct {
-	Result string `json:"result,omitempty"`
-	Stage  string `json:"stage,omitempty"`
-	Err    string `json:"err,omitempty"`
+	Result   string   `json:"result,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+	Stage    string   `json:"stage,omitempty"`
+	Err      string   `json:"err,omitempty"`
 }
 
 const (
@@ -40,7 +41,14 @@ const (
 // formatChecked formats input and checks that formatting the result again
 // changes nothing. logger, when non-nil, receives the first pass's trace.
 func formatChecked(input string, opts *formatter.PrintOptions, logger *log.Logger) formatResponse {
-	fmtOpts := []formatter.Option{formatter.WithPrintOptions(opts)}
+	var warnings []string
+
+	fmtOpts := []formatter.Option{
+		formatter.WithPrintOptions(opts),
+		formatter.WithWarningFunc(func(msg string) {
+			warnings = append(warnings, msg)
+		}),
+	}
 	if logger != nil {
 		fmtOpts = append(fmtOpts, formatter.WithLogger(logger))
 	}
@@ -49,21 +57,22 @@ func formatChecked(input string, opts *formatter.PrintOptions, logger *log.Logge
 
 	result, err := f.Format(input)
 	if err != nil {
-		return formatResponse{Stage: stageFormat, Err: err.Error()}
+		return formatResponse{Stage: stageFormat, Err: err.Error(), Warnings: warnings}
 	}
 
 	f.Logger = nil
+	f.WarningFunc = nil
 
 	again, err := f.Format(result)
 	if err != nil {
-		return formatResponse{Stage: stageReformat, Err: err.Error()}
+		return formatResponse{Stage: stageReformat, Err: err.Error(), Warnings: warnings}
 	}
 
 	if result != again {
-		return formatResponse{Stage: stageIdempotent}
+		return formatResponse{Stage: stageIdempotent, Warnings: warnings}
 	}
 
-	return formatResponse{Result: result}
+	return formatResponse{Result: result, Warnings: warnings}
 }
 
 // err returns the error processFile reports for r, with the same text
