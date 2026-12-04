@@ -409,7 +409,17 @@ func (w *flatASTTokenWalker) handleTypeOrDMLNode(id uint32) bool {
 		googlesql.ASTNodeKindAstDeleteStatement,
 		googlesql.ASTNodeKindAstMergeStatement,
 		googlesql.ASTNodeKindAstDropStatement:
-		tp := w.flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		tp := sqlir.InvalidNode
+		for c := w.flat.Nodes[id].FirstChild; c != sqlir.InvalidNode; c = w.flat.Nodes[c].NextSibling {
+			if w.flat.Kind(c) == googlesql.ASTNodeKindAstHint {
+				continue
+			}
+			if w.flat.Kind(c) == googlesql.ASTNodeKindAstPathExpression {
+				tp = c
+			}
+
+			break
+		}
 		w.emitPathExpr(tp, TokenClass, ModModification)
 		w.walkChildrenExcept(id, tp)
 		return true
