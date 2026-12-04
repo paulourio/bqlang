@@ -150,7 +150,8 @@ func unreferencedCTESuggestion(snap *DocumentSnapshot, st inlineStatement, off i
 
 	// The final query starts at the first top-level SELECT or FROM after
 	// the WITH clause; FROM must be at its top level.
-	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
+	var scopeBuf tokscan.ParenScopeBuf
+	pIdx := scopeBuf.Build(r.src, r.toks)
 	if pIdx.OpenDepthEnd != 0 {
 		return nil
 	}
@@ -190,9 +191,9 @@ func topLevelInlineCTEs(r inlineToks, pIdx *tokscan.ParenScopeIndex) []tokscan.C
 		if tok.Kind != syntax.TokenIdent {
 			return false
 		}
-		upper := strings.ToUpper(tok.Text(r.src))
+		txt := tok.Text(r.src)
 
-		return !continuationKeywords[upper] && !isTablePathReservedKeyword(r.src, tok)
+		return !isContinuationKeyword(txt) && !isTablePathReservedName(txt)
 	})
 
 	var topCTEs []tokscan.CTE

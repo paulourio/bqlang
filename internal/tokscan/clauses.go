@@ -138,6 +138,17 @@ type FromItem struct {
 	Explicit bool
 }
 
+// FromItemSpan describes a FROM/JOIN table item whose path segments live at
+// parts[PartStart:PartEnd] in a caller-owned flat segment slice.
+type FromItemSpan struct {
+	PartStart int
+	PartEnd   int
+	Alias     string
+	StartIdx  int
+	NextIdx   int
+	Explicit  bool
+}
+
 // ScanFromItems extracts table references and optional aliases from
 // nonTrivia[startIdx:endIdx] (where startIdx is the token after FROM) at
 // baseDepth in a single O(M) pass. It skips parenthesized subqueries and
@@ -152,13 +163,46 @@ func ScanFromItems(
 	isStopIdent func(string) bool,
 	isAliasStop func(string) bool,
 ) ([]FromItem, bool) {
-	if startIdx < 0 || startIdx >= endIdx || endIdx > len(nonTrivia) {
+	spans, parts, ok := ScanFromItemsFlat(nil, nil, src, nonTrivia, idx, startIdx, endIdx, isStopIdent, isAliasStop)
+	if !ok {
 		return nil, false
+	}
+
+	items := make([]FromItem, len(spans))
+	for i, sp := range spans {
+		items[i] = FromItem{
+			Parts:    parts[sp.PartStart:sp.PartEnd:sp.PartEnd],
+			Alias:    sp.Alias,
+			StartIdx: sp.StartIdx,
+			NextIdx:  sp.NextIdx,
+			Explicit: sp.Explicit,
+		}
+	}
+
+	return items, true
+}
+
+// ScanFromItemsFlat extracts table references and optional aliases into
+// caller-provided flat slices dst and partsDst without slice-of-slices pointer
+// aliasing, enabling zero-allocation scanning with stack-backed buffers.
+func ScanFromItemsFlat(
+	dst []FromItemSpan,
+	partsDst []string,
+	src string,
+	nonTrivia []syntax.Token,
+	idx *ParenScopeIndex,
+	startIdx, endIdx int,
+	isStopIdent func(string) bool,
+	isAliasStop func(string) bool,
+) ([]FromItemSpan, []string, bool) {
+	if startIdx < 0 || startIdx >= endIdx || endIdx > len(nonTrivia) {
+		return nil, nil, false
 	}
 
 	baseDepth := idx.DepthAt(startIdx)
 	cur := NewCursor(src, nonTrivia)
-	var items []FromItem
+	items := dst[:0]
+	parts := partsDst[:0]
 
 	for i := startIdx; i < endIdx; {
 		atItem := i == startIdx ||
@@ -181,24 +225,66 @@ func ScanFromItems(
 			continue
 		}
 
+		partStart := len(parts)
 		cur.SetPos(i)
-		dp, ok := ReadDottedPath(&cur, isStopIdent)
-		if !ok || len(dp.Parts) == 0 || dp.NextIdx > endIdx {
-			return nil, false
+		nextPathIdx, newParts, ok := readDottedPathFlat(&cur, parts, isStopIdent)
+		if !ok || len(newParts) == partStart || nextPathIdx > endIdx {
+			return nil, nil, false
 		}
+		parts = newParts
 
-		alias, explicit, next := readOptionalAlias(src, nonTrivia, dp.NextIdx, endIdx, isAliasStop)
-		items = append(items, FromItem{
-			Parts:    dp.Parts,
-			Alias:    alias,
-			StartIdx: i,
-			NextIdx:  next,
-			Explicit: explicit,
+		alias, explicit, next := readOptionalAlias(src, nonTrivia, nextPathIdx, endIdx, isAliasStop)
+		items = append(items, FromItemSpan{
+			PartStart: partStart,
+			PartEnd:   len(parts),
+			Alias:     alias,
+			StartIdx:  i,
+			NextIdx:   next,
+			Explicit:  explicit,
 		})
 		i = next
 	}
 
-	return items, len(items) > 0
+	return items, parts, len(items) > 0
+}
+
+func readDottedPathFlat(cur *Cursor, parts []string, isStopIdent func(string) bool) (nextIdx int, outParts []string, ok bool) {
+	start := cur.pos
+	tok, has := cur.At(start)
+	if !has || !validPathStart(cur.src, tok, isStopIdent) {
+		return start, parts, false
+	}
+
+	baseLen := len(parts)
+	parts = appendSegmentParts(parts, cur.src, tok)
+	if len(parts) == baseLen {
+		return start, parts, false
+	}
+
+	idx := start + 1
+	for idx < len(cur.toks) && cur.IsPunctAt(idx, ".") {
+		dotTok := cur.toks[idx]
+		if idx+1 >= len(cur.toks) || !IsIdentOrBacktick(cur.toks[idx+1]) {
+			break
+		}
+
+		seg := cur.toks[idx+1]
+		if seg.Kind == syntax.TokenIdent && isStopIdent != nil && seg.Start > dotTok.End && isStopIdent(seg.Text(cur.src)) {
+			break
+		}
+
+		prevLen := len(parts)
+		parts = appendSegmentParts(parts, cur.src, seg)
+		if len(parts) == prevLen {
+			break
+		}
+
+		idx += 2
+	}
+
+	cur.pos = idx
+
+	return idx, parts, true
 }
 
 // FindTablePartsForAlias scans FROM, JOIN, and FROM-clause comma-join items in
@@ -276,10 +362,26 @@ func matchTablePartsForAliasAt(
 }
 
 func isFromClauseEndKeyword(cur Cursor, i int) bool {
-	switch cur.UpperAt(i) {
-	case "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT",
-		"UNION", "INTERSECT", "EXCEPT", "SELECT", "SET", "VALUES":
-		return true
+	if i < 0 || i >= len(cur.toks) || cur.toks[i].Kind != syntax.TokenIdent {
+		return false
+	}
+
+	w := cur.toks[i].Text(cur.src)
+	switch len(w) {
+	case 3:
+		return strings.EqualFold(w, "SET")
+	case 5:
+		return strings.EqualFold(w, "WHERE") || strings.EqualFold(w, "GROUP") ||
+			strings.EqualFold(w, "ORDER") || strings.EqualFold(w, "LIMIT") ||
+			strings.EqualFold(w, "UNION")
+	case 6:
+		return strings.EqualFold(w, "HAVING") || strings.EqualFold(w, "WINDOW") ||
+			strings.EqualFold(w, "EXCEPT") || strings.EqualFold(w, "SELECT") ||
+			strings.EqualFold(w, "VALUES")
+	case 7:
+		return strings.EqualFold(w, "QUALIFY")
+	case 9:
+		return strings.EqualFold(w, "INTERSECT")
 	default:
 		return false
 	}

@@ -28,17 +28,25 @@ type DottedPath struct {
 // rejected, and an unquoted post-dot token separated by whitespace matching
 // isStopIdent stops the path with TrailingDot=true.
 func ReadDottedPath(cur *Cursor, isStopIdent func(string) bool) (DottedPath, bool) {
+	return ReadDottedPathInto(cur, nil, isStopIdent)
+}
+
+// ReadDottedPathInto reads a dot-separated identifier/backtick path like
+// ReadDottedPath, appending path segments into partsDst when capacity allows.
+func ReadDottedPathInto(cur *Cursor, partsDst []string, isStopIdent func(string) bool) (DottedPath, bool) {
 	start := cur.pos
 	tok, ok := cur.At(start)
 	if !ok || !validPathStart(cur.src, tok, isStopIdent) {
 		return DottedPath{}, false
 	}
 
-	parts := appendSegmentParts(nil, cur.src, tok)
-	if len(parts) == 0 {
+	baseLen := len(partsDst)
+	parts := appendSegmentParts(partsDst, cur.src, tok)
+	if len(parts) == baseLen {
 		return DottedPath{}, false
 	}
 
+	parts = parts[baseLen:]
 	lastName := parts[len(parts)-1]
 	out := DottedPath{
 		Parts:       parts,
@@ -67,15 +75,15 @@ func ReadDottedPath(cur *Cursor, isStopIdent func(string) bool) (DottedPath, boo
 			break
 		}
 
-		segParts := appendSegmentParts(nil, cur.src, seg)
-		if len(segParts) == 0 {
+		prevLen := len(out.Parts)
+		out.Parts = appendSegmentParts(out.Parts, cur.src, seg)
+		if len(out.Parts) == prevLen {
 			out.TrailingDot = true
 			break
 		}
 
-		out.Parts = append(out.Parts, segParts...)
 		out.End = seg.End
-		out.LastName = segParts[len(segParts)-1]
+		out.LastName = out.Parts[len(out.Parts)-1]
 		out.LastStart = seg.Start
 		out.LastEnd = seg.End
 		out.LastTokIdx = idx + 1

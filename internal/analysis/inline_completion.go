@@ -39,12 +39,14 @@ func (e *Engine) InlineComplete(ctx context.Context, uri string, pos syntax.Posi
 		return nil, err
 	}
 
-	snap, err := e.Snapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.InlineComplete(ctx, pos)
+	s := Snapshot{engine: e, entry: entry, snap: snap}
+
+	return s.InlineComplete(ctx, pos)
 }
 
 // InlineComplete returns ghost text for the cursor at pos in this snapshot.
@@ -74,7 +76,8 @@ func (s *Snapshot) InlineComplete(ctx context.Context, pos syntax.Position) ([]I
 		return s, nil
 	}
 
-	st := inlineStatementAt(snap, off)
+	var beforeBuf [16]syntax.Token
+	st := inlineStatementAt(snap, off, beforeBuf[:0])
 	if len(st.before) == 0 || st.continues {
 		return nil, nil
 	}
@@ -111,7 +114,7 @@ type inlineStatement struct {
 	continues bool
 }
 
-func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
+func inlineStatementAt(snap *DocumentSnapshot, off int, dst []syntax.Token) inlineStatement {
 	start, end := 0, len(snap.Text)
 	// The last statement that starts at or before off; bounds are sorted.
 	bounds := statementBounds(snap)
@@ -132,7 +135,7 @@ func inlineStatementAt(snap *DocumentSnapshot, off int) inlineStatement {
 	})
 	stop := max(off, end)
 
-	var st inlineStatement
+	st := inlineStatement{before: dst[:0]}
 	for _, t := range snap.Tokens[tokIdx:] {
 		if t.Start >= stop {
 			break
@@ -377,7 +380,7 @@ func operandEnd(src string, toks []syntax.Token, i int) bool {
 		syntax.TokenParam, syntax.TokenSysVar:
 		return true
 	case syntax.TokenIdent:
-		return !continuationKeywords[strings.ToUpper(t.Text(src))]
+		return !isContinuationKeyword(t.Text(src))
 	case syntax.TokenPunct:
 		text := t.Text(src)
 
@@ -387,6 +390,12 @@ func operandEnd(src string, toks []syntax.Token, i int) bool {
 	default:
 		return false
 	}
+}
+
+func isContinuationKeyword(w string) bool {
+	v, _ := lookupUpperASCII(continuationKeywords, w)
+
+	return v
 }
 
 // continuationKeywords cannot end an expression or a clause.
@@ -467,7 +476,8 @@ func conditionComplete(src string, toks []syntax.Token, simple bool) bool {
 		return false
 	}
 
-	pIdx := tokscan.BuildParenScopeIndex(src, toks)
+	var scopeBuf tokscan.ParenScopeBuf
+	pIdx := scopeBuf.Build(src, toks)
 	if pIdx.OpenDepthEnd != 0 {
 		return false
 	}
@@ -519,7 +529,7 @@ func formatKeywords(text string, opts *formatter.PrintOptions) string {
 // jinjaCloser suggests the end tag of the innermost open Jinja block on a
 // blank line inside its body.
 func jinjaCloser(snap *DocumentSnapshot, off int) []InlineSuggestion {
-	if !lineBlankBefore(snap.Text, off) {
+	if !snap.TriggerMask.Has(syntax.MaskHasJinja) || !lineBlankBefore(snap.Text, off) {
 		return nil
 	}
 
@@ -577,52 +587,89 @@ func jinjaCloser(snap *DocumentSnapshot, off int) []InlineSuggestion {
 // filter never costs more than it says. Tables that require a partition
 // filter come first.
 func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
-	if !spaceBefore(snap.Text, off) || snap.Store == nil {
+	n := len(st.before)
+	if n < 2 || !spaceBefore(snap.Text, off) || snap.Store == nil || !operandEnd(snap.Text, st.before, n-1) {
+		return nil
+	}
+
+	var scopeBuf tokscan.ParenScopeBuf
+	pIdx := scopeBuf.Build(snap.Text, st.before)
+	if pIdx.OpenDepthEnd != 0 {
 		return nil
 	}
 
 	r := inlineToks{src: snap.Text, toks: st.before}
+	from := lastTopLevelWord(r, &pIdx, "FROM")
+	if from < 0 {
+		return nil
+	}
 
-	scope, ok := partitionFilterScope(r)
+	where, ok := whereAfterFrom(r, &pIdx, from)
 	if !ok {
 		return nil
 	}
 
-	var cteNames map[string]struct{}
-	for _, cte := range tokscan.ScanCTEs(snap.Text, st.before, &scope.parenIdx, nil) {
-		if cteNames == nil {
-			cteNames = make(map[string]struct{})
-		}
-		cteNames[strings.ToLower(cte.Name)] = struct{}{}
+	clauseEnd := n
+	if where >= 0 {
+		clauseEnd = where
 	}
 
-	var tables []inlineTable
-	for _, it := range scope.items {
-		if len(it.parts) == 1 {
-			if _, isCTE := cteNames[strings.ToLower(it.parts[0])]; isCTE {
-				continue
-			}
+	var (
+		itemBuf [4]tokscan.FromItemSpan
+		partBuf [8]string
+	)
+	items, parts, ok := tokscan.ScanFromItemsFlat(
+		itemBuf[:0], partBuf[:0],
+		snap.Text, st.before, &pIdx,
+		from+1, clauseEnd,
+		isInlineFromStopWord, isInlineFromStopWord,
+	)
+	if !ok || !lastJoinHasCondition(r, &pIdx, from, clauseEnd) {
+		return nil
+	}
+
+	var ctes []tokscan.CTE
+	if hasSinglePartFromItem(items) && hasWithToken(snap.Text, st.before) {
+		ctes = tokscan.ScanCTEs(snap.Text, st.before, &pIdx, nil)
+	}
+
+	var tablesBuf [4]inlineTable
+	tables := tablesBuf[:0]
+	for _, it := range items {
+		itemParts := parts[it.PartStart:it.PartEnd]
+		if len(itemParts) == 1 && hasCTENamed(ctes, itemParts[0]) {
+			continue
 		}
 
-		if t, ok := cachedTable(snap, it.parts, it.alias); ok && t.meta.TimePartitioning != nil && !scope.filters(t.meta) {
+		if t, ok := cachedTable(snap, itemParts, it.Alias); ok && t.meta.TimePartitioning != nil && !whereFiltersPartition(snap.Text, st.before, where, t.meta) {
 			tables = append(tables, t)
 		}
 	}
 
-	slices.SortStableFunc(tables, func(a, b inlineTable) int {
-		return boolRank(b.meta.RequirePartitionFilter) - boolRank(a.meta.RequirePartitionFilter)
-	})
+	if len(tables) == 0 {
+		return nil
+	}
 
-	preds := combinedPartitionPredicates(snap, tables, len(scope.items) > 1)
+	if len(tables) > 1 {
+		slices.SortStableFunc(tables, func(a, b inlineTable) int {
+			return boolRank(b.meta.RequirePartitionFilter) - boolRank(a.meta.RequirePartitionFilter)
+		})
+	}
+
+	preds := combinedPartitionPredicates(snap, tables, len(items) > 1)
 	if len(preds) == 0 {
 		return nil
 	}
 
-	lead := formatter.FormatKeyword("WHERE", snap.PrintOptions) + " "
+	return formatPartitionSuggestions(snap.PrintOptions, preds, from, where)
+}
+
+func formatPartitionSuggestions(opts *formatter.PrintOptions, preds []string, from, where int) []InlineSuggestion {
+	lead := formatter.FormatKeyword("WHERE", opts) + " "
 	switch {
-	case scope.where >= 0:
-		lead = formatter.FormatKeyword("AND", snap.PrintOptions) + " "
-	case scope.from == 0:
+	case where >= 0:
+		lead = formatter.FormatKeyword("AND", opts) + " "
+	case from == 0:
 		// A query that starts with FROM is pipe syntax.
 		lead = "|> " + lead
 	}
@@ -633,6 +680,36 @@ func partitionFilterSuggestions(snap *DocumentSnapshot, st inlineStatement, off 
 	}
 
 	return out
+}
+
+func hasSinglePartFromItem(items []tokscan.FromItemSpan) bool {
+	for _, it := range items {
+		if it.PartEnd-it.PartStart == 1 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasWithToken(src string, toks []syntax.Token) bool {
+	for _, t := range toks {
+		if t.Kind == syntax.TokenIdent && strings.EqualFold(t.Text(src), "WITH") {
+			return true
+		}
+	}
+
+	return false
+}
+
+func hasCTENamed(ctes []tokscan.CTE, name string) bool {
+	for _, c := range ctes {
+		if strings.EqualFold(c.Name, name) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func boolRank(b bool) int {
@@ -650,12 +727,22 @@ func boolRank(b bool) int {
 func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, qualify bool) []string {
 	zone := partitionZoneUTC(snap)
 
+	if len(tables) == 1 {
+		t := tables[0]
+		qual := ""
+		if qualify || t.qual != t.tableName {
+			qual = t.qual
+		}
+
+		return partitionPredicates(t.meta, qual, zone, snap.PrintOptions)
+	}
+
 	var per [][]string
 
 	most := 0
 	for _, t := range tables {
 		qual := ""
-		if qualify || t.qual != t.parts[len(t.parts)-1] {
+		if qualify || t.qual != t.tableName {
 			qual = t.qual
 		}
 
@@ -668,93 +755,49 @@ func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, q
 		most = max(most, len(preds))
 	}
 
+	if len(per) == 1 {
+		return per[0]
+	}
+
+	andSep := " " + formatter.FormatKeyword("AND", snap.PrintOptions) + " "
 	out := make([]string, most)
+	parts := make([]string, len(per))
 	for k := range most {
-		parts := make([]string, len(per))
 		for i, preds := range per {
 			parts[i] = preds[min(k, len(preds)-1)]
 		}
 
-		out[k] = strings.Join(parts, " "+formatter.FormatKeyword("AND", snap.PrintOptions)+" ")
+		out[k] = strings.Join(parts, andSep)
 	}
 
 	return out
 }
 
-// partitionScope is the FROM clause the cursor ends, or the WHERE
-// condition after it.
-type partitionScope struct {
-	from     int // index of FROM
-	where    int // index of WHERE, or -1 at the end of the FROM clause
-	items    []fromItem
-	r        inlineToks
-	parenIdx tokscan.ParenScopeIndex
-	end      int
-}
-
-type fromItem struct {
-	parts []string
-	alias string
-}
-
-// filters reports whether the WHERE condition already names the table's
-// partition column, or its ingestion-time pseudo-column.
-func (s partitionScope) filters(meta *catalog.TableMeta) bool {
-	if s.where < 0 {
+// whereFiltersPartition reports whether the WHERE condition starting at where
+// already names the table's partition column or ingestion-time pseudo-column.
+func whereFiltersPartition(src string, toks []syntax.Token, where int, meta *catalog.TableMeta) bool {
+	if where < 0 {
 		return false
 	}
 
-	names := []string{"_PARTITIONDATE", "_PARTITIONTIME"}
+	var namesBuf [2]string
+	names := namesBuf[:2]
+	names[0], names[1] = "_PARTITIONDATE", "_PARTITIONTIME"
 	if f := meta.TimePartitioning.Field; f != "" {
-		names = []string{f}
+		names = namesBuf[:1]
+		names[0] = f
 	}
 
-	for i := s.where + 1; i < s.end; i++ {
+	for i := where + 1; i < len(toks); i++ {
+		tokText := strings.Trim(toks[i].Text(src), "`")
 		for _, n := range names {
-			if strings.EqualFold(strings.Trim(s.r.text(i), "`"), n) {
+			if strings.EqualFold(tokText, n) {
 				return true
 			}
 		}
 	}
 
 	return false
-}
-
-// partitionFilterScope finds the last top-level FROM of the statement and
-// checks that the cursor ends its clause, or ends a WHERE condition right
-// after it, with a complete operand.
-func partitionFilterScope(r inlineToks) (partitionScope, bool) {
-	n := len(r.toks)
-	if n < 2 {
-		return partitionScope{}, false
-	}
-
-	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
-	if pIdx.OpenDepthEnd != 0 || !operandEnd(r.src, r.toks, n-1) {
-		return partitionScope{}, false
-	}
-
-	from := lastTopLevelWord(r, &pIdx, "FROM")
-	if from < 0 {
-		return partitionScope{}, false
-	}
-
-	where, ok := whereAfterFrom(r, &pIdx, from)
-	if !ok {
-		return partitionScope{}, false
-	}
-
-	clauseEnd := n
-	if where >= 0 {
-		clauseEnd = where
-	}
-
-	items, ok := fromClauseItems(r, &pIdx, from, clauseEnd)
-	if !ok || !lastJoinHasCondition(r, &pIdx, from, clauseEnd) {
-		return partitionScope{}, false
-	}
-
-	return partitionScope{from: from, where: where, items: items, r: r, parenIdx: pIdx, end: n}, true
 }
 
 // lastTopLevelWord returns the index of the last word outside brackets, or
@@ -828,32 +871,8 @@ func lastJoinHasCondition(r inlineToks, pIdx *tokscan.ParenScopeIndex, from, end
 	return hasCond
 }
 
-// fromClauseItems reads the table items of the FROM clause in
-// toks[from+1:end]: the paths after FROM, after top-level commas and after
-// JOIN, with their aliases. Subqueries and UNNEST are not tables and are
-// left out; a clause that does not read as items returns false.
-func fromClauseItems(r inlineToks, pIdx *tokscan.ParenScopeIndex, from, end int) ([]fromItem, bool) {
-	isStop := func(w string) bool {
-		upper := strings.ToUpper(w)
-		if continuationKeywords[upper] {
-			return true
-		}
-		_, reserved := tablePathReservedKeywords[upper]
-
-		return reserved
-	}
-
-	scanned, ok := tokscan.ScanFromItems(r.src, r.toks, pIdx, from+1, end, isStop, isStop)
-	if !ok {
-		return nil, false
-	}
-
-	items := make([]fromItem, len(scanned))
-	for i, it := range scanned {
-		items[i] = fromItem{parts: it.Parts, alias: it.Alias}
-	}
-
-	return items, true
+func isInlineFromStopWord(w string) bool {
+	return isContinuationKeyword(w) || isTablePathReservedName(w)
 }
 
 // partitionZoneUTC returns the zone argument when BQC011, which reports an

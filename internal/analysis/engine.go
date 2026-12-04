@@ -1819,6 +1819,49 @@ func appendUniqueTableRefs(dst, add []catalog.TableRef) []catalog.TableRef {
 }
 
 func tableRefFromPath(parts []string, defaultProj, defaultDS string) catalog.TableRef {
+	var buf [3]string
+	n := 0
+	for _, raw := range parts {
+		seg := strings.Trim(raw, "`")
+		if seg == "" {
+			continue
+		}
+		if n >= len(buf) {
+			return tableRefFromPathSlow(parts, defaultProj, defaultDS)
+		}
+		buf[n] = seg
+		n++
+	}
+
+	if n == 1 && strings.IndexByte(buf[0], '.') >= 0 {
+		seg0 := buf[0]
+		n = 0
+		for seg := range strings.SplitSeq(seg0, ".") {
+			seg = strings.Trim(seg, "`")
+			if seg == "" {
+				continue
+			}
+			if n >= len(buf) {
+				return tableRefFromPathSlow(parts, defaultProj, defaultDS)
+			}
+			buf[n] = seg
+			n++
+		}
+	}
+
+	switch n {
+	case 1:
+		return catalog.TableRef{Project: defaultProj, Dataset: defaultDS, Table: buf[0]}
+	case 2:
+		return catalog.TableRef{Project: defaultProj, Dataset: buf[0], Table: buf[1]}
+	case 3:
+		return catalog.TableRef{Project: buf[0], Dataset: buf[1], Table: buf[2]}
+	default:
+		return catalog.TableRef{}
+	}
+}
+
+func tableRefFromPathSlow(parts []string, defaultProj, defaultDS string) catalog.TableRef {
 	norm := normalizeASTTableParts(parts)
 	if len(norm) > 3 {
 		norm = []string{

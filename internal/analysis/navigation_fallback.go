@@ -1089,12 +1089,46 @@ func buildBareAliasExcludedKeywords() map[string]struct{} {
 	return out
 }
 
+func lookupUpperASCII[V any](m map[string]V, key string) (V, bool) {
+	if len(key) > 32 {
+		v, ok := m[strings.ToUpper(key)]
+
+		return v, ok
+	}
+
+	var buf [32]byte
+	changed := false
+	for i := range len(key) {
+		c := key[i]
+		if c >= 0x80 {
+			v, ok := m[strings.ToUpper(key)]
+
+			return v, ok
+		}
+		if 'a' <= c && c <= 'z' {
+			c -= 'a' - 'A'
+			changed = true
+		}
+		buf[i] = c
+	}
+
+	if !changed {
+		v, ok := m[key]
+
+		return v, ok
+	}
+
+	v, ok := m[string(buf[:len(key)])]
+
+	return v, ok
+}
+
 func isTablePathReservedKeyword(src string, tok syntax.Token) bool {
 	if tok.Kind != syntax.TokenIdent {
 		return false
 	}
 
-	_, isReserved := tablePathReservedKeywords[strings.ToUpper(tok.Text(src))]
+	_, isReserved := lookupUpperASCII(tablePathReservedKeywords, tok.Text(src))
 
 	return isReserved
 }
@@ -1120,7 +1154,7 @@ func isBareAliasIdent(src string, tok syntax.Token) bool {
 		return false
 	}
 
-	_, excluded := bareAliasExcludedKeywords[strings.ToUpper(tok.Text(src))]
+	_, excluded := lookupUpperASCII(bareAliasExcludedKeywords, tok.Text(src))
 
 	return !excluded
 }
@@ -3460,7 +3494,7 @@ func readDottedPathParts(src string, nonTrivia []syntax.Token, start int) []stri
 }
 
 func isTablePathReservedName(word string) bool {
-	_, isReserved := tablePathReservedKeywords[strings.ToUpper(word)]
+	_, isReserved := lookupUpperASCII(tablePathReservedKeywords, word)
 
 	return isReserved
 }

@@ -37,8 +37,16 @@ func (r inlineToks) isName(i int) bool {
 	}
 
 	k := r.toks[i].Kind
+	if k == syntax.TokenBacktickIdent {
+		return true
+	}
+	if k != syntax.TokenIdent {
+		return false
+	}
 
-	return k == syntax.TokenBacktickIdent || (k == syntax.TokenIdent && !continuationKeywords[r.word(i)] && !isTablePathReservedKeyword(r.src, r.toks[i]))
+	txt := r.toks[i].Text(r.src)
+
+	return !isContinuationKeyword(txt) && !isTablePathReservedName(txt)
 }
 
 // path reads a table path starting at i, returning its parts, split at
@@ -78,9 +86,9 @@ func (r inlineToks) alias(i int) (string, int) {
 // inlineTable is a table the statement reads, with the name that
 // qualifies its columns: its alias, or its last path part.
 type inlineTable struct {
-	meta  *catalog.TableMeta
-	qual  string
-	parts []string
+	meta      *catalog.TableMeta
+	qual      string
+	tableName string
 }
 
 func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTable, bool) {
@@ -95,12 +103,13 @@ func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTa
 		return inlineTable{}, false
 	}
 
+	tableName := parts[len(parts)-1]
 	qual := alias
 	if qual == "" {
-		qual = parts[len(parts)-1]
+		qual = tableName
 	}
 
-	return inlineTable{meta: meta, qual: qual, parts: parts}, true
+	return inlineTable{meta: meta, qual: qual, tableName: tableName}, true
 }
 
 // columnNames returns the table's top-level column names, in schema order.
@@ -136,7 +145,7 @@ func quoteName(name string) string {
 		}
 	}
 
-	if _, kw := bareAliasExcludedKeywords[strings.ToUpper(name)]; kw || !plain {
+	if _, kw := lookupUpperASCII(bareAliasExcludedKeywords, name); kw || !plain {
 		return "`" + name + "`"
 	}
 
@@ -147,10 +156,14 @@ func quoteName(name string) string {
 // statement before the cursor calls for, or nil.
 func boilerplateSuggestions(snap *DocumentSnapshot, st inlineStatement, off int) []InlineSuggestion {
 	r := inlineToks{src: snap.Text, toks: st.before}
-	for _, fn := range []func(*DocumentSnapshot, inlineToks, int) string{insertColumnList, joinColumn, mergeAction} {
-		if text := fn(snap, r, off); text != "" {
-			return []InlineSuggestion{{Text: text}}
-		}
+	if text := insertColumnList(snap, r, off); text != "" {
+		return []InlineSuggestion{{Text: text}}
+	}
+	if text := joinColumn(snap, r, off); text != "" {
+		return []InlineSuggestion{{Text: text}}
+	}
+	if text := mergeAction(snap, r, off); text != "" {
+		return []InlineSuggestion{{Text: text}}
 	}
 
 	return nil
@@ -447,7 +460,8 @@ func mergeTables(snap *DocumentSnapshot, r inlineToks) (target, source inlineTab
 // mergeOnKeys returns the lower-case names between ON, at index on, and the
 // first top-level WHEN, and the index of the last top-level WHEN, or -1.
 func mergeOnKeys(r inlineToks, on int) (map[string]bool, int) {
-	pIdx := tokscan.BuildParenScopeIndex(r.src, r.toks)
+	var scopeBuf tokscan.ParenScopeBuf
+	pIdx := scopeBuf.Build(r.src, r.toks)
 	first, last := -1, -1
 	for j := on + 1; j < len(r.toks); j++ {
 		if pIdx.DepthAt(j) == 0 && strings.EqualFold(r.text(j), "WHEN") {

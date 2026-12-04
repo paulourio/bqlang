@@ -232,3 +232,52 @@ func TestScanCTEsAndFromItems(t *testing.T) {
 	foundParts := tokscan.FindTablePartsForAlias(sql, nt, "usr", isKW)
 	assert.Equal(t, []string{"p", "d", "users"}, foundParts)
 }
+
+func TestParenScopeBufAndScanFromItemsIntoZeroAlloc(t *testing.T) {
+	sql := "SELECT o.id FROM p.d.orders o JOIN p.d.users AS usr ON o.uid = usr.id"
+	nt := tokscan.NonTrivia(syntax.Scan(sql))
+
+	fromIdx, joinOnIdx := -1, len(nt)
+	for i, tk := range nt {
+		if strings.EqualFold(tk.Text(sql), "FROM") {
+			fromIdx = i
+			break
+		}
+	}
+	require.Positive(t, fromIdx)
+
+	isStop := func(w string) bool {
+		return strings.EqualFold(w, "JOIN") || strings.EqualFold(w, "ON") || strings.EqualFold(w, "AS")
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		var scopeBuf tokscan.ParenScopeBuf
+		idx := scopeBuf.Build(sql, nt)
+
+		var itemBuf [4]tokscan.FromItemSpan
+		var partBuf [8]string
+		items, parts, ok := tokscan.ScanFromItemsFlat(itemBuf[:0], partBuf[:0], sql, nt, &idx, fromIdx+1, joinOnIdx, isStop, isStop)
+		if !ok || len(items) != 2 || len(parts) != 6 {
+			t.Fatalf("unexpected items: ok=%v len=%d parts=%d", ok, len(items), len(parts))
+		}
+	})
+	assert.Zero(t, allocs)
+
+	// Verify overflow (> 64 non-trivia tokens) falls back cleanly and matches BuildParenScopeIndex.
+	var longSQL strings.Builder
+	longSQL.WriteString("SELECT ")
+	for i := range 40 {
+		if i > 0 {
+			longSQL.WriteString(", ")
+		}
+		longSQL.WriteString("(a + b)")
+	}
+	longStr := longSQL.String()
+	longNT := tokscan.NonTrivia(syntax.Scan(longStr))
+	require.Greater(t, len(longNT), 64)
+
+	var buf tokscan.ParenScopeBuf
+	got := buf.Build(longStr, longNT)
+	want := tokscan.BuildParenScopeIndex(longStr, longNT)
+	assert.Equal(t, want, got)
+}

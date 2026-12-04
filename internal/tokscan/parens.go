@@ -7,6 +7,19 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
+const (
+	parenInlineScopes = 8
+	parenInlineTokens = 64
+)
+
+// ParenScopeBuf provides stack-allocatable backing storage for
+// BuildParenScopeIndex so callers scanning typical single statements (up to 64
+// non-trivia tokens and 7 parenthesized scopes) perform zero heap allocations.
+type ParenScopeBuf struct {
+	scopes [parenInlineScopes]Scope
+	ints   [3 * parenInlineTokens]int
+}
+
 // Scope describes one parenthesized lexical scope (with Scope 0 being the
 // top-level statement scope).
 type Scope struct {
@@ -35,11 +48,43 @@ type delimFrame struct {
 	scopeID int
 }
 
+// Build computes parenthesis scopes, bracket matches, and per-token depths
+// using b's inline backing arrays when len(nonTrivia) <= 64.
+func (b *ParenScopeBuf) Build(src string, nonTrivia []syntax.Token) ParenScopeIndex {
+	n := len(nonTrivia)
+	if b != nil && n <= parenInlineTokens {
+		scopes := b.scopes[:1]
+		tokScopeID := b.ints[:n:n]
+		match := b.ints[n : 2*n : 2*n]
+		depth := b.ints[2*n : 3*n : 3*n]
+
+		return buildParenScopeIndexInto(src, nonTrivia, scopes, tokScopeID, match, depth)
+	}
+
+	return BuildParenScopeIndex(src, nonTrivia)
+}
+
 // BuildParenScopeIndex computes parenthesis scopes, bracket matches, and
 // per-token depths in a single O(M) pass over nonTrivia.
 func BuildParenScopeIndex(src string, nonTrivia []syntax.Token) ParenScopeIndex {
 	n := len(nonTrivia)
-	scopes := make([]Scope, 1, 8)
+	scopes := make([]Scope, 1, parenInlineScopes)
+	backing := make([]int, 3*n)
+	tokScopeID := backing[:n:n]
+	match := backing[n : 2*n : 2*n]
+	depth := backing[2*n : 3*n : 3*n]
+
+	return buildParenScopeIndexInto(src, nonTrivia, scopes, tokScopeID, match, depth)
+}
+
+func buildParenScopeIndexInto(
+	src string,
+	nonTrivia []syntax.Token,
+	scopes []Scope,
+	tokScopeID []int,
+	match []int,
+	depth []int,
+) ParenScopeIndex {
 	scopes[0] = Scope{
 		Depth:    0,
 		Start:    0,
@@ -48,15 +93,16 @@ func BuildParenScopeIndex(src string, nonTrivia []syntax.Token) ParenScopeIndex 
 		CloseIdx: -1,
 	}
 
-	tokScopeID := make([]int, n)
-	match := make([]int, n)
-	depth := make([]int, n)
-	for i := range n {
+	for i := range match {
 		match[i] = -1
 	}
 
-	scopeStack := []int{0}
-	var delimStack []delimFrame
+	var scopeArr [16]int
+	scopeArr[0] = 0
+	scopeStack := scopeArr[:1]
+
+	var delimArr [16]delimFrame
+	delimStack := delimArr[:0]
 
 	for i, t := range nonTrivia {
 		curScope := scopeStack[len(scopeStack)-1]
@@ -67,8 +113,7 @@ func BuildParenScopeIndex(src string, nonTrivia []syntax.Token) ParenScopeIndex 
 			continue
 		}
 
-		ch := src[t.Start]
-		switch ch {
+		switch src[t.Start] {
 		case '(':
 			tokScopeID[i] = curScope
 			isCall := i > 0 && isSpecialClauseCallKeyword(src, nonTrivia[i-1])
@@ -87,10 +132,10 @@ func BuildParenScopeIndex(src string, nonTrivia []syntax.Token) ParenScopeIndex 
 			tokScopeID[i] = curScope
 			delimStack = append(delimStack, delimFrame{openIdx: i, ch: '[', scopeID: -1})
 		case ')':
-			popMatchingDelim('(', i, t.End, scopes, match, &scopeStack, &delimStack)
+			scopeStack, delimStack = popMatchingDelim('(', i, t.End, scopes, match, scopeStack, delimStack)
 			tokScopeID[i] = scopeStack[len(scopeStack)-1]
 		case ']':
-			popMatchingDelim('[', i, t.End, scopes, match, &scopeStack, &delimStack)
+			scopeStack, delimStack = popMatchingDelim('[', i, t.End, scopes, match, scopeStack, delimStack)
 			tokScopeID[i] = scopeStack[len(scopeStack)-1]
 		case ';':
 			for len(scopeStack) > 1 {
@@ -120,18 +165,17 @@ func popMatchingDelim(
 	closeEnd int,
 	scopes []Scope,
 	match []int,
-	scopeStack *[]int,
-	delimStack *[]delimFrame,
-) {
-	ds := *delimStack
-	for j, frame := range slices.Backward(ds) {
+	scopeStack []int,
+	delimStack []delimFrame,
+) ([]int, []delimFrame) {
+	for j, frame := range slices.Backward(delimStack) {
 		if frame.ch != want {
 			continue
 		}
 
 		// Close any '(' scopes discarded at or above j so scopeStack stays in
 		// sync with delimStack on mismatched brackets such as [(a]).
-		for rel, f := range slices.Backward(ds[j:]) {
+		for rel, f := range slices.Backward(delimStack[j:]) {
 			if f.ch != '(' || f.scopeID <= 0 {
 				continue
 			}
@@ -139,18 +183,19 @@ func popMatchingDelim(
 			if rel == 0 {
 				scopes[f.scopeID].CloseIdx = closeIdx
 			}
-			if ss := *scopeStack; len(ss) > 1 && ss[len(ss)-1] == f.scopeID {
-				*scopeStack = ss[:len(ss)-1]
+			if len(scopeStack) > 1 && scopeStack[len(scopeStack)-1] == f.scopeID {
+				scopeStack = scopeStack[:len(scopeStack)-1]
 			}
 		}
 
 		openIdx := frame.openIdx
 		match[openIdx] = closeIdx
 		match[closeIdx] = openIdx
-		*delimStack = ds[:j]
 
-		return
+		return scopeStack, delimStack[:j]
 	}
+
+	return scopeStack, delimStack
 }
 
 func isSpecialClauseCallKeyword(src string, tok syntax.Token) bool {
@@ -158,9 +203,14 @@ func isSpecialClauseCallKeyword(src string, tok syntax.Token) bool {
 		return false
 	}
 
-	switch strings.ToUpper(tok.Text(src)) {
-	case "EXTRACT", "TRIM", "SUBSTRING":
-		return true
+	txt := tok.Text(src)
+	switch len(txt) {
+	case 4:
+		return strings.EqualFold(txt, "TRIM")
+	case 7:
+		return strings.EqualFold(txt, "EXTRACT")
+	case 9:
+		return strings.EqualFold(txt, "SUBSTRING")
 	default:
 		return false
 	}
