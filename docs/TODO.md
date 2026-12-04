@@ -6,10 +6,14 @@ This file tracks open work for `bqlang`. Delivered optimizations, benchmark hist
 
 - [ ] **Expose deterministic `ParserOutput.Close()` in `go-googlesql`.** In `go-googlesql@v0.4.0`, `*googlesql.ParserOutput` reclaims C++ parse arenas inside WASM linear memory only via `runtime.SetFinalizer`, forcing `internal/wasm` to trigger coalesced synchronous GC + finalizer drains (`DefaultGCOpsInterval = 32` ops or `DefaultReclaimBytes = 48 KiB`) to stay inside the `43.52 MiB` reserve. Expose explicit `Close()` disposal on `ParserOutput` and `AnalyzerOutput` upstream so `bqlang` can free arenas deterministically without synchronous GC cycles.
 
+  `bqui`'s static lineage build (branch `feat/lineage-core`, 2026-12-04) adds a second caller that pays for these collections. It parses each changed statement through `ParseScriptLocked`, which keeps the `ParserOutput` inside `fn`, so the output could be freed as soon as `fn` returns. In CPU profiles pinned to an idle P-core, the forced collections in `MaybeReclaim` took 36% of a build over many small statements and 23% of a typical buffer. That build now parses small statements in batches, and the share fell to 6.0% and 5.5%; it is 4.6% of a 40-statement script.
+
   Done when `go-googlesql` adds `ParserOutput.Close()` (or equivalent explicit arena release) and `bqlang` adopts it while holding isolated stress tests at `0.00 MiB` `MemoryGrow`.
 - [ ] **Bulk WASM AST and formatter RPCs.** Two WASM-crossing paths cannot be eliminated purely in Go:
   1. Compact binary AST export for `sqlir.ExtractFlatASTLocked` in one call (replacing text `ASTNodeBase.DebugString` decoding).
   2. Bulk child-and-location RPC for `formatter` (eliminating remaining `Child`, `GetLocationString`, and abstract getter crossings now that `ParseScript` dominates).
+
+  `bqui`'s static lineage walk (2026-12-04) would use the second RPC as well. Each `Child` call costs two crossings (the call plus `resolveTypeName`) and about 7 allocations. A node's start and end offsets cost 2 crossings, and the full span 4. AST accessors take 9–10% of CPU when building a 40-statement script or re-parsing one edited statement, 22.5% for a typical buffer and 30.5% for many small statements. They also account for 80–95% of the build's allocations. A single call returning each child's kind and byte span would remove most of them.
 
   Done when each upstream RPC is either landed with a pinned idle P-core A/B improvement (with golden and corpus tests unchanged) or closed with its measured reason.
 
@@ -22,6 +26,20 @@ The `bqui` app previews a view that reads a table with `require_partition_filter
 
   Done when `bqui` bumps `bqlang` and replaces `internal/app/previewfilter.go` with `Store.LatestPartition`.
 - [x] **Pin the lifetime of discovered view partitioning.** Covered by `TestViewPartitionLifetimeProjectTTLAndRefresh` in `catalog/view_probe_test.go` (probed partitioning survives restart via `cache.db` past base `cache_ttl_seconds` up to `project_cache_ttl_seconds`, expires after the project TTL, and drops on `RefreshTable` / `RefreshAll`) and documented in `docs/config.md`.
+
+## Requested by `bqui` (Stale Metadata Recheck)
+
+A `semantic` diagnostic can be a false positive when the cached schema is stale: a column added since the last fetch gives `Unrecognized name: new_col` until the cache entry expires (`cache_ttl_seconds`) or the user refreshes by hand. Errors for tables that are pending or unresolved are already suppressed (`shouldSuppressRefs`), so stale cached schemas are the remaining case. `syntax` diagnostics never depend on metadata and stay out of scope. Requested 2026-12-04. `bqui` handles its own writes separately: after a run, it calls `RefreshTable` on the tables the job wrote.
+
+- [x] **Recheck a failing statement's tables when their metadata is old.** When a statement's analysis ends in a `semantic` error, `bqpls` queues a refetch for each table that statement reads, but only if the table's `fetchedAt` is older than a new option `semantic_recheck_after_seconds`. The default is 60, and 0 turns the recheck off. When a fetch lands, subscribers already trigger a reanalysis, so the error clears if the schema was stale. Requirements:
+  1. **Typing:** half-typed names must not cause refetches. Act only when the same error is still present about 2 s after the document's last change.
+  2. **Bounds:** a table is rechecked at most once per threshold, even if its schema did not change and the error stays. The table of last-recheck times is capped like `negCache` (`maxNegCacheEntries`), and each analysis rechecks at most 16 tables. A full fetch queue (`ErrFetchQueueFull`) skips the recheck and logs at debug level.
+  3. **Static tables:** tables from `schema_dirs` or `PutTable` are never rechecked.
+  4. **Offline:** with the BigQuery API off, a recheck only drops the in-memory entry, as `RefreshTable` does.
+
+  The same rule could later cover routines (`No matching signature` after a UDF changes) and models.
+
+  Done when a test with a fake REST client shows four behaviours: a stale schema clears after one refetch; a fresh entry (younger than the threshold) is not refetched; a persistent error refetches at most once per threshold; and a burst of edits causes no refetch. The option must also be documented in `docs/config.md` and listed in `CHANGELOG.md`. `bqui` adopts it by bumping `bqlang` and forwarding the option, if it exposes one.
 
 ## Blocked on `bqui` (Adoption & Verification)
 
