@@ -11,7 +11,15 @@ import (
 	"github.com/paulourio/bqlang/internal/sqlir"
 )
 
-// --- BQI002: COUNT(CASE WHEN p THEN 1 END) / SUM(CASE WHEN p THEN 1 ELSE 0 END) -> COUNTIF(p) ---
+// --- BQI002: indicator COUNT/SUM -> COUNTIF(p) or COUNT(expr); COUNTIF(expr IS NOT NULL) -> COUNT(expr) ---
+
+type bqi002Match struct {
+	targetName string // "COUNTIF" or "COUNT"
+	argNode    uint32 // condition for COUNTIF, or subject expression for COUNT
+	message    string
+	safe       bool
+	nullDiff   bool // true when Unsafe specifically due to SUM returning NULL vs 0
+}
 
 func checkBQI002Node(ctx *ASTContext, nodeIdx uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
@@ -20,54 +28,179 @@ func checkBQI002Node(ctx *ASTContext, nodeIdx uint32) {
 
 	a := ctx.FlatAST
 	name, args, ok := plainCall(a, nodeIdx)
-	if !ok || len(args) != 1 || (name != "COUNT" && name != "SUM") {
+	if !ok || len(args) != 1 || (name != "COUNT" && name != "SUM" && name != "COUNTIF") {
 		return
 	}
 
-	ind, ok := matchIndicator(a, args[0])
+	m, ok := matchBQI002(a, nodeIdx, name, args[0])
 	if !ok {
 		return
 	}
 
-	var safe bool
-	if name == "COUNT" {
-		safe, ok = bqi002CountForm(a, ind)
-	} else {
-		safe, ok = bqi002SumForm(a, nodeIdx, ind)
-	}
-
-	if !ok {
-		return
-	}
-
-	condStart, condEnd := exprSpan(a, ind.cond)
+	argStart, argEnd := exprSpan(a, m.argNode)
 	n := a.Nodes[nodeIdx]
-	countIf := formatter.FormatFunction("COUNTIF", ctx.PrintOpts)
+	targetFn := formatter.FormatFunction(m.targetName, ctx.PrintOpts)
+
+	edits := []EditSpec{
+		{Start: int(n.Start), End: argStart, NewText: targetFn + "("},
+		{Start: argEnd, End: int(n.End), NewText: ")"},
+	}
 
 	app := ApplicabilitySafe
-	desc := fmt.Sprintf("Replace %s(...) with %s(...)", name, countIf)
-	if !safe {
+	if !m.safe {
 		app = ApplicabilityUnsafe
-		desc += " (returns 0 instead of NULL when no row matches or the input is empty)"
+	} else {
+		app = m3bApplicability(a.Tokens, app, edits)
 	}
 
-	form := "CASE WHEN cond THEN ... END"
-	if ind.isIfFun {
-		form = "IF(cond, ...)"
+	desc := fmt.Sprintf("Replace %s(...) with %s(...)", name, targetFn)
+	if m.nullDiff {
+		desc += " (returns 0 instead of NULL when no row matches or the input is empty)"
 	}
 
 	ctx.Report(Finding{
 		Span:    nodeSpan(a, nodeIdx),
-		Message: fmt.Sprintf("use COUNTIF(cond) instead of %s(%s)", name, form),
+		Message: m.message,
 		Fixes: []FixSpec{{
 			Description:   desc,
 			Applicability: app,
-			Edits: []EditSpec{
-				{Start: int(n.Start), End: condStart, NewText: countIf + "("},
-				{Start: condEnd, End: int(n.End), NewText: ")"},
-			},
+			Edits:         edits,
 		}},
 	})
+}
+
+func matchBQI002(a *sqlir.FlatAST, nodeIdx uint32, name string, arg uint32) (bqi002Match, bool) {
+	if name == "COUNTIF" {
+		subj, isNot, ok := bqi002NullCheckSubject(a, arg)
+		if !ok || !isNot {
+			return bqi002Match{}, false
+		}
+
+		return bqi002Match{
+			targetName: "COUNT",
+			argNode:    subj,
+			message:    "use COUNT(expr) instead of COUNTIF(expr IS NOT NULL)",
+			safe:       true,
+		}, true
+	}
+
+	ind, ok := matchIndicator(a, arg)
+	if !ok {
+		return bqi002Match{}, false
+	}
+
+	if name == "COUNT" {
+		return matchBQI002Count(a, ind)
+	}
+
+	return matchBQI002Sum(a, nodeIdx, ind)
+}
+
+func matchBQI002Count(a *sqlir.FlatAST, ind indicatorForm) (bqi002Match, bool) {
+	subj, isNot, isNullCheck := bqi002NullCheckSubject(a, ind.cond)
+
+	if safe, ok := bqi002CountForm(a, ind); ok {
+		if isNullCheck && isNot {
+			return bqi002Match{
+				targetName: "COUNT",
+				argNode:    subj,
+				message:    "use COUNT(expr) instead of COUNT(" + bqi002FormLabel(ind, "expr IS NOT NULL") + ")",
+				safe:       safe,
+			}, true
+		}
+
+		return bqi002Match{
+			targetName: "COUNTIF",
+			argNode:    ind.cond,
+			message:    "use COUNTIF(cond) instead of COUNT(" + bqi002FormLabel(ind, "cond") + ")",
+			safe:       safe,
+		}, true
+	}
+
+	if isNullCheck && !isNot && bqi002CountFlippedForm(a, ind) {
+		return bqi002Match{
+			targetName: "COUNT",
+			argNode:    subj,
+			message:    "use COUNT(expr) instead of COUNT(" + bqi002FormLabel(ind, "expr IS NULL") + ")",
+			safe:       true,
+		}, true
+	}
+
+	return bqi002Match{}, false
+}
+
+func matchBQI002Sum(a *sqlir.FlatAST, nodeIdx uint32, ind indicatorForm) (bqi002Match, bool) {
+	subj, isNot, isNullCheck := bqi002NullCheckSubject(a, ind.cond)
+
+	if safe, ok := bqi002SumForm(a, nodeIdx, ind); ok {
+		if isNullCheck && isNot {
+			return bqi002Match{
+				targetName: "COUNT",
+				argNode:    subj,
+				message:    "use COUNT(expr) instead of SUM(" + bqi002FormLabel(ind, "expr IS NOT NULL") + ")",
+				safe:       safe,
+				nullDiff:   !safe,
+			}, true
+		}
+
+		return bqi002Match{
+			targetName: "COUNTIF",
+			argNode:    ind.cond,
+			message:    "use COUNTIF(cond) instead of SUM(" + bqi002FormLabel(ind, "cond") + ")",
+			safe:       safe,
+			nullDiff:   !safe,
+		}, true
+	}
+
+	if isNullCheck && !isNot {
+		if safe, ok := bqi002SumFlippedForm(a, nodeIdx, ind); ok {
+			return bqi002Match{
+				targetName: "COUNT",
+				argNode:    subj,
+				message:    "use COUNT(expr) instead of SUM(" + bqi002FormLabel(ind, "expr IS NULL") + ")",
+				safe:       safe,
+				nullDiff:   !safe,
+			}, true
+		}
+	}
+
+	return bqi002Match{}, false
+}
+
+func bqi002FormLabel(ind indicatorForm, condLabel string) string {
+	if ind.isIfFun {
+		return "IF(" + condLabel + ", ...)"
+	}
+
+	return "CASE WHEN " + condLabel + " THEN ... END"
+}
+
+// bqi002NullCheckSubject reports whether condID is an IS NULL or IS NOT NULL
+// test (optionally wrapped in one or more unary NOT operators), returning the
+// tested subject expression and whether the effective check is IS NOT NULL.
+func bqi002NullCheckSubject(a *sqlir.FlatAST, condID uint32) (subject uint32, isNot, ok bool) {
+	negated := false
+	cur := condID
+	for cur != sqlir.InvalidNode && a.Kind(cur) == googlesql.ASTNodeKindAstUnaryExpression &&
+		strings.EqualFold(a.Payload(cur), "NOT") {
+		negated = !negated
+		cur = a.Nodes[cur].FirstChild
+	}
+
+	if cur == sqlir.InvalidNode {
+		return sqlir.InvalidNode, false, false
+	}
+
+	subject, isNot, ok = st02IsNullSubject(a, cur)
+	if !ok {
+		return sqlir.InvalidNode, false, false
+	}
+
+	if negated {
+		isNot = !isNot
+	}
+
+	return subject, isNot, true
 }
 
 // bqi002CountForm matches COUNT(<indicator>) where the indicator is non-NULL
@@ -85,9 +218,18 @@ func bqi002CountForm(a *sqlir.FlatAST, ind indicatorForm) (safe, ok bool) {
 	return true, true
 }
 
+// bqi002CountFlippedForm matches COUNT(IF(x IS NULL, NULL, <const>)) and
+// COUNT(CASE WHEN x IS NULL THEN NULL ELSE <const> END), which count rows
+// where x is non-NULL.
+func bqi002CountFlippedForm(a *sqlir.FlatAST, ind indicatorForm) bool {
+	return isNullLiteralNode(a, ind.then) &&
+		ind.els != sqlir.InvalidNode &&
+		isConstantLiteralKind(a.Kind(ind.els))
+}
+
 // bqi002SumForm matches SUM(<1/0 indicator>). SUM returns NULL when it
-// aggregates zero rows (or only NULLs when ELSE is absent) while COUNTIF
-// returns 0, so the rewrite is exact only when the result is already
+// aggregates zero rows (or only NULLs when ELSE is absent) while COUNTIF and
+// COUNT return 0, so the rewrite is exact only when the result is already
 // coalesced to 0, or when ELSE 0 makes every input non-NULL and plain GROUP BY
 // keys guarantee non-empty groups.
 func bqi002SumForm(a *sqlir.FlatAST, callID uint32, ind indicatorForm) (safe, ok bool) {
@@ -100,6 +242,26 @@ func bqi002SumForm(a *sqlir.FlatAST, callID uint32, ind indicatorForm) (safe, ok
 		return false, false
 	}
 
+	return bqi002SumSafe(a, callID, elseZero), true
+}
+
+// bqi002SumFlippedForm matches SUM(IF(x IS NULL, 0, 1)) and
+// SUM(CASE WHEN x IS NULL THEN 0|NULL ELSE 1 END). Because IS NULL is strictly
+// two-valued (never NULL), the ELSE 1 branch runs if and only if x IS NOT NULL.
+func bqi002SumFlippedForm(a *sqlir.FlatAST, callID uint32, ind indicatorForm) (safe, ok bool) {
+	if !intLiteralIs(a, ind.els, "1") {
+		return false, false
+	}
+
+	thenZero := intLiteralIs(a, ind.then, "0")
+	if !thenZero && !isNullLiteralNode(a, ind.then) {
+		return false, false
+	}
+
+	return bqi002SumSafe(a, callID, thenZero), true
+}
+
+func bqi002SumSafe(a *sqlir.FlatAST, callID uint32, nonNullZero bool) bool {
 	outer := callID
 	inWindow := a.Kind(a.Nodes[callID].Parent) == googlesql.ASTNodeKindAstAnalyticFunctionCall
 	if inWindow {
@@ -107,16 +269,16 @@ func bqi002SumForm(a *sqlir.FlatAST, callID uint32, ind indicatorForm) (safe, ok
 	}
 
 	if isCoalescedToZero(a, outer) {
-		return true, true
+		return true
 	}
 
-	if !elseZero || inWindow {
-		return false, true
+	if !nonNullZero || inWindow {
+		return false
 	}
 
 	sel := owningSelect(a, callID)
 
-	return sel != sqlir.InvalidNode && selectHasNonEmptyGrouping(a, sel), true
+	return sel != sqlir.InvalidNode && selectHasNonEmptyGrouping(a, sel)
 }
 
 // isCoalescedToZero reports whether id is the first argument of IFNULL(id, 0)

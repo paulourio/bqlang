@@ -89,3 +89,51 @@ input = """
 SELECT SUM(CASE WHEN country = 'CA' THEN 1 ELSE 0 END) AS ca_cnt
   FROM users;
 """
+
+[[cases]]
+description = "IS NOT NULL indicators and COUNTIF(expr IS NOT NULL) rewrite directly to COUNT(expr) and converge"
+kind = "idempotence"
+fix_mode = "safe"
+expected_fixed = """
+SELECT country,
+       COUNT(email) AS email_cnt,
+       COUNT(phone) AS phone_cnt,
+       COUNT(name) AS name_cnt,
+       COUNT(bio) AS bio_cnt
+  FROM users
+ GROUP BY country;
+"""
+input = """
+SELECT country,
+       SUM(IF(email IS NOT NULL, 1, 0)) AS email_cnt,
+       SUM(IF(phone IS NULL, 0, 1)) AS phone_cnt,
+       COUNT(CASE WHEN name IS NOT NULL THEN 1 END) AS name_cnt,
+       COUNTIF(bio IS NOT NULL) AS bio_cnt
+  FROM users
+ GROUP BY country;
+"""
+
+[[cases]]
+description = "Ungrouped SUM(IF(expr IS NOT NULL, 1, 0)) fix is Unsafe and rewrites to COUNT(expr)"
+kind = "idempotence"
+fix_mode = "unsafe"
+expected_fixed = """
+SELECT COUNT(email) AS email_cnt
+  FROM users;
+"""
+input = """
+SELECT SUM(IF(email IS NOT NULL, 1, 0)) AS email_cnt
+  FROM users;
+"""
+
+[[cases]]
+description = "Jinja template SUM(IF({{ col }} IS NOT NULL, 1, 0)) rewrites to COUNT({{ col }})"
+kind = "jinja"
+filename = "count_not_null.sql.j2"
+expect_count = 1
+input = """
+SELECT country,
+       SUM(IF({{ target_col }} IS NOT NULL, 1, 0)) AS non_null_cnt
+  FROM {{ ref('users') }}
+ GROUP BY country;
+"""

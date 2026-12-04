@@ -1,5 +1,5 @@
 rationale = """
-`COUNT(CASE WHEN cond THEN 1 END)` and `SUM(CASE WHEN cond THEN 1 ELSE 0 END)` count rows where a condition holds. `COUNTIF(cond)` says that directly. It is shorter, and it returns 0 rather than `NULL` on empty input, which `SUM` does not.
+`COUNT(CASE WHEN cond THEN 1 END)` and `SUM(CASE WHEN cond THEN 1 ELSE 0 END)` count rows where a condition holds. `COUNTIF(cond)` says that directly, and returns 0 rather than `NULL` on empty input, which `SUM` does not. When the condition only checks `expr IS NOT NULL` (or `IF(expr IS NULL, 0, 1)` or `COUNTIF(expr IS NOT NULL)`), `COUNT(expr)` counts non-`NULL` values directly.
 """
 
 [[examples]]
@@ -15,4 +15,18 @@ SELECT SUM(
 good = """
 SELECT COUNTIF(status = 'PAID') AS n_paid
   FROM orders
+"""
+
+[[examples]]
+title = "Non-NULL counts"
+bad = """
+SELECT customer_id,
+       SUM(IF(shipped_at IS NOT NULL, 1, 0)) AS n_shipped
+  FROM orders
+ GROUP BY customer_id
+"""
+good = """
+SELECT customer_id, COUNT(shipped_at) AS n_shipped
+  FROM orders
+ GROUP BY customer_id
 """
