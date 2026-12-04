@@ -2,10 +2,16 @@
 
 All notable changes to `bqlang` are documented in this file.
 
-## [Unreleased]
+## [1.18.0] - 2026-12-04
 
 ### Added
 
+- Unified in-file `-- bqlang:` directives across SQL (`--`, `#`, `//`, `/* ... */`) and Jinja (`{# ... #}`) comments (`docs/config.md` §9):
+  - Added `syntax.MaskHasDirective` / `syntax.ContainsDirectiveMarker` inside the existing `'q'`-keyed SWAR comment scan and shared parser `internal/directives` classifying file-header, file-footer, and statement-scoped directives.
+  - Added `bqconfig.LoadedConfig.ResolveDirectives` / `ApplyDirectives`, `bqconfig.DirectiveKeys`, and `bqconfig.IsDirectiveKeyAllowed` overlaying file-wide and statement-scoped `format.*`, `lint.*` (including `lint.severity.<rule>` and `lint.rules.<rule>.<option>`), `cost.*` (including `cost.max_bytes_billed` override), and `labels.<key>` directives onto `.bqlang/config.toml`.
+  - Added `formatter.PrintOptions.SetOption` and wired `-- bqlang:` directives into `formatter.SQLFormatter` and `bqfmt`: file-wide and statement-scoped `format.*` overrides, whole-file or per-statement `format skip`, verbatim statement-level `format off` / `format on` regions, blank-line preservation for idempotent statement directives, and non-fatal `stderr` fallback warnings on invalid `format.*` overrides.
+  - Wired `-- bqlang: lint` suppression verbs (`skip`, `ignore`, `disable`, `enable`, `ignore-next-line`, `disable-next-line`) alongside `-- noqa` and `-- bqlint:`, applied file-wide and per-statement config overrides in `linter`, and added default-on rule `BQL004` (`invalid-directive`).
+  - Added `bqpls` directive authoring assistance: autocomplete for verbs, allowed keys, enum/boolean values, and lint rule selectors; hover cards for prefixes, verbs, settings, labels, and rule codes; live overlay for completion casing and per-statement cost thresholds; and minimal directive highlighting (`bqlang:`/`bqlint:`/`noqa` as `macro`, verbs and keys as `property`, values kept muted as `comment`) in LSP semantic tokens, VS Code/Kiro TextMate grammar, and Neovim syntax rules.
 - Automatic stale-metadata recheck (`semantic_recheck_after_seconds`, default `60`, `0` disables):
   - Added `bqconfig.LSPOptions.SemanticRecheckAfterSeconds` (rejected when negative in `Validate()`, noted in `bqfmt config migrate`, and excluded from `storeCacheKey` so shared `ServerOptions.Store` instances persist across configuration updates).
   - Exported `catalog.Store.RecheckTable` and `catalog.Store.CanRecheckTable` with `semanticRecheckAt` per-threshold rate limiting (capped at `maxNegCacheEntries`, preserved across `ClearNegativeCache`), static-table exemption (`schema_dirs` / `PutTable`), offline in-memory eviction for `cache.db` reloads, and non-blocking `ErrFetchQueueFull` rollback.
