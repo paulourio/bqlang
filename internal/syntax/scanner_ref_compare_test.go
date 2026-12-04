@@ -172,7 +172,7 @@ func TestContainsFoldASCIIMatchesReference(t *testing.T) {
 // of every length up to 24 bytes, so a match starts and ends on each side
 // of an eight-byte boundary, with the bytes around it 'q' or not.
 func TestNoqaMarkerAtEveryOffset(t *testing.T) {
-	for _, marker := range []string{"noqa", "NOQA", "bqlint:", "BqLiNt:", "noq", "bqlint", "oqa", "qlint:"} {
+	for _, marker := range []string{"noqa", "NOQA", "bqlint:", "BqLiNt:", "bqlang:", "BqLaNg:", "noq", "bqlint", "bqlang", "oqa", "qlint:", "qlang:"} {
 		for _, fill := range []byte{'x', 'q', 'n', 'b', 0xff} {
 			for n := len(marker); n <= 24; n++ {
 				for at := 0; at+len(marker) <= n; at++ {
@@ -180,6 +180,7 @@ func TestNoqaMarkerAtEveryOffset(t *testing.T) {
 					copy(text[at:], marker)
 					s := string(text)
 					require.Equal(t, refContainsNoqaMarker(s), containsNoqaMarker(s), "%q", s)
+					require.Equal(t, refCommentMarkerFlags(s), commentMarkerFlags(s), "%q", s)
 				}
 			}
 		}

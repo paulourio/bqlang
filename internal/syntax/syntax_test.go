@@ -1479,8 +1479,14 @@ func TestScanWithFlags(t *testing.T) {
 			},
 			{
 				name:     "noqa_not_triggered_by_string_literal_alone",
-				src:      "SELECT '-- noqa: AL01', 'bqlint: ignore'",
-				wantNone: syntax.MaskHasNoqa | syntax.MaskHasComment,
+				src:      "SELECT '-- noqa: AL01', 'bqlint: ignore', 'bqlang: format skip'",
+				wantNone: syntax.MaskHasNoqa | syntax.MaskHasDirective | syntax.MaskHasComment,
+			},
+			{
+				name:     "bqlang_directive_in_sql_and_jinja_comments",
+				src:      "-- bqlang: format.identifier_style = AS_IS\nSELECT 1\n{# BQLANG: format skip #}",
+				wantAll:  syntax.MaskHasDirective | syntax.MaskHasComment | syntax.MaskHasJinja,
+				wantNone: syntax.MaskHasNoqa,
 			},
 			{
 				name:    "consecutive_semicolons_across_comment",

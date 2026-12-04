@@ -106,10 +106,7 @@ func (s *refScanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, e
 	if mode != ModeSQL {
 		s.flags |= MaskHasJinja
 		if kind == TokenJinjaComment {
-			s.flags |= MaskHasComment
-			if refContainsNoqaMarker(s.src[start:end]) {
-				s.flags |= MaskHasNoqa
-			}
+			s.flags |= MaskHasComment | refCommentMarkerFlags(s.src[start:end])
 
 			return
 		}
@@ -147,10 +144,7 @@ func (s *refScanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, e
 }
 
 func (s *refScanner) recordSQLCommentFlags(text string) {
-	s.flags |= MaskHasComment
-	if refContainsNoqaMarker(text) {
-		s.flags |= MaskHasNoqa
-	}
+	s.flags |= MaskHasComment | refCommentMarkerFlags(text)
 
 	if len(text) > 0 && text[0] == '#' {
 		rest := skipHorizSpace(text[1:])
@@ -862,4 +856,17 @@ func refContainsFoldASCII(haystack, lowerNeedle string) bool {
 
 func refContainsNoqaMarker(text string) bool {
 	return refContainsFoldASCII(text, "noqa") || refContainsFoldASCII(text, "bqlint:")
+}
+
+func refCommentMarkerFlags(text string) TokenTriggerMask {
+	var m TokenTriggerMask
+	if refContainsNoqaMarker(text) {
+		m |= MaskHasNoqa
+	}
+
+	if refContainsFoldASCII(text, "bqlang:") {
+		m |= MaskHasDirective
+	}
+
+	return m
 }

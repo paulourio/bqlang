@@ -394,6 +394,8 @@ const (
 	// that may name a wildcard table: it contains '*' or an escape sequence.
 	// GoogleSQL accepts '*' in a table name only inside backticks.
 	MaskHasWildcardTable
+	// MaskHasDirective indicates a case-insensitive "bqlang:" directive in a comment.
+	MaskHasDirective
 )
 
 // Has reports whether every bit in flags is set in m (always true when flags == 0).
@@ -572,10 +574,7 @@ func (s *scanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, end 
 	if mode != ModeSQL {
 		s.flags |= MaskHasJinja
 		if kind == TokenJinjaComment {
-			s.flags |= MaskHasComment
-			if containsNoqaMarker(s.src[start:end]) {
-				s.flags |= MaskHasNoqa
-			}
+			s.flags |= MaskHasComment | commentMarkerFlags(s.src[start:end])
 
 			return
 		}
@@ -613,10 +612,7 @@ func (s *scanner) recordTokenFlags(kind TokenKind, mode ScannerMode, start, end 
 }
 
 func (s *scanner) recordSQLCommentFlags(text string) {
-	s.flags |= MaskHasComment
-	if containsNoqaMarker(text) {
-		s.flags |= MaskHasNoqa
-	}
+	s.flags |= MaskHasComment | commentMarkerFlags(text)
 
 	if len(text) > 0 && text[0] == '#' {
 		rest := skipHorizSpace(text[1:])
@@ -1873,47 +1869,75 @@ func load64(s string, i int) uint64 {
 		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
 }
 
+// ContainsDirectiveMarker reports whether text contains a case-insensitive
+// "bqlang:" directive marker.
+func ContainsDirectiveMarker(text string) bool {
+	return (commentMarkerFlags(text) & MaskHasDirective) != 0
+}
+
 // containsNoqaMarker reports whether text contains "noqa" or "bqlint:",
-// ignoring ASCII case. Comments are about a quarter of the bytes of a
-// typical text and every SQL comment is searched, so the search makes one
-// pass keyed on the 'q' both markers hold, a letter rare in prose: it
-// finds the 'q' and 'Q' bytes eight at a time, the only bytes that
-// setting the case bit maps to 'q', and checks the bytes around each.
+// ignoring ASCII case.
 func containsNoqaMarker(text string) bool {
+	return (commentMarkerFlags(text) & MaskHasNoqa) != 0
+}
+
+// commentMarkerFlags reports which directive markers ("noqa", "bqlint:",
+// "bqlang:") appear in text, ignoring ASCII case. Comments are about a quarter
+// of the bytes of a typical text and every SQL comment is searched, so the
+// search makes one pass keyed on the 'q' all three markers hold, a letter rare
+// in prose: it finds the 'q' and 'Q' bytes eight at a time, the only bytes that
+// setting the case bit maps to 'q', and checks the bytes around each.
+func commentMarkerFlags(text string) TokenTriggerMask {
+	const both = MaskHasNoqa | MaskHasDirective
+	var flags TokenTriggerMask
+
 	i := 0
 	for ; i+8 <= len(text); i += 8 {
 		for m := swarZeroBytes((load64(text, i) | swarCase) ^ (swarOnes * 'q')); m != 0; m &= m - 1 {
-			if noqaMarkerAround(text, i+bits.TrailingZeros64(m)/8) {
-				return true
+			flags |= markerFlagsAround(text, i+bits.TrailingZeros64(m)/8)
+			if flags == both {
+				return flags
 			}
 		}
 	}
 
 	for ; i < len(text); i++ {
-		if text[i]|0x20 == 'q' && noqaMarkerAround(text, i) {
-			return true
+		if text[i]|0x20 == 'q' {
+			flags |= markerFlagsAround(text, i)
+			if flags == both {
+				return flags
+			}
 		}
 	}
 
-	return false
+	return flags
 }
 
-// noqaMarkerAround reports whether text[q], a 'q' or 'Q', is the 'q' of a
-// "noqa" or "bqlint:" marker, ignoring ASCII case. It tests the byte
-// before first, which rejects almost every 'q' that is not in a marker.
-func noqaMarkerAround(text string, q int) bool {
+// markerFlagsAround reports which markers text[q], a 'q' or 'Q', belongs to,
+// ignoring ASCII case. It tests the byte before first, which rejects almost
+// every 'q' that is not in a marker.
+func markerFlagsAround(text string, q int) TokenTriggerMask {
 	if q == 0 {
-		return false
+		return 0
 	}
 
 	switch text[q-1] | 0x20 {
 	case 'o':
-		return q >= 2 && hasPrefixFoldASCII(text[q-2:], "noqa")
+		if q >= 2 && hasPrefixFoldASCII(text[q-2:], "noqa") {
+			return MaskHasNoqa
+		}
 	case 'b':
-		return hasPrefixFoldASCII(text[q-1:], "bqlint:")
+		if hasPrefixFoldASCII(text[q-1:], "bqlint:") {
+			return MaskHasNoqa
+		}
+
+		if hasPrefixFoldASCII(text[q-1:], "bqlang:") {
+			return MaskHasDirective
+		}
 	default:
-		return false
 	}
+
+	return 0
 }
 
 func hasPrefixFoldASCII(s, lowerPrefix string) bool {
