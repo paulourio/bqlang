@@ -24,12 +24,14 @@ func (e *Engine) SignatureHelp(
 		return nil, err
 	}
 
-	snap, err := e.Snapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.SignatureHelp(ctx, pos, labelOffsetSupport)
+	s := Snapshot{engine: e, entry: entry, snap: snap}
+
+	return s.SignatureHelp(ctx, pos, labelOffsetSupport)
 }
 
 // SignatureHelp returns LSP 3.17 signature help for the innermost callable
@@ -107,6 +109,10 @@ type callFrame struct {
 
 func scanCallStack(stmtSQL string, localOff int) []callFrame {
 	prefix := stmtSQL[:localOff]
+	if strings.IndexByte(prefix, '(') < 0 {
+		return nil
+	}
+
 	toks := syntax.Scan(prefix)
 	var stack []callFrame
 

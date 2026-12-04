@@ -44,12 +44,14 @@ func (e *Engine) Statements(ctx context.Context, uri string) ([]StatementInfo, e
 		return nil, err
 	}
 
-	snap, err := e.Snapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.Statements(ctx)
+	s := Snapshot{engine: e, entry: entry, snap: snap}
+
+	return s.Statements(ctx)
 }
 
 // Statements returns top-level statements for this snapshot.
@@ -72,24 +74,88 @@ func extractStatements(snap *DocumentSnapshot) []StatementInfo {
 
 	bounds := statementBounds(snap)
 	out := make([]StatementInfo, 0, len(bounds))
-	kinds := newStatementKindIndex(snap.Statements)
+
+	useOrdered := snap.origSpansOrdered && boundsStartsNonDecreasing(bounds)
+	var (
+		kinds    statementKindIndex
+		cursor   orderedStatementKindCursor
+		lineHint int
+	)
+	if useOrdered {
+		cursor = orderedStatementKindCursor{stmts: snap.Statements}
+	} else {
+		kinds = newStatementKindIndex(snap.Statements)
+	}
 
 	for _, b := range bounds {
 		start, end := b[0], b[1]
 
-		kind := kinds.kindAt(start, end)
+		var kind StatementKind
+		if useOrdered {
+			kind = cursor.kindAt(start, end)
+		} else {
+			kind = kinds.kindAt(start, end)
+		}
 		if kind == "" {
 			kind = classifyStatementFromTokens(snap.Text, snap.Tokens, start, end)
 		}
 
+		var startPos, endPos syntax.Position
+		startPos, lineHint = snap.LineIndex.PositionFrom(start, lineHint)
+		endPos, lineHint = snap.LineIndex.PositionFrom(max(end, start), lineHint)
+
 		out = append(out, StatementInfo{
-			Range: snap.LineIndex.RangeAt(start, end),
+			Range: syntax.Range{Start: startPos, End: endPos},
 			Kind:  kind,
 			Text:  snap.Text[start:end],
 		})
 	}
 
 	return out
+}
+
+func boundsStartsNonDecreasing(bounds [][2]int) bool {
+	for i := 1; i < len(bounds); i++ {
+		if bounds[i][0] < bounds[i-1][0] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// orderedStatementKindCursor resolves statement kinds in O(1) amortized time
+// with zero allocations when both stmts (snap.origSpansOrdered) and lookup
+// starts are monotonically non-decreasing.
+type orderedStatementKindCursor struct {
+	stmts  []*AnalyzedStatement
+	cursor int
+}
+
+func (c *orderedStatementKindCursor) kindAt(start, end int) StatementKind {
+	stmts := c.stmts
+	for c.cursor < len(stmts) && stmts[c.cursor].OrigSpan.End <= start {
+		c.cursor++
+	}
+
+	var (
+		best   StatementKind
+		bestOv int
+	)
+
+	for j := c.cursor; j < len(stmts) && stmts[j].OrigSpan.Start < end; j++ {
+		st := stmts[j]
+		if st.ParseErr != nil || st.StmtKind == "" {
+			continue
+		}
+
+		ov := min(end, st.OrigSpan.End) - max(start, st.OrigSpan.Start)
+		if ov > bestOv {
+			best, bestOv = st.StmtKind, ov
+		}
+	}
+
+	return best
 }
 
 // statementKindIndex finds the kind of the analyzed statement that overlaps
@@ -111,18 +177,27 @@ type statementKindEntry struct {
 
 func newStatementKindIndex(stmts []*AnalyzedStatement) statementKindIndex {
 	idx := statementKindIndex{entries: make([]statementKindEntry, 0, len(stmts))}
+	sorted := true
+	prevStart := 0
 	for i, st := range stmts {
 		if st == nil || st.ParseErr != nil || st.StmtKind == "" {
 			continue
 		}
 
+		if len(idx.entries) > 0 && st.OrigSpan.Start < prevStart {
+			sorted = false
+		}
+		prevStart = st.OrigSpan.Start
+
 		idx.entries = append(idx.entries, statementKindEntry{start: st.OrigSpan.Start, end: st.OrigSpan.End, order: i, kind: st.StmtKind})
 		idx.maxLen = max(idx.maxLen, st.OrigSpan.End-st.OrigSpan.Start)
 	}
 
-	slices.SortFunc(idx.entries, func(a, b statementKindEntry) int {
-		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.order, b.order))
-	})
+	if !sorted {
+		slices.SortFunc(idx.entries, func(a, b statementKindEntry) int {
+			return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.order, b.order))
+		})
+	}
 
 	return idx
 }

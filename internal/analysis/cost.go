@@ -566,12 +566,14 @@ func (e *Engine) CodeLenses(ctx context.Context, uri string) ([]CodeLens, error)
 		return nil, err
 	}
 
-	snap, err := e.Snapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.CodeLenses(ctx)
+	s := Snapshot{engine: e, entry: entry, snap: snap}
+
+	return s.CodeLenses(ctx)
 }
 
 // CodeLenses returns LSP 3.17 CodeLens items displaying estimated query costs

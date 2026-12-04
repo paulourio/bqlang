@@ -129,3 +129,47 @@ func TestStatementAtByteOrderedMatchesLinear(t *testing.T) {
 	}))
 	require.False(t, areOrigSpansOrdered([]*AnalyzedStatement{nil}))
 }
+
+func TestOrderedStatementKindCursorMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(7, 11))
+	kinds := []StatementKind{"QueryStatement", "InsertStatement", "CreateTableStatement", ""}
+
+	for round := range 200 {
+		var stmts []*AnalyzedStatement
+		pos := rng.IntN(5)
+		for range rng.IntN(30) {
+			pos += rng.IntN(6) // 0 gives touching spans
+			length := rng.IntN(20)
+			st := &AnalyzedStatement{
+				OrigSpan: syntax.ByteSpan{Start: pos, End: pos + length},
+				StmtKind: kinds[rng.IntN(len(kinds))],
+			}
+			if rng.IntN(8) == 0 {
+				st.ParseErr = errors.New("parse error")
+			}
+
+			stmts = append(stmts, st)
+			pos += length
+		}
+
+		require.True(t, areOrigSpansOrdered(stmts), "round %d", round)
+
+		bounds := make([][2]int, 0, 40)
+		bStart := 0
+		for range 40 {
+			bStart += rng.IntN(10) // monotonic non-decreasing, may repeat or overlap
+			bEnd := bStart + rng.IntN(35)
+			bounds = append(bounds, [2]int{bStart, bEnd})
+		}
+
+		require.True(t, boundsStartsNonDecreasing(bounds))
+		cursor := orderedStatementKindCursor{stmts: stmts}
+		for _, b := range bounds {
+			got := cursor.kindAt(b[0], b[1])
+			want := classifyStatementSpanReference(stmts, b[0], b[1])
+			require.Equal(t, want, got, "round %d, span [%d, %d)", round, b[0], b[1])
+		}
+	}
+}
