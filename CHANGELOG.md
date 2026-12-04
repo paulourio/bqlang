@@ -4,6 +4,35 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-03
+
+### Added
+
+- Exported `bqconfig.CloneOrDefaultLSPOptions` and `bqconfig.RuleOptionCatalog` (`RuleOptionSpec`), replacing duplicate `cloneLSPOptions` helpers across `catalog`, `internal/analysis`, `internal/lintcli`, and `lsp`, and replacing `go/ast` validator scraping in `internal/rulegen` with declarative rule-option specs.
+- Added shared `internal/sqlir.ScriptAnalyzer` (with lazy `catStale`, precomputed `OverlayDigest`, and `ForLint` mode) unifying procedural script resolution across `linter` and `internal/analysis`, and added stack-oriented `internal/tokscan` (`Cursor`, `ParenScopeBuf`, `ScanFromItemsFlat`, `ScanCTEs`) consolidating token scanning across `internal/analysis`.
+
+### Changed
+
+- **Extensions & Formatter**:
+  - Retired the dead generated `gocc` DFA/LR parser, lexer, token, and error subpackages under `extensions/` (`-81,092` LOC) while preserving the exported `extensions` and `extensions/ast.Kind` APIs backed by `internal/syntax`.
+  - Merged `formatter/nodekind.go` and `printer.go`'s visitor dispatch into a single `nodeRegistry` + `[maxASTNodeKind+1]nodeVisitorFunc` table, extracted zero-escape `childSliceOf` loaders, unified repeated container/type and comma-list printers, and skipped `templatePlaceholders` allocation on non-templated queries.
+- **Analysis, SQLIR, & LSP**:
+  - Migrated `internal/analysis` AST walks (`DocumentSymbols`, semantic tokens, dry-run eligibility, statement classification, table refs, pipe/completion scope) and resolved column-lineage/hover/signature-help/definition consumers onto `FlatAST` and `FlatResolved` (with shadowed CTE and `ResolvedRecursiveScan` lineage, shared `repairSQLForAST`, and lock-free `Hover`/`SignatureHelp`/`DocumentSymbols` past the 64-statement / 64 KiB pinned WASM handle cap).
+  - Eliminated `v1.15.1` incremental-edit re-parse thrashing (`wantHandles`), unconditional `stmtNeedsEphemeralWASM` re-analysis in `Hover`, and `wazero` 90 MiB `memory.grow` regressions (restoring the 512-byte reclaim floor in `engine_cachepass.go`).
+  - Optimized hot LSP request paths: batched `entry.mu` locking and `MaskHasJinja` guards in `DocumentSymbols`, deferred `pendingStatementTableRefs` and lazy `flatResolvedLineage` in `Hover`, $O(\log N)$ binary search in `StatementAtByte`, zero-alloc $O(N)$ `Statements` cursor, stack-allocated `Snapshot` receivers, and zero-alloc `tokscan` inline-completion buffers.
+  - Controlled 6-round interleaved A/B benchmarks on SMT-free P-core `cpu8` (`v1.15.1 -> v1.16.0` / `v1.15.0 -> v1.16.0`): `internal/analysis` **`-74.22%`** `sec/op` geomean (`-71.44%` vs `v1.15.0`; `hover/stmts=3000` `1,321.6µs -> 600.6ns` at `0 B/op`, `document_symbols/stmts=3000` `1.226s -> 6.96µs` at `0 B/op`, `EditorLargeDocument` `parsed/op` `1.000` and `heapMB` `89.68 -> 47.03 MB`); `lsp` `ServerHandleDidChange300x120` **`-62.47%`** `sec/op` and **`-79.12%`** `allocs/op` (`-20.74%` `sec/op` and `-63.85%` `allocs/op` vs `v1.15.0`); `catalog` **`-4.93%`** `sec/op` (`-2.90%` vs `v1.15.0`).
+- **Linter, Syntax, Catalog, `bqconfig`, & CLI**:
+  - Promoted canonical GoogleSQL keyword sets (`noscan` ASCII lookup tables), `IsSimpleIdent`, and Jinja token helpers into `internal/syntax`; unified `linter/rules` pipe/query scope evaluators onto `colBindingQuery` with an inline `[16]uint32` `nodeVisitedSet`, split `helpers.go` into 6 domain files, and decoded per-statement AST rule options once per statement.
+  - Made `bqconfig`'s rule-option registry lazy (`sync.Once`) without `reflect.StructOf` and skipped editor-only `FlatResolved`/`funcdocs` extraction in `linter` lint mode, eliminating forced-GC root-scan overhead across `internal/sqlir` and `linter`.
+  - Consolidated `catalog` entity caches (`boundedEntityCache[V]` with `RLock`), folded `routineNotFound` into 32-byte `negCacheEntry`, shared ref-counted `flightGroup`, `subRegistry[F]`, `waitForCond`, unified `diskCache` blob helpers and `table_ref.go`, and added an ASCII fast path to `suggestMatcher`.
+  - Collapsed `internal/lintcli` check/fix flows into a single `fileJob` state machine and shared `internal/buildinfo.FormatVersion`/`RunVersion` across `bqfmt`, `bqlint`, and `bqpls`.
+
+### Fixed
+
+- Checked only the first non-`ASTHint` child for DML target highlighting in `flatASTTokenWalker.handleTypeOrDMLNode` so nested array DML predicates are not highlighted as `TokenClass | ModModification`.
+- Scoped `scriptOverlayBefore` temp-table replay by statement span in `internal/analysis/hover.go` so later `ALTER TABLE` overlays do not leak onto earlier statements during async hover retry.
+- Kept `tokscan.ParenScopeIndex` `scopeStack` synchronized on mismatched bracket closes (`[(a])`) and included `BIGNUMERIC`/`JSON` literals in `sqlir.expressionKinds`.
+
 ## [1.15.1] - 2026-12-03
 
 ### Fixed
