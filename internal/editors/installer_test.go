@@ -145,6 +145,7 @@ func TestBuildVSIXDeterministicAndValid(t *testing.T) {
 		"bqpls.cacheDir",
 		"bqpls.cacheTtlSeconds",
 		"bqpls.projectCacheTtlSeconds",
+		"bqpls.semanticRecheckAfterSeconds",
 		"bqpls.diagnosticsEnabled",
 		"bqpls.requirePartitionFilterSeverity",
 		"bqpls.costEstimationEnabled",
@@ -236,6 +237,7 @@ func TestBuildVSIXDeterministicAndValid(t *testing.T) {
 	assert.Contains(t, contrib.Contributes.Configuration.Properties, "bqpls.lint.fixOnSave")
 	keysBlock := regexp.MustCompile(`(?s)const LSP_SETTING_KEYS = \[(.*?)\];`).FindStringSubmatch(extJS)
 	require.Len(t, keysBlock, 2)
+	assert.Contains(t, keysBlock[1], "'semanticRecheckAfterSeconds'")
 	assert.NotContains(t, keysBlock[1], "lint.")
 }
 

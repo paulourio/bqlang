@@ -159,12 +159,15 @@ func (s *Server) applySupersededDidChangeParams(ctx context.Context, params *Did
 		return
 	}
 
+	s.cancelSemanticRecheckTimer(uri)
+
 	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	if doc, ok := s.docs[uri]; ok {
 		doc.version = params.TextDocument.Version
-		if gen != 0 {
+		if gen != 0 && doc.contentGen != gen {
 			doc.contentGen = gen
+			doc.resetRecheckState()
 		}
 	}
 	s.docsMu.Unlock()

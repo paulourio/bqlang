@@ -290,6 +290,7 @@ const LSP_SETTING_KEYS = [
   'cacheDir',
   'cacheTtlSeconds',
   'projectCacheTtlSeconds',
+  'semanticRecheckAfterSeconds',
   'diagnosticsEnabled',
   'requirePartitionFilterSeverity',
   'missingPartitionFilterSeverity',

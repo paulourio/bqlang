@@ -256,6 +256,12 @@
           "default": {},
           "description": "Per-project BigQuery metadata cache TTL extensions in seconds (project ID to seconds). Extends bqpls.cacheTtlSeconds and merges additively across User and Workspace settings."
         },
+        "bqpls.semanticRecheckAfterSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60,
+          "description": "Minimum cached schema age in seconds before rechecking a table after a persistent semantic error (0 disables automatic rechecks)."
+        },
         "bqpls.diagnosticsEnabled": {
           "type": "boolean",
           "default": true,

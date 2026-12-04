@@ -4,6 +4,13 @@ All notable changes to `bqlang` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Automatic stale-metadata recheck (`semantic_recheck_after_seconds`, default `60`, `0` disables):
+  - Added `bqconfig.LSPOptions.SemanticRecheckAfterSeconds` (rejected when negative in `Validate()`, noted in `bqfmt config migrate`, and excluded from `storeCacheKey` so shared `ServerOptions.Store` instances persist across configuration updates).
+  - Exported `catalog.Store.RecheckTable` and `catalog.Store.CanRecheckTable` with `semanticRecheckAt` per-threshold rate limiting (capped at `maxNegCacheEntries`, preserved across `ClearNegativeCache`), static-table exemption (`schema_dirs` / `PutTable`), offline in-memory eviction for `cache.db` reloads, and non-blocking `ErrFetchQueueFull` rollback.
+  - Added `bqpls` debounced stale-metadata recheck (2 s after the last edit while the same unsuppressed `semantic` error persists, capped at 16 tables per analysis, with `ErrFetchQueueFull` logged at debug level), `semanticRecheckAfterSeconds` / `semantic_recheck_after_seconds` client settings, and the bundled VS Code `bqpls.semanticRecheckAfterSeconds` setting.
+
 ## [1.17.0] - 2026-12-04
 
 ### Added

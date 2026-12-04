@@ -81,16 +81,28 @@ type ServerOptions struct {
 }
 
 type openDocState struct {
-	uri                  string
-	version              int
-	contentGen           uint64
-	diagnosticsEnabled   bool
-	costStatusBarEnabled bool
-	hasPublishedCost     bool
-	costDryRunDebounceMs int
-	storeKey             string
-	costKey              string
-	store                *catalog.Store
+	uri                         string
+	version                     int
+	contentGen                  uint64
+	diagnosticsEnabled          bool
+	semanticRecheckAfterSeconds int
+	recheckedGen                uint64
+	recheckedSpans              []syntax.ByteSpan
+	recheckedCount              int
+	recheckedCapped             bool
+	costStatusBarEnabled        bool
+	hasPublishedCost            bool
+	costDryRunDebounceMs        int
+	storeKey                    string
+	costKey                     string
+	store                       *catalog.Store
+}
+
+func (d *openDocState) resetRecheckState() {
+	d.recheckedGen = 0
+	d.recheckedSpans = nil
+	d.recheckedCount = 0
+	d.recheckedCapped = false
 }
 
 type inflightEntry struct {
@@ -339,6 +351,12 @@ type Server struct {
 	dryRunTimersClosed bool
 	dryRunTimersWG     sync.WaitGroup
 
+	recheckDelayNs      atomic.Int64
+	recheckTimersMu     sync.Mutex
+	recheckTimers       map[string]*semanticRecheckEntry
+	recheckTimersClosed bool
+	recheckTimersWG     sync.WaitGroup
+
 	watchRegMu     sync.Mutex
 	watchRegClosed bool
 	watchRegCancel []context.CancelFunc
@@ -397,6 +415,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		pullRefreshCh:     make(chan struct{}, 1),
 		costRefreshCh:     make(chan struct{}, 1),
 		dryRunTimers:      make(map[string]*time.Timer),
+		recheckTimers:     make(map[string]*semanticRecheckEntry),
 	}
 
 	defaultCfg := s.loadInitialDefaultConfig()
@@ -540,6 +559,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	if s.exitReceived.Load() {
 		s.cancelAllDryRunTimers()
+		s.cancelAllSemanticRecheckTimers()
 		refreshCancel()
 		serveCancel()
 		tr.FailPending(ErrTransportClosed)
@@ -561,6 +581,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	// Clean EOF or context cancellation: drain queued commands before stopping refresh.
 	s.cancelAllDryRunTimers()
+	s.cancelAllSemanticRecheckTimers()
 	cmdQueue.Close()
 	dispatchWG.Wait()
 	workerWG.Wait()
@@ -605,6 +626,7 @@ func (s *Server) Close() error {
 	s.closeMu.Unlock()
 
 	s.cancelAllDryRunTimers()
+	s.cancelAllSemanticRecheckTimers()
 
 	s.serveMu.Lock()
 	cancel := s.serveCancel
@@ -631,6 +653,7 @@ func (s *Server) waitBackgroundTasks() {
 
 	s.watchRegWG.Wait()
 	s.dryRunTimersWG.Wait()
+	s.recheckTimersWG.Wait()
 }
 
 func (s *Server) closeOwnedStores() error {
@@ -762,7 +785,9 @@ func (s *Server) refreshOpenDocDiagnostics(ctx context.Context, tr *Transport) {
 			return
 		}
 
-		s.publishDocDiagnostics(ctx, tr, uri)
+		if s.publishDocDiagnostics(ctx, tr, uri) {
+			s.scheduleSemanticRecheck(uri, true)
+		}
 		s.publishDocCost(ctx, tr, uri)
 	}
 }
@@ -1488,21 +1513,25 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 	}
 
 	gen, _ := s.engine.DocumentContentGen(uri)
+	s.cancelSemanticRecheckTimer(uri)
 	s.docsMu.Lock()
 	s.docs[uri] = &openDocState{
-		uri:                  uri,
-		version:              params.TextDocument.Version,
-		contentGen:           gen,
-		diagnosticsEnabled:   loaded.LSP.DiagnosticsEnabled,
-		costStatusBarEnabled: docCostStatusEnabled(loaded.LSP),
-		costDryRunDebounceMs: loaded.LSP.CostDryRunDebounceMs,
-		storeKey:             storeKey,
-		costKey:              cKey,
-		store:                docCfg.Store,
+		uri:                         uri,
+		version:                     params.TextDocument.Version,
+		contentGen:                  gen,
+		diagnosticsEnabled:          loaded.LSP.DiagnosticsEnabled,
+		semanticRecheckAfterSeconds: loaded.LSP.SemanticRecheckAfterSeconds,
+		costStatusBarEnabled:        docCostStatusEnabled(loaded.LSP),
+		costDryRunDebounceMs:        loaded.LSP.CostDryRunDebounceMs,
+		storeKey:                    storeKey,
+		costKey:                     cKey,
+		store:                       docCfg.Store,
 	}
 	s.docsMu.Unlock()
 
-	s.publishDocDiagnostics(ctx, tr, uri)
+	if s.publishDocDiagnostics(ctx, tr, uri) {
+		s.scheduleSemanticRecheck(uri, false)
+	}
 	s.scheduleDryRun(uri, true)
 	s.publishDocCost(ctx, tr, uri)
 }
@@ -1532,17 +1561,22 @@ func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, param
 		return
 	}
 
+	s.cancelSemanticRecheckTimer(uri)
+
 	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	if doc, ok := s.docs[uri]; ok {
 		doc.version = params.TextDocument.Version
-		if gen != 0 {
+		if gen != 0 && doc.contentGen != gen {
 			doc.contentGen = gen
+			doc.resetRecheckState()
 		}
 	}
 	s.docsMu.Unlock()
 
-	s.publishDocDiagnostics(ctx, tr, uri)
+	if s.publishDocDiagnostics(ctx, tr, uri) {
+		s.scheduleSemanticRecheck(uri, false)
+	}
 	s.publishDocCost(ctx, tr, uri)
 	s.scheduleDryRun(uri, false)
 }
@@ -1567,7 +1601,9 @@ func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawM
 	if store := s.storeForURI(uri); store != nil {
 		store.ClearNegativeCache()
 	}
-	s.publishDocDiagnostics(ctx, tr, uri)
+	if s.publishDocDiagnostics(ctx, tr, uri) {
+		s.scheduleSemanticRecheck(uri, false)
+	}
 	s.scheduleDryRun(uri, true)
 	s.publishDocCost(ctx, tr, uri)
 
@@ -1602,10 +1638,13 @@ func (s *Server) applySavedTextIfChanged(ctx context.Context, uri string, savedT
 		return
 	}
 
+	s.cancelSemanticRecheckTimer(uri)
+
 	if gen, hasGen := s.engine.DocumentContentGen(uri); hasGen {
 		s.docsMu.Lock()
-		if doc, exists := s.docs[uri]; exists {
+		if doc, exists := s.docs[uri]; exists && doc.contentGen != gen {
 			doc.contentGen = gen
+			doc.resetRecheckState()
 		}
 		s.docsMu.Unlock()
 	}
@@ -1617,10 +1656,12 @@ func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) boo
 	prevStoreKey := ""
 	prevCostKey := ""
 	prevDiagEnabled := false
+	prevRecheckSec := 0
 	if ok {
 		prevStoreKey = doc.storeKey
 		prevCostKey = doc.costKey
 		prevDiagEnabled = doc.diagnosticsEnabled
+		prevRecheckSec = doc.semanticRecheckAfterSeconds
 	}
 	s.docsMu.RUnlock()
 
@@ -1631,6 +1672,7 @@ func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) boo
 	loaded, docCfg := s.resolveDocConfig(ctx, uri)
 	nextStoreKey := storeCacheKey(loaded.LSP)
 	nextCostKey := costConfigKey(loaded.LSP)
+	nextRecheckSec := loaded.LSP.SemanticRecheckAfterSeconds
 	changed := nextStoreKey != prevStoreKey ||
 		nextCostKey != prevCostKey ||
 		loaded.LSP.DiagnosticsEnabled != prevDiagEnabled
@@ -1641,10 +1683,18 @@ func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) boo
 		cur.costKey = nextCostKey
 		cur.store = docCfg.Store
 		cur.diagnosticsEnabled = loaded.LSP.DiagnosticsEnabled
+		cur.semanticRecheckAfterSeconds = nextRecheckSec
+		if nextStoreKey != prevStoreKey || nextRecheckSec != prevRecheckSec {
+			cur.resetRecheckState()
+		}
 		cur.costStatusBarEnabled = docCostStatusEnabled(loaded.LSP)
 		cur.costDryRunDebounceMs = loaded.LSP.CostDryRunDebounceMs
 	}
 	s.docsMu.Unlock()
+
+	if nextStoreKey != prevStoreKey || nextRecheckSec <= 0 || !loaded.LSP.DiagnosticsEnabled {
+		s.cancelSemanticRecheckTimer(uri)
+	}
 
 	if err := s.engine.UpdateDocumentConfig(uri, docCfg); err != nil && !errors.Is(err, analysis.ErrDocumentNotOpen) {
 		s.logger.WarnContext(ctx, "UpdateDocumentConfig failed", slog.String("uri", uri), slog.Any("error", err))
@@ -1661,7 +1711,9 @@ func (s *Server) reloadAllOpenDocs(ctx context.Context, tr *Transport) {
 	uris := s.snapshotOpenURIs()
 	for _, uri := range uris {
 		s.refreshSingleOpenDocConfig(ctx, uri)
-		s.publishDocDiagnostics(ctx, tr, uri)
+		if s.publishDocDiagnostics(ctx, tr, uri) {
+			s.scheduleSemanticRecheck(uri, false)
+		}
 		s.scheduleDryRun(uri, true)
 		s.publishDocCost(ctx, tr, uri)
 	}
@@ -1849,6 +1901,7 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 
 	uri := params.TextDocument.URI
 	s.cancelDryRunTimer(uri)
+	s.cancelSemanticRecheckTimer(uri)
 
 	s.diagMu.Lock()
 	s.docsMu.Lock()
@@ -1876,13 +1929,14 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 	}
 }
 
-func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri string) {
+func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri string) bool {
 	version, contentGen, diagEnabled, ok := s.readDocDiagState(uri)
 	if !ok {
-		return
+		return false
 	}
 
 	diags := []Diagnostic{}
+	hasSemantic := false
 	if diagEnabled {
 		state, err := s.engine.LintState(ctx, uri)
 		if err != nil {
@@ -1890,11 +1944,12 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 				s.logger.WarnContext(ctx, "diagnostics computation failed", slog.String("uri", uri), slog.Any("error", err))
 			}
 
-			return
+			return false
 		}
 
 		version = state.Version
 		contentGen = state.ContentGen
+		hasSemantic = hasSemanticAnalysisDiag(state.Diagnostics)
 		diags = toLSPDiagnostics(state.Diagnostics, state.Version, state.ContentGen, s.features())
 	}
 
@@ -1902,7 +1957,11 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 	current := s.isDocDiagStateCurrent(uri, version, contentGen, diagEnabled)
 	s.diagMu.Unlock()
 	if !current {
-		return
+		return false
+	}
+
+	if !hasSemantic {
+		s.cancelSemanticRecheckTimer(uri)
 	}
 
 	params := PublishDiagnosticsParams{
@@ -1917,6 +1976,8 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 	if err := tr.SendNotification("textDocument/publishDiagnostics", params); err != nil {
 		s.logger.DebugContext(ctx, "failed to publish diagnostics", slog.String("uri", uri), slog.Any("error", err))
 	}
+
+	return hasSemantic
 }
 
 func (s *Server) readDocDiagState(uri string) (version int, contentGen uint64, diagEnabled, ok bool) {

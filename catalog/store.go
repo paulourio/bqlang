@@ -149,31 +149,33 @@ type Store struct {
 	pruneInterval         time.Duration
 	maxMemTables          int
 
-	mu                    sync.RWMutex
-	updateSubs            subRegistry[func(TableRef)]
-	dryRunSubs            subRegistry[func()]
-	mem                   map[string]cacheEntry // exact FullName -> entry
-	memLower              map[string]string     // lowercase FullName -> exact FullName
-	memOrder              []memOrderEntry
-	memDynamic            int
-	memSeq                uint64
-	pending               map[string]struct{}
-	negCache              map[string]negCacheEntry
-	datasetLists          map[string]datasetListCacheEntry
-	tableLists            map[string]tableListCacheEntry
-	liveRecheckAt         map[string]time.Time
-	dryRuns               map[dryRunKey]dryRunCacheEntry
-	dryRunOrder           []dryRunKey
-	dryRunPending         map[dryRunKey]struct{}
-	dryRunNeg             map[dryRunKey]dryRunNegEntry
-	dryRunGen             uint64 // changes to dryRuns, dryRunPending, dryRunNeg; see DryRunVersion
-	pendingPartitionHints map[dryRunKey]pendingPartitionHint
-	viewProbePending      map[string]struct{}
-	viewProbeNeg          map[string]negCacheEntry
-	latestParts           map[string]*latestPartitionCacheEntry
-	latestPartSeq         uint64
-	latestPartFlights     flightGroup
-	latestPartMaxEntries  int
+	mu                       sync.RWMutex
+	updateSubs               subRegistry[func(TableRef)]
+	dryRunSubs               subRegistry[func()]
+	mem                      map[string]cacheEntry // exact FullName -> entry
+	memLower                 map[string]string     // lowercase FullName -> exact FullName
+	memOrder                 []memOrderEntry
+	memDynamic               int
+	memSeq                   uint64
+	pending                  map[string]struct{}
+	negCache                 map[string]negCacheEntry
+	datasetLists             map[string]datasetListCacheEntry
+	tableLists               map[string]tableListCacheEntry
+	liveRecheckAt            map[string]time.Time
+	semanticRecheckAt        map[string]time.Time
+	maxSemanticRecheckWindow time.Duration
+	dryRuns                  map[dryRunKey]dryRunCacheEntry
+	dryRunOrder              []dryRunKey
+	dryRunPending            map[dryRunKey]struct{}
+	dryRunNeg                map[dryRunKey]dryRunNegEntry
+	dryRunGen                uint64 // changes to dryRuns, dryRunPending, dryRunNeg; see DryRunVersion
+	pendingPartitionHints    map[dryRunKey]pendingPartitionHint
+	viewProbePending         map[string]struct{}
+	viewProbeNeg             map[string]negCacheEntry
+	latestParts              map[string]*latestPartitionCacheEntry
+	latestPartSeq            uint64
+	latestPartFlights        flightGroup
+	latestPartMaxEntries     int
 	// models caches models.get metadata for ML.PREDICT; see GetModel.
 	models boundedEntityCache[*ModelMeta]
 	// routines caches routines.get metadata for stored procedure CALL
@@ -215,6 +217,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		datasetLists:            make(map[string]datasetListCacheEntry),
 		tableLists:              make(map[string]tableListCacheEntry),
 		liveRecheckAt:           make(map[string]time.Time),
+		semanticRecheckAt:       make(map[string]time.Time),
 		dryRuns:                 make(map[dryRunKey]dryRunCacheEntry),
 		dryRunPending:           make(map[dryRunKey]struct{}),
 		dryRunNeg:               make(map[dryRunKey]dryRunNegEntry),
@@ -476,6 +479,7 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 		}
 	}
 
+	s.pruneSemanticRecheckLocked(now)
 	s.pruneModelMemoryLocked(now)
 	s.pruneDryRunMemoryLocked(now)
 	s.pruneDiskMissesLocked(now)
@@ -484,6 +488,18 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 func (s *Store) pruneModelMemoryLocked(now time.Time) {
 	s.models.pruneLocked(s, now)
 	s.routines.pruneLocked(s, now)
+}
+
+func (s *Store) pruneSemanticRecheckLocked(now time.Time) {
+	if s.maxSemanticRecheckWindow <= 0 {
+		return
+	}
+
+	for key, checkedAt := range s.semanticRecheckAt {
+		if now.Sub(checkedAt) >= s.maxSemanticRecheckWindow {
+			delete(s.semanticRecheckAt, key)
+		}
+	}
 }
 
 func (s *Store) pruneDryRunMemoryLocked(now time.Time) {

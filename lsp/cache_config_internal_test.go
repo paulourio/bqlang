@@ -106,4 +106,29 @@ func TestClientAndTOMLProjectCacheTTLAdditiveResolution(t *testing.T) {
 		assert.Equal(t, keyA, keyB)
 		assert.NotEqual(t, keyA, keyC)
 	})
+
+	t.Run("semanticRecheckAfterSeconds parsing, validation, and store sharing", func(t *testing.T) {
+		t.Parallel()
+
+		optsCamel, defCamel, _, err := parseClientLSPOptions(json.RawMessage(`{"semanticRecheckAfterSeconds": 15}`), "")
+		require.NoError(t, err)
+		assert.True(t, defCamel.SemanticRecheckAfterSeconds)
+		assert.Equal(t, 15, optsCamel.SemanticRecheckAfterSeconds)
+
+		optsSnake, defSnake, _, err := parseClientLSPOptions(json.RawMessage(`{"semantic_recheck_after_seconds": 0}`), "")
+		require.NoError(t, err)
+		assert.True(t, defSnake.SemanticRecheckAfterSeconds)
+		assert.Equal(t, 0, optsSnake.SemanticRecheckAfterSeconds)
+
+		_, _, _, errNeg := parseClientLSPOptions(json.RawMessage(`{"semanticRecheckAfterSeconds": -1}`), "")
+		require.ErrorIs(t, errNeg, bqconfig.ErrInvalidLSPOption)
+
+		// storeCacheKey must exclude SemanticRecheckAfterSeconds so changing it
+		// preserves an injected ServerOptions.Store.
+		k60 := storeCacheKey(&bqconfig.LSPOptions{CacheTTLSeconds: 3600, SemanticRecheckAfterSeconds: 60})
+		k0 := storeCacheKey(&bqconfig.LSPOptions{CacheTTLSeconds: 3600, SemanticRecheckAfterSeconds: 0})
+		k300 := storeCacheKey(&bqconfig.LSPOptions{CacheTTLSeconds: 3600, SemanticRecheckAfterSeconds: 300})
+		assert.Equal(t, k60, k0)
+		assert.Equal(t, k60, k300)
+	})
 }

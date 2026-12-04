@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	defaultCacheTTLSeconds  = 86400
-	defaultPricePerTiBUSD   = 6.25
-	defaultDryRunDebounceMs = 800
+	defaultCacheTTLSeconds             = 86400
+	defaultSemanticRecheckAfterSeconds = 60
+	defaultPricePerTiBUSD              = 6.25
+	defaultDryRunDebounceMs            = 800
 
 	// DefaultCostCurrencySymbol is the default symbol prefixed to formatted cost estimates.
 	DefaultCostCurrencySymbol = "$"
@@ -93,6 +94,7 @@ type LSPOptions struct {
 	CacheDir                       string         `toml:"cache_dir" json:"cache_dir"`
 	CacheTTLSeconds                int            `toml:"cache_ttl_seconds" json:"cache_ttl_seconds"`
 	ProjectCacheTTLSeconds         map[string]int `toml:"project_cache_ttl_seconds" json:"project_cache_ttl_seconds"`
+	SemanticRecheckAfterSeconds    int            `toml:"semantic_recheck_after_seconds" json:"semantic_recheck_after_seconds"`
 	DiagnosticsEnabled             bool           `toml:"diagnostics_enabled" json:"diagnostics_enabled"`
 	RequirePartitionFilterSeverity Severity       `toml:"require_partition_filter_severity" json:"require_partition_filter_severity"`
 	MissingPartitionFilterSeverity Severity       `toml:"missing_partition_filter_severity" json:"missing_partition_filter_severity"`
@@ -114,6 +116,7 @@ func DefaultLSPOptions() *LSPOptions {
 	return &LSPOptions{
 		CacheDir:                       defaultCacheDir(),
 		CacheTTLSeconds:                defaultCacheTTLSeconds,
+		SemanticRecheckAfterSeconds:    defaultSemanticRecheckAfterSeconds,
 		DiagnosticsEnabled:             true,
 		RequirePartitionFilterSeverity: SeverityWarning,
 		MissingPartitionFilterSeverity: SeverityWarning,
@@ -146,6 +149,10 @@ func (o *LSPOptions) Validate() error {
 
 	if o.CacheTTLSeconds < 0 {
 		return fmt.Errorf("Validate cache_ttl_seconds=%d: %w", o.CacheTTLSeconds, ErrInvalidLSPOption)
+	}
+
+	if o.SemanticRecheckAfterSeconds < 0 {
+		return fmt.Errorf("Validate semantic_recheck_after_seconds=%d: %w", o.SemanticRecheckAfterSeconds, ErrInvalidLSPOption)
 	}
 
 	if err := o.validateProjectCacheTTLs(); err != nil {
@@ -339,6 +346,7 @@ type LSPDefinedFields struct {
 	CacheDir                       bool
 	CacheTTLSeconds                bool
 	ProjectCacheTTLSeconds         bool
+	SemanticRecheckAfterSeconds    bool
 	DiagnosticsEnabled             bool
 	RequirePartitionFilterSeverity bool
 	MissingPartitionFilterSeverity bool
@@ -365,6 +373,7 @@ func (d LSPDefinedFields) Any() bool {
 		d.CacheDir ||
 		d.CacheTTLSeconds ||
 		d.ProjectCacheTTLSeconds ||
+		d.SemanticRecheckAfterSeconds ||
 		d.DiagnosticsEnabled ||
 		d.RequirePartitionFilterSeverity ||
 		d.MissingPartitionFilterSeverity ||
@@ -457,6 +466,10 @@ func applyDefinedLSPOptions(dst, src *LSPOptions, def LSPDefinedFields) {
 
 	if def.ProjectCacheTTLSeconds {
 		ExtendProjectCacheTTLs(&dst.ProjectCacheTTLSeconds, src.ProjectCacheTTLSeconds)
+	}
+
+	if def.SemanticRecheckAfterSeconds {
+		dst.SemanticRecheckAfterSeconds = src.SemanticRecheckAfterSeconds
 	}
 
 	if def.DiagnosticsEnabled {
@@ -646,6 +659,7 @@ func decodeLSPOptions(
 		CacheDir:                       md.IsDefined("lsp", "cache_dir"),
 		CacheTTLSeconds:                md.IsDefined("lsp", "cache_ttl_seconds"),
 		ProjectCacheTTLSeconds:         md.IsDefined("lsp", "project_cache_ttl_seconds"),
+		SemanticRecheckAfterSeconds:    md.IsDefined("lsp", "semantic_recheck_after_seconds"),
 		DiagnosticsEnabled:             md.IsDefined("lsp", "diagnostics_enabled"),
 		RequirePartitionFilterSeverity: md.IsDefined("lsp", "require_partition_filter_severity"),
 		MissingPartitionFilterSeverity: md.IsDefined("lsp", "missing_partition_filter_severity"),

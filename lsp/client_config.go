@@ -25,6 +25,7 @@ type rawClientLSPSettings struct {
 	CacheDirCamel                       *string         `json:"cacheDir,omitempty"`
 	CacheTTLSecondsCamel                *int            `json:"cacheTtlSeconds,omitempty"`
 	ProjectCacheTTLSecondsCamel         *map[string]int `json:"projectCacheTtlSeconds,omitempty"`
+	SemanticRecheckAfterSecondsCamel    *int            `json:"semanticRecheckAfterSeconds,omitempty"`
 	DiagnosticsEnabledCamel             *bool           `json:"diagnosticsEnabled,omitempty"`
 	RequirePartitionFilterSeverityCamel *string         `json:"requirePartitionFilterSeverity,omitempty"`
 	MissingPartitionFilterSeverityCamel *string         `json:"missingPartitionFilterSeverity,omitempty"`
@@ -49,6 +50,7 @@ type rawClientLSPSettings struct {
 	CacheDirSnake                       *string         `json:"cache_dir,omitempty"`
 	CacheTTLSecondsSnake                *int            `json:"cache_ttl_seconds,omitempty"`
 	ProjectCacheTTLSecondsSnake         *map[string]int `json:"project_cache_ttl_seconds,omitempty"`
+	SemanticRecheckAfterSecondsSnake    *int            `json:"semantic_recheck_after_seconds,omitempty"`
 	DiagnosticsEnabledSnake             *bool           `json:"diagnostics_enabled,omitempty"`
 	RequirePartitionFilterSeveritySnake *string         `json:"require_partition_filter_severity,omitempty"`
 	MissingPartitionFilterSeveritySnake *string         `json:"missing_partition_filter_severity,omitempty"`
@@ -149,6 +151,11 @@ func applyClientScalarFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions,
 	if m, ok := pickMergedIntMap(p.ProjectCacheTTLSecondsCamel, p.ProjectCacheTTLSecondsSnake); ok {
 		opts.ProjectCacheTTLSeconds = m
 		def.ProjectCacheTTLSeconds = true
+	}
+
+	if v, ok := pickInt(p.SemanticRecheckAfterSecondsCamel, p.SemanticRecheckAfterSecondsSnake); ok {
+		opts.SemanticRecheckAfterSeconds = v
+		def.SemanticRecheckAfterSeconds = true
 	}
 
 	if v, ok := pickBool(p.DiagnosticsEnabledCamel, p.DiagnosticsEnabledSnake); ok {

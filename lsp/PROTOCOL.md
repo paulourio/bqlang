@@ -63,6 +63,7 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
     "project_cache_ttl_seconds": {
       "bigquery-public-data": 2592000
     },
+    "semantic_recheck_after_seconds": 60,
     "diagnostics_enabled": true,
     "require_partition_filter_severity": "warning",
     "missing_partition_filter_severity": "warning",
@@ -81,7 +82,7 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
 }
 ```
 
-Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
+Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `semanticRecheckAfterSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
 
 ### 2.1 Lint Selection
 
@@ -531,6 +532,8 @@ The `RefreshStats` result counts the tables each mode handled, summed over the c
 | `static` | Tables from `schema_dirs`, left unchanged. |
 
 The `bqpls.refreshTable` command fails with `-32602` when the arguments name no table, the reference has an empty part, the `uri` names no open document, or no catalog can complete the reference with a project and dataset. It fails with `-32603` when the fetch queue is full; the message names the queue size, and the client can retry.
+
+**Automatic stale-metadata recheck.** Between manual refreshes, `bqpls` automatically rechecks tables read by a statement whose unsuppressed `semantic` error persists 2 s after the last edit when their cached metadata is at least `semantic_recheck_after_seconds` old (default `60`; `0` disables automatic rechecks). Each table is rechecked at most once per threshold window, and each analysis pass rechecks at most 16 tables. Static tables from `schema_dirs` or `PutTable` stay untouched. In offline mode (`bigquery_api_enabled = false`), a recheck drops only the in-memory entry so open documents re-read the disk cache. A full fetch queue skips remaining tables for that pass and logs at debug level.
 
 ## 6. Completion Text Edits
 

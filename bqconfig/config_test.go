@@ -74,6 +74,7 @@ func TestDefaultLSPOptions(t *testing.T) {
 		assert.False(t, opts.BigQueryAPIEnabled)
 		assert.True(t, opts.DiagnosticsEnabled)
 		assert.Equal(t, 86400, opts.CacheTTLSeconds)
+		assert.Equal(t, 60, opts.SemanticRecheckAfterSeconds)
 		assert.Equal(t, SeverityWarning, opts.RequirePartitionFilterSeverity)
 		assert.Equal(t, "bqpls", filepath.Base(opts.CacheDir))
 		assert.True(t, filepath.IsAbs(opts.CacheDir))
@@ -132,6 +133,12 @@ func TestLSPOptionsValidation(t *testing.T) {
 				},
 			},
 			{
+				name: "negative semantic_recheck_after_seconds",
+				mutate: func(o *LSPOptions) {
+					o.SemanticRecheckAfterSeconds = -1
+				},
+			},
+			{
 				name: "invalid require_partition_filter_severity",
 				mutate: func(o *LSPOptions) {
 					o.RequirePartitionFilterSeverity = Severity("invalid")
@@ -176,6 +183,7 @@ func TestLSPOptionsValidation(t *testing.T) {
 
 		opts := DefaultLSPOptions()
 		opts.CacheTTLSeconds = 0
+		opts.SemanticRecheckAfterSeconds = 0
 		opts.SchemaDirs = []string{"schemas", "/abs/schemas"}
 		opts.RequirePartitionFilterSeverity = SeverityOff
 		assert.NoError(t, opts.Validate())
@@ -553,6 +561,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		BigQueryAPIEnabled:             true,
 		CacheDir:                       "/ext/cache",
 		CacheTTLSeconds:                3600,
+		SemanticRecheckAfterSeconds:    120,
 		DiagnosticsEnabled:             false,
 		RequirePartitionFilterSeverity: SeverityError,
 	}
@@ -563,6 +572,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		BigQueryAPIEnabled:             true,
 		CacheDir:                       true,
 		CacheTTLSeconds:                true,
+		SemanticRecheckAfterSeconds:    true,
 		DiagnosticsEnabled:             true,
 		RequirePartitionFilterSeverity: true,
 	}
@@ -577,6 +587,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		assert.True(t, merged.BigQueryAPIEnabled)
 		assert.Equal(t, "/ext/cache", merged.CacheDir)
 		assert.Equal(t, 3600, merged.CacheTTLSeconds)
+		assert.Equal(t, 120, merged.SemanticRecheckAfterSeconds)
 		assert.False(t, merged.DiagnosticsEnabled)
 		assert.Equal(t, SeverityError, merged.RequirePartitionFilterSeverity)
 	})
@@ -609,12 +620,14 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		fileOpts.DefaultProject = "file-proj"
 		fileOpts.BigQueryAPIEnabled = false
 		fileOpts.CacheTTLSeconds = 0
+		fileOpts.SemanticRecheckAfterSeconds = 0
 		fileOpts.DiagnosticsEnabled = true
 		fileDef := LSPDefinedFields{
-			DefaultProject:     true,
-			BigQueryAPIEnabled: true,
-			CacheTTLSeconds:    true,
-			DiagnosticsEnabled: true,
+			DefaultProject:              true,
+			BigQueryAPIEnabled:          true,
+			CacheTTLSeconds:             true,
+			SemanticRecheckAfterSeconds: true,
+			DiagnosticsEnabled:          true,
 		}
 
 		merged := MergeLSPOptions(fileOpts, fileDef, clientOpts, clientDef)
@@ -624,6 +637,7 @@ func TestLSPDefinedFieldsAndMergePrecedence(t *testing.T) {
 		assert.False(t, merged.BigQueryAPIEnabled, "explicit false must override extension true")
 		assert.Equal(t, "/ext/cache", merged.CacheDir)
 		assert.Equal(t, 0, merged.CacheTTLSeconds, "explicit 0 must override extension TTL")
+		assert.Equal(t, 0, merged.SemanticRecheckAfterSeconds, "explicit 0 must override extension semantic recheck threshold")
 		assert.True(t, merged.DiagnosticsEnabled, "explicit true must override extension false")
 		assert.Equal(t, SeverityError, merged.RequirePartitionFilterSeverity)
 	})

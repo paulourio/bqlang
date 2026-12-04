@@ -34,6 +34,7 @@ soft_max_cols = 70
 		"lsp and lint": `[lsp]
 default_project = "p"
 schema_dirs = ["./schemas"]
+semantic_recheck_after_seconds = 30
 require_partition_filter_severity = "error"
 cost_warning_threshold_usd = 2.5
 cost_diagnostic_severity = "error"
@@ -74,6 +75,7 @@ select = ["DEFAULT", "AL06"]
 				assert.Equal(t, SeverityError, qCfg.LSP.CostDiagnosticSeverity)
 				assert.InDelta(t, 5.0, qCfg.LSP.CostPricePerTiBUSD, 0)
 				assert.Contains(t, notes, "[lsp] default_project is an editor setting now and was not copied")
+				assert.Contains(t, notes, "[lsp] semantic_recheck_after_seconds is an editor setting now and was not copied")
 				assert.Contains(t, notes, "[lsp] schema_dirs is an editor setting / CLI --schema-dir flag now and was not copied")
 			}
 		})

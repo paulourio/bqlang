@@ -246,6 +246,7 @@ func TestServerBackgroundWatchersAndDryRunTimersCloseCleanly(t *testing.T) {
 
 	srv.scheduleDryRun("untitled:t1.sql", false)
 	srv.scheduleDryRun("untitled:t2.sql", false)
+	srv.armSemanticRecheckTimer("untitled:t2.sql", 1, 1, 60, nil, nil)
 	time.Sleep(15 * time.Millisecond)
 
 	// Close must cancel pending watcher registration and timers and return promptly.
@@ -260,6 +261,11 @@ func TestServerBackgroundWatchersAndDryRunTimersCloseCleanly(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Server.Close blocked waiting on background watcher or dry-run timer")
 	}
+
+	srv.recheckTimersMu.Lock()
+	assert.True(t, srv.recheckTimersClosed)
+	assert.Empty(t, srv.recheckTimers)
+	srv.recheckTimersMu.Unlock()
 }
 
 // TestGetOrCreateStoreDeduplicatesOutsideStoresMu checks QB8: concurrent
