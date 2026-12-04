@@ -3,6 +3,7 @@ package rules
 import (
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -190,6 +191,17 @@ func TestFunctionCallNameAndArgsMatchesPathParts(t *testing.T) {
 	require.Positive(t, multi)
 }
 
+// allocsPerRunQuiet drains queued WASM finalizers and pauses automatic GC
+// before calling testing.AllocsPerRun so background runfinq RPCs from earlier
+// parser fixtures do not add spurious allocations under -race.
+func allocsPerRunQuiet(runs int, fn func()) float64 {
+	wasm.Reclaim()
+	prev := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prev)
+
+	return testing.AllocsPerRun(runs, fn)
+}
+
 // TestFunctionCallNameAndArgsAllocatesOnlyArgs pins the allocation cost of
 // functionCallNameAndArgs on a one-segment upper-case name: the argument
 // slice and nothing else.
@@ -204,7 +216,7 @@ func TestFunctionCallNameAndArgsAllocatesOnlyArgs(t *testing.T) {
 
 	require.Equal(t, 10, calls)
 
-	allocs := testing.AllocsPerRun(10, func() {
+	allocs := allocsPerRunQuiet(10, func() {
 		for id := range uint32(len(a.Nodes)) {
 			if a.Kind(id) == googlesql.ASTNodeKindAstFunctionCall {
 				_, _ = functionCallNameAndArgs(a, id)
@@ -220,7 +232,7 @@ func TestKeywordLookupDoesNotAllocate(t *testing.T) {
 	require.True(t, syntax.IsKeyword("select"))
 	require.False(t, syntax.IsKeyword("user_id"))
 
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := allocsPerRunQuiet(100, func() {
 		_ = syntax.IsKeyword("select")
 		_ = syntax.IsKeyword("user_id")
 		_ = syntax.IsKeyword("SELECT")
@@ -262,7 +274,7 @@ func TestNodeVisitedSetInlineAndOverflow(t *testing.T) {
 	set.leave(100)
 
 	// Steady-state inline enter/leave must allocate 0 times.
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := allocsPerRunQuiet(100, func() {
 		var s nodeVisitedSet
 		for i := range uint32(16) {
 			_ = s.enter(i)
@@ -324,7 +336,7 @@ func TestASTContextDecodesOptionsOncePerStatement(t *testing.T) {
 	require.Equal(t, 2, lookups)
 
 	// Steady-state checks after options are decoded for the statement allocate 0 times.
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := allocsPerRunQuiet(50, func() {
 		for _, id := range idents {
 			checkRF05Node(ctx, id)
 		}
