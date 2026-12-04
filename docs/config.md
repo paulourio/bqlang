@@ -193,6 +193,42 @@ The ancestor-wide `[lint]` cascade in the bqlint M0 work in progress is replaced
   - `CheckFile` runs the strict decode of one file without following `extends` and returns every problem with a message, a dotted key and a 1-based line and column: syntax errors, unknown keys, invalid values, invalid `unset` entries, and, as warnings the loader also only warns about, `[ui]` in a folder file and an invalid `[cost] currency_symbol` (which falls back to `"$"`).
   - An app that writes configuration files refuses one larger than `bqconfig.MaxFileBytes` (1 MiB), as the loader does.
 
+## 9. In-file directives (`-- bqlang:`)
+
+A SQL file can override `.bqlang/config.toml` settings and control formatting or linting with `-- bqlang:` comments (also accepted inside `#`, `//`, `/* ... */`, and Jinja `{# ... #}` comments; the prefix is case-insensitive). Package `internal/directives` parses the comments, and `LoadedConfig.ResolveDirectives` applies the overrides onto a cloned configuration so `bqfmt`, `bqlint`, `bqpls`, and `bqui` read the same effective values.
+
+**Scoping.** Placement relative to top-level statements decides scope:
+
+| Placement | Scope |
+| :--- | :--- |
+| Leading comment block at top of file (ignoring leading blank lines) | Entire file (`ScopeFileHeader`). A directive on line 1 followed by `SELECT` on line 2 applies to the whole file. |
+| Trailing comment block after the last statement | Entire file (`ScopeFileFooter`). |
+| Directive block directly preceding statement 1, separated from an earlier header comment block by at least one blank line | Statement 1 only (`ScopeStatement`). `bqfmt` preserves the blank line above the directive block. |
+| Directive block between two statements with no blank line before the following statement | That following statement only (`ScopeStatement`). `bqfmt` inserts a blank line before the directive block. |
+| Standalone directive between statements with a blank line after it, or inside/inline on a statement | Rejected for config overrides and `format skip`; `BQL004` reports the placement error. |
+
+When the same key appears in both the header and the footer, the later line wins. Statement-scoped directives overlay the file-level result for that statement alone.
+
+**Configuration overrides.** Assignments reuse the dotted paths of `bqconfig.Schema()` (`key = value`, comma-separated on one line or stacked across consecutive comment lines, with optional trailing explanations after `--`, `//`, `#`, `(`, or `reason=`):
+
+```sql
+-- bqlang: format.identifier_style = AS_IS, format.soft_max_cols = 100
+-- bqlang: cost.warn_above = "10 TB", cost.max_bytes_billed = "50 GB"
+-- bqlang: lint.extend_ignore = [BQP004, CV04], lint.severity.BQP001 = off
+-- bqlang: labels.team = growth
+```
+
+- **Allowed keys:** every scalar/enum `format.*` option, `lint.enabled`, `lint.resolve`, `lint.select`, `lint.extend_select`, `lint.ignore`, `lint.extend_ignore`, `lint.fixable`, `lint.unfixable`, `lint.unsafe_fixes`, `lint.format_after_fix`, `lint.preview`, `lint.fail_on`, `lint.severity.<rule>`, `lint.rules.<rule>.<option>`, every `cost.*` key (`cost.max_bytes_billed` overrides the resolved cap for that file or statement), and `labels.<key>` (layered after folder `[labels]` and before SQL `SET @@query_label`).
+- **Disallowed keys:** `extends`, `unset`, `format.styles`, `billing_labels.*`, `[ui]`, and machine/discovery keys (`lint.cache*`, `lint.exclude*`, `lint.respect_gitignore`, `lint.per_file_ignores`, `lint.max_fix_iterations`).
+
+**Format and lint control verbs.**
+
+- `-- bqlang: format skip`: skips formatting the whole file (header/footer) or one statement (statement-scoped).
+- `-- bqlang: format off` / `-- bqlang: format on`: preserves top-level statements verbatim between the two comments, including internal comments, whitespace, and semicolons.
+- `-- bqlang: lint skip`, `lint ignore=CODES`, `lint disable=CODES`, `lint enable=CODES`, and `lint ignore-next-line [CODES]`: unified aliases for `-- bqlint:` directives. Inline `-- noqa` and `-- bqlint:` remain supported.
+
+**Validation and editor assistance.** Invalid, unknown, disallowed, misplaced, or unmatched directives produce `BQL004` (`invalid-directive`) warnings in `bqlint` and `bqpls`. In `bqfmt`, invalid `format.*` overrides emit a warning on `stderr` and fall back to `.bqlang/config.toml` rather than aborting formatting. The `bqpls` language server provides completion, hover documentation, live config overlay (completion casing and cost thresholds), and minimal directive highlighting (`bqlang:`/`bqlint:`/`noqa` as `macro`, verbs and keys as `property`, values kept as `comment`).
+
 ## Appendix A: verification
 
 Tests build directory trees under `t.TempDir()` with an injected home directory and user file.
