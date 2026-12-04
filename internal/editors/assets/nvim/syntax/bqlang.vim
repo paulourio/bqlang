@@ -19,7 +19,7 @@ syn match bqlangJinjaOperator contained @==\|!=\|<=\|>=\|\*\*\|//\|%\(}\)\@!\|-\
 syn match bqlangJinjaIdent contained /\<[A-Za-z_][A-Za-z0-9_]*\>/
 
 " Jinja2 comment, expression, block, and raw regions (raw after generic tag so {% raw %} wins)
-syn region bqlangJinjaComment matchgroup=bqlangJinjaComment start="{#[-+]\=" end="[-+]\=#}" keepend containedin=bqlangString,bqlangBacktick
+syn region bqlangJinjaComment matchgroup=bqlangJinjaComment start="{#[-+]\=" end="[-+]\=#}" keepend containedin=bqlangString,bqlangBacktick contains=bqlangDirectivePrefix,bqlangDirectiveKey contains=bqlangDirectivePrefix,bqlangDirectiveKey
 syn region bqlangJinjaExpr matchgroup=bqlangJinjaExpr start="{{\([-+]\)\=" end="\([-+]\)\=}}" keepend containedin=bqlangString,bqlangBacktick contains=bqlangJinjaString,bqlangJinjaNumber,bqlangJinjaKeyword,bqlangJinjaDbt,bqlangJinjaOperator,bqlangJinjaIdent
 syn region bqlangJinjaTag matchgroup=bqlangJinjaTag start="{%\([-+]\)\=" end="\([-+]\)\=%}" keepend containedin=bqlangString,bqlangBacktick contains=bqlangJinjaTagKeyword,bqlangJinjaString,bqlangJinjaNumber,bqlangJinjaKeyword,bqlangJinjaDbt,bqlangJinjaOperator,bqlangJinjaIdent
 syn region bqlangJinjaRaw matchgroup=bqlangJinjaRaw start="{%\([-+]\)\=\s*raw\s*\([-+]\)\=%}" end="{%\([-+]\)\=\s*endraw\s*\([-+]\)\=%}" keepend containedin=bqlangString,bqlangBacktick
@@ -44,11 +44,16 @@ syn match bqlangSysVar /@@[A-Za-z_][A-Za-z0-9_.]*/
 syn match bqlangOperator @->\|=>\|||\|<<\|>>\|<>\|!=\|<=\|>=\|+=\|-=\|[-+*/%=<>&|^~!]@
 syn match bqlangPipeOperator /|>/
 
+" Directive tokens inside comments (minimal highlight: prefix + verb/key only)
+syn match bqlangDirectivePrefix contained /\c\<\(bqlang:\|bqlint:\|noqa:\=\)/
+syn match bqlangDirectiveKey contained /\c\<\(format\s\+\(skip\|off\|on\)\|lint\s\+\(skip\|ignore-next-line\|disable-next-line\|ignore\|disable\|enable\)\)\>/
+syn match bqlangDirectiveKey contained /\c\<\(format\|lint\|cost\|labels\)\.[A-Za-z0-9_.-]\+\ze\s*=/
+
 " Comments (after operators so --, //, /* ... */ override -, /, *)
-syn match bqlangComment /--.*$/
-syn match bqlangComment /#.*$/
-syn match bqlangComment /\/\/.*$/
-syn region bqlangComment start="/\*" end="\*/" keepend
+syn match bqlangComment /--.*$/ contains=bqlangDirectivePrefix,bqlangDirectiveKey
+syn match bqlangComment /#.*$/ contains=bqlangDirectivePrefix,bqlangDirectiveKey
+syn match bqlangComment /\/\/.*$/ contains=bqlangDirectivePrefix,bqlangDirectiveKey
+syn region bqlangComment start="/\*" end="\*/" keepend contains=bqlangDirectivePrefix,bqlangDirectiveKey
 
 " Numbers
 syn match bqlangNumber /\<0[xX][0-9A-Fa-f]\+\>/
@@ -77,7 +82,11 @@ syn match bqlangBuiltin /\<\(IF\|LEFT\|RIGHT\|CAST\|EXTRACT\|COLLATE\|NEXT\|SEAR
 
 " Highlight Links
 hi def link bqlangComment Comment
+hi def link bqlangDirectivePrefix PreProc
+hi def link bqlangDirectiveKey SpecialComment
 hi def link bqlangJinjaComment Comment
+hi def link bqlangDirectivePrefix PreProc
+hi def link bqlangDirectiveKey SpecialComment
 hi def link bqlangJinjaRaw String
 hi def link bqlangJinjaExpr PreProc
 hi def link bqlangJinjaTag PreProc

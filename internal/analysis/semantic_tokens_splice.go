@@ -977,9 +977,7 @@ func windowCandidates(snap *DocumentSnapshot, in semanticInputs, w spliceWindow)
 
 	var out []ByteSemanticToken
 	for i := first; i < len(tokens) && tokens[i].Start < w.end; i++ {
-		if bt, ok := classifyScannerToken(snap.Text, tokens, i, tokens[i], in.macros); ok {
-			out = append(out, bt)
-		}
+		out = appendScannerToken(out, snap.Text, tokens, i, tokens[i], in.macros)
 	}
 
 	out = in.stmt.appendInside(out, w.start, w.end)

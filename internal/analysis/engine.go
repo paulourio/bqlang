@@ -661,6 +661,7 @@ type DocumentSnapshot struct {
 	HasExplicitOptions   bool
 	PrintOptions         *formatter.PrintOptions
 	LoadedConfig         *bqconfig.LoadedConfig
+	DirectiveOverlay     *bqconfig.DirectiveOverlay
 	ClientLint           *bqconfig.LintOptions
 	ClientLintDefined    bqconfig.LintDefinedFields
 	ClientLSP            *bqconfig.LSPOptions
@@ -1331,6 +1332,8 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		TruncatedSpan:        truncatedSpan,
 		origSpansOrdered:     areOrigSpansOrdered(stmts),
 	}
+
+	applySnapshotDirectives(snap)
 
 	snap.sem = &semanticSnapshot{
 		engine: e,

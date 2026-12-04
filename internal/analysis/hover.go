@@ -62,6 +62,10 @@ func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, erro
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	tok, origOff, ok := hoverTokenAndOffset(snap.Tokens, origOff, len(snap.Text))
+	if ok && (tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment) {
+		return hoverDirectiveComment(snap, tok, origOff), nil
+	}
+
 	if !ok || isNonHoverableToken(tok) {
 		return nil, nil //nolint:nilnil // LSP hover returns null on whitespace/comments/literals
 	}
@@ -317,6 +321,10 @@ func (s *Snapshot) retryHoverAfterFetch(
 func (e *Engine) evalRefreshedHover(snap *DocumentSnapshot, pos syntax.Position) *Hover {
 	origOff := snap.LineIndex.ByteOffset(pos)
 	tok, origOff, ok := hoverTokenAndOffset(snap.Tokens, origOff, len(snap.Text))
+	if ok && (tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment) {
+		return hoverDirectiveComment(snap, tok, origOff)
+	}
+
 	if !ok || isNonHoverableToken(tok) {
 		return nil
 	}

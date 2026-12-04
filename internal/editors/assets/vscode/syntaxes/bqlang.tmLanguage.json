@@ -70,7 +70,12 @@
         "0": {
           "name": "punctuation.definition.comment.end.jinja.bqlang"
         }
-      }
+      },
+      "patterns": [
+        {
+          "include": "#directive-comment"
+        }
+      ]
     },
     "jinja-raw": {
       "name": "meta.embedded.raw.jinja.bqlang",
@@ -186,19 +191,60 @@
         }
       ]
     },
+    "directive-comment": {
+      "patterns": [
+        {
+          "match": "(?i)\\b(bqlang:|bqlint:|noqa:?)\\s*(?:(format\\s+(?:skip|off|on)|lint\\s+(?:skip|ignore-next-line|disable-next-line|ignore|disable|enable)|(?:ignore-next-line|disable-next-line|next-line|skip|ignore|disable|enable))\\b)?",
+          "captures": {
+            "1": {
+              "name": "keyword.other.directive.bqlang"
+            },
+            "2": {
+              "name": "variable.other.property.directive.bqlang"
+            }
+          }
+        },
+        {
+          "match": "(?i)\\b((?:format|lint|cost|labels)\\.[A-Za-z0-9_.-]+)\\s*=",
+          "captures": {
+            "1": {
+              "name": "variable.other.property.directive.bqlang"
+            }
+          }
+        }
+      ]
+    },
     "comments": {
       "patterns": [
         {
           "name": "comment.line.double-dash.bqlang",
-          "match": "--.*$"
+          "begin": "--",
+          "end": "$",
+          "patterns": [
+            {
+              "include": "#directive-comment"
+            }
+          ]
         },
         {
           "name": "comment.line.number-sign.bqlang",
-          "match": "#.*$"
+          "begin": "#",
+          "end": "$",
+          "patterns": [
+            {
+              "include": "#directive-comment"
+            }
+          ]
         },
         {
           "name": "comment.line.double-slash.bqlang",
-          "match": "//.*$"
+          "begin": "//",
+          "end": "$",
+          "patterns": [
+            {
+              "include": "#directive-comment"
+            }
+          ]
         },
         {
           "name": "comment.block.bqlang",
@@ -213,7 +259,12 @@
             "0": {
               "name": "punctuation.definition.comment.end.bqlang"
             }
-          }
+          },
+          "patterns": [
+            {
+              "include": "#directive-comment"
+            }
+          ]
         }
       ]
     },

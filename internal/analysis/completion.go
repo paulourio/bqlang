@@ -61,6 +61,10 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 
 	origOff := snap.LineIndex.ByteOffset(pos)
 	if isRawOrCommentCursor(snap.Tokens, origOff) {
+		if list, ok := completeDirectiveComment(snap, origOff); ok {
+			return list, nil
+		}
+
 		return &CompletionList{IsIncomplete: false, Items: []CompletionItem{}}, nil
 	}
 
@@ -75,10 +79,11 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	}
 
 	branchSnap, stmtSQL, localOff := completionBranchAndStatementSlice(snap, origOff)
+	effPrintOpts := statementPrintOptions(branchSnap, origOff)
 
 	headItems, headOnly, inHead := completeStatementKeywords(stmtSQL, localOff)
 	if inHead && headOnly {
-		headItems = applyCompletionCase(headItems, branchSnap.PrintOptions, false)
+		headItems = applyCompletionCase(headItems, effPrintOpts, false)
 
 		return withEdits(finalizeCompletions(headItems, false), prefixStart), nil
 	}
@@ -93,7 +98,7 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 
 		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
 		if len(headItems) > 0 && start == prefixStart {
-			list.Items = append(list.Items, applyCompletionCase(headItems, branchSnap.PrintOptions, false)...)
+			list.Items = append(list.Items, applyCompletionCase(headItems, effPrintOpts, false)...)
 		}
 
 		return withEdits(list, start), nil
@@ -107,6 +112,7 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
 		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
+		effPrintOpts = statementPrintOptions(branchSnap, origOff)
 		items = e.runSQLCompletion(branchSnap, stmtSQL, origOff, localOff)
 	}
 
@@ -114,7 +120,7 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	// After a whole statement head, such as CREATE TABLE, its optional
 	// keywords join the usual items, since a name may follow instead.
 	items = append(items, headItems...)
-	items = applyCompletionCase(items, branchSnap.PrintOptions, cursorInBacktick(snap.Tokens, origOff))
+	items = applyCompletionCase(items, effPrintOpts, cursorInBacktick(snap.Tokens, origOff))
 
 	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil
 }

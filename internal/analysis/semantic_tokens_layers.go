@@ -9,6 +9,7 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/formatter"
+	"github.com/paulourio/bqlang/internal/directives"
 	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
@@ -154,12 +155,102 @@ func classifyScannerTokens(src string, tokens []syntax.Token, userMacros map[str
 	out := make([]ByteSemanticToken, 0, len(tokens))
 
 	for i := range tokens {
-		if bt, ok := classifyScannerToken(src, tokens, i, tokens[i], userMacros); ok {
-			out = append(out, bt)
-		}
+		out = appendScannerToken(out, src, tokens, i, tokens[i], userMacros)
 	}
 
 	return out
+}
+
+// appendScannerToken appends the semantic token(s) for tok (tokens[i]) to out.
+// Directive comments (`-- bqlang:`, `-- bqlint:`, `-- noqa`) are split into
+// minimal highlight spans (prefix as macro, verbs/keys as property, rest as comment).
+func appendScannerToken(
+	out []ByteSemanticToken,
+	src string,
+	tokens []syntax.Token,
+	i int,
+	tok syntax.Token,
+	userMacros map[string]struct{},
+) []ByteSemanticToken {
+	if tok.End <= tok.Start {
+		return out
+	}
+
+	if tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment {
+		return appendCommentSemanticTokens(out, src, tok)
+	}
+
+	if bt, ok := classifyScannerToken(src, tokens, i, tok, userMacros); ok {
+		return append(out, bt)
+	}
+
+	return out
+}
+
+func appendCommentSemanticTokens(out []ByteSemanticToken, src string, tok syntax.Token) []ByteSemanticToken {
+	raw := tok.Text(src)
+	if hasQByte(raw) {
+		if hl, ok := directives.HighlightComment(raw, tok); ok {
+			return appendDirectiveCommentTokens(out, tok, hl)
+		}
+	}
+
+	return append(out, ByteSemanticToken{
+		Start: tok.Start, End: tok.End, Type: TokenComment, Priority: priorityScanner,
+	})
+}
+
+func appendDirectiveCommentTokens(
+	out []ByteSemanticToken,
+	tok syntax.Token,
+	hl directives.CommentHighlights,
+) []ByteSemanticToken {
+	cur := tok.Start
+	if hl.Prefix.Start > cur {
+		out = append(out, ByteSemanticToken{
+			Start: cur, End: hl.Prefix.Start, Type: TokenComment, Priority: priorityScanner,
+		})
+	}
+
+	out = append(out, ByteSemanticToken{
+		Start: hl.Prefix.Start, End: hl.Prefix.End, Type: TokenMacro, Priority: priorityScanner,
+	})
+	cur = hl.Prefix.End
+
+	for _, k := range hl.Keys {
+		if k.Start < cur || k.End <= k.Start || k.End > tok.End {
+			continue
+		}
+
+		if k.Start > cur {
+			out = append(out, ByteSemanticToken{
+				Start: cur, End: k.Start, Type: TokenComment, Priority: priorityScanner,
+			})
+		}
+
+		out = append(out, ByteSemanticToken{
+			Start: k.Start, End: k.End, Type: TokenProperty, Priority: priorityScanner,
+		})
+		cur = k.End
+	}
+
+	if cur < tok.End {
+		out = append(out, ByteSemanticToken{
+			Start: cur, End: tok.End, Type: TokenComment, Priority: priorityScanner,
+		})
+	}
+
+	return out
+}
+
+func hasQByte(s string) bool {
+	for i := range len(s) {
+		if s[i]|0x20 == 'q' {
+			return true
+		}
+	}
+
+	return false
 }
 
 // classifyScannerToken returns the semantic token of tok, tokens[i], or

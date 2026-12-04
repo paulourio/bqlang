@@ -1369,15 +1369,21 @@ func buildOfflineStatementEstimateValues(
 		return StatementCostEstimate{}, false
 	}
 
-	usd := EstimateCostUSD(totalBytes, price)
-	exceeds, reason := checkCostThreshold(snap.Options, totalBytes, usd)
+	stmtOpts := statementCostOptions(snap, statementIndexOf(snap, st))
+	stmtPrice := effectivePricePerTiB(stmtOpts)
+	if stmtPrice <= 0 {
+		stmtPrice = price
+	}
+
+	usd := EstimateCostUSD(totalBytes, stmtPrice)
+	exceeds, reason := checkCostThreshold(stmtOpts, totalBytes, usd)
 
 	est := StatementCostEstimate{
 		BytesProcessed:    totalBytes,
 		BytesBilled:       totalBytes,
 		EstimatedCostUSD:  usd,
 		FormattedBytes:    FormatBytes(totalBytes),
-		FormattedCost:     FormatCost(usd, effectiveCurrencySymbol(snap.Options)),
+		FormattedCost:     FormatCost(usd, effectiveCurrencySymbol(stmtOpts)),
 		Source:            CostSourceOffline,
 		Accuracy:          "UPPER_BOUND",
 		PartitionFiltered: partitionFiltered,
@@ -1691,18 +1697,26 @@ func appendCostDiagnostics(out []Diagnostic, snap *DocumentSnapshot) []Diagnosti
 		return out
 	}
 
-	sev, enabled := mapCostDiagnosticSeverity(snap.Options)
-	if !enabled {
-		return out
-	}
+	hasStmtCostOv := snap.DirectiveOverlay != nil && len(snap.DirectiveOverlay.Statements) > 0
+	if !hasStmtCostOv {
+		if _, enabled := mapCostDiagnosticSeverity(snap.Options); !enabled {
+			return out
+		}
 
-	if snap.Options == nil || (snap.Options.CostWarningThresholdBytes <= 0 && snap.Options.CostWarningThresholdUSD <= 0) {
-		return out
+		if snap.Options == nil || (snap.Options.CostWarningThresholdBytes <= 0 && snap.Options.CostWarningThresholdUSD <= 0) {
+			return out
+		}
 	}
 
 	summary := snap.documentCost()
 	for _, st := range summary.Statements {
 		if !st.ExceedsThreshold {
+			continue
+		}
+
+		stmtOpts := statementCostOptions(snap, st.Index)
+		sev, enabled := mapCostDiagnosticSeverity(stmtOpts)
+		if !enabled {
 			continue
 		}
 

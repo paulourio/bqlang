@@ -20,6 +20,12 @@ func refExtractScannerTokens(src string, tokens []syntax.Token) []ByteSemanticTo
 	out := make([]ByteSemanticToken, 0, len(tokens))
 
 	for i, tok := range tokens {
+		if tok.End > tok.Start && (tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment) {
+			out = appendCommentSemanticTokens(out, src, tok)
+
+			continue
+		}
+
 		if bt, ok := refClassifyScannerToken(src, tokens, i, tok, userMacros); ok {
 			out = append(out, bt)
 		}
