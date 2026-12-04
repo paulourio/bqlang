@@ -1,8 +1,9 @@
 package analysis
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -73,12 +74,14 @@ func (e *Engine) DocumentSymbols(ctx context.Context, uri string) ([]DocumentSym
 		return nil, err
 	}
 
-	snap, err := e.Snapshot(uri)
+	entry, snap, err := e.ensureSnapshot(uri)
 	if err != nil {
 		return nil, err
 	}
 
-	return snap.DocumentSymbols(ctx)
+	s := Snapshot{engine: e, entry: entry, snap: snap}
+
+	return s.DocumentSymbols(ctx)
 }
 
 // DocumentSymbols returns a hierarchical outline of symbols in this snapshot.
@@ -96,35 +99,39 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	snap := s.snap
 
 	symbols := make([]DocumentSymbol, 0)
-	symbols = append(symbols, collectJinjaDocSymbols(snap)...)
-
-	for _, st := range snap.Statements {
-		if st.ParseErr == nil && (st.FlatAST != nil || (st.astEntry != nil && st.astEntry.symbolsDone)) {
-			symbols = append(symbols, placeStmtSymbols(snap, st, e.statementSymbols(entry, st))...)
-		}
+	if snap.TriggerMask.Has(syntax.MaskHasJinja) {
+		symbols = append(symbols, collectJinjaDocSymbols(snap)...)
 	}
 
-	sort.Slice(symbols, func(i, j int) bool {
-		return posLess(symbols[i].Range.Start, symbols[j].Range.Start)
-	})
+	entry.mu.Lock()
+	for _, st := range snap.Statements {
+		if st.ParseErr == nil && (st.FlatAST != nil || (st.astEntry != nil && st.astEntry.symbolsDone)) {
+			if syms := e.statementSymbolsLocked(st); len(syms) > 0 {
+				symbols = append(symbols, placeStmtSymbols(snap, st, syms)...)
+			}
+		}
+	}
+	entry.mu.Unlock()
+
+	if len(symbols) > 1 {
+		slices.SortFunc(symbols, func(a, b DocumentSymbol) int {
+			return cmp.Or(
+				cmp.Compare(a.Range.Start.Line, b.Range.Start.Line),
+				cmp.Compare(a.Range.Start.Character, b.Range.Start.Character),
+			)
+		})
+	}
 
 	return symbols, nil
 }
 
-// statementSymbols returns the outline of st, walking its pure-Go FlatAST only
-// the first time its AST cache entry is asked. entry.mu is held only for the
-// cache lookup/store, never across any WASM lock.
-func (e *Engine) statementSymbols(entry *docEntry, st *AnalyzedStatement) []stmtSymbol {
+// statementSymbolsLocked returns the outline of st, walking its pure-Go FlatAST
+// only the first time its AST cache entry is asked. The caller holds entry.mu,
+// and the walk performs no WASM FFI crossings.
+func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
 	c := st.astEntry
-	if c != nil {
-		entry.mu.Lock()
-		if c.symbolsDone {
-			syms := c.symbols
-			entry.mu.Unlock()
-
-			return syms
-		}
-		entry.mu.Unlock()
+	if c != nil && c.symbolsDone {
+		return c.symbols
 	}
 
 	e.symbolWalks.Add(1)
@@ -135,14 +142,8 @@ func (e *Engine) statementSymbols(entry *docEntry, st *AnalyzedStatement) []stmt
 	}
 
 	if c != nil {
-		entry.mu.Lock()
-		if !c.symbolsDone {
-			c.symbols = syms
-			c.symbolsDone = true
-		} else {
-			syms = c.symbols
-		}
-		entry.mu.Unlock()
+		c.symbols = syms
+		c.symbolsDone = true
 	}
 
 	return syms
