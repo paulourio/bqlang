@@ -5,8 +5,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-
-	"github.com/paulourio/bqlang/internal/foldkey"
 )
 
 // BranchKind identifies the Jinja2 tag that starts a secondary conditional branch.
@@ -1598,7 +1596,7 @@ func (s *stmtSplitter) handleBegin(idx int) {
 }
 
 // splitterWords holds the words handleSQLIdent acts on.
-var splitterWords = foldkey.NewUpperSet([]string{
+var splitterWords = buildASCIIWordSet([]string{
 	"CREATE", "OR", "REPLACE", "TEMP", "TEMPORARY", "PUBLIC", "PRIVATE", "PROCEDURE", "IN", "BEGIN", "CASE", "IF",
 	"WHILE", "LOOP", "FOR", "REPEAT", "THEN", "ELSE", "DO", "END", "STRUCT", "ARRAY", "RANGE",
 })
