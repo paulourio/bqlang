@@ -699,6 +699,10 @@ type DocumentSnapshot struct {
 	// split holds the statement spans the analysis pass split Projected.SQL
 	// into; see projectedStatementSpans.
 	split projectedSplit
+	// origSpansOrdered reports that Statements have non-nil, non-overlapping
+	// OrigSpans in monotonic document order, enabling O(log N) StatementAtByte
+	// and zero-alloc linear statement-kind matching.
+	origSpansOrdered bool
 }
 
 // projectedSplit is a split of sql into statements.
@@ -1325,6 +1329,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		HasUnresolvedRefs:    hasUnresolved,
 		StatementsTruncated:  truncated,
 		TruncatedSpan:        truncatedSpan,
+		origSpansOrdered:     areOrigSpansOrdered(stmts),
 	}
 
 	snap.sem = &semanticSnapshot{
@@ -2029,9 +2034,42 @@ func parseGoogleSQLError(err error) (line, col int, msg string) {
 	return syntax.ParseGoogleSQLError(err)
 }
 
-// StatementAtByte returns the AnalyzedStatement whose OrigSpan contains origOff.
+// areOrigSpansOrdered reports whether every statement is non-nil with
+// monotonic, non-overlapping OrigSpans (Start >= prevEnd and End >= Start).
+func areOrigSpansOrdered(stmts []*AnalyzedStatement) bool {
+	prevEnd := 0
+	for _, st := range stmts {
+		if st == nil || st.OrigSpan.Start < prevEnd || st.OrigSpan.End < st.OrigSpan.Start {
+			return false
+		}
+		prevEnd = st.OrigSpan.End
+	}
+
+	return true
+}
+
+// StatementAtByte returns the first AnalyzedStatement whose OrigSpan covers
+// origOff, or (nil, false) when none does.
 func (s *DocumentSnapshot) StatementAtByte(origOff int) (*AnalyzedStatement, bool) {
 	if s == nil {
+		return nil, false
+	}
+
+	if s.origSpansOrdered {
+		i, _ := slices.BinarySearchFunc(s.Statements, origOff, func(st *AnalyzedStatement, off int) int {
+			if st.OrigSpan.End < off {
+				return -1
+			}
+
+			return 1
+		})
+		if i < len(s.Statements) {
+			st := s.Statements[i]
+			if origOff >= st.OrigSpan.Start && origOff <= st.OrigSpan.End {
+				return st, true
+			}
+		}
+
 		return nil, false
 	}
 

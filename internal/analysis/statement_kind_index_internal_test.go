@@ -100,3 +100,32 @@ func TestStatementKindIndexScalesLinearly(t *testing.T) {
 
 	require.LessOrEqual(t, looked, 2*n)
 }
+
+func TestStatementAtByteOrderedMatchesLinear(t *testing.T) {
+	t.Parallel()
+
+	ordered := []*AnalyzedStatement{
+		{OrigSpan: syntax.ByteSpan{Start: 5, End: 10}, SQL: "s0"},
+		{OrigSpan: syntax.ByteSpan{Start: 10, End: 10}, SQL: "s1"},
+		{OrigSpan: syntax.ByteSpan{Start: 10, End: 20}, SQL: "s2"},
+		{OrigSpan: syntax.ByteSpan{Start: 25, End: 30}, SQL: "s3"},
+	}
+	require.True(t, areOrigSpansOrdered(ordered))
+
+	fast := &DocumentSnapshot{Statements: ordered, origSpansOrdered: true}
+	linear := &DocumentSnapshot{Statements: ordered, origSpansOrdered: false}
+
+	for off := -2; off <= 35; off++ {
+		gotSt, gotOK := fast.StatementAtByte(off)
+		wantSt, wantOK := linear.StatementAtByte(off)
+		require.Equal(t, wantOK, gotOK, "offset %d", off)
+		require.Equal(t, wantSt, gotSt, "offset %d", off)
+	}
+
+	// Overlapping or nil spans must disable the binary-search fast path.
+	require.False(t, areOrigSpansOrdered([]*AnalyzedStatement{
+		{OrigSpan: syntax.ByteSpan{Start: 0, End: 10}},
+		{OrigSpan: syntax.ByteSpan{Start: 9, End: 15}},
+	}))
+	require.False(t, areOrigSpansOrdered([]*AnalyzedStatement{nil}))
+}

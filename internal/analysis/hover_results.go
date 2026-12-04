@@ -119,7 +119,7 @@ func flatColOriginDepth(fr *sqlir.FlatResolved, colID int32, depth int) (colOrig
 	}
 
 	var path []string
-	if orig.ColPath != "" {
+	if orig.ColPath != "" && strings.IndexByte(orig.ColPath, '.') >= 0 {
 		path = strings.Split(orig.ColPath, ".")
 	}
 
@@ -211,24 +211,42 @@ func flatExprOriginDepth(fr *sqlir.FlatResolved, exprID uint32, depth int) (colO
 }
 
 func buildFlatResolvedLineage(fr *sqlir.FlatResolved) *flatResolvedLineage {
-	lin := &flatResolvedLineage{
-		fr:        fr,
-		computed:  make(map[int32]*sqlir.ComputedColInfo, len(fr.ComputedCols)),
-		setOpCols: make(map[int32]*setOpColInfo),
-		colLinks:  make(map[int32][]int32),
-		cteOwner:  make(map[int32]string),
-	}
-
-	for i := range fr.ComputedCols {
-		cc := &fr.ComputedCols[i]
-		if cc.ColID != 0 {
-			lin.computed[cc.ColID] = cc
+	lin := &flatResolvedLineage{fr: fr}
+	if len(fr.ComputedCols) > 0 {
+		lin.computed = make(map[int32]*sqlir.ComputedColInfo, len(fr.ComputedCols))
+		for i := range fr.ComputedCols {
+			cc := &fr.ComputedCols[i]
+			if cc.ColID != 0 {
+				lin.computed[cc.ColID] = cc
+			}
 		}
 	}
 
-	buildFlatWithLineage(fr, lin)
-	buildFlatSetOpLineage(fr, lin)
-	buildFlatRecursiveLineage(fr, lin)
+	if len(fr.WithEntries) > 0 || len(fr.WithRefs) > 0 {
+		lin.cteOwner = make(map[int32]string)
+		if len(fr.WithRefs) > 0 {
+			lin.colLinks = make(map[int32][]int32)
+		}
+		buildFlatWithLineage(fr, lin)
+	}
+
+	if len(fr.SetOps) > 0 {
+		lin.setOpCols = make(map[int32]*setOpColInfo)
+		if lin.colLinks == nil {
+			lin.colLinks = make(map[int32][]int32)
+		}
+		buildFlatSetOpLineage(fr, lin)
+	}
+
+	if len(fr.RecursiveScans) > 0 {
+		if lin.setOpCols == nil {
+			lin.setOpCols = make(map[int32]*setOpColInfo)
+		}
+		if lin.colLinks == nil {
+			lin.colLinks = make(map[int32][]int32)
+		}
+		buildFlatRecursiveLineage(fr, lin)
+	}
 
 	return lin
 }
@@ -399,6 +417,16 @@ func formatRecursiveOpType(op googlesql.ResolvedRecursiveScanEnums_RecursiveSetO
 }
 
 func (lin *flatResolvedLineage) resolveSetOp(colID int32) (*setOpColInfo, bool) {
+	if len(lin.setOpCols) == 0 {
+		return nil, false
+	}
+	if so, ok := lin.setOpCols[colID]; ok {
+		return so, true
+	}
+	if len(lin.colLinks) == 0 {
+		return nil, false
+	}
+
 	return lin.resolveSetOpDepth(colID, 0, make(map[int32]bool))
 }
 
@@ -422,6 +450,16 @@ func (lin *flatResolvedLineage) resolveSetOpDepth(colID int32, depth int, seen m
 }
 
 func (lin *flatResolvedLineage) resolveComputed(colID int32) (*sqlir.ComputedColInfo, bool) {
+	if len(lin.computed) == 0 {
+		return nil, false
+	}
+	if info, ok := lin.computed[colID]; ok {
+		return info, true
+	}
+	if len(lin.colLinks) == 0 {
+		return nil, false
+	}
+
 	return lin.resolveComputedDepth(colID, 0, make(map[int32]bool))
 }
 
@@ -790,7 +828,7 @@ func hoverResultAliasFromFlatResolved(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	fr *sqlir.FlatResolved,
-	lineage *flatResolvedLineage,
+	lineage *lazyFlatLineage,
 	localOff int,
 ) *Hover {
 	if st.FlatAST == nil {
@@ -802,15 +840,16 @@ func hoverResultAliasFromFlatResolved(
 		return nil
 	}
 
+	lin := lineage.get()
 	switch target.kind {
 	case aliasTargetCTE:
-		return hoverFlatCTEDefinition(snap, st, fr, lineage, target)
+		return hoverFlatCTEDefinition(snap, st, fr, lin, target)
 	case aliasTargetStructField:
-		return hoverFlatStructFieldAlias(snap, st, fr, lineage, target)
+		return hoverFlatStructFieldAlias(snap, st, fr, lin, target)
 	case aliasTargetPipeRenameNew, aliasTargetPipeRenameOld:
-		return hoverFlatPipeRenameAlias(snap, st, fr, lineage, target)
+		return hoverFlatPipeRenameAlias(snap, st, fr, lin, target)
 	case aliasTargetSelectColumn, aliasTargetGroupingItem, aliasTargetPipeSet:
-		return hoverFlatComputedOrSelectAlias(snap, st, fr, lineage, target)
+		return hoverFlatComputedOrSelectAlias(snap, st, fr, lin, target)
 	default:
 		return nil
 	}
@@ -1266,11 +1305,15 @@ func renderAliasedOriginHover(
 	orig colOrigin,
 	s, e int,
 ) *Hover {
+	var singleBuf [1]string
 	pathParts := orig.path
+	fullPath := orig.colName
 	if len(pathParts) == 0 {
-		pathParts = []string{orig.colName}
+		singleBuf[0] = orig.colName
+		pathParts = singleBuf[:]
+	} else {
+		fullPath = strings.Join(pathParts, ".")
 	}
-	fullPath := strings.Join(pathParts, ".")
 
 	colMeta, found := orig.meta.FindField(pathParts...)
 	if !found {
@@ -1296,8 +1339,8 @@ func renderAliasedOriginHover(
 	fmt.Fprintf(&b, "**`%s`** : `%s` (`%s`)%s\n", aliasName, colMeta.SQLType(), colMeta.EffectiveMode(), roleSuffix)
 
 	src := fullPath
-	if orig.meta.Ref.FullName() != "" {
-		src = orig.meta.Ref.FullName() + "." + fullPath
+	if fullName := orig.meta.Ref.FullName(); fullName != "" {
+		src = fullName + "." + fullPath
 	}
 	fmt.Fprintf(&b, "\nFrom: `%s`\n", src)
 
@@ -1313,11 +1356,15 @@ func renderAliasedOriginHover(
 }
 
 func makeOriginColumnHover(snap *DocumentSnapshot, st *AnalyzedStatement, orig colOrigin, s, e int) *Hover {
+	var singleBuf [1]string
 	pathParts := orig.path
+	fullPath := orig.colName
 	if len(pathParts) == 0 {
-		pathParts = []string{orig.colName}
+		singleBuf[0] = orig.colName
+		pathParts = singleBuf[:]
+	} else {
+		fullPath = strings.Join(pathParts, ".")
 	}
-	fullPath := strings.Join(pathParts, ".")
 	if colMeta, found := orig.meta.FindField(pathParts...); found {
 		return makeColumnHover(snap, st, colMeta, fullPath, orig.meta, orig.isPseudo, s, e)
 	}
@@ -1987,7 +2034,7 @@ func hoverFlatOrderByItem(
 	st *AnalyzedStatement,
 	fr *sqlir.FlatResolved,
 	exprID uint32,
-	lineage *flatResolvedLineage,
+	lineage *lazyFlatLineage,
 	localOff int,
 ) *Hover {
 	e := fr.Exprs[exprID]
@@ -2423,7 +2470,7 @@ func hoverColumnRefFromFlatParserAST(snap *DocumentSnapshot, st *AnalyzedStateme
 	}
 
 	colName := fieldParts[len(fieldParts)-1]
-	matched := resolveFlatParserColFromItems(snap, flat, st.SQL, fromItems, ctes, qual, fieldParts, make(map[string]bool))
+	matched := resolveFlatParserColFromItems(snap, flat, st.SQL, fromItems, ctes, qual, fieldParts, nil)
 	if matched == nil {
 		return nil
 	}
@@ -2453,8 +2500,16 @@ type parserFromItem struct {
 }
 
 func collectFlatASTCTEs(flat *sqlir.FlatAST) map[string]sqlir.CTEEntry {
-	ctes := make(map[string]sqlir.CTEEntry)
-	for _, cte := range flat.Scope().CTEs() {
+	if !flat.HasKind(googlesql.ASTNodeKindAstWithClause) {
+		return nil
+	}
+	list := flat.Scope().CTEs()
+	if len(list) == 0 {
+		return nil
+	}
+
+	ctes := make(map[string]sqlir.CTEEntry, len(list))
+	for _, cte := range list {
 		if cte.LowerName != "" {
 			ctes[cte.LowerName] = cte
 		}
@@ -2627,8 +2682,15 @@ func resolveFlatParserColFromItems(
 			}
 		}
 
+		if len(ctes) == 0 {
+			continue
+		}
+
 		cteKey := strings.ToLower(it.tableName)
 		if cte, ok := ctes[cteKey]; ok && !visited[cteKey] {
+			if visited == nil {
+				visited = make(map[string]bool)
+			}
 			visited[cteKey] = true
 			res := resolveFlatParserColInCTE(snap, flat, stmtSQL, cte, ctes, fieldParts[0], visited)
 			delete(visited, cteKey)
