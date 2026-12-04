@@ -40,6 +40,7 @@ type Labels struct {
 	userBilling map[string]labelLayer
 	chain       labelLayer
 	chainBill   map[string]labelLayer
+	directive   labelLayer
 	unset       labelUnset
 	file        string // the SQL file, for placeholders
 }
@@ -107,6 +108,10 @@ func (l *Labels) For(billingProject string) (map[string]string, []LabelSource, e
 		return nil, nil, err
 	}
 
+	if err := apply(l.directive); err != nil {
+		return nil, nil, err
+	}
+
 	if len(out) > MaxJobLabels {
 		return nil, nil, fmt.Errorf("%w: %d labels, BigQuery allows %d", ErrTooManyLabels, len(out), MaxJobLabels)
 	}
@@ -117,6 +122,29 @@ func (l *Labels) For(billingProject string) (map[string]string, []LabelSource, e
 	}
 
 	return out, sources, nil
+}
+
+// withDirectiveLabel returns a shallow-cloned Labels with k=v added to the
+// directive layer (which overrides folder and user labels).
+func (l *Labels) withDirectiveLabel(k, v string) *Labels {
+	var cp Labels
+	if l != nil {
+		cp = *l
+		cp.directive = labelLayer{
+			values: maps.Clone(l.directive.values),
+			from:   maps.Clone(l.directive.from),
+		}
+	}
+
+	if cp.directive.values == nil {
+		cp.directive.values = make(map[string]string)
+		cp.directive.from = make(map[string]string)
+	}
+
+	cp.directive.values[k] = v
+	cp.directive.from[k] = "directive"
+
+	return &cp
 }
 
 // validateLabelKey checks BigQuery's key rules: 1-63 characters, starting
