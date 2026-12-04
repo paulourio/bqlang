@@ -347,18 +347,13 @@ func scriptOverlayBefore(snap *DocumentSnapshot, beforeOrig int) (
 	}
 
 	var tables []TempTableInfo
-	for _, tt := range snap.TempTables {
-		if tt.OrigSpan.End <= beforeOrig {
-			tables = append(tables, tt)
-		}
-	}
-
 	var routines []catalog.ScriptRoutine
 	for _, prev := range snap.Statements {
 		if prev == nil || prev.OrigSpan.End > beforeOrig {
 			continue
 		}
 
+		tables = append(tables, prev.TempTables...)
 		routines = append(routines, prev.Routines...)
 	}
 

@@ -402,6 +402,80 @@ func TestAlterTableOverlaySetsIsOverlayAndDoesNotMutateStore(t *testing.T) {
 	assert.NotSame(t, orig.TimePartitioning, altered.TimePartitioning, "base.Clone must deep-clone pointer fields")
 }
 
+// TestScriptOverlayBeforeDoesNotLeakFutureAlterTable checks that scriptOverlayBefore
+// filters TempTables by owning statement span so a later ALTER TABLE (whose
+// TempTableInfo.OrigSpan is {0, 0}) does not leak onto an earlier statement
+// during async hover reanalysis.
+func TestScriptOverlayBeforeDoesNotLeakFutureAlterTable(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "p"
+	opts.DefaultDataset = "d"
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	ref := catalog.TableRef{Project: "p", Dataset: "d", Table: "events"}
+	store.PutTable(&catalog.TableMeta{
+		Ref:  ref,
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "dt", Type: "DATE"},
+			{Name: "id", Type: "INT64"},
+		},
+	})
+
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	const uri = "file:///alter_overlay_order.sql"
+	const sql = "CREATE TEMP TABLE tmp AS SELECT 1 AS k;\n" +
+		"SELECT * FROM events;\n" +
+		"ALTER TABLE events ADD COLUMN extra STRING;\n" +
+		"SELECT dt, id, extra FROM events;\n"
+	require.NoError(t, eng.OpenDocument(uri, sql, 1, &DocumentConfig{Store: store, Options: opts}))
+
+	entry, ok := eng.lookupEntry(uri)
+	require.True(t, ok)
+	entry.mu.Lock()
+	snap := entry.snapshot
+	entry.mu.Unlock()
+
+	require.Len(t, snap.Statements, 4)
+
+	// Before statement 1 (SELECT * FROM events), only statement 0's temp table
+	// is visible; statement 2's future ALTER TABLE must not be included.
+	_, beforeSelect, _ := scriptOverlayBefore(snap, snap.Statements[1].OrigSpan.Start)
+	require.Len(t, beforeSelect, 1, "only CREATE TEMP TABLE tmp should precede statement 1")
+	assert.Equal(t, "tmp", beforeSelect[0].Ref.Table)
+
+	// Before statement 3 (after ALTER TABLE), both tmp and the altered events
+	// overlay are visible.
+	_, afterAlter, _ := scriptOverlayBefore(snap, snap.Statements[3].OrigSpan.Start)
+	require.Len(t, afterAlter, 2)
+	assert.Equal(t, "tmp", afterAlter[0].Ref.Table)
+	assert.Equal(t, "events", afterAlter[1].Ref.Table)
+	require.NotNil(t, afterAlter[1].Meta)
+	assert.Len(t, afterAlter[1].Meta.Schema, 3)
+
+	// End-to-end async hover retry path: reanalyzing statement 1 via
+	// withReanalyzedStatementWASM must resolve SELECT * against the original
+	// 2-column schema (no future extra column).
+	var outputCols []string
+	wasm.WithLock(func() {
+		eng.withReanalyzedStatementWASM(snap, snap.Statements[1], func(reanalyzed *AnalyzedStatement) {
+			require.NoError(t, reanalyzed.AnalyzeErr)
+			require.Len(t, reanalyzed.FlatResolved, 1)
+			for _, c := range reanalyzed.FlatResolved[0].OutputColumns {
+				outputCols = append(outputCols, c.Name)
+			}
+		})
+	})
+	assert.Equal(t, []string{"dt", "id"}, outputCols)
+}
+
 // TestFormatExprSnippetValidUTF8OnMultiByteBoundary checks M14 mid-rune slice fix.
 func TestFormatExprSnippetValidUTF8OnMultiByteBoundary(t *testing.T) {
 	t.Parallel()
