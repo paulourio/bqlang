@@ -769,7 +769,7 @@ func ExtractFlatResolved(
 	}
 
 	fr, err := wasm.WithLockErr(func() (*FlatResolved, error) {
-		return extractRawResolvedLocked(stmtSQL, root, cat)
+		return extractRawResolvedLocked(stmtSQL, flatAST, root, cat, false)
 	})
 	wasm.MaybeNudgeGC()
 	if err != nil {
@@ -794,11 +794,35 @@ func ExtractFlatResolvedLocked(
 	root googlesql.ResolvedNode,
 	cat *catalog.Catalog,
 ) (*FlatResolved, error) {
+	return extractFlatResolvedLockedWithMode(stmtSQL, flatAST, root, cat, false)
+}
+
+// ExtractFlatResolvedForLintLocked performs single-pass extraction from root
+// for linter rules, omitting editor-only hover/navigation/signature metadata
+// (ScanOutputs, ScanColIDs, function SQLName/Signatures, constant/sysvar/param
+// names, TVF full names, and DML array offset columns). Callers must already
+// hold wasm.WithLock.
+func ExtractFlatResolvedForLintLocked(
+	stmtSQL string,
+	flatAST *FlatAST,
+	root googlesql.ResolvedNode,
+	cat *catalog.Catalog,
+) (*FlatResolved, error) {
+	return extractFlatResolvedLockedWithMode(stmtSQL, flatAST, root, cat, true)
+}
+
+func extractFlatResolvedLockedWithMode(
+	stmtSQL string,
+	flatAST *FlatAST,
+	root googlesql.ResolvedNode,
+	cat *catalog.Catalog,
+	forLint bool,
+) (*FlatResolved, error) {
 	if isNilResolvedNode(root) {
 		return nil, ErrNilResolvedNode
 	}
 
-	fr, err := extractRawResolvedLocked(stmtSQL, root, cat)
+	fr, err := extractRawResolvedLocked(stmtSQL, flatAST, root, cat, forLint)
 	if err != nil {
 		return nil, err
 	}
@@ -831,7 +855,7 @@ func ExtractFlatResolvedOutput(
 			return nil, rootErr
 		}
 
-		return extractRawResolvedLocked(stmtSQL, root, cat)
+		return extractRawResolvedLocked(stmtSQL, flatAST, root, cat, false)
 	})
 	wasm.MaybeNudgeGC()
 	if err != nil {
@@ -865,6 +889,26 @@ func ExtractFlatResolvedOutputLocked(
 	}
 
 	return ExtractFlatResolvedLocked(stmtSQL, flatAST, root, cat)
+}
+
+// ExtractFlatResolvedOutputForLintLocked extracts from out for linter rules
+// without editor-only metadata. Callers must already hold wasm.WithLock.
+func ExtractFlatResolvedOutputForLintLocked(
+	stmtSQL string,
+	flatAST *FlatAST,
+	out *googlesql.AnalyzerOutput,
+	cat *catalog.Catalog,
+) (*FlatResolved, error) {
+	if out == nil {
+		return nil, ErrNilAnalyzerOutput
+	}
+
+	root, err := analyzerOutputRootLocked(out)
+	if err != nil {
+		return nil, err
+	}
+
+	return ExtractFlatResolvedForLintLocked(stmtSQL, flatAST, root, cat)
 }
 
 func finishFlatResolvedExtraction(fr *FlatResolved, flatAST *FlatAST) {
@@ -1040,30 +1084,51 @@ type rawResolvedBuilder struct {
 	scanOutputs    []ScanOutputInfo
 	scanColIDs     []int32
 	isValueTable   bool
+	forLint        bool
 }
 
 func extractRawResolvedLocked(
 	stmtSQL string,
+	flatAST *FlatAST,
 	root googlesql.ResolvedNode,
 	cat *catalog.Catalog,
+	forLint bool,
 ) (*FlatResolved, error) {
 	if isNilResolvedNode(root) {
 		return nil, ErrNilResolvedNode
 	}
 
+	nodeCap := 16
+	fnCap := 0
+	if flatAST != nil && len(flatAST.Nodes) >= 64 {
+		nodeCap = min(len(flatAST.Nodes)/2, 2048)
+		fnKind := kindToUint16(googlesql.ASTNodeKindAstFunctionCall)
+		binKind := kindToUint16(googlesql.ASTNodeKindAstBinaryExpression)
+		for i := range flatAST.Nodes {
+			k := flatAST.Nodes[i].Kind
+			if k == fnKind || k == binKind {
+				fnCap++
+			}
+		}
+
+		fnCap = min(fnCap, 2048)
+	}
+
 	b := &rawResolvedBuilder{
-		sql:          stmtSQL,
-		sqlLen:       intToUint32(len(stmtSQL)),
-		cat:          cat,
-		exprs:        make([]FlatResolvedExpr, 0, 16),
-		lastChild:    make([]uint32, 0, 16),
-		strings:      []string{""},
-		strIndex:     make(map[string]uint32, 8),
-		types:        []ResolvedTypeInfo{{}},
-		typePtrCache: make(map[uintptr]uint32, 8),
-		typeKeyCache: make(map[typeCacheKey]uint32, 8),
-		colByID:      make(map[int32]uint32, 8),
-		colModes:     make(map[int32]catalog.FieldMode, 8),
+		sql:           stmtSQL,
+		sqlLen:        intToUint32(len(stmtSQL)),
+		cat:           cat,
+		exprs:         make([]FlatResolvedExpr, 0, nodeCap),
+		lastChild:     make([]uint32, 0, nodeCap),
+		strings:       []string{""},
+		strIndex:      make(map[string]uint32, 8),
+		types:         []ResolvedTypeInfo{{}},
+		typePtrCache:  make(map[uintptr]uint32, 8),
+		typeKeyCache:  make(map[typeCacheKey]uint32, 8),
+		colByID:       make(map[int32]uint32, 8),
+		colModes:      make(map[int32]catalog.FieldMode, 8),
+		functionCalls: make([]FunctionCallInfo, 0, fnCap),
+		forLint:       forLint,
 	}
 
 	b.visitNodeLocked(root, InvalidNode, ResolvedRoleRoot)
@@ -1188,8 +1253,10 @@ func (b *rawResolvedBuilder) visitNodeLocked(
 	}
 
 	idx := b.allocNode(kind, parent, role, start, end, typeID)
-	if scan, isScan := n.(googlesql.ResolvedScanNode); isScan {
-		b.recordScanOutputColsLocked(idx, scan)
+	if !b.forLint {
+		if scan, isScan := n.(googlesql.ResolvedScanNode); isScan {
+			b.recordScanOutputColsLocked(idx, scan)
+		}
 	}
 	b.dispatchNodeLocked(n, idx, kind)
 	b.finishNode(idx)
@@ -1666,6 +1733,10 @@ func (b *rawResolvedBuilder) extractAnalyticFunctionGroupLocked(idx uint32, grp 
 
 func (b *rawResolvedBuilder) extractConstantLocked(idx uint32, node *googlesql.ResolvedConstant) {
 	b.exprs[idx].Flags |= ResolvedExprFlagIsConstant
+	if b.forLint {
+		return
+	}
+
 	if cn, err := node.Constant(); err == nil && !isNilResolvedNode(cn) {
 		if name, nErr := cn.FullName(); nErr == nil && name != "" {
 			b.exprs[idx].StrIdx = b.internString(name)
@@ -1674,12 +1745,20 @@ func (b *rawResolvedBuilder) extractConstantLocked(idx uint32, node *googlesql.R
 }
 
 func (b *rawResolvedBuilder) extractSysVarLocked(idx uint32, node *googlesql.ResolvedSystemVariable) {
+	if b.forLint {
+		return
+	}
+
 	if parts, err := node.NamePath(); err == nil && len(parts) > 0 {
 		b.exprs[idx].StrIdx = b.internString("@@" + strings.Join(parts, "."))
 	}
 }
 
 func (b *rawResolvedBuilder) extractParameterLocked(idx uint32, node *googlesql.ResolvedParameter) {
+	if b.forLint {
+		return
+	}
+
 	if name, err := node.Name(); err == nil && name != "" {
 		b.exprs[idx].StrIdx = b.internString(name)
 	} else {
@@ -2172,12 +2251,20 @@ func (b *rawResolvedBuilder) extractGraphTableScanLocked(idx uint32, node *googl
 	}
 }
 
-func (b *rawResolvedBuilder) extractTVFScanLocked(idx uint32, node *googlesql.ResolvedTVFScan) {
+func (b *rawResolvedBuilder) recordTVFNameLocked(idx uint32, node *googlesql.ResolvedTVFScan) {
+	if b.forLint {
+		return
+	}
+
 	if tvf, err := node.Tvf(); err == nil && !isNilResolvedNode(tvf) {
 		if name, nErr := tvf.FullName(false); nErr == nil && name != "" {
 			b.exprs[idx].StrIdx = b.internString(name)
 		}
 	}
+}
+
+func (b *rawResolvedBuilder) extractTVFScanLocked(idx uint32, node *googlesql.ResolvedTVFScan) {
+	b.recordTVFNameLocked(idx, node)
 
 	args, err := node.ArgumentList()
 	if err != nil {
@@ -2341,9 +2428,11 @@ func (b *rawResolvedBuilder) extractDeleteStmtLocked(
 		}
 	}
 
-	if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
-		if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
-			b.exprs[idx].ColID = b.internColLocked(col)
+	if !b.forLint {
+		if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
+			if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
+				b.exprs[idx].ColID = b.internColLocked(col)
+			}
 		}
 	}
 
@@ -2403,9 +2492,11 @@ func (b *rawResolvedBuilder) extractUpdateStmtLocked(
 		}
 	}
 
-	if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
-		if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
-			b.exprs[idx].ColID = b.internColLocked(col)
+	if !b.forLint {
+		if holder, err := node.ArrayOffsetColumn(); err == nil && !isNilResolvedNode(holder) {
+			if col, cErr := holder.Column(); cErr == nil && !isNilResolvedNode(col) {
+				b.exprs[idx].ColID = b.internColLocked(col)
+			}
 		}
 	}
 
@@ -2990,7 +3081,7 @@ func sigLangOptsLocked() *googlesql.LanguageOptions {
 	return cachedSigLangOpts
 }
 
-func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase) (funcKey, fullName, sqlName, sigs string) {
+func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase, forLint bool) (funcKey, fullName, sqlName, sigs string) {
 	fn, err := base.Function()
 	if err != nil || isNilResolvedNode(fn) {
 		return "", "", "", ""
@@ -3002,6 +3093,10 @@ func extractFunctionMetaLocked(base *googlesql.ResolvedFunctionCallBase) (funcKe
 	if fnFull, fErr := fn.FullName(false); fErr == nil {
 		fullName = fnFull
 	}
+	if forLint {
+		return funcKey, fullName, "", ""
+	}
+
 	if sn, sErr := fn.SQLName(); sErr == nil && sn != "" {
 		sqlName = sn
 	} else {
@@ -3034,7 +3129,7 @@ func (b *rawResolvedBuilder) extractFunctionCallLocked(
 		return
 	}
 
-	funcKey, fullName, sqlName, sigs := extractFunctionMetaLocked(base)
+	funcKey, fullName, sqlName, sigs := extractFunctionMetaLocked(base, b.forLint)
 
 	isSafe := false
 	if mode, err := base.ErrorMode(); err == nil &&

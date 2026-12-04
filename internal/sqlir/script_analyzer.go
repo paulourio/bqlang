@@ -56,6 +56,9 @@ type ScriptAnalyzerOptions struct {
 	// KeepWASMOutputs retains AnalyzerOutput, ResolvedStatementNode, Catalog,
 	// and FOR...IN ParserOutput handles on ScriptStatementResult.
 	KeepWASMOutputs bool
+	// ForLint extracts lean FlatResolved arenas (ExtractFlatResolvedForLintLocked)
+	// and skips editor-only suggestion targets.
+	ForLint bool
 }
 
 // ScriptStatementInput supplies one parsed top-level script statement to
@@ -131,6 +134,7 @@ type ScriptAnalyzer struct {
 
 	trackDecls      bool
 	keepWASMOutputs bool
+	forLint         bool
 
 	// Declaration & overlay digest state (populated only when trackDecls is true).
 	declaredVars map[string]DeclaredVarInfo
@@ -181,6 +185,7 @@ func NewScriptAnalyzer(
 		catalogBuilds:   1,
 		trackDecls:      opts.TrackDeclarations,
 		keepWASMOutputs: opts.KeepWASMOutputs,
+		forLint:         opts.ForLint,
 	}
 	if opts.TrackDeclarations {
 		sa.declaredVars = make(map[string]DeclaredVarInfo)
@@ -766,8 +771,10 @@ func (s *ScriptAnalyzer) analyzeSQLNodeLocked(
 	stmtUnresolved, stmtPending := cat.MissedRefs(mark, stmtRefs)
 	res.UnresolvedRefs = appendUniqueTableRefs(res.UnresolvedRefs, stmtUnresolved)
 	res.PendingRefs = appendUniqueTableRefs(res.PendingRefs, stmtPending)
-	if targets := cat.SuggestTargets(mark); len(targets) > 0 {
-		res.SuggestTargets = slices.Compact(slices.Sorted(slices.Values(append(res.SuggestTargets, targets...))))
+	if !s.forLint {
+		if targets := cat.SuggestTargets(mark); len(targets) > 0 {
+			res.SuggestTargets = slices.Compact(slices.Sorted(slices.Values(append(res.SuggestTargets, targets...))))
+		}
 	}
 
 	if s.handleAnalyzeErrorLocked(stmtSQL, flatAST, cat, mark, queryArgs, err, stmtUnresolved, stmtPending, res) {
@@ -865,7 +872,16 @@ func (s *ScriptAnalyzer) recordResolvedSuccessLocked(
 		res.ResolvedStmts = append(res.ResolvedStmts, rs)
 	}
 
-	if fr, frErr := ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, cat); frErr == nil && fr != nil {
+	var (
+		fr    *FlatResolved
+		frErr error
+	)
+	if s.forLint {
+		fr, frErr = ExtractFlatResolvedForLintLocked(stmtSQL, flatAST, rs, cat)
+	} else {
+		fr, frErr = ExtractFlatResolvedLocked(stmtSQL, flatAST, rs, cat)
+	}
+	if frErr == nil && fr != nil {
 		res.FlatResolved = append(res.FlatResolved, fr)
 		if onResolved != nil {
 			onResolved(flatAST, fr)

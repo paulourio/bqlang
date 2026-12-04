@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/paulourio/bqlang/internal/sqlir"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
 func TestFlatResolvedAnalysisExtensions(t *testing.T) {
@@ -89,4 +90,47 @@ func TestFlatResolvedAnalysisExtensions(t *testing.T) {
 	// Verify literal expression kinds including BIGNUMERIC and JSON literals.
 	assert.True(t, sqlir.IsExpressionKind(googlesql.ASTNodeKindAstBignumericLiteral))
 	assert.True(t, sqlir.IsExpressionKind(googlesql.ASTNodeKindAstJsonLiteral))
+}
+
+func TestFlatResolvedForLintOmitsEditorMetadata(t *testing.T) {
+	h := newResolvedTestHarness(t)
+
+	sql := `
+		SELECT
+			status,
+			COUNT(*) AS cnt,
+			SUM(order_id) AS total_id,
+			ROW_NUMBER() OVER (PARTITION BY status ORDER BY order_id) AS rn,
+			@p AS param_val
+		FROM proj.ds.orders
+		GROUP BY status, order_id
+		ORDER BY cnt DESC
+	`
+	flatAST, out, cat := h.analyzeSQL(t, sql)
+	fullFR, err := sqlir.ExtractFlatResolvedOutput(sql, flatAST, out, cat)
+	require.NoError(t, err)
+	require.NotNil(t, fullFR)
+
+	lintFR, err := wasm.WithLockErr(func() (*sqlir.FlatResolved, error) {
+		return sqlir.ExtractFlatResolvedOutputForLintLocked(sql, flatAST, out, cat)
+	})
+	require.NoError(t, err)
+	require.NotNil(t, lintFR)
+
+	// Editor-only fields are omitted in lint mode.
+	assert.Empty(t, lintFR.ScanOutputs)
+	assert.Empty(t, lintFR.ScanColIDs)
+	for _, fc := range lintFR.FunctionCalls {
+		assert.Empty(t, fc.SQLName)
+		assert.Empty(t, fc.Signatures)
+	}
+
+	// Linter-relevant structure (scans, function keys, output columns, origins) is preserved.
+	assert.Len(t, lintFR.TableScans, len(fullFR.TableScans))
+	assert.Len(t, lintFR.FunctionCalls, len(fullFR.FunctionCalls))
+	assert.Len(t, lintFR.OutputColumns, len(fullFR.OutputColumns))
+	for i := range fullFR.FunctionCalls {
+		assert.Equal(t, fullFR.FunctionCalls[i].FuncKey, lintFR.FunctionCalls[i].FuncKey)
+		assert.Equal(t, fullFR.FunctionCalls[i].FullName, lintFR.FunctionCalls[i].FullName)
+	}
 }

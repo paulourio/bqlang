@@ -346,6 +346,7 @@ func (l *Linter) AnalyzeParsed(
 	wasm.WithLock(func() {
 		sa, _ := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
 			ParserOpts: parserOpts,
+			ForLint:    true,
 		})
 		if sa == nil {
 			return
