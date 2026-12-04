@@ -179,6 +179,12 @@ func (l *Linter) runFixLoop(
 		return nil, err
 	}
 
+	if syntax.ContainsDirectiveMarker(origSrc) {
+		if ov := eff.loaded.ResolveDirectives(origSrc); ov != nil && ov.File != eff.loaded {
+			eff = l.resolveEffectiveConfigForLoaded(opts.CheckOptions, ov.File)
+		}
+	}
+
 	settings := resolveFixLoopSettings(opts, eff)
 	state := &fixLoopState{
 		origSrc:          origSrc,

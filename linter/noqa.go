@@ -94,10 +94,10 @@ func IsNonSuppressibleCode(code string) bool {
 	return ok
 }
 
-var nonSuppressibleCodes = map[string]struct{}{"syntax": {}, "semantic": {}, "bql001": {}, "bql002": {}}
+var nonSuppressibleCodes = map[string]struct{}{"syntax": {}, "semantic": {}, "bql001": {}, "bql002": {}, "bql004": {}}
 
 // ParseSuppressions parses all SQL and Jinja suppression comments in src.
-// When !mask.Has(syntax.MaskHasNoqa), it short-circuits immediately in O(1).
+// When !mask.HasAny(syntax.MaskHasNoqa | syntax.MaskHasDirective), it short-circuits immediately in O(1).
 func ParseSuppressions(
 	src string,
 	tokens []syntax.Token,
@@ -115,7 +115,7 @@ func ParseSuppressions(
 		tokens:  tokens,
 	}
 
-	if src == "" || !mask.Has(syntax.MaskHasNoqa) {
+	if src == "" || !mask.HasAny(syntax.MaskHasNoqa|syntax.MaskHasDirective) {
 		return idx
 	}
 
@@ -913,7 +913,9 @@ func isMultilineLiteralOrCommentKind(kind syntax.TokenKind) bool {
 }
 
 func containsNoqaOrBqlint(raw string) bool {
-	return containsASCIIFold(raw, "noqa") || containsASCIIFold(raw, "bqlint:")
+	return containsASCIIFold(raw, "noqa") ||
+		containsASCIIFold(raw, "bqlint:") ||
+		syntax.ContainsDirectiveMarker(raw)
 }
 
 func hasASCIIPrefixFold(s, lowerPrefix string) bool {
@@ -1028,9 +1030,30 @@ func parseDirectiveBody(
 		return parseNoqaDirective(trimmed, lower, startOff, dir)
 	case strings.HasPrefix(lower, "bqlint:"):
 		return parseBqlintDirective(trimmed, lower, startOff, dir)
+	case strings.HasPrefix(lower, "bqlang:"):
+		return parseBqlangLintDirective(trimmed, lower, startOff, dir)
 	default:
 		return NoqaDirective{}, false
 	}
+}
+
+func parseBqlangLintDirective(trimmed, lower string, startOff int, dir NoqaDirective) (NoqaDirective, bool) {
+	rest := trimmed[len("bqlang:"):]
+	off := startOff + len("bqlang:")
+	ws := countHorizWS(rest)
+	rest = rest[ws:]
+	off += ws
+	lowerRest := lower[len("bqlang:")+ws:]
+
+	if !strings.HasPrefix(lowerRest, "lint") || len(lowerRest) <= len("lint") || !isHorizWS(lowerRest[len("lint")]) {
+		return NoqaDirective{}, false
+	}
+
+	// Delegate to the bqlint verb parser starting after "lint".
+	afterLint := rest[len("lint"):]
+	afterOff := off + len("lint")
+
+	return parseBqlintDirectiveBody(afterLint, afterOff, dir)
 }
 
 func parseNoqaDirective(trimmed, lower string, startOff int, dir NoqaDirective) (NoqaDirective, bool) {
@@ -1093,8 +1116,10 @@ func parseNoqaDirective(trimmed, lower string, startOff int, dir NoqaDirective) 
 }
 
 func parseBqlintDirective(trimmed, _ string, startOff int, dir NoqaDirective) (NoqaDirective, bool) {
-	rest := trimmed[len("bqlint:"):]
-	off := startOff + len("bqlint:")
+	return parseBqlintDirectiveBody(trimmed[len("bqlint:"):], startOff+len("bqlint:"), dir)
+}
+
+func parseBqlintDirectiveBody(rest string, off int, dir NoqaDirective) (NoqaDirective, bool) {
 	ws := countHorizWS(rest)
 	rest = rest[ws:]
 	off += ws

@@ -340,7 +340,7 @@ func TestLinterConcurrentRaceSafety(t *testing.T) {
 			})
 			assert.NoError(t, checkErr)
 			_ = diags
-			assert.Len(t, linter.Rules(), 109)
+			assert.Len(t, linter.Rules(), 110)
 			_, ok := linter.LookupRule("BQP001")
 			assert.True(t, ok)
 		}(g)

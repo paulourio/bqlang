@@ -14,7 +14,7 @@ func TestRegistryAllRulesAndLookups(t *testing.T) {
 	t.Parallel()
 
 	all := linter.Rules()
-	require.Len(t, all, 109)
+	require.Len(t, all, 110)
 
 	seenCodes := make(map[string]bool, len(all))
 	seenSlugs := make(map[string]bool, len(all))
@@ -93,7 +93,7 @@ func TestRegistrySelectorsAndPrefixIsolation(t *testing.T) {
 		"BQG": 4,
 		"BQI": 11,
 		"BQN": 4,
-		"BQL": 3,
+		"BQL": 4,
 	}
 	total := 0
 	for prefix, wantCount := range prefixCounts {
@@ -102,16 +102,16 @@ func TestRegistrySelectorsAndPrefixIsolation(t *testing.T) {
 		assert.Len(t, matched, wantCount, "prefix %s count", prefix)
 		total += len(matched)
 	}
-	assert.Equal(t, 109, total)
+	assert.Equal(t, 110, total)
 
 	allSet, ok := linter.ResolveSelector("ALL")
 	require.True(t, ok)
-	assert.Equal(t, 109, allSet.Count())
+	assert.Equal(t, 110, allSet.Count())
 
 	defSet, ok := linter.ResolveSelector("DEFAULT")
 	require.True(t, ok)
 	assert.Greater(t, defSet.Count(), 60)
-	assert.Less(t, defSet.Count(), 109)
+	assert.Less(t, defSet.Count(), 110)
 
 	// Opt-in BQN rules must not be in DEFAULT.
 	bqnSet, ok := linter.ResolveSelector("BQN")

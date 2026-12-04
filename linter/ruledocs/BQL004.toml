@@ -1,0 +1,15 @@
+rationale = """
+A `-- bqlang:` comment with an unknown key, disallowed setting, invalid value, misplaced scope, or unmatched `format off`/`format on` toggle is ignored by the formatter and configuration loader, leaving the file formatted or linted with unintended settings. Fix the directive key, value, or placement.
+"""
+
+[[examples]]
+bad = """
+-- bqlang: format.identifier_style = MIXED_CASE
+SELECT user_id
+  FROM users
+"""
+good = """
+-- bqlang: format.identifier_style = AS_IS
+SELECT user_id
+  FROM users
+"""

@@ -2,7 +2,7 @@
 
 # bqlint rule reference
 
-The registry defines 109 rules. 109 are implemented, and 68 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
+The registry defines 110 rules. 110 are implemented, and 69 of those are enabled by the default selection (`select = ["DEFAULT"]`). Rules marked **Not implemented** are reserved codes that produce no diagnostics.
 
 Configure rules in the `[lint]` section of `.bqlang/config.toml` (legacy `.bqfmt.toml`). The JSON Schema for that section is [`docs/schemas/bqlang-lint.schema.json`](../schemas/bqlang-lint.schema.json).
 
@@ -16,11 +16,11 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 
 | Set | Rules | Members |
 | :--- | ---: | :--- |
-| `@default` | 68 | Rules enabled by default. Same as `DEFAULT`. |
-| `@all` | 109 | Every rule. Same as `ALL`. |
-| `@ast-only` | 80 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
+| `@default` | 69 | Rules enabled by default. Same as `DEFAULT`. |
+| `@all` | 110 | Every rule. Same as `ALL`. |
+| `@ast-only` | 81 | Rules in the AST tier: they read only the parsed SQL and need no table schemas. |
 | `@semantic` | 8 | Rules in the Semantic tier: they run only when catalog resolution is active. |
-| `@no-catalog` | 101 | Rules that run without table schemas: the AST and Hybrid tiers. Hybrid rules drop some findings when catalog resolution is active. |
+| `@no-catalog` | 102 | Rules that run without table schemas: the AST and Hybrid tiers. Hybrid rules drop some findings when catalog resolution is active. |
 | `@fixable` | 64 | Rules that offer a fix: `safe`, `unsafe`, or `display_only`. |
 | `@safe-fix` | 30 | Rules whose fix is `safe`, which `--fix` and `source.fixAll` apply. |
 
@@ -202,3 +202,4 @@ A rule set selects rules by the metadata in the tables below. Its name starts wi
 | [`BQL001`](bql001.md) | Unused noqa suppression | `unused-noqa` | On | `warning` | AST | `safe` | Implemented |
 | [`BQL002`](bql002.md) | Unknown noqa rule code | `unknown-noqa-code` | On | `warning` | AST | `none` | Implemented |
 | [`BQL003`](bql003.md) | Formatting drift | `format-drift` | Off | `warning` | AST | `safe` | Implemented |
+| [`BQL004`](bql004.md) | Invalid bqlang directive | `invalid-directive` | On | `warning` | AST | `none` | Implemented |

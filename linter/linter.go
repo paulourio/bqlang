@@ -387,6 +387,7 @@ type effectiveConfig struct {
 	resolve          bool
 	resolveMode      bqconfig.ResolveMode
 	store            *catalog.Store
+	checkOpts        CheckOptions
 }
 
 func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, error) {
@@ -395,6 +396,10 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 		return effectiveConfig{}, err
 	}
 
+	return l.resolveEffectiveConfigForLoaded(opts, cfg), nil
+}
+
+func (l *Linter) resolveEffectiveConfigForLoaded(opts CheckOptions, cfg *bqconfig.LoadedConfig) effectiveConfig {
 	prec := cfg.PrecedenceInput(opts.Filename)
 	l.applyOverridesAndClient(&prec, opts)
 
@@ -436,7 +441,8 @@ func (l *Linter) resolveEffectiveConfig(opts CheckOptions) (effectiveConfig, err
 		resolve:          shouldResolve,
 		resolveMode:      resolveMode,
 		store:            store,
-	}, nil
+		checkOpts:        opts,
+	}
 }
 
 // resolveRuleTable resolves every implemented registry rule against prec.
@@ -668,6 +674,25 @@ func (l *Linter) checkPreparedWithConfig(
 		input.TriggerMask = mask
 	}
 
+	var (
+		dirOverlay *bqconfig.DirectiveOverlay
+		stmtEffs   map[int]effectiveConfig
+	)
+
+	if mask.Has(syntax.MaskHasDirective) {
+		dirOverlay = eff.loaded.ResolveDirectivesWithTokens(input.Source, tokens, mask, li, nil)
+		if dirOverlay.File != eff.loaded {
+			eff = l.resolveEffectiveConfigForLoaded(eff.checkOpts, dirOverlay.File)
+		}
+
+		if len(dirOverlay.Statements) > 0 {
+			stmtEffs = make(map[int]effectiveConfig, len(dirOverlay.Statements))
+			for stmtIdx, stmtCfg := range dirOverlay.Statements {
+				stmtEffs[stmtIdx] = l.resolveEffectiveConfigForLoaded(eff.checkOpts, stmtCfg)
+			}
+		}
+	}
+
 	noqa := ParseSuppressions(input.Source, tokens, mask, li, nil)
 	initCap := min(len(input.Statements), 64)
 	if hint := int(l.lastDiagCount.Load()); hint > initCap {
@@ -685,13 +710,13 @@ func (l *Linter) checkPreparedWithConfig(
 		return out, nil
 	}
 
-	if eff.enabledRules.IsEmpty() {
+	if eff.enabledRules.IsEmpty() && len(stmtEffs) == 0 {
 		sortDiagnostics(out)
 
 		return out, nil
 	}
 
-	out = l.runLintRules(ctx, out, input, eff, li, tokens, mask, noqa)
+	out = l.runLintRules(ctx, out, input, eff, stmtEffs, dirOverlay, li, tokens, mask, noqa)
 	// runLintRules stops early when ctx is cancelled. Its findings are then
 	// partial, and a caller that cached or published them would report a
 	// file as cleaner than it is.
@@ -710,20 +735,14 @@ func (l *Linter) runLintRules(
 	out []Diagnostic,
 	input PreparedInput,
 	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	li *syntax.LineIndex,
 	tokens []syntax.Token,
 	mask syntax.TokenTriggerMask,
 	noqa *SuppressionIndex,
 ) []Diagnostic {
-	ruleOptsFn := func(code string) bqconfig.RuleOptions {
-		if eff.lint != nil {
-			ruleOpts, _ := eff.lint.RuleConfig(code)
-
-			return ruleOpts
-		}
-
-		return nil
-	}
+	ruleOptsFn := ruleOptsFuncFor(eff)
 
 	var printOpts *formatter.PrintOptions
 	if eff.loaded != nil {
@@ -737,12 +756,25 @@ func (l *Linter) runLintRules(
 	}
 
 	l.runLexicalRules(input, eff, tokens, mask, printOpts, ruleOptsFn, emit)
-	out = l.runCachedStatementPass(ctx, out, input, eff, li, noqa, printOpts, ruleOptsFn)
+	out = l.runCachedStatementPass(ctx, out, input, eff, stmtEffs, li, noqa, printOpts, ruleOptsFn)
 	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
 	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
 	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
+	out = l.appendDirectiveDiagnostics(out, input, eff, dirOverlay, li)
 
 	return out
+}
+
+func ruleOptsFuncFor(eff effectiveConfig) func(string) bqconfig.RuleOptions {
+	return func(code string) bqconfig.RuleOptions {
+		if eff.lint != nil {
+			ruleOpts, _ := eff.lint.RuleConfig(code)
+
+			return ruleOpts
+		}
+
+		return nil
+	}
 }
 
 func (l *Linter) runCachedStatementPass(
@@ -750,6 +782,7 @@ func (l *Linter) runCachedStatementPass(
 	out []Diagnostic,
 	input PreparedInput,
 	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
 	li *syntax.LineIndex,
 	noqa *SuppressionIndex,
 	printOpts *formatter.PrintOptions,
@@ -780,29 +813,24 @@ func (l *Linter) runCachedStatementPass(
 			continue
 		}
 
-		findings := l.evalCachedStatementFindings(
-			kh,
-			input,
-			eff,
-			st,
-			scriptTempTables,
-			scriptVars,
-			scriptTempDigest,
-			scriptVarDigest,
-			printOpts,
-			ruleOptsFn,
-			&scratch,
-		)
-
-		if len(findings) > 0 {
-			stmtStart := len(out)
-			for j := range findings {
-				if d, ok := l.findingToDiagnostic(input, li, noqa, eff, st, findings[j]); ok {
-					out = append(out, d)
-				}
-			}
-
-			reconcileAL05WithRF02(out[stmtStart:], eff.fixableRules)
+		curEff, curPrintOpts, curRuleOptsFn := effectiveForStatement(eff, stmtEffs, i, printOpts, ruleOptsFn)
+		if !curEff.enabledRules.IsEmpty() {
+			out = l.appendStatementFindings(
+				kh,
+				out,
+				input,
+				curEff,
+				st,
+				li,
+				noqa,
+				scriptTempTables,
+				scriptVars,
+				scriptTempDigest,
+				scriptVarDigest,
+				curPrintOpts,
+				curRuleOptsFn,
+				&scratch,
+			)
 		}
 
 		nextTemps := collectCreatedTempTables(scriptTempTables, st.FlatAST)
@@ -817,6 +845,71 @@ func (l *Linter) runCachedStatementPass(
 			scriptVarDigest = digestNameSet(kh, scriptVars)
 		}
 	}
+
+	return out
+}
+
+func effectiveForStatement(
+	base effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	stmtIdx int,
+	basePrintOpts *formatter.PrintOptions,
+	baseRuleOptsFn func(string) bqconfig.RuleOptions,
+) (effectiveConfig, *formatter.PrintOptions, func(string) bqconfig.RuleOptions) {
+	ovEff, ok := stmtEffs[stmtIdx]
+	if !ok {
+		return base, basePrintOpts, baseRuleOptsFn
+	}
+
+	po := basePrintOpts
+	if ovEff.loaded != nil {
+		po = ovEff.loaded.PrintOptions
+	}
+
+	return ovEff, po, ruleOptsFuncFor(ovEff)
+}
+
+func (l *Linter) appendStatementFindings(
+	kh *stmtKeyHasher,
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	st *PreparedStatement,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+	scriptTempTables map[string]struct{},
+	scriptVars map[string]struct{},
+	scriptTempDigest [32]byte,
+	scriptVarDigest [32]byte,
+	printOpts *formatter.PrintOptions,
+	ruleOptsFn func(string) bqconfig.RuleOptions,
+	scratch *stmtEvalScratch,
+) []Diagnostic {
+	findings := l.evalCachedStatementFindings(
+		kh,
+		input,
+		eff,
+		st,
+		scriptTempTables,
+		scriptVars,
+		scriptTempDigest,
+		scriptVarDigest,
+		printOpts,
+		ruleOptsFn,
+		scratch,
+	)
+	if len(findings) == 0 {
+		return out
+	}
+
+	stmtStart := len(out)
+	for j := range findings {
+		if d, ok := l.findingToDiagnostic(input, li, noqa, eff, st, findings[j]); ok {
+			out = append(out, d)
+		}
+	}
+
+	reconcileAL05WithRF02(out[stmtStart:], eff.fixableRules)
 
 	return out
 }
@@ -899,7 +992,7 @@ func (l *Linter) appendNoqaDiagnostics(
 	mask syntax.TokenTriggerMask,
 	noqa *SuppressionIndex,
 ) []Diagnostic {
-	if !mask.Has(syntax.MaskHasNoqa) || noqa == nil || noqa.FileSkipped() {
+	if !mask.HasAny(syntax.MaskHasNoqa|syntax.MaskHasDirective) || noqa == nil || noqa.FileSkipped() {
 		return out
 	}
 
@@ -987,6 +1080,53 @@ func (l *Linter) appendNoqaDiagnostics(
 				NoqaEdit: nil,
 			})
 		}
+	}
+
+	return out
+}
+
+func (l *Linter) appendDirectiveDiagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	li *syntax.LineIndex,
+) []Diagnostic {
+	if dirOverlay == nil || len(dirOverlay.Problems) == 0 {
+		return out
+	}
+
+	idBQL004, ok := lookupRuleID("BQL004")
+	if !ok || !eff.enabledRules.Has(idBQL004) || eff.severities[idBQL004] == bqconfig.SeverityOff {
+		return out
+	}
+
+	m := &l.registry.rules[idBQL004]
+	sev := eff.severities[idBQL004]
+	if sev == "" {
+		sev = bqconfig.SeverityWarning
+	}
+
+	srcLen := len(input.Source)
+	for _, p := range dirOverlay.Problems {
+		os := clampOffset(p.Start, srcLen)
+		oe := clampOffset(max(p.End, os), srcLen)
+		r := li.RangeAt(os, oe)
+
+		out = append(out, Diagnostic{
+			Code:     m.Code,
+			Slug:     m.Slug,
+			Category: m.Category,
+			Severity: sev,
+			Start:    os,
+			End:      oe,
+			Range:    toLinterRange(r),
+			Message:  p.Message,
+			RuleTags: slices.Clone(m.Tags),
+			DocURL:   m.DocURL,
+			Fixes:    nil,
+			NoqaEdit: nil,
+		})
 	}
 
 	return out

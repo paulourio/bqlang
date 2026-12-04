@@ -392,13 +392,20 @@ func buildGlobalRegistry() *ruleRegistry {
 		reg.registerBinding(b)
 	}
 
-	// BQL001 and BQL002 depend on final SuppressionIndex MatchAndMark state
+	// BQL001, BQL002, and BQL004 depend on final suppression/directive state
 	// across all lexical, statement, and script passes and are emitted in
 	// linter.go after all rule phases complete.
-	for _, code := range []string{"bql001", "bql002"} {
-		if id, ok := reg.byKey[code]; ok {
+	for _, entry := range []struct {
+		code string
+		mask syntax.TokenTriggerMask
+	}{
+		{"bql001", syntax.MaskHasNoqa | syntax.MaskHasDirective},
+		{"bql002", syntax.MaskHasNoqa | syntax.MaskHasDirective},
+		{"bql004", syntax.MaskHasDirective},
+	} {
+		if id, ok := reg.byKey[entry.code]; ok {
 			reg.rules[id].Implemented = true
-			reg.rules[id].RequiredTokens = uint64(syntax.MaskHasNoqa)
+			reg.rules[id].RequiredTokens = uint64(entry.mask)
 		}
 	}
 
@@ -621,5 +628,6 @@ func canonicalRuleCatalog() []RuleMeta {
 		metaEntry("BQL001", "unused-noqa", "Unused noqa suppression", "Flags stale noqa or bqlint suppression directives matching zero diagnostics.", CategoryBQMeta, true, warn, ResolutionNone, ApplicabilitySafe, nil, TagUnnecessary),
 		metaEntry("BQL002", "unknown-noqa-code", "Unknown noqa rule code", "Flags unrecognized rule codes or slugs in suppression comments.", CategoryBQMeta, true, warn, ResolutionNone, ApplicabilityNone, nil),
 		metaEntry("BQL003", "format-drift", "Formatting drift", "Optional bridge flagging bqfmt formatting differences.", CategoryBQMeta, false, warn, ResolutionNone, ApplicabilitySafe, nil),
+		metaEntry("BQL004", "invalid-directive", "Invalid bqlang directive", "Flags malformed, misplaced, unknown, or disallowed bqlang directives.", CategoryBQMeta, true, warn, ResolutionNone, ApplicabilityNone, nil),
 	}
 }

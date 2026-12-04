@@ -2729,6 +2729,8 @@ func allRuleEntryDefs() []ruleEntryDef {
 		{code: "BQL001", slug: "unused-noqa"},
 		{code: "BQL002", slug: "unknown-noqa-code"},
 		{code: "BQL003", slug: "format-drift"},
+		{code: "BQL004", slug: "invalid-directive"},
+		{code: "BQL004", slug: "invalid-directive"},
 	}
 }
 

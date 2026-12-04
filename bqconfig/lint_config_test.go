@@ -282,7 +282,7 @@ func TestLintOptionsValidation(t *testing.T) {
 func TestLintRulesSchemaAllRulesAndValidation(t *testing.T) {
 	t.Parallel()
 
-	t.Run("all 109 rules plus bqn and legacy aliases decode cleanly", func(t *testing.T) {
+	t.Run("all 110 rules plus bqn and legacy aliases decode cleanly", func(t *testing.T) {
 		t.Parallel()
 
 		entries := allRuleEntryDefs()
@@ -310,8 +310,8 @@ func TestLintRulesSchemaAllRulesAndValidation(t *testing.T) {
 			}
 		}
 
-		// 109 rules + "BQN" family = 110 entries.
-		assert.Len(t, seenCodes, 110)
+		// 110 rules + "BQN" family = 111 entries.
+		assert.Len(t, seenCodes, 111)
 	})
 
 	t.Run("configurable rule options decode and validate", func(t *testing.T) {

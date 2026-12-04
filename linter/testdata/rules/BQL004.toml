@@ -1,0 +1,52 @@
+rule = "BQL004"
+
+[[cases]]
+description = "Unknown or invalid bqlang directive value triggers BQL004 warning"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+-- bqlang: format.identifier_style = BOGUS
+SELECT user_id
+  FROM users
+"""
+
+[[cases]]
+description = "Valid header bqlang directive emits zero BQL004"
+kind = "negative"
+input = """
+-- bqlang: format.identifier_style = AS_IS
+SELECT user_id
+  FROM users
+"""
+
+[[cases]]
+description = "Jinja comment with invalid bqlang directive triggers BQL004"
+kind = "jinja"
+filename = "invalid_directive.sql.j2"
+expect_count = 1
+input = """
+{# bqlang: format.unknown_key = 1 #}
+SELECT user_id
+  FROM {{ ref('users') }}
+"""
+
+[[cases]]
+description = "Pipe syntax with invalid bqlang directive triggers BQL004"
+kind = "pipe"
+expect_count = 1
+input = """
+-- bqlang: extends = ".."
+FROM users
+|> SELECT user_id
+"""
+
+[[cases]]
+description = "Diagnostic-only rule BQL004 is deterministic and Fix is a no-op"
+kind = "idempotence"
+fix_mode = "none"
+input = """
+-- bqlang: format.identifier_style = BOGUS
+SELECT user_id
+  FROM users
+"""
