@@ -25,12 +25,14 @@ func TestCursorInBacktick(t *testing.T) {
 		{"before the opening backtick", "SELECT |`Order` FROM t", false},
 		{"bare identifier", "SELECT Ord|er FROM t", false},
 		{"after a backticked table", "SELECT * FROM `p.d.t` WH|", false},
+		{"unclosed backtick before backticked table", "SELECT s.`| FROM `p.d.t` AS s", true},
+		{"dotted unclosed backtick before backticked table", "SELECT `s.| FROM `p.d.t` AS s", true},
 	}
 
 	for _, c := range cases {
 		off := strings.IndexByte(c.src, '|')
 		src := c.src[:off] + c.src[off+1:]
 		tokens, _ := syntax.ScanWithFlags(src)
-		assert.Equal(t, c.want, cursorInBacktick(tokens, off), c.name)
+		assert.Equal(t, c.want, cursorInBacktick(src, tokens, off), c.name)
 	}
 }

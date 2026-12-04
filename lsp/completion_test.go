@@ -182,3 +182,76 @@ func TestServerCompletionCrossProjectCachedTables(t *testing.T) {
 	assert.Equal(t, "name_sales other-proj.sales.name_sales", hyphen.FilterText)
 	assert.Equal(t, "SELECT * FROM `other-proj.sales.name_sales`", applyWireEdit(text, *hyphen.TextEdit))
 }
+
+func TestServerCompletionBacktickExpressionsRespectAsIs(t *testing.T) {
+	t.Parallel()
+
+	wsDir, cfgPath, lspOpts := setupTestWorkspace(t)
+	lspOpts.CostEstimationEnabled = false
+	lspOpts.CacheDir = t.TempDir()
+
+	sharedStore, err := catalog.NewStore(lspOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sharedStore.Close() })
+
+	sharedStore.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "project", Dataset: "dataset", Table: "orders"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "OrderID", Type: "INT64"},
+			{Name: "First-Name", Type: "STRING"},
+		},
+	})
+
+	c := startTestServer(t, lsp.ServerOptions{
+		ConfigPath:        cfgPath,
+		DefaultLSPOptions: lspOpts,
+		Store:             sharedStore,
+	})
+
+	initResp := c.call("initialize", defaultInitParams(wsDir))
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", struct{}{})
+
+	cases := []struct {
+		name   string
+		before string
+		char   int
+		accept string
+		want   string
+	}{
+		{
+			name:   "unclosed dotted backtick",
+			before: "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT `s.  from `project.dataset.orders` as s",
+			char:   len("SELECT `s."),
+			accept: "OrderID",
+			want:   "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT `s`.`OrderID`  from `project.dataset.orders` as s",
+		},
+		{
+			name:   "unclosed backtick after dot",
+			before: "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT s.`  from `project.dataset.orders` as s",
+			char:   len("SELECT s.`"),
+			accept: "OrderID",
+			want:   "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT s.`OrderID`  from `project.dataset.orders` as s",
+		},
+		{
+			name:   "unquoted dot quotes hyphenated column AS_IS",
+			before: "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT s.  from `project.dataset.orders` as s",
+			char:   len("SELECT s."),
+			accept: "First-Name",
+			want:   "-- bqlang: format.identifier_style = LOWER_CASE\nSELECT s.`First-Name`  from `project.dataset.orders` as s",
+		},
+	}
+
+	for i, tc := range cases {
+		uri := pathToURI(filepath.Join(wsDir, filepath.FromSlash(tc.name+".sql")))
+		c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+			TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: tc.before},
+		})
+
+		items := completeAt(t, c, uri, lsp.Position{Line: 1, Character: tc.char})
+		chosen := wireItem(t, items, tc.accept)
+		got := applyWireEdit(tc.before, *chosen.TextEdit)
+		assert.Equal(t, tc.want, got, "case %d (%s)", i, tc.name)
+	}
+}

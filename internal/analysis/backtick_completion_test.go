@@ -2,8 +2,10 @@ package analysis_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +14,9 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/analysis"
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 func TestBacktickQualifiedTableAliasCompletion(t *testing.T) {
@@ -321,4 +325,278 @@ func TestCompletionInlineFieldTypesLabelDetails(t *testing.T) {
 	assert.Equal(t, "DATE", cteByLabel["event_date"].LabelDetails.Description)
 	require.NotNil(t, cteByLabel["tid"].LabelDetails)
 	assert.Equal(t, "STRING", cteByLabel["tid"].LabelDetails.Description)
+}
+
+func TestBacktickExpressionColumnCompletion(t *testing.T) {
+	t.Parallel()
+
+	store, eng := newTestStoreAndEngine(t)
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "my-proj", Dataset: "analytics", Table: "MixedTable"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "OrderID", Type: "STRING"},
+			{Name: "user_id", Type: "INT64"},
+			{Name: "First-Name", Type: "STRING"},
+			{Name: "select", Type: "STRING"},
+			{Name: "tick`col", Type: "STRING"},
+			{
+				Name: "UserCtx",
+				Type: "RECORD",
+				Fields: []catalog.ColumnMeta{
+					{Name: "SessionID", Type: "STRING"},
+				},
+			},
+		},
+	})
+
+	lower := formatter.DefaultPrintOptions()
+	lower.IdentifierStyle = formatter.LowerCase
+	lower.KeywordStyle = formatter.LowerCase
+	lower.BuiltinFunctionNameStyle = formatter.LowerCase
+	lowerCfg := &analysis.DocumentConfig{Store: store, PrintOptions: lower}
+
+	cases := []struct {
+		name       string
+		doc        string // "|" marks cursor
+		cfg        *analysis.DocumentConfig
+		accept     string
+		want       string
+		wantFilter string
+		wantLabels []string
+	}{
+		{
+			name:       "unclosed dotted backtick single line",
+			doc:        "SELECT `s.|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT `s`.`OrderID`  from MixedTable as s",
+			wantFilter: "`s.OrderID",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "unclosed dotted backtick before backticked table on same line",
+			doc:        "SELECT `s.Or|  from `my-proj.analytics.MixedTable` as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT `s`.`OrderID`  from `my-proj.analytics.MixedTable` as s",
+			wantFilter: "`s.OrderID",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "auto-closed dotted backtick",
+			doc:        "SELECT `s.|`  from `my-proj.analytics.MixedTable` as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT `s`.`OrderID`  from `my-proj.analytics.MixedTable` as s",
+			wantFilter: "`s.OrderID",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "nested struct inside dotted backtick",
+			doc:        "SELECT `s.UserCtx.|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "SessionID",
+			want:       "SELECT `s`.`UserCtx`.`SessionID`  from MixedTable as s",
+			wantFilter: "`s.UserCtx.SessionID",
+			wantLabels: []string{"SessionID"},
+		},
+		{
+			name:       "unclosed backtick after dot single line",
+			doc:        "SELECT s.`|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT s.`OrderID`  from MixedTable as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "unclosed backtick after dot before backticked table on same line",
+			doc:        "SELECT s.`Or|  from `my-proj.analytics.MixedTable` as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT s.`OrderID`  from `my-proj.analytics.MixedTable` as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "auto-closed backtick after dot",
+			doc:        "SELECT s.`|`  from `my-proj.analytics.MixedTable` as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT s.`OrderID`  from `my-proj.analytics.MixedTable` as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "escaped backtick inside column name",
+			doc:        "SELECT s.`|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "tick`col",
+			want:       "SELECT s.`tick\\`col`  from MixedTable as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "backticked alias and unclosed backtick after dot",
+			doc:        "SELECT `s`.`|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "First-Name",
+			want:       "SELECT `s`.`First-Name`  from MixedTable as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+		{
+			name:       "unquoted alias dot quotes special column respecting AS_IS",
+			doc:        "SELECT s.|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "First-Name",
+			want:       "SELECT s.`First-Name`  from MixedTable as s",
+			wantLabels: []string{"orderid", "user_id", "First-Name", "select", "tick`col", "userctx"},
+		},
+		{
+			name:       "unquoted alias dot quotes reserved keyword column",
+			doc:        "SELECT s.|  from MixedTable as s",
+			cfg:        lowerCfg,
+			accept:     "select",
+			want:       "SELECT s.`select`  from MixedTable as s",
+			wantLabels: []string{"orderid", "user_id", "First-Name", "select", "tick`col", "userctx"},
+		},
+		{
+			name:       "CTE alias with unclosed dotted backtick",
+			doc:        "WITH s AS (SELECT OrderID, `First-Name` FROM MixedTable) SELECT `s.| FROM s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "WITH s AS (SELECT OrderID, `First-Name` FROM MixedTable) SELECT `s`.`OrderID` FROM s",
+			wantFilter: "`s.OrderID",
+			wantLabels: []string{"OrderID", "First-Name"},
+		},
+		{
+			name:       "unqualified unclosed backtick suggests columns AS_IS without keywords",
+			doc:        "SELECT `Or|  from `my-proj.analytics.MixedTable` as s",
+			cfg:        lowerCfg,
+			accept:     "OrderID",
+			want:       "SELECT `OrderID`  from `my-proj.analytics.MixedTable` as s",
+			wantLabels: []string{"OrderID", "user_id", "First-Name", "select", "tick`col", "UserCtx"},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cursor := strings.IndexByte(tc.doc, '|')
+			require.GreaterOrEqual(t, cursor, 0)
+			src := tc.doc[:cursor] + tc.doc[cursor+1:]
+			uri := fmt.Sprintf("file:///bt_expr_%d.sql", i)
+			eng.OpenDocument(uri, src, 1, tc.cfg)
+			t.Cleanup(func() { eng.CloseDocument(uri) })
+
+			pos := syntax.NewLineIndex(src).PositionAt(cursor)
+			list, err := eng.Complete(t.Context(), uri, pos)
+			require.NoError(t, err)
+			require.NotNil(t, list)
+
+			labels := completionLabels(list)
+			assert.ElementsMatch(t, tc.wantLabels, labels)
+			for _, it := range list.Items {
+				assert.NotEqual(t, analysis.CompletionKindKeyword, it.Kind)
+				assert.NotEqual(t, analysis.CompletionKindFunction, it.Kind)
+				require.NotNil(t, it.TextEdit)
+				assert.Equal(t, pos, it.TextEdit.Range.End)
+			}
+
+			it := findCompletionItem(t, list, tc.accept)
+			if tc.wantFilter != "" {
+				assert.Equal(t, tc.wantFilter, it.FilterText)
+			}
+			got := applyCompletionEdit(t, src, it)
+			assert.Equal(t, tc.want, got)
+
+			// Every accepted completion must parse and analyze with zero syntax or semantic errors.
+			uriAfter := fmt.Sprintf("file:///bt_expr_after_%d.sql", i)
+			eng.OpenDocument(uriAfter, got, 1, tc.cfg)
+			t.Cleanup(func() { eng.CloseDocument(uriAfter) })
+
+			diags, dErr := eng.Diagnostics(t.Context(), uriAfter)
+			require.NoError(t, dErr)
+			for _, d := range diags {
+				assert.NotEqual(t, analysis.DiagCodeSyntax, d.Code, "unexpected syntax error on %q: %s", got, d.Message)
+				assert.NotEqual(t, analysis.DiagCodeSemantic, d.Code, "unexpected semantic error on %q: %s", got, d.Message)
+			}
+
+			// Formatting under lower-case identifier_style must preserve the AS_IS quoted identifier.
+			formatted, fErr := formatter.Format(got, tc.cfg.PrintOptions)
+			require.NoError(t, fErr)
+			assert.Contains(t, formatted, syntax.QuoteBacktick(tc.accept))
+		})
+	}
+
+	// Negative controls: unknown alias inside backticks returns empty list, never keywords/functions.
+	for i, negDoc := range []string{
+		"SELECT `unknown.| FROM MixedTable AS s",
+		"SELECT unknown.`| FROM MixedTable AS s",
+		"SELECT `.| FROM MixedTable AS s",
+		"SELECT `s..| FROM MixedTable AS s",
+	} {
+		cursor := strings.IndexByte(negDoc, '|')
+		src := negDoc[:cursor] + negDoc[cursor+1:]
+		uri := fmt.Sprintf("file:///bt_neg_%d.sql", i)
+		eng.OpenDocument(uri, src, 1, lowerCfg)
+		t.Cleanup(func() { eng.CloseDocument(uri) })
+
+		list, err := eng.Complete(t.Context(), uri, syntax.NewLineIndex(src).PositionAt(cursor))
+		require.NoError(t, err)
+		assert.Empty(t, list.Items, "doc %q", negDoc)
+	}
+}
+
+func TestBacktickSingleLineColdAsyncFetchCompletion(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/projects/bigquery-public-data/datasets/samples/tables/shakespeare" {
+			time.Sleep(25 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"tableReference": {"projectId": "bigquery-public-data", "datasetId": "samples", "tableId": "shakespeare"},
+				"type": "TABLE",
+				"schema": {
+					"fields": [
+						{"name": "Word", "type": "STRING", "mode": "REQUIRED"},
+						{"name": "WordCount", "type": "INT64", "mode": "REQUIRED"}
+					]
+				}
+			}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	for i, doc := range []string{
+		"SELECT `s.|  from `bigquery-public-data.samples.shakespeare` as s",
+		"SELECT s.`|  from `bigquery-public-data.samples.shakespeare` as s",
+	} {
+		opts := bqconfig.DefaultLSPOptions()
+		opts.BigQueryAPIEnabled = true
+		opts.CacheDir = t.TempDir()
+
+		restClient := catalog.NewRestClient(
+			catalog.WithBaseURL(srv.URL),
+			catalog.WithTokenProvider(func(_ context.Context) (string, error) { return "test-tok", nil }),
+		)
+
+		store, err := catalog.NewStore(opts, catalog.WithRestClient(restClient))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		eng, err := analysis.NewEngine(store, opts)
+		require.NoError(t, err)
+
+		cursor := strings.IndexByte(doc, '|')
+		src := doc[:cursor] + doc[cursor+1:]
+		uri := fmt.Sprintf("file:///cold_single_line_%d.sql", i)
+		eng.OpenDocument(uri, src, 1, nil)
+
+		list, err := eng.Complete(t.Context(), uri, syntax.NewLineIndex(src).PositionAt(cursor))
+		require.NoError(t, err)
+		require.NotNil(t, list)
+		assert.ElementsMatch(t, []string{"Word", "WordCount"}, completionLabels(list), "doc %q", doc)
+	}
 }

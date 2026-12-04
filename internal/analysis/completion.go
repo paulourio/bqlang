@@ -104,25 +104,65 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 		return withEdits(list, start), nil
 	}
 
+	cleanStmtSQL, repairedBT := repairCursorBacktickStatement(stmtSQL, localOff)
+
 	// Note the pending tables before the first run: a fetch that completes
 	// during it is no longer pending afterwards, and the retry must still
 	// see it.
-	pending := pendingCompletionTableRefs(branchSnap, stmtSQL)
-	items := e.runSQLCompletion(branchSnap, stmtSQL, origOff, localOff)
+	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, wait && repairedBT)
+	items := e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
 		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
+		cleanStmtSQL, _ = repairCursorBacktickStatement(stmtSQL, localOff)
 		effPrintOpts = statementPrintOptions(branchSnap, origOff)
-		items = e.runSQLCompletion(branchSnap, stmtSQL, origOff, localOff)
+		items = e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	}
 
-	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, stmtSQL)
+	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, cleanStmtSQL)
+	return finalizeSQLCompletionResult(
+		snap,
+		items,
+		headItems,
+		effPrintOpts,
+		prefixStart,
+		origOff,
+		isIncomplete,
+	), nil
+}
+
+func finalizeSQLCompletionResult(
+	snap *DocumentSnapshot,
+	items, headItems []CompletionItem,
+	effPrintOpts *formatter.PrintOptions,
+	prefixStart, origOff int,
+	isIncomplete bool,
+) *CompletionList {
+	if btOrig, inBT := inspectCursorBacktick(snap.Text, snap.Tokens, origOff); inBT {
+		items = filterBacktickExpressionItems(items)
+		items = applyCompletionCase(items, effPrintOpts, true)
+
+		return attachBacktickCompletionEdits(
+			finalizeCompletions(items, isIncomplete),
+			snap.Text,
+			snap.LineIndex,
+			btOrig,
+			origOff,
+		)
+	}
+
 	// After a whole statement head, such as CREATE TABLE, its optional
 	// keywords join the usual items, since a name may follow instead.
 	items = append(items, headItems...)
-	items = applyCompletionCase(items, effPrintOpts, cursorInBacktick(snap.Tokens, origOff))
+	items = applyCompletionCase(items, effPrintOpts, false)
 
-	return withEdits(finalizeCompletions(items, isIncomplete), prefixStart), nil
+	return attachCompletionEdits(
+		finalizeCompletions(items, isIncomplete),
+		snap.Text,
+		snap.LineIndex,
+		prefixStart,
+		origOff,
+	)
 }
 
 func (s *Snapshot) refreshSnapshotAfterTableFetch(pending []catalog.TableRef) *DocumentSnapshot {
@@ -147,6 +187,7 @@ func (s *Snapshot) refreshSnapshotAfterTableFetch(pending []catalog.TableRef) *D
 func (e *Engine) runSQLCompletion(
 	branchSnap *DocumentSnapshot,
 	stmtSQL string,
+	cleanStmtSQL string,
 	origOff int,
 	localOff int,
 ) []CompletionItem {
@@ -181,10 +222,14 @@ func (e *Engine) runSQLCompletion(
 		}
 	}
 
-	return completeTokenFallback(branchSnap, stmtSQL, origOff, localOff, pipeCols)
+	return completeTokenFallback(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff, pipeCols)
 }
 
 func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string) []catalog.TableRef {
+	return pendingCompletionTableRefsWithPrewarm(snap, stmtSQL, false)
+}
+
+func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL string, prewarmMisses bool) []catalog.TableRef {
 	if snap == nil || snap.Store == nil || stmtSQL == "" {
 		return nil
 	}
@@ -193,6 +238,12 @@ func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string) []catalo
 	refs := extractTableRefsFromTokens(stmtSQL, defProj, defDS)
 	var pending []catalog.TableRef
 	for _, ref := range refs {
+		if prewarmMisses && !snap.Store.IsPending(ref) {
+			if _, ok := snap.Store.PeekTable(ref); !ok {
+				_, _ = snap.Store.GetTable(ref)
+			}
+		}
+
 		if snap.Store.IsPending(ref) {
 			pending = append(pending, ref)
 		}
@@ -642,12 +693,48 @@ func convertResolvedOutputColumns(outCols []*googlesql.ResolvedOutputColumn) []p
 	return cols
 }
 
-func (e *Engine) parsePhantomFlatASTWASM(
-	stmtSQL string,
-	localOff int,
-) (*sqlir.FlatAST, int) {
+// repairCursorBacktickStatement closes an unmatched backtick at localOff in
+// stmtSQL so token-based table discovery and fallback scanning can see clauses
+// (such as "FROM `p.d.t` AS s") that follow the cursor on the same line.
+func repairCursorBacktickStatement(stmtSQL string, localOff int) (string, bool) {
+	bt, ok := inspectCursorBacktick(stmtSQL, nil, localOff)
+	if !ok || !bt.unclosed {
+		return stmtSQL, false
+	}
+
+	if spliced, _, valid := spliceBacktickPhantomSQL(stmtSQL, bt); valid {
+		return spliced, true
+	}
+
+	return stmtSQL[:localOff] + "`" + stmtSQL[localOff:], true
+}
+
+func spliceBacktickPhantomSQL(stmtSQL string, bt cursorBacktick) (spliced string, targetStart int, ok bool) {
+	cursorTok := "`" + phantomCursorIdent + "`"
+	if strings.IndexByte(bt.inner, '.') >= 0 {
+		segs, valid := splitExpressionBacktickPath(bt.inner)
+		if !valid {
+			return "", 0, false
+		}
+
+		lead := quoteBacktickPathSegments(segs) + "."
+		spliced = stmtSQL[:bt.open] + lead + cursorTok + stmtSQL[bt.close:]
+
+		return spliced, bt.open + len(lead), true
+	}
+
+	spliced = stmtSQL[:bt.open] + cursorTok + stmtSQL[bt.close:]
+
+	return spliced, bt.open, true
+}
+
+func splicePhantomCursorSQL(stmtSQL string, localOff int) (spliced string, targetStart int, ok bool) {
 	if localOff < 0 || localOff > len(stmtSQL) {
-		return nil, 0
+		return "", 0, false
+	}
+
+	if bt, inBT := inspectCursorBacktick(stmtSQL, nil, localOff); inBT {
+		return spliceBacktickPhantomSQL(stmtSQL, bt)
 	}
 
 	prefixStart := localOff
@@ -655,8 +742,19 @@ func (e *Engine) parsePhantomFlatASTWASM(
 		prefixStart--
 	}
 
-	spliced := stmtSQL[:prefixStart] + phantomCursorIdent + stmtSQL[localOff:]
-	targetStart := prefixStart
+	return stmtSQL[:prefixStart] + phantomCursorIdent + stmtSQL[localOff:], prefixStart, true
+}
+
+func (e *Engine) parsePhantomFlatASTWASM(
+	stmtSQL string,
+	localOff int,
+) (*sqlir.FlatAST, int) {
+	spliced, baseTargetStart, ok := splicePhantomCursorSQL(stmtSQL, localOff)
+	if !ok {
+		return nil, 0
+	}
+
+	targetStart := baseTargetStart
 	out, astStmt, parseErr := e.parseSingleStatementWASM(spliced)
 	if parseErr != nil || isNilNode(astStmt) {
 		repaired, edits, changed := repairSQLForAST(spliced)
@@ -669,7 +767,7 @@ func (e *Engine) parsePhantomFlatASTWASM(
 			return nil, 0
 		}
 		spliced = repaired
-		targetStart = mapOrigToRepaired(prefixStart, edits)
+		targetStart = mapOrigToRepaired(baseTargetStart, edits)
 	}
 	defer runtime.KeepAlive(out)
 
@@ -707,16 +805,21 @@ func findPhantomIdentifierFlat(flat *sqlir.FlatAST, targetStart int) uint32 {
 func completeTokenFallback(
 	snap *DocumentSnapshot,
 	stmtSQL string,
+	cleanStmtSQL string,
 	origOff int,
 	localOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
+	if bt, inBT := inspectCursorBacktick(stmtSQL, nil, localOff); inBT {
+		return completeBacktickTokenFallback(snap, stmtSQL, cleanStmtSQL, bt, origOff, pipeCols)
+	}
+
 	prefix := ""
 	if localOff > 0 && localOff <= len(stmtSQL) {
 		prefix = stmtSQL[:localOff]
 	}
 
-	if items, ok := completeQualifiedFromTokens(snap, stmtSQL, prefix); ok {
+	if items, ok := completeQualifiedFromTokens(snap, cleanStmtSQL, prefix); ok {
 		return items
 	}
 
@@ -742,6 +845,62 @@ func completeTokenFallback(
 
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
+
+	return items
+}
+
+func completeBacktickTokenFallback(
+	snap *DocumentSnapshot,
+	stmtSQL string,
+	cleanStmtSQL string,
+	bt cursorBacktick,
+	origOff int,
+	pipeCols []pipeColumnInfo,
+) []CompletionItem {
+	beforeBT := stmtSQL[:bt.open]
+	if strings.IndexByte(bt.inner, '.') >= 0 {
+		segs, valid := splitExpressionBacktickPath(bt.inner)
+		if !valid {
+			return nil
+		}
+
+		items, _ := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, true)
+
+		return items
+	}
+
+	if segs, hasDot := readTrailingDottedSegments(beforeBT); hasDot {
+		items, _ := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, true)
+
+		return items
+	}
+
+	var items []CompletionItem
+	for _, c := range pipeCols {
+		var ld *CompletionItemLabelDetails
+		if c.typ != "" {
+			ld = &CompletionItemLabelDetails{Description: c.typ}
+		}
+
+		items = append(items, CompletionItem{
+			Label:        c.name,
+			LabelDetails: ld,
+			Kind:         CompletionKindField,
+			Detail:       c.typ,
+			SortText:     "0_" + c.name,
+		})
+	}
+
+	if len(pipeCols) == 0 && snap != nil && snap.Store != nil {
+		defProj, defDS := storeDefaultProjectDataset(snap)
+		for _, ref := range extractTableRefsFromTokens(cleanStmtSQL, defProj, defDS) {
+			if meta, ok := snap.Store.GetTable(ref); ok {
+				items = append(items, completeColumnsOfTableMeta(meta, nil)...)
+			}
+		}
+	}
+
+	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 
 	return items
 }

@@ -10,12 +10,14 @@ import (
 // text unchanged.
 //
 // Keywords take keyword_style, built-in functions builtin_function_name_style,
-// and columns, aliases and variables identifier_style (pseudo-columns
-// pseudo_column_style). Tables, temp tables, datasets and CTE names keep the
+// and plain columns, aliases and variables identifier_style (pseudo-columns
+// pseudo_column_style). Identifiers that require backticks (reserved keywords,
+// niladic functions, or non-simple names) keep their AS_IS label and insert
+// backtick-quoted text. Tables, temp tables, datasets and CTE names keep the
 // case they were declared or stored with: BigQuery dataset and table names
 // are case-sensitive, so re-casing one would name a different table. Inside a
 // backtick-quoted identifier nothing is re-cased, because bqfmt prints quoted
-// names verbatim.
+// names verbatim (AS_IS).
 func applyCompletionCase(items []CompletionItem, opts *formatter.PrintOptions, inBacktick bool) []CompletionItem {
 	if inBacktick {
 		return items
@@ -31,6 +33,11 @@ func applyCompletionCase(items []CompletionItem, opts *formatter.PrintOptions, i
 		case CompletionKindFunction:
 			cased = caseFunctionLabel(it, opts)
 		case CompletionKindField, CompletionKindVariable:
+			if quoted := syntax.QuoteIdentIfNeeded(it.Label); quoted != it.Label {
+				it.InsertText = quoted
+				continue
+			}
+
 			cased = formatter.FormatIdentifier(it.Label, opts)
 		default:
 			continue
@@ -40,6 +47,24 @@ func applyCompletionCase(items []CompletionItem, opts *formatter.PrintOptions, i
 	}
 
 	return items
+}
+
+// filterBacktickExpressionItems keeps only identifier candidates (columns,
+// variables, structs, tables, datasets, and properties), excluding SQL
+// keywords, built-in functions, and unquoted date/normalization units that are
+// invalid or unidiomatic inside backticks.
+func filterBacktickExpressionItems(items []CompletionItem) []CompletionItem {
+	out := items[:0]
+	for _, it := range items {
+		switch it.Kind {
+		case CompletionKindKeyword, CompletionKindFunction, CompletionKindEnumMember:
+			continue
+		default:
+			out = append(out, it)
+		}
+	}
+
+	return out
 }
 
 // caseFunctionLabel cases a function label. A namespace member such as
@@ -76,8 +101,8 @@ func relabel(it *CompletionItem, cased string) {
 // cursorInBacktick reports whether off lies inside a backtick-quoted
 // identifier: after its opening backtick and before its closing one, or
 // anywhere after the opening backtick of one not closed yet.
-func cursorInBacktick(tokens []syntax.Token, off int) bool {
-	_, ok := enclosingBacktickToken(tokens, off)
+func cursorInBacktick(src string, tokens []syntax.Token, off int) bool {
+	_, ok := inspectCursorBacktick(src, tokens, off)
 
 	return ok
 }

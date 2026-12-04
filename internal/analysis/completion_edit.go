@@ -18,13 +18,12 @@ func completionPrefixStart(src string, tokens []syntax.Token, off int) int {
 	off = min(max(off, 0), len(src))
 	lineStart := strings.LastIndexAny(src[:off], "\r\n") + 1
 
-	if bt, ok := enclosingBacktickToken(tokens, off); ok {
-		start := max(bt.Start+1, lineStart)
-		if dot := strings.LastIndexByte(src[start:off], '.'); dot >= 0 {
-			start += dot + 1
+	if bt, ok := inspectCursorBacktick(src, tokens, off); ok {
+		if dot := strings.LastIndexByte(bt.inner, '.'); dot >= 0 {
+			return bt.open + 1 + dot + 1
 		}
 
-		return start
+		return bt.open + 1
 	}
 
 	start := off
@@ -50,25 +49,125 @@ func tablePathPrefixStart(src string, off int, partial string, fallback int) int
 	return start
 }
 
-// enclosingBacktickToken returns the backtick-quoted identifier containing
-// off: after its opening backtick and before its closing one, or anywhere
-// after the opening backtick of one not closed yet.
-func enclosingBacktickToken(tokens []syntax.Token, off int) (syntax.Token, bool) {
+// cursorBacktick describes the backtick-quoted SQL identifier enclosing a
+// cursor byte offset.
+type cursorBacktick struct {
+	open     int    // byte offset of the opening '`'
+	close    int    // byte offset past the closing '`' when !unclosed; equals off when unclosed
+	inner    string // raw text in src[open+1 : off] before the cursor
+	unclosed bool   // true when the opening '`' has no matching closing '`' on its line
+}
+
+// inspectCursorBacktick reports whether off lies inside a backtick-quoted SQL
+// identifier in src and whether that opening backtick is closed on its line.
+// Scanning src up to off first distinguishes an unmatched backtick typed at the
+// cursor from a later backticked table reference on the same line (such as
+// "SELECT s.` FROM `p.d.t` AS s"), where full-line scanning would pair the two.
+func inspectCursorBacktick(src string, tokens []syntax.Token, off int) (cursorBacktick, bool) {
+	off = min(max(off, 0), len(src))
+	lineStart := strings.LastIndexAny(src[:off], "\r\n") + 1
+	scanStart := lineStart
+	if len(tokens) > 0 {
+		if tok, _, ok := syntax.TokenAt(tokens, lineStart); ok && tok.Start < lineStart {
+			scanStart = tok.Start
+		}
+	} else {
+		scanStart = 0
+	}
+
+	prefixToks := syntax.Scan(src[scanStart:off])
+	if len(prefixToks) == 0 {
+		return cursorBacktick{}, false
+	}
+
+	last := prefixToks[len(prefixToks)-1]
+	if last.Mode != syntax.ModeSQL || last.Kind != syntax.TokenBacktickIdent || !last.Unclosed {
+		return cursorBacktick{}, false
+	}
+
+	btOpen := scanStart + last.Start
+	lineEnd := len(src)
+	if nl := strings.IndexAny(src[off:], "\r\n"); nl >= 0 {
+		lineEnd = off + nl
+	}
+
+	rawLineToks := syntax.Scan(src[scanStart:lineEnd])
+	closedLineToks := syntax.Scan(src[scanStart:off] + "`" + src[off:lineEnd])
+	rawTok, _, hasRawTok := syntax.TokenAt(rawLineToks, btOpen-scanStart)
+
+	unclosed := !hasRawTok ||
+		rawTok.Kind != syntax.TokenBacktickIdent ||
+		rawTok.Unclosed ||
+		countUnclosedTokens(closedLineToks) < countUnclosedTokens(rawLineToks)
+
+	btClose := off
+	if !unclosed {
+		btClose = scanStart + rawTok.End
+	}
+
+	return cursorBacktick{
+		open:     btOpen,
+		close:    btClose,
+		inner:    src[btOpen+1 : off],
+		unclosed: unclosed,
+	}, true
+}
+
+func countUnclosedTokens(tokens []syntax.Token) int {
+	n := 0
 	for _, t := range tokens {
-		if t.Start >= off {
-			break
-		}
-
-		if t.Kind != syntax.TokenBacktickIdent {
-			continue
-		}
-
-		if off < t.End || (t.Unclosed && off <= t.End) {
-			return t, true
+		if t.Unclosed {
+			n++
 		}
 	}
 
-	return syntax.Token{}, false
+	return n
+}
+
+// splitExpressionBacktickPath splits a dotted prefix inside an expression
+// backtick (such as "s." or "s.user_ctx.fi" in "`s.|" or "`s.user_ctx.fi|")
+// into its completed unescaped qualifier segments before the last dot.
+func splitExpressionBacktickPath(inner string) ([]string, bool) {
+	dot := strings.LastIndexByte(inner, '.')
+	if dot <= 0 {
+		return nil, false
+	}
+
+	rawSegs := strings.Split(inner[:dot], ".")
+	segs := make([]string, 0, len(rawSegs))
+	for _, raw := range rawSegs {
+		if raw == "" {
+			return nil, false
+		}
+
+		unesc, valid := syntax.UnescapeGoogleSQL(raw)
+		if !valid || unesc == "" {
+			return nil, false
+		}
+
+		segs = append(segs, unesc)
+	}
+
+	return segs, true
+}
+
+func quoteBacktickPathSegments(segs []string) string {
+	var b strings.Builder
+	for i, seg := range segs {
+		if i > 0 {
+			b.WriteByte('.')
+		}
+
+		b.WriteString(syntax.QuoteBacktick(seg))
+	}
+
+	return b.String()
+}
+
+func quoteBacktickInner(ident string) string {
+	q := syntax.QuoteBacktick(ident)
+
+	return q[1 : len(q)-1]
 }
 
 // attachCompletionEdits gives every item a text edit that replaces the typed
@@ -94,11 +193,75 @@ func attachCompletionEdits(list *CompletionList, src string, li *syntax.LineInde
 		}
 
 		rng := base
-		if s := typedLeadingWordsStart(src, start, text); s < start {
-			rng = li.RangeAt(s, off)
+		if !strings.HasPrefix(text, "`") {
+			if s := typedLeadingWordsStart(src, start, text); s < start {
+				rng = li.RangeAt(s, off)
+			}
 		}
 
 		it.TextEdit = &TextEdit{Range: rng, NewText: text}
+	}
+
+	return list
+}
+
+// attachBacktickCompletionEdits gives every expression completion item inside a
+// backtick-quoted identifier a text edit ending at off.
+//
+// For single-segment backticks (such as "s.`|" or "`|"), the edit replaces
+// [bt.open+1, off) and appends a closing backtick when bt is unclosed. For
+// dotted backticks in expressions (such as "`s.|" or "`s.col|"), GoogleSQL
+// treats "`s.col`" as one literal identifier rather than column "col" of "s",
+// so the edit replaces [bt.open, off) with separately quoted segments
+// "`s`.`col`" (omitting the final backtick when a closing backtick already
+// follows off) and sets FilterText to match the typed "`s." prefix.
+func attachBacktickCompletionEdits(
+	list *CompletionList,
+	src string,
+	li *syntax.LineIndex,
+	bt cursorBacktick,
+	off int,
+) *CompletionList {
+	if list == nil || li == nil {
+		return list
+	}
+
+	if segs, dotted := splitExpressionBacktickPath(bt.inner); dotted {
+		leadPrefix := quoteBacktickPathSegments(segs) + "."
+		dotOff := bt.open + 1 + strings.LastIndexByte(bt.inner, '.') + 1
+		filterPrefix := src[bt.open:dotOff]
+		rng := li.RangeAt(bt.open, off)
+
+		for i := range list.Items {
+			it := &list.Items[i]
+			rawName := it.Label
+
+			var newText string
+			if bt.unclosed {
+				newText = leadPrefix + syntax.QuoteBacktick(rawName)
+			} else {
+				newText = leadPrefix + "`" + quoteBacktickInner(rawName)
+			}
+
+			it.FilterText = filterPrefix + it.Label
+			it.InsertText = newText
+			it.TextEdit = &TextEdit{Range: rng, NewText: newText}
+		}
+
+		return list
+	}
+
+	rng := li.RangeAt(bt.open+1, off)
+	for i := range list.Items {
+		it := &list.Items[i]
+		inner := quoteBacktickInner(it.Label)
+		newText := inner
+		if bt.unclosed {
+			newText = inner + "`"
+		}
+
+		it.InsertText = newText
+		it.TextEdit = &TextEdit{Range: rng, NewText: newText}
 	}
 
 	return list

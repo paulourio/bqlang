@@ -541,9 +541,9 @@ Every item in a `textDocument/completion` result carries a `textEdit`. Its range
 
 | Context | Typed word |
 | :--- | :--- |
-| Unquoted name | The identifier characters before the cursor. After `t.` or `ML.` this is the last path segment only. |
-| Table path segment | The segment after the last dot, including characters such as the dash in `my-proj`. |
-| Inside backticks | The text after the opening backtick, or after the last dot of a dotted quoted path. |
+| Unquoted name | The identifier characters before the cursor. After `t.` or `ML.` this is the last path segment only. Columns or variables that require backticks insert backtick-quoted `AS_IS` text. |
+| Table path segment | The segment after the last dot, including characters such as the dash in `my-proj` (and inside backticked table paths such as `` `my-proj.ds.tbl` ``). |
+| Expression backticks | Single-segment backticks (`s.` + `` ` ``) replace the text after the opening backtick and close an unmatched backtick. Dotted expression backticks (`` `s.col ``) replace from the opening backtick with separately quoted segments (`` `s`.`col` ``) and set `filterText` to match the typed prefix, preserving `AS_IS` casing. |
 | Jinja expression or tag | The identifier characters before the cursor, as for an unquoted name. |
 | After a blank, dot, or opening backtick | Empty, so the edit inserts at the cursor. |
 

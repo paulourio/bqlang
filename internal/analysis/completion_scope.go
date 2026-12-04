@@ -30,7 +30,9 @@ func completeFromPhantomFlatAST(
 		}
 
 		if len(segs) > 0 {
-			return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff)
+			quoted := flat.IsQuoted(cursorID) || hasQuotedSegmentBeforeCursorFlat(flat, parent, cursorID)
+
+			return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted)
 		}
 	}
 
@@ -38,12 +40,28 @@ func completeFromPhantomFlatAST(
 		ex := flat.Nodes[parent].FirstChild
 		if ex != sqlir.InvalidNode && flat.Kind(ex) == googlesql.ASTNodeKindAstPathExpression {
 			if segs := flat.PathParts(ex); len(segs) > 0 {
-				return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff)
+				quoted := flat.IsQuoted(cursorID) || hasQuotedSegmentBeforeCursorFlat(flat, ex, sqlir.InvalidNode)
+
+				return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted)
 			}
 		}
 	}
 
 	return completeGeneralScopeFlat(snap, flat, cursorID, origOff, pipeCols)
+}
+
+func hasQuotedSegmentBeforeCursorFlat(flat *sqlir.FlatAST, pathID, stopID uint32) bool {
+	if flat == nil || pathID == sqlir.InvalidNode {
+		return false
+	}
+
+	for c := flat.Nodes[pathID].FirstChild; c != sqlir.InvalidNode && c != stopID; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) == googlesql.ASTNodeKindAstIdentifier && flat.IsQuoted(c) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func flatPathSegmentsBeforeCursor(flat *sqlir.FlatAST, pe uint32) []string {
@@ -168,9 +186,12 @@ func completeQualifiedPathFlat(
 	cursorID uint32,
 	segs []string,
 	origOff int,
+	quotedPath bool,
 ) []CompletionItem {
-	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
-		return fnItems
+	if !quotedPath {
+		if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
+			return fnItems
+		}
 	}
 
 	if items := resolveAliasOrSubqueryCompletionFlat(snap, flat, cursorID, segs, origOff); len(items) > 0 {
@@ -1098,6 +1119,7 @@ func flatSelectColumnName(flat *sqlir.FlatAST, sc uint32) string {
 func completeQualifiedFromTokens(snap *DocumentSnapshot, stmtSQL, prefix string) ([]CompletionItem, bool) {
 	toks := syntax.Scan(prefix)
 	i := len(toks) - 1
+	quoted := false
 	if i >= 0 && toks[i].Kind == syntax.TokenIdent {
 		i--
 	}
@@ -1106,18 +1128,49 @@ func completeQualifiedFromTokens(snap *DocumentSnapshot, stmtSQL, prefix string)
 		return nil, false
 	}
 
-	segs, _ := tokscan.ReadDottedPathBackward(prefix, toks, i-1)
+	segs, firstIdx := tokscan.ReadDottedPathBackward(prefix, toks, i-1)
+	if len(segs) == 0 {
+		return nil, false
+	}
+	if firstIdx >= 0 && toks[firstIdx].Kind == syntax.TokenBacktickIdent {
+		quoted = true
+	}
+
+	return completeQualifiedSegmentsFromTokens(snap, stmtSQL, prefix, segs, quoted)
+}
+
+func readTrailingDottedSegments(before string) ([]string, bool) {
+	toks := syntax.Scan(before)
+	dotIdx := tokscan.PrevNonTrivia(toks, len(toks)-1)
+	if dotIdx < 1 || toks[dotIdx].Kind != syntax.TokenPunct || toks[dotIdx].Text(before) != "." {
+		return nil, false
+	}
+
+	segs, _ := tokscan.ReadDottedPathBackward(before, toks, dotIdx-1)
 	if len(segs) == 0 {
 		return nil, false
 	}
 
-	if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
-		return fnItems, true
+	return segs, true
+}
+
+func completeQualifiedSegmentsFromTokens(
+	snap *DocumentSnapshot,
+	stmtSQL string,
+	prefix string,
+	segs []string,
+	quotedPath bool,
+) ([]CompletionItem, bool) {
+	if !quotedPath {
+		if fnItems := completeFunctionPath(segs); len(fnItems) > 0 {
+			return fnItems, true
+		}
 	}
 
 	alias := segs[0]
-	tableParts := findTablePartsForAliasInTokens(prefix, toks, alias)
-	if len(tableParts) == 0 && len(stmtSQL) > len(prefix) {
+	prefixToks := syntax.Scan(prefix)
+	tableParts := findTablePartsForAliasInTokens(prefix, prefixToks, alias)
+	if len(tableParts) == 0 && len(stmtSQL) > 0 {
 		allToks := syntax.Scan(stmtSQL)
 		tableParts = findTablePartsForAliasInTokens(stmtSQL, allToks, alias)
 	}
