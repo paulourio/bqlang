@@ -8,7 +8,6 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -540,10 +539,8 @@ func validateRulesMap(rules map[string]RuleOptions) error {
 			return fmt.Errorf("Validate rules[%q] unknown rule: %w", rawKey, ErrInvalidLintOption)
 		}
 
-		if spec.validateMap != nil {
-			if err := spec.validateMap(opts); err != nil {
-				return fmt.Errorf("Validate rules[%q]: %w", rawKey, err)
-			}
+		if err := validateRuleSchemaMap(opts, spec); err != nil {
+			return fmt.Errorf("Validate rules[%q]: %w", rawKey, err)
 		}
 	}
 
@@ -638,6 +635,10 @@ func decodeLintOptions(
 	if len(raw.Rules) > 0 {
 		rulesMap, err = decodeRuleTables(md, raw.Rules)
 		if err != nil {
+			if unk, ok := errors.AsType[unknownRuleOptionError](err); ok {
+				return nil, LintDefinedFields{}, fmt.Errorf("config %s: unknown option %q", cfgPath, unk.key)
+			}
+
 			return nil, LintDefinedFields{}, fmt.Errorf("config %s rules: %w", cfgPath, err)
 		}
 	}
@@ -806,22 +807,106 @@ func decodeRuleTables(md toml.MetaData, rawRules map[string]toml.Primitive) (map
 	return out, nil
 }
 
+type unknownRuleOptionError struct {
+	key string
+}
+
+func (e unknownRuleOptionError) Error() string {
+	return fmt.Sprintf("unknown option %q", e.key)
+}
+
 func decodeSingleRuleTable(
 	md toml.MetaData,
 	rawKey string,
 	prim toml.Primitive,
 	spec ruleSchema,
 ) (RuleOptions, error) {
-	if spec.decode == nil {
-		var empty struct{}
-		if err := md.PrimitiveDecode(prim, &empty); err != nil {
-			return nil, err
-		}
+	var empty struct{}
+	if err := md.PrimitiveDecode(prim, &empty); err != nil {
+		return nil, err
+	}
 
+	if len(spec.options) == 0 {
 		return RuleOptions{}, nil
 	}
 
-	return spec.decode(md, rawKey, prim)
+	var raw map[string]toml.Primitive
+	if err := md.PrimitiveDecode(prim, &raw); err != nil {
+		return nil, err
+	}
+
+	out := make(RuleOptions, len(raw))
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		optSpec, found := findRuleOptionSpec(spec.options, k)
+		if !found {
+			return nil, unknownRuleOptionError{key: toml.Key{"lint", "rules", rawKey, k}.String()}
+		}
+
+		if err := decodeRuleOptionPrimitive(out, md, raw[k], optSpec); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := validateRuleSchemaMap(out, spec); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+func findRuleOptionSpec(specs []RuleOptionSpec, key string) (RuleOptionSpec, bool) {
+	for _, s := range specs {
+		if s.Name == key {
+			return s, true
+		}
+	}
+
+	for _, s := range specs {
+		if strings.EqualFold(s.Name, key) {
+			return s, true
+		}
+	}
+
+	return RuleOptionSpec{}, false
+}
+
+func decodeRuleOptionPrimitive(dst RuleOptions, md toml.MetaData, prim toml.Primitive, spec RuleOptionSpec) error {
+	switch spec.Type {
+	case RuleOptionBool:
+		var v bool
+		if err := md.PrimitiveDecode(prim, &v); err != nil {
+			return err
+		}
+
+		dst[spec.Name] = v
+	case RuleOptionInt:
+		var v int
+		if err := md.PrimitiveDecode(prim, &v); err != nil {
+			return err
+		}
+
+		dst[spec.Name] = v
+	case RuleOptionString:
+		var v string
+		if err := md.PrimitiveDecode(prim, &v); err != nil {
+			return err
+		}
+
+		dst[spec.Name] = v
+	case RuleOptionStringArray:
+		var vals []string
+		if err := md.PrimitiveDecode(prim, &vals); err != nil {
+			return err
+		}
+
+		if vals == nil {
+			dst[spec.Name] = []string{}
+		} else {
+			dst[spec.Name] = slices.Clone(vals)
+		}
+	}
+
+	return nil
 }
 
 // ResolveLintPaths resolves a non-empty relative CacheDir against baseDir.
@@ -1660,6 +1745,8 @@ func canonicalRuleCodeUncached(raw string) string {
 		return ""
 	}
 
+	ensureRuleRegistry()
+
 	lower := strings.ToLower(trimmed)
 	if upper, ok := canonicalCodeByAlias[lower]; ok {
 		return upper
@@ -1691,6 +1778,8 @@ func normalizeRuleConfigKey(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
+
+	ensureRuleRegistry()
 
 	lower := strings.ToLower(trimmed)
 	if upper, ok := canonicalCodeByAlias[lower]; ok {
@@ -2368,10 +2457,9 @@ func cloneRuleOptionSpecs(specs []RuleOptionSpec) []RuleOptionSpec {
 }
 
 type ruleSchema struct {
-	canonicalKey string
-	options      []RuleOptionSpec
-	decode       func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error)
-	validateMap  func(opts RuleOptions) error
+	canonicalKey  string
+	options       []RuleOptionSpec
+	extraValidate func(RuleOptions) error
 }
 
 type ruleEntryDef struct {
@@ -2382,38 +2470,46 @@ type ruleEntryDef struct {
 }
 
 var (
+	ruleRegistryOnce     sync.Once
 	ruleSchemasByAlias   map[string]ruleSchema
 	canonicalCodeByAlias map[string]string
-	ruleOptionCatalog    map[string][]RuleOptionSpec
 )
 
-func init() {
-	ruleSchemasByAlias, canonicalCodeByAlias, ruleOptionCatalog = buildRuleRegistry()
+func ensureRuleRegistry() {
+	ruleRegistryOnce.Do(func() {
+		ruleSchemasByAlias, canonicalCodeByAlias = buildRuleRegistry()
+	})
 }
 
 // RuleOptionCatalog returns a deep copy of the declarative per-rule option
 // schemas, keyed by upper-case canonical rule code (and the "BQN" family key),
 // in declaration order. A code mapped to an empty slice accepts an empty table only.
 func RuleOptionCatalog() map[string][]RuleOptionSpec {
-	out := make(map[string][]RuleOptionSpec, len(ruleOptionCatalog))
-	for code, specs := range ruleOptionCatalog {
-		out[code] = cloneRuleOptionSpecs(specs)
+	entries := allRuleEntryDefs()
+	out := make(map[string][]RuleOptionSpec, len(entries))
+	for _, e := range entries {
+		upperCode := strings.ToUpper(e.code)
+		if e.schema != nil {
+			out[upperCode] = cloneRuleOptionSpecs(e.schema.options)
+		} else {
+			out[upperCode] = []RuleOptionSpec{}
+		}
 	}
 
 	return out
 }
 
 func lookupRuleSchema(key string) (ruleSchema, bool) {
+	ensureRuleRegistry()
 	s, ok := ruleSchemasByAlias[strings.ToLower(strings.TrimSpace(key))]
 
 	return s, ok
 }
 
-func buildRuleRegistry() (map[string]ruleSchema, map[string]string, map[string][]RuleOptionSpec) {
+func buildRuleRegistry() (map[string]ruleSchema, map[string]string) {
 	entries := allRuleEntryDefs()
 	schemas := make(map[string]ruleSchema, len(entries)*3)
 	aliases := make(map[string]string, len(entries)*3)
-	catalog := make(map[string][]RuleOptionSpec, len(entries))
 
 	for _, e := range entries {
 		upperCode := strings.ToUpper(e.code)
@@ -2423,10 +2519,8 @@ func buildRuleRegistry() (map[string]ruleSchema, map[string]string, map[string][
 		if e.schema != nil {
 			sch = *e.schema
 			sch.canonicalKey = lowerKey
-			catalog[upperCode] = cloneRuleOptionSpecs(sch.options)
 		} else {
 			sch = ruleSchema{canonicalKey: lowerKey}
-			catalog[upperCode] = []RuleOptionSpec{}
 		}
 
 		registerKey := func(k string) {
@@ -2449,7 +2543,7 @@ func buildRuleRegistry() (map[string]ruleSchema, map[string]string, map[string][
 		}
 	}
 
-	return schemas, aliases, catalog
+	return schemas, aliases
 }
 
 func allRuleEntryDefs() []ruleEntryDef {
@@ -2687,87 +2781,31 @@ func validateAL06Bounds(m RuleOptions) error {
 }
 
 func declarativeRuleSchema(specs []RuleOptionSpec, extraValidate ...func(RuleOptions) error) ruleSchema {
-	structType := buildOptionStructType(specs)
-	validate := func(m RuleOptions) error {
-		for _, spec := range specs {
-			if err := validateRuleOptionSpec(m, spec); err != nil {
-				return err
-			}
-		}
-
-		for _, fn := range extraValidate {
-			if err := fn(m); err != nil {
-				return err
-			}
-		}
-
-		return nil
+	var extra func(RuleOptions) error
+	if len(extraValidate) > 0 {
+		extra = extraValidate[0]
 	}
 
 	return ruleSchema{
-		options: specs,
-		decode: func(md toml.MetaData, rawKey string, prim toml.Primitive) (RuleOptions, error) {
-			val := reflect.New(structType)
-			if err := md.PrimitiveDecode(prim, val.Interface()); err != nil {
-				return nil, err
-			}
-
-			elem := val.Elem()
-			out := make(RuleOptions, len(specs))
-			for i, spec := range specs {
-				extractOptionField(out, md, rawKey, spec, elem.Field(i))
-			}
-
-			return out, validate(out)
-		},
-		validateMap: validate,
+		options:       specs,
+		extraValidate: extra,
 	}
 }
 
-func buildOptionStructType(specs []RuleOptionSpec) reflect.Type {
-	fields := make([]reflect.StructField, len(specs))
-	for i, spec := range specs {
-		fields[i] = reflect.StructField{
-			Name: fmt.Sprintf("F%d", i),
-			Type: optionFieldReflectType(spec.Type),
-			Tag:  reflect.StructTag(fmt.Sprintf("toml:%q", spec.Name)),
+func validateRuleSchemaMap(m RuleOptions, sch ruleSchema) error {
+	for _, spec := range sch.options {
+		if err := validateRuleOptionSpec(m, spec); err != nil {
+			return err
 		}
 	}
 
-	return reflect.StructOf(fields)
-}
-
-func optionFieldReflectType(t RuleOptionType) reflect.Type {
-	switch t {
-	case RuleOptionBool:
-		return reflect.TypeFor[*bool]()
-	case RuleOptionInt:
-		return reflect.TypeFor[*int]()
-	case RuleOptionStringArray:
-		return reflect.TypeFor[[]string]()
-	default:
-		return reflect.TypeFor[*string]()
+	if sch.extraValidate != nil {
+		if err := sch.extraValidate(m); err != nil {
+			return err
+		}
 	}
-}
 
-func extractOptionField(dst RuleOptions, md toml.MetaData, rawKey string, spec RuleOptionSpec, field reflect.Value) {
-	switch spec.Type {
-	case RuleOptionBool:
-		if !field.IsNil() {
-			dst[spec.Name] = field.Elem().Bool()
-		}
-	case RuleOptionInt:
-		if !field.IsNil() {
-			dst[spec.Name] = int(field.Elem().Int())
-		}
-	case RuleOptionString:
-		if !field.IsNil() {
-			dst[spec.Name] = field.Elem().String()
-		}
-	case RuleOptionStringArray:
-		vals, _ := reflect.TypeAssert[[]string](field)
-		setSliceStrings(dst, md, rawKey, spec.Name, vals)
-	}
+	return nil
 }
 
 func validateRuleOptionSpec(m RuleOptions, spec RuleOptionSpec) error {
@@ -2826,14 +2864,4 @@ func validateRegexOption(field, pattern string) error {
 	}
 
 	return nil
-}
-
-func setSliceStrings(dst RuleOptions, md toml.MetaData, rawKey, key string, vals []string) {
-	if vals != nil || md.IsDefined("lint", "rules", rawKey, key) {
-		if vals == nil {
-			dst[key] = []string{}
-		} else {
-			dst[key] = slices.Clone(vals)
-		}
-	}
 }
