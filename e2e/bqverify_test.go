@@ -15,4 +15,5 @@ func TestBigQueryVerify(t *testing.T) {
 	t.Run("partitions", func(t *testing.T) { bqvCheckPartitionFilters(t, e) })
 	t.Run("ml", func(t *testing.T) { bqvCheckMLPredict(t, e) })
 	t.Run("claims", func(t *testing.T) { bqvCheckClaims(t, e) })
+	t.Run("list_etag", func(t *testing.T) { bqvCheckListETags(t, e) })
 }

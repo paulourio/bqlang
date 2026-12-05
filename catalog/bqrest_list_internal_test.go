@@ -210,7 +210,7 @@ func TestRestClientSparseListEndpointsAndCreationTimeParity(t *testing.T) {
 	dsPage, err := client.ListDatasetSummaries(t.Context(), "proj-alpha")
 	require.NoError(t, err)
 	assert.Equal(t, datasetsListFields, gotDSFields)
-	assert.Equal(t, "ds-etag-1", dsPage.ETag)
+	assert.Empty(t, dsPage.ETag, "unreachable regions must suppress reusable ETag")
 	assert.Equal(t, []string{"projects/proj-alpha/locations/eu"}, dsPage.Unreachable)
 	require.Len(t, dsPage.Datasets, 2)
 	assert.Equal(t, DatasetSummary{

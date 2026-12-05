@@ -1347,7 +1347,12 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 
 const (
 	pruneLatestPartitionQuery = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
-	pruneIndexMetaQuery       = `DELETE FROM index_meta WHERE expires_at > 0 AND expires_at <= ?`
+	pruneIndexMetaQuery       = `DELETE FROM index_meta
+		 WHERE ((scope_kind IN ('vpc_blocked', 'info_schema') OR status IN ('forbidden', 'vpc_blocked'))
+		        AND expires_at > 0 AND expires_at <= ?)
+		    OR (scope_kind NOT IN ('vpc_blocked', 'info_schema')
+		        AND status NOT IN ('forbidden', 'vpc_blocked')
+		        AND fetched_at < ?)`
 )
 
 // pruneExpired removes temporary (_-prefixed) dataset entries, prunes heavy
@@ -1371,7 +1376,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 			_, _ = db.ExecContext(ctx, q.baseQuery, cutoff)
 		}
 		_, _ = db.ExecContext(ctx, pruneLatestPartitionQuery, lpCutoff)
-		_, _ = db.ExecContext(ctx, pruneIndexMetaQuery, nowNS)
+		_, _ = db.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff)
 
 		c.enforceCaps(ctx, db)
 		c.markCoverageDirty()
@@ -1451,7 +1456,7 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 		return false
 	}
 
-	if _, err := tx.ExecContext(ctx, pruneIndexMetaQuery, nowNS); err != nil {
+	if _, err := tx.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff); err != nil {
 		return false
 	}
 

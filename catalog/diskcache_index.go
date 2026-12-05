@@ -1355,3 +1355,89 @@ func queryBlockedProjectsFromDB(ctx context.Context, db *sql.DB, nowNS int64) ma
 
 	return blocked
 }
+
+// touchProjectsFetchedAt advances fetched_at on cached project_cache rows after
+// a conditional projects.list request returns HTTP 304 Not Modified.
+func (c *diskCache) touchProjectsFetchedAt(now time.Time) {
+	if !c.canPersistProjects() {
+		return
+	}
+
+	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
+		_, _ = db.ExecContext(ctx, `UPDATE project_cache SET fetched_at = ?`, now.UnixNano())
+	})
+}
+
+// touchDatasetListFetchedAt advances fetched_at on cached dataset list rows for
+// project after a conditional datasets.list request returns HTTP 304 Not Modified.
+func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) {
+	if !c.canPersistProjects() {
+		return
+	}
+
+	projLower := strings.ToLower(strings.TrimSpace(project))
+	if projLower == "" {
+		return
+	}
+
+	nowNS := now.UnixNano()
+	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE dataset_list_cache SET fetched_at = ? WHERE project_lower = ?`, nowNS, projLower); err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE dataset_list_entry_cache SET fetched_at = ? WHERE project_lower = ?`, nowNS, projLower); err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		_ = tx.Commit()
+	})
+}
+
+// touchTableListFetchedAt advances fetched_at on cached table list rows for
+// (project, dataset) after a conditional tables.list request returns HTTP 304
+// Not Modified.
+func (c *diskCache) touchTableListFetchedAt(project, dataset string, now time.Time) {
+	if !c.canPersistProjects() {
+		return
+	}
+
+	projLower := strings.ToLower(strings.TrimSpace(project))
+	dsLower := strings.ToLower(strings.TrimSpace(dataset))
+	if projLower == "" || dsLower == "" || isTempDataset(dsLower) {
+		return
+	}
+
+	nowNS := now.UnixNano()
+	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return
+		}
+		if _, err = tx.ExecContext(
+			ctx,
+			`UPDATE table_list_cache SET fetched_at = ? WHERE project_lower = ? AND dataset_lower = ?`,
+			nowNS, projLower, dsLower,
+		); err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		if _, err = tx.ExecContext(
+			ctx,
+			`UPDATE table_list_entry_cache SET fetched_at = ? WHERE project_lower = ? AND dataset_lower = ?`,
+			nowNS, projLower, dsLower,
+		); err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		_ = tx.Commit()
+	})
+}

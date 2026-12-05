@@ -1009,7 +1009,7 @@ func (idx *catalogIndexer) persistInfoSchemaDatasetTables(
 		statusOverride = "is_partial"
 	}
 
-	idx.persistDatasetTablesPage(cfg, project, dataset, tableListPage{
+	idx.persistDatasetTablesPage(cfg, project, dataset, TableListPage{
 		Tables:    tables,
 		Truncated: isPartial,
 	}, prev, hasPrev, fetchStarted, false, statusOverride)
