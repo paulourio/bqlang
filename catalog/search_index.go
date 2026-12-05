@@ -198,9 +198,9 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	capLimit := min(limit, maxSearchCachedTablesLimit)
 
 	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
-	acc := s.newSearchAccumulator(filter, now)
+	acc := s.newSearchAccumulator(filter, capLimit, now)
 
-	s.collectMemorySWRHits(acc, parsed, filter, now)
+	s.collectMemorySWRHits(acc, parsed, filter, capLimit, now)
 
 	sources := []SearchSource{SearchSourceMemory}
 	if s.disk != nil && s.disk.canUseSWRIndex() {
@@ -413,7 +413,7 @@ type searchFilter struct {
 	allowedKinds     map[SearchObjectKind]struct{}
 	allowedProjects  map[string]struct{}
 	priorityProjects map[string]struct{}
-	priorityDatasets map[string]struct{}
+	priorityDatasets map[datasetUsageKey]struct{}
 	collapseShards   bool
 }
 
@@ -458,17 +458,17 @@ func lowerStringSet(vals []string) map[string]struct{} {
 	return out
 }
 
-func lowerDatasetSet(refs []DatasetRef) map[string]struct{} {
+func lowerDatasetSet(refs []DatasetRef) map[datasetUsageKey]struct{} {
 	if len(refs) == 0 {
 		return nil
 	}
 
-	out := make(map[string]struct{}, len(refs))
+	out := make(map[datasetUsageKey]struct{}, len(refs))
 	for _, d := range refs {
 		lp := strings.ToLower(strings.TrimSpace(d.Project))
 		ld := strings.ToLower(strings.TrimSpace(d.Dataset))
 		if lp != "" && ld != "" {
-			out[lp+"."+ld] = struct{}{}
+			out[datasetUsageKey{projectLower: lp, datasetLower: ld}] = struct{}{}
 		}
 	}
 
@@ -495,6 +495,32 @@ func (f searchFilter) allowsProject(project string) bool {
 	return ok
 }
 
+func (f searchFilter) allowsProjectLower(projLower string) bool {
+	if len(f.allowedProjects) == 0 {
+		return true
+	}
+
+	_, ok := f.allowedProjects[projLower]
+
+	return ok
+}
+
+func (f searchFilter) priorityOf(projLow, dsLow string) int {
+	if dsLow != "" && len(f.priorityDatasets) > 0 {
+		if _, ok := f.priorityDatasets[datasetUsageKey{projectLower: projLow, datasetLower: dsLow}]; ok {
+			return 0
+		}
+	}
+
+	if len(f.priorityProjects) > 0 {
+		if _, ok := f.priorityProjects[projLow]; ok {
+			return 1
+		}
+	}
+
+	return 2
+}
+
 func (f searchFilter) wantsTablesOrShards() bool {
 	return f.allowsKind(SearchKindTable) || f.allowsKind(SearchKindShardGroup)
 }
@@ -507,25 +533,28 @@ type searchHitKey struct {
 }
 
 type searchAccumulator struct {
-	store  *Store
-	cfg    IndexConfig
-	snap   scheduleSnapshot
-	filter searchFilter
-	hits   map[searchHitKey]SearchHit
+	store     *Store
+	cfg       IndexConfig
+	snap      scheduleSnapshot
+	filter    searchFilter
+	hits      map[searchHitKey]SearchHit
+	truncated bool
 }
 
-func (s *Store) newSearchAccumulator(filter searchFilter, now time.Time) *searchAccumulator {
+func (s *Store) newSearchAccumulator(filter searchFilter, capLimit int, now time.Time) *searchAccumulator {
 	var snap scheduleSnapshot
 	if s.disk != nil {
 		snap = s.disk.cachedScheduleSnapshot(now)
 	}
+
+	initCap := min(max(capLimit*2, 64), 256)
 
 	return &searchAccumulator{
 		store:  s,
 		cfg:    s.currentIndexConfig(),
 		snap:   snap,
 		filter: filter,
-		hits:   make(map[searchHitKey]SearchHit),
+		hits:   make(map[searchHitKey]SearchHit, initCap),
 	}
 }
 
@@ -534,15 +563,28 @@ func (a *searchAccumulator) add(hit SearchHit) {
 		return
 	}
 
-	if hit.Project != "" && !a.filter.allowsProject(hit.Project) {
+	projLow := strings.ToLower(hit.Project)
+	if projLow != "" && !a.filter.allowsProjectLower(projLow) {
 		return
 	}
 
 	key := searchHitKey{
 		kind:    hit.Kind,
-		project: strings.ToLower(hit.Project),
+		project: projLow,
 		dataset: strings.ToLower(hit.Dataset),
 		name:    strings.ToLower(hit.Name),
+	}
+
+	a.addWithKey(key, hit)
+}
+
+func (a *searchAccumulator) addWithKey(key searchHitKey, hit SearchHit) {
+	if !a.filter.allowsKind(hit.Kind) {
+		return
+	}
+
+	if key.project != "" && !a.filter.allowsProjectLower(key.project) {
+		return
 	}
 
 	if existing, exists := a.hits[key]; exists {
@@ -696,25 +738,22 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	}
 
 	term := parsed.lastSegment()
-	items := make([]rankedHit, 0, len(a.hits))
-	for _, h := range a.hits {
-		projLow := strings.ToLower(h.Project)
-		dsLow := strings.ToLower(h.Dataset)
-		prio := 2
-		if _, ok := filter.priorityDatasets[projLow+"."+dsLow]; ok && dsLow != "" {
-			prio = 0
-		} else if _, ok := filter.priorityProjects[projLow]; ok {
-			prio = 1
-		}
+	var underTerm, dashTerm string
+	if term != "" {
+		underTerm = "_" + term
+		dashTerm = "-" + term
+	}
 
+	items := make([]rankedHit, 0, len(a.hits))
+	for k, h := range a.hits {
 		items = append(items, rankedHit{
 			hit:      h,
-			tier:     searchHitRank(h, term),
-			priority: prio,
+			tier:     searchHitRankLower(k.name, term, underTerm, dashTerm),
+			priority: filter.priorityOf(k.project, k.dataset),
 			kindOrd:  searchKindOrder(h.Kind),
-			nameLow:  strings.ToLower(h.Name),
-			projLow:  projLow,
-			dsLow:    dsLow,
+			nameLow:  k.name,
+			projLow:  k.project,
+			dsLow:    k.dataset,
 		})
 	}
 
@@ -746,7 +785,7 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 		return strings.Compare(x.hit.Name, y.hit.Name)
 	})
 
-	truncated := len(items) > capLimit
+	truncated := a.truncated || len(items) > capLimit
 	n := min(capLimit, len(items))
 	out := make([]SearchHit, n)
 	for i := range n {
@@ -756,12 +795,11 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	return out, truncated
 }
 
-func searchHitRank(h SearchHit, term string) int {
+func searchHitRankLower(nameLower, term, underTerm, dashTerm string) int {
 	if term == "" {
 		return 1
 	}
 
-	nameLower := strings.ToLower(h.Name)
 	if nameLower == term {
 		return 0
 	}
@@ -770,7 +808,7 @@ func searchHitRank(h SearchHit, term string) int {
 		return 1
 	}
 
-	if strings.Contains(nameLower, "_"+term) || strings.Contains(nameLower, "-"+term) {
+	if strings.Contains(nameLower, underTerm) || strings.Contains(nameLower, dashTerm) {
 		return 2
 	}
 
@@ -805,8 +843,7 @@ func matchesSearchTerm(name, friendlyName, term string, allowSubstring bool) boo
 		return true
 	}
 
-	lower := strings.ToLower(name)
-	if strings.HasPrefix(lower, term) {
+	if hasPrefixFoldLower(name, term) {
 		return true
 	}
 
@@ -814,14 +851,14 @@ func matchesSearchTerm(name, friendlyName, term string, allowSubstring bool) boo
 		return false
 	}
 
-	if strings.Contains(lower, term) {
+	if containsFoldLower(name, term) {
 		return true
 	}
 
-	return friendlyName != "" && strings.Contains(strings.ToLower(friendlyName), term)
+	return friendlyName != "" && containsFoldLower(friendlyName, term)
 }
 
-func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, now time.Time) {
+func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int, now time.Time) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -834,7 +871,7 @@ func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearch
 	}
 
 	if filter.wantsTablesOrShards() {
-		s.collectMemoryTableHitsLocked(acc, parsed, filter, now)
+		s.collectMemoryTableHitsLocked(acc, parsed, filter, capLimit, now)
 	}
 
 	if filter.allowsKind(SearchKindRoutine) {
@@ -886,6 +923,10 @@ func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed pa
 			continue
 		}
 
+		if !acc.filter.allowsProjectLower(projLower) {
+			continue
+		}
+
 		s.collectDatasetEntryHits(acc, projLower, entry, dsTerm, allowSub, now)
 	}
 }
@@ -931,176 +972,6 @@ func (s *Store) collectDatasetEntryHits(
 			Name:    ds,
 			Stale:   acc.isHitStale(projLower, ds, entry.loadedAt, now),
 			Source:  SearchSourceMemory,
-		})
-	}
-}
-
-type memShardGroup struct {
-	project      string
-	dataset      string
-	baseName     string
-	newestShard  string
-	friendlyName string
-	count        int
-	latestFetch  time.Time
-	hasStatic    bool
-}
-
-type memTableCollector struct {
-	store      *Store
-	acc        *searchAccumulator
-	filter     searchFilter
-	projFilter string
-	dsFilter   string
-	tblTerm    string
-	allowSub   bool
-	now        time.Time
-	groups     map[string]*memShardGroup
-	seenTables map[string]struct{}
-}
-
-func (s *Store) collectMemoryTableHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, now time.Time) {
-	projFilter, dsFilter, tblTerm := qualifiedFilters(parsed)
-	c := &memTableCollector{
-		store:      s,
-		acc:        acc,
-		filter:     filter,
-		projFilter: projFilter,
-		dsFilter:   dsFilter,
-		tblTerm:    tblTerm,
-		allowSub:   len(tblTerm) >= minSubstringSearchLen,
-		now:        now,
-		groups:     make(map[string]*memShardGroup),
-		seenTables: make(map[string]struct{}),
-	}
-
-	for _, entry := range s.mem {
-		if entry.meta != nil {
-			c.visit(entry.meta.Ref, entry.meta.Type, entry.meta.FriendlyName, entry.fetchedAt, entry.static)
-		}
-	}
-
-	for _, entry := range s.tableLists {
-		for _, ts := range entry.tables {
-			c.visit(ts.Ref, ts.Type, ts.FriendlyName, entry.loadedAt, false)
-		}
-	}
-
-	c.flushGroups()
-}
-
-func (c *memTableCollector) visit(ref TableRef, tblType TableType, friendly string, fetchedAt time.Time, static bool) {
-	if !c.matchesScope(ref) {
-		return
-	}
-
-	fullKey := strings.ToLower(ref.FullName())
-	if _, dup := c.seenTables[fullKey]; dup {
-		return
-	}
-	c.seenTables[fullKey] = struct{}{}
-
-	if tblType == "" {
-		tblType = TableTypeTable
-	}
-
-	if c.filter.collapseShards {
-		if base := shardBaseOf(ref.Table, tblType); base != "" {
-			c.addShard(ref, base, friendly, fetchedAt, static)
-
-			return
-		}
-	}
-
-	if !matchesSearchTerm(ref.Table, friendly, c.tblTerm, c.allowSub) {
-		return
-	}
-
-	c.acc.add(SearchHit{
-		Kind:         SearchKindTable,
-		Project:      ref.Project,
-		Dataset:      ref.Dataset,
-		Name:         ref.Table,
-		TableType:    tblType,
-		FriendlyName: friendly,
-		Stale:        !static && c.acc.isHitStale(ref.Project, ref.Dataset, fetchedAt, c.now),
-		Source:       SearchSourceMemory,
-	})
-}
-
-func (c *memTableCollector) matchesScope(ref TableRef) bool {
-	if ref.Table == "" || isTempDataset(ref.Dataset) {
-		return false
-	}
-
-	if c.projFilter != "" && !strings.EqualFold(ref.Project, c.projFilter) {
-		return false
-	}
-
-	return c.dsFilter == "" || strings.EqualFold(ref.Dataset, c.dsFilter)
-}
-
-func (c *memTableCollector) addShard(ref TableRef, base, friendly string, fetchedAt time.Time, static bool) {
-	if !matchesSearchTerm(base, friendly, c.tblTerm, c.allowSub) {
-		return
-	}
-
-	gKey := strings.ToLower(ref.Project) + "\x00" + strings.ToLower(ref.Dataset) + "\x00" + strings.ToLower(base)
-	g, ok := c.groups[gKey]
-	if !ok {
-		g = &memShardGroup{
-			project:      ref.Project,
-			dataset:      ref.Dataset,
-			baseName:     base,
-			newestShard:  ref.Table,
-			friendlyName: friendly,
-			latestFetch:  fetchedAt,
-			hasStatic:    static,
-		}
-		c.groups[gKey] = g
-	}
-
-	g.count++
-	if ref.Table > g.newestShard {
-		g.newestShard = ref.Table
-	}
-	if fetchedAt.After(g.latestFetch) {
-		g.latestFetch = fetchedAt
-	}
-	if static {
-		g.hasStatic = true
-	}
-}
-
-func (c *memTableCollector) flushGroups() {
-	for _, g := range c.groups {
-		stale := !g.hasStatic && c.acc.isHitStale(g.project, g.dataset, g.latestFetch, c.now)
-		if g.count > 1 && c.filter.allowsKind(SearchKindShardGroup) {
-			c.acc.add(SearchHit{
-				Kind:         SearchKindShardGroup,
-				Project:      g.project,
-				Dataset:      g.dataset,
-				Name:         g.baseName,
-				NewestShard:  g.newestShard,
-				TableType:    TableTypeTable,
-				FriendlyName: g.friendlyName,
-				ShardCount:   g.count,
-				Stale:        stale,
-				Source:       SearchSourceMemory,
-			})
-
-			continue
-		}
-
-		c.acc.add(SearchHit{
-			Kind:         SearchKindTable,
-			Project:      g.project,
-			Dataset:      g.dataset,
-			Name:         g.newestShard,
-			TableType:    TableTypeTable,
-			FriendlyName: g.friendlyName,
-			Stale:        stale,
-			Source:       SearchSourceMemory,
 		})
 	}
 }
@@ -1246,6 +1117,9 @@ func (s *Store) collectDiskSWRHits(
 	ctx := diskReadContext()
 	cutoff := now.Add(-retention).UnixNano()
 	sqlLimit := min(max(capLimit*4, 256), maxDiskSearchRows)
+	if len(filter.priorityProjects) == 0 && len(filter.priorityDatasets) == 0 && len(filter.allowedProjects) <= maxSQLProjectInFilter {
+		sqlLimit = min(max(capLimit*2, 64), maxDiskSearchRows)
+	}
 	projClauseIdx, projArgs := projectFilterSQL(filter, false)
 	projClauseNoIdx, _ := projectFilterSQL(filter, true)
 

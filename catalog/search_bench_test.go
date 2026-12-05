@@ -77,6 +77,35 @@ func BenchmarkSearchCached(b *testing.B) {
 		}
 	})
 
+	b.Run("1seg_prefix_collapsed_100k", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := store.SearchCached(SearchRequest{Query: "orders_fact_", Limit: 50})
+			if len(res.Hits) == 0 {
+				b.Fatal("expected collapsed prefix hits")
+			}
+		}
+	})
+
+	tenProjects := make([]string, 10)
+	for p := range 10 {
+		tenProjects[p] = fmt.Sprintf("corp-proj-%02d", p)
+	}
+
+	b.Run("1seg_projects_filter_10_100k", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := store.SearchCached(SearchRequest{
+				Query:    "orders_fact_",
+				Projects: tenProjects,
+				Limit:    50,
+			})
+			if len(res.Hits) == 0 {
+				b.Fatal("expected filtered project hits")
+			}
+		}
+	})
+
 	b.Run("1seg_shard_collapse_100k", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -103,6 +132,43 @@ func BenchmarkSearchCached(b *testing.B) {
 			res := store.SearchCached(SearchRequest{Query: "fact_0499", Limit: 50})
 			if len(res.Hits) == 0 {
 				b.Fatal("expected substring hits")
+			}
+		}
+	})
+
+	// Warm in-memory s.tableLists with all 100k rows to guard warm-memory scan latency.
+	b.Run("1seg_prefix_warm_100k", func(b *testing.B) {
+		store.mu.Lock()
+		for p := range numProjects {
+			projID := fmt.Sprintf("corp-proj-%02d", p)
+			for d := range numDatasets {
+				dsID := fmt.Sprintf("sales_%02d", d)
+				tables := make([]TableSummary, 0, numTables)
+				for i := range numTables {
+					name := fmt.Sprintf("orders_fact_%04d", i)
+					if i < 100 {
+						day := now.AddDate(0, 0, -i).Format("20060102")
+						name = "events_" + day
+					}
+					tables = append(tables, TableSummary{
+						Ref:  TableRef{Project: projID, Dataset: dsID, Table: name},
+						Type: TableTypeTable,
+					})
+				}
+				store.tableLists[projID+"."+dsID] = tableListCacheEntry{
+					tables:   tables,
+					loadedAt: now,
+				}
+			}
+		}
+		store.mu.Unlock()
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			res := store.SearchCached(SearchRequest{Query: "orders_fact_", Limit: 50})
+			if len(res.Hits) == 0 {
+				b.Fatal("expected warm prefix hits")
 			}
 		}
 	})

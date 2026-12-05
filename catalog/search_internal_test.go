@@ -1010,3 +1010,107 @@ func TestIndexMetaRowCapAndVPCBlockedSelfHeal(t *testing.T) {
 	_, okB := store.disk.getIndexMeta("info_schema", "billing-b", "example.com:corp", "")
 	assert.False(t, okB, "switching billing project must bypass prior billing project's info_schema tombstone")
 }
+
+func TestWarmMemorySearchBoundedTopKRankingAndShardDedup(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = "" // pure in-memory store to isolate warm-memory SearchCached
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Seed 600 warm plain tables across normal, priority project, and priority dataset,
+	// plus an exact match, word-boundary match, substring match, friendly-name match,
+	// and mixed-case / Unicode names to verify memPlainTopK parity with full ranking.
+	normalTables := make([]TableSummary, 0, 505)
+	for i := range 500 {
+		normalTables = append(normalTables, TableSummary{
+			Ref:  TableRef{Project: "proj-normal", Dataset: "ds_a", Table: fmt.Sprintf("orders_%04d", 500-i)},
+			Type: TableTypeTable,
+		})
+	}
+	normalTables = append(normalTables,
+		TableSummary{Ref: TableRef{Project: "proj-normal", Dataset: "ds_a", Table: "ORDERS"}, Type: TableTypeTable},
+		TableSummary{Ref: TableRef{Project: "proj-normal", Dataset: "ds_a", Table: "core_orders_v1"}, Type: TableTypeTable},
+		TableSummary{Ref: TableRef{Project: "proj-normal", Dataset: "ds_a", Table: "myordersx"}, Type: TableTypeTable},
+		TableSummary{Ref: TableRef{Project: "proj-normal", Dataset: "ds_a", Table: "summary_tbl"}, Type: TableTypeTable, FriendlyName: "Daily Orders Metrics"},
+		TableSummary{Ref: TableRef{Project: "proj-normal", Dataset: "ds_a", Table: "orders_caf\u00c9"}, Type: TableTypeTable},
+	)
+	store.PutTableList("proj-normal", "ds_a", normalTables)
+
+	store.PutTableList("proj-prio", "ds_p", []TableSummary{
+		{Ref: TableRef{Project: "proj-prio", Dataset: "ds_p", Table: "orders_9999"}, Type: TableTypeTable},
+	})
+	store.PutTableList("proj-prio", "ds_hot", []TableSummary{
+		{Ref: TableRef{Project: "proj-prio", Dataset: "ds_hot", Table: "orders_8888"}, Type: TableTypeTable},
+	})
+
+	// 1. Bounded top-K must rank exact > priority dataset prefix > priority project prefix > normal prefix,
+	// and mark Truncated = true when matching warm tables exceed Limit.
+	upd := store.SearchCached(SearchRequest{
+		Query:            "orders",
+		Limit:            5,
+		PriorityProjects: []string{"proj-prio"},
+		PriorityDatasets: []DatasetRef{{Project: "proj-prio", Dataset: "ds_hot"}},
+	})
+	assert.True(t, upd.Truncated, "matching >500 warm tables with Limit=5 must report Truncated=true")
+	require.Len(t, upd.Hits, 5)
+	assert.Equal(t, "ORDERS", upd.Hits[0].Name, "exact match (tier 0) must sort first")
+	assert.Equal(t, "orders_8888", upd.Hits[1].Name, "priority dataset prefix (tier 1, prio 0) must sort second")
+	assert.Equal(t, "orders_9999", upd.Hits[2].Name, "priority project prefix (tier 1, prio 1) must sort third")
+	assert.Equal(t, "orders_0001", upd.Hits[3].Name, "normal prefix lowest lexicographic must sort fourth")
+	assert.Equal(t, "orders_0002", upd.Hits[4].Name, "normal prefix second lexicographic must sort fifth")
+
+	// Verify Unicode case-folding match parity.
+	uniUpd := store.SearchCached(SearchRequest{Query: "orders_caf\u00e9", Limit: 10})
+	require.Len(t, uniUpd.Hits, 1)
+	assert.Equal(t, "orders_caf\u00c9", uniUpd.Hits[0].Name)
+
+	// Verify word-boundary (tier 2) < substring (tier 3) < friendly-name (tier 4) ordering.
+	store.PutTableList("proj-tiers", "ds_t", []TableSummary{
+		{Ref: TableRef{Project: "proj-tiers", Dataset: "ds_t", Table: "other_tbl"}, Type: TableTypeTable, FriendlyName: "Sales Widget Report"},
+		{Ref: TableRef{Project: "proj-tiers", Dataset: "ds_t", Table: "mywidgetx"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "proj-tiers", Dataset: "ds_t", Table: "core_widget_v1"}, Type: TableTypeTable},
+	})
+	tierUpd := store.SearchCached(SearchRequest{
+		Query:    "widget",
+		Projects: []string{"proj-tiers"},
+		Limit:    3,
+	})
+	require.Len(t, tierUpd.Hits, 3)
+	assert.Equal(t, "core_widget_v1", tierUpd.Hits[0].Name, "word-boundary match (tier 2) must precede substring match")
+	assert.Equal(t, "mywidgetx", tierUpd.Hits[1].Name, "substring match (tier 3) must precede friendly-name match")
+	assert.Equal(t, "other_tbl", tierUpd.Hits[2].Name, "friendly-name match (tier 4) must sort last")
+
+	// 2. Shard deduplication between s.mem and s.tableLists:
+	// - single shard present in BOTH s.mem and s.tableLists must remain SearchKindTable (not ShardCount=2).
+	// - two distinct shards where one is also in s.mem must produce ShardCount=2 (not 3).
+	store.PutTable(&TableMeta{
+		Ref:  TableRef{Project: "proj-shard", Dataset: "ds_s", Table: "solo_20260601"},
+		Type: TableTypeTable,
+	})
+	store.PutTable(&TableMeta{
+		Ref:  TableRef{Project: "proj-shard", Dataset: "ds_s", Table: "pair_20260601"},
+		Type: TableTypeTable,
+	})
+	store.PutTableList("proj-shard", "ds_s", []TableSummary{
+		{Ref: TableRef{Project: "proj-shard", Dataset: "ds_s", Table: "solo_20260601"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "proj-shard", Dataset: "ds_s", Table: "pair_20260601"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "proj-shard", Dataset: "ds_s", Table: "pair_20260602"}, Type: TableTypeTable},
+	})
+
+	soloUpd := store.SearchCached(SearchRequest{Query: "solo_", Projects: []string{"proj-shard"}, Limit: 10})
+	require.Len(t, soloUpd.Hits, 1)
+	assert.Equal(t, SearchKindTable, soloUpd.Hits[0].Kind, "single shard duplicated across s.mem and s.tableLists must stay a plain table")
+	assert.Equal(t, "solo_20260601", soloUpd.Hits[0].Name)
+
+	pairUpd := store.SearchCached(SearchRequest{Query: "pair_", Projects: []string{"proj-shard"}, Limit: 10})
+	require.Len(t, pairUpd.Hits, 1)
+	assert.Equal(t, SearchKindShardGroup, pairUpd.Hits[0].Kind)
+	assert.Equal(t, 2, pairUpd.Hits[0].ShardCount, "shard present in both s.mem and s.tableLists must not double-count")
+	assert.Equal(t, "pair_20260602", pairUpd.Hits[0].NewestShard)
+}
