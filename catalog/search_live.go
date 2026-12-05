@@ -497,6 +497,9 @@ func (s *Store) liveFetchTableList(ctx context.Context, project, dataset string,
 
 	if s.disk != nil {
 		s.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
+		if newestNS := tableSummariesNewestTableNS(page.Tables); newestNS > 0 {
+			s.disk.updateDatasetNewestTableNS(project, dataset, newestNS, fetchStarted)
+		}
 		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 

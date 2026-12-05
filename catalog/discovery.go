@@ -180,7 +180,7 @@ func (s *Store) DiscoverTablesMatching(
 	}
 
 	cached, hadCached := s.getCachedTableList(project, dataset)
-	if hadCached || hasDiskTables || s.opts.BigQueryAPIEnabled || s.hasNonStaticMemTable(project, dataset) {
+	if hadCached || hasDiskTables || s.hasNonStaticMemTable(project, dataset) {
 		s.recordCoalescedDatasetHit(project, dataset)
 	}
 	if hadCached {
@@ -531,6 +531,8 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 		}
 		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
+
+	s.recordCoalescedDatasetHit(project, dataset)
 
 	return slices.Clone(page.Tables), page.Truncated
 }

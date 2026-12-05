@@ -952,9 +952,6 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 
 	s.enqueueFetchIfNeeded(resolved)
 	s.maybeEnqueueSiblingDatasetPrefetch(resolved)
-	if s.opts.BigQueryAPIEnabled && resolved.IsComplete() {
-		s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
-	}
 
 	return nil, false
 }
@@ -1160,6 +1157,7 @@ func (s *Store) processFetch(ref TableRef) {
 		meta.Normalize(ref)
 		s.writeDiskCache(meta, fetchStarted)
 		s.healVPCBlockedIfNeeded(ref.Project, now)
+		s.recordCoalescedDatasetHit(ref.Project, ref.Dataset)
 	} else if errors.Is(err, ErrTableNotFound) && s.disk != nil && ref.IsComplete() {
 		// Delete the disk rows before clearing pending or releasing s.mu so a
 		// concurrent lookup cannot resurrect the deleted table from disk.
@@ -1246,6 +1244,8 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 
 	if err == nil {
 		s.cacheWildcardTableList(wildcardRef.Project, wildcardRef.Dataset, summaries, listStarted)
+		s.healVPCBlockedIfNeeded(wildcardRef.Project, listStarted)
+		s.recordCoalescedDatasetHit(wildcardRef.Project, wildcardRef.Dataset)
 
 		if matchRef, matched := pickWildcardSummaryRef(summaries, prefix); matched {
 			fetchStarted = s.fetchStartTime()
@@ -1294,6 +1294,9 @@ func (s *Store) cacheWildcardTableList(project, dataset string, summaries []Tabl
 	}
 
 	s.disk.putTableList(project, dataset, summaries, now)
+	if newestNS := tableSummariesNewestTableNS(summaries); newestNS > 0 {
+		s.disk.updateDatasetNewestTableNS(project, dataset, newestNS, now)
+	}
 }
 
 func pickWildcardSummaryRef(summaries []TableSummary, prefix string) (TableRef, bool) {

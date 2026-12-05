@@ -1186,7 +1186,7 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 		ON CONFLICT(scope_kind, billing_lower, project_lower, dataset_lower) DO UPDATE SET
 			etag             = excluded.etag,
 			content_hash     = excluded.content_hash,
-			newest_table_ns  = excluded.newest_table_ns,
+			newest_table_ns  = MAX(index_meta.newest_table_ns, excluded.newest_table_ns),
 			unchanged_streak = excluded.unchanged_streak,
 			status           = excluded.status,
 			reason           = excluded.reason,

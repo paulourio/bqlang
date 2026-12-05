@@ -452,3 +452,207 @@ func TestSearchCachedUnifiedStalePredicate(t *testing.T) {
 	require.Len(t, afterRefresh.Hits, 1)
 	assert.True(t, afterRefresh.Hits[0].Stale, "RefreshAll must mark pre-refresh hits Stale")
 }
+
+func TestUsageStaticExclusionAndTypoProbesWithAPIEnabled(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/projects/p-real/datasets/real_ds/tables/real_tbl" {
+			_, _ = w.Write([]byte(`{"tableReference":{"projectId":"p-real","datasetId":"real_ds","tableId":"real_tbl"},"type":"TABLE"}`))
+
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":404,"message":"not found"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 86400
+	opts.BigQueryAPIEnabled = true
+
+	store, err := NewStore(
+		opts,
+		WithClock(func() time.Time { return now }),
+		WithRestClient(NewRestClient(
+			WithBaseURL(srv.URL),
+			WithHTTPClient(srv.Client()),
+			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. Static PutTable (schema_dirs) with BigQueryAPIEnabled == true must record 0 hits.
+	staticRef := TableRef{Project: "p-static", Dataset: "fixture_ds", Table: "users"}
+	store.PutTable(&TableMeta{Ref: staticRef, Type: TableTypeTable})
+	for range 20 {
+		_, ok := store.GetTable(staticRef)
+		require.True(t, ok)
+	}
+	_, _ = store.DiscoverTables(context.Background(), "p-static", "fixture_ds", 0)
+
+	// 2. 404 typo probes via GetTable and DiscoverTables must record 0 hits.
+	store.GetTable(TableRef{Project: "p-typo", Dataset: "typo_ds", Table: "missing_tbl"})
+	_, _ = store.DiscoverTables(context.Background(), "p-typo", "typo_ds", 200*time.Millisecond)
+
+	// 3. Verified 200 OK live fetch records 1 coalesced hit.
+	store.GetTable(TableRef{Project: "p-real", Dataset: "real_ds", Table: "real_tbl"})
+	waitForCondition(t, func() bool {
+		_, ok := store.PeekTable(TableRef{Project: "p-real", Dataset: "real_ds", Table: "real_tbl"})
+		store.mu.RLock()
+		pending := len(store.pending)
+		store.mu.RUnlock()
+
+		return ok && pending == 0
+	}, "live table fetch and typo 404 fetch must finish")
+	store.usage.flush()
+
+	snap := store.disk.cachedScheduleSnapshot(now)
+	_, hasStatic := snap.usage[datasetUsageKey{projectLower: "p-static", datasetLower: "fixture_ds"}]
+	assert.False(t, hasStatic, "static PutTable dataset must record zero usage even with BigQueryAPIEnabled=true")
+	_, hasTypo := snap.usage[datasetUsageKey{projectLower: "p-typo", datasetLower: "typo_ds"}]
+	assert.False(t, hasTypo, "404 typo dataset probes must never pollute dataset_usage")
+	realRow, hasReal := snap.usage[datasetUsageKey{projectLower: "p-real", datasetLower: "real_ds"}]
+	require.True(t, hasReal, "verified 200 OK live fetch must record dataset usage")
+	assert.Equal(t, 1, realRow.hitCount)
+}
+
+func TestDiskCacheDatasetUsageCapControlVsOverBound(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 86400
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	const capRows = 8
+	store.disk.maxDatasetUsage = capRows
+	store.disk.pruneWriteInterval = 1
+
+	// Control at bound: flush exactly capRows datasets -> all 8 remain.
+	ctrlBatch := make([]pendingUsageHit, 0, capRows)
+	for i := range capRows {
+		ctrlBatch = append(ctrlBatch, pendingUsageHit{
+			projectLower: "p-cap",
+			datasetLower: fmt.Sprintf("ds_%02d", i),
+			lastHitAt:    now.Add(time.Duration(i) * time.Minute).UnixNano(),
+			deltaScore:   1.0,
+			deltaCount:   1,
+		})
+	}
+	store.disk.flushUsageHits(ctrlBatch)
+
+	snapCtrl := store.disk.cachedScheduleSnapshot(now)
+	assert.Len(t, snapCtrl.usage, capRows, "control at maxDatasetUsage keeps all rows")
+	_, hasOldestCtrl := snapCtrl.usage[datasetUsageKey{projectLower: "p-cap", datasetLower: "ds_00"}]
+	assert.True(t, hasOldestCtrl)
+
+	// Over bound: flush 4 newer datasets -> cap evicts oldest 4 rows.
+	overBatch := make([]pendingUsageHit, 0, 4)
+	for i := range 4 {
+		overBatch = append(overBatch, pendingUsageHit{
+			projectLower: "p-cap",
+			datasetLower: fmt.Sprintf("ds_new_%02d", i),
+			lastHitAt:    now.Add(time.Hour + time.Duration(i)*time.Minute).UnixNano(),
+			deltaScore:   2.0,
+			deltaCount:   1,
+		})
+	}
+	store.disk.flushUsageHits(overBatch)
+
+	snapOver := store.disk.cachedScheduleSnapshot(now)
+	assert.Len(t, snapOver.usage, capRows, "over-bound dataset_usage must be capped at maxDatasetUsage")
+	_, hasOldestOver := snapOver.usage[datasetUsageKey{projectLower: "p-cap", datasetLower: "ds_00"}]
+	assert.False(t, hasOldestOver, "oldest dataset_usage row must be evicted when over cap")
+	_, hasNewestOver := snapOver.usage[datasetUsageKey{projectLower: "p-cap", datasetLower: "ds_new_03"}]
+	assert.True(t, hasNewestOver)
+}
+
+func TestUsageCacheTTLZeroOptOutAndProjectStaleTTL(t *testing.T) {
+	t.Parallel()
+
+	// 1. CacheDir != "" with CacheTTLSeconds == 0: in-memory usage still works
+	// and SearchCached hits are never marked Stale by TTL.
+	var clockMu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	getClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return now
+	}
+
+	zeroOpts := bqconfig.DefaultLSPOptions()
+	zeroOpts.CacheDir = t.TempDir()
+	zeroOpts.CacheTTLSeconds = 0
+
+	zeroStore, err := NewStore(zeroOpts, WithClock(getClock))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = zeroStore.Close() })
+
+	zeroStore.RecordDatasetHit("p-zero", "ds-zero")
+	zeroStore.RecordDatasetHit("p-zero", "ds-zero")
+	assert.InDelta(t, 2.0, zeroStore.datasetUsageScoresAt(getClock())["p-zero.ds-zero"], 1e-6, "CacheTTLSeconds<=0 with CacheDir!=empty must still serve in-memory usage")
+	assert.InDelta(t, 2.0, zeroStore.projectUsageScoresAt(getClock())["p-zero"], 1e-6)
+
+	zeroStore.PutTableList("p-zero", "ds-zero", []TableSummary{
+		{Ref: TableRef{Project: "p-zero", Dataset: "ds-zero", Table: "orders"}, Type: TableTypeTable},
+	})
+	clockMu.Lock()
+	now = now.Add(48 * time.Hour)
+	clockMu.Unlock()
+	zeroRes := zeroStore.SearchCached(SearchRequest{Query: "orders"})
+	require.Len(t, zeroRes.Hits, 1)
+	assert.False(t, zeroRes.Hits[0].Stale, "CacheTTLSeconds<=0 must not mark hits Stale by TTL")
+
+	// 2. SearchKindProject uses Stage 1's 24h refresh TTL rather than Hot 1h dataset TTL,
+	// and putIndexMeta preserves newest_table_ns monotonically across error/zero writes.
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cur := t0
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	cfg := DefaultIndexConfig()
+	cfg.PriorityProjects = []string{"p-hot-proj"}
+	store, err := NewStore(opts, WithClock(func() time.Time { return cur }), WithIndexConfig(cfg))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutProjects([]ProjectSummary{{ID: "p-hot-proj", FriendlyName: "Hot Project"}})
+
+	// At +2h (> 1h Hot dataset TTL, < 24h Stage 1 projects.list TTL): project hit must NOT be Stale.
+	cur = t0.Add(2 * time.Hour)
+	projFresh := store.SearchCached(SearchRequest{Query: "p-hot-proj", Kinds: []SearchObjectKind{SearchKindProject}})
+	require.Len(t, projFresh.Hits, 1)
+	assert.False(t, projFresh.Hits[0].Stale, "SearchKindProject hit within 24h Stage 1 refresh TTL must not be Stale at +2h")
+
+	// At +25h (> 24h Stage 1 TTL): project hit IS Stale.
+	cur = t0.Add(25 * time.Hour)
+	projStale := store.SearchCached(SearchRequest{Query: "p-hot-proj", Kinds: []SearchObjectKind{SearchKindProject}})
+	require.Len(t, projStale.Hits, 1)
+	assert.True(t, projStale.Hits[0].Stale, "SearchKindProject hit past 24h Stage 1 refresh TTL must be Stale")
+
+	// putIndexMeta keeps newest_table_ns monotonic even when a later error writes NewestTableNS == 0.
+	ns := t0.UnixNano()
+	store.disk.updateDatasetNewestTableNS("p-hot-proj", "ds1", ns, t0)
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:    "dataset",
+		ProjectLower: "p-hot-proj",
+		DatasetLower: "ds1",
+		Status:       "forbidden",
+		FetchedAt:    t0.Add(time.Minute).UnixNano(),
+		ExpiresAt:    t0.Add(24 * time.Hour).UnixNano(),
+	}, t0.Add(time.Minute))
+	meta, ok := store.disk.getIndexMeta("dataset", "", "p-hot-proj", "ds1")
+	require.True(t, ok)
+	assert.Equal(t, ns, meta.NewestTableNS, "putIndexMeta must preserve newest_table_ns monotonically")
+}

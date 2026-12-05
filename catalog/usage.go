@@ -100,6 +100,10 @@ func (s *Store) recordCoalescedDatasetHit(project, dataset string) {
 	s.usage.record(project, dataset, true)
 }
 
+func (s *Store) canPersistUsage() bool {
+	return s.disk != nil && s.disk.canPersistProjects()
+}
+
 func (u *usageTracker) record(project, dataset string, coalesce bool) {
 	projLower := strings.ToLower(strings.TrimSpace(project))
 	dsLower := strings.ToLower(strings.TrimSpace(dataset))
@@ -110,6 +114,7 @@ func (u *usageTracker) record(project, dataset string, coalesce bool) {
 	now := u.store.now()
 	nowNS := now.UnixNano()
 	key := datasetUsageKey{projectLower: projLower, datasetLower: dsLower}
+	canPersist := u.store.canPersistUsage()
 
 	u.store.usageMu.Lock()
 	if coalesce && !u.allowCoalescedLocked(key, now) {
@@ -118,20 +123,28 @@ func (u *usageTracker) record(project, dataset string, coalesce bool) {
 		return
 	}
 
-	// Update in-memory decayed usage immediately so memory-only stores and
-	// pre-flush callers observe updated heat right away.
-	cur := u.memUsage[key]
-	u.memUsage[key] = usageRow{
-		hitScore:  decayUsageScore(cur.hitScore, cur.lastHitAt, nowNS) + 1.0,
-		lastHitAt: max(cur.lastHitAt, nowNS),
-		hitCount:  cur.hitCount + 1,
+	var (
+		warnPendingCap  bool
+		shouldStartLoop bool
+		shouldWakeFlush bool
+	)
+	if !canPersist {
+		// Maintain bounded in-memory decayed usage when persistence is disabled
+		// (memory-only Store or CacheTTLSeconds <= 0).
+		cur := u.memUsage[key]
+		u.memUsage[key] = usageRow{
+			hitScore:  decayUsageScore(cur.hitScore, cur.lastHitAt, nowNS) + 1.0,
+			lastHitAt: max(cur.lastHitAt, nowNS),
+			hitCount:  cur.hitCount + 1,
+		}
+		if len(u.memUsage) > maxPendingUsageFlushes {
+			evictOldestUsageRow(u.memUsage, key)
+		}
+	} else {
+		warnPendingCap = u.bufferPendingLocked(key, nowNS)
+		shouldStartLoop = u.shouldStartFlushLoopLocked()
+		shouldWakeFlush = u.flushLoopStarted && len(u.pending) >= maxPendingUsageFlushes/2
 	}
-	if len(u.memUsage) > maxPendingUsageFlushes {
-		evictOldestUsageRow(u.memUsage, key)
-	}
-
-	warnPendingCap := u.bufferPendingLocked(key, nowNS)
-	shouldStartLoop := u.shouldStartFlushLoopLocked()
 	u.store.usageMu.Unlock()
 
 	if warnPendingCap {
@@ -143,6 +156,11 @@ func (u *usageTracker) record(project, dataset string, coalesce bool) {
 
 	if shouldStartLoop {
 		u.startFlushLoop()
+	} else if shouldWakeFlush {
+		select {
+		case u.flushWakeCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -189,7 +207,7 @@ func (u *usageTracker) evictCoalesceLocked(now time.Time) {
 }
 
 func (u *usageTracker) bufferPendingLocked(key datasetUsageKey, nowNS int64) bool {
-	if u.store.disk == nil || u.store.opts.CacheTTLSeconds <= 0 {
+	if !u.store.canPersistUsage() {
 		return false
 	}
 
@@ -262,7 +280,7 @@ func evictOldestUsageRow(m map[datasetUsageKey]usageRow, keep datasetUsageKey) {
 }
 
 func (u *usageTracker) shouldStartFlushLoopLocked() bool {
-	if u.flushLoopStarted || u.store.disk == nil || u.store.opts.CacheTTLSeconds <= 0 {
+	if u.flushLoopStarted || !u.store.canPersistUsage() {
 		return false
 	}
 
@@ -317,7 +335,7 @@ func (u *usageTracker) runFlushLoop() {
 }
 
 func (u *usageTracker) flush() {
-	if u == nil || u.store.disk == nil || u.store.opts.CacheTTLSeconds <= 0 {
+	if u == nil || !u.store.canPersistUsage() {
 		return
 	}
 
@@ -340,9 +358,11 @@ func (u *usageTracker) flush() {
 }
 
 func (u *usageTracker) lookupPendingOrMem(key datasetUsageKey) (pending pendingUsageHit, hasPending bool, mem usageRow, hasMem bool) {
+	canPersist := u.store.canPersistUsage()
 	u.store.usageMu.Lock()
-	pending, hasPending = u.pending[key]
-	if u.store.disk == nil {
+	if canPersist {
+		pending, hasPending = u.pending[key]
+	} else {
 		mem, hasMem = u.memUsage[key]
 	}
 	u.store.usageMu.Unlock()
@@ -351,11 +371,12 @@ func (u *usageTracker) lookupPendingOrMem(key datasetUsageKey) (pending pendingU
 }
 
 func (u *usageTracker) snapshotPendingAndMem() (pending map[datasetUsageKey]pendingUsageHit, mem map[datasetUsageKey]usageRow) {
+	canPersist := u.store.canPersistUsage()
 	u.store.usageMu.Lock()
-	if len(u.pending) > 0 {
+	if canPersist && len(u.pending) > 0 {
 		pending = maps.Clone(u.pending)
 	}
-	if u.store.disk == nil && len(u.memUsage) > 0 {
+	if !canPersist && len(u.memUsage) > 0 {
 		mem = maps.Clone(u.memUsage)
 	}
 	u.store.usageMu.Unlock()
@@ -433,10 +454,11 @@ func execUsageChunk(ctx context.Context, tx *sql.Tx, query string, chunk []pendi
 }
 
 // updateDatasetNewestTableNS advances index_meta.newest_table_ns (canonical
-// UnixNano, C4) for a dataset when tables.get or PutTableList observes a newer
+// UnixNano, C4) for a dataset when tables.get or list paths observe a newer
 // creation/modification timestamp. When no index_meta row exists yet, it seeds
-// a non-fresh placeholder (status='partial', expires_at=0) so the background
-// indexer still lists the dataset while preserving the observed newest_table_ns.
+// a non-fresh placeholder (status='partial', expires_at=now+retentionTTL) so
+// the background indexer still lists the dataset while preserving the observed
+// newest_table_ns and letting pruneExpired reap abandoned placeholders.
 func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS int64, now time.Time) {
 	if newestNS <= 0 || !c.canPersistProjects() {
 		return
@@ -453,6 +475,8 @@ func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS
 		return
 	}
 
+	placeholderExpNS := now.Add(c.indexRetentionTTL()).UnixNano()
+
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	_, execErr := db.ExecContext(
 		ctx,
@@ -460,13 +484,18 @@ func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS
 			scope_kind, billing_lower, project_lower, dataset_lower,
 			newest_table_ns, status, fetched_at, expires_at
 		)
-		VALUES ('dataset', '', ?, ?, ?, 'partial', ?, 0)
+		VALUES ('dataset', '', ?, ?, ?, 'partial', ?, ?)
 		ON CONFLICT(scope_kind, billing_lower, project_lower, dataset_lower) DO UPDATE SET
-			newest_table_ns = MAX(index_meta.newest_table_ns, excluded.newest_table_ns)`,
+			newest_table_ns = MAX(index_meta.newest_table_ns, excluded.newest_table_ns),
+			expires_at      = CASE
+				WHEN index_meta.status = 'partial' THEN MAX(index_meta.expires_at, excluded.expires_at)
+				ELSE index_meta.expires_at
+			END`,
 		projLower,
 		dsLower,
 		newestNS,
 		now.UnixNano(),
+		placeholderExpNS,
 	)
 	cancel()
 	release()
@@ -526,22 +555,34 @@ func (c *diskCache) queryScheduleSnapshotFromDB() (scheduleSnapshot, bool) {
 	defer release()
 
 	ctx := diskReadContext()
+	usageLimit := c.maxDatasetUsage
+	if usageLimit <= 0 {
+		usageLimit = maxDiskCacheDatasetUsage
+	}
+	metaLimit := c.maxIndexMeta
+	if metaLimit <= 0 {
+		metaLimit = maxDiskCacheIndexMeta
+	}
+
 	snap := scheduleSnapshot{
-		usage:       queryAllUsageRowsFromDB(ctx, db),
+		usage:       queryAllUsageRowsFromDB(ctx, db, usageLimit),
 		datasetMeta: make(map[datasetUsageKey]metaVolatility),
 		projectMeta: make(map[string]metaVolatility),
 	}
 
-	queryAllVolatilityFromDB(ctx, db, snap.datasetMeta, snap.projectMeta)
+	queryAllVolatilityFromDB(ctx, db, metaLimit, snap.datasetMeta, snap.projectMeta)
 
 	return snap, true
 }
 
-func queryAllUsageRowsFromDB(ctx context.Context, db *sql.DB) map[datasetUsageKey]usageRow {
+func queryAllUsageRowsFromDB(ctx context.Context, db *sql.DB, limit int) map[datasetUsageKey]usageRow {
 	rows, err := db.QueryContext(
 		ctx,
 		`SELECT project_lower, dataset_lower, hit_score, last_hit_at, hit_count
-		   FROM dataset_usage`,
+		   FROM dataset_usage
+		  ORDER BY last_hit_at DESC
+		  LIMIT ?`,
+		limit,
 	)
 	if err != nil {
 		return nil
@@ -568,6 +609,7 @@ func queryAllUsageRowsFromDB(ctx context.Context, db *sql.DB) map[datasetUsageKe
 func queryAllVolatilityFromDB(
 	ctx context.Context,
 	db *sql.DB,
+	limit int,
 	dsOut map[datasetUsageKey]metaVolatility,
 	projOut map[string]metaVolatility,
 ) {
@@ -575,7 +617,10 @@ func queryAllVolatilityFromDB(
 		ctx,
 		`SELECT scope_kind, project_lower, dataset_lower, newest_table_ns, unchanged_streak
 		   FROM index_meta
-		  WHERE scope_kind IN ('project', 'dataset') AND billing_lower = ''`,
+		  WHERE scope_kind IN ('project', 'dataset') AND billing_lower = ''
+		  ORDER BY fetched_at DESC
+		  LIMIT ?`,
+		limit,
 	)
 	if err != nil {
 		return
@@ -801,14 +846,15 @@ func isPriorityProject(cfg IndexConfig, projLower string) bool {
 }
 
 func (s *Store) resolvedUsageForDataset(key datasetUsageKey, snap scheduleSnapshot, nowNS int64) (score float64, lastHitNS int64) {
+	canPersist := s.canPersistUsage()
 	var row usageRow
-	if s.disk != nil {
+	if canPersist {
 		row = snap.usage[key]
 	}
 
 	if s.usage != nil {
 		p, hasPending, memRow, hasMem := s.usage.lookupPendingOrMem(key)
-		if s.disk == nil {
+		if !canPersist {
 			if hasMem {
 				row = memRow
 			}
@@ -850,7 +896,7 @@ func (s *Store) rolledUpProjectSignals(projLower string, snap scheduleSnapshot, 
 
 func (s *Store) rollupPendingOrMemProjectUsage(projLower string, snap scheduleSnapshot, nowNS int64) (maxScore float64, maxLastHitNS int64) {
 	pending, mem := s.usage.snapshotPendingAndMem()
-	if s.disk == nil {
+	if !s.canPersistUsage() {
 		for key, row := range mem {
 			if key.projectLower != projLower {
 				continue
@@ -968,9 +1014,10 @@ func (s *Store) effectiveProjectTTLWithSnapshot(
 func (s *Store) projectUsageScoresAt(now time.Time) map[string]float64 {
 	nowNS := now.UnixNano()
 	out := make(map[string]float64)
+	canPersist := s.canPersistUsage()
 
 	var snap scheduleSnapshot
-	if s.disk != nil {
+	if canPersist {
 		snap = s.disk.cachedScheduleSnapshot(now)
 		for key, row := range snap.usage {
 			sc := decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
@@ -985,7 +1032,7 @@ func (s *Store) projectUsageScoresAt(now time.Time) map[string]float64 {
 	}
 
 	pending, mem := s.usage.snapshotPendingAndMem()
-	if s.disk == nil {
+	if !canPersist {
 		for key, row := range mem {
 			sc := decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
 			if sc > out[key.projectLower] {
@@ -1010,9 +1057,10 @@ func (s *Store) projectUsageScoresAt(now time.Time) map[string]float64 {
 func (s *Store) datasetUsageScoresAt(now time.Time) map[string]float64 {
 	nowNS := now.UnixNano()
 	out := make(map[string]float64)
+	canPersist := s.canPersistUsage()
 
 	var snap scheduleSnapshot
-	if s.disk != nil {
+	if canPersist {
 		snap = s.disk.cachedScheduleSnapshot(now)
 		for key, row := range snap.usage {
 			out[key.projectLower+"."+key.datasetLower] = decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
@@ -1024,7 +1072,7 @@ func (s *Store) datasetUsageScoresAt(now time.Time) map[string]float64 {
 	}
 
 	pending, mem := s.usage.snapshotPendingAndMem()
-	if s.disk == nil {
+	if !canPersist {
 		for key, row := range mem {
 			out[key.projectLower+"."+key.datasetLower] = decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
 		}

@@ -34,6 +34,7 @@ const (
 	maxCachePayloadBytes      = 32 << 20 // 32 MiB safety cap against corrupt gzip payloads.
 	maxDiskCacheTables        = 50_000
 	maxDiskCacheLists         = 10_000
+	maxDiskCacheDatasetUsage  = 20_000
 	maxDiskLatestPartitions   = 4_096
 	maxDiskCacheBytes         = 256 << 20 // 256 MiB SQLite used-pages cap.
 	diskCacheEvictLowWaterPct = 80
@@ -279,6 +280,7 @@ type diskCache struct {
 	maxLists           int
 	maxProjects        int
 	maxIndexMeta       int
+	maxDatasetUsage    int
 	maxIndexedTables   int
 	maxIndexedDatasets int
 	maxBytes           int64
@@ -333,6 +335,7 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 		maxLists:           maxDiskCacheLists,
 		maxProjects:        maxDiskCacheProjects,
 		maxIndexMeta:       maxDiskCacheIndexMeta,
+		maxDatasetUsage:    maxDiskCacheDatasetUsage,
 		maxIndexedTables:   maxIndexedTablesPerDataset,
 		maxIndexedDatasets: maxIndexedDatasetsPerProject,
 		maxBytes:           maxDiskCacheBytes,
@@ -1330,6 +1333,16 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 		          ?
 		        )`,
 	},
+	{
+		useIndexTTL: true,
+		baseQuery:   `DELETE FROM dataset_usage WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR last_hit_at < ?`,
+		projectQuery: `DELETE FROM dataset_usage
+		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
+		     OR last_hit_at < COALESCE(
+		          (SELECT index_cutoff_ns FROM _prune_projects p WHERE p.project_lower = dataset_usage.project_lower),
+		          ?
+		        )`,
+	},
 }
 
 const (
@@ -1463,6 +1476,10 @@ func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	}
 
 	if c.enforceRowCap(ctx, db, "index_meta", c.maxIndexMeta) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "dataset_usage", c.maxDatasetUsage) {
 		evicted = true
 	}
 
@@ -1628,6 +1645,15 @@ var diskCacheEvictTargets = []diskCacheEvictTarget{
 		minQuery:          `SELECT MIN(fetched_at) FROM index_meta`,
 		rowsQuery:         `SELECT rowid FROM index_meta ORDER BY expires_at ASC, fetched_at ASC LIMIT ?`,
 		deleteByRowIDPref: `DELETE FROM index_meta WHERE rowid IN (`,
+	},
+	{
+		table:             "dataset_usage",
+		tier:              3,
+		countQuery:        `SELECT COUNT(*) FROM dataset_usage`,
+		deleteOldestQuery: `DELETE FROM dataset_usage WHERE rowid IN (SELECT rowid FROM dataset_usage ORDER BY last_hit_at ASC, hit_score ASC LIMIT ?)`,
+		minQuery:          `SELECT MIN(last_hit_at) FROM dataset_usage`,
+		rowsQuery:         `SELECT rowid FROM dataset_usage ORDER BY last_hit_at ASC, hit_score ASC LIMIT ?`,
+		deleteByRowIDPref: `DELETE FROM dataset_usage WHERE rowid IN (`,
 	},
 }
 

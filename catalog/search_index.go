@@ -233,6 +233,11 @@ func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now t
 		return true
 	}
 
+	policyTTL := a.store.policy.ttlForProject(project)
+	if policyTTL <= 0 {
+		return false
+	}
+
 	var ttl time.Duration
 	switch {
 	case project != "" && dataset != "":
@@ -241,11 +246,13 @@ func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now t
 		mv := a.snap.datasetMeta[datasetUsageKey{projectLower: projLower, datasetLower: dsLower}]
 		ttl = a.store.effectiveDatasetTTLWithSnapshot(a.cfg, project, dataset, a.snap, mv.newestTableNS, mv.unchangedStreak, now)
 	case project != "":
-		projLower := strings.ToLower(strings.TrimSpace(project))
-		streak := a.snap.projectMeta[projLower].unchangedStreak
-		ttl, _ = a.store.effectiveProjectTTLWithSnapshot(a.cfg, project, a.snap, streak, now)
+		warmTTL := a.cfg.WarmRefreshTTL
+		if warmTTL <= 0 {
+			warmTTL = defaultWarmRefreshTTL
+		}
+		ttl = max(warmTTL, policyTTL)
 	default:
-		ttl = a.store.policy.ttlForProject(project)
+		ttl = policyTTL
 	}
 
 	return ttl > 0 && now.Sub(fetchedAt) > ttl
