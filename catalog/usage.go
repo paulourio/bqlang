@@ -456,7 +456,7 @@ func execUsageChunk(ctx context.Context, tx *sql.Tx, query string, chunk []pendi
 // updateDatasetNewestTableNS advances index_meta.newest_table_ns (canonical
 // UnixNano, C4) for a dataset when tables.get or list paths observe a newer
 // creation/modification timestamp. When no index_meta row exists yet, it seeds
-// a non-fresh placeholder (status='partial', expires_at=now+retentionTTL) so
+// a non-fresh placeholder (status='unindexed', expires_at=now+retentionTTL) so
 // the background indexer still lists the dataset while preserving the observed
 // newest_table_ns and letting pruneExpired reap abandoned placeholders.
 func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS int64, now time.Time) {
@@ -484,11 +484,11 @@ func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS
 			scope_kind, billing_lower, project_lower, dataset_lower,
 			newest_table_ns, status, fetched_at, expires_at
 		)
-		VALUES ('dataset', '', ?, ?, ?, 'partial', ?, ?)
+		VALUES ('dataset', '', ?, ?, ?, 'unindexed', ?, ?)
 		ON CONFLICT(scope_kind, billing_lower, project_lower, dataset_lower) DO UPDATE SET
 			newest_table_ns = MAX(index_meta.newest_table_ns, excluded.newest_table_ns),
 			expires_at      = CASE
-				WHEN index_meta.status = 'partial' THEN MAX(index_meta.expires_at, excluded.expires_at)
+				WHEN index_meta.status = 'unindexed' THEN MAX(index_meta.expires_at, excluded.expires_at)
 				ELSE index_meta.expires_at
 			END`,
 		projLower,

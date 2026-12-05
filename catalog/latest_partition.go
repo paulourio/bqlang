@@ -132,7 +132,8 @@ type bqQueryRequestBody struct {
 }
 
 type bqQueryResponseBody struct {
-	JobComplete  bool `json:"jobComplete"`
+	JobComplete  bool                `json:"jobComplete"`
+	Errors       []bqQueryErrorProto `json:"errors"`
 	JobReference struct {
 		ProjectID string `json:"projectId"`
 		JobID     string `json:"jobId"`
@@ -177,6 +178,10 @@ func (c *RestClient) QuerySingleCell(ctx context.Context, req QueryJobRequest) (
 	var resp bqQueryResponseBody
 	if err = json.Unmarshal(raw, &resp); err != nil {
 		return "", fmt.Errorf("%w: decode query response: %w", ErrAPIError, err)
+	}
+
+	if err = classifyQueryResponseErrors(resp.Errors); err != nil {
+		return "", err
 	}
 
 	if !resp.JobComplete {
@@ -271,6 +276,10 @@ func (c *RestClient) pollQueryJob(
 		resp = bqQueryResponseBody{}
 		if err := json.Unmarshal(pollRaw, &resp); err != nil {
 			return bqQueryResponseBody{}, fmt.Errorf("%w: decode query poll response: %w", ErrAPIError, err)
+		}
+
+		if err := classifyQueryResponseErrors(resp.Errors); err != nil {
+			return bqQueryResponseBody{}, err
 		}
 	}
 

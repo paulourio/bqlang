@@ -253,12 +253,22 @@ func (c *RestClient) doPOST(
 	payload []byte,
 	tokProvider TokenProvider,
 ) ([]byte, error) {
-	body, err := c.doPOSTOnce(ctx, endpoint, payload, tokProvider)
+	return c.doPOSTWithTimeout(ctx, endpoint, payload, tokProvider, c.timeout)
+}
+
+func (c *RestClient) doPOSTWithTimeout(
+	ctx context.Context,
+	endpoint string,
+	payload []byte,
+	tokProvider TokenProvider,
+	timeout time.Duration,
+) ([]byte, error) {
+	body, err := c.doPOSTOnce(ctx, endpoint, payload, tokProvider, timeout)
 	if err != nil && errors.Is(err, errHTTPUnauthorized) && !c.customAuth && c.defaultAuth != nil {
 		if retryTok, ok := c.defaultAuth.fallbackAfterUnauthorized(ctx, true); ok {
 			return c.doPOSTOnce(ctx, endpoint, payload, func(context.Context) (string, error) {
 				return retryTok, nil
-			})
+			}, timeout)
 		}
 	}
 
@@ -270,6 +280,7 @@ func (c *RestClient) doPOSTOnce(
 	endpoint string,
 	payload []byte,
 	tokProvider TokenProvider,
+	timeout time.Duration,
 ) ([]byte, error) {
 	var authHeader string
 	if tokProvider != nil {
@@ -285,7 +296,10 @@ func (c *RestClient) doPOSTOnce(
 		}
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	if timeout <= 0 {
+		timeout = c.timeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))

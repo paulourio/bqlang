@@ -25,6 +25,7 @@ const (
 	indexRateLimitBaseBackoff = 30 * time.Second
 	indexRateLimitMaxBackoff  = 5 * time.Minute
 	forbiddenTombstoneTTL     = 24 * time.Hour
+	partialProjectRetryTTL    = 5 * time.Minute
 	indexerIdlePollInterval   = 15 * time.Second
 	siblingPrefetchCooldown   = 10 * time.Minute
 )
@@ -1110,7 +1111,7 @@ func (idx *catalogIndexer) checkMetaFresh(scopeKind, project, dataset string, fo
 	}
 
 	prev, hasPrev := idx.store.disk.getIndexMeta(scopeKind, "", project, dataset)
-	if !force && hasPrev && prev.ExpiresAt > now.UnixNano() && prev.Status != "partial" {
+	if !force && hasPrev && prev.ExpiresAt > now.UnixNano() && prev.Status != "unindexed" && prev.Status != "is_partial" {
 		return prev, true, true
 	}
 
@@ -1154,6 +1155,9 @@ func (idx *catalogIndexer) persistProjectDatasetPage(
 	hash := hashStrings(hashItems)
 	streak := nextUnchangedStreak(prev, hasPrev, status, hash)
 	ttl, rolledNewestNS := idx.store.effectiveProjectTTLWithMeta(cfg, project, streak, fetchStarted)
+	if partial {
+		ttl = min(ttl, partialProjectRetryTTL)
+	}
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "project",
 		ProjectLower:    key,
@@ -1365,7 +1369,7 @@ func (idx *catalogIndexer) refreshDatasetTables(ctx context.Context, cfg IndexCo
 	}
 
 	idx.recordSuccess()
-	idx.persistDatasetTablesPage(cfg, project, dataset, page, prev, hasPrev, fetchStarted, true)
+	idx.persistDatasetTablesPage(cfg, project, dataset, page, prev, hasPrev, fetchStarted, true, "")
 
 	return true
 }
@@ -1378,6 +1382,7 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 	hasPrev bool,
 	fetchStarted time.Time,
 	healVPC bool,
+	statusOverride string,
 ) {
 	key := strings.ToLower(project + "." + dataset)
 	idx.store.mu.Lock()
@@ -1403,7 +1408,10 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 		}
 	}
 
-	status := listMetaStatus(len(page.Tables), page.Truncated)
+	status := statusOverride
+	if status == "" {
+		status = listMetaStatus(len(page.Tables), page.Truncated)
+	}
 	hash := hashStrings(hashItems)
 	streak := nextUnchangedStreak(prev, hasPrev, status, hash)
 	ttl := idx.store.effectiveDatasetTTLWithMeta(cfg, project, dataset, newestNS, streak, fetchStarted)

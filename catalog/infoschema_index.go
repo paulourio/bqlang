@@ -164,7 +164,8 @@ func isValidInfoSchemaProject(project string) bool {
 	}
 
 	for _, r := range project {
-		if r == '`' || r == '\n' || r == '\r' || r == '\t' || r == 0 || r == ';' {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum && r != '.' && r != '_' && r != ':' && r != '-' {
 			return false
 		}
 	}
@@ -179,6 +180,9 @@ func isValidInfoSchemaProject(project string) bool {
 func buildInfoSchemaTablesSQL(projectID, location string, maxPerDataset, maxTotalRows int) (string, error) {
 	proj := strings.TrimSpace(projectID)
 	loc := strings.TrimSpace(location)
+	if len(loc) > len("region-") && strings.EqualFold(loc[:len("region-")], "region-") {
+		loc = loc[len("region-"):]
+	}
 	if !isValidInfoSchemaProject(proj) {
 		return "", fmt.Errorf("%w: invalid project id %q for INFORMATION_SCHEMA", ErrInvalidTableRef, projectID)
 	}
@@ -268,7 +272,8 @@ func (c *RestClient) queryInfoSchemaTables(ctx context.Context, req infoSchemaTa
 
 	tokProvider := c.queryTokenProvider()
 	endpoint := fmt.Sprintf("%sprojects/%s/queries", c.baseURL, url.PathEscape(billing))
-	raw, err := c.doPOST(ctx, endpoint, payload, tokProvider)
+	httpTimeout := max(c.timeout, time.Duration(infoSchemaQueryTimeoutMs)*time.Millisecond+5*time.Second)
+	raw, err := c.doPOSTWithTimeout(ctx, endpoint, payload, tokProvider, httpTimeout)
 	if err != nil {
 		return infoSchemaTablesResult{}, err
 	}
@@ -342,6 +347,13 @@ func (c *RestClient) pollInfoSchemaQueryJob(
 		pollDelay = max(c.timeout/4, time.Millisecond)
 	}
 
+	pollTimeoutMs := int64(2000)
+	if c.timeout > 0 {
+		if half := c.timeout.Milliseconds() / 2; half < pollTimeoutMs {
+			pollTimeoutMs = max(half, 1)
+		}
+	}
+
 	for polls := 0; !resp.JobComplete; polls++ {
 		if polls >= maxInfoSchemaPollAttempts {
 			return bqInfoSchemaQueryResponse{}, fmt.Errorf(
@@ -363,12 +375,16 @@ func (c *RestClient) pollInfoSchemaQueryJob(
 		case <-timer.C:
 		}
 
+		jobProj := resp.JobReference.ProjectID
+		if jobProj == "" {
+			jobProj = billingProject
+		}
 		loc := resp.JobReference.Location
 		if loc == "" {
 			loc = fallbackLoc
 		}
 
-		pollURL := buildQueryResultsURL(c.baseURL, billingProject, resp.JobReference.JobID, loc, "")
+		pollURL := buildQueryResultsURL(c.baseURL, jobProj, resp.JobReference.JobID, loc, "", pollTimeoutMs)
 		pollRaw, err := c.doGETWithToken(ctx, pollURL, tokProvider)
 		if err != nil {
 			return bqInfoSchemaQueryResponse{}, err
@@ -394,6 +410,10 @@ func (c *RestClient) collectInfoSchemaPages(
 	pagesRead := 1
 	pageToken := firstResp.PageToken
 	jobID := firstResp.JobReference.JobID
+	jobProj := firstResp.JobReference.ProjectID
+	if jobProj == "" {
+		jobProj = billingProject
+	}
 	loc := firstResp.JobReference.Location
 	if loc == "" {
 		loc = fallbackLoc
@@ -421,7 +441,7 @@ func (c *RestClient) collectInfoSchemaPages(
 			return infoSchemaTablesResult{}, fmt.Errorf("collectInfoSchemaPages context: %w", err)
 		}
 
-		pageURL := buildQueryResultsURL(c.baseURL, billingProject, jobID, loc, pageToken)
+		pageURL := buildQueryResultsURL(c.baseURL, jobProj, jobID, loc, pageToken, 0)
 		raw, err := c.doGETWithToken(ctx, pageURL, tokProvider)
 		if err != nil {
 			return infoSchemaTablesResult{}, err
@@ -451,7 +471,7 @@ func (c *RestClient) collectInfoSchemaPages(
 	}, nil
 }
 
-func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken string) string {
+func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken string, timeoutMs int64) string {
 	endpoint := fmt.Sprintf(
 		"%sprojects/%s/queries/%s?maxResults=%d",
 		baseURL,
@@ -464,6 +484,9 @@ func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken st
 	}
 	if pageToken != "" {
 		endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+	}
+	if timeoutMs > 0 {
+		endpoint += "&timeoutMs=" + strconv.FormatInt(timeoutMs, 10)
 	}
 
 	return endpoint
@@ -586,13 +609,20 @@ func (idx *catalogIndexer) setActiveSource(src SearchSource) {
 }
 
 // refreshMissingLocationsForInfoSchema performs a single datasets.list refresh
-// per project whose v2-backfilled dataset rows have empty locations so regional
-// INFORMATION_SCHEMA grouping can see each dataset's location and type.
+// per qualifying project (>= threshold due datasets) whose v2-backfilled rows
+// have empty locations so regional INFORMATION_SCHEMA grouping can see each
+// dataset's location and type.
 func (idx *catalogIndexer) refreshMissingLocationsForInfoSchema(
 	ctx context.Context,
 	cfg IndexConfig,
 	due []DatasetSummary,
+	threshold int,
 ) (refreshedAny, ok bool) {
+	dueCountByProj := make(map[string]int)
+	for _, ds := range due {
+		dueCountByProj[strings.ToLower(ds.Ref.Project)]++
+	}
+
 	seenProj := make(map[string]struct{})
 	now := idx.store.now()
 
@@ -602,48 +632,63 @@ func (idx *catalogIndexer) refreshMissingLocationsForInfoSchema(
 		}
 
 		projLow := strings.ToLower(ds.Ref.Project)
+		if dueCountByProj[projLow] < threshold {
+			continue
+		}
 		if _, checked := seenProj[projLow]; checked {
 			continue
 		}
 		seenProj[projLow] = struct{}{}
 
-		if !idx.claimMissingLocationRefresh(projLow) {
+		if idx.isLocationRefreshDone(projLow) {
 			continue
 		}
 
-		if idx.store.disk != nil {
-			if idx.store.disk.isVPCBlocked(ds.Ref.Project, now) {
-				continue
-			}
-			if prev, hasPrev := idx.store.disk.getIndexMeta("project", "", ds.Ref.Project, ""); hasPrev &&
-				prev.ExpiresAt > now.UnixNano() && prev.Status == "forbidden" {
-				continue
-			}
+		if idx.isProjectSkippedForLocationRefresh(ds.Ref.Project, now) {
+			idx.markLocationRefreshDone(projLow)
+
+			continue
 		}
 
 		if !idx.refreshProjectDatasets(ctx, cfg, ds.Ref.Project, true) {
 			return refreshedAny, false
 		}
+		idx.markLocationRefreshDone(projLow)
 		refreshedAny = true
 	}
 
 	return refreshedAny, true
 }
 
-func (idx *catalogIndexer) claimMissingLocationRefresh(projLow string) bool {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
-	if _, done := idx.locationRefreshed[projLow]; done {
+func (idx *catalogIndexer) isProjectSkippedForLocationRefresh(project string, now time.Time) bool {
+	if idx.store.disk == nil {
 		return false
 	}
 
+	if idx.store.disk.isVPCBlocked(project, now) {
+		return true
+	}
+
+	prev, hasPrev := idx.store.disk.getIndexMeta("project", "", project, "")
+
+	return hasPrev && prev.ExpiresAt > now.UnixNano() && prev.Status == "forbidden"
+}
+
+func (idx *catalogIndexer) isLocationRefreshDone(projLow string) bool {
+	idx.mu.Lock()
+	_, done := idx.locationRefreshed[projLow]
+	idx.mu.Unlock()
+
+	return done
+}
+
+func (idx *catalogIndexer) markLocationRefreshDone(projLow string) {
+	idx.mu.Lock()
 	if len(idx.locationRefreshed) >= maxDiskCacheProjects {
 		clear(idx.locationRefreshed)
 	}
 	idx.locationRefreshed[projLow] = struct{}{}
-
-	return true
+	idx.mu.Unlock()
 }
 
 func (idx *catalogIndexer) clearLocationRefreshed(projLower string) {
@@ -675,7 +720,12 @@ func (idx *catalogIndexer) runStageTablesInfoSchema(
 		return due, true
 	}
 
-	refreshedLoc, locOK := idx.refreshMissingLocationsForInfoSchema(ctx, cfg, due)
+	threshold := cfg.BulkRefreshThreshold
+	if threshold <= 0 {
+		threshold = defaultBulkRefreshThreshold
+	}
+
+	refreshedLoc, locOK := idx.refreshMissingLocationsForInfoSchema(ctx, cfg, due, threshold)
 	if !locOK {
 		return nil, false
 	}
@@ -687,11 +737,6 @@ func (idx *catalogIndexer) runStageTablesInfoSchema(
 		if len(due) == 0 {
 			return nil, true
 		}
-	}
-
-	threshold := cfg.BulkRefreshThreshold
-	if threshold <= 0 {
-		threshold = defaultBulkRefreshThreshold
 	}
 
 	groups, fallback := idx.partitionInfoSchemaGroups(billingProject, due, threshold, idx.store.now())
@@ -712,6 +757,8 @@ func (idx *catalogIndexer) runInfoSchemaGroups(
 	groups []infoSchemaRegionGroup,
 	fallback []DatasetSummary,
 ) ([]DatasetSummary, bool) {
+	var tailPartial []DatasetSummary
+
 	for _, grp := range groups {
 		if idx.hasPrefetch() {
 			if _, pfOK := idx.drainPrefetch(ctx, cfg, false); !pfOK {
@@ -731,14 +778,25 @@ func (idx *catalogIndexer) runInfoSchemaGroups(
 			continue
 		}
 
-		grpFallback, grpOK := idx.executeInfoSchemaRegion(ctx, cfg, billingProject, grp)
+		grpFallback, grpPartial, grpOK := idx.executeInfoSchemaRegion(ctx, cfg, billingProject, grp)
 		if !grpOK {
 			return nil, false
 		}
 		fallback = append(fallback, grpFallback...)
+		tailPartial = append(tailPartial, grpPartial...)
 	}
 
-	return fallback, true
+	return append(fallback, tailPartial...), true
+}
+
+func (idx *catalogIndexer) isDatasetPendingISPartialFollowUp(project, dataset string, now time.Time) bool {
+	if idx.store.disk == nil {
+		return false
+	}
+
+	prev, ok := idx.store.disk.getIndexMeta("dataset", "", project, dataset)
+
+	return ok && prev.Status == "is_partial" && prev.ExpiresAt > now.UnixNano()
 }
 
 func (idx *catalogIndexer) partitionInfoSchemaGroups(
@@ -757,7 +815,9 @@ func (idx *catalogIndexer) partitionInfoSchemaGroups(
 
 	for _, ds := range due {
 		loc := strings.TrimSpace(ds.Location)
-		if loc == "" || idx.isInfoSchemaTombstoned(billingProject, ds.Ref.Project, now) {
+		if loc == "" ||
+			idx.isInfoSchemaTombstoned(billingProject, ds.Ref.Project, now) ||
+			idx.isDatasetPendingISPartialFollowUp(ds.Ref.Project, ds.Ref.Dataset, now) {
 			fallback = append(fallback, ds)
 
 			continue
@@ -796,9 +856,9 @@ func (idx *catalogIndexer) executeInfoSchemaRegion(
 	cfg IndexConfig,
 	billingProject string,
 	grp infoSchemaRegionGroup,
-) (fallback []DatasetSummary, ok bool) {
+) (fallback, partialFollowUp []DatasetSummary, ok bool) {
 	if err := idx.limiter.wait(ctx); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	fetchStarted := idx.store.fetchStartTime()
@@ -813,15 +873,16 @@ func (idx *catalogIndexer) executeInfoSchemaRegion(
 	})
 	if err != nil {
 		if !idx.handleInfoSchemaError(billingProject, grp.project, err, idx.store.now()) {
-			return nil, false
+			return nil, nil, false
 		}
 
-		return grp.due, true
+		return grp.due, nil, true
 	}
 
 	idx.recordSuccess()
+	fallback, partialFollowUp = idx.persistInfoSchemaRegion(cfg, grp, res, fetchStarted)
 
-	return idx.persistInfoSchemaRegion(cfg, grp, res, fetchStarted), true
+	return fallback, partialFollowUp, true
 }
 
 func (idx *catalogIndexer) handleInfoSchemaError(billingProject, project string, err error, now time.Time) bool {
@@ -861,7 +922,7 @@ func (idx *catalogIndexer) persistInfoSchemaRegion(
 	grp infoSchemaRegionGroup,
 	res infoSchemaTablesResult,
 	fetchStarted time.Time,
-) []DatasetSummary {
+) (fallback, partialFollowUp []DatasetSummary) {
 	liveByLower := idx.liveDatasetsInProject(grp.project)
 	byDataset := make(map[string][]TableSummary, len(grp.due))
 
@@ -877,7 +938,6 @@ func (idx *catalogIndexer) persistInfoSchemaRegion(
 	}
 
 	maxPerDS := clampInfoSchemaCap(cfg.InfoSchemaMaxPerDataset, defaultInfoSchemaMaxPerDataset, maxAllowedInfoSchemaPerDataset)
-	var fallback []DatasetSummary
 
 	for _, ds := range grp.due {
 		dsLow := strings.ToLower(ds.Ref.Dataset)
@@ -889,6 +949,9 @@ func (idx *catalogIndexer) persistInfoSchemaRegion(
 				tables = tables[:maxPerDS]
 			}
 			idx.persistInfoSchemaDatasetTables(cfg, grp.project, ds.Ref.Dataset, tables, isPartial, fetchStarted)
+			if isPartial {
+				partialFollowUp = append(partialFollowUp, ds)
+			}
 
 			continue
 		}
@@ -905,7 +968,7 @@ func (idx *catalogIndexer) persistInfoSchemaRegion(
 		fallback = append(fallback, ds)
 	}
 
-	return fallback
+	return fallback, partialFollowUp
 }
 
 func (idx *catalogIndexer) liveDatasetsInProject(project string) map[string]DatasetSummary {
@@ -941,8 +1004,13 @@ func (idx *catalogIndexer) persistInfoSchemaDatasetTables(
 		prev, hasPrev = idx.store.disk.getIndexMeta("dataset", "", project, dataset)
 	}
 
+	statusOverride := ""
+	if isPartial {
+		statusOverride = "is_partial"
+	}
+
 	idx.persistDatasetTablesPage(cfg, project, dataset, tableListPage{
 		Tables:    tables,
 		Truncated: isPartial,
-	}, prev, hasPrev, fetchStarted, false)
+	}, prev, hasPrev, fetchStarted, false, statusOverride)
 }
