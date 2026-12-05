@@ -54,6 +54,17 @@ All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`
   3. `wasm-stress` phase, three windows on a 695 KiB document: `NewWithWASIReserve` reads 44,848 KiB and `base.MemoryGrow` 0 before, during and after.
 - [x] **Adopt shipped `bqpls` and `bqconfig` features and run smoke check.** `omitColumns`, `bqconfig.MaxFileBytes` and the completion `textEdit` smoke check were already in `bqui`; `compose.QueryRefs` is removed (`bqui` `f26aa52`).
 
+## Catalog Search & Indexing Follow-Ups
+
+Cross-project catalog indexing in `catalog` ships with prefix, word-boundary, and substring matching over projects, datasets, tables, views, snapshots, clones, external tables, and `YYYYMMDD` shard groups persisted in `cache.db`, plus memory-only opportunistic hits for routines and models already loaded via `GetRoutine` and `GetModel`. Two follow-up items remain after v1:
+
+- [ ] **Adopt VS Code-style `fuzzyScore` ranking in `catalog` search.** Methods `Store.SearchCached` and `Store.Search` rank candidates by exact match, prefix match, `_`/`-` word boundary, and contiguous substring match. Adding a bounded subsequence `fuzzyScore` pass (matching VS Code camelCase/snake_case boundary bonuses over the candidate set returned from SQLite and memory) allows abbreviated queries such as `pdsord` to match `prod_ds_orders` without lifting `maxDiskSearchRows`.
+
+  Done when `Store.SearchCached` scores subsequence matches behind exact/prefix hits, exposes deterministic tie-breaking, and holds pinned idle P-core search benchmarks on $10^5$ rows within budget with zero regressions on existing ranking tests.
+- [ ] **Persist routine and model listings in `cache.db`.** Schema v2 stores only projects, datasets, and table-like objects on disk; `SearchKindRoutine` and `SearchKindModel` appear only when `s.routines` or `s.models` hold in-memory entries from active `CALL` or `ML.PREDICT` analysis. Add `PutRoutineList` / `PutModelList` seeding APIs and lightweight `routine_list_entry_cache` / `model_list_entry_cache` tables (with the same `RetentionTTL`, parent-row cap, and tiered byte-cap eviction rules) so dataset explorer expansions in `bqui` persist routines and models across restarts.
+
+  Done when `PutRoutineList` and `PutModelList` persist across `Store` restarts, `Store.SearchCached` returns routine and model hits from cold memory, and control-vs-over-bound tests cover per-dataset and eviction caps.
+
 ## Deferred
 
 - **Callers of a function whose `CREATE` fails.** Without a `RETURNS` type, the function remains opaque to callers because BigQuery rejects the script at `CREATE`.
