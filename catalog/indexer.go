@@ -156,6 +156,7 @@ type catalogIndexer struct {
 	prefetchIndex      map[prefetchQueueKey]int
 	prefetchFullWarned bool
 	siblingPrefetchAt  map[string]time.Time
+	locationRefreshed  map[string]struct{}
 
 	limiter *indexRateLimiter
 	wakeCh  chan struct{}
@@ -171,6 +172,7 @@ func newCatalogIndexer(store *Store) *catalogIndexer {
 		activeSource:      SearchSourceBigQueryList,
 		prefetchIndex:     make(map[prefetchQueueKey]int),
 		siblingPrefetchAt: make(map[string]time.Time),
+		locationRefreshed: make(map[string]struct{}),
 		limiter:           newIndexRateLimiter(store.indexCfg.MaxRequestsPerSecond),
 		wakeCh:            make(chan struct{}, 1),
 	}
@@ -1193,6 +1195,14 @@ func (idx *catalogIndexer) runStageTables(ctx context.Context, cfg IndexConfig, 
 
 	idx.setState(true, true, "tables")
 
+	datasets, ok = idx.runStageTablesInfoSchema(ctx, cfg, activeProjects, datasets, force)
+	if !ok {
+		return true, false
+	}
+	if len(datasets) == 0 {
+		return true, true
+	}
+
 	var vpcAborted sync.Map
 
 	ok = idx.runBoundedItems(ctx, cfg.MaxConcurrency, len(datasets), func(i int) bool {
@@ -1355,7 +1365,7 @@ func (idx *catalogIndexer) refreshDatasetTables(ctx context.Context, cfg IndexCo
 	}
 
 	idx.recordSuccess()
-	idx.persistDatasetTablesPage(cfg, project, dataset, page, prev, hasPrev, fetchStarted)
+	idx.persistDatasetTablesPage(cfg, project, dataset, page, prev, hasPrev, fetchStarted, true)
 
 	return true
 }
@@ -1367,6 +1377,7 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 	prev indexMetaRow,
 	hasPrev bool,
 	fetchStarted time.Time,
+	healVPC bool,
 ) {
 	key := strings.ToLower(project + "." + dataset)
 	idx.store.mu.Lock()
@@ -1379,7 +1390,9 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 	}
 
 	idx.store.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
-	idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
+	if healVPC {
+		idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
+	}
 
 	hashItems := make([]string, 0, len(page.Tables))
 	newestNS := prev.NewestTableNS

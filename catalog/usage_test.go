@@ -267,7 +267,7 @@ func TestTimestampUnitParityMsUsNs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, page.Tables, 1)
 
-	store.indexer.persistDatasetTablesPage(store.currentIndexConfig(), "p-unit", "ds_list", page, indexMetaRow{}, false, now)
+	store.indexer.persistDatasetTablesPage(store.currentIndexConfig(), "p-unit", "ds_list", page, indexMetaRow{}, false, now, true)
 	metaList, ok := store.disk.getIndexMeta("dataset", "", "p-unit", "ds_list")
 	require.True(t, ok)
 	assert.Equal(t, expectedNS, metaList.NewestTableNS, "tables.list ms timestamp must match canonical UnixNano (C4)")
