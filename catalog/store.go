@@ -160,6 +160,7 @@ type Store struct {
 	mu                       sync.RWMutex
 	updateSubs               subRegistry[func(TableRef)]
 	dryRunSubs               subRegistry[func()]
+	indexStatusSubs          subRegistry[func()]
 	mem                      map[string]cacheEntry // exact FullName -> entry
 	memLower                 map[string]string     // lowercase FullName -> exact FullName
 	memOrder                 []memOrderEntry
@@ -173,6 +174,7 @@ type Store struct {
 	liveRecheckAt            map[string]time.Time
 	liveSearchRateLimitUntil time.Time
 	indexCfg                 IndexConfig
+	indexer                  *catalogIndexer
 	semanticRecheckAt        map[string]time.Time
 	maxSemanticRecheckWindow time.Duration
 	dryRuns                  map[dryRunKey]dryRunCacheEntry
@@ -268,6 +270,8 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		s.disk.setRetentionTTL(s.indexCfg.RetentionTTL)
 	}
 
+	s.indexer = newCatalogIndexer(s)
+
 	s.loadSchemaDirs()
 
 	s.wg.Add(1)
@@ -362,11 +366,197 @@ func (s *Store) Close() error {
 
 	s.wg.Wait()
 
+	if s.indexer != nil {
+		s.indexer.releaseLease()
+	}
+
 	if s.disk != nil {
 		return s.disk.Close()
 	}
 
 	return nil
+}
+
+// SetIndexConfig updates the store's cross-project catalog index configuration
+// at runtime. It is safe for concurrent use; when the background indexer is
+// running, it wakes immediately to apply the new settings (or releases its
+// cross-process lease if cfg.Enabled becomes false).
+func (s *Store) SetIndexConfig(cfg IndexConfig) {
+	if s == nil {
+		return
+	}
+
+	norm := normalizeIndexConfig(cfg)
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+
+		return
+	}
+	s.indexCfg = norm
+	idx := s.indexer
+	s.mu.Unlock()
+
+	if s.disk != nil {
+		s.disk.setRetentionTTL(norm.RetentionTTL)
+	}
+
+	if idx != nil {
+		idx.limiter.setRate(norm.MaxRequestsPerSecond)
+		if !norm.Enabled {
+			idx.releaseLease()
+		}
+		idx.wake()
+	}
+
+	s.notifyIndexStatusSubscribers()
+}
+
+func (s *Store) currentIndexConfig() IndexConfig {
+	s.mu.RLock()
+	cfg := s.indexCfg
+	s.mu.RUnlock()
+
+	return cfg
+}
+
+// StartBackgroundIndex starts the leased background catalog .list indexer
+// bound to the Store's lifecycle context. It is idempotent and remains a no-op
+// when BigQueryAPIEnabled is false, CacheTTLSeconds <= 0, or IndexConfig.Enabled
+// is false.
+func (s *Store) StartBackgroundIndex() {
+	if s == nil || s.indexer == nil {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed || !s.opts.BigQueryAPIEnabled || s.opts.CacheTTLSeconds <= 0 || !s.indexCfg.Enabled {
+		s.mu.Unlock()
+
+		return
+	}
+	s.mu.Unlock()
+
+	s.indexer.mu.Lock()
+	if s.indexer.started {
+		s.indexer.mu.Unlock()
+		s.indexer.wake()
+
+		return
+	}
+	s.indexer.started = true
+	s.indexer.mu.Unlock()
+
+	s.wg.Add(1)
+	go s.indexer.runLoop()
+}
+
+// Prefetch enqueues a Priority-0 background indexing hint for one project, one
+// dataset, or the full catalog (when both Project and Dataset are empty). It
+// deduplicates hints in a bounded queue and never blocks the caller.
+func (s *Store) Prefetch(scope IndexScope) {
+	if s == nil || s.indexer == nil {
+		return
+	}
+
+	if s.isClosed() {
+		return
+	}
+
+	s.indexer.enqueuePrefetch(scope)
+}
+
+// ResetIndexState clears both transient negative lookup backoffs and persistent
+// index_meta tombstones (such as vpc_blocked, forbidden, and info_schema
+// entries) for project, or across the entire catalog when project is empty.
+func (s *Store) ResetIndexState(project string) {
+	if s == nil {
+		return
+	}
+
+	projLower := strings.ToLower(strings.TrimSpace(project))
+	if projLower == "" {
+		s.ClearNegativeCache()
+	} else {
+		s.clearNegativeCacheForProject(projLower)
+	}
+
+	if s.disk != nil {
+		s.disk.deleteIndexMeta(projLower)
+	}
+
+	if s.indexer != nil {
+		s.indexer.resetRateLimit()
+		s.indexer.wake()
+	}
+}
+
+func (s *Store) clearNegativeCacheForProject(projLower string) {
+	dsKey := "list:datasets:" + projLower
+	tblPref := "list:tables:" + projLower + "."
+	objPref := projLower + "."
+
+	s.mu.Lock()
+	delete(s.negCache, dsKey)
+	for k := range s.negCache {
+		if strings.HasPrefix(k, tblPref) || strings.HasPrefix(k, objPref) {
+			delete(s.negCache, k)
+		}
+	}
+	for k := range s.liveRecheckAt {
+		if k == "ds:"+projLower || strings.HasPrefix(k, "tbl:"+projLower+".") {
+			delete(s.liveRecheckAt, k)
+		}
+	}
+	s.liveSearchRateLimitUntil = time.Time{}
+	s.invalidateDiskMissesLocked()
+	s.mu.Unlock()
+}
+
+// CatalogIndexStatus returns a snapshot of the background catalog indexer state
+// and current index coverage.
+func (s *Store) CatalogIndexStatus() CatalogIndexStatus {
+	if s == nil {
+		return CatalogIndexStatus{}
+	}
+
+	cfg := s.currentIndexConfig()
+	cov := s.coverageSnapshot(s.now())
+	if s.indexer == nil {
+		return CatalogIndexStatus{
+			Enabled:  cfg.Enabled && s.opts.CacheTTLSeconds > 0,
+			Coverage: cov,
+		}
+	}
+
+	return s.indexer.status(cfg, cov)
+}
+
+// SubscribeIndexStatus registers fn to run whenever the background catalog
+// indexer transitions status (running, lease ownership, stage, rate limit, or
+// error). Callers must not invoke Store.Close synchronously inside fn.
+func (s *Store) SubscribeIndexStatus(fn func()) (unsubscribe func()) {
+	if s == nil || fn == nil {
+		return func() {}
+	}
+
+	return s.indexStatusSubs.subscribe(&s.mu, fn)
+}
+
+func (s *Store) notifyIndexStatusSubscribers() {
+	s.mu.RLock()
+	closed := s.closed
+	subs := s.indexStatusSubs.snapshotLocked()
+	s.mu.RUnlock()
+
+	if closed || s.ctx.Err() != nil {
+		return
+	}
+
+	for _, fn := range subs {
+		fn()
+	}
 }
 
 // DefaultProject returns the configured default GCP project ID.
@@ -711,18 +901,47 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 			}
 
 			s.enqueueViewProbeIfNeeded(entry.meta)
+			s.maybeEnqueueSiblingDatasetPrefetch(resolved)
 		}
 
 		return entry.meta, true
 	}
 
 	if meta, ok := s.tryLoadDiskCache(resolved); ok {
+		s.maybeEnqueueSiblingDatasetPrefetch(resolved)
+
 		return meta, true
 	}
 
 	s.enqueueFetchIfNeeded(resolved)
+	s.maybeEnqueueSiblingDatasetPrefetch(resolved)
 
 	return nil, false
+}
+
+func (s *Store) maybeEnqueueSiblingDatasetPrefetch(ref TableRef) {
+	if s.indexer == nil || !ref.IsComplete() || isTempDataset(ref.Dataset) {
+		return
+	}
+
+	s.indexer.mu.Lock()
+	started := s.indexer.started
+	s.indexer.mu.Unlock()
+	if !started {
+		return
+	}
+
+	dsKey := strings.ToLower(ref.Project + "." + ref.Dataset)
+	s.mu.RLock()
+	enabled := s.indexCfg.Enabled
+	_, hasMem := s.tableLists[dsKey]
+	s.mu.RUnlock()
+
+	if !enabled || hasMem {
+		return
+	}
+
+	s.indexer.enqueuePrefetch(IndexScope{Project: ref.Project, Dataset: ref.Dataset})
 }
 
 // PeekTable resolves ref from the in-memory cache only, without consulting the

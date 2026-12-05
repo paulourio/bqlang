@@ -146,6 +146,7 @@ func (c *diskCache) canPersistProjects() bool {
 func (c *diskCache) markCoverageDirty() {
 	c.coverageMu.Lock()
 	c.coverageDirty = true
+	c.coverageGen++
 	c.coverageMu.Unlock()
 }
 
@@ -1274,6 +1275,7 @@ func (c *diskCache) cachedCoverage(now time.Time) IndexCoverage {
 
 		return cov
 	}
+	gen := c.coverageGen
 	c.coverageMu.Unlock()
 
 	cov, ok := c.queryCoverageFromDB(now)
@@ -1286,9 +1288,11 @@ func (c *diskCache) cachedCoverage(now time.Time) IndexCoverage {
 	}
 
 	c.coverageMu.Lock()
-	c.coverage = cov
-	c.coverageLoadedAt = now
-	c.coverageDirty = false
+	if c.coverageGen == gen {
+		c.coverage = cov
+		c.coverageLoadedAt = now
+		c.coverageDirty = false
+	}
 	c.coverageMu.Unlock()
 
 	return cov

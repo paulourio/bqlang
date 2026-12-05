@@ -293,6 +293,7 @@ type diskCache struct {
 	coverage         IndexCoverage
 	coverageLoadedAt time.Time
 	coverageDirty    bool
+	coverageGen      uint64
 }
 
 func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now func() time.Time) *diskCache {

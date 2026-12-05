@@ -709,6 +709,12 @@ func TestMultiChunkWriteNoBlackoutAndConcurrentSerialization(t *testing.T) {
 		})
 	}
 
+	// Clear in-memory tableLists so the continuous reader directly exercises SQLite
+	// during the multi-chunk replacement.
+	store.mu.Lock()
+	clear(store.tableLists)
+	store.mu.Unlock()
+
 	// Reader continuously checks that anchor_always_present never disappears mid-write
 	// while two concurrent writers update the same multi-chunk dataset.
 	var (
@@ -819,4 +825,20 @@ func TestIndexMetaRowCapAndVPCBlockedSelfHeal(t *testing.T) {
 	})
 	assert.False(t, store.disk.isVPCBlocked("vpc-proj-a", now))
 	assert.False(t, store.disk.isVPCBlocked("vpc-proj-b", now))
+
+	// Also verify M4 composite PK distinguishes billing_lower for info_schema tombstones.
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:    "info_schema",
+		BillingLower: "billing-a",
+		ProjectLower: "example.com:corp",
+		Status:       "forbidden",
+		Reason:       "cross-perimeter",
+		FetchedAt:    now.UnixNano(),
+		ExpiresAt:    now.Add(24 * time.Hour).UnixNano(),
+	}, now)
+	rowA, okA := store.disk.getIndexMeta("info_schema", "billing-a", "example.com:corp", "")
+	require.True(t, okA)
+	assert.Equal(t, "cross-perimeter", rowA.Reason)
+	_, okB := store.disk.getIndexMeta("info_schema", "billing-b", "example.com:corp", "")
+	assert.False(t, okB, "switching billing project must bypass prior billing project's info_schema tombstone")
 }
