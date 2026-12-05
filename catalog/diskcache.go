@@ -219,13 +219,21 @@ func buildCacheTTLPolicy(opts *bqconfig.LSPOptions) cacheTTLPolicy {
 }
 
 func (p cacheTTLPolicy) ttlForProject(project string) time.Duration {
-	if proj := strings.ToLower(strings.TrimSpace(project)); proj != "" && len(p.projectTTLs) > 0 {
-		if ttl, ok := p.projectTTLs[proj]; ok {
-			return ttl
-		}
+	if ttl, ok := p.projectOverrideTTL(project); ok {
+		return ttl
 	}
 
 	return p.baseTTL
+}
+
+func (p cacheTTLPolicy) projectOverrideTTL(project string) (time.Duration, bool) {
+	if proj := strings.ToLower(strings.TrimSpace(project)); proj != "" && len(p.projectTTLs) > 0 {
+		if ttl, ok := p.projectTTLs[proj]; ok {
+			return ttl, true
+		}
+	}
+
+	return 0, false
 }
 
 func (p cacheTTLPolicy) basePruneTTL() time.Duration {
@@ -295,6 +303,12 @@ type diskCache struct {
 	coverageLoadedAt time.Time
 	coverageDirty    bool
 	coverageGen      uint64
+
+	scheduleMu       sync.Mutex
+	scheduleSnap     scheduleSnapshot
+	scheduleLoadedAt time.Time
+	scheduleDirty    bool
+	scheduleGen      uint64
 }
 
 func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now func() time.Time) *diskCache {
@@ -1348,6 +1362,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 
 		c.enforceCaps(ctx, db)
 		c.markCoverageDirty()
+		c.markScheduleDirty()
 
 		return
 	}
@@ -1358,6 +1373,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 
 	c.enforceCaps(ctx, db)
 	c.markCoverageDirty()
+	c.markScheduleDirty()
 }
 
 func (c *diskCache) pruneExpiredWithProjectTTLs(

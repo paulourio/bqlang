@@ -63,8 +63,13 @@ func (s *Store) PutTableList(project, dataset string, tables []TableSummary) {
 
 	if s.disk != nil {
 		s.disk.putTableList(proj, ds, clean, now)
+		if newestNS := tableSummariesNewestTableNS(clean); newestNS > 0 {
+			s.disk.updateDatasetNewestTableNS(proj, ds, newestNS, now)
+		}
 		s.healVPCBlockedIfNeeded(proj, now)
 	}
+
+	s.RecordDatasetHit(proj, ds)
 }
 
 func normalizeTableSummaries(project, dataset string, tables []TableSummary) []TableSummary {

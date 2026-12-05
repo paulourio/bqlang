@@ -933,11 +933,7 @@ func compareOptionalRank(rankMap map[string]int, a, b string) int {
 func (idx *catalogIndexer) orderProjects(projects []string, cfg IndexConfig) {
 	prioRank := buildPriorityRankMap(cfg.PriorityProjects)
 	defLower := strings.ToLower(strings.TrimSpace(idx.store.opts.DefaultProject))
-
-	var usage map[string]float64
-	if idx.store.disk != nil {
-		usage = idx.store.disk.queryProjectUsageScores()
-	}
+	usage := idx.store.projectUsageScoresAt(idx.store.now())
 
 	slices.SortFunc(projects, func(a, b string) int {
 		la, lb := strings.ToLower(a), strings.ToLower(b)
@@ -1155,12 +1151,13 @@ func (idx *catalogIndexer) persistProjectDatasetPage(
 	status := listMetaStatus(len(names), partial)
 	hash := hashStrings(hashItems)
 	streak := nextUnchangedStreak(prev, hasPrev, status, hash)
-	ttl := idx.projectRefreshTTL(cfg, project)
+	ttl, rolledNewestNS := idx.store.effectiveProjectTTLWithMeta(cfg, project, streak, fetchStarted)
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "project",
 		ProjectLower:    key,
 		ETag:            page.ETag,
 		ContentHash:     hash,
+		NewestTableNS:   max(prev.NewestTableNS, rolledNewestNS),
 		UnchangedStreak: streak,
 		Status:          status,
 		FetchedAt:       fetchStarted.UnixNano(),
@@ -1309,10 +1306,7 @@ func (idx *catalogIndexer) orderDatasets(datasets []DatasetSummary, cfg IndexCon
 		}
 	}
 
-	var usage map[string]float64
-	if idx.store.disk != nil {
-		usage = idx.store.disk.queryDatasetUsageScores()
-	}
+	usage := idx.store.datasetUsageScoresAt(idx.store.now())
 
 	slices.SortFunc(datasets, func(a, b DatasetSummary) int {
 		ka := strings.ToLower(a.Ref.Project) + "." + strings.ToLower(a.Ref.Dataset)
@@ -1399,7 +1393,7 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 	status := listMetaStatus(len(page.Tables), page.Truncated)
 	hash := hashStrings(hashItems)
 	streak := nextUnchangedStreak(prev, hasPrev, status, hash)
-	ttl := idx.datasetRefreshTTL(cfg, project)
+	ttl := idx.store.effectiveDatasetTTLWithMeta(cfg, project, dataset, newestNS, streak, fetchStarted)
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "dataset",
 		ProjectLower:    strings.ToLower(project),
@@ -1456,14 +1450,6 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 	idx.recordTransientListNeg(scopeKind, project, dataset, now)
 
 	return true
-}
-
-func (idx *catalogIndexer) projectRefreshTTL(cfg IndexConfig, project string) time.Duration {
-	return max(cfg.WarmRefreshTTL, idx.store.policy.ttlForProject(project))
-}
-
-func (idx *catalogIndexer) datasetRefreshTTL(cfg IndexConfig, project string) time.Duration {
-	return max(cfg.WarmRefreshTTL, idx.store.policy.ttlForProject(project))
 }
 
 func (idx *catalogIndexer) runBoundedItems(ctx context.Context, maxConc, total int, fn func(i int) bool) bool {

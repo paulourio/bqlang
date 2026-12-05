@@ -80,6 +80,7 @@ func (c *diskCache) deleteIndexMeta(project string) {
 		_, _ = db.ExecContext(ctx, `DELETE FROM index_meta WHERE project_lower = ?`, projLower)
 	})
 	c.markCoverageDirty()
+	c.markScheduleDirty()
 }
 
 func (c *diskCache) listCachedProjectSummaries(limit int) []ProjectSummary {
@@ -157,77 +158,6 @@ func (c *diskCache) listCachedDatasetSummariesForProject(project string, limit i
 		var ds DatasetSummary
 		if scanErr := rows.Scan(&ds.Ref.Project, &ds.Ref.Dataset, &ds.FriendlyName, &ds.Location, &ds.Type); scanErr == nil && ds.Ref.Dataset != "" {
 			out = append(out, ds)
-		}
-	}
-
-	if rows.Err() != nil {
-		return nil
-	}
-
-	return out
-}
-
-func (c *diskCache) queryProjectUsageScores() map[string]float64 {
-	db, release, err := c.acquireDB(false)
-	if err != nil {
-		return nil
-	}
-	defer release()
-
-	rows, err := db.QueryContext(
-		diskReadContext(),
-		`SELECT project_lower, MAX(hit_score)
-		   FROM dataset_usage
-		  GROUP BY project_lower`,
-	)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = rows.Close() }()
-
-	out := make(map[string]float64)
-	for rows.Next() {
-		var (
-			proj  string
-			score float64
-		)
-		if scanErr := rows.Scan(&proj, &score); scanErr == nil && proj != "" {
-			out[proj] = score
-		}
-	}
-
-	if rows.Err() != nil {
-		return nil
-	}
-
-	return out
-}
-
-func (c *diskCache) queryDatasetUsageScores() map[string]float64 {
-	db, release, err := c.acquireDB(false)
-	if err != nil {
-		return nil
-	}
-	defer release()
-
-	rows, err := db.QueryContext(
-		diskReadContext(),
-		`SELECT project_lower, dataset_lower, hit_score
-		   FROM dataset_usage`,
-	)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = rows.Close() }()
-
-	out := make(map[string]float64)
-	for rows.Next() {
-		var (
-			proj, ds string
-			score    float64
-		)
-		if scanErr := rows.Scan(&proj, &ds, &score); scanErr == nil && proj != "" && ds != "" {
-			out[proj+"."+ds] = score
 		}
 	}
 

@@ -175,6 +175,8 @@ type Store struct {
 	liveSearchRateLimitUntil time.Time
 	indexCfg                 IndexConfig
 	indexer                  *catalogIndexer
+	usageMu                  sync.Mutex
+	usage                    *usageTracker
 	semanticRecheckAt        map[string]time.Time
 	maxSemanticRecheckWindow time.Duration
 	dryRuns                  map[dryRunKey]dryRunCacheEntry
@@ -271,6 +273,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 	}
 
 	s.indexer = newCatalogIndexer(s)
+	s.usage = newUsageTracker(s)
 
 	s.loadSchemaDirs()
 
@@ -365,6 +368,10 @@ func (s *Store) Close() error {
 	s.mu.Unlock()
 
 	s.wg.Wait()
+
+	if s.usage != nil {
+		s.usage.flush()
+	}
 
 	if s.indexer != nil {
 		s.indexer.releaseLease()
@@ -930,6 +937,7 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 
 			s.enqueueViewProbeIfNeeded(entry.meta)
 			s.maybeEnqueueSiblingDatasetPrefetch(resolved)
+			s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
 		}
 
 		return entry.meta, true
@@ -937,12 +945,16 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 
 	if meta, ok := s.tryLoadDiskCache(resolved); ok {
 		s.maybeEnqueueSiblingDatasetPrefetch(resolved)
+		s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
 
 		return meta, true
 	}
 
 	s.enqueueFetchIfNeeded(resolved)
 	s.maybeEnqueueSiblingDatasetPrefetch(resolved)
+	if s.opts.BigQueryAPIEnabled && resolved.IsComplete() {
+		s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
+	}
 
 	return nil, false
 }
@@ -1907,6 +1919,9 @@ func (s *Store) writeDiskCache(meta *TableMeta, now time.Time) {
 	}
 
 	s.disk.putTable(meta, now)
+	if newestNS := tableMetaNewestTableNS(meta); newestNS > 0 {
+		s.disk.updateDatasetNewestTableNS(meta.Ref.Project, meta.Ref.Dataset, newestNS, now)
+	}
 	s.invalidateDiskMissFor(meta.Ref)
 }
 

@@ -172,11 +172,17 @@ func (s *Store) DiscoverTablesMatching(
 		}
 	}
 
+	hasDiskTables := false
 	if s.disk != nil {
-		mergeTableSummaries(byName, s.disk.listTableSummaries(project, dataset, s.now()))
+		diskTables := s.disk.listTableSummaries(project, dataset, s.now())
+		hasDiskTables = len(diskTables) > 0
+		mergeTableSummaries(byName, diskTables)
 	}
 
 	cached, hadCached := s.getCachedTableList(project, dataset)
+	if hadCached || hasDiskTables || s.opts.BigQueryAPIEnabled || s.hasNonStaticMemTable(project, dataset) {
+		s.recordCoalescedDatasetHit(project, dataset)
+	}
 	if hadCached {
 		mergeTableSummaries(byName, cached)
 		if prefix == "" || hasTablePrefixMatch(byName, prefix) {
@@ -520,10 +526,28 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 
 	if s.disk != nil {
 		s.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
+		if newestNS := tableSummariesNewestTableNS(page.Tables); newestNS > 0 {
+			s.disk.updateDatasetNewestTableNS(project, dataset, newestNS, fetchStarted)
+		}
 		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 
 	return slices.Clone(page.Tables), page.Truncated
+}
+
+func (s *Store) hasNonStaticMemTable(project, dataset string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, entry := range s.mem {
+		if !entry.static && entry.meta != nil &&
+			strings.EqualFold(entry.meta.Ref.Project, project) &&
+			strings.EqualFold(entry.meta.Ref.Dataset, dataset) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (s *Store) healVPCBlockedIfNeeded(project string, now time.Time) {

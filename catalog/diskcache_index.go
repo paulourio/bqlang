@@ -1220,6 +1220,7 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 	if row.ScopeKind == "vpc_blocked" || row.Status == "forbidden" || row.Status == "vpc_blocked" {
 		c.markCoverageDirty()
 	}
+	c.markScheduleDirty()
 }
 
 func (c *diskCache) isVPCBlocked(project string, now time.Time) bool {

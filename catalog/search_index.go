@@ -198,7 +198,7 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	capLimit := min(limit, maxSearchCachedTablesLimit)
 
 	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
-	acc := newSearchAccumulator(filter)
+	acc := s.newSearchAccumulator(filter, now)
 
 	s.collectMemorySWRHits(acc, parsed, filter, now)
 
@@ -224,16 +224,29 @@ func (c *diskCache) canUseSWRIndex() bool {
 	return c.policy.maxTTL() > 0 || c.effectiveRetentionTTL() > 0
 }
 
-func (s *Store) isHitStale(project string, fetchedAt, now time.Time) bool {
+func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now time.Time) bool {
 	if fetchedAt.IsZero() {
 		return false
 	}
 
-	if s.isStaleFetch(fetchedAt) {
+	if a.store.isStaleFetch(fetchedAt) {
 		return true
 	}
 
-	ttl := s.policy.ttlForProject(project)
+	var ttl time.Duration
+	switch {
+	case project != "" && dataset != "":
+		projLower := strings.ToLower(strings.TrimSpace(project))
+		dsLower := strings.ToLower(strings.TrimSpace(dataset))
+		mv := a.snap.datasetMeta[datasetUsageKey{projectLower: projLower, datasetLower: dsLower}]
+		ttl = a.store.effectiveDatasetTTLWithSnapshot(a.cfg, project, dataset, a.snap, mv.newestTableNS, mv.unchangedStreak, now)
+	case project != "":
+		projLower := strings.ToLower(strings.TrimSpace(project))
+		streak := a.snap.projectMeta[projLower].unchangedStreak
+		ttl, _ = a.store.effectiveProjectTTLWithSnapshot(a.cfg, project, a.snap, streak, now)
+	default:
+		ttl = a.store.policy.ttlForProject(project)
+	}
 
 	return ttl > 0 && now.Sub(fetchedAt) > ttl
 }
@@ -487,12 +500,23 @@ type searchHitKey struct {
 }
 
 type searchAccumulator struct {
+	store  *Store
+	cfg    IndexConfig
+	snap   scheduleSnapshot
 	filter searchFilter
 	hits   map[searchHitKey]SearchHit
 }
 
-func newSearchAccumulator(filter searchFilter) *searchAccumulator {
+func (s *Store) newSearchAccumulator(filter searchFilter, now time.Time) *searchAccumulator {
+	var snap scheduleSnapshot
+	if s.disk != nil {
+		snap = s.disk.cachedScheduleSnapshot(now)
+	}
+
 	return &searchAccumulator{
+		store:  s,
+		cfg:    s.currentIndexConfig(),
+		snap:   snap,
 		filter: filter,
 		hits:   make(map[searchHitKey]SearchHit),
 	}
@@ -824,7 +848,7 @@ func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term stri
 				Project:      entry.summary.ID,
 				Name:         entry.summary.ID,
 				FriendlyName: entry.summary.FriendlyName,
-				Stale:        s.isHitStale(entry.summary.ID, entry.loadedAt, now),
+				Stale:        acc.isHitStale(entry.summary.ID, "", entry.loadedAt, now),
 				Source:       SearchSourceMemory,
 			})
 		}
@@ -880,7 +904,7 @@ func (s *Store) collectDatasetEntryHits(
 				Name:         ds.Ref.Dataset,
 				FriendlyName: ds.FriendlyName,
 				Location:     ds.Location,
-				Stale:        s.isHitStale(ds.Ref.Project, entry.loadedAt, now),
+				Stale:        acc.isHitStale(ds.Ref.Project, ds.Ref.Dataset, entry.loadedAt, now),
 				Source:       SearchSourceMemory,
 			})
 		}
@@ -898,7 +922,7 @@ func (s *Store) collectDatasetEntryHits(
 			Project: projLower,
 			Dataset: ds,
 			Name:    ds,
-			Stale:   s.isHitStale(projLower, entry.loadedAt, now),
+			Stale:   acc.isHitStale(projLower, ds, entry.loadedAt, now),
 			Source:  SearchSourceMemory,
 		})
 	}
@@ -992,7 +1016,7 @@ func (c *memTableCollector) visit(ref TableRef, tblType TableType, friendly stri
 		Name:         ref.Table,
 		TableType:    tblType,
 		FriendlyName: friendly,
-		Stale:        !static && c.store.isHitStale(ref.Project, fetchedAt, c.now),
+		Stale:        !static && c.acc.isHitStale(ref.Project, ref.Dataset, fetchedAt, c.now),
 		Source:       SearchSourceMemory,
 	})
 }
@@ -1043,7 +1067,7 @@ func (c *memTableCollector) addShard(ref TableRef, base, friendly string, fetche
 
 func (c *memTableCollector) flushGroups() {
 	for _, g := range c.groups {
-		stale := !g.hasStatic && c.store.isHitStale(g.project, g.latestFetch, c.now)
+		stale := !g.hasStatic && c.acc.isHitStale(g.project, g.dataset, g.latestFetch, c.now)
 		if g.count > 1 && c.filter.allowsKind(SearchKindShardGroup) {
 			c.acc.add(SearchHit{
 				Kind:         SearchKindShardGroup,
@@ -1106,7 +1130,7 @@ func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed pa
 			Dataset:     ref.Dataset,
 			Name:        ref.Table,
 			RoutineType: entry.meta.RoutineType,
-			Stale:       s.isHitStale(ref.Project, entry.fetchedAt, now),
+			Stale:       acc.isHitStale(ref.Project, ref.Dataset, entry.fetchedAt, now),
 			Source:      SearchSourceMemory,
 		})
 	}
@@ -1144,7 +1168,7 @@ func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed pars
 			Dataset:   ref.Dataset,
 			Name:      ref.Table,
 			ModelType: entry.meta.ModelType,
-			Stale:     s.isHitStale(ref.Project, entry.fetchedAt, now),
+			Stale:     acc.isHitStale(ref.Project, ref.Dataset, entry.fetchedAt, now),
 			Source:    SearchSourceMemory,
 		})
 	}
@@ -1303,7 +1327,7 @@ func (s *Store) scanProjectHits(
 			Project:      proj,
 			Name:         proj,
 			FriendlyName: friendly,
-			Stale:        s.isHitStale(proj, time.Unix(0, fetchedAt), now),
+			Stale:        acc.isHitStale(proj, "", time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
 		})
 	}
@@ -1450,7 +1474,7 @@ func (s *Store) scanDatasetHits(
 			Name:         ds,
 			FriendlyName: friendly,
 			Location:     loc,
-			Stale:        s.isHitStale(proj, time.Unix(0, fetchedAt), now),
+			Stale:        acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
 		})
 	}
@@ -2083,7 +2107,7 @@ func (s *Store) scanShardGroupHits(
 			tblType = TableTypeTable
 		}
 
-		stale := s.isHitStale(proj, time.Unix(0, fetchedAt), now)
+		stale := acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now)
 		if shardBase != "" && count > 1 && filter.allowsKind(SearchKindShardGroup) && len(newestTbl) > 8 {
 			acc.add(SearchHit{
 				Kind:         SearchKindShardGroup,
@@ -2159,7 +2183,7 @@ func (s *Store) scanPlainTableHits(
 			Name:         tbl,
 			TableType:    tblType,
 			FriendlyName: friendly,
-			Stale:        s.isHitStale(proj, time.Unix(0, fetchedAt), now),
+			Stale:        acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
 		})
 	}
