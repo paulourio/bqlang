@@ -810,22 +810,26 @@ func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig
 	fetchStarted := idx.store.fetchStartTime()
 	page, notModified, err := idx.store.rest.ListProjectsWithETag(ctx, reusableETag(prev, hasPrev, force))
 	if err != nil {
-		if errors.Is(err, ErrRateLimited) {
-			idx.recordRateLimit(err)
-
-			return false
-		}
-		idx.recordError(err)
-		idx.recordTransientListNeg("projects", "", "", now)
-
-		return false
+		return idx.handleProjectsListError(err, now)
 	}
 
 	idx.recordSuccess()
 	if notModified {
-		idx.touchProjectsNotModified(cfg, prev, fetchStarted)
+		if idx.touchProjectsNotModified(cfg, prev, page.ETag, fetchStarted) {
+			return true
+		}
 
-		return true
+		// Cached project rows were evicted while index_meta retained ETag:
+		// re-fetch unconditionally to repopulate cache.db.
+		if err = idx.limiter.wait(ctx); err != nil {
+			return false
+		}
+		fetchStarted = idx.store.fetchStartTime()
+		page, _, err = idx.store.rest.ListProjectsWithETag(ctx, "")
+		if err != nil {
+			return idx.handleProjectsListError(err, now)
+		}
+		idx.recordSuccess()
 	}
 
 	idx.persistProjectsPage(cfg, page, prev, hasPrev, fetchStarted)
@@ -833,9 +837,22 @@ func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig
 	return true
 }
 
-func (idx *catalogIndexer) touchProjectsNotModified(cfg IndexConfig, prev indexMetaRow, fetchStarted time.Time) {
+func (idx *catalogIndexer) handleProjectsListError(err error, now time.Time) bool {
+	if errors.Is(err, ErrRateLimited) {
+		idx.recordRateLimit(err)
+
+		return false
+	}
+	idx.recordError(err)
+	idx.recordTransientListNeg("projects", "", "", now)
+
+	return false
+}
+
+func (idx *catalogIndexer) touchProjectsNotModified(cfg IndexConfig, prev indexMetaRow, refreshedETag string, fetchStarted time.Time) bool {
 	idx.store.mu.Lock()
 	delete(idx.store.negCache, "list:projects")
+	memHasProjects := len(idx.store.projects) > 0
 	for k, entry := range idx.store.projects {
 		entry.loadedAt = fetchStarted
 		idx.store.projects[k] = entry
@@ -843,20 +860,25 @@ func (idx *catalogIndexer) touchProjectsNotModified(cfg IndexConfig, prev indexM
 	idx.store.mu.Unlock()
 
 	if idx.store.disk == nil {
-		return
+		return memHasProjects || prev.Status == "empty"
 	}
 
-	idx.store.disk.touchProjectsFetchedAt(fetchStarted)
+	if !idx.store.disk.touchProjectsFetchedAt(prev.Status == "empty", fetchStarted) {
+		return false
+	}
+
 	ttl := max(cfg.WarmRefreshTTL, idx.store.policy.baseTTL)
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "projects",
-		ETag:            prev.ETag,
+		ETag:            firstNonEmpty(refreshedETag, prev.ETag),
 		ContentHash:     prev.ContentHash,
 		UnchangedStreak: prev.UnchangedStreak + 1,
 		Status:          prev.Status,
 		FetchedAt:       fetchStarted.UnixNano(),
 		ExpiresAt:       fetchStarted.Add(ttl).UnixNano(),
 	}, fetchStarted)
+
+	return true
 }
 
 func (idx *catalogIndexer) persistProjectsPage(
@@ -1113,9 +1135,21 @@ func (idx *catalogIndexer) refreshProjectDatasets(ctx context.Context, cfg Index
 
 	idx.recordSuccess()
 	if notModified {
-		idx.touchProjectDatasetsNotModified(cfg, project, prev, fetchStarted)
+		if idx.touchProjectDatasetsNotModified(cfg, project, prev, page.ETag, fetchStarted) {
+			return true
+		}
 
-		return true
+		// Cached dataset_list_cache row was evicted while index_meta retained ETag:
+		// re-fetch unconditionally to recover the dataset list.
+		if err = idx.limiter.wait(ctx); err != nil {
+			return false
+		}
+		fetchStarted = idx.store.fetchStartTime()
+		page, _, err = idx.store.rest.ListDatasetSummariesWithETag(ctx, project, "")
+		if err != nil {
+			return idx.handleListError("project", project, "", err, now)
+		}
+		idx.recordSuccess()
 	}
 
 	idx.persistProjectDatasetPage(cfg, project, page, prev, hasPrev, fetchStarted)
@@ -1127,22 +1161,26 @@ func (idx *catalogIndexer) touchProjectDatasetsNotModified(
 	cfg IndexConfig,
 	project string,
 	prev indexMetaRow,
+	refreshedETag string,
 	fetchStarted time.Time,
-) {
+) bool {
 	key := strings.ToLower(project)
 	idx.store.mu.Lock()
 	delete(idx.store.negCache, "list:datasets:"+key)
-	if entry, ok := idx.store.datasetLists[key]; ok {
+	entry, hasMem := idx.store.datasetLists[key]
+	if hasMem && !entry.partial {
 		entry.loadedAt = fetchStarted
 		idx.store.datasetLists[key] = entry
 	}
 	idx.store.mu.Unlock()
 
 	if idx.store.disk == nil {
-		return
+		return hasMem && !entry.partial
 	}
 
-	idx.store.disk.touchDatasetListFetchedAt(project, fetchStarted)
+	if !idx.store.disk.touchDatasetListFetchedAt(project, fetchStarted) {
+		return false
+	}
 	idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
 
 	streak := prev.UnchangedStreak + 1
@@ -1150,7 +1188,7 @@ func (idx *catalogIndexer) touchProjectDatasetsNotModified(
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "project",
 		ProjectLower:    key,
-		ETag:            prev.ETag,
+		ETag:            firstNonEmpty(refreshedETag, prev.ETag),
 		ContentHash:     prev.ContentHash,
 		NewestTableNS:   max(prev.NewestTableNS, rolledNewestNS),
 		UnchangedStreak: streak,
@@ -1158,6 +1196,8 @@ func (idx *catalogIndexer) touchProjectDatasetsNotModified(
 		FetchedAt:       fetchStarted.UnixNano(),
 		ExpiresAt:       fetchStarted.Add(ttl).UnixNano(),
 	}, fetchStarted)
+
+	return true
 }
 
 func listNegCacheKey(scopeKind, project, dataset string) string {
@@ -1464,9 +1504,21 @@ func (idx *catalogIndexer) refreshDatasetTables(ctx context.Context, cfg IndexCo
 
 	idx.recordSuccess()
 	if notModified {
-		idx.touchDatasetTablesNotModified(cfg, project, dataset, prev, fetchStarted)
+		if idx.touchDatasetTablesNotModified(cfg, project, dataset, prev, page.ETag, fetchStarted) {
+			return true
+		}
 
-		return true
+		// Cached table_list_cache row was evicted while index_meta retained ETag:
+		// re-fetch unconditionally to recover the table list.
+		if err = idx.limiter.wait(ctx); err != nil {
+			return false
+		}
+		fetchStarted = idx.store.fetchStartTime()
+		page, _, err = idx.store.rest.ListTablesWithETag(ctx, project, dataset, "")
+		if err != nil {
+			return idx.handleListError("dataset", project, dataset, err, now)
+		}
+		idx.recordSuccess()
 	}
 
 	idx.persistDatasetTablesPage(cfg, project, dataset, page, prev, hasPrev, fetchStarted, true, "")
@@ -1478,22 +1530,26 @@ func (idx *catalogIndexer) touchDatasetTablesNotModified(
 	cfg IndexConfig,
 	project, dataset string,
 	prev indexMetaRow,
+	refreshedETag string,
 	fetchStarted time.Time,
-) {
+) bool {
 	key := strings.ToLower(project + "." + dataset)
 	idx.store.mu.Lock()
 	delete(idx.store.negCache, "list:tables:"+key)
-	if entry, ok := idx.store.tableLists[key]; ok {
+	entry, hasMem := idx.store.tableLists[key]
+	if hasMem && !entry.partial {
 		entry.loadedAt = fetchStarted
 		idx.store.tableLists[key] = entry
 	}
 	idx.store.mu.Unlock()
 
 	if idx.store.disk == nil {
-		return
+		return hasMem && !entry.partial
 	}
 
-	idx.store.disk.touchTableListFetchedAt(project, dataset, fetchStarted)
+	if !idx.store.disk.touchTableListFetchedAt(project, dataset, fetchStarted) {
+		return false
+	}
 	idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
 
 	streak := prev.UnchangedStreak + 1
@@ -1502,7 +1558,7 @@ func (idx *catalogIndexer) touchDatasetTablesNotModified(
 		ScopeKind:       "dataset",
 		ProjectLower:    strings.ToLower(project),
 		DatasetLower:    strings.ToLower(dataset),
-		ETag:            prev.ETag,
+		ETag:            firstNonEmpty(refreshedETag, prev.ETag),
 		ContentHash:     prev.ContentHash,
 		NewestTableNS:   prev.NewestTableNS,
 		UnchangedStreak: streak,
@@ -1510,6 +1566,8 @@ func (idx *catalogIndexer) touchDatasetTablesNotModified(
 		FetchedAt:       fetchStarted.UnixNano(),
 		ExpiresAt:       fetchStarted.Add(ttl).UnixNano(),
 	}, fetchStarted)
+
+	return true
 }
 
 func (idx *catalogIndexer) persistDatasetTablesPage(

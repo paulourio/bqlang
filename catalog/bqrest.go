@@ -359,7 +359,7 @@ func (c *RestClient) fetchAllProjects(ctx context.Context, ifNoneMatch string) (
 			return ProjectListPage{}, false, err
 		}
 		if notModified {
-			return ProjectListPage{}, true, nil
+			return ProjectListPage{ETag: respETag}, true, nil
 		}
 
 		if pageNum == 0 {
@@ -526,7 +526,7 @@ func (c *RestClient) fetchAllDatasetSummaries(ctx context.Context, projectID, if
 			return DatasetListPage{}, false, err
 		}
 		if notModified {
-			return DatasetListPage{}, true, nil
+			return DatasetListPage{ETag: respETag}, true, nil
 		}
 
 		if pageNum == 0 {
@@ -684,7 +684,7 @@ func (c *RestClient) fetchAllTablesPage(ctx context.Context, projectID, datasetI
 			return TableListPage{}, false, err
 		}
 		if notModified {
-			return TableListPage{}, true, nil
+			return TableListPage{ETag: respETag}, true, nil
 		}
 
 		if pageNum == 0 {

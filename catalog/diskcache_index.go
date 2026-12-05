@@ -1357,36 +1357,68 @@ func queryBlockedProjectsFromDB(ctx context.Context, db *sql.DB, nowNS int64) ma
 }
 
 // touchProjectsFetchedAt advances fetched_at on cached project_cache rows after
-// a conditional projects.list request returns HTTP 304 Not Modified.
-func (c *diskCache) touchProjectsFetchedAt(now time.Time) {
+// a conditional projects.list request returns HTTP 304 Not Modified. It returns
+// false when non-empty projects were expected but 0 rows exist (e.g., after
+// tier-2 eviction), signaling the caller to issue an unconditional 200 fetch.
+func (c *diskCache) touchProjectsFetchedAt(expectEmpty bool, now time.Time) bool {
 	if !c.canPersistProjects() {
-		return
+		return false
 	}
 
+	touched := false
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
-		_, _ = db.ExecContext(ctx, `UPDATE project_cache SET fetched_at = ?`, now.UnixNano())
+		res, err := db.ExecContext(ctx, `UPDATE project_cache SET fetched_at = ?`, now.UnixNano())
+		if err != nil {
+			return
+		}
+		if expectEmpty {
+			touched = true
+
+			return
+		}
+		affected, affErr := res.RowsAffected()
+		touched = affErr == nil && affected > 0
 	})
+
+	return touched
 }
 
 // touchDatasetListFetchedAt advances fetched_at on cached dataset list rows for
 // project after a conditional datasets.list request returns HTTP 304 Not Modified.
-func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) {
+// Serialized with bulkWriteMu to avoid racing with multi-chunk dataset writes,
+// and returns false if the non-partial parent row was evicted.
+func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) bool {
 	if !c.canPersistProjects() {
-		return
+		return false
 	}
 
 	projLower := strings.ToLower(strings.TrimSpace(project))
 	if projLower == "" {
-		return
+		return false
 	}
 
+	c.bulkWriteMu.Lock()
+	defer c.bulkWriteMu.Unlock()
+
 	nowNS := now.UnixNano()
+	touched := false
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE dataset_list_cache SET fetched_at = ? WHERE project_lower = ?`, nowNS, projLower); err != nil {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE dataset_list_cache SET fetched_at = ? WHERE project_lower = ? AND is_partial = 0`,
+			nowNS, projLower,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil || affected == 0 {
 			_ = tx.Rollback()
 
 			return
@@ -1396,35 +1428,49 @@ func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) {
 
 			return
 		}
-		_ = tx.Commit()
+		touched = tx.Commit() == nil
 	})
+
+	return touched
 }
 
 // touchTableListFetchedAt advances fetched_at on cached table list rows for
 // (project, dataset) after a conditional tables.list request returns HTTP 304
-// Not Modified.
-func (c *diskCache) touchTableListFetchedAt(project, dataset string, now time.Time) {
+// Not Modified. Serialized with bulkWriteMu to avoid racing with multi-chunk
+// table writes, and returns false if the non-partial parent row was evicted.
+func (c *diskCache) touchTableListFetchedAt(project, dataset string, now time.Time) bool {
 	if !c.canPersistProjects() {
-		return
+		return false
 	}
 
 	projLower := strings.ToLower(strings.TrimSpace(project))
 	dsLower := strings.ToLower(strings.TrimSpace(dataset))
 	if projLower == "" || dsLower == "" || isTempDataset(dsLower) {
-		return
+		return false
 	}
 
+	c.bulkWriteMu.Lock()
+	defer c.bulkWriteMu.Unlock()
+
 	nowNS := now.UnixNano()
+	touched := false
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return
 		}
-		if _, err = tx.ExecContext(
+		res, err := tx.ExecContext(
 			ctx,
-			`UPDATE table_list_cache SET fetched_at = ? WHERE project_lower = ? AND dataset_lower = ?`,
+			`UPDATE table_list_cache SET fetched_at = ? WHERE project_lower = ? AND dataset_lower = ? AND is_partial = 0`,
 			nowNS, projLower, dsLower,
-		); err != nil {
+		)
+		if err != nil {
+			_ = tx.Rollback()
+
+			return
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil || affected == 0 {
 			_ = tx.Rollback()
 
 			return
@@ -1438,6 +1484,8 @@ func (c *diskCache) touchTableListFetchedAt(project, dataset string, now time.Ti
 
 			return
 		}
-		_ = tx.Commit()
+		touched = tx.Commit() == nil
 	})
+
+	return touched
 }

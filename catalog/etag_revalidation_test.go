@@ -262,3 +262,128 @@ func TestIndexerETag304TouchesFetchedAtAndForceSkips304(t *testing.T) {
 	invRes := store.SearchCached(SearchRequest{Query: "invoices"})
 	require.Len(t, invRes.Hits, 1)
 }
+
+func TestIndexerETag304EvictedRowRecoversWithUnconditional200(t *testing.T) {
+	t.Parallel()
+
+	var (
+		tbl304  atomic.Int32
+		tbl200  atomic.Int32
+		ds304   atomic.Int32
+		clockMu sync.Mutex
+		now     = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	)
+	getClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return now
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inm := r.Header.Get("If-None-Match")
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.URL.Path {
+		case "/projects":
+			if inm == `"p-e1"` {
+				w.WriteHeader(http.StatusNotModified)
+
+				return
+			}
+			_, _ = w.Write([]byte(`{"etag":"\"p-e1\"","projects":[{"id":"p-evict"}]}`))
+
+		case "/projects/p-evict/datasets":
+			if inm == `"d-e1"` {
+				ds304.Add(1)
+				// Return a refreshed ETag response header on 304 (RFC 9110 §15.4.5).
+				w.Header().Set("ETag", `"d-e1-refreshed"`)
+				w.WriteHeader(http.StatusNotModified)
+
+				return
+			}
+			_, _ = w.Write([]byte(`{"etag":"\"d-e1\"","datasets":[{"datasetReference":{"projectId":"p-evict","datasetId":"ds1"},"location":"US"}]}`))
+
+		case "/projects/p-evict/datasets/ds1/tables":
+			if inm == `"t-e1"` {
+				tbl304.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+
+				return
+			}
+			tbl200.Add(1)
+			_, _ = w.Write([]byte(`{"etag":"\"t-e1\"","tables":[{"tableReference":{"projectId":"p-evict","datasetId":"ds1","tableId":"recovered_orders"},"type":"TABLE"}]}`))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(
+		opts,
+		WithClock(getClock),
+		WithIndexConfig(IndexConfig{
+			Enabled:              true,
+			WarmRefreshTTL:       24 * time.Hour,
+			ColdRefreshTTL:       24 * time.Hour,
+			MaxRequestsPerSecond: 1000,
+			MaxConcurrency:       1,
+		}),
+		WithRestClient(NewRestClient(
+			WithBaseURL(srv.URL),
+			WithHTTPClient(srv.Client()),
+			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.indexer.idlePoll = 10 * time.Millisecond
+
+	store.StartBackgroundIndex()
+	waitForCondition(t, func() bool {
+		return tbl200.Load() == 1 && store.CatalogIndexStatus().Stage == "idle"
+	}, "initial pass must populate table_list_cache and index_meta")
+
+	// Simulate tier-2 eviction deleting table_list_cache + table_list_entry_cache
+	// while tier-3 index_meta still holds ETag="t-e1" (Status="ok").
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	_, err = db.ExecContext(context.Background(), `DELETE FROM table_list_cache WHERE project_lower = 'p-evict' AND dataset_lower = 'ds1'`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(context.Background(), `DELETE FROM table_list_entry_cache WHERE project_lower = 'p-evict' AND dataset_lower = 'ds1'`)
+	require.NoError(t, err)
+	release()
+
+	store.mu.Lock()
+	delete(store.tableLists, "p-evict.ds1")
+	store.mu.Unlock()
+
+	// Advance past 24h expiry -> conditional request gets 304, touchTableListFetchedAt
+	// affects 0 rows, and indexer must immediately issue an unconditional 200 OK
+	// recovery fetch instead of blackholing ds1.
+	clockMu.Lock()
+	now = now.Add(25 * time.Hour)
+	tAfter25h := now
+	clockMu.Unlock()
+	store.indexer.wake()
+
+	waitForCondition(t, func() bool {
+		return tbl304.Load() == 1 && tbl200.Load() == 2 && ds304.Load() == 1 && store.CatalogIndexStatus().Stage == "idle"
+	}, "304 on evicted table_list_cache row must recover with an unconditional 200 OK fetch")
+
+	tables, _, loaded := store.disk.getTableList("p-evict", "ds1", tAfter25h)
+	require.True(t, loaded, "evicted table_list_cache row must be repopulated after unconditional 200 recovery")
+	require.Len(t, tables, 1)
+	assert.Equal(t, "recovered_orders", tables[0].Ref.Table)
+
+	// Verify refreshed ETag response header on datasets.list 304 was persisted to index_meta.
+	dsMeta, ok := store.disk.getIndexMeta("project", "", "p-evict", "")
+	require.True(t, ok)
+	assert.Equal(t, `"d-e1-refreshed"`, dsMeta.ETag, "refreshed ETag header from 304 Not Modified must be persisted")
+}

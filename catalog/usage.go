@@ -487,6 +487,10 @@ func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS
 		VALUES ('dataset', '', ?, ?, ?, 'unindexed', ?, ?)
 		ON CONFLICT(scope_kind, billing_lower, project_lower, dataset_lower) DO UPDATE SET
 			newest_table_ns = MAX(index_meta.newest_table_ns, excluded.newest_table_ns),
+			fetched_at      = CASE
+				WHEN index_meta.status = 'unindexed' THEN MAX(index_meta.fetched_at, excluded.fetched_at)
+				ELSE index_meta.fetched_at
+			END,
 			expires_at      = CASE
 				WHEN index_meta.status = 'unindexed' THEN MAX(index_meta.expires_at, excluded.expires_at)
 				ELSE index_meta.expires_at
