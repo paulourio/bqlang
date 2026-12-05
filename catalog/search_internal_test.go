@@ -531,33 +531,201 @@ func TestSearchQueryPlansUseExpectedIndexes(t *testing.T) {
 	)
 	assert.Contains(t, plan2SegCollapsed, "idx_table_list_entry_ds_table", "2-segment collapsed ds.tbl query must use idx_table_list_entry_ds_table: %s", plan2SegCollapsed)
 
-	// 2. 1-segment shard prefix lookup uses idx_table_list_entry_shard without TEMP B-TREE for GROUP BY.
+	// 2. 1-segment shard prefix lookup uses partial idx_table_list_entry_shard without TEMP B-TREE for GROUP BY.
 	planShard := explain(
 		`SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
 		   FROM table_list_entry_cache
-		  WHERE shard_base_lower >= ? AND shard_base_lower < ?
+		  WHERE shard_base_lower != ''
+		    AND shard_base_lower >= ? AND shard_base_lower < ?
 		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
 		  GROUP BY shard_base_lower, project_lower, dataset_lower
 		 HAVING MAX(fetched_at) >= ?
 		  LIMIT ?`,
 		"ev", "ew", cutoff, 256,
 	)
-	assert.Contains(t, planShard, "idx_table_list_entry_shard", "shard prefix query must use idx_table_list_entry_shard: %s", planShard)
+	assert.Contains(t, planShard, "idx_table_list_entry_shard", "shard prefix query must use partial idx_table_list_entry_shard: %s", planShard)
 	assert.NotContains(t, planShard, "TEMP B-TREE", "shard prefix GROUP BY must follow index order without TEMP B-TREE: %s", planShard)
 
-	// 3. 1-segment substring lookup avoids idx_table_list_entry_fetched and TEMP B-TREE sort.
+	// 3. 1-segment collapsed plain prefix (P0-1) uses idx_table_list_entry_table with NO idx_table_list_entry_shard and NO TEMP B-TREE.
+	planPlain := explain(
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		   FROM table_list_entry_cache
+		  WHERE table_lower >= ? AND table_lower < ?
+		    AND +shard_base_lower = ''
+		    AND +fetched_at >= ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		  ORDER BY table_lower ASC
+		  LIMIT ?`,
+		"ord", "ore", cutoff, 256,
+	)
+	assert.Contains(t, planPlain, "idx_table_list_entry_table", "1-segment collapsed plain prefix must use idx_table_list_entry_table: %s", planPlain)
+	assert.NotContains(t, planPlain, "idx_table_list_entry_shard", "1-segment collapsed plain prefix must never invert onto idx_table_list_entry_shard: %s", planPlain)
+	assert.NotContains(t, planPlain, "TEMP B-TREE", "1-segment collapsed plain prefix must not build a TEMP B-TREE: %s", planPlain)
+
+	// 4. 10-project +project_lower IN (...) filter preserves shard & table index order with NO TEMP B-TREE (P0-1).
+	planShardIN := explain(
+		`SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
+		   FROM table_list_entry_cache
+		  WHERE shard_base_lower != ''
+		    AND shard_base_lower >= ? AND shard_base_lower < ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		    AND +project_lower IN (?,?,?,?,?,?,?,?,?,?)
+		  GROUP BY shard_base_lower, project_lower, dataset_lower
+		 HAVING MAX(fetched_at) >= ?
+		  LIMIT ?`,
+		"ev", "ew", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", cutoff, 256,
+	)
+	assert.Contains(t, planShardIN, "idx_table_list_entry_shard", "10-project shard prefix must stay on idx_table_list_entry_shard: %s", planShardIN)
+	assert.NotContains(t, planShardIN, "TEMP B-TREE", "10-project shard prefix must not build a TEMP B-TREE: %s", planShardIN)
+
+	planPlainIN := explain(
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		   FROM table_list_entry_cache
+		  WHERE table_lower >= ? AND table_lower < ?
+		    AND +shard_base_lower = ''
+		    AND +fetched_at >= ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		    AND +project_lower IN (?,?,?,?,?,?,?,?,?,?)
+		  ORDER BY table_lower ASC
+		  LIMIT ?`,
+		"ord", "ore", cutoff, "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", 256,
+	)
+	assert.Contains(t, planPlainIN, "idx_table_list_entry_table", "10-project plain prefix must stay on idx_table_list_entry_table: %s", planPlainIN)
+	assert.NotContains(t, planPlainIN, "TEMP B-TREE", "10-project plain prefix must not build a TEMP B-TREE: %s", planPlainIN)
+
+	// 5. 1-segment substring lookup avoids idx_table_list_entry_shard, idx_table_list_entry_fetched, and TEMP B-TREE sort.
 	planSub := explain(
 		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 		   FROM table_list_entry_cache
-		  WHERE shard_base_lower = ''
+		  WHERE +shard_base_lower = ''
 		    AND instr(table_lower, ?) > 1
 		    AND +fetched_at >= ?
 		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
 		  LIMIT ?`,
 		"daily", cutoff, 256,
 	)
+	assert.NotContains(t, planSub, "idx_table_list_entry_shard", "substring scan must not invert onto idx_table_list_entry_shard: %s", planSub)
 	assert.NotContains(t, planSub, "idx_table_list_entry_fetched", "substring scan must not pick idx_table_list_entry_fetched: %s", planSub)
 	assert.NotContains(t, planSub, "TEMP B-TREE", "substring scan must not build a TEMP B-TREE: %s", planSub)
+}
+
+func TestSchemaV2ToV3MigrationPartialShardIndexAndEntryCount(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	dbPath := filepath.Join(cacheDir, DiskCacheFilename)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Build a realistic schema v2 cache.db with the old full shard index,
+	// idx_table_list_entry_fetched, and no table_list_cache.entry_count column.
+	rawDB, err := sql.Open(sqliteDriverName, sqliteCacheDSN(dbPath))
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(t.Context(), `
+		CREATE TABLE table_list_cache (
+			project_lower TEXT NOT NULL,
+			dataset_lower TEXT NOT NULL,
+			project       TEXT NOT NULL,
+			dataset       TEXT NOT NULL,
+			payload       BLOB NOT NULL,
+			fetched_at    INTEGER NOT NULL,
+			is_empty      INTEGER NOT NULL DEFAULT 0,
+			is_partial    INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (project_lower, dataset_lower)
+		);
+		CREATE TABLE table_list_entry_cache (
+			project_lower    TEXT NOT NULL,
+			dataset_lower    TEXT NOT NULL,
+			table_lower      TEXT NOT NULL,
+			project          TEXT NOT NULL,
+			dataset          TEXT NOT NULL,
+			table_name       TEXT NOT NULL,
+			table_type       TEXT NOT NULL DEFAULT '',
+			friendly_name    TEXT NOT NULL DEFAULT '',
+			shard_base_lower TEXT NOT NULL DEFAULT '',
+			fetched_at       INTEGER NOT NULL,
+			PRIMARY KEY (project_lower, dataset_lower, table_lower)
+		);
+		CREATE INDEX idx_table_list_entry_table ON table_list_entry_cache (table_lower);
+		CREATE INDEX idx_table_list_entry_ds_table ON table_list_entry_cache (dataset_lower, table_lower);
+		CREATE INDEX idx_table_list_entry_fetched ON table_list_entry_cache (fetched_at);
+		CREATE INDEX idx_table_list_entry_shard ON table_list_entry_cache (shard_base_lower, project_lower, dataset_lower);
+		PRAGMA user_version = 2;
+	`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(
+		t.Context(),
+		`INSERT INTO table_list_cache (project_lower, dataset_lower, project, dataset, payload, fetched_at, is_empty, is_partial)
+		 VALUES ('p1', 'ds1', 'p1', 'ds1', X'00', ?, 0, 0)`,
+		now.UnixNano(),
+	)
+	require.NoError(t, err)
+	for _, tbl := range []struct{ name, shard string }{
+		{"orders", ""},
+		{"events_20260601", "events_"},
+		{"events_20260602", "events_"},
+	} {
+		_, err = rawDB.ExecContext(
+			t.Context(),
+			`INSERT INTO table_list_entry_cache (project_lower, dataset_lower, table_lower, project, dataset, table_name, table_type, friendly_name, shard_base_lower, fetched_at)
+			 VALUES ('p1', 'ds1', ?, 'p1', 'ds1', ?, 'TABLE', '', ?, ?)`,
+			tbl.name, tbl.name, tbl.shard, now.UnixNano(),
+		)
+		require.NoError(t, err)
+	}
+	require.NoError(t, rawDB.Close())
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = cacheDir
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Opening the store must migrate user_version 2 -> 3 cleanly.
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+
+	var userVersion int
+	require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&userVersion))
+	assert.Equal(t, catalogIndexSchemaVersion, userVersion)
+
+	// idx_table_list_entry_shard must now be a partial index (WHERE shard_base_lower != '').
+	var shardIdxSQL string
+	require.NoError(t, db.QueryRowContext(
+		t.Context(),
+		`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_table_list_entry_shard'`,
+	).Scan(&shardIdxSQL))
+	assert.Contains(t, shardIdxSQL, "WHERE shard_base_lower != ''")
+
+	// idx_table_list_entry_fetched must have been dropped (P2-5).
+	var fetchedIdxCnt int
+	require.NoError(t, db.QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_table_list_entry_fetched'`,
+	).Scan(&fetchedIdxCnt))
+	assert.Equal(t, 0, fetchedIdxCnt)
+
+	// entry_count must be backfilled to 3 and reflected in IndexCoverage.
+	var entryCount int
+	require.NoError(t, db.QueryRowContext(
+		t.Context(),
+		`SELECT entry_count FROM table_list_cache WHERE project_lower = 'p1' AND dataset_lower = 'ds1'`,
+	).Scan(&entryCount))
+	assert.Equal(t, 3, entryCount)
+
+	// deleteTable must decrement entry_count cleanly.
+	release()
+	store.disk.deleteTable(TableRef{Project: "p1", Dataset: "ds1", Table: "orders"})
+	db2, release2, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	defer release2()
+	require.NoError(t, db2.QueryRowContext(
+		t.Context(),
+		`SELECT entry_count FROM table_list_cache WHERE project_lower = 'p1' AND dataset_lower = 'ds1'`,
+	).Scan(&entryCount))
+	assert.Equal(t, 2, entryCount)
 }
 
 func TestDiskIndexDatasetAndProjectBoundsControlVsOverBound(t *testing.T) {

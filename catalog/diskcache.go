@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS table_list_cache (
 	fetched_at    INTEGER NOT NULL,
 	is_empty      INTEGER NOT NULL DEFAULT 0,
 	is_partial    INTEGER NOT NULL DEFAULT 0,
+	entry_count   INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (project_lower, dataset_lower)
 );
 
@@ -107,8 +108,8 @@ CREATE INDEX IF NOT EXISTS idx_table_list_entry_table
 	ON table_list_entry_cache (table_lower);
 CREATE INDEX IF NOT EXISTS idx_table_list_entry_ds_table
 	ON table_list_entry_cache (dataset_lower, table_lower);
-CREATE INDEX IF NOT EXISTS idx_table_list_entry_fetched
-	ON table_list_entry_cache (fetched_at);
+-- idx_table_list_entry_shard (partial WHERE shard_base_lower != '') is created
+-- in ensureSchemaMigrations after ALTER TABLE adds shard_base_lower on v0/v1 DBs.
 
 CREATE TABLE IF NOT EXISTS project_cache (
 	project_lower TEXT PRIMARY KEY,
@@ -1220,14 +1221,27 @@ func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef
 		return
 	}
 
-	if _, err := tx.ExecContext(
+	res, execErr := tx.ExecContext(
 		ctx,
 		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
 		projLower,
 		dsLower,
 		tblLower,
-	); err != nil {
+	)
+	if execErr != nil {
 		return
+	}
+
+	if affected, affErr := res.RowsAffected(); affErr == nil && affected > 0 {
+		_, _ = tx.ExecContext(
+			ctx,
+			`UPDATE table_list_cache
+			    SET entry_count = MAX(0, entry_count - ?)
+			  WHERE project_lower = ? AND dataset_lower = ?`,
+			affected,
+			projLower,
+			dsLower,
+		)
 	}
 
 	_ = tx.Commit()

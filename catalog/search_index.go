@@ -1192,7 +1192,7 @@ func qualifiedFilters(parsed parsedSearchQuery) (projFilter, dsFilter, term stri
 	}
 }
 
-func projectFilterSQL(filter searchFilter) (string, []any) {
+func projectFilterSQL(filter searchFilter, disallowIndex bool) (string, []any) {
 	n := len(filter.allowedProjects)
 	if n == 0 || n > maxSQLProjectInFilter {
 		return "", nil
@@ -1209,7 +1209,12 @@ func projectFilterSQL(filter searchFilter) (string, []any) {
 		args[i] = p
 	}
 
-	return ` AND project_lower IN (` + sqlPlaceholders(len(projs)) + `)`, args
+	col := "project_lower"
+	if disallowIndex {
+		col = "+project_lower"
+	}
+
+	return ` AND ` + col + ` IN (` + sqlPlaceholders(len(projs)) + `)`, args
 }
 
 func appendSQLArgs(head, mid []any, tail ...any) []any {
@@ -1241,19 +1246,20 @@ func (s *Store) collectDiskSWRHits(
 	ctx := diskReadContext()
 	cutoff := now.Add(-retention).UnixNano()
 	sqlLimit := min(max(capLimit*4, 256), maxDiskSearchRows)
-	projClause, projArgs := projectFilterSQL(filter)
+	projClauseIdx, projArgs := projectFilterSQL(filter, false)
+	projClauseNoIdx, _ := projectFilterSQL(filter, true)
 
 	var queryErr error
 	if len(parsed.segments) == 1 && filter.allowsKind(SearchKindProject) {
-		queryErr = s.queryDiskProjectsSWR(ctx, db, acc, parsed.segments[0], projClause, projArgs, cutoff, sqlLimit, now)
+		queryErr = s.queryDiskProjectsSWR(ctx, db, acc, parsed.segments[0], projClauseIdx, projArgs, cutoff, sqlLimit, now)
 	}
 
 	if queryErr == nil && len(parsed.segments) <= 2 && filter.allowsKind(SearchKindDataset) {
-		queryErr = s.queryDiskDatasetsSWR(ctx, db, acc, parsed, projClause, projArgs, cutoff, sqlLimit, now)
+		queryErr = s.queryDiskDatasetsSWR(ctx, db, acc, parsed, projClauseNoIdx, projArgs, cutoff, sqlLimit, now)
 	}
 
 	if queryErr == nil && filter.wantsTablesOrShards() {
-		queryErr = s.queryDiskTablesSWR(ctx, db, acc, parsed, filter, projClause, projArgs, cutoff, sqlLimit, capLimit, now)
+		queryErr = s.queryDiskTablesSWR(ctx, db, acc, parsed, filter, projClauseNoIdx, projArgs, cutoff, sqlLimit, capLimit, now)
 	}
 
 	release()
@@ -1563,7 +1569,8 @@ func (s *Store) queryDiskTables1SegCollapsed(
 	if hasUpper {
 		qShard := `SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
 			         FROM table_list_entry_cache
-			        WHERE shard_base_lower >= ? AND shard_base_lower < ?
+			        WHERE shard_base_lower != ''
+			          AND shard_base_lower >= ? AND shard_base_lower < ?
 			          AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			        GROUP BY shard_base_lower, project_lower, dataset_lower
 			       HAVING MAX(fetched_at) >= ?
@@ -1575,7 +1582,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 		qPlain := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 			         FROM table_list_entry_cache
 			        WHERE table_lower >= ? AND table_lower < ?
-			          AND shard_base_lower = ''
+			          AND +shard_base_lower = ''
 			          AND +fetched_at >= ?
 			          AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			        ORDER BY table_lower ASC
@@ -1603,7 +1610,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 
 	qPlainSub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 		            FROM table_list_entry_cache
-		           WHERE shard_base_lower = ''
+		           WHERE +shard_base_lower = ''
 		             AND instr(table_lower, ?) > 1
 		             AND +fetched_at >= ?
 		             AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `

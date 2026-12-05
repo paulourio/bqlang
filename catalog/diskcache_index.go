@@ -12,10 +12,15 @@ import (
 )
 
 const (
-	// catalogIndexSchemaVersion marks a SQLite cache.db migrated to schema v2
-	// (project_cache, dataset_list_entry_cache, dataset_usage, index_meta,
-	// indexer_lease, is_empty/is_partial flags, and shard_base_lower).
-	catalogIndexSchemaVersion = 2
+	// catalogIndexV2SchemaVersion marks schema v2 (project_cache,
+	// dataset_list_entry_cache, dataset_usage, index_meta, indexer_lease,
+	// is_empty/is_partial flags, and shard_base_lower).
+	catalogIndexV2SchemaVersion = 2
+
+	// catalogIndexSchemaVersion marks schema v3 (partial idx_table_list_entry_shard
+	// WHERE shard_base_lower != '', table_list_cache.entry_count, and removal of
+	// redundant idx_table_list_entry_fetched).
+	catalogIndexSchemaVersion = 3
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -151,7 +156,7 @@ func (c *diskCache) markCoverageDirty() {
 }
 
 // ensureSchemaMigrations upgrades cache.db sequentially across PRAGMA
-// user_version 0 -> 1 -> 2, preserving legacy v0/v1 data.
+// user_version 0 -> 1 -> 2 -> 3, preserving legacy v0/v1/v2 data.
 func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) error {
 	var userVersion int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
@@ -162,17 +167,80 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		return nil
 	}
 
-	if err := ensureV2ColumnsAndIndexes(ctx, db); err != nil {
-		return err
-	}
+	if userVersion < catalogIndexV2SchemaVersion {
+		if err := ensureV2ColumnsAndIndexes(ctx, db); err != nil {
+			return err
+		}
 
-	if userVersion < tableListEntrySchemaVersion {
-		if err := c.ensureTableListEntryBackfill(ctx, db); err != nil {
+		if userVersion < tableListEntrySchemaVersion {
+			if err := c.ensureTableListEntryBackfill(ctx, db); err != nil {
+				return err
+			}
+		}
+
+		if err := c.ensureCatalogIndexBackfillV2(ctx, db); err != nil {
 			return err
 		}
 	}
 
-	return c.ensureCatalogIndexBackfillV2(ctx, db)
+	return ensureSchemaV3(ctx, db)
+}
+
+func ensureSchemaV3(ctx context.Context, db *sql.DB) error {
+	hasEntryCount, err := tableHasColumn(ctx, db, "table_list_cache", "entry_count")
+	if err != nil {
+		return err
+	}
+
+	if !hasEntryCount {
+		if _, err := db.ExecContext(
+			ctx,
+			`ALTER TABLE table_list_cache ADD COLUMN entry_count INTEGER NOT NULL DEFAULT 0`,
+		); err != nil {
+			return fmt.Errorf("add column table_list_cache.entry_count: %w", err)
+		}
+	}
+
+	if _, err := db.ExecContext(
+		ctx,
+		`UPDATE table_list_cache
+		    SET entry_count = (
+		        SELECT COUNT(*)
+		          FROM table_list_entry_cache e
+		         WHERE e.project_lower = table_list_cache.project_lower
+		           AND e.dataset_lower = table_list_cache.dataset_lower
+		    )
+		  WHERE entry_count = 0 AND is_empty = 0`,
+	); err != nil {
+		return fmt.Errorf("backfill table_list_cache.entry_count: %w", err)
+	}
+
+	// Replace full idx_table_list_entry_shard with a partial index so unsharded
+	// rows (shard_base_lower = '') never pollute the shard index or invert plans (P0-1).
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_table_list_entry_shard`); err != nil {
+		return fmt.Errorf("drop legacy idx_table_list_entry_shard: %w", err)
+	}
+
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_table_list_entry_shard
+		   ON table_list_entry_cache (shard_base_lower, project_lower, dataset_lower)
+		   WHERE shard_base_lower != ''`,
+	); err != nil {
+		return fmt.Errorf("create partial idx_table_list_entry_shard: %w", err)
+	}
+
+	// Drop redundant idx_table_list_entry_fetched now that entry_count tracks
+	// table totals and search queries avoid fetched_at scans (P2-5).
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS idx_table_list_entry_fetched`); err != nil {
+		return fmt.Errorf("drop idx_table_list_entry_fetched: %w", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+		return fmt.Errorf("set user_version = 3: %w", err)
+	}
+
+	return nil
 }
 
 func ensureV2ColumnsAndIndexes(ctx context.Context, db *sql.DB) error {
@@ -206,7 +274,8 @@ func ensureV2ColumnsAndIndexes(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(
 		ctx,
 		`CREATE INDEX IF NOT EXISTS idx_table_list_entry_shard
-		   ON table_list_entry_cache (shard_base_lower, project_lower, dataset_lower)`,
+		   ON table_list_entry_cache (shard_base_lower, project_lower, dataset_lower)
+		   WHERE shard_base_lower != ''`,
 	); err != nil {
 		return fmt.Errorf("create idx_table_list_entry_shard: %w", err)
 	}
@@ -904,9 +973,10 @@ func (c *diskCache) writeTableListChunks(
 	now time.Time,
 ) bool {
 	fetchedAt := now.UnixNano()
+	totalCount := len(items)
 	if len(items) <= maxBulkWriteChunkRows {
 		return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
-			return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, items, fetchedAt, false)
+			return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, totalCount, items, fetchedAt, false)
 		})
 	}
 
@@ -926,7 +996,7 @@ func (c *diskCache) writeTableListChunks(
 	}
 
 	return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
-		return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, items[lastStart:], writeTS, true)
+		return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, totalCount, items[lastStart:], writeTS, true)
 	})
 }
 
@@ -936,6 +1006,7 @@ func writeTableListAtomic(
 	project, dataset string,
 	payload []byte,
 	isEmpty, isPartial bool,
+	entryCount int,
 	batch []TableSummary,
 	fetchedAt int64,
 	keepMatchingFetchedAt bool,
@@ -952,15 +1023,16 @@ func writeTableListAtomic(
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO table_list_cache (
-			project_lower, dataset_lower, project, dataset, payload, fetched_at, is_empty, is_partial
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			project_lower, dataset_lower, project, dataset, payload, fetched_at, is_empty, is_partial, entry_count
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
-			project    = excluded.project,
-			dataset    = excluded.dataset,
-			payload    = excluded.payload,
-			fetched_at = excluded.fetched_at,
-			is_empty   = excluded.is_empty,
-			is_partial = excluded.is_partial`,
+			project     = excluded.project,
+			dataset     = excluded.dataset,
+			payload     = excluded.payload,
+			fetched_at  = excluded.fetched_at,
+			is_empty    = excluded.is_empty,
+			is_partial  = excluded.is_partial,
+			entry_count = excluded.entry_count`,
 		projLower,
 		dsLower,
 		project,
@@ -969,6 +1041,7 @@ func writeTableListAtomic(
 		fetchedAt,
 		boolToInt(isEmpty),
 		boolToInt(isPartial),
+		entryCount,
 	); err != nil {
 		return fmt.Errorf("upsert table_list_cache: %w", err)
 	}
@@ -1321,8 +1394,7 @@ func (c *diskCache) queryCoverageFromDB(now time.Time) (IndexCoverage, map[strin
 	cov.BlockedProjects = len(blocked)
 
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_entry_cache`).Scan(&cov.KnownDatasets)
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_cache`).Scan(&cov.IndexedDatasets)
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_entry_cache`).Scan(&cov.IndexedTables)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(entry_count), 0) FROM table_list_cache`).Scan(&cov.IndexedDatasets, &cov.IndexedTables)
 
 	return cov, blocked, true
 }
