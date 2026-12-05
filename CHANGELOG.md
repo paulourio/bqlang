@@ -2,6 +2,24 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.19.0] - 2026-12-05
+
+### Added
+
+- Catalog search spans projects, datasets, tables, and date-sharded table groups. Consumers can use `Store.SearchCached` for immediate local results and `Store.Search` to refresh them.
+- A background catalog indexer coordinates work across processes through a SQLite lease. It prioritizes recently used datasets and uses ETags to revalidate cached project, dataset, and table lists. Regional indexing through `INFORMATION_SCHEMA.TABLES` is opt-in and supports a billing limit.
+
+### Changed
+
+- The catalog cache migrates to schema v3. New indexes support shard searches, and the indexer batches SQLite writes.
+- Editor snapshots share analysis results for unchanged statements. On 64-bit systems, lexical tokens use 12 bytes each, down from 24. Semantic highlighting reuses the scanner's unchanged token ranges after an edit.
+- Standalone SQL tokenization accepts inputs up to 2,147,483,647 bytes. The language server retains its 16 MiB document limit.
+
+### Fixed
+
+- Completion handles unfinished backtick-quoted identifiers before a trailing `FROM` clause and preserves the casing of quoted names.
+- Catalog refresh handles cached rows evicted before an HTTP 304 response and updates stored ETags when revalidation returns a new one.
+
 ## [1.18.0] - 2026-12-04
 
 ### Added
