@@ -171,8 +171,12 @@ func (s *Store) RefreshAll() RefreshStats {
 
 	clear(s.datasetLists)
 	clear(s.tableLists)
+	if !s.opts.BigQueryAPIEnabled {
+		clear(s.projects)
+	}
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
+	s.liveSearchRateLimitUntil = time.Time{}
 	clear(s.semanticRecheckAt)
 	s.maxSemanticRecheckWindow = 0
 	clear(s.viewProbeNeg)

@@ -48,7 +48,7 @@ func (s *Store) PutTableList(project, dataset string, tables []TableSummary) {
 	clean := normalizeTableSummaries(proj, ds, tables)
 	key := strings.ToLower(proj + "." + ds)
 	negKey := "list:tables:" + key
-	now := s.now()
+	now := s.fetchStartTime()
 
 	s.mu.Lock()
 	if s.closed {
@@ -63,6 +63,7 @@ func (s *Store) PutTableList(project, dataset string, tables []TableSummary) {
 
 	if s.disk != nil {
 		s.disk.putTableList(proj, ds, clean, now)
+		s.healVPCBlockedIfNeeded(proj, now)
 	}
 }
 
@@ -95,6 +96,7 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 			Ref:          ref,
 			Type:         ts.Type,
 			FriendlyName: ts.FriendlyName,
+			CreationTime: ts.CreationTime,
 		})
 	}
 

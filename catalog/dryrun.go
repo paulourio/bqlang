@@ -335,14 +335,6 @@ func mapDryRunHTTPStatus(statusCode int, body []byte) error {
 		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
 	}
 
-	if statusCode == http.StatusForbidden {
-		if msg := extractBigQueryErrorMessage(body); msg != "" {
-			return fmt.Errorf("%w: http %d: %s", ErrUnauthorized, statusCode, msg)
-		}
-
-		return fmt.Errorf("%w: http %d", ErrUnauthorized, statusCode)
-	}
-
 	return mapHTTPStatus(statusCode, body)
 }
 

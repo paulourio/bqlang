@@ -412,6 +412,7 @@ func (s *Store) ClearNegativeCache() {
 	s.mu.Lock()
 	clear(s.negCache)
 	clear(s.liveRecheckAt)
+	s.liveSearchRateLimitUntil = time.Time{}
 	clear(s.dryRunNeg)
 	s.bumpDryRunGenLocked()
 	clear(s.pendingPartitionHints)
@@ -902,6 +903,7 @@ func (s *Store) processFetch(ref TableRef) {
 		meta = meta.Clone()
 		meta.Normalize(ref)
 		s.writeDiskCache(meta, fetchStarted)
+		s.healVPCBlockedIfNeeded(ref.Project, now)
 	} else if errors.Is(err, ErrTableNotFound) && s.disk != nil && ref.IsComplete() {
 		// Delete the disk rows before clearing pending or releasing s.mu so a
 		// concurrent lookup cannot resurrect the deleted table from disk.

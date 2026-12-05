@@ -18,6 +18,7 @@ const (
 	catalogIndexSchemaVersion = 2
 
 	maxDiskCacheProjects         = 10_000
+	maxDiskCacheIndexMeta        = 50_000
 	maxIndexedDatasetsPerProject = 10_000
 	maxBulkWriteChunkRows        = 500
 	coverageRefreshInterval      = 5 * time.Second
@@ -644,6 +645,53 @@ func (c *diskCache) runDiskWriteChunk(now time.Time, pruneAfter bool, fn func(ct
 	return true
 }
 
+func (c *diskCache) nextBulkWriteTimestamp(fetchedAt int64) int64 {
+	for {
+		prev := c.lastBulkWriteNS.Load()
+		next := fetchedAt
+		if next <= prev {
+			next = prev + 1
+		}
+		if c.lastBulkWriteNS.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
+}
+
+func (c *diskCache) writeDatasetListChunks(
+	projLower, project string,
+	payload []byte,
+	isEmpty, partial bool,
+	items []DatasetSummary,
+	now time.Time,
+) bool {
+	fetchedAt := now.UnixNano()
+	if len(items) <= maxBulkWriteChunkRows {
+		return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
+			return writeDatasetListAtomic(ctx, db, projLower, project, payload, isEmpty, partial, items, fetchedAt, false)
+		})
+	}
+
+	c.bulkWriteMu.Lock()
+	defer c.bulkWriteMu.Unlock()
+
+	writeTS := c.nextBulkWriteTimestamp(fetchedAt)
+	lastStart := ((len(items) - 1) / maxBulkWriteChunkRows) * maxBulkWriteChunkRows
+
+	for start := 0; start < lastStart; start += maxBulkWriteChunkRows {
+		end := start + maxBulkWriteChunkRows
+		if !c.runDiskWriteChunk(now, false, func(ctx context.Context, db *sql.DB) error {
+			return upsertDatasetEntriesBatch(ctx, db, projLower, project, items[start:end], writeTS)
+		}) {
+			return false
+		}
+	}
+
+	return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
+		return writeDatasetListAtomic(ctx, db, projLower, project, payload, isEmpty, partial, items[lastStart:], writeTS, true)
+	})
+}
+
 // putDatasetListSummaries persists a project's dataset listing into
 // dataset_list_cache (maintaining is_empty / is_partial flags) and
 // dataset_list_entry_cache.
@@ -670,7 +718,6 @@ func (c *diskCache) putDatasetListSummaries(project string, datasets []DatasetSu
 		return
 	}
 
-	fetchedAt := now.UnixNano()
 	projLower := strings.ToLower(project)
 
 	maxIndexed := c.maxIndexedDatasets
@@ -688,33 +735,22 @@ func (c *diskCache) putDatasetListSummaries(project string, datasets []DatasetSu
 		)
 	}
 
-	firstEnd := min(limit, maxBulkWriteChunkRows)
-	if !c.runDiskWriteChunk(now, firstEnd == limit, func(ctx context.Context, db *sql.DB) error {
-		return writeDatasetListParentAndFirstChunk(ctx, db, projLower, project, payload, isEmpty, partial, clean[:firstEnd], fetchedAt)
-	}) {
+	if !c.writeDatasetListChunks(projLower, project, payload, isEmpty, partial, clean[:limit], now) {
 		return
-	}
-
-	for start := firstEnd; start < limit; start += maxBulkWriteChunkRows {
-		end := min(start+maxBulkWriteChunkRows, limit)
-		if !c.runDiskWriteChunk(now, end == limit, func(ctx context.Context, db *sql.DB) error {
-			return upsertDatasetEntriesBatch(ctx, db, projLower, project, clean[start:end], fetchedAt)
-		}) {
-			return
-		}
 	}
 
 	c.markCoverageDirty()
 }
 
-func writeDatasetListParentAndFirstChunk(
+func writeDatasetListAtomic(
 	ctx context.Context,
 	db *sql.DB,
 	projLower, project string,
 	payload []byte,
 	isEmpty, isPartial bool,
-	firstBatch []DatasetSummary,
+	batch []DatasetSummary,
 	fetchedAt int64,
+	keepMatchingFetchedAt bool,
 ) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -743,17 +779,30 @@ func writeDatasetListParentAndFirstChunk(
 		return fmt.Errorf("upsert dataset_list_cache: %w", err)
 	}
 
-	if _, err := tx.ExecContext(
-		ctx,
-		`DELETE FROM dataset_list_entry_cache WHERE project_lower = ?`,
-		projLower,
-	); err != nil {
-		return fmt.Errorf("clear dataset_list_entry_cache: %w", err)
+	if !keepMatchingFetchedAt {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM dataset_list_entry_cache WHERE project_lower = ?`,
+			projLower,
+		); err != nil {
+			return fmt.Errorf("clear dataset_list_entry_cache: %w", err)
+		}
 	}
 
-	if len(firstBatch) > 0 {
-		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, firstBatch, fetchedAt); err != nil {
+	if len(batch) > 0 {
+		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt); err != nil {
 			return err
+		}
+	}
+
+	if keepMatchingFetchedAt {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM dataset_list_entry_cache WHERE project_lower = ? AND fetched_at != ?`,
+			projLower,
+			fetchedAt,
+		); err != nil {
+			return fmt.Errorf("prune stale dataset_list_entry_cache: %w", err)
 		}
 	}
 
@@ -839,35 +888,56 @@ func (c *diskCache) putTableListWithFlags(project, dataset string, tables []Tabl
 		)
 	}
 
-	fetchedAt := now.UnixNano()
-	firstEnd := min(limit, maxBulkWriteChunkRows)
-
-	if !c.runDiskWriteChunk(now, firstEnd == limit, func(ctx context.Context, db *sql.DB) error {
-		return c.writeTableListParentAndFirstChunk(ctx, db, project, dataset, payload, isEmpty, partial, tables[:firstEnd], fetchedAt)
-	}) {
+	if !c.writeTableListChunks(project, dataset, payload, isEmpty, partial, tables[:limit], now) {
 		return
-	}
-
-	for start := firstEnd; start < limit; start += maxBulkWriteChunkRows {
-		end := min(start+maxBulkWriteChunkRows, limit)
-		if !c.runDiskWriteChunk(now, end == limit, func(ctx context.Context, db *sql.DB) error {
-			return insertTableListEntriesBatch(ctx, db, project, dataset, tables[start:end], fetchedAt)
-		}) {
-			return
-		}
 	}
 
 	c.markCoverageDirty()
 }
 
-func (c *diskCache) writeTableListParentAndFirstChunk(
+func (c *diskCache) writeTableListChunks(
+	project, dataset string,
+	payload []byte,
+	isEmpty, partial bool,
+	items []TableSummary,
+	now time.Time,
+) bool {
+	fetchedAt := now.UnixNano()
+	if len(items) <= maxBulkWriteChunkRows {
+		return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
+			return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, items, fetchedAt, false)
+		})
+	}
+
+	c.bulkWriteMu.Lock()
+	defer c.bulkWriteMu.Unlock()
+
+	writeTS := c.nextBulkWriteTimestamp(fetchedAt)
+	lastStart := ((len(items) - 1) / maxBulkWriteChunkRows) * maxBulkWriteChunkRows
+
+	for start := 0; start < lastStart; start += maxBulkWriteChunkRows {
+		end := start + maxBulkWriteChunkRows
+		if !c.runDiskWriteChunk(now, false, func(ctx context.Context, db *sql.DB) error {
+			return insertTableListEntriesBatch(ctx, db, project, dataset, items[start:end], writeTS)
+		}) {
+			return false
+		}
+	}
+
+	return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
+		return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, items[lastStart:], writeTS, true)
+	})
+}
+
+func writeTableListAtomic(
 	ctx context.Context,
 	db *sql.DB,
 	project, dataset string,
 	payload []byte,
 	isEmpty, isPartial bool,
-	firstBatch []TableSummary,
+	batch []TableSummary,
 	fetchedAt int64,
+	keepMatchingFetchedAt bool,
 ) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -902,18 +972,33 @@ func (c *diskCache) writeTableListParentAndFirstChunk(
 		return fmt.Errorf("upsert table_list_cache: %w", err)
 	}
 
-	if _, err := tx.ExecContext(
-		ctx,
-		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
-		projLower,
-		dsLower,
-	); err != nil {
-		return fmt.Errorf("clear table_list_entry_cache: %w", err)
+	if !keepMatchingFetchedAt {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
+			projLower,
+			dsLower,
+		); err != nil {
+			return fmt.Errorf("clear table_list_entry_cache: %w", err)
+		}
 	}
 
-	if len(firstBatch) > 0 {
-		if err := insertTableListEntriesTx(ctx, tx, project, dataset, firstBatch, fetchedAt); err != nil {
+	if len(batch) > 0 {
+		if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt); err != nil {
 			return err
+		}
+	}
+
+	if keepMatchingFetchedAt {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM table_list_entry_cache
+			  WHERE project_lower = ? AND dataset_lower = ? AND fetched_at != ?`,
+			projLower,
+			dsLower,
+			fetchedAt,
+		); err != nil {
+			return fmt.Errorf("prune stale table_list_entry_cache: %w", err)
 		}
 	}
 
@@ -1076,6 +1161,14 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 		return
 	}
 
+	if row.FetchedAt <= 0 {
+		row.FetchedAt = now.UnixNano()
+	}
+
+	if row.ExpiresAt <= 0 {
+		row.ExpiresAt = now.Add(c.indexRetentionTTL()).UnixNano()
+	}
+
 	db, release, err := c.acquireDB(true)
 	if err != nil {
 		return
@@ -1154,6 +1247,20 @@ func (c *diskCache) markVPCBlocked(project, reason string, now time.Time) {
 		FetchedAt:    now.UnixNano(),
 		ExpiresAt:    now.Add(vpcBlockedTombstoneTTL).UnixNano(),
 	}, now)
+}
+
+// clearVPCBlockedIfProjectWasBlocked implements the M1 VPN-reconnect self-heal:
+// whenever any previously vpc_blocked project succeeds on a direct call or seed
+// write, clear all vpc_blocked tombstones from index_meta immediately.
+func (c *diskCache) clearVPCBlockedIfProjectWasBlocked(project string, now time.Time) {
+	if !c.isVPCBlocked(project, now) {
+		return
+	}
+
+	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
+		_, _ = db.ExecContext(ctx, `DELETE FROM index_meta WHERE scope_kind = 'vpc_blocked'`)
+	})
+	c.markCoverageDirty()
 }
 
 // cachedCoverage returns the in-memory cached IndexCoverage, refreshing from

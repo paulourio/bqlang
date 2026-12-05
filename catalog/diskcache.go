@@ -270,6 +270,7 @@ type diskCache struct {
 	maxTables          int
 	maxLists           int
 	maxProjects        int
+	maxIndexMeta       int
 	maxIndexedTables   int
 	maxIndexedDatasets int
 	maxBytes           int64
@@ -277,11 +278,13 @@ type diskCache struct {
 	retentionTTL       time.Duration
 
 	mu                sync.RWMutex
+	bulkWriteMu       sync.Mutex
 	db                *sql.DB
 	closed            bool
 	writes            atomic.Uint64
 	tableQueries      atomic.Uint64
 	lastPruneUnixNano atomic.Int64
+	lastBulkWriteNS   atomic.Int64
 	// now is the owning store's clock, so the prune interval of a new
 	// cache.db is measured on the same clock as every later prune.
 	now func() time.Time
@@ -313,6 +316,7 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 		maxTables:          maxDiskCacheTables,
 		maxLists:           maxDiskCacheLists,
 		maxProjects:        maxDiskCacheProjects,
+		maxIndexMeta:       maxDiskCacheIndexMeta,
 		maxIndexedTables:   maxIndexedTablesPerDataset,
 		maxIndexedDatasets: maxIndexedDatasetsPerProject,
 		maxBytes:           maxDiskCacheBytes,
@@ -1314,7 +1318,7 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 
 const (
 	pruneLatestPartitionQuery = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
-	pruneIndexMetaQuery       = `DELETE FROM index_meta WHERE expires_at > 0 AND expires_at < ?`
+	pruneIndexMetaQuery       = `DELETE FROM index_meta WHERE expires_at > 0 AND expires_at <= ?`
 )
 
 // pruneExpired removes temporary (_-prefixed) dataset entries, prunes heavy
@@ -1437,6 +1441,10 @@ func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	}
 
 	if c.enforceRowCap(ctx, db, "project_cache", c.maxProjects) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "index_meta", c.maxIndexMeta) {
 		evicted = true
 	}
 
@@ -1593,6 +1601,15 @@ var diskCacheEvictTargets = []diskCacheEvictTarget{
 		minQuery:          `SELECT MIN(fetched_at) FROM project_cache`,
 		rowsQuery:         `SELECT rowid FROM project_cache ORDER BY fetched_at ASC LIMIT ?`,
 		deleteByRowIDPref: `DELETE FROM project_cache WHERE rowid IN (`,
+	},
+	{
+		table:             "index_meta",
+		tier:              3,
+		countQuery:        `SELECT COUNT(*) FROM index_meta`,
+		deleteOldestQuery: `DELETE FROM index_meta WHERE rowid IN (SELECT rowid FROM index_meta ORDER BY expires_at ASC, fetched_at ASC LIMIT ?)`,
+		minQuery:          `SELECT MIN(fetched_at) FROM index_meta`,
+		rowsQuery:         `SELECT rowid FROM index_meta ORDER BY expires_at ASC, fetched_at ASC LIMIT ?`,
+		deleteByRowIDPref: `DELETE FROM index_meta WHERE rowid IN (`,
 	},
 }
 

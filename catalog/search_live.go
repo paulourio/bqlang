@@ -113,6 +113,12 @@ func (s *Store) runLiveSearchFills(ctx context.Context, req SearchRequest, parse
 	// Step A: Unlisted qualified target (at most 1 remote call).
 	s.fillUnlistedQualifiedTarget(ctx, parsed, filter, &budget)
 
+	// For 3-segment queries (proj.ds.tbl), all matching hits live inside (proj, ds),
+	// so Steps B and C must not fetch unrelated projects or datasets.
+	if len(parsed.segments) == 3 {
+		return budget.result
+	}
+
 	// Step B: Uncached matching projects (at most maxLiveProjectFills calls).
 	if budget.canCall() && ctx.Err() == nil {
 		s.fillUncachedProjects(ctx, req, parsed, filter, &budget)
@@ -138,6 +144,10 @@ func (s *Store) fillUnlistedQualifiedTarget(
 
 	switch len(parsed.segments) {
 	case 3:
+		if !filter.wantsTablesOrShards() {
+			return
+		}
+
 		proj, ds := parsed.segments[0], parsed.segments[1]
 		if proj == "" || ds == "" || isTempDataset(ds) || !filter.allowsProject(proj) {
 			return
@@ -149,6 +159,10 @@ func (s *Store) fillUnlistedQualifiedTarget(
 
 		s.liveFetchTableList(ctx, proj, ds, budget)
 	case 2:
+		if !filter.allowsKind(SearchKindDataset) {
+			return
+		}
+
 		seg0 := parsed.segments[0]
 		if seg0 == "" || !filter.allowsProject(seg0) {
 			return
@@ -203,8 +217,18 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 		out = append(out, p)
 	}
 
-	if len(parsed.segments) >= 2 {
-		add(parsed.segments[0])
+	known := s.ListProjects()
+	if len(parsed.segments) == 2 {
+		// On 2-segment queries (seg0.seg1), only treat seg0 as a project if it
+		// is already a known project (never probe a dataset name as a GCP project).
+		seg0 := parsed.segments[0]
+		for _, p := range known {
+			if strings.EqualFold(p, seg0) {
+				add(p)
+			}
+		}
+
+		return out
 	}
 
 	for _, p := range req.Projects {
@@ -219,7 +243,6 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 
 	term := parsed.segments[0]
 	allowSub := len(term) >= minSubstringSearchLen
-	known := s.ListProjects()
 	for _, p := range known {
 		if matchesSearchTerm(p, "", term, allowSub) {
 			add(p)
@@ -228,10 +251,8 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 
 	// For 1-segment queries, also allow filling remaining uncached known projects
 	// up to maxLiveProjectFills so dot-free search populates initial datasets.
-	if len(parsed.segments) == 1 {
-		for _, p := range known {
-			add(p)
-		}
+	for _, p := range known {
+		add(p)
 	}
 
 	return out
@@ -281,11 +302,10 @@ func (s *Store) candidateDatasetsForLiveFill(req SearchRequest, parsed parsedSea
 		out = append(out, DatasetRef{Project: p, Dataset: d})
 	}
 
-	if len(parsed.segments) == 3 {
-		add(DatasetRef{Project: parsed.segments[0], Dataset: parsed.segments[1]})
-	}
-
 	for _, ref := range req.PriorityDatasets {
+		if len(parsed.segments) == 2 && !strings.EqualFold(ref.Dataset, parsed.segments[0]) {
+			continue
+		}
 		add(ref)
 	}
 
@@ -350,7 +370,7 @@ func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSe
 			return 2
 		}
 	case 2:
-		if strings.EqualFold(ds, parsed.segments[0]) || strings.EqualFold(proj, parsed.segments[0]) {
+		if strings.EqualFold(ds, parsed.segments[0]) {
 			return 2
 		}
 	default:
@@ -444,6 +464,7 @@ func (s *Store) liveFetchDatasetList(ctx context.Context, project string, budget
 
 	if s.disk != nil {
 		s.disk.putDatasetListSummaries(project, page.Datasets, partial, fetchStarted)
+		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 
 	budget.result.anySucceeded = true
@@ -476,6 +497,7 @@ func (s *Store) liveFetchTableList(ctx context.Context, project, dataset string,
 
 	if s.disk != nil {
 		s.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
+		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 
 	budget.result.anySucceeded = true

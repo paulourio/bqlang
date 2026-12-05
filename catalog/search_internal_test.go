@@ -9,6 +9,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -502,7 +504,7 @@ func TestSearchQueryPlansUseExpectedIndexes(t *testing.T) {
 
 	cutoff := now.Add(-30 * 24 * time.Hour).UnixNano()
 
-	// 1. 2-segment ds.tbl lookup uses idx_table_list_entry_ds_table.
+	// 1. 2-segment ds.tbl lookup (both flat and collapsed) uses idx_table_list_entry_ds_table.
 	plan2Seg := explain(
 		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 		   FROM table_list_entry_cache
@@ -513,7 +515,21 @@ func TestSearchQueryPlansUseExpectedIndexes(t *testing.T) {
 		  LIMIT ?`,
 		"sales", "ord", "ore", cutoff, 256,
 	)
-	assert.Contains(t, plan2Seg, "idx_table_list_entry_ds_table", "2-segment ds.tbl query must use idx_table_list_entry_ds_table: %s", plan2Seg)
+	assert.Contains(t, plan2Seg, "idx_table_list_entry_ds_table", "2-segment flat ds.tbl query must use idx_table_list_entry_ds_table: %s", plan2Seg)
+
+	plan2SegCollapsed := explain(
+		`SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
+		   FROM table_list_entry_cache
+		  WHERE dataset_lower = ?
+		    AND table_lower >= ? AND table_lower < ?
+		    AND (shard_base_lower = '' OR (shard_base_lower >= ? AND shard_base_lower < ?))
+		    AND +fetched_at >= ?
+		  GROUP BY project_lower, dataset_lower, shard_base_lower,
+		           CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
+		  LIMIT ?`,
+		"sales", "ord", "ore", "ord", "ore", cutoff, 256,
+	)
+	assert.Contains(t, plan2SegCollapsed, "idx_table_list_entry_ds_table", "2-segment collapsed ds.tbl query must use idx_table_list_entry_ds_table: %s", plan2SegCollapsed)
 
 	// 2. 1-segment shard prefix lookup uses idx_table_list_entry_shard without TEMP B-TREE for GROUP BY.
 	planShard := explain(
@@ -652,4 +668,155 @@ func TestSearchCachedSpawnsNoGoroutines(t *testing.T) {
 	created := goroutinesCreated(t) - before
 
 	assert.Less(t, created, uint64(10), "SearchCached must use diskReadContext and cached coverage without spawning goroutines")
+}
+
+func TestMultiChunkWriteNoBlackoutAndConcurrentSerialization(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Seed 650 tables (> maxBulkWriteChunkRows = 500) including an anchor row.
+	initial := make([]TableSummary, 0, 650)
+	initial = append(initial, TableSummary{
+		Ref:  TableRef{Project: "p-chunk", Dataset: "ds_chunk", Table: "anchor_always_present"},
+		Type: TableTypeTable,
+	})
+	for i := range 649 {
+		initial = append(initial, TableSummary{
+			Ref:  TableRef{Project: "p-chunk", Dataset: "ds_chunk", Table: fmt.Sprintf("old_tbl_%04d", i)},
+			Type: TableTypeTable,
+		})
+	}
+	store.PutTableList("p-chunk", "ds_chunk", initial)
+
+	// Prepare replacement list of 620 tables (> maxBulkWriteChunkRows) keeping the anchor.
+	replacement := make([]TableSummary, 0, 620)
+	replacement = append(replacement, TableSummary{
+		Ref:  TableRef{Project: "p-chunk", Dataset: "ds_chunk", Table: "anchor_always_present"},
+		Type: TableTypeTable,
+	})
+	for i := range 619 {
+		replacement = append(replacement, TableSummary{
+			Ref:  TableRef{Project: "p-chunk", Dataset: "ds_chunk", Table: fmt.Sprintf("new_tbl_%04d", i)},
+			Type: TableTypeTable,
+		})
+	}
+
+	// Reader continuously checks that anchor_always_present never disappears mid-write
+	// while two concurrent writers update the same multi-chunk dataset.
+	var (
+		done      atomic.Bool
+		blackouts atomic.Int32
+		wg        sync.WaitGroup
+	)
+	wg.Go(func() {
+		for !done.Load() {
+			res := store.SearchCached(SearchRequest{Query: "anchor_always_present", Limit: 10})
+			if len(res.Hits) == 0 {
+				blackouts.Add(1)
+			}
+		}
+	})
+
+	var writers sync.WaitGroup
+	for range 2 {
+		writers.Go(func() {
+			store.disk.putTableList("p-chunk", "ds_chunk", replacement, now)
+		})
+	}
+	writers.Wait()
+	done.Store(true)
+	wg.Wait()
+
+	assert.Zero(t, blackouts.Load(), "multi-chunk replacement must never black out existing rows mid-write")
+
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	defer release()
+
+	var total, oldCount int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM table_list_entry_cache WHERE project_lower = 'p-chunk' AND dataset_lower = 'ds_chunk'`).Scan(&total))
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM table_list_entry_cache WHERE project_lower = 'p-chunk' AND dataset_lower = 'ds_chunk' AND table_lower LIKE 'old_tbl_%'`).Scan(&oldCount))
+	assert.Equal(t, 620, total, "final chunk commit must leave exact replacement set")
+	assert.Equal(t, 0, oldCount, "final chunk commit must prune stale rows from prior generation")
+}
+
+func TestIndexMetaRowCapAndVPCBlockedSelfHeal(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Control vs over-bound on maxIndexMeta row cap.
+	store.disk.maxIndexMeta = 3
+	for i := range 3 {
+		store.disk.putIndexMeta(indexMetaRow{
+			ScopeKind:    "project",
+			ProjectLower: fmt.Sprintf("ctrl-%d", i),
+			Status:       "ok",
+			FetchedAt:    now.UnixNano(),
+			ExpiresAt:    now.Add(time.Duration(i+1) * time.Hour).UnixNano(),
+		}, now)
+	}
+	store.PruneExpired()
+
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	var count int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM index_meta`).Scan(&count))
+	release()
+	assert.Equal(t, 3, count, "control at maxIndexMeta bound keeps all 3 rows")
+
+	for i := range 2 {
+		store.disk.putIndexMeta(indexMetaRow{
+			ScopeKind:    "project",
+			ProjectLower: fmt.Sprintf("over-%d", i),
+			Status:       "ok",
+			FetchedAt:    now.UnixNano(),
+			ExpiresAt:    now.Add(time.Duration(i+10) * time.Hour).UnixNano(),
+		}, now)
+	}
+	store.PruneExpired()
+
+	db, release, err = store.disk.acquireDB(false)
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM index_meta`).Scan(&count))
+	release()
+	assert.Equal(t, 3, count, "over-bound index_meta must be capped to maxIndexMeta")
+
+	// M1 VPN-reconnect self-heal: marking two projects vpc_blocked, then succeeding
+	// on one via PutDatasetList clears ALL vpc_blocked tombstones.
+	store.disk.maxIndexMeta = maxDiskCacheIndexMeta
+	store.disk.markVPCBlocked("vpc-proj-a", "policy", now)
+	store.disk.markVPCBlocked("vpc-proj-b", "policy", now)
+	require.True(t, store.disk.isVPCBlocked("vpc-proj-a", now))
+	require.True(t, store.disk.isVPCBlocked("vpc-proj-b", now))
+
+	store.PutDatasetList("vpc-proj-a", []DatasetSummary{
+		{Ref: DatasetRef{Project: "vpc-proj-a", Dataset: "core"}},
+	})
+	assert.False(t, store.disk.isVPCBlocked("vpc-proj-a", now))
+	assert.False(t, store.disk.isVPCBlocked("vpc-proj-b", now), "VPN-reconnect success on one vpc_blocked project must clear all vpc_blocked tombstones")
+
+	// Also verify self-heal via PutTableList.
+	store.disk.markVPCBlocked("vpc-proj-a", "policy", now)
+	store.disk.markVPCBlocked("vpc-proj-b", "policy", now)
+	store.PutTableList("vpc-proj-b", "core", []TableSummary{
+		{Ref: TableRef{Project: "vpc-proj-b", Dataset: "core", Table: "t1"}, Type: TableTypeTable},
+	})
+	assert.False(t, store.disk.isVPCBlocked("vpc-proj-a", now))
+	assert.False(t, store.disk.isVPCBlocked("vpc-proj-b", now))
 }

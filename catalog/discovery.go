@@ -159,10 +159,16 @@ func (s *Store) DiscoverTablesMatching(
 			continue
 		}
 
+		var createdAt time.Time
+		if meta.CreationTime > 0 {
+			createdAt = time.UnixMilli(meta.CreationTime.Int64()).UTC()
+		}
+
 		byName[strings.ToLower(meta.Ref.Table)] = TableSummary{
 			Ref:          meta.Ref,
 			Type:         meta.Type,
 			FriendlyName: meta.FriendlyName,
+			CreationTime: createdAt,
 		}
 	}
 
@@ -470,6 +476,7 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 
 	if s.disk != nil {
 		s.disk.putDatasetListSummaries(project, page.Datasets, partial, fetchStarted)
+		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 
 	return slices.Clone(out), partial
@@ -513,9 +520,18 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 
 	if s.disk != nil {
 		s.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
+		s.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
 
 	return slices.Clone(page.Tables), page.Truncated
+}
+
+func (s *Store) healVPCBlockedIfNeeded(project string, now time.Time) {
+	if s.disk == nil || project == "" {
+		return
+	}
+
+	s.disk.clearVPCBlockedIfProjectWasBlocked(project, now)
 }
 
 func (s *Store) recordListFetchError(negKey, project string, err error) {
@@ -564,6 +580,9 @@ func mergeTableSummaries(byName map[string]TableSummary, list []TableSummary) {
 			}
 			if existing.FriendlyName == "" && ts.FriendlyName != "" {
 				existing.FriendlyName = ts.FriendlyName
+			}
+			if existing.CreationTime.IsZero() && !ts.CreationTime.IsZero() {
+				existing.CreationTime = ts.CreationTime
 			}
 			byName[k] = existing
 			continue

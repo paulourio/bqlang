@@ -77,6 +77,27 @@ func TestMapHTTPStatusGoogleErrorClassification(t *testing.T) {
 		require.NotErrorIs(t, err, ErrVPCServiceControls)
 		require.NotErrorIs(t, err, errHTTPUnauthorized)
 	})
+
+	t.Run("mapDryRunHTTPStatus delegates HTTP 403 to full C1 classification", func(t *testing.T) {
+		t.Parallel()
+
+		rlBody := []byte(`{"error":{"code":403,"message":"Rate limit exceeded","errors":[{"reason":"rateLimitExceeded"}]}}`)
+		rlErr := mapDryRunHTTPStatus(http.StatusForbidden, rlBody)
+		require.ErrorIs(t, rlErr, ErrRateLimited)
+		require.NotErrorIs(t, rlErr, ErrUnauthorized)
+
+		vpcBody := []byte(`{"error":{"code":403,"message":"Request is prohibited by organization's policy","errors":[{"reason":"vpcServiceControls"}]}}`)
+		vpcErr := mapDryRunHTTPStatus(http.StatusForbidden, vpcBody)
+		require.ErrorIs(t, vpcErr, ErrVPCServiceControls)
+		require.ErrorIs(t, vpcErr, ErrUnauthorized)
+
+		deniedBody := []byte(`{"error":{"code":403,"message":"Access Denied: jobs.create","errors":[{"reason":"accessDenied"}]}}`)
+		deniedErr := mapDryRunHTTPStatus(http.StatusForbidden, deniedBody)
+		require.ErrorIs(t, deniedErr, ErrUnauthorized)
+		require.NotErrorIs(t, deniedErr, ErrRateLimited)
+		require.NotErrorIs(t, deniedErr, ErrVPCServiceControls)
+		assert.Contains(t, deniedErr.Error(), "Access Denied: jobs.create")
+	})
 }
 
 func TestRestClientSparseListEndpointsAndCreationTimeParity(t *testing.T) {

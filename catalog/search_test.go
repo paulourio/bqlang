@@ -464,10 +464,147 @@ func TestStoreSearchLiveTargetedFillsBoundsVPCAndRateLimit(t *testing.T) {
 		assert.Equal(t, []catalog.SearchPhase{catalog.SearchPhaseLocal, catalog.SearchPhaseDone}, phases)
 		assert.Equal(t, catalog.SearchPhaseDone, final.Phase)
 		assert.Contains(t, final.SourcesQueried, catalog.SearchSourceBigQueryList)
-		assert.LessOrEqual(t, dsCalls.Load(), int32(2), "project fills must not exceed maxLiveProjectFills (2)")
-		assert.LessOrEqual(t, tblCalls.Load(), int32(4), "dataset fills must not exceed maxLiveDatasetFills (4)")
-		assert.LessOrEqual(t, dsCalls.Load()+tblCalls.Load(), int32(6), "total live fills must not exceed maxLiveSearchRequests (6)")
+		assert.Equal(t, int32(2), dsCalls.Load(), "over-bound project fills must stop at exact maxLiveProjectFills (2)")
+		assert.Equal(t, int32(4), tblCalls.Load(), "over-bound dataset fills must stop at exact maxLiveDatasetFills (4)")
+		assert.Equal(t, int32(6), dsCalls.Load()+tblCalls.Load(), "over-bound total fills must stop at exact maxLiveSearchRequests (6)")
 		require.NotEmpty(t, final.Hits)
+	})
+
+	t.Run("under-bound live search control completes all requested fills", func(t *testing.T) {
+		t.Parallel()
+
+		var dsCalls, tblCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+			if len(parts) == 3 && parts[2] == "datasets" {
+				dsCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"datasets": []map[string]any{
+						{"datasetReference": map[string]string{"projectId": parts[1], "datasetId": "orders_ds"}},
+					},
+				})
+				return
+			}
+			if len(parts) == 5 && parts[4] == "tables" {
+				tblCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tables": []map[string]any{
+						{"tableReference": map[string]string{"projectId": parts[1], "datasetId": parts[3], "tableId": "orders_tbl"}, "type": "TABLE"},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		opts := bqconfig.DefaultLSPOptions()
+		opts.BigQueryAPIEnabled = true
+		opts.CacheDir = t.TempDir()
+		opts.CacheTTLSeconds = 3600
+
+		store, err := catalog.NewStore(
+			opts,
+			catalog.WithRestClient(catalog.NewRestClient(
+				catalog.WithBaseURL(srv.URL),
+				catalog.WithHTTPClient(srv.Client()),
+				catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+			)),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		store.PutProjects([]catalog.ProjectSummary{{ID: "p1"}})
+		res := store.Search(t.Context(), catalog.SearchRequest{
+			Query: "orders",
+			PriorityDatasets: []catalog.DatasetRef{
+				{Project: "p1", Dataset: "d1"},
+			},
+		}, nil)
+		require.NoError(t, res.Err)
+		assert.Equal(t, int32(1), dsCalls.Load(), "under-bound control fills its 1 uncached project")
+		assert.Equal(t, int32(2), tblCalls.Load(), "under-bound control fills both priority dataset and discovered matching dataset")
+	})
+
+	t.Run("qualified 2-seg and 3-seg live search makes zero off-target project/dataset probes", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu    sync.Mutex
+			paths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+
+			switch r.URL.Path {
+			case "/projects/p1/datasets/sales/tables":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tables": []map[string]any{
+						{"tableReference": map[string]string{"projectId": "p1", "datasetId": "sales", "tableId": "orders_live"}, "type": "TABLE"},
+					},
+				})
+			case "/projects/p2/datasets/finance/tables":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tables": []map[string]any{
+						{"tableReference": map[string]string{"projectId": "p2", "datasetId": "finance", "tableId": "ledger_live"}, "type": "TABLE"},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		opts := bqconfig.DefaultLSPOptions()
+		opts.BigQueryAPIEnabled = true
+		opts.DefaultProject = "default-uncached"
+		opts.CacheDir = t.TempDir()
+		opts.CacheTTLSeconds = 3600
+
+		store, err := catalog.NewStore(
+			opts,
+			catalog.WithRestClient(catalog.NewRestClient(
+				catalog.WithBaseURL(srv.URL),
+				catalog.WithHTTPClient(srv.Client()),
+				catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+			)),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		store.PutDatasetList("p1", []catalog.DatasetSummary{
+			{Ref: catalog.DatasetRef{Project: "p1", Dataset: "sales"}},
+		})
+
+		// 2-seg "sales.ord": sales is a known dataset in p1, NOT a GCP project!
+		res2 := store.Search(t.Context(), catalog.SearchRequest{Query: "sales.ord"}, nil)
+		require.NoError(t, res2.Err)
+		require.Len(t, res2.Hits, 1)
+		assert.Equal(t, "orders_live", res2.Hits[0].Name)
+
+		mu.Lock()
+		gotPaths2 := append([]string(nil), paths...)
+		paths = nil
+		mu.Unlock()
+		assert.Equal(t, []string{"/projects/p1/datasets/sales/tables"}, gotPaths2, "2-seg dataset.table must not probe /projects/sales/datasets")
+
+		// 3-seg "p2.finance.led": must only call p2/datasets/finance/tables, never default-uncached or unrelated priority datasets.
+		res3 := store.Search(t.Context(), catalog.SearchRequest{
+			Query:            "p2.finance.led",
+			PriorityDatasets: []catalog.DatasetRef{{Project: "p1", Dataset: "unrelated"}},
+		}, nil)
+		require.NoError(t, res3.Err)
+		require.Len(t, res3.Hits, 1)
+		assert.Equal(t, "ledger_live", res3.Hits[0].Name)
+
+		mu.Lock()
+		gotPaths3 := append([]string(nil), paths...)
+		mu.Unlock()
+		assert.Equal(t, []string{"/projects/p2/datasets/finance/tables"}, gotPaths3, "3-seg search must not issue off-target list calls")
 	})
 
 	t.Run("vpcServiceControls writes 1h tombstone and 403 rateLimitExceeded trips 30s guard", func(t *testing.T) {
@@ -559,21 +696,179 @@ func TestStoreSearchLiveTargetedFillsBoundsVPCAndRateLimit(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = store.Close() })
 
-		tables := make([]catalog.TableSummary, 225)
-		for i := range tables {
-			tables[i] = catalog.TableSummary{
-				Ref:  catalog.TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("rec_%04d", i)},
+		// Control: exactly 200 items at bound returns 200 with Truncated == false.
+		controlTables := make([]catalog.TableSummary, 200)
+		for i := range controlTables {
+			controlTables[i] = catalog.TableSummary{
+				Ref:  catalog.TableRef{Project: "p", Dataset: "d_ctrl", Table: fmt.Sprintf("ctrl_%04d", i)},
 				Type: catalog.TableTypeTable,
 			}
 		}
-		store.PutTableList("p", "d", tables)
+		store.PutTableList("p", "d_ctrl", controlTables)
 
-		atBound := store.SearchCached(catalog.SearchRequest{Query: "rec_", Limit: 200})
+		atBound := store.SearchCached(catalog.SearchRequest{Query: "ctrl_", Limit: 200})
 		assert.Len(t, atBound.Hits, 200)
-		assert.True(t, atBound.Truncated)
+		assert.False(t, atBound.Truncated, "exactly 200 items at bound must not set Truncated")
+
+		// Over bound: 225 items caps at 200 and sets Truncated == true.
+		overTables := make([]catalog.TableSummary, 225)
+		for i := range overTables {
+			overTables[i] = catalog.TableSummary{
+				Ref:  catalog.TableRef{Project: "p", Dataset: "d_over", Table: fmt.Sprintf("rec_%04d", i)},
+				Type: catalog.TableTypeTable,
+			}
+		}
+		store.PutTableList("p", "d_over", overTables)
 
 		overBound := store.SearchCached(catalog.SearchRequest{Query: "rec_", Limit: 500})
 		assert.Len(t, overBound.Hits, 200)
 		assert.True(t, overBound.Truncated)
 	})
+}
+
+func TestSearchCachedProjectsFilterPushdownAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 6, 1, 10, 0, 0, 0, time.UTC)
+	cacheDir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/projects/proj-cold/datasets/finance/tables/daily_ledger" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tableReference": map[string]string{
+					"projectId": "proj-cold",
+					"datasetId": "finance",
+					"tableId":   "daily_ledger",
+				},
+				"type":   "TABLE",
+				"schema": map[string]any{"fields": []map[string]string{{"name": "id", "type": "INT64"}}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	seedOpts := bqconfig.DefaultLSPOptions()
+	seedOpts.BigQueryAPIEnabled = true
+	seedOpts.CacheDir = cacheDir
+	seedOpts.CacheTTLSeconds = 3600
+
+	seed, err := catalog.NewStore(
+		seedOpts,
+		catalog.WithClock(func() time.Time { return now }),
+		catalog.WithRestClient(catalog.NewRestClient(
+			catalog.WithBaseURL(srv.URL),
+			catalog.WithHTTPClient(srv.Client()),
+			catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+
+	// 1. Seed 350 tables in proj-a (> sqlLimit=256) and 1 in proj-z to verify SQL pushdown.
+	projATables := make([]catalog.TableSummary, 350)
+	for i := range projATables {
+		projATables[i] = catalog.TableSummary{
+			Ref:  catalog.TableRef{Project: "proj-a", Dataset: "ds", Table: fmt.Sprintf("item_%04d", i)},
+			Type: catalog.TableTypeTable,
+		}
+	}
+	seed.PutTableList("proj-a", "ds", projATables)
+	seed.PutTableList("proj-z", "ds", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-z", Dataset: "ds", Table: "item_target"}, Type: catalog.TableTypeTable},
+	})
+
+	// 2. Seed a table_cache-only entry (never placed in table_list_entry_cache).
+	_, ok := seed.WaitForTable(t.Context(), catalog.TableRef{Project: "proj-cold", Dataset: "finance", Table: "daily_ledger"}, 2*time.Second)
+	require.True(t, ok)
+
+	// 3. Seed date-sharded tables (both underscore and separator-less).
+	seed.PutTableList("proj-s", "sales", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-s", Dataset: "sales", Table: "events_20261204"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-s", Dataset: "sales", Table: "events_20261205"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-s", Dataset: "sales", Table: "log20261204"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-s", Dataset: "sales", Table: "log20261205"}, Type: catalog.TableTypeTable},
+	})
+	require.NoError(t, seed.Close())
+
+	// Re-open cold store.
+	coldOpts := bqconfig.DefaultLSPOptions()
+	coldOpts.CacheDir = cacheDir
+	coldOpts.CacheTTLSeconds = 3600
+	cold, err := catalog.NewStore(coldOpts, catalog.WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cold.Close() })
+
+	// Projects filter must not be starved by 350 earlier rows in proj-a.
+	projZ := cold.SearchCached(catalog.SearchRequest{Query: "item", Projects: []string{"proj-z"}, Limit: 20})
+	require.Len(t, projZ.Hits, 1)
+	assert.Equal(t, "proj-z", projZ.Hits[0].Project)
+	assert.Equal(t, "item_target", projZ.Hits[0].Name)
+
+	// Cold table_cache-only entry found by 1-seg substring, 2-seg, and 3-seg.
+	subHit := cold.SearchCached(catalog.SearchRequest{Query: "ledger"})
+	require.Len(t, subHit.Hits, 1)
+	assert.Equal(t, "daily_ledger", subHit.Hits[0].Name)
+
+	seg2Hit := cold.SearchCached(catalog.SearchRequest{Query: "finance.led"})
+	require.Len(t, seg2Hit.Hits, 1)
+	assert.Equal(t, "daily_ledger", seg2Hit.Hits[0].Name)
+
+	seg3Hit := cold.SearchCached(catalog.SearchRequest{Query: "proj-cold.finance.led"})
+	require.Len(t, seg3Hit.Hits, 1)
+	assert.Equal(t, "daily_ledger", seg3Hit.Hits[0].Name)
+
+	// Single shard loaded in memory + 2 shards on disk must reconcile into 1 ShardGroup (no duplicate raw shard).
+	cold.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj-s", Dataset: "sales", Table: "events_20261204"},
+		Type: catalog.TableTypeTable,
+	})
+	reconciled := cold.SearchCached(catalog.SearchRequest{Query: "events"})
+	require.Len(t, reconciled.Hits, 1, "raw memory shard must reconcile into matching disk ShardGroup")
+	assert.Equal(t, catalog.SearchKindShardGroup, reconciled.Hits[0].Kind)
+	assert.Equal(t, "events_", reconciled.Hits[0].Name)
+	assert.Equal(t, "events_20261205", reconciled.Hits[0].NewestShard)
+
+	// Kinds: [SearchKindTable] disables shard collapse and returns both concrete shard tables.
+	tablesOnly := cold.SearchCached(catalog.SearchRequest{
+		Query: "events",
+		Kinds: []catalog.SearchObjectKind{catalog.SearchKindTable},
+	})
+	require.Len(t, tablesOnly.Hits, 2, "Kinds=[table] must return all concrete shards instead of dropping count-1")
+	assert.Equal(t, "events_20261204", tablesOnly.Hits[0].Name)
+	assert.Equal(t, "events_20261205", tablesOnly.Hits[1].Name)
+
+	// 2-seg "sales.12" must NOT match events_20261205 on its YYYYMMDD date suffix.
+	noDateMatch := cold.SearchCached(catalog.SearchRequest{Query: "sales.12"})
+	assert.Empty(t, noDateMatch.Hits, "collapsed 2-seg substring must not match YYYYMMDD date digits")
+
+	// Separator-less shard digit prefix "log20" targets concrete shards log20261204/log20261205.
+	sepLess := cold.SearchCached(catalog.SearchRequest{Query: "log20"})
+	require.Len(t, sepLess.Hits, 2)
+	assert.Equal(t, catalog.SearchKindTable, sepLess.Hits[0].Kind)
+	assert.Equal(t, "log20261204", sepLess.Hits[0].Name)
+	assert.Equal(t, "log20261205", sepLess.Hits[1].Name)
+
+	// Same-tick seeding after RefreshAll must not be marked Stale.
+	onlineOpts := bqconfig.DefaultLSPOptions()
+	onlineOpts.BigQueryAPIEnabled = true
+	onlineOpts.CacheDir = t.TempDir()
+	onlineOpts.CacheTTLSeconds = 3600
+	online, err := catalog.NewStore(onlineOpts, catalog.WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = online.Close() })
+
+	online.RefreshAll()
+	createdAt := time.Date(2030, 5, 1, 0, 0, 0, 0, time.UTC)
+	online.PutTableList("p-fresh", "ds_fresh", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "p-fresh", Dataset: "ds_fresh", Table: "fresh_after_refresh"}, Type: catalog.TableTypeTable, CreationTime: createdAt},
+	})
+	afterSeed := online.SearchCached(catalog.SearchRequest{Query: "fresh_after_refresh"})
+	require.Len(t, afterSeed.Hits, 1)
+	assert.False(t, afterSeed.Hits[0].Stale, "seeding after RefreshAll on same clock tick must not be marked Stale")
+
+	discovered, _ := online.DiscoverTables(t.Context(), "p-fresh", "ds_fresh", 0)
+	require.Len(t, discovered, 1)
+	assert.Equal(t, createdAt, discovered[0].CreationTime, "TableSummary.CreationTime must be preserved through PutTableList/DiscoverTables")
 }
