@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/goccy/go-googlesql"
 
@@ -301,6 +302,11 @@ func (entry *docEntry) touch(seq uint64) {
 	entry.lastUsedSeq.Store(seq)
 }
 
+const (
+	statementSlotBytes = int64(unsafe.Sizeof(AnalyzedStatement{}) + unsafe.Sizeof((*AnalyzedStatement)(nil)))
+	statementBodyBytes = int64(unsafe.Sizeof(statementData{}))
+)
+
 func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	var total int64
 	if entry.lineIdx != nil {
@@ -317,7 +323,7 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	total += entry.astCacheBytes + entry.resolvedCacheBytes
 	total += int64(cap(entry.astOrder))*32 + int64(cap(entry.resolvedOrder))*96
 	if entry.snapshot != nil {
-		total += int64(len(entry.snapshot.Statements)) * 448
+		total += int64(len(entry.snapshot.Statements))*statementSlotBytes + int64(entry.snapshot.privateStatements)*statementBodyBytes
 		total += int64(len(entry.snapshot.Branches)) * 96
 		total += int64(len(entry.snapshot.lintBranches)) * 128
 	}
@@ -327,7 +333,7 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 			total += int64(entry.lkgSnap.LineIndex.EstimatedBytes())
 		}
 		total += int64(cap(entry.lkgSnap.Tokens)) * 24
-		total += int64(len(entry.lkgSnap.Statements)) * 448
+		total += int64(len(entry.lkgSnap.Statements)) * (statementSlotBytes + statementBodyBytes)
 		total += int64(len(entry.lkgSnap.Branches)) * 96
 		total += int64(len(entry.lkgSnap.lintBranches)) * 128
 	}
@@ -491,6 +497,7 @@ type resolvedCacheKey struct {
 }
 
 type cachedResolved struct {
+	statementData  *statementData
 	analyzerOut    *googlesql.AnalyzerOutput
 	analyzerOuts   []*googlesql.AnalyzerOutput
 	catalog        *catalog.Catalog
@@ -544,6 +551,9 @@ func (r *cachedResolved) estimatedBytes() int {
 		return 0
 	}
 
+	if r.statementData != nil {
+		return r.estBytes + int(statementBodyBytes)
+	}
 	return r.estBytes
 }
 
@@ -604,21 +614,30 @@ type TempTableInfo = sqlir.TempTableInfo
 
 // AnalyzedStatement holds cached AST and ResolvedAST products for one statement.
 type AnalyzedStatement struct {
-	ShadowSpan         syntax.ByteSpan
-	OrigSpan           syntax.ByteSpan
+	*statementData
+	ShadowSpan    syntax.ByteSpan
+	OrigSpan      syntax.ByteSpan
+	ASTStmt       googlesql.ASTStatementNode
+	ResolvedStmt  googlesql.ResolvedStatementNode
+	ResolvedStmts []googlesql.ResolvedStatementNode
+	Catalog       *catalog.Catalog
+	DeclaredVars  []DeclaredVarInfo
+	TempTables    []TempTableInfo
+	astEntry      *cachedAST
+}
+
+// statementData holds statement-relative Go results shared by immutable snapshots.
+// Document positions, declarations and releasable WASM handles stay on AnalyzedStatement.
+type statementData struct {
 	SQL                string
 	Hash               [32]byte
 	OverlayDigest      [32]byte
-	ASTStmt            googlesql.ASTStatementNode
 	FlatAST            *sqlir.FlatAST
 	ParseErr           error
 	ParseErrLine       int
 	ParseErrCol        int
 	ParseErrMsg        string
-	ResolvedStmt       googlesql.ResolvedStatementNode
-	ResolvedStmts      []googlesql.ResolvedStatementNode
 	InnerResults       []InnerAnalyzeResult
-	Catalog            *catalog.Catalog
 	AnalyzeErr         error
 	AnalyzeErrLine     int
 	AnalyzeErrCol      int
@@ -632,14 +651,8 @@ type AnalyzedStatement struct {
 	StmtKind           StatementKind
 	UnresolvedRefs     []catalog.TableRef
 	PendingRefs        []catalog.TableRef
-	DeclaredVars       []DeclaredVarInfo
-	TempTables         []TempTableInfo
 	Routines           []catalog.ScriptRoutine
 	HasExprPlaceholder bool
-
-	// astEntry is the AST cache entry the statement came from; it holds
-	// products computed on demand from the statement text alone.
-	astEntry *cachedAST
 }
 
 // BranchAnalysis holds secondary {% elif %} / {% else %} AST tokens and syntax errors.
@@ -653,6 +666,7 @@ type BranchAnalysis struct {
 
 // DocumentSnapshot is an immutable analysis snapshot for a single document version.
 type DocumentSnapshot struct {
+	privateStatements    int // bodies owned only by this snapshot
 	scanRevision         uint64
 	scannerChange        lexicalChange
 	URI                  string
@@ -1257,9 +1271,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 
 	var (
 		ss             *scriptState
-		stmts          []*AnalyzedStatement
-		truncated      bool
-		truncatedSpan  syntax.ByteSpan
+		pass           statementPass
 		branches       []BranchAnalysis
 		lintBranches   []linter.PreparedBranch
 		hasPending     bool
@@ -1273,20 +1285,23 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	wasm.WithLock(func() {
 		var err error
 		ss, err = newScriptState(entry.cfg.Store, e.analyzerOpts, e.parserOpts)
-		stmts = make([]*AnalyzedStatement, 0, min(len(spans), maxStmts))
+
 		if err == nil {
 			ss.catalogChanges = e.catalogChangesAt(gen)
-			stmts, truncated, truncatedSpan, freshWASMBytes = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
+			pass = e.analyzeStatementsLocked(entry, proj, spans, gen, ss, maxStmts, maxPinned)
+		} else {
+			pass.statements = []*AnalyzedStatement{}
 		}
-		prewarmBrokenStatementTables(entry.cfg.Store, stmts)
+		prewarmBrokenStatementTables(entry.cfg.Store, pass.statements)
 		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
-		freshWASMBytes += entry.endCachePass(maxPinned)
-		hasPending, hasUnresolved = collectCatalogStatus(ss, stmts)
+		freshWASMBytes = pass.freshWASMBytes + entry.endCachePass(maxPinned)
+		hasPending, hasUnresolved = collectCatalogStatus(ss, pass.statements)
 		if ss != nil {
 			e.catalogBuilds.Add(ss.CatalogBuilds())
 		}
 	})
 
+	stmts := pass.statements
 	allParsed := allStatementsParsed(stmts)
 	var lkg lkgProvider
 	if !allParsed && entry.lkgSnap != nil {
@@ -1328,6 +1343,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		TriggerMask:          entry.triggerMask,
 		Projected:            proj,
 		Statements:           stmts,
+		privateStatements:    pass.privateStatements,
 		Branches:             branches,
 		lintBranches:         lintBranches,
 		DeclaredVars:         ss.DeclaredVars(),
@@ -1335,8 +1351,8 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		Routines:             ss.Routines(),
 		HasPendingTables:     hasPending,
 		HasUnresolvedRefs:    hasUnresolved,
-		StatementsTruncated:  truncated,
-		TruncatedSpan:        truncatedSpan,
+		StatementsTruncated:  pass.truncated,
+		TruncatedSpan:        pass.truncatedSpan,
 		origSpansOrdered:     areOrigSpansOrdered(stmts),
 	}
 
@@ -1415,6 +1431,16 @@ func sha256String(h hash.Hash, s string, scratch []byte) [32]byte {
 	return sum
 }
 
+// statementPass owns the per-document wrappers and accounts for results that
+// cannot be kept in the resolved cache (for example, a syntax error).
+type statementPass struct {
+	statements        []*AnalyzedStatement
+	privateStatements int
+	truncated         bool
+	truncatedSpan     syntax.ByteSpan
+	freshWASMBytes    int
+}
+
 func (e *Engine) analyzeStatementsLocked(
 	entry *docEntry,
 	proj syntax.ProjectedSQL,
@@ -1423,10 +1449,11 @@ func (e *Engine) analyzeStatementsLocked(
 	ss *scriptState,
 	maxStmts int,
 	maxPinned int,
-) (stmts []*AnalyzedStatement, truncated bool, truncatedSpan syntax.ByteSpan, freshWASMBytes int) {
+) statementPass {
 	capStmts := min(len(spans), maxStmts)
-	stmts = make([]*AnalyzedStatement, 0, capStmts)
+	pass := statementPass{statements: make([]*AnalyzedStatement, 0, capStmts)}
 	stmtSlab := make([]AnalyzedStatement, capStmts)
+	var scratch statementData
 	hasher := sha256.New()
 	var hashScratch [1024]byte
 	enforceSQLByteCap := e.maxPinnedWASM <= 0
@@ -1439,11 +1466,13 @@ func (e *Engine) analyzeStatementsLocked(
 		}
 
 		origStart, origEnd := shadowSpanToBestOrig(proj.OffsetMap, sp.Start, sp.End)
-		if len(stmts) >= maxStmts {
-			return stmts, true, syntax.ByteSpan{Start: origStart, End: origEnd}, freshWASMBytes
+		if len(pass.statements) >= maxStmts {
+			pass.truncated = true
+			pass.truncatedSpan = syntax.ByteSpan{Start: origStart, End: origEnd}
+			return pass
 		}
 
-		releaseHandles := len(stmts) >= maxPinned ||
+		releaseHandles := len(pass.statements) >= maxPinned ||
 			(enforceSQLByteCap && pinnedSQLBytes+len(stmtSQL) > maxPinnedWASMSQLBytesPerDoc)
 
 		stmtHash := sha256String(hasher, stmtSQL, hashScratch[:])
@@ -1453,14 +1482,18 @@ func (e *Engine) analyzeStatementsLocked(
 
 		// SQL takes the cache entry's copy of the same text, not stmtSQL:
 		// resolved results derive strings from it and outlive this pass.
-		st := &stmtSlab[len(stmts)]
+		st := &stmtSlab[len(pass.statements)]
 		*st = AnalyzedStatement{
-			ShadowSpan:     syntax.ByteSpan{Start: sp.Start, End: sp.End},
-			OrigSpan:       syntax.ByteSpan{Start: origStart, End: origEnd},
+			ShadowSpan:    syntax.ByteSpan{Start: sp.Start, End: sp.End},
+			OrigSpan:      syntax.ByteSpan{Start: origStart, End: origEnd},
+			ASTStmt:       cachedAST.astStmt,
+			astEntry:      cachedAST,
+			statementData: &scratch,
+		}
+		scratch = statementData{
 			SQL:            cachedAST.sql,
 			Hash:           stmtHash,
 			OverlayDigest:  ss.OverlayDigest(),
-			ASTStmt:        cachedAST.astStmt,
 			FlatAST:        cachedAST.flatAST,
 			ParseErr:       cachedAST.parseErr,
 			ParseErrLine:   cachedAST.errLine,
@@ -1470,7 +1503,6 @@ func (e *Engine) analyzeStatementsLocked(
 			DryRunEligible: cachedAST.dryRunEligible,
 			StmtKind:       cachedAST.stmtKind,
 			ASTTableRefs:   cachedAST.astTableRefs,
-			astEntry:       cachedAST,
 		}
 
 		var (
@@ -1489,12 +1521,28 @@ func (e *Engine) analyzeStatementsLocked(
 			st, cachedAST, cachedRes, hasRes, len(stmtSQL), releaseHandles, freshParse || freshAnalyze,
 		)
 		pinnedSQLBytes += deltaPinned
-		freshWASMBytes += deltaFresh
+		pass.freshWASMBytes += deltaFresh
 
-		stmts = append(stmts, st)
+		pass.addStatement(st, cachedRes)
 	}
 
-	return stmts, false, syntax.ByteSpan{}, freshWASMBytes
+	return pass
+}
+
+// addStatement detaches st from the reusable scratch before publishing it.
+func (p *statementPass) addStatement(st *AnalyzedStatement, res *cachedResolved) {
+	p.statements = append(p.statements, st)
+	if res != nil && res.statementData != nil && res.statementData.FlatAST == st.FlatAST && res.statementData.OverlayDigest == st.OverlayDigest {
+		st.statementData = res.statementData
+		return
+	}
+	data := *st.statementData
+	st.statementData = &data
+	if res != nil {
+		res.statementData = &data
+	} else {
+		p.privateStatements++
+	}
 }
 
 func manageStmtWASMHandlesLocked(

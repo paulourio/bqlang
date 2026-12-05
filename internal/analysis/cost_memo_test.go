@@ -590,7 +590,10 @@ func TestStatementRangesMatchesOrigAndHeader(t *testing.T) {
 	snap := &DocumentSnapshot{Text: text, Tokens: tokens, LineIndex: syntax.NewLineIndex(text)}
 
 	for _, sp := range syntax.SplitStatements(text, tokens) {
-		st := &AnalyzedStatement{OrigSpan: syntax.ByteSpan{Start: sp.Start, End: sp.End}}
+		st := &AnalyzedStatement{
+			OrigSpan:      syntax.ByteSpan{Start: sp.Start, End: sp.End},
+			statementData: &statementData{},
+		}
 		gotOrig, gotHeader := statementRanges(snap, st)
 		assert.Equal(t, statementOrigRange(snap, st), gotOrig)
 		assert.Equal(t, statementHeaderRange(snap, st), gotHeader)

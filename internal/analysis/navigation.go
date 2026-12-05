@@ -289,9 +289,9 @@ func (e *Engine) definitionInBranchWASM(
 	branchSnap.Projected = brProj
 
 	brSt := &AnalyzedStatement{
-		ShadowSpan: syntax.ByteSpan{Start: sp.Start, End: sp.End},
-		OrigSpan:   syntax.ByteSpan{Start: origStart, End: origEnd},
-		SQL:        brProj.SQL[sp.Start:sp.End],
+		ShadowSpan:    syntax.ByteSpan{Start: sp.Start, End: sp.End},
+		OrigSpan:      syntax.ByteSpan{Start: origStart, End: origEnd},
+		statementData: &statementData{SQL: brProj.SQL[sp.Start:sp.End]},
 	}
 
 	parseOut, astStmt, parseErr := e.parseSingleStatementWASM(brSt.SQL)

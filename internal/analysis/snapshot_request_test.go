@@ -564,3 +564,44 @@ func TestSnapshotHoverPostFetchRetry(t *testing.T) {
 		assert.False(t, refreshed.HasPendingTables)
 	})
 }
+
+func TestUnchangedStatementSharesResultsAcrossShift(t *testing.T) {
+	eng := newBranchTestEngine(t)
+	const uri = "file:///shared.sql"
+	const text = "SELECT 1;\nSELECT 2;"
+	require.NoError(t, eng.OpenDocument(uri, text, 1, nil))
+	first, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, first.snap.Statements, 2)
+	old := first.snap.Statements[1]
+	original := old.OrigSpan
+	pos := syntax.Position{Character: 8}
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{Range: &syntax.Range{Start: pos, End: pos}, Text: "0"}}))
+	next, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, next.snap.Statements, 2)
+	shifted := next.snap.Statements[1]
+	assert.Same(t, old.statementData, shifted.statementData)
+	assert.NotSame(t, first.snap.Statements[0].statementData, next.snap.Statements[0].statementData)
+	assert.Equal(t, original, old.OrigSpan)
+	assert.Equal(t, syntax.ByteSpan{Start: original.Start + 1, End: original.End + 1}, shifted.OrigSpan)
+	assert.Equal(t, old.SQL, next.snap.Text[shifted.OrigSpan.Start:shifted.OrigSpan.End])
+}
+
+func TestRepairedHoverPreservesSnapshotStatement(t *testing.T) {
+	eng := newBranchTestEngine(t)
+	const uri = "file:///incomplete.sql"
+	const text = "SELECT ABS(1"
+	require.NoError(t, eng.OpenDocument(uri, text, 1, nil))
+	snapshot, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	require.Len(t, snapshot.snap.Statements, 1)
+	st := snapshot.snap.Statements[0]
+	require.Error(t, st.ParseErr)
+	require.Nil(t, st.FlatAST)
+	tok, _, ok := syntax.TokenAt(snapshot.snap.Tokens, 7)
+	require.True(t, ok)
+	require.NotNil(t, eng.hoverFromRepairedFlatAST(snapshot.snap, st, tok, 7))
+	assert.Equal(t, text, st.SQL)
+	assert.Nil(t, st.FlatAST)
+}

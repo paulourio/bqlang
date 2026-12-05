@@ -53,8 +53,8 @@ func TestStatementKindIndexMatchesScan(t *testing.T) {
 			}
 
 			st := &AnalyzedStatement{
-				OrigSpan: syntax.ByteSpan{Start: start, End: start + length},
-				StmtKind: kinds[rng.IntN(len(kinds))],
+				OrigSpan:      syntax.ByteSpan{Start: start, End: start + length},
+				statementData: &statementData{StmtKind: kinds[rng.IntN(len(kinds))]},
 			}
 			if rng.IntN(8) == 0 {
 				st.ParseErr = errors.New("parse error")
@@ -87,7 +87,10 @@ func TestStatementKindIndexScalesLinearly(t *testing.T) {
 
 	stmts := make([]*AnalyzedStatement, n)
 	for i := range stmts {
-		stmts[i] = &AnalyzedStatement{OrigSpan: syntax.ByteSpan{Start: 10 * i, End: 10*i + 8}, StmtKind: "QueryStatement"}
+		stmts[i] = &AnalyzedStatement{
+			OrigSpan:      syntax.ByteSpan{Start: 10 * i, End: 10*i + 8},
+			statementData: &statementData{StmtKind: "QueryStatement"},
+		}
 	}
 
 	idx := newStatementKindIndex(stmts)
@@ -105,10 +108,22 @@ func TestStatementAtByteOrderedMatchesLinear(t *testing.T) {
 	t.Parallel()
 
 	ordered := []*AnalyzedStatement{
-		{OrigSpan: syntax.ByteSpan{Start: 5, End: 10}, SQL: "s0"},
-		{OrigSpan: syntax.ByteSpan{Start: 10, End: 10}, SQL: "s1"},
-		{OrigSpan: syntax.ByteSpan{Start: 10, End: 20}, SQL: "s2"},
-		{OrigSpan: syntax.ByteSpan{Start: 25, End: 30}, SQL: "s3"},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 5, End: 10},
+			statementData: &statementData{SQL: "s0"},
+		},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 10, End: 10},
+			statementData: &statementData{SQL: "s1"},
+		},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 10, End: 20},
+			statementData: &statementData{SQL: "s2"},
+		},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 25, End: 30},
+			statementData: &statementData{SQL: "s3"},
+		},
 	}
 	require.True(t, areOrigSpansOrdered(ordered))
 
@@ -124,8 +139,14 @@ func TestStatementAtByteOrderedMatchesLinear(t *testing.T) {
 
 	// Overlapping or nil spans must disable the binary-search fast path.
 	require.False(t, areOrigSpansOrdered([]*AnalyzedStatement{
-		{OrigSpan: syntax.ByteSpan{Start: 0, End: 10}},
-		{OrigSpan: syntax.ByteSpan{Start: 9, End: 15}},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 0, End: 10},
+			statementData: &statementData{},
+		},
+		{
+			OrigSpan:      syntax.ByteSpan{Start: 9, End: 15},
+			statementData: &statementData{},
+		},
 	}))
 	require.False(t, areOrigSpansOrdered([]*AnalyzedStatement{nil}))
 }
@@ -143,8 +164,8 @@ func TestOrderedStatementKindCursorMatchesReference(t *testing.T) {
 			pos += rng.IntN(6) // 0 gives touching spans
 			length := rng.IntN(20)
 			st := &AnalyzedStatement{
-				OrigSpan: syntax.ByteSpan{Start: pos, End: pos + length},
-				StmtKind: kinds[rng.IntN(len(kinds))],
+				OrigSpan:      syntax.ByteSpan{Start: pos, End: pos + length},
+				statementData: &statementData{StmtKind: kinds[rng.IntN(len(kinds))]},
 			}
 			if rng.IntN(8) == 0 {
 				st.ParseErr = errors.New("parse error")

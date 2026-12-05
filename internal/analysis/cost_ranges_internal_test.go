@@ -99,7 +99,7 @@ func TestStatementRangesMatchLinearWalk(t *testing.T) {
 		spans = append(spans, syntax.ByteSpan{Start: len(text), End: len(text)}, syntax.ByteSpan{Start: len(text) + 5, End: len(text) + 9})
 
 		for _, sp := range spans {
-			st := &AnalyzedStatement{OrigSpan: sp}
+			st := &AnalyzedStatement{OrigSpan: sp, statementData: &statementData{}}
 			require.Equal(t, linearOrigRange(snap, st), statementOrigRange(snap, st), "orig range of %v in %q", sp, abbreviate(text))
 			require.Equal(t, linearHeaderRange(snap, st), statementHeaderRange(snap, st), "header range of %v in %q", sp, abbreviate(text))
 			checked++

@@ -227,6 +227,8 @@ func (e *Engine) hoverFromRepairedFlatAST(
 
 	repOff := mapOrigToRepaired(localOff, edits)
 	repSt := *st
+	data := *st.statementData
+	repSt.statementData = &data
 	repSt.SQL = repaired
 	repSt.FlatAST = flatAST
 	h := hoverFromFlatStatementASTNodes(snap, &repSt, repOff)
@@ -300,13 +302,15 @@ func (s *Snapshot) retryHoverAfterFetch(
 	wasm.WithLock(func() {
 		e.withReanalyzedStatementWASM(snap, st, func(reanalyzed *AnalyzedStatement) {
 			freshSt = &AnalyzedStatement{
-				ShadowSpan:   reanalyzed.ShadowSpan,
-				OrigSpan:     reanalyzed.OrigSpan,
-				SQL:          reanalyzed.SQL,
-				Hash:         reanalyzed.Hash,
-				FlatAST:      reanalyzed.FlatAST,
-				FlatResolved: reanalyzed.FlatResolved,
-				ParseErr:     reanalyzed.ParseErr,
+				ShadowSpan: reanalyzed.ShadowSpan,
+				OrigSpan:   reanalyzed.OrigSpan,
+				statementData: &statementData{
+					SQL:          reanalyzed.SQL,
+					Hash:         reanalyzed.Hash,
+					FlatAST:      reanalyzed.FlatAST,
+					FlatResolved: reanalyzed.FlatResolved,
+					ParseErr:     reanalyzed.ParseErr,
+				},
 			}
 		})
 	})
@@ -349,11 +353,9 @@ func (e *Engine) withReanalyzedStatementWASM(
 	fn func(*AnalyzedStatement),
 ) {
 	freshSt := &AnalyzedStatement{
-		ShadowSpan: st.ShadowSpan,
-		OrigSpan:   st.OrigSpan,
-		SQL:        st.SQL,
-		Hash:       st.Hash,
-		FlatAST:    st.FlatAST,
+		ShadowSpan:    st.ShadowSpan,
+		OrigSpan:      st.OrigSpan,
+		statementData: &statementData{SQL: st.SQL, Hash: st.Hash, FlatAST: st.FlatAST},
 	}
 
 	astStmt := st.ASTStmt
@@ -446,9 +448,9 @@ func (e *Engine) hoverInBranchWASM(
 
 	origStart, origEnd := shadowSpanToBestOrig(brProj.OffsetMap, sp.Start, sp.End)
 	brSt := &AnalyzedStatement{
-		ShadowSpan: syntax.ByteSpan{Start: sp.Start, End: sp.End},
-		OrigSpan:   syntax.ByteSpan{Start: origStart, End: origEnd},
-		SQL:        brProj.SQL[sp.Start:sp.End],
+		ShadowSpan:    syntax.ByteSpan{Start: sp.Start, End: sp.End},
+		OrigSpan:      syntax.ByteSpan{Start: origStart, End: origEnd},
+		statementData: &statementData{SQL: brProj.SQL[sp.Start:sp.End]},
 	}
 
 	parseOut, astStmt, parseErr := e.parseSingleStatementWASM(brSt.SQL)
