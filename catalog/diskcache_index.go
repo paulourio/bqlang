@@ -17,10 +17,13 @@ const (
 	// is_empty/is_partial flags, and shard_base_lower).
 	catalogIndexV2SchemaVersion = 2
 
-	// catalogIndexSchemaVersion marks schema v3 (partial idx_table_list_entry_shard
+	// catalogIndexV3SchemaVersion marks schema v3 (partial idx_table_list_entry_shard
 	// WHERE shard_base_lower != '', table_list_cache.entry_count, and removal of
 	// redundant idx_table_list_entry_fetched).
-	catalogIndexSchemaVersion = 3
+	catalogIndexV3SchemaVersion = 3
+
+	// Schema v4 adds routine and model listings in diskCacheSchemaSQL.
+	catalogIndexSchemaVersion = 4
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -108,20 +111,7 @@ func parse4Digits(s string) int {
 }
 
 func (c *diskCache) setRetentionTTL(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.policy.baseTTL <= 0 {
-		c.retentionTTL = 0
-
-		return
-	}
-
-	if d > 0 {
-		c.retentionTTL = d
-	} else {
-		c.retentionTTL = defaultIndexRetentionTTL
-	}
+	c.retentionNS.Store(int64(d))
 }
 
 func (c *diskCache) effectiveRetentionTTL() time.Duration {
@@ -129,9 +119,7 @@ func (c *diskCache) effectiveRetentionTTL() time.Duration {
 		return 0
 	}
 
-	c.mu.RLock()
-	ret := c.retentionTTL
-	c.mu.RUnlock()
+	ret := time.Duration(c.retentionNS.Load())
 
 	if ret <= 0 {
 		return defaultIndexRetentionTTL
@@ -156,7 +144,7 @@ func (c *diskCache) markCoverageDirty() {
 }
 
 // ensureSchemaMigrations upgrades cache.db sequentially across PRAGMA
-// user_version 0 -> 1 -> 2 -> 3, preserving legacy v0/v1/v2 data.
+// user_version while preserving existing listings.
 func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) error {
 	var userVersion int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
@@ -183,7 +171,15 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		}
 	}
 
-	return ensureSchemaV3(ctx, db)
+	if userVersion < catalogIndexV3SchemaVersion {
+		if err := ensureSchemaV3(ctx, db); err != nil {
+			return err
+		}
+	}
+
+	_, err := db.ExecContext(ctx, `PRAGMA user_version = 4`)
+
+	return err
 }
 
 func ensureSchemaV3(ctx context.Context, db *sql.DB) error {
@@ -1068,10 +1064,7 @@ func (c *diskCache) putTableListWithFlags(project, dataset string, tables []Tabl
 		return
 	}
 
-	maxIndexed := c.maxIndexedTables
-	if maxIndexed <= 0 {
-		maxIndexed = maxIndexedTablesPerDataset
-	}
+	maxIndexed := c.listEntryLimit()
 
 	limit := min(len(tables), maxIndexed)
 	if len(tables) > maxIndexed {

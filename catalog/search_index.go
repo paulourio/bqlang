@@ -171,8 +171,8 @@ func normalizeDatasetSummaries(project string, datasets []DatasetSummary) []Data
 	return out
 }
 
-// SearchCached searches cached projects, datasets, tables, shard groups, and
-// opportunistic in-memory routines and models using stale-while-revalidate
+// SearchCached searches cached projects, datasets, tables, shard groups,
+// routines and models using stale-while-revalidate
 // semantics within RetentionTTL. It never waits on the network and returns
 // SearchPhaseLocal.
 func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
@@ -200,7 +200,7 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
 	acc := s.newSearchAccumulator(filter, capLimit)
 
-	s.collectMemorySWRHits(acc, parsed, filter, capLimit)
+	s.collectMemorySWRHits(acc, parsed, filter, capLimit, now)
 
 	sources := []SearchSource{SearchSourceMemory}
 	if s.disk != nil && s.disk.canUseSWRIndex() {
@@ -695,6 +695,14 @@ func mergeSearchHits(dst, src SearchHit) SearchHit {
 		dst.TableType = src.TableType
 	}
 
+	if dst.RoutineType == "" {
+		dst.RoutineType = src.RoutineType
+	}
+
+	if dst.ModelType == "" {
+		dst.ModelType = src.ModelType
+	}
+
 	if src.ShardCount > dst.ShardCount {
 		dst.ShardCount = src.ShardCount
 	}
@@ -942,7 +950,7 @@ func matchesSearchTerm(name, friendlyName, term string, allowSubstring bool) boo
 	return friendlyName != "" && containsFoldLower(friendlyName, term)
 }
 
-func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int) {
+func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int, now time.Time) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -965,6 +973,8 @@ func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearch
 	if filter.allowsKind(SearchKindModel) {
 		s.collectMemoryModelHitsLocked(acc, parsed)
 	}
+
+	s.collectMemoryObjectListsLocked(acc, parsed, now)
 }
 
 func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term string) {
@@ -1183,7 +1193,8 @@ func (s *Store) collectDiskSWRHits(
 	capLimit int,
 	now time.Time,
 ) bool {
-	retention := max(s.disk.policy.maxTTL(), s.disk.effectiveRetentionTTL())
+	indexTTL := s.disk.effectiveRetentionTTL()
+	retention := max(s.disk.policy.maxTTL(), indexTTL)
 	if retention <= 0 {
 		return false
 	}
@@ -1213,6 +1224,12 @@ func (s *Store) collectDiskSWRHits(
 
 	if queryErr == nil && filter.wantsTablesOrShards() {
 		queryErr = s.queryDiskTablesSWR(ctx, db, acc, parsed, filter, projClauseNoIdx, projArgs, cutoff, sqlLimit, capLimit)
+	}
+
+	for _, kind := range []SearchObjectKind{SearchKindRoutine, SearchKindModel} {
+		if queryErr == nil && filter.allowsKind(kind) {
+			queryErr = s.queryDiskObjectList(ctx, db, acc, parsed, kind, cutoff, sqlLimit, now, indexTTL)
+		}
 	}
 
 	release()

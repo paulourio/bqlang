@@ -170,6 +170,7 @@ type Store struct {
 	negCache                 map[string]negCacheEntry
 	projects                 map[string]projectCacheEntry
 	datasetLists             map[string]datasetListCacheEntry
+	objectLists              []objectList // oldest first, for stores or projects with disk caching disabled
 	tableLists               map[string]tableListCacheEntry
 	liveRecheckAt            map[string]time.Time
 	liveSearchRateLimitUntil time.Time
@@ -698,6 +699,9 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 	}
 
 	s.pruneProjectCacheLocked(now)
+	s.objectLists = slices.DeleteFunc(s.objectLists, func(list objectList) bool {
+		return s.objectListExpiredLocked(list, now)
+	})
 
 	for projLower, entry := range s.datasetLists {
 		ttl := s.policy.ttlForProject(projLower)

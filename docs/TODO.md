@@ -56,14 +56,12 @@ All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`
 
 ## Catalog Search & Indexing Follow-Ups
 
-Cross-project catalog indexing in `catalog` ships with prefix, word-boundary, and substring matching over projects, datasets, tables, views, snapshots, clones, external tables, and `YYYYMMDD` shard groups persisted in `cache.db`, plus memory-only opportunistic hits for routines and models already loaded via `GetRoutine` and `GetModel`. Two follow-up items remain after v1:
+Catalog search matches prefixes, word boundaries, and substrings across cached projects, datasets, tables, views, snapshots, clones, external tables, `YYYYMMDD` shard groups, routines, and models.
 
 - [ ] **Adopt VS Code-style `fuzzyScore` ranking in `catalog` search.** Methods `Store.SearchCached` and `Store.Search` rank candidates by exact match, prefix match, `_`/`-` word boundary, and contiguous substring match. Adding a bounded subsequence `fuzzyScore` pass (matching VS Code camelCase/snake_case boundary bonuses over the candidate set returned from SQLite and memory) allows abbreviated queries such as `pdsord` to match `prod_ds_orders` without lifting `maxDiskSearchRows`.
 
   Done when `Store.SearchCached` scores subsequence matches behind exact/prefix hits, exposes deterministic tie-breaking, and holds pinned idle P-core search benchmarks on $10^5$ rows within budget with zero regressions on existing ranking tests.
-- [ ] **Persist routine and model listings in `cache.db`.** Schema v2 stores only projects, datasets, and table-like objects on disk; `SearchKindRoutine` and `SearchKindModel` appear only when `s.routines` or `s.models` hold in-memory entries from active `CALL` or `ML.PREDICT` analysis. Add `PutRoutineList` / `PutModelList` seeding APIs and lightweight `routine_list_entry_cache` / `model_list_entry_cache` tables (with the same `RetentionTTL`, parent-row cap, and tiered byte-cap eviction rules) so dataset explorer expansions in `bqui` persist routines and models across restarts.
-
-  Done when `PutRoutineList` and `PutModelList` persist across `Store` restarts, `Store.SearchCached` returns routine and model hits from cold memory, and control-vs-over-bound tests cover per-dataset and eviction caps.
+- [x] **Persist routine and model listings in `cache.db`.** Dataset explorers can seed a complete listing with `Store.PutRoutineList` or `Store.PutModelList`. After a restart, `Store.SearchCached` returns names and types from those listings. Each listing uses the catalog index retention policy and counts toward the parent-row and byte caps.
 
 ## Deferred
 

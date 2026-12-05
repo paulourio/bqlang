@@ -111,6 +111,42 @@ CREATE INDEX IF NOT EXISTS idx_table_list_entry_ds_table
 -- idx_table_list_entry_shard (partial WHERE shard_base_lower != '') is created
 -- in ensureSchemaMigrations after ALTER TABLE adds shard_base_lower on v0/v1 DBs.
 
+CREATE TABLE IF NOT EXISTS object_list_cache (
+	id            INTEGER PRIMARY KEY,
+	kind          TEXT NOT NULL,
+	project_lower TEXT NOT NULL,
+	dataset_lower TEXT NOT NULL,
+	project       TEXT NOT NULL,
+	dataset       TEXT NOT NULL,
+	fetched_at    INTEGER NOT NULL,
+	UNIQUE (kind, dataset_lower, project_lower)
+);
+CREATE INDEX IF NOT EXISTS idx_object_list_fetched ON object_list_cache (fetched_at);
+
+CREATE TABLE IF NOT EXISTS routine_list_entry_cache (
+	list_id     INTEGER NOT NULL,
+	name_lower  TEXT NOT NULL,
+	name        TEXT NOT NULL,
+	object_type TEXT NOT NULL,
+	PRIMARY KEY (list_id, name_lower)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_routine_list_name ON routine_list_entry_cache (name_lower);
+
+CREATE TABLE IF NOT EXISTS model_list_entry_cache (
+	list_id     INTEGER NOT NULL,
+	name_lower  TEXT NOT NULL,
+	name        TEXT NOT NULL,
+	object_type TEXT NOT NULL,
+	PRIMARY KEY (list_id, name_lower)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_model_list_name ON model_list_entry_cache (name_lower);
+
+CREATE TRIGGER IF NOT EXISTS delete_object_list_entries AFTER DELETE ON object_list_cache
+BEGIN
+	DELETE FROM routine_list_entry_cache WHERE list_id = OLD.id;
+	DELETE FROM model_list_entry_cache WHERE list_id = OLD.id;
+END;
+
 CREATE TABLE IF NOT EXISTS project_cache (
 	project_lower TEXT PRIMARY KEY,
 	project       TEXT NOT NULL,
@@ -286,7 +322,7 @@ type diskCache struct {
 	maxIndexedDatasets int
 	maxBytes           int64
 	pruneWriteInterval uint64
-	retentionTTL       time.Duration
+	retentionNS        atomic.Int64 // pruning reads this while holding the database lifecycle lock
 
 	mu                sync.RWMutex
 	bulkWriteMu       sync.Mutex
@@ -325,11 +361,6 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 		now = time.Now
 	}
 
-	var retentionTTL time.Duration
-	if policy.baseTTL > 0 {
-		retentionTTL = defaultIndexRetentionTTL
-	}
-
 	return &diskCache{
 		dir:                filepath.Clean(dir),
 		policy:             policy,
@@ -339,14 +370,21 @@ func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now fu
 		maxProjects:        maxDiskCacheProjects,
 		maxIndexMeta:       maxDiskCacheIndexMeta,
 		maxDatasetUsage:    maxDiskCacheDatasetUsage,
-		maxIndexedTables:   maxIndexedTablesPerDataset,
+		maxIndexedTables:   maxIndexedObjectsPerDataset,
 		maxIndexedDatasets: maxIndexedDatasetsPerProject,
 		maxBytes:           maxDiskCacheBytes,
 		pruneWriteInterval: pruneWriteInterval,
-		retentionTTL:       retentionTTL,
 		now:                now,
 		coverageDirty:      true,
 	}
+}
+
+func (c *diskCache) listEntryLimit() int {
+	if c != nil && c.maxIndexedTables > 0 {
+		return c.maxIndexedTables
+	}
+
+	return maxIndexedObjectsPerDataset
 }
 
 func (c *diskCache) path() string {
@@ -1344,6 +1382,15 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 	},
 	{
 		useIndexTTL: true,
+		baseQuery:   `DELETE FROM object_list_cache WHERE fetched_at < ?`,
+		projectQuery: `DELETE FROM object_list_cache
+		  WHERE fetched_at < COALESCE(
+		          (SELECT index_cutoff_ns FROM _prune_projects p WHERE p.project_lower = object_list_cache.project_lower),
+		          ?
+		        )`,
+	},
+	{
+		useIndexTTL: true,
 		baseQuery:   `DELETE FROM project_cache WHERE fetched_at < ?`,
 		projectQuery: `DELETE FROM project_cache
 		  WHERE fetched_at < COALESCE(
@@ -1487,6 +1534,10 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	evicted := c.enforceRowCap(ctx, db, "table_cache", c.maxTables)
 	if c.enforceRowCap(ctx, db, "table_list_cache", c.maxLists) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "object_list_cache", c.maxLists) {
 		evicted = true
 	}
 
@@ -1650,6 +1701,15 @@ var diskCacheEvictTargets = []diskCacheEvictTarget{
 		rowsQuery:             `SELECT rowid FROM dataset_list_cache ORDER BY fetched_at ASC LIMIT ?`,
 		deleteByRowIDPref:     `DELETE FROM dataset_list_cache WHERE rowid IN (`,
 		cascadeDatasetEntries: true,
+	},
+	{
+		table:             "object_list_cache",
+		tier:              2,
+		countQuery:        `SELECT COUNT(*) FROM object_list_cache`,
+		deleteOldestQuery: `DELETE FROM object_list_cache WHERE id IN (SELECT id FROM object_list_cache ORDER BY fetched_at, id LIMIT ?)`,
+		minQuery:          `SELECT MIN(fetched_at) FROM object_list_cache`,
+		rowsQuery:         `SELECT id FROM object_list_cache ORDER BY fetched_at, id LIMIT ?`,
+		deleteByRowIDPref: `DELETE FROM object_list_cache WHERE id IN (`,
 	},
 	{
 		table:             "project_cache",

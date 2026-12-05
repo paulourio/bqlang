@@ -15,8 +15,8 @@ const (
 	SearchKindDataset    SearchObjectKind = "dataset"
 	SearchKindTable      SearchObjectKind = "table"
 	SearchKindShardGroup SearchObjectKind = "shard_group"
-	SearchKindRoutine    SearchObjectKind = "routine" // memory-only opportunistic hits in v1
-	SearchKindModel      SearchObjectKind = "model"   // memory-only opportunistic hits in v1
+	SearchKindRoutine    SearchObjectKind = "routine"
+	SearchKindModel      SearchObjectKind = "model"
 )
 
 // SearchSource identifies which storage or API layer produced a SearchHit.

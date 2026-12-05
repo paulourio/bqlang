@@ -18,9 +18,9 @@ const (
 	maxSearchCachedTablesLimit = 200
 	// maxDiskSearchRows caps the number of SQLite rows read per search query.
 	maxDiskSearchRows = 1024
-	// maxIndexedTablesPerDataset caps how many table summaries from one
-	// dataset listing are expanded into table_list_entry_cache.
-	maxIndexedTablesPerDataset = 10_000
+	// maxIndexedObjectsPerDataset caps the searchable entries in each table,
+	// routine, or model listing.
+	maxIndexedObjectsPerDataset = 10_000
 	// minSubstringSearchLen is the shortest query that enables substring
 	// matching in addition to prefix matching.
 	minSubstringSearchLen = 2
@@ -356,10 +356,7 @@ func (c *diskCache) replaceTableListEntriesTx(
 		return nil
 	}
 
-	maxIndexed := c.maxIndexedTables
-	if maxIndexed <= 0 {
-		maxIndexed = maxIndexedTablesPerDataset
-	}
+	maxIndexed := c.listEntryLimit()
 
 	limit := min(len(tables), maxIndexed)
 	if len(tables) > maxIndexed {
