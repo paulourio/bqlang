@@ -2822,7 +2822,7 @@ func hasExplicitInsertColsFromSQL(
 	}
 
 	for i, tok := range tokens {
-		if tok.Start >= int(tsEnd) {
+		if int(tok.Start) >= int(tsEnd) {
 			j := nextNonTriviaTokenIdx(tokens, i)
 			j = skipOptionalInsertHint(sql, tokens, j)
 

@@ -78,7 +78,7 @@ func checkST01Node(ctx *ASTContext, nodeIdx uint32) {
 		return
 	}
 
-	wsBeforeElse := stepBackHorizWS(ctx.StmtSQL, elseTok.Start)
+	wsBeforeElse := stepBackHorizWS(ctx.StmtSQL, int(elseTok.Start))
 	_, elseExprEnd := expandParenSpan(a, lastChild, int(a.Nodes[lastChild].Start), int(a.Nodes[lastChild].End))
 
 	// If ELSE NULL occupies its own line, drop the preceding newline too so no blank line remains.
@@ -97,7 +97,7 @@ func checkST01Node(ctx *ASTContext, nodeIdx uint32) {
 
 	ctx.Report(Finding{
 		Code:    "ST01",
-		Span:    syntax.ByteSpan{Start: elseTok.Start, End: elseExprEnd},
+		Span:    syntax.ByteSpan{Start: int(elseTok.Start), End: elseExprEnd},
 		Message: "redundant ELSE NULL in CASE expression",
 		Tags:    []DiagnosticTag{TagUnnecessary},
 		Fixes: []FixSpec{
@@ -124,11 +124,11 @@ func findElseTokenBetween(tokens []syntax.Token, sql string, start, end int) (sy
 
 	for i := idx; i >= 0; i-- {
 		tok := tokens[i]
-		if tok.End <= start {
+		if int(tok.End) <= start {
 			break
 		}
 
-		if tok.Start >= start && tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), "ELSE") {
+		if int(tok.Start) >= start && tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), "ELSE") {
 			return tok, true
 		}
 	}
@@ -260,7 +260,7 @@ func buildST03RemovalEdit(
 				return nil
 			}
 
-			start := stepBackHorizWS(sql, pipeTok.Start)
+			start := stepBackHorizWS(sql, int(pipeTok.Start))
 			end := int(a.Nodes[parent].End)
 
 			return []EditSpec{{Start: start, End: end, NewText: ""}}
@@ -297,12 +297,12 @@ func skipWhitespaceAfterWithClause(tokens []syntax.Token, afterOff, maxLen int) 
 	end := afterOff
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.Start < afterOff {
+		if int(tok.Start) < afterOff {
 			continue
 		}
 
 		if tok.Kind == syntax.TokenWhitespace || tok.Kind == syntax.TokenNewline {
-			end = tok.End
+			end = int(tok.End)
 
 			continue
 		}
@@ -330,7 +330,7 @@ func checkST12(ctx *LexicalContext) {
 			if prevSemi {
 				ctx.Report(Finding{
 					Code:       "ST12",
-					Span:       syntax.ByteSpan{Start: tok.Start, End: tok.End},
+					Span:       syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 					IsOrigSpan: true,
 					Message:    "redundant consecutive semicolon creates an empty statement",
 					Tags:       []DiagnosticTag{TagUnnecessary},
@@ -341,8 +341,8 @@ func checkST12(ctx *LexicalContext) {
 							Cosmetic:      true,
 							Edits: []EditSpec{
 								{
-									Start:   tok.Start,
-									End:     tok.End,
+									Start:   int(tok.Start),
+									End:     int(tok.End),
 									NewText: "",
 								},
 							},

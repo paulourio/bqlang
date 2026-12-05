@@ -370,7 +370,7 @@ func bqp018RemovalEdit(ctx *ASTContext, tgt bqp018Target) (EditSpec, bool) {
 			return EditSpec{}, false
 		}
 
-		sp := resolveDeleteLineOrSpan(ctx.StmtSQL, syntax.ByteSpan{Start: pipeTok.Start, End: int(a.Nodes[tgt.pipeStage].End)})
+		sp := resolveDeleteLineOrSpan(ctx.StmtSQL, syntax.ByteSpan{Start: int(pipeTok.Start), End: int(a.Nodes[tgt.pipeStage].End)})
 		start, end = sp.Start, sp.End
 	} else {
 		lhs := a.Nodes[tgt.joinID].FirstChild

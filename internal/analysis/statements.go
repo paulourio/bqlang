@@ -304,14 +304,14 @@ func trimStatementBounds(src string, tokens []syntax.Token, sp syntax.StatementS
 		return 0, 0
 	}
 
-	return tokens[startIdx].Start, tokens[endIdx].End
+	return int(tokens[startIdx].Start), int(tokens[endIdx].End)
 }
 
 func findFirstTokenAtOrAfter(tokens []syntax.Token, offset int) int {
 	lo, hi := 0, len(tokens)
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		if tokens[mid].End <= offset {
+		if int(tokens[mid].End) <= offset {
 			lo = mid + 1
 		} else {
 			hi = mid
@@ -329,7 +329,7 @@ func findLastTokenEndingAtOrBefore(tokens []syntax.Token, offset int) int {
 	lo, hi := 0, len(tokens)
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		if tokens[mid].Start < offset {
+		if int(tokens[mid].Start) < offset {
 			lo = mid + 1
 		} else {
 			hi = mid

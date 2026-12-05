@@ -2,8 +2,10 @@ package syntax
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -269,4 +271,24 @@ func TestLineIndexEditMatchesNewLineIndex(t *testing.T) {
 func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, int, bool) {
 	tokens, reused, ok := RescanEditBounds(src, old, prefix, suffix, delta)
 	return tokens, len(tokens) - reused.Prefix - reused.Suffix, ok
+}
+
+func TestCompactTokenBounds(t *testing.T) {
+	if TokenSize != 12 {
+		t.Fatalf("token size = %d, want 12", TokenSize)
+	}
+	if err := CheckSourceSize(MaxSourceBytes); err != nil {
+		t.Fatal(err)
+	}
+	if strconv.IntSize > 32 {
+		limit := int64(MaxSourceBytes)
+		if err := CheckSourceSize(int(limit + 1)); err == nil {
+			t.Fatal("expected an oversized source error")
+		}
+	}
+	for _, delta := range []int{math.MinInt, math.MaxInt} {
+		if _, _, ok := RescanEditBounds("x", Scan("x"), 0, 1, delta); ok {
+			t.Fatal("accepted invalid length delta", delta)
+		}
+	}
 }

@@ -237,7 +237,7 @@ func (e *Engine) hoverFromRepairedFlatAST(
 	}
 
 	if repOff != localOff {
-		r := snap.LineIndex.RangeAt(tok.Start, tok.End)
+		r := snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
 		h.Range = &r
 	}
 
@@ -488,8 +488,8 @@ func hoverTokenAndOffset(tokens []syntax.Token, off, textLen int) (tok syntax.To
 	if t, idx, found := syntax.TokenAt(tokens, off); found {
 		if t.Kind == syntax.TokenNewline && idx > 0 {
 			prev := tokens[idx-1]
-			if prev.End == off && isIdentLikeToken(prev) {
-				return prev, prev.End - 1, true
+			if int(prev.End) == off && isIdentLikeToken(prev) {
+				return prev, int(prev.End) - 1, true
 			}
 		}
 
@@ -497,8 +497,8 @@ func hoverTokenAndOffset(tokens []syntax.Token, off, textLen int) (tok syntax.To
 	}
 
 	if off == textLen && off > 0 {
-		if prev, _, found := syntax.TokenBefore(tokens, off); found && prev.End == off {
-			return prev, prev.End - 1, true
+		if prev, _, found := syntax.TokenBefore(tokens, off); found && int(prev.End) == off {
+			return prev, int(prev.End) - 1, true
 		}
 	}
 
@@ -544,7 +544,7 @@ func hoverInJinja(snap *DocumentSnapshot, tok syntax.Token) *Hover {
 	}
 
 	name := tok.Text(snap.Text)
-	r := snap.LineIndex.RangeAt(tok.Start, tok.End)
+	r := snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
 
 	if desc, ok := dbtSymbolDocs[name]; ok {
 		return &Hover{
@@ -1276,7 +1276,7 @@ func hoverFromFlatParserAST(
 
 	word := tok.Text(snap.Text)
 	if word != "" {
-		if dv, ok := lookupDeclaredVarAt(snap.DeclaredVars, word, tok.Start); ok {
+		if dv, ok := lookupDeclaredVarAt(snap.DeclaredVars, word, int(tok.Start)); ok {
 			return makeHoverAtLocalSpan(
 				snap, st,
 				fmt.Sprintf("```sql\nDECLARE %s %s\n```", dv.Name, dv.TypeName),

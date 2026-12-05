@@ -121,7 +121,7 @@ func matchesLKGScanToken(text string, scanTokens []syntax.Token, tok ByteSemanti
 	}
 
 	scTok, _, found := syntax.TokenAt(scanTokens, tok.Start)
-	if !found || scTok.Mode != syntax.ModeSQL || scTok.Start != tok.Start || scTok.End != tok.End {
+	if !found || scTok.Mode != syntax.ModeSQL || int(scTok.Start) != tok.Start || int(scTok.End) != tok.End {
 		return false
 	}
 
@@ -406,7 +406,7 @@ func appendLKGTokensForSpan(
 		}
 
 		tok, _, ok := syntax.TokenAt(scanTokens, lkg.Start)
-		if !ok || tok.Mode != syntax.ModeSQL || tok.Start != lkg.Start || tok.End != lkg.End {
+		if !ok || tok.Mode != syntax.ModeSQL || int(tok.Start) != lkg.Start || int(tok.End) != lkg.End {
 			continue
 		}
 

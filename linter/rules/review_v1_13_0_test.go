@@ -24,7 +24,7 @@ func TestReviewMinor02CV07DeleteTokenPreservesLineComment(t *testing.T) {
 			break
 		}
 	}
-	require.NotZero(t, closeTok.End)
+	require.NotZero(t, int(closeTok.End))
 
 	edit := sfaDeleteTokenEdit(tokens, sql, closeTok, false)
 	patched := sql[:edit.Start] + edit.NewText + sql[edit.End:]

@@ -63,8 +63,8 @@ func (t Token) JinjaCommentInnerSpan(src string) (start, end int, ok bool) {
 		return 0, 0, false
 	}
 
-	innerStart := t.Start + openLen
-	innerEnd := t.End - closeLen
+	innerStart := int(t.Start) + openLen
+	innerEnd := int(t.End) - closeLen
 	if innerEnd < innerStart {
 		return 0, 0, false
 	}
@@ -75,19 +75,19 @@ func (t Token) JinjaCommentInnerSpan(src string) (start, end int, ok bool) {
 // TokenIndexFrom returns the index of the first token in tokens whose End is
 // strictly greater than offset (or len(tokens) if none).
 func TokenIndexFrom(tokens []Token, offset int) int {
-	return sort.Search(len(tokens), func(i int) bool { return tokens[i].End > offset })
+	return sort.Search(len(tokens), func(i int) bool { return int(tokens[i].End) > offset })
 }
 
 // FirstCodeToken returns the first non-trivia token fully inside [start, end).
 func FirstCodeToken(tokens []Token, start, end int) (Token, bool) {
 	for i := TokenIndexFrom(tokens, start); i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 
-		if tok.Start >= start && !tok.IsTrivia() {
-			return tok, tok.End <= end
+		if int(tok.Start) >= start && !tok.IsTrivia() {
+			return tok, int(tok.End) <= end
 		}
 	}
 
@@ -103,11 +103,11 @@ func LastCodeToken(tokens []Token, start, end int) (Token, bool) {
 
 	for i := TokenIndexFrom(tokens, start); i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.End > end {
+		if int(tok.End) > end {
 			break
 		}
 
-		if tok.Start >= start && !tok.IsTrivia() {
+		if int(tok.Start) >= start && !tok.IsTrivia() {
 			last = tok
 			found = true
 		}
@@ -130,11 +130,11 @@ func PrevNonTriviaToken(tokens []Token, beforeOff, minOff int) int {
 
 	for i := idx; i >= 0; i-- {
 		tok := tokens[i]
-		if tok.Start < minOff {
+		if int(tok.Start) < minOff {
 			break
 		}
 
-		if tok.End <= beforeOff && !tok.IsTrivia() {
+		if int(tok.End) <= beforeOff && !tok.IsTrivia() {
 			return i
 		}
 	}
@@ -156,11 +156,11 @@ func NextNonTriviaToken(tokens []Token, afterOff, maxOff int) int {
 
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.End > maxOff {
+		if int(tok.End) > maxOff {
 			break
 		}
 
-		if tok.Start >= afterOff && !tok.IsTrivia() {
+		if int(tok.Start) >= afterOff && !tok.IsTrivia() {
 			return i
 		}
 	}
@@ -173,11 +173,11 @@ func NextNonTriviaToken(tokens []Token, afterOff, maxOff int) int {
 func FindSQLWord(tokens []Token, src string, start, end int, word string) (Token, bool) {
 	for i := TokenIndexFrom(tokens, start); i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 
-		if tok.Start >= start && tok.IsSQLWord(src, word) {
+		if int(tok.Start) >= start && tok.IsSQLWord(src, word) {
 			return tok, true
 		}
 	}
@@ -190,7 +190,7 @@ func FindSQLWord(tokens []Token, src string, start, end int, word string) (Token
 func FindSQLCodeToken(tokens []Token, src string, start, end int, want string) (Token, bool) {
 	for i := TokenIndexFrom(tokens, start); i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 

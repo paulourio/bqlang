@@ -354,7 +354,7 @@ func st09SwapEdits(ctx *StmtContext, lhs, rhs uint32, op, mirrored string) ([]Ed
 		return nil, false
 	}
 
-	edits = append(edits, EditSpec{Start: a.Tokens[opIdx].Start, End: a.Tokens[opIdx].End, NewText: mirrored})
+	edits = append(edits, EditSpec{Start: int(a.Tokens[opIdx].Start), End: int(a.Tokens[opIdx].End), NewText: mirrored})
 
 	return edits, true
 }

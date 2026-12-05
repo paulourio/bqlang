@@ -109,7 +109,7 @@ func (a *FlatAST) EstimatedBytes() int {
 		cap(a.ExprHashes)*8 +
 		cap(a.AuxPayloads)*4 +
 		cap(a.Strings)*16 +
-		cap(a.Tokens)*24
+		cap(a.Tokens)*syntax.TokenSize
 	for _, s := range a.Strings {
 		total += len(s)
 	}

@@ -177,19 +177,19 @@ func editOverlapsComment(tokens []syntax.Token, origStart, origEnd int) bool {
 	}
 
 	idx := sort.Search(len(tokens), func(i int) bool {
-		return tokens[i].End > origStart
+		return int(tokens[i].End) > origStart
 	})
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
 		if origStart == origEnd {
-			if tok.Start >= origStart {
+			if int(tok.Start) >= origStart {
 				break
 			}
-		} else if tok.Start >= origEnd {
+		} else if int(tok.Start) >= origEnd {
 			break
 		}
 
-		if tok.IsComment() && tok.Start < origEnd && origStart < tok.End {
+		if tok.IsComment() && int(tok.Start) < origEnd && origStart < int(tok.End) {
 			return true
 		}
 	}
@@ -303,7 +303,7 @@ func isInsideSingleJinjaDelimiters(tokens []syntax.Token, src string, ed Edit) b
 	}
 
 	idx := sort.Search(len(tokens), func(i int) bool {
-		return tokens[i].End > ed.Start
+		return int(tokens[i].End) > ed.Start
 	})
 	if idx < len(tokens) && tokens[idx].Kind == syntax.TokenJinjaComment {
 		return isInsideJinjaCommentDelims(tokens[idx], src, ed)
@@ -330,15 +330,15 @@ func isInsideJinjaCommentDelims(tok syntax.Token, src string, ed Edit) bool {
 	openLen, closeLen := jinjaCommentDelimLens(tok.Text(src))
 
 	return openLen > 0 && closeLen > 0 &&
-		ed.Start >= tok.Start+openLen && ed.End <= tok.End-closeLen
+		ed.Start >= int(tok.Start)+openLen && ed.End <= int(tok.End)-closeLen
 }
 
 func jinjaDelimBackscanStart(tokens []syntax.Token, idx, edStart int) int {
-	if idx == len(tokens) || tokens[idx].Start > edStart {
+	if idx == len(tokens) || int(tokens[idx].Start) > edStart {
 		return idx - 1
 	}
 
-	if tokens[idx].Start == edStart &&
+	if int(tokens[idx].Start) == edStart &&
 		(tokens[idx].Kind == syntax.TokenJinjaExprClose || tokens[idx].Kind == syntax.TokenJinjaBlockClose) {
 		return idx - 1
 	}
@@ -354,7 +354,7 @@ func matchesEnclosingJinjaClose(tokens []syntax.Token, openIdx int, openTok synt
 
 	closeTok, ok := findMatchingJinjaCloseToken(tokens, openIdx, openTok.Kind, closeKind)
 
-	return ok && ed.Start >= openTok.End && ed.End <= closeTok.Start
+	return ok && ed.Start >= int(openTok.End) && ed.End <= int(closeTok.Start)
 }
 
 func findMatchingJinjaCloseToken(
@@ -413,11 +413,11 @@ func isBQL001JinjaCommentEdit(input PreparedInput, ed Edit) bool {
 
 	sawComment := false
 	idx := sort.Search(len(input.Tokens), func(i int) bool {
-		return input.Tokens[i].End > ed.Start
+		return int(input.Tokens[i].End) > ed.Start
 	})
 	for i := idx; i < len(input.Tokens); i++ {
 		tok := input.Tokens[i]
-		if tok.Start >= ed.End {
+		if int(tok.Start) >= ed.End {
 			break
 		}
 
@@ -439,27 +439,27 @@ func editOverlapsJinjaToken(tokens []syntax.Token, ed Edit) bool {
 	}
 
 	idx := sort.Search(len(tokens), func(i int) bool {
-		return tokens[i].End > ed.Start
+		return int(tokens[i].End) > ed.Start
 	})
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
 		if ed.Start == ed.End {
-			if tok.Start >= ed.Start {
+			if int(tok.Start) >= ed.Start {
 				break
 			}
 
-			if tok.IsJinja() && tok.Start < ed.Start && ed.Start < tok.End {
+			if tok.IsJinja() && int(tok.Start) < ed.Start && ed.Start < int(tok.End) {
 				return true
 			}
 
 			continue
 		}
 
-		if tok.Start >= ed.End {
+		if int(tok.Start) >= ed.End {
 			break
 		}
 
-		if tok.IsJinja() && tok.Start < ed.End && ed.Start < tok.End {
+		if tok.IsJinja() && int(tok.Start) < ed.End && ed.Start < int(tok.End) {
 			return true
 		}
 	}
@@ -920,8 +920,8 @@ func ownedKeywordCounts(ast *sqlir.FlatAST) []map[string]int {
 
 	for id := range ast.Nodes {
 		n := ast.Nodes[id]
-		lo := sort.Search(len(ast.Tokens), func(t int) bool { return ast.Tokens[t].Start >= int(n.Start) })
-		for t := lo; t < len(ast.Tokens) && ast.Tokens[t].End <= int(n.End); t++ {
+		lo := sort.Search(len(ast.Tokens), func(t int) bool { return int(ast.Tokens[t].Start) >= int(n.Start) })
+		for t := lo; t < len(ast.Tokens) && int(ast.Tokens[t].End) <= int(n.End); t++ {
 			owner[t] = uint32(id)
 		}
 	}
@@ -982,7 +982,7 @@ func ownerIsName(ast *sqlir.FlatAST, id uint32) bool {
 }
 
 func gluedToPrecedingNumber(tokens []syntax.Token, i int) bool {
-	return i > 0 && tokens[i-1].Kind == syntax.TokenNumber && tokens[i-1].End == tokens[i].Start
+	return i > 0 && tokens[i-1].Kind == syntax.TokenNumber && int(tokens[i-1].End) == int(tokens[i].Start)
 }
 
 func splitCosmeticCandidates(cands []fixCandidate) (cosmetic []fixCandidate, allCosmetic bool) {
@@ -1229,8 +1229,12 @@ type QuickFixGuard struct {
 }
 
 // NewQuickFixGuard scans src once for the comment, Jinja, and projection
-// facts that Reconcile checks.
+// facts that Reconcile checks. For an oversized source, the returned nil guard
+// rejects all fixes.
 func NewQuickFixGuard(src string) *QuickFixGuard {
+	if syntax.CheckSourceSize(len(src)) != nil {
+		return nil
+	}
 	tokens, mask := syntax.ScanWithFlags(src)
 
 	return &QuickFixGuard{input: PreparedInput{

@@ -20,7 +20,7 @@ func refExtractScannerTokens(src string, tokens []syntax.Token) []ByteSemanticTo
 	out := make([]ByteSemanticToken, 0, len(tokens))
 
 	for i, tok := range tokens {
-		if tok.End > tok.Start && (tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment) {
+		if int(tok.End) > int(tok.Start) && (tok.Kind == syntax.TokenComment || tok.Kind == syntax.TokenJinjaComment) {
 			out = appendCommentSemanticTokens(out, src, tok)
 
 			continue
@@ -54,37 +54,37 @@ func refClassifyScannerToken(
 	tok syntax.Token,
 	userMacros map[string]struct{},
 ) (ByteSemanticToken, bool) {
-	if tok.End <= tok.Start {
+	if int(tok.End) <= int(tok.Start) {
 		return ByteSemanticToken{}, false
 	}
 
 	switch tok.Kind {
 	case syntax.TokenComment, syntax.TokenJinjaComment:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenComment, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenComment, Priority: priorityScanner}, true
 	case syntax.TokenString, syntax.TokenBytes, syntax.TokenJinjaString:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenString, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenString, Priority: priorityScanner}, true
 	case syntax.TokenNumber, syntax.TokenJinjaNumber:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenNumber, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenNumber, Priority: priorityScanner}, true
 	case syntax.TokenParam:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenParameter, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenParameter, Priority: priorityScanner}, true
 	case syntax.TokenSysVar:
 		return ByteSemanticToken{
-			Start: tok.Start, End: tok.End, Type: TokenVariable,
+			Start: int(tok.Start), End: int(tok.End), Type: TokenVariable,
 			Modifiers: ModReadonly | ModDefaultLibrary, Priority: priorityScanner,
 		}, true
 	case syntax.TokenOperator, syntax.TokenJinjaOperator:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenOperator, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenOperator, Priority: priorityScanner}, true
 	case syntax.TokenJinjaExprOpen, syntax.TokenJinjaExprClose,
 		syntax.TokenJinjaBlockOpen, syntax.TokenJinjaBlockClose, syntax.TokenJinjaTagKeyword:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenMacro, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenMacro, Priority: priorityScanner}, true
 	case syntax.TokenJinjaKeyword:
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenKeyword, Priority: priorityScanner}, true
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenKeyword, Priority: priorityScanner}, true
 	case syntax.TokenJinjaIdent:
 		return classifyJinjaIdent(src, tokens, idx, tok, userMacros), true
 	case syntax.TokenIdent:
 		if tok.Mode == syntax.ModeSQL {
 			if _, ok := foldkey.Upper(sqlKeywordSet, tok.Text(src)); ok {
-				return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenKeyword, Priority: priorityScanner}, true
+				return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenKeyword, Priority: priorityScanner}, true
 			}
 		}
 
@@ -147,7 +147,7 @@ func TestExtractScannerTokensMatchesReference(t *testing.T) {
 			if rng.IntN(3) == 0 {
 				tokens[i].Kind = syntax.TokenKind(rng.IntN(int(syntax.TokenJinjaRawBody) + 2))
 				tokens[i].Mode = syntax.ScannerMode(rng.IntN(int(syntax.ModeJinjaComment) + 1))
-				tokens[i].End += rng.IntN(5) - 2
+				tokens[i].End += int32(rng.IntN(5) - 2)
 			}
 		}
 		require.Equal(t, refExtractScannerTokens(src, tokens), extractScannerTokens(src, tokens), "%q %v", src, tokens)

@@ -143,7 +143,7 @@ func checkAM08Node(ctx *ASTContext, nodeIdx uint32) {
 		commaTok, found := findCommaTokenBetween(a.Tokens, ctx.StmtSQL, int(a.Nodes[lhs].End), int(a.Nodes[rhs].Start))
 		spanStart := int(a.Nodes[lhs].End)
 		if found {
-			spanStart = commaTok.Start
+			spanStart = int(commaTok.Start)
 		}
 
 		var fixes []FixSpec
@@ -189,15 +189,15 @@ func joinPayloadHasKind(payload, target string) bool {
 
 func buildCommaCrossJoinFix(ctx *ASTContext, commaTok syntax.Token) []FixSpec {
 	prefix := " "
-	if commaTok.Start > 0 {
-		prev := ctx.StmtSQL[commaTok.Start-1]
+	if int(commaTok.Start) > 0 {
+		prev := ctx.StmtSQL[int(commaTok.Start)-1]
 		if prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' {
 			prefix = ""
 		}
 	}
 
 	suffix := ""
-	if commaTok.End < len(ctx.StmtSQL) {
+	if int(commaTok.End) < len(ctx.StmtSQL) {
 		next := ctx.StmtSQL[commaTok.End]
 		if next != ' ' && next != '\t' && next != '\n' && next != '\r' {
 			suffix = " "
@@ -212,8 +212,8 @@ func buildCommaCrossJoinFix(ctx *ASTContext, commaTok syntax.Token) []FixSpec {
 			Applicability: ApplicabilityUnsafe,
 			Edits: []EditSpec{
 				{
-					Start:   commaTok.Start,
-					End:     commaTok.End,
+					Start:   int(commaTok.Start),
+					End:     int(commaTok.End),
 					NewText: crossJoin,
 				},
 			},

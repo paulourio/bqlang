@@ -44,10 +44,10 @@ type TokenReuse struct {
 
 // RescanEditBounds also returns the number of proven unchanged tokens at each end.
 func RescanEditBounds(src string, old []Token, prefix, suffix, delta int) ([]Token, TokenReuse, bool) {
-	if len(old) == 0 || prefix < 0 || suffix < 0 {
+	if len(src) > MaxSourceBytes || len(old) == 0 || prefix < 0 || suffix < 0 {
 		return nil, TokenReuse{}, false
 	}
-	oldLen := old[len(old)-1].End
+	oldLen := int(old[len(old)-1].End)
 	if oldLen <= 0 || len(src)-oldLen != delta {
 		return nil, TokenReuse{}, false
 	}
@@ -63,7 +63,7 @@ func RescanEditBounds(src string, old []Token, prefix, suffix, delta int) ([]Tok
 
 	startPos := 0
 	if k > 0 {
-		startPos = old[k].Start
+		startPos = int(old[k].Start)
 	}
 
 	// Seed only the 2 preceding tokens that scanner lookback inspects so we
@@ -79,14 +79,14 @@ func RescanEditBounds(src string, old []Token, prefix, suffix, delta int) ([]Tok
 
 	for sc.pos < len(src) {
 		if sc.mode == ModeSQL && sc.pos >= syncFrom {
-			for j < len(old) && old[j].Start < sc.pos-delta {
+			for j < len(old) && int(old[j].Start) < sc.pos-delta {
 				j++
 			}
 
 			if canSyncAt(sc.tokens, old, j, sc.pos, delta, syncFrom) {
 				midTokens := sc.tokens[seedLen:]
 
-				return spliceRescanTokens(old, midTokens, k, j, delta), TokenReuse{Prefix: k, Suffix: len(old) - j}, true
+				return spliceRescanTokens(old, midTokens, k, j, int32(delta)), TokenReuse{Prefix: k, Suffix: len(old) - j}, true //nolint:gosec // difference of two validated source sizes
 			}
 		}
 
@@ -102,10 +102,10 @@ func RescanEditBounds(src string, old []Token, prefix, suffix, delta int) ([]Tok
 }
 
 func canSyncAt(scanned, old []Token, j, pos, delta, syncFrom int) bool {
-	return j < len(old) && old[j].Start == pos-delta && old[j].Mode == ModeSQL && sameContext(scanned, old[:j], delta, syncFrom)
+	return j < len(old) && int(old[j].Start) == pos-delta && old[j].Mode == ModeSQL && sameContext(scanned, old[:j], delta, syncFrom)
 }
 
-func spliceRescanTokens(old, midTokens []Token, k, j, delta int) []Token {
+func spliceRescanTokens(old, midTokens []Token, k, j int, delta int32) []Token {
 	if delta == 0 && len(midTokens) == j-k && slices.Equal(midTokens, old[k:j]) {
 		return old
 	}
@@ -128,7 +128,7 @@ func spliceRescanTokens(old, midTokens []Token, k, j, delta int) []Token {
 // starts rescanLookahead or more bytes before prefix, or 0 when only the
 // first token does.
 func rescanStart(old []Token, prefix int) int {
-	k := sort.Search(len(old), func(i int) bool { return old[i].Start > prefix-rescanLookahead }) - 1
+	k := sort.Search(len(old), func(i int) bool { return int(old[i].Start) > prefix-rescanLookahead }) - 1
 	for k > 0 && old[k].Mode != ModeSQL {
 		k--
 	}
@@ -144,15 +144,12 @@ func rescanStart(old []Token, prefix int) int {
 // digits after it a path name.
 func sameContext(scanned, old []Token, delta, syncFrom int) bool {
 	n, m := len(scanned), len(old)
-	if n < 2 || m < 2 || scanned[n-2].Start < syncFrom {
+	if n < 2 || m < 2 || int(scanned[n-2].Start) < syncFrom {
 		return false
 	}
 
 	for i := 1; i <= 2; i++ {
-		t := old[m-i]
-		t.Start += delta
-		t.End += delta
-		if t != scanned[n-i] {
+		if !old[m-i].MatchesShifted(scanned[n-i], delta) {
 			return false
 		}
 	}

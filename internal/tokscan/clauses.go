@@ -93,8 +93,8 @@ func scanWithClauseAt(
 
 		out = append(out, CTE{
 			Name:         strings.Trim(nameTok.Text(src), "`"),
-			NameStart:    nameTok.Start,
-			NameEnd:      nameTok.End,
+			NameStart:    int(nameTok.Start),
+			NameEnd:      int(nameTok.End),
 			NameIdx:      nameIdx,
 			ScopeID:      scopeID,
 			Depth:        depth,
@@ -269,7 +269,7 @@ func readDottedPathFlat(cur *Cursor, parts []string, isStopIdent func(string) bo
 		}
 
 		seg := cur.toks[idx+1]
-		if seg.Kind == syntax.TokenIdent && isStopIdent != nil && seg.Start > dotTok.End && isStopIdent(seg.Text(cur.src)) {
+		if seg.Kind == syntax.TokenIdent && isStopIdent != nil && int(seg.Start) > int(dotTok.End) && isStopIdent(seg.Text(cur.src)) {
 			break
 		}
 

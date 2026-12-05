@@ -806,7 +806,7 @@ func emitAL05Candidate(
 			return
 		}
 
-		editStart = stepBackHorizWS(ctx.StmtSQL, pipeTok.Start)
+		editStart = stepBackHorizWS(ctx.StmtSQL, int(pipeTok.Start))
 		editEnd = int(a.Nodes[al.pipeAsNode].End)
 	} else {
 		editStart = stepBackHorizWS(ctx.StmtSQL, int(a.Nodes[al.aliasID].Start))
@@ -1233,11 +1233,11 @@ func hasCommentInSpan(tokens []syntax.Token, start, end int) bool {
 	_, idx, _ := syntax.TokenAt(tokens, start)
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 
-		if tok.End > start && tok.IsComment() {
+		if int(tok.End) > start && tok.IsComment() {
 			return true
 		}
 	}

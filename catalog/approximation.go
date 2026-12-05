@@ -339,6 +339,9 @@ func leadingName(s string) string {
 // read from the text, as with SELECT * or a pipe query. Items without a name
 // cannot be referenced, so they are skipped.
 func bodySelectNames(code string) []string {
+	if syntax.CheckSourceSize(len(code)) != nil {
+		return nil
+	}
 	toks, _ := syntax.ScanWithFlags(code)
 
 	var sig []syntax.Token

@@ -174,6 +174,9 @@ func (l *Linter) runFixLoop(
 	initialPrepared *PreparedInput,
 	opts FixOptions,
 ) (*FixResult, error) {
+	if err := syntax.CheckSourceSize(len(origSrc)); err != nil {
+		return nil, err
+	}
 	eff, err := l.resolveEffectiveConfig(opts.CheckOptions)
 	if err != nil {
 		return nil, err

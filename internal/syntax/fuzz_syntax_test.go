@@ -112,8 +112,8 @@ func FuzzScan(f *testing.F) {
 		}
 
 		require.NotEmpty(t, toks)
-		require.Equal(t, 0, toks[0].Start)
-		require.Equal(t, len(input), toks[len(toks)-1].End)
+		require.Equal(t, 0, int(toks[0].Start))
+		require.Equal(t, len(input), int(toks[len(toks)-1].End))
 
 		var (
 			sawJinja    bool
@@ -131,17 +131,17 @@ func FuzzScan(f *testing.F) {
 				sawBacktick = true
 			}
 
-			require.Less(t, tok.Start, tok.End)
-			require.Equal(t, tok.Len(), tok.End-tok.Start)
+			require.Less(t, int(tok.Start), int(tok.End))
+			require.Equal(t, tok.Len(), int(tok.End)-int(tok.Start))
 			require.Equal(t, input[tok.Start:tok.End], tok.Text(input))
 			require.NotEmpty(t, tok.Kind.String())
 			require.NotEmpty(t, tok.Mode.String())
 
 			if i > 0 {
-				require.Equal(t, toks[i-1].End, tok.Start)
+				require.Equal(t, int(toks[i-1].End), int(tok.Start))
 			}
 
-			got, idx, ok := syntax.TokenAt(toks, tok.Start)
+			got, idx, ok := syntax.TokenAt(toks, int(tok.Start))
 			require.True(t, ok)
 			require.Equal(t, i, idx)
 			require.Equal(t, tok, got)

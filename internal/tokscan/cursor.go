@@ -201,13 +201,13 @@ func (c *Cursor) TokenAtOffset(off int) (int, bool) {
 	}
 
 	idx := sort.Search(n, func(i int) bool {
-		return c.toks[i].End > off
+		return int(c.toks[i].End) > off
 	})
-	if idx < n && off >= c.toks[idx].Start && off < c.toks[idx].End {
+	if idx < n && off >= int(c.toks[idx].Start) && off < int(c.toks[idx].End) {
 		return idx, true
 	}
 
-	if off == len(c.src) && c.toks[n-1].End == off {
+	if off == len(c.src) && int(c.toks[n-1].End) == off {
 		return n - 1, true
 	}
 

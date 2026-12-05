@@ -518,7 +518,7 @@ func (r *templateReverter) revertAt(ni int, ph *placeholderInfo) {
 	// Safety net: never leak a placeholder identifier into the output.
 	tok := r.tokens[r.nonTrivia[ni]]
 	r.used[ni] = true
-	r.edits = append(r.edits, templateEdit{start: tok.Start, end: tok.End, replacement: ph.Original})
+	r.edits = append(r.edits, templateEdit{start: int(tok.Start), end: int(tok.End), replacement: ph.Original})
 }
 
 func (r *templateReverter) tryStructuredRevert(ni int, ph *placeholderInfo) bool {
@@ -526,7 +526,7 @@ func (r *templateReverter) tryStructuredRevert(ni int, ph *placeholderInfo) bool
 	case revertInline:
 		tok := r.tokens[r.nonTrivia[ni]]
 		r.used[ni] = true
-		r.edits = append(r.edits, templateEdit{start: tok.Start, end: tok.End, replacement: ph.Original})
+		r.edits = append(r.edits, templateEdit{start: int(tok.Start), end: int(tok.End), replacement: ph.Original})
 
 		return true
 	case revertLeadingComma:
@@ -562,8 +562,8 @@ func (r *templateReverter) tryRevertLeadingComma(ni int, ph *placeholderInfo) bo
 
 	if spanHasComments(r.tokens, commaIdx+1, tokIdx) {
 		r.edits = append(r.edits,
-			templateEdit{start: commaTok.Start, end: commaTok.End, replacement: ""},
-			templateEdit{start: tok.Start, end: tok.End, replacement: ph.Original},
+			templateEdit{start: int(commaTok.Start), end: int(commaTok.End), replacement: ""},
+			templateEdit{start: int(tok.Start), end: int(tok.End), replacement: ph.Original},
 		)
 
 		return true
@@ -574,7 +574,7 @@ func (r *templateReverter) tryRevertLeadingComma(ni int, ph *placeholderInfo) bo
 		ws = " "
 	}
 
-	r.edits = append(r.edits, templateEdit{start: commaTok.Start, end: tok.End, replacement: ws + ph.Original})
+	r.edits = append(r.edits, templateEdit{start: int(commaTok.Start), end: int(tok.End), replacement: ws + ph.Original})
 
 	return true
 }
@@ -593,14 +593,14 @@ func (r *templateReverter) tryRevertTrailingComma(ni int, ph *placeholderInfo) b
 
 	if spanHasComments(r.tokens, tokIdx+1, commaIdx) {
 		r.edits = append(r.edits,
-			templateEdit{start: tok.Start, end: tok.End, replacement: ph.Original},
-			templateEdit{start: commaTok.Start, end: commaTok.End, replacement: ""},
+			templateEdit{start: int(tok.Start), end: int(tok.End), replacement: ph.Original},
+			templateEdit{start: int(commaTok.Start), end: int(commaTok.End), replacement: ""},
 		)
 
 		return true
 	}
 
-	r.edits = append(r.edits, templateEdit{start: tok.Start, end: commaTok.End, replacement: ph.Original})
+	r.edits = append(r.edits, templateEdit{start: int(tok.Start), end: int(commaTok.End), replacement: ph.Original})
 
 	return true
 }
@@ -692,8 +692,8 @@ func revertSpanPreservingComments(
 	firstTokIdx, lastTokIdx int,
 	original string,
 ) templateEdit {
-	start := tokens[firstTokIdx].Start
-	end := tokens[lastTokIdx].End
+	start := int(tokens[firstTokIdx].Start)
+	end := int(tokens[lastTokIdx].End)
 
 	if !spanHasComments(tokens, firstTokIdx+1, lastTokIdx) {
 		return templateEdit{start: start, end: end, replacement: original}
@@ -900,9 +900,9 @@ func extractTemplateBlockBody(img string) string {
 			continue
 		}
 
-		tagStart := tokens[i].Start
+		tagStart := int(tokens[i].Start)
 		endIdx, kw := readTemplateTagEndAndKeyword(img, tokens, i)
-		tagEnd := tokens[endIdx].End
+		tagEnd := int(tokens[endIdx].End)
 
 		if body, done := advanceBlockBranch(img, kw, tagStart, tagEnd, &depth, &bodyStart); done {
 			return body

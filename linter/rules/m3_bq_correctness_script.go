@@ -676,7 +676,7 @@ func bqg004ScanSource(
 	srcLen := len(src)
 	for i := range tokens {
 		tok := tokens[i]
-		if tok.Start < 0 || tok.End > srcLen {
+		if int(tok.Start) < 0 || int(tok.End) > srcLen {
 			continue
 		}
 

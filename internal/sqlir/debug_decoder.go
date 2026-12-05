@@ -1109,7 +1109,7 @@ func isCompleteStringOrBytesToken(kind googlesql.ASTNodeKind, rawSQL string) boo
 	}
 
 	tok := toks[0]
-	if tok.Mode != syntax.ModeSQL || tok.Unclosed || tok.Start != 0 || tok.End != len(rawSQL) {
+	if tok.Mode != syntax.ModeSQL || tok.Unclosed || int(tok.Start) != 0 || int(tok.End) != len(rawSQL) {
 		return false
 	}
 
@@ -1259,7 +1259,7 @@ func (m *pathSegmentMatcher) feedToken(rawSQL string, tok syntax.Token) (matched
 		return m.feedDottedNumber(tok, txt)
 	}
 
-	if !isAllowedPathSegmentToken(tok.Kind, txt) || (m.segTokCount > 0 && m.prevEnd != tok.Start) {
+	if !isAllowedPathSegmentToken(tok.Kind, txt) || (m.segTokCount > 0 && m.prevEnd != int(tok.Start)) {
 		return false, false
 	}
 
@@ -1268,14 +1268,14 @@ func (m *pathSegmentMatcher) feedToken(rawSQL string, tok syntax.Token) (matched
 	}
 	m.cur.WriteString(txt)
 	m.segTokCount++
-	m.prevEnd = tok.End
+	m.prevEnd = int(tok.End)
 
 	return false, true
 }
 
 func (m *pathSegmentMatcher) feedDottedNumber(tok syntax.Token, txt string) (matched, ok bool) {
 	before, after, _ := strings.Cut(txt, ".")
-	if m.cur.Len() > 0 && m.prevEnd != tok.Start {
+	if m.cur.Len() > 0 && m.prevEnd != int(tok.Start) {
 		return false, false
 	}
 
@@ -1288,7 +1288,7 @@ func (m *pathSegmentMatcher) feedDottedNumber(tok syntax.Token, txt string) (mat
 	if after != "" {
 		m.cur.WriteString(after)
 		m.segTokCount = 1
-		m.prevEnd = tok.End
+		m.prevEnd = int(tok.End)
 	}
 
 	return false, true
@@ -1392,13 +1392,13 @@ func disambiguateOrderAsc(a *FlatAST, id uint32) {
 
 	for i := tokIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenIdent {
 			continue
 		}
-		if offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+		if offsetInAnyChild(a, id, intToUint32(int(tok.Start))) {
 			continue
 		}
 		if strings.EqualFold(tok.Text(a.SQL), "ASC") {
@@ -1434,13 +1434,13 @@ func disambiguateGraphIsLabeled(a *FlatAST, id uint32) {
 	}
 	for i := tokIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenIdent {
 			continue
 		}
-		if offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+		if offsetInAnyChild(a, id, intToUint32(int(tok.Start))) {
 			continue
 		}
 		if strings.EqualFold(tok.Text(a.SQL), "NOT") {
@@ -1465,13 +1465,13 @@ func disambiguateGraphEdgeOrientation(a *FlatAST, id uint32) {
 	}
 	for i := tokIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
 			continue
 		}
-		if offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+		if offsetInAnyChild(a, id, intToUint32(int(tok.Start))) {
 			continue
 		}
 		txt := tok.Text(a.SQL)
@@ -1560,11 +1560,11 @@ func hasTopLevelPipeToken(a *FlatAST, id uint32, start, end int) bool {
 
 	for i := tokIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			return false
 		}
 
-		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() || offsetInAnyChild(a, id, intToUint32(tok.Start)) {
+		if tok.Mode != syntax.ModeSQL || tok.IsTrivia() || offsetInAnyChild(a, id, intToUint32(int(tok.Start))) {
 			continue
 		}
 
@@ -1608,13 +1608,13 @@ func disambiguateJoinOuter(a *FlatAST, id uint32) {
 
 	for i := tokIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= searchEnd {
+		if int(tok.Start) >= searchEnd {
 			break
 		}
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenIdent {
 			continue
 		}
-		if offsetInJoinHint(a, id, intToUint32(tok.Start)) {
+		if offsetInJoinHint(a, id, intToUint32(int(tok.Start))) {
 			continue
 		}
 		if strings.EqualFold(tok.Text(a.SQL), "OUTER") {
@@ -1750,14 +1750,14 @@ func hasDoubleWrappedParens(a *FlatAST, start, end int) bool {
 		return false
 	}
 
-	innerOpen := nextNonTriviaSQLToken(a.Tokens, a.Tokens[outerOpen].End, a.Tokens[outerClose].Start)
+	innerOpen := nextNonTriviaSQLToken(a.Tokens, int(a.Tokens[outerOpen].End), int(a.Tokens[outerClose].Start))
 	if innerOpen < 0 || a.Tokens[innerOpen].Text(a.SQL) != "(" {
 		return false
 	}
 
-	innerClose := findMatchingCloseParen(a, innerOpen, a.Tokens[outerClose].Start)
+	innerClose := findMatchingCloseParen(a, innerOpen, int(a.Tokens[outerClose].Start))
 
-	return innerClose >= 0 && nextNonTriviaSQLToken(a.Tokens, a.Tokens[innerClose].End, a.Tokens[outerClose].Start) < 0
+	return innerClose >= 0 && nextNonTriviaSQLToken(a.Tokens, int(a.Tokens[innerClose].End), int(a.Tokens[outerClose].Start)) < 0
 }
 
 func findSurroundingParenTokens(a *FlatAST, n, parent FlatASTNode) (int, int) {
@@ -1917,12 +1917,12 @@ func advancePastHint(a *FlatAST, parentID uint32, offset int) int {
 
 func nextMatchingPunctToken(a *FlatAST, fromOffset, maxOffset int, punct string) int {
 	idx, _ := slices.BinarySearchFunc(a.Tokens, fromOffset, func(t syntax.Token, target int) int {
-		return t.Start - target
+		return int(t.Start) - target
 	})
 
 	for i := idx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.End > maxOffset {
+		if int(tok.End) > maxOffset {
 			return -1
 		}
 		if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenPunct && tok.Text(a.SQL) == punct {
@@ -1937,7 +1937,7 @@ func findMatchingCloseParen(a *FlatAST, openIdx, maxOffset int) int {
 	depth := 0
 	for i := openIdx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.End > maxOffset {
+		if int(tok.End) > maxOffset {
 			return -1
 		}
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenPunct {
@@ -2087,12 +2087,12 @@ func ownsParensDirectly(kind googlesql.ASTNodeKind) bool {
 
 func prevNonTriviaSQLToken(tokens []syntax.Token, beforeOffset, minOffset int) int {
 	idx, _ := slices.BinarySearchFunc(tokens, beforeOffset, func(t syntax.Token, target int) int {
-		return t.Start - target
+		return int(t.Start) - target
 	})
 
 	for i := idx - 1; i >= 0; i-- {
 		tok := tokens[i]
-		if tok.Start < minOffset {
+		if int(tok.Start) < minOffset {
 			return -1
 		}
 		if tok.Mode == syntax.ModeSQL && !tok.IsTrivia() {
@@ -2105,12 +2105,12 @@ func prevNonTriviaSQLToken(tokens []syntax.Token, beforeOffset, minOffset int) i
 
 func nextNonTriviaSQLToken(tokens []syntax.Token, fromOffset, maxOffset int) int {
 	idx, _ := slices.BinarySearchFunc(tokens, fromOffset, func(t syntax.Token, target int) int {
-		return t.Start - target
+		return int(t.Start) - target
 	})
 
 	for i := idx; i < len(tokens); i++ {
 		tok := tokens[i]
-		if tok.End > maxOffset {
+		if int(tok.End) > maxOffset {
 			return -1
 		}
 		if tok.Mode == syntax.ModeSQL && !tok.IsTrivia() {

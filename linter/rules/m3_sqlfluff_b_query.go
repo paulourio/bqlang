@@ -150,7 +150,7 @@ func st05HoistEdits(ctx *ASTContext, subID uint32) ([]EditSpec, bool) {
 		return nil, false
 	}
 
-	replace := EditSpec{Start: a.Tokens[openIdx].Start, End: int(a.Nodes[aliasNode].End), NewText: name}
+	replace := EditSpec{Start: int(a.Tokens[openIdx].Start), End: int(a.Nodes[aliasNode].End), NewText: name}
 
 	return []EditSpec{insert, replace}, true
 }

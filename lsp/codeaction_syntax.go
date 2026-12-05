@@ -66,7 +66,7 @@ func bareSetOpRepairs(text string, li *syntax.LineIndex, d analysis.Diagnostic, 
 	repair := func(modifier string, preferred bool) setOpRepair {
 		return setOpRepair{
 			title:     "Use " + opName + " " + modifier,
-			edit:      ByteEdit{Start: op.End, End: op.End, NewText: " " + keyword(modifier)},
+			edit:      ByteEdit{Start: int(op.End), End: int(op.End), NewText: " " + keyword(modifier)},
 			preferred: preferred,
 		}
 	}
@@ -88,8 +88,8 @@ func bareSetOpToken(text string, at int) (syntax.Token, bool) {
 
 	prev := -1
 	for i, tok := range tokens {
-		if tok.Start >= at {
-			if tok.Start == at && isSetOpKeyword(text, tok) {
+		if int(tok.Start) >= at {
+			if int(tok.Start) == at && isSetOpKeyword(text, tok) {
 				return tok, true
 			}
 
@@ -101,7 +101,7 @@ func bareSetOpToken(text string, at int) (syntax.Token, bool) {
 		}
 	}
 
-	if prev < 0 || tokens[prev].End > at || !isSetOpKeyword(text, tokens[prev]) {
+	if prev < 0 || int(tokens[prev].End) > at || !isSetOpKeyword(text, tokens[prev]) {
 		return syntax.Token{}, false
 	}
 

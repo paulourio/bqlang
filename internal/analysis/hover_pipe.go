@@ -98,7 +98,7 @@ func wrapsInParens(sql string, s, e int) bool {
 		case ")":
 			depth--
 			if depth == 0 {
-				return tok.Start == len(sub)-1
+				return int(tok.Start) == len(sub)-1
 			}
 		}
 	}

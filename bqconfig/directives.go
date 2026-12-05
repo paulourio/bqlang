@@ -144,6 +144,9 @@ func IsDirectiveKeyAllowed(path string) (bool, string) {
 // statement-scoped configs, and all validation problems. When src contains no
 // `bqlang:` marker, it returns immediately with zero cloning.
 func (c *LoadedConfig) ResolveDirectives(src string) *DirectiveOverlay {
+	if err := syntax.CheckSourceSize(len(src)); err != nil {
+		return &DirectiveOverlay{File: c, Problems: []DirectiveProblem{{Message: err.Error()}}}
+	}
 	if src == "" || !syntax.ContainsDirectiveMarker(src) {
 		return &DirectiveOverlay{File: c}
 	}
@@ -162,6 +165,9 @@ func (c *LoadedConfig) ResolveDirectivesWithTokens(
 	li *syntax.LineIndex,
 	stmts []syntax.StatementSpan,
 ) *DirectiveOverlay {
+	if err := syntax.CheckSourceSize(len(src)); err != nil {
+		return &DirectiveOverlay{File: c, Problems: []DirectiveProblem{{Message: err.Error()}}}
+	}
 	if src == "" || !mask.Has(syntax.MaskHasDirective) {
 		return &DirectiveOverlay{File: c}
 	}

@@ -50,13 +50,13 @@ func ReadDottedPathInto(cur *Cursor, partsDst []string, isStopIdent func(string)
 	lastName := parts[len(parts)-1]
 	out := DottedPath{
 		Parts:       parts,
-		Start:       tok.Start,
-		End:         tok.End,
+		Start:       int(tok.Start),
+		End:         int(tok.End),
 		StartIdx:    start,
 		NextIdx:     start + 1,
 		LastName:    lastName,
-		LastStart:   tok.Start,
-		LastEnd:     tok.End,
+		LastStart:   int(tok.Start),
+		LastEnd:     int(tok.End),
 		LastTokIdx:  start,
 		FirstQuoted: tok.Kind == syntax.TokenBacktickIdent,
 	}
@@ -70,7 +70,7 @@ func ReadDottedPathInto(cur *Cursor, partsDst []string, isStopIdent func(string)
 		}
 
 		seg := cur.toks[idx+1]
-		if seg.Kind == syntax.TokenIdent && isStopIdent != nil && seg.Start > dotTok.End && isStopIdent(seg.Text(cur.src)) {
+		if seg.Kind == syntax.TokenIdent && isStopIdent != nil && int(seg.Start) > int(dotTok.End) && isStopIdent(seg.Text(cur.src)) {
 			out.TrailingDot = true
 			break
 		}
@@ -82,10 +82,10 @@ func ReadDottedPathInto(cur *Cursor, partsDst []string, isStopIdent func(string)
 			break
 		}
 
-		out.End = seg.End
+		out.End = int(seg.End)
 		out.LastName = out.Parts[len(out.Parts)-1]
-		out.LastStart = seg.Start
-		out.LastEnd = seg.End
+		out.LastStart = int(seg.Start)
+		out.LastEnd = int(seg.End)
 		out.LastTokIdx = idx + 1
 		idx += 2
 	}
@@ -188,13 +188,13 @@ func ReadDottedPathAround(src string, toks []syntax.Token, byteOff int) (DottedP
 
 	return DottedPath{
 		Parts:       parts,
-		Start:       toks[lo].Start,
-		End:         toks[hi].End,
+		Start:       int(toks[lo].Start),
+		End:         int(toks[hi].End),
 		StartIdx:    lo,
 		NextIdx:     hi + 1,
 		LastName:    parts[len(parts)-1],
-		LastStart:   toks[hi].Start,
-		LastEnd:     toks[hi].End,
+		LastStart:   int(toks[hi].Start),
+		LastEnd:     int(toks[hi].End),
 		LastTokIdx:  hi,
 		FirstQuoted: toks[lo].Kind == syntax.TokenBacktickIdent,
 	}, true
@@ -281,7 +281,7 @@ func readTablePathSegment(
 }
 
 func readHyphenatedIdent(src string, nonTrivia []syntax.Token, idx int) (parts []string, nextIdx int, endedWithDot bool) {
-	end := nonTrivia[idx].End
+	end := int(nonTrivia[idx].End)
 	nextIdx = idx + 1
 	if !hasContiguousHyphenTail(src, nonTrivia, nextIdx, end) {
 		return []string{nonTrivia[idx].Text(src)}, nextIdx, false
@@ -293,7 +293,7 @@ func readHyphenatedIdent(src string, nonTrivia []syntax.Token, idx int) (parts [
 	for hasContiguousHyphenTail(src, nonTrivia, nextIdx, end) {
 		tail := nonTrivia[nextIdx+1]
 		tailText := tail.Text(src)
-		end = tail.End
+		end = int(tail.End)
 		nextIdx += 2
 
 		b.WriteByte('-')
@@ -308,7 +308,7 @@ func readHyphenatedIdent(src string, nonTrivia []syntax.Token, idx int) (parts [
 				firstSeg := b.String()
 				var second strings.Builder
 				second.WriteString(rest)
-				if nextIdx < len(nonTrivia) && nonTrivia[nextIdx].Kind == syntax.TokenIdent && nonTrivia[nextIdx].Start == end {
+				if nextIdx < len(nonTrivia) && nonTrivia[nextIdx].Kind == syntax.TokenIdent && int(nonTrivia[nextIdx].Start) == end {
 					second.WriteString(nonTrivia[nextIdx].Text(src))
 					nextIdx++
 				}
@@ -322,9 +322,9 @@ func readHyphenatedIdent(src string, nonTrivia []syntax.Token, idx int) (parts [
 		if tail.Kind == syntax.TokenNumber &&
 			nextIdx < len(nonTrivia) &&
 			nonTrivia[nextIdx].Kind == syntax.TokenIdent &&
-			nonTrivia[nextIdx].Start == end {
+			int(nonTrivia[nextIdx].Start) == end {
 			b.WriteString(nonTrivia[nextIdx].Text(src))
-			end = nonTrivia[nextIdx].End
+			end = int(nonTrivia[nextIdx].End)
 			nextIdx++
 		}
 	}
@@ -342,7 +342,7 @@ func hasContiguousHyphenTail(src string, nonTrivia []syntax.Token, idx, prevEnd 
 
 	return (dash.Kind == syntax.TokenOperator || dash.Kind == syntax.TokenPunct) &&
 		dash.Text(src) == "-" &&
-		dash.Start == prevEnd &&
+		int(dash.Start) == prevEnd &&
 		(tail.Kind == syntax.TokenIdent || tail.Kind == syntax.TokenNumber) &&
-		tail.Start == dash.End
+		int(tail.Start) == int(dash.End)
 }

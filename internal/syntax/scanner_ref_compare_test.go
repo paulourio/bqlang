@@ -129,8 +129,8 @@ func TestComputeTriggerMaskMatchesReferenceOnAnyTokens(t *testing.T) {
 			tokens[i] = Token{
 				Kind:  TokenKind(rng.IntN(int(TokenJinjaRawBody) + 2)),
 				Mode:  ScannerMode(rng.IntN(int(ModeJinjaComment) + 2)),
-				Start: start,
-				End:   start + rng.IntN(12) - 2,
+				Start: int32(start),
+				End:   int32(start + rng.IntN(12) - 2),
 			}
 		}
 

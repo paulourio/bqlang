@@ -312,8 +312,8 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	if entry.lineIdx != nil {
 		total += int64(entry.lineIdx.EstimatedBytes())
 	}
-	total += int64(cap(entry.tokens)) * 24
-	total += int64(cap(entry.projTokens)) * 24
+	total += int64(cap(entry.tokens)) * int64(syntax.TokenSize)
+	total += int64(cap(entry.projTokens)) * int64(syntax.TokenSize)
 	if entry.projected.SQL != entry.text {
 		total += int64(len(entry.projected.SQL))
 	}
@@ -332,7 +332,7 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 		if entry.lkgSnap.LineIndex != nil {
 			total += int64(entry.lkgSnap.LineIndex.EstimatedBytes())
 		}
-		total += int64(cap(entry.lkgSnap.Tokens)) * 24
+		total += int64(cap(entry.lkgSnap.Tokens)) * int64(syntax.TokenSize)
 		total += int64(len(entry.lkgSnap.Statements)) * (statementSlotBytes + statementBodyBytes)
 		total += int64(len(entry.lkgSnap.Branches)) * 96
 		total += int64(len(entry.lkgSnap.lintBranches)) * 128

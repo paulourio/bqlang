@@ -799,10 +799,10 @@ func (c *semanticTokenCache) window(snap *DocumentSnapshot, in semanticInputs, h
 	if change.base != 0 && change.base == c.scanRevision {
 		// The scanner and renderer may have observed different text versions.
 		// Use the proof only within the semantic cache's unchanged byte ranges.
-		if change.reused.Prefix == 0 || snap.Tokens[change.reused.Prefix-1].End <= head {
+		if change.reused.Prefix == 0 || int(snap.Tokens[change.reused.Prefix-1].End) <= head {
 			p = change.reused.Prefix
 		}
-		if change.reused.Suffix == 0 || snap.Tokens[len(snap.Tokens)-change.reused.Suffix].Start >= newLen-tail {
+		if change.reused.Suffix == 0 || int(snap.Tokens[len(snap.Tokens)-change.reused.Suffix].Start) >= newLen-tail {
 			s = change.reused.Suffix
 		}
 	}
@@ -821,15 +821,13 @@ func (c *semanticTokenCache) window(snap *DocumentSnapshot, in semanticInputs, h
 // so the last such token before the range and the first after it are
 // classified again.
 func scannerWindow(old, cur []syntax.Token, head, tailStart, delta, newLen, p, s int) (start, end int) {
-	for p < len(old) && p < len(cur) && cur[p].End <= head && old[p] == cur[p] {
+	for p < len(old) && p < len(cur) && int(cur[p].End) <= head && old[p] == cur[p] {
 		p++
 	}
 
 	for s < len(old)-p && s < len(cur)-p {
 		o, n := old[len(old)-1-s], cur[len(cur)-1-s]
-		o.Start += delta
-		o.End += delta
-		if n.Start < tailStart || o != n {
+		if int(n.Start) < tailStart || !o.MatchesShifted(n, delta) {
 			break
 		}
 
@@ -837,12 +835,12 @@ func scannerWindow(old, cur []syntax.Token, head, tailStart, delta, newLen, p, s
 	}
 
 	if i := lastNonTrivia(cur[:p]); i > 0 {
-		start = cur[i].Start
+		start = int(cur[i].Start)
 	}
 
 	end = newLen
 	if i := firstNonTrivia(cur, len(cur)-s); i >= 0 {
-		end = cur[i].End
+		end = int(cur[i].End)
 	}
 
 	return start, end
@@ -944,12 +942,12 @@ func chunkRefEqual(oldRef, curRef stmtChunkRef, delta int) bool {
 func (w *spliceWindow) settle(tokens []syntax.Token, lists ...*chunkList) {
 	for {
 		start, end := w.start, w.end
-		if tok, _, ok := syntax.TokenAt(tokens, w.start); ok && tok.Start < w.start {
-			w.start = tok.Start
+		if tok, _, ok := syntax.TokenAt(tokens, w.start); ok && int(tok.Start) < w.start {
+			w.start = int(tok.Start)
 		}
 
-		if tok, _, ok := syntax.TokenAt(tokens, w.end); ok && tok.Start < w.end {
-			w.end = tok.End
+		if tok, _, ok := syntax.TokenAt(tokens, w.end); ok && int(tok.Start) < w.end {
+			w.end = int(tok.End)
 		}
 
 		for _, l := range lists {
@@ -991,10 +989,10 @@ func (l *chunkList) uncross(start, end int) (newStart, newEnd int) {
 // the order a full build collects them.
 func windowCandidates(snap *DocumentSnapshot, in semanticInputs, w spliceWindow) []ByteSemanticToken {
 	tokens := snap.Tokens
-	first := sort.Search(len(tokens), func(i int) bool { return tokens[i].Start >= w.start })
+	first := sort.Search(len(tokens), func(i int) bool { return int(tokens[i].Start) >= w.start })
 
 	var out []ByteSemanticToken
-	for i := first; i < len(tokens) && tokens[i].Start < w.end; i++ {
+	for i := first; i < len(tokens) && int(tokens[i].Start) < w.end; i++ {
 		out = appendScannerToken(out, snap.Text, tokens, i, tokens[i], in.macros)
 	}
 

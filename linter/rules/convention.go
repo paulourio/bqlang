@@ -266,8 +266,8 @@ func expandParenSpanWithBounds(a *sqlir.FlatAST, start, end, minLeft, maxRight i
 			break
 		}
 
-		curStart = a.Tokens[leftIdx].Start
-		curEnd = a.Tokens[rightIdx].End
+		curStart = int(a.Tokens[leftIdx].Start)
+		curEnd = int(a.Tokens[rightIdx].End)
 	}
 
 	return curStart, curEnd
@@ -290,7 +290,7 @@ func parenSearchBounds(a *sqlir.FlatAST, nodeID uint32) (int, int) {
 		if callee := pNode.FirstChild; callee != sqlir.InvalidNode {
 			openIdx := syntax.NextNonTriviaToken(a.Tokens, int(a.Nodes[callee].End), maxRight)
 			if openIdx >= 0 && a.Tokens[openIdx].IsSQLPunct(a.SQL, "(") {
-				minLeft = a.Tokens[openIdx].End
+				minLeft = int(a.Tokens[openIdx].End)
 			}
 		}
 	}

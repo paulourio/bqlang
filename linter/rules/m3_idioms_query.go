@@ -485,7 +485,7 @@ func checkBQI009Node(ctx *ASTContext, nodeIdx uint32) {
 	comma := a.Tokens[commaIdx]
 
 	kw := formatter.FormatKeyword("EXTEND", ctx.PrintOpts)
-	if comma.End < len(a.SQL) && !unicode.IsSpace(rune(a.SQL[comma.End])) {
+	if int(comma.End) < len(a.SQL) && !unicode.IsSpace(rune(a.SQL[comma.End])) {
 		kw += " "
 	}
 
@@ -500,7 +500,7 @@ func checkBQI009Node(ctx *ASTContext, nodeIdx uint32) {
 		Fixes: []FixSpec{{
 			Description:   "Replace |> SELECT *, with |> " + kw,
 			Applicability: app,
-			Edits:         []EditSpec{{Start: int(a.Nodes[sel].Start), End: comma.End, NewText: kw}},
+			Edits:         []EditSpec{{Start: int(a.Nodes[sel].Start), End: int(comma.End), NewText: kw}},
 		}},
 	})
 }

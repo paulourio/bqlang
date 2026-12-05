@@ -348,8 +348,8 @@ func analyzeJinjaBlocks(src string, tokens []Token) map[int]*jinjaBlockMeta {
 			continue
 		}
 		endIdx, kw, hasAssign := readJinjaTagInfo(src, tokens, i)
-		tagStart := tokens[i].Start
-		tagEnd := tokens[endIdx].End
+		tagStart := int(tokens[i].Start)
+		tagEnd := int(tokens[endIdx].End)
 
 		switch kw {
 		case "if", "for", "macro", "call", "filter", "with", "raw":
@@ -551,18 +551,18 @@ func (p *projector) run() {
 			if p.isBlanking() {
 				kind = segJinjaBlanked
 			}
-			p.appendBlanked(tok.Start, tok.End, kind)
+			p.appendBlanked(int(tok.Start), int(tok.End), kind)
 		case TokenJinjaRawBody:
-			p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
+			p.appendBlanked(int(tok.Start), int(tok.End), segJinjaBlanked)
 		default:
 			switch {
 			case p.isBlanking():
-				p.appendBlanked(tok.Start, tok.End, segJinjaBlanked)
-			case tok.Start == 0 && tok.Kind == TokenWhitespace && strings.HasPrefix(p.src, UTF8BOM):
+				p.appendBlanked(int(tok.Start), int(tok.End), segJinjaBlanked)
+			case int(tok.Start) == 0 && tok.Kind == TokenWhitespace && strings.HasPrefix(p.src, UTF8BOM):
 				// A leading byte order mark becomes equal-length spaces.
-				p.appendBlanked(tok.Start, tok.End, segOneToOne)
+				p.appendBlanked(int(tok.Start), int(tok.End), segOneToOne)
 			default:
-				p.appendCopied(tok.Start, tok.End)
+				p.appendCopied(int(tok.Start), int(tok.End))
 				p.trackStatementState(tok)
 				p.trackBatchState(tok)
 			}
@@ -641,8 +641,8 @@ func (p *projector) trackBatchState(tok Token) {
 
 func (p *projector) handleBlockTag(openIdx int) int {
 	endIdx, kw, _ := readJinjaTagInfo(p.src, p.tokens, openIdx)
-	tagStart := p.tokens[openIdx].Start
-	tagEnd := p.tokens[endIdx].End
+	tagStart := int(p.tokens[openIdx].Start)
+	tagEnd := int(p.tokens[endIdx].End)
 
 	before := p.stack
 	p.stack = p.applyBlockTagToStack(p.stack, openIdx, kw, tagStart, tagEnd, true, false)
@@ -835,8 +835,8 @@ func findExprCloseIdx(tokens []Token, openIdx int) int {
 func (p *projector) handleExprTag(openIdx int) int {
 	endIdx := findExprCloseIdx(p.tokens, openIdx)
 
-	origStart := p.tokens[openIdx].Start
-	origEnd := p.tokens[endIdx].End
+	origStart := int(p.tokens[openIdx].Start)
+	origEnd := int(p.tokens[endIdx].End)
 
 	if p.isBlanking() {
 		p.appendBlanked(origStart, origEnd, segJinjaBlanked)
@@ -1088,7 +1088,7 @@ func (p *projector) atLineEndOrComment(endIdx int, unselected bool) (atEnd, depe
 				return true, dependent
 			}
 			dependent = dependent || (!unselected && p.opensSelectedBlock(i))
-			simStack = p.applyBlockTagToStack(simStack, i, kw, tok.Start, p.tokens[closedIdx].End, false, unselected)
+			simStack = p.applyBlockTagToStack(simStack, i, kw, int(tok.Start), int(p.tokens[closedIdx].End), false, unselected)
 			i = closedIdx
 
 			continue
@@ -1183,7 +1183,7 @@ func StatementHead(src string, tokens []Token, off int) ([]string, bool) {
 	}
 
 	headStart := 0
-	for i := 0; i < len(tokens) && tokens[i].Start < off; i++ {
+	for i := 0; i < len(tokens) && int(tokens[i].Start) < off; i++ {
 		if sp.atStmtStart {
 			headStart = i
 		}
@@ -1197,7 +1197,7 @@ func StatementHead(src string, tokens []Token, off int) ([]string, bool) {
 
 	var words []string
 	for _, tok := range tokens[headStart:] {
-		if tok.Start >= off {
+		if int(tok.Start) >= off {
 			break
 		}
 
@@ -1273,8 +1273,8 @@ func (s *stmtSplitter) step(idx int) int {
 		return s.handleSemicolon(idx, tok)
 	}
 
-	s.markSQLTokenStart(tok.Start)
-	s.stmtEnd = tok.End
+	s.markSQLTokenStart(int(tok.Start))
+	s.stmtEnd = int(tok.End)
 	s.hasContent = true
 
 	switch tok.Kind {
@@ -1345,7 +1345,7 @@ func (s *stmtSplitter) handleJinjaBlock(openIdx int) int {
 }
 
 func (s *stmtSplitter) handleJinjaExpr(openIdx int) int {
-	s.markSQLTokenStart(s.tokens[openIdx].Start)
+	s.markSQLTokenStart(int(s.tokens[openIdx].Start))
 	endIdx := openIdx
 	for endIdx+1 < len(s.tokens) {
 		endIdx++
@@ -1353,7 +1353,7 @@ func (s *stmtSplitter) handleJinjaExpr(openIdx int) int {
 			break
 		}
 	}
-	s.stmtEnd = s.tokens[endIdx].End
+	s.stmtEnd = int(s.tokens[endIdx].End)
 	s.hasContent = true
 	s.atStmtStart = false
 	s.sawCreate = false
@@ -1413,7 +1413,7 @@ func (s *stmtSplitter) handleSemicolon(idx int, tok Token) int {
 		if s.stmtStart >= 0 && s.hasContent {
 			s.spans = append(s.spans, StatementSpan{
 				Start:        s.stmtStart,
-				End:          tok.End,
+				End:          int(tok.End),
 				HasSemicolon: true,
 			})
 		}
@@ -1429,7 +1429,7 @@ func (s *stmtSplitter) handleSemicolon(idx int, tok Token) int {
 	}
 
 	if s.stmtStart >= 0 {
-		s.stmtEnd = tok.End
+		s.stmtEnd = int(tok.End)
 	}
 
 	return idx
@@ -1550,7 +1550,7 @@ func (s *stmtSplitter) tryConsumeLabel(idx int) (int, bool) {
 	if !isLabel {
 		return idx, false
 	}
-	s.stmtEnd = s.tokens[nextIdx].End
+	s.stmtEnd = int(s.tokens[nextIdx].End)
 	s.hasContent = true
 	s.atStmtStart = true
 
@@ -2224,7 +2224,7 @@ func (s *stmtSplitter) handleEnd(idx int) int {
 				return idx
 			}
 			s.popMatchingBlock(targetKind)
-			s.stmtEnd = s.tokens[nextIdx].End
+			s.stmtEnd = int(s.tokens[nextIdx].End)
 
 			return nextIdx
 		}
@@ -2315,7 +2315,7 @@ func projectWithoutJinja(src string, tokens []Token, targets []BranchSpan) (batc
 			if tok.Kind == TokenComment || i == 0 && bom {
 				b.WriteString(src[copied:tok.Start])
 				writeBlanked(&b, src[tok.Start:tok.End])
-				copied = tok.End
+				copied = int(tok.End)
 			}
 		}
 

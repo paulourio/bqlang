@@ -89,12 +89,12 @@ func checkCV01(ctx *LexicalContext) {
 
 		ctx.Report(Finding{
 			Code:    "CV01",
-			Span:    syntax.ByteSpan{Start: tok.Start, End: tok.End},
+			Span:    syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 			Message: fmt.Sprintf("use %q instead of %q for inequality", want, text),
 			Fixes: []FixSpec{{
 				Description:   fmt.Sprintf("Replace %s with %s", text, want),
 				Applicability: ApplicabilitySafe,
-				Edits:         []EditSpec{{Start: tok.Start, End: tok.End, NewText: want}},
+				Edits:         []EditSpec{{Start: int(tok.Start), End: int(tok.End), NewText: want}},
 			}},
 		})
 	}
@@ -178,7 +178,7 @@ func checkCV07Node(ctx *ASTContext, stmtID uint32) {
 			break
 		}
 
-		if m, ok := sfaMatchingParen(a.Tokens, a.SQL, open); !ok || m.Start != closeTok.Start {
+		if m, ok := sfaMatchingParen(a.Tokens, a.SQL, open); !ok || int(m.Start) != int(closeTok.Start) {
 			break
 		}
 
@@ -186,7 +186,7 @@ func checkCV07Node(ctx *ASTContext, stmtID uint32) {
 			sfaDeleteTokenEdit(a.Tokens, a.SQL, open, true),
 			sfaDeleteTokenEdit(a.Tokens, a.SQL, closeTok, false),
 		)
-		start, end = open.End, closeTok.Start
+		start, end = int(open.End), int(closeTok.Start)
 	}
 
 	if len(edits) == 0 {
@@ -208,7 +208,7 @@ func checkCV07Node(ctx *ASTContext, stmtID uint32) {
 // sfaMatchingParen returns the token closing the "(" token open.
 func sfaMatchingParen(tokens []syntax.Token, sql string, open syntax.Token) (syntax.Token, bool) {
 	depth := 0
-	for i := syntax.TokenIndexFrom(tokens, open.Start); i < len(tokens); i++ {
+	for i := syntax.TokenIndexFrom(tokens, int(open.Start)); i < len(tokens); i++ {
 		tok := tokens[i]
 		if tok.Mode != syntax.ModeSQL || tok.Kind != syntax.TokenPunct {
 			continue
@@ -233,11 +233,11 @@ func sfaMatchingParen(tokens []syntax.Token, sql string, open syntax.Token) (syn
 // (after an opening token, before a closing token), inserting a single space
 // when deletion would glue two identifier characters together.
 func sfaDeleteTokenEdit(tokens []syntax.Token, sql string, tok syntax.Token, opening bool) EditSpec {
-	start, end := tok.Start, tok.End
-	idx := syntax.TokenIndexFrom(tokens, tok.Start)
+	start, end := int(tok.Start), int(tok.End)
+	idx := syntax.TokenIndexFrom(tokens, int(tok.Start))
 	if opening {
 		for i := idx + 1; i < len(tokens) && sfaIsBlank(tokens[i]); i++ {
-			end = tokens[i].End
+			end = int(tokens[i].End)
 		}
 	} else {
 		for i := idx - 1; i >= 0 && sfaIsBlank(tokens[i]); i-- {
@@ -246,7 +246,7 @@ func sfaDeleteTokenEdit(tokens []syntax.Token, sql string, tok syntax.Token, ope
 			if tokens[i].Kind == syntax.TokenNewline && i > 0 && sfaIsLineComment(tokens[i-1], sql) {
 				break
 			}
-			start = tokens[i].Start
+			start = int(tokens[i].Start)
 		}
 	}
 
@@ -390,7 +390,7 @@ func checkCV09(ctx *LexicalContext) {
 		if msg := sfaBlockedMessage(raw, tok.Kind == syntax.TokenBacktickIdent, blocked, regexes); msg != "" {
 			ctx.Report(Finding{
 				Code:    "CV09",
-				Span:    syntax.ByteSpan{Start: tok.Start, End: tok.End},
+				Span:    syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 				Message: msg,
 			})
 		}

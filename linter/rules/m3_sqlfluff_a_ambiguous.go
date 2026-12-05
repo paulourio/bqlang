@@ -37,7 +37,7 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 	distinctTok, found := syntax.FindSQLWord(a.Tokens, a.SQL, int(a.Nodes[selID].Start), searchEnd, "DISTINCT")
 	span := nodeSpan(a, selID)
 	if found {
-		span = syntax.ByteSpan{Start: distinctTok.Start, End: distinctTok.End}
+		span = syntax.ByteSpan{Start: int(distinctTok.Start), End: int(distinctTok.End)}
 	}
 
 	gbID := a.ChildByKind(selID, googlesql.ASTNodeKindAstGroupBy)
@@ -54,20 +54,20 @@ func checkAM01Node(ctx *ASTContext, selID uint32) {
 
 	var fixes []FixSpec
 	if found {
-		end := distinctTok.End
+		end := int(distinctTok.End)
 		for i := syntax.TokenIndexFrom(a.Tokens, end); i < len(a.Tokens); i++ {
 			tok := a.Tokens[i]
 			if tok.Kind != syntax.TokenWhitespace && tok.Kind != syntax.TokenNewline {
 				break
 			}
 
-			end = tok.End
+			end = int(tok.End)
 		}
 
 		fixes = []FixSpec{{
 			Description:   "Remove DISTINCT already implied by GROUP BY",
 			Applicability: ApplicabilityUnsafe,
-			Edits:         []EditSpec{{Start: distinctTok.Start, End: end, NewText: ""}},
+			Edits:         []EditSpec{{Start: int(distinctTok.Start), End: end, NewText: ""}},
 		}}
 	}
 
@@ -173,7 +173,7 @@ func checkAM03Node(ctx *ASTContext, orderID uint32) {
 			fixes = []FixSpec{{
 				Description:   "Add explicit ASC",
 				Applicability: ApplicabilitySafe,
-				Edits:         []EditSpec{{Start: last.End, End: last.End, NewText: " " + asc}},
+				Edits:         []EditSpec{{Start: int(last.End), End: int(last.End), NewText: " " + asc}},
 			}}
 		}
 
@@ -259,8 +259,8 @@ func sfaInnerJoinFix(ctx *ASTContext, a *sqlir.FlatAST, locID uint32) []FixSpec 
 		Description:   "Use explicit INNER JOIN",
 		Applicability: ApplicabilitySafe,
 		Edits: []EditSpec{{
-			Start:   first.Start,
-			End:     first.Start,
+			Start:   int(first.Start),
+			End:     int(first.Start),
 			NewText: formatter.FormatKeyword("INNER", ctx.PrintOpts) + " ",
 		}},
 	}}

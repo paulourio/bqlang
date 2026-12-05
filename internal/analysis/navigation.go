@@ -56,8 +56,8 @@ func processJinjaBlockTag(
 		return syms, macroStack
 	}
 
-	tagStart := tokens[openIdx].Start
-	tagEnd := tokens[endIdx].End
+	tagStart := int(tokens[openIdx].Start)
+	tagEnd := int(tokens[endIdx].End)
 	kw := kwTok.Text(src)
 
 	if kw == "endmacro" {
@@ -80,12 +80,12 @@ func processJinjaBlockTag(
 		macroStack = append(macroStack, openMacroState{idx: len(syms), fullStart: tagStart})
 		syms = append(syms, jinjaSymbol{
 			name: idTok.Text(src), kindLabel: "macro", kind: SymbolKindFunction,
-			nameStart: idTok.Start, nameEnd: idTok.End, fullStart: tagStart, fullEnd: tagEnd,
+			nameStart: int(idTok.Start), nameEnd: int(idTok.End), fullStart: tagStart, fullEnd: tagEnd,
 		})
 	case "set", "for":
 		syms = append(syms, jinjaSymbol{
 			name: idTok.Text(src), kindLabel: kw, kind: SymbolKindVariable,
-			nameStart: idTok.Start, nameEnd: idTok.End, fullStart: tagStart, fullEnd: tagEnd,
+			nameStart: int(idTok.Start), nameEnd: int(idTok.End), fullStart: tagStart, fullEnd: tagEnd,
 		})
 	default:
 	}
@@ -218,7 +218,7 @@ func definitionInJinja(uri string, snap *DocumentSnapshot, tok syntax.Token) []L
 	name := tok.Text(snap.Text)
 	var matches []Location
 	for _, sym := range scanJinjaSymbols(snap.Text, snap.Tokens) {
-		if sym.name == name && sym.nameStart <= tok.Start {
+		if sym.name == name && sym.nameStart <= int(tok.Start) {
 			matches = append(matches, Location{
 				URI:   uri,
 				Range: snap.LineIndex.RangeAt(sym.nameStart, sym.nameEnd),
@@ -338,7 +338,7 @@ func (e *Engine) definitionInSQLWASM(
 	localOff int,
 ) ([]Location, int) {
 	lookupOff := localOff
-	if lookupOff > 0 && origOff == len(snap.Text) && isIdentOrBacktick(tok) && tok.End == origOff {
+	if lookupOff > 0 && origOff == len(snap.Text) && isIdentOrBacktick(tok) && int(tok.End) == origOff {
 		lookupOff--
 	}
 

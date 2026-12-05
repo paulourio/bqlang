@@ -123,7 +123,7 @@ func TestParenScopeIndexMismatchedBracketsStayInSync(t *testing.T) {
 	// Inner '(' scope at 2 was closed at ']' (End == nt[4].End) without CloseIdx.
 	innerScope := idx.ScopeOf(3)
 	assert.Equal(t, 1, innerScope.Depth)
-	assert.Equal(t, nt[4].End, innerScope.End)
+	assert.Equal(t, int(nt[4].End), innerScope.End)
 	assert.Equal(t, -1, innerScope.CloseIdx)
 
 	// After ']' and unmatched ')', scopeStack is back at root (scope 0, depth 0).

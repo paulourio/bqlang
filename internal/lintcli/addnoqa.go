@@ -190,7 +190,7 @@ func nextLineInsertPos(tokens []syntax.Token, li *syntax.LineIndex, line int) (i
 
 	for ; idx < len(tokens); idx++ {
 		if !tokens[idx].IsTrivia() {
-			return at, li.PositionAt(tokens[idx].Start).Line == line
+			return at, li.PositionAt(int(tokens[idx].Start)).Line == line
 		}
 	}
 

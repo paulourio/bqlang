@@ -172,7 +172,7 @@ func appendScannerToken(
 	tok syntax.Token,
 	userMacros map[string]struct{},
 ) []ByteSemanticToken {
-	if tok.End <= tok.Start {
+	if int(tok.End) <= int(tok.Start) {
 		return out
 	}
 
@@ -196,7 +196,7 @@ func appendCommentSemanticTokens(out []ByteSemanticToken, src string, tok syntax
 	}
 
 	return append(out, ByteSemanticToken{
-		Start: tok.Start, End: tok.End, Type: TokenComment, Priority: priorityScanner,
+		Start: int(tok.Start), End: int(tok.End), Type: TokenComment, Priority: priorityScanner,
 	})
 }
 
@@ -205,7 +205,7 @@ func appendDirectiveCommentTokens(
 	tok syntax.Token,
 	hl directives.CommentHighlights,
 ) []ByteSemanticToken {
-	cur := tok.Start
+	cur := int(tok.Start)
 	if hl.Prefix.Start > cur {
 		out = append(out, ByteSemanticToken{
 			Start: cur, End: hl.Prefix.Start, Type: TokenComment, Priority: priorityScanner,
@@ -218,7 +218,7 @@ func appendDirectiveCommentTokens(
 	cur = hl.Prefix.End
 
 	for _, k := range hl.Keys {
-		if k.Start < cur || k.End <= k.Start || k.End > tok.End {
+		if k.Start < cur || k.End <= k.Start || k.End > int(tok.End) {
 			continue
 		}
 
@@ -234,9 +234,9 @@ func appendDirectiveCommentTokens(
 		cur = k.End
 	}
 
-	if cur < tok.End {
+	if cur < int(tok.End) {
 		out = append(out, ByteSemanticToken{
-			Start: cur, End: tok.End, Type: TokenComment, Priority: priorityScanner,
+			Start: cur, End: int(tok.End), Type: TokenComment, Priority: priorityScanner,
 		})
 	}
 
@@ -257,7 +257,7 @@ func hasQByte(s string) bool {
 // false when it has none; the semantic-token splice classifies the tokens
 // of its window one at a time with it.
 func classifyScannerToken(src string, tokens []syntax.Token, i int, tok syntax.Token, userMacros map[string]struct{}) (ByteSemanticToken, bool) {
-	if tok.End <= tok.Start {
+	if int(tok.End) <= int(tok.Start) {
 		return ByteSemanticToken{}, false
 	}
 
@@ -275,7 +275,7 @@ func classifyScannerToken(src string, tokens []syntax.Token, i int, tok syntax.T
 	}
 
 	return ByteSemanticToken{
-		Start: tok.Start, End: tok.End, Type: c.typ, Modifiers: c.modifiers, Priority: priorityScanner,
+		Start: int(tok.Start), End: int(tok.End), Type: c.typ, Modifiers: c.modifiers, Priority: priorityScanner,
 	}, true
 }
 
@@ -308,22 +308,22 @@ func classifyJinjaIdent(
 ) ByteSemanticToken {
 	name := tok.Text(src)
 	if _, isMacro := userMacros[name]; isMacro {
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenMacro, Priority: priorityScanner}
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenMacro, Priority: priorityScanner}
 	}
 
 	if _, isDbt := dbtMacroSet[name]; isDbt {
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenMacro, Priority: priorityScanner}
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenMacro, Priority: priorityScanner}
 	}
 
 	if next, ok := nextNonTriviaToken(tokens, idx+1); ok && next.Kind == syntax.TokenJinjaPunct && next.Text(src) == "(" {
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenMacro, Priority: priorityScanner}
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenMacro, Priority: priorityScanner}
 	}
 
 	if prev, ok := prevNonTriviaToken(tokens, idx-1); ok && prev.Kind == syntax.TokenJinjaOperator && prev.Text(src) == "|" {
-		return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenFunction, Priority: priorityScanner}
+		return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenFunction, Priority: priorityScanner}
 	}
 
-	return ByteSemanticToken{Start: tok.Start, End: tok.End, Type: TokenVariable, Priority: priorityScanner}
+	return ByteSemanticToken{Start: int(tok.Start), End: int(tok.End), Type: TokenVariable, Priority: priorityScanner}
 }
 
 func nextNonTriviaToken(tokens []syntax.Token, from int) (syntax.Token, bool) {
@@ -1015,7 +1015,7 @@ func resolvedLeafIdentSpanBytes(stmtSQL string, stmtTokens []syntax.Token, s, e 
 		return 0, 0, false
 	}
 
-	for idx >= 0 && stmtTokens[idx].Start >= s && stmtTokens[idx].IsTrivia() {
+	for idx >= 0 && int(stmtTokens[idx].Start) >= s && stmtTokens[idx].IsTrivia() {
 		idx--
 	}
 
@@ -1024,9 +1024,9 @@ func resolvedLeafIdentSpanBytes(stmtSQL string, stmtTokens []syntax.Token, s, e 
 	}
 
 	tok := stmtTokens[idx]
-	if tok.Start >= s && tok.End <= e &&
+	if int(tok.Start) >= s && int(tok.End) <= e &&
 		(tok.Kind == syntax.TokenIdent || tok.Kind == syntax.TokenBacktickIdent) {
-		return tok.Start, tok.End, true
+		return int(tok.Start), int(tok.End), true
 	}
 
 	return 0, 0, false

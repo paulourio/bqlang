@@ -222,7 +222,7 @@ func TestHighlightCommentMinimal(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		tok := syntax.Token{Kind: syntax.TokenComment, Start: 0, End: len(tc.comment)}
+		tok := syntax.Token{Kind: syntax.TokenComment, Start: int32(0), End: int32(len(tc.comment))}
 		spans, ok := directives.HighlightComment(tc.comment, tok)
 		if tc.wantPrefix == "" {
 			assert.False(t, ok, tc.comment)

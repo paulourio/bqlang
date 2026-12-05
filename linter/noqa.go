@@ -105,6 +105,9 @@ func ParseSuppressions(
 	li *syntax.LineIndex,
 	stmts []syntax.StatementSpan,
 ) *SuppressionIndex {
+	if syntax.CheckSourceSize(len(src)) != nil {
+		return &SuppressionIndex{}
+	}
 	if li == nil {
 		li = syntax.NewLineIndex(src)
 	}
@@ -744,7 +747,7 @@ func (idx *SuppressionIndex) appendNonEmptyLineNoqaEdit(snips noqaCodeStrings, l
 	}
 
 	if isLineCommentToken(tok, idx.source) {
-		return buildBeforeCommentNoqaEdit(snips, idx.source, tok.Start, lineStart)
+		return buildBeforeCommentNoqaEdit(snips, idx.source, int(tok.Start), lineStart)
 	}
 
 	if tok.IsJinja() || tok.Mode != syntax.ModeSQL {
@@ -789,8 +792,8 @@ func isUnsafeNoqaLineEnd(
 		return true
 	}
 
-	if tok.Kind == syntax.TokenWhitespace && tok.Start > lineStart {
-		if prevTok, prevIdx, ok := syntax.TokenAt(tokens, tok.Start-1); ok {
+	if tok.Kind == syntax.TokenWhitespace && int(tok.Start) > lineStart {
+		if prevTok, prevIdx, ok := syntax.TokenAt(tokens, int(tok.Start)-1); ok {
 			if isUnsafeNoqaToken(src, tokens, prevIdx, prevTok, lineEnd) {
 				return true
 			}
@@ -890,7 +893,7 @@ func opensJinjaRawBlock(src string, tokens []syntax.Token, closeIdx int) bool {
 }
 
 func isMultilineLiteralOrComment(tok syntax.Token, lineEnd int) bool {
-	if tok.End <= lineEnd && !tok.Unclosed {
+	if int(tok.End) <= lineEnd && !tok.Unclosed {
 		return false
 	}
 
@@ -1001,10 +1004,10 @@ func stripCommentDelimiters(raw string, tok syntax.Token) (string, int) {
 	}
 
 	if prefixLen+suffixLen > len(raw) {
-		return "", tok.Start
+		return "", int(tok.Start)
 	}
 
-	return raw[prefixLen : len(raw)-suffixLen], tok.Start + prefixLen
+	return raw[prefixLen : len(raw)-suffixLen], int(tok.Start) + prefixLen
 }
 
 func parseDirectiveBody(
@@ -1016,11 +1019,11 @@ func parseDirectiveBody(
 	leadWS := countAnyWS(body)
 	trimmed := trimRightAnyWS(body[leadWS:])
 	startOff := bodyStart + leadWS
-	line := li.PositionAt(tok.Start).Line
+	line := li.PositionAt(int(tok.Start)).Line
 
 	dir := NoqaDirective{
 		Line:        line,
-		CommentSpan: syntax.ByteSpan{Start: tok.Start, End: tok.End},
+		CommentSpan: syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 		ColonOffset: -1,
 	}
 
@@ -1305,13 +1308,13 @@ func resolveNextLineTarget(
 			continue
 		}
 
-		line := li.PositionAt(tok.Start).Line
+		line := li.PositionAt(int(tok.Start)).Line
 		if line <= directiveLine {
 			continue
 		}
 
 		targetLine = line
-		targetOff = tok.Start
+		targetOff = int(tok.Start)
 
 		break
 	}
@@ -1325,7 +1328,7 @@ func resolveNextLineTarget(
 		return math.MaxInt, math.MaxInt
 	}
 
-	commentEnd := tokens[commentTokIdx].End
+	commentEnd := int(tokens[commentTokIdx].End)
 	for _, sp := range stmts {
 		if sp.Start >= commentEnd && sp.Start <= targetOff && li.PositionAt(sp.Start).Line == targetLine {
 			endLine := li.PositionAt(max(sp.End-1, sp.Start)).Line

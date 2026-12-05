@@ -1625,7 +1625,7 @@ func checkCostThreshold(opts *bqconfig.LSPOptions, bytes int64, usd float64) (ex
 // decrease and a binary search finds it; a walk from the first token made
 // pricing every statement of a document quadratic in its length.
 func tokensFrom(tokens []syntax.Token, start int) []syntax.Token {
-	return tokens[sort.Search(len(tokens), func(i int) bool { return tokens[i].End > start }):]
+	return tokens[sort.Search(len(tokens), func(i int) bool { return int(tokens[i].End) > start }):]
 }
 
 func statementRanges(snap *DocumentSnapshot, st *AnalyzedStatement) (origRange, headerRange syntax.Range) {
@@ -1633,21 +1633,21 @@ func statementRanges(snap *DocumentSnapshot, st *AnalyzedStatement) (origRange, 
 	end := max(st.OrigSpan.End, start)
 
 	for _, tok := range tokensFrom(snap.Tokens, start) {
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if !tok.IsTrivia() {
-			origRange = snap.LineIndex.RangeAt(tok.Start, end)
-			if tok.End > tok.Start {
-				return origRange, snap.LineIndex.RangeAt(tok.Start, tok.End)
+			origRange = snap.LineIndex.RangeAt(int(tok.Start), end)
+			if int(tok.End) > int(tok.Start) {
+				return origRange, snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
 			}
 
-			for _, htok := range tokensFrom(snap.Tokens, tok.End) {
-				if htok.Start >= end {
+			for _, htok := range tokensFrom(snap.Tokens, int(tok.End)) {
+				if int(htok.Start) >= end {
 					break
 				}
-				if !htok.IsTrivia() && htok.End > htok.Start {
-					return origRange, snap.LineIndex.RangeAt(htok.Start, htok.End)
+				if !htok.IsTrivia() && int(htok.End) > int(htok.Start) {
+					return origRange, snap.LineIndex.RangeAt(int(htok.Start), int(htok.End))
 				}
 			}
 
@@ -1663,11 +1663,11 @@ func statementOrigRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.Ra
 	end := max(st.OrigSpan.End, start)
 
 	for _, tok := range tokensFrom(snap.Tokens, start) {
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if !tok.IsTrivia() {
-			start = tok.Start
+			start = int(tok.Start)
 
 			break
 		}
@@ -1681,11 +1681,11 @@ func statementHeaderRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.
 	end := max(st.OrigSpan.End, start)
 
 	for _, tok := range tokensFrom(snap.Tokens, start) {
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
-		if !tok.IsTrivia() && tok.End > tok.Start {
-			return snap.LineIndex.RangeAt(tok.Start, tok.End)
+		if !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+			return snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
 		}
 	}
 

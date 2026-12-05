@@ -175,16 +175,16 @@ func TestScan_SQLAndJinjaModes(t *testing.T) {
 		}
 
 		require.NotEmpty(t, toks)
-		assert.Equal(t, 0, toks[0].Start)
-		assert.Equal(t, len(src), toks[len(toks)-1].End)
+		assert.Equal(t, 0, int(toks[0].Start))
+		assert.Equal(t, len(src), int(toks[len(toks)-1].End))
 
 		for i, tok := range toks {
-			assert.Less(t, tok.Start, tok.End, "token %d empty", i)
+			assert.Less(t, int(tok.Start), int(tok.End), "token %d empty", i)
 			assert.NotEmpty(t, tok.Kind.String())
 			assert.NotEmpty(t, tok.Mode.String())
 
 			if i > 0 {
-				assert.Equal(t, toks[i-1].End, tok.Start, "gap at token %d", i)
+				assert.Equal(t, int(toks[i-1].End), int(tok.Start), "gap at token %d", i)
 			}
 		}
 	}
@@ -1810,8 +1810,8 @@ func TestProjectSQL_LeadingBOM(t *testing.T) {
 	tokens := syntax.Scan(src)
 	require.NotEmpty(t, tokens)
 	assert.Equal(t, syntax.TokenWhitespace, tokens[0].Kind)
-	assert.Equal(t, 0, tokens[0].Start)
-	assert.Equal(t, len(syntax.UTF8BOM), tokens[0].End)
+	assert.Equal(t, 0, int(tokens[0].Start))
+	assert.Equal(t, len(syntax.UTF8BOM), int(tokens[0].End))
 
 	proj := syntax.ProjectSQL(src, tokens)
 	assert.Equal(t, "   SELECT 1 AS x\n", proj.SQL)

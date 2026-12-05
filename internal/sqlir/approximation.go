@@ -154,13 +154,13 @@ func namedArgArrowEnd(a *FlatAST, nameEnd, valStart uint32) (uint32, bool) {
 
 	if len(a.Tokens) > 0 {
 		if _, idx, ok := syntax.TokenAt(a.Tokens, start); ok {
-			for i := idx; i < len(a.Tokens) && a.Tokens[i].Start < end; i++ {
+			for i := idx; i < len(a.Tokens) && int(a.Tokens[i].Start) < end; i++ {
 				tok := a.Tokens[i]
 				if tok.Mode != syntax.ModeSQL || tok.IsTrivia() {
 					continue
 				}
 				if tok.Text(a.SQL) == "=>" {
-					return intToUint32(tok.End), true
+					return intToUint32(int(tok.End)), true
 				}
 			}
 		}

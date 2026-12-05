@@ -27,15 +27,15 @@ func fakeParse(stmt string) (int, bool) {
 		text := strings.ToUpper(tok.Text(stmt))
 		switch {
 		case text == ")" && depth == 0:
-			return tok.Start, false
+			return int(tok.Start), false
 		case text == ")":
 			depth--
 		case text == "(":
 			depth++
 		case prev.Kind == TokenNumber && tok.Kind == TokenNumber:
-			return tok.Start, false
+			return int(tok.Start), false
 		case prev.Kind == TokenOperator && slices.Contains([]string{"AS", "FROM", "WHERE", ",", ")"}, text):
-			return tok.Start, false
+			return int(tok.Start), false
 		}
 		prev = tok
 	}

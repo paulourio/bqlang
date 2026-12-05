@@ -693,7 +693,7 @@ func trimGroupingSetLeafLiteralPayload(rawSQL string) string {
 	}
 
 	tok := toks[0]
-	if tok.Mode != syntax.ModeSQL || tok.Start != 0 || (tok.Kind != syntax.TokenNumber && tok.Kind != syntax.TokenIdent) {
+	if tok.Mode != syntax.ModeSQL || int(tok.Start) != 0 || (tok.Kind != syntax.TokenNumber && tok.Kind != syntax.TokenIdent) {
 		return rawSQL
 	}
 

@@ -108,7 +108,7 @@ func buildParenScopeIndexInto(
 		curScope := scopeStack[len(scopeStack)-1]
 		depth[i] = len(delimStack)
 
-		if t.Kind != syntax.TokenPunct || t.End-t.Start != 1 {
+		if t.Kind != syntax.TokenPunct || int(t.End)-int(t.Start) != 1 {
 			tokScopeID[i] = curScope
 			continue
 		}
@@ -120,7 +120,7 @@ func buildParenScopeIndexInto(
 			newID := len(scopes)
 			scopes = append(scopes, Scope{
 				Depth:        len(scopeStack),
-				Start:        t.Start,
+				Start:        int(t.Start),
 				End:          len(src),
 				OpenIdx:      i,
 				CloseIdx:     -1,
@@ -132,16 +132,16 @@ func buildParenScopeIndexInto(
 			tokScopeID[i] = curScope
 			delimStack = append(delimStack, delimFrame{openIdx: i, ch: '[', scopeID: -1})
 		case ')':
-			scopeStack, delimStack = popMatchingDelim('(', i, t.End, scopes, match, scopeStack, delimStack)
+			scopeStack, delimStack = popMatchingDelim('(', i, int(t.End), scopes, match, scopeStack, delimStack)
 			tokScopeID[i] = scopeStack[len(scopeStack)-1]
 		case ']':
-			scopeStack, delimStack = popMatchingDelim('[', i, t.End, scopes, match, scopeStack, delimStack)
+			scopeStack, delimStack = popMatchingDelim('[', i, int(t.End), scopes, match, scopeStack, delimStack)
 			tokScopeID[i] = scopeStack[len(scopeStack)-1]
 		case ';':
 			for len(scopeStack) > 1 {
 				popped := scopeStack[len(scopeStack)-1]
 				scopeStack = scopeStack[:len(scopeStack)-1]
-				scopes[popped].End = t.Start
+				scopes[popped].End = int(t.Start)
 			}
 			delimStack = delimStack[:0]
 			tokScopeID[i] = scopeStack[0]
@@ -237,7 +237,7 @@ func (p *ParenScopeIndex) SkipBalanced(src string, nonTrivia []syntax.Token, ope
 		return openIdx
 	}
 	t := nonTrivia[openIdx]
-	if t.Kind != syntax.TokenPunct || t.End-t.Start != 1 {
+	if t.Kind != syntax.TokenPunct || int(t.End)-int(t.Start) != 1 {
 		return openIdx
 	}
 	if src[t.Start] != '(' && src[t.Start] != '[' {

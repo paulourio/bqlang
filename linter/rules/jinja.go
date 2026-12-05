@@ -35,7 +35,7 @@ func checkJJ01(ctx *LexicalContext) {
 				continue
 			}
 
-			checkJJ01InnerSpan(ctx, tok.Start, tok.End, innerStart, innerEnd)
+			checkJJ01InnerSpan(ctx, int(tok.Start), int(tok.End), innerStart, innerEnd)
 
 		case syntax.TokenJinjaExprOpen, syntax.TokenJinjaBlockOpen:
 			closeIdx := syntax.FindMatchingJinjaClose(tokens, i)
@@ -44,7 +44,7 @@ func checkJJ01(ctx *LexicalContext) {
 			}
 
 			closeTok := tokens[closeIdx]
-			checkJJ01InnerSpan(ctx, tok.Start, closeTok.End, tok.End, closeTok.Start)
+			checkJJ01InnerSpan(ctx, int(tok.Start), int(closeTok.End), int(tok.End), int(closeTok.Start))
 			i = closeIdx
 		default:
 		}

@@ -65,8 +65,8 @@ func refComputeTriggerMask(src string, tokens []Token) TokenTriggerMask {
 		mode: ModeSQL,
 	}
 	for _, tok := range tokens {
-		start := max(0, min(tok.Start, len(src)))
-		end := max(start, min(tok.End, len(src)))
+		start := max(0, min(int(tok.Start), len(src)))
+		end := max(start, min(int(tok.End), len(src)))
 		sc.recordTokenFlags(tok.Kind, tok.Mode, start, end)
 	}
 
@@ -94,8 +94,8 @@ func (s *refScanner) emit(kind TokenKind, mode ScannerMode, start, end int, uncl
 	s.tokens = append(s.tokens, Token{
 		Kind:     kind,
 		Mode:     mode,
-		Start:    start,
-		End:      end,
+		Start:    int32(start),
+		End:      int32(end),
 		Unclosed: unclosed,
 	})
 	s.recordTokenFlags(kind, mode, start, end)
@@ -501,12 +501,12 @@ func (s *refScanner) followsPathDot() bool {
 		return false
 	}
 	dot := s.tokens[len(s.tokens)-1]
-	if dot.Kind != TokenPunct || dot.End != s.pos || s.src[dot.Start] != '.' {
+	if dot.Kind != TokenPunct || int(dot.End) != s.pos || s.src[dot.Start] != '.' {
 		return false
 	}
 	anchor := s.tokens[len(s.tokens)-2]
 
-	return isPathAnchorToken(s.src, anchor, dot.Start)
+	return isPathAnchorToken(s.src, anchor, int(dot.Start))
 }
 
 func (s *refScanner) dotFollowsPathAnchor() bool {

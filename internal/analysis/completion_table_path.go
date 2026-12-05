@@ -230,7 +230,7 @@ func splitDottedNumberSeg(prefix string, toks []syntax.Token, endIdx int) (seg, 
 		return "", "", -1, false
 	}
 
-	raw := prefix[toks[startIdx].Start : toks[endIdx].Start+dotOff]
+	raw := prefix[int(toks[startIdx].Start) : int(toks[endIdx].Start)+dotOff]
 
 	return raw, txt[dotOff+1:], tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
@@ -297,7 +297,7 @@ func walkBackwardHyphenStart(prefix string, toks []syntax.Token, endIdx int) int
 	startIdx := endIdx
 	for startIdx > 0 {
 		prev := toks[startIdx-1]
-		if prev.End != toks[startIdx].Start || !isUnquotedPathSegPart(prefix, prev) {
+		if int(prev.End) != int(toks[startIdx].Start) || !isUnquotedPathSegPart(prefix, prev) {
 			break
 		}
 
@@ -313,7 +313,7 @@ func walkBackwardDotTerminatedNumberSeg(prefix string, toks []syntax.Token, endI
 		return "", -1, false
 	}
 
-	raw := prefix[toks[startIdx].Start : toks[endIdx].End-1]
+	raw := prefix[int(toks[startIdx].Start) : int(toks[endIdx].End)-1]
 
 	return raw, tokscan.PrevNonTrivia(toks, startIdx-1), true
 }

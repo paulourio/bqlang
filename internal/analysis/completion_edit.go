@@ -68,8 +68,8 @@ func inspectCursorBacktick(src string, tokens []syntax.Token, off int) (cursorBa
 	lineStart := strings.LastIndexAny(src[:off], "\r\n") + 1
 	scanStart := lineStart
 	if len(tokens) > 0 {
-		if tok, _, ok := syntax.TokenAt(tokens, lineStart); ok && tok.Start < lineStart {
-			scanStart = tok.Start
+		if tok, _, ok := syntax.TokenAt(tokens, lineStart); ok && int(tok.Start) < lineStart {
+			scanStart = int(tok.Start)
 		}
 	} else {
 		scanStart = 0
@@ -85,7 +85,7 @@ func inspectCursorBacktick(src string, tokens []syntax.Token, off int) (cursorBa
 		return cursorBacktick{}, false
 	}
 
-	btOpen := scanStart + last.Start
+	btOpen := scanStart + int(last.Start)
 	lineEnd := len(src)
 	if nl := strings.IndexAny(src[off:], "\r\n"); nl >= 0 {
 		lineEnd = off + nl
@@ -102,7 +102,7 @@ func inspectCursorBacktick(src string, tokens []syntax.Token, off int) (cursorBa
 
 	btClose := off
 	if !unclosed {
-		btClose = scanStart + rawTok.End
+		btClose = scanStart + int(rawTok.End)
 	}
 
 	return cursorBacktick{

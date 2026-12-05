@@ -47,7 +47,7 @@ func reportLegacySQLPragma(ctx *LexicalContext, toks []syntax.Token, src string)
 	for _, tok := range toks {
 		if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenComment && isLegacySQLPragma(tok.Text(src)) {
 			ctx.Report(Finding{
-				Span:    syntax.ByteSpan{Start: tok.Start, End: tok.End},
+				Span:    syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 				Message: "#legacySQL selects the deprecated legacy SQL dialect; migrate the query to GoogleSQL",
 			})
 
@@ -70,7 +70,7 @@ func checkBQI011Token(
 		nextIdx := nextSignificantSQLToken(toks, idx+1)
 		if nextIdx >= 0 && toks[nextIdx].Text(src) == "(" {
 			ctx.Report(Finding{
-				Span: syntax.ByteSpan{Start: tok.Start, End: tok.End},
+				Span: syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 				Message: strings.ToUpper(tok.Text(src)) +
 					" is a legacy SQL table wildcard function; use a wildcard table with _TABLE_SUFFIX",
 			})
@@ -83,7 +83,7 @@ func checkBQI011Token(
 			return idx, false
 		}
 
-		span := syntax.ByteSpan{Start: tok.Start, End: toks[endIdx].End}
+		span := syntax.ByteSpan{Start: int(tok.Start), End: int(toks[endIdx].End)}
 		ctx.Report(Finding{
 			Span: span,
 			Message: "legacy SQL table reference " + src[span.Start:span.End] +

@@ -658,6 +658,9 @@ func (l *Linter) checkPreparedWithConfig(
 		return nil, err
 	}
 
+	if err := syntax.CheckSourceSize(len(input.Source)); err != nil {
+		return nil, err
+	}
 	li := input.LineIndex
 	if li == nil {
 		li = syntax.NewLineIndex(input.Source)
@@ -1495,10 +1498,10 @@ func stmtHasJinjaBlockTag(input PreparedInput, st *PreparedStatement) bool {
 	}
 
 	idx := sort.Search(len(input.Tokens), func(i int) bool {
-		return input.Tokens[i].End > st.OrigSpan.Start
+		return int(input.Tokens[i].End) > st.OrigSpan.Start
 	})
 	for _, tok := range input.Tokens[idx:] {
-		if tok.Start >= st.OrigSpan.End {
+		if int(tok.Start) >= st.OrigSpan.End {
 			break
 		}
 
@@ -1920,12 +1923,12 @@ func tokenRangeAtOffset(
 ) (start, end int, r syntax.Range) {
 	off = clampOffset(off, len(text))
 
-	if tok, _, ok := syntax.TokenAt(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
-		return tok.Start, tok.End, li.RangeAt(tok.Start, tok.End)
+	if tok, _, ok := syntax.TokenAt(tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return int(tok.Start), int(tok.End), li.RangeAt(int(tok.Start), int(tok.End))
 	}
 
-	if tok, _, ok := syntax.TokenBefore(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
-		return tok.Start, tok.End, li.RangeAt(tok.Start, tok.End)
+	if tok, _, ok := syntax.TokenBefore(tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return int(tok.Start), int(tok.End), li.RangeAt(int(tok.Start), int(tok.End))
 	}
 
 	end = min(off+1, len(text))

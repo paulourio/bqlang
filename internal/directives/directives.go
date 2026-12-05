@@ -255,7 +255,7 @@ func buildStandaloneCommentBlocks(src string, tokens []syntax.Token, li *syntax.
 		if n := len(blocks); n > 0 && startLine <= blocks[n-1].endLine+1 &&
 			onlyTriviaBetween(tokens, blocks[n-1].endTokIdx, i) {
 			blocks[n-1].endTokIdx = i
-			blocks[n-1].endByte = tok.End
+			blocks[n-1].endByte = int(tok.End)
 			blocks[n-1].endLine = endLine
 
 			continue
@@ -264,8 +264,8 @@ func buildStandaloneCommentBlocks(src string, tokens []syntax.Token, li *syntax.
 		blocks = append(blocks, commentBlock{
 			startTokIdx: i,
 			endTokIdx:   i,
-			startByte:   tok.Start,
-			endByte:     tok.End,
+			startByte:   int(tok.Start),
+			endByte:     int(tok.End),
 			startLine:   startLine,
 			endLine:     endLine,
 		})
@@ -300,19 +300,19 @@ func onlyTriviaBetween(tokens []syntax.Token, prevIdx, nextIdx int) bool {
 }
 
 func standaloneCommentLines(src string, li *syntax.LineIndex, tok syntax.Token) (int, int, bool) {
-	startLine := li.PositionAt(tok.Start).Line
-	endOff := max(tok.End-1, tok.Start)
+	startLine := li.PositionAt(int(tok.Start)).Line
+	endOff := max(int(tok.End)-1, int(tok.Start))
 	endLine := li.PositionAt(endOff).Line
 
 	lineStart := li.LineStart(startLine)
-	for i := lineStart; i < tok.Start; i++ {
+	for i := lineStart; i < int(tok.Start); i++ {
 		if src[i] != ' ' && src[i] != '\t' {
 			return 0, 0, false
 		}
 	}
 
 	lineEnd := li.LineEnd(endLine)
-	for i := tok.End; i < lineEnd; i++ {
+	for i := int(tok.End); i < lineEnd; i++ {
 		if src[i] != ' ' && src[i] != '\t' {
 			return 0, 0, false
 		}
@@ -395,7 +395,7 @@ func classifyPlacement(
 
 func enclosingStatement(tok syntax.Token, stmts []syntax.StatementSpan) int {
 	for i, sp := range stmts {
-		if tok.Start >= sp.Start && tok.Start < sp.End {
+		if int(tok.Start) >= sp.Start && int(tok.Start) < sp.End {
 			return i
 		}
 	}
@@ -597,8 +597,8 @@ func stripCommentDelimiters(raw string, tok syntax.Token) (string, int) {
 	}
 
 	if prefixLen+suffixLen > len(raw) {
-		return "", tok.Start
+		return "", int(tok.Start)
 	}
 
-	return raw[prefixLen : len(raw)-suffixLen], tok.Start + prefixLen
+	return raw[prefixLen : len(raw)-suffixLen], int(tok.Start) + prefixLen
 }

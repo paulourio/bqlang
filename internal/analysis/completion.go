@@ -428,7 +428,7 @@ func isJinjaTagKeywordPosition(tokens []syntax.Token, off int) bool {
 
 func tokenIndexBeforeOffset(tokens []syntax.Token, off int) int {
 	for i, tok := range slices.Backward(tokens) {
-		if tok.Start < off {
+		if int(tok.Start) < off {
 			return i
 		}
 	}

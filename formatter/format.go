@@ -11,6 +11,7 @@ import (
 
 	"github.com/paulourio/bqlang"
 	"github.com/paulourio/bqlang/extensions"
+	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
 
@@ -83,6 +84,9 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 // spaces (see indent.go); 0 selects the default. Tests lower it to run
 // every case through the markers.
 func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
+	if err := syntax.CheckSourceSize(len(input)); err != nil {
+		return input, err
+	}
 	if body, ok := strings.CutPrefix(input, utf8BOM); ok {
 		out, err := f.format(body, indentMinRun)
 		if err != nil {

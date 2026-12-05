@@ -131,13 +131,13 @@ func inlineStatementAt(snap *DocumentSnapshot, off int, dst []syntax.Token) inli
 	}
 
 	tokIdx, _ := slices.BinarySearchFunc(snap.Tokens, start+1, func(t syntax.Token, target int) int {
-		return cmp.Compare(t.End, target)
+		return cmp.Compare(int(t.End), target)
 	})
 	stop := max(off, end)
 
 	st := inlineStatement{before: dst[:0]}
 	for _, t := range snap.Tokens[tokIdx:] {
-		if t.Start >= stop {
+		if int(t.Start) >= stop {
 			break
 		}
 		if t.IsTrivia() || t.IsJinja() {
@@ -145,9 +145,9 @@ func inlineStatementAt(snap *DocumentSnapshot, off int, dst []syntax.Token) inli
 		}
 
 		switch {
-		case t.End <= off:
+		case int(t.End) <= off:
 			st.before = append(st.before, t)
-		case t.Start >= off && t.Start < end && t.Text(snap.Text) != ";":
+		case int(t.Start) >= off && int(t.Start) < end && t.Text(snap.Text) != ";":
 			st.continues = true
 			return st
 		}
@@ -192,13 +192,13 @@ func isStringLiteralToken(tok syntax.Token) bool {
 // literal or inside/at the end of an unclosed token.
 func isStringOrUnclosedCursor(tokens []syntax.Token, off int) bool {
 	if tokAt, _, hasAt := syntax.TokenAt(tokens, off); hasAt {
-		if tokAt.Unclosed || (isStringLiteralToken(tokAt) && tokAt.Start < off) {
+		if tokAt.Unclosed || (isStringLiteralToken(tokAt) && int(tokAt.Start) < off) {
 			return true
 		}
 	}
 
 	if tokPrev, hasPrev := tokenAtPrev(tokens, off); hasPrev {
-		if tokPrev.Unclosed || (isStringLiteralToken(tokPrev) && off < tokPrev.End) {
+		if tokPrev.Unclosed || (isStringLiteralToken(tokPrev) && off < int(tokPrev.End)) {
 			return true
 		}
 	}
@@ -541,7 +541,7 @@ func jinjaCloser(snap *DocumentSnapshot, off int) []InlineSuggestion {
 	var stack []open
 
 	for i, t := range snap.Tokens {
-		if t.Start >= off {
+		if int(t.Start) >= off {
 			break
 		}
 

@@ -19,14 +19,14 @@ func linearOrigRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.Range
 	end := max(st.OrigSpan.End, start)
 
 	for _, tok := range snap.Tokens {
-		if tok.End <= start {
+		if int(tok.End) <= start {
 			continue
 		}
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 		if !tok.IsTrivia() {
-			start = tok.Start
+			start = int(tok.Start)
 
 			break
 		}
@@ -40,14 +40,14 @@ func linearHeaderRange(snap *DocumentSnapshot, st *AnalyzedStatement) syntax.Ran
 	end := max(st.OrigSpan.End, start)
 
 	for _, tok := range snap.Tokens {
-		if tok.End <= start {
+		if int(tok.End) <= start {
 			continue
 		}
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
-		if !tok.IsTrivia() && tok.End > tok.Start {
-			return snap.LineIndex.RangeAt(tok.Start, tok.End)
+		if !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+			return snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
 		}
 	}
 
@@ -89,8 +89,8 @@ func TestStatementRangesMatchLinearWalk(t *testing.T) {
 		}
 		for _, tok := range tokens {
 			spans = append(spans,
-				syntax.ByteSpan{Start: tok.Start, End: len(text)},
-				syntax.ByteSpan{Start: (tok.Start + tok.End) / 2, End: tok.End + 1})
+				syntax.ByteSpan{Start: int(tok.Start), End: len(text)},
+				syntax.ByteSpan{Start: (int(tok.Start) + int(tok.End)) / 2, End: int(tok.End) + 1})
 		}
 		for range 200 {
 			a, b := rng.IntN(len(text)+3)-1, rng.IntN(len(text)+3)-1

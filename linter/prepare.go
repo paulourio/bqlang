@@ -586,9 +586,15 @@ func (l *Linter) parseInputWithMode(
 	eff effectiveConfig,
 	allowResolve bool,
 ) (*ParsedInput, error) {
+	if err := syntax.CheckSourceSize(len(src)); err != nil {
+		return nil, err
+	}
 	tokens, mask := syntax.ScanWithFlags(src)
 	li := syntax.NewLineIndex(src)
 	proj := syntax.ProjectSQL(src, tokens)
+	if err := syntax.CheckSourceSize(len(proj.SQL)); err != nil {
+		return nil, err
+	}
 
 	var prepStore *catalog.Store
 	prepResolveMode := eff.resolveMode

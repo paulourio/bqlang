@@ -396,11 +396,11 @@ func TestSpliceWindowSettles(t *testing.T) {
 	t.Parallel()
 
 	tokens := []syntax.Token{
-		{Kind: syntax.TokenComment, Start: 0, End: 10},
-		{Kind: syntax.TokenWhitespace, Start: 10, End: 11},
-		{Kind: syntax.TokenIdent, Start: 11, End: 20},
-		{Kind: syntax.TokenWhitespace, Start: 20, End: 30},
-		{Kind: syntax.TokenIdent, Start: 30, End: 40},
+		{Kind: syntax.TokenComment, Start: int32(0), End: int32(10)},
+		{Kind: syntax.TokenWhitespace, Start: int32(10), End: int32(11)},
+		{Kind: syntax.TokenIdent, Start: int32(11), End: int32(20)},
+		{Kind: syntax.TokenWhitespace, Start: int32(20), End: int32(30)},
+		{Kind: syntax.TokenIdent, Start: int32(30), End: int32(40)},
 	}
 
 	stmt := chunkList{

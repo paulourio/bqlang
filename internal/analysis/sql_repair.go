@@ -28,7 +28,7 @@ func repairSQLForAST(stmtSQL string) (repaired string, edits []sqlInsertEdit, ch
 	for i, t := range nonTrivia {
 		if isDanglingDotForRepair(stmtSQL, nonTrivia, i, t) {
 			inserts = append(inserts, sqlRepairInsert{
-				origPos: t.End,
+				origPos: int(t.End),
 				text:    phantomCursorIdent,
 			})
 		} else if ins, ok := danglingClauseRepairAt(stmtSQL, nonTrivia, i, t); ok {
@@ -92,7 +92,7 @@ func isDanglingDotForRepair(src string, nonTrivia []syntax.Token, i int, t synta
 		return true
 	}
 
-	if next.Start > t.End && next.Kind == syntax.TokenIdent {
+	if int(next.Start) > int(t.End) && next.Kind == syntax.TokenIdent {
 		_, isKW := sqlKeywordSet[strings.ToUpper(next.Text(src))]
 
 		return isKW
@@ -115,7 +115,7 @@ func danglingClauseRepairAt(
 	atEnd := i+1 >= len(nonTrivia) || isClauseTerminator(src, nonTrivia[i+1])
 	if t.Kind == syntax.TokenPunct && t.Text(src) == "," {
 		if atEnd || (i+1 < len(nonTrivia) && isPostCommaClauseKeyword(src, nonTrivia[i+1])) {
-			return sqlRepairInsert{origPos: t.End, text: " " + phantomCursorIdent}, true
+			return sqlRepairInsert{origPos: int(t.End), text: " " + phantomCursorIdent}, true
 		}
 
 		return sqlRepairInsert{}, false
@@ -132,14 +132,14 @@ func danglingClauseRepairAt(
 			return sqlRepairInsert{}, false
 		}
 
-		return sqlRepairInsert{origPos: t.End, text: " " + phantomCursorIdent}, true
+		return sqlRepairInsert{origPos: int(t.End), text: " " + phantomCursorIdent}, true
 	case "SELECT", "FROM", "JOIN", "ON", "HAVING", "QUALIFY", "AND", "OR", "WHEN", "THEN", "ELSE", "SET":
-		return sqlRepairInsert{origPos: t.End, text: " " + phantomCursorIdent}, true
+		return sqlRepairInsert{origPos: int(t.End), text: " " + phantomCursorIdent}, true
 	case "BY":
 		if i > 0 && nonTrivia[i-1].Kind == syntax.TokenIdent {
 			prev := strings.ToUpper(nonTrivia[i-1].Text(src))
 			if prev == "GROUP" || prev == "ORDER" || prev == "PARTITION" {
-				return sqlRepairInsert{origPos: t.End, text: " " + phantomCursorIdent}, true
+				return sqlRepairInsert{origPos: int(t.End), text: " " + phantomCursorIdent}, true
 			}
 		}
 	default:
@@ -187,7 +187,7 @@ func closeOpenDelimiters(sql string) string {
 	toks := syntax.Scan(sql)
 	var stack []byte
 	for _, t := range toks {
-		if t.Kind != syntax.TokenPunct || t.End-t.Start != 1 {
+		if t.Kind != syntax.TokenPunct || int(t.End)-int(t.Start) != 1 {
 			continue
 		}
 

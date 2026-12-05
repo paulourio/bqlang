@@ -1,12 +1,15 @@
 package syntax
 
 import (
+	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // ScannerMode identifies the active lexical state when a token was scanned.
@@ -162,24 +165,44 @@ func (k TokenKind) String() string {
 	}
 }
 
+// MaxSourceBytes is the largest SQL buffer whose byte spans fit a token.
+const MaxSourceBytes = math.MaxInt32
+
+// CheckSourceSize checks external input before allocating or scanning its tokens.
+func CheckSourceSize(n int) error {
+	if n > MaxSourceBytes {
+		return fmt.Errorf("SQL source is %d bytes, maximum is %d", n, MaxSourceBytes)
+	}
+	return nil
+}
+
 // Token represents a non-empty half-open byte slice [Start, End) of source input.
 type Token struct {
 	Kind     TokenKind
 	Mode     ScannerMode
 	Unclosed bool
-	Start    int
-	End      int
+	Start    int32
+	End      int32
 }
+
+// TokenSize is the storage per token used in memory estimates.
+const TokenSize = int(unsafe.Sizeof(Token{}))
 
 // Len returns the byte length of the token.
 func (t Token) Len() int {
-	return t.End - t.Start
+	return int(t.End) - int(t.Start)
+}
+
+// MatchesShifted reports whether shifting t by delta gives other.
+func (t Token) MatchesShifted(other Token, delta int) bool {
+	return t.Kind == other.Kind && t.Mode == other.Mode && t.Unclosed == other.Unclosed &&
+		int(other.Start)-int(t.Start) == delta && int(other.End)-int(t.End) == delta
 }
 
 // Text safely slices the token's text from src.
 func (t Token) Text(src string) string {
-	start := max(0, min(t.Start, len(src)))
-	end := max(start, min(t.End, len(src)))
+	start := max(0, min(int(t.Start), len(src)))
+	end := max(start, min(int(t.End), len(src)))
 
 	return src[start:end]
 }
@@ -409,7 +432,9 @@ func (m TokenTriggerMask) HasAny(flags TokenTriggerMask) bool {
 }
 
 // Scan tokenizes src in a single resilient pass, returning a gapless partition
-// of [0, len(src)] without ever aborting on malformed or unclosed constructs.
+// of [0, len(src)] for sources up to MaxSourceBytes, even for malformed or
+// unclosed constructs. Larger buffers return no tokens. Use CheckSourceSize
+// at input boundaries to report the limit to callers.
 func Scan(src string) []Token {
 	toks, _ := ScanWithFlags(src)
 
@@ -448,7 +473,7 @@ func CompactTokens(tokens []Token) []Token {
 // five bytes, but a text of short names and punctuation can hold one per
 // two and a half, and then the slice grows and copies itself twice.
 func ScanWithFlagsSized(src string, n int) ([]Token, TokenTriggerMask) {
-	if src == "" {
+	if len(src) > MaxSourceBytes || src == "" {
 		return nil, 0
 	}
 
@@ -479,8 +504,8 @@ func ComputeTriggerMask(src string, tokens []Token) TokenTriggerMask {
 			continue // sets no flag, as in emit
 		}
 
-		start := max(0, min(tok.Start, len(src)))
-		end := max(start, min(tok.End, len(src)))
+		start := max(0, min(int(tok.Start), len(src)))
+		end := max(start, min(int(tok.End), len(src)))
 		sc.recordTokenFlags(tok.Kind, tok.Mode, start, end)
 	}
 
@@ -494,9 +519,9 @@ func TokenAt(tokens []Token, offset int) (Token, int, bool) {
 	}
 
 	idx := sort.Search(len(tokens), func(i int) bool {
-		return tokens[i].End > offset
+		return int(tokens[i].End) > offset
 	})
-	if idx < len(tokens) && tokens[idx].Start <= offset && offset < tokens[idx].End {
+	if idx < len(tokens) && int(tokens[idx].Start) <= offset && offset < int(tokens[idx].End) {
 		return tokens[idx], idx, true
 	}
 
@@ -519,7 +544,7 @@ func TokenBefore(tokens []Token, offset int) (Token, int, bool) {
 	}
 
 	last := tokens[len(tokens)-1]
-	if offset >= last.End {
+	if offset >= int(last.End) {
 		return last, len(tokens) - 1, true
 	}
 
@@ -557,8 +582,8 @@ func (s *scanner) emit(kind TokenKind, mode ScannerMode, start, end int, unclose
 	s.tokens = append(s.tokens, Token{
 		Kind:     kind,
 		Mode:     mode,
-		Start:    start,
-		End:      end,
+		Start:    int32(start), //nolint:gosec // bounded by the validated source length
+		End:      int32(end),   //nolint:gosec // bounded by the validated source length
 		Unclosed: unclosed,
 	})
 	s.pos = end
@@ -1205,12 +1230,12 @@ func (s *scanner) followsPathDot() bool {
 		return false
 	}
 	dot := s.tokens[len(s.tokens)-1]
-	if dot.Kind != TokenPunct || dot.End != s.pos || s.src[dot.Start] != '.' {
+	if dot.Kind != TokenPunct || int(dot.End) != s.pos || s.src[dot.Start] != '.' {
 		return false
 	}
 	anchor := s.tokens[len(s.tokens)-2]
 
-	return isPathAnchorToken(s.src, anchor, dot.Start)
+	return isPathAnchorToken(s.src, anchor, int(dot.Start))
 }
 
 func (s *scanner) dotFollowsPathAnchor() bool {
@@ -1222,7 +1247,7 @@ func (s *scanner) dotFollowsPathAnchor() bool {
 }
 
 func isPathAnchorToken(src string, tok Token, expectedEnd int) bool {
-	if tok.End != expectedEnd {
+	if int(tok.End) != expectedEnd {
 		return false
 	}
 	switch tok.Kind {

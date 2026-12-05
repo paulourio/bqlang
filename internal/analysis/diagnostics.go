@@ -395,12 +395,12 @@ func tokenRangeAtOffset(li *syntax.LineIndex, tokens []syntax.Token, text string
 		off = len(text)
 	}
 
-	if tok, _, ok := syntax.TokenAt(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
-		return li.RangeAt(tok.Start, tok.End)
+	if tok, _, ok := syntax.TokenAt(tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return li.RangeAt(int(tok.Start), int(tok.End))
 	}
 
-	if tok, _, ok := syntax.TokenBefore(tokens, off); ok && !tok.IsTrivia() && tok.End > tok.Start {
-		return li.RangeAt(tok.Start, tok.End)
+	if tok, _, ok := syntax.TokenBefore(tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return li.RangeAt(int(tok.Start), int(tok.End))
 	}
 
 	end := min(off+1, len(text))

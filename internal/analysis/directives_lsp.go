@@ -615,7 +615,7 @@ func hoverDirectiveComment(snap *DocumentSnapshot, tok syntax.Token, origOff int
 		}
 	}
 
-	return hoverDirectiveWord(snap, raw, tok.Start, origOff)
+	return hoverDirectiveWord(snap, raw, int(tok.Start), origOff)
 }
 
 func hoverDirectiveWord(snap *DocumentSnapshot, raw string, tokStart, origOff int) *Hover {
@@ -782,10 +782,10 @@ func stripDirectiveCommentDelims(raw string, tok syntax.Token) (string, int) {
 	}
 
 	if prefixLen+suffixLen > len(raw) {
-		return "", tok.Start
+		return "", int(tok.Start)
 	}
 
-	return raw[prefixLen : len(raw)-suffixLen], tok.Start + prefixLen
+	return raw[prefixLen : len(raw)-suffixLen], int(tok.Start) + prefixLen
 }
 
 func isDirectiveIdentByte(b byte) bool {

@@ -68,15 +68,15 @@ func TestTokenHelpersAndJinjaMethods(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, comma.IsSQLPunct(src, ","))
 
-	aTok, ok := syntax.FindSQLWord(toks, src, 0, comma.Start, "a")
+	aTok, ok := syntax.FindSQLWord(toks, src, 0, int(comma.Start), "a")
 	require.True(t, ok)
 	assert.Equal(t, "a", aTok.Text(src))
 
-	prevIdx := syntax.PrevNonTriviaToken(toks, aTok.Start, 0)
+	prevIdx := syntax.PrevNonTriviaToken(toks, int(aTok.Start), 0)
 	require.GreaterOrEqual(t, prevIdx, 0)
 	assert.Equal(t, "SELECT", toks[prevIdx].Text(src))
 
-	nextIdx := syntax.NextNonTriviaToken(toks, aTok.End, len(src))
+	nextIdx := syntax.NextNonTriviaToken(toks, int(aTok.End), len(src))
 	require.GreaterOrEqual(t, nextIdx, 0)
 	assert.Equal(t, ",", toks[nextIdx].Text(src))
 

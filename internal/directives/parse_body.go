@@ -22,10 +22,10 @@ func parseDirectiveBody(
 		return Directive{}, nil, false
 	}
 
-	line := li.PositionAt(tok.Start).Line
+	line := li.PositionAt(int(tok.Start)).Line
 	dir := Directive{
 		Line:        line,
-		CommentSpan: syntax.ByteSpan{Start: tok.Start, End: tok.End},
+		CommentSpan: syntax.ByteSpan{Start: int(tok.Start), End: int(tok.End)},
 		PrefixSpan:  syntax.ByteSpan{Start: startOff, End: startOff + len(prefix)},
 	}
 

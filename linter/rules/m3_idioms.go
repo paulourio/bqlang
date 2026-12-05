@@ -151,15 +151,15 @@ func onlyTokensBetween(a *sqlir.FlatAST, start, end int, want ...string) bool {
 
 	for i := idx; i < len(a.Tokens); i++ {
 		tok := a.Tokens[i]
-		if tok.Start >= end {
+		if int(tok.Start) >= end {
 			break
 		}
 
-		if tok.End <= start || tok.IsTrivia() {
+		if int(tok.End) <= start || tok.IsTrivia() {
 			continue
 		}
 
-		if tok.Start < start || tok.End > end {
+		if int(tok.Start) < start || int(tok.End) > end {
 			return false
 		}
 

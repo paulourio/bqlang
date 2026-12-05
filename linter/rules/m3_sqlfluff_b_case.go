@@ -284,12 +284,12 @@ func st04Edits(ctx *ASTContext, outerKids, innerKids []uint32, inner uint32, whe
 	}
 
 	_, lastEnd := m3bOuterSpan(a, innerKids[len(innerKids)-1])
-	if lastEnd > innerEnd || whenTok.Start < elseTok.End {
+	if lastEnd > innerEnd || int(whenTok.Start) < int(elseTok.End) {
 		return nil, false
 	}
 
 	return []EditSpec{
-		{Start: elseTok.Start, End: whenTok.Start, NewText: ""},
+		{Start: int(elseTok.Start), End: int(whenTok.Start), NewText: ""},
 		{Start: lastEnd, End: innerEnd, NewText: ""},
 	}, true
 }
@@ -333,13 +333,13 @@ func checkST08Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	edits := []EditSpec{
-		{Start: a.Tokens[distinctIdx].End, End: int(a.Nodes[expr].Start), NewText: " "},
+		{Start: int(a.Tokens[distinctIdx].End), End: int(a.Nodes[expr].Start), NewText: " "},
 		{Start: int(a.Nodes[expr].End), End: outerEnd, NewText: tail},
 	}
 
 	ctx.Report(Finding{
 		Code:    "ST08",
-		Span:    syntax.ByteSpan{Start: a.Tokens[distinctIdx].Start, End: outerEnd},
+		Span:    syntax.ByteSpan{Start: int(a.Tokens[distinctIdx].Start), End: outerEnd},
 		Message: "DISTINCT is not a function; remove the parentheses around the first SELECT expression",
 		Fixes: []FixSpec{{
 			Description:   "Remove parentheses after DISTINCT",

@@ -1679,7 +1679,7 @@ func resolveBQP014Target(
 			return parent, syntax.ByteSpan{}, false, true
 		}
 
-		return parent, syntax.ByteSpan{Start: pipeTok.Start, End: int(a.Nodes[parent].End)}, true, true
+		return parent, syntax.ByteSpan{Start: int(pipeTok.Start), End: int(a.Nodes[parent].End)}, true, true
 
 	default:
 		return 0, syntax.ByteSpan{}, false, false

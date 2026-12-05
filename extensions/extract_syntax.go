@@ -26,6 +26,9 @@ type syntaxExtractor struct {
 // extractAllFromSyntax scans input once using internal/syntax and extracts
 // top-level SQL/Jinja comments and balanced top-level Jinja template elements.
 func extractAllFromSyntax(input string) ([]*Comment, []*TemplateElement, error) {
+	if err := syntax.CheckSourceSize(len(input)); err != nil {
+		return nil, nil, err
+	}
 	if strings.TrimSpace(input) == "" {
 		return nil, nil, nil
 	}
@@ -69,7 +72,7 @@ func (ex *syntaxExtractor) step(i int) (int, error) {
 		return ex.handleJinjaBlock(i)
 	case syntax.TokenJinjaRawBody:
 		if tok.Unclosed {
-			return i, fmt.Errorf("%w: unclosed Jinja raw block at offset %d", ErrParseExtension, tok.Start)
+			return i, fmt.Errorf("%w: unclosed Jinja raw block at offset %d", ErrParseExtension, int(tok.Start))
 		}
 	default:
 		// Regular SQL tokens are ignored by extension extraction.
@@ -81,22 +84,22 @@ func (ex *syntaxExtractor) step(i int) (int, error) {
 func (ex *syntaxExtractor) handleSQLComment(i int) (int, error) {
 	tok := ex.tokens[i]
 	if tok.Unclosed {
-		return i, fmt.Errorf("%w: unclosed comment at offset %d", ErrParseExtension, tok.Start)
+		return i, fmt.Errorf("%w: unclosed comment at offset %d", ErrParseExtension, int(tok.Start))
 	}
 
 	if len(ex.stack) > 0 {
 		return i, nil
 	}
 
-	end := tok.End
+	end := int(tok.End)
 	if isLineCommentToken(ex.input, tok) && i+1 < len(ex.tokens) && ex.tokens[i+1].Kind == syntax.TokenNewline {
 		if strings.HasSuffix(ex.tokens[i+1].Text(ex.input), "\n") {
-			end = ex.tokens[i+1].End
+			end = int(ex.tokens[i+1].End)
 			i++
 		}
 	}
 
-	nc, err := NewComment(tok.Start, end, ex.input[tok.Start:end], ex.input)
+	nc, err := NewComment(int(tok.Start), end, ex.input[tok.Start:end], ex.input)
 	if err != nil {
 		return i, err
 	}
@@ -108,7 +111,7 @@ func (ex *syntaxExtractor) handleSQLComment(i int) (int, error) {
 
 func (ex *syntaxExtractor) handleJinjaComment(tok syntax.Token) error {
 	if tok.Unclosed {
-		return fmt.Errorf("%w: unclosed Jinja comment at offset %d", ErrParseExtension, tok.Start)
+		return fmt.Errorf("%w: unclosed Jinja comment at offset %d", ErrParseExtension, int(tok.Start))
 	}
 
 	if len(ex.stack) > 0 {
@@ -117,13 +120,13 @@ func (ex *syntaxExtractor) handleJinjaComment(tok syntax.Token) error {
 
 	img := ex.input[tok.Start:tok.End]
 
-	nc, err := NewComment(tok.Start, tok.End, img, ex.input)
+	nc, err := NewComment(int(tok.Start), int(tok.End), img, ex.input)
 	if err != nil {
 		return err
 	}
 
 	ex.comms = append(ex.comms, nc)
-	ex.elems = append(ex.elems, NewTemplateElement(ast.TemplateComment, tok.Start, tok.End, img, ex.input))
+	ex.elems = append(ex.elems, NewTemplateElement(ast.TemplateComment, int(tok.Start), int(tok.End), img, ex.input))
 
 	return nil
 }
@@ -135,7 +138,7 @@ func (ex *syntaxExtractor) handleJinjaExpr(openIdx int) (int, error) {
 	}
 
 	if len(ex.stack) == 0 {
-		start, end := ex.tokens[openIdx].Start, ex.tokens[endIdx].End
+		start, end := int(ex.tokens[openIdx].Start), int(ex.tokens[endIdx].End)
 		ex.elems = append(ex.elems, NewTemplateElement(ast.TemplateVariable, start, end, ex.input[start:end], ex.input))
 	}
 
@@ -148,7 +151,7 @@ func (ex *syntaxExtractor) handleJinjaBlock(openIdx int) (int, error) {
 		return openIdx, err
 	}
 
-	tagStart, tagEnd := ex.tokens[openIdx].Start, ex.tokens[endIdx].End
+	tagStart, tagEnd := int(ex.tokens[openIdx].Start), int(ex.tokens[endIdx].End)
 	if err := ex.applyJinjaBlockTag(kw, hasAssign, tagStart, tagEnd); err != nil {
 		return endIdx, err
 	}
@@ -157,7 +160,7 @@ func (ex *syntaxExtractor) handleJinjaBlock(openIdx int) (int, error) {
 }
 
 func isLineCommentToken(input string, tok syntax.Token) bool {
-	if tok.Start >= tok.End || tok.Start < 0 || tok.End > len(input) {
+	if int(tok.Start) >= int(tok.End) || int(tok.Start) < 0 || int(tok.End) > len(input) {
 		return false
 	}
 
@@ -167,7 +170,7 @@ func isLineCommentToken(input string, tok syntax.Token) bool {
 }
 
 func scanJinjaExprEnd(tokens []syntax.Token, openIdx int) (int, error) {
-	openStart := tokens[openIdx].Start
+	openStart := int(tokens[openIdx].Start)
 
 	for i := openIdx + 1; i < len(tokens); i++ {
 		tok := tokens[i]
@@ -184,7 +187,7 @@ func scanJinjaExprEnd(tokens []syntax.Token, openIdx int) (int, error) {
 }
 
 func scanJinjaBlockTag(input string, tokens []syntax.Token, openIdx int) (endIdx int, kw string, hasAssign bool, err error) {
-	openStart := tokens[openIdx].Start
+	openStart := int(tokens[openIdx].Start)
 	depth := 0
 
 	for i := openIdx + 1; i < len(tokens); i++ {
