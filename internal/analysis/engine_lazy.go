@@ -139,6 +139,8 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 		entry.lineIdx = syntax.NewLineIndex(entry.text)
 	}
 
+	entry.scannerChange = lexicalChange{}
+	entry.scanRevision++
 	entry.tokens, entry.triggerMask = rescanTokens(entry)
 	entry.scannedLen, entry.sameHead, entry.sameTail = len(entry.text), len(entry.text), len(entry.text)
 	entry.projected = syntax.ProjectSQL(entry.text, entry.tokens)
@@ -155,7 +157,8 @@ func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
 		return syntax.CompactTokens(toks), mask
 	}
 
-	if toks, ok := syntax.RescanEdit(entry.text, entry.tokens, entry.sameHead, entry.sameTail, len(entry.text)-entry.scannedLen); ok {
+	if toks, reused, ok := syntax.RescanEditBounds(entry.text, entry.tokens, entry.sameHead, entry.sameTail, len(entry.text)-entry.scannedLen); ok {
+		entry.scannerChange = lexicalChange{base: entry.scanRevision - 1, reused: reused}
 		return toks, syntax.ComputeTriggerMask(entry.text, toks)
 	}
 

@@ -295,12 +295,13 @@ func fullSemanticTokens(snap *DocumentSnapshot, in semanticInputs) *semanticToke
 	pages, totalAbs := buildSemPages(snap.LineIndex, merged)
 
 	return &semanticTokenCache{
-		inputs:   in,
-		textLen:  len(snap.Text),
-		tokens:   snap.Tokens,
-		lines:    snap.LineIndex,
-		pages:    pages,
-		totalAbs: totalAbs,
+		scanRevision: snap.scanRevision,
+		inputs:       in,
+		textLen:      len(snap.Text),
+		tokens:       snap.Tokens,
+		lines:        snap.LineIndex,
+		pages:        pages,
+		totalAbs:     totalAbs,
 	}
 }
 

@@ -264,3 +264,9 @@ func TestLineIndexEditMatchesNewLineIndex(t *testing.T) {
 		t.Fatal("original LineIndex was mutated by Edit")
 	}
 }
+
+// rescanEdit also reports how many tokens the scanner had to produce.
+func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, int, bool) {
+	tokens, reused, ok := RescanEditBounds(src, old, prefix, suffix, delta)
+	return tokens, len(tokens) - reused.Prefix - reused.Suffix, ok
+}

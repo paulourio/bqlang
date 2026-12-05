@@ -245,6 +245,8 @@ func (e *Engine) maxParsedStatements() int {
 }
 
 type docEntry struct {
+	scanRevision         uint64
+	scannerChange        lexicalChange
 	mu                   sync.Mutex
 	uri                  string
 	version              int
@@ -651,6 +653,8 @@ type BranchAnalysis struct {
 
 // DocumentSnapshot is an immutable analysis snapshot for a single document version.
 type DocumentSnapshot struct {
+	scanRevision         uint64
+	scannerChange        lexicalChange
 	URI                  string
 	Version              int
 	ContentGen           uint64
@@ -899,6 +903,7 @@ func (e *Engine) OpenDocument(uri, text string, version int, cfg *DocumentConfig
 	proj := syntax.ProjectSQL(text, tokens)
 
 	entry := &docEntry{
+		scanRevision:         1,
 		uri:                  uri,
 		version:              version,
 		contentGen:           e.nextContentGen(),
@@ -1295,6 +1300,8 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	entry.costCache = cost
 
 	snap := &DocumentSnapshot{
+		scanRevision:         entry.scanRevision,
+		scannerChange:        entry.scannerChange,
 		cost:                 cost,
 		bounds:               &boundsMemo{},
 		split:                projectedSplit{sql: proj.SQL, spans: spans},

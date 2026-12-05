@@ -32,16 +32,24 @@ const rescanLookahead = 8
 // The trigger mask is not computed; ComputeTriggerMask gives it. old is
 // not modified.
 func RescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, bool) {
-	tokens, _, ok := rescanEdit(src, old, prefix, suffix, delta)
-
+	tokens, _, ok := RescanEditBounds(src, old, prefix, suffix, delta)
 	return tokens, ok
 }
 
-// rescanEdit is RescanEdit, also returning how many tokens it scanned.
-func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, int, bool) {
-	oldLen := len(src) - delta
-	if len(old) == 0 || oldLen <= 0 || prefix < 0 || suffix < 0 || old[len(old)-1].End != oldLen {
-		return nil, 0, false
+// TokenReuse counts the prefix and suffix tokens copied from a previous scan.
+// Suffix offsets in the new scan are shifted by the edit's byte delta.
+type TokenReuse struct {
+	Prefix, Suffix int
+}
+
+// RescanEditBounds also returns the number of proven unchanged tokens at each end.
+func RescanEditBounds(src string, old []Token, prefix, suffix, delta int) ([]Token, TokenReuse, bool) {
+	if len(old) == 0 || prefix < 0 || suffix < 0 {
+		return nil, TokenReuse{}, false
+	}
+	oldLen := old[len(old)-1].End
+	if oldLen <= 0 || len(src)-oldLen != delta {
+		return nil, TokenReuse{}, false
 	}
 
 	// The unchanged prefix and suffix cannot overlap in either text.
@@ -50,7 +58,7 @@ func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, in
 
 	k := rescanStart(old, prefix)
 	if k == 0 && suffix == 0 {
-		return nil, 0, false
+		return nil, TokenReuse{}, false
 	}
 
 	startPos := 0
@@ -78,7 +86,7 @@ func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, in
 			if canSyncAt(sc.tokens, old, j, sc.pos, delta, syncFrom) {
 				midTokens := sc.tokens[seedLen:]
 
-				return spliceRescanTokens(old, midTokens, k, j, delta), len(midTokens), true
+				return spliceRescanTokens(old, midTokens, k, j, delta), TokenReuse{Prefix: k, Suffix: len(old) - j}, true
 			}
 		}
 
@@ -90,7 +98,7 @@ func rescanEdit(src string, old []Token, prefix, suffix, delta int) ([]Token, in
 	copy(out[:k], old[:k])
 	copy(out[k:], midTokens)
 
-	return out, len(midTokens), true
+	return out, TokenReuse{Prefix: k}, true
 }
 
 func canSyncAt(scanned, old []Token, j, pos, delta, syncFrom int) bool {
@@ -144,8 +152,7 @@ func sameContext(scanned, old []Token, delta, syncFrom int) bool {
 		t := old[m-i]
 		t.Start += delta
 		t.End += delta
-
-		if scanned[n-i] != t {
+		if t != scanned[n-i] {
 			return false
 		}
 	}

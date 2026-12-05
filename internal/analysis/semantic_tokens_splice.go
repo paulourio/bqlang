@@ -520,14 +520,21 @@ func buildStmtSemChunk(toks []ByteSemanticToken, origStart int) *stmtSemChunk {
 	}
 }
 
+// lexicalChange counts the tokens reused from each end of the base scan.
+type lexicalChange struct {
+	base   uint64
+	reused syntax.TokenReuse
+}
+
 // semanticTokenCache is a build's inputs and paged immutable result.
 type semanticTokenCache struct {
-	inputs   semanticInputs
-	textLen  int
-	tokens   []syntax.Token
-	lines    *syntax.LineIndex
-	pages    []semPageRef
-	totalAbs int
+	scanRevision uint64
+	inputs       semanticInputs
+	textLen      int
+	tokens       []syntax.Token
+	lines        *syntax.LineIndex
+	pages        []semPageRef
+	totalAbs     int
 }
 
 func (c *semanticTokenCache) paged() pagedSemTokens {
@@ -671,12 +678,13 @@ func (c *semanticTokenCache) splice(snap *DocumentSnapshot, in semanticInputs, h
 	}
 
 	return &semanticTokenCache{
-		inputs:   in,
-		textLen:  len(snap.Text),
-		tokens:   snap.Tokens,
-		lines:    snap.LineIndex,
-		pages:    pages,
-		totalAbs: totalAbs,
+		scanRevision: snap.scanRevision,
+		inputs:       in,
+		textLen:      len(snap.Text),
+		tokens:       snap.Tokens,
+		lines:        snap.LineIndex,
+		pages:        pages,
+		totalAbs:     totalAbs,
 	}, true
 }
 
@@ -786,7 +794,19 @@ func (c *semanticTokenCache) window(snap *DocumentSnapshot, in semanticInputs, h
 	tail = max(0, min(tail, oldLen-head, newLen-head))
 
 	w := spliceWindow{delta: newLen - oldLen, head: head, tail: tail}
-	w.start, w.end = scannerWindow(c.tokens, snap.Tokens, head, newLen-tail, w.delta, newLen)
+	p, s := 0, 0
+	change := snap.scannerChange
+	if change.base != 0 && change.base == c.scanRevision {
+		// The scanner and renderer may have observed different text versions.
+		// Use the proof only within the semantic cache's unchanged byte ranges.
+		if change.reused.Prefix == 0 || snap.Tokens[change.reused.Prefix-1].End <= head {
+			p = change.reused.Prefix
+		}
+		if change.reused.Suffix == 0 || snap.Tokens[len(snap.Tokens)-change.reused.Suffix].Start >= newLen-tail {
+			s = change.reused.Suffix
+		}
+	}
+	w.start, w.end = scannerWindow(c.tokens, snap.Tokens, head, newLen-tail, w.delta, newLen, p, s)
 	w.widen(&c.inputs.stmt, &in.stmt)
 	w.widen(&c.inputs.branch, &in.branch)
 	w.settle(snap.Tokens, &in.stmt, &in.branch)
@@ -800,13 +820,11 @@ func (c *semanticTokenCache) window(snap *DocumentSnapshot, in semanticInputs, h
 // compared; a Jinja identifier's class depends on the tokens next to it,
 // so the last such token before the range and the first after it are
 // classified again.
-func scannerWindow(old, cur []syntax.Token, head, tailStart, delta, newLen int) (start, end int) {
-	p := 0
+func scannerWindow(old, cur []syntax.Token, head, tailStart, delta, newLen, p, s int) (start, end int) {
 	for p < len(old) && p < len(cur) && cur[p].End <= head && old[p] == cur[p] {
 		p++
 	}
 
-	s := 0
 	for s < len(old)-p && s < len(cur)-p {
 		o, n := old[len(old)-1-s], cur[len(cur)-1-s]
 		o.Start += delta
