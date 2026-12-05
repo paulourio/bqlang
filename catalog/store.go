@@ -404,8 +404,12 @@ func (s *Store) SetIndexConfig(cfg IndexConfig) {
 
 	if idx != nil {
 		idx.limiter.setRate(norm.MaxRequestsPerSecond)
-		if !norm.Enabled {
+		canRun := norm.Enabled && s.opts.BigQueryAPIEnabled && s.opts.CacheTTLSeconds > 0
+		if !canRun {
+			idx.activeAtomic.Store(false)
 			idx.releaseLease()
+		} else if idx.isStartRequested() {
+			s.ensureIndexerLoopStarted()
 		}
 		idx.wake()
 	}
@@ -422,33 +426,56 @@ func (s *Store) currentIndexConfig() IndexConfig {
 }
 
 // StartBackgroundIndex starts the leased background catalog .list indexer
-// bound to the Store's lifecycle context. It is idempotent and remains a no-op
-// when BigQueryAPIEnabled is false, CacheTTLSeconds <= 0, or IndexConfig.Enabled
-// is false.
+// bound to the Store's lifecycle context. It is idempotent; when called while
+// IndexConfig.Enabled is false, the request is remembered so a subsequent
+// SetIndexConfig(IndexConfig{Enabled: true}) starts the indexer automatically.
 func (s *Store) StartBackgroundIndex() {
 	if s == nil || s.indexer == nil {
 		return
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+
+		return
+	}
+	canRun := s.opts.BigQueryAPIEnabled && s.opts.CacheTTLSeconds > 0 && s.indexCfg.Enabled
+	s.mu.Unlock()
+
+	s.indexer.mu.Lock()
+	s.indexer.startRequested = true
+	s.indexer.mu.Unlock()
+
+	if !canRun {
+		return
+	}
+
+	s.ensureIndexerLoopStarted()
+}
+
+func (s *Store) ensureIndexerLoopStarted() {
+	s.mu.Lock()
 	if s.closed || !s.opts.BigQueryAPIEnabled || s.opts.CacheTTLSeconds <= 0 || !s.indexCfg.Enabled {
 		s.mu.Unlock()
 
 		return
 	}
-	s.mu.Unlock()
-
 	s.indexer.mu.Lock()
 	if s.indexer.started {
+		s.indexer.activeAtomic.Store(true)
 		s.indexer.mu.Unlock()
+		s.mu.Unlock()
 		s.indexer.wake()
 
 		return
 	}
 	s.indexer.started = true
+	s.indexer.activeAtomic.Store(true)
 	s.indexer.mu.Unlock()
-
 	s.wg.Add(1)
+	s.mu.Unlock()
+
 	go s.indexer.runLoop()
 }
 
@@ -487,6 +514,7 @@ func (s *Store) ResetIndexState(project string) {
 	}
 
 	if s.indexer != nil {
+		s.indexer.clearSiblingPrefetchCooldown(projLower)
 		s.indexer.resetRateLimit()
 		s.indexer.wake()
 	}
@@ -920,14 +948,7 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 }
 
 func (s *Store) maybeEnqueueSiblingDatasetPrefetch(ref TableRef) {
-	if s.indexer == nil || !ref.IsComplete() || isTempDataset(ref.Dataset) {
-		return
-	}
-
-	s.indexer.mu.Lock()
-	started := s.indexer.started
-	s.indexer.mu.Unlock()
-	if !started {
+	if s.indexer == nil || !s.indexer.activeAtomic.Load() || !ref.IsComplete() || isTempDataset(ref.Dataset) {
 		return
 	}
 
@@ -938,6 +959,10 @@ func (s *Store) maybeEnqueueSiblingDatasetPrefetch(ref TableRef) {
 	s.mu.RUnlock()
 
 	if !enabled || hasMem {
+		return
+	}
+
+	if !s.indexer.allowSiblingPrefetch(dsKey, s.now()) {
 		return
 	}
 

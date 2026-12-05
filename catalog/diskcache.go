@@ -291,6 +291,7 @@ type diskCache struct {
 
 	coverageMu       sync.Mutex
 	coverage         IndexCoverage
+	blockedProjects  map[string]struct{}
 	coverageLoadedAt time.Time
 	coverageDirty    bool
 	coverageGen      uint64

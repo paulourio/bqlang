@@ -37,7 +37,7 @@ func (c *diskCache) acquireOrRenewLease(ownerID string, now time.Time, ttl time.
 		     owner_id   = excluded.owner_id,
 		     expires_at = excluded.expires_at
 		 WHERE indexer_lease.owner_id = excluded.owner_id
-		    OR indexer_lease.expires_at < ?`,
+		    OR indexer_lease.expires_at <= ?`,
 		ownerID,
 		expNS,
 		nowNS,

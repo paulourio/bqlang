@@ -352,7 +352,7 @@ func TestIndexerMaxIndexedProjectsGlobsAndUnlimitedOptIn(t *testing.T) {
 		MaxIndexedProjects: 5,
 	})
 	activeCtrl, excludedCtrl := store.indexer.selectActiveProjects(cfgCtrl)
-	assert.Equal(t, 2, excludedCtrl, "corp-dev-skip and other-org-skip must be counted as excluded")
+	assert.ElementsMatch(t, []string{"corp-dev-skip", "other-org-skip"}, excludedCtrl, "corp-dev-skip and other-org-skip must be counted as excluded")
 	assert.Equal(t, []string{
 		"corp-prod-prio",
 		"corp-prod-def",
@@ -652,4 +652,343 @@ func TestIndexerContentHashUnchangedStreakNewestTableNSAndZeroTTLOptOut(t *testi
 	store.SetIndexConfig(IndexConfig{Enabled: false})
 	assert.False(t, store.CatalogIndexStatus().Enabled)
 	assert.False(t, store.CatalogIndexStatus().LeaseHeld)
+}
+
+func TestIndexerForceFullPrefetchMidCycleNotDropped(t *testing.T) {
+	t.Parallel()
+
+	var (
+		projCalls atomic.Int32
+		blockOnce sync.Once
+	)
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects":
+			projCalls.Add(1)
+			_, _ = w.Write([]byte(`{"projects":[{"id":"p-mid"}]}`))
+		case "/projects/p-mid/datasets":
+			blockOnce.Do(func() {
+				close(inFlight)
+				<-release
+			})
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"projectId":"p-mid","datasetId":"ds1"},"location":"US"}]}`))
+		case "/projects/p-mid/datasets/ds1/tables":
+			_, _ = w.Write([]byte(`{"tables":[{"tableReference":{"projectId":"p-mid","datasetId":"ds1","tableId":"t1"},"type":"TABLE"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(
+		opts,
+		WithClock(func() time.Time { return now }),
+		WithIndexConfig(IndexConfig{Enabled: true, MaxRequestsPerSecond: 1000, MaxConcurrency: 2}),
+		WithRestClient(NewRestClient(
+			WithBaseURL(srv.URL),
+			WithHTTPClient(srv.Client()),
+			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.indexer.idlePoll = time.Hour
+
+	store.StartBackgroundIndex()
+
+	// Wait until Stage 2 is mid-flight, then request a forced full refresh.
+	<-inFlight
+	store.Prefetch(IndexScope{Force: true})
+	close(release)
+
+	// Because forceFullPending was preserved across the running cycle, a second
+	// forced full cycle must run immediately without waiting for idlePoll (1h).
+	waitForCondition(t, func() bool {
+		return projCalls.Load() >= 2
+	}, "mid-cycle Prefetch(IndexScope{Force: true}) must trigger a forced full pass")
+}
+
+func TestIndexerSiblingPrefetchCooldownAndTransientErrorBackoff(t *testing.T) {
+	t.Parallel()
+
+	var ds500Calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects":
+			_, _ = w.Write([]byte(`{"projects":[{"id":"p-sib"}]}`))
+		case "/projects/p-sib/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"projectId":"p-sib","datasetId":"ds_err"},"location":"US"}]}`))
+		case "/projects/p-sib/datasets/ds_err/tables":
+			ds500Calls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"code":500,"message":"transient backend failure"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(
+		opts,
+		WithClock(func() time.Time { return now }),
+		WithIndexConfig(IndexConfig{Enabled: true, MaxRequestsPerSecond: 1000, MaxConcurrency: 1}),
+		WithRestClient(NewRestClient(
+			WithBaseURL(srv.URL),
+			WithHTTPClient(srv.Client()),
+			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.indexer.idlePoll = 10 * time.Millisecond
+
+	store.StartBackgroundIndex()
+	waitForCondition(t, func() bool {
+		return ds500Calls.Load() == 1 && !store.CatalogIndexStatus().LastFullIndexAt.IsZero()
+	}, "initial pass must attempt ds_err once and back off via negCache")
+
+	// Simulate 25 rapid keystrokes hitting GetTable on ds_err; cooldown + negCache
+	// must prevent any additional tables.list calls.
+	for range 25 {
+		store.GetTable(TableRef{Project: "p-sib", Dataset: "ds_err", Table: "orders"})
+	}
+	time.Sleep(40 * time.Millisecond)
+	assert.Equal(t, int32(1), ds500Calls.Load(), "transient 500 + sibling prefetch cooldown must prevent keystroke spin")
+
+	// Control-vs-over-bound test for siblingPrefetchAt bounded map (maxNegCacheEntries).
+	idx := newCatalogIndexer(store)
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for i := range maxNegCacheEntries {
+		allowed := idx.allowSiblingPrefetch(fmt.Sprintf("p.ds_%05d", i), t0.Add(time.Duration(i)*time.Millisecond))
+		require.True(t, allowed)
+	}
+	assert.Len(t, idx.siblingPrefetchAt, maxNegCacheEntries)
+	// Same key within cooldown window is rejected.
+	assert.False(t, idx.allowSiblingPrefetch("p.ds_00001", t0.Add(time.Minute)))
+	// Over-bound insertion evicts the earliest entry and preserves maxNegCacheEntries cap.
+	assert.True(t, idx.allowSiblingPrefetch("p.ds_over", t0.Add(time.Minute)))
+	assert.Len(t, idx.siblingPrefetchAt, maxNegCacheEntries)
+	_, oldestStillPresent := idx.siblingPrefetchAt["p.ds_00000"]
+	assert.False(t, oldestStillPresent, "earliest sibling prefetch entry must be evicted when over bound")
+}
+
+func TestIndexerBlockedProjectsExcludesDatasetAndInfoSchemaAndDedupsGlobs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(
+		opts,
+		WithClock(func() time.Time { return now }),
+		WithIndexConfig(IndexConfig{
+			Enabled:         true,
+			ExcludeProjects: []string{"p-vpc", "p-excl"},
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutProjects([]ProjectSummary{
+		{ID: "p-ok"},
+		{ID: "p-vpc"},
+		{ID: "p-forb"},
+		{ID: "p-excl"},
+	})
+
+	// Project-level blocks: p-vpc (vpc_blocked) and p-forb (project forbidden).
+	store.disk.markVPCBlocked("p-vpc", "vpc-sc", now)
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:    "project",
+		ProjectLower: "p-forb",
+		Status:       "forbidden",
+		FetchedAt:    now.UnixNano(),
+		ExpiresAt:    now.Add(24 * time.Hour).UnixNano(),
+	}, now)
+
+	// Non-project blocks on accessible p-ok: dataset forbidden + info_schema forbidden.
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:    "dataset",
+		ProjectLower: "p-ok",
+		DatasetLower: "secret_ds",
+		Status:       "forbidden",
+		FetchedAt:    now.UnixNano(),
+		ExpiresAt:    now.Add(24 * time.Hour).UnixNano(),
+	}, now)
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:    "info_schema",
+		BillingLower: "p-ok",
+		ProjectLower: "p-ok",
+		Status:       "forbidden",
+		FetchedAt:    now.UnixNano(),
+		ExpiresAt:    now.Add(24 * time.Hour).UnixNano(),
+	}, now)
+
+	// Trigger selectActiveProjects to record excludedProjects (p-vpc and p-excl).
+	active, excluded := store.indexer.selectActiveProjects(store.currentIndexConfig())
+	store.indexer.mu.Lock()
+	store.indexer.excludedProjects = excluded
+	store.indexer.mu.Unlock()
+	assert.ElementsMatch(t, []string{"p-ok", "p-forb"}, active)
+
+	// BlockedProjects must equal 3: p-vpc (deduped), p-forb, p-excl — NOT p-ok.
+	st := store.CatalogIndexStatus()
+	assert.Equal(t, 3, st.Coverage.BlockedProjects)
+}
+
+func TestIndexerIdleHeartbeatDoesNotThrashAndDeferredEnableStarts(t *testing.T) {
+	t.Parallel()
+
+	var projCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects":
+			projCalls.Add(1)
+			_, _ = w.Write([]byte(`{"projects":[{"id":"p-idle"}]}`))
+		case "/projects/p-idle/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"projectId":"p-idle","datasetId":"ds1"},"location":"US"}]}`))
+		case "/projects/p-idle/datasets/ds1/tables":
+			_, _ = w.Write([]byte(`{"tables":[{"tableReference":{"projectId":"p-idle","datasetId":"ds1","tableId":"t1"},"type":"TABLE"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	getClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+
+		return now
+	}
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	// Start with Enabled: false, call StartBackgroundIndex(), then enable via SetIndexConfig.
+	store, err := NewStore(
+		opts,
+		WithClock(getClock),
+		WithIndexConfig(IndexConfig{Enabled: false, MaxRequestsPerSecond: 1000}),
+		WithRestClient(NewRestClient(
+			WithBaseURL(srv.URL),
+			WithHTTPClient(srv.Client()),
+			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.indexer.idlePoll = 10 * time.Millisecond
+
+	store.StartBackgroundIndex()
+	assert.Equal(t, int32(0), projCalls.Load(), "disabled indexer must not run before SetIndexConfig(Enabled: true)")
+
+	store.SetIndexConfig(IndexConfig{Enabled: true, MaxRequestsPerSecond: 1000})
+	waitForCondition(t, func() bool {
+		return !store.CatalogIndexStatus().LastFullIndexAt.IsZero() && store.CatalogIndexStatus().Stage == "idle"
+	}, "SetIndexConfig(Enabled: true) after StartBackgroundIndex must start runLoop")
+
+	firstFullAt := store.CatalogIndexStatus().LastFullIndexAt
+	require.Equal(t, now, firstFullAt)
+
+	// Advance clock by 20s (still well inside TTL) and verify idle heartbeats do not
+	// advance LastFullIndexAt or emit subscriber callbacks.
+	clockMu.Lock()
+	now = now.Add(20 * time.Second)
+	clockMu.Unlock()
+
+	var idleNotifs atomic.Int32
+	unsub := store.SubscribeIndexStatus(func() { idleNotifs.Add(1) })
+	t.Cleanup(unsub)
+
+	time.Sleep(50 * time.Millisecond)
+
+	st := store.CatalogIndexStatus()
+	assert.Equal(t, "idle", st.Stage)
+	assert.Equal(t, firstFullAt, st.LastFullIndexAt, "idle heartbeat with 0 due items must not advance LastFullIndexAt")
+	assert.Equal(t, int32(0), idleNotifs.Load(), "idle heartbeat must not thrash Stage or fire SubscribeIndexStatus")
+	assert.Equal(t, int32(1), projCalls.Load())
+}
+
+func TestIndexRateLimiterWaitAndCancel(t *testing.T) {
+	t.Parallel()
+
+	// Control: rps < 1000 exercises the refill/timer wait path (burst = 4, 6 waits -> 2 refill waits).
+	lim := newIndexRateLimiter(200)
+	for range 6 {
+		require.NoError(t, lim.wait(context.Background()))
+	}
+
+	// Context cancellation unblocks waiting caller promptly.
+	slow := newIndexRateLimiter(1)
+	require.NoError(t, slow.wait(context.Background())) // consumes the single burst token
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	err := slow.wait(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestRunBoundedItemsConcurrencyControlAndOverBound(t *testing.T) {
+	t.Parallel()
+
+	measurePeak := func(maxConc, total int) int32 {
+		var (
+			active atomic.Int32
+			peak   atomic.Int32
+		)
+		idx := &catalogIndexer{}
+		ok := idx.runBoundedItems(context.Background(), maxConc, total, func(_ int) bool {
+			cur := active.Add(1)
+			for {
+				p := peak.Load()
+				if cur <= p || peak.CompareAndSwap(p, cur) {
+					break
+				}
+			}
+			time.Sleep(8 * time.Millisecond)
+			active.Add(-1)
+
+			return true
+		})
+		require.True(t, ok)
+
+		return peak.Load()
+	}
+
+	// Control: MaxConcurrency = 2 stays strictly within 2 concurrent workers.
+	controlPeak := measurePeak(2, 10)
+	assert.LessOrEqual(t, controlPeak, int32(2))
+	assert.Equal(t, int32(2), controlPeak)
+
+	// Over-bound: MaxConcurrency > maxIndexerWorkers (8) is clamped to maxIndexerWorkers.
+	overPeak := measurePeak(maxIndexerWorkers+12, 32)
+	assert.LessOrEqual(t, overPeak, int32(maxIndexerWorkers), "worker pool must clamp concurrency at maxIndexerWorkers")
+	assert.Greater(t, overPeak, int32(2), "worker pool must still execute concurrently up to maxIndexerWorkers")
 }

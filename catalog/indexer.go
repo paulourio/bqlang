@@ -26,6 +26,7 @@ const (
 	indexRateLimitMaxBackoff  = 5 * time.Minute
 	forbiddenTombstoneTTL     = 24 * time.Hour
 	indexerIdlePollInterval   = 15 * time.Second
+	siblingPrefetchCooldown   = 10 * time.Minute
 )
 
 var indexerOwnerSeq atomic.Uint64
@@ -132,24 +133,29 @@ type catalogIndexer struct {
 	leaseHeartbeat time.Duration
 	idlePoll       time.Duration
 
-	mu                  sync.Mutex
-	started             bool
-	running             bool
-	leaseHeld           bool
-	lastLeaseRenew      time.Time
-	stage               string
-	activeSource        SearchSource
-	lastFullIndexAt     time.Time
-	rateLimited         bool
-	rateLimitFailures   int
-	rateLimitUntil      time.Time
-	lastError           string
-	lastErrorAt         time.Time
-	excludedProjectsCnt int
+	activeAtomic atomic.Bool
+
+	mu                sync.Mutex
+	startRequested    bool
+	started           bool
+	running           bool
+	leaseHeld         bool
+	lastLeaseRenew    time.Time
+	stage             string
+	activeSource      SearchSource
+	lastFullIndexAt   time.Time
+	rateLimited       bool
+	rateLimitFailures int
+	rateLimitUntil    time.Time
+	lastError         string
+	lastErrorAt       time.Time
+	excludedProjects  []string
+	forceFullPending  bool
 
 	prefetchQueue      []IndexScope
 	prefetchIndex      map[prefetchQueueKey]int
 	prefetchFullWarned bool
+	siblingPrefetchAt  map[string]time.Time
 
 	limiter *indexRateLimiter
 	wakeCh  chan struct{}
@@ -157,16 +163,116 @@ type catalogIndexer struct {
 
 func newCatalogIndexer(store *Store) *catalogIndexer {
 	return &catalogIndexer{
-		store:          store,
-		ownerID:        newIndexerOwnerID(),
-		leaseTTL:       indexerLeaseTTL,
-		leaseHeartbeat: indexerLeaseHeartbeat,
-		idlePoll:       indexerIdlePollInterval,
-		activeSource:   SearchSourceBigQueryList,
-		prefetchIndex:  make(map[prefetchQueueKey]int),
-		limiter:        newIndexRateLimiter(store.indexCfg.MaxRequestsPerSecond),
-		wakeCh:         make(chan struct{}, 1),
+		store:             store,
+		ownerID:           newIndexerOwnerID(),
+		leaseTTL:          indexerLeaseTTL,
+		leaseHeartbeat:    indexerLeaseHeartbeat,
+		idlePoll:          indexerIdlePollInterval,
+		activeSource:      SearchSourceBigQueryList,
+		prefetchIndex:     make(map[prefetchQueueKey]int),
+		siblingPrefetchAt: make(map[string]time.Time),
+		limiter:           newIndexRateLimiter(store.indexCfg.MaxRequestsPerSecond),
+		wakeCh:            make(chan struct{}, 1),
 	}
+}
+
+func (idx *catalogIndexer) isStartRequested() bool {
+	idx.mu.Lock()
+	req := idx.startRequested
+	idx.mu.Unlock()
+
+	return req
+}
+
+func (idx *catalogIndexer) hasForceFullPending() bool {
+	idx.mu.Lock()
+	pending := idx.forceFullPending
+	idx.mu.Unlock()
+
+	return pending
+}
+
+func (idx *catalogIndexer) consumeForceFullPending() bool {
+	idx.mu.Lock()
+	pending := idx.forceFullPending
+	idx.forceFullPending = false
+	idx.mu.Unlock()
+
+	return pending
+}
+
+func (idx *catalogIndexer) allowSiblingPrefetch(dsKey string, now time.Time) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	if prev, ok := idx.siblingPrefetchAt[dsKey]; ok && now.Sub(prev) < siblingPrefetchCooldown {
+		return false
+	}
+
+	if _, exists := idx.siblingPrefetchAt[dsKey]; !exists && len(idx.siblingPrefetchAt) >= maxNegCacheEntries {
+		idx.evictSiblingPrefetchLocked(now)
+	}
+
+	idx.siblingPrefetchAt[dsKey] = now
+
+	return true
+}
+
+func (idx *catalogIndexer) evictSiblingPrefetchLocked(now time.Time) {
+	for k, ts := range idx.siblingPrefetchAt {
+		if now.Sub(ts) >= siblingPrefetchCooldown {
+			delete(idx.siblingPrefetchAt, k)
+		}
+	}
+
+	if len(idx.siblingPrefetchAt) < maxNegCacheEntries {
+		return
+	}
+
+	var oldestKey string
+	var oldestAt time.Time
+	for k, ts := range idx.siblingPrefetchAt {
+		if oldestKey == "" || ts.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = ts
+		}
+	}
+	if oldestKey != "" {
+		delete(idx.siblingPrefetchAt, oldestKey)
+	}
+}
+
+func (idx *catalogIndexer) clearSiblingPrefetchCooldown(projLower string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	if projLower == "" {
+		clear(idx.siblingPrefetchAt)
+
+		return
+	}
+
+	prefix := projLower + "."
+	for k := range idx.siblingPrefetchAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(idx.siblingPrefetchAt, k)
+		}
+	}
+}
+
+func (idx *catalogIndexer) countExtraExcludedProjects(dbBlocked map[string]struct{}) int {
+	idx.mu.Lock()
+	excluded := idx.excludedProjects
+	idx.mu.Unlock()
+
+	extra := 0
+	for _, projLower := range excluded {
+		if _, alreadyBlocked := dbBlocked[projLower]; !alreadyBlocked {
+			extra++
+		}
+	}
+
+	return extra
 }
 
 func (idx *catalogIndexer) wake() {
@@ -185,6 +291,17 @@ func (idx *catalogIndexer) enqueuePrefetch(scope IndexScope) bool {
 
 	if ds != "" && isTempDataset(ds) {
 		return false
+	}
+
+	if proj == "" && ds == "" {
+		if scope.Force {
+			idx.mu.Lock()
+			idx.forceFullPending = true
+			idx.mu.Unlock()
+		}
+		idx.wake()
+
+		return true
 	}
 
 	key := prefetchQueueKey{
@@ -344,7 +461,6 @@ func (idx *catalogIndexer) status(cfg IndexConfig, cov IndexCoverage) CatalogInd
 		LastError:       idx.lastError,
 		LastErrorAt:     idx.lastErrorAt,
 	}
-	st.Coverage.BlockedProjects += idx.excludedProjectsCnt
 	idx.mu.Unlock()
 
 	return st
@@ -440,7 +556,7 @@ func (idx *catalogIndexer) runLoop() {
 			return
 		}
 
-		if !idx.hasPrefetch() && !idx.waitForWakeOrTimer(idx.idlePoll) {
+		if !idx.hasPrefetch() && !idx.hasForceFullPending() && !idx.waitForWakeOrTimer(idx.idlePoll) {
 			return
 		}
 	}
@@ -497,59 +613,88 @@ func (idx *catalogIndexer) waitForWakeOrTimer(d time.Duration) bool {
 
 func (idx *catalogIndexer) runCycle(cfg IndexConfig) {
 	ctx := idx.store.ctx
-	forceFull := false
+	forceFull := idx.consumeForceFullPending()
+	didWork := false
 
 	// Priority 0: Drain prefetch hints first.
-	if fullRequested, ok := idx.drainPrefetch(ctx, cfg); !ok {
-		return
-	} else if fullRequested {
-		forceFull = true
-	}
-
-	if !idx.canContinue(ctx) {
-		return
-	}
-
-	// Stage 1: projects.list.
-	idx.setState(true, true, "projects")
-	if !idx.runStageProjects(ctx, cfg, forceFull) {
-		idx.setState(false, idx.isLeaseHeld(), "idle")
-
-		return
-	}
-
-	if _, ok := idx.drainPrefetch(ctx, cfg); !ok {
-		return
-	}
-
-	// Stage 2: datasets.list across active scoped projects.
-	idx.setState(true, true, "datasets")
-	activeProjects, ok := idx.runStageDatasets(ctx, cfg, forceFull)
+	pfWorked, ok := idx.drainPrefetch(ctx, cfg, true)
 	if !ok {
 		idx.setState(false, idx.isLeaseHeld(), "idle")
 
 		return
 	}
+	didWork = didWork || pfWorked
 
-	if _, ok := idx.drainPrefetch(ctx, cfg); !ok {
-		return
-	}
-
-	// Stage 3: tables.list across due datasets.
-	idx.setState(true, true, "tables")
-	if !idx.runStageTables(ctx, cfg, activeProjects, forceFull) {
+	if !idx.canContinue(ctx) {
 		idx.setState(false, idx.isLeaseHeld(), "idle")
 
 		return
 	}
 
+	// Stage 1: projects.list (only enter stage if due).
+	if idx.isProjectsStageDue(forceFull, idx.store.now()) {
+		idx.setState(true, true, "projects")
+		didWork = true
+		if !idx.runStageProjects(ctx, cfg, forceFull) {
+			idx.setState(false, idx.isLeaseHeld(), "idle")
+
+			return
+		}
+	}
+
+	pfWorked, ok = idx.drainPrefetch(ctx, cfg, true)
+	if !ok {
+		idx.setState(false, idx.isLeaseHeld(), "idle")
+
+		return
+	}
+	didWork = didWork || pfWorked
+
+	// Stage 2: datasets.list across due active scoped projects.
+	activeProjects, dsWorked, ok := idx.runStageDatasets(ctx, cfg, forceFull)
+	if !ok {
+		idx.setState(false, idx.isLeaseHeld(), "idle")
+
+		return
+	}
+	didWork = didWork || dsWorked
+
+	pfWorked, ok = idx.drainPrefetch(ctx, cfg, true)
+	if !ok {
+		idx.setState(false, idx.isLeaseHeld(), "idle")
+
+		return
+	}
+	didWork = didWork || pfWorked
+
+	// Stage 3: tables.list across due datasets.
+	tblWorked, ok := idx.runStageTables(ctx, cfg, activeProjects, forceFull)
+	if !ok {
+		idx.setState(false, idx.isLeaseHeld(), "idle")
+
+		return
+	}
+	didWork = didWork || tblWorked
+
+	idx.finishCycle(didWork)
+}
+
+func (idx *catalogIndexer) finishCycle(didWork bool) {
 	now := idx.store.now()
 	idx.mu.Lock()
-	idx.lastFullIndexAt = now
+	updatedLastFull := false
+	if didWork || idx.lastFullIndexAt.IsZero() {
+		idx.lastFullIndexAt = now
+		updatedLastFull = true
+	}
+	changed := updatedLastFull || idx.running || idx.stage != "idle"
 	idx.running = false
 	idx.stage = "idle"
 	idx.mu.Unlock()
-	idx.store.notifyIndexStatusSubscribers()
+
+	if changed {
+		idx.store.notifyIndexStatusSubscribers()
+	}
 }
 
 func (idx *catalogIndexer) canContinue(ctx context.Context) bool {
@@ -569,34 +714,63 @@ func (idx *catalogIndexer) canContinue(ctx context.Context) bool {
 	return idx.ensureLease(now, false)
 }
 
-func (idx *catalogIndexer) drainPrefetch(ctx context.Context, cfg IndexConfig) (forceFull, ok bool) {
+func (idx *catalogIndexer) drainPrefetch(ctx context.Context, cfg IndexConfig, updateStage bool) (didWork, ok bool) {
 	for {
 		scope, has := idx.popPrefetch()
 		if !has {
-			return forceFull, true
+			return didWork, true
 		}
 
 		if !idx.canContinue(ctx) {
-			return forceFull, false
+			return didWork, false
 		}
 
-		idx.setState(true, true, "prefetch")
-
-		switch {
-		case scope.Project == "" && scope.Dataset == "":
+		if scope.Project == "" && scope.Dataset == "" {
 			if scope.Force {
-				forceFull = true
+				idx.mu.Lock()
+				idx.forceFullPending = true
+				idx.mu.Unlock()
 			}
-		case scope.Dataset == "":
+
+			continue
+		}
+
+		if updateStage {
+			idx.setState(true, true, "prefetch")
+		}
+		didWork = true
+
+		if scope.Dataset == "" {
 			if !idx.refreshProjectDatasets(ctx, cfg, scope.Project, scope.Force) {
-				return forceFull, false
+				return didWork, false
 			}
-		default:
-			if !idx.refreshDatasetTables(ctx, cfg, scope.Project, scope.Dataset, scope.Force) {
-				return forceFull, false
-			}
+
+			continue
+		}
+
+		if !idx.refreshDatasetTables(ctx, cfg, scope.Project, scope.Dataset, scope.Force) {
+			return didWork, false
 		}
 	}
+}
+
+func (idx *catalogIndexer) isProjectsStageDue(force bool, now time.Time) bool {
+	if !force {
+		idx.store.mu.RLock()
+		negActive := isNegActive(idx.store.negCache, "list:projects", now)
+		idx.store.mu.RUnlock()
+		if negActive {
+			return false
+		}
+	}
+
+	if idx.store.disk == nil {
+		return true
+	}
+
+	prev, hasPrev := idx.store.disk.getIndexMeta("projects", "", "", "")
+
+	return force || !hasPrev || prev.ExpiresAt <= now.UnixNano()
 }
 
 func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig, force bool) bool {
@@ -626,11 +800,15 @@ func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig
 			return false
 		}
 		idx.recordError(err)
+		idx.recordTransientListNeg("projects", "", "", now)
 
 		return false
 	}
 
 	idx.recordSuccess()
+	idx.store.mu.Lock()
+	delete(idx.store.negCache, "list:projects")
+	idx.store.mu.Unlock()
 	idx.store.PutProjects(projects)
 
 	if idx.store.disk != nil {
@@ -665,7 +843,7 @@ func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig
 	return true
 }
 
-func (idx *catalogIndexer) selectActiveProjects(cfg IndexConfig) ([]string, int) {
+func (idx *catalogIndexer) selectActiveProjects(cfg IndexConfig) (filtered, excluded []string) {
 	candidates := make(map[string]string)
 	add := func(id string) {
 		trimmed := strings.TrimSpace(id)
@@ -697,11 +875,10 @@ func (idx *catalogIndexer) selectActiveProjects(cfg IndexConfig) ([]string, int)
 	}
 	idx.store.mu.RUnlock()
 
-	filtered := make([]string, 0, len(candidates))
-	excluded := 0
-	for _, id := range candidates {
+	filtered = make([]string, 0, len(candidates))
+	for low, id := range candidates {
 		if !projectAllowedByGlobs(id, cfg.IncludeProjects, cfg.ExcludeProjects) {
-			excluded++
+			excluded = append(excluded, low)
 
 			continue
 		}
@@ -825,28 +1002,42 @@ func matchesAnyGlob(targetLower string, patterns []string) bool {
 	return false
 }
 
-func (idx *catalogIndexer) runStageDatasets(ctx context.Context, cfg IndexConfig, force bool) ([]string, bool) {
-	projects, excluded := idx.selectActiveProjects(cfg)
+func (idx *catalogIndexer) runStageDatasets(ctx context.Context, cfg IndexConfig, force bool) (projects []string, didWork, ok bool) {
+	var excluded []string
+	projects, excluded = idx.selectActiveProjects(cfg)
 	idx.mu.Lock()
-	idx.excludedProjectsCnt = excluded
+	idx.excludedProjects = excluded
 	idx.mu.Unlock()
 
 	if len(projects) == 0 {
-		return nil, true
+		return nil, false, true
 	}
 
-	ok := idx.runBoundedItems(ctx, cfg.MaxConcurrency, len(projects), func(i int) bool {
+	now := idx.store.now()
+	due := make([]string, 0, len(projects))
+	for _, proj := range projects {
+		if _, _, skip := idx.checkMetaFresh("project", proj, "", force, now); !skip {
+			due = append(due, proj)
+		}
+	}
+
+	if len(due) == 0 {
+		return projects, false, true
+	}
+
+	idx.setState(true, true, "datasets")
+
+	ok = idx.runBoundedItems(ctx, cfg.MaxConcurrency, len(due), func(i int) bool {
 		if idx.hasPrefetch() {
-			if _, pfOK := idx.drainPrefetch(ctx, cfg); !pfOK {
+			if _, pfOK := idx.drainPrefetch(ctx, cfg, false); !pfOK {
 				return false
 			}
-			idx.setState(true, true, "datasets")
 		}
 
-		return idx.refreshProjectDatasets(ctx, cfg, projects[i], force)
+		return idx.refreshProjectDatasets(ctx, cfg, due[i], force)
 	})
 
-	return projects, ok
+	return projects, true, ok
 }
 
 func (idx *catalogIndexer) refreshProjectDatasets(ctx context.Context, cfg IndexConfig, project string, force bool) bool {
@@ -876,7 +1067,42 @@ func (idx *catalogIndexer) refreshProjectDatasets(ctx context.Context, cfg Index
 	return true
 }
 
+func listNegCacheKey(scopeKind, project, dataset string) string {
+	switch scopeKind {
+	case "projects":
+		return "list:projects"
+	case "project":
+		return "list:datasets:" + strings.ToLower(project)
+	case "dataset":
+		return "list:tables:" + strings.ToLower(project+"."+dataset)
+	default:
+		return ""
+	}
+}
+
+func (idx *catalogIndexer) recordTransientListNeg(scopeKind, project, dataset string, now time.Time) {
+	negKey := listNegCacheKey(scopeKind, project, dataset)
+	if negKey == "" {
+		return
+	}
+
+	idx.store.mu.Lock()
+	recordNegBackoff(idx.store.negCache, negKey, now)
+	idx.store.mu.Unlock()
+}
+
 func (idx *catalogIndexer) checkMetaFresh(scopeKind, project, dataset string, force bool, now time.Time) (indexMetaRow, bool, bool) {
+	if !force {
+		if negKey := listNegCacheKey(scopeKind, project, dataset); negKey != "" {
+			idx.store.mu.RLock()
+			negActive := isNegActive(idx.store.negCache, negKey, now)
+			idx.store.mu.RUnlock()
+			if negActive {
+				return indexMetaRow{}, false, true
+			}
+		}
+	}
+
 	if idx.store.disk == nil {
 		return indexMetaRow{}, false, false
 	}
@@ -962,20 +1188,21 @@ func nextUnchangedStreak(prev indexMetaRow, hasPrev bool, status, hash string) i
 	return 0
 }
 
-func (idx *catalogIndexer) runStageTables(ctx context.Context, cfg IndexConfig, activeProjects []string, force bool) bool {
-	datasets := idx.collectDueDatasets(cfg, activeProjects)
+func (idx *catalogIndexer) runStageTables(ctx context.Context, cfg IndexConfig, activeProjects []string, force bool) (didWork, ok bool) {
+	datasets := idx.collectDueDatasets(cfg, activeProjects, force)
 	if len(datasets) == 0 {
-		return true
+		return false, true
 	}
+
+	idx.setState(true, true, "tables")
 
 	var vpcAborted sync.Map
 
-	return idx.runBoundedItems(ctx, cfg.MaxConcurrency, len(datasets), func(i int) bool {
+	ok = idx.runBoundedItems(ctx, cfg.MaxConcurrency, len(datasets), func(i int) bool {
 		if idx.hasPrefetch() {
-			if _, pfOK := idx.drainPrefetch(ctx, cfg); !pfOK {
+			if _, pfOK := idx.drainPrefetch(ctx, cfg, false); !pfOK {
 				return false
 			}
-			idx.setState(true, true, "tables")
 		}
 
 		ds := datasets[i]
@@ -1000,12 +1227,15 @@ func (idx *catalogIndexer) runStageTables(ctx context.Context, cfg IndexConfig, 
 
 		return true
 	})
+
+	return true, ok
 }
 
-func (idx *catalogIndexer) collectDueDatasets(cfg IndexConfig, activeProjects []string) []DatasetSummary {
+func (idx *catalogIndexer) collectDueDatasets(cfg IndexConfig, activeProjects []string, force bool) []DatasetSummary {
 	locFilter := strings.TrimSpace(cfg.Location)
 	var out []DatasetSummary
 	seen := make(map[string]struct{})
+	now := idx.store.now()
 
 	addDS := func(ds DatasetSummary) {
 		if !datasetMatchesIndexScope(ds, locFilter) {
@@ -1017,12 +1247,16 @@ func (idx *catalogIndexer) collectDueDatasets(cfg IndexConfig, activeProjects []
 			return
 		}
 		seen[key] = struct{}{}
+
+		if _, _, skip := idx.checkMetaFresh("dataset", ds.Ref.Project, ds.Ref.Dataset, force, now); skip {
+			return
+		}
+
 		out = append(out, ds)
 	}
 
-	now := idx.store.now()
 	for _, proj := range activeProjects {
-		if idx.store.disk != nil && idx.store.disk.isVPCBlocked(proj, now) {
+		if !force && idx.store.disk != nil && idx.store.disk.isVPCBlocked(proj, now) {
 			continue
 		}
 
@@ -1194,6 +1428,8 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 	idx.recordError(err)
 
 	if idx.store.disk == nil {
+		idx.recordTransientListNeg(scopeKind, project, dataset, now)
+
 		return true
 	}
 
@@ -1213,7 +1449,11 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 			FetchedAt:    now.UnixNano(),
 			ExpiresAt:    now.Add(forbiddenTombstoneTTL).UnixNano(),
 		}, now)
+
+		return true
 	}
+
+	idx.recordTransientListNeg(scopeKind, project, dataset, now)
 
 	return true
 }

@@ -1264,44 +1264,48 @@ func (c *diskCache) clearVPCBlockedIfProjectWasBlocked(project string, now time.
 	c.markCoverageDirty()
 }
 
-// cachedCoverage returns the in-memory cached IndexCoverage, refreshing from
-// SQLite only when dirty or older than coverageRefreshInterval so keystroke
-// searches never run COUNT(*) per keystroke (M5).
-func (c *diskCache) cachedCoverage(now time.Time) IndexCoverage {
+// cachedCoverageWithBlocked returns the in-memory cached IndexCoverage and
+// active project-level block set, refreshing from SQLite only when dirty or
+// older than coverageRefreshInterval so keystroke searches never run COUNT(*)
+// per keystroke (M5).
+func (c *diskCache) cachedCoverageWithBlocked(now time.Time) (IndexCoverage, map[string]struct{}) {
 	c.coverageMu.Lock()
 	if !c.coverageDirty && !c.coverageLoadedAt.IsZero() && now.Sub(c.coverageLoadedAt) < coverageRefreshInterval {
 		cov := c.coverage
+		blocked := c.blockedProjects
 		c.coverageMu.Unlock()
 
-		return cov
+		return cov, blocked
 	}
 	gen := c.coverageGen
 	c.coverageMu.Unlock()
 
-	cov, ok := c.queryCoverageFromDB(now)
+	cov, blocked, ok := c.queryCoverageFromDB(now)
 	if !ok {
 		c.coverageMu.Lock()
 		cov = c.coverage
+		blocked = c.blockedProjects
 		c.coverageMu.Unlock()
 
-		return cov
+		return cov, blocked
 	}
 
 	c.coverageMu.Lock()
 	if c.coverageGen == gen {
 		c.coverage = cov
+		c.blockedProjects = blocked
 		c.coverageLoadedAt = now
 		c.coverageDirty = false
 	}
 	c.coverageMu.Unlock()
 
-	return cov
+	return cov, blocked
 }
 
-func (c *diskCache) queryCoverageFromDB(now time.Time) (IndexCoverage, bool) {
+func (c *diskCache) queryCoverageFromDB(now time.Time) (IndexCoverage, map[string]struct{}, bool) {
 	db, release, err := c.acquireDB(false)
 	if err != nil {
-		return IndexCoverage{}, false
+		return IndexCoverage{}, nil, false
 	}
 	defer release()
 
@@ -1311,17 +1315,42 @@ func (c *diskCache) queryCoverageFromDB(now time.Time) (IndexCoverage, bool) {
 	var cov IndexCoverage
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_cache`).Scan(&cov.KnownProjects)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_cache`).Scan(&cov.IndexedProjects)
-	_ = db.QueryRowContext(
-		ctx,
-		`SELECT COUNT(DISTINCT project_lower)
-		   FROM index_meta
-		  WHERE (scope_kind = 'vpc_blocked' OR status IN ('forbidden', 'vpc_blocked'))
-		    AND expires_at > ?`,
-		nowNS,
-	).Scan(&cov.BlockedProjects)
+
+	blocked := queryBlockedProjectsFromDB(ctx, db, nowNS)
+	cov.BlockedProjects = len(blocked)
+
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_entry_cache`).Scan(&cov.KnownDatasets)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_cache`).Scan(&cov.IndexedDatasets)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_entry_cache`).Scan(&cov.IndexedTables)
 
-	return cov, true
+	return cov, blocked, true
+}
+
+func queryBlockedProjectsFromDB(ctx context.Context, db *sql.DB, nowNS int64) map[string]struct{} {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT DISTINCT project_lower
+		   FROM index_meta
+		  WHERE (scope_kind = 'vpc_blocked'
+		         OR (scope_kind = 'project' AND status IN ('forbidden', 'vpc_blocked')))
+		    AND expires_at > ?`,
+		nowNS,
+	)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	blocked := make(map[string]struct{})
+	for rows.Next() {
+		var proj string
+		if scanErr := rows.Scan(&proj); scanErr == nil && proj != "" {
+			blocked[proj] = struct{}{}
+		}
+	}
+	if rows.Err() != nil {
+		return blocked
+	}
+
+	return blocked
 }

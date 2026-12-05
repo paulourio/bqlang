@@ -239,9 +239,16 @@ func (s *Store) isHitStale(project string, fetchedAt, now time.Time) bool {
 }
 
 func (s *Store) coverageSnapshot(now time.Time) IndexCoverage {
-	var cov IndexCoverage
+	var (
+		cov     IndexCoverage
+		blocked map[string]struct{}
+	)
 	if s.disk != nil {
-		cov = s.disk.cachedCoverage(now)
+		cov, blocked = s.disk.cachedCoverageWithBlocked(now)
+	}
+
+	if s.indexer != nil {
+		cov.BlockedProjects += s.indexer.countExtraExcludedProjects(blocked)
 	}
 
 	s.mu.RLock()
