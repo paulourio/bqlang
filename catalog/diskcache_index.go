@@ -478,6 +478,141 @@ func upsertDatasetEntriesBatch(
 	return nil
 }
 
+const (
+	// maxMultiRowInsertBatch bounds multi-value SQLite INSERT batches to 64 rows
+	// (64*10 = 640 bind params for table_list_entry_cache; 64*8 = 512 for
+	// dataset_list_entry_cache), safely below SQLite's legacy 999-parameter limit
+	// while cutting per-row ExecContext overhead by ~64x (P1-2).
+	maxMultiRowInsertBatch     = 64
+	datasetEntryInsertColCount = 8
+	tableListEntryInsertColCnt = 10
+	datasetEntryValueTuple     = "(?,?,?,?,?,?,?,?)"
+	tableListEntryValueTuple   = "(?,?,?,?,?,?,?,?,?,?)"
+)
+
+var (
+	datasetEntryBatch64SQL   = buildDatasetEntryInsertSQL(maxMultiRowInsertBatch)
+	tableListEntryBatch64SQL = buildTableListEntryInsertSQL(maxMultiRowInsertBatch)
+)
+
+func repeatSQLValueTuples(tuple string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.Grow(n*(len(tuple)+1) - 1)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(tuple)
+	}
+
+	return b.String()
+}
+
+func buildDatasetEntryInsertSQL(rows int) string {
+	return `INSERT INTO dataset_list_entry_cache (
+			project_lower, dataset_lower, project, dataset,
+			friendly_name, location, dataset_type, fetched_at
+		) VALUES ` + repeatSQLValueTuples(datasetEntryValueTuple, rows) + `
+		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
+			project       = excluded.project,
+			dataset       = excluded.dataset,
+			friendly_name = excluded.friendly_name,
+			location      = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
+			dataset_type  = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
+			fetched_at    = excluded.fetched_at`
+}
+
+func buildTableListEntryInsertSQL(rows int) string {
+	return `INSERT INTO table_list_entry_cache (
+			project_lower, dataset_lower, table_lower,
+			project, dataset, table_name, table_type, friendly_name,
+			shard_base_lower, fetched_at
+		) VALUES ` + repeatSQLValueTuples(tableListEntryValueTuple, rows) + `
+		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
+			project          = excluded.project,
+			dataset          = excluded.dataset,
+			table_name       = excluded.table_name,
+			table_type       = excluded.table_type,
+			friendly_name    = excluded.friendly_name,
+			shard_base_lower = excluded.shard_base_lower,
+			fetched_at       = excluded.fetched_at`
+}
+
+type multiRowInsertBatcher struct {
+	tx         *sql.Tx
+	tableLabel string
+	fullSQL    string
+	buildSQL   func(int) string
+	fullStmt   *sql.Stmt
+	args       []any
+	pending    int
+}
+
+func newMultiRowInsertBatcher(
+	tx *sql.Tx,
+	tableLabel, fullSQL string,
+	buildSQL func(int) string,
+	totalRows, cols int,
+) *multiRowInsertBatcher {
+	return &multiRowInsertBatcher{
+		tx:         tx,
+		tableLabel: tableLabel,
+		fullSQL:    fullSQL,
+		buildSQL:   buildSQL,
+		args:       make([]any, 0, min(totalRows, maxMultiRowInsertBatch)*cols),
+	}
+}
+
+func (b *multiRowInsertBatcher) close() {
+	if b.fullStmt != nil {
+		_ = b.fullStmt.Close()
+	}
+}
+
+func (b *multiRowInsertBatcher) add(ctx context.Context, rowArgs ...any) error {
+	b.args = append(b.args, rowArgs...)
+	b.pending++
+	if b.pending < maxMultiRowInsertBatch {
+		return nil
+	}
+
+	if b.fullStmt == nil {
+		stmt, err := b.tx.PrepareContext(ctx, b.fullSQL)
+		if err != nil {
+			return fmt.Errorf("prepare %s batch insert: %w", b.tableLabel, err)
+		}
+		b.fullStmt = stmt
+	}
+
+	if _, err := b.fullStmt.ExecContext(ctx, b.args...); err != nil {
+		return fmt.Errorf("insert %s batch: %w", b.tableLabel, err)
+	}
+
+	b.args = b.args[:0]
+	b.pending = 0
+
+	return nil
+}
+
+func (b *multiRowInsertBatcher) flush(ctx context.Context) error {
+	if b.pending == 0 {
+		return nil
+	}
+
+	if _, err := b.tx.ExecContext(ctx, b.buildSQL(b.pending), b.args...); err != nil {
+		return fmt.Errorf("insert %s: %w", b.tableLabel, err)
+	}
+
+	b.args = b.args[:0]
+	b.pending = 0
+
+	return nil
+}
+
 func insertDatasetEntriesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -485,24 +620,15 @@ func insertDatasetEntriesTx(
 	batch []DatasetSummary,
 	fetchedAt int64,
 ) error {
-	stmt, err := tx.PrepareContext(
-		ctx,
-		`INSERT INTO dataset_list_entry_cache (
-			project_lower, dataset_lower, project, dataset,
-			friendly_name, location, dataset_type, fetched_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
-			project       = excluded.project,
-			dataset       = excluded.dataset,
-			friendly_name = excluded.friendly_name,
-			location      = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
-			dataset_type  = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
-			fetched_at    = excluded.fetched_at`,
+	b := newMultiRowInsertBatcher(
+		tx,
+		"dataset_list_entry_cache",
+		datasetEntryBatch64SQL,
+		buildDatasetEntryInsertSQL,
+		len(batch),
+		datasetEntryInsertColCount,
 	)
-	if err != nil {
-		return fmt.Errorf("prepare dataset_list_entry_cache insert: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
+	defer b.close()
 
 	for _, ds := range batch {
 		name := strings.TrimSpace(ds.Ref.Dataset)
@@ -510,7 +636,7 @@ func insertDatasetEntriesTx(
 			continue
 		}
 
-		if _, err := stmt.ExecContext(
+		if err := b.add(
 			ctx,
 			projLower,
 			strings.ToLower(name),
@@ -521,11 +647,11 @@ func insertDatasetEntriesTx(
 			ds.Type,
 			fetchedAt,
 		); err != nil {
-			return fmt.Errorf("insert dataset_list_entry_cache: %w", err)
+			return err
 		}
 	}
 
-	return nil
+	return b.flush(ctx)
 }
 
 type shardBackfillUpdate struct {
@@ -1117,26 +1243,15 @@ func insertTableListEntriesTx(
 	projLower := strings.ToLower(project)
 	dsLower := strings.ToLower(dataset)
 
-	stmt, err := tx.PrepareContext(
-		ctx,
-		`INSERT INTO table_list_entry_cache (
-			project_lower, dataset_lower, table_lower,
-			project, dataset, table_name, table_type, friendly_name,
-			shard_base_lower, fetched_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
-			project          = excluded.project,
-			dataset          = excluded.dataset,
-			table_name       = excluded.table_name,
-			table_type       = excluded.table_type,
-			friendly_name    = excluded.friendly_name,
-			shard_base_lower = excluded.shard_base_lower,
-			fetched_at       = excluded.fetched_at`,
+	b := newMultiRowInsertBatcher(
+		tx,
+		"table_list_entry_cache",
+		tableListEntryBatch64SQL,
+		buildTableListEntryInsertSQL,
+		len(batch),
+		tableListEntryInsertColCnt,
 	)
-	if err != nil {
-		return fmt.Errorf("prepare table_list_entry_cache insert: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
+	defer b.close()
 
 	for _, ts := range batch {
 		if ts.Ref.Table == "" {
@@ -1151,7 +1266,7 @@ func insertTableListEntriesTx(
 			continue
 		}
 
-		if _, err := stmt.ExecContext(
+		if err := b.add(
 			ctx,
 			projLower,
 			dsLower,
@@ -1164,11 +1279,11 @@ func insertTableListEntriesTx(
 			shardBaseLowerOf(ts.Ref.Table, ts.Type),
 			fetchedAt,
 		); err != nil {
-			return fmt.Errorf("insert table_list_entry_cache: %w", err)
+			return err
 		}
 	}
 
-	return nil
+	return b.flush(ctx)
 }
 
 func boolToInt(v bool) int {

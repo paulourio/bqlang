@@ -1,12 +1,14 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"net/url"
 	"slices"
 	"strconv"
@@ -60,6 +62,154 @@ type bqQueryErrorProto struct {
 	Message  string `json:"message"`
 }
 
+type bqCellValue struct {
+	str     string
+	num     int64
+	hasNum  bool
+	present bool
+}
+
+// UnmarshalJSON decodes a BigQuery QueryResponse cell value directly without
+// boxing into any/interface{} (P1-2). Common BigQuery table_type constants are
+// interned and decimal integers (such as UNIX_MICROS timestamps) are parsed
+// without allocating a string copy.
+func (c *bqCellValue) UnmarshalJSON(data []byte) error {
+	c.present = true
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		c.str = ""
+		c.num = 0
+		c.hasNum = false
+
+		return nil
+	}
+
+	if len(data) >= 2 && data[0] == '"' && data[len(data)-1] == '"' {
+		inner := data[1 : len(data)-1]
+		if bytes.IndexByte(inner, '\\') < 0 {
+			c.decodeUnescapedBytes(inner)
+
+			return nil
+		}
+
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		c.str = s
+		c.hasNum = false
+
+		return nil
+	}
+
+	if n, ok := parseDecimalInt64Bytes(data); ok {
+		c.num = n
+		c.hasNum = true
+		c.str = ""
+
+		return nil
+	}
+
+	c.str = string(data)
+	c.hasNum = false
+
+	return nil
+}
+
+func (c *bqCellValue) decodeUnescapedBytes(inner []byte) {
+	switch string(inner) {
+	case "BASE TABLE":
+		c.str = "BASE TABLE"
+		c.hasNum = false
+
+		return
+	case "VIEW":
+		c.str = "VIEW"
+		c.hasNum = false
+
+		return
+	case "MATERIALIZED VIEW":
+		c.str = "MATERIALIZED VIEW"
+		c.hasNum = false
+
+		return
+	case "EXTERNAL":
+		c.str = "EXTERNAL"
+		c.hasNum = false
+
+		return
+	case "SNAPSHOT":
+		c.str = "SNAPSHOT"
+		c.hasNum = false
+
+		return
+	case "CLONE":
+		c.str = "CLONE"
+		c.hasNum = false
+
+		return
+	}
+
+	if n, ok := parseDecimalInt64Bytes(inner); ok {
+		c.num = n
+		c.hasNum = true
+		c.str = ""
+
+		return
+	}
+
+	c.str = string(inner)
+	c.hasNum = false
+}
+
+func parseDecimalInt64Bytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+
+	neg := false
+	i := 0
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+
+	if i >= len(b) {
+		return 0, false
+	}
+
+	var val uint64
+	for ; i < len(b); i++ {
+		ch := b[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+
+		digit := uint64(ch - '0')
+		if val > (math.MaxInt64-digit)/10 {
+			return 0, false
+		}
+		val = val*10 + digit
+	}
+
+	if neg {
+		return -int64(val), true
+	}
+
+	return int64(val), true
+}
+
+type bqInfoSchemaCell struct {
+	V bqCellValue `json:"v"`
+}
+
+type bqInfoSchemaRow struct {
+	F [4]bqInfoSchemaCell `json:"f"`
+}
+
 type bqInfoSchemaQueryResponse struct {
 	JobComplete  bool                `json:"jobComplete"`
 	PageToken    string              `json:"pageToken"`
@@ -69,11 +219,7 @@ type bqInfoSchemaQueryResponse struct {
 		JobID     string `json:"jobId"`
 		Location  string `json:"location"`
 	} `json:"jobReference"`
-	Rows []struct {
-		F []struct {
-			V any `json:"v"`
-		} `json:"f"`
-	} `json:"rows"`
+	Rows []bqInfoSchemaRow `json:"rows"`
 }
 
 func isQueryLimitExceededReason(reason string) bool {
@@ -406,7 +552,13 @@ func (c *RestClient) collectInfoSchemaPages(
 	firstResp bqInfoSchemaQueryResponse,
 	tokProvider TokenProvider,
 ) (infoSchemaTablesResult, error) {
-	rows := appendInfoSchemaRows(nil, targetProject, firstResp.Rows)
+	initCap := len(firstResp.Rows)
+	if firstResp.PageToken != "" {
+		initCap = min(maxTotalRows, max(initCap*4, infoSchemaPageSize*2))
+	}
+
+	rows := make([]TableSummary, 0, initCap)
+	rows = appendInfoSchemaRows(rows, targetProject, firstResp.Rows)
 	pagesRead := 1
 	pageToken := firstResp.PageToken
 	jobID := firstResp.JobReference.JobID
@@ -495,14 +647,11 @@ func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken st
 func appendInfoSchemaRows(
 	dst []TableSummary,
 	targetProject string,
-	wireRows []struct {
-		F []struct {
-			V any `json:"v"`
-		} `json:"f"`
-	},
+	wireRows []bqInfoSchemaRow,
 ) []TableSummary {
-	for _, row := range wireRows {
-		if len(row.F) < 3 {
+	for i := range wireRows {
+		row := &wireRows[i]
+		if !row.F[2].V.present {
 			continue
 		}
 
@@ -515,7 +664,7 @@ func appendInfoSchemaRows(
 		tblType := mapInfoSchemaTableType(queryCellString(row.F[2].V))
 
 		var createdAt time.Time
-		if len(row.F) >= 4 {
+		if row.F[3].V.present {
 			if us, ok := queryCellInt64(row.F[3].V); ok && us > 0 {
 				createdAt = unixMicrosToTableTime(us)
 			}
@@ -535,39 +684,41 @@ func appendInfoSchemaRows(
 	return dst
 }
 
-func queryCellString(v any) string {
-	if v == nil {
+func queryCellString(v bqCellValue) string {
+	if !v.present {
 		return ""
 	}
 
-	if s, ok := v.(string); ok {
-		return s
+	if v.hasNum && v.str == "" {
+		return strconv.FormatInt(v.num, 10)
 	}
 
-	return fmt.Sprint(v)
+	return v.str
 }
 
-func queryCellInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case nil:
+func queryCellInt64(v bqCellValue) (int64, bool) {
+	if !v.present {
 		return 0, false
-	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-
-		return n, err == nil
-	case float64:
-		return int64(x), true
-	case int64:
-		return x, true
-	case json.Number:
-		n, err := x.Int64()
-
-		return n, err == nil
-	default:
-		n, err := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(x)), 10, 64)
-
-		return n, err == nil
 	}
+
+	if v.hasNum {
+		return v.num, true
+	}
+
+	s := strings.TrimSpace(v.str)
+	if s == "" {
+		return 0, false
+	}
+
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, true
+	}
+
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return int64(f), true
+	}
+
+	return 0, false
 }
 
 type infoSchemaRegionGroup struct {

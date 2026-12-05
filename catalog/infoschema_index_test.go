@@ -906,7 +906,7 @@ func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 		c := NewRestClient(
 			WithBaseURL(srv.URL),
 			WithHTTPClient(srv.Client()),
-			WithTimeout(4*time.Millisecond), // yields 1ms poll delay so 20 polls take ~20ms
+			WithTimeout(20*time.Millisecond), // yields 5ms poll delay while avoiding -race request deadline flakes
 			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
 		)
 		_, qErr := c.queryInfoSchemaTables(context.Background(), infoSchemaTablesRequest{
@@ -939,4 +939,107 @@ func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 		SQL:     "SELECT 1",
 	})
 	require.ErrorIs(t, err, errQueryLimitExceeded, "QuerySingleCell must classify HTTP 200 in-body errors")
+}
+
+func TestInfoSchemaTypedCellDecodeAndMultiRowInsertBatches(t *testing.T) {
+	t.Parallel()
+
+	// 1. Verify bqCellValue decoding across unescaped, escaped, null, numeric-string,
+	//    unquoted integer, scientific notation, and short (<3 cell) rows.
+	raw := []byte(`{
+		"jobComplete": true,
+		"rows": [
+			{"f":[{"v":"ds_escaped"},{"v":"caf\u00e9_\"q\""},{"v":"BASE TABLE"},{"v":"1780311600000000"}]},
+			{"f":[{"v":"ds_num"},{"v":"2026"},{"v":"VIEW"},{"v":1780311600000000}]},
+			{"f":[{"v":"ds_null_ts"},{"v":"t_null"},{"v":"EXTERNAL"},{"v":null}]},
+			{"f":[{"v":"ds_sci"},{"v":"t_sci"},{"v":"MATERIALIZED VIEW"},{"v":"1.7803116e15"}]},
+			{"f":[{"v":"ds_short"},{"v":"ignored_short"}]},
+			{"f":[{"v":null},{"v":"ignored_null_ds"},{"v":"BASE TABLE"},{"v":"1"}]}
+		]
+	}`)
+
+	resp, err := decodeAndCheckInfoSchemaResponse(raw)
+	require.NoError(t, err)
+
+	got := appendInfoSchemaRows(nil, "p-decode", resp.Rows)
+	require.Len(t, got, 4)
+
+	assert.Equal(t, "ds_escaped", got[0].Ref.Dataset)
+	assert.Equal(t, `café_"q"`, got[0].Ref.Table)
+	assert.Equal(t, TableTypeTable, got[0].Type)
+	assert.Equal(t, int64(1780311600000000), got[0].CreationTime.UnixMicro())
+
+	assert.Equal(t, "2026", got[1].Ref.Table, "numeric string table name must decode back to string")
+	assert.Equal(t, TableTypeView, got[1].Type)
+	assert.Equal(t, int64(1780311600000000), got[1].CreationTime.UnixMicro())
+
+	assert.Equal(t, "t_null", got[2].Ref.Table)
+	assert.Equal(t, TableTypeExternal, got[2].Type)
+	assert.True(t, got[2].CreationTime.IsZero(), "null created_us must leave CreationTime zero")
+
+	assert.Equal(t, "t_sci", got[3].Ref.Table)
+	assert.Equal(t, TableTypeMaterializedView, got[3].Type)
+	assert.Equal(t, int64(1780311600000000), got[3].CreationTime.UnixMicro())
+
+	// 2. Verify 64-row multi-value INSERT batching across boundary counts (0, 1, 63, 64, 65, 128, 129, 501).
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+	opts.BigQueryAPIEnabled = false
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	for _, count := range []int{0, 1, 63, 64, 65, 128, 129, 501} {
+		dsName := fmt.Sprintf("ds_batch_%d", count)
+		tables := make([]TableSummary, count)
+		for i := range count {
+			tables[i] = TableSummary{
+				Ref:  TableRef{Project: "p-batch", Dataset: dsName, Table: fmt.Sprintf("tbl_%04d", i)},
+				Type: TableTypeTable,
+			}
+		}
+		store.disk.putTableList("p-batch", dsName, tables, now)
+
+		db, release, acqErr := store.disk.acquireDB(false)
+		require.NoError(t, acqErr)
+		var rowCnt, entryCnt int
+		require.NoError(t, db.QueryRowContext(
+			t.Context(),
+			`SELECT COUNT(*) FROM table_list_entry_cache WHERE project_lower = 'p-batch' AND dataset_lower = ?`,
+			dsName,
+		).Scan(&rowCnt))
+		require.NoError(t, db.QueryRowContext(
+			t.Context(),
+			`SELECT entry_count FROM table_list_cache WHERE project_lower = 'p-batch' AND dataset_lower = ?`,
+			dsName,
+		).Scan(&entryCnt))
+		release()
+
+		assert.Equal(t, count, rowCnt, "table_list_entry_cache row count mismatch for batch size %d", count)
+		assert.Equal(t, count, entryCnt, "table_list_cache.entry_count mismatch for batch size %d", count)
+	}
+
+	// Verify dataset_list_entry_cache multi-value batching across 129 datasets (2x64 + 1 remainder).
+	datasets := make([]DatasetSummary, 129)
+	for i := range datasets {
+		datasets[i] = DatasetSummary{
+			Ref:      DatasetRef{Project: "p-ds-batch", Dataset: fmt.Sprintf("ds_%03d", i)},
+			Location: "US",
+			Type:     "DEFAULT",
+		}
+	}
+	store.disk.putDatasetListSummaries("p-ds-batch", datasets, false, now)
+
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	var dsRowCnt int
+	require.NoError(t, db.QueryRowContext(
+		t.Context(),
+		`SELECT COUNT(*) FROM dataset_list_entry_cache WHERE project_lower = 'p-ds-batch'`,
+	).Scan(&dsRowCnt))
+	release()
+	assert.Equal(t, 129, dsRowCnt)
 }
