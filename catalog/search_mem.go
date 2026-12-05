@@ -207,6 +207,7 @@ func matchAndRankSearchTerm(name, friendlyName, term string, allowSub bool) (int
 // memPlainCandidate is a warm-memory plain table retained in memPlainTopK.
 type memPlainCandidate struct {
 	hit      SearchHit
+	meta     searchHitMeta
 	tier     int
 	priority int
 	nameLow  string
@@ -236,6 +237,7 @@ func (h *memPlainTopK) offer(
 	tier, prio int,
 	projLow, dsLow string,
 	hit SearchHit,
+	meta searchHitMeta,
 ) {
 	if len(h.items) >= h.maxSize {
 		c := compareCandidateAgainstWorst(tier, prio, hit.Name, projLow, dsLow, h.items[0])
@@ -260,12 +262,14 @@ func (h *memPlainTopK) offer(
 
 	if idx, exists := h.byKey[key]; exists {
 		h.items[idx].hit = mergeSearchHits(h.items[idx].hit, hit)
+		h.items[idx].meta = mergeSearchHitMeta(h.items[idx].meta, meta)
 
 		return
 	}
 
 	cand := memPlainCandidate{
 		hit:      hit,
+		meta:     meta,
 		tier:     tier,
 		priority: prio,
 		nameLow:  nameLow,
@@ -351,7 +355,7 @@ func (h *memPlainTopK) flushTo(acc *searchAccumulator) {
 	}
 
 	for _, c := range h.items {
-		acc.addWithKey(memPlainKey(c), c.hit)
+		acc.addWithKey(memPlainKey(c), c.hit, c.meta)
 	}
 }
 
@@ -429,7 +433,6 @@ type memTableCollector struct {
 	dsFilter      string
 	tblTerm       string
 	allowSub      bool
-	now           time.Time
 	groups        map[shardBucketKey]*memShardGroup
 	seenMemShards map[searchHitKey]struct{}
 	plainTopK     memPlainTopK
@@ -450,7 +453,6 @@ func (s *Store) collectMemoryTableHitsLocked(
 	parsed parsedSearchQuery,
 	filter searchFilter,
 	capLimit int,
-	now time.Time,
 ) {
 	projFilter, dsFilter, tblTerm := qualifiedFilters(parsed)
 	c := &memTableCollector{
@@ -461,7 +463,6 @@ func (s *Store) collectMemoryTableHitsLocked(
 		dsFilter:   dsFilter,
 		tblTerm:    tblTerm,
 		allowSub:   len(tblTerm) >= minSubstringSearchLen,
-		now:        now,
 		plainTopK:  newMemPlainTopK(capLimit),
 	}
 
@@ -539,9 +540,8 @@ func (c *memTableCollector) visitMemEntry(
 		Name:         ref.Table,
 		TableType:    tblType,
 		FriendlyName: friendly,
-		Stale:        !static && c.acc.isHitStale(ref.Project, ref.Dataset, fetchedAt, c.now),
 		Source:       SearchSourceMemory,
-	})
+	}, searchHitMeta{fetchedAt: fetchedAt, isStatic: static})
 }
 
 func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
@@ -549,12 +549,7 @@ func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
 		return
 	}
 
-	var (
-		scope     memDatasetScope
-		staleDone bool
-		staleVal  bool
-	)
-
+	var scope memDatasetScope
 	allowPlain := c.filter.allowsKind(SearchKindTable)
 	for _, ts := range entry.tables {
 		if ts.Ref.Table == "" {
@@ -563,14 +558,13 @@ func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
 
 		if !scope.valid || ts.Ref.Project != scope.rawProj || ts.Ref.Dataset != scope.rawDS {
 			scope = c.evalDatasetScope(ts.Ref.Project, ts.Ref.Dataset)
-			staleDone = false
 		}
 
 		if !scope.ok {
 			continue
 		}
 
-		c.visitTableListSummary(ts, scope, entry.loadedAt, allowPlain, &staleDone, &staleVal)
+		c.visitTableListSummary(ts, scope, entry.loadedAt, allowPlain)
 	}
 }
 
@@ -579,7 +573,6 @@ func (c *memTableCollector) visitTableListSummary(
 	scope memDatasetScope,
 	loadedAt time.Time,
 	allowPlain bool,
-	staleDone, staleVal *bool,
 ) {
 	tblType := ts.Type
 	if tblType == "" {
@@ -603,11 +596,6 @@ func (c *memTableCollector) visitTableListSummary(
 		return
 	}
 
-	if !*staleDone {
-		*staleVal = c.acc.isHitStale(ts.Ref.Project, ts.Ref.Dataset, loadedAt, c.now)
-		*staleDone = true
-	}
-
 	c.plainTopK.offer(tier, scope.prio, scope.projLow, scope.dsLow, SearchHit{
 		Kind:         SearchKindTable,
 		Project:      ts.Ref.Project,
@@ -615,9 +603,8 @@ func (c *memTableCollector) visitTableListSummary(
 		Name:         ts.Ref.Table,
 		TableType:    tblType,
 		FriendlyName: ts.FriendlyName,
-		Stale:        *staleVal,
 		Source:       SearchSourceMemory,
-	})
+	}, searchHitMeta{fetchedAt: loadedAt})
 }
 
 func (c *memTableCollector) visitTableListShard(
@@ -739,7 +726,7 @@ func (c *memTableCollector) addShard(
 
 func (c *memTableCollector) flushGroups() {
 	for _, g := range c.groups {
-		stale := !g.hasStatic && c.acc.isHitStale(g.project, g.dataset, g.latestFetch, c.now)
+		meta := searchHitMeta{fetchedAt: g.latestFetch, isStatic: g.hasStatic}
 		if g.count > 1 && c.filter.allowsKind(SearchKindShardGroup) {
 			c.acc.addWithKey(searchHitKey{
 				kind:    SearchKindShardGroup,
@@ -755,9 +742,8 @@ func (c *memTableCollector) flushGroups() {
 				TableType:    TableTypeTable,
 				FriendlyName: g.friendlyName,
 				ShardCount:   g.count,
-				Stale:        stale,
 				Source:       SearchSourceMemory,
-			})
+			}, meta)
 
 			continue
 		}
@@ -774,8 +760,7 @@ func (c *memTableCollector) flushGroups() {
 			Name:         g.newestShard,
 			TableType:    TableTypeTable,
 			FriendlyName: g.friendlyName,
-			Stale:        stale,
 			Source:       SearchSourceMemory,
-		})
+		}, meta)
 	}
 }

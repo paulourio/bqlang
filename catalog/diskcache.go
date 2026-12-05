@@ -307,11 +307,13 @@ type diskCache struct {
 	coverageDirty    bool
 	coverageGen      uint64
 
-	scheduleMu       sync.Mutex
-	scheduleSnap     scheduleSnapshot
-	scheduleLoadedAt time.Time
-	scheduleDirty    bool
-	scheduleGen      uint64
+	scheduleMu          sync.Mutex
+	scheduleSnap        scheduleSnapshot
+	scheduleLoadedAt    time.Time
+	scheduleDataVersion int64
+	scheduleLoaded      bool
+	scheduleDirty       bool
+	scheduleGen         uint64
 }
 
 func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now func() time.Time) *diskCache {
@@ -548,6 +550,8 @@ func (c *diskCache) resetIfCorrupt(badDB *sql.DB, err error) {
 	_ = c.db.Close()
 	c.db = nil
 	removeSQLiteFiles(c.path())
+	c.markCoverageDirty()
+	c.resetScheduleCache()
 }
 
 func readDiskBlob[T any](

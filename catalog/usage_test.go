@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -655,4 +656,157 @@ func TestUsageCacheTTLZeroOptOutAndProjectStaleTTL(t *testing.T) {
 	meta, ok := store.disk.getIndexMeta("dataset", "", "p-hot-proj", "ds1")
 	require.True(t, ok)
 	assert.Equal(t, ns, meta.NewestTableNS, "putIndexMeta must preserve newest_table_ns monotonically")
+}
+
+func TestScheduleSnapshotDataVersionDeferredStalenessAndExplainPlans(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cur := t0
+	clock := func() time.Time { return cur }
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = cacheDir
+	opts.CacheTTLSeconds = 3600
+	opts.BigQueryAPIEnabled = false
+
+	// Seed a cold SQLite cache with 200 index_meta rows + a hot usage dataset + a static dataset.
+	seeder, err := NewStore(opts, WithClock(clock))
+	require.NoError(t, err)
+	for i := range 200 {
+		streak := 3
+		newestNS := t0.Add(-60 * 24 * time.Hour).UnixNano()
+		if i == 1 {
+			// Keep ds_001 active (streak=0, recent table) so hot usage keeps its TTL at 1h.
+			streak = 0
+			newestNS = t0.UnixNano()
+		}
+		seeder.disk.putIndexMeta(indexMetaRow{
+			ScopeKind:       "dataset",
+			ProjectLower:    "p-bulk",
+			DatasetLower:    fmt.Sprintf("ds_%03d", i),
+			NewestTableNS:   newestNS,
+			UnchangedStreak: streak,
+			Status:          "ok",
+			FetchedAt:       t0.UnixNano(),
+			ExpiresAt:       t0.Add(24 * time.Hour).UnixNano(),
+		}, t0)
+	}
+	seeder.disk.putTableList("p-bulk", "ds_000", []TableSummary{
+		{Ref: TableRef{Project: "p-bulk", Dataset: "ds_000", Table: "orders_static"}, Type: TableTypeTable},
+	}, t0)
+	seeder.disk.putTableList("p-bulk", "ds_001", []TableSummary{
+		{Ref: TableRef{Project: "p-bulk", Dataset: "ds_001", Table: "orders_hot"}, Type: TableTypeTable},
+	}, t0)
+	// Make ds_001 hot via dataset_usage so its effective TTL is 1h (hot), while ds_000 has streak=3 static TTL >> 2h.
+	seeder.disk.flushUsageHits([]pendingUsageHit{
+		{projectLower: "p-bulk", datasetLower: "ds_001", lastHitAt: t0.UnixNano(), deltaScore: 5.0, deltaCount: 5},
+	})
+	require.NoError(t, seeder.Close())
+
+	// 1. Open a brand-new cold store and run SearchCached at +2h:
+	//    - ds_001 (hot, 1h TTL) must be Stale=true; ds_000 (cold/static streak=3) must be Stale=false.
+	//    - SearchCached must NOT materialize the full scheduleSnap (deferred PK lookup only).
+	cur = t0.Add(2 * time.Hour)
+	store, err := NewStore(opts, WithClock(clock))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	upd := store.SearchCached(SearchRequest{Query: "orders_", Limit: 20})
+	require.Len(t, upd.Hits, 2)
+	staleByName := make(map[string]bool, len(upd.Hits))
+	for _, h := range upd.Hits {
+		staleByName[h.Name] = h.Stale
+	}
+	assert.True(t, staleByName["orders_hot"], "hot dataset hit past 1h TTL must be Stale=true via targeted PK lookup")
+	assert.False(t, staleByName["orders_static"], "static dataset hit within expanded TTL must be Stale=false via targeted PK lookup")
+
+	store.disk.scheduleMu.Lock()
+	loadedAfterSearch := store.disk.scheduleLoaded
+	store.disk.scheduleMu.Unlock()
+	assert.False(t, loadedAfterSearch, "cold SearchCached must not load full scheduleSnapshot into memory")
+
+	// 2. Verify EXPLAIN QUERY PLAN for schedule queries (no TEMP B-TREE, PK seeks on batch lookups).
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	explainPlan := func(query string, args ...any) string {
+		rows, qErr := db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN `+query, args...)
+		require.NoError(t, qErr)
+		defer func() { _ = rows.Close() }()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &notused, &detail))
+			lines = append(lines, detail)
+		}
+		require.NoError(t, rows.Err())
+
+		return strings.Join(lines, " | ")
+	}
+	usagePlan := explainPlan(`SELECT project_lower, dataset_lower, hit_score, last_hit_at, hit_count FROM dataset_usage ORDER BY hit_score DESC, last_hit_at DESC LIMIT ?`, 100)
+	assert.Contains(t, usagePlan, "idx_dataset_usage_score", "queryAllUsageRowsFromDB must scan idx_dataset_usage_score")
+	assert.NotContains(t, usagePlan, "TEMP B-TREE", "queryAllUsageRowsFromDB must avoid TEMP B-TREE")
+
+	volPlan := explainPlan(`SELECT scope_kind, project_lower, dataset_lower, newest_table_ns, unchanged_streak FROM index_meta WHERE scope_kind IN ('project', 'dataset') AND billing_lower = '' LIMIT ?`, 100)
+	assert.NotContains(t, volPlan, "TEMP B-TREE", "queryAllVolatilityFromDB must avoid TEMP B-TREE")
+
+	batchUsagePlan := explainPlan(`SELECT project_lower, dataset_lower, hit_score, last_hit_at, hit_count FROM dataset_usage WHERE (project_lower, dataset_lower) IN (VALUES (?,?),(?,?))`, "p-bulk", "ds_000", "p-bulk", "ds_001")
+	assert.Contains(t, batchUsagePlan, "SEARCH dataset_usage USING", "queryUsageBatchFromDB must seek via primary key")
+
+	batchMetaPlan := explainPlan(`SELECT project_lower, dataset_lower, newest_table_ns, unchanged_streak FROM index_meta WHERE (scope_kind, billing_lower, project_lower, dataset_lower) IN (VALUES ('dataset','',?,?),('dataset','',?,?))`, "p-bulk", "ds_000", "p-bulk", "ds_001")
+	assert.Contains(t, batchMetaPlan, "SEARCH index_meta USING", "queryDatasetVolatilityBatchFromDB must seek via primary key")
+	release()
+
+	// 3. Load full scheduleSnapshot once, verify PRAGMA data_version skips reload when DB is unchanged
+	//    after coverageRefreshInterval, incremental local putIndexMeta updates without dirtying, and
+	//    cross-process writes bump data_version and reload cleanly.
+	store.PruneExpired() // settle initial periodic prune before testing incremental putIndexMeta
+	snap1 := store.disk.cachedScheduleSnapshot(cur)
+	assert.Len(t, snap1.datasetMeta, 200)
+
+	// Local dataset metadata update must update incrementally without dirtying scheduleSnap.
+	newNS := cur.UnixNano()
+	store.disk.putIndexMeta(indexMetaRow{
+		ScopeKind:       "dataset",
+		ProjectLower:    "p-bulk",
+		DatasetLower:    "ds_000",
+		NewestTableNS:   newNS,
+		UnchangedStreak: 7,
+		Status:          "ok",
+		FetchedAt:       newNS,
+		ExpiresAt:       cur.Add(24 * time.Hour).UnixNano(),
+	}, cur)
+	// Non-schedule scope (vpc_blocked) must also not dirty scheduleSnap.
+	store.disk.markVPCBlocked("p-blocked", "policy", cur)
+
+	store.disk.scheduleMu.Lock()
+	assert.False(t, store.disk.scheduleDirty, "incremental putIndexMeta must not mark scheduleDirty")
+	store.disk.scheduleMu.Unlock()
+
+	snapInc := store.disk.cachedScheduleSnapshot(cur)
+	mv0 := snapInc.lookupDatasetMeta(datasetUsageKey{projectLower: "p-bulk", datasetLower: "ds_000"})
+	assert.Equal(t, 7, mv0.unchangedStreak)
+	assert.Equal(t, newNS, mv0.newestTableNS)
+
+	// Advance past coverageRefreshInterval (5s): PRAGMA data_version is unchanged, so dsMetaDelta stays intact (no full reload).
+	cur = cur.Add(coverageRefreshInterval + time.Second)
+	snapUnchanged := store.disk.cachedScheduleSnapshot(cur)
+	assert.NotEmpty(t, snapUnchanged.dsMetaDelta, "unchanged PRAGMA data_version must reuse snapshot instead of reloading")
+
+	// External connection writes a new usage row -> PRAGMA data_version changes -> reload picks it up after interval.
+	extStore, err := NewStore(opts, WithClock(clock))
+	require.NoError(t, err)
+	extStore.disk.flushUsageHits([]pendingUsageHit{
+		{projectLower: "p-ext", datasetLower: "ds_ext", lastHitAt: cur.UnixNano(), deltaScore: 4.0, deltaCount: 4},
+	})
+	require.NoError(t, extStore.Close())
+
+	cur = cur.Add(coverageRefreshInterval + time.Second)
+	snapReloaded := store.disk.cachedScheduleSnapshot(cur)
+	extRow, hasExt := snapReloaded.usage[datasetUsageKey{projectLower: "p-ext", datasetLower: "ds_ext"}]
+	require.True(t, hasExt, "cross-process write must bump PRAGMA data_version and reload scheduleSnapshot")
+	assert.Equal(t, 4, extRow.hitCount)
+	assert.Empty(t, snapReloaded.dsMetaDelta, "full reload clears prior delta overlay")
 }

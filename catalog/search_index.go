@@ -198,9 +198,9 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	capLimit := min(limit, maxSearchCachedTablesLimit)
 
 	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
-	acc := s.newSearchAccumulator(filter, capLimit, now)
+	acc := s.newSearchAccumulator(filter, capLimit)
 
-	s.collectMemorySWRHits(acc, parsed, filter, capLimit, now)
+	s.collectMemorySWRHits(acc, parsed, filter, capLimit)
 
 	sources := []SearchSource{SearchSourceMemory}
 	if s.disk != nil && s.disk.canUseSWRIndex() {
@@ -209,7 +209,8 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 		}
 	}
 
-	hits, truncated := acc.finalize(parsed, filter, capLimit)
+	hits, metas, truncated := acc.finalize(parsed, filter, capLimit)
+	s.populateSearchHitStaleness(hits, metas, now)
 
 	return SearchUpdate{
 		Phase:          SearchPhaseLocal,
@@ -224,16 +225,85 @@ func (c *diskCache) canUseSWRIndex() bool {
 	return c.policy.maxTTL() > 0 || c.effectiveRetentionTTL() > 0
 }
 
-func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now time.Time) bool {
-	if fetchedAt.IsZero() {
+// populateSearchHitStaleness evaluates Stale only for the <= capLimit hits
+// returned by SearchCached, reusing a warm verified scheduleSnapshot when
+// available or fetching only the distinct returned datasets by primary key so
+// cold searches never load 70k rows or spike heap (P1-1).
+func (s *Store) populateSearchHitStaleness(hits []SearchHit, metas []searchHitMeta, now time.Time) {
+	if len(hits) == 0 {
+		return
+	}
+
+	cfg := s.currentIndexConfig()
+	needDatasetKeys := s.collectStaleDatasetKeys(hits, metas)
+
+	var snap scheduleSnapshot
+	if len(needDatasetKeys) > 0 && s.disk != nil {
+		if warm, ok := s.disk.tryGetFreshScheduleSnapshot(now); ok {
+			snap = warm
+		} else {
+			snap = s.disk.queryDatasetScheduleBatch(needDatasetKeys)
+		}
+	}
+
+	for i := range hits {
+		hits[i].Stale = s.isSearchHitStale(cfg, hits[i].Project, hits[i].Dataset, metas[i], snap, now)
+	}
+}
+
+func (s *Store) collectStaleDatasetKeys(hits []SearchHit, metas []searchHitMeta) []datasetUsageKey {
+	var (
+		keys []datasetUsageKey
+		seen map[datasetUsageKey]struct{}
+	)
+
+	for i := range hits {
+		m := metas[i]
+		if m.isStatic || m.fetchedAt.IsZero() || hits[i].Project == "" || hits[i].Dataset == "" {
+			continue
+		}
+
+		if s.isStaleFetch(m.fetchedAt) || s.policy.ttlForProject(hits[i].Project) <= 0 {
+			continue
+		}
+
+		key := datasetUsageKey{
+			projectLower: strings.ToLower(strings.TrimSpace(hits[i].Project)),
+			datasetLower: strings.ToLower(strings.TrimSpace(hits[i].Dataset)),
+		}
+		if key.projectLower == "" || key.datasetLower == "" {
+			continue
+		}
+
+		if seen == nil {
+			seen = make(map[datasetUsageKey]struct{}, min(len(hits), 32))
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+
+	return keys
+}
+
+func (s *Store) isSearchHitStale(
+	cfg IndexConfig,
+	project, dataset string,
+	meta searchHitMeta,
+	snap scheduleSnapshot,
+	now time.Time,
+) bool {
+	if meta.isStatic || meta.fetchedAt.IsZero() {
 		return false
 	}
 
-	if a.store.isStaleFetch(fetchedAt) {
+	if s.isStaleFetch(meta.fetchedAt) {
 		return true
 	}
 
-	policyTTL := a.store.policy.ttlForProject(project)
+	policyTTL := s.policy.ttlForProject(project)
 	if policyTTL <= 0 {
 		return false
 	}
@@ -243,10 +313,10 @@ func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now t
 	case project != "" && dataset != "":
 		projLower := strings.ToLower(strings.TrimSpace(project))
 		dsLower := strings.ToLower(strings.TrimSpace(dataset))
-		mv := a.snap.datasetMeta[datasetUsageKey{projectLower: projLower, datasetLower: dsLower}]
-		ttl = a.store.effectiveDatasetTTLWithSnapshot(a.cfg, project, dataset, a.snap, mv.newestTableNS, mv.unchangedStreak, now)
+		mv := snap.lookupDatasetMeta(datasetUsageKey{projectLower: projLower, datasetLower: dsLower})
+		ttl = s.effectiveDatasetTTLWithSnapshot(cfg, project, dataset, snap, mv.newestTableNS, mv.unchangedStreak, now)
 	case project != "":
-		warmTTL := a.cfg.WarmRefreshTTL
+		warmTTL := cfg.WarmRefreshTTL
 		if warmTTL <= 0 {
 			warmTTL = defaultWarmRefreshTTL
 		}
@@ -255,7 +325,7 @@ func (a *searchAccumulator) isHitStale(project, dataset string, fetchedAt, now t
 		ttl = policyTTL
 	}
 
-	return ttl > 0 && now.Sub(fetchedAt) > ttl
+	return ttl > 0 && now.Sub(meta.fetchedAt) > ttl
 }
 
 func (s *Store) coverageSnapshot(now time.Time) IndexCoverage {
@@ -532,33 +602,46 @@ type searchHitKey struct {
 	name    string
 }
 
+type searchHitMeta struct {
+	fetchedAt time.Time
+	isStatic  bool
+}
+
+func mergeSearchHitMeta(dst, src searchHitMeta) searchHitMeta {
+	if src.isStatic {
+		dst.isStatic = true
+	}
+
+	if src.fetchedAt.After(dst.fetchedAt) {
+		dst.fetchedAt = src.fetchedAt
+	}
+
+	return dst
+}
+
+type searchAccEntry struct {
+	hit  SearchHit
+	meta searchHitMeta
+}
+
 type searchAccumulator struct {
 	store     *Store
-	cfg       IndexConfig
-	snap      scheduleSnapshot
 	filter    searchFilter
-	hits      map[searchHitKey]SearchHit
+	hits      map[searchHitKey]searchAccEntry
 	truncated bool
 }
 
-func (s *Store) newSearchAccumulator(filter searchFilter, capLimit int, now time.Time) *searchAccumulator {
-	var snap scheduleSnapshot
-	if s.disk != nil {
-		snap = s.disk.cachedScheduleSnapshot(now)
-	}
-
+func (s *Store) newSearchAccumulator(filter searchFilter, capLimit int) *searchAccumulator {
 	initCap := min(max(capLimit*2, 64), 256)
 
 	return &searchAccumulator{
 		store:  s,
-		cfg:    s.currentIndexConfig(),
-		snap:   snap,
 		filter: filter,
-		hits:   make(map[searchHitKey]SearchHit, initCap),
+		hits:   make(map[searchHitKey]searchAccEntry, initCap),
 	}
 }
 
-func (a *searchAccumulator) add(hit SearchHit) {
+func (a *searchAccumulator) add(hit SearchHit, meta searchHitMeta) {
 	if !a.filter.allowsKind(hit.Kind) {
 		return
 	}
@@ -575,10 +658,10 @@ func (a *searchAccumulator) add(hit SearchHit) {
 		name:    strings.ToLower(hit.Name),
 	}
 
-	a.addWithKey(key, hit)
+	a.addWithKey(key, hit, meta)
 }
 
-func (a *searchAccumulator) addWithKey(key searchHitKey, hit SearchHit) {
+func (a *searchAccumulator) addWithKey(key searchHitKey, hit SearchHit, meta searchHitMeta) {
 	if !a.filter.allowsKind(hit.Kind) {
 		return
 	}
@@ -588,12 +671,15 @@ func (a *searchAccumulator) addWithKey(key searchHitKey, hit SearchHit) {
 	}
 
 	if existing, exists := a.hits[key]; exists {
-		a.hits[key] = mergeSearchHits(existing, hit)
+		a.hits[key] = searchAccEntry{
+			hit:  mergeSearchHits(existing.hit, hit),
+			meta: mergeSearchHitMeta(existing.meta, meta),
+		}
 
 		return
 	}
 
-	a.hits[key] = hit
+	a.hits[key] = searchAccEntry{hit: hit, meta: meta}
 }
 
 func mergeSearchHits(dst, src SearchHit) SearchHit {
@@ -617,10 +703,6 @@ func mergeSearchHits(dst, src SearchHit) SearchHit {
 		dst.NewestShard = src.NewestShard
 	}
 
-	if !src.Stale {
-		dst.Stale = false
-	}
-
 	return dst
 }
 
@@ -636,18 +718,18 @@ func (a *searchAccumulator) reconcileShards(filter searchFilter) {
 	}
 
 	buckets := make(map[shardBucketKey][]searchHitKey)
-	for k, h := range a.hits {
-		if h.Kind != SearchKindTable {
+	for k, e := range a.hits {
+		if e.hit.Kind != SearchKindTable {
 			continue
 		}
 
-		base := shardBaseOf(h.Name, h.TableType)
+		base := shardBaseOf(e.hit.Name, e.hit.TableType)
 		if base == "" {
 			continue
 		}
 
 		bk := shardBucketKey{project: k.project, dataset: k.dataset, base: strings.ToLower(base)}
-		if a.mergeRawShardIntoExistingGroup(k, h, bk) {
+		if a.mergeRawShardIntoExistingGroup(k, e, bk) {
 			continue
 		}
 
@@ -661,22 +743,20 @@ func (a *searchAccumulator) reconcileShards(filter searchFilter) {
 	}
 }
 
-func (a *searchAccumulator) mergeRawShardIntoExistingGroup(k searchHitKey, h SearchHit, bk shardBucketKey) bool {
+func (a *searchAccumulator) mergeRawShardIntoExistingGroup(k searchHitKey, e searchAccEntry, bk shardBucketKey) bool {
 	gKey := searchHitKey{kind: SearchKindShardGroup, project: bk.project, dataset: bk.dataset, name: bk.base}
 	grp, exists := a.hits[gKey]
 	if !exists {
 		return false
 	}
 
-	if h.Name > grp.NewestShard {
-		grp.NewestShard = h.Name
+	if e.hit.Name > grp.hit.NewestShard {
+		grp.hit.NewestShard = e.hit.Name
 	}
-	if grp.FriendlyName == "" && h.FriendlyName != "" {
-		grp.FriendlyName = h.FriendlyName
+	if grp.hit.FriendlyName == "" && e.hit.FriendlyName != "" {
+		grp.hit.FriendlyName = e.hit.FriendlyName
 	}
-	if !h.Stale {
-		grp.Stale = false
-	}
+	grp.meta = mergeSearchHitMeta(grp.meta, e.meta)
 	a.hits[gKey] = grp
 	delete(a.hits, k)
 
@@ -684,51 +764,52 @@ func (a *searchAccumulator) mergeRawShardIntoExistingGroup(k searchHitKey, h Sea
 }
 
 func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []searchHitKey) {
-	var merged SearchHit
+	var merged searchAccEntry
 	for i, k := range keys {
-		h := a.hits[k]
+		e := a.hits[k]
 		delete(a.hits, k)
 		if i == 0 {
-			merged = SearchHit{
-				Kind:         SearchKindShardGroup,
-				Project:      h.Project,
-				Dataset:      h.Dataset,
-				Name:         shardBaseOf(h.Name, h.TableType),
-				NewestShard:  h.Name,
-				TableType:    TableTypeTable,
-				FriendlyName: h.FriendlyName,
-				ShardCount:   1,
-				Stale:        h.Stale,
-				Source:       h.Source,
+			merged = searchAccEntry{
+				hit: SearchHit{
+					Kind:         SearchKindShardGroup,
+					Project:      e.hit.Project,
+					Dataset:      e.hit.Dataset,
+					Name:         shardBaseOf(e.hit.Name, e.hit.TableType),
+					NewestShard:  e.hit.Name,
+					TableType:    TableTypeTable,
+					FriendlyName: e.hit.FriendlyName,
+					ShardCount:   1,
+					Source:       e.hit.Source,
+				},
+				meta: e.meta,
 			}
 
 			continue
 		}
 
-		merged.ShardCount++
-		if h.Name > merged.NewestShard {
-			merged.NewestShard = h.Name
+		merged.hit.ShardCount++
+		if e.hit.Name > merged.hit.NewestShard {
+			merged.hit.NewestShard = e.hit.Name
 		}
-		if merged.FriendlyName == "" && h.FriendlyName != "" {
-			merged.FriendlyName = h.FriendlyName
+		if merged.hit.FriendlyName == "" && e.hit.FriendlyName != "" {
+			merged.hit.FriendlyName = e.hit.FriendlyName
 		}
-		if !h.Stale {
-			merged.Stale = false
-		}
+		merged.meta = mergeSearchHitMeta(merged.meta, e.meta)
 	}
 
 	a.hits[searchHitKey{kind: SearchKindShardGroup, project: bk.project, dataset: bk.dataset, name: bk.base}] = merged
 }
 
-func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilter, capLimit int) ([]SearchHit, bool) {
+func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilter, capLimit int) ([]SearchHit, []searchHitMeta, bool) {
 	if len(a.hits) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 
 	a.reconcileShards(filter)
 
 	type rankedHit struct {
 		hit      SearchHit
+		meta     searchHitMeta
 		tier     int
 		priority int // 0 = priority dataset, 1 = priority project, 2 = normal
 		kindOrd  int
@@ -745,12 +826,13 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	}
 
 	items := make([]rankedHit, 0, len(a.hits))
-	for k, h := range a.hits {
+	for k, e := range a.hits {
 		items = append(items, rankedHit{
-			hit:      h,
+			hit:      e.hit,
+			meta:     e.meta,
 			tier:     searchHitRankLower(k.name, term, underTerm, dashTerm),
 			priority: filter.priorityOf(k.project, k.dataset),
-			kindOrd:  searchKindOrder(h.Kind),
+			kindOrd:  searchKindOrder(e.hit.Kind),
 			nameLow:  k.name,
 			projLow:  k.project,
 			dsLow:    k.dataset,
@@ -788,11 +870,13 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	truncated := a.truncated || len(items) > capLimit
 	n := min(capLimit, len(items))
 	out := make([]SearchHit, n)
+	metas := make([]searchHitMeta, n)
 	for i := range n {
 		out[i] = items[i].hit
+		metas[i] = items[i].meta
 	}
 
-	return out, truncated
+	return out, metas, truncated
 }
 
 func searchHitRankLower(nameLower, term, underTerm, dashTerm string) int {
@@ -858,32 +942,32 @@ func matchesSearchTerm(name, friendlyName, term string, allowSubstring bool) boo
 	return friendlyName != "" && containsFoldLower(friendlyName, term)
 }
 
-func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int, now time.Time) {
+func (s *Store) collectMemorySWRHits(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if len(parsed.segments) == 1 && filter.allowsKind(SearchKindProject) {
-		s.collectMemoryProjectHitsLocked(acc, parsed.segments[0], now)
+		s.collectMemoryProjectHitsLocked(acc, parsed.segments[0])
 	}
 
 	if len(parsed.segments) <= 2 && filter.allowsKind(SearchKindDataset) {
-		s.collectMemoryDatasetHitsLocked(acc, parsed, now)
+		s.collectMemoryDatasetHitsLocked(acc, parsed)
 	}
 
 	if filter.wantsTablesOrShards() {
-		s.collectMemoryTableHitsLocked(acc, parsed, filter, capLimit, now)
+		s.collectMemoryTableHitsLocked(acc, parsed, filter, capLimit)
 	}
 
 	if filter.allowsKind(SearchKindRoutine) {
-		s.collectMemoryRoutineHitsLocked(acc, parsed, now)
+		s.collectMemoryRoutineHitsLocked(acc, parsed)
 	}
 
 	if filter.allowsKind(SearchKindModel) {
-		s.collectMemoryModelHitsLocked(acc, parsed, now)
+		s.collectMemoryModelHitsLocked(acc, parsed)
 	}
 }
 
-func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term string, now time.Time) {
+func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term string) {
 	allowSub := len(term) >= minSubstringSearchLen
 	for _, entry := range s.projects {
 		if matchesSearchTerm(entry.summary.ID, entry.summary.FriendlyName, term, allowSub) {
@@ -892,9 +976,8 @@ func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term stri
 				Project:      entry.summary.ID,
 				Name:         entry.summary.ID,
 				FriendlyName: entry.summary.FriendlyName,
-				Stale:        acc.isHitStale(entry.summary.ID, "", entry.loadedAt, now),
 				Source:       SearchSourceMemory,
-			})
+			}, searchHitMeta{fetchedAt: entry.loadedAt})
 		}
 	}
 
@@ -904,11 +987,11 @@ func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term stri
 			Project: dp,
 			Name:    dp,
 			Source:  SearchSourceMemory,
-		})
+		}, searchHitMeta{isStatic: true})
 	}
 }
 
-func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
+func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery) {
 	var projFilter, dsTerm string
 	if len(parsed.segments) == 1 {
 		dsTerm = parsed.segments[0]
@@ -927,7 +1010,7 @@ func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed pa
 			continue
 		}
 
-		s.collectDatasetEntryHits(acc, projLower, entry, dsTerm, allowSub, now)
+		s.collectDatasetEntryHits(acc, projLower, entry, dsTerm, allowSub)
 	}
 }
 
@@ -937,8 +1020,8 @@ func (s *Store) collectDatasetEntryHits(
 	entry datasetListCacheEntry,
 	dsTerm string,
 	allowSub bool,
-	now time.Time,
 ) {
+	meta := searchHitMeta{fetchedAt: entry.loadedAt}
 	if len(entry.summaries) > 0 {
 		for _, ds := range entry.summaries {
 			if isTempDataset(ds.Ref.Dataset) || !matchesSearchTerm(ds.Ref.Dataset, ds.FriendlyName, dsTerm, allowSub) {
@@ -952,9 +1035,8 @@ func (s *Store) collectDatasetEntryHits(
 				Name:         ds.Ref.Dataset,
 				FriendlyName: ds.FriendlyName,
 				Location:     ds.Location,
-				Stale:        acc.isHitStale(ds.Ref.Project, ds.Ref.Dataset, entry.loadedAt, now),
 				Source:       SearchSourceMemory,
-			})
+			}, meta)
 		}
 
 		return
@@ -970,13 +1052,12 @@ func (s *Store) collectDatasetEntryHits(
 			Project: projLower,
 			Dataset: ds,
 			Name:    ds,
-			Stale:   acc.isHitStale(projLower, ds, entry.loadedAt, now),
 			Source:  SearchSourceMemory,
-		})
+		}, meta)
 	}
 }
 
-func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
+func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery) {
 	projFilter, dsFilter, term := qualifiedFilters(parsed)
 	allowSub := len(term) >= minSubstringSearchLen
 
@@ -1008,13 +1089,12 @@ func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed pa
 			Dataset:     ref.Dataset,
 			Name:        ref.Table,
 			RoutineType: entry.meta.RoutineType,
-			Stale:       acc.isHitStale(ref.Project, ref.Dataset, entry.fetchedAt, now),
 			Source:      SearchSourceMemory,
-		})
+		}, searchHitMeta{fetchedAt: entry.fetchedAt})
 	}
 }
 
-func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
+func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery) {
 	projFilter, dsFilter, term := qualifiedFilters(parsed)
 	allowSub := len(term) >= minSubstringSearchLen
 
@@ -1046,9 +1126,8 @@ func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed pars
 			Dataset:   ref.Dataset,
 			Name:      ref.Table,
 			ModelType: entry.meta.ModelType,
-			Stale:     acc.isHitStale(ref.Project, ref.Dataset, entry.fetchedAt, now),
 			Source:    SearchSourceMemory,
-		})
+		}, searchHitMeta{fetchedAt: entry.fetchedAt})
 	}
 }
 
@@ -1125,15 +1204,15 @@ func (s *Store) collectDiskSWRHits(
 
 	var queryErr error
 	if len(parsed.segments) == 1 && filter.allowsKind(SearchKindProject) {
-		queryErr = s.queryDiskProjectsSWR(ctx, db, acc, parsed.segments[0], projClauseIdx, projArgs, cutoff, sqlLimit, now)
+		queryErr = s.queryDiskProjectsSWR(ctx, db, acc, parsed.segments[0], projClauseIdx, projArgs, cutoff, sqlLimit)
 	}
 
 	if queryErr == nil && len(parsed.segments) <= 2 && filter.allowsKind(SearchKindDataset) {
-		queryErr = s.queryDiskDatasetsSWR(ctx, db, acc, parsed, projClauseNoIdx, projArgs, cutoff, sqlLimit, now)
+		queryErr = s.queryDiskDatasetsSWR(ctx, db, acc, parsed, projClauseNoIdx, projArgs, cutoff, sqlLimit)
 	}
 
 	if queryErr == nil && filter.wantsTablesOrShards() {
-		queryErr = s.queryDiskTablesSWR(ctx, db, acc, parsed, filter, projClauseNoIdx, projArgs, cutoff, sqlLimit, capLimit, now)
+		queryErr = s.queryDiskTablesSWR(ctx, db, acc, parsed, filter, projClauseNoIdx, projArgs, cutoff, sqlLimit, capLimit)
 	}
 
 	release()
@@ -1154,7 +1233,6 @@ func (s *Store) queryDiskProjectsSWR(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	upper, hasUpper := prefixUpperBound(term)
 	if hasUpper {
@@ -1164,7 +1242,7 @@ func (s *Store) queryDiskProjectsSWR(
 			     AND +fetched_at >= ?` + projClause + `
 			   ORDER BY project_lower ASC
 			   LIMIT ?`
-		if err := s.scanProjectHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanProjectHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1176,7 +1254,7 @@ func (s *Store) queryDiskProjectsSWR(
 			     AND +fetched_at >= ?` + projClause + `
 			   LIMIT ?`
 
-		return s.scanProjectHits(ctx, db, acc, q, appendSQLArgs([]any{term, term, cutoff}, projArgs, sqlLimit), now)
+		return s.scanProjectHits(ctx, db, acc, q, appendSQLArgs([]any{term, term, cutoff}, projArgs, sqlLimit))
 	}
 
 	return nil
@@ -1188,7 +1266,6 @@ func (s *Store) scanProjectHits(
 	acc *searchAccumulator,
 	query string,
 	args []any,
-	now time.Time,
 ) error {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1214,9 +1291,8 @@ func (s *Store) scanProjectHits(
 			Project:      proj,
 			Name:         proj,
 			FriendlyName: friendly,
-			Stale:        acc.isHitStale(proj, "", time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
-		})
+		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
 	return rows.Err()
@@ -1231,10 +1307,9 @@ func (s *Store) queryDiskDatasetsSWR(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if len(parsed.segments) == 2 {
-		return s.queryDiskDatasetsQualifiedSWR(ctx, db, acc, parsed.segments[0], parsed.segments[1], cutoff, sqlLimit, now)
+		return s.queryDiskDatasetsQualifiedSWR(ctx, db, acc, parsed.segments[0], parsed.segments[1], cutoff, sqlLimit)
 	}
 
 	term := parsed.segments[0]
@@ -1247,7 +1322,7 @@ func (s *Store) queryDiskDatasetsSWR(
 			     AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			   ORDER BY dataset_lower ASC
 			   LIMIT ?`
-		if err := s.scanDatasetHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanDatasetHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1260,7 +1335,7 @@ func (s *Store) queryDiskDatasetsSWR(
 			     AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			   LIMIT ?`
 
-		return s.scanDatasetHits(ctx, db, acc, q, appendSQLArgs([]any{term, term, cutoff}, projArgs, sqlLimit), now)
+		return s.scanDatasetHits(ctx, db, acc, q, appendSQLArgs([]any{term, term, cutoff}, projArgs, sqlLimit))
 	}
 
 	return nil
@@ -1273,7 +1348,6 @@ func (s *Store) queryDiskDatasetsQualifiedSWR(
 	projLower, dsTerm string,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if dsTerm == "" {
 		return s.scanDatasetHits(
@@ -1286,7 +1360,6 @@ func (s *Store) queryDiskDatasetsQualifiedSWR(
 			  ORDER BY dataset_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1303,7 +1376,6 @@ func (s *Store) queryDiskDatasetsQualifiedSWR(
 			  ORDER BY dataset_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, dsTerm, upper, cutoff, sqlLimit},
-			now,
 		); err != nil {
 			return err
 		}
@@ -1320,7 +1392,6 @@ func (s *Store) queryDiskDatasetsQualifiedSWR(
 			    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
 			  LIMIT ?`,
 			[]any{projLower, dsTerm, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1333,7 +1404,6 @@ func (s *Store) scanDatasetHits(
 	acc *searchAccumulator,
 	query string,
 	args []any,
-	now time.Time,
 ) error {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1361,9 +1431,8 @@ func (s *Store) scanDatasetHits(
 			Name:         ds,
 			FriendlyName: friendly,
 			Location:     loc,
-			Stale:        acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
-		})
+		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
 	return rows.Err()
@@ -1379,23 +1448,22 @@ func (s *Store) queryDiskTablesSWR(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit, capLimit int,
-	now time.Time,
 ) error {
 	switch len(parsed.segments) {
 	case 3:
-		if err := s.queryDiskTables3Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], parsed.segments[2], filter, cutoff, sqlLimit, now); err != nil {
+		if err := s.queryDiskTables3Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], parsed.segments[2], filter, cutoff, sqlLimit); err != nil {
 			return err
 		}
 
-		return s.queryTableCache3Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], parsed.segments[2], cutoff, sqlLimit, now)
+		return s.queryTableCache3Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], parsed.segments[2], cutoff, sqlLimit)
 	case 2:
-		if err := s.queryDiskTables2Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], filter, projClause, projArgs, cutoff, sqlLimit, now); err != nil {
+		if err := s.queryDiskTables2Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], filter, projClause, projArgs, cutoff, sqlLimit); err != nil {
 			return err
 		}
 
-		return s.queryTableCache2Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], projClause, projArgs, cutoff, sqlLimit, now)
+		return s.queryTableCache2Seg(ctx, db, acc, parsed.segments[0], parsed.segments[1], projClause, projArgs, cutoff, sqlLimit)
 	default:
-		return s.queryDiskTables1Seg(ctx, db, acc, parsed.segments[0], filter, projClause, projArgs, cutoff, sqlLimit, capLimit, now)
+		return s.queryDiskTables1Seg(ctx, db, acc, parsed.segments[0], filter, projClause, projArgs, cutoff, sqlLimit, capLimit)
 	}
 }
 
@@ -1409,22 +1477,21 @@ func (s *Store) queryDiskTables1Seg(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit, capLimit int,
-	now time.Time,
 ) error {
 	upper, hasUpper := prefixUpperBound(term)
 	allowSub := len(term) >= minSubstringSearchLen
 
 	var err error
 	if filter.collapseShards {
-		err = s.queryDiskTables1SegCollapsed(ctx, db, acc, term, upper, hasUpper, allowSub, filter, projClause, projArgs, cutoff, sqlLimit, capLimit, now)
+		err = s.queryDiskTables1SegCollapsed(ctx, db, acc, term, upper, hasUpper, allowSub, filter, projClause, projArgs, cutoff, sqlLimit, capLimit)
 	} else {
-		err = s.queryDiskTables1SegFlat(ctx, db, acc, term, upper, hasUpper, allowSub, projClause, projArgs, cutoff, sqlLimit, capLimit, now)
+		err = s.queryDiskTables1SegFlat(ctx, db, acc, term, upper, hasUpper, allowSub, projClause, projArgs, cutoff, sqlLimit, capLimit)
 	}
 	if err != nil {
 		return err
 	}
 
-	return s.queryTableCache1Seg(ctx, db, acc, term, upper, hasUpper, allowSub, projClause, projArgs, cutoff, sqlLimit, capLimit, now)
+	return s.queryTableCache1Seg(ctx, db, acc, term, upper, hasUpper, allowSub, projClause, projArgs, cutoff, sqlLimit, capLimit)
 }
 
 func (s *Store) queryDiskTables1SegCollapsed(
@@ -1438,7 +1505,6 @@ func (s *Store) queryDiskTables1SegCollapsed(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit, capLimit int,
-	now time.Time,
 ) error {
 	if hasUpper {
 		qShard := `SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
@@ -1449,7 +1515,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 			        GROUP BY shard_base_lower, project_lower, dataset_lower
 			       HAVING MAX(fetched_at) >= ?
 			        LIMIT ?`
-		if err := s.scanShardGroupHits(ctx, db, acc, filter, qShard, appendSQLArgs([]any{term, upper}, projArgs, cutoff, sqlLimit), now); err != nil {
+		if err := s.scanShardGroupHits(ctx, db, acc, filter, qShard, appendSQLArgs([]any{term, upper}, projArgs, cutoff, sqlLimit)); err != nil {
 			return err
 		}
 
@@ -1461,7 +1527,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 			          AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			        ORDER BY table_lower ASC
 			        LIMIT ?`
-		if err := s.scanPlainTableHits(ctx, db, acc, qPlain, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanPlainTableHits(ctx, db, acc, qPlain, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1478,7 +1544,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 		           GROUP BY shard_base_lower, project_lower, dataset_lower
 		          HAVING MAX(fetched_at) >= ?
 		           LIMIT ?`
-	if err := s.scanShardGroupHits(ctx, db, acc, filter, qShardSub, appendSQLArgs([]any{term}, projArgs, cutoff, sqlLimit), now); err != nil {
+	if err := s.scanShardGroupHits(ctx, db, acc, filter, qShardSub, appendSQLArgs([]any{term}, projArgs, cutoff, sqlLimit)); err != nil {
 		return err
 	}
 
@@ -1490,7 +1556,7 @@ func (s *Store) queryDiskTables1SegCollapsed(
 		             AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		           LIMIT ?`
 
-	return s.scanPlainTableHits(ctx, db, acc, qPlainSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit), now)
+	return s.scanPlainTableHits(ctx, db, acc, qPlainSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit))
 }
 
 func (s *Store) queryDiskTables1SegFlat(
@@ -1503,7 +1569,6 @@ func (s *Store) queryDiskTables1SegFlat(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit, capLimit int,
-	now time.Time,
 ) error {
 	if hasUpper {
 		q := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
@@ -1513,7 +1578,7 @@ func (s *Store) queryDiskTables1SegFlat(
 			     AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
-		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1529,7 +1594,7 @@ func (s *Store) queryDiskTables1SegFlat(
 		        AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		      LIMIT ?`
 
-	return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit), now)
+	return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit))
 }
 
 func (s *Store) queryTableCache1Seg(
@@ -1542,7 +1607,6 @@ func (s *Store) queryTableCache1Seg(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit, capLimit int,
-	now time.Time,
 ) error {
 	if hasUpper {
 		q := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
@@ -1552,7 +1616,7 @@ func (s *Store) queryTableCache1Seg(
 			     AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
-		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{term, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1568,7 +1632,7 @@ func (s *Store) queryTableCache1Seg(
 		        AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		      LIMIT ?`
 
-	return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit), now)
+	return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{term, cutoff}, projArgs, sqlLimit))
 }
 
 func (s *Store) queryTableCache2Seg(
@@ -1579,7 +1643,6 @@ func (s *Store) queryTableCache2Seg(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if isTempDataset(dsLower) {
 		return nil
@@ -1593,7 +1656,7 @@ func (s *Store) queryTableCache2Seg(
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
 
-		return s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit), now)
+		return s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit))
 	}
 
 	upper, hasUpper := prefixUpperBound(tblTerm)
@@ -1605,7 +1668,7 @@ func (s *Store) queryTableCache2Seg(
 			     AND +fetched_at >= ?` + projClause + `
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
-		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, tblTerm, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, tblTerm, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1618,7 +1681,7 @@ func (s *Store) queryTableCache2Seg(
 			        AND +fetched_at >= ?` + projClause + `
 			      LIMIT ?`
 
-		return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit), now)
+		return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit))
 	}
 
 	return nil
@@ -1631,7 +1694,6 @@ func (s *Store) queryTableCache3Seg(
 	projLower, dsLower, tblTerm string,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if isTempDataset(dsLower) {
 		return nil
@@ -1647,7 +1709,6 @@ func (s *Store) queryTableCache3Seg(
 			  ORDER BY table_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, dsLower, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1663,7 +1724,6 @@ func (s *Store) queryTableCache3Seg(
 			  ORDER BY table_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, upper, cutoff, sqlLimit},
-			now,
 		); err != nil {
 			return err
 		}
@@ -1679,7 +1739,6 @@ func (s *Store) queryTableCache3Seg(
 			    AND +fetched_at >= ?
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1696,17 +1755,16 @@ func (s *Store) queryDiskTables2Seg(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if isTempDataset(dsLower) {
 		return nil
 	}
 
 	if filter.collapseShards {
-		return s.queryDiskTables2SegCollapsed(ctx, db, acc, dsLower, tblTerm, filter, projClause, projArgs, cutoff, sqlLimit, now)
+		return s.queryDiskTables2SegCollapsed(ctx, db, acc, dsLower, tblTerm, filter, projClause, projArgs, cutoff, sqlLimit)
 	}
 
-	return s.queryDiskTables2SegFlat(ctx, db, acc, dsLower, tblTerm, projClause, projArgs, cutoff, sqlLimit, now)
+	return s.queryDiskTables2SegFlat(ctx, db, acc, dsLower, tblTerm, projClause, projArgs, cutoff, sqlLimit)
 }
 
 func (s *Store) queryDiskTables2SegCollapsed(
@@ -1719,7 +1777,6 @@ func (s *Store) queryDiskTables2SegCollapsed(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if tblTerm == "" {
 		q := `SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
@@ -1730,7 +1787,7 @@ func (s *Store) queryDiskTables2SegCollapsed(
 			            CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			   LIMIT ?`
 
-		return s.scanShardGroupHits(ctx, db, acc, filter, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit), now)
+		return s.scanShardGroupHits(ctx, db, acc, filter, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit))
 	}
 
 	upper, hasUpper := prefixUpperBound(tblTerm)
@@ -1744,7 +1801,7 @@ func (s *Store) queryDiskTables2SegCollapsed(
 			   GROUP BY project_lower, dataset_lower, shard_base_lower,
 			            CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			   LIMIT ?`
-		if err := s.scanShardGroupHits(ctx, db, acc, filter, q, appendSQLArgs([]any{dsLower, tblTerm, upper, tblTerm, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanShardGroupHits(ctx, db, acc, filter, q, appendSQLArgs([]any{dsLower, tblTerm, upper, tblTerm, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1759,7 +1816,7 @@ func (s *Store) queryDiskTables2SegCollapsed(
 			               CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			      LIMIT ?`
 
-		return s.scanShardGroupHits(ctx, db, acc, filter, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit), now)
+		return s.scanShardGroupHits(ctx, db, acc, filter, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit))
 	}
 
 	return nil
@@ -1773,7 +1830,6 @@ func (s *Store) queryDiskTables2SegFlat(
 	projArgs []any,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if tblTerm == "" {
 		q := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
@@ -1783,7 +1839,7 @@ func (s *Store) queryDiskTables2SegFlat(
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
 
-		return s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit), now)
+		return s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, cutoff}, projArgs, sqlLimit))
 	}
 
 	upper, hasUpper := prefixUpperBound(tblTerm)
@@ -1795,7 +1851,7 @@ func (s *Store) queryDiskTables2SegFlat(
 			     AND +fetched_at >= ?` + projClause + `
 			   ORDER BY table_lower ASC
 			   LIMIT ?`
-		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, tblTerm, upper, cutoff}, projArgs, sqlLimit), now); err != nil {
+		if err := s.scanPlainTableHits(ctx, db, acc, q, appendSQLArgs([]any{dsLower, tblTerm, upper, cutoff}, projArgs, sqlLimit)); err != nil {
 			return err
 		}
 	}
@@ -1808,7 +1864,7 @@ func (s *Store) queryDiskTables2SegFlat(
 			        AND +fetched_at >= ?` + projClause + `
 			      LIMIT ?`
 
-		return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit), now)
+		return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{dsLower, tblTerm, cutoff}, projArgs, sqlLimit))
 	}
 
 	return nil
@@ -1822,17 +1878,16 @@ func (s *Store) queryDiskTables3Seg(
 	filter searchFilter,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if isTempDataset(dsLower) {
 		return nil
 	}
 
 	if filter.collapseShards {
-		return s.queryDiskTables3SegCollapsed(ctx, db, acc, projLower, dsLower, tblTerm, filter, cutoff, sqlLimit, now)
+		return s.queryDiskTables3SegCollapsed(ctx, db, acc, projLower, dsLower, tblTerm, filter, cutoff, sqlLimit)
 	}
 
-	return s.queryDiskTables3SegFlat(ctx, db, acc, projLower, dsLower, tblTerm, cutoff, sqlLimit, now)
+	return s.queryDiskTables3SegFlat(ctx, db, acc, projLower, dsLower, tblTerm, cutoff, sqlLimit)
 }
 
 func (s *Store) queryDiskTables3SegCollapsed(
@@ -1843,7 +1898,6 @@ func (s *Store) queryDiskTables3SegCollapsed(
 	filter searchFilter,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if tblTerm == "" {
 		return s.scanShardGroupHits(
@@ -1856,7 +1910,6 @@ func (s *Store) queryDiskTables3SegCollapsed(
 			           CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			  LIMIT ?`,
 			[]any{projLower, dsLower, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1874,7 +1927,6 @@ func (s *Store) queryDiskTables3SegCollapsed(
 			           CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, upper, tblTerm, upper, cutoff, sqlLimit},
-			now,
 		); err != nil {
 			return err
 		}
@@ -1892,7 +1944,6 @@ func (s *Store) queryDiskTables3SegCollapsed(
 			           CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1906,7 +1957,6 @@ func (s *Store) queryDiskTables3SegFlat(
 	projLower, dsLower, tblTerm string,
 	cutoff int64,
 	sqlLimit int,
-	now time.Time,
 ) error {
 	if tblTerm == "" {
 		return s.scanPlainTableHits(
@@ -1918,7 +1968,6 @@ func (s *Store) queryDiskTables3SegFlat(
 			  ORDER BY table_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, dsLower, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1934,7 +1983,6 @@ func (s *Store) queryDiskTables3SegFlat(
 			  ORDER BY table_lower ASC
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, upper, cutoff, sqlLimit},
-			now,
 		); err != nil {
 			return err
 		}
@@ -1950,7 +1998,6 @@ func (s *Store) queryDiskTables3SegFlat(
 			    AND +fetched_at >= ?
 			  LIMIT ?`,
 			[]any{projLower, dsLower, tblTerm, cutoff, sqlLimit},
-			now,
 		)
 	}
 
@@ -1964,7 +2011,6 @@ func (s *Store) scanShardGroupHits(
 	filter searchFilter,
 	query string,
 	args []any,
-	now time.Time,
 ) error {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1995,7 +2041,7 @@ func (s *Store) scanShardGroupHits(
 			tblType = TableTypeTable
 		}
 
-		stale := acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now)
+		meta := searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)}
 		if shardBase != "" && count > 1 && filter.allowsKind(SearchKindShardGroup) && len(newestTbl) > 8 {
 			acc.add(SearchHit{
 				Kind:         SearchKindShardGroup,
@@ -2006,9 +2052,8 @@ func (s *Store) scanShardGroupHits(
 				TableType:    tblType,
 				FriendlyName: friendly,
 				ShardCount:   count,
-				Stale:        stale,
 				Source:       SearchSourceDiskCache,
-			})
+			}, meta)
 
 			continue
 		}
@@ -2020,9 +2065,8 @@ func (s *Store) scanShardGroupHits(
 			Name:         newestTbl,
 			TableType:    tblType,
 			FriendlyName: friendly,
-			Stale:        stale,
 			Source:       SearchSourceDiskCache,
-		})
+		}, meta)
 	}
 
 	return rows.Err()
@@ -2034,7 +2078,6 @@ func (s *Store) scanPlainTableHits(
 	acc *searchAccumulator,
 	query string,
 	args []any,
-	now time.Time,
 ) error {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -2071,9 +2114,8 @@ func (s *Store) scanPlainTableHits(
 			Name:         tbl,
 			TableType:    tblType,
 			FriendlyName: friendly,
-			Stale:        acc.isHitStale(proj, ds, time.Unix(0, fetchedAt), now),
 			Source:       SearchSourceDiskCache,
-		})
+		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
 	return rows.Err()

@@ -22,9 +22,11 @@ const (
 	usageWarmScoreThreshold = 0.5
 	usageWarmRecencyWindow  = 7 * 24 * time.Hour
 
-	volatilityDynamicWindow = 24 * time.Hour
-	volatilityStaticAge     = 30 * 24 * time.Hour
-	maxVolatilityBackoffExp = 6
+	volatilityDynamicWindow   = 24 * time.Hour
+	volatilityStaticAge       = 30 * time.Hour * 24
+	maxVolatilityBackoffExp   = 6
+	maxScheduleDeltaEntries   = 1024
+	maxScheduleBatchLookupRow = 128
 )
 
 type datasetUsageKey struct {
@@ -52,9 +54,29 @@ type metaVolatility struct {
 }
 
 type scheduleSnapshot struct {
-	usage       map[datasetUsageKey]usageRow
-	datasetMeta map[datasetUsageKey]metaVolatility
-	projectMeta map[string]metaVolatility
+	usage         map[datasetUsageKey]usageRow
+	datasetMeta   map[datasetUsageKey]metaVolatility
+	projectMeta   map[string]metaVolatility
+	dsMetaDelta   map[datasetUsageKey]metaVolatility
+	projMetaDelta map[string]metaVolatility
+}
+
+func (s scheduleSnapshot) lookupDatasetMeta(key datasetUsageKey) metaVolatility {
+	if mv, ok := s.dsMetaDelta[key]; ok {
+		return mv
+	}
+
+	return s.datasetMeta[key]
+}
+
+func (s scheduleSnapshot) lookupProjectMeta(projLower string) (metaVolatility, bool) {
+	if mv, ok := s.projMetaDelta[projLower]; ok {
+		return mv, true
+	}
+
+	mv, ok := s.projectMeta[projLower]
+
+	return mv, ok
 }
 
 type usageTracker struct {
@@ -510,7 +532,7 @@ func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS
 		return
 	}
 
-	c.markScheduleDirty()
+	c.updateScheduleDatasetMeta(projLower, dsLower, newestNS, 0, false)
 }
 
 func (c *diskCache) markScheduleDirty() {
@@ -520,18 +542,180 @@ func (c *diskCache) markScheduleDirty() {
 	c.scheduleMu.Unlock()
 }
 
+func (c *diskCache) resetScheduleCache() {
+	c.scheduleMu.Lock()
+	c.scheduleDirty = true
+	c.scheduleLoaded = false
+	c.scheduleDataVersion = 0
+	c.scheduleSnap = scheduleSnapshot{}
+	c.scheduleGen++
+	c.scheduleMu.Unlock()
+}
+
+func (c *diskCache) updateScheduleDatasetMeta(projLower, dsLower string, newestNS int64, streak int, replaceStreak bool) {
+	key := datasetUsageKey{projectLower: projLower, datasetLower: dsLower}
+
+	c.scheduleMu.Lock()
+	defer c.scheduleMu.Unlock()
+
+	if !c.scheduleLoaded || c.scheduleDirty {
+		return
+	}
+
+	cur := c.scheduleSnap.lookupDatasetMeta(key)
+	next := cur
+	next.newestTableNS = max(cur.newestTableNS, newestNS)
+	if replaceStreak {
+		next.unchangedStreak = streak
+	}
+	if next == cur {
+		return
+	}
+
+	if _, exists := c.scheduleSnap.dsMetaDelta[key]; !exists && len(c.scheduleSnap.dsMetaDelta) >= maxScheduleDeltaEntries {
+		c.scheduleDirty = true
+		c.scheduleGen++
+
+		return
+	}
+
+	// Copy-on-write on the small delta map keeps previously returned snapshots
+	// race-free for concurrent readers while avoiding 50k-row reloads.
+	cloned := maps.Clone(c.scheduleSnap.dsMetaDelta)
+	if cloned == nil {
+		cloned = make(map[datasetUsageKey]metaVolatility, 8)
+	}
+	cloned[key] = next
+	c.scheduleSnap.dsMetaDelta = cloned
+}
+
+func (c *diskCache) updateScheduleProjectMeta(projLower string, newestNS int64, streak int) {
+	c.scheduleMu.Lock()
+	defer c.scheduleMu.Unlock()
+
+	if !c.scheduleLoaded || c.scheduleDirty {
+		return
+	}
+
+	cur, _ := c.scheduleSnap.lookupProjectMeta(projLower)
+	next := metaVolatility{
+		newestTableNS:   max(cur.newestTableNS, newestNS),
+		unchangedStreak: streak,
+	}
+	if next == cur {
+		return
+	}
+
+	if _, exists := c.scheduleSnap.projMetaDelta[projLower]; !exists && len(c.scheduleSnap.projMetaDelta) >= maxScheduleDeltaEntries {
+		c.scheduleDirty = true
+		c.scheduleGen++
+
+		return
+	}
+
+	cloned := maps.Clone(c.scheduleSnap.projMetaDelta)
+	if cloned == nil {
+		cloned = make(map[string]metaVolatility, 8)
+	}
+	cloned[projLower] = next
+	c.scheduleSnap.projMetaDelta = cloned
+}
+
+func (c *diskCache) readDataVersion() (int64, bool) {
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return 0, false
+	}
+	defer release()
+
+	return readSQLiteDataVersion(diskReadContext(), db)
+}
+
+func readSQLiteDataVersion(ctx context.Context, db *sql.DB) (int64, bool) {
+	var dv int64
+	if err := db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&dv); err != nil {
+		return 0, false
+	}
+
+	return dv, true
+}
+
+// tryGetFreshScheduleSnapshot returns the cached scheduleSnapshot if it has
+// already been loaded and remains valid (verified via PRAGMA data_version once
+// coverageRefreshInterval elapses). It never triggers a full 70k-row reload so
+// interactive SearchCached stays fast and bounded on cold stores (P1-1).
+func (c *diskCache) tryGetFreshScheduleSnapshot(now time.Time) (scheduleSnapshot, bool) {
+	c.scheduleMu.Lock()
+	if !c.scheduleLoaded || c.scheduleDirty {
+		c.scheduleMu.Unlock()
+
+		return scheduleSnapshot{}, false
+	}
+
+	if now.Sub(c.scheduleLoadedAt) < coverageRefreshInterval {
+		snap := c.scheduleSnap
+		c.scheduleMu.Unlock()
+
+		return snap, true
+	}
+
+	lastDV := c.scheduleDataVersion
+	gen := c.scheduleGen
+	c.scheduleMu.Unlock()
+
+	dv, ok := c.readDataVersion()
+	if !ok {
+		return scheduleSnapshot{}, false
+	}
+
+	if dv != lastDV {
+		c.markScheduleDirty()
+
+		return scheduleSnapshot{}, false
+	}
+
+	c.scheduleMu.Lock()
+	if c.scheduleGen == gen && c.scheduleLoaded && !c.scheduleDirty {
+		c.scheduleLoadedAt = now
+		snap := c.scheduleSnap
+		c.scheduleMu.Unlock()
+
+		return snap, true
+	}
+	c.scheduleMu.Unlock()
+
+	return scheduleSnapshot{}, false
+}
+
 func (c *diskCache) cachedScheduleSnapshot(now time.Time) scheduleSnapshot {
 	c.scheduleMu.Lock()
-	if !c.scheduleDirty && !c.scheduleLoadedAt.IsZero() && now.Sub(c.scheduleLoadedAt) < coverageRefreshInterval {
+	if !c.scheduleDirty && c.scheduleLoaded && now.Sub(c.scheduleLoadedAt) < coverageRefreshInterval {
 		snap := c.scheduleSnap
 		c.scheduleMu.Unlock()
 
 		return snap
 	}
+
+	needReload := c.scheduleDirty || !c.scheduleLoaded
+	lastDV := c.scheduleDataVersion
 	gen := c.scheduleGen
 	c.scheduleMu.Unlock()
 
-	snap, ok := c.queryScheduleSnapshotFromDB()
+	if !needReload {
+		if dv, ok := c.readDataVersion(); ok && dv == lastDV {
+			c.scheduleMu.Lock()
+			if c.scheduleGen == gen && c.scheduleLoaded && !c.scheduleDirty {
+				c.scheduleLoadedAt = now
+				snap := c.scheduleSnap
+				c.scheduleMu.Unlock()
+
+				return snap
+			}
+			c.scheduleMu.Unlock()
+		}
+	}
+
+	snap, dv, ok := c.queryScheduleSnapshotFromDB()
 	if !ok {
 		c.scheduleMu.Lock()
 		snap = c.scheduleSnap
@@ -544,6 +728,8 @@ func (c *diskCache) cachedScheduleSnapshot(now time.Time) scheduleSnapshot {
 	if c.scheduleGen == gen {
 		c.scheduleSnap = snap
 		c.scheduleLoadedAt = now
+		c.scheduleDataVersion = dv
+		c.scheduleLoaded = true
 		c.scheduleDirty = false
 	}
 	c.scheduleMu.Unlock()
@@ -551,14 +737,16 @@ func (c *diskCache) cachedScheduleSnapshot(now time.Time) scheduleSnapshot {
 	return snap
 }
 
-func (c *diskCache) queryScheduleSnapshotFromDB() (scheduleSnapshot, bool) {
+func (c *diskCache) queryScheduleSnapshotFromDB() (scheduleSnapshot, int64, bool) {
 	db, release, err := c.acquireDB(false)
 	if err != nil {
-		return scheduleSnapshot{}, false
+		return scheduleSnapshot{}, 0, false
 	}
 	defer release()
 
 	ctx := diskReadContext()
+	dv, _ := readSQLiteDataVersion(ctx, db)
+
 	usageLimit := c.maxDatasetUsage
 	if usageLimit <= 0 {
 		usageLimit = maxDiskCacheDatasetUsage
@@ -576,7 +764,121 @@ func (c *diskCache) queryScheduleSnapshotFromDB() (scheduleSnapshot, bool) {
 
 	queryAllVolatilityFromDB(ctx, db, metaLimit, snap.datasetMeta, snap.projectMeta)
 
-	return snap, true
+	return snap, dv, true
+}
+
+// queryDatasetScheduleBatch fetches dataset_usage and index_meta rows for only
+// the bounded set of distinct (project_lower, dataset_lower) pairs returned by
+// SearchCached, using primary-key lookups instead of loading all 70k rows (P1-1).
+func (c *diskCache) queryDatasetScheduleBatch(keys []datasetUsageKey) scheduleSnapshot {
+	if len(keys) == 0 {
+		return scheduleSnapshot{}
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return scheduleSnapshot{}
+	}
+	defer release()
+
+	ctx := diskReadContext()
+	snap := scheduleSnapshot{
+		usage:       make(map[datasetUsageKey]usageRow, len(keys)),
+		datasetMeta: make(map[datasetUsageKey]metaVolatility, len(keys)),
+	}
+
+	for start := 0; start < len(keys); start += maxScheduleBatchLookupRow {
+		end := min(start+maxScheduleBatchLookupRow, len(keys))
+		chunk := keys[start:end]
+		queryUsageBatchFromDB(ctx, db, chunk, snap.usage)
+		queryDatasetVolatilityBatchFromDB(ctx, db, chunk, snap.datasetMeta)
+	}
+
+	return snap
+}
+
+func sqlPairValuesPlaceholders(n int) string {
+	var b strings.Builder
+	b.Grow(n * 6)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?)")
+	}
+
+	return b.String()
+}
+
+func queryUsageBatchFromDB(
+	ctx context.Context,
+	db *sql.DB,
+	chunk []datasetUsageKey,
+	out map[datasetUsageKey]usageRow,
+) {
+	args := make([]any, 0, len(chunk)*2)
+	for _, k := range chunk {
+		args = append(args, k.projectLower, k.datasetLower)
+	}
+
+	//nolint:gosec // sqlPairValuesPlaceholders emits only "(?,?)" tokens.
+	query := `SELECT project_lower, dataset_lower, hit_score, last_hit_at, hit_count
+		        FROM dataset_usage
+		       WHERE (project_lower, dataset_lower) IN (VALUES ` + sqlPairValuesPlaceholders(len(chunk)) + `)`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			proj, ds string
+			row      usageRow
+		)
+		if scanErr := rows.Scan(&proj, &ds, &row.hitScore, &row.lastHitAt, &row.hitCount); scanErr == nil && proj != "" && ds != "" {
+			out[datasetUsageKey{projectLower: proj, datasetLower: ds}] = row
+		}
+	}
+	_ = rows.Err()
+}
+
+func queryDatasetVolatilityBatchFromDB(
+	ctx context.Context,
+	db *sql.DB,
+	chunk []datasetUsageKey,
+	out map[datasetUsageKey]metaVolatility,
+) {
+	var b strings.Builder
+	b.Grow(len(chunk) * 20)
+	args := make([]any, 0, len(chunk)*2)
+	for i, k := range chunk {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("('dataset','',?,?)")
+		args = append(args, k.projectLower, k.datasetLower)
+	}
+
+	query := `SELECT project_lower, dataset_lower, newest_table_ns, unchanged_streak
+		        FROM index_meta
+		       WHERE (scope_kind, billing_lower, project_lower, dataset_lower) IN (VALUES ` + b.String() + `)`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			proj, ds string
+			mv       metaVolatility
+		)
+		if scanErr := rows.Scan(&proj, &ds, &mv.newestTableNS, &mv.unchangedStreak); scanErr == nil && proj != "" && ds != "" {
+			out[datasetUsageKey{projectLower: proj, datasetLower: ds}] = mv
+		}
+	}
+	_ = rows.Err()
 }
 
 func queryAllUsageRowsFromDB(ctx context.Context, db *sql.DB, limit int) map[datasetUsageKey]usageRow {
@@ -584,7 +886,7 @@ func queryAllUsageRowsFromDB(ctx context.Context, db *sql.DB, limit int) map[dat
 		ctx,
 		`SELECT project_lower, dataset_lower, hit_score, last_hit_at, hit_count
 		   FROM dataset_usage
-		  ORDER BY last_hit_at DESC
+		  ORDER BY hit_score DESC, last_hit_at DESC
 		  LIMIT ?`,
 		limit,
 	)
@@ -622,7 +924,6 @@ func queryAllVolatilityFromDB(
 		`SELECT scope_kind, project_lower, dataset_lower, newest_table_ns, unchanged_streak
 		   FROM index_meta
 		  WHERE scope_kind IN ('project', 'dataset') AND billing_lower = ''
-		  ORDER BY fetched_at DESC
 		  LIMIT ?`,
 		limit,
 	)
@@ -886,10 +1187,15 @@ func (s *Store) rolledUpProjectSignals(projLower string, snap scheduleSnapshot, 
 		maxLastHitNS = max(maxLastHitNS, pendingHitNS)
 	}
 
-	if pm, ok := snap.projectMeta[projLower]; ok {
+	if pm, ok := snap.lookupProjectMeta(projLower); ok {
 		maxNewestNS = max(maxNewestNS, pm.newestTableNS)
 	}
 	for key, dm := range snap.datasetMeta {
+		if key.projectLower == projLower {
+			maxNewestNS = max(maxNewestNS, dm.newestTableNS)
+		}
+	}
+	for key, dm := range snap.dsMetaDelta {
 		if key.projectLower == projLower {
 			maxNewestNS = max(maxNewestNS, dm.newestTableNS)
 		}
@@ -938,7 +1244,7 @@ func (s *Store) effectiveDatasetTTL(project, dataset string, now time.Time) time
 	if s.disk != nil {
 		snap = s.disk.cachedScheduleSnapshot(now)
 	}
-	mv := snap.datasetMeta[datasetUsageKey{projectLower: projLower, datasetLower: dsLower}]
+	mv := snap.lookupDatasetMeta(datasetUsageKey{projectLower: projLower, datasetLower: dsLower})
 
 	return s.effectiveDatasetTTLWithSnapshot(cfg, project, dataset, snap, mv.newestTableNS, mv.unchangedStreak, now)
 }

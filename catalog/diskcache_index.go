@@ -1248,6 +1248,10 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 		return
 	}
 
+	billingLower := strings.ToLower(strings.TrimSpace(row.BillingLower))
+	projLower := strings.ToLower(strings.TrimSpace(row.ProjectLower))
+	dsLower := strings.ToLower(strings.TrimSpace(row.DatasetLower))
+
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	_, execErr := db.ExecContext(
 		ctx,
@@ -1266,9 +1270,9 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 			fetched_at       = excluded.fetched_at,
 			expires_at       = excluded.expires_at`,
 		row.ScopeKind,
-		strings.ToLower(strings.TrimSpace(row.BillingLower)),
-		strings.ToLower(strings.TrimSpace(row.ProjectLower)),
-		strings.ToLower(strings.TrimSpace(row.DatasetLower)),
+		billingLower,
+		projLower,
+		dsLower,
 		row.ETag,
 		row.ContentHash,
 		row.NewestTableNS,
@@ -1293,7 +1297,17 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 	if row.ScopeKind == "vpc_blocked" || row.Status == "forbidden" || row.Status == "vpc_blocked" {
 		c.markCoverageDirty()
 	}
-	c.markScheduleDirty()
+
+	if billingLower == "" && projLower != "" {
+		switch row.ScopeKind {
+		case "dataset":
+			if dsLower != "" {
+				c.updateScheduleDatasetMeta(projLower, dsLower, row.NewestTableNS, row.UnchangedStreak, true)
+			}
+		case "project":
+			c.updateScheduleProjectMeta(projLower, row.NewestTableNS, row.UnchangedStreak)
+		}
+	}
 }
 
 func (c *diskCache) isVPCBlocked(project string, now time.Time) bool {
