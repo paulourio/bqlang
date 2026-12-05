@@ -612,8 +612,8 @@ func TestStoreMemoryAndNegativeCacheBounds(t *testing.T) {
 	// List caches cap at maxListCacheEntries.
 	for i := range maxListCacheEntries + 5 {
 		k := fmt.Sprintf("proj_%05d", i)
-		s.putDatasetListLocked(k, []string{"ds"}, clock.Now())
-		s.putTableListLocked(k+".ds", []TableSummary{{Ref: TableRef{Project: k, Dataset: "ds", Table: "t"}}}, clock.Now())
+		s.putDatasetListLocked(k, []string{"ds"}, nil, clock.Now(), false)
+		s.putTableListLocked(k+".ds", []TableSummary{{Ref: TableRef{Project: k, Dataset: "ds", Table: "t"}}}, clock.Now(), false)
 	}
 	assert.Len(t, s.datasetLists, maxListCacheEntries)
 	assert.Len(t, s.tableLists, maxListCacheEntries)
@@ -723,12 +723,13 @@ func TestDiskCacheRowAndByteCaps(t *testing.T) {
 		opts.CacheTTLSeconds = 3600
 
 		dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-		dc.maxBytes = 80 * 1024
+		dc.maxBytes = 220 * 1024
 		dc.pruneWriteInterval = 1
 		t.Cleanup(func() { _ = dc.Close() })
 
-		// Build per-table schemas so gzipped rows span multiple SQLite pages.
-		const totalTables = 40
+		// Build per-table schemas so gzipped rows span multiple SQLite pages
+		// above the v2 empty-schema baseline.
+		const totalTables = 90
 		for i := range totalTables {
 			clock.Advance(time.Second)
 			cols := make([]ColumnMeta, 120)

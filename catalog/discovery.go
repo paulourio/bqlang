@@ -11,19 +11,29 @@ import (
 
 const liveListRecheckCooldown = 5 * time.Second
 
-type datasetListCacheEntry struct {
-	datasets []string
+type projectCacheEntry struct {
+	summary  ProjectSummary
 	loadedAt time.Time
+}
+
+type datasetListCacheEntry struct {
+	datasets  []string
+	summaries []DatasetSummary
+	loadedAt  time.Time
+	empty     bool
+	partial   bool
 }
 
 type tableListCacheEntry struct {
 	tables   []TableSummary
 	loadedAt time.Time
+	empty    bool
+	partial  bool
 }
 
 // ListProjects returns distinct sorted GCP project IDs known to the store from
-// default_project, configured project_cache_ttl_seconds, in-memory cached tables,
-// and non-expired persistent disk cache entries.
+// default_project, configured project_cache_ttl_seconds, in-memory cached tables
+// and project listings, and non-expired persistent disk cache entries.
 func (s *Store) ListProjects() []string {
 	now := s.now()
 	byLower := make(map[string]string)
@@ -46,6 +56,12 @@ func (s *Store) ListProjects() []string {
 	for _, entry := range s.mem {
 		if !s.isMemEntryExpiredLocked(entry, now) && entry.meta != nil {
 			addProject(entry.meta.Ref.Project)
+		}
+	}
+	projRetention := max(s.policy.baseTTL, s.indexCfg.RetentionTTL)
+	for _, entry := range s.projects {
+		if s.policy.baseTTL <= 0 || projRetention <= 0 || now.Sub(entry.loadedAt) <= projRetention {
+			addProject(entry.summary.ID)
 		}
 	}
 	s.mu.RUnlock()
@@ -241,12 +257,18 @@ func evictOldestTimestamp(m map[string]time.Time) {
 	}
 }
 
-func (s *Store) putDatasetListLocked(key string, datasets []string, loadedAt time.Time) {
+func (s *Store) putDatasetListLocked(key string, datasets []string, summaries []DatasetSummary, loadedAt time.Time, partial bool) {
 	if _, exists := s.datasetLists[key]; !exists && len(s.datasetLists) >= maxListCacheEntries {
 		s.evictDatasetListLocked(s.now())
 	}
 
-	s.datasetLists[key] = datasetListCacheEntry{datasets: datasets, loadedAt: loadedAt}
+	s.datasetLists[key] = datasetListCacheEntry{
+		datasets:  datasets,
+		summaries: summaries,
+		loadedAt:  loadedAt,
+		empty:     len(datasets) == 0 && !partial,
+		partial:   partial,
+	}
 }
 
 func (s *Store) evictDatasetListLocked(now time.Time) {
@@ -280,12 +302,17 @@ func (s *Store) evictDatasetListLocked(now time.Time) {
 	}
 }
 
-func (s *Store) putTableListLocked(key string, tables []TableSummary, loadedAt time.Time) {
+func (s *Store) putTableListLocked(key string, tables []TableSummary, loadedAt time.Time, partial bool) {
 	if _, exists := s.tableLists[key]; !exists && len(s.tableLists) >= maxListCacheEntries {
 		s.evictTableListLocked(s.now())
 	}
 
-	s.tableLists[key] = tableListCacheEntry{tables: tables, loadedAt: loadedAt}
+	s.tableLists[key] = tableListCacheEntry{
+		tables:   tables,
+		loadedAt: loadedAt,
+		empty:    len(tables) == 0 && !partial,
+		partial:  partial,
+	}
 }
 
 func (s *Store) evictTableListLocked(now time.Time) {
@@ -353,14 +380,14 @@ func (s *Store) getCachedDatasetList(project string) ([]string, bool) {
 	entry, ok := s.datasetLists[key]
 	s.mu.RUnlock()
 
-	if ok && len(entry.datasets) > 0 && (ttl <= 0 || now.Sub(entry.loadedAt) <= ttl) {
+	if ok && !entry.partial && (len(entry.datasets) > 0 || entry.empty) && (ttl <= 0 || now.Sub(entry.loadedAt) <= ttl) {
 		return slices.Clone(entry.datasets), true
 	}
 
 	if s.disk != nil {
-		if datasets, fetchedAt, loaded := s.disk.getDatasetList(project, now); loaded && len(datasets) > 0 && !s.isStaleFetch(fetchedAt) {
+		if datasets, fetchedAt, loaded := s.disk.getDatasetList(project, now); loaded && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
-			s.putDatasetListLocked(key, datasets, fetchedAt)
+			s.putDatasetListLocked(key, datasets, nil, fetchedAt, false)
 			s.mu.Unlock()
 
 			return slices.Clone(datasets), true
@@ -379,14 +406,14 @@ func (s *Store) getCachedTableList(project, dataset string) ([]TableSummary, boo
 	entry, ok := s.tableLists[key]
 	s.mu.RUnlock()
 
-	if ok && len(entry.tables) > 0 && (ttl <= 0 || now.Sub(entry.loadedAt) <= ttl) {
+	if ok && !entry.partial && (len(entry.tables) > 0 || entry.empty) && (ttl <= 0 || now.Sub(entry.loadedAt) <= ttl) {
 		return slices.Clone(entry.tables), true
 	}
 
 	if s.disk != nil {
-		if tables, fetchedAt, loaded := s.disk.getTableList(project, dataset, now); loaded && len(tables) > 0 && !s.isStaleFetch(fetchedAt) {
+		if tables, fetchedAt, loaded := s.disk.getTableList(project, dataset, now); loaded && !s.isStaleFetch(fetchedAt) {
 			s.mu.Lock()
-			s.putTableListLocked(key, tables, fetchedAt)
+			s.putTableListLocked(key, tables, fetchedAt, false)
 			s.mu.Unlock()
 
 			return slices.Clone(tables), true
@@ -402,12 +429,16 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 		return nil, false
 	}
 
+	if s.disk != nil && s.disk.isVPCBlocked(project, s.now()) {
+		return nil, false
+	}
+
 	fetchStarted := s.fetchStartTime()
 
 	reqCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 
-	refs, err := s.rest.ListDatasets(reqCtx, project)
+	page, err := s.rest.ListDatasetSummaries(reqCtx, project)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, true
@@ -415,42 +446,33 @@ func (s *Store) fetchDatasetList(ctx context.Context, project string, maxWait ti
 
 		if !errors.Is(err, context.Canceled) {
 			s.logger.WarnContext(ctx, "bigquery datasets.list failed", slog.String("project", project), slog.Any("error", err))
-			s.mu.Lock()
-			s.recordNegativeLocked(negKey)
-			s.mu.Unlock()
+			s.recordListFetchError(negKey, project, err)
 		}
 
 		return nil, false
 	}
 
-	out := make([]string, 0, len(refs))
-	for _, r := range refs {
-		if r.Dataset != "" {
-			out = append(out, r.Dataset)
+	out := make([]string, 0, len(page.Datasets))
+	for _, ds := range page.Datasets {
+		if ds.Ref.Dataset != "" {
+			out = append(out, ds.Ref.Dataset)
 		}
 	}
 	slices.Sort(out)
 
+	partial := len(page.Unreachable) > 0 || page.Truncated
 	key := strings.ToLower(project)
 
 	s.mu.Lock()
 	delete(s.negCache, negKey)
-	if len(out) > 0 {
-		s.putDatasetListLocked(key, out, fetchStarted)
-	} else {
-		delete(s.datasetLists, key)
-	}
+	s.putDatasetListLocked(key, out, page.Datasets, fetchStarted, partial)
 	s.mu.Unlock()
 
 	if s.disk != nil {
-		if len(out) > 0 {
-			s.disk.putDatasetList(project, out, fetchStarted)
-		} else {
-			s.disk.deleteDatasetList(project)
-		}
+		s.disk.putDatasetListSummaries(project, page.Datasets, partial, fetchStarted)
 	}
 
-	return slices.Clone(out), false
+	return slices.Clone(out), partial
 }
 
 func (s *Store) fetchTableList(ctx context.Context, project, dataset string, maxWait time.Duration) (tables []TableSummary, isIncomplete bool) {
@@ -459,12 +481,16 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 		return nil, false
 	}
 
+	if s.disk != nil && s.disk.isVPCBlocked(project, s.now()) {
+		return nil, false
+	}
+
 	fetchStarted := s.fetchStartTime()
 
 	reqCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
 
-	fetched, err := s.rest.ListTables(reqCtx, project, dataset)
+	page, err := s.rest.listTablesPage(reqCtx, project, dataset)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, true
@@ -472,9 +498,7 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 
 		if !errors.Is(err, context.Canceled) {
 			s.logger.WarnContext(ctx, "bigquery tables.list failed", slog.String("project", project), slog.String("dataset", dataset), slog.Any("error", err))
-			s.mu.Lock()
-			s.recordNegativeLocked(negKey)
-			s.mu.Unlock()
+			s.recordListFetchError(negKey, project, err)
 		}
 
 		return nil, false
@@ -484,22 +508,26 @@ func (s *Store) fetchTableList(ctx context.Context, project, dataset string, max
 
 	s.mu.Lock()
 	delete(s.negCache, negKey)
-	if len(fetched) > 0 {
-		s.putTableListLocked(key, fetched, fetchStarted)
-	} else {
-		delete(s.tableLists, key)
-	}
+	s.putTableListLocked(key, page.Tables, fetchStarted, page.Truncated)
 	s.mu.Unlock()
 
 	if s.disk != nil {
-		if len(fetched) > 0 {
-			s.disk.putTableList(project, dataset, fetched, fetchStarted)
-		} else {
-			s.disk.deleteTableList(project, dataset)
-		}
+		s.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
 	}
 
-	return slices.Clone(fetched), false
+	return slices.Clone(page.Tables), page.Truncated
+}
+
+func (s *Store) recordListFetchError(negKey, project string, err error) {
+	now := s.now()
+
+	s.mu.Lock()
+	s.recordNegativeLocked(negKey)
+	s.mu.Unlock()
+
+	if s.disk != nil && errors.Is(err, ErrVPCServiceControls) {
+		s.disk.markVPCBlocked(project, err.Error(), now)
+	}
 }
 
 func (s *Store) isInNegativeBackoff(key string) bool {

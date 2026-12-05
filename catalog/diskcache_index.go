@@ -1,0 +1,1216 @@
+package catalog
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+)
+
+const (
+	// catalogIndexSchemaVersion marks a SQLite cache.db migrated to schema v2
+	// (project_cache, dataset_list_entry_cache, dataset_usage, index_meta,
+	// indexer_lease, is_empty/is_partial flags, and shard_base_lower).
+	catalogIndexSchemaVersion = 2
+
+	maxDiskCacheProjects         = 10_000
+	maxIndexedDatasetsPerProject = 10_000
+	maxBulkWriteChunkRows        = 500
+	coverageRefreshInterval      = 5 * time.Second
+	vpcBlockedTombstoneTTL       = time.Hour
+)
+
+// indexMetaRow maps a row in the structured index_meta table (M4).
+type indexMetaRow struct {
+	ScopeKind       string // 'projects', 'project', 'dataset', 'info_schema', 'vpc_blocked'
+	BillingLower    string
+	ProjectLower    string
+	DatasetLower    string
+	ETag            string
+	ContentHash     string
+	NewestTableNS   int64
+	UnchangedStreak int
+	Status          string // 'ok', 'empty', 'forbidden', 'vpc_blocked', 'partial'
+	Reason          string
+	FetchedAt       int64
+	ExpiresAt       int64
+}
+
+// shardBaseOf returns the non-empty date-shard prefix (preserving original case)
+// when tableType is TABLE (or empty) and tableName ends in a valid 8-digit
+// YYYYMMDD calendar date preceded by a non-digit character.
+func shardBaseOf(tableName string, tableType TableType) string {
+	if tableType != "" && tableType != TableTypeTable {
+		return ""
+	}
+
+	n := len(tableName)
+	if n <= 8 {
+		return ""
+	}
+
+	// Reject 9+ trailing digits such as order_120260101.
+	if isASCIIDigit(tableName[n-9]) {
+		return ""
+	}
+
+	suffix := tableName[n-8:]
+	for i := range 8 {
+		if !isASCIIDigit(suffix[i]) {
+			return ""
+		}
+	}
+
+	year := parse4Digits(suffix[0:4])
+	month := parse2Digits(suffix[4:6])
+	day := parse2Digits(suffix[6:8])
+	if year < 1970 || year > 2199 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return ""
+	}
+
+	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
+		return ""
+	}
+
+	return tableName[:n-8]
+}
+
+func shardBaseLowerOf(tableName string, tableType TableType) string {
+	base := shardBaseOf(tableName, tableType)
+	if base == "" {
+		return ""
+	}
+
+	return strings.ToLower(base)
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func parse2Digits(s string) int {
+	return int(s[0]-'0')*10 + int(s[1]-'0')
+}
+
+func parse4Digits(s string) int {
+	return parse2Digits(s[0:2])*100 + parse2Digits(s[2:4])
+}
+
+func (c *diskCache) setRetentionTTL(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.policy.baseTTL <= 0 {
+		c.retentionTTL = 0
+
+		return
+	}
+
+	if d > 0 {
+		c.retentionTTL = d
+	} else {
+		c.retentionTTL = defaultIndexRetentionTTL
+	}
+}
+
+func (c *diskCache) effectiveRetentionTTL() time.Duration {
+	if c.policy.baseTTL <= 0 {
+		return 0
+	}
+
+	c.mu.RLock()
+	ret := c.retentionTTL
+	c.mu.RUnlock()
+
+	if ret <= 0 {
+		return defaultIndexRetentionTTL
+	}
+
+	return ret
+}
+
+func (c *diskCache) indexRetentionTTL() time.Duration {
+	return max(c.policy.basePruneTTL(), c.effectiveRetentionTTL())
+}
+
+func (c *diskCache) canPersistProjects() bool {
+	return c.policy.baseTTL > 0
+}
+
+func (c *diskCache) markCoverageDirty() {
+	c.coverageMu.Lock()
+	c.coverageDirty = true
+	c.coverageMu.Unlock()
+}
+
+// ensureSchemaMigrations upgrades cache.db sequentially across PRAGMA
+// user_version 0 -> 1 -> 2, preserving legacy v0/v1 data.
+func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) error {
+	var userVersion int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+
+	if userVersion >= catalogIndexSchemaVersion {
+		return nil
+	}
+
+	if err := ensureV2ColumnsAndIndexes(ctx, db); err != nil {
+		return err
+	}
+
+	if userVersion < tableListEntrySchemaVersion {
+		if err := c.ensureTableListEntryBackfill(ctx, db); err != nil {
+			return err
+		}
+	}
+
+	return c.ensureCatalogIndexBackfillV2(ctx, db)
+}
+
+func ensureV2ColumnsAndIndexes(ctx context.Context, db *sql.DB) error {
+	alters := []struct {
+		table  string
+		column string
+		ddl    string
+	}{
+		{"dataset_list_cache", "is_empty", `ALTER TABLE dataset_list_cache ADD COLUMN is_empty INTEGER NOT NULL DEFAULT 0`},
+		{"dataset_list_cache", "is_partial", `ALTER TABLE dataset_list_cache ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0`},
+		{"table_list_cache", "is_empty", `ALTER TABLE table_list_cache ADD COLUMN is_empty INTEGER NOT NULL DEFAULT 0`},
+		{"table_list_cache", "is_partial", `ALTER TABLE table_list_cache ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0`},
+		{"table_list_entry_cache", "shard_base_lower", `ALTER TABLE table_list_entry_cache ADD COLUMN shard_base_lower TEXT NOT NULL DEFAULT ''`},
+	}
+
+	for _, a := range alters {
+		has, err := tableHasColumn(ctx, db, a.table, a.column)
+		if err != nil {
+			return err
+		}
+
+		if has {
+			continue
+		}
+
+		if _, err := db.ExecContext(ctx, a.ddl); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", a.table, a.column, err)
+		}
+	}
+
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_table_list_entry_shard
+		   ON table_list_entry_cache (shard_base_lower, project_lower, dataset_lower)`,
+	); err != nil {
+		return fmt.Errorf("create idx_table_list_entry_shard: %w", err)
+	}
+
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	var query string
+	switch table {
+	case "dataset_list_cache":
+		query = `PRAGMA table_info(dataset_list_cache)`
+	case "table_list_cache":
+		query = `PRAGMA table_info(table_list_cache)`
+	case "table_list_entry_cache":
+		query = `PRAGMA table_info(table_list_entry_cache)`
+	default:
+		return false, fmt.Errorf("unknown migration table %q", table)
+	}
+
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return false, fmt.Errorf("inspect columns of %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			continue
+		}
+
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate columns of %s: %w", table, err)
+	}
+
+	return false, nil
+}
+
+type datasetListBlobRow struct {
+	project   string
+	payload   []byte
+	fetchedAt int64
+}
+
+func (c *diskCache) ensureCatalogIndexBackfillV2(ctx context.Context, db *sql.DB) error {
+	if err := c.backfillDatasetListEntriesV2(ctx, db); err != nil {
+		return err
+	}
+
+	if err := backfillTableShardBasesV2(ctx, db); err != nil {
+		return err
+	}
+
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+		return fmt.Errorf("set user_version = 2: %w", err)
+	}
+
+	return nil
+}
+
+func (c *diskCache) backfillDatasetListEntriesV2(ctx context.Context, db *sql.DB) error {
+	limit := c.maxLists
+	if limit <= 0 {
+		limit = maxDiskCacheLists
+	}
+
+	blobs, err := readDatasetListBlobsForV2(ctx, db, limit)
+	if err != nil {
+		return err
+	}
+
+	for _, b := range blobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		names, ok := decodeCachedDatasetNames(b.payload)
+		if !ok || len(names) == 0 {
+			continue
+		}
+
+		summaries := make([]DatasetSummary, 0, len(names))
+		for _, ds := range names {
+			summaries = append(summaries, DatasetSummary{
+				Ref: DatasetRef{Project: b.project, Dataset: ds},
+			})
+		}
+
+		if err := c.upsertDatasetEntriesChunked(ctx, db, b.project, summaries, b.fetchedAt); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func readDatasetListBlobsForV2(ctx context.Context, db *sql.DB, limit int) ([]datasetListBlobRow, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT project, payload, fetched_at
+		   FROM dataset_list_cache
+		  WHERE is_empty = 0
+		  ORDER BY fetched_at DESC
+		  LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query dataset_list_cache for v2 backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var blobs []datasetListBlobRow
+	for rows.Next() {
+		var r datasetListBlobRow
+		if scanErr := rows.Scan(&r.project, &r.payload, &r.fetchedAt); scanErr != nil || r.project == "" {
+			continue
+		}
+		blobs = append(blobs, r)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate dataset_list_cache for v2 backfill: %w", err)
+	}
+
+	return blobs, nil
+}
+
+func decodeCachedDatasetNames(payload []byte) ([]string, bool) {
+	raw, decErr := decompressPayload(payload)
+	if decErr != nil {
+		return nil, false
+	}
+
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, false
+	}
+
+	return filterPersistentDatasets(list), true
+}
+
+func (c *diskCache) upsertDatasetEntriesChunked(
+	ctx context.Context,
+	db *sql.DB,
+	project string,
+	datasets []DatasetSummary,
+	fetchedAt int64,
+) error {
+	projLower := strings.ToLower(project)
+	maxIndexed := c.maxIndexedDatasets
+	if maxIndexed <= 0 {
+		maxIndexed = maxIndexedDatasetsPerProject
+	}
+
+	limit := min(len(datasets), maxIndexed)
+	for start := 0; start < limit; start += maxBulkWriteChunkRows {
+		end := min(start+maxBulkWriteChunkRows, limit)
+		if err := upsertDatasetEntriesBatch(ctx, db, projLower, project, datasets[start:end], fetchedAt); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func upsertDatasetEntriesBatch(
+	ctx context.Context,
+	db *sql.DB,
+	projLower, project string,
+	batch []DatasetSummary,
+	fetchedAt int64,
+) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin dataset entry batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit dataset entry batch tx: %w", err)
+	}
+
+	return nil
+}
+
+func insertDatasetEntriesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projLower, project string,
+	batch []DatasetSummary,
+	fetchedAt int64,
+) error {
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT INTO dataset_list_entry_cache (
+			project_lower, dataset_lower, project, dataset,
+			friendly_name, location, dataset_type, fetched_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
+			project       = excluded.project,
+			dataset       = excluded.dataset,
+			friendly_name = excluded.friendly_name,
+			location      = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
+			dataset_type  = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
+			fetched_at    = excluded.fetched_at`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare dataset_list_entry_cache insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, ds := range batch {
+		name := strings.TrimSpace(ds.Ref.Dataset)
+		if name == "" || isTempDataset(name) {
+			continue
+		}
+
+		if _, err := stmt.ExecContext(
+			ctx,
+			projLower,
+			strings.ToLower(name),
+			project,
+			name,
+			ds.FriendlyName,
+			ds.Location,
+			ds.Type,
+			fetchedAt,
+		); err != nil {
+			return fmt.Errorf("insert dataset_list_entry_cache: %w", err)
+		}
+	}
+
+	return nil
+}
+
+type shardBackfillUpdate struct {
+	rowID          int64
+	shardBaseLower string
+}
+
+func backfillTableShardBasesV2(ctx context.Context, db *sql.DB) error {
+	updates, err := readShardBackfillUpdates(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	for start := 0; start < len(updates); start += maxBulkWriteChunkRows {
+		end := min(start+maxBulkWriteChunkRows, len(updates))
+		if err := applyShardBackfillChunk(ctx, db, updates[start:end]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func readShardBackfillUpdates(ctx context.Context, db *sql.DB) ([]shardBackfillUpdate, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT rowid, table_name, table_type
+		   FROM table_list_entry_cache
+		  WHERE shard_base_lower = ''
+		    AND (table_type = '' OR table_type = 'TABLE')`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query table_list_entry_cache for shard backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var updates []shardBackfillUpdate
+	for rows.Next() {
+		var (
+			rowID int64
+			name  string
+			typ   string
+		)
+		if scanErr := rows.Scan(&rowID, &name, &typ); scanErr != nil {
+			continue
+		}
+
+		if base := shardBaseLowerOf(name, TableType(typ)); base != "" {
+			updates = append(updates, shardBackfillUpdate{rowID: rowID, shardBaseLower: base})
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate table_list_entry_cache for shard backfill: %w", err)
+	}
+
+	return updates, nil
+}
+
+func applyShardBackfillChunk(ctx context.Context, db *sql.DB, chunk []shardBackfillUpdate) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin shard backfill tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE table_list_entry_cache SET shard_base_lower = ? WHERE rowid = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare shard backfill update: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, u := range chunk {
+		if _, err := stmt.ExecContext(ctx, u.shardBaseLower, u.rowID); err != nil {
+			return fmt.Errorf("update shard_base_lower: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit shard backfill tx: %w", err)
+	}
+
+	return nil
+}
+
+// putProjects persists project summaries into project_cache when disk caching
+// is enabled (CacheTTLSeconds > 0).
+func (c *diskCache) putProjects(projects []ProjectSummary, now time.Time) {
+	if len(projects) == 0 || !c.canPersistProjects() {
+		return
+	}
+
+	maxProj := c.maxProjects
+	if maxProj <= 0 {
+		maxProj = maxDiskCacheProjects
+	}
+
+	limit := min(len(projects), maxProj)
+	fetchedAt := now.UnixNano()
+
+	for start := 0; start < limit; start += maxBulkWriteChunkRows {
+		end := min(start+maxBulkWriteChunkRows, limit)
+		batch := projects[start:end]
+
+		db, release, err := c.acquireDB(true)
+		if err != nil {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+		execErr := upsertProjectsBatch(ctx, db, batch, fetchedAt)
+		if execErr == nil && end == limit {
+			c.maybePruneOnWrite(ctx, db, now)
+		}
+		cancel()
+		release()
+
+		if execErr != nil {
+			c.resetIfCorrupt(db, execErr)
+
+			return
+		}
+	}
+
+	c.markCoverageDirty()
+}
+
+func upsertProjectsBatch(ctx context.Context, db *sql.DB, batch []ProjectSummary, fetchedAt int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin project_cache batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT INTO project_cache (project_lower, project, friendly_name, fetched_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(project_lower) DO UPDATE SET
+		     project       = excluded.project,
+		     friendly_name = CASE WHEN excluded.friendly_name != '' THEN excluded.friendly_name ELSE project_cache.friendly_name END,
+		     fetched_at    = excluded.fetched_at`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare project_cache insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, p := range batch {
+		id := strings.TrimSpace(p.ID)
+		if id == "" {
+			continue
+		}
+
+		if _, err := stmt.ExecContext(ctx, strings.ToLower(id), id, strings.TrimSpace(p.FriendlyName), fetchedAt); err != nil {
+			return fmt.Errorf("insert project_cache: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit project_cache batch tx: %w", err)
+	}
+
+	return nil
+}
+
+func (c *diskCache) runDiskWriteChunk(now time.Time, pruneAfter bool, fn func(ctx context.Context, db *sql.DB) error) bool {
+	db, release, err := c.acquireDB(true)
+	if err != nil {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	execErr := fn(ctx, db)
+	if execErr == nil && pruneAfter {
+		c.maybePruneOnWrite(ctx, db, now)
+	}
+	cancel()
+	release()
+
+	if execErr != nil {
+		c.resetIfCorrupt(db, execErr)
+
+		return false
+	}
+
+	return true
+}
+
+// putDatasetListSummaries persists a project's dataset listing into
+// dataset_list_cache (maintaining is_empty / is_partial flags) and
+// dataset_list_entry_cache.
+func (c *diskCache) putDatasetListSummaries(project string, datasets []DatasetSummary, partial bool, now time.Time) {
+	if project == "" || c.policy.ttlForProject(project) <= 0 {
+		return
+	}
+
+	clean := filterPersistentDatasetSummaries(project, datasets)
+	isEmpty := len(clean) == 0 && !partial
+
+	names := make([]string, 0, len(clean))
+	for _, ds := range clean {
+		names = append(names, ds.Ref.Dataset)
+	}
+
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return
+	}
+
+	payload, err := compressPayload(raw)
+	if err != nil {
+		return
+	}
+
+	fetchedAt := now.UnixNano()
+	projLower := strings.ToLower(project)
+
+	maxIndexed := c.maxIndexedDatasets
+	if maxIndexed <= 0 {
+		maxIndexed = maxIndexedDatasetsPerProject
+	}
+
+	limit := min(len(clean), maxIndexed)
+	if len(clean) > maxIndexed {
+		c.logger.Warn(
+			"dataset list exceeds search index cap; extra datasets were omitted from cross-project search",
+			slog.String("project", project),
+			slog.Int("datasets", len(clean)),
+			slog.Int("max_indexed", maxIndexed),
+		)
+	}
+
+	firstEnd := min(limit, maxBulkWriteChunkRows)
+	if !c.runDiskWriteChunk(now, firstEnd == limit, func(ctx context.Context, db *sql.DB) error {
+		return writeDatasetListParentAndFirstChunk(ctx, db, projLower, project, payload, isEmpty, partial, clean[:firstEnd], fetchedAt)
+	}) {
+		return
+	}
+
+	for start := firstEnd; start < limit; start += maxBulkWriteChunkRows {
+		end := min(start+maxBulkWriteChunkRows, limit)
+		if !c.runDiskWriteChunk(now, end == limit, func(ctx context.Context, db *sql.DB) error {
+			return upsertDatasetEntriesBatch(ctx, db, projLower, project, clean[start:end], fetchedAt)
+		}) {
+			return
+		}
+	}
+
+	c.markCoverageDirty()
+}
+
+func writeDatasetListParentAndFirstChunk(
+	ctx context.Context,
+	db *sql.DB,
+	projLower, project string,
+	payload []byte,
+	isEmpty, isPartial bool,
+	firstBatch []DatasetSummary,
+	fetchedAt int64,
+) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin dataset list tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO dataset_list_cache (
+			project_lower, project, payload, fetched_at, is_empty, is_partial
+		) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_lower) DO UPDATE SET
+			project    = excluded.project,
+			payload    = excluded.payload,
+			fetched_at = excluded.fetched_at,
+			is_empty   = excluded.is_empty,
+			is_partial = excluded.is_partial`,
+		projLower,
+		project,
+		payload,
+		fetchedAt,
+		boolToInt(isEmpty),
+		boolToInt(isPartial),
+	); err != nil {
+		return fmt.Errorf("upsert dataset_list_cache: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM dataset_list_entry_cache WHERE project_lower = ?`,
+		projLower,
+	); err != nil {
+		return fmt.Errorf("clear dataset_list_entry_cache: %w", err)
+	}
+
+	if len(firstBatch) > 0 {
+		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, firstBatch, fetchedAt); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit dataset list tx: %w", err)
+	}
+
+	return nil
+}
+
+func filterPersistentDatasetSummaries(project string, datasets []DatasetSummary) []DatasetSummary {
+	if len(datasets) == 0 {
+		return nil
+	}
+
+	out := make([]DatasetSummary, 0, len(datasets))
+	for _, ds := range datasets {
+		name := strings.TrimSpace(ds.Ref.Dataset)
+		if name == "" || isTempDataset(name) {
+			continue
+		}
+
+		proj := strings.TrimSpace(ds.Ref.Project)
+		if proj == "" {
+			proj = project
+		}
+
+		out = append(out, DatasetSummary{
+			Ref:          DatasetRef{Project: proj, Dataset: name},
+			FriendlyName: strings.TrimSpace(ds.FriendlyName),
+			Location:     strings.TrimSpace(ds.Location),
+			Type:         strings.ToUpper(strings.TrimSpace(ds.Type)),
+		})
+	}
+
+	return out
+}
+
+// putTableListWithFlags persists a dataset's table listing while preserving the
+// parent-row invariant (M3): empty and partial datasets always write a parent
+// row in table_list_cache with payload='[]' so maxDiskCacheLists and orphan
+// cascade deletes never wipe out partial datasets.
+func (c *diskCache) putTableListWithFlags(project, dataset string, tables []TableSummary, partial bool, now time.Time) {
+	if project == "" || dataset == "" || isTempDataset(dataset) {
+		return
+	}
+
+	if c.policy.ttlForProject(project) <= 0 {
+		return
+	}
+
+	isEmpty := len(tables) == 0 && !partial
+
+	var raw []byte
+	var err error
+	if isEmpty || partial {
+		raw = []byte("[]")
+	} else {
+		raw, err = json.Marshal(tables)
+		if err != nil {
+			return
+		}
+	}
+
+	payload, err := compressPayload(raw)
+	if err != nil {
+		return
+	}
+
+	maxIndexed := c.maxIndexedTables
+	if maxIndexed <= 0 {
+		maxIndexed = maxIndexedTablesPerDataset
+	}
+
+	limit := min(len(tables), maxIndexed)
+	if len(tables) > maxIndexed {
+		c.logger.Warn(
+			"table list exceeds search index cap; extra tables were omitted from cross-dataset search",
+			slog.String("project", project),
+			slog.String("dataset", dataset),
+			slog.Int("tables", len(tables)),
+			slog.Int("max_indexed", maxIndexed),
+		)
+	}
+
+	fetchedAt := now.UnixNano()
+	firstEnd := min(limit, maxBulkWriteChunkRows)
+
+	if !c.runDiskWriteChunk(now, firstEnd == limit, func(ctx context.Context, db *sql.DB) error {
+		return c.writeTableListParentAndFirstChunk(ctx, db, project, dataset, payload, isEmpty, partial, tables[:firstEnd], fetchedAt)
+	}) {
+		return
+	}
+
+	for start := firstEnd; start < limit; start += maxBulkWriteChunkRows {
+		end := min(start+maxBulkWriteChunkRows, limit)
+		if !c.runDiskWriteChunk(now, end == limit, func(ctx context.Context, db *sql.DB) error {
+			return insertTableListEntriesBatch(ctx, db, project, dataset, tables[start:end], fetchedAt)
+		}) {
+			return
+		}
+	}
+
+	c.markCoverageDirty()
+}
+
+func (c *diskCache) writeTableListParentAndFirstChunk(
+	ctx context.Context,
+	db *sql.DB,
+	project, dataset string,
+	payload []byte,
+	isEmpty, isPartial bool,
+	firstBatch []TableSummary,
+	fetchedAt int64,
+) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin table list tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	projLower := strings.ToLower(project)
+	dsLower := strings.ToLower(dataset)
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO table_list_cache (
+			project_lower, dataset_lower, project, dataset, payload, fetched_at, is_empty, is_partial
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
+			project    = excluded.project,
+			dataset    = excluded.dataset,
+			payload    = excluded.payload,
+			fetched_at = excluded.fetched_at,
+			is_empty   = excluded.is_empty,
+			is_partial = excluded.is_partial`,
+		projLower,
+		dsLower,
+		project,
+		dataset,
+		payload,
+		fetchedAt,
+		boolToInt(isEmpty),
+		boolToInt(isPartial),
+	); err != nil {
+		return fmt.Errorf("upsert table_list_cache: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
+		projLower,
+		dsLower,
+	); err != nil {
+		return fmt.Errorf("clear table_list_entry_cache: %w", err)
+	}
+
+	if len(firstBatch) > 0 {
+		if err := insertTableListEntriesTx(ctx, tx, project, dataset, firstBatch, fetchedAt); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit table list tx: %w", err)
+	}
+
+	return nil
+}
+
+func insertTableListEntriesBatch(
+	ctx context.Context,
+	db *sql.DB,
+	project, dataset string,
+	batch []TableSummary,
+	fetchedAt int64,
+) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin table list entry batch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit table list entry batch tx: %w", err)
+	}
+
+	return nil
+}
+
+func insertTableListEntriesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	project, dataset string,
+	batch []TableSummary,
+	fetchedAt int64,
+) error {
+	projLower := strings.ToLower(project)
+	dsLower := strings.ToLower(dataset)
+
+	stmt, err := tx.PrepareContext(
+		ctx,
+		`INSERT INTO table_list_entry_cache (
+			project_lower, dataset_lower, table_lower,
+			project, dataset, table_name, table_type, friendly_name,
+			shard_base_lower, fetched_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
+			project          = excluded.project,
+			dataset          = excluded.dataset,
+			table_name       = excluded.table_name,
+			table_type       = excluded.table_type,
+			friendly_name    = excluded.friendly_name,
+			shard_base_lower = excluded.shard_base_lower,
+			fetched_at       = excluded.fetched_at`,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare table_list_entry_cache insert: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, ts := range batch {
+		if ts.Ref.Table == "" {
+			continue
+		}
+
+		if ts.Ref.Project != "" && !strings.EqualFold(ts.Ref.Project, project) {
+			continue
+		}
+
+		if ts.Ref.Dataset != "" && !strings.EqualFold(ts.Ref.Dataset, dataset) {
+			continue
+		}
+
+		if _, err := stmt.ExecContext(
+			ctx,
+			projLower,
+			dsLower,
+			strings.ToLower(ts.Ref.Table),
+			project,
+			dataset,
+			ts.Ref.Table,
+			string(ts.Type),
+			ts.FriendlyName,
+			shardBaseLowerOf(ts.Ref.Table, ts.Type),
+			fetchedAt,
+		); err != nil {
+			return fmt.Errorf("insert table_list_entry_cache: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+
+	return 0
+}
+
+// index_meta structured helpers (M4).
+
+func (c *diskCache) getIndexMeta(scopeKind, billing, project, dataset string) (indexMetaRow, bool) {
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return indexMetaRow{}, false
+	}
+
+	ctx := diskReadContext()
+	var row indexMetaRow
+	queryErr := db.QueryRowContext(
+		ctx,
+		`SELECT scope_kind, billing_lower, project_lower, dataset_lower,
+		        etag, content_hash, newest_table_ns, unchanged_streak,
+		        status, reason, fetched_at, expires_at
+		   FROM index_meta
+		  WHERE scope_kind = ?
+		    AND billing_lower = ?
+		    AND project_lower = ?
+		    AND dataset_lower = ?`,
+		scopeKind,
+		strings.ToLower(strings.TrimSpace(billing)),
+		strings.ToLower(strings.TrimSpace(project)),
+		strings.ToLower(strings.TrimSpace(dataset)),
+	).Scan(
+		&row.ScopeKind,
+		&row.BillingLower,
+		&row.ProjectLower,
+		&row.DatasetLower,
+		&row.ETag,
+		&row.ContentHash,
+		&row.NewestTableNS,
+		&row.UnchangedStreak,
+		&row.Status,
+		&row.Reason,
+		&row.FetchedAt,
+		&row.ExpiresAt,
+	)
+	release()
+
+	if queryErr != nil {
+		if !errors.Is(queryErr, sql.ErrNoRows) {
+			c.resetIfCorrupt(db, queryErr)
+		}
+
+		return indexMetaRow{}, false
+	}
+
+	return row, true
+}
+
+func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
+	if row.ScopeKind == "" || !c.canPersistProjects() {
+		return
+	}
+
+	db, release, err := c.acquireDB(true)
+	if err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
+	_, execErr := db.ExecContext(
+		ctx,
+		`INSERT INTO index_meta (
+			scope_kind, billing_lower, project_lower, dataset_lower,
+			etag, content_hash, newest_table_ns, unchanged_streak,
+			status, reason, fetched_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(scope_kind, billing_lower, project_lower, dataset_lower) DO UPDATE SET
+			etag             = excluded.etag,
+			content_hash     = excluded.content_hash,
+			newest_table_ns  = excluded.newest_table_ns,
+			unchanged_streak = excluded.unchanged_streak,
+			status           = excluded.status,
+			reason           = excluded.reason,
+			fetched_at       = excluded.fetched_at,
+			expires_at       = excluded.expires_at`,
+		row.ScopeKind,
+		strings.ToLower(strings.TrimSpace(row.BillingLower)),
+		strings.ToLower(strings.TrimSpace(row.ProjectLower)),
+		strings.ToLower(strings.TrimSpace(row.DatasetLower)),
+		row.ETag,
+		row.ContentHash,
+		row.NewestTableNS,
+		row.UnchangedStreak,
+		row.Status,
+		row.Reason,
+		row.FetchedAt,
+		row.ExpiresAt,
+	)
+	if execErr == nil {
+		c.maybePruneOnWrite(ctx, db, now)
+	}
+	cancel()
+	release()
+
+	if execErr != nil {
+		c.resetIfCorrupt(db, execErr)
+
+		return
+	}
+
+	if row.ScopeKind == "vpc_blocked" || row.Status == "forbidden" || row.Status == "vpc_blocked" {
+		c.markCoverageDirty()
+	}
+}
+
+func (c *diskCache) isVPCBlocked(project string, now time.Time) bool {
+	if project == "" {
+		return false
+	}
+
+	row, ok := c.getIndexMeta("vpc_blocked", "", project, "")
+	if !ok {
+		return false
+	}
+
+	return row.ExpiresAt > now.UnixNano()
+}
+
+func (c *diskCache) markVPCBlocked(project, reason string, now time.Time) {
+	if project == "" {
+		return
+	}
+
+	c.putIndexMeta(indexMetaRow{
+		ScopeKind:    "vpc_blocked",
+		ProjectLower: strings.ToLower(strings.TrimSpace(project)),
+		Status:       "vpc_blocked",
+		Reason:       reason,
+		FetchedAt:    now.UnixNano(),
+		ExpiresAt:    now.Add(vpcBlockedTombstoneTTL).UnixNano(),
+	}, now)
+}
+
+// cachedCoverage returns the in-memory cached IndexCoverage, refreshing from
+// SQLite only when dirty or older than coverageRefreshInterval so keystroke
+// searches never run COUNT(*) per keystroke (M5).
+func (c *diskCache) cachedCoverage(now time.Time) IndexCoverage {
+	c.coverageMu.Lock()
+	if !c.coverageDirty && !c.coverageLoadedAt.IsZero() && now.Sub(c.coverageLoadedAt) < coverageRefreshInterval {
+		cov := c.coverage
+		c.coverageMu.Unlock()
+
+		return cov
+	}
+	c.coverageMu.Unlock()
+
+	cov, ok := c.queryCoverageFromDB(now)
+	if !ok {
+		c.coverageMu.Lock()
+		cov = c.coverage
+		c.coverageMu.Unlock()
+
+		return cov
+	}
+
+	c.coverageMu.Lock()
+	c.coverage = cov
+	c.coverageLoadedAt = now
+	c.coverageDirty = false
+	c.coverageMu.Unlock()
+
+	return cov
+}
+
+func (c *diskCache) queryCoverageFromDB(now time.Time) (IndexCoverage, bool) {
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		return IndexCoverage{}, false
+	}
+	defer release()
+
+	ctx := diskReadContext()
+	nowNS := now.UnixNano()
+
+	var cov IndexCoverage
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_cache`).Scan(&cov.KnownProjects)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_cache`).Scan(&cov.IndexedProjects)
+	_ = db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(DISTINCT project_lower)
+		   FROM index_meta
+		  WHERE (scope_kind = 'vpc_blocked' OR status IN ('forbidden', 'vpc_blocked'))
+		    AND expires_at > ?`,
+		nowNS,
+	).Scan(&cov.BlockedProjects)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_entry_cache`).Scan(&cov.KnownDatasets)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_cache`).Scan(&cov.IndexedDatasets)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_entry_cache`).Scan(&cov.IndexedTables)
+
+	return cov, true
+}

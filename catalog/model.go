@@ -26,6 +26,7 @@ const (
 	TableTypeExternal         TableType = "EXTERNAL"
 	TableTypeMaterializedView TableType = "MATERIALIZED_VIEW"
 	TableTypeSnapshot         TableType = "SNAPSHOT"
+	TableTypeClone            TableType = "CLONE"
 )
 
 // PartitionKind identifies time-based vs integer-range partitioning.

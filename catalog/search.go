@@ -58,19 +58,11 @@ func (s *Store) PutTableList(project, dataset string, tables []TableSummary) {
 	}
 
 	delete(s.negCache, negKey)
-	if len(clean) > 0 {
-		s.putTableListLocked(key, clean, now)
-	} else {
-		delete(s.tableLists, key)
-	}
+	s.putTableListLocked(key, clean, now, false)
 	s.mu.Unlock()
 
 	if s.disk != nil {
-		if len(clean) > 0 {
-			s.disk.putTableList(proj, ds, clean, now)
-		} else {
-			s.disk.deleteTableList(proj, ds)
-		}
+		s.disk.putTableList(proj, ds, clean, now)
 	}
 }
 
@@ -334,55 +326,6 @@ func prefixUpperBound(prefix string) (string, bool) {
 	return "", false
 }
 
-func (c *diskCache) writeTableListTx(
-	ctx context.Context,
-	db *sql.DB,
-	project, dataset string,
-	tables []TableSummary,
-	payload []byte,
-	fetchedAt int64,
-) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin table list tx: %w", err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	projLower := strings.ToLower(project)
-	dsLower := strings.ToLower(dataset)
-
-	if _, err := tx.ExecContext(
-		ctx,
-		`INSERT INTO table_list_cache (
-			project_lower, dataset_lower, project, dataset, payload, fetched_at
-		) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
-			project    = excluded.project,
-			dataset    = excluded.dataset,
-			payload    = excluded.payload,
-			fetched_at = excluded.fetched_at`,
-		projLower,
-		dsLower,
-		project,
-		dataset,
-		payload,
-		fetchedAt,
-	); err != nil {
-		return fmt.Errorf("upsert table_list_cache: %w", err)
-	}
-
-	if err := c.replaceTableListEntriesTx(ctx, tx, project, dataset, tables, fetchedAt); err != nil {
-		return err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit table list tx: %w", err)
-	}
-
-	return nil
-}
-
 func (c *diskCache) replaceTableListEntriesTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -423,55 +366,7 @@ func (c *diskCache) replaceTableListEntriesTx(
 		)
 	}
 
-	stmt, err := tx.PrepareContext(
-		ctx,
-		`INSERT INTO table_list_entry_cache (
-			project_lower, dataset_lower, table_lower,
-			project, dataset, table_name, table_type, friendly_name, fetched_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
-			project       = excluded.project,
-			dataset       = excluded.dataset,
-			table_name    = excluded.table_name,
-			table_type    = excluded.table_type,
-			friendly_name = excluded.friendly_name,
-			fetched_at    = excluded.fetched_at`,
-	)
-	if err != nil {
-		return fmt.Errorf("prepare table_list_entry_cache insert: %w", err)
-	}
-	defer func() { _ = stmt.Close() }()
-
-	for _, ts := range tables[:limit] {
-		if ts.Ref.Table == "" {
-			continue
-		}
-
-		if ts.Ref.Project != "" && !strings.EqualFold(ts.Ref.Project, project) {
-			continue
-		}
-
-		if ts.Ref.Dataset != "" && !strings.EqualFold(ts.Ref.Dataset, dataset) {
-			continue
-		}
-
-		if _, err := stmt.ExecContext(
-			ctx,
-			projLower,
-			dsLower,
-			strings.ToLower(ts.Ref.Table),
-			project,
-			dataset,
-			ts.Ref.Table,
-			string(ts.Type),
-			ts.FriendlyName,
-			fetchedAt,
-		); err != nil {
-			return fmt.Errorf("insert table_list_entry_cache: %w", err)
-		}
-	}
-
-	return nil
+	return insertTableListEntriesTx(ctx, tx, project, dataset, tables[:limit], fetchedAt)
 }
 
 type tableListBlobRow struct {

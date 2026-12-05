@@ -46,13 +46,21 @@ func TestM5SelectOldestEvictsAcrossAllTablesByMinFetchedAt(t *testing.T) {
 
 	ctx := t.Context()
 
-	// 1st eviction must choose latest_partition_cache (T0), NOT table_cache (T3).
+	// Tiered byte-cap eviction: Tier 1 heavy blobs (latest_partition_cache T0,
+	// then table_cache T3) are evicted by min fetched_at before Tier 2 search
+	// index tables (table_list_cache T1, then dataset_list_cache T2).
 	tbl, ids := selectOldestDiskRowIDs(ctx, db)
 	assert.Equal(t, "latest_partition_cache", tbl)
 	require.Len(t, ids, 1)
 	require.True(t, deleteDiskRowsBatch(ctx, db, tbl, ids))
 
-	// 2nd eviction must choose table_list_cache (T1) and also clear table_list_entry_cache.
+	tbl, ids = selectOldestDiskRowIDs(ctx, db)
+	assert.Equal(t, "table_cache", tbl)
+	require.Len(t, ids, 1)
+	require.True(t, deleteDiskRowsBatch(ctx, db, tbl, ids))
+
+	// Once Tier 1 is empty, Tier 2 chooses table_list_cache (T1) and cascades
+	// to table_list_entry_cache.
 	tbl, ids = selectOldestDiskRowIDs(ctx, db)
 	assert.Equal(t, "table_list_cache", tbl)
 	require.Len(t, ids, 1)
@@ -62,16 +70,16 @@ func TestM5SelectOldestEvictsAcrossAllTablesByMinFetchedAt(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM table_list_entry_cache WHERE project_lower = 'p' AND dataset_lower = 'old_ds'`).Scan(&entryCount))
 	assert.Zero(t, entryCount, "evicting table_list_cache must also remove companion table_list_entry_cache rows")
 
-	// 3rd eviction must choose dataset_list_cache (T2).
+	// Finally Tier 2 chooses dataset_list_cache (T2) and cascades to
+	// dataset_list_entry_cache.
 	tbl, ids = selectOldestDiskRowIDs(ctx, db)
 	assert.Equal(t, "dataset_list_cache", tbl)
 	require.Len(t, ids, 1)
 	require.True(t, deleteDiskRowsBatch(ctx, db, tbl, ids))
 
-	// 4th eviction chooses table_cache (T3) last.
-	tbl, ids = selectOldestDiskRowIDs(ctx, db)
-	assert.Equal(t, "table_cache", tbl)
-	require.Len(t, ids, 1)
+	var dsEntryCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dataset_list_entry_cache WHERE project_lower = 'old_proj'`).Scan(&dsEntryCount))
+	assert.Zero(t, dsEntryCount, "evicting dataset_list_cache must also remove companion dataset_list_entry_cache rows")
 }
 
 func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
@@ -82,13 +90,14 @@ func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
 	opts.CacheTTLSeconds = 3600
 
 	dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-	dc.maxBytes = 96 * 1024
+	dc.maxBytes = 220 * 1024
 	dc.pruneWriteInterval = 1
 	t.Cleanup(func() { _ = dc.Close() })
 
 	// Populate enough incompressible latest_partition_cache entries to exceed
-	// the 96 KiB cap (above the ~52 KiB empty-schema baseline).
-	for i := range 90 {
+	// the 220 KiB cap (above the ~144 KiB v2 empty-schema baseline).
+	const totalRows = 160
+	for i := range totalRows {
 		clock.Advance(time.Second)
 		ref := TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("lp_%03d", i)}
 		var pad strings.Builder
@@ -108,7 +117,7 @@ func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
 	_, _, oldestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_000"}, clock.Now())
 	assert.False(t, oldestOK, "oldest latest_partition_cache row should be evicted under byte cap")
 
-	_, _, newestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: "lp_089"}, clock.Now())
+	_, _, newestOK := dc.getLatestPartition(TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("lp_%03d", totalRows-1)}, clock.Now())
 	assert.True(t, newestOK, "newest latest_partition_cache row should remain cached")
 }
 

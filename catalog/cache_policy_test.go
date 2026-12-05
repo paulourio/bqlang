@@ -181,12 +181,16 @@ func TestCrossSessionCacheProjectTTLsTempDatasetsAndPositiveMatch(t *testing.T) 
 	_, ok = store1.WaitForTable(t.Context(), catalog.TableRef{Project: "curated-proj", Dataset: "_script_session", Table: "tmp_result"}, 2*time.Second)
 	require.True(t, ok, "temp _ dataset table resolves in memory during active session")
 
-	// Empty dataset list must NOT be negatively cached.
+	// Empty dataset list is cached (is_empty = 1) so bare DiscoverDatasets
+	// avoids repeated HTTP calls, while an explicit non-empty prefix miss
+	// still checks externally.
 	empty1, _ := store1.DiscoverDatasets(t.Context(), "empty-proj", 2*time.Second)
 	assert.Empty(t, empty1)
 	hitsBeforeEmptyRecheck := datasetListHits.Load()
 	_, _ = store1.DiscoverDatasets(t.Context(), "empty-proj", 2*time.Second)
-	assert.Greater(t, datasetListHits.Load(), hitsBeforeEmptyRecheck, "empty dataset list must always recheck externally")
+	assert.Equal(t, hitsBeforeEmptyRecheck, datasetListHits.Load(), "empty dataset list must reuse cached is_empty marker")
+	_, _ = store1.DiscoverDatasetsMatching(t.Context(), "empty-proj", "new_ds", 2*time.Second)
+	assert.Greater(t, datasetListHits.Load(), hitsBeforeEmptyRecheck, "non-empty prefix miss on empty project must still recheck externally")
 
 	require.NoError(t, store1.Close())
 
@@ -380,6 +384,7 @@ func TestDiskCacheExpirationAndTempDatasetCleanupPolicy(t *testing.T) {
 	insertRow("old-default-proj", "ds", "expired_25h", 25*time.Hour)
 	insertRow("extended-proj", "curated", "fresh_3d", 72*time.Hour)
 	insertRow("expired-extended", "curated", "expired_10d", 240*time.Hour)
+	insertRow("expired-swr", "archive", "expired_31d", 31*24*time.Hour)
 	// Also test expired row inside extended-proj itself (>7d) while keeping fresh_3d (<7d).
 	_, err = rawDB.ExecContext(
 		t.Context(),
@@ -432,14 +437,18 @@ func TestDiskCacheExpirationAndTempDatasetCleanupPolicy(t *testing.T) {
 
 	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'default-proj' AND table_lower = 'fresh_tbl'`))
 	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'old-default-proj'`), "25h default-TTL table must be pruned")
-	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM dataset_list_cache WHERE project_lower = 'old-default-proj'`), "25h default-TTL dataset list must be pruned")
-	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE project_lower = 'old-default-proj'`), "25h default-TTL table list must be pruned")
+	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM dataset_list_cache WHERE project_lower = 'old-default-proj'`), "25h dataset list is retained for SWR search within 30d RetentionTTL")
+	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE project_lower = 'old-default-proj'`), "25h table list is retained for SWR search within 30d RetentionTTL")
 
 	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'extended-proj' AND table_lower = 'fresh_3d'`), "3d table in 7d extended project must be retained")
 	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'extended-proj' AND table_lower = 'stale_10d'`), "10d table in 7d extended project must be pruned")
-	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'expired-extended'`), "10d extended project rows must be pruned")
-	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM dataset_list_cache WHERE project_lower = 'expired-extended'`))
-	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE project_lower = 'expired-extended'`))
+	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'expired-extended'`), "10d extended project table_cache rows must be pruned")
+	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM dataset_list_cache WHERE project_lower = 'expired-extended'`), "10d dataset list is retained within 30d RetentionTTL")
+	assert.Equal(t, 1, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE project_lower = 'expired-extended'`), "10d table list is retained within 30d RetentionTTL")
+
+	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE project_lower = 'expired-swr'`), "31d table_cache rows must be pruned")
+	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM dataset_list_cache WHERE project_lower = 'expired-swr'`), "31d dataset list past 30d RetentionTTL must be pruned")
+	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE project_lower = 'expired-swr'`), "31d table list past 30d RetentionTTL must be pruned")
 
 	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\'`), "_-prefixed temp datasets must be pruned from table_cache")
 	assert.Equal(t, 0, countRows(`SELECT COUNT(*) FROM table_list_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\'`), "_-prefixed temp datasets must be pruned from table_list_cache")

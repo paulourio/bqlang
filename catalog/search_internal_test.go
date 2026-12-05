@@ -4,8 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,7 +102,7 @@ func TestDiskCacheBackfillsLegacyTableListCache(t *testing.T) {
 
 	var userVersion int
 	require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&userVersion))
-	assert.Equal(t, tableListEntrySchemaVersion, userVersion)
+	assert.Equal(t, catalogIndexSchemaVersion, userVersion)
 }
 
 func TestSearchCachedTablesBoundsAndPruningSync(t *testing.T) {
@@ -234,4 +237,419 @@ func TestDiskCacheSearchSpawnsNoGoroutines(t *testing.T) {
 	created := goroutinesCreated(t) - before
 
 	assert.Less(t, created, uint64(10), "disk search queries must use non-cancellable diskReadContext")
+}
+
+func TestSchemaV1ToV2MigrationBackfillsDatasetsAndShardBase(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	dbPath := filepath.Join(cacheDir, DiskCacheFilename)
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	rawDB, err := sql.Open(sqliteDriverName, sqliteCacheDSN(dbPath))
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(t.Context(), `
+		CREATE TABLE table_cache (
+			project_lower TEXT NOT NULL, dataset_lower TEXT NOT NULL, table_lower TEXT NOT NULL,
+			project TEXT NOT NULL, dataset TEXT NOT NULL, table_name TEXT NOT NULL,
+			table_type TEXT NOT NULL DEFAULT '', friendly_name TEXT NOT NULL DEFAULT '',
+			payload BLOB NOT NULL, fetched_at INTEGER NOT NULL,
+			PRIMARY KEY (project_lower, dataset_lower, table_lower)
+		);
+		CREATE TABLE dataset_list_cache (
+			project_lower TEXT PRIMARY KEY, project TEXT NOT NULL, payload BLOB NOT NULL, fetched_at INTEGER NOT NULL
+		);
+		CREATE TABLE table_list_cache (
+			project_lower TEXT NOT NULL, dataset_lower TEXT NOT NULL,
+			project TEXT NOT NULL, dataset TEXT NOT NULL, payload BLOB NOT NULL, fetched_at INTEGER NOT NULL,
+			PRIMARY KEY (project_lower, dataset_lower)
+		);
+		CREATE TABLE table_list_entry_cache (
+			project_lower TEXT NOT NULL, dataset_lower TEXT NOT NULL, table_lower TEXT NOT NULL,
+			project TEXT NOT NULL, dataset TEXT NOT NULL, table_name TEXT NOT NULL,
+			table_type TEXT NOT NULL DEFAULT '', friendly_name TEXT NOT NULL DEFAULT '',
+			fetched_at INTEGER NOT NULL,
+			PRIMARY KEY (project_lower, dataset_lower, table_lower)
+		);
+		PRAGMA user_version = 1;
+	`)
+	require.NoError(t, err)
+
+	dsBlob, err := compressPayload([]byte(`["analytics","sales","_temp_ignore"]`))
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(
+		t.Context(),
+		`INSERT INTO dataset_list_cache (project_lower, project, payload, fetched_at) VALUES (?, ?, ?, ?)`,
+		"corp-prod", "corp-prod", dsBlob, now.UnixNano(),
+	)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(
+		t.Context(),
+		`INSERT INTO table_list_entry_cache (
+			project_lower, dataset_lower, table_lower,
+			project, dataset, table_name, table_type, friendly_name, fetched_at
+		) VALUES
+			('corp-prod', 'analytics', 'events_20261204', 'corp-prod', 'analytics', 'events_20261204', 'TABLE', '', ?),
+			('corp-prod', 'analytics', 'events_20261205', 'corp-prod', 'analytics', 'events_20261205', 'TABLE', '', ?),
+			('corp-prod', 'analytics', 'events_view_20261205', 'corp-prod', 'analytics', 'events_view_20261205', 'VIEW', '', ?)`,
+		now.UnixNano(), now.UnixNano(), now.UnixNano(),
+	)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = cacheDir
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Trigger migration via SWR search.
+	upd := store.SearchCached(SearchRequest{Query: "events"})
+	require.NotEmpty(t, upd.Hits)
+
+	var foundGroup bool
+	for _, h := range upd.Hits {
+		if h.Kind == SearchKindShardGroup && h.Name == "events_" {
+			foundGroup = true
+			assert.Equal(t, 2, h.ShardCount)
+			assert.Equal(t, "events_20261205", h.NewestShard)
+		}
+		if h.Name == "events_view_20261205" {
+			assert.Equal(t, SearchKindTable, h.Kind, "VIEW with YYYYMMDD suffix must not collapse as shard group")
+		}
+	}
+	assert.True(t, foundGroup, "v1 -> v2 migration must backfill shard_base_lower for existing TABLE rows")
+
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	defer release()
+
+	var userVersion int
+	require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&userVersion))
+	assert.Equal(t, catalogIndexSchemaVersion, userVersion)
+
+	var dsCount int
+	var loc string
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM dataset_list_entry_cache WHERE project_lower = 'corp-prod'`).Scan(&dsCount))
+	assert.Equal(t, 2, dsCount, "v1 -> v2 migration must backfill non-temp datasets into dataset_list_entry_cache")
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT location FROM dataset_list_entry_cache WHERE project_lower = 'corp-prod' AND dataset_lower = 'analytics'`).Scan(&loc))
+	assert.Empty(t, loc, "backfilled dataset rows leave location empty so regional IS triggers one datasets.list refresh")
+}
+
+func TestPartialAndEmptyParentRowsSurviveOrphanCascade(t *testing.T) {
+	t.Parallel()
+
+	cur := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	dc := newDiskCache(opts.CacheDir, buildCacheTTLPolicy(opts), nil, func() time.Time { return cur })
+	dc.maxLists = 2
+	t.Cleanup(func() { _ = dc.Close() })
+
+	// T0: oldest normal dataset (will be evicted when maxLists = 2 is exceeded).
+	dc.putTableListWithFlags("p1", "ds_evicted", []TableSummary{
+		{Ref: TableRef{Project: "p1", Dataset: "ds_evicted", Table: "old_tbl"}, Type: TableTypeTable},
+	}, false, cur)
+
+	// T1: partial dataset (must write parent table_list_cache row with is_partial = 1, payload = '[]').
+	cur = cur.Add(time.Minute)
+	dc.putTableListWithFlags("p2", "ds_partial", []TableSummary{
+		{Ref: TableRef{Project: "p2", Dataset: "ds_partial", Table: "partial_tbl"}, Type: TableTypeTable},
+	}, true, cur)
+
+	// T2: empty dataset (must write parent table_list_cache row with is_empty = 1, payload = '[]').
+	cur = cur.Add(time.Minute)
+	dc.putTableListWithFlags("p3", "ds_empty", nil, false, cur)
+
+	// Enforce caps: ds_evicted (T0) is evicted; ds_partial (T1) and ds_empty (T2) must survive!
+	dc.pruneNow(cur)
+
+	// getTableList skips is_partial = 1 rows and returns []TableSummary{}, true on fresh is_empty = 1 rows.
+	_, _, partialOK := dc.getTableList("p2", "ds_partial", cur)
+	assert.False(t, partialOK, "getTableList must skip is_partial = 1 datasets")
+
+	emptyTables, _, emptyOK := dc.getTableList("p3", "ds_empty", cur)
+	assert.True(t, emptyOK, "getTableList must return ok=true on fresh is_empty = 1 datasets")
+	assert.Empty(t, emptyTables)
+
+	db, release, err := dc.acquireDB(false)
+	require.NoError(t, err)
+	defer release()
+
+	var partialEntries, evictedEntries int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM table_list_entry_cache WHERE dataset_lower = 'ds_partial'`).Scan(&partialEntries))
+	assert.Equal(t, 1, partialEntries, "partial dataset entries must survive unrelated enforceRowCap orphan cascade (M3)")
+
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM table_list_entry_cache WHERE dataset_lower = 'ds_evicted'`).Scan(&evictedEntries))
+	assert.Equal(t, 0, evictedEntries, "evicted oldest dataset must cascade delete its entries")
+}
+
+func TestZeroTTLOptOutDisablesDiskIndexPersistence(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = cacheDir
+	opts.CacheTTLSeconds = 0 // Disk caching disabled.
+
+	store, err := NewStore(opts, WithIndexConfig(IndexConfig{RetentionTTL: 30 * 24 * time.Hour}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutProjects([]ProjectSummary{{ID: "proj-optout", FriendlyName: "Opt Out"}})
+	store.PutDatasetList("proj-optout", []DatasetSummary{{Ref: DatasetRef{Project: "proj-optout", Dataset: "ds1"}}})
+	store.PutTableList("proj-optout", "ds1", []TableSummary{{Ref: TableRef{Project: "proj-optout", Dataset: "ds1", Table: "t1"}}})
+
+	_, statErr := os.Stat(filepath.Join(cacheDir, DiskCacheFilename))
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "CacheTTLSeconds <= 0 must not persist index rows or create cache.db")
+}
+
+func TestTieredByteCapEvictsTableBlobsBeforeSearchIndex(t *testing.T) {
+	t.Parallel()
+
+	clock := &testClock{now: time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)}
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheTTLSeconds = 3600
+
+	dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
+	dc.maxBytes = 240 * 1024
+	dc.pruneWriteInterval = 1
+	t.Cleanup(func() { _ = dc.Close() })
+
+	// Seed search index rows at T0 (older than all table_cache blobs!).
+	dc.putProjects([]ProjectSummary{{ID: "idx-proj", FriendlyName: "Index Project"}}, clock.Now())
+	dc.putDatasetListSummaries("idx-proj", []DatasetSummary{
+		{Ref: DatasetRef{Project: "idx-proj", Dataset: "idx_ds"}, Location: "US", Type: "DEFAULT"},
+	}, false, clock.Now())
+	dc.putTableList("idx-proj", "idx_ds", []TableSummary{
+		{Ref: TableRef{Project: "idx-proj", Dataset: "idx_ds", Table: "preserved_search_tbl"}, Type: TableTypeTable},
+	}, clock.Now())
+
+	// Populate heavy table_cache blobs at T1..T90 to push cache.db over maxBytes.
+	for i := range 90 {
+		clock.Advance(time.Second)
+		cols := make([]ColumnMeta, 120)
+		for j := range cols {
+			cols[j] = ColumnMeta{
+				Name:        fmt.Sprintf("col_%d_%d", i, j),
+				Type:        "STRING",
+				Description: fmt.Sprintf("blob_%d_%d_%s", i, j, strconv.FormatInt(int64(i*997+j*131+j*j), 36)),
+			}
+		}
+		dc.putTable(&TableMeta{
+			Ref:    TableRef{Project: "blob-proj", Dataset: "blob_ds", Table: fmt.Sprintf("heavy_%03d", i)},
+			Type:   TableTypeTable,
+			Schema: cols,
+		}, clock.Now())
+	}
+
+	// Old heavy table_cache blob must be evicted, while older search index rows stay intact!
+	_, _, oldBlobOK := dc.getTable(TableRef{Project: "blob-proj", Dataset: "blob_ds", Table: "heavy_000"}, clock.Now())
+	assert.False(t, oldBlobOK, "oldest heavy table_cache blob must be evicted under byte cap")
+
+	tables, _, listOK := dc.getTableList("idx-proj", "idx_ds", clock.Now())
+	require.True(t, listOK, "search index table_list_cache must survive while table_cache absorbs byte-cap eviction")
+	require.Len(t, tables, 1)
+	assert.Equal(t, "preserved_search_tbl", tables[0].Ref.Table)
+}
+
+func TestSearchQueryPlansUseExpectedIndexes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTableList("p1", "sales", []TableSummary{
+		{Ref: TableRef{Project: "p1", Dataset: "sales", Table: "events_20261204"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "p1", Dataset: "sales", Table: "events_20261205"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "p1", Dataset: "sales", Table: "orders_daily"}, Type: TableTypeTable},
+	})
+
+	db, release, err := store.disk.acquireDB(false)
+	require.NoError(t, err)
+	defer release()
+
+	explain := func(query string, args ...any) string {
+		rows, qErr := db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
+		require.NoError(t, qErr)
+		defer func() { _ = rows.Close() }()
+
+		var b strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &notused, &detail))
+			b.WriteString(detail)
+			b.WriteByte('\n')
+		}
+		require.NoError(t, rows.Err())
+
+		return b.String()
+	}
+
+	cutoff := now.Add(-30 * 24 * time.Hour).UnixNano()
+
+	// 1. 2-segment ds.tbl lookup uses idx_table_list_entry_ds_table.
+	plan2Seg := explain(
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		   FROM table_list_entry_cache
+		  WHERE dataset_lower = ?
+		    AND table_lower >= ? AND table_lower < ?
+		    AND +fetched_at >= ?
+		  ORDER BY table_lower ASC
+		  LIMIT ?`,
+		"sales", "ord", "ore", cutoff, 256,
+	)
+	assert.Contains(t, plan2Seg, "idx_table_list_entry_ds_table", "2-segment ds.tbl query must use idx_table_list_entry_ds_table: %s", plan2Seg)
+
+	// 2. 1-segment shard prefix lookup uses idx_table_list_entry_shard without TEMP B-TREE for GROUP BY.
+	planShard := explain(
+		`SELECT project, dataset, shard_base_lower, MAX(table_name), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
+		   FROM table_list_entry_cache
+		  WHERE shard_base_lower >= ? AND shard_base_lower < ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		  GROUP BY shard_base_lower, project_lower, dataset_lower
+		 HAVING MAX(fetched_at) >= ?
+		  LIMIT ?`,
+		"ev", "ew", cutoff, 256,
+	)
+	assert.Contains(t, planShard, "idx_table_list_entry_shard", "shard prefix query must use idx_table_list_entry_shard: %s", planShard)
+	assert.NotContains(t, planShard, "TEMP B-TREE", "shard prefix GROUP BY must follow index order without TEMP B-TREE: %s", planShard)
+
+	// 3. 1-segment substring lookup avoids idx_table_list_entry_fetched and TEMP B-TREE sort.
+	planSub := explain(
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		   FROM table_list_entry_cache
+		  WHERE shard_base_lower = ''
+		    AND instr(table_lower, ?) > 1
+		    AND +fetched_at >= ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		  LIMIT ?`,
+		"daily", cutoff, 256,
+	)
+	assert.NotContains(t, planSub, "idx_table_list_entry_fetched", "substring scan must not pick idx_table_list_entry_fetched: %s", planSub)
+	assert.NotContains(t, planSub, "TEMP B-TREE", "substring scan must not build a TEMP B-TREE: %s", planSub)
+}
+
+func TestDiskIndexDatasetAndProjectBoundsControlVsOverBound(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("maxIndexedDatasetsPerProject caps indexed datasets per project", func(t *testing.T) {
+		t.Parallel()
+
+		opts := bqconfig.DefaultLSPOptions()
+		opts.CacheDir = t.TempDir()
+		opts.CacheTTLSeconds = 3600
+
+		store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+		require.NoError(t, err)
+		store.disk.maxIndexedDatasets = 3
+
+		// Control: 3 datasets at bound are all indexed.
+		store.PutDatasetList("proj_ctrl", []DatasetSummary{
+			{Ref: DatasetRef{Project: "proj_ctrl", Dataset: "ctrl_1"}},
+			{Ref: DatasetRef{Project: "proj_ctrl", Dataset: "ctrl_2"}},
+			{Ref: DatasetRef{Project: "proj_ctrl", Dataset: "ctrl_3"}},
+		})
+
+		// Over bound: 5 datasets indexes only the first 3 on disk.
+		store.PutDatasetList("proj_over", []DatasetSummary{
+			{Ref: DatasetRef{Project: "proj_over", Dataset: "over_1"}},
+			{Ref: DatasetRef{Project: "proj_over", Dataset: "over_2"}},
+			{Ref: DatasetRef{Project: "proj_over", Dataset: "over_3"}},
+			{Ref: DatasetRef{Project: "proj_over", Dataset: "over_4"}},
+			{Ref: DatasetRef{Project: "proj_over", Dataset: "over_5"}},
+		})
+		require.NoError(t, store.Close())
+
+		cold, err := NewStore(opts, WithClock(func() time.Time { return now }))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cold.Close() })
+
+		ctrlHits := cold.SearchCached(SearchRequest{Query: "ctrl_", Kinds: []SearchObjectKind{SearchKindDataset}})
+		assert.Len(t, ctrlHits.Hits, 3, "control at bound keeps every dataset")
+
+		overHits := cold.SearchCached(SearchRequest{Query: "over_", Kinds: []SearchObjectKind{SearchKindDataset}})
+		assert.Len(t, overHits.Hits, 3, "over-bound project indexes only maxIndexedDatasets rows")
+	})
+
+	t.Run("maxDiskCacheProjects caps persisted project_cache rows", func(t *testing.T) {
+		t.Parallel()
+
+		opts := bqconfig.DefaultLSPOptions()
+		opts.CacheDir = t.TempDir()
+		opts.CacheTTLSeconds = 3600
+
+		store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+		require.NoError(t, err)
+		store.disk.maxProjects = 3
+
+		// Control: 3 projects at bound are all persisted.
+		store.PutProjects([]ProjectSummary{
+			{ID: "p-ctrl-1"}, {ID: "p-ctrl-2"}, {ID: "p-ctrl-3"},
+		})
+
+		db, release, err := store.disk.acquireDB(false)
+		require.NoError(t, err)
+		var count int
+		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM project_cache`).Scan(&count))
+		release()
+		assert.Equal(t, 3, count)
+
+		// Over bound: adding 2 more and pruning caps project_cache at 3.
+		store.PutProjects([]ProjectSummary{
+			{ID: "p-over-1"}, {ID: "p-over-2"},
+		})
+		store.PruneExpired()
+
+		db, release, err = store.disk.acquireDB(false)
+		require.NoError(t, err)
+		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM project_cache`).Scan(&count))
+		release()
+		assert.Equal(t, 3, count, "enforceRowCap must bound project_cache to maxProjects")
+		require.NoError(t, store.Close())
+	})
+}
+
+// TestSearchCachedSpawnsNoGoroutines runs serially to assert SWR search
+// executes purely on diskReadContext without spawning per-call goroutines.
+func TestSearchCachedSpawnsNoGoroutines(t *testing.T) {
+	now := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	s := newDiskOnlyStore(t, t.TempDir(), func() time.Time { return now })
+	s.PutProjects([]ProjectSummary{{ID: "proj2", FriendlyName: "Orders Project"}})
+	s.PutDatasetList("proj2", []DatasetSummary{{Ref: DatasetRef{Project: "proj2", Dataset: "orders_ds"}, Location: "US"}})
+	s.PutTableList("proj2", "orders_ds", []TableSummary{
+		{Ref: TableRef{Project: "proj2", Dataset: "orders_ds", Table: "orders_20300101"}, Type: TableTypeTable},
+		{Ref: TableRef{Project: "proj2", Dataset: "orders_ds", Table: "orders_20300102"}, Type: TableTypeTable},
+	})
+
+	upd := s.SearchCached(SearchRequest{Query: "ord"})
+	require.NotEmpty(t, upd.Hits)
+
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+
+	before := goroutinesCreated(t)
+	for range 100 {
+		upd = s.SearchCached(SearchRequest{Query: "ord"})
+		require.NotEmpty(t, upd.Hits)
+	}
+	created := goroutinesCreated(t) - before
+
+	assert.Less(t, created, uint64(10), "SearchCached must use diskReadContext and cached coverage without spawning goroutines")
 }

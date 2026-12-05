@@ -1,0 +1,265 @@
+package catalog
+
+import (
+	"maps"
+	"slices"
+	"time"
+)
+
+// SearchObjectKind identifies the catalog object kind represented by a SearchHit.
+type SearchObjectKind string
+
+// Supported SearchObjectKind values.
+const (
+	SearchKindProject    SearchObjectKind = "project"
+	SearchKindDataset    SearchObjectKind = "dataset"
+	SearchKindTable      SearchObjectKind = "table"
+	SearchKindShardGroup SearchObjectKind = "shard_group"
+	SearchKindRoutine    SearchObjectKind = "routine" // memory-only opportunistic hits in v1
+	SearchKindModel      SearchObjectKind = "model"   // memory-only opportunistic hits in v1
+)
+
+// SearchSource identifies which storage or API layer produced a SearchHit.
+type SearchSource string
+
+// Supported SearchSource values.
+const (
+	SearchSourceMemory            SearchSource = "memory"
+	SearchSourceDiskCache         SearchSource = "cache_db"
+	SearchSourceBigQueryList      SearchSource = "bigquery_list"
+	SearchSourceInformationSchema SearchSource = "information_schema"
+)
+
+// SearchPhase identifies the delivery stage of a SearchUpdate.
+type SearchPhase string
+
+// Supported SearchPhase values.
+const (
+	SearchPhaseLocal  SearchPhase = "local"
+	SearchPhaseRemote SearchPhase = "remote"
+	SearchPhaseDone   SearchPhase = "done"
+)
+
+// ProjectSummary holds lightweight metadata returned by projects.list.
+type ProjectSummary struct {
+	ID           string `json:"id"`
+	FriendlyName string `json:"friendlyName,omitempty"`
+}
+
+// DatasetSummary holds lightweight metadata returned by datasets.list.
+type DatasetSummary struct {
+	Ref          DatasetRef `json:"datasetReference"`
+	FriendlyName string     `json:"friendlyName,omitempty"`
+	Location     string     `json:"location,omitempty"`
+	Type         string     `json:"type,omitempty"` // DEFAULT, LINKED, EXTERNAL, BIGLAKE_ICEBERG, etc.
+}
+
+// DatasetListPage holds the normalized result of a datasets.list call,
+// including any unreachable regions reported by BigQuery during partial outages.
+type DatasetListPage struct {
+	Datasets    []DatasetSummary
+	Unreachable []string
+	ETag        string
+	Truncated   bool
+}
+
+// SearchHit represents a single project, dataset, table, shard group, routine,
+// or model matched by Store.SearchCached or Store.Search.
+type SearchHit struct {
+	Kind         SearchObjectKind `json:"kind"`
+	Project      string           `json:"project"`
+	Dataset      string           `json:"dataset,omitempty"`
+	Name         string           `json:"name"`
+	NewestShard  string           `json:"newestShard,omitempty"` // concrete latest YYYYMMDD table for shard_group
+	TableType    TableType        `json:"tableType,omitempty"`
+	RoutineType  string           `json:"routineType,omitempty"`
+	ModelType    string           `json:"modelType,omitempty"`
+	FriendlyName string           `json:"friendlyName,omitempty"`
+	Location     string           `json:"location,omitempty"`
+	ShardCount   int              `json:"shardCount,omitempty"`
+	Stale        bool             `json:"stale,omitempty"`
+	Source       SearchSource     `json:"source"`
+}
+
+// IndexScope targets one project, one dataset, or the full catalog (empty fields)
+// for explicit prefetching or refresh.
+type IndexScope struct {
+	Project string
+	Dataset string
+	Force   bool // bypass freshness check (used for explicit user refresh)
+}
+
+const (
+	defaultMaxIndexedProjects       = 250
+	defaultIndexRetentionTTL        = 30 * 24 * time.Hour
+	defaultHotRefreshTTL            = 1 * time.Hour
+	defaultWarmRefreshTTL           = 24 * time.Hour
+	defaultColdRefreshTTL           = 7 * 24 * time.Hour
+	defaultStaticRefreshTTL         = 7 * 24 * time.Hour
+	defaultBulkRefreshThreshold     = 8
+	defaultInfoSchemaMaxPerDataset  = 10_000
+	defaultInfoSchemaMaxTotalRows   = 50_000
+	defaultInfoSchemaMaxBytesBilled = 100 << 20 // 100 MiB
+	defaultIndexMaxConcurrency      = 2
+	defaultIndexMaxRequestsPerSec   = 3.0
+)
+
+// IndexConfig controls cross-project catalog index retention, scope caps,
+// adaptive refresh cadences, and optional regional INFORMATION_SCHEMA loading.
+type IndexConfig struct {
+	Enabled                  bool              // default false (opt-in on coordinator Store only)
+	BillingProject           string            // billing project for INFORMATION_SCHEMA jobs
+	Location                 string            // optional region filter (e.g. "US"); empty indexes all dataset locations
+	PriorityProjects         []string          // pinned/billing/starred projects indexed first
+	PriorityDatasets         []DatasetRef      // starred datasets treated as hot
+	IncludeProjects          []string          // optional glob allowlist (e.g. "corp-prod-*")
+	ExcludeProjects          []string          // optional glob denylist (e.g. "*-dev")
+	MaxIndexedProjects       int               // default 250 when <= 0 and UnlimitedProjects is false
+	UnlimitedProjects        bool              // true disables the MaxIndexedProjects cap
+	RetentionTTL             time.Duration     // disk retention for SWR search index (default 30d)
+	HotRefreshTTL            time.Duration     // base refresh cadence for hot dynamic targets (default 1h)
+	WarmRefreshTTL           time.Duration     // base refresh cadence for warm dynamic targets (default 24h)
+	ColdRefreshTTL           time.Duration     // refresh cadence for cold targets (default 7d)
+	StaticRefreshTTL         time.Duration     // backoff cap for stable/distribution targets (default 7d)
+	UseInformationSchema     bool              // default false (opt-in; Phase 4)
+	BulkRefreshThreshold     int               // min stale datasets in (project, location) for IS (default 8)
+	InfoSchemaMaxPerDataset  int               // QUALIFY per-dataset cap (default 10_000)
+	InfoSchemaMaxTotalRows   int               // outer LIMIT cap per (project, location) (default 50_000)
+	InfoSchemaMaxBytesBilled int64             // maximumBytesBilled safety cap (default 100 MiB)
+	InfoSchemaLabels         map[string]string // optional BigQuery job labels
+	MaxConcurrency           int               // background .list workers (default 2)
+	MaxRequestsPerSecond     float64           // background .list token-bucket rate (default 3.0)
+}
+
+// DefaultIndexConfig returns the library-default IndexConfig with background
+// indexing and INFORMATION_SCHEMA disabled, a 30-day SWR retention window, and
+// a 250-project default scope cap.
+func DefaultIndexConfig() IndexConfig {
+	return IndexConfig{
+		Enabled:                  false,
+		MaxIndexedProjects:       defaultMaxIndexedProjects,
+		RetentionTTL:             defaultIndexRetentionTTL,
+		HotRefreshTTL:            defaultHotRefreshTTL,
+		WarmRefreshTTL:           defaultWarmRefreshTTL,
+		ColdRefreshTTL:           defaultColdRefreshTTL,
+		StaticRefreshTTL:         defaultStaticRefreshTTL,
+		UseInformationSchema:     false,
+		BulkRefreshThreshold:     defaultBulkRefreshThreshold,
+		InfoSchemaMaxPerDataset:  defaultInfoSchemaMaxPerDataset,
+		InfoSchemaMaxTotalRows:   defaultInfoSchemaMaxTotalRows,
+		InfoSchemaMaxBytesBilled: defaultInfoSchemaMaxBytesBilled,
+		MaxConcurrency:           defaultIndexMaxConcurrency,
+		MaxRequestsPerSecond:     defaultIndexMaxRequestsPerSec,
+	}
+}
+
+func normalizeIndexConfig(cfg IndexConfig) IndexConfig {
+	out := cfg
+	out.PriorityProjects = slices.Clone(cfg.PriorityProjects)
+	out.PriorityDatasets = slices.Clone(cfg.PriorityDatasets)
+	out.IncludeProjects = slices.Clone(cfg.IncludeProjects)
+	out.ExcludeProjects = slices.Clone(cfg.ExcludeProjects)
+	if cfg.InfoSchemaLabels != nil {
+		out.InfoSchemaLabels = maps.Clone(cfg.InfoSchemaLabels)
+	}
+
+	if !out.UnlimitedProjects && out.MaxIndexedProjects <= 0 {
+		out.MaxIndexedProjects = defaultMaxIndexedProjects
+	}
+
+	if out.RetentionTTL <= 0 {
+		out.RetentionTTL = defaultIndexRetentionTTL
+	}
+
+	if out.HotRefreshTTL <= 0 {
+		out.HotRefreshTTL = defaultHotRefreshTTL
+	}
+
+	if out.WarmRefreshTTL <= 0 {
+		out.WarmRefreshTTL = defaultWarmRefreshTTL
+	}
+
+	if out.ColdRefreshTTL <= 0 {
+		out.ColdRefreshTTL = defaultColdRefreshTTL
+	}
+
+	if out.StaticRefreshTTL <= 0 {
+		out.StaticRefreshTTL = defaultStaticRefreshTTL
+	}
+
+	if out.BulkRefreshThreshold <= 0 {
+		out.BulkRefreshThreshold = defaultBulkRefreshThreshold
+	}
+
+	if out.InfoSchemaMaxPerDataset <= 0 {
+		out.InfoSchemaMaxPerDataset = defaultInfoSchemaMaxPerDataset
+	}
+
+	if out.InfoSchemaMaxTotalRows <= 0 {
+		out.InfoSchemaMaxTotalRows = defaultInfoSchemaMaxTotalRows
+	}
+
+	if out.InfoSchemaMaxBytesBilled <= 0 {
+		out.InfoSchemaMaxBytesBilled = defaultInfoSchemaMaxBytesBilled
+	}
+
+	if out.MaxConcurrency <= 0 {
+		out.MaxConcurrency = defaultIndexMaxConcurrency
+	}
+
+	if out.MaxRequestsPerSecond <= 0 {
+		out.MaxRequestsPerSecond = defaultIndexMaxRequestsPerSec
+	}
+
+	return out
+}
+
+// IndexCoverage summarizes how many catalog objects are known, indexed, or
+// blocked in the local index.
+type IndexCoverage struct {
+	KnownProjects   int `json:"knownProjects"`
+	IndexedProjects int `json:"indexedProjects"`
+	BlockedProjects int `json:"blockedProjects"` // VPC-SC, 403, or ExcludeProjects
+	KnownDatasets   int `json:"knownDatasets"`
+	IndexedDatasets int `json:"indexedDatasets"`
+	IndexedTables   int `json:"indexedTables"`
+}
+
+// CatalogIndexStatus describes the current state of the background catalog indexer.
+//
+//nolint:revive // Public API name CatalogIndexStatus is part of the catalog search specification.
+type CatalogIndexStatus struct {
+	Enabled         bool          `json:"enabled"`
+	Running         bool          `json:"running"`
+	LeaseHeld       bool          `json:"leaseHeld"`
+	Stage           string        `json:"stage,omitempty"`
+	ActiveSource    SearchSource  `json:"activeSource"`
+	Coverage        IndexCoverage `json:"coverage"`
+	LastFullIndexAt time.Time     `json:"lastFullIndexAt,omitzero"`
+	RateLimited     bool          `json:"rateLimited,omitempty"`
+	LastError       string        `json:"lastError,omitempty"`
+	LastErrorAt     time.Time     `json:"lastErrorAt,omitzero"`
+}
+
+// SearchRequest specifies parameters for Store.SearchCached and Store.Search.
+type SearchRequest struct {
+	Query                string
+	Limit                int
+	Kinds                []SearchObjectKind
+	Projects             []string
+	PriorityProjects     []string
+	PriorityDatasets     []DatasetRef
+	LocalOnly            bool
+	DisableShardCollapse bool
+}
+
+// SearchUpdate reports local or completed search results alongside coverage
+// metadata.
+type SearchUpdate struct {
+	Phase          SearchPhase    `json:"phase"`
+	Hits           []SearchHit    `json:"hits"`
+	SourcesQueried []SearchSource `json:"sourcesQueried"`
+	Coverage       IndexCoverage  `json:"coverage"`
+	Truncated      bool           `json:"truncated,omitempty"`
+	Err            error          `json:"-"`
+}

@@ -31,15 +31,20 @@ const (
 	defaultMaxResponseSize = 16 << 20 // 16 MiB
 	maxListPages           = 50
 	gcloudTokenTTL         = 5 * time.Minute
+	projectsListFields     = "etag,nextPageToken,projects(id,projectReference/projectId,friendlyName)"
+	datasetsListFields     = "etag,nextPageToken,unreachable,datasets(datasetReference,friendlyName,location,type)"
+	tablesListFields       = "etag,nextPageToken,tables(tableReference,type,friendlyName,creationTime)"
 )
 
 // Sentinel errors returned by RestClient.
 var (
-	ErrTableNotFound   = errors.New("bigquery table not found")
-	ErrUnauthorized    = errors.New("bigquery request unauthorized")
-	ErrInvalidTableRef = errors.New("invalid bigquery table reference")
-	ErrDryRunRejected  = errors.New("bigquery dry run rejected")
-	ErrAPIError        = errors.New("bigquery api error")
+	ErrTableNotFound      = errors.New("bigquery table not found")
+	ErrUnauthorized       = errors.New("bigquery request unauthorized")
+	ErrInvalidTableRef    = errors.New("invalid bigquery table reference")
+	ErrDryRunRejected     = errors.New("bigquery dry run rejected")
+	ErrAPIError           = errors.New("bigquery api error")
+	ErrRateLimited        = errors.New("bigquery rate limit exceeded")
+	ErrVPCServiceControls = fmt.Errorf("%w: vpc service controls", ErrUnauthorized)
 )
 
 // TokenProvider supplies OAuth2 bearer tokens for BigQuery REST requests.
@@ -56,20 +61,66 @@ type TableSummary struct {
 	Ref          TableRef  `json:"tableReference"`
 	Type         TableType `json:"type,omitempty"`
 	FriendlyName string    `json:"friendlyName,omitempty"`
+	CreationTime time.Time `json:"creationTime,omitzero"`
 }
 
-type datasetListResponse struct {
-	Datasets      []datasetListEntry `json:"datasets,omitempty"`
+type projectListResponse struct {
+	Etag          string             `json:"etag,omitempty"`
+	Projects      []projectListEntry `json:"projects,omitempty"`
 	NextPageToken string             `json:"nextPageToken,omitempty"`
 }
 
-type datasetListEntry struct {
-	Ref DatasetRef `json:"datasetReference"`
+type projectListEntry struct {
+	ID               string           `json:"id,omitempty"`
+	ProjectReference projectReference `json:"projectReference"`
+	FriendlyName     string           `json:"friendlyName,omitempty"`
+}
+
+type projectReference struct {
+	ProjectID string `json:"projectId,omitempty"`
+}
+
+type datasetListResponse struct {
+	Etag          string           `json:"etag,omitempty"`
+	Datasets      []DatasetSummary `json:"datasets,omitempty"`
+	Unreachable   []string         `json:"unreachable,omitempty"`
+	NextPageToken string           `json:"nextPageToken,omitempty"`
+}
+
+type tableListWireItem struct {
+	Ref          TableRef  `json:"tableReference"`
+	Type         TableType `json:"type,omitempty"`
+	FriendlyName string    `json:"friendlyName,omitempty"`
+	CreationTime FlexInt64 `json:"creationTime,omitempty"`
 }
 
 type tableListResponse struct {
-	Tables        []TableSummary `json:"tables,omitempty"`
-	NextPageToken string         `json:"nextPageToken,omitempty"`
+	Etag          string              `json:"etag,omitempty"`
+	Tables        []tableListWireItem `json:"tables,omitempty"`
+	NextPageToken string              `json:"nextPageToken,omitempty"`
+}
+
+type tableListPage struct {
+	Tables    []TableSummary
+	ETag      string
+	Truncated bool
+}
+
+type googleAPIErrorEnvelope struct {
+	Error *googleAPIErrorBody `json:"error,omitempty"`
+}
+
+type googleAPIErrorBody struct {
+	Code    int                  `json:"code,omitempty"`
+	Status  string               `json:"status,omitempty"`
+	Message string               `json:"message,omitempty"`
+	Errors  []googleAPIErrorItem `json:"errors,omitempty"`
+}
+
+type googleAPIErrorItem struct {
+	Domain  string `json:"domain,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // RestClientOption configures a RestClient.
@@ -204,26 +255,133 @@ func (c *RestClient) FetchTable(ctx context.Context, ref TableRef) (*TableMeta, 
 	return meta.Clone(), nil
 }
 
-// ListDatasets retrieves all datasets in projectID via datasets.list.
-func (c *RestClient) ListDatasets(ctx context.Context, projectID string) ([]DatasetRef, error) {
-	if projectID == "" {
-		return nil, fmt.Errorf("%w: empty project id", ErrInvalidTableRef)
-	}
-
+// ListProjects retrieves all BigQuery-accessible GCP projects via projects.list.
+func (c *RestClient) ListProjects(ctx context.Context) ([]ProjectSummary, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("ListDatasets context: %w", err)
+		return nil, fmt.Errorf("ListProjects context: %w", err)
 	}
 
-	key := "datasets:" + projectID
-
-	datasets, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) ([]DatasetRef, error) {
-		return c.fetchAllDatasets(flightCtx, projectID)
+	projects, err := restDoFlight(ctx, c, "projects", func(flightCtx context.Context) ([]ProjectSummary, error) {
+		return c.fetchAllProjects(flightCtx)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	return slices.Clone(datasets), nil
+	return slices.Clone(projects), nil
+}
+
+func (c *RestClient) fetchAllProjects(ctx context.Context) ([]ProjectSummary, error) {
+	var all []ProjectSummary
+	pageToken := ""
+	limit := c.listPageLimit()
+	truncated := false
+	fieldsParam := url.QueryEscape(projectsListFields)
+
+	for pageNum := range limit {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("list projects context: %w", err)
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+
+		endpoint := fmt.Sprintf("%sprojects?maxResults=1000&fields=%s", c.baseURL, fieldsParam)
+		if pageToken != "" {
+			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+
+		body, err := c.doGET(reqCtx, endpoint)
+		cancel()
+
+		if err != nil {
+			return nil, err
+		}
+
+		var page projectListResponse
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("%w: decode project list: %w", ErrAPIError, err)
+		}
+
+		all = appendProjectEntries(all, page.Projects)
+
+		if page.NextPageToken == "" {
+			break
+		}
+
+		pageToken = page.NextPageToken
+		if pageNum == limit-1 {
+			truncated = true
+		}
+	}
+
+	if truncated {
+		c.log().WarnContext(ctx, "bigquery projects.list truncated at page limit",
+			slog.Int("max_pages", limit),
+			slog.Int("projects_returned", len(all)))
+	}
+
+	return all, nil
+}
+
+func appendProjectEntries(dst []ProjectSummary, items []projectListEntry) []ProjectSummary {
+	for _, entry := range items {
+		id := strings.TrimSpace(entry.ProjectReference.ProjectID)
+		if id == "" {
+			id = strings.TrimSpace(entry.ID)
+		}
+		if id == "" {
+			continue
+		}
+
+		dst = append(dst, ProjectSummary{
+			ID:           id,
+			FriendlyName: strings.TrimSpace(entry.FriendlyName),
+		})
+	}
+
+	return dst
+}
+
+// ListDatasetSummaries retrieves datasets in projectID via datasets.list with
+// sparse fields (datasetReference, friendlyName, location, type) and any
+// unreachable regions reported on partial outages.
+func (c *RestClient) ListDatasetSummaries(ctx context.Context, projectID string) (DatasetListPage, error) {
+	if projectID == "" {
+		return DatasetListPage{}, fmt.Errorf("%w: empty project id", ErrInvalidTableRef)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return DatasetListPage{}, fmt.Errorf("ListDatasetSummaries context: %w", err)
+	}
+
+	key := "dataset_summaries:" + projectID
+
+	page, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) (DatasetListPage, error) {
+		return c.fetchAllDatasetSummaries(flightCtx, projectID)
+	})
+	if err != nil {
+		return DatasetListPage{}, err
+	}
+
+	page.Datasets = slices.Clone(page.Datasets)
+	page.Unreachable = slices.Clone(page.Unreachable)
+
+	return page, nil
+}
+
+// ListDatasets retrieves all datasets in projectID via datasets.list.
+func (c *RestClient) ListDatasets(ctx context.Context, projectID string) ([]DatasetRef, error) {
+	page, err := c.ListDatasetSummaries(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	refs := make([]DatasetRef, 0, len(page.Datasets))
+	for _, ds := range page.Datasets {
+		refs = append(refs, ds.Ref)
+	}
+
+	return refs, nil
 }
 
 func (c *RestClient) listPageLimit() int {
@@ -242,20 +400,33 @@ func (c *RestClient) log() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
 }
 
-func (c *RestClient) fetchAllDatasets(ctx context.Context, projectID string) ([]DatasetRef, error) {
-	var all []DatasetRef
+func (c *RestClient) fetchAllDatasetSummaries(ctx context.Context, projectID string) (DatasetListPage, error) {
+	var (
+		all         []DatasetSummary
+		unreachable []string
+		seenUnreach map[string]struct{}
+		firstETag   string
+	)
+
 	pageToken := ""
 	limit := c.listPageLimit()
 	truncated := false
+	multiPage := false
+	fieldsParam := url.QueryEscape(datasetsListFields)
 
 	for pageNum := range limit {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("list datasets context: %w", err)
+			return DatasetListPage{}, fmt.Errorf("list datasets context: %w", err)
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
 
-		endpoint := fmt.Sprintf("%sprojects/%s/datasets?maxResults=1000", c.baseURL, url.PathEscape(projectID))
+		endpoint := fmt.Sprintf(
+			"%sprojects/%s/datasets?maxResults=1000&fields=%s",
+			c.baseURL,
+			url.PathEscape(projectID),
+			fieldsParam,
+		)
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
 		}
@@ -264,27 +435,26 @@ func (c *RestClient) fetchAllDatasets(ctx context.Context, projectID string) ([]
 		cancel()
 
 		if err != nil {
-			return nil, err
+			return DatasetListPage{}, err
 		}
 
 		var page datasetListResponse
 		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, fmt.Errorf("%w: decode dataset list: %w", ErrAPIError, err)
+			return DatasetListPage{}, fmt.Errorf("%w: decode dataset list: %w", ErrAPIError, err)
 		}
 
-		for _, entry := range page.Datasets {
-			ref := entry.Ref
-			if ref.Project == "" {
-				ref.Project = projectID
-			}
-
-			all = append(all, ref)
+		if pageNum == 0 {
+			firstETag = page.Etag
 		}
+
+		all = appendDatasetSummaries(all, projectID, page.Datasets)
+		unreachable, seenUnreach = appendUniqueStrings(unreachable, seenUnreach, page.Unreachable)
 
 		if page.NextPageToken == "" {
 			break
 		}
 
+		multiPage = true
 		pageToken = page.NextPageToken
 		if pageNum == limit-1 {
 			truncated = true
@@ -298,49 +468,113 @@ func (c *RestClient) fetchAllDatasets(ctx context.Context, projectID string) ([]
 			slog.Int("datasets_returned", len(all)))
 	}
 
-	return all, nil
+	etag := firstETag
+	if multiPage {
+		etag = ""
+	}
+
+	return DatasetListPage{
+		Datasets:    all,
+		Unreachable: unreachable,
+		ETag:        etag,
+		Truncated:   truncated,
+	}, nil
+}
+
+func appendDatasetSummaries(dst []DatasetSummary, projectID string, items []DatasetSummary) []DatasetSummary {
+	for _, entry := range items {
+		if entry.Ref.Project == "" {
+			entry.Ref.Project = projectID
+		}
+		entry.FriendlyName = strings.TrimSpace(entry.FriendlyName)
+		entry.Location = strings.TrimSpace(entry.Location)
+		entry.Type = strings.ToUpper(strings.TrimSpace(entry.Type))
+		dst = append(dst, entry)
+	}
+
+	return dst
+}
+
+func appendUniqueStrings(dst []string, seen map[string]struct{}, items []string) ([]string, map[string]struct{}) {
+	for _, raw := range items {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+
+		if seen == nil {
+			seen = make(map[string]struct{}, len(items))
+		}
+
+		if _, dup := seen[val]; dup {
+			continue
+		}
+
+		seen[val] = struct{}{}
+		dst = append(dst, val)
+	}
+
+	return dst, seen
 }
 
 // ListTables retrieves all tables in (projectID, datasetID) via tables.list.
 func (c *RestClient) ListTables(ctx context.Context, projectID, datasetID string) ([]TableSummary, error) {
-	if projectID == "" || datasetID == "" {
-		return nil, fmt.Errorf("%w: empty project or dataset id", ErrInvalidTableRef)
-	}
-
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("ListTables context: %w", err)
-	}
-
-	key := "tables:" + projectID + "." + datasetID
-
-	tables, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) ([]TableSummary, error) {
-		return c.fetchAllTables(flightCtx, projectID, datasetID)
-	})
+	page, err := c.listTablesPage(ctx, projectID, datasetID)
 	if err != nil {
 		return nil, err
 	}
 
-	return slices.Clone(tables), nil
+	return page.Tables, nil
 }
 
-func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID string) ([]TableSummary, error) {
-	var all []TableSummary
+func (c *RestClient) listTablesPage(ctx context.Context, projectID, datasetID string) (tableListPage, error) {
+	if projectID == "" || datasetID == "" {
+		return tableListPage{}, fmt.Errorf("%w: empty project or dataset id", ErrInvalidTableRef)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return tableListPage{}, fmt.Errorf("ListTables context: %w", err)
+	}
+
+	key := "tables:" + projectID + "." + datasetID
+
+	page, err := restDoFlight(ctx, c, key, func(flightCtx context.Context) (tableListPage, error) {
+		return c.fetchAllTablesPage(flightCtx, projectID, datasetID)
+	})
+	if err != nil {
+		return tableListPage{}, err
+	}
+
+	page.Tables = slices.Clone(page.Tables)
+
+	return page, nil
+}
+
+func (c *RestClient) fetchAllTablesPage(ctx context.Context, projectID, datasetID string) (tableListPage, error) {
+	var (
+		all       []TableSummary
+		firstETag string
+	)
+
 	pageToken := ""
 	limit := c.listPageLimit()
 	truncated := false
+	multiPage := false
+	fieldsParam := url.QueryEscape(tablesListFields)
 
 	for pageNum := range limit {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("list tables context: %w", err)
+			return tableListPage{}, fmt.Errorf("list tables context: %w", err)
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
 
 		endpoint := fmt.Sprintf(
-			"%sprojects/%s/datasets/%s/tables?maxResults=1000",
+			"%sprojects/%s/datasets/%s/tables?maxResults=1000&fields=%s",
 			c.baseURL,
 			url.PathEscape(projectID),
 			url.PathEscape(datasetID),
+			fieldsParam,
 		)
 		if pageToken != "" {
 			endpoint += "&pageToken=" + url.QueryEscape(pageToken)
@@ -350,23 +584,25 @@ func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID st
 		cancel()
 
 		if err != nil {
-			return nil, err
+			return tableListPage{}, err
 		}
 
 		var page tableListResponse
 		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, fmt.Errorf("%w: decode table list: %w", ErrAPIError, err)
+			return tableListPage{}, fmt.Errorf("%w: decode table list: %w", ErrAPIError, err)
 		}
 
-		for _, tbl := range page.Tables {
-			tbl.Ref = tbl.Ref.WithDefaults(projectID, datasetID)
-			all = append(all, tbl)
+		if pageNum == 0 {
+			firstETag = page.Etag
 		}
+
+		all = appendTableWireItems(all, projectID, datasetID, page.Tables)
 
 		if page.NextPageToken == "" {
 			break
 		}
 
+		multiPage = true
 		pageToken = page.NextPageToken
 		if pageNum == limit-1 {
 			truncated = true
@@ -381,7 +617,34 @@ func (c *RestClient) fetchAllTables(ctx context.Context, projectID, datasetID st
 			slog.Int("tables_returned", len(all)))
 	}
 
-	return all, nil
+	etag := firstETag
+	if multiPage {
+		etag = ""
+	}
+
+	return tableListPage{
+		Tables:    all,
+		ETag:      etag,
+		Truncated: truncated,
+	}, nil
+}
+
+func appendTableWireItems(dst []TableSummary, projectID, datasetID string, items []tableListWireItem) []TableSummary {
+	for _, wire := range items {
+		var createdAt time.Time
+		if wire.CreationTime > 0 {
+			createdAt = time.UnixMilli(wire.CreationTime.Int64()).UTC()
+		}
+
+		dst = append(dst, TableSummary{
+			Ref:          wire.Ref.WithDefaults(projectID, datasetID),
+			Type:         wire.Type,
+			FriendlyName: wire.FriendlyName,
+			CreationTime: createdAt,
+		})
+	}
+
+	return dst
 }
 
 func restDoFlight[T any](
@@ -493,23 +756,149 @@ func (c *RestClient) readBoundedResponse(r io.Reader) ([]byte, error) {
 var errHTTPUnauthorized = errors.New("http 401 unauthorized")
 
 func mapHTTPStatus(statusCode int, body []byte) error {
-	switch statusCode {
-	case http.StatusOK:
+	if statusCode == http.StatusOK {
 		return nil
+	}
+
+	env := decodeGoogleErrorEnvelope(body)
+	detail := googleErrorDetail(env, body)
+
+	switch statusCode {
 	case http.StatusNotFound:
 		return fmt.Errorf("%w: http %d", ErrTableNotFound, statusCode)
 	case http.StatusUnauthorized:
 		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
-	case http.StatusForbidden:
-		return fmt.Errorf("%w: http %d", ErrUnauthorized, statusCode)
-	default:
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 256 {
-			snippet = snippet[:256]
+	case http.StatusTooManyRequests:
+		if detail != "" {
+			return fmt.Errorf("%w: http %d: %s", ErrRateLimited, statusCode, detail)
 		}
 
-		return fmt.Errorf("%w: http %d: %s", ErrAPIError, statusCode, snippet)
+		return fmt.Errorf("%w: http %d", ErrRateLimited, statusCode)
+	case http.StatusForbidden:
+		return classifyForbiddenError(statusCode, env, detail)
+	default:
+		if detail != "" {
+			return fmt.Errorf("%w: http %d: %s", ErrAPIError, statusCode, detail)
+		}
+
+		return fmt.Errorf("%w: http %d", ErrAPIError, statusCode)
 	}
+}
+
+func decodeGoogleErrorEnvelope(body []byte) *googleAPIErrorBody {
+	if len(body) == 0 {
+		return nil
+	}
+
+	var env googleAPIErrorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil
+	}
+
+	return env.Error
+}
+
+func googleErrorDetail(env *googleAPIErrorBody, body []byte) string {
+	var snippet string
+	if env != nil {
+		snippet = strings.TrimSpace(env.Message)
+		if snippet == "" && len(env.Errors) > 0 {
+			snippet = strings.TrimSpace(env.Errors[0].Message)
+		}
+		if snippet == "" && len(env.Errors) > 0 {
+			snippet = strings.TrimSpace(env.Errors[0].Reason)
+		}
+	}
+
+	if snippet == "" {
+		snippet = strings.TrimSpace(string(body))
+	}
+
+	if len(snippet) > 256 {
+		snippet = snippet[:256]
+	}
+
+	return snippet
+}
+
+func classifyForbiddenError(statusCode int, env *googleAPIErrorBody, detail string) error {
+	if env != nil {
+		if isRateLimitErrorBody(env) {
+			if detail != "" {
+				return fmt.Errorf("%w: http %d: %s", ErrRateLimited, statusCode, detail)
+			}
+
+			return fmt.Errorf("%w: http %d", ErrRateLimited, statusCode)
+		}
+
+		if isVPCServiceControlsErrorBody(env) {
+			if detail != "" {
+				return fmt.Errorf("%w: http %d: %s", ErrVPCServiceControls, statusCode, detail)
+			}
+
+			return fmt.Errorf("%w: http %d", ErrVPCServiceControls, statusCode)
+		}
+	}
+
+	if detail != "" {
+		return fmt.Errorf("%w: http %d: %s", ErrUnauthorized, statusCode, detail)
+	}
+
+	return fmt.Errorf("%w: http %d", ErrUnauthorized, statusCode)
+}
+
+func isRateLimitErrorBody(env *googleAPIErrorBody) bool {
+	if env == nil {
+		return false
+	}
+
+	if strings.EqualFold(strings.TrimSpace(env.Status), "RESOURCE_EXHAUSTED") {
+		return true
+	}
+
+	for _, item := range env.Errors {
+		if isRateLimitReason(item.Reason) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isRateLimitReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "ratelimitexceeded", "quotaexceeded", "userratelimitexceeded":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVPCServiceControlsErrorBody(env *googleAPIErrorBody) bool {
+	if env == nil {
+		return false
+	}
+
+	if isVPCServiceControlsMessage(env.Message) {
+		return true
+	}
+
+	for _, item := range env.Errors {
+		if strings.EqualFold(strings.TrimSpace(item.Reason), "vpcServiceControls") ||
+			isVPCServiceControlsMessage(item.Message) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isVPCServiceControlsMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+
+	return strings.Contains(lower, "vpcservicecontrols") ||
+		strings.Contains(lower, "vpc service controls") ||
+		strings.Contains(lower, "prohibited by organization's policy")
 }
 
 type adcScopeState struct {

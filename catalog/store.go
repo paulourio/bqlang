@@ -108,6 +108,14 @@ func WithLogger(logger *slog.Logger) StoreOption {
 	}
 }
 
+// WithIndexConfig configures cross-project catalog index retention, bounds, and
+// optional background indexing settings.
+func WithIndexConfig(cfg IndexConfig) StoreOption {
+	return func(s *Store) {
+		s.indexCfg = normalizeIndexConfig(cfg)
+	}
+}
+
 func withPruneInterval(d time.Duration) StoreOption {
 	return func(s *Store) {
 		if d > 0 {
@@ -159,9 +167,12 @@ type Store struct {
 	memSeq                   uint64
 	pending                  map[string]struct{}
 	negCache                 map[string]negCacheEntry
+	projects                 map[string]projectCacheEntry
 	datasetLists             map[string]datasetListCacheEntry
 	tableLists               map[string]tableListCacheEntry
 	liveRecheckAt            map[string]time.Time
+	liveSearchRateLimitUntil time.Time
+	indexCfg                 IndexConfig
 	semanticRecheckAt        map[string]time.Time
 	maxSemanticRecheckWindow time.Duration
 	dryRuns                  map[dryRunKey]dryRunCacheEntry
@@ -214,9 +225,11 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		memLower:                make(map[string]string),
 		pending:                 make(map[string]struct{}),
 		negCache:                make(map[string]negCacheEntry),
+		projects:                make(map[string]projectCacheEntry),
 		datasetLists:            make(map[string]datasetListCacheEntry),
 		tableLists:              make(map[string]tableListCacheEntry),
 		liveRecheckAt:           make(map[string]time.Time),
+		indexCfg:                DefaultIndexConfig(),
 		semanticRecheckAt:       make(map[string]time.Time),
 		dryRuns:                 make(map[dryRunKey]dryRunCacheEntry),
 		dryRunPending:           make(map[dryRunKey]struct{}),
@@ -252,6 +265,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 
 	if s.opts.CacheDir != "" {
 		s.disk = newDiskCache(s.opts.CacheDir, s.policy, s.logger, s.now)
+		s.disk.setRetentionTTL(s.indexCfg.RetentionTTL)
 	}
 
 	s.loadSchemaDirs()
@@ -456,6 +470,8 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 		s.compactMemOrderLocked()
 	}
 
+	s.pruneProjectCacheLocked(now)
+
 	for projLower, entry := range s.datasetLists {
 		ttl := s.policy.ttlForProject(projLower)
 		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
@@ -483,6 +499,23 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 	s.pruneModelMemoryLocked(now)
 	s.pruneDryRunMemoryLocked(now)
 	s.pruneDiskMissesLocked(now)
+}
+
+func (s *Store) pruneProjectCacheLocked(now time.Time) {
+	if s.policy.baseTTL <= 0 {
+		return
+	}
+
+	projRetention := max(s.policy.baseTTL, s.indexCfg.RetentionTTL)
+	if projRetention <= 0 {
+		return
+	}
+
+	for projLower, entry := range s.projects {
+		if now.Sub(entry.loadedAt) > projRetention {
+			delete(s.projects, projLower)
+		}
+	}
 }
 
 func (s *Store) pruneModelMemoryLocked(now time.Time) {
@@ -995,22 +1028,14 @@ func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 func (s *Store) cacheWildcardTableList(project, dataset string, summaries []TableSummary, now time.Time) {
 	dsKey := strings.ToLower(project + "." + dataset)
 	s.mu.Lock()
-	if len(summaries) > 0 {
-		s.putTableListLocked(dsKey, summaries, now)
-	} else {
-		delete(s.tableLists, dsKey)
-	}
+	s.putTableListLocked(dsKey, summaries, now, false)
 	s.mu.Unlock()
 
 	if s.disk == nil {
 		return
 	}
 
-	if len(summaries) > 0 {
-		s.disk.putTableList(project, dataset, summaries, now)
-	} else {
-		s.disk.deleteTableList(project, dataset)
-	}
+	s.disk.putTableList(project, dataset, summaries, now)
 }
 
 func pickWildcardSummaryRef(summaries []TableSummary, prefix string) (TableRef, bool) {
