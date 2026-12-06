@@ -771,4 +771,41 @@ func TestFolderLayout(t *testing.T) {
 		assert.False(t, IsFolderConfigPath("/home/u/.config/bqlang/config.toml"))
 		assert.False(t, IsFolderConfigPath("/r/config.toml"))
 	})
+
+	t.Run("FormatIndentationDefined tracks explicit indentation across base, unset, and styles", func(t *testing.T) {
+		t.Parallel()
+
+		root := tree(t, map[string]string{
+			"home/none/q.sql":                       "",
+			"home/no_indent/.bqlang/config.toml":    "[format]\nkeyword_style = \"LOWER_CASE\"\n",
+			"home/with_indent/.bqlang/config.toml":  "[format]\nindentation = 4\n",
+			"home/unset_indent/.bqlang/config.toml": "extends = \"../with_indent\"\nunset = [\"format.indentation\"]\n",
+			"home/styled/.bqlang/config.toml":       "[[format.styles]]\nname = \"m\"\ninclude = \"models/*.sql\"\n[format.styles.options]\nindentation = 3\n",
+		})
+		l := loaderIn(t, root)
+
+		noneCfg, err := l.ConfigFor(filepath.Join(root, "home/none/q.sql"), false)
+		require.NoError(t, err)
+		assert.False(t, noneCfg.FormatIndentationDefined)
+
+		noIndentCfg, err := l.ConfigFor(filepath.Join(root, "home/no_indent/q.sql"), false)
+		require.NoError(t, err)
+		assert.False(t, noIndentCfg.FormatIndentationDefined)
+
+		withIndentCfg, err := l.ConfigFor(filepath.Join(root, "home/with_indent/q.sql"), false)
+		require.NoError(t, err)
+		assert.True(t, withIndentCfg.FormatIndentationDefined)
+
+		unsetCfg, err := l.ConfigFor(filepath.Join(root, "home/unset_indent/q.sql"), false)
+		require.NoError(t, err)
+		assert.False(t, unsetCfg.FormatIndentationDefined)
+
+		styledMatch, err := l.ConfigFor(filepath.Join(root, "home/styled/models/q.sql"), false)
+		require.NoError(t, err)
+		assert.True(t, styledMatch.FormatIndentationDefined)
+
+		styledMiss, err := l.ConfigFor(filepath.Join(root, "home/styled/other.sql"), false)
+		require.NoError(t, err)
+		assert.False(t, styledMiss.FormatIndentationDefined)
+	})
 }

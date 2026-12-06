@@ -194,12 +194,15 @@ func (p *PrintOptions) Validate() error {
 }
 
 func (p *PrintOptions) validateCounts() error {
+	if p.Indentation < 1 {
+		return fmt.Errorf("Validate indentation=%d: must be >= 1: %w", p.Indentation, ErrInvalidPrintOption)
+	}
+
 	intFields := []struct {
 		name string
 		val  int
 	}{
 		{"soft_max_cols", p.SoftMaxColumns},
-		{"indentation", p.Indentation},
 		{"min_joins_to_separate_in_blocks", p.MinJoinsToSeparateInBlocks},
 		{"max_cols_for_single_line_select", p.MaxColumnsForSingleLineSelect},
 		{"max_params_for_single_line_function", p.MaxParamsForSingleLineFunction},

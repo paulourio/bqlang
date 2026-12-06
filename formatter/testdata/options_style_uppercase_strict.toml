@@ -104,8 +104,8 @@ MATCH_RECOGNIZE (
 """
 formatted = """
 FROM prodds.events
-|> WHERE     STATUS = 'OK'
-         AND AMOUNT > 0
+|> WHERE STATUS = 'OK'
+     AND AMOUNT > 0
 |> EXTEND ROUND(AMOUNT * 1.1, 2) AS GROSS_AMT,
           LOWER(REGION)          AS REGION_CD,
 |> AGGREGATE COUNT(*)       AS EVT_CNT,

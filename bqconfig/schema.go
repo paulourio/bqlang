@@ -182,7 +182,7 @@ var settingDocs = []settingDoc{
 		desc: "Parentheses around AS queries in CREATE and EXPORT DATA statements: ALWAYS adds them, NEVER removes outer ones, AUTO keeps the input's.",
 	},
 	{
-		path: "format.indentation", title: "Indentation", kind: KindInt, min: minimum(0),
+		path: "format.indentation", title: "Indentation", kind: KindInt, min: minimum(1),
 		desc: "Spaces per indentation level.",
 	},
 	{

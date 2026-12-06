@@ -81,6 +81,7 @@ customeragg as (
            left join
            Analytics.Customers as c
            on o.customerid = c.customerid
+
      group by o.customerid
     having     count(*) > 1
            and sum(o.unitprice) > 10.5e2

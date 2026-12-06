@@ -162,3 +162,61 @@ func TestFormatDirectivesInvalidFallsBackWithWarning(t *testing.T) {
 	assert.Contains(t, warnings[0], "format.identifier_style")
 	assert.Equal(t, "-- bqlang: format.identifier_style = NOT_A_STYLE\nSELECT foo\n  FROM t1\n", got)
 }
+
+func TestFormatDirectivesAlignTrailingCommentsPerStatement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disable_for_one_statement_when_file_enabled", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		opts.AlignTrailingComments = true
+
+		in := "SELECT a, -- c1\n       long_column_name -- c2\n  FROM t1; -- end1\n\n" +
+			"-- bqlang: format.align_trailing_comments = false\n" +
+			"SELECT a, -- c3\n       long_column_name -- c4\n  FROM t2; -- end2\n\n" +
+			"SELECT a, -- c5\n       long_column_name -- c6\n  FROM t3;\n"
+
+		want := "SELECT a,                -- c1\n" +
+			"       long_column_name  -- c2\n" +
+			"  FROM t1;               -- end1\n\n" +
+			"-- bqlang: format.align_trailing_comments = false\n" +
+			"SELECT a,  -- c3\n" +
+			"       long_column_name  -- c4\n" +
+			"  FROM t2;  -- end2\n\n" +
+			"SELECT a,                -- c5\n" +
+			"       long_column_name  -- c6\n" +
+			"  FROM t3;\n"
+
+		got, warnings := mustFormatIdempotent(t, in, opts)
+		assert.Empty(t, warnings)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("enable_for_one_statement_when_file_disabled", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		opts.AlignTrailingComments = false
+
+		in := "SELECT a, -- c1\n       long_column_name -- c2\n  FROM t1; -- end1\n\n" +
+			"-- bqlang: format.align_trailing_comments = true\n" +
+			"SELECT a, -- c3\n       long_column_name -- c4\n  FROM t2; -- end2\n\n" +
+			"SELECT a, -- c5\n       long_column_name -- c6\n  FROM t3;\n"
+
+		want := "SELECT a,  -- c1\n" +
+			"       long_column_name  -- c2\n" +
+			"  FROM t1;  -- end1\n\n" +
+			"-- bqlang: format.align_trailing_comments = true\n" +
+			"SELECT a,                -- c3\n" +
+			"       long_column_name  -- c4\n" +
+			"  FROM t2;               -- end2\n\n" +
+			"SELECT a,  -- c5\n" +
+			"       long_column_name  -- c6\n" +
+			"  FROM t3;\n"
+
+		got, warnings := mustFormatIdempotent(t, in, opts)
+		assert.Empty(t, warnings)
+		assert.Equal(t, want, got)
+	})
+}

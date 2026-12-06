@@ -85,11 +85,12 @@ func (s *Snapshot) valid() bool {
 // source text, UTF-16 line index, formatter print options, and version
 // without triggering SQL analysis.
 type TextSnapshot struct {
-	URI          string
-	Version      int
-	Text         string
-	LineIndex    *syntax.LineIndex
-	PrintOptions *formatter.PrintOptions
+	URI                      string
+	Version                  int
+	Text                     string
+	LineIndex                *syntax.LineIndex
+	PrintOptions             *formatter.PrintOptions
+	FormatIndentationDefined bool
 }
 
 // TextSnapshot captures Text, LineIndex (building one if nil), PrintOptions,
@@ -108,11 +109,12 @@ func (e *Engine) TextSnapshot(uri string) (TextSnapshot, bool) {
 	}
 
 	ts := TextSnapshot{
-		URI:          entry.uri,
-		Version:      entry.version,
-		Text:         entry.text,
-		LineIndex:    idx,
-		PrintOptions: entry.cfg.PrintOptions,
+		URI:                      entry.uri,
+		Version:                  entry.version,
+		Text:                     entry.text,
+		LineIndex:                idx,
+		PrintOptions:             entry.cfg.PrintOptions,
+		FormatIndentationDefined: entry.cfg.LoadedConfig != nil && entry.cfg.LoadedConfig.FormatIndentationDefined,
 	}
 	entry.mu.Unlock()
 

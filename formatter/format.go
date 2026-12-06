@@ -150,11 +150,10 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	}
 
 	result := sentinels.indent.expand(rawPrinted)
-	if opts.AlignTrailingComments {
-		result = alignTrailingComments(result, sentinels.trailingComment)
-	}
+	result = alignTrailingComments(result, sentinels.trailingComment)
 
 	result = strings.ReplaceAll(result, sentinels.trailingComment, "")
+	result = strings.ReplaceAll(result, sentinels.unalignedLineComment, "")
 	result = strings.ReplaceAll(result, "\v", "") + "\n"
 	result = strings.ReplaceAll(result, sentinels.lineBreak, "\n")
 	result = rowsTrimRight(result)

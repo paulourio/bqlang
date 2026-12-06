@@ -61,6 +61,24 @@ Catalog search matches prefixes, word boundaries, and substrings across cached p
 - [x] **Rank catalog abbreviations.** `Store.SearchCached` and `Store.Search` fill unused result slots with ordered subsequence matches of 2–64 runes on the final identifier. For example, `sales.pdsord` finds `prod_ds_orders` in `sales`. The scorer rewards adjacent letters, word starts, and camelCase boundaries. Memory and SQLite use the same score and shard recency rules. Each SQLite query scans at most 1,024 candidates for scoring and sets `Truncated` when capped.
 - [x] **Persist routine and model listings in `cache.db`.** Dataset explorers can seed up to 1,000 routine or model entries per dataset with `Store.PutRoutineList` or `Store.PutModelList`. Warm reads are served from memory and survive restarts via `cache.db`, using the catalog index retention policy and counting toward the parent-row and byte caps.
 
+## Formatting Options
+
+- [ ] **Support `lsp.FormattingOptions.InsertSpaces = false` (smart tabs).** `bqfmt` right-aligns SQL keyword rivers and column lists with spaces, so converting all leading spaces to tabs breaks alignment when tab width varies. Emit `\t` only for structural `depth` indentation while keeping spaces for river and column padding across `formatter/formatter.go`, `formatter/indent.go`, and `formatter/align.go`.
+
+  Done when `textDocument/formatting` with `insertSpaces: false` preserves river alignment across tab widths 2, 4, and 8 and remains idempotent.
+- [ ] **Resolve `keyword_style = "AS_IS"` semantics.** GoogleSQL's AST omits source spans for keywords, so printer visitors pass canonical uppercase strings to `p.keyword(...)`, making `AS_IS` match `UPPER_CASE` for most SQL keywords. Either recover source casing by matching emitted keywords against `internal/syntax` tokens within each node span, or deprecate `AS_IS` for `keyword_style` in `bqconfig.Schema()` while keeping legacy decoding compatibility.
+
+  Done when `keyword_style = "AS_IS"` either preserves input keyword casing across the formatter test suite or is deprecated and documented as an alias for `UPPER_CASE`.
+- [ ] **Resolve `max_params_for_single_line_function = 0` semantics.** `PrintOptions.Validate()` and `bqconfig.Schema()` allow `0`, while `isSimpleFunctionParameters` overrides `<= 0` to `2` for zero-value Go structs. Either honor `0` as "always wrap signatures with one or more parameters" (matching `max_cols_for_single_line_select = 0`) or raise the minimum to `1`.
+
+  Done when `Validate()`, `bqconfig.Schema()`, and `isSimpleFunctionParameters` agree on `0`.
+- [ ] **Decide clause coverage for `newline_before_clause = false`.** `FROM`, `GROUP BY`, `HAVING`, `QUALIFY`, `WINDOW`, `ON`, `USING`, and DML `SET`/`FROM`/`WHERE` check `NewlineBeforeClause`, whereas `SELECT` `WHERE`, `ORDER BY`, `LIMIT`, `FOR UPDATE`, `WITH`, `RETURNING`, and DDL/procedural clauses emit newlines unconditionally.
+
+  Done when the intended clause set is specified, implemented, and pinned in `formatter/testdata/options_style_compact_inline.toml`.
+- [ ] **Review remaining casing boundaries (`pseudo_column_style`, typed literal prefixes).** Decide whether `IsPseudoColumn` should include BigQuery change-history columns (`_CHANGE_TYPE`, `_CHANGE_TIMESTAMP`) and whether typed literal prefixes (`DATE '...'`, `DATETIME '...'`, `TIME '...'`, `TIMESTAMP '...'`, `JSON '...'`, `NUMERIC '...'`, `BIGNUMERIC '...'`) should follow `type_style` or stay on `keyword_style`.
+
+  Done when the rules are decided, implemented if changed, and covered in `formatter/options_behavior_test.go`.
+
 ## Deferred
 
 - **Callers of a function whose `CREATE` fails.** Without a `RETURNS` type, the function remains opaque to callers because BigQuery rejects the script at `CREATE`.
