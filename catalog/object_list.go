@@ -183,13 +183,13 @@ func (s *Store) putMemoryObjectListLocked(list objectList) {
 	s.objectListEntries += len(stored.entries)
 }
 
-func (policy cacheTTLPolicy) objectExpired(project string, fetchedAt, now time.Time, retention time.Duration) bool {
-	ttl := policy.ttlForProject(project)
-	return ttl > 0 && now.Sub(fetchedAt) > max(ttl, retention)
+func (s *Store) objectListFieldsExpiredLocked(project string, fetchedAt, now time.Time) bool {
+	ttl := s.policy.ttlForProject(project)
+	return ttl > 0 && now.Sub(fetchedAt) > max(ttl, s.indexCfg.RetentionTTL)
 }
 
 func (s *Store) objectListExpiredLocked(list *objectList, now time.Time) bool {
-	return s.policy.objectExpired(list.project, list.fetchedAt, now, s.indexCfg.RetentionTTL)
+	return s.objectListFieldsExpiredLocked(list.project, list.fetchedAt, now)
 }
 
 func buildObjectListHit(kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource) SearchHit {
@@ -203,81 +203,45 @@ func buildObjectListHit(kind SearchObjectKind, project, dataset string, entry Ob
 	return hit
 }
 
-// A memory search uses the same scope and expiry policy for listed and individually cached routines and models.
-type memoryObjectSearch struct {
-	acc                    *searchAccumulator
-	project, dataset, term string
-	allowSub               bool
-	now                    time.Time
-	retention              time.Duration
-	policy                 cacheTTLPolicy
-}
-
-func (s *Store) memoryObjectSearchLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) memoryObjectSearch {
+func (s *Store) collectMemoryObjectListsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
 	project, dataset, term := qualifiedFilters(parsed)
-	return memoryObjectSearch{
-		acc: acc, project: project, dataset: dataset, term: term,
-		allowSub: len(term) >= minSubstringSearchLen,
-		now:      now, retention: s.indexCfg.RetentionTTL, policy: s.policy,
+	allowSub := len(term) >= minSubstringSearchLen
+	for k, list := range s.objectLists {
+		if !acc.filter.allowsKind(k.kind) || !acc.filter.allowsProjectLower(k.project) ||
+			(project != "" && k.project != project) ||
+			(dataset != "" && k.dataset != dataset) ||
+			s.objectListExpiredLocked(list, now) {
+			continue
+		}
+
+		collectMemoryObjectListEntries(acc, list, k.project, k.dataset, term, allowSub)
 	}
 }
 
-func (m *memoryObjectSearch) collectRoutine(e entityCacheEntry[*RoutineMeta]) {
-	if e.meta != nil {
-		m.collectEntity(SearchKindRoutine, e.meta.Ref, e.meta.RoutineType, e.fetchedAt, e.static)
-	}
-}
-
-func (m *memoryObjectSearch) collectModel(e entityCacheEntry[*ModelMeta]) {
-	if e.meta != nil {
-		m.collectEntity(SearchKindModel, e.meta.Ref, e.meta.ModelType, e.fetchedAt, e.static)
-	}
-}
-
-func (m *memoryObjectSearch) collectEntity(kind SearchObjectKind, ref TableRef, subtype string, fetchedAt time.Time, static bool) {
-	if ref.Table == "" || isTempDataset(ref.Dataset) || (!static && m.policy.objectExpired(ref.Project, fetchedAt, m.now, m.retention)) {
-		return
-	}
-	if (m.project != "" && !strings.EqualFold(ref.Project, m.project)) || (m.dataset != "" && !strings.EqualFold(ref.Dataset, m.dataset)) {
-		return
-	}
-	if !m.acc.matches(ref.Table, "", m.term, m.allowSub) {
-		return
-	}
-	hit := buildObjectListHit(kind, ref.Project, ref.Dataset, ObjectSummary{Name: ref.Table, Type: subtype}, SearchSourceMemory)
-	m.acc.add(hit, searchHitMeta{fetchedAt: fetchedAt, isStatic: static})
-}
-
-func (m *memoryObjectSearch) allowsList(k objectListKey, list *objectList) bool {
-	return m.acc.filter.allowsKind(k.kind) && m.acc.filter.allowsProjectLower(k.project) &&
-		(m.project == "" || k.project == m.project) && (m.dataset == "" || k.dataset == m.dataset) &&
-		!m.policy.objectExpired(list.project, list.fetchedAt, m.now, m.retention)
-}
-
-func (m *memoryObjectSearch) collectList(key objectListKey, list *objectList, rows []ObjectSummary) {
+func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, projLow, dsLow, term string, allowSub bool) {
 	meta := searchHitMeta{fetchedAt: list.fetchedAt}
-	if f := m.acc.fuzzy; f != nil {
-		prio := f.filter.priorityOf(key.project, key.dataset)
-		for _, entry := range rows {
+	if f := acc.fuzzy; f != nil {
+		prio := f.filter.priorityOf(projLow, dsLow)
+		for _, entry := range list.entries {
 			tier, ok := f.matcher.tier(entry.Name)
 			if !ok {
 				continue
 			}
-			f.offerScored(tier, prio, key.project, key.dataset, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
+			f.offerScored(tier, prio, projLow, dsLow, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
 		}
 
 		return
 	}
 
-	for _, entry := range rows {
-		if matchesSearchTerm(entry.Name, "", m.term, m.allowSub) {
-			hitKey := searchHitKey{
+	for _, entry := range list.entries {
+		if matchesSearchTerm(entry.Name, "", term, allowSub) {
+			key := searchHitKey{
 				kind:    list.kind,
-				project: key.project,
-				dataset: key.dataset,
+				project: projLow,
+				dataset: dsLow,
 				name:    strings.ToLower(entry.Name),
 			}
-			m.acc.addWithKey(hitKey, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
+			acc.addWithKey(key, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
 		}
 	}
 }
