@@ -2,6 +2,23 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.21.0] - 2026-12-06
+
+### Added
+
+- `catalog.Store.OpenPickerReader` returns a `catalog.PickerReader` backed by an isolated read-only SQLite connection (when a disk cache exists) and the store's in-memory catalog without filling editor caches. `PickerReader.Names` matches Explorer filtering, shard grouping, and ranking; `PickerReader.WalkMetadata` snapshots in-memory tables under the SWR retention TTL, deduplicates case-insensitively against `table_cache`, filters temporary datasets in SQL, pages retained disk records in 64-row batches with a bounded eligible-row cap, and reports partial scans on oversized or corrupt payloads.
+- `format.create_as_parentheses` (`ALWAYS`, `NEVER`, or `AUTO`, defaulting to `ALWAYS`) controls parentheses around `AS <query>` bodies in `CREATE TABLE`, `CREATE VIEW`, `CREATE APPROX VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE TABLE FUNCTION`, `CREATE MODEL`, and `EXPORT DATA`. Parenthesized bodies render `AS (` on one line while preserving inner child-query parentheses and surrounding comments; `AS GRAPH` bodies stay unwrapped.
+- `bqpls` honors LSP `FormattingOptions` in `textDocument/formatting`. `bqconfig.LoadedConfig.FormatIndentationDefined` tracks whether `format.indentation` was set in configuration so `TabSize` applies only as a fallback (with in-file directives keeping precedence), and explicit `InsertFinalNewline` and `TrimFinalNewlines` flags override `bqfmt` defaults when present.
+
+### Changed
+
+- `lsp.FormattingOptions.TrimTrailingWhitespace`, `InsertFinalNewline`, and `TrimFinalNewlines` changed from `bool` to `*bool` so omitted JSON fields remain distinct from explicit `false`.
+
+### Fixed
+
+- Formatter `PrintOptions` and directives now take effect across edge cases: statement-scoped `-- bqlang: format.align_trailing_comments` directives use separate aligned and unaligned line-comment sentinels; parameterized container types (`ARRAY`, `STRUCT`, `RANGE`, `MAP`, `TABLE`, `FUNCTION`) and templated `ANY` types follow `type_style`; pipe `|> WHERE` and `|> JOIN ... ON` honor `align_logical_with_clauses` in both formatting and `LineLayout`; `min_joins_to_separate_in_blocks` ignores zero-join and comma-only `FROM` clauses and separates following clauses; narrow `soft_max_cols` settings below 40 lower the nested printer floor; and `PrintOptions.Validate` and `bqconfig.Schema` require `format.indentation >= 1`.
+- Opening a legacy catalog disk cache initializes picker metadata cleanly without errors.
+
 ## [1.20.0] - 2026-12-06
 
 ### Added
