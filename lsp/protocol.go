@@ -858,12 +858,16 @@ type StatementsResult struct {
 }
 
 // FormattingOptions configures textDocument/formatting behavior.
+// TabSize supplies the indentation width when neither .bqlang/config.toml nor
+// an in-file directive explicitly sets format.indentation. Pointer fields
+// distinguish an omitted LSP option (nil, keeping bqfmt defaults) from an
+// explicit client value. InsertSpaces is currently ignored (bqfmt emits spaces).
 type FormattingOptions struct {
-	TabSize                int  `json:"tabSize"`
-	InsertSpaces           bool `json:"insertSpaces"`
-	TrimTrailingWhitespace bool `json:"trimTrailingWhitespace,omitempty"`
-	InsertFinalNewline     bool `json:"insertFinalNewline,omitempty"`
-	TrimFinalNewlines      bool `json:"trimFinalNewlines,omitempty"`
+	TabSize                int   `json:"tabSize"`
+	InsertSpaces           bool  `json:"insertSpaces"`
+	TrimTrailingWhitespace *bool `json:"trimTrailingWhitespace,omitempty"`
+	InsertFinalNewline     *bool `json:"insertFinalNewline,omitempty"`
+	TrimFinalNewlines      *bool `json:"trimFinalNewlines,omitempty"`
 }
 
 // DocumentFormattingParams carries parameters for textDocument/formatting.

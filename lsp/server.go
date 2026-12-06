@@ -2358,6 +2358,11 @@ func (s *Server) prepareFormatting(
 			printOpts = formatter.DefaultPrintOptions()
 		}
 
+		if !ts.FormatIndentationDefined && params.Options.TabSize > 0 {
+			printOpts = printOpts.Clone()
+			printOpts.Indentation = params.Options.TabSize
+		}
+
 		formatted, err := formatter.NewBigQueryFormatter(
 			formatter.WithPrintOptions(printOpts),
 		).Format(ts.Text)
@@ -2366,6 +2371,7 @@ func (s *Server) prepareFormatting(
 			return []TextEdit{}, nil
 		}
 
+		formatted = applyLSPFormattingOptions(ts.Text, formatted, params.Options)
 		if formatted == ts.Text {
 			return []TextEdit{}, nil
 		}
@@ -2375,6 +2381,33 @@ func (s *Server) prepareFormatting(
 			NewText: formatted,
 		}}, nil
 	}, nil
+}
+
+func applyLSPFormattingOptions(original, formatted string, opts FormattingOptions) string {
+	if formatted == "" {
+		return formatted
+	}
+
+	if opts.InsertFinalNewline != nil && !*opts.InsertFinalNewline && !strings.HasSuffix(original, "\n") {
+		return strings.TrimSuffix(formatted, "\n")
+	}
+
+	if opts.TrimFinalNewlines != nil && !*opts.TrimFinalNewlines && strings.HasSuffix(formatted, "\n") {
+		if extra := countTrailingNewlines(original) - 1; extra > 0 {
+			formatted += strings.Repeat("\n", extra)
+		}
+	}
+
+	return formatted
+}
+
+func countTrailingNewlines(s string) int {
+	n := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\n'; i-- {
+		n++
+	}
+
+	return n
 }
 
 func decodeParams[T any](raw json.RawMessage) (T, *ResponseError) {
