@@ -2,6 +2,19 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.20.0] - 2026-12-06
+
+### Added
+
+- `formatter.LineLayout`, `formatter.Layout`, and `formatter.MaxLineLayoutBytes` (1 MiB) compute typing-time indentation and Tab/Backspace alignment stops using a lexer-only pass without parsing or taking the WASM lock. It covers query clause rivers, `AlignLogicalWithClauses`, `CASE`/`WHEN`/`ELSE`, `WITH`/CTE options, procedural blocks, pipe operators, and `OVER` windows, verified with zero wrong columns across all 1,194 `formatter/testdata` cases. On a 13th Gen Intel Core i9-13900K pinned to an idle physical P-core (`cpu10`, 5800 MHz), `BenchmarkLineLayout` runs in 42.2 µs/op (4,144 B/op, 2 allocs/op) on a 10 KiB statement, 20.8 ms/op across the 8,675-line corpus, and 6.18 ms/op (4,144 B/op, 2 allocs/op) at the 1 MiB bound.
+- `internal/syntax.Cursor` streams SQL and Jinja tokens in a single pass without allocating a token slice while preserving path-dot lookbehind parity with `Scan`.
+- Catalog search fills remaining slots with ordered subsequence matches (2–64 runes) on the final identifier across warm memory, SQLite cache, and live fallback, ranking adjacent letters, word starts, and camelCase boundaries behind exact, prefix, and substring tiers. Scoring uses CGO-free `simd/archsimd` AVX2 (amd64) and NEON (arm64) kernels behind `goexperiment.simd` with a scalar SWAR fallback on default builds.
+- Catalog routine and model listings (`Store.PutRoutineList`, `Store.PutModelList`) persist in `cache.db` across restarts, replace atomically, and evict with their parent under existing cache caps, with bounded memory caching, internal-dataset filtering, and shard recency tie-breaking via `table_cache.shard_base_lower`.
+
+### Changed
+
+- Removed repository-tracked `CLAUDE.md`; agent notes live outside the repository and are linked in as ignored `AGENTS.md`.
+
 ## [1.19.0] - 2026-12-05
 
 ### Added
