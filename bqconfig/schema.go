@@ -178,6 +178,10 @@ var settingDocs = []settingDoc{
 		desc: "Comma after the last item of a multiline select list: ALWAYS adds one, NEVER removes it, AUTO keeps the input's.",
 	},
 	{
+		path: "format.create_as_parentheses", title: "Parentheses Around AS Queries", kind: KindEnum, enum: whenValues,
+		desc: "Parentheses around AS queries in CREATE and EXPORT DATA statements: ALWAYS adds them, NEVER removes outer ones, AUTO keeps the input's.",
+	},
+	{
 		path: "format.indentation", title: "Indentation", kind: KindInt, min: minimum(0),
 		desc: "Spaces per indentation level.",
 	},

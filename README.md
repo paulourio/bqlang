@@ -87,6 +87,7 @@ newline_before_clause = true
 align_logical_with_clauses = true
 align_trailing_comments = true
 column_list_trailing_comma = "AUTO"
+create_as_parentheses = "ALWAYS"
 indentation = 2
 indent_case_when = true
 indent_with_clause = true

@@ -13,8 +13,7 @@ OPTIONS (
   model_type       = 'LINEAR_REG',
   input_label_cols = ['price']
 )
-AS
-(
+AS (
   SELECT sqft, price
     FROM ds.listings
 )
@@ -29,8 +28,7 @@ OPTIONS (
   model_type       = 'LINEAR_REG',
   input_label_cols = ['price']
 )
-AS
-(
+AS (
   SELECT sqft, price
     FROM ds.listings
 )

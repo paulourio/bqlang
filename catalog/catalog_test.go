@@ -1943,8 +1943,8 @@ func TestADCContextLifetimeAndCombinedError(t *testing.T) {
 func TestFormatterBuiltinFunctionsHelperAndPrintOptionsUnchanged(t *testing.T) {
 	t.Parallel()
 
-	// Ensure PrintOptions keeps its exact 28 fields.
-	assert.Equal(t, 28, reflect.TypeFor[formatter.PrintOptions]().NumField())
+	// Ensure PrintOptions keeps its exact 29 fields.
+	assert.Equal(t, 29, reflect.TypeFor[formatter.PrintOptions]().NumField())
 
 	fns := formatter.BigQueryBuiltinFunctions()
 	require.NotEmpty(t, fns)

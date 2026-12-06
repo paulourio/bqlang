@@ -34,9 +34,18 @@ type printer struct {
 
 const maxVisitDepth = 2048
 
+type queryParenMode uint8
+
+const (
+	queryParenDefault queryParenMode = iota
+	queryParenTrimOne
+	queryParenStripAll
+)
+
 type printerData struct {
 	alignBinaryOpBudget  int
 	joinCount            int
+	queryParens          queryParenMode
 	functionParamsSimple bool
 	optionsSimple        bool
 	pivotForValuesSimple bool

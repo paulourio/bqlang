@@ -19,7 +19,10 @@ type PrintOptions struct {
 	AlignTrailingComments   bool `toml:"align_trailing_comments" json:"align_trailing_comments"`
 	// ColumnListTrailingComma controls trailing commas in multiline SQL projection lists:
 	// ALWAYS emits one, NEVER omits it, and AUTO preserves a trailing comma only when present in input.
-	ColumnListTrailingComma        When            `toml:"column_list_trailing_comma" json:"column_list_trailing_comma"`
+	ColumnListTrailingComma When `toml:"column_list_trailing_comma" json:"column_list_trailing_comma"`
+	// CreateAsParentheses controls parentheses around AS <query> bodies in CREATE and EXPORT DATA statements:
+	// ALWAYS wraps them in AS (...), NEVER omits outer parentheses, and AUTO preserves the input.
+	CreateAsParentheses            When            `toml:"create_as_parentheses" json:"create_as_parentheses"`
 	Indentation                    int             `toml:"indentation" json:"indentation"`
 	IndentCaseWhen                 bool            `toml:"indent_case_when" json:"indent_case_when"`
 	IndentWithClause               bool            `toml:"indent_with_clause" json:"indent_with_clause"`
@@ -53,6 +56,7 @@ func DefaultPrintOptions() *PrintOptions {
 		AlignLogicalWithClauses:        true,
 		AlignTrailingComments:          true,
 		ColumnListTrailingComma:        Auto,
+		CreateAsParentheses:            Always,
 		Indentation:                    2,
 		IndentCaseWhen:                 true,
 		IndentWithClause:               true,
@@ -174,6 +178,11 @@ func (p *PrintOptions) Validate() error {
 	if !isValidWhen(p.ColumnListTrailingComma) {
 		return fmt.Errorf("Validate column_list_trailing_comma=%q: %w",
 			p.ColumnListTrailingComma, ErrInvalidPrintOption)
+	}
+
+	if !isValidWhen(p.CreateAsParentheses) {
+		return fmt.Errorf("Validate create_as_parentheses=%q: %w",
+			p.CreateAsParentheses, ErrInvalidPrintOption)
 	}
 
 	if !isValidCatalog(p.FunctionCatalog) {
@@ -348,6 +357,12 @@ func setStringOptionField(p *PrintOptions, key string, val any) error {
 		}
 
 		p.ColumnListTrailingComma = When(sv)
+	case "create_as_parentheses":
+		if sv == "" {
+			return fmt.Errorf("format.%s must be ALWAYS, NEVER, or AUTO: %w", key, ErrInvalidPrintOption)
+		}
+
+		p.CreateAsParentheses = When(sv)
 	case "function_catalog":
 		p.FunctionCatalog = FunctionCatalog(sv)
 	case "bytes_style":

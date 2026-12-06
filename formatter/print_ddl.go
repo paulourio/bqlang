@@ -582,9 +582,7 @@ func (p *printer) visitCreateMaterializedViewStatement(n *googlesql.ASTCreateMat
 	}
 
 	if nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.accept(q, d)
+		p.printAsQuery(n, q, d)
 	}
 }
 
@@ -625,9 +623,7 @@ func (p *printer) visitCreateModelStatement(n *googlesql.ASTCreateModelStatement
 	}
 
 	if q, _ := n.Query(); nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.accept(q, d)
+		p.printAsQuery(n, q, d)
 	} else if aql, _ := n.AliasedQueryList(); nodeDefined(aql) {
 		p.println("")
 		p.println(p.keyword("AS") + " (")
@@ -857,9 +853,7 @@ func (p *printer) visitCreateTableStatement(n *googlesql.ASTCreateTableStatement
 	}
 
 	if nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.accept(q, d)
+		p.printAsQuery(n, q, d)
 	}
 }
 
@@ -882,9 +876,7 @@ func (p *printer) visitCreateTableFunctionStatement(n *googlesql.ASTCreateTableF
 	p.lnaccept(opt, d)
 
 	if nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.lnaccept(q, d)
+		p.printAsQuery(n, q, d)
 	}
 }
 
@@ -922,9 +914,7 @@ func (p *printer) visitCreateViewBase(n googlesql.ASTCreateViewStatementBaseNode
 	p.lnaccept(opt, d)
 
 	if nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.accept(q, d)
+		p.printAsQuery(n, q, d)
 	}
 }
 
@@ -964,12 +954,124 @@ func (p *printer) visitExportDataStatement(n *googlesql.ASTExportDataStatement, 
 	p.lnaccept(opt, d)
 
 	if nodeDefined(q) {
-		p.println("")
-		p.println(p.keyword("AS"))
-		p.accept(q, d)
+		p.printAsQuery(n, q, d)
 	}
 
 	p.movePast(n)
+}
+
+func (p *printer) printAsQuery(parent googlesql.ASTNode, q *googlesql.ASTQuery, d printerData) {
+	p.tree.setParent(q, parent)
+
+	if asStart := p.findAsBeforeQuery(parent, q); asStart >= 0 {
+		p.moveAt(asStart)
+	}
+
+	p.println("")
+
+	if isGqlQuery(p.tree, q) {
+		p.println(p.keyword("AS"))
+		p.accept(q, d)
+
+		return
+	}
+
+	inputParens := p.queryParenCount(q)
+
+	var (
+		wrap bool
+		mode queryParenMode
+	)
+
+	switch p.fmt.opts.CreateAsParentheses {
+	case Always:
+		wrap = true
+		mode = queryParenStripAll
+	case Never:
+		wrap = false
+		mode = queryParenStripAll
+	case Auto, UnspecifiedWhen:
+		if inputParens > 0 {
+			wrap = true
+			mode = queryParenTrimOne
+		}
+	default:
+		if inputParens > 0 {
+			wrap = true
+			mode = queryParenTrimOne
+		}
+	}
+
+	qd := d
+	qd.queryParens = mode
+
+	if !wrap {
+		p.println(p.keyword("AS"))
+		p.accept(q, qd)
+
+		return
+	}
+
+	p.println(p.keyword("AS") + " (")
+	p.incDepth()
+	p.accept(q, qd)
+
+	if inputParens > 0 {
+		if _, parentEnd := p.tree.span(parent); parentEnd > 0 {
+			p.moveAt(parentEnd - 1)
+		}
+	}
+
+	p.println("")
+	p.decDepth()
+	p.print(")")
+}
+
+// findAsBeforeQuery returns the byte offset of the AS keyword immediately
+// preceding q within parent's erased input, or -1 if not found.
+func (p *printer) findAsBeforeQuery(parent googlesql.ASTNode, q *googlesql.ASTQuery) int {
+	parentStart, _ := p.tree.span(parent)
+	qStart, _ := p.tree.span(q)
+	if qStart <= parentStart || qStart > len(p.erasedInput) {
+		return -1
+	}
+
+	i := qStart
+	for i > parentStart {
+		ch := p.erasedInput[i-1]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' {
+			i--
+
+			continue
+		}
+
+		break
+	}
+
+	if i-parentStart < 2 {
+		return -1
+	}
+
+	tokStart := i - 2
+	if !strings.EqualFold(p.erasedInput[tokStart:i], "AS") {
+		return -1
+	}
+
+	if tokStart > parentStart && isASKeywordIdentByte(p.erasedInput[tokStart-1]) {
+		return -1
+	}
+
+	return tokStart
+}
+
+func isASKeywordIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isGqlQuery(tree *treeCache, q *googlesql.ASTQuery) bool {
+	qe, _ := q.QueryExpr()
+
+	return nodeDefined(qe) && tree.kind(qe) == googlesql.ASTNodeKindAstGqlQuery
 }
 
 func (p *printer) visitAuxLoadDataStatement(n *googlesql.ASTAuxLoadDataStatement, d printerData) {

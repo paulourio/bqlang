@@ -44,6 +44,7 @@ func TestPrintOptionsFieldCoverage(t *testing.T) {
 		"AlignLogicalWithClauses":        true,
 		"AlignTrailingComments":          true,
 		"ColumnListTrailingComma":        true,
+		"CreateAsParentheses":            true,
 		"Indentation":                    true,
 		"IndentCaseWhen":                 true,
 		"IndentWithClause":               true,
@@ -70,7 +71,7 @@ func TestPrintOptionsFieldCoverage(t *testing.T) {
 	}
 
 	typ := reflect.TypeFor[formatter.PrintOptions]()
-	require.Equal(t, 28, typ.NumField(), "update options_behavior_test.go when PrintOptions fields change")
+	require.Equal(t, 29, typ.NumField(), "update options_behavior_test.go when PrintOptions fields change")
 
 	for field := range typ.Fields() {
 		assert.True(t, covered[field.Name], "PrintOptions field %q must be covered by options_behavior_test.go", field.Name)
@@ -265,6 +266,183 @@ func TestPrintOptionsLayout(t *testing.T) {
 		gql := "GRAPH g MATCH (n) RETURN n.a, n.b, n.c, n.d, n.e"
 		gqlAlways := formatWithOpts(t, gql, alwaysOpts)
 		assert.NotContains(t, gqlAlways, "n.e,")
+	})
+
+	t.Run("CreateAsParentheses", func(t *testing.T) {
+		t.Parallel()
+
+		alwaysOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Always
+		})
+		neverOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Never
+		})
+		autoOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Auto
+		})
+		unspecOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.UnspecifiedWhen
+		})
+
+		// DefaultPrintOptions uses Always.
+		assert.Equal(t, formatter.Always, formatter.DefaultPrintOptions().CreateAsParentheses)
+
+		// All 7 supported AS <query> statements honor ALWAYS, NEVER, and AUTO.
+		stmtCases := []struct {
+			name    string
+			bare    string
+			paren   string
+			wantBar string
+			wantPar string
+		}{
+			{
+				name:    "create_table",
+				bare:    "CREATE TABLE t AS SELECT 1 FROM src",
+				paren:   "CREATE TABLE t AS (SELECT 1 FROM src)",
+				wantBar: "CREATE TABLE t\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE TABLE t\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_view",
+				bare:    "CREATE VIEW v AS SELECT 1 FROM src",
+				paren:   "CREATE VIEW v AS (SELECT 1 FROM src)",
+				wantBar: "CREATE VIEW v\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE VIEW v\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_approx_view",
+				bare:    "CREATE APPROX VIEW av AS SELECT 1 FROM src",
+				paren:   "CREATE APPROX VIEW av AS (SELECT 1 FROM src)",
+				wantBar: "CREATE APPROX VIEW av\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE APPROX VIEW av\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_materialized_view",
+				bare:    "CREATE MATERIALIZED VIEW mv AS SELECT 1 FROM src",
+				paren:   "CREATE MATERIALIZED VIEW mv AS (SELECT 1 FROM src)",
+				wantBar: "CREATE MATERIALIZED VIEW mv\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE MATERIALIZED VIEW mv\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_table_function",
+				bare:    "CREATE TABLE FUNCTION tf(x INT64) AS SELECT x",
+				paren:   "CREATE TABLE FUNCTION tf(x INT64) AS (SELECT x)",
+				wantBar: "CREATE TABLE FUNCTION tf(x INT64)\nAS\nSELECT x\n",
+				wantPar: "CREATE TABLE FUNCTION tf(x INT64)\nAS (\n  SELECT x\n)\n",
+			},
+			{
+				name:    "create_model",
+				bare:    "CREATE MODEL m OPTIONS (model_type='LINEAR_REG') AS SELECT 1 AS x FROM src",
+				paren:   "CREATE MODEL m OPTIONS (model_type='LINEAR_REG') AS (SELECT 1 AS x FROM src)",
+				wantBar: "CREATE MODEL m\nOPTIONS (model_type='LINEAR_REG')\nAS\nSELECT 1 AS x\n  FROM src\n",
+				wantPar: "CREATE MODEL m\nOPTIONS (model_type='LINEAR_REG')\nAS (\n  SELECT 1 AS x\n    FROM src\n)\n",
+			},
+			{
+				name:    "export_data",
+				bare:    "EXPORT DATA OPTIONS (uri='gs://b/*.csv') AS SELECT 1 FROM src",
+				paren:   "EXPORT DATA OPTIONS (uri='gs://b/*.csv') AS (SELECT 1 FROM src)",
+				wantBar: "EXPORT DATA\nOPTIONS (uri='gs://b/*.csv')\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "EXPORT DATA\nOPTIONS (uri='gs://b/*.csv')\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+		}
+
+		for _, tc := range stmtCases {
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.bare, alwaysOpts), "%s always bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, alwaysOpts), "%s always paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, neverOpts), "%s never bare", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.paren, neverOpts), "%s never paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, autoOpts), "%s auto bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, autoOpts), "%s auto paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, unspecOpts), "%s unspec bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, unspecOpts), "%s unspec paren", tc.name)
+		}
+
+		// Redundant double outer parentheses: ALWAYS collapses to 1, NEVER strips all, AUTO preserves extra layer.
+		doubleParen := "CREATE TABLE t AS ((SELECT 1))"
+		assert.Equal(t, "CREATE TABLE t\nAS (\n  SELECT 1\n)\n", formatWithOpts(t, doubleParen, alwaysOpts))
+		assert.Equal(t, "CREATE TABLE t\nAS\nSELECT 1\n", formatWithOpts(t, doubleParen, neverOpts))
+		assert.Equal(t, "CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n)\n", formatWithOpts(t, doubleParen, autoOpts))
+
+		// Inner child-query parentheses are preserved under both ALWAYS and NEVER.
+		setOp := "CREATE TABLE t AS (SELECT 1) UNION ALL (SELECT 2)"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n  UNION ALL\n  (\n    SELECT 2\n  )\n)\n",
+			formatWithOpts(t, setOp, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1\n)\nUNION ALL\n(\n  SELECT 2\n)\n",
+			formatWithOpts(t, setOp, neverOpts),
+		)
+
+		parenLimit := "CREATE TABLE t AS (SELECT 1) LIMIT 1"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n  LIMIT 1\n)\n",
+			formatWithOpts(t, parenLimit, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1\n)\nLIMIT 1\n",
+			formatWithOpts(t, parenLimit, neverOpts),
+		)
+
+		pipeQuery := "CREATE TABLE t AS (SELECT 1 AS a) |> WHERE a > 0"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1 AS a\n  )\n  |> WHERE a > 0\n)\n",
+			formatWithOpts(t, pipeQuery, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1 AS a\n)\n|> WHERE a > 0\n",
+			formatWithOpts(t, pipeQuery, neverOpts),
+		)
+
+		// WITH clause inside AS (...) indents cleanly under indentation & WITH options.
+		withCTAS := "CREATE TABLE t AS WITH c AS (SELECT 1) SELECT * FROM c"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  WITH\n    c AS (\n      SELECT 1\n    )\n  SELECT *\n    FROM c\n)\n",
+			formatWithOpts(t, withCTAS, alwaysOpts),
+		)
+
+		// Non-leakage: GQL query in CREATE VIEW cannot be parenthesized in GoogleSQL.
+		gqlView := "CREATE VIEW v AS GRAPH g MATCH (n) RETURN n.id"
+		assert.Equal(
+			t,
+			"CREATE VIEW v\nAS\nGRAPH g\nMATCH (n)\nRETURN n.id\n",
+			formatWithOpts(t, gqlView, alwaysOpts),
+		)
+
+		// Non-leakage: CREATE FUNCTION SQL body keeps required AS (...), JS body keeps AS '...'.
+		sqlFn := "CREATE FUNCTION f(x INT64) AS (x + 1)"
+		assert.Equal(t, "CREATE FUNCTION f(x INT64)\nAS (\n  x + 1\n)\n", formatWithOpts(t, sqlFn, neverOpts))
+		jsFn := "CREATE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE js AS 'return x;'"
+		assert.Equal(t, "CREATE FUNCTION f(x INT64)\nRETURNS INT64\nLANGUAGE js\nAS 'return x;'\n", formatWithOpts(t, jsFn, alwaysOpts))
+
+		// Comments around AS, (, and ) remain attached and idempotent.
+		commented := "CREATE TABLE t\n-- before as\nAS (\n  -- inside before query\n  SELECT 1\n  -- inside before close\n) -- after close\n"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\n-- before as\nAS (\n  -- inside before query\n  SELECT 1\n  -- inside before close\n)  -- after close\n",
+			formatWithOpts(t, commented, alwaysOpts),
+		)
+		commentBeforeAsBare := "CREATE TABLE t\n-- before as\nAS\nSELECT 1"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\n-- before as\nAS (\n  SELECT 1\n)\n",
+			formatWithOpts(t, commentBeforeAsBare, alwaysOpts),
+		)
+
+		// Inline directive overrides file/default option per statement.
+		directiveSQL := "-- bqlang: format.create_as_parentheses = NEVER\nCREATE TABLE t AS (SELECT 1)"
+		assert.Equal(
+			t,
+			"-- bqlang: format.create_as_parentheses = NEVER\nCREATE TABLE t\nAS\nSELECT 1\n",
+			formatWithOpts(t, directiveSQL, alwaysOpts),
+		)
 	})
 
 	t.Run("Indentation", func(t *testing.T) {
@@ -1220,7 +1398,9 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.Auto,
 		} {
 			opts := &formatter.PrintOptions{ColumnListTrailingComma: w}
-			require.NoError(t, opts.Validate(), "When=%q should be valid", w)
+			require.NoError(t, opts.Validate(), "ColumnListTrailingComma=%q should be valid", w)
+			opts = &formatter.PrintOptions{CreateAsParentheses: w}
+			require.NoError(t, opts.Validate(), "CreateAsParentheses=%q should be valid", w)
 		}
 
 		for _, cat := range []formatter.FunctionCatalog{
@@ -1255,6 +1435,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			{"bytes_style", func(o *formatter.PrintOptions) { o.BytesStyle = "BACKTICK" }},
 			{"string_style", func(o *formatter.PrintOptions) { o.StringStyle = "BACKTICK" }},
 			{"column_list_trailing_comma", func(o *formatter.PrintOptions) { o.ColumnListTrailingComma = "SOMETIMES" }},
+			{"create_as_parentheses", func(o *formatter.PrintOptions) { o.CreateAsParentheses = "SOMETIMES" }},
 			{"function_catalog", func(o *formatter.PrintOptions) { o.FunctionCatalog = "POSTGRES" }},
 		}
 

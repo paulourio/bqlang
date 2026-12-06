@@ -812,6 +812,9 @@ func (p *printer) visitQualify(n *googlesql.ASTQualify, d printerData) {
 }
 
 func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
+	parenMode := d.queryParens
+	d.queryParens = queryParenDefault
+
 	nestedWith := withInsideWith(p.tree, n)
 	if nestedWith {
 		p.incDepth()
@@ -839,7 +842,15 @@ func (p *printer) visitQuery(n *googlesql.ASTQuery, d printerData) {
 	if num, err := n.NumChildren(); err == nil && int(num) > knownChildren {
 		pipes = selectChildrenOfType[googlesql.ASTPipeOperatorNode](p.tree, n)
 	}
-	parens := p.queryParenCount(n)
+	var parens int
+	switch parenMode {
+	case queryParenStripAll:
+		parens = 0
+	case queryParenTrimOne:
+		parens = max(p.queryParenCount(n)-1, 0)
+	default:
+		parens = p.queryParenCount(n)
+	}
 
 	p.moveBefore(n)
 

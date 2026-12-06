@@ -403,6 +403,7 @@ func combineStmtConfigDigest(ruleDigest [32]byte, printOpts *formatter.PrintOpti
 	kh.writeBool(printOpts.AlignLogicalWithClauses)
 	kh.writeBool(printOpts.AlignTrailingComments)
 	kh.writeString(string(printOpts.ColumnListTrailingComma))
+	kh.writeString(string(printOpts.CreateAsParentheses))
 	kh.writeInt(printOpts.Indentation)
 	kh.writeBool(printOpts.IndentCaseWhen)
 	kh.writeBool(printOpts.IndentWithClause)

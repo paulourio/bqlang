@@ -258,8 +258,7 @@ create or replace table xyz as (select 1)
 """
 formatted = """
 CREATE OR REPLACE TABLE xyz
-AS
-(
+AS (
   SELECT 1
 )
 """
@@ -270,8 +269,7 @@ create table if not exists xyz as (select 1)
 """
 formatted = """
 CREATE TABLE IF NOT EXISTS xyz
-AS
-(
+AS (
   SELECT 1
 )
 """
