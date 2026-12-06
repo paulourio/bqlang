@@ -1616,6 +1616,7 @@ SELECT *
 
        CROSS JOIN
        T0
+
  ORDER BY n
 """
 

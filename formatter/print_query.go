@@ -101,19 +101,20 @@ func (p *printer) visitForSystemTime(n *googlesql.ASTForSystemTime, d printerDat
 
 func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 	var count int
+	var hasKeywordJoin bool
 
 	p.moveBefore(n)
 	expr, _ := n.TableExpression()
 	p.tree.setParent(expr, n)
 
 	if p.tree.kind(expr) == googlesql.ASTNodeKindAstJoin {
-		count = countJoins(p.tree, expr)
+		count, hasKeywordJoin = analyzeJoins(p.tree, expr)
 		d.joinCount = count
 	}
 
 	p.accept(expr, d)
 
-	if !p.hasComments() && count < p.fmt.opts.MinJoinsToSeparateInBlocks {
+	if !p.hasComments() && (!hasKeywordJoin || count < p.fmt.opts.MinJoinsToSeparateInBlocks) {
 		return
 	}
 
@@ -124,10 +125,10 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 
 	clauses := p.tree.getSelectClauses(sel)
 
-	if count >= p.fmt.opts.MinJoinsToSeparateInBlocks {
+	if hasKeywordJoin && count >= p.fmt.opts.MinJoinsToSeparateInBlocks {
 		p.println("")
 
-		if nodeDefined(clauses.where) {
+		if p.hasClauseAfterFrom(sel, clauses) {
 			p.printBlankLine()
 		}
 	}
@@ -139,16 +140,46 @@ func (p *printer) visitFromClause(n *googlesql.ASTFromClause, d printerData) {
 	}
 }
 
-func countJoins(tree *treeCache, n googlesql.ASTNode) int {
-	count := 0
+func (p *printer) hasClauseAfterFrom(sel *googlesql.ASTSelect, clauses selectClauses) bool {
+	if nodeDefined(clauses.where) ||
+		nodeDefined(clauses.group) ||
+		nodeDefined(clauses.having) ||
+		nodeDefined(clauses.qual) ||
+		nodeDefined(clauses.window) {
+		return true
+	}
 
+	q, ok := p.tree.parent(sel).(*googlesql.ASTQuery)
+	if !ok {
+		return false
+	}
+
+	ob, _ := q.OrderBy()
+	lo, _ := q.LimitOffset()
+	lm, _ := q.LockMode()
+
+	return nodeDefined(ob) || nodeDefined(lo) || nodeDefined(lm)
+}
+
+func countJoins(tree *treeCache, n googlesql.ASTNode) int {
+	count, _ := analyzeJoins(tree, n)
+
+	return count
+}
+
+func analyzeJoins(tree *treeCache, n googlesql.ASTNode) (count int, hasKeywordJoin bool) {
 	for {
 		j, ok := n.(*googlesql.ASTJoin)
 		if !ok || !nodeDefined(j) {
-			return count
+			return count, hasKeywordJoin
 		}
 
 		count++
+
+		if jt, _ := j.JoinType(); jt != googlesql.ASTJoinEnums_JoinTypeComma {
+			hasKeywordJoin = true
+		}
+
 		n, _ = tree.joinOperands(j)
 	}
 }
@@ -1481,6 +1512,7 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 	topLevel := !nodeDefined(parent) || p.tree.kind(parent) == googlesql.ASTNodeKindAstScript
 
 	var prev googlesql.ASTNode
+	var prevOpts *PrintOptions
 	prevVerbatim := false
 	prevHadSemi := false
 
@@ -1492,12 +1524,13 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 		curr := p.tree.kind(c)
 
 		if i > 0 {
-			p.emitStatementSeparator(prev, curr, i, prevVerbatim, prevHadSemi)
+			p.emitStatementSeparator(prev, prevOpts, curr, i, prevVerbatim, prevHadSemi)
 		}
 
 		if topLevel && p.isStatementSkipped(i) {
 			endIdx := p.lastSkippedInRun(i, num)
 			prev, prevHadSemi = p.emitVerbatimStatements(n, i, endIdx)
+			prevOpts = nil
 			prevVerbatim = true
 			p.flushFormatOnForStmt(i)
 			i = endIdx
@@ -1505,9 +1538,13 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 			continue
 		}
 
-		p.acceptStatementNestedWithOpts(c, d, p.topLevelStmtPrintOptions(topLevel, i))
-		p.movePast(c)
+		stmtOpts := p.topLevelStmtPrintOptions(topLevel, i)
+		p.acceptStatementNestedWithOpts(c, d, stmtOpts)
+		p.withPrintOptions(stmtOpts, func() {
+			p.movePast(c)
+		})
 		prev = c
+		prevOpts = stmtOpts
 		prevVerbatim = false
 		prevHadSemi = false
 	}
@@ -1516,15 +1553,33 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 		p.println(";")
 
 		if nodeDefined(prev) {
-			p.movePastLine(prev)
+			p.withPrintOptions(prevOpts, func() {
+				p.movePastLine(prev)
+			})
 		}
 	}
 
-	p.movePastLine(n)
+	p.withPrintOptions(prevOpts, func() {
+		p.movePastLine(n)
+	})
+}
+
+func (p *printer) withPrintOptions(opts *PrintOptions, fn func()) {
+	if opts == nil {
+		fn()
+
+		return
+	}
+
+	prev := p.fmt.opts
+	p.fmt.opts = opts
+	fn()
+	p.fmt.opts = prev
 }
 
 func (p *printer) emitStatementSeparator(
 	prev googlesql.ASTNode,
+	prevOpts *PrintOptions,
 	curr googlesql.ASTNodeKind,
 	stmtIdx int,
 	prevVerbatim bool,
@@ -1542,7 +1597,9 @@ func (p *printer) emitStatementSeparator(
 	}
 
 	p.print(";")
-	p.movePastLine(prev)
+	p.withPrintOptions(prevOpts, func() {
+		p.movePastLine(prev)
+	})
 	p.println("")
 
 	if !canGroupStatements(p.tree.kind(prev), curr) || p.stmtHasDirective(stmtIdx) {

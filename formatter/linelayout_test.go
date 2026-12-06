@@ -741,3 +741,63 @@ func lineStmtStarts(src string, nLines int) []int {
 
 	return starts
 }
+
+func TestLineLayoutPipeLogicalAlignment(t *testing.T) {
+	t.Parallel()
+
+	aligned := formatter.DefaultPrintOptions()
+	aligned.AlignLogicalWithClauses = true
+
+	unaligned := formatter.DefaultPrintOptions()
+	unaligned.AlignLogicalWithClauses = false
+
+	tests := []struct {
+		name    string
+		src     string
+		opts    *formatter.PrintOptions
+		wantCol int
+	}{
+		{
+			name:    "pipe WHERE AND aligned",
+			src:     "FROM t\n|> WHERE a = 1\n     AND b = 2\n",
+			opts:    aligned,
+			wantCol: 5,
+		},
+		{
+			name:    "pipe WHERE OR aligned",
+			src:     "FROM t\n|> WHERE a = 1\n      OR b = 2\n",
+			opts:    aligned,
+			wantCol: 6,
+		},
+		{
+			name:    "pipe WHERE AND unaligned",
+			src:     "FROM t\n|> WHERE     a = 1\n         AND b = 2\n",
+			opts:    unaligned,
+			wantCol: 9,
+		},
+		{
+			name:    "pipe JOIN ON AND aligned",
+			src:     "FROM t\n|> JOIN s ON  t.a = s.a\n          AND t.b = s.b\n",
+			opts:    aligned,
+			wantCol: 10,
+		},
+		{
+			name:    "pipe JOIN ON AND unaligned",
+			src:     "FROM t\n|> JOIN s ON     t.a = s.a\n             AND t.b = s.b\n",
+			opts:    unaligned,
+			wantCol: 13,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			trimmed := strings.TrimRight(tc.src, "\n")
+			lineStart := strings.LastIndexByte(trimmed, '\n') + 1
+			got, ok := formatter.LineLayout(tc.src, 0, lineStart, tc.opts)
+			require.True(t, ok)
+			assert.Equal(t, tc.wantCol, got.Column)
+		})
+	}
+}

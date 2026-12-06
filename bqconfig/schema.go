@@ -178,7 +178,7 @@ var settingDocs = []settingDoc{
 		desc: "Comma after the last item of a multiline select list: ALWAYS adds one, NEVER removes it, AUTO keeps the input's.",
 	},
 	{
-		path: "format.indentation", title: "Indentation", kind: KindInt, min: minimum(0),
+		path: "format.indentation", title: "Indentation", kind: KindInt, min: minimum(1),
 		desc: "Spaces per indentation level.",
 	},
 	{

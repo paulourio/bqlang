@@ -74,7 +74,7 @@ var (
 		formatter.BigQueryCatalog,
 	}
 	fuzzSoftMaxColumns = []int{0, 1, 2, 10, 20, 40, 60, 80, 100, 120, 200, 1000}
-	fuzzIndentations   = []int{0, 1, 2, 3, 4, 6, 8, 12}
+	fuzzIndentations   = []int{1, 2, 3, 4, 6, 8, 12}
 	fuzzSmallCounts    = []int{0, 1, 2, 3, 4, 8, 16}
 
 	discardTestLogger = log.New(io.Discard, "", 0)
@@ -729,7 +729,7 @@ func decodePrintOptions(raw []byte) (*formatter.PrintOptions, bool) {
 	case 0:
 		return nil, withLogger
 	case 1:
-		return &formatter.PrintOptions{}, withLogger
+		return &formatter.PrintOptions{Indentation: 1}, withLogger
 	}
 
 	flags := b[2]
@@ -839,7 +839,6 @@ func buildStressOptionProfiles(tb testing.TB) []optionProfile {
 		p.ColumnListTrailingComma = formatter.Always
 		p.MaxColumnsForSingleLineSelect = 0
 	})
-	addMutated("indentation_0", func(p *formatter.PrintOptions) { p.Indentation = 0 })
 	addMutated("indentation_1", func(p *formatter.PrintOptions) { p.Indentation = 1 })
 	addMutated("indentation_8", func(p *formatter.PrintOptions) { p.Indentation = 8 })
 	addMutated("indent_case_when_false", func(p *formatter.PrintOptions) { p.IndentCaseWhen = false })

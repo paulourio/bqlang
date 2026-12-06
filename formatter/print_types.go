@@ -14,16 +14,16 @@ func (p *printer) visitRangeColumnSchema(n *googlesql.ASTRangeColumnSchema, d pr
 	p.visitElementTypeColumnSchema("RANGE", n, d)
 }
 
-func (p *printer) printAngleBlock(kw, body string, simple, nestedLeft bool) {
+func (p *printer) printAngleBlock(typeName, body string, simple, nestedLeft bool) {
 	if simple {
-		p.print(p.keyword(kw) + "<" + body + ">")
+		p.print(typeName + "<" + body + ">")
 
 		return
 	}
 
 	if nestedLeft {
 		inner := p.nest()
-		inner.println(inner.keyword(kw) + "<")
+		inner.println(typeName + "<")
 		inner.incDepth()
 		inner.println(body)
 		inner.decDepth()
@@ -33,7 +33,7 @@ func (p *printer) printAngleBlock(kw, body string, simple, nestedLeft bool) {
 		return
 	}
 
-	p.println(p.keyword(kw) + "<")
+	p.println(typeName + "<")
 	p.incDepth()
 	p.print(body)
 	p.println("")
@@ -41,10 +41,48 @@ func (p *printer) printAngleBlock(kw, body string, simple, nestedLeft bool) {
 	p.print(">")
 }
 
-func (p *printer) printMapBody(key, val googlesql.ASTNode, d printerData) {
+func (p *printer) printMapBody(n, key, val googlesql.ASTNode, d printerData) {
 	keyStr := p.toString(key, d)
 	valStr := p.toString(val, d)
-	p.print(p.keyword("MAP") + "<" + keyStr + ", " + valStr + ">")
+	p.print(p.typenameFromNode(n, "MAP") + "<" + keyStr + ", " + valStr + ">")
+}
+
+func (p *printer) typenameFromNode(n googlesql.ASTNode, canonical string) string {
+	style := p.fmt.opts.TypeStyle
+	if style != AsIs && style != Unspecified {
+		return p.typename(canonical)
+	}
+
+	return preserveLeadingWords(p.nodeErasedInput(n), canonical)
+}
+
+func preserveLeadingWords(raw, canonical string) string {
+	want := strings.Fields(canonical)
+	if len(want) == 0 {
+		return canonical
+	}
+
+	matched := make([]string, 0, len(want))
+	pos := 0
+
+	for _, w := range want {
+		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\n' || raw[pos] == '\r') {
+			pos++
+		}
+
+		start := pos
+		for pos < len(raw) && isIdentChar(raw[pos]) {
+			pos++
+		}
+
+		if pos == start || !strings.EqualFold(raw[start:pos], w) {
+			return canonical
+		}
+
+		matched = append(matched, raw[start:pos])
+	}
+
+	return strings.Join(matched, " ")
 }
 
 func (p *printer) visitElementTypeColumnSchema(
@@ -61,7 +99,7 @@ func (p *printer) visitElementTypeColumnSchema(
 	p2 := pp.nest()
 	p2.accept(elem, d)
 
-	pp.printAngleBlock(kw, p2.unnestLeft(), simple, true)
+	pp.printAngleBlock(pp.typenameFromNode(n, kw), p2.unnestLeft(), simple, true)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -101,7 +139,7 @@ func (p *printer) visitParameterizedContainerType(
 		body = pp2.unnest()
 	}
 
-	pp.printAngleBlock(kw, body, simple, false)
+	pp.printAngleBlock(pp.typenameFromNode(n, kw), body, simple, false)
 	pp.accept(collate, d)
 	p.print(pp.encoded())
 }
@@ -114,7 +152,7 @@ func (p *printer) visitMapType(n *googlesql.ASTMapType, d printerData) {
 	vt, _ := n.ValueType()
 	collate, _ := n.Collate()
 
-	pp.printMapBody(kt, vt, d)
+	pp.printMapBody(n, kt, vt, d)
 	pp.accept(collate, d)
 	p.print(pp.encoded())
 }
@@ -173,7 +211,7 @@ func (p *printer) visitMapColumnSchema(n *googlesql.ASTMapColumnSchema, d printe
 	vs, _ := n.ValueSchema()
 
 	pp := p.nest()
-	pp.printMapBody(ks, vs, d)
+	pp.printMapBody(n, ks, vs, d)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -224,7 +262,7 @@ func (p *printer) visitStructColumnSchema(n *googlesql.ASTStructColumnSchema, d 
 	fields := selectChildrenOfType[*googlesql.ASTStructColumnField](p.tree, n)
 	printCommaList(p1, fields, d, commaListOpts{multiline: true})
 
-	pp.printAngleBlock("STRUCT", p1.unnestLeft(), simple, true)
+	pp.printAngleBlock(pp.typenameFromNode(n, "STRUCT"), p1.unnestLeft(), simple, true)
 	pp.printColumnSchemaTail(n, false, d)
 
 	p.print(pp.unnestLeft())
@@ -249,7 +287,7 @@ func (p *printer) visitStructType(n *googlesql.ASTStructType, d printerData) {
 	pp2 := pp.nest()
 
 	printCommaList(pp2, fields, d, commaListOpts{multiline: !simple})
-	pp.printAngleBlock("STRUCT", pp2.unnestLeft(), simple, false)
+	pp.printAngleBlock(pp.typenameFromNode(n, "STRUCT"), pp2.unnestLeft(), simple, false)
 
 	tp, _ := n.TypeParameters()
 	collate, _ := n.Collate()
@@ -266,17 +304,17 @@ func (p *printer) visitTemplatedParameterType(n *googlesql.ASTTemplatedParameter
 	switch kind {
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindUninitialized,
 		googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyType:
-		p.print(p.typename("ANY TYPE"))
+		p.print(p.typenameFromNode(n, "ANY TYPE"))
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyProto:
-		p.print(p.typename("ANY PROTO"))
+		p.print(p.typenameFromNode(n, "ANY PROTO"))
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyEnum:
-		p.print(p.typename("ANY ENUM"))
+		p.print(p.typenameFromNode(n, "ANY ENUM"))
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyStruct:
-		p.print(p.typename("ANY STRUCT"))
+		p.print(p.typenameFromNode(n, "ANY STRUCT"))
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyArray:
-		p.print(p.typename("ANY ARRAY"))
+		p.print(p.typenameFromNode(n, "ANY ARRAY"))
 	case googlesql.ASTTemplatedParameterTypeEnums_TemplatedTypeKindAnyTable:
-		p.print(p.typename("ANY TABLE"))
+		p.print(p.typenameFromNode(n, "ANY TABLE"))
 	}
 
 	p.movePast(n)
@@ -303,7 +341,7 @@ func (p *printer) visitTVFSchema(n *googlesql.ASTTVFSchema, d printerData) {
 		}
 	}
 
-	pp.printAngleBlock("TABLE", p1.unnestLeft(), simple, false)
+	pp.printAngleBlock(pp.typenameFromNode(n, "TABLE"), p1.unnestLeft(), simple, false)
 
 	if isReturnSchema && !simple {
 		pp.decDepth()
@@ -352,11 +390,12 @@ func (p *printer) visitFunctionType(n *googlesql.ASTFunctionType, d printerData)
 	retRaw := pRet.String()
 	retMultiline := p.hasLineBreakOrLineComment(retRaw)
 
+	fnType := pp.typenameFromNode(n, "FUNCTION")
 	if !argsMultiline && !retMultiline {
 		argStrs := alignedPrinterStrings(argPrinters)
-		pp.print(pp.keyword("FUNCTION") + "<(" + strings.Join(argStrs, ", ") + ") -> " + alignNested(retRaw) + ">")
+		pp.print(fnType + "<(" + strings.Join(argStrs, ", ") + ") -> " + alignNested(retRaw) + ">")
 	} else {
-		pp.printMultilineFunctionType(argPrinters, argsMultiline, pRet)
+		pp.printMultilineFunctionType(fnType, argPrinters, argsMultiline, pRet)
 	}
 
 	pp.accept(tp, d)
@@ -398,8 +437,8 @@ func (p *printer) flushCommentsBeforeFunctionTypeClose(
 	}
 }
 
-func (p *printer) printMultilineFunctionType(argPrinters []*printer, argsMultiline bool, pRet *printer) {
-	p.println(p.keyword("FUNCTION") + "<")
+func (p *printer) printMultilineFunctionType(fnType string, argPrinters []*printer, argsMultiline bool, pRet *printer) {
+	p.println(fnType + "<")
 	p.incDepth()
 
 	if !argsMultiline {
@@ -440,5 +479,7 @@ func alignedPrinterStrings(printers []*printer) []string {
 }
 
 func (p *printer) hasLineBreakOrLineComment(s string) bool {
-	return strings.Contains(s, "\n") || strings.Contains(s, p.fmt.sentinels.trailingComment)
+	return strings.Contains(s, "\n") ||
+		strings.Contains(s, p.fmt.sentinels.trailingComment) ||
+		strings.Contains(s, p.fmt.sentinels.unalignedLineComment)
 }

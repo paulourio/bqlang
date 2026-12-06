@@ -55,13 +55,14 @@ type parenthesizableNode interface {
 }
 
 type formatSentinels struct {
-	lineBreak        string
-	literalLineBreak string
-	trailingComment  string
-	verticalTab      string
-	horizontalTab    string
-	formFeed         string
-	tabwriterEscape  string
+	lineBreak            string
+	literalLineBreak     string
+	trailingComment      string
+	unalignedLineComment string
+	verticalTab          string
+	horizontalTab        string
+	formFeed             string
+	tabwriterEscape      string
 	// indent encodes the leading padding of nested printers' text.
 	indent indentCodec
 }
@@ -82,14 +83,15 @@ func newFormatSentinels(input string, indentMinRun int) *formatSentinels {
 	}
 
 	return &formatSentinels{
-		lineBreak:        prefix + "1",
-		literalLineBreak: prefix + "2",
-		trailingComment:  prefix + "3",
-		verticalTab:      prefix + "4",
-		horizontalTab:    prefix + "5",
-		formFeed:         prefix + "6",
-		tabwriterEscape:  prefix + "7",
-		indent:           newIndentCodec(prefix, indentMinRun),
+		lineBreak:            prefix + "1",
+		literalLineBreak:     prefix + "2",
+		trailingComment:      prefix + "3",
+		verticalTab:          prefix + "4",
+		horizontalTab:        prefix + "5",
+		formFeed:             prefix + "6",
+		tabwriterEscape:      prefix + "7",
+		unalignedLineComment: prefix + "9",
+		indent:               newIndentCodec(prefix, indentMinRun),
 	}
 }
 
@@ -354,7 +356,12 @@ func (p *printer) nestWithOptions(opts *PrintOptions) *printer {
 		opts = p.fmt.opts
 	}
 
-	capacity := max(opts.SoftMaxColumns-p.fmt.currentLineLen(), 40)
+	floor := 40
+	if opts.SoftMaxColumns < floor {
+		floor = opts.SoftMaxColumns / 2
+	}
+
+	capacity := max(opts.SoftMaxColumns-p.fmt.currentLineLen(), floor)
 
 	return &printer{
 		fmt: &formatterState{
@@ -517,9 +524,14 @@ func (p *printer) toUnnestedString(n googlesql.ASTNode, d printerData) string {
 
 // unnestLeft is unnest with cells aligned left; its text is encoded too.
 func (p *printer) unnestLeft() string {
-	aligned := p.leftAlignEncoded(p.encoded())
+	return p.unnestLeftWithDepth(1)
+}
 
-	return "\v" + strings.ReplaceAll(aligned, "\n", "\n\v")
+func (p *printer) unnestLeftWithDepth(d int) string {
+	aligned := p.leftAlignEncoded(p.encoded())
+	alignment := strings.Repeat("\v", d)
+
+	return "\v" + strings.ReplaceAll(aligned, "\n", "\n"+alignment)
 }
 
 func (p *printer) acceptLeftAligned(n googlesql.ASTNode, d printerData) {

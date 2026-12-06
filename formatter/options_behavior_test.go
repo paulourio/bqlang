@@ -97,7 +97,7 @@ func TestPrintOptionsLayout(t *testing.T) {
 			o.SoftMaxColumns = 30
 		}))
 		assert.Equal(t,
-			"SELECT alpha_col + beta_col + gamma_col + delta_col +\n       epsilon_col\n  FROM my_table\n",
+			"SELECT alpha_col + beta_col + gamma_col +\n       delta_col + epsilon_col\n  FROM my_table\n",
 			narrow,
 		)
 		assert.NotEqual(t, wide, narrow, "tightening SoftMaxColumns must break long expressions")
@@ -105,7 +105,11 @@ func TestPrintOptionsLayout(t *testing.T) {
 		zero := formatWithOpts(t, sql, cloneOpts(func(o *formatter.PrintOptions) {
 			o.SoftMaxColumns = 0
 		}))
-		assert.Equal(t, narrow, zero, "SoftMaxColumns=0 enforces the minimum wrapping budget cleanly")
+		assert.Equal(t,
+			"SELECT alpha_col +\n       beta_col +\n       gamma_col +\n       delta_col +\n       epsilon_col\n  FROM my_table\n",
+			zero,
+			"SoftMaxColumns=0 wraps at every separator without clamping nested printers to 40",
+		)
 	})
 
 	t.Run("NewlineBeforeClause", func(t *testing.T) {
@@ -165,6 +169,25 @@ func TestPrintOptionsLayout(t *testing.T) {
 			unalignedMixed,
 		)
 		assert.NotEqual(t, alignedMixed, unalignedMixed)
+
+		sqlPipe := "FROM t |> WHERE a = 1 AND b = 2 AND c = 3 |> JOIN s ON t.a = s.a AND t.b = s.b"
+
+		alignedPipe := formatWithOpts(t, sqlPipe, cloneOpts(func(o *formatter.PrintOptions) {
+			o.AlignLogicalWithClauses = true
+		}))
+		assert.Equal(t,
+			"FROM t\n|> WHERE a = 1\n     AND b = 2\n     AND c = 3\n|> JOIN s ON  t.a = s.a\n          AND t.b = s.b\n",
+			alignedPipe,
+		)
+
+		unalignedPipe := formatWithOpts(t, sqlPipe, cloneOpts(func(o *formatter.PrintOptions) {
+			o.AlignLogicalWithClauses = false
+		}))
+		assert.Equal(t,
+			"FROM t\n|> WHERE     a = 1\n         AND b = 2\n         AND c = 3\n|> JOIN s ON t.a = s.a AND t.b = s.b\n",
+			unalignedPipe,
+		)
+		assert.NotEqual(t, alignedPipe, unalignedPipe)
 	})
 
 	t.Run("AlignTrailingComments", func(t *testing.T) {
@@ -411,6 +434,35 @@ func TestPrintOptionsLayout(t *testing.T) {
 			compact,
 		)
 		assert.NotEqual(t, separated, compact)
+
+		// MinJoinsToSeparateInBlocks=0 must not insert a blank line when there are no joins.
+		zeroNoJoins := formatWithOpts(t, "SELECT a FROM t WHERE x = 1", cloneOpts(func(o *formatter.PrintOptions) {
+			o.MinJoinsToSeparateInBlocks = 0
+		}))
+		assert.Equal(t, "SELECT a\n  FROM t\n WHERE x = 1\n", zeroNoJoins)
+
+		// Clauses following separated joins (not just WHERE) start after a blank line.
+		afterJoinsGroupBy := formatWithOpts(
+			t,
+			"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id GROUP BY a.id ORDER BY a.id",
+			cloneOpts(func(o *formatter.PrintOptions) {
+				o.MinJoinsToSeparateInBlocks = 2
+			}),
+		)
+		assert.Equal(t,
+			"SELECT a.id\n  FROM a\n\n       JOIN\n       b\n       ON a.id = b.id\n\n       JOIN\n       c\n       ON b.id = c.id\n\n GROUP BY a.id\n ORDER BY a.id\n",
+			afterJoinsGroupBy,
+		)
+
+		// Comma-only joins do not separate into blocks and do not insert a trailing blank line.
+		commaOnly := formatWithOpts(
+			t,
+			"SELECT a.id FROM a, b GROUP BY a.id",
+			cloneOpts(func(o *formatter.PrintOptions) {
+				o.MinJoinsToSeparateInBlocks = 1
+			}),
+		)
+		assert.Equal(t, "SELECT a.id\n  FROM a,\n       b\n GROUP BY a.id\n", commaOnly)
 	})
 
 	t.Run("MaxColumnsForSingleLineSelect", func(t *testing.T) {
@@ -695,6 +747,33 @@ func TestPrintOptionsCasing(t *testing.T) {
 		// Non-leakage: column names MyCol/OtherCol and keywords CAST/AS stay untouched.
 		assert.Contains(t, lower, "CAST(MyCol AS string)")
 		assert.Contains(t, lower, "CAST(OtherCol AS int64)")
+
+		// Parameterized container types and templated parameter types honor TypeStyle
+		// independently of KeywordStyle, including AS_IS source preservation.
+		containerSQL := "CREATE TABLE t (a Array<Int64>, b Struct<x Range<Date>, y Map<String, Int64>>);\n" +
+			"CREATE TABLE FUNCTION tf(p Any Type) RETURNS Table<id Int64> AS SELECT 1 AS id;"
+
+		containerLower := formatWithOpts(t, containerSQL, cloneOpts(func(o *formatter.PrintOptions) {
+			o.KeywordStyle = formatter.UpperCase
+			o.TypeStyle = formatter.LowerCase
+		}))
+		assert.Contains(t, containerLower, "array<int64>")
+		assert.Contains(t, containerLower, "struct<")
+		assert.Contains(t, containerLower, "range<date>")
+		assert.Contains(t, containerLower, "map<string, int64>")
+		assert.Contains(t, containerLower, "(p any type)")
+		assert.Contains(t, containerLower, "RETURNS table<id int64>")
+
+		containerAsIs := formatWithOpts(t, containerSQL, cloneOpts(func(o *formatter.PrintOptions) {
+			o.KeywordStyle = formatter.UpperCase
+			o.TypeStyle = formatter.AsIs
+		}))
+		assert.Contains(t, containerAsIs, "Array<Int64>")
+		assert.Contains(t, containerAsIs, "Struct<")
+		assert.Contains(t, containerAsIs, "Range<Date>")
+		assert.Contains(t, containerAsIs, "Map<String, Int64>")
+		assert.Contains(t, containerAsIs, "(p Any Type)")
+		assert.Contains(t, containerAsIs, "RETURNS Table<id Int64>")
 	})
 
 	t.Run("BoolStyle", func(t *testing.T) {
@@ -1173,7 +1252,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 
 		var nilOpts *formatter.PrintOptions
 		require.NoError(t, nilOpts.Validate())
-		require.NoError(t, (&formatter.PrintOptions{}).Validate())
+		require.NoError(t, (&formatter.PrintOptions{Indentation: 1}).Validate())
 		require.NoError(t, formatter.DefaultPrintOptions().Validate())
 
 		for _, c := range []formatter.PrintCase{
@@ -1183,6 +1262,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.UpperCase,
 		} {
 			opts := &formatter.PrintOptions{
+				Indentation:              2,
 				BuiltinFunctionNameStyle: c,
 				FunctionNameStyle:        c,
 				IdentifierStyle:          c,
@@ -1207,6 +1287,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.PreferDoubleQuote,
 		} {
 			opts := &formatter.PrintOptions{
+				Indentation: 2,
 				BytesStyle:  s,
 				StringStyle: s,
 			}
@@ -1219,7 +1300,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.Always,
 			formatter.Auto,
 		} {
-			opts := &formatter.PrintOptions{ColumnListTrailingComma: w}
+			opts := &formatter.PrintOptions{Indentation: 2, ColumnListTrailingComma: w}
 			require.NoError(t, opts.Validate(), "When=%q should be valid", w)
 		}
 
@@ -1227,7 +1308,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.EmptyCatalog,
 			formatter.BigQueryCatalog,
 		} {
-			opts := &formatter.PrintOptions{FunctionCatalog: cat}
+			opts := &formatter.PrintOptions{Indentation: 2, FunctionCatalog: cat}
 			require.NoError(t, opts.Validate(), "FunctionCatalog=%q should be valid", cat)
 		}
 	})
@@ -1278,6 +1359,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			mutate func(*formatter.PrintOptions)
 		}{
 			{"soft_max_cols", func(o *formatter.PrintOptions) { o.SoftMaxColumns = -1 }},
+			{"indentation", func(o *formatter.PrintOptions) { o.Indentation = 0 }},
 			{"indentation", func(o *formatter.PrintOptions) { o.Indentation = -1 }},
 			{"min_joins_to_separate_in_blocks", func(o *formatter.PrintOptions) { o.MinJoinsToSeparateInBlocks = -1 }},
 			{"max_cols_for_single_line_select", func(o *formatter.PrintOptions) { o.MaxColumnsForSingleLineSelect = -1 }},
@@ -1294,5 +1376,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 				assert.Contains(t, err.Error(), tc.field)
 			})
 		}
+
+		require.ErrorIs(t, formatter.DefaultPrintOptions().SetOption("indentation", 0), formatter.ErrInvalidPrintOption)
 	})
 }
