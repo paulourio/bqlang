@@ -1314,7 +1314,28 @@ func (s *Store) collectDiskSWRHits(
 	if err != nil {
 		return acc.fuzzyFallback(parsed, capLimit), false
 	}
-	ctx := diskReadContext()
+	extra, queryErr := s.collectSearchSnapshot(diskReadContext(), db, acc, parsed, filter, capLimit, now, retention, indexTTL)
+	release()
+	if queryErr != nil {
+		s.disk.resetIfCorrupt(db, queryErr)
+
+		return acc.fuzzyFallback(parsed, capLimit), false
+	}
+
+	return extra, true
+}
+
+// collectSearchSnapshot runs both name passes on the caller's database handle.
+func (s *Store) collectSearchSnapshot(
+	ctx context.Context,
+	db *sql.DB,
+	acc *searchAccumulator,
+	parsed parsedSearchQuery,
+	filter searchFilter,
+	capLimit int,
+	now time.Time,
+	retention, indexTTL time.Duration,
+) (*searchAccumulator, error) {
 	var extra *searchAccumulator
 	queryErr := withSearchSnapshot(ctx, db, func(conn *sql.Conn) error {
 		hasTableCache := false
@@ -1338,14 +1359,8 @@ func (s *Store) collectDiskSWRHits(
 
 		return s.queryFuzzyCatalog(ctx, conn, extra, parsed, cutoff, now, indexTTL, hasTableCache, hasObjectLists)
 	})
-	release()
-	if queryErr != nil {
-		s.disk.resetIfCorrupt(db, queryErr)
 
-		return acc.fuzzyFallback(parsed, capLimit), false
-	}
-
-	return extra, true
+	return extra, queryErr
 }
 
 // Pin both passes to one WAL snapshot. BEGIN on the reserved connection avoids
