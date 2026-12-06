@@ -2,16 +2,21 @@ package catalog
 
 import (
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxObjectSummaryNameBytes = 1024
+	maxObjectSummaryTypeBytes = 128
 )
 
 // ObjectSummary holds a routine or model name within its dataset. Type is the
 // optional BigQuery routineType (e.g. PROCEDURE) or modelType (e.g. PCA).
 type ObjectSummary struct {
-	Name string
-	Type string
+	Name string `json:"name"`
+	Type string `json:"type,omitempty"`
 }
 
 // PutRoutineList replaces the dataset's routine listing for catalog search.
@@ -27,11 +32,18 @@ func (s *Store) PutModelList(project, dataset string, models []ObjectSummary) {
 	s.putObjectList(SearchKindModel, project, dataset, models)
 }
 
+type objectListKey struct {
+	kind    SearchObjectKind
+	project string
+	dataset string
+}
+
 type objectList struct {
 	project, dataset string
 	kind             SearchObjectKind
 	entries          []ObjectSummary
 	fetchedAt        time.Time
+	seq              uint64
 }
 
 func (s *Store) putObjectList(kind SearchObjectKind, project, dataset string, entries []ObjectSummary) {
@@ -40,12 +52,13 @@ func (s *Store) putObjectList(kind SearchObjectKind, project, dataset string, en
 		return
 	}
 
-	limit := s.disk.listEntryLimit()
+	limit := s.disk.objectListEntryLimit()
 	clean, truncated := normalizeObjectList(entries, limit)
 	if truncated {
 		s.logger.Warn("catalog listing exceeds search index cap; extra entries omitted",
 			slog.String("kind", string(kind)), slog.String("project", project),
-			slog.String("dataset", dataset), slog.Int("max_indexed", limit))
+			slog.String("dataset", dataset), slog.Int("entries", len(entries)),
+			slog.Int("max_indexed", limit))
 	}
 
 	list := objectList{project: project, dataset: dataset, kind: kind, entries: clean, fetchedAt: s.fetchStartTime()}
@@ -56,27 +69,45 @@ func (s *Store) putObjectList(kind SearchObjectKind, project, dataset string, en
 		return
 	}
 
-	if s.disk == nil || s.policy.ttlForProject(project) <= 0 {
-		s.putMemoryObjectListLocked(list)
-		s.mu.Unlock()
-
-		return
-	}
+	s.putMemoryObjectListLocked(list)
 	s.mu.Unlock()
 
+	if s.disk == nil || s.policy.ttlForProject(project) <= 0 {
+		return
+	}
+
 	s.disk.putObjectList(list)
+	s.healVPCBlockedIfNeeded(project, list.fetchedAt)
+}
+
+func clampUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+
+	return s[:end]
 }
 
 func normalizeObjectList(entries []ObjectSummary, limit int) ([]ObjectSummary, bool) {
 	size := min(len(entries), limit)
 	var out []ObjectSummary
 	seen := make(map[string]struct{}, size)
+	truncated := false
 	for _, entry := range entries {
 		entry.Name = strings.TrimSpace(entry.Name)
-		key := strings.ToLower(entry.Name)
-		if key == "" {
+		if entry.Name == "" {
 			continue
 		}
+		if len(entry.Name) > maxObjectSummaryNameBytes {
+			truncated = true
+			continue
+		}
+		key := strings.ToLower(entry.Name)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -85,61 +116,136 @@ func normalizeObjectList(entries []ObjectSummary, limit int) ([]ObjectSummary, b
 		}
 
 		seen[key] = struct{}{}
-		entry.Type = strings.TrimSpace(entry.Type)
+		entry.Type = clampUTF8Bytes(strings.ToUpper(strings.TrimSpace(entry.Type)), maxObjectSummaryTypeBytes)
 		out = append(out, entry)
 	}
 
-	return out, false
+	return out, truncated
+}
+
+func (s *Store) deleteMemoryObjectListLocked(key objectListKey, list *objectList) {
+	delete(s.objectLists, key)
+	if list != nil {
+		s.objectListEntries = max(0, s.objectListEntries-len(list.entries))
+	}
+}
+
+func (s *Store) evictMemoryObjectListsLocked(needEntries int, now time.Time) {
+	for k, list := range s.objectLists {
+		if s.objectListExpiredLocked(list, now) {
+			s.deleteMemoryObjectListLocked(k, list)
+		}
+	}
+
+	for len(s.objectLists) >= maxListCacheEntries || (len(s.objectLists) > 0 && s.objectListEntries+needEntries > maxMemTables) {
+		var (
+			victimKey objectListKey
+			victim    *objectList
+		)
+		for k, l := range s.objectLists {
+			if victim == nil || l.fetchedAt.Before(victim.fetchedAt) || (l.fetchedAt.Equal(victim.fetchedAt) && l.seq < victim.seq) {
+				victimKey = k
+				victim = l
+			}
+		}
+		if victim == nil {
+			break
+		}
+		s.deleteMemoryObjectListLocked(victimKey, victim)
+	}
 }
 
 func (s *Store) putMemoryObjectListLocked(list objectList) {
-	s.objectLists = slices.DeleteFunc(s.objectLists, func(old objectList) bool {
-		return old.kind == list.kind && strings.EqualFold(old.project, list.project) && strings.EqualFold(old.dataset, list.dataset)
-	})
+	if s.objectLists == nil {
+		s.objectLists = make(map[objectListKey]*objectList)
+	}
+
+	key := objectListKey{
+		kind:    list.kind,
+		project: strings.ToLower(list.project),
+		dataset: strings.ToLower(list.dataset),
+	}
+	if old, exists := s.objectLists[key]; exists {
+		s.deleteMemoryObjectListLocked(key, old)
+	}
 	if len(list.entries) == 0 {
 		return
 	}
 
-	// Preserve the newest complete lists up to the in-memory catalog budget.
-	first, count := len(s.objectLists), len(list.entries)
-	for first > 0 && len(s.objectLists)-first+1 < maxListCacheEntries {
-		count += len(s.objectLists[first-1].entries)
-		if count > maxMemTables {
-			break
-		}
-		first--
+	if len(s.objectLists) >= maxListCacheEntries || s.objectListEntries+len(list.entries) > maxMemTables {
+		s.evictMemoryObjectListsLocked(len(list.entries), s.now())
 	}
-	s.objectLists = append(slices.Delete(s.objectLists, 0, first), list)
+
+	s.objectListSeq++
+	list.seq = s.objectListSeq
+	stored := list
+	s.objectLists[key] = &stored
+	s.objectListEntries += len(stored.entries)
 }
 
-func (s *Store) objectListExpiredLocked(list objectList, now time.Time) bool {
-	ttl := s.policy.ttlForProject(list.project)
-	return ttl > 0 && now.Sub(list.fetchedAt) > max(ttl, s.indexCfg.RetentionTTL)
+func (s *Store) objectListFieldsExpiredLocked(project string, fetchedAt, now time.Time) bool {
+	ttl := s.policy.ttlForProject(project)
+	return ttl > 0 && now.Sub(fetchedAt) > max(ttl, s.indexCfg.RetentionTTL)
 }
 
-func (s *Store) collectMemoryObjectListsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
-	project, dataset, term := qualifiedFilters(parsed)
-	for _, list := range s.objectLists {
-		if s.objectListExpiredLocked(list, now) || !acc.filter.allowsKind(list.kind) || !acc.filter.allowsProject(list.project) ||
-			(project != "" && !strings.EqualFold(project, list.project)) ||
-			(dataset != "" && !strings.EqualFold(dataset, list.dataset)) {
-			continue
-		}
-
-		for _, entry := range list.entries {
-			if matchesSearchTerm(entry.Name, "", term, len(term) >= minSubstringSearchLen) {
-				addObjectListHit(acc, list.kind, list.project, list.dataset, entry, SearchSourceMemory, list.fetchedAt)
-			}
-		}
-	}
+func (s *Store) objectListExpiredLocked(list *objectList, now time.Time) bool {
+	return s.objectListFieldsExpiredLocked(list.project, list.fetchedAt, now)
 }
 
-func addObjectListHit(acc *searchAccumulator, kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource, fetchedAt time.Time) {
+func buildObjectListHit(kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource) SearchHit {
 	hit := SearchHit{Kind: kind, Project: project, Dataset: dataset, Name: entry.Name, Source: source}
 	if kind == SearchKindRoutine {
 		hit.RoutineType = entry.Type
 	} else {
 		hit.ModelType = entry.Type
 	}
-	acc.add(hit, searchHitMeta{fetchedAt: fetchedAt})
+
+	return hit
+}
+
+func (s *Store) collectMemoryObjectListsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
+	project, dataset, term := qualifiedFilters(parsed)
+	allowSub := len(term) >= minSubstringSearchLen
+	for k, list := range s.objectLists {
+		if !acc.filter.allowsKind(k.kind) || !acc.filter.allowsProjectLower(k.project) ||
+			(project != "" && k.project != project) ||
+			(dataset != "" && k.dataset != dataset) ||
+			s.objectListExpiredLocked(list, now) {
+			continue
+		}
+
+		collectMemoryObjectListEntries(acc, list, k.project, k.dataset, term, allowSub)
+	}
+}
+
+func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, projLow, dsLow, term string, allowSub bool) {
+	meta := searchHitMeta{fetchedAt: list.fetchedAt}
+	if f := acc.fuzzy; f != nil {
+		prio := f.filter.priorityOf(projLow, dsLow)
+		for _, entry := range list.entries {
+			tier, ok := f.matcher.tier(entry.Name)
+			if !ok {
+				continue
+			}
+			f.offerScored(tier, prio, projLow, dsLow, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
+		}
+
+		return
+	}
+
+	for _, entry := range list.entries {
+		if matchesSearchTerm(entry.Name, "", term, allowSub) {
+			key := searchHitKey{
+				kind:    list.kind,
+				project: projLow,
+				dataset: dsLow,
+				name:    strings.ToLower(entry.Name),
+			}
+			acc.addWithKey(key, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
+		}
+	}
+}
+
+func addObjectListHit(acc *searchAccumulator, kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource, fetchedAt time.Time) {
+	acc.add(buildObjectListHit(kind, project, dataset, entry, source), searchHitMeta{fetchedAt: fetchedAt})
 }

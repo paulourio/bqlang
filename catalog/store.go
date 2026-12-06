@@ -170,7 +170,9 @@ type Store struct {
 	negCache                 map[string]negCacheEntry
 	projects                 map[string]projectCacheEntry
 	datasetLists             map[string]datasetListCacheEntry
-	objectLists              []objectList // oldest first, for stores or projects with disk caching disabled
+	objectLists              map[objectListKey]*objectList // for warm memory search & disk-failure fallback
+	objectListEntries        int
+	objectListSeq            uint64
 	tableLists               map[string]tableListCacheEntry
 	liveRecheckAt            map[string]time.Time
 	liveSearchRateLimitUntil time.Time
@@ -232,6 +234,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		negCache:                make(map[string]negCacheEntry),
 		projects:                make(map[string]projectCacheEntry),
 		datasetLists:            make(map[string]datasetListCacheEntry),
+		objectLists:             make(map[objectListKey]*objectList),
 		tableLists:              make(map[string]tableListCacheEntry),
 		liveRecheckAt:           make(map[string]time.Time),
 		indexCfg:                DefaultIndexConfig(),
@@ -699,9 +702,11 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 	}
 
 	s.pruneProjectCacheLocked(now)
-	s.objectLists = slices.DeleteFunc(s.objectLists, func(list objectList) bool {
-		return s.objectListExpiredLocked(list, now)
-	})
+	for k, list := range s.objectLists {
+		if s.objectListExpiredLocked(list, now) {
+			s.deleteMemoryObjectListLocked(k, list)
+		}
+	}
 
 	for projLower, entry := range s.datasetLists {
 		ttl := s.policy.ttlForProject(projLower)

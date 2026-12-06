@@ -136,6 +136,25 @@ func BenchmarkSearchCached(b *testing.B) {
 		}
 	})
 
+	for _, tc := range []struct {
+		name, query string
+		wantHits    bool
+	}{
+		{"fuzzy_selective", "of0499", true},
+		{"fuzzy_broad", "of", true},
+		{"fuzzy_miss", "oxz", false},
+	} {
+		b.Run(tc.name+"_100k", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got := store.SearchCached(SearchRequest{Query: tc.query, Limit: 50})
+				if (len(got.Hits) > 0) != tc.wantHits {
+					b.Fatalf("unexpected results for %q", tc.query)
+				}
+			}
+		})
+	}
+
 	// Warm in-memory s.tableLists with all 100k rows to guard warm-memory scan latency.
 	b.Run("1seg_prefix_warm_100k", func(b *testing.B) {
 		store.mu.Lock()
@@ -172,6 +191,25 @@ func BenchmarkSearchCached(b *testing.B) {
 			}
 		}
 	})
+
+	for _, tc := range []struct {
+		name, query string
+		wantHits    bool
+	}{
+		{"fuzzy_selective_warm", "of0499", true},
+		{"fuzzy_broad_warm", "of", true},
+		{"fuzzy_miss_warm", "oxz", false},
+	} {
+		b.Run(tc.name+"_100k", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				got := store.SearchCached(SearchRequest{Query: tc.query, Limit: 50})
+				if (len(got.Hits) > 0) != tc.wantHits {
+					b.Fatalf("unexpected results for %q", tc.query)
+				}
+			}
+		})
+	}
 }
 
 // BenchmarkGetTableDuringBulkWrite measures cold-memory disk GetTable latency

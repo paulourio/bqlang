@@ -58,10 +58,8 @@ All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`
 
 Catalog search matches prefixes, word boundaries, and substrings across cached projects, datasets, tables, views, snapshots, clones, external tables, `YYYYMMDD` shard groups, routines, and models.
 
-- [ ] **Adopt VS Code-style `fuzzyScore` ranking in `catalog` search.** Methods `Store.SearchCached` and `Store.Search` rank candidates by exact match, prefix match, `_`/`-` word boundary, and contiguous substring match. Adding a bounded subsequence `fuzzyScore` pass (matching VS Code camelCase/snake_case boundary bonuses over the candidate set returned from SQLite and memory) allows abbreviated queries such as `pdsord` to match `prod_ds_orders` without lifting `maxDiskSearchRows`.
-
-  Done when `Store.SearchCached` scores subsequence matches behind exact/prefix hits, exposes deterministic tie-breaking, and holds pinned idle P-core search benchmarks on $10^5$ rows within budget with zero regressions on existing ranking tests.
-- [x] **Persist routine and model listings in `cache.db`.** Dataset explorers can seed a complete listing with `Store.PutRoutineList` or `Store.PutModelList`. After a restart, `Store.SearchCached` returns names and types from those listings. Each listing uses the catalog index retention policy and counts toward the parent-row and byte caps.
+- [x] **Rank catalog abbreviations.** `Store.SearchCached` and `Store.Search` fill unused result slots with ordered subsequence matches of 2–64 runes on the final identifier. For example, `sales.pdsord` finds `prod_ds_orders` in `sales`. The scorer rewards adjacent letters, word starts, and camelCase boundaries. Memory and SQLite use the same score and shard recency rules. Each SQLite query scans at most 1,024 candidates for scoring and sets `Truncated` when capped.
+- [x] **Persist routine and model listings in `cache.db`.** Dataset explorers can seed up to 1,000 routine or model entries per dataset with `Store.PutRoutineList` or `Store.PutModelList`. Warm reads are served from memory and survive restarts via `cache.db`, using the catalog index retention policy and counting toward the parent-row and byte caps.
 
 ## Deferred
 

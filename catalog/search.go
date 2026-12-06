@@ -78,6 +78,7 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 	}
 
 	out := make([]TableSummary, 0, len(tables))
+	seen := make(map[string]int, len(tables))
 	for _, ts := range tables {
 		tbl := strings.TrimSpace(ts.Ref.Table)
 		if tbl == "" {
@@ -85,18 +86,19 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 		}
 
 		ref := TableRef{
-			Project: strings.TrimSpace(ts.Ref.Project),
-			Dataset: strings.TrimSpace(ts.Ref.Dataset),
+			Project: firstNonEmptyTrimmed(ts.Ref.Project, project),
+			Dataset: firstNonEmptyTrimmed(ts.Ref.Dataset, dataset),
 			Table:   tbl,
 		}
-		if ref.Project == "" {
-			ref.Project = project
+
+		key := strings.ToLower(ref.FullName())
+		if idx, dup := seen[key]; dup {
+			mergeNormalizedTableSummary(&out[idx], ts)
+
+			continue
 		}
 
-		if ref.Dataset == "" {
-			ref.Dataset = dataset
-		}
-
+		seen[key] = len(out)
 		out = append(out, TableSummary{
 			Ref:          ref,
 			Type:         ts.Type,
@@ -106,6 +108,26 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 	}
 
 	return out
+}
+
+func firstNonEmptyTrimmed(val, fallback string) string {
+	if trimmed := strings.TrimSpace(val); trimmed != "" {
+		return trimmed
+	}
+
+	return fallback
+}
+
+func mergeNormalizedTableSummary(dst *TableSummary, src TableSummary) {
+	if dst.Type == "" && src.Type != "" {
+		dst.Type = src.Type
+	}
+	if dst.FriendlyName == "" && src.FriendlyName != "" {
+		dst.FriendlyName = src.FriendlyName
+	}
+	if dst.CreationTime.IsZero() && !src.CreationTime.IsZero() {
+		dst.CreationTime = src.CreationTime
+	}
 }
 
 // SearchCachedTables searches all non-expired cached tables across every

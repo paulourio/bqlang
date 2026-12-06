@@ -102,7 +102,7 @@ func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
 		ref := TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("lp_%03d", i)}
 		var pad strings.Builder
 		for k := range 80 {
-			fmt.Fprintf(&pad, "%x-", (i+1)*(k+7)*2654435761)
+			fmt.Fprintf(&pad, "%x-", uint64(i+1)*uint64(k+7)*uint64(2654435761))
 		}
 		dc.putLatestPartition(ref, &LatestPartitionResult{
 			HasPartition: true,

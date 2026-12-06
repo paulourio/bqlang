@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"cmp"
+	"math/bits"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,20 +14,6 @@ func asciiLowerByte(b byte) byte {
 	}
 
 	return b
-}
-
-func asciiEqualFoldLower(s, lowerTarget string) bool {
-	if len(s) != len(lowerTarget) {
-		return false
-	}
-
-	for i := range len(s) {
-		if asciiLowerByte(s[i]) != lowerTarget[i] {
-			return false
-		}
-	}
-
-	return true
 }
 
 func hasPrefixFoldLower(s, lowerPrefix string) bool {
@@ -61,16 +48,121 @@ func hasPrefixFoldLower(s, lowerPrefix string) bool {
 	return strings.HasPrefix(strings.ToLower(s), lowerPrefix)
 }
 
-func equalFoldLower(s, lowerTarget string) bool {
-	if len(s) == len(lowerTarget) && isASCII(s) && isASCII(lowerTarget) {
-		return asciiEqualFoldLower(s, lowerTarget)
+func hasNonASCII(s string) bool {
+	for ; len(s) >= 8; s = s[8:] {
+		w := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		if w&0x8080808080808080 != 0 {
+			return true
+		}
+	}
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return true
+		}
 	}
 
-	if isASCII(s) && isASCII(lowerTarget) {
+	return false
+}
+
+func equalFoldLower(s, lowerTarget string) bool {
+	if len(s) != len(lowerTarget) {
+		if hasNonASCII(s) {
+			return strings.ToLower(s) == lowerTarget
+		}
+
 		return false
 	}
 
-	return strings.ToLower(s) == lowerTarget
+	for i := range len(s) {
+		sb := s[i]
+		tb := lowerTarget[i]
+		if (sb | tb) >= utf8.RuneSelf {
+			return strings.ToLower(s) == lowerTarget
+		}
+		if asciiLowerByte(sb) != tb {
+			return false
+		}
+	}
+
+	return true
+}
+
+func evalFoldMatchAt(s, rest string, pos int, wantSep bool) (tier int, done, nonASCII bool) {
+	if len(s)-pos-1 < len(rest) {
+		return 0, false, false
+	}
+	tail := s[pos+1:]
+	for j := range len(rest) {
+		sb := tail[j]
+		if sb >= utf8.RuneSelf {
+			return 0, false, true
+		}
+		if asciiLowerByte(sb) != rest[j] {
+			return 0, false, false
+		}
+	}
+	if wantSep && pos > 0 && (s[pos-1] == '_' || s[pos-1] == '-') {
+		return 2, true, false
+	}
+
+	return 3, !wantSep, false
+}
+
+// findFoldLowerASCII scans s in 8-byte SWAR chunks for case-insensitive matches
+// of pure-ASCII lowerSub. When wantSep is true, it returns tier 2 if any match
+// is preceded by '_' or '-', or tier 3 if only unseparated matches exist.
+// If s contains any non-ASCII byte before a conclusive result, nonASCII is true.
+func findFoldLowerASCII(s, lowerSub string, wantSep bool) (tier int, nonASCII bool) {
+	first := lowerSub[0]
+	rest := lowerSub[1:]
+	mask := uint64(first|0x20) * 0x0101010101010101
+	limit := len(s) - len(lowerSub)
+	bestTier := 0
+
+	i := 0
+	for rem := s; len(rem) >= 8; rem = rem[8:] {
+		w := uint64(rem[0]) | uint64(rem[1])<<8 | uint64(rem[2])<<16 | uint64(rem[3])<<24 |
+			uint64(rem[4])<<32 | uint64(rem[5])<<40 | uint64(rem[6])<<48 | uint64(rem[7])<<56
+		if w&0x8080808080808080 != 0 {
+			return 0, true
+		}
+		if i <= limit {
+			x := (w | 0x2020202020202020) ^ mask
+			for hit := (x - 0x0101010101010101) &^ x & 0x8080808080808080; hit != 0; hit &= hit - 1 {
+				off := bits.TrailingZeros64(hit) >> 3
+				pos := i + off
+				if off < 8 && pos <= limit && asciiLowerByte(rem[off]) == first {
+					t, done, bad := evalFoldMatchAt(s, rest, pos, wantSep)
+					if bad || done {
+						return t, bad
+					}
+					bestTier = max(bestTier, t)
+				}
+			}
+		}
+		i += 8
+	}
+
+	return findFoldLowerASCIITail(s, first, rest, i, limit, bestTier, wantSep)
+}
+
+func findFoldLowerASCIITail(s string, first byte, rest string, i, limit, bestTier int, wantSep bool) (tier int, nonASCII bool) {
+	for ; i < len(s); i++ {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			return 0, true
+		}
+		if i <= limit && asciiLowerByte(b) == first {
+			t, done, bad := evalFoldMatchAt(s, rest, i, wantSep)
+			if bad || done {
+				return t, bad
+			}
+			bestTier = max(bestTier, t)
+		}
+	}
+
+	return bestTier, false
 }
 
 func containsFoldLower(s, lowerSub string) bool {
@@ -78,60 +170,20 @@ func containsFoldLower(s, lowerSub string) bool {
 	if n == 0 {
 		return true
 	}
+	if len(s) < n || hasNonASCII(lowerSub) {
+		if hasNonASCII(s) {
+			return strings.Contains(strings.ToLower(s), lowerSub)
+		}
 
-	if !isASCII(s) || !isASCII(lowerSub) {
+		return false
+	}
+
+	tier, nonASCII := findFoldLowerASCII(s, lowerSub, false)
+	if nonASCII {
 		return strings.Contains(strings.ToLower(s), lowerSub)
 	}
 
-	if len(s) < n {
-		return false
-	}
-
-	first := lowerSub[0]
-	limit := len(s) - n
-	for i := 0; i <= limit; i++ {
-		if asciiLowerByte(s[i]) != first {
-			continue
-		}
-
-		if asciiEqualFoldLower(s[i+1:i+n], lowerSub[1:]) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func containsSepFoldLower(s, lowerTerm string) bool {
-	n := len(lowerTerm)
-	if n == 0 {
-		return true
-	}
-
-	if !isASCII(s) || !isASCII(lowerTerm) {
-		lower := strings.ToLower(s)
-
-		return strings.Contains(lower, "_"+lowerTerm) || strings.Contains(lower, "-"+lowerTerm)
-	}
-
-	if len(s) < n+1 {
-		return false
-	}
-
-	first := lowerTerm[0]
-	limit := len(s) - n
-	for i := 1; i <= limit; i++ {
-		prev := s[i-1]
-		if prev != '_' && prev != '-' {
-			continue
-		}
-
-		if asciiLowerByte(s[i]) == first && asciiEqualFoldLower(s[i+1:i+n], lowerTerm[1:]) {
-			return true
-		}
-	}
-
-	return false
+	return tier != 0
 }
 
 // compareFoldLower compares strings.ToLower(s) against already-lowercased
@@ -170,6 +222,27 @@ func compareFoldLower(s, lowerTarget string) int {
 	return 1
 }
 
+func rankSubstringFoldLower(name, term string) (int, bool) {
+	if len(name) >= len(term) && !hasNonASCII(term) {
+		tier, nonASCII := findFoldLowerASCII(name, term, true)
+		if !nonASCII {
+			return tier, tier != 0
+		}
+	} else if !hasNonASCII(name) {
+		return 0, false
+	}
+
+	lower := strings.ToLower(name)
+	if !strings.Contains(lower, term) {
+		return 0, false
+	}
+	if strings.Contains(lower, "_"+term) || strings.Contains(lower, "-"+term) {
+		return 2, true
+	}
+
+	return 3, true
+}
+
 // matchAndRankSearchTerm matches name/friendlyName against lowercased term and
 // computes the exact same tier as searchHitRank with zero allocations on ASCII.
 func matchAndRankSearchTerm(name, friendlyName, term string, allowSub bool) (int, bool) {
@@ -189,12 +262,8 @@ func matchAndRankSearchTerm(name, friendlyName, term string, allowSub bool) (int
 		return 0, false
 	}
 
-	if containsFoldLower(name, term) {
-		if containsSepFoldLower(name, term) {
-			return 2, true
-		}
-
-		return 3, true
+	if tier, ok := rankSubstringFoldLower(name, term); ok {
+		return tier, true
 	}
 
 	if friendlyName != "" && containsFoldLower(friendlyName, term) {
@@ -204,8 +273,8 @@ func matchAndRankSearchTerm(name, friendlyName, term string, allowSub bool) (int
 	return 0, false
 }
 
-// memPlainCandidate is a warm-memory plain table retained in memPlainTopK.
-type memPlainCandidate struct {
+// searchCandidate is a ranked hit retained in searchTopK.
+type searchCandidate struct {
 	hit      SearchHit
 	meta     searchHitMeta
 	tier     int
@@ -215,59 +284,128 @@ type memPlainCandidate struct {
 	dsLow    string
 }
 
-// memPlainTopK maintains a bounded max-heap of at most maxSize best-ranked
-// warm plain tables from s.tableLists, matching finalize's exact total order
-// while rejecting non-qualifying rows with zero allocations.
-type memPlainTopK struct {
-	maxSize   int
-	items     []memPlainCandidate
-	byKey     map[searchHitKey]int
-	truncated bool
+// searchTopK keeps the best hits of one kind in a bounded max-heap.
+// Its order matches finalize within that kind.
+type searchTopK struct {
+	maxSize    int
+	items      []searchCandidate
+	byKey      map[searchHitKey]int
+	uniqueKeys bool
+	truncated  bool
 }
 
-func newMemPlainTopK(maxSize int) memPlainTopK {
+func newSearchTopK(maxSize int) searchTopK {
 	if maxSize <= 0 {
 		maxSize = defaultSearchCachedLimit
 	}
 
-	return memPlainTopK{maxSize: maxSize}
+	return searchTopK{maxSize: maxSize}
 }
 
-func (h *memPlainTopK) offer(
+// newUniqueSearchTopK creates a top-K heap whose inputs are already
+// case-insensitively deduplicated per dataset, avoiding byKey hash maps.
+func newUniqueSearchTopK(maxSize int) searchTopK {
+	if maxSize <= 0 {
+		maxSize = defaultSearchCachedLimit
+	}
+
+	return searchTopK{maxSize: maxSize, uniqueKeys: true}
+}
+
+func (h *searchTopK) canRejectUnique(tier, prio int, rawName, projLow, dsLow string) bool {
+	if !h.uniqueKeys || h.maxSize <= 0 || len(h.items) < h.maxSize {
+		return false
+	}
+	worst := &h.items[0]
+	if tier > worst.tier || (tier == worst.tier && compareCandidateAgainstWorst(tier, prio, rawName, projLow, dsLow, worst) > 0) {
+		h.truncated = true
+
+		return true
+	}
+
+	return false
+}
+
+func lowerASCIIInto(dst *[256]byte, s string) (n int, hasUpper, nonASCII bool) {
+	n = len(s)
+	if n > len(dst) {
+		return 0, false, true
+	}
+	for i := range n {
+		b := s[i]
+		if b >= utf8.RuneSelf {
+			return 0, false, true
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+			b += 'a' - 'A'
+		}
+		dst[i] = b
+	}
+
+	return n, hasUpper, false
+}
+
+func (h *searchTopK) offer(
 	tier, prio int,
 	projLow, dsLow string,
 	hit SearchHit,
 	meta searchHitMeta,
 ) {
-	if len(h.items) >= h.maxSize {
-		c := compareCandidateAgainstWorst(tier, prio, hit.Name, projLow, dsLow, h.items[0])
-		if c > 0 {
+	var (
+		buf      [256]byte
+		nameLow  string
+		idx      int
+		exists   bool
+		asciiLen int
+		hasUpper bool
+		nonASCII bool
+	)
+	if !h.uniqueKeys && len(h.byKey) > 0 {
+		asciiLen, hasUpper, nonASCII = lowerASCIIInto(&buf, hit.Name)
+		switch {
+		case nonASCII:
+			nameLow = strings.ToLower(hit.Name)
+			idx, exists = h.byKey[searchHitKey{kind: hit.Kind, project: projLow, dataset: dsLow, name: nameLow}]
+		case !hasUpper:
+			nameLow = hit.Name
+			idx, exists = h.byKey[searchHitKey{kind: hit.Kind, project: projLow, dataset: dsLow, name: nameLow}]
+		default:
+			idx, exists = h.byKey[searchHitKey{kind: hit.Kind, project: projLow, dataset: dsLow, name: string(buf[:asciiLen])}]
+		}
+	}
+
+	if exists {
+		h.mergeExisting(idx, tier, hit, meta)
+
+		return
+	}
+
+	if h.maxSize > 0 && len(h.items) >= h.maxSize {
+		worst := &h.items[0]
+		if tier > worst.tier || (tier == worst.tier && compareCandidateAgainstWorst(tier, prio, hit.Name, projLow, dsLow, worst) > 0) {
 			h.truncated = true
 
 			return
 		}
 	}
 
-	nameLow := strings.ToLower(hit.Name)
+	if nameLow == "" && hit.Name != "" {
+		if asciiLen > 0 && hasUpper {
+			nameLow = string(buf[:asciiLen])
+		} else {
+			nameLow = strings.ToLower(hit.Name)
+		}
+	}
+
 	key := searchHitKey{
-		kind:    SearchKindTable,
+		kind:    hit.Kind,
 		project: projLow,
 		dataset: dsLow,
 		name:    nameLow,
 	}
 
-	if h.byKey == nil {
-		h.byKey = make(map[searchHitKey]int, min(h.maxSize, 64))
-	}
-
-	if idx, exists := h.byKey[key]; exists {
-		h.items[idx].hit = mergeSearchHits(h.items[idx].hit, hit)
-		h.items[idx].meta = mergeSearchHitMeta(h.items[idx].meta, meta)
-
-		return
-	}
-
-	cand := memPlainCandidate{
+	cand := searchCandidate{
 		hit:      hit,
 		meta:     meta,
 		tier:     tier,
@@ -276,90 +414,149 @@ func (h *memPlainTopK) offer(
 		projLow:  projLow,
 		dsLow:    dsLow,
 	}
+	h.pushOrReplace(key, cand)
+}
 
-	if len(h.items) < h.maxSize {
+func (h *searchTopK) pushOrReplace(key searchHitKey, cand searchCandidate) {
+	if !h.uniqueKeys && h.byKey == nil {
+		h.byKey = make(map[searchHitKey]int, min(h.maxSize, 64))
+	}
+
+	if len(h.items) < h.maxSize || len(h.items) == 0 {
 		idx := len(h.items)
 		h.items = append(h.items, cand)
-		h.byKey[key] = idx
+		if !h.uniqueKeys {
+			h.byKey[key] = idx
+		}
 		h.siftUp(idx)
 
 		return
 	}
 
 	// Replace worst element at root (index 0) and restore max-heap invariant.
-	evicted := h.items[0]
-	delete(h.byKey, searchHitKey{
-		kind:    SearchKindTable,
-		project: evicted.projLow,
-		dataset: evicted.dsLow,
-		name:    evicted.nameLow,
-	})
+	if !h.uniqueKeys {
+		delete(h.byKey, candidateKeyPtr(&h.items[0]))
+		h.byKey[key] = 0
+	}
 	h.items[0] = cand
-	h.byKey[key] = 0
 	h.truncated = true
 	h.siftDown(0)
 }
 
-func (h *memPlainTopK) siftUp(i int) {
-	for i > 0 {
-		parent := (i - 1) / 2
-		if compareMemPlain(h.items[i], h.items[parent]) <= 0 {
-			return
-		}
-
-		h.swap(i, parent)
-		i = parent
+func (h *searchTopK) mergeExisting(idx, tier int, hit SearchHit, meta searchHitMeta) {
+	items := h.items
+	if idx < 0 || idx >= len(items) {
+		return
+	}
+	old := &items[idx]
+	old.meta = mergeSearchHitMeta(old.meta, meta)
+	// Within one case-insensitive key, keep the spelling that earned the rank.
+	if tier < old.tier || (tier == old.tier && hit.Name < old.hit.Name) {
+		old.tier = tier
+		old.hit = mergeSearchHits(hit, old.hit)
+		old.hit.Name = hit.Name
+		h.siftDown(idx)
+	} else {
+		name := old.hit.Name
+		old.hit = mergeSearchHits(old.hit, hit)
+		old.hit.Name = name
 	}
 }
 
-func (h *memPlainTopK) siftDown(i int) {
-	n := len(h.items)
+func (h *searchTopK) siftUp(i int) {
+	items := h.items
+	if i <= 0 || i >= len(items) {
+		return
+	}
+	parent := (i - 1) / 2
+	if compareCandidates(&items[i], &items[parent]) <= 0 {
+		return
+	}
+
+	moving := items[i]
 	for {
-		left := 2*i + 1
-		if left >= n {
-			return
+		items[i] = items[parent]
+		if !h.uniqueKeys {
+			h.byKey[candidateKeyPtr(&items[i])] = i
 		}
-
-		worst := left
-		if right := left + 1; right < n && compareMemPlain(h.items[right], h.items[left]) > 0 {
-			worst = right
+		i = parent
+		if i <= 0 {
+			break
 		}
-
-		if compareMemPlain(h.items[worst], h.items[i]) <= 0 {
-			return
+		parent = (i - 1) / 2
+		if compareCandidates(&moving, &items[parent]) <= 0 {
+			break
 		}
-
-		h.swap(i, worst)
-		i = worst
+	}
+	items[i] = moving
+	if !h.uniqueKeys {
+		h.byKey[candidateKeyPtr(&moving)] = i
 	}
 }
 
-func (h *memPlainTopK) swap(i, j int) {
-	h.items[i], h.items[j] = h.items[j], h.items[i]
-	h.byKey[memPlainKey(h.items[i])] = i
-	h.byKey[memPlainKey(h.items[j])] = j
+func worstHeapChild(items []searchCandidate, i, n int) int {
+	left := 2*i + 1
+	if left < 0 || left >= n {
+		return -1
+	}
+	worst := left
+	if right := left + 1; right < n && compareCandidates(&items[right], &items[left]) > 0 {
+		worst = right
+	}
+
+	return worst
 }
 
-func memPlainKey(c memPlainCandidate) searchHitKey {
+func (h *searchTopK) siftDown(i int) {
+	items := h.items
+	n := len(items)
+	if i < 0 || i >= n {
+		return
+	}
+	worst := worstHeapChild(items, i, n)
+	if worst < 0 || worst >= n || compareCandidates(&items[worst], &items[i]) <= 0 {
+		return
+	}
+
+	moving := items[i]
+	for {
+		items[i] = items[worst]
+		if !h.uniqueKeys {
+			h.byKey[candidateKeyPtr(&items[i])] = i
+		}
+		i = worst
+		worst = worstHeapChild(items, i, n)
+		if worst < 0 || worst >= n || compareCandidates(&items[worst], &moving) <= 0 {
+			break
+		}
+	}
+	items[i] = moving
+	if !h.uniqueKeys {
+		h.byKey[candidateKeyPtr(&moving)] = i
+	}
+}
+
+func candidateKeyPtr(c *searchCandidate) searchHitKey {
 	return searchHitKey{
-		kind:    SearchKindTable,
+		kind:    c.hit.Kind,
 		project: c.projLow,
 		dataset: c.dsLow,
 		name:    c.nameLow,
 	}
 }
 
-func (h *memPlainTopK) flushTo(acc *searchAccumulator) {
+func (h *searchTopK) flushTo(acc *searchAccumulator) {
 	if h.truncated {
 		acc.truncated = true
 	}
 
-	for _, c := range h.items {
-		acc.addWithKey(memPlainKey(c), c.hit, c.meta)
+	for i := range h.items {
+		c := &h.items[i]
+		acc.addWithKey(candidateKeyPtr(c), c.hit, c.meta)
 	}
 }
 
-func compareMemPlain(a, b memPlainCandidate) int {
+func compareCandidates(a, b *searchCandidate) int {
 	if c := cmp.Compare(a.tier, b.tier); c != 0 {
 		return c
 	}
@@ -386,7 +583,7 @@ func compareMemPlain(a, b memPlainCandidate) int {
 func compareCandidateAgainstWorst(
 	tier, prio int,
 	rawName, projLow, dsLow string,
-	worst memPlainCandidate,
+	worst *searchCandidate,
 ) int {
 	if c := cmp.Compare(tier, worst.tier); c != 0 {
 		return c
@@ -409,6 +606,20 @@ func compareCandidateAgainstWorst(
 	}
 
 	return strings.Compare(rawName, worst.hit.Name)
+}
+
+// compareShardNameRecency orders concrete YYYYMMDD shard names by their
+// 8-digit calendar suffix first and full table name second, matching SQLite's
+// SUBSTR(MAX(SUBSTR(table_name, -8) || table_name), 9).
+func compareShardNameRecency(a, b string) int {
+	if len(a) <= 8 || len(b) <= 8 {
+		return cmp.Compare(a, b)
+	}
+	if c := cmp.Compare(a[len(a)-8:], b[len(b)-8:]); c != 0 {
+		return c
+	}
+
+	return cmp.Compare(a, b)
 }
 
 type memShardGroup struct {
@@ -435,7 +646,7 @@ type memTableCollector struct {
 	allowSub      bool
 	groups        map[shardBucketKey]*memShardGroup
 	seenMemShards map[searchHitKey]struct{}
-	plainTopK     memPlainTopK
+	plainTopK     searchTopK
 }
 
 type memDatasetScope struct {
@@ -463,7 +674,7 @@ func (s *Store) collectMemoryTableHitsLocked(
 		dsFilter:   dsFilter,
 		tblTerm:    tblTerm,
 		allowSub:   len(tblTerm) >= minSubstringSearchLen,
-		plainTopK:  newMemPlainTopK(capLimit),
+		plainTopK:  newUniqueSearchTopK(capLimit),
 	}
 
 	for _, entry := range s.mem {
@@ -502,7 +713,7 @@ func (c *memTableCollector) visitMemEntry(
 
 	if c.filter.collapseShards {
 		if base := shardBaseOf(ref.Table, tblType); base != "" {
-			if !matchesSearchTerm(base, friendly, c.tblTerm, c.allowSub) {
+			if !c.acc.matches(base, friendly, c.tblTerm, c.allowSub) {
 				return
 			}
 
@@ -523,7 +734,7 @@ func (c *memTableCollector) visitMemEntry(
 		}
 	}
 
-	if !c.filter.allowsKind(SearchKindTable) || !matchesSearchTerm(ref.Table, friendly, c.tblTerm, c.allowSub) {
+	if !c.filter.allowsKind(SearchKindTable) || !c.acc.matches(ref.Table, friendly, c.tblTerm, c.allowSub) {
 		return
 	}
 
@@ -545,13 +756,15 @@ func (c *memTableCollector) visitMemEntry(
 }
 
 func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
-	if len(entry.tables) == 0 {
+	tables := entry.tables
+	if len(tables) == 0 {
 		return
 	}
 
 	var scope memDatasetScope
 	allowPlain := c.filter.allowsKind(SearchKindTable)
-	for _, ts := range entry.tables {
+	for i := range tables {
+		ts := &tables[i]
 		if ts.Ref.Table == "" {
 			continue
 		}
@@ -564,23 +777,24 @@ func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
 			continue
 		}
 
-		c.visitTableListSummary(ts, scope, entry.loadedAt, allowPlain)
+		c.visitTableListSummary(ts, &scope, entry.loadedAt, allowPlain)
 	}
 }
 
 func (c *memTableCollector) visitTableListSummary(
-	ts TableSummary,
-	scope memDatasetScope,
+	ts *TableSummary,
+	scope *memDatasetScope,
 	loadedAt time.Time,
 	allowPlain bool,
 ) {
+	tblName := ts.Ref.Table
 	tblType := ts.Type
 	if tblType == "" {
 		tblType = TableTypeTable
 	}
 
 	if c.filter.collapseShards {
-		if base := shardBaseOf(ts.Ref.Table, tblType); base != "" {
+		if base := shardBaseOf(tblName, tblType); base != "" {
 			c.visitTableListShard(ts, scope, base, loadedAt)
 
 			return
@@ -591,29 +805,66 @@ func (c *memTableCollector) visitTableListSummary(
 		return
 	}
 
-	tier, matched := matchAndRankSearchTerm(ts.Ref.Table, ts.FriendlyName, c.tblTerm, c.allowSub)
-	if !matched {
+	if f := c.acc.fuzzy; f != nil {
+		if !c.filter.collapseShards && f.matcher.datePrefix != "" {
+			if base := shardBaseOf(tblName, tblType); base != "" && !f.matcher.allowsShardDate(tblName, base) {
+				return
+			}
+		}
+		tier, ok := f.matcher.tier(tblName)
+		if !ok {
+			return
+		}
+		f.offerScored(
+			tier,
+			scope.prio,
+			scope.projLow,
+			scope.dsLow,
+			SearchHit{
+				Kind:         SearchKindTable,
+				Project:      ts.Ref.Project,
+				Dataset:      ts.Ref.Dataset,
+				Name:         tblName,
+				TableType:    tblType,
+				FriendlyName: ts.FriendlyName,
+				Source:       SearchSourceMemory,
+			},
+			searchHitMeta{fetchedAt: loadedAt, fuzzyTier: tier},
+		)
+
 		return
 	}
 
-	c.plainTopK.offer(tier, scope.prio, scope.projLow, scope.dsLow, SearchHit{
-		Kind:         SearchKindTable,
-		Project:      ts.Ref.Project,
-		Dataset:      ts.Ref.Dataset,
-		Name:         ts.Ref.Table,
-		TableType:    tblType,
-		FriendlyName: ts.FriendlyName,
-		Source:       SearchSourceMemory,
-	}, searchHitMeta{fetchedAt: loadedAt})
+	tier, matched := matchAndRankSearchTerm(tblName, ts.FriendlyName, c.tblTerm, c.allowSub)
+	if !matched || c.plainTopK.canRejectUnique(tier, scope.prio, tblName, scope.projLow, scope.dsLow) {
+		return
+	}
+
+	c.plainTopK.offer(
+		tier,
+		scope.prio,
+		scope.projLow,
+		scope.dsLow,
+		SearchHit{
+			Kind:         SearchKindTable,
+			Project:      ts.Ref.Project,
+			Dataset:      ts.Ref.Dataset,
+			Name:         tblName,
+			TableType:    tblType,
+			FriendlyName: ts.FriendlyName,
+			Source:       SearchSourceMemory,
+		},
+		searchHitMeta{fetchedAt: loadedAt},
+	)
 }
 
 func (c *memTableCollector) visitTableListShard(
-	ts TableSummary,
-	scope memDatasetScope,
+	ts *TableSummary,
+	scope *memDatasetScope,
 	base string,
 	loadedAt time.Time,
 ) {
-	if !matchesSearchTerm(base, ts.FriendlyName, c.tblTerm, c.allowSub) {
+	if !c.acc.matches(base, ts.FriendlyName, c.tblTerm, c.allowSub) {
 		return
 	}
 
@@ -707,8 +958,9 @@ func (c *memTableCollector) addShard(
 		g.count++
 	}
 
-	if ref.Table > g.newestShard {
+	if compareShardNameRecency(ref.Table, g.newestShard) > 0 {
 		g.newestShard = ref.Table
+		g.baseName = base
 	}
 
 	if g.friendlyName == "" && friendly != "" {

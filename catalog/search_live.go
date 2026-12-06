@@ -19,7 +19,8 @@ const (
 // onUpdate if non-nil), then performs bounded targeted BigQuery REST .list
 // fills when BigQueryAPIEnabled is true and req.LocalOnly is false. Remote
 // results are written into cache.db before SearchPhaseDone is emitted and
-// returned.
+// returned. Routine and model listings are caller-seeded via PutRoutineList
+// and PutModelList rather than fetched by live search.
 func (s *Store) Search(ctx context.Context, req SearchRequest, onUpdate func(SearchUpdate)) SearchUpdate {
 	if s == nil {
 		return SearchUpdate{Phase: SearchPhaseDone}
@@ -241,13 +242,7 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 
 	add(s.opts.DefaultProject)
 
-	term := parsed.segments[0]
-	allowSub := len(term) >= minSubstringSearchLen
-	for _, p := range known {
-		if matchesSearchTerm(p, "", term, allowSub) {
-			add(p)
-		}
-	}
+	addMatchingProjects(known, parsed.segments[0], add)
 
 	// For 1-segment queries, also allow filling remaining uncached known projects
 	// up to maxLiveProjectFills so dot-free search populates initial datasets.
@@ -256,6 +251,23 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 	}
 
 	return out
+}
+
+func addMatchingProjects(known []string, term string, add func(string)) {
+	allowSub := len(term) >= minSubstringSearchLen
+	for _, p := range known {
+		if matchesSearchTerm(p, "", term, allowSub) {
+			add(p)
+		}
+	}
+
+	if matcher := newFuzzyMatcher(term); matcher != nil {
+		for _, p := range known {
+			if matcher.matches(p) {
+				add(p)
+			}
+		}
+	}
 }
 
 func (s *Store) fillUncachedDatasets(
@@ -318,12 +330,18 @@ func (s *Store) candidateDatasetsForLiveFill(req SearchRequest, parsed parsedSea
 }
 
 func (s *Store) knownDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQuery) []DatasetRef {
-	var matched, fallback []DatasetRef
+	var ordinaryMatched, fuzzyMatched, fallback []DatasetRef
+	var matcher *fuzzyMatcher
+	if len(parsed.segments) == 1 {
+		matcher = newFuzzyMatcher(parsed.segments[0])
+	}
 
 	consider := func(proj, ds string) {
-		switch matchDatasetForLiveFill(proj, ds, req, parsed, s.opts.DefaultProject) {
+		switch matchDatasetForLiveFill(proj, ds, req, parsed, s.opts.DefaultProject, matcher) {
+		case 3:
+			ordinaryMatched = append(ordinaryMatched, DatasetRef{Project: proj, Dataset: ds})
 		case 2:
-			matched = append(matched, DatasetRef{Project: proj, Dataset: ds})
+			fuzzyMatched = append(fuzzyMatched, DatasetRef{Project: proj, Dataset: ds})
 		case 1:
 			fallback = append(fallback, DatasetRef{Project: proj, Dataset: ds})
 		}
@@ -337,7 +355,11 @@ func (s *Store) knownDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQ
 		}
 	}
 
-	return append(matched, fallback...)
+	out := make([]DatasetRef, 0, len(ordinaryMatched)+len(fuzzyMatched)+len(fallback))
+	out = append(out, ordinaryMatched...)
+	out = append(out, fuzzyMatched...)
+
+	return append(out, fallback...)
 }
 
 func (s *Store) forEachMemoryDataset(fn func(proj, ds string)) {
@@ -359,7 +381,7 @@ func (s *Store) forEachMemoryDataset(fn func(proj, ds string)) {
 	}
 }
 
-func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSearchQuery, defaultProject string) int {
+func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSearchQuery, defaultProject string, matcher *fuzzyMatcher) int {
 	if proj == "" || ds == "" || isTempDataset(ds) {
 		return 0
 	}
@@ -367,15 +389,18 @@ func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSe
 	switch len(parsed.segments) {
 	case 3:
 		if strings.EqualFold(proj, parsed.segments[0]) && strings.EqualFold(ds, parsed.segments[1]) {
-			return 2
+			return 3
 		}
 	case 2:
 		if strings.EqualFold(ds, parsed.segments[0]) {
-			return 2
+			return 3
 		}
 	default:
 		term := parsed.segments[0]
 		if matchesSearchTerm(ds, "", term, len(term) >= minSubstringSearchLen) {
+			return 3
+		}
+		if matcher != nil && matcher.matches(ds) {
 			return 2
 		}
 		if isPreferredLiveProject(proj, req, defaultProject) {

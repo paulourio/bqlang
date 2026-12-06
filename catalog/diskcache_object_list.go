@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+var (
+	routineListEntryBatch64SQL = buildRoutineListEntryInsertSQL(maxMultiRowInsertBatch)
+	modelListEntryBatch64SQL   = buildModelListEntryInsertSQL(maxMultiRowInsertBatch)
+)
+
+func buildRoutineListEntryInsertSQL(n int) string {
+	return `INSERT INTO routine_list_entry_cache (list_id, name_lower, name, object_type) VALUES ` + repeatSQLValueTuples("(?,?,?,?)", n)
+}
+
+func buildModelListEntryInsertSQL(n int) string {
+	return `INSERT INTO model_list_entry_cache (list_id, name_lower, name, object_type) VALUES ` + repeatSQLValueTuples("(?,?,?,?)", n)
+}
+
 func objectListEntryTable(kind SearchObjectKind) string {
 	if kind == SearchKindRoutine {
 		return "routine_list_entry_cache"
@@ -52,14 +65,19 @@ func replaceObjectList(ctx context.Context, db *sql.DB, list objectList) error {
 		return err
 	}
 
-	table := objectListEntryTable(list.kind)
-	buildInsert := func(n int) string {
-		return `INSERT INTO ` + table + ` (list_id, name_lower, name, object_type) VALUES ` + repeatSQLValueTuples("(?,?,?,?)", n)
+	table := "model_list_entry_cache"
+	fullSQL := modelListEntryBatch64SQL
+	buildInsert := buildModelListEntryInsertSQL
+	if list.kind == SearchKindRoutine {
+		table = "routine_list_entry_cache"
+		fullSQL = routineListEntryBatch64SQL
+		buildInsert = buildRoutineListEntryInsertSQL
 	}
-	batch := newMultiRowInsertBatcher(tx, table, buildInsert(maxMultiRowInsertBatch), buildInsert, len(list.entries), 4)
+	batch := newMultiRowInsertBatcher(tx, table, fullSQL, buildInsert, len(list.entries), 4)
 	defer batch.close()
+	listID := any(id)
 	for _, entry := range list.entries {
-		if err := batch.add(ctx, id, strings.ToLower(entry.Name), entry.Name, entry.Type); err != nil {
+		if err := batch.add(ctx, listID, strings.ToLower(entry.Name), entry.Name, entry.Type); err != nil {
 			return err
 		}
 	}
@@ -70,52 +88,74 @@ func replaceObjectList(ctx context.Context, db *sql.DB, list objectList) error {
 	return tx.Commit()
 }
 
-// objectListRetentionPredicate handles project-specific horizons before the
-// candidate LIMIT. Expired names in one project must not crowd out live names
-// in another. The common case uses a single timestamp bound.
-func (p cacheTTLPolicy) objectListRetentionPredicate(now time.Time, indexTTL time.Duration, oldestCutoff int64) (string, []any, error) {
-	baseTTL := max(p.baseTTL, indexTTL)
-	baseCutoff := now.Add(-baseTTL).UnixNano()
-	if baseTTL > 0 && baseCutoff == oldestCutoff {
-		return "p.fetched_at >= ?", []any{baseCutoff}, nil
-	}
-
-	cutoffs := make(map[string]int64)
-	for project, ttl := range p.projectTTLs {
-		if ttl > baseTTL {
-			cutoffs[project] = now.Add(-ttl).UnixNano()
-		}
-	}
-	encoded, err := json.Marshal(cutoffs)
-	if err != nil {
-		return "", nil, err
+// projectRetentionPredicate handles project-specific horizons before the
+// candidate LIMIT so expired rows in one project cannot crowd out live rows
+// in another. The + prefix prevents SQLite from inverting onto idx_*_fetched.
+func (p cacheTTLPolicy) projectRetentionPredicate(colPrefix string, now time.Time, indexTTL time.Duration, oldestCutoff int64) (string, []any) {
+	fetchedCol := "+" + colPrefix + "fetched_at"
+	projCol := colPrefix + "project_lower"
+	baseEff := max(p.baseTTL, indexTTL)
+	baseCutoff := now.Add(-baseEff).UnixNano()
+	if p.baseTTL > 0 && baseCutoff == oldestCutoff && len(p.projectTTLs) == 0 {
+		return fetchedCol + " >= ?", []any{baseCutoff}
 	}
 
 	var fallback any
-	if baseTTL > 0 {
+	if p.baseTTL > 0 {
 		fallback = baseCutoff
 	}
 
-	return `p.fetched_at >= COALESCE((SELECT value FROM json_each(?) WHERE key = p.project_lower), ?)`,
-		[]any{string(encoded), fallback}, nil
+	if len(p.projectTTLs) == 0 {
+		return fetchedCol + " >= ?", []any{fallback}
+	}
+
+	cutoffs := make(map[string]any, len(p.projectTTLs))
+	for project, ttl := range p.projectTTLs {
+		key := strings.ToLower(strings.TrimSpace(project))
+		if key == "" {
+			continue
+		}
+		if ttl <= 0 {
+			cutoffs[key] = nil
+			continue
+		}
+		cutoffs[key] = now.Add(-max(ttl, indexTTL)).UnixNano()
+	}
+
+	encoded, _ := json.Marshal(cutoffs)
+	encodedStr := string(encoded)
+	// Avoid COALESCE: an explicit ttl <= 0 override maps to JSON null and must
+	// exclude the project rather than falling back to baseTTL.
+	if fallback == nil {
+		return fetchedCol + ` >= (SELECT value FROM json_each(?) WHERE key = ` + projCol + `)`,
+			[]any{encodedStr}
+	}
+
+	return fetchedCol + ` >= CASE WHEN EXISTS (SELECT 1 FROM json_each(?) WHERE key = ` + projCol + `) THEN (SELECT value FROM json_each(?) WHERE key = ` + projCol + `) ELSE ? END`,
+		[]any{encodedStr, encodedStr, fallback}
 }
 
-func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.DB, acc *searchAccumulator, parsed parsedSearchQuery,
+func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.Conn, acc *searchAccumulator, parsed parsedSearchQuery,
 	kind SearchObjectKind, cutoff int64, limit int, now time.Time, indexTTL time.Duration,
 ) error {
 	project, dataset, term := qualifiedFilters(parsed)
+	if dataset != "" && isTempDataset(dataset) {
+		return nil
+	}
+
+	if len(acc.filter.priorityProjects) > 0 || len(acc.filter.priorityDatasets) > 0 {
+		limit = max(limit, maxDiskSearchRows)
+	}
+
 	join := " JOIN "
 	if project == "" && dataset == "" && len(acc.filter.allowedProjects) == 0 {
 		// Start unqualified searches at the name index instead of probing
 		// every dataset for the same name range.
 		join = " CROSS JOIN "
 	}
-	retention, cutoffs, err := s.policy.objectListRetentionPredicate(now, indexTTL, cutoff)
-	if err != nil {
-		return err
-	}
+	retention, cutoffs := s.policy.projectRetentionPredicate("p.", now, indexTTL, cutoff)
 	query := `SELECT p.project, p.dataset, e.name, e.object_type, p.fetched_at FROM ` + objectListEntryTable(kind) +
-		` e` + join + `object_list_cache p ON p.id = e.list_id WHERE p.kind = ? AND ` + retention
+		` e` + join + `object_list_cache p ON p.id = e.list_id WHERE p.kind = ? AND p.dataset_lower NOT LIKE '\_%' ESCAPE '\' AND ` + retention
 	args := appendSQLArgs([]any{kind}, cutoffs)
 	if dataset != "" {
 		query += ` AND p.dataset_lower = ?`
@@ -125,20 +165,53 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.DB, acc *search
 		query += ` AND p.project_lower = ?`
 		args = append(args, project)
 	}
-	clause, projects := projectFilterSQL(acc.filter, false)
-	if len(acc.filter.allowedProjects) > maxSQLProjectInFilter {
-		encoded, encErr := json.Marshal(acc.filter.allowedProjects)
-		if encErr != nil {
-			return encErr
-		}
-		clause, projects = ` AND p.project_lower IN (SELECT key FROM json_each(?))`, []any{string(encoded)}
-	}
+	clause, projects := projectFilterSQLCol(acc.filter, "p.project_lower", false)
 	query += clause
 	args = append(args, projects...)
 
 	// Give prefixes their own row budget so earlier substring matches cannot
 	// displace an exact match before the accumulator ranks the results.
 	const order = ` ORDER BY e.name_lower, p.project_lower, p.dataset_lower LIMIT ?`
+	var searchSQL string
+	var params []any
+	if acc.fuzzy != nil {
+		searchSQL = query + ` AND e.name_lower LIKE ? ESCAPE '\'` + order
+		params = appendSQLArgs(args, nil, acc.fuzzy.matcher.likePattern(), maxDiskSearchRows+1)
+	} else {
+		searchSQL, params = objectListSearchSQL(query, order, args, term, limit)
+	}
+
+	rows, err := db.QueryContext(ctx, searchSQL, params...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	rowCount := 0
+	var (
+		proj, ds string
+		entry    ObjectSummary
+		ts       int64
+	)
+	for rows.Next() {
+		if acc.fuzzy != nil && rowCount >= maxDiskSearchRows {
+			acc.truncated = true
+			break
+		}
+		rowCount++
+		if err := rows.Scan(&proj, &ds, &entry.Name, &entry.Type, &ts); err != nil {
+			return err
+		}
+		if isTempDataset(ds) {
+			continue
+		}
+		addObjectListHit(acc, kind, proj, ds, entry, SearchSourceDiskCache, time.Unix(0, ts))
+	}
+
+	return rows.Err()
+}
+
+func objectListSearchSQL(query, order string, args []any, term string, limit int) (string, []any) {
 	prefix := ` AND e.name_lower >= ?`
 	params := appendSQLArgs(args, nil, term)
 	if upper, ok := prefixUpperBound(term); ok {
@@ -146,7 +219,6 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.DB, acc *search
 		params = append(params, upper)
 	}
 
-	//nolint:gosec // The query consists of fixed clauses and placeholders. All search data is bound.
 	searchSQL := query + prefix + order
 	params = append(params, limit)
 	if len(term) >= minSubstringSearchLen {
@@ -157,21 +229,5 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.DB, acc *search
 		params = appendSQLArgs(params, args, term, limit)
 	}
 
-	rows, err := db.QueryContext(ctx, searchSQL, params...)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-
-	for rows.Next() {
-		var proj, ds string
-		var entry ObjectSummary
-		var ts int64
-		if err := rows.Scan(&proj, &ds, &entry.Name, &entry.Type, &ts); err != nil {
-			return err
-		}
-		addObjectListHit(acc, kind, proj, ds, entry, SearchSourceDiskCache, time.Unix(0, ts))
-	}
-
-	return rows.Err()
+	return searchSQL, params
 }

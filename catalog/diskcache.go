@@ -50,16 +50,17 @@ const (
 
 const diskCacheSchemaSQL = `
 CREATE TABLE IF NOT EXISTS table_cache (
-	project_lower TEXT NOT NULL,
-	dataset_lower TEXT NOT NULL,
-	table_lower   TEXT NOT NULL,
-	project       TEXT NOT NULL,
-	dataset       TEXT NOT NULL,
-	table_name    TEXT NOT NULL,
-	table_type    TEXT NOT NULL DEFAULT '',
-	friendly_name TEXT NOT NULL DEFAULT '',
-	payload       BLOB NOT NULL,
-	fetched_at    INTEGER NOT NULL,
+	project_lower    TEXT NOT NULL,
+	dataset_lower    TEXT NOT NULL,
+	table_lower      TEXT NOT NULL,
+	project          TEXT NOT NULL,
+	dataset          TEXT NOT NULL,
+	table_name       TEXT NOT NULL,
+	table_type       TEXT NOT NULL DEFAULT '',
+	friendly_name    TEXT NOT NULL DEFAULT '',
+	shard_base_lower TEXT NOT NULL DEFAULT '',
+	payload          BLOB NOT NULL,
+	fetched_at       INTEGER NOT NULL,
 	PRIMARY KEY (project_lower, dataset_lower, table_lower)
 );
 CREATE INDEX IF NOT EXISTS idx_table_cache_proj_ds
@@ -68,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_table_cache_fetched
 	ON table_cache (fetched_at);
 CREATE INDEX IF NOT EXISTS idx_table_cache_table
 	ON table_cache (table_lower);
+-- idx_table_cache_shard (partial WHERE shard_base_lower != '') is created
+-- in ensureSchemaMigrations after ALTER TABLE adds shard_base_lower on v0..v4 DBs.
 
 CREATE TABLE IF NOT EXISTS dataset_list_cache (
 	project_lower TEXT PRIMARY KEY,
@@ -385,6 +388,16 @@ func (c *diskCache) listEntryLimit() int {
 	}
 
 	return maxIndexedObjectsPerDataset
+}
+
+const maxIndexedObjectListEntries = 1_000
+
+func (c *diskCache) objectListEntryLimit() int {
+	if c != nil && c.maxIndexedTables > 0 {
+		return min(c.maxIndexedTables, maxIndexedObjectListEntries)
+	}
+
+	return maxIndexedObjectListEntries
 }
 
 func (c *diskCache) path() string {
@@ -761,16 +774,17 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			`INSERT INTO table_cache (
 				project_lower, dataset_lower, table_lower,
 				project, dataset, table_name, table_type, friendly_name,
-				payload, fetched_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				shard_base_lower, payload, fetched_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
-				project       = excluded.project,
-				dataset       = excluded.dataset,
-				table_name    = excluded.table_name,
-				table_type    = excluded.table_type,
-				friendly_name = excluded.friendly_name,
-				payload       = excluded.payload,
-				fetched_at    = excluded.fetched_at`,
+				project          = excluded.project,
+				dataset          = excluded.dataset,
+				table_name       = excluded.table_name,
+				table_type       = excluded.table_type,
+				friendly_name    = excluded.friendly_name,
+				shard_base_lower = excluded.shard_base_lower,
+				payload          = excluded.payload,
+				fetched_at       = excluded.fetched_at`,
 			strings.ToLower(meta.Ref.Project),
 			strings.ToLower(meta.Ref.Dataset),
 			strings.ToLower(meta.Ref.Table),
@@ -779,6 +793,7 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			meta.Ref.Table,
 			string(meta.Type),
 			meta.FriendlyName,
+			shardBaseLowerOf(meta.Ref.Table, meta.Type),
 			payload,
 			now.UnixNano(),
 		)
@@ -1382,9 +1397,10 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 	},
 	{
 		useIndexTTL: true,
-		baseQuery:   `DELETE FROM object_list_cache WHERE fetched_at < ?`,
+		baseQuery:   `DELETE FROM object_list_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`,
 		projectQuery: `DELETE FROM object_list_cache
-		  WHERE fetched_at < COALESCE(
+		  WHERE dataset_lower LIKE '\_%' ESCAPE '\'
+		     OR fetched_at < COALESCE(
 		          (SELECT index_cutoff_ns FROM _prune_projects p WHERE p.project_lower = object_list_cache.project_lower),
 		          ?
 		        )`,

@@ -171,7 +171,8 @@ func (s *Store) RefreshAll() RefreshStats {
 
 	clear(s.datasetLists)
 	clear(s.tableLists)
-	s.objectLists = nil
+	clear(s.objectLists)
+	s.objectListEntries = 0
 	if !s.opts.BigQueryAPIEnabled {
 		clear(s.projects)
 	}

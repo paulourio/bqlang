@@ -22,7 +22,8 @@ const (
 	// redundant idx_table_list_entry_fetched).
 	catalogIndexV3SchemaVersion = 3
 
-	// Schema v4 adds routine and model listings in diskCacheSchemaSQL.
+	// catalogIndexSchemaVersion marks schema v4 (routine/model object_list_cache,
+	// table_cache.shard_base_lower, and partial idx_table_cache_shard).
 	catalogIndexSchemaVersion = 4
 
 	maxDiskCacheProjects         = 10_000
@@ -53,40 +54,50 @@ type indexMetaRow struct {
 // when tableType is TABLE (or empty) and tableName ends in a valid 8-digit
 // YYYYMMDD calendar date preceded by a non-digit character.
 func shardBaseOf(tableName string, tableType TableType) string {
-	if tableType != "" && tableType != TableTypeTable {
+	if len(tableName) <= 8 || tableName[len(tableName)-8] > '2' {
 		return ""
 	}
 
+	return shardBaseSlow(tableName, tableType)
+}
+
+func shardBaseSlow(tableName string, tableType TableType) string {
 	n := len(tableName)
-	if n <= 8 {
+	if n <= 8 || tableName[n-1]-'0' > 9 || (tableType != "" && tableType != TableTypeTable) || isASCIIDigit(tableName[n-9]) {
 		return ""
 	}
 
-	// Reject 9+ trailing digits such as order_120260101.
-	if isASCIIDigit(tableName[n-9]) {
+	s := tableName[n-8:]
+	u := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+	d := u ^ 0x3030303030303030
+	if (d|(d+0x0606060606060606))&0xf0f0f0f0f0f0f0f0 != 0 {
 		return ""
 	}
 
-	suffix := tableName[n-8:]
-	for i := range 8 {
-		if !isASCIIDigit(suffix[i]) {
-			return ""
-		}
-	}
-
-	year := parse4Digits(suffix[0:4])
-	month := parse2Digits(suffix[4:6])
-	day := parse2Digits(suffix[6:8])
-	if year < 1970 || year > 2199 || month < 1 || month > 12 || day < 1 || day > 31 {
-		return ""
-	}
-
-	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
-	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
+	year := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	month := int(s[4]-'0')*10 + int(s[5]-'0')
+	day := int(s[6]-'0')*10 + int(s[7]-'0')
+	if year < 1970 || year > 2199 || month < 1 || month > 12 || day < 1 || day > maxDaysInMonth(year, month) {
 		return ""
 	}
 
 	return tableName[:n-8]
+}
+
+func maxDaysInMonth(year, month int) int {
+	switch month {
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			return 29
+		}
+
+		return 28
+	default:
+		return 31
+	}
 }
 
 func shardBaseLowerOf(tableName string, tableType TableType) string {
@@ -102,20 +113,12 @@ func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
-func parse2Digits(s string) int {
-	return int(s[0]-'0')*10 + int(s[1]-'0')
-}
-
-func parse4Digits(s string) int {
-	return parse2Digits(s[0:2])*100 + parse2Digits(s[2:4])
-}
-
 func (c *diskCache) setRetentionTTL(d time.Duration) {
 	c.retentionNS.Store(int64(d))
 }
 
 func (c *diskCache) effectiveRetentionTTL() time.Duration {
-	if c.policy.baseTTL <= 0 {
+	if c.policy.maxTTL() <= 0 {
 		return 0
 	}
 
@@ -152,7 +155,7 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return nil
+		return ensureCurrentV4Schema(ctx, db)
 	}
 
 	if userVersion < catalogIndexV2SchemaVersion {
@@ -177,9 +180,121 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		}
 	}
 
-	_, err := db.ExecContext(ctx, `PRAGMA user_version = 4`)
+	return ensureSchemaV4(ctx, db)
+}
 
-	return err
+func ensureCurrentV4Schema(ctx context.Context, db *sql.DB) error {
+	hasShardBase, err := tableHasColumn(ctx, db, "table_cache", "shard_base_lower")
+	if err != nil {
+		return err
+	}
+
+	if hasShardBase {
+		var hasIdx int
+		_ = db.QueryRowContext(ctx, `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_table_cache_shard'`).Scan(&hasIdx)
+		if hasIdx == 1 {
+			return nil
+		}
+	}
+
+	return ensureSchemaV4(ctx, db)
+}
+
+func ensureSchemaV4(ctx context.Context, db *sql.DB) error {
+	hasShardBase, err := tableHasColumn(ctx, db, "table_cache", "shard_base_lower")
+	if err != nil {
+		return err
+	}
+
+	if !hasShardBase {
+		if _, err := db.ExecContext(
+			ctx,
+			`ALTER TABLE table_cache ADD COLUMN shard_base_lower TEXT NOT NULL DEFAULT ''`,
+		); err != nil {
+			return fmt.Errorf("add column table_cache.shard_base_lower: %w", err)
+		}
+	}
+
+	if err := backfillTableCacheShardBasesV4(ctx, db); err != nil {
+		return err
+	}
+
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS idx_table_cache_shard
+		   ON table_cache (shard_base_lower, project_lower, dataset_lower)
+		   WHERE shard_base_lower != ''`,
+	); err != nil {
+		return fmt.Errorf("create partial idx_table_cache_shard: %w", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
+		return fmt.Errorf("set user_version = 4: %w", err)
+	}
+
+	return nil
+}
+
+func backfillTableCacheShardBasesV4(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT rowid, table_name, table_type
+		   FROM table_cache
+		  WHERE shard_base_lower = ''
+		    AND (table_type = '' OR table_type = 'TABLE')`,
+	)
+	if err != nil {
+		return fmt.Errorf("query table_cache for shard backfill: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var updates []shardBackfillUpdate
+	for rows.Next() {
+		var (
+			rowID int64
+			name  string
+			typ   string
+		)
+		if scanErr := rows.Scan(&rowID, &name, &typ); scanErr != nil {
+			continue
+		}
+
+		if base := shardBaseLowerOf(name, TableType(typ)); base != "" {
+			updates = append(updates, shardBackfillUpdate{rowID: rowID, shardBaseLower: base})
+		}
+	}
+
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return fmt.Errorf("iterate table_cache for shard backfill: %w", rowsErr)
+	}
+
+	if len(updates) == 0 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin table_cache shard backfill tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `UPDATE table_cache SET shard_base_lower = ? WHERE rowid = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare table_cache shard backfill update: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, u := range updates {
+		if _, err := stmt.ExecContext(ctx, u.shardBaseLower, u.rowID); err != nil {
+			return fmt.Errorf("update table_cache.shard_base_lower: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit table_cache shard backfill tx: %w", err)
+	}
+
+	return nil
 }
 
 func ensureSchemaV3(ctx context.Context, db *sql.DB) error {
@@ -282,6 +397,8 @@ func ensureV2ColumnsAndIndexes(ctx context.Context, db *sql.DB) error {
 func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
 	var query string
 	switch table {
+	case "table_cache":
+		query = `PRAGMA table_info(table_cache)`
 	case "dataset_list_cache":
 		query = `PRAGMA table_info(dataset_list_cache)`
 	case "table_list_cache":

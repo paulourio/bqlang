@@ -4,9 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -607,6 +609,90 @@ func TestSearchQueryPlansUseExpectedIndexes(t *testing.T) {
 	assert.NotContains(t, planSub, "idx_table_list_entry_shard", "substring scan must not invert onto idx_table_list_entry_shard: %s", planSub)
 	assert.NotContains(t, planSub, "idx_table_list_entry_fetched", "substring scan must not pick idx_table_list_entry_fetched: %s", planSub)
 	assert.NotContains(t, planSub, "TEMP B-TREE", "substring scan must not build a TEMP B-TREE: %s", planSub)
+
+	// 6. Fuzzy queries across project_cache, dataset_list_entry_cache, table_list_entry_cache,
+	// table_cache, and object_list_cache avoid idx_*_fetched inversions and TEMP B-TREE sorts.
+	policy := cacheTTLPolicy{
+		baseTTL:     3600 * time.Second,
+		projectTTLs: map[string]time.Duration{"p1": 72 * time.Hour},
+	}
+	retClause, retArgs := policy.projectRetentionPredicate("", now, 30*24*time.Hour, cutoff)
+
+	planFuzzyProj := explain(
+		`SELECT project, friendly_name, fetched_at
+		   FROM project_cache
+		  WHERE project_lower LIKE ? ESCAPE '\' AND `+retClause+`
+		  ORDER BY project_lower
+		  LIMIT ?`,
+		appendSQLArgs([]any{"%p%1%"}, retArgs, maxDiskSearchRows+1)...,
+	)
+	assert.NotContains(t, planFuzzyProj, "idx_project_cache_fetched", planFuzzyProj)
+	assert.NotContains(t, planFuzzyProj, "TEMP B-TREE", planFuzzyProj)
+
+	planFuzzyDS := explain(
+		`SELECT project, dataset, friendly_name, location, fetched_at
+		   FROM dataset_list_entry_cache
+		  WHERE dataset_lower LIKE ? ESCAPE '\'
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+		    AND `+retClause+`
+		  ORDER BY dataset_lower
+		  LIMIT ?`,
+		appendSQLArgs([]any{"%s%a%"}, retArgs, maxDiskSearchRows+1)...,
+	)
+	assert.NotContains(t, planFuzzyDS, "idx_dataset_list_entry_fetched", planFuzzyDS)
+	assert.NotContains(t, planFuzzyDS, "TEMP B-TREE", planFuzzyDS)
+
+	for _, tc := range []struct {
+		tbl, idx string
+	}{
+		{"table_list_entry_cache", "idx_table_list_entry_shard"},
+		{"table_cache", "idx_table_cache_shard"},
+	} {
+		planFuzzyShard := explain(
+			`SELECT project, dataset, shard_base_lower,
+			        SUBSTR(MAX(SUBSTR(table_name, -8) || table_name), 9),
+			        MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
+			   FROM `+tc.tbl+`
+			  WHERE shard_base_lower != ''
+			    AND shard_base_lower LIKE ? ESCAPE '\'
+			    AND `+retClause+`
+			    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+			  GROUP BY shard_base_lower, project_lower, dataset_lower
+			  ORDER BY shard_base_lower, project_lower, dataset_lower
+			  LIMIT ?`,
+			appendSQLArgs([]any{"%e%v%"}, retArgs, maxDiskSearchRows+1)...,
+		)
+		assert.Contains(t, planFuzzyShard, tc.idx, planFuzzyShard)
+		assert.NotContains(t, planFuzzyShard, "TEMP B-TREE", planFuzzyShard)
+
+		planFuzzyPlain := explain(
+			`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+			   FROM `+tc.tbl+`
+			  WHERE table_lower LIKE ? ESCAPE '\'
+			    AND `+retClause+`
+			    AND +shard_base_lower = ''
+			    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
+			  ORDER BY project_lower, dataset_lower, table_lower
+			  LIMIT ?`,
+			appendSQLArgs([]any{"%o%r%"}, retArgs, maxDiskSearchRows+1)...,
+		)
+		assert.NotContains(t, planFuzzyPlain, "_fetched", planFuzzyPlain)
+		assert.NotContains(t, planFuzzyPlain, "TEMP B-TREE", planFuzzyPlain)
+	}
+
+	retObjClause, retObjArgs := policy.projectRetentionPredicate("p.", now, 30*24*time.Hour, cutoff)
+	planObjList := explain(
+		`SELECT p.project, p.dataset, e.name, e.object_type, p.fetched_at
+		   FROM routine_list_entry_cache e
+		   CROSS JOIN object_list_cache p ON p.id = e.list_id
+		  WHERE p.kind = ? AND p.dataset_lower NOT LIKE '\_%' ESCAPE '\' AND `+retObjClause+`
+		    AND e.name_lower >= ? AND e.name_lower < ?
+		  ORDER BY e.name_lower, p.project_lower, p.dataset_lower
+		  LIMIT ?`,
+		appendSQLArgs(appendSQLArgs([]any{SearchKindRoutine}, retObjArgs), nil, "fn", "fo", 64)...,
+	)
+	assert.Contains(t, planObjList, "idx_routine_list_name", planObjList)
+	assert.NotContains(t, planObjList, "idx_object_list_fetched", planObjList)
 }
 
 func TestSchemaV2ToV3MigrationPartialShardIndexAndEntryCount(t *testing.T) {
@@ -1113,4 +1199,221 @@ func TestWarmMemorySearchBoundedTopKRankingAndShardDedup(t *testing.T) {
 	assert.Equal(t, SearchKindShardGroup, pairUpd.Hits[0].Kind)
 	assert.Equal(t, 2, pairUpd.Hits[0].ShardCount, "shard present in both s.mem and s.tableLists must not double-count")
 	assert.Equal(t, "pair_20260602", pairUpd.Hits[0].NewestShard)
+}
+
+func TestSearchAccumulatorFinalizeReconcilesShards(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	s, err := NewStore(bqconfig.DefaultLSPOptions(), WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	parsed := parseSearchQuery("ev")
+	filter := buildSearchFilter(SearchRequest{Query: "ev"}, parsed, "")
+	acc := s.newSearchAccumulator(filter, 10)
+	acc.add(SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "events_20260501", TableType: TableTypeTable, Source: SearchSourceMemory}, searchHitMeta{fetchedAt: now})
+	acc.add(SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "events_20260502", TableType: TableTypeTable, Source: SearchSourceDiskCache}, searchHitMeta{fetchedAt: now})
+
+	hits, _, truncated := acc.finalize(parsed, filter, 10)
+	assert.False(t, truncated)
+	require.Len(t, hits, 1)
+	assert.Equal(t, SearchKindShardGroup, hits[0].Kind)
+	assert.Equal(t, "events_", hits[0].Name)
+	assert.Equal(t, "events_20260502", hits[0].NewestShard)
+	assert.Equal(t, 2, hits[0].ShardCount)
+	assert.Equal(t, SearchSourceMemory, hits[0].Source)
+}
+
+func TestSearchCachedPartialSnapshotErrorPreservesDiskSource(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+	opts.BigQueryAPIEnabled = false
+
+	seed, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	seed.PutTableList("p", "ds", []TableSummary{
+		{Ref: TableRef{Project: "p", Dataset: "ds", Table: "orders_daily"}, Type: TableTypeTable},
+	})
+	require.NoError(t, seed.Close())
+
+	cold, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cold.Close() })
+
+	// Drop table_cache so table_list_entry_cache populates acc.hits first and
+	// then table_cache fails mid-snapshot.
+	db, release, err := cold.disk.acquireDB(true)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `DROP TABLE table_cache`)
+	release()
+	require.NoError(t, err)
+
+	res := cold.SearchCached(SearchRequest{Query: "orders", Limit: 10})
+	require.Len(t, res.Hits, 1)
+	assert.Equal(t, SearchSourceDiskCache, res.Hits[0].Source)
+	assert.Contains(t, res.SourcesQueried, SearchSourceDiskCache)
+}
+
+func TestFuzzyQueryDiskTruncationExactBound(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2030, 5, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+	opts.BigQueryAPIEnabled = false
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	rows := make([]TableSummary, 0, maxDiskSearchRows+1)
+	for i := range maxDiskSearchRows {
+		rows = append(rows, TableSummary{Ref: TableRef{Project: "p", Dataset: "ds", Table: fmt.Sprintf("ab_item_%04d", i)}, Type: TableTypeTable})
+	}
+	store.disk.putTableList("p", "ds", rows, now)
+
+	runFuzzy := func() bool {
+		db, release, acqErr := store.disk.acquireDB(false)
+		require.NoError(t, acqErr)
+		defer release()
+
+		parsed := parseSearchQuery("p.ds.ab")
+		filter := buildSearchFilter(SearchRequest{Query: "p.ds.ab", Kinds: []SearchObjectKind{SearchKindTable}}, parsed, "")
+		acc := store.newSearchAccumulator(filter, 50)
+		acc.fuzzy = &fuzzyCandidates{matcher: newFuzzyMatcher("ab"), filter: filter, limit: 50, byKind: make(map[SearchObjectKind]*searchTopK)}
+		cutoff := now.Add(-24 * time.Hour).UnixNano()
+		require.NoError(t, withSearchSnapshot(t.Context(), db, func(conn *sql.Conn) error {
+			return store.queryFuzzyCatalog(t.Context(), conn, acc, parsed, cutoff, now, 24*time.Hour, false, false)
+		}))
+
+		return acc.truncated
+	}
+
+	assert.False(t, runFuzzy(), "exact maxDiskSearchRows SQLite matches must not set truncated")
+
+	rows = append(rows, TableSummary{Ref: TableRef{Project: "p", Dataset: "ds", Table: "ab_item_extra"}, Type: TableTypeTable})
+	store.disk.putTableList("p", "ds", rows, now)
+	assert.True(t, runFuzzy(), "maxDiskSearchRows+1 SQLite matches must set truncated")
+}
+
+func TestSearchTopKPropertyAndZeroAllocReject(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(42, 99))
+	const maxSize = 7
+
+	for trial := range 200 {
+		h := newSearchTopK(maxSize)
+		oracle := make(map[searchHitKey]searchCandidate)
+
+		for step := range 60 {
+			keyIdx := rng.IntN(14)
+			rawName := fmt.Sprintf("Tbl_%02d", keyIdx)
+			if rng.IntN(2) == 0 {
+				rawName = strings.ToLower(rawName)
+			}
+			tier := rng.IntN(12)
+			prio := keyIdx % 3
+			proj := fmt.Sprintf("p%d", keyIdx%2)
+			ds := fmt.Sprintf("ds%d", keyIdx%3)
+			src := SearchSourceDiskCache
+			if rng.IntN(2) == 0 {
+				src = SearchSourceMemory
+			}
+			hit := SearchHit{
+				Kind:        SearchKindRoutine,
+				Project:     proj,
+				Dataset:     ds,
+				Name:        rawName,
+				RoutineType: fmt.Sprintf("T_%d_%d", trial, step),
+				Source:      src,
+			}
+			meta := searchHitMeta{fetchedAt: time.Unix(int64(step+1), 0), isStatic: src == SearchSourceMemory}
+			h.offer(tier, prio, proj, ds, hit, meta)
+
+			// Verify heap invariant and index map consistency after every offer.
+			require.Len(t, h.byKey, len(h.items))
+			for i := range h.items {
+				k := candidateKeyPtr(&h.items[i])
+				mapped, ok := h.byKey[k]
+				require.True(t, ok)
+				require.Equal(t, i, mapped)
+				if i > 0 {
+					parent := (i - 1) / 2
+					require.LessOrEqual(t, compareCandidates(&h.items[i], &h.items[parent]), 0, "trial=%d step=%d", trial, step)
+				}
+			}
+
+			k := searchHitKey{kind: SearchKindRoutine, project: proj, dataset: ds, name: strings.ToLower(rawName)}
+			if old, exists := oracle[k]; exists {
+				old.meta = mergeSearchHitMeta(old.meta, meta)
+				if tier < old.tier || (tier == old.tier && hit.Name < old.hit.Name) {
+					old.tier = tier
+					old.hit = mergeSearchHits(hit, old.hit)
+					old.hit.Name = hit.Name
+				} else {
+					name := old.hit.Name
+					old.hit = mergeSearchHits(old.hit, hit)
+					old.hit.Name = name
+				}
+				oracle[k] = old
+			} else {
+				oracle[k] = searchCandidate{
+					hit:      hit,
+					meta:     meta,
+					tier:     tier,
+					priority: prio,
+					nameLow:  strings.ToLower(rawName),
+					projLow:  proj,
+					dsLow:    ds,
+				}
+			}
+		}
+
+		// Compare heap contents against full sort of all distinct keys.
+		all := make([]searchCandidate, 0, len(oracle))
+		for _, c := range oracle {
+			all = append(all, c)
+		}
+		slices.SortFunc(all, func(a, b searchCandidate) int { return compareCandidates(&a, &b) })
+		wantN := min(maxSize, len(all))
+		got := slices.Clone(h.items)
+		slices.SortFunc(got, func(a, b searchCandidate) int { return compareCandidates(&a, &b) })
+		require.Len(t, got, wantN)
+		for i := range wantN {
+			assert.Equal(t, candidateKeyPtr(&all[i]), candidateKeyPtr(&got[i]))
+			assert.Equal(t, all[i].tier, got[i].tier)
+			assert.Equal(t, all[i].hit.Name, got[i].hit.Name)
+		}
+	}
+}
+
+// TestSearchTopKZeroAllocReject runs serially because testing.AllocsPerRun
+// panics when called from a parallel test.
+func TestSearchTopKZeroAllocReject(t *testing.T) {
+	h := newSearchTopK(4)
+	for i := range 4 {
+		h.offer(1, 0, "p", "ds", SearchHit{
+			Kind: SearchKindTable, Project: "p", Dataset: "ds",
+			Name: fmt.Sprintf("top_%d", i), Source: SearchSourceMemory,
+		}, searchHitMeta{})
+	}
+	lowerHit := SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "rejected_lower_name", Source: SearchSourceMemory}
+	mixedHit := SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "Rejected_Mixed_Case_Name", Source: SearchSourceMemory}
+	meta := searchHitMeta{}
+
+	allocsLower := testing.AllocsPerRun(100, func() {
+		h.offer(10, 2, "p", "ds", lowerHit, meta)
+	})
+	allocsMixed := testing.AllocsPerRun(100, func() {
+		h.offer(10, 2, "p", "ds", mixedHit, meta)
+	})
+	assert.Zero(t, allocsLower, "rejected lowercase ASCII candidate must allocate 0")
+	assert.Zero(t, allocsMixed, "rejected mixed-case ASCII candidate must allocate 0")
 }
