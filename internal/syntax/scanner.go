@@ -487,6 +487,50 @@ func ScanWithFlagsSized(src string, n int) ([]Token, TokenTriggerMask) {
 	return sc.tokens, sc.flags
 }
 
+// Cursor streams lexical tokens over a SQL source without allocating a token
+// slice. Call Next until it returns ok == false.
+type Cursor struct {
+	sc scanner
+}
+
+// NewCursor returns a streaming Cursor positioned at the start of src.
+// Sources larger than MaxSourceBytes produce no tokens, matching Scan.
+func NewCursor(src string) Cursor {
+	pos := 0
+	if len(src) > MaxSourceBytes {
+		pos = len(src)
+	}
+
+	return Cursor{
+		sc: scanner{
+			src:    src,
+			pos:    pos,
+			mode:   ModeSQL,
+			stream: true,
+		},
+	}
+}
+
+// Next advances the cursor and returns the next lexical token, or false at EOF.
+func (c *Cursor) Next() (Token, bool) {
+	c.sc.hasLast = false
+
+	for c.sc.pos < len(c.sc.src) && !c.sc.hasLast {
+		c.sc.step()
+	}
+
+	if c.sc.hasLast {
+		return c.sc.prev1, true
+	}
+
+	return Token{}, false
+}
+
+// Mode returns the scanner's active lexical mode at the current position.
+func (c *Cursor) Mode() ScannerMode {
+	return c.sc.mode
+}
+
 // ComputeTriggerMask reconstructs the lexical TokenTriggerMask for a
 // pre-scanned token slice against src without re-tokenizing src.
 func ComputeTriggerMask(src string, tokens []Token) TokenTriggerMask {
@@ -571,6 +615,12 @@ type scanner struct {
 	sawTagKeyword      bool
 	pendingRaw         bool
 
+	stream    bool
+	hasLast   bool
+	prevCount uint8
+	prev1     Token
+	prev2     Token
+
 	flags              TokenTriggerMask
 	lastSQLWord        sqlWordState
 	lastSQLWasSemi     bool
@@ -579,14 +629,27 @@ type scanner struct {
 }
 
 func (s *scanner) emit(kind TokenKind, mode ScannerMode, start, end int, unclosed bool) {
-	s.tokens = append(s.tokens, Token{
+	tok := Token{
 		Kind:     kind,
 		Mode:     mode,
 		Start:    int32(start), //nolint:gosec // bounded by the validated source length
 		End:      int32(end),   //nolint:gosec // bounded by the validated source length
 		Unclosed: unclosed,
-	})
+	}
 	s.pos = end
+
+	if s.stream {
+		s.prev2 = s.prev1
+		s.prev1 = tok
+		if s.prevCount < 2 {
+			s.prevCount++
+		}
+		s.hasLast = true
+
+		return
+	}
+
+	s.tokens = append(s.tokens, tok)
 
 	// SQL whitespace sets no flag; skipping the call matters because
 	// about half the tokens of a typical text are whitespace.
@@ -1226,24 +1289,43 @@ func identEnd(src string, from int) int {
 }
 
 func (s *scanner) followsPathDot() bool {
-	if len(s.tokens) < 2 {
-		return false
+	var dot, anchor Token
+	if s.stream {
+		if s.prevCount < 2 {
+			return false
+		}
+		dot = s.prev1
+		anchor = s.prev2
+	} else {
+		if len(s.tokens) < 2 {
+			return false
+		}
+		dot = s.tokens[len(s.tokens)-1]
+		anchor = s.tokens[len(s.tokens)-2]
 	}
-	dot := s.tokens[len(s.tokens)-1]
+
 	if dot.Kind != TokenPunct || int(dot.End) != s.pos || s.src[dot.Start] != '.' {
 		return false
 	}
-	anchor := s.tokens[len(s.tokens)-2]
 
 	return isPathAnchorToken(s.src, anchor, int(dot.Start))
 }
 
 func (s *scanner) dotFollowsPathAnchor() bool {
-	if len(s.tokens) == 0 {
-		return false
+	var prev Token
+	if s.stream {
+		if s.prevCount == 0 {
+			return false
+		}
+		prev = s.prev1
+	} else {
+		if len(s.tokens) == 0 {
+			return false
+		}
+		prev = s.tokens[len(s.tokens)-1]
 	}
 
-	return isPathAnchorToken(s.src, s.tokens[len(s.tokens)-1], s.pos)
+	return isPathAnchorToken(s.src, prev, s.pos)
 }
 
 func isPathAnchorToken(src string, tok Token, expectedEnd int) bool {
