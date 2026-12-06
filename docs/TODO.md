@@ -41,6 +41,18 @@ A `semantic` diagnostic can be a false positive when the cached schema is stale:
 
   Done when a test with a fake REST client shows four behaviours: a stale schema clears after one refetch; a fresh entry (younger than the threshold) is not refetched; a persistent error refetches at most once per threshold; and a burst of edits causes no refetch. The option must also be documented in `docs/config.md` and listed in `CHANGELOG.md`. `bqui` adopts it by bumping `bqlang` and forwarding the option, if it exposes one.
 
+## Requested by `bqui` (Alignment While Typing)
+
+The `bqui` editor should place each new line where `bqfmt` would place it, while the user types. `SELECT abc⏎` puts the cursor under `abc` (column 7), and typing `FROM` followed by a space on a line indented by 7 moves `FROM` back to column 2, right-aligned to the river that ends with `SELECT`. The rules belong in `bqlang` because the formatter options change them: `indentation`, `align_logical_with_clauses`, `indent_case_when`, `indent_with_clause`, `indent_with_entries` and `newline_before_clause`. A copy of these rules in `bqui`'s JavaScript would drift from `bqfmt`. Design agreed in `bqui` on 2026-12-06 (worktree `indent-guides`).
+
+`bqui` will not call this through `bqpls`. The server applies each `didChange`, diagnostics included, inside its dispatch loop (`handleDidChangeParams` in `lsp/server.go`), so a request typed after an edit waits for that analysis. Monaco's built-in on-type formatting then discards the late answer once the next key changes the document. `bqui` calls the function from Go on its own copy of the text and applies the answer in the page.
+
+- [x] **Add a lexer-only line layout function to `formatter`.** Shipped in `v1.20.0` (`formatter.LineLayout`, `formatter.Layout`, `formatter.MaxLineLayoutBytes` at 1 MiB in `formatter/linelayout.go`) on top of `internal/syntax.Cursor`, without parsing with GoogleSQL or taking the WASM lock, with godoc covering each rule and the bound.
+- [x] **Check `LineLayout` against every formatted line in `formatter/testdata`.** Verified in `formatter/linelayout_test.go` with zero wrong columns across all 1,194 `formatter/testdata` cases (space and Enter paths), a recorded no-opinion floor, and the `indentation = 4` negative control.
+- [x] **Benchmark `LineLayout` and test its bound.** Measured on an Intel Core i9-13900K pinned to an idle physical P-core (`cpu10`, 5800 MHz) and recorded in `CHANGELOG.md` under `v1.20.0`: 42.2 µs/op (4,144 B/op, 2 allocs/op) on a 10 KiB statement, 20.8 ms/op across the 8,675-line corpus, and 6.18 ms/op (4,144 B/op, 2 allocs/op) at the 1 MiB bound.
+- [ ] **Optional: serve `textDocument/onTypeFormatting` from `bqpls`.** Editors other than `bqui` (VS Code) could use `LineLayout` through the standard request, with `\n`, space and `)` as trigger characters. The late-answer problem above applies to them too, so this item waits until a user asks for it.
+- [ ] **Adopt `LineLayout` in `bqui`.** `v1.20.0` shipped `LineLayout` in `bqlang`. Done when `bqui` calls it on Enter, space, `)`, closing keywords, Backspace and Tab, behind a setting that is on by default.
+
 ## Blocked on `bqui` (Adoption & Verification)
 
 All `bqlang`-side APIs and optimizations for these items shipped in `v1.7.0`–`v1.15.0`; remaining exit criteria execute in the `bqui` repository.
@@ -83,6 +95,6 @@ Catalog search matches prefixes, word boundaries, and substrings across cached p
 
 - **Callers of a function whose `CREATE` fails.** Without a `RETURNS` type, the function remains opaque to callers because BigQuery rejects the script at `CREATE`.
 - **Statement-cache key that ignores indentation.** Deferred because indentation-sensitive lint rules require exact leading whitespace and start columns.
-- **SIMD through `simd/archsimd`.** Requires experimental `GOEXPERIMENT=simd` (amd64 only), cannot vectorize WASM parsing/analysis (57–77% of lint/format CPU), and `runtime.memmove` already uses AVX.
+- **SIMD for parsing, analysis, and formatting.** Catalog subsequence scoring uses CGO-free `simd/archsimd` AVX2 (amd64) and NEON (arm64) kernels behind `GOEXPERIMENT=simd` (`v1.20.0`), but WASM parsing and analysis (57–77% of lint/format CPU) cannot be vectorized in Go, and `runtime.memmove` already uses AVX.
 - **Skipping template and comment pre-scans when markers are absent.** Saves only 1.2–2.5% CPU while all 61 repository `.sql` fixtures contain comments or Jinja; `ASTDispatcher.PruneStatement` already skips inactive rules per statement.
 - **`ML.PREDICT` schema inference for non-linear model types.** BigQuery rejects `ML.PREDICT` on `ARIMA_PLUS` (use `ML.FORECAST`), requires reservations for matrix factorization, exceeded billing caps up to `1 GiB` during autoencoder probe setup, and reads schemas externally for imported/remote models.

@@ -417,14 +417,16 @@ go generate ./linter/... && git diff --exit-code docs/
 GOLANGCI_LINT_CACHE="$(mktemp -d)" golangci-lint run --allow-parallel-runners ./...
 ```
 
-Allocation counts and bytes per operation do not depend on host load, so `-benchmem` comparisons run on any host. Wall-clock claims additionally require a quiescent host (`top -bn1`, `/proc/pressure/cpu`, `ps -eo pid,pcpu,comm --sort=-pcpu`) and a pinned core:
+Allocation counts and bytes per operation do not depend on host load, so `-benchmem` comparisons run on any host. A wall-clock claim needs one idle physical performance core, not an idle host. Measure each logical CPU's load first (a `/proc/stat` delta over at least 2 s, plus `/proc/pressure/cpu`), find the CPUs that share a physical core with `lscpu -e`, and pick a performance core whose logical CPUs are all under about 10% busy. Load elsewhere on the host does not block the run. Run baseline and head on that same CPU, check during the run that the process's `Cpus_allowed_list` in `/proc/<pid>/status` still names it, and record the CPU and the busy cores with the results. When no idle performance core is left, report the top consumers instead of measuring:
 
 ```bash
-taskset -c 2 go test -run='^$' -bench='BenchmarkASTExtract' -benchmem -count=10 ./internal/sqlir/
-taskset -c 2 go test -run='^$' -bench='BenchmarkLinterEndToEnd|BenchmarkLinterFix|BenchmarkLinterJinjaScaling' -benchmem -count=10 ./linter/
-go build -o /tmp/bqlint ./cmd/bqlint
-go run ./internal/benchdata/clibench -bin /tmp/bqlint -gen 300 -trials 10 -cpus 2
-go run ./internal/benchdata/clibench -bin /tmp/bqlint -seed e2e/testdata/bqlint_corpus -copies 40 -trials 10 -cpus 2
+CPU="${CPU:?set CPU to an idle performance core}"
+taskset -c "$CPU" go test -run='^$' -bench='BenchmarkASTExtract' -benchmem -count=10 ./internal/sqlir/
+taskset -c "$CPU" go test -run='^$' -bench='BenchmarkLinterEndToEnd|BenchmarkLinterFix|BenchmarkLinterJinjaScaling' -benchmem -count=10 ./linter/
+bin="$(mktemp -d)/bqlint"
+go build -o "$bin" ./cmd/bqlint
+go run ./internal/benchdata/clibench -bin "$bin" -gen 300 -trials 10 -cpus "$CPU"
+go run ./internal/benchdata/clibench -bin "$bin" -seed e2e/testdata/bqlint_corpus -copies 40 -trials 10 -cpus "$CPU"
 ```
 
 The package `internal/benchdata` generates the shared input matrix: a one-line query, a typical dbt model, a 50-statement script, a 150-deep call pyramid, a 500-column select, and a 200-branch Jinja template. The `clibench` driver backdates files and waits past the lint cache's 2-second racy-clean window; without that wait, every warm run correctly re-hashes freshly written files.
