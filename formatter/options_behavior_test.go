@@ -44,6 +44,7 @@ func TestPrintOptionsFieldCoverage(t *testing.T) {
 		"AlignLogicalWithClauses":        true,
 		"AlignTrailingComments":          true,
 		"ColumnListTrailingComma":        true,
+		"CreateAsParentheses":            true,
 		"Indentation":                    true,
 		"IndentCaseWhen":                 true,
 		"IndentWithClause":               true,
@@ -70,7 +71,7 @@ func TestPrintOptionsFieldCoverage(t *testing.T) {
 	}
 
 	typ := reflect.TypeFor[formatter.PrintOptions]()
-	require.Equal(t, 28, typ.NumField(), "update options_behavior_test.go when PrintOptions fields change")
+	require.Equal(t, 29, typ.NumField(), "update options_behavior_test.go when PrintOptions fields change")
 
 	for field := range typ.Fields() {
 		assert.True(t, covered[field.Name], "PrintOptions field %q must be covered by options_behavior_test.go", field.Name)
@@ -97,7 +98,7 @@ func TestPrintOptionsLayout(t *testing.T) {
 			o.SoftMaxColumns = 30
 		}))
 		assert.Equal(t,
-			"SELECT alpha_col + beta_col + gamma_col + delta_col +\n       epsilon_col\n  FROM my_table\n",
+			"SELECT alpha_col + beta_col + gamma_col +\n       delta_col + epsilon_col\n  FROM my_table\n",
 			narrow,
 		)
 		assert.NotEqual(t, wide, narrow, "tightening SoftMaxColumns must break long expressions")
@@ -105,7 +106,11 @@ func TestPrintOptionsLayout(t *testing.T) {
 		zero := formatWithOpts(t, sql, cloneOpts(func(o *formatter.PrintOptions) {
 			o.SoftMaxColumns = 0
 		}))
-		assert.Equal(t, narrow, zero, "SoftMaxColumns=0 enforces the minimum wrapping budget cleanly")
+		assert.Equal(t,
+			"SELECT alpha_col +\n       beta_col +\n       gamma_col +\n       delta_col +\n       epsilon_col\n  FROM my_table\n",
+			zero,
+			"SoftMaxColumns=0 wraps at every separator without clamping nested printers to 40",
+		)
 	})
 
 	t.Run("NewlineBeforeClause", func(t *testing.T) {
@@ -165,6 +170,25 @@ func TestPrintOptionsLayout(t *testing.T) {
 			unalignedMixed,
 		)
 		assert.NotEqual(t, alignedMixed, unalignedMixed)
+
+		sqlPipe := "FROM t |> WHERE a = 1 AND b = 2 AND c = 3 |> JOIN s ON t.a = s.a AND t.b = s.b"
+
+		alignedPipe := formatWithOpts(t, sqlPipe, cloneOpts(func(o *formatter.PrintOptions) {
+			o.AlignLogicalWithClauses = true
+		}))
+		assert.Equal(t,
+			"FROM t\n|> WHERE a = 1\n     AND b = 2\n     AND c = 3\n|> JOIN s ON  t.a = s.a\n          AND t.b = s.b\n",
+			alignedPipe,
+		)
+
+		unalignedPipe := formatWithOpts(t, sqlPipe, cloneOpts(func(o *formatter.PrintOptions) {
+			o.AlignLogicalWithClauses = false
+		}))
+		assert.Equal(t,
+			"FROM t\n|> WHERE     a = 1\n         AND b = 2\n         AND c = 3\n|> JOIN s ON t.a = s.a AND t.b = s.b\n",
+			unalignedPipe,
+		)
+		assert.NotEqual(t, alignedPipe, unalignedPipe)
 	})
 
 	t.Run("AlignTrailingComments", func(t *testing.T) {
@@ -265,6 +289,183 @@ func TestPrintOptionsLayout(t *testing.T) {
 		gql := "GRAPH g MATCH (n) RETURN n.a, n.b, n.c, n.d, n.e"
 		gqlAlways := formatWithOpts(t, gql, alwaysOpts)
 		assert.NotContains(t, gqlAlways, "n.e,")
+	})
+
+	t.Run("CreateAsParentheses", func(t *testing.T) {
+		t.Parallel()
+
+		alwaysOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Always
+		})
+		neverOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Never
+		})
+		autoOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.Auto
+		})
+		unspecOpts := cloneOpts(func(o *formatter.PrintOptions) {
+			o.CreateAsParentheses = formatter.UnspecifiedWhen
+		})
+
+		// DefaultPrintOptions uses Always.
+		assert.Equal(t, formatter.Always, formatter.DefaultPrintOptions().CreateAsParentheses)
+
+		// All 7 supported AS <query> statements honor ALWAYS, NEVER, and AUTO.
+		stmtCases := []struct {
+			name    string
+			bare    string
+			paren   string
+			wantBar string
+			wantPar string
+		}{
+			{
+				name:    "create_table",
+				bare:    "CREATE TABLE t AS SELECT 1 FROM src",
+				paren:   "CREATE TABLE t AS (SELECT 1 FROM src)",
+				wantBar: "CREATE TABLE t\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE TABLE t\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_view",
+				bare:    "CREATE VIEW v AS SELECT 1 FROM src",
+				paren:   "CREATE VIEW v AS (SELECT 1 FROM src)",
+				wantBar: "CREATE VIEW v\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE VIEW v\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_approx_view",
+				bare:    "CREATE APPROX VIEW av AS SELECT 1 FROM src",
+				paren:   "CREATE APPROX VIEW av AS (SELECT 1 FROM src)",
+				wantBar: "CREATE APPROX VIEW av\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE APPROX VIEW av\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_materialized_view",
+				bare:    "CREATE MATERIALIZED VIEW mv AS SELECT 1 FROM src",
+				paren:   "CREATE MATERIALIZED VIEW mv AS (SELECT 1 FROM src)",
+				wantBar: "CREATE MATERIALIZED VIEW mv\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "CREATE MATERIALIZED VIEW mv\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+			{
+				name:    "create_table_function",
+				bare:    "CREATE TABLE FUNCTION tf(x INT64) AS SELECT x",
+				paren:   "CREATE TABLE FUNCTION tf(x INT64) AS (SELECT x)",
+				wantBar: "CREATE TABLE FUNCTION tf(x INT64)\nAS\nSELECT x\n",
+				wantPar: "CREATE TABLE FUNCTION tf(x INT64)\nAS (\n  SELECT x\n)\n",
+			},
+			{
+				name:    "create_model",
+				bare:    "CREATE MODEL m OPTIONS (model_type='LINEAR_REG') AS SELECT 1 AS x FROM src",
+				paren:   "CREATE MODEL m OPTIONS (model_type='LINEAR_REG') AS (SELECT 1 AS x FROM src)",
+				wantBar: "CREATE MODEL m\nOPTIONS (model_type='LINEAR_REG')\nAS\nSELECT 1 AS x\n  FROM src\n",
+				wantPar: "CREATE MODEL m\nOPTIONS (model_type='LINEAR_REG')\nAS (\n  SELECT 1 AS x\n    FROM src\n)\n",
+			},
+			{
+				name:    "export_data",
+				bare:    "EXPORT DATA OPTIONS (uri='gs://b/*.csv') AS SELECT 1 FROM src",
+				paren:   "EXPORT DATA OPTIONS (uri='gs://b/*.csv') AS (SELECT 1 FROM src)",
+				wantBar: "EXPORT DATA\nOPTIONS (uri='gs://b/*.csv')\nAS\nSELECT 1\n  FROM src\n",
+				wantPar: "EXPORT DATA\nOPTIONS (uri='gs://b/*.csv')\nAS (\n  SELECT 1\n    FROM src\n)\n",
+			},
+		}
+
+		for _, tc := range stmtCases {
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.bare, alwaysOpts), "%s always bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, alwaysOpts), "%s always paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, neverOpts), "%s never bare", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.paren, neverOpts), "%s never paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, autoOpts), "%s auto bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, autoOpts), "%s auto paren", tc.name)
+			assert.Equal(t, tc.wantBar, formatWithOpts(t, tc.bare, unspecOpts), "%s unspec bare", tc.name)
+			assert.Equal(t, tc.wantPar, formatWithOpts(t, tc.paren, unspecOpts), "%s unspec paren", tc.name)
+		}
+
+		// Redundant double outer parentheses: ALWAYS collapses to 1, NEVER strips all, AUTO preserves extra layer.
+		doubleParen := "CREATE TABLE t AS ((SELECT 1))"
+		assert.Equal(t, "CREATE TABLE t\nAS (\n  SELECT 1\n)\n", formatWithOpts(t, doubleParen, alwaysOpts))
+		assert.Equal(t, "CREATE TABLE t\nAS\nSELECT 1\n", formatWithOpts(t, doubleParen, neverOpts))
+		assert.Equal(t, "CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n)\n", formatWithOpts(t, doubleParen, autoOpts))
+
+		// Inner child-query parentheses are preserved under both ALWAYS and NEVER.
+		setOp := "CREATE TABLE t AS (SELECT 1) UNION ALL (SELECT 2)"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n  UNION ALL\n  (\n    SELECT 2\n  )\n)\n",
+			formatWithOpts(t, setOp, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1\n)\nUNION ALL\n(\n  SELECT 2\n)\n",
+			formatWithOpts(t, setOp, neverOpts),
+		)
+
+		parenLimit := "CREATE TABLE t AS (SELECT 1) LIMIT 1"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1\n  )\n  LIMIT 1\n)\n",
+			formatWithOpts(t, parenLimit, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1\n)\nLIMIT 1\n",
+			formatWithOpts(t, parenLimit, neverOpts),
+		)
+
+		pipeQuery := "CREATE TABLE t AS (SELECT 1 AS a) |> WHERE a > 0"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  (\n    SELECT 1 AS a\n  )\n  |> WHERE a > 0\n)\n",
+			formatWithOpts(t, pipeQuery, alwaysOpts),
+		)
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS\n(\n  SELECT 1 AS a\n)\n|> WHERE a > 0\n",
+			formatWithOpts(t, pipeQuery, neverOpts),
+		)
+
+		// WITH clause inside AS (...) indents cleanly under indentation & WITH options.
+		withCTAS := "CREATE TABLE t AS WITH c AS (SELECT 1) SELECT * FROM c"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\nAS (\n  WITH\n    c AS (\n      SELECT 1\n    )\n  SELECT *\n    FROM c\n)\n",
+			formatWithOpts(t, withCTAS, alwaysOpts),
+		)
+
+		// Non-leakage: GQL query in CREATE VIEW cannot be parenthesized in GoogleSQL.
+		gqlView := "CREATE VIEW v AS GRAPH g MATCH (n) RETURN n.id"
+		assert.Equal(
+			t,
+			"CREATE VIEW v\nAS\nGRAPH g\nMATCH (n)\nRETURN n.id\n",
+			formatWithOpts(t, gqlView, alwaysOpts),
+		)
+
+		// Non-leakage: CREATE FUNCTION SQL body keeps required AS (...), JS body keeps AS '...'.
+		sqlFn := "CREATE FUNCTION f(x INT64) AS (x + 1)"
+		assert.Equal(t, "CREATE FUNCTION f(x INT64)\nAS (\n  x + 1\n)\n", formatWithOpts(t, sqlFn, neverOpts))
+		jsFn := "CREATE FUNCTION f(x INT64) RETURNS INT64 LANGUAGE js AS 'return x;'"
+		assert.Equal(t, "CREATE FUNCTION f(x INT64)\nRETURNS INT64\nLANGUAGE js\nAS 'return x;'\n", formatWithOpts(t, jsFn, alwaysOpts))
+
+		// Comments around AS, (, and ) remain attached and idempotent.
+		commented := "CREATE TABLE t\n-- before as\nAS (\n  -- inside before query\n  SELECT 1\n  -- inside before close\n) -- after close\n"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\n-- before as\nAS (\n  -- inside before query\n  SELECT 1\n  -- inside before close\n)  -- after close\n",
+			formatWithOpts(t, commented, alwaysOpts),
+		)
+		commentBeforeAsBare := "CREATE TABLE t\n-- before as\nAS\nSELECT 1"
+		assert.Equal(
+			t,
+			"CREATE TABLE t\n-- before as\nAS (\n  SELECT 1\n)\n",
+			formatWithOpts(t, commentBeforeAsBare, alwaysOpts),
+		)
+
+		// Inline directive overrides file/default option per statement.
+		directiveSQL := "-- bqlang: format.create_as_parentheses = NEVER\nCREATE TABLE t AS (SELECT 1)"
+		assert.Equal(
+			t,
+			"-- bqlang: format.create_as_parentheses = NEVER\nCREATE TABLE t\nAS\nSELECT 1\n",
+			formatWithOpts(t, directiveSQL, alwaysOpts),
+		)
 	})
 
 	t.Run("Indentation", func(t *testing.T) {
@@ -411,6 +612,35 @@ func TestPrintOptionsLayout(t *testing.T) {
 			compact,
 		)
 		assert.NotEqual(t, separated, compact)
+
+		// MinJoinsToSeparateInBlocks=0 must not insert a blank line when there are no joins.
+		zeroNoJoins := formatWithOpts(t, "SELECT a FROM t WHERE x = 1", cloneOpts(func(o *formatter.PrintOptions) {
+			o.MinJoinsToSeparateInBlocks = 0
+		}))
+		assert.Equal(t, "SELECT a\n  FROM t\n WHERE x = 1\n", zeroNoJoins)
+
+		// Clauses following separated joins (not just WHERE) start after a blank line.
+		afterJoinsGroupBy := formatWithOpts(
+			t,
+			"SELECT a.id FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id GROUP BY a.id ORDER BY a.id",
+			cloneOpts(func(o *formatter.PrintOptions) {
+				o.MinJoinsToSeparateInBlocks = 2
+			}),
+		)
+		assert.Equal(t,
+			"SELECT a.id\n  FROM a\n\n       JOIN\n       b\n       ON a.id = b.id\n\n       JOIN\n       c\n       ON b.id = c.id\n\n GROUP BY a.id\n ORDER BY a.id\n",
+			afterJoinsGroupBy,
+		)
+
+		// Comma-only joins do not separate into blocks and do not insert a trailing blank line.
+		commaOnly := formatWithOpts(
+			t,
+			"SELECT a.id FROM a, b GROUP BY a.id",
+			cloneOpts(func(o *formatter.PrintOptions) {
+				o.MinJoinsToSeparateInBlocks = 1
+			}),
+		)
+		assert.Equal(t, "SELECT a.id\n  FROM a,\n       b\n GROUP BY a.id\n", commaOnly)
 	})
 
 	t.Run("MaxColumnsForSingleLineSelect", func(t *testing.T) {
@@ -695,6 +925,33 @@ func TestPrintOptionsCasing(t *testing.T) {
 		// Non-leakage: column names MyCol/OtherCol and keywords CAST/AS stay untouched.
 		assert.Contains(t, lower, "CAST(MyCol AS string)")
 		assert.Contains(t, lower, "CAST(OtherCol AS int64)")
+
+		// Parameterized container types and templated parameter types honor TypeStyle
+		// independently of KeywordStyle, including AS_IS source preservation.
+		containerSQL := "CREATE TABLE t (a Array<Int64>, b Struct<x Range<Date>, y Map<String, Int64>>);\n" +
+			"CREATE TABLE FUNCTION tf(p Any Type) RETURNS Table<id Int64> AS SELECT 1 AS id;"
+
+		containerLower := formatWithOpts(t, containerSQL, cloneOpts(func(o *formatter.PrintOptions) {
+			o.KeywordStyle = formatter.UpperCase
+			o.TypeStyle = formatter.LowerCase
+		}))
+		assert.Contains(t, containerLower, "array<int64>")
+		assert.Contains(t, containerLower, "struct<")
+		assert.Contains(t, containerLower, "range<date>")
+		assert.Contains(t, containerLower, "map<string, int64>")
+		assert.Contains(t, containerLower, "(p any type)")
+		assert.Contains(t, containerLower, "RETURNS table<id int64>")
+
+		containerAsIs := formatWithOpts(t, containerSQL, cloneOpts(func(o *formatter.PrintOptions) {
+			o.KeywordStyle = formatter.UpperCase
+			o.TypeStyle = formatter.AsIs
+		}))
+		assert.Contains(t, containerAsIs, "Array<Int64>")
+		assert.Contains(t, containerAsIs, "Struct<")
+		assert.Contains(t, containerAsIs, "Range<Date>")
+		assert.Contains(t, containerAsIs, "Map<String, Int64>")
+		assert.Contains(t, containerAsIs, "(p Any Type)")
+		assert.Contains(t, containerAsIs, "RETURNS Table<id Int64>")
 	})
 
 	t.Run("BoolStyle", func(t *testing.T) {
@@ -1173,7 +1430,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 
 		var nilOpts *formatter.PrintOptions
 		require.NoError(t, nilOpts.Validate())
-		require.NoError(t, (&formatter.PrintOptions{}).Validate())
+		require.NoError(t, (&formatter.PrintOptions{Indentation: 1}).Validate())
 		require.NoError(t, formatter.DefaultPrintOptions().Validate())
 
 		for _, c := range []formatter.PrintCase{
@@ -1183,6 +1440,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.UpperCase,
 		} {
 			opts := &formatter.PrintOptions{
+				Indentation:              2,
 				BuiltinFunctionNameStyle: c,
 				FunctionNameStyle:        c,
 				IdentifierStyle:          c,
@@ -1207,6 +1465,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.PreferDoubleQuote,
 		} {
 			opts := &formatter.PrintOptions{
+				Indentation: 2,
 				BytesStyle:  s,
 				StringStyle: s,
 			}
@@ -1219,15 +1478,17 @@ func TestPrintOptionsValidate(t *testing.T) {
 			formatter.Always,
 			formatter.Auto,
 		} {
-			opts := &formatter.PrintOptions{ColumnListTrailingComma: w}
-			require.NoError(t, opts.Validate(), "When=%q should be valid", w)
+			opts := &formatter.PrintOptions{Indentation: 2, ColumnListTrailingComma: w}
+			require.NoError(t, opts.Validate(), "ColumnListTrailingComma=%q should be valid", w)
+			opts = &formatter.PrintOptions{Indentation: 2, CreateAsParentheses: w}
+			require.NoError(t, opts.Validate(), "CreateAsParentheses=%q should be valid", w)
 		}
 
 		for _, cat := range []formatter.FunctionCatalog{
 			formatter.EmptyCatalog,
 			formatter.BigQueryCatalog,
 		} {
-			opts := &formatter.PrintOptions{FunctionCatalog: cat}
+			opts := &formatter.PrintOptions{Indentation: 2, FunctionCatalog: cat}
 			require.NoError(t, opts.Validate(), "FunctionCatalog=%q should be valid", cat)
 		}
 	})
@@ -1255,6 +1516,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			{"bytes_style", func(o *formatter.PrintOptions) { o.BytesStyle = "BACKTICK" }},
 			{"string_style", func(o *formatter.PrintOptions) { o.StringStyle = "BACKTICK" }},
 			{"column_list_trailing_comma", func(o *formatter.PrintOptions) { o.ColumnListTrailingComma = "SOMETIMES" }},
+			{"create_as_parentheses", func(o *formatter.PrintOptions) { o.CreateAsParentheses = "SOMETIMES" }},
 			{"function_catalog", func(o *formatter.PrintOptions) { o.FunctionCatalog = "POSTGRES" }},
 		}
 
@@ -1278,6 +1540,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 			mutate func(*formatter.PrintOptions)
 		}{
 			{"soft_max_cols", func(o *formatter.PrintOptions) { o.SoftMaxColumns = -1 }},
+			{"indentation", func(o *formatter.PrintOptions) { o.Indentation = 0 }},
 			{"indentation", func(o *formatter.PrintOptions) { o.Indentation = -1 }},
 			{"min_joins_to_separate_in_blocks", func(o *formatter.PrintOptions) { o.MinJoinsToSeparateInBlocks = -1 }},
 			{"max_cols_for_single_line_select", func(o *formatter.PrintOptions) { o.MaxColumnsForSingleLineSelect = -1 }},
@@ -1294,5 +1557,7 @@ func TestPrintOptionsValidate(t *testing.T) {
 				assert.Contains(t, err.Error(), tc.field)
 			})
 		}
+
+		require.ErrorIs(t, formatter.DefaultPrintOptions().SetOption("indentation", 0), formatter.ErrInvalidPrintOption)
 	})
 }

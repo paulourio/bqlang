@@ -113,6 +113,10 @@ func MustReadTest(tb testing.TB, p string) *TestDataFile {
 			td.Setup.PrintOptions.IndentCaseWhen = true
 		}
 
+		if !meta.IsDefined("setup", "print_options", "indentation") {
+			td.Setup.PrintOptions.Indentation = formatter.DefaultPrintOptions().Indentation
+		}
+
 		require.NoError(tb, td.Setup.PrintOptions.Validate())
 	}
 

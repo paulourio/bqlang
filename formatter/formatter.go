@@ -140,7 +140,11 @@ func (p *formatterState) emitComment(c *extensions.Comment) {
 
 	trimmed := strings.TrimRight(image, "\n")
 	if isLineCommentKind(c.Kind) {
-		trimmed = p.sentinels.trailingComment + trimmed
+		if p.opts == nil || p.opts.AlignTrailingComments {
+			trimmed = p.sentinels.trailingComment + trimmed
+		} else {
+			trimmed = p.sentinels.unalignedLineComment + trimmed
+		}
 	}
 
 	switch {
@@ -173,8 +177,10 @@ func (p *formatterState) bufferEndsWithWhitespace() bool {
 func (p *formatterState) currentLineHasLineComment() bool {
 	buf := p.buffer.String()
 	start := strings.LastIndexByte(buf, '\n') + 1
+	line := buf[start:]
 
-	return strings.Contains(buf[start:], p.sentinels.trailingComment)
+	return strings.Contains(line, p.sentinels.trailingComment) ||
+		strings.Contains(line, p.sentinels.unalignedLineComment)
 }
 
 func (p *formatterState) lastIsSeparator() bool {

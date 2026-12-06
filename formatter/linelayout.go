@@ -200,8 +200,8 @@ type layoutFrame struct {
 // lock.
 //
 // The placement follows five rules and honors PrintOptions.Indentation,
-// AlignLogicalWithClauses, IndentCaseWhen, IndentWithClause, IndentWithEntries,
-// and NewlineBeforeClause (falling back to DefaultPrintOptions when opts is nil):
+// AlignLogicalWithClauses, IndentCaseWhen, IndentWithClause, and
+// IndentWithEntries (falling back to DefaultPrintOptions when opts is nil):
 //
 //  1. Clause keywords (FROM, WHERE, GROUP, HAVING, QUALIFY, WINDOW, ORDER,
 //     LIMIT, UNION, INTERSECT, EXCEPT, SET) right-align to the active query's
@@ -996,7 +996,12 @@ func (s *layoutScanner) handlePipeKeyword(kw layoutKW, rawLen, tokCol int) bool 
 		case kwCall, kwPivot, kwUnpivot, kwMatchRecognize:
 			top.operandCol = top.startCol + s.indent
 			s.lineAnchorCol = top.startCol
-		case kwSelect, kwExtend, kwWindow, kwAggregate, kwSet, kwRename, kwDrop, kwWhere, kwOrder:
+		case kwWhere:
+			top.clause = clauseWhere
+			top.riverEnd = tokCol + rawLen
+			top.operandCol = tokCol + rawLen + 1
+			s.lineAnchorCol = top.operandCol
+		case kwSelect, kwExtend, kwWindow, kwAggregate, kwSet, kwRename, kwDrop, kwOrder:
 			top.operandCol = tokCol + rawLen + 1
 			s.lineAnchorCol = top.operandCol
 		case kwWith:
@@ -1006,6 +1011,16 @@ func (s *layoutScanner) handlePipeKeyword(kw layoutKW, rawLen, tokCol int) bool 
 			top.operandCol = top.startCol + s.indent
 			s.lineAnchorCol = top.startCol
 		}
+
+		return true
+	}
+
+	if kw == kwOn {
+		top.hasOn = true
+		top.onCol = tokCol
+		top.onOperandCol = tokCol + rawLen + 1
+		top.operandCol = top.onOperandCol
+		s.lineAnchorCol = top.onOperandCol
 
 		return true
 	}
@@ -1635,6 +1650,11 @@ func (s *layoutScanner) activeQueryForClause(kw layoutKW) *layoutFrame {
 
 func (s *layoutScanner) applyLogicalRule(kw layoutKW, kwLen int) (int, bool) {
 	q := s.activeQueryFrame()
+	if q == nil {
+		if top := s.topFrame(); top != nil && top.kind == framePipe {
+			q = top
+		}
+	}
 	if q == nil {
 		return 0, false
 	}

@@ -24,7 +24,7 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 )
 
-const expectedPrintOptionsFieldCount = 28
+const expectedPrintOptionsFieldCount = 29
 
 type formatCorpusCase struct {
 	name       string
@@ -74,7 +74,7 @@ var (
 		formatter.BigQueryCatalog,
 	}
 	fuzzSoftMaxColumns = []int{0, 1, 2, 10, 20, 40, 60, 80, 100, 120, 200, 1000}
-	fuzzIndentations   = []int{0, 1, 2, 3, 4, 6, 8, 12}
+	fuzzIndentations   = []int{1, 2, 3, 4, 6, 8, 12}
 	fuzzSmallCounts    = []int{0, 1, 2, 3, 4, 8, 16}
 
 	discardTestLogger = log.New(io.Discard, "", 0)
@@ -703,7 +703,7 @@ func formatFuzzDiagnostic(tc *formatCorpusCase, prof optionProfile, formatted, f
 	return b.String()
 }
 
-const optionByteVectorLen = 24
+const optionByteVectorLen = 25
 
 func randomOptionBytes(rng *rand.Rand) []byte {
 	buf := make([]byte, optionByteVectorLen)
@@ -729,7 +729,7 @@ func decodePrintOptions(raw []byte) (*formatter.PrintOptions, bool) {
 	case 0:
 		return nil, withLogger
 	case 1:
-		return &formatter.PrintOptions{}, withLogger
+		return &formatter.PrintOptions{Indentation: 1}, withLogger
 	}
 
 	flags := b[2]
@@ -752,6 +752,7 @@ func decodePrintOptions(raw []byte) (*formatter.PrintOptions, bool) {
 		IndentWithClause:               flags&(1<<4) != 0,
 		IndentWithEntries:              flags&(1<<5) != 0,
 		ColumnListTrailingComma:        fuzzWhenPolicies[int(b[3])%len(fuzzWhenPolicies)],
+		CreateAsParentheses:            fuzzWhenPolicies[int(b[24])%len(fuzzWhenPolicies)],
 		Indentation:                    fuzzIndentations[int(b[4])%len(fuzzIndentations)],
 		MinJoinsToSeparateInBlocks:     pickCount(b[5]),
 		MaxColumnsForSingleLineSelect:  pickCount(b[6]),
@@ -839,7 +840,10 @@ func buildStressOptionProfiles(tb testing.TB) []optionProfile {
 		p.ColumnListTrailingComma = formatter.Always
 		p.MaxColumnsForSingleLineSelect = 0
 	})
-	addMutated("indentation_0", func(p *formatter.PrintOptions) { p.Indentation = 0 })
+	addMutated("create_as_parentheses_unspecified", func(p *formatter.PrintOptions) { p.CreateAsParentheses = formatter.UnspecifiedWhen })
+	addMutated("create_as_parentheses_never", func(p *formatter.PrintOptions) { p.CreateAsParentheses = formatter.Never })
+	addMutated("create_as_parentheses_auto", func(p *formatter.PrintOptions) { p.CreateAsParentheses = formatter.Auto })
+	addMutated("create_as_parentheses_always", func(p *formatter.PrintOptions) { p.CreateAsParentheses = formatter.Always })
 	addMutated("indentation_1", func(p *formatter.PrintOptions) { p.Indentation = 1 })
 	addMutated("indentation_8", func(p *formatter.PrintOptions) { p.Indentation = 8 })
 	addMutated("indent_case_when_false", func(p *formatter.PrintOptions) { p.IndentCaseWhen = false })

@@ -72,6 +72,53 @@ from raw_orders
 group by 1 -- month ordinal
 order by order_month desc -- newest first
 `
+
+	benchTypesAndPipeQuery = `
+CREATE TABLE analytics.metrics (
+  id INT64,
+  tags Array<String>,
+  meta Struct<period Range<Date>, attrs Map<String, Int64>>
+);
+
+FROM analytics.orders
+|> WHERE status = 'PAID' AND amount > 100 AND region IN ('US', 'EU') -- active filter
+|> JOIN analytics.customers ON orders.customer_id = customers.id AND customers.is_active = TRUE -- join active
+|> AGGREGATE COUNT(*) AS order_cnt, SUM(amount) AS total_amt GROUP BY region;
+
+SELECT a.id, -- primary key
+       b.customer_name, -- display name
+       alpha_col + beta_col + gamma_col + delta_col + epsilon_col AS total_score -- combined score
+  FROM analytics.orders AS a
+  JOIN analytics.customers AS b ON a.customer_id = b.id
+  JOIN analytics.regions AS c ON b.region_id = c.id
+ GROUP BY a.id, b.customer_name, total_score
+ ORDER BY total_score DESC;
+`
+
+	benchTypesAndPipeWithDirectives = `
+-- bqlang: format.type_style = AS_IS, format.soft_max_cols = 30
+CREATE TABLE analytics.metrics (
+  id INT64,
+  tags Array<String>,
+  meta Struct<period Range<Date>, attrs Map<String, Int64>>
+);
+
+-- bqlang: format.align_logical_with_clauses = true, format.align_trailing_comments = false
+FROM analytics.orders
+|> WHERE status = 'PAID' AND amount > 100 AND region IN ('US', 'EU') -- active filter
+|> JOIN analytics.customers ON orders.customer_id = customers.id AND customers.is_active = TRUE -- join active
+|> AGGREGATE COUNT(*) AS order_cnt, SUM(amount) AS total_amt GROUP BY region;
+
+-- bqlang: format.align_trailing_comments = true, format.min_joins_to_separate_in_blocks = 2
+SELECT a.id, -- primary key
+       b.customer_name, -- display name
+       alpha_col + beta_col + gamma_col + delta_col + epsilon_col AS total_score -- combined score
+  FROM analytics.orders AS a
+  JOIN analytics.customers AS b ON a.customer_id = b.id
+  JOIN analytics.regions AS c ON b.region_id = c.id
+ GROUP BY a.id, b.customer_name, total_score
+ ORDER BY total_score DESC;
+`
 )
 
 func buildLargeBenchScript(repeats int) string {
@@ -190,6 +237,60 @@ func BenchmarkFormatIdempotentDoublePass(b *testing.B) {
 
 		if out1 != out2 {
 			b.Fatal("formatting is not idempotent")
+		}
+	}
+}
+
+func BenchmarkFormatTypesAndPipeDefault(b *testing.B) {
+	opts := formatter.DefaultPrintOptions()
+	if _, err := formatter.Format(benchTypesAndPipeQuery, opts); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, err := formatter.Format(benchTypesAndPipeQuery, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFormatTypesAndPipeExplicitOpts(b *testing.B) {
+	opts := formatter.DefaultPrintOptions()
+	opts.TypeStyle = formatter.AsIs
+	opts.SoftMaxColumns = 30
+	opts.AlignLogicalWithClauses = true
+	opts.AlignTrailingComments = false
+	opts.MinJoinsToSeparateInBlocks = 1
+
+	if _, err := formatter.Format(benchTypesAndPipeQuery, opts); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, err := formatter.Format(benchTypesAndPipeQuery, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFormatTypesAndPipeWithDirectives(b *testing.B) {
+	opts := formatter.DefaultPrintOptions()
+	if _, err := formatter.Format(benchTypesAndPipeWithDirectives, opts); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, err := formatter.Format(benchTypesAndPipeWithDirectives, opts); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

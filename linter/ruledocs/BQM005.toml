@@ -5,17 +5,19 @@ Materialized views are refreshed incrementally, so their query must be determini
 [[examples]]
 bad = """
 CREATE MATERIALIZED VIEW ds.daily_sales
-AS
-SELECT order_date,
-       SUM(amount)    AS total,
-       CURRENT_DATE() AS refreshed_on
-  FROM ds.orders
- GROUP BY order_date
+AS (
+  SELECT order_date,
+         SUM(amount)    AS total,
+         CURRENT_DATE() AS refreshed_on
+    FROM ds.orders
+   GROUP BY order_date
+)
 """
 good = """
 CREATE MATERIALIZED VIEW ds.daily_sales
-AS
-SELECT order_date, SUM(amount) AS total
-  FROM ds.orders
- GROUP BY order_date
+AS (
+  SELECT order_date, SUM(amount) AS total
+    FROM ds.orders
+   GROUP BY order_date
+)
 """

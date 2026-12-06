@@ -259,9 +259,12 @@ func (p *printer) visitPipeWhere(n *googlesql.ASTPipeWhere, d printerData) {
 	}
 
 	expr, _ := w.Expression()
+	p.tree.setParent(expr, w)
 
-	p.print(p.keyword("WHERE"))
-	p.acceptNested(expr, d)
+	pp := p.nest()
+	pp.print(pp.keyword("WHERE"))
+	pp.visitWhereExprBody(expr, d)
+	p.print(pp.unnest())
 }
 
 func (p *printer) visitPipeAggregate(n *googlesql.ASTPipeAggregate, d printerData) {
@@ -306,9 +309,12 @@ func (p *printer) visitPipeJoin(n *googlesql.ASTPipeJoin, d printerData) {
 
 	if oc, _ := j.OnClause(); nodeDefined(oc) {
 		expr, _ := oc.Expression()
+		p.tree.setParent(expr, oc)
 
-		p.print(p.keyword("ON"))
-		p.acceptNested(expr, d)
+		pp := p.nest()
+		pp.print(pp.keyword("ON"))
+		pp.accept(expr, d)
+		p.print(pp.unnestLeftWithDepth(2))
 	}
 
 	if uc, _ := j.UsingClause(); nodeDefined(uc) {

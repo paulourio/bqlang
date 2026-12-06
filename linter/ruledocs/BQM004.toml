@@ -9,8 +9,7 @@ OPTIONS (
   model_type       = 'LOGISTIC_REG',
   input_label_cols = ['churned']
 )
-AS
-(
+AS (
   SELECT (age - 35.0) / 12.0 AS age_scaled, churned
     FROM ds.customers
 )
@@ -25,8 +24,7 @@ OPTIONS (
   model_type       = 'LOGISTIC_REG',
   input_label_cols = ['churned']
 )
-AS
-(
+AS (
   SELECT age, churned
     FROM ds.customers
 )

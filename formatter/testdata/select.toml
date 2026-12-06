@@ -67,5 +67,6 @@ SELECT COALESCE(a.key1, b.key1)         AS key1,
        LEFT JOIN
        third_table
        USING (key1)
+
  GROUP BY 1, 2
 """

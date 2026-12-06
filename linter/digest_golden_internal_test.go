@@ -44,6 +44,6 @@ func TestCacheDigestsAreStable(t *testing.T) {
 }
 
 const (
-	digestConfigGolden = "de5beeb1e781ee638321b7b65adf2a8992e61826b4dead22c1a7bf527ced650e"
+	digestConfigGolden = "60b2a5a8d89b43dd8ba89b5c6c0a2ea34da34a3c8a263d77a850d51592212a81"
 	digestBuildGolden  = "f0142f5857ca48efcd28768c7794db33ac175ad43f712e9546c89a991d23072b"
 )

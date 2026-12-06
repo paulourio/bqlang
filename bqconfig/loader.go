@@ -34,11 +34,12 @@ var ErrConfigConflict = errors.New("conflicting config files")
 
 // LoadedConfig is the resolved configuration for one SQL file.
 type LoadedConfig struct {
-	PrintOptions *formatter.PrintOptions
-	LSP          *LSPOptions
-	LSPDefined   LSPDefinedFields
-	Lint         *LintOptions
-	LintDefined  LintDefinedFields
+	PrintOptions             *formatter.PrintOptions
+	FormatIndentationDefined bool
+	LSP                      *LSPOptions
+	LSPDefined               LSPDefinedFields
+	Lint                     *LintOptions
+	LintDefined              LintDefinedFields
 	// BaseDir and ConfigPath name the folder file that governs the SQL file
 	// (or the user file when no folder file exists); both are "" when the
 	// built-in defaults apply.
@@ -391,7 +392,7 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 
 	out.src = builtinDefaults
 	if sql != nil {
-		out.PrintOptions = sql.selectOptions(target, isStdin)
+		out.PrintOptions, out.FormatIndentationDefined = sql.selectOptions(target, isStdin)
 		out.LSP, out.LSPDefined = CloneOrDefaultLSPOptions(sql.lsp), sql.lspDefined
 		out.Lint, out.LintDefined = cloneLintOptions(sql.lint), sql.lintDefined
 		out.BaseDir, out.ConfigPath = sql.baseDir, sql.configPath
@@ -801,10 +802,16 @@ func isRacy(id statID, now time.Time) bool {
 	return now.Sub(time.Unix(0, id.mtime)) < racyWindow
 }
 
-func (p *parsedConfig) selectOptions(filename string, isStdin bool) *formatter.PrintOptions {
+func (p *parsedConfig) selectOptions(filename string, isStdin bool) (*formatter.PrintOptions, bool) {
+	_, baseDefined := p.format["indentation"]
 	if i := p.matchingStyle(filename, isStdin); i >= 0 {
-		return clonePrintOptions(p.styles[i].options)
+		styleDefined := false
+		if i < len(p.styleDefs) {
+			_, styleDefined = p.styleDefs[i].keys["indentation"]
+		}
+
+		return clonePrintOptions(p.styles[i].options), baseDefined || styleDefined
 	}
 
-	return clonePrintOptions(p.fallback)
+	return clonePrintOptions(p.fallback), baseDefined
 }

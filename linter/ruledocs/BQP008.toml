@@ -20,10 +20,11 @@ SELECT customer_id, total
 """
 good = """
 CREATE TEMPORARY TABLE spend
-AS
-SELECT customer_id, SUM(amount) AS total
-  FROM proj.ds.transactions
- GROUP BY customer_id;
+AS (
+  SELECT customer_id, SUM(amount) AS total
+    FROM proj.ds.transactions
+   GROUP BY customer_id
+);
 
 SELECT customer_id, total
   FROM spend

@@ -5,15 +5,17 @@ A computed `FLOAT64` such as `AVG(amount)` or a ratio carries digits like `12.30
 [[examples]]
 bad = """
 CREATE OR REPLACE TABLE ds.customer_stats
-AS
-SELECT customer_id, AVG(amount) AS avg_order_amount
-  FROM ds.orders
- GROUP BY customer_id
+AS (
+  SELECT customer_id, AVG(amount) AS avg_order_amount
+    FROM ds.orders
+   GROUP BY customer_id
+)
 """
 good = """
 CREATE OR REPLACE TABLE ds.customer_stats
-AS
-SELECT customer_id, ROUND(AVG(amount), 2) AS avg_order_amount
-  FROM ds.orders
- GROUP BY customer_id
+AS (
+  SELECT customer_id, ROUND(AVG(amount), 2) AS avg_order_amount
+    FROM ds.orders
+   GROUP BY customer_id
+)
 """
