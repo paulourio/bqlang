@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"math/bits"
 	"strings"
 	"unicode"
@@ -470,12 +471,16 @@ func (a *searchAccumulator) fuzzyFallback(parsed parsedSearchQuery, limit int) *
 	return acc
 }
 
-func (a *searchAccumulator) mergeFuzzyHits(acc *searchAccumulator) {
+func (a *searchAccumulator) mergeFuzzyHits(ctx context.Context, acc *searchAccumulator) {
 	filter := a.filter
 	f := acc.fuzzy
 	a.truncated = a.truncated || acc.truncated
 	acc.reconcileShards(filter)
+	cancellable := ctx.Done() != nil
 	for k, e := range acc.hits {
+		if cancellable && ctx.Err() != nil {
+			return
+		}
 		f.offer(k.project, k.dataset, e.hit, e.meta)
 	}
 	for _, heap := range f.byKind {

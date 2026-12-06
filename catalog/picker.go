@@ -36,7 +36,18 @@ func (s *Store) OpenPickerReader(ctx context.Context) (*PickerReader, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err = db.PingContext(ctx); err != nil {
+	// Use the normal store initializer for legacy caches. Current caches only
+	// need the private read-only connection, including on their first open.
+	var version int
+	if err = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err == nil && version < catalogIndexSchemaVersion {
+		var release func()
+		_, release, err = s.disk.acquireDB(false)
+		if err == nil {
+			release()
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -56,7 +67,7 @@ func (r *PickerReader) Close() error {
 func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdate {
 	u := SearchUpdate{Phase: SearchPhaseLocal}
 	s := r.store
-	if s == nil {
+	if u.Err = ctx.Err(); u.Err != nil || s == nil {
 		return u
 	}
 	parsed := parseSearchQuery(req.Query)
@@ -71,9 +82,10 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 	now := s.now()
 	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
 	acc := s.newSearchAccumulator(filter, limit)
-	s.mu.RLock()
-	s.collectMemorySWRHitsLocked(acc, parsed, filter, limit, now)
-	s.mu.RUnlock()
+	s.collectPickerMemory(ctx, acc, parsed, limit, now)
+	if u.Err = ctx.Err(); u.Err != nil {
+		return u
+	}
 	var extra *searchAccumulator
 	if r.db == nil {
 		extra = acc.fuzzyFallback(parsed, limit)
@@ -82,10 +94,10 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 		extra, u.Err = s.collectSearchSnapshot(ctx, r.db, acc, parsed, filter, limit, now, max(indexTTL, s.disk.policy.maxTTL()), indexTTL)
 	}
 	if u.Err == nil && extra != nil && ctx.Err() == nil {
-		s.mu.RLock()
-		s.collectMemorySWRHitsLocked(extra, parsed, filter, limit, now)
-		s.mu.RUnlock()
-		acc.mergeFuzzyHits(extra)
+		s.collectPickerMemory(ctx, extra, parsed, limit, now)
+		if ctx.Err() == nil {
+			acc.mergeFuzzyHits(ctx, extra)
+		}
 	}
 	if ctx.Err() != nil {
 		u.Err = ctx.Err()
@@ -100,24 +112,26 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 // decoding or calling visit. Large/corrupt records are reported as partial.
 func (r *PickerReader) WalkMetadata(ctx context.Context, visit func(*TableMeta) bool) (partial bool, err error) {
 	s := r.store
-	if s == nil {
-		return false, nil
+	if err := ctx.Err(); err != nil || s == nil {
+		return false, err
 	}
 	seen := make(map[TableRef]bool)
 	cfg := s.currentIndexConfig()
 	allowed := func(ref TableRef) bool {
 		return !isTempDataset(ref.Dataset) && projectAllowedByGlobs(ref.Project, cfg.IncludeProjects, cfg.ExcludeProjects)
 	}
-	for _, m := range s.ListCachedTables() {
-		if err = ctx.Err(); err != nil {
-			return partial, err
-		}
-		if allowed(m.Ref) {
+	now := s.now()
+	for _, entry := range pickerMap(ctx, &s.mu, &s.mem) {
+		m := entry.meta
+		if m != nil && !s.isMemEntryExpiredLocked(entry, now) && allowed(m.Ref) {
 			seen[m.Ref] = true
 			if !visit(m) {
-				return true, nil
+				return true, ctx.Err()
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return partial, err
 	}
 	return r.walkDiskMetadata(ctx, seen, allowed, visit)
 }

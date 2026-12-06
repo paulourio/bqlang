@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"cmp"
+	"context"
 	"math/bits"
 	"strings"
 	"time"
@@ -637,7 +638,6 @@ type memShardGroup struct {
 }
 
 type memTableCollector struct {
-	store         *Store
 	acc           *searchAccumulator
 	filter        searchFilter
 	projFilter    string
@@ -665,9 +665,19 @@ func (s *Store) collectMemoryTableHitsLocked(
 	filter searchFilter,
 	capLimit int,
 ) {
+	c := newMemTableCollector(acc, parsed, filter, capLimit)
+	for _, entry := range s.mem {
+		c.visitCacheEntry(entry)
+	}
+	for _, entry := range s.tableLists {
+		c.visitTableList(entry.tables, entry.loadedAt)
+	}
+	c.finish(context.Background())
+}
+
+func newMemTableCollector(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int) memTableCollector {
 	projFilter, dsFilter, tblTerm := qualifiedFilters(parsed)
-	c := &memTableCollector{
-		store:      s,
+	return memTableCollector{
 		acc:        acc,
 		filter:     filter,
 		projFilter: projFilter,
@@ -676,19 +686,17 @@ func (s *Store) collectMemoryTableHitsLocked(
 		allowSub:   len(tblTerm) >= minSubstringSearchLen,
 		plainTopK:  newUniqueSearchTopK(capLimit),
 	}
+}
 
-	for _, entry := range s.mem {
-		if entry.meta != nil {
-			c.visitMemEntry(entry.meta.Ref, entry.meta.Type, entry.meta.FriendlyName, entry.fetchedAt, entry.static)
-		}
+func (c *memTableCollector) visitCacheEntry(entry cacheEntry) {
+	if entry.meta != nil {
+		c.visitMemEntry(entry.meta.Ref, entry.meta.Type, entry.meta.FriendlyName, entry.fetchedAt, entry.static)
 	}
+}
 
-	for _, entry := range s.tableLists {
-		c.visitTableListEntry(entry)
-	}
-
-	c.plainTopK.flushTo(acc)
-	c.flushGroups()
+func (c *memTableCollector) finish(ctx context.Context) {
+	c.plainTopK.flushTo(c.acc)
+	c.flushGroups(ctx)
 }
 
 func (c *memTableCollector) visitMemEntry(
@@ -755,8 +763,7 @@ func (c *memTableCollector) visitMemEntry(
 	}, searchHitMeta{fetchedAt: fetchedAt, isStatic: static})
 }
 
-func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
-	tables := entry.tables
+func (c *memTableCollector) visitTableList(tables []TableSummary, loadedAt time.Time) {
 	if len(tables) == 0 {
 		return
 	}
@@ -777,7 +784,7 @@ func (c *memTableCollector) visitTableListEntry(entry tableListCacheEntry) {
 			continue
 		}
 
-		c.visitTableListSummary(ts, &scope, entry.loadedAt, allowPlain)
+		c.visitTableListSummary(ts, &scope, loadedAt, allowPlain)
 	}
 }
 
@@ -976,8 +983,12 @@ func (c *memTableCollector) addShard(
 	}
 }
 
-func (c *memTableCollector) flushGroups() {
+func (c *memTableCollector) flushGroups(ctx context.Context) {
+	cancellable := ctx.Done() != nil
 	for _, g := range c.groups {
+		if cancellable && ctx.Err() != nil {
+			return
+		}
 		meta := searchHitMeta{fetchedAt: g.latestFetch, isStatic: g.hasStatic}
 		if g.count > 1 && c.filter.allowsKind(SearchKindShardGroup) {
 			c.acc.addWithKey(searchHitKey{
