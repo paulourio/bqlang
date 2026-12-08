@@ -801,3 +801,266 @@ func TestLineLayoutPipeLogicalAlignment(t *testing.T) {
 		})
 	}
 }
+
+func TestLineLayoutNoCascadeOnPasteOrLogicalOps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("repeated_enter_and_paste_does_not_cascade", func(t *testing.T) {
+		t.Parallel()
+
+		unaligned := formatter.DefaultPrintOptions()
+		unaligned.AlignLogicalWithClauses = false
+
+		cases := []struct {
+			name     string
+			opts     *formatter.PrintOptions
+			seed     string
+			pastes   []string
+			wantCols []int
+		}{
+			{
+				name:     "where_paste_and_expr_gt_0",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"and expr > 0", "and expr > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{7, 7, 7, 7},
+			},
+			{
+				name:     "where_paste_or_expr_gt_0",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"or expr > 0", "or expr > 0", "or expr > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+			{
+				name:     "where_paste_and_newline_expr",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"and", "expr > 0", "and", "expr > 0", "and", "expr > 0"},
+				wantCols: []int{7, 7, 7, 7, 7, 7},
+			},
+			{
+				name:     "where_unaligned_paste_and_expr",
+				opts:     unaligned,
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"and expr > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+			{
+				name:     "having_paste_and_expr",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT a\n  FROM t\n GROUP BY a\nHAVING SUM(x) > 0",
+				pastes:   []string{"and expr > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+			{
+				name:     "qualify_paste_and_expr",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     " SELECT a\n   FROM t\nQUALIFY ROW_NUMBER() OVER (ORDER BY a) > 0",
+				pastes:   []string{"and expr > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{8, 8, 8},
+			},
+			{
+				name:     "join_on_paste_and_expr",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM a\n       JOIN b\n       ON a.id = b.id",
+				pastes:   []string{"and expr > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+			{
+				name:     "pasted_clauses_do_not_widen_river",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *",
+				pastes:   []string{"from t", "where a > 0", "and expr > 0", "and expr > 0"},
+				wantCols: []int{7, 7, 7, 7},
+			},
+			{
+				name:     "where_multiline_paste_block_repeated",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"and expr1 > 0\nand expr2 > 0", "and expr3 > 0\nand expr4 > 0", "and expr5 > 0\nand expr6 > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+			{
+				name:     "where_multiline_paren_paste_block_repeated",
+				opts:     formatter.DefaultPrintOptions(),
+				seed:     "SELECT *\n  FROM t\n WHERE a > 0",
+				pastes:   []string{"and (\n  expr1\n  + expr2\n) > 0", "and (\n  expr3\n  + expr4\n) > 0", "and (\n  expr5\n  + expr6\n) > 0"},
+				wantCols: []int{7, 7, 7},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var doc strings.Builder
+				doc.WriteString(tc.seed)
+				gotCols := make([]int, 0, len(tc.pastes))
+				for _, pasted := range tc.pastes {
+					doc.WriteByte('\n')
+					lineStart := doc.Len()
+					l, ok := formatter.LineLayout(doc.String(), 0, lineStart, tc.opts)
+					require.True(t, ok)
+					gotCols = append(gotCols, l.Column)
+					doc.WriteString(strings.Repeat(" ", l.Column))
+					doc.WriteString(pasted)
+				}
+				assert.Equal(t, tc.wantCols, gotCols)
+			})
+		}
+	})
+
+	t.Run("join_on_unaligned_and_stays_constant", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		opts.AlignLogicalWithClauses = false
+
+		var doc strings.Builder
+		doc.WriteString("SELECT *\n  FROM a\n       JOIN b\n       ON a.id = b.id")
+		var gotCols []int
+		for range 4 {
+			doc.WriteByte('\n')
+			lineStart := doc.Len()
+			lEnter, ok := formatter.LineLayout(doc.String(), 0, lineStart, opts)
+			require.True(t, ok)
+			withAnd := doc.String() + strings.Repeat(" ", lEnter.Column) + "AND "
+			lAnd, ok := formatter.LineLayout(withAnd, 0, lineStart, opts)
+			require.True(t, ok)
+			gotCols = append(gotCols, lAnd.Column)
+			doc.WriteString(strings.Repeat(" ", lAnd.Column))
+			doc.WriteString("AND a.x > 0")
+		}
+		assert.Equal(t, []int{10, 10, 10, 10}, gotCols)
+	})
+
+	t.Run("where_leading_group_or_case_does_not_misanchor_and", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		cases := []struct {
+			name    string
+			src     string
+			wantCol int
+		}{
+			{
+				name:    "inline_paren_gt_0",
+				src:     "SELECT *\n  FROM t\n WHERE (a + b + c + d) > 0\n       AND ",
+				wantCol: 3,
+			},
+			{
+				name:    "multiline_paren_gt_0",
+				src:     "SELECT *\n  FROM t\n WHERE (\n         a + b\n       ) > 0\n       AND ",
+				wantCol: 3,
+			},
+			{
+				name:    "case_end_gt_0",
+				src:     "SELECT *\n  FROM t\n WHERE CASE WHEN x = 1 THEN 1 ELSE 0 END > 0\n       AND ",
+				wantCol: 3,
+			},
+			{
+				name:    "array_literal_gt_0",
+				src:     "SELECT *\n  FROM t\n WHERE [1, 2, 3][OFFSET(0)] > 0\n       AND ",
+				wantCol: 3,
+			},
+			{
+				name:    "jinja_expr_gt_0",
+				src:     "SELECT *\n  FROM t\n WHERE {{ metric_expr }} > 0\n       AND ",
+				wantCol: 3,
+			},
+			{
+				name:    "padded_where_paren_preserves_mixed_and_offset",
+				src:     "SELECT *\n  FROM t\n WHERE     (a + b + c + d) > 0\n       AND ",
+				wantCol: 7,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				lineStart := strings.LastIndexByte(tc.src, '\n') + 1
+				got, ok := formatter.LineLayout(tc.src, 0, lineStart, opts)
+				require.True(t, ok)
+				assert.Equal(t, tc.wantCol, got.Column)
+			})
+		}
+	})
+
+	t.Run("logical_op_still_anchors_same_line_paren_without_ratcheting", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		opts.AlignLogicalWithClauses = false
+
+		// Inside AND (, body indents from col 11 -> 13 and ) closes at 11.
+		openParen := "SELECT *\n  FROM t\n WHERE     a = 1\n       AND (\n"
+		lBody, ok := formatter.LineLayout(openParen, 0, len(openParen), opts)
+		require.True(t, ok)
+		assert.Equal(t, 13, lBody.Column)
+
+		closeParen := openParen + "             b = 2\n           )"
+		lClose, ok := formatter.LineLayout(closeParen, 0, strings.LastIndexByte(closeParen, '\n')+1, opts)
+		require.True(t, ok)
+		assert.Equal(t, 11, lClose.Column)
+
+		// After ), Enter returns to the clause operand column (7), not 11.
+		afterClose := closeParen + "\n"
+		lNext, ok := formatter.LineLayout(afterClose, 0, len(afterClose), opts)
+		require.True(t, ok)
+		assert.Equal(t, 7, lNext.Column)
+	})
+
+	t.Run("multiline_paste_reindented_line_by_line_does_not_drift", func(t *testing.T) {
+		t.Parallel()
+
+		opts := formatter.DefaultPrintOptions()
+		pastedLines := []string{
+			"and (",
+			"  expr1",
+			"  + expr2",
+			") > 0",
+			"and expr3 > 0",
+		}
+
+		var doc strings.Builder
+		doc.WriteString("SELECT *\n  FROM t\n WHERE a > 0")
+		var gotCols []int
+		for range 2 {
+			for _, raw := range pastedLines {
+				doc.WriteByte('\n')
+				lineStart := doc.Len()
+				trimmed := strings.TrimLeft(raw, " \t")
+				l, ok := formatter.LineLayout(doc.String()+trimmed, 0, lineStart, opts)
+				require.True(t, ok)
+				gotCols = append(gotCols, l.Column)
+				doc.WriteString(strings.Repeat(" ", l.Column))
+				doc.WriteString(trimmed)
+			}
+		}
+
+		assert.Equal(t, []int{3, 9, 9, 7, 3, 3, 9, 9, 7, 3}, gotCols)
+	})
+
+	t.Run("join_on_operator_continuation_uses_on_operand_col", func(t *testing.T) {
+		t.Parallel()
+
+		unaligned := formatter.DefaultPrintOptions()
+		unaligned.AlignLogicalWithClauses = false
+
+		// Operator continuation stays at onOperandCol (10) instead of falling back to FROM (7).
+		opCont := "SELECT *\n  FROM a\n       JOIN b\n       ON a.id = b.id\n          AND expr1\n+ expr2"
+		opLineStart := strings.LastIndexByte(opCont, '\n') + 1
+		lOp, ok := formatter.LineLayout(opCont, 0, opLineStart, unaligned)
+		require.True(t, ok)
+		assert.Equal(t, 10, lOp.Column)
+
+		// Control: a following LEFT JOIN still lands at FROM's operandCol (7).
+		nextJoin := "SELECT *\n  FROM a\n       JOIN b\n       ON a.id = b.id\nLEFT JOIN c"
+		joinLineStart := strings.LastIndexByte(nextJoin, '\n') + 1
+		lJoin, ok := formatter.LineLayout(nextJoin, 0, joinLineStart, unaligned)
+		require.True(t, ok)
+		assert.Equal(t, 7, lJoin.Column)
+	})
+}
