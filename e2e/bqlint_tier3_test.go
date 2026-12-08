@@ -312,7 +312,7 @@ func TestTier3_04_DiffShowFixesStatisticsFixOnly(t *testing.T) {
 	env := newIsolatedEnv(t)
 	ws := t.TempDir()
 	qPath := filepath.Join(ws, "q.sql")
-	orig := "SELECT * FROM users WHERE user_id = (SELECT COUNT(1) AS cnt FROM orders) AND country = NULL;\n\nSELECT * FROM orders;\n"
+	orig := "CREATE TABLE ds.dst1 AS SELECT * FROM users WHERE user_id = (SELECT COUNT(1) AS cnt FROM orders) AND country = NULL;\n\nCREATE TABLE ds.dst2 AS SELECT * FROM orders;\n"
 	writeFile(t, qPath, orig)
 
 	resDiff := runCLI(t, bin, ws, env.env, "", "--diff", "--unsafe-fixes", "q.sql")
@@ -669,7 +669,7 @@ func TestTier3_14_TierHybridMonotonicityAndSafeUpgrade(t *testing.T) {
 	tier3SetupSchemas(t, ws)
 	qPath := filepath.Join(ws, "hyb.sql")
 	sql := strings.Join([]string{
-		"SELECT * FROM ext_raw;",
+		"CREATE TABLE ds.dst AS SELECT * FROM ext_raw;",
 		"SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01' AND tenant_id = 't1' AND user_id NOT IN (SELECT user_id FROM users);",
 		"SELECT a.user_id, country FROM users AS a INNER JOIN orders AS b ON a.user_id = b.user_id WHERE b.order_dt = DATE '2026-03-01' AND b.tenant_id = 't1';",
 		"SELECT 1 AS c FROM users AS u;",
@@ -710,7 +710,7 @@ func TestTier3_15_PartialCatalogResolveWithJinjaFallback(t *testing.T) {
 	tier3SetupSchemas(t, ws)
 
 	writeFile(t, filepath.Join(ws, "known_part.sql"), "SELECT order_id FROM orders\n")
-	writeFile(t, filepath.Join(ws, "mixed.sql.j2"), "SELECT * FROM {{ ref('orders') }} WHERE country = NULL\n")
+	writeFile(t, filepath.Join(ws, "mixed.sql.j2"), "CREATE TABLE ds.dst AS SELECT * FROM {{ ref('orders') }} WHERE country = NULL\n")
 
 	res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./schemas", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "known_part.sql", "mixed.sql.j2")
 	assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)

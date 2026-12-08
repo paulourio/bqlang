@@ -15,6 +15,7 @@ SELECT user_id
 description = "Used noqa and bqlint ignore-next-line directives emit zero BQL001"
 kind = "negative"
 input = """
+CREATE TABLE proj.ds.users_copy AS
 SELECT * -- noqa: BQP004
   FROM users;
 
