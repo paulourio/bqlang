@@ -248,6 +248,29 @@ type CompletionList struct {
 	Items        []CompletionItem `json:"items"`
 }
 
+// CatalogSearchProgress describes one progress update while table-path
+// completion searches the catalog index.
+type CatalogSearchProgress struct {
+	Query    string
+	Phase    catalog.SearchPhase
+	Matches  int
+	Coverage catalog.IndexCoverage
+	Err      error
+}
+
+// CompletionHooks supplies optional callbacks for Snapshot.CompleteWithHooks.
+type CompletionHooks struct {
+	// OnCatalogSearch receives local and terminal progress updates when
+	// table-path completion searches the catalog index.
+	OnCatalogSearch func(CatalogSearchProgress)
+
+	// ScheduleLiveFill, when non-nil, lets the caller run a bounded background
+	// Store.Search live fill after cached hits have already been returned. It
+	// returns true when the caller took ownership of emitting the terminal
+	// CatalogSearchProgress update.
+	ScheduleLiveFill func(store *catalog.Store, req catalog.SearchRequest) bool
+}
+
 // Location identifies a symbol target in a document URI.
 type Location struct {
 	URI   string       `json:"uri"`

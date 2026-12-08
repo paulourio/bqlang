@@ -436,6 +436,16 @@ func (s *Store) currentIndexConfig() IndexConfig {
 	return cfg
 }
 
+// IndexConfig returns a copy of the Store's active catalog index configuration,
+// including PriorityProjects and PriorityDatasets.
+func (s *Store) IndexConfig() IndexConfig {
+	if s == nil {
+		return IndexConfig{}
+	}
+
+	return normalizeIndexConfig(s.currentIndexConfig())
+}
+
 // StartBackgroundIndex starts the leased background catalog .list indexer
 // bound to the Store's lifecycle context. It is idempotent; when called while
 // IndexConfig.Enabled is false, the request is remembered so a subsequent

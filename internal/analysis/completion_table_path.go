@@ -13,14 +13,32 @@ import (
 )
 
 const (
-	tableDiscoveryTimeout   = 3 * time.Second
-	maxRootTableSearchItems = 50
+	tableDiscoveryTimeout        = 3 * time.Second
+	maxRootTableSearchItems      = 50
+	maxQualifiedTableSearchItems = 200
+)
+
+var (
+	rootTableSearchKinds     = []catalog.SearchObjectKind{catalog.SearchKindProject, catalog.SearchKindDataset, catalog.SearchKindTable, catalog.SearchKindShardGroup}
+	oneSegTableSearchKinds   = []catalog.SearchObjectKind{catalog.SearchKindDataset, catalog.SearchKindTable, catalog.SearchKindShardGroup}
+	twoSegTableSearchKinds   = []catalog.SearchObjectKind{catalog.SearchKindTable, catalog.SearchKindShardGroup}
+	datasetOnlySearchKinds   = []catalog.SearchObjectKind{catalog.SearchKindDataset}
+	tableAndShardSearchKinds = []catalog.SearchObjectKind{catalog.SearchKindTable, catalog.SearchKindShardGroup}
 )
 
 type tablePathContext struct {
 	segs           []string
 	partial        string
 	insideBacktick bool
+	pathStartLocal int
+}
+
+type tablePathEditContext struct {
+	src           string
+	lineIndex     *syntax.LineIndex
+	partialStart  int
+	fullPathStart int
+	origOff       int
 }
 
 // detectTablePathContext reports whether localOff in stmtSQL is positioned
@@ -48,7 +66,7 @@ func detectTablePathContext(stmtSQL string, localOff int) (tablePathContext, boo
 	if last.IsTrivia() {
 		kwIdx := tokscan.PrevNonTrivia(toks, len(toks)-1)
 		if kwIdx >= 0 && isTableIntroKeywordAt(prefix, toks, kwIdx) {
-			return tablePathContext{}, true
+			return tablePathContext{pathStartLocal: localOff}, true
 		}
 
 		return tablePathContext{}, false
@@ -78,7 +96,12 @@ func detectUnclosedBacktickTablePath(prefix string, toks []syntax.Token) (tableP
 	}
 
 	if isTableIntroKeywordAt(prefix, toks, prevIdx) {
-		return tablePathContext{segs: innerSegs, partial: partial, insideBacktick: true}, true
+		return tablePathContext{
+			segs:           innerSegs,
+			partial:        partial,
+			insideBacktick: true,
+			pathStartLocal: int(toks[lastIdx].Start) + 1,
+		}, true
 	}
 
 	// Support mixed syntax like FROM `proj`.`ds.|`
@@ -89,6 +112,7 @@ func detectUnclosedBacktickTablePath(prefix string, toks []syntax.Token) (tableP
 				segs:           append(leadSegs, innerSegs...),
 				partial:        partial,
 				insideBacktick: true,
+				pathStartLocal: firstPathTokenStart(toks, kwIdx),
 			}, true
 		}
 	}
@@ -163,7 +187,11 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 			return tablePathContext{}, false
 		}
 
-		return tablePathContext{segs: segs, partial: tail}, true
+		return tablePathContext{
+			segs:           segs,
+			partial:        tail,
+			pathStartLocal: firstPathTokenStart(toks, kwIdx),
+		}, true
 	}
 
 	// If cursor is on a trailing partial path segment (e.g. "FROM proj.ds.sh|", "FROM my-proj|", or "FROM sh|"), step past it.
@@ -175,7 +203,10 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 		}
 
 		if isTableIntroKeywordAt(prefix, toks, idx) {
-			return tablePathContext{partial: partial}, true
+			return tablePathContext{
+				partial:        partial,
+				pathStartLocal: firstPathTokenStart(toks, idx),
+			}, true
 		}
 	}
 
@@ -189,7 +220,21 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 		return tablePathContext{}, false
 	}
 
-	return tablePathContext{segs: segs, partial: partial}, true
+	return tablePathContext{
+		segs:           segs,
+		partial:        partial,
+		pathStartLocal: firstPathTokenStart(toks, kwIdx),
+	}, true
+}
+
+func firstPathTokenStart(toks []syntax.Token, kwIdx int) int {
+	for i := kwIdx + 1; i < len(toks); i++ {
+		if !toks[i].IsTrivia() {
+			return int(toks[i].Start)
+		}
+	}
+
+	return -1
 }
 
 func isPathDotToken(prefix string, tok syntax.Token) bool {
@@ -410,18 +455,23 @@ func completeTablePathContext(
 	snap *DocumentSnapshot,
 	stmtSQL string,
 	tpCtx tablePathContext,
+	ec tablePathEditContext,
+	hooks CompletionHooks,
 ) *CompletionList {
-	return completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, tableDiscoveryTimeout)
+	return completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, ec, tableDiscoveryTimeout, hooks)
 }
 
-// completeTablePathWithin completes a table path, waiting at most maxWait
-// for dataset and table listings; with 0 it reads the catalog cache only.
+// completeTablePathWithin completes a table path using the catalog search
+// index, waiting at most maxWait for live fills; with 0 it reads the catalog
+// cache only.
 func completeTablePathWithin(
 	ctx context.Context,
 	snap *DocumentSnapshot,
 	stmtSQL string,
 	tpCtx tablePathContext,
+	ec tablePathEditContext,
 	maxWait time.Duration,
+	hooks CompletionHooks,
 ) *CompletionList {
 	var (
 		items        []CompletionItem
@@ -432,11 +482,11 @@ func completeTablePathWithin(
 
 	switch len(tpCtx.segs) {
 	case 0:
-		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx, maxWait)
+		items, isIncomplete = completeRootTablePath(ctx, snap, stmtSQL, defProj, defDS, tpCtx, ec, maxWait, hooks)
 	case 1:
-		items, isIncomplete = completeAfterOneTableSeg(ctx, snap, defProj, tpCtx.segs[0], tpCtx.partial, maxWait)
+		items, isIncomplete = completeAfterOneTableSeg(ctx, snap, defProj, tpCtx, ec, maxWait, hooks)
 	case 2:
-		items, isIncomplete = completeTablesInDataset(ctx, snap, tpCtx.segs[0], tpCtx.segs[1], tpCtx.partial, maxWait)
+		items, isIncomplete = completeTablesInDataset(ctx, snap, tpCtx, ec, maxWait, hooks)
 	default:
 		return &CompletionList{IsIncomplete: false, Items: []CompletionItem{}}
 	}
@@ -455,8 +505,14 @@ func completeTablePathWithin(
 // is marked incomplete unless the cache holds a fresh listing of every
 // scope its candidates come from, so a name unique among cached ones is
 // unique among all of them.
-func completeTablePathFromCache(ctx context.Context, snap *DocumentSnapshot, stmtSQL string, tpCtx tablePathContext) *CompletionList {
-	list := completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, 0)
+func completeTablePathFromCache(
+	ctx context.Context,
+	snap *DocumentSnapshot,
+	stmtSQL string,
+	tpCtx tablePathContext,
+	ec tablePathEditContext,
+) *CompletionList {
+	list := completeTablePathWithin(ctx, snap, stmtSQL, tpCtx, ec, 0, CompletionHooks{})
 	list.IsIncomplete = !tablePathListingsCached(ctx, snap, tpCtx)
 
 	return list
@@ -494,12 +550,112 @@ func tablePathListingsCached(ctx context.Context, snap *DocumentSnapshot, tpCtx 
 	}
 }
 
+func tablePathSearchRequest(
+	store *catalog.Store,
+	query string,
+	limit int,
+	kinds []catalog.SearchObjectKind,
+	localOnly bool,
+) catalog.SearchRequest {
+	var (
+		prioProjs []string
+		prioDS    []catalog.DatasetRef
+	)
+	if store != nil {
+		cfg := store.IndexConfig()
+		prioProjs = cfg.PriorityProjects
+		prioDS = cfg.PriorityDatasets
+	}
+
+	return catalog.SearchRequest{
+		Query:            query,
+		Limit:            limit,
+		Kinds:            kinds,
+		PriorityProjects: prioProjs,
+		PriorityDatasets: prioDS,
+		LocalOnly:        localOnly,
+	}
+}
+
+func emitCatalogSearchProgress(hooks CompletionHooks, query string, phase catalog.SearchPhase, matches int, cov catalog.IndexCoverage, err error) {
+	if hooks.OnCatalogSearch == nil {
+		return
+	}
+
+	hooks.OnCatalogSearch(CatalogSearchProgress{
+		Query:    query,
+		Phase:    phase,
+		Matches:  matches,
+		Coverage: cov,
+		Err:      err,
+	})
+}
+
+func shouldScheduleBackgroundFill(store *catalog.Store, defProj string, tpCtx tablePathContext, cov catalog.IndexCoverage) bool {
+	if store == nil {
+		return false
+	}
+
+	switch len(tpCtx.segs) {
+	case 0:
+		return cov.KnownProjects == 0 ||
+			cov.IndexedProjects < cov.KnownProjects ||
+			cov.IndexedDatasets < cov.KnownDatasets ||
+			(defProj != "" && !store.DatasetListCached(defProj))
+	case 1:
+		return !store.DatasetListCached(tpCtx.segs[0]) && cov.IndexedDatasets < cov.KnownDatasets
+	case 2:
+		return !store.TableListCached(tpCtx.segs[0], tpCtx.segs[1])
+	default:
+		return false
+	}
+}
+
+func runTablePathCatalogSearch(
+	ctx context.Context,
+	snap *DocumentSnapshot,
+	defProj string,
+	tpCtx tablePathContext,
+	req catalog.SearchRequest,
+	maxWait time.Duration,
+	hooks CompletionHooks,
+	hasLocalMatches bool,
+) (update catalog.SearchUpdate, scheduledBG bool) {
+	local := snap.Store.SearchCached(req)
+	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
+	canLive := maxWait > 0 && !req.LocalOnly && apiEnabled
+
+	if !canLive {
+		return local, false
+	}
+
+	if len(local.Hits) > 0 || hasLocalMatches {
+		if !hasLocalMatches && hooks.ScheduleLiveFill != nil && shouldScheduleBackgroundFill(snap.Store, defProj, tpCtx, local.Coverage) {
+			emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, len(local.Hits), local.Coverage, nil)
+			if hooks.ScheduleLiveFill(snap.Store, req) {
+				return local, true
+			}
+		}
+
+		return local, false
+	}
+
+	emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, 0, local.Coverage, nil)
+
+	searchCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+
+	return snap.Store.Search(searchCtx, req, nil), false
+}
+
 func completeRootTablePath(
 	ctx context.Context,
 	snap *DocumentSnapshot,
 	stmtSQL, defProj, defDS string,
 	tpCtx tablePathContext,
+	ec tablePathEditContext,
 	maxWait time.Duration,
+	hooks CompletionHooks,
 ) ([]CompletionItem, bool) {
 	var items []CompletionItem
 
@@ -523,6 +679,8 @@ func completeRootTablePath(
 		})
 	}
 
+	hasLocalMatches := tpCtx.partial != "" && hasCompletionItemPrefix(items, tpCtx.partial)
+
 	if snap.Store == nil {
 		return items, false
 	}
@@ -537,13 +695,26 @@ func completeRootTablePath(
 		})
 	}
 
-	items, isIncomplete := appendRootDefaultScopeItems(ctx, snap, defProj, defDS, tpCtx.partial, items, maxWait)
+	var isIncomplete bool
+	if tpCtx.partial == "" {
+		items, isIncomplete = appendRootDefaultScopeItems(ctx, snap, defProj, defDS, items, ec, maxWait)
+	}
 
 	for _, tbl := range snap.Store.ListCachedTables() {
 		items = appendRootCachedMemTableItems(items, snap.Store, tbl, defProj, defDS, tpCtx.insideBacktick)
 	}
 
-	items, searchIncomplete := appendRootCachedTableSearchItems(snap.Store, defProj, defDS, tpCtx, items)
+	items, searchIncomplete := appendRootCatalogIndexItems(
+		ctx,
+		snap,
+		defProj,
+		defDS,
+		tpCtx,
+		items,
+		maxWait,
+		hooks,
+		hasLocalMatches,
+	)
 
 	return items, isIncomplete || searchIncomplete
 }
@@ -591,41 +762,178 @@ func appendRootCachedMemTableItems(
 	return items
 }
 
-func appendRootCachedTableSearchItems(
-	store *catalog.Store,
+func appendRootCatalogIndexItems(
+	ctx context.Context,
+	snap *DocumentSnapshot,
 	defProj, defDS string,
 	tpCtx tablePathContext,
 	items []CompletionItem,
+	maxWait time.Duration,
+	hooks CompletionHooks,
+	hasLocalMatches bool,
 ) ([]CompletionItem, bool) {
-	if store == nil {
+	if snap.Store == nil {
 		return items, false
 	}
 
 	if tpCtx.partial == "" {
 		// Wait until the user types at least one character before searching
-		// across every cached project and dataset, and mark the list
+		// across every indexed project and dataset, and mark the list
 		// incomplete so editors re-query as soon as they start typing.
 		return items, true
 	}
 
-	matches := store.SearchCachedTables(tpCtx.partial, maxRootTableSearchItems+1)
-	truncated := len(matches) > maxRootTableSearchItems
-	if truncated {
-		matches = matches[:maxRootTableSearchItems]
+	req := tablePathSearchRequest(snap.Store, tpCtx.partial, maxRootTableSearchItems, rootTableSearchKinds, maxWait == 0)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, defProj, tpCtx, req, maxWait, hooks, hasLocalMatches)
+
+	for i, hit := range res.Hits {
+		if it, ok := rootSearchHitCompletionItem(snap.Store, hit, i, defProj, defDS, tpCtx.insideBacktick); ok {
+			items = append(items, it)
+		}
 	}
 
-	for i, ts := range matches {
-		if !ts.Ref.IsComplete() || isTableInDefaultDataset(ts.Ref, defProj, defDS) {
-			continue
-		}
-
-		sortText := fmt.Sprintf("3_%03d_%s", i, ts.Ref.FullName())
-		items = append(items, qualifiedTableCompletionItem(store, ts, sortText, tpCtx.insideBacktick))
+	if !scheduledBG {
+		emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseDone, len(res.Hits), res.Coverage, res.Err)
 	}
 
 	// Single-character queries only match prefixes; mark incomplete so typing
-	// a second character triggers substring search as well.
-	return items, truncated || len(tpCtx.partial) < 2
+	// a second character triggers substring and abbreviation search as well.
+	return items, res.Truncated || len(tpCtx.partial) < 2
+}
+
+func rootSearchHitCompletionItem(
+	store *catalog.Store,
+	hit catalog.SearchHit,
+	rank int,
+	defProj, defDS string,
+	insideBacktick bool,
+) (CompletionItem, bool) {
+	switch hit.Kind {
+	case catalog.SearchKindProject:
+		if hit.Project == "" {
+			return CompletionItem{}, false
+		}
+
+		return CompletionItem{
+			Label:         hit.Project,
+			LabelDetails:  &CompletionItemLabelDetails{Description: "GCP Project"},
+			Kind:          CompletionKindModule,
+			Detail:        "GCP Project",
+			Documentation: friendlyNameDoc(hit.FriendlyName),
+			SortText:      fmt.Sprintf("1_%03d_%s", rank, hit.Project),
+		}, true
+
+	case catalog.SearchKindDataset:
+		if hit.Project == "" || hit.Dataset == "" {
+			return CompletionItem{}, false
+		}
+
+		return rootDatasetCompletionItem(hit, fmt.Sprintf("2_%03d_%s.%s", rank, hit.Project, hit.Dataset), defProj, insideBacktick), true
+
+	case catalog.SearchKindTable:
+		ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name}
+		if !ref.IsComplete() {
+			return CompletionItem{}, false
+		}
+
+		ts := catalog.TableSummary{
+			Ref:          ref,
+			Type:         hit.TableType,
+			FriendlyName: hit.FriendlyName,
+		}
+		sortText := fmt.Sprintf("3_%03d_%s", rank, ref.FullName())
+		if isTableInDefaultDataset(ref, defProj, defDS) {
+			return tableSummaryCompletionItem(store, ts, fmt.Sprintf("2_%03d_", rank)), true
+		}
+
+		return qualifiedTableCompletionItem(store, ts, sortText, insideBacktick), true
+
+	case catalog.SearchKindShardGroup:
+		if hit.Project == "" || hit.Dataset == "" || hit.Name == "" {
+			return CompletionItem{}, false
+		}
+
+		sortText := fmt.Sprintf("3_%03d_%s.%s.%s*", rank, hit.Project, hit.Dataset, hit.Name)
+
+		return qualifiedShardGroupCompletionItem(hit, sortText, insideBacktick), true
+
+	default:
+		return CompletionItem{}, false
+	}
+}
+
+func rootDatasetCompletionItem(hit catalog.SearchHit, sortText, defProj string, insideBacktick bool) CompletionItem {
+	if isTableInDefaultProject(catalog.TableRef{Project: hit.Project}, defProj) {
+		return CompletionItem{
+			Label:         hit.Dataset,
+			LabelDetails:  &CompletionItemLabelDetails{Description: "Dataset"},
+			Kind:          CompletionKindModule,
+			Detail:        "Dataset (" + hit.Project + ")",
+			Documentation: friendlyNameDoc(hit.FriendlyName),
+			SortText:      sortText,
+		}
+	}
+
+	fullName := hit.Project + "." + hit.Dataset
+	needsBT := quoteName(hit.Project) != hit.Project || quoteName(hit.Dataset) != hit.Dataset
+
+	return CompletionItem{
+		Label:         hit.Dataset,
+		LabelDetails:  &CompletionItemLabelDetails{Description: fullName},
+		Kind:          CompletionKindModule,
+		Detail:        fullName,
+		Documentation: friendlyNameDoc(hit.FriendlyName),
+		SortText:      sortText,
+		FilterText:    hit.Dataset + " " + fullName,
+		InsertText:    formatQualifiedPathInsertText(fullName, needsBT, insideBacktick),
+	}
+}
+
+func qualifiedShardGroupCompletionItem(hit catalog.SearchHit, sortText string, insideBacktick bool) CompletionItem {
+	wildcardName := hit.Name + "*"
+	ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: wildcardName}
+	fullName := ref.FullName()
+
+	desc := fullName
+	if hit.ShardCount > 0 {
+		desc = fmt.Sprintf("%s (%d shards)", fullName, hit.ShardCount)
+	}
+
+	return CompletionItem{
+		Label:         wildcardName,
+		LabelDetails:  &CompletionItemLabelDetails{Description: desc},
+		Kind:          CompletionKindClass,
+		Detail:        fullName,
+		Documentation: shardGroupDoc(hit),
+		SortText:      sortText,
+		FilterText:    wildcardName + " " + fullName,
+		InsertText:    formatQualifiedTableInsertText(ref, insideBacktick),
+	}
+}
+
+func shardGroupDoc(hit catalog.SearchHit) *MarkupContent {
+	var parts []string
+	if hit.FriendlyName != "" {
+		parts = append(parts, hit.FriendlyName)
+	}
+	if hit.ShardCount > 0 && hit.NewestShard != "" {
+		parts = append(parts, fmt.Sprintf("Date-sharded table (%d shards, newest: `%s`)", hit.ShardCount, hit.NewestShard))
+	} else if hit.ShardCount > 0 {
+		parts = append(parts, fmt.Sprintf("Date-sharded table (%d shards)", hit.ShardCount))
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+
+	return &MarkupContent{Kind: "markdown", Value: strings.Join(parts, "\n\n")}
+}
+
+func friendlyNameDoc(friendlyName string) *MarkupContent {
+	if friendlyName == "" {
+		return nil
+	}
+
+	return &MarkupContent{Kind: "markdown", Value: friendlyName}
 }
 
 func qualifiedTableCompletionItem(
@@ -668,8 +976,11 @@ func qualifiedTableCompletionItem(
 }
 
 func formatQualifiedTableInsertText(ref catalog.TableRef, insideBacktick bool) string {
-	fullName := ref.FullName()
-	if insideBacktick || !needsTablePathBackticks(ref) {
+	return formatQualifiedPathInsertText(ref.FullName(), needsTablePathBackticks(ref), insideBacktick)
+}
+
+func formatQualifiedPathInsertText(fullName string, needsBackticks, insideBacktick bool) string {
+	if insideBacktick || !needsBackticks {
 		return fullName
 	}
 
@@ -685,23 +996,65 @@ func needsTablePathBackticks(ref catalog.TableRef) bool {
 		quoteName(ref.Table) != ref.Table
 }
 
+func attachFullPathReplacement(item CompletionItem, fullName string, ec tablePathEditContext) CompletionItem {
+	if ec.lineIndex == nil || ec.fullPathStart < 0 || ec.fullPathStart > ec.origOff || ec.origOff > len(ec.src) {
+		return item
+	}
+
+	prefixEnd := min(max(ec.partialStart, ec.fullPathStart), ec.origOff)
+	typedPrefix := ec.src[ec.fullPathStart:prefixEnd]
+	filter := typedPrefix + item.Label
+	if !strings.EqualFold(filter, fullName) {
+		filter += " " + fullName
+	}
+
+	item.FilterText = filter
+	item.TextEdit = &TextEdit{
+		Range:   ec.lineIndex.RangeAt(ec.fullPathStart, ec.origOff),
+		NewText: item.InsertText,
+	}
+
+	return item
+}
+
+func fullPathReplaceInsideBacktick(tpCtx tablePathContext, ec tablePathEditContext) bool {
+	return tpCtx.insideBacktick &&
+		ec.fullPathStart > 0 &&
+		ec.fullPathStart <= ec.origOff &&
+		ec.origOff <= len(ec.src) &&
+		ec.src[ec.fullPathStart-1] == '`' &&
+		!strings.Contains(ec.src[ec.fullPathStart:ec.origOff], "`")
+}
+
 func appendRootDefaultScopeItems(
 	ctx context.Context,
 	snap *DocumentSnapshot,
-	defProj, defDS, partial string,
+	defProj, defDS string,
 	items []CompletionItem,
+	ec tablePathEditContext,
 	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	if defProj == "" {
 		return items, false
 	}
 
-	discoverPrefix := partial
-	if discoverPrefix != "" && hasCompletionItemPrefix(items, discoverPrefix) {
-		discoverPrefix = ""
+	// SWR-cached datasets in default project (covers entries older than cache_ttl_seconds).
+	dsReq := tablePathSearchRequest(snap.Store, defProj+".", maxQualifiedTableSearchItems, datasetOnlySearchKinds, true)
+	dsRes := snap.Store.SearchCached(dsReq)
+	for _, hit := range dsRes.Hits {
+		if hit.Kind == catalog.SearchKindDataset && hit.Dataset != "" {
+			items = append(items, CompletionItem{
+				Label:         hit.Dataset,
+				LabelDetails:  &CompletionItemLabelDetails{Description: "Dataset"},
+				Kind:          CompletionKindModule,
+				Detail:        "Dataset (" + defProj + ")",
+				Documentation: friendlyNameDoc(hit.FriendlyName),
+				SortText:      "2_" + hit.Dataset,
+			})
+		}
 	}
 
-	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, discoverPrefix, maxWait)
+	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, "", maxWait)
 	for _, ds := range datasets {
 		items = append(items, CompletionItem{
 			Label:        ds,
@@ -713,20 +1066,34 @@ func appendRootDefaultScopeItems(
 	}
 
 	if defDS == "" {
-		return items, isIncomplete
+		return items, isIncomplete || dsRes.Truncated
 	}
 
-	tblPrefix := partial
-	if tblPrefix != "" && hasCompletionItemPrefix(items, tblPrefix) {
-		tblPrefix = ""
+	tblReq := tablePathSearchRequest(snap.Store, defProj+"."+defDS+".", maxQualifiedTableSearchItems, tableAndShardSearchKinds, true)
+	tblRes := snap.Store.SearchCached(tblReq)
+	for i, hit := range tblRes.Hits {
+		switch hit.Kind {
+		case catalog.SearchKindTable:
+			ts := catalog.TableSummary{
+				Ref:          catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name},
+				Type:         hit.TableType,
+				FriendlyName: hit.FriendlyName,
+			}
+			items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
+		case catalog.SearchKindShardGroup:
+			items = append(items, qualifiedShardGroupCompletionItem(hit, fmt.Sprintf("2_%03d_%s*", i, hit.Name), false))
+		default:
+		}
 	}
 
-	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, tblPrefix, maxWait)
+	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, "", maxWait)
 	for _, ts := range tbls {
 		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
 	}
 
-	return items, isIncomplete || incT
+	_ = ec
+
+	return items, isIncomplete || incT || dsRes.Truncated || tblRes.Truncated
 }
 
 func hasCompletionItemPrefix(items []CompletionItem, prefix string) bool {
@@ -743,21 +1110,140 @@ func hasCompletionItemPrefix(items []CompletionItem, prefix string) bool {
 func completeAfterOneTableSeg(
 	ctx context.Context,
 	snap *DocumentSnapshot,
-	defProj, seg0, partial string,
+	defProj string,
+	tpCtx tablePathContext,
+	ec tablePathEditContext,
 	maxWait time.Duration,
+	hooks CompletionHooks,
 ) ([]CompletionItem, bool) {
 	if snap.Store == nil {
 		return nil, false
 	}
 
-	var (
-		items        []CompletionItem
-		isIncomplete bool
-	)
+	seg0 := tpCtx.segs[0]
+	partial := tpCtx.partial
 
-	// 1. Treat seg0 as a GCP project ID -> list datasets in seg0.
-	datasets, incDS := snap.Store.DiscoverDatasetsMatching(ctx, seg0, partial, maxWait)
-	isIncomplete = isIncomplete || incDS
+	items, hasDSHit := appendMemDatasetsForSegment(nil, snap.Store, seg0, partial)
+
+	query := seg0 + "." + partial
+	req := tablePathSearchRequest(snap.Store, query, maxQualifiedTableSearchItems, oneSegTableSearchKinds, maxWait == 0)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, defProj, tpCtx, req, maxWait, hooks, hasDSHit)
+
+	replaceInsideBT := fullPathReplaceInsideBacktick(tpCtx, ec)
+	items, searchDSHit, hasTblHit := appendOneSegSearchHits(items, snap.Store, res.Hits, defProj, tpCtx, ec, replaceInsideBT)
+	hasDSHit = hasDSHit || searchDSHit
+
+	isIncomplete := res.Truncated
+	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
+	if maxWait > 0 && apiEnabled && partial != "" && !hasDSHit && !hasTblHit {
+		var incExt bool
+		items, incExt = appendOneSegExternalFallback(ctx, snap.Store, defProj, seg0, partial, maxWait, items)
+		isIncomplete = isIncomplete || incExt
+	}
+
+	if !scheduledBG {
+		emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseDone, len(items), res.Coverage, res.Err)
+	}
+
+	return items, isIncomplete
+}
+
+func appendMemDatasetsForSegment(items []CompletionItem, store *catalog.Store, seg0, partial string) ([]CompletionItem, bool) {
+	partialLow := strings.ToLower(partial)
+	hasHit := false
+
+	// Include datasets inferred from in-memory tables (e.g. schema_dirs or PutTable)
+	// which do not populate dataset_list_entry_cache.
+	for _, ds := range store.ListDatasets(seg0) {
+		dsLow := strings.ToLower(ds)
+		if partialLow != "" && !strings.HasPrefix(dsLow, partialLow) && (len(partialLow) < 2 || !strings.Contains(dsLow, partialLow)) {
+			continue
+		}
+		hasHit = true
+		items = append(items, CompletionItem{
+			Label:        ds,
+			LabelDetails: &CompletionItemLabelDetails{Description: "Dataset"},
+			Kind:         CompletionKindModule,
+			Detail:       "Dataset (" + seg0 + ")",
+			SortText:     "0_mem_" + ds,
+		})
+	}
+
+	return items, hasHit
+}
+
+func appendOneSegSearchHits(
+	items []CompletionItem,
+	store *catalog.Store,
+	hits []catalog.SearchHit,
+	defProj string,
+	tpCtx tablePathContext,
+	ec tablePathEditContext,
+	replaceInsideBT bool,
+) ([]CompletionItem, bool, bool) {
+	var hasDSHit, hasTblHit bool
+
+	for i, hit := range hits {
+		switch hit.Kind {
+		case catalog.SearchKindDataset:
+			if hit.Dataset == "" {
+				continue
+			}
+			hasDSHit = true
+			items = append(items, CompletionItem{
+				Label:         hit.Dataset,
+				LabelDetails:  &CompletionItemLabelDetails{Description: "Dataset"},
+				Kind:          CompletionKindModule,
+				Detail:        "Dataset (" + hit.Project + ")",
+				Documentation: friendlyNameDoc(hit.FriendlyName),
+				SortText:      fmt.Sprintf("0_%03d_%s", i, hit.Dataset),
+			})
+
+		case catalog.SearchKindTable:
+			ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name}
+			if !ref.IsComplete() {
+				continue
+			}
+			hasTblHit = true
+			ts := catalog.TableSummary{
+				Ref:          ref,
+				Type:         hit.TableType,
+				FriendlyName: hit.FriendlyName,
+			}
+			if isTableInDefaultProject(ref, defProj) {
+				items = append(items, tableSummaryCompletionItem(store, ts, fmt.Sprintf("1_%03d_", i)))
+			} else {
+				it := qualifiedTableCompletionItem(store, ts, fmt.Sprintf("2_%03d_%s", i, ref.FullName()), replaceInsideBT)
+				items = append(items, attachFullPathReplacement(it, ref.FullName(), ec))
+			}
+
+		case catalog.SearchKindShardGroup:
+			if hit.Project == "" || hit.Dataset == "" || hit.Name == "" {
+				continue
+			}
+			hasTblHit = true
+			sameProj := isTableInDefaultProject(catalog.TableRef{Project: hit.Project}, defProj)
+			items = append(items, qualifiedOrLocalShardItem(hit, fmt.Sprintf("2_%03d_%s*", i, hit.Name), sameProj, tpCtx, ec, replaceInsideBT))
+
+		default:
+		}
+	}
+
+	return items, hasDSHit, hasTblHit
+}
+
+// appendOneSegExternalFallback preserves external-miss fallback when the cache
+// had no match for a non-empty prefix (e.g. a newly created dataset or table
+// added after the listing was cached).
+func appendOneSegExternalFallback(
+	ctx context.Context,
+	store *catalog.Store,
+	defProj, seg0, partial string,
+	maxWait time.Duration,
+	items []CompletionItem,
+) ([]CompletionItem, bool) {
+	datasets, isIncomplete := store.DiscoverDatasetsMatching(ctx, seg0, partial, maxWait)
+	hasDSHit := len(datasets) > 0
 	for _, ds := range datasets {
 		items = append(items, CompletionItem{
 			Label:        ds,
@@ -768,19 +1254,11 @@ func completeAfterOneTableSeg(
 		})
 	}
 
-	// 2. Also treat seg0 as a dataset in default_project -> list cached tables
-	// (and live-discover tables if seg0 did not resolve as a project with matching datasets).
-	if defProj != "" {
-		if len(datasets) == 0 || (partial != "" && !hasCompletionItemPrefix(items, partial)) {
-			tbls, incTbl := snap.Store.DiscoverTablesMatching(ctx, defProj, seg0, partial, maxWait)
-			isIncomplete = isIncomplete || incTbl
-			for _, ts := range tbls {
-				items = append(items, tableSummaryCompletionItem(snap.Store, ts, "1_"))
-			}
-		} else {
-			for _, tbl := range snap.Store.ListTables(defProj, seg0) {
-				items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "1_"))
-			}
+	if defProj != "" && (!hasDSHit || !hasCompletionItemPrefix(items, partial)) {
+		tbls, incTbl := store.DiscoverTablesMatching(ctx, defProj, seg0, partial, maxWait)
+		isIncomplete = isIncomplete || incTbl
+		for _, ts := range tbls {
+			items = append(items, tableSummaryCompletionItem(store, ts, "1_"))
 		}
 	}
 
@@ -790,20 +1268,99 @@ func completeAfterOneTableSeg(
 func completeTablesInDataset(
 	ctx context.Context,
 	snap *DocumentSnapshot,
-	project, dataset, partial string,
+	tpCtx tablePathContext,
+	ec tablePathEditContext,
 	maxWait time.Duration,
+	hooks CompletionHooks,
 ) ([]CompletionItem, bool) {
 	if snap.Store == nil {
 		return nil, false
 	}
 
-	tables, isIncomplete := snap.Store.DiscoverTablesMatching(ctx, project, dataset, partial, maxWait)
-	items := make([]CompletionItem, 0, len(tables))
-	for _, ts := range tables {
-		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "0_"))
+	project, dataset, partial := tpCtx.segs[0], tpCtx.segs[1], tpCtx.partial
+	query := project + "." + dataset + "." + partial
+	req := tablePathSearchRequest(snap.Store, query, maxQualifiedTableSearchItems, twoSegTableSearchKinds, maxWait == 0)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, "", tpCtx, req, maxWait, hooks, false)
+
+	items := make([]CompletionItem, 0, len(res.Hits))
+	isIncomplete := res.Truncated
+	replaceInsideBT := fullPathReplaceInsideBacktick(tpCtx, ec)
+
+	for i, hit := range res.Hits {
+		switch hit.Kind {
+		case catalog.SearchKindTable:
+			ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name}
+			if !ref.IsComplete() {
+				continue
+			}
+			ts := catalog.TableSummary{
+				Ref:          ref,
+				Type:         hit.TableType,
+				FriendlyName: hit.FriendlyName,
+			}
+			items = append(items, tableSummaryCompletionItem(snap.Store, ts, fmt.Sprintf("0_%03d_", i)))
+
+		case catalog.SearchKindShardGroup:
+			if hit.Project == "" || hit.Dataset == "" || hit.Name == "" {
+				continue
+			}
+			items = append(items, qualifiedOrLocalShardItem(hit, fmt.Sprintf("0_%03d_%s*", i, hit.Name), true, tpCtx, ec, replaceInsideBT))
+
+		default:
+		}
+	}
+
+	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
+	if maxWait > 0 && apiEnabled && partial != "" && len(items) == 0 {
+		tables, inc := snap.Store.DiscoverTablesMatching(ctx, project, dataset, partial, maxWait)
+		isIncomplete = isIncomplete || inc
+		for _, ts := range tables {
+			items = append(items, tableSummaryCompletionItem(snap.Store, ts, "0_"))
+		}
+	}
+
+	if !scheduledBG {
+		emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseDone, len(items), res.Coverage, res.Err)
 	}
 
 	return items, isIncomplete
+}
+
+func qualifiedOrLocalShardItem(
+	hit catalog.SearchHit,
+	sortText string,
+	sameProject bool,
+	tpCtx tablePathContext,
+	ec tablePathEditContext,
+	replaceInsideBT bool,
+) CompletionItem {
+	wildcardName := hit.Name + "*"
+	ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: wildcardName}
+	fullName := ref.FullName()
+
+	// Inside an open backtick in the same project/dataset, inserting just "events_*"
+	// stays inside the existing backticks and produces valid BigQuery wildcard SQL.
+	if sameProject && tpCtx.insideBacktick {
+		desc := "SHARD GROUP"
+		if hit.ShardCount > 0 {
+			desc = fmt.Sprintf("%d shards", hit.ShardCount)
+		}
+
+		return CompletionItem{
+			Label:         wildcardName,
+			LabelDetails:  &CompletionItemLabelDetails{Description: desc},
+			Kind:          CompletionKindClass,
+			Detail:        fullName,
+			Documentation: shardGroupDoc(hit),
+			SortText:      sortText,
+		}
+	}
+
+	// Unquoted or cross-project wildcard paths must replace the full path so the
+	// wildcard identifier is backtick-quoted and properly qualified.
+	it := qualifiedShardGroupCompletionItem(hit, sortText, replaceInsideBT)
+
+	return attachFullPathReplacement(it, fullName, ec)
 }
 
 func tableSummaryCompletionItem(store *catalog.Store, ts catalog.TableSummary, sortPrefix string) CompletionItem {

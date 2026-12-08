@@ -49,6 +49,24 @@ func tablePathPrefixStart(src string, off int, partial string, fallback int) int
 	return start
 }
 
+// tablePathFullStart returns the byte offset in src where the entire table path
+// preceding off starts (e.g. "sales.a" in "FROM sales.a|", or right after the
+// opening backtick in "FROM `sales.a|"). Falls back to fallback if the text
+// cannot be mapped verbatim (such as through a Jinja projection).
+func tablePathFullStart(src string, off int, stmtSQL string, localOff int, tpCtx tablePathContext, fallback int) int {
+	if tpCtx.pathStartLocal < 0 || tpCtx.pathStartLocal > localOff || localOff > len(stmtSQL) {
+		return fallback
+	}
+
+	raw := stmtSQL[tpCtx.pathStartLocal:localOff]
+	start := off - len(raw)
+	if start < 0 || off > len(src) || src[start:off] != raw || strings.ContainsAny(raw, "\r\n") {
+		return fallback
+	}
+
+	return start
+}
+
 // cursorBacktick describes the backtick-quoted SQL identifier enclosing a
 // cursor byte offset.
 type cursorBacktick struct {
@@ -186,6 +204,9 @@ func attachCompletionEdits(list *CompletionList, src string, li *syntax.LineInde
 	base := li.RangeAt(start, off)
 	for i := range list.Items {
 		it := &list.Items[i]
+		if it.TextEdit != nil {
+			continue
+		}
 
 		text := it.InsertText
 		if text == "" {

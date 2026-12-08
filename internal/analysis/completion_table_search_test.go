@@ -1,9 +1,11 @@
 package analysis_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -350,4 +352,236 @@ func TestCompletionNumberedAndDigitLeadingProjectIDs(t *testing.T) {
 			assert.Contains(t, labels, tc.wantLabel)
 		})
 	}
+}
+
+func TestTablePathCompletionUsesCatalogSearchIndex(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	now := time.Now()
+	seedClock := now.Add(-2 * time.Hour)
+
+	seedOpts := bqconfig.DefaultLSPOptions()
+	seedOpts.DefaultProject = "proj-a"
+	seedOpts.DefaultDataset = ""
+	seedOpts.BigQueryAPIEnabled = false
+	seedOpts.CacheDir = cacheDir
+	seedOpts.CacheTTLSeconds = 300 // 5-minute TTL; SWR retention is 30 days.
+
+	seedStore, err := catalog.NewStore(seedOpts, catalog.WithClock(func() time.Time { return seedClock }))
+	require.NoError(t, err)
+	seedStore.PutProjects([]catalog.ProjectSummary{
+		{ID: "proj-a"},
+		{ID: "proj-b"},
+		{ID: "z-prio"},
+		{ID: "m-star"},
+		{ID: "a-normal"},
+	})
+	seedStore.PutDatasetList("proj-a", []catalog.DatasetSummary{
+		{Ref: catalog.DatasetRef{Project: "proj-a", Dataset: "analytics"}},
+	})
+	seedStore.PutDatasetList("proj-b", []catalog.DatasetSummary{
+		{Ref: catalog.DatasetRef{Project: "proj-b", Dataset: "sales"}},
+	})
+	seedStore.PutTableList("proj-a", "analytics", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "accounts"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "prod_ds_orders"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "events_20260101"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "events_20260102"}, Type: catalog.TableTypeTable},
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "events_20260103"}, Type: catalog.TableTypeTable},
+	})
+	seedStore.PutTableList("proj-b", "sales", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-b", Dataset: "sales", Table: "audit_log"}, Type: catalog.TableTypeTable},
+	})
+	seedStore.PutTableList("a-normal", "ds", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "a-normal", Dataset: "ds", Table: "shared_metric"}, Type: catalog.TableTypeTable},
+	})
+	seedStore.PutTableList("z-prio", "ds", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "z-prio", Dataset: "ds", Table: "shared_metric"}, Type: catalog.TableTypeTable},
+	})
+	seedStore.PutTableList("m-star", "hot", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "m-star", Dataset: "hot", Table: "shared_metric"}, Type: catalog.TableTypeTable},
+	})
+	require.NoError(t, seedStore.Close())
+
+	// Reopen 2 hours later: legacy SearchCachedTables returns nothing because
+	// 2h > 5m cache_ttl_seconds, while M19 SWR index retains entries for 30 days.
+	liveStore, err := catalog.NewStore(seedOpts, catalog.WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = liveStore.Close() })
+
+	liveStore.SetIndexConfig(catalog.IndexConfig{
+		PriorityProjects: []string{"z-prio"},
+		PriorityDatasets: []catalog.DatasetRef{{Project: "m-star", Dataset: "hot"}},
+	})
+	require.Empty(t, liveStore.SearchCachedTables("a", 50), "control: legacy SearchCachedTables expires after cache_ttl_seconds")
+
+	eng, err := analysis.NewEngine(liveStore, seedOpts)
+	require.NoError(t, err)
+
+	completeDoc := func(name, doc string) (*analysis.CompletionList, string) {
+		cursor := strings.Index(doc, "|")
+		require.GreaterOrEqual(t, cursor, 0)
+		src := doc[:cursor] + doc[cursor+1:]
+		uri := fmt.Sprintf("file:///idx_%s.sql", name)
+		eng.OpenDocument(uri, src, 1, nil)
+		t.Cleanup(func() { eng.CloseDocument(uri) })
+
+		list, compErr := eng.Complete(t.Context(), uri, syntax.NewLineIndex(src).PositionAt(cursor))
+		require.NoError(t, compErr)
+		require.NotNil(t, list)
+
+		return list, src
+	}
+
+	t.Run("SWR index powers both unquoted FROM a and backticked FROM `a past cache_ttl_seconds", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name string
+			doc  string
+			want string
+		}{
+			{"unquoted", "SELECT * FROM a|", "SELECT * FROM `proj-b.sales.audit_log`"},
+			{"backticked", "SELECT * FROM `a|", "SELECT * FROM `proj-b.sales.audit_log"},
+		} {
+			list, src := completeDoc(tc.name, tc.doc)
+			audit := findCompletionByDetail(t, list, "proj-b.sales.audit_log")
+			_ = findCompletionByDetail(t, list, "proj-a.analytics.accounts")
+			assert.Equal(t, tc.want, applyCompletionEdit(t, src, audit))
+		}
+	})
+
+	t.Run("cross-project one-segment dataset path rewrites full path", func(t *testing.T) {
+		t.Parallel()
+
+		listUnq, srcUnq := completeDoc("sales_unq", "SELECT * FROM sales.a|")
+		auditUnq := findCompletionByDetail(t, listUnq, "proj-b.sales.audit_log")
+		assert.Equal(t, "SELECT * FROM `proj-b.sales.audit_log`", applyCompletionEdit(t, srcUnq, auditUnq))
+		assert.True(t, strings.HasPrefix(auditUnq.FilterText, "sales.audit_log"))
+
+		listBT, srcBT := completeDoc("sales_bt", "SELECT * FROM `sales.a|")
+		auditBT := findCompletionByDetail(t, listBT, "proj-b.sales.audit_log")
+		assert.Equal(t, "SELECT * FROM `proj-b.sales.audit_log", applyCompletionEdit(t, srcBT, auditBT))
+		assert.True(t, strings.HasPrefix(auditBT.FilterText, "sales.audit_log"))
+	})
+
+	t.Run("two-segment qualified path reads SWR index past cache_ttl_seconds", func(t *testing.T) {
+		t.Parallel()
+
+		list, src := completeDoc("two_seg_swr", "SELECT * FROM proj-b.sales.a|")
+		audit := findCompletionByDetail(t, list, "proj-b.sales.audit_log (TABLE)")
+		assert.Equal(t, "SELECT * FROM proj-b.sales.audit_log", applyCompletionEdit(t, src, audit))
+	})
+
+	t.Run("subsequence abbreviation matches indexed tables", func(t *testing.T) {
+		t.Parallel()
+
+		list, src := completeDoc("fuzzy_abbr", "SELECT * FROM pdsord|")
+		item := findCompletionByDetail(t, list, "proj-a.analytics.prod_ds_orders")
+		assert.Equal(t, "SELECT * FROM `proj-a.analytics.prod_ds_orders`", applyCompletionEdit(t, src, item))
+	})
+
+	t.Run("date-sharded tables collapse into wildcard group and expand on digit query", func(t *testing.T) {
+		t.Parallel()
+
+		listRoot, srcRoot := completeDoc("shard_root", "SELECT * FROM events|")
+		grp := findCompletionByDetail(t, listRoot, "proj-a.analytics.events_*")
+		assert.Equal(t, "events_*", grp.Label)
+		assert.Equal(t, "SELECT * FROM `proj-a.analytics.events_*`", applyCompletionEdit(t, srcRoot, grp))
+
+		listQualUnq, srcQualUnq := completeDoc("shard_qual_unq", "SELECT * FROM proj-a.analytics.ev|")
+		grpUnq := findCompletionByDetail(t, listQualUnq, "proj-a.analytics.events_*")
+		assert.Equal(t, "SELECT * FROM `proj-a.analytics.events_*`", applyCompletionEdit(t, srcQualUnq, grpUnq))
+
+		listQualBT, srcQualBT := completeDoc("shard_qual_bt", "SELECT * FROM `proj-a.analytics.ev|")
+		grpBT := findCompletionByDetail(t, listQualBT, "proj-a.analytics.events_*")
+		assert.Equal(t, "SELECT * FROM `proj-a.analytics.events_*", applyCompletionEdit(t, srcQualBT, grpBT))
+
+		listDigits, _ := completeDoc("shard_digits", "SELECT * FROM events_2026|")
+		_ = findCompletionByDetail(t, listDigits, "proj-a.analytics.events_20260103")
+	})
+
+	t.Run("priority datasets and priority projects rank ahead of normal projects", func(t *testing.T) {
+		t.Parallel()
+
+		list, _ := completeDoc("priority_rank", "SELECT * FROM shared_metric|")
+		star := findCompletionByDetail(t, list, "m-star.hot.shared_metric")
+		prio := findCompletionByDetail(t, list, "z-prio.ds.shared_metric")
+		norm := findCompletionByDetail(t, list, "a-normal.ds.shared_metric")
+
+		assert.Less(t, star.SortText, prio.SortText)
+		assert.Less(t, prio.SortText, norm.SortText)
+	})
+
+	t.Run("CompleteWithHooks reports catalog search progress and coverage", func(t *testing.T) {
+		t.Parallel()
+
+		const src = "SELECT * FROM a"
+		uri := "file:///idx_hooks.sql"
+		eng.OpenDocument(uri, src, 1, nil)
+		t.Cleanup(func() { eng.CloseDocument(uri) })
+
+		snap, snapErr := eng.Snapshot(uri)
+		require.NoError(t, snapErr)
+
+		var events []analysis.CatalogSearchProgress
+		_, compErr := snap.CompleteWithHooks(context.Background(), syntax.Position{Line: 0, Character: len(src)}, analysis.CompletionHooks{
+			OnCatalogSearch: func(p analysis.CatalogSearchProgress) {
+				events = append(events, p)
+			},
+		})
+		require.NoError(t, compErr)
+		require.Len(t, events, 1)
+		assert.Equal(t, "a", events[0].Query)
+		assert.Equal(t, catalog.SearchPhaseDone, events[0].Phase)
+		assert.GreaterOrEqual(t, events[0].Matches, 2)
+		assert.GreaterOrEqual(t, events[0].Coverage.IndexedDatasets, 2)
+	})
+}
+
+func TestQualifiedTableCompletionCapAndIsIncomplete(t *testing.T) {
+	t.Parallel()
+
+	newEngineWithCount := func(n int) *analysis.Engine {
+		opts := bqconfig.DefaultLSPOptions()
+		opts.BigQueryAPIEnabled = false
+		opts.CacheDir = ""
+		store, err := catalog.NewStore(opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		tables := make([]catalog.TableSummary, n)
+		for i := range n {
+			tables[i] = catalog.TableSummary{
+				Ref:  catalog.TableRef{Project: "p", Dataset: "d", Table: fmt.Sprintf("tbl_%03d", i)},
+				Type: catalog.TableTypeTable,
+			}
+		}
+		store.PutTableList("p", "d", tables)
+
+		eng, err := analysis.NewEngine(store, opts)
+		require.NoError(t, err)
+
+		return eng
+	}
+
+	const sql = "SELECT * FROM p.d."
+	pos := syntax.Position{Line: 0, Character: len(sql)}
+
+	// Control at the bound: 200 tables fit within the cap and are complete.
+	engControl := newEngineWithCount(200)
+	engControl.OpenDocument("file:///qcap_control.sql", sql, 1, nil)
+	listControl, err := engControl.Complete(t.Context(), "file:///qcap_control.sql", pos)
+	require.NoError(t, err)
+	assert.Len(t, listControl.Items, 200)
+	assert.False(t, listControl.IsIncomplete)
+
+	// Over the bound: 201 tables cap at 200 and mark IsIncomplete.
+	engOver := newEngineWithCount(201)
+	engOver.OpenDocument("file:///qcap_over.sql", sql, 1, nil)
+	listOver, err := engOver.Complete(t.Context(), "file:///qcap_over.sql", pos)
+	require.NoError(t, err)
+	assert.Len(t, listOver.Items, 200)
+	assert.True(t, listOver.IsIncomplete)
 }

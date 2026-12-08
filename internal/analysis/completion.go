@@ -40,14 +40,21 @@ func (e *Engine) Complete(ctx context.Context, uri string, pos syntax.Position) 
 
 // Complete returns context-aware autocomplete suggestions at pos in this snapshot.
 func (s *Snapshot) Complete(ctx context.Context, pos syntax.Position) (*CompletionList, error) {
-	return s.complete(ctx, pos, true)
+	return s.complete(ctx, pos, true, CompletionHooks{})
+}
+
+// CompleteWithHooks returns context-aware autocomplete suggestions at pos in
+// this snapshot, reporting catalog search progress and optional background
+// live-fill requests through hooks.
+func (s *Snapshot) CompleteWithHooks(ctx context.Context, pos syntax.Position, hooks CompletionHooks) (*CompletionList, error) {
+	return s.complete(ctx, pos, true, hooks)
 }
 
 // complete answers Complete. Without wait it never blocks on the catalog:
 // it does not wait for pending tables, and it completes table paths from
 // the catalog cache alone, marking a list incomplete when the cache may
 // lack candidates, as inline completion needs.
-func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool) (*CompletionList, error) {
+func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool, hooks CompletionHooks) (*CompletionList, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -89,14 +96,22 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool)
 	}
 
 	if tpCtx, isTablePath := detectTablePathContext(stmtSQL, localOff); isTablePath {
-		var list *CompletionList
-		if wait {
-			list = completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx)
-		} else {
-			list = completeTablePathFromCache(ctx, branchSnap, stmtSQL, tpCtx)
+		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
+		ec := tablePathEditContext{
+			src:           snap.Text,
+			lineIndex:     snap.LineIndex,
+			partialStart:  start,
+			fullPathStart: tablePathFullStart(snap.Text, origOff, stmtSQL, localOff, tpCtx, start),
+			origOff:       origOff,
 		}
 
-		start := tablePathPrefixStart(snap.Text, origOff, tpCtx.partial, prefixStart)
+		var list *CompletionList
+		if wait {
+			list = completeTablePathContext(ctx, branchSnap, stmtSQL, tpCtx, ec, hooks)
+		} else {
+			list = completeTablePathFromCache(ctx, branchSnap, stmtSQL, tpCtx, ec)
+		}
+
 		if len(headItems) > 0 && start == prefixStart {
 			list.Items = append(list.Items, applyCompletionCase(headItems, effPrintOpts, false)...)
 		}

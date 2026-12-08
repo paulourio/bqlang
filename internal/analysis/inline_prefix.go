@@ -31,7 +31,7 @@ func (s *Snapshot) uniquePrefixSuggestion(ctx context.Context, pos syntax.Positi
 		return nil
 	}
 
-	list, err := s.complete(ctx, pos, false)
+	list, err := s.complete(ctx, pos, false, CompletionHooks{})
 	if err != nil || list == nil || list.IsIncomplete {
 		return nil
 	}
