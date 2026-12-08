@@ -427,3 +427,70 @@ func TestBQPTruncateTableIteration8(t *testing.T) {
 		assert.Empty(t, rules.EvalBQPerf(frTelGood, true, true, true))
 	})
 }
+
+func TestBQPUnnestJoinAndPureUnnestBQP006(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	t.Run("BQP001-BQP002 explain JOIN UNNEST ON non-pruning while WHERE/IN UNNEST prune", func(t *testing.T) {
+		t.Parallel()
+
+		for _, okSQL := range []string{
+			"SELECT o.order_id FROM req_orders AS o WHERE o.order_ts IN UNNEST([TIMESTAMP '2026-01-01 00:00:00']);",
+			"SELECT o.order_id, d FROM req_orders AS o LEFT JOIN UNNEST([1, 2]) AS d WHERE o.order_ts = TIMESTAMP '2026-01-01 00:00:00';",
+		} {
+			fr := extractFlatResolvedForSQL(t, store, okSQL)
+			assert.Empty(t, rules.EvalBQPerf(fr, true, true, true), "unexpected BQP001-003 for %s", okSQL)
+		}
+
+		for _, reqSQL := range []string{
+			"SELECT o.order_id, d FROM req_orders AS o JOIN UNNEST([TIMESTAMP '2026-01-01 00:00:00']) AS d ON o.order_ts = d;",
+			"SELECT o.order_id FROM req_orders AS o JOIN UNNEST([STRUCT(TIMESTAMP '2026-01-01 00:00:00' AS order_ts)]) USING (order_ts);",
+			"SELECT o.order_id, d FROM req_orders AS o LEFT JOIN UNNEST([TIMESTAMP '2026-01-01 00:00:00']) AS d ON o.order_ts = d;",
+			"FROM req_orders AS o |> JOIN UNNEST([TIMESTAMP '2026-01-01 00:00:00']) AS d ON o.order_ts = d |> SELECT o.order_id;",
+		} {
+			fr := extractFlatResolvedForSQL(t, store, reqSQL)
+			findings := rules.EvalBQPerf(fr, true, true, true)
+			require.Len(t, findings, 1, "expected BQP001 for %s", reqSQL)
+			assert.Equal(t, "BQP001", findings[0].Code)
+			assert.Contains(t, findings[0].Message, "JOIN UNNEST(...) ON")
+			assert.Contains(t, findings[0].Message, "WHERE or use IN UNNEST(...)")
+		}
+
+		frOpt := extractFlatResolvedForSQL(
+			t,
+			store,
+			"SELECT o.order_id, d FROM opt_orders AS o JOIN UNNEST([TIMESTAMP '2026-01-01 00:00:00']) AS d ON o.order_ts = d;",
+		)
+		optFindings := rules.EvalBQPerf(frOpt, true, true, true)
+		require.Len(t, optFindings, 1)
+		assert.Equal(t, "BQP002", optFindings[0].Code)
+		assert.Contains(t, optFindings[0].Message, "JOIN UNNEST(...) ON")
+		assert.Contains(t, optFindings[0].Message, "move the filter to WHERE or use IN UNNEST(...)")
+	})
+
+	t.Run("BQP006 skips pure FROM UNNEST scopes in AST and resolved modes while preserving table controls", func(t *testing.T) {
+		t.Parallel()
+
+		for _, okSQL := range []string{
+			"SELECT x.event_date FROM UNNEST([STRUCT(DATE '2026-01-01' AS event_date)]) AS x WHERE FORMAT_DATE('%Y', x.event_date) = '2026';",
+			"FROM UNNEST([STRUCT(DATE '2026-01-01' AS event_date)]) AS x |> WHERE FORMAT_DATE('%Y', x.event_date) = '2026' |> SELECT x.event_date;",
+			"SELECT a.event_date FROM UNNEST([STRUCT(DATE '2026-01-01' AS event_date)]) AS a JOIN UNNEST([DATE '2026-01-01']) AS b ON FORMAT_DATE('%Y', a.event_date) = FORMAT_DATE('%Y', b);",
+			"WITH u AS (SELECT x.event_date FROM UNNEST([STRUCT(DATE '2026-01-01' AS event_date)]) AS x WHERE FORMAT_DATE('%Y', x.event_date) = '2026') SELECT u.event_date FROM u;",
+		} {
+			assert.Empty(t, runSingleRuleOnSQL(t, "BQP006", okSQL, nil, nil, nil), "unexpected AST BQP006 for %s", okSQL)
+			assert.Empty(t, runSingleRuleOnSQL(t, "BQP006", okSQL, store, nil, nil), "unexpected resolved BQP006 for %s", okSQL)
+		}
+
+		// Control: table + UNNEST non-sargable predicate still fires BQP006 in AST mode and yields in resolved mode.
+		tableWithUnnest := "SELECT o.order_id, d FROM opt_orders AS o CROSS JOIN UNNEST([1, 2]) AS d WHERE FORMAT_TIMESTAMP('%Y', o.order_ts) = '2026';"
+		assert.Len(t, runSingleRuleOnSQL(t, "BQP006", tableWithUnnest, nil, nil, nil), 1)
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP006", tableWithUnnest, store, nil, nil))
+
+		// Control: correlated UNNEST subquery inside a table query still flags outer table column in AST mode and yields in resolved mode.
+		corrSub := "SELECT o.order_id FROM opt_orders AS o WHERE EXISTS (SELECT 1 FROM UNNEST([1]) AS d WHERE FORMAT_TIMESTAMP('%Y', o.order_ts) = '2026');"
+		assert.Len(t, runSingleRuleOnSQL(t, "BQP006", corrSub, nil, nil, nil), 1)
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP006", corrSub, store, nil, nil))
+	})
+}

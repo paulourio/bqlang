@@ -224,7 +224,14 @@ func evaluateBQP001Scan(sc sqlir.TableScanInfo, st *sqlir.ScanFilterState) (Find
 	tblName := sc.Meta.Ref.FullName()
 	field := sc.PartitionField
 	msg := fmt.Sprintf("table %s requires a filter on partition column %s", tblName, field)
-	if st != nil && st.PartReferenced {
+	switch {
+	case st != nil && st.PartInArrayJoinOn:
+		msg = fmt.Sprintf(
+			"table %s requires a prunable filter on partition column %s; predicates in JOIN UNNEST(...) ON do not prune partitions, so move the filter to WHERE or use IN UNNEST(...)",
+			tblName,
+			field,
+		)
+	case st != nil && st.PartReferenced:
 		msg = fmt.Sprintf(
 			"table %s requires a prunable filter on partition column %s; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
 			tblName,
@@ -252,7 +259,14 @@ func evaluateBQP002Scan(sc sqlir.TableScanInfo, st *sqlir.ScanFilterState) (Find
 		field,
 		field,
 	)
-	if st != nil && st.PartReferenced {
+	switch {
+	case st != nil && st.PartInArrayJoinOn:
+		msg = fmt.Sprintf(
+			"filter on partition column %s of table %s in JOIN UNNEST(...) ON cannot prune partitions; move the filter to WHERE or use IN UNNEST(...)",
+			field,
+			tblName,
+		)
+	case st != nil && st.PartReferenced:
 		msg = fmt.Sprintf(
 			"filter on partition column %s of table %s cannot prune partitions; avoid non-prunable expressions, same-table column comparisons, or unpruned OR branches",
 			field,
@@ -950,8 +964,9 @@ func checkBQP006(ctx *StmtContext) {
 			continue
 		}
 
-		if isPredicateScopeResolved(a, ctx.Resolved, scopeNode) {
-			// BQP001/BQP002 own resolved partition prunability evaluation.
+		if isPredicateScopeResolved(a, ctx.Resolved, scopeNode) || isPureUnnestPredicateScope(a, scopeNode) {
+			// BQP001/BQP002 own resolved partition prunability evaluation, and
+			// pure UNNEST scopes have no partitioned table to prune.
 			continue
 		}
 
@@ -1129,7 +1144,7 @@ func isPredicateScopeResolved(a *sqlir.FlatAST, resolved []*sqlir.FlatResolved, 
 
 	scopeRoot := findEnclosingStmtOrQuerySpan(a, clauseID)
 	for _, fr := range resolved {
-		if fr == nil || len(fr.TableScans) == 0 {
+		if fr == nil {
 			continue
 		}
 
@@ -1138,9 +1153,94 @@ func isPredicateScopeResolved(a *sqlir.FlatAST, resolved []*sqlir.FlatResolved, 
 				return true
 			}
 		}
+
+		for _, e := range fr.Exprs {
+			if e.Start < e.End && e.Start >= scopeRoot.Start && e.End <= scopeRoot.End {
+				return true
+			}
+		}
 	}
 
 	return false
+}
+
+// isPureUnnestPredicateScope reports whether clauseID belongs to a SELECT or
+// pipe query whose FROM sources are exclusively UNNEST expressions, with no
+// enclosing correlated query scope reading a non-UNNEST source.
+func isPureUnnestPredicateScope(a *sqlir.FlatAST, clauseID uint32) bool {
+	sources, scopeParent := bqp006ClauseSources(a, clauseID)
+	if !allUnnestSources(sources) {
+		return false
+	}
+
+	for cur := scopeParent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstAliasedQuery,
+			googlesql.ASTNodeKindAstWithClause:
+			// CTE definitions cannot correlate to outer FROM sources.
+			return true
+		case googlesql.ASTNodeKindAstSelect:
+			if !allUnnestSources(selectFromSources(a, cur)) {
+				return false
+			}
+		case googlesql.ASTNodeKindAstPipeWhere,
+			googlesql.ASTNodeKindAstPipeSelect,
+			googlesql.ASTNodeKindAstPipeExtend,
+			googlesql.ASTNodeKindAstPipeJoin:
+			if !allUnnestSources(pipeFromSources(a, cur)) {
+				return false
+			}
+		default:
+		}
+	}
+
+	return true
+}
+
+func bqp006ClauseSources(a *sqlir.FlatAST, clauseID uint32) ([]fromSourceInfo, uint32) {
+	switch a.Kind(clauseID) {
+	case googlesql.ASTNodeKindAstWhereClause, googlesql.ASTNodeKindAstQualify:
+		parent := a.Nodes[clauseID].Parent
+		if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstSelect {
+			return nil, sqlir.InvalidNode
+		}
+
+		return selectFromSources(a, parent), a.Nodes[parent].Parent
+
+	case googlesql.ASTNodeKindAstPipeWhere:
+		return pipeFromSources(a, clauseID), a.Nodes[clauseID].Parent
+
+	case googlesql.ASTNodeKindAstOnClause:
+		joinID := a.Nodes[clauseID].Parent
+		if joinID == sqlir.InvalidNode || a.Kind(joinID) != googlesql.ASTNodeKindAstJoin {
+			return nil, sqlir.InvalidNode
+		}
+		if stage := findAncestorKind(a, joinID, googlesql.ASTNodeKindAstPipeJoin); stage != sqlir.InvalidNode {
+			return append(pipeFromSources(a, stage), collectFromSources(a, joinID)...), a.Nodes[stage].Parent
+		}
+		if selID := findAncestorKind(a, joinID, googlesql.ASTNodeKindAstSelect); selID != sqlir.InvalidNode {
+			return selectFromSources(a, selID), a.Nodes[selID].Parent
+		}
+
+		return collectFromSources(a, joinID), a.Nodes[joinID].Parent
+
+	default:
+		return nil, sqlir.InvalidNode
+	}
+}
+
+func allUnnestSources(sources []fromSourceInfo) bool {
+	if len(sources) == 0 {
+		return false
+	}
+
+	for _, src := range sources {
+		if src.kind != fromSourceUnnest {
+			return false
+		}
+	}
+
+	return true
 }
 
 func findEnclosingStmtOrQuerySpan(a *sqlir.FlatAST, id uint32) sqlir.FlatASTNode {

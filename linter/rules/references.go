@@ -113,7 +113,7 @@ func checkRF02(ctx *StmtContext) {
 		}
 
 		sources := collectFromSources(a, fromID)
-		if len(sources) < 2 {
+		if countNonUnnestSources(sources) < 2 {
 			continue
 		}
 
@@ -193,7 +193,7 @@ func checkRF02SinglePipeContainer(
 			continue
 		}
 
-		if len(sources) >= 2 && isPipeExprStage(ck) {
+		if countNonUnnestSources(sources) >= 2 && isPipeExprStage(ck) {
 			srcAliases := collectFromSourceAliasSet(a, sources)
 			inAliasable := ck == googlesql.ASTNodeKindAstPipeOrderBy
 			cands := collectRF02Range(a, c+1, a.Nodes[c].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, inAliasable, nil)
@@ -204,7 +204,7 @@ func checkRF02SinglePipeContainer(
 
 		recordPipeStageAddedCols(a, c, ck, pipeAddedCols)
 		sources = stepPipeSources(a, c, sources)
-		if ck == googlesql.ASTNodeKindAstFromQuery && len(sources) >= 2 {
+		if ck == googlesql.ASTNodeKindAstFromQuery && countNonUnnestSources(sources) >= 2 {
 			srcAliases := collectFromSourceAliasSet(a, sources)
 			cands := collectRF02Range(a, c+1, a.Nodes[c].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, false, nil)
 			for _, cand := range cands {
@@ -227,7 +227,7 @@ func checkRF02PipeJoinOn(
 	ignoreFilter rf02IgnoreFilter,
 	subqIgnoreExt bool,
 ) {
-	if len(sources) < 2 {
+	if countNonUnnestSources(sources) < 2 {
 		return
 	}
 
@@ -246,6 +246,17 @@ func checkRF02PipeJoinOn(
 	for _, cand := range cands {
 		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
 	}
+}
+
+func countNonUnnestSources(sources []fromSourceInfo) int {
+	n := 0
+	for _, src := range sources {
+		if src.kind != fromSourceUnnest {
+			n++
+		}
+	}
+
+	return n
 }
 
 func recordPipeStageAddedCols(a *sqlir.FlatAST, stageID uint32, ck googlesql.ASTNodeKind, added map[string]struct{}) {
@@ -2319,7 +2330,8 @@ func isResolvedScalarUnnestCol(fr *sqlir.FlatResolved, cr sqlir.ResolvedColRefIn
 	}
 
 	for _, arr := range fr.ArrayScans {
-		if arr.ElemColID == cr.ColumnID || arr.OffsetColID == cr.ColumnID {
+		if arr.ElemColID == cr.ColumnID || arr.OffsetColID == cr.ColumnID ||
+			slices.Contains(arr.ElementColIDs, cr.ColumnID) {
 			return true
 		}
 	}

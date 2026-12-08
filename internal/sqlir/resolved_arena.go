@@ -127,31 +127,32 @@ type ColOrigin struct {
 
 // TableScanInfo describes one resolved table scan with 1-based ScanID.
 type TableScanInfo struct {
-	ScanID              uint32
-	NodeIdx             uint32
-	Meta                *catalog.TableMeta
-	TableRef            catalog.TableRef
-	FullName            string
-	Alias               string
-	Start               uint32
-	End                 uint32
-	HasResolvedSpan     bool
-	IsTemp              bool
-	IsWildcard          bool
-	ReadAsRowType       bool
-	IsValueTable        bool
-	ForSystemTime       bool
-	PartitionField      string
-	PartitionRequired   bool
-	PartitionOptional   bool
-	HasClustering       bool
-	PartitionSargable   bool
-	PartitionReferenced bool
-	ClusterSargableMask uint64
-	ClusterRefMask      uint64
-	ColumnIDs           []int32
-	TableColNames       []string
-	IsPseudo            []bool
+	ScanID                 uint32
+	NodeIdx                uint32
+	Meta                   *catalog.TableMeta
+	TableRef               catalog.TableRef
+	FullName               string
+	Alias                  string
+	Start                  uint32
+	End                    uint32
+	HasResolvedSpan        bool
+	IsTemp                 bool
+	IsWildcard             bool
+	ReadAsRowType          bool
+	IsValueTable           bool
+	ForSystemTime          bool
+	PartitionField         string
+	PartitionRequired      bool
+	PartitionOptional      bool
+	HasClustering          bool
+	PartitionSargable      bool
+	PartitionReferenced    bool
+	PartitionInArrayJoinOn bool
+	ClusterSargableMask    uint64
+	ClusterRefMask         uint64
+	ColumnIDs              []int32
+	TableColNames          []string
+	IsPseudo               []bool
 }
 
 // LocalSpan returns the statement-local byte span of the table scan.
@@ -500,6 +501,8 @@ type FlatResolved struct {
 	IsValueTable   bool
 
 	predicatesEvaluated bool
+	arrayColScanDeps    map[int32][]uint32
+	standaloneArrayCols map[int32]bool
 }
 
 // EstimatedBytes returns an approximate Go heap byte footprint of r.
@@ -2178,6 +2181,13 @@ func (b *rawResolvedBuilder) extractArrayScanLocked(idx uint32, node *googlesql.
 	joinExprID := InvalidNode
 	if je, err := node.JoinExpr(); err == nil && !isNilResolvedNode(je) {
 		joinExprID = b.visitNodeLocked(je, idx, ResolvedRoleJoinExpr)
+		if joinExprID != InvalidNode {
+			b.predicateRoots = append(b.predicateRoots, PredicateRootInfo{
+				OwnerNodeIdx: idx,
+				OwnerKind:    googlesql.ResolvedNodeKindResolvedArrayScan,
+				ExprID:       joinExprID,
+			})
+		}
 	}
 
 	b.exprs[idx].AuxIdx = intToUint32(len(b.arrayScans))
