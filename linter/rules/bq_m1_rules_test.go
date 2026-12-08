@@ -649,8 +649,8 @@ func TestM1BQIteration2Regressions(t *testing.T) {
 		t.Parallel()
 
 		noFixQueries := []string{
-			"SELECT order_id FROM opt_orders WHERE order_id NOT IN (SELECT COUNT(*) FROM opt_orders);",
-			"SELECT order_id FROM opt_orders WHERE order_id NOT IN (SELECT ROW_NUMBER() OVER () FROM opt_orders);",
+			"SELECT order_id FROM opt_orders WHERE order_id NOT IN (SELECT MAX(order_id) FROM opt_orders);",
+			"SELECT order_id FROM opt_orders WHERE order_id NOT IN (SELECT LAG(order_id) OVER (ORDER BY order_id) FROM opt_orders);",
 			"SELECT user_id FROM users WHERE user_id NOT IN (SELECT * FROM opt_orders);",
 			"SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM opt_orders);",
 			"SELECT u.user_id FROM users_req AS u WHERE u.user_id NOT IN (SELECT u.user_id FROM opt_orders AS u);",
