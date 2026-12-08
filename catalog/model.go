@@ -38,6 +38,19 @@ const (
 	PartitionKindRange PartitionKind = "RANGE"
 )
 
+// PartitionSource records how a view's partition and clustering metadata were
+// discovered so authoritative external metadata can override cached heuristics.
+type PartitionSource string
+
+// Supported PartitionSource values.
+const (
+	PartitionSourceUnknown       PartitionSource = ""
+	PartitionSourceHeuristic     PartitionSource = "heuristic"
+	PartitionSourceBaseTable     PartitionSource = "base_table"
+	PartitionSourceRequiredError PartitionSource = "required_error"
+	PartitionSourceExternal      PartitionSource = "external"
+)
+
 // FieldMode identifies BigQuery column nullability/repetition mode.
 type FieldMode string
 
@@ -353,6 +366,7 @@ type TableMeta struct {
 	Clustering             *ClusteringInfo             `json:"clustering,omitempty"`
 	RequirePartitionFilter bool                        `json:"requirePartitionFilter,omitempty"`
 	PartitionProbed        bool                        `json:"partitionProbed,omitempty"`
+	PartitionSource        PartitionSource             `json:"partitionSource,omitempty"`
 	View                   *ViewDefinition             `json:"view,omitempty"`
 	MaterializedView       *MaterializedViewDefinition `json:"materializedView,omitempty"`
 	ExternalDataConfig     *ExternalDataConfiguration  `json:"externalDataConfiguration,omitempty"`
@@ -385,6 +399,7 @@ type tableWire struct {
 	Clustering             *ClusteringInfo             `json:"clustering,omitempty"`
 	RequirePartitionFilter bool                        `json:"requirePartitionFilter,omitempty"`
 	PartitionProbed        bool                        `json:"partitionProbed,omitempty"`
+	PartitionSource        PartitionSource             `json:"partitionSource,omitempty"`
 	View                   *ViewDefinition             `json:"view,omitempty"`
 	MaterializedView       *MaterializedViewDefinition `json:"materializedView,omitempty"`
 	ExternalDataConfig     *ExternalDataConfiguration  `json:"externalDataConfiguration,omitempty"`
@@ -420,6 +435,7 @@ func (m *TableMeta) MarshalJSON() ([]byte, error) {
 		Clustering:             m.Clustering,
 		RequirePartitionFilter: m.RequirePartitionFilter,
 		PartitionProbed:        m.PartitionProbed,
+		PartitionSource:        m.PartitionSource,
 		View:                   m.View,
 		MaterializedView:       m.MaterializedView,
 		ExternalDataConfig:     m.ExternalDataConfig,
@@ -468,6 +484,7 @@ func (m *TableMeta) UnmarshalJSON(data []byte) error {
 		Clustering:             wire.Clustering,
 		RequirePartitionFilter: wire.RequirePartitionFilter,
 		PartitionProbed:        wire.PartitionProbed,
+		PartitionSource:        wire.PartitionSource,
 		View:                   wire.View,
 		MaterializedView:       wire.MaterializedView,
 		ExternalDataConfig:     wire.ExternalDataConfig,

@@ -291,6 +291,8 @@ const LSP_SETTING_KEYS = [
   'cacheTtlSeconds',
   'projectCacheTtlSeconds',
   'semanticRecheckAfterSeconds',
+  'externalInformationSchemaColumnsId',
+  'externalInformationSchemaColumnsPartition',
   'diagnosticsEnabled',
   'requirePartitionFilterSeverity',
   'missingPartitionFilterSeverity',

@@ -262,6 +262,16 @@
           "default": 60,
           "description": "Minimum cached schema age in seconds before rechecking a table after a persistent semantic error (0 disables automatic rechecks)."
         },
+        "bqpls.externalInformationSchemaColumnsId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional BigQuery table or authorized view ID containing an external INFORMATION_SCHEMA.COLUMNS snapshot used as authoritative partition and clustering metadata for views."
+        },
+        "bqpls.externalInformationSchemaColumnsPartition": {
+          "type": "string",
+          "default": "",
+          "description": "Optional partition column name (for example, updated_at) on the external INFORMATION_SCHEMA.COLUMNS snapshot table, filtered to yesterday's snapshot."
+        },
         "bqpls.diagnosticsEnabled": {
           "type": "boolean",
           "default": true,

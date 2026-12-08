@@ -2984,7 +2984,7 @@ func storeCacheKey(opts *bqconfig.LSPOptions) string {
 	}
 
 	return fmt.Sprintf(
-		"%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%s",
+		"%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s",
 		opts.DefaultProject,
 		opts.DefaultDataset,
 		strings.Join(opts.SchemaDirs, "\x01"),
@@ -2993,6 +2993,8 @@ func storeCacheKey(opts *bqconfig.LSPOptions) string {
 		opts.CacheDir,
 		opts.CacheTTLSeconds,
 		formatProjectTTLCacheKey(opts.ProjectCacheTTLSeconds),
+		strings.TrimSpace(opts.ExternalInfoSchemaColumnsID),
+		strings.TrimSpace(opts.ExternalInfoSchemaColumnsPartition),
 	)
 }
 

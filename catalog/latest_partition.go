@@ -393,7 +393,7 @@ func (s *Store) LatestPartition(
 	}
 
 	if !s.opts.BigQueryAPIEnabled {
-		if meta, ok := s.GetTable(resolved); ok && isViewPartitionResolved(meta) && meta.EffectivePartitioning() == nil {
+		if meta, ok := s.GetTable(resolved); ok && s.isViewPartitionResolved(meta) && meta.EffectivePartitioning() == nil {
 			res := &LatestPartitionResult{
 				HasPartition: false,
 				Source:       LatestPartitionSourceNone,

@@ -35,9 +35,11 @@ flowchart TD
     S1 -->|"HTTP 400 require_partition_filter"| Hit1["Flag column (RequirePartitionFilter = true, PartitionProbed = true)"]
     S1 -->|"Other HTTP 400 (ErrDryRunRejected)"| StopDet["Set PartitionProbed = true, stop"]
     S1 -->|"Transient 5xx / network / auth error"| StopTrans["Record viewProbeNeg backoff (keep PartitionProbed = false)"]
-    S1 -->|"HTTP 200: baselineBytes + ReferencedTables"| S2Check{"len(ReferencedTables) == 1?"}
+    S1 -->|"HTTP 200: baselineBytes + ReferencedTables"| S2Ext{"External metadata match?"}
+    S2Ext -->|"Yes"| HitExt["Apply authoritative partition + clustering (PartitionSource = external)"]
+    S2Ext -->|"No"| S2Check{"len(ReferencedTables) == 1?"}
 
-    S2Check -->|"Yes"| S2Fetch["Stage 2: Lookup or FetchTable(ReferencedTables[0])"]
+    S2Check -->|"Yes"| S2Fetch["Stage 2b: Lookup or FetchTable(ReferencedTables[0])"]
     S2Check -->|"No (0 or >1 tables)"| S3Gate
 
     S2Fetch -->|"200 OK and base confirmed unpartitioned"| StopUnpart["Confirmed unpartitioned (PartitionProbed = true), stop"]
@@ -62,6 +64,7 @@ flowchart TD
     CheckOne -->|"Yes"| Hit3
 
     Hit1 --> Persist["Write mem + SQLite cache.db, fire onUpdate(viewRef)"]
+    HitExt --> Persist
     Hit2 --> Persist
     Hit3 --> Persist
 ```
@@ -192,6 +195,28 @@ All four editor surfaces update automatically from the same cached `TableMeta`:
 - **Semantic Tokens (`internal/analysis/types.go`, `internal/analysis/semantic_tokens.go`)**: Partition columns receive the `partitioned` modifier (`ModPartitioned`), mapped to `@lsp.mod.partitioned` (`@lsp.mod.partitioned.bqlang`) in Neovim and `property.partitioned` / `variable.partitioned` in VS Code and Kiro.
 - **Hover Cards (`internal/analysis/hover.go`)**: View hover cards display `**Partitioned by:**` (appending `require_partition_filter = true` when required), and column hovers plus schema tables display the `[PARTITION]` attribute badge.
 - **Completions (`internal/analysis/completion_scope.go`)**: Discovered partition columns display the `[PARTITION]` tag in `detail` and `labelDetails.description` and sort ahead of clustered and ordinary columns (`0_` sort prefix).
+
+## External `INFORMATION_SCHEMA.COLUMNS` Metadata Layer
+
+Stage 3 dry-run binary search breaks down on tables where BigQuery applies transparent or correlated partition optimizations across multiple temporal columns, because every `DATE` or `TIMESTAMP` predicate reduces `TotalBytesProcessed`. Authorized views over restricted datasets also cannot expose clustering columns through dry-run heuristics.
+
+To cover those environments deterministically, `catalog.Store` supports an optional external metadata ingestion layer configured through editor client settings (`bqconfig.LSPOptions`):
+
+- `external_information_schema_columns_id` (`externalInformationSchemaColumnsId`): BigQuery table or authorized view holding an external `INFORMATION_SCHEMA.COLUMNS` snapshot.
+- `external_information_schema_columns_partition` (`externalInformationSchemaColumnsPartition`): optional partition column on that snapshot table (for example, `updated_at`), filtered to `DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)` with one fallback to `INTERVAL 2 DAY` when yesterday's snapshot partition returns zero rows.
+
+### Cold Load, Bounds, and SQLite Persistence
+
+When `external_information_schema_columns_id` is configured, `NewStore` starts a background loader (`catalog/external_metadata.go`) that first checks SQLite `cache.db` (`external_metadata_state` and `external_table_metadata`, keyed by table ID and partition column) for a non-expired snapshot within `cache_ttl_seconds`. On a cold cache (or after `Store.RefreshAll` marks the snapshot stale), the loader inspects the snapshot schema via best-effort `tables.get` to adapt column names (`project_id`/`dataset_id`/`table_id`/`column_id`/`column_is_partitioning_column`/`column_clustering_ordinal_position` or standard `INFORMATION_SCHEMA.COLUMNS` names), partition column type (`DATE` vs `TIMESTAMP`/`DATETIME`), `BOOL` vs `'YES'` flags, and job location, then executes one bounded query filtered to rows that are partitioning columns or carry a non-null clustering ordinal position.
+
+Ingestion enforces explicit bounds: `maximumBytesBilled` defaults to `5 GiB` (overridable via `WithExternalMetadataMaxBytesBilled`), result collection caps at `50` pages / `500,000` column rows and `200,000` distinct tables, and `cache.db` caps `external_metadata_state` at `8` source keys with cascade deletion and TTL pruning.
+
+### Priority Over Heuristics
+
+External metadata has higher authority than dry-run heuristics and overrides prior cached results:
+
+- **Fresh views (Stage 2a)**: After Stage 1 establishes `RequirePartitionFilter` and BigQuery's resolved `ReferencedTables`, the view probe checks the external metadata cache (waiting boundedly if cold load is still in flight) before Stage 2b `tables.get` or Stage 3 binary search. Single-table views receive both authoritative partitioning (`TimePartitioning` or `RangePartitioning` matching the view column type) and the contiguous leading prefix of clustering columns present in `viewMeta.Schema`. Views with `require_partition_filter = true` preserve `RequirePartitionFilter = true` while adding clustering from external metadata. Multi-table views accept a partition column only when every partitioned base table present in external metadata agrees on one column name, and omit clustering.
+- **Cached heuristic or legacy views**: `TableMeta` persists `PartitionSource` (`"external"`, `"required_error"`, `"base_table"`, `"heuristic"`, or empty for legacy entries). Whenever external metadata loads or a non-`"external"` cached view is read, `Store` upgrades it synchronously when `View.Query` references a single base table present in the snapshot (zero dry-runs), or queues a Stage 1 upgrade probe for opaque or nested views. If the base table is present in external metadata with clustering columns only, any prior wrong heuristic partitioning is cleared. Views absent from external metadata are marked checked for the current snapshot so they fall through without repeated probing.
 
 ## On-Demand Latest-Partition Discovery and Engine Verification
 
