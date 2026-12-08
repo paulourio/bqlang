@@ -269,11 +269,11 @@ func TestTier1_FA01_CLIProfiles(t *testing.T) {
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "[lint]\nignore = [\"BQP004\"]\n")
 
-		resSub := runCLI(t, bin, ws, env.env, "SELECT * FROM users\n", "--stdin-filename", "sub/query.sql", "--format", "json")
+		resSub := runCLI(t, bin, ws, env.env, "CREATE TABLE ds.dst AS SELECT * FROM users\n", "--stdin-filename", "sub/query.sql", "--format", "json")
 		assert.Equal(t, 0, resSub.exitCode, "stderr: %s", resSub.stderr)
 		assert.Empty(t, parseJSONFindings(t, resSub.stdout))
 
-		resRoot := runCLI(t, bin, ws, env.env, "SELECT * FROM users\n", "--stdin-filename", "root.sql", "--format", "json")
+		resRoot := runCLI(t, bin, ws, env.env, "CREATE TABLE ds.dst AS SELECT * FROM users\n", "--stdin-filename", "root.sql", "--format", "json")
 		assert.Equal(t, 1, resRoot.exitCode, "stderr: %s", resRoot.stderr)
 		findings := parseJSONFindings(t, resRoot.stdout)
 		bqp4 := tier1FindByCode(findings, "BQP004")
@@ -287,7 +287,7 @@ func TestTier1_FA01_CLIProfiles(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "query.sql"), "SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "query.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
 
 		resLint := runCLI(t, bin, ws, env.env, "", "-format", "json", "-select", "BQP004", "query.sql")
 		assert.Equal(t, 1, resLint.exitCode, "stderr: %s", resLint.stderr)
@@ -660,10 +660,11 @@ func TestTier1_FA03_BQPerfAndCorrectness(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		sql := strings.Join([]string{
+			"CREATE TABLE ds.dst AS SELECT * FROM users;",
 			"SELECT * FROM users;",
 			"WITH c AS (SELECT user_id FROM users) SELECT * FROM c;",
 			"CREATE TEMP TABLE tmp AS SELECT user_id FROM users; SELECT * FROM tmp;",
-			"SELECT * EXCEPT(country) FROM users;",
+			"CREATE TABLE ds.dst2 AS SELECT * EXCEPT(country) FROM users;",
 			"SELECT COUNT(*) AS cnt FROM users;",
 			"SELECT 1 FROM orders WHERE EXISTS (SELECT * FROM users);",
 			"SELECT * FROM GRAPH_TABLE (g MATCH (n:Account) RETURN n.id AS id);",
@@ -1078,8 +1079,8 @@ func TestTier1_FA05_ConfigAndPrecedence(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.severity]\nBQP004 = \"error\"\n\n[lint.per_file_ignores]\n\"staging/**/*.sql\" = [\"BQP004\"]\n")
-		writeFile(t, filepath.Join(ws, "staging", "q.sql"), "SELECT * FROM users\n")
-		writeFile(t, filepath.Join(ws, "prod", "q.sql"), "SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "staging", "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "prod", "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "staging/q.sql", "prod/q.sql")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -1151,8 +1152,8 @@ func TestTier1_FA06_Suppressions(t *testing.T) {
 		ws := t.TempDir()
 		// GoogleSQL requires ';' between statements; without it the second
 		// SELECT is a syntax error and neither directive matches a finding.
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM users; -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */;\n")
-		writeFile(t, filepath.Join(ws, "model.sql.j2"), "SELECT * FROM users {# noqa: BQP004 #}\n")
+		writeFile(t, filepath.Join(ws, "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users; -- noqa\nSELECT COUNT(1) AS cnt FROM users /* noqa: CV04 */;\n")
+		writeFile(t, filepath.Join(ws, "model.sql.j2"), "CREATE TABLE ds.dst AS SELECT * FROM users {# noqa: BQP004 #}\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "q.sql", "model.sql.j2")
 		assert.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
@@ -1181,12 +1182,12 @@ func TestTier1_FA06_Suppressions(t *testing.T) {
 		ws := t.TempDir()
 		sql := strings.Join([]string{
 			"-- noqa: disable=BQP004",
-			"SELECT * FROM users;",
+			"CREATE TABLE ds.dst1 AS SELECT * FROM users;",
 			"-- noqa: enable=BQP004",
 			"-- bqlint: disable=BQP004",
-			"SELECT * FROM users;",
+			"CREATE TABLE ds.dst2 AS SELECT * FROM users;",
 			"-- bqlint: enable=BQP004",
-			"SELECT * FROM users;",
+			"CREATE TABLE ds.dst3 AS SELECT * FROM users;",
 		}, "\n") + "\n"
 		writeFile(t, filepath.Join(ws, "q.sql"), sql)
 
@@ -1204,7 +1205,7 @@ func TestTier1_FA06_Suppressions(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "-- bqlint: ignore-next-line BQP004\nSELECT *\nFROM users\n")
+		writeFile(t, filepath.Join(ws, "q.sql"), "-- bqlint: ignore-next-line BQP004\nCREATE TABLE ds.dst AS SELECT *\nFROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "q.sql")
 		assert.Equal(t, 0, res.exitCode, "stderr: %s", res.stderr)
@@ -2023,7 +2024,7 @@ func TestTier1_FA12_Onboarding(t *testing.T) {
 		qPath := filepath.Join(ws, "q.sql")
 		// GoogleSQL scripts need ";" between statements: without it the second
 		// SELECT is a syntax error, which --add-noqa rightly refuses to baseline.
-		writeFile(t, qPath, "SELECT * FROM users;\nSELECT COUNT(1) FROM users\n")
+		writeFile(t, qPath, "CREATE TABLE ds.dst AS SELECT * FROM users;\nSELECT COUNT(1) FROM users\n")
 
 		resAdd := runCLI(t, bin, ws, env.env, "", "--add-noqa", "q.sql")
 		assert.Equal(t, 0, resAdd.exitCode, "stderr: %s", resAdd.stderr)
@@ -2046,7 +2047,7 @@ func TestTier1_FA12_Onboarding(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		j2Path := filepath.Join(ws, "model.sql.j2")
-		writeFile(t, j2Path, "SELECT * FROM {{ ref('users') }}\n")
+		writeFile(t, j2Path, "CREATE TABLE ds.dst AS SELECT * FROM {{ ref('users') }}\n")
 
 		resAdd := runCLI(t, bin, ws, env.env, "", "--add-noqa", "model.sql.j2")
 		assert.Equal(t, 0, resAdd.exitCode, "stderr: %s", resAdd.stderr)
@@ -2067,7 +2068,7 @@ func TestTier1_FA12_Onboarding(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "q.sql")
-		writeFile(t, qPath, "SELECT * FROM users WHERE country = NULL -- noqa: BQP004\n")
+		writeFile(t, qPath, "CREATE TABLE ds.dst AS SELECT * FROM users WHERE country = NULL -- noqa: BQP004\n")
 
 		resAdd := runCLI(t, bin, ws, env.env, "", "--add-noqa", "q.sql")
 		assert.Equal(t, 0, resAdd.exitCode, "stderr: %s", resAdd.stderr)
@@ -2290,8 +2291,8 @@ func TestTier1_FA14_DiscoveryAndHierarchy(t *testing.T) {
 		ws := t.TempDir()
 		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint]\nignore = []\n")
 		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "[lint]\nignore = [\"BQP004\"]\n")
-		writeFile(t, filepath.Join(ws, "root.sql"), "SELECT * FROM users\n")
-		writeFile(t, filepath.Join(ws, "sub", "child.sql"), "SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "root.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "sub", "child.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", ".")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -2400,7 +2401,7 @@ func TestTier1_FA15_OfflineResolve(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		writeSchemaTableJSON(t, filepath.Join(ws, "schemas", "my-proj.analytics.users.json"), usersSchema())
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM unknown_tbl WHERE x = NULL\n")
+		writeFile(t, filepath.Join(ws, "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM unknown_tbl WHERE x = NULL\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./schemas", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "q.sql")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -2472,7 +2473,7 @@ func TestTier1_FA15_OfflineResolve(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM p.d.uncached_tbl\n")
+		writeFile(t, filepath.Join(ws, "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM p.d.uncached_tbl\n")
 
 		start := time.Now()
 		res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--project", "p", "--dataset", "d", "--format", "json", "q.sql")
@@ -2564,7 +2565,7 @@ func TestTier1_AllRules_PositiveNegative(t *testing.T) {
 		{code: "BQP001", resolve: true, posSQL: "SELECT tenant_id FROM events WHERE tenant_id = 't1'\n", negSQL: "SELECT tenant_id FROM events WHERE event_date = DATE '2026-03-01' AND tenant_id = 't1'\n", posLine: 1},
 		{code: "BQP002", resolve: true, posSQL: "SELECT order_id FROM orders WHERE tenant_id = 't1'\n", negSQL: "SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01' AND tenant_id = 't1'\n", posLine: 1},
 		{code: "BQP003", resolve: true, posSQL: "SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01'\n", negSQL: "SELECT order_id FROM orders WHERE order_dt = DATE '2026-03-01' AND tenant_id = 't1'\n", posLine: 1},
-		{code: "BQP004", posSQL: "SELECT * FROM my_proj.analytics.users\n", negSQL: "WITH c AS (SELECT user_id FROM users) SELECT * FROM c\n", posLine: 1, severity: "warning"},
+		{code: "BQP004", posSQL: "WITH c AS (SELECT * FROM my_proj.analytics.users) SELECT user_id FROM c\n", negSQL: "SELECT * FROM my_proj.analytics.users\n", posLine: 1, severity: "warning"},
 		{code: "BQP005", resolve: true, posSQL: "SELECT * FROM ext_raw\n", negSQL: "SELECT event_id FROM ext_raw\n", posLine: 1, severity: "error"},
 		{code: "BQP006", posSQL: "SELECT id FROM tbl WHERE FORMAT_DATE('%Y%m', event_dt) = '202603'\n", negSQL: "SELECT id FROM tbl WHERE DATE(event_ts) >= DATE '2026-03-01'\n", posLine: 1, severity: "warning"},
 		{code: "BQP007", posSQL: "SELECT job_id FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT\n", negSQL: "SELECT graph_name FROM `region-us`.INFORMATION_SCHEMA.PROPERTY_GRAPHS\n", posLine: 1, severity: "warning"},
@@ -2633,7 +2634,7 @@ func TestTier1_AllRules_PositiveNegative(t *testing.T) {
 		{code: "BQN004", sel: "BQN004", posSQL: "CREATE TABLE my_proj.ecom_sales_04_anl.order_fact (created_dt TIMESTAMP);\n", negSQL: "CREATE TABLE my_proj.ecom_sales_04_anl.order_fact (created_dt DATE, created_ts TIMESTAMP);\n", posLine: 1},
 
 		// Family 14: BQL (3)
-		{code: "BQL001", posSQL: "SELECT user_id FROM users -- noqa: BQP004\n", negSQL: "SELECT * FROM users -- noqa: BQP004\n", posLine: 1, severity: "warning"},
+		{code: "BQL001", posSQL: "SELECT user_id FROM users -- noqa: BQP004\n", negSQL: "CREATE TABLE ds.dst AS SELECT * FROM users -- noqa: BQP004\n", posLine: 1, severity: "warning"},
 		{code: "BQL002", posSQL: "SELECT user_id FROM users -- noqa: NONEXISTENT_999\n", negSQL: "SELECT * FROM users -- noqa: BQP004\n", posLine: 1, severity: "warning"},
 		{code: "BQL003", sel: "BQL003", posSQL: "select   user_id   from   users\n", negSQL: "SELECT user_id\n  FROM users\n", posLine: 1},
 	}

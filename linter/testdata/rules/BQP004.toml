@@ -1,19 +1,37 @@
 rule = "BQP004"
 
 [[cases]]
-description = "SELECT * on persistent base table triggers BQP004"
+description = "SELECT * on persistent base table triggers BQP004 when columns are discarded downstream"
 kind = "positive"
 expect_count = 1
 expect_severity = "warning"
 input = """
+WITH base AS (
+  SELECT *
+    FROM proj.ds.users
+)
+SELECT user_id
+  FROM base;
+"""
+
+[[cases]]
+description = "CREATE TABLE AS SELECT * on persistent base table triggers BQP004"
+kind = "positive"
+expect_count = 1
+expect_severity = "warning"
+input = """
+CREATE TABLE proj.ds.users_copy AS
 SELECT *
   FROM proj.ds.users;
 """
 
 [[cases]]
-description = "SELECT * on CTE, TEMP TABLE, EXISTS, COUNT(*), and EXCEPT are exempt"
+description = "Top-level SELECT * and CTE, TEMP TABLE, EXISTS, COUNT(*), and EXCEPT are exempt"
 kind = "negative"
 input = """
+SELECT *
+  FROM proj.ds.users;
+
 CREATE TEMP TABLE tmp_u AS
 SELECT user_id, country FROM proj.ds.users;
 
@@ -28,18 +46,23 @@ SELECT COUNT(*) AS cnt
   FROM proj.ds.users
  WHERE EXISTS (SELECT * FROM proj.ds.items AS i WHERE i.user_id = users.user_id);
 
+CREATE TABLE proj.ds.users_no_country AS
 SELECT * EXCEPT (country)
   FROM proj.ds.users;
 """
 
 [[cases]]
-description = "Jinja template AST mode triggers BQP004 on ref table"
+description = "Jinja template AST mode triggers BQP004 on ref table when columns are discarded"
 kind = "jinja"
 filename = "model.sql.j2"
 expect_count = 1
 input = """
-SELECT *
-  FROM {{ ref('users') }};
+WITH base AS (
+  SELECT *
+    FROM {{ ref('users') }}
+)
+SELECT user_id
+  FROM base;
 """
 
 [[cases]]
@@ -50,18 +73,20 @@ resolve = true
 expect_count = 0
 input = """
 {% if true %}
+CREATE TABLE proj.ds.ext_copy AS
 SELECT *
   FROM ext_raw;
 {% endif %}
 """
 
 [[cases]]
-description = "Pipe syntax FROM persistent |> SELECT * triggers BQP004"
+description = "Pipe syntax FROM persistent |> SELECT * triggers BQP004 when narrowed downstream"
 kind = "pipe"
 expect_count = 1
 input = """
 FROM proj.ds.users
-|> SELECT *;
+|> SELECT *
+|> SELECT user_id;
 """
 
 [[cases]]
@@ -77,6 +102,7 @@ description = "DisplayOnly rule BQP004 is deterministic and Fix is a no-op"
 kind = "idempotence"
 fix_mode = "none"
 input = """
+CREATE TABLE proj.ds.users_copy AS
 SELECT *
   FROM proj.ds.users;
 """

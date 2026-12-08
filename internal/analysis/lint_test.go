@@ -1391,7 +1391,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("persistent CREATE TABLE is not marked IsTemp and emits BQP004 on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		line2 := "SELECT * FROM proj.ds.perm_tbl;"
+		line2 := "CREATE TABLE proj.ds.perm_copy AS SELECT * FROM proj.ds.perm_tbl;"
 		sql := strings.Join([]string{
 			"CREATE TABLE proj.ds.perm_tbl (id INT64, txt STRING);",
 			line2,
@@ -1419,7 +1419,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("CREATE TABLE then CREATE OR REPLACE TABLE updates overlay schema on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		lastLine := "SELECT * FROM ds.mut_tbl;"
+		lastLine := "CREATE TABLE ds.mut_copy AS SELECT * FROM ds.mut_tbl;"
 		sql := strings.Join([]string{
 			"CREATE TABLE ds.mut_tbl (a INT64);",
 			"SELECT a FROM ds.mut_tbl;",
@@ -1452,7 +1452,7 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 	t.Run("CREATE TEMP TABLE then CREATE OR REPLACE TEMP TABLE updates overlay schema and exempts BQP004 on open and replay", func(t *testing.T) {
 		t.Parallel()
 
-		lastLine := "SELECT * FROM tmp_mut;"
+		lastLine := "CREATE TABLE ds.tmp_copy AS SELECT * FROM tmp_mut;"
 		sql := strings.Join([]string{
 			"CREATE TEMP TABLE tmp_mut (a INT64);",
 			"SELECT a FROM tmp_mut;",
@@ -1486,8 +1486,8 @@ func TestIsTempScopeAndReplayAcrossEdits(t *testing.T) {
 		t.Parallel()
 
 		line1 := "CREATE TABLE ds.flip_tbl (a INT64);"
-		line2 := "SELECT * FROM ds.flip_tbl;"
-		newLine2 := "SELECT * FROM flip_tbl;"
+		line2 := "CREATE TABLE ds.flip_copy AS SELECT * FROM ds.flip_tbl;"
+		newLine2 := "CREATE TABLE ds.flip_copy AS SELECT * FROM flip_tbl;"
 		sql := strings.Join([]string{
 			line1,
 			line2,

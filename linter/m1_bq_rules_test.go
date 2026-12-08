@@ -77,7 +77,7 @@ func TestLinterM1CrossStatementTempTablesAndClientLintMerge(t *testing.T) {
 		t.Cleanup(func() { _ = l.Close() })
 
 		sql := strings.Join([]string{
-			"SELECT * EXCEPT(country) FROM users;",
+			"CREATE TABLE proj.ds.dst AS SELECT * EXCEPT(country) FROM users;",
 			"SELECT * FROM GRAPH_TABLE (g MATCH (a)-[e]->{1, 4}(b) RETURN a.id AS id);",
 		}, "\n")
 
@@ -131,7 +131,7 @@ func TestLinterM1JinjaNoqaAndTierHybridMonotonicity(t *testing.T) {
 		t.Cleanup(func() { _ = l.Close() })
 
 		j2 := strings.Join([]string{
-			"SELECT * -- noqa: BQP004",
+			"CREATE TABLE proj.ds.dst AS SELECT * -- noqa: BQP004",
 			"  FROM {{ ref('users') }};",
 			"SELECT id",
 			"  FROM {{ ref('events') }}",
@@ -204,7 +204,7 @@ func TestM1LinterIteration2RegressionsAndCompliantCorpus(t *testing.T) {
 		store := setupLinterTestStore(t)
 		sql := strings.Join([]string{
 			"CREATE TABLE proj.ds.perm_tbl (id INT64, txt STRING);",
-			"SELECT * FROM proj.ds.perm_tbl;",
+			"CREATE TABLE proj.ds.perm_copy AS SELECT * FROM proj.ds.perm_tbl;",
 		}, "\n")
 
 		for _, resolve := range []bqconfig.ResolveMode{bqconfig.ResolveModeFalse, bqconfig.ResolveModeTrue} {
@@ -685,13 +685,13 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				wantRes: 1,
 			},
 			{
-				sql:     "WITH c AS (SELECT id FROM other_tbl) FROM c |> JOIN feedback AS f ON c.id = f.id |> SELECT *;",
+				sql:     "WITH c AS (SELECT id FROM other_tbl) FROM c |> JOIN feedback AS f ON c.id = f.id |> SELECT * |> SELECT txt;",
 				code:    "BQP004",
 				wantAST: 1,
 				wantRes: 1,
 			},
 			{
-				sql:     "FROM feedback |> SELECT id, txt |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM feedback |> SELECT id, txt |> SELECT *);",
 				code:    "BQP004",
 				wantAST: 0,
 				wantRes: 0,
@@ -709,13 +709,13 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				wantRes: 1,
 			},
 			{
-				sql:     "FROM other_tbl |> IF TRUE THEN (|> SELECT id, txt) ELSE (|> SELECT id, txt) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM other_tbl |> IF TRUE THEN (|> SELECT id, txt) ELSE (|> SELECT id, txt) |> SELECT *);",
 				code:    "BQP004",
 				wantAST: 0,
 				wantRes: 0,
 			},
 			{
-				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN feedback ON TRUE) ELSE (|> JOIN feedback ON TRUE) |> SELECT *;",
+				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN feedback ON TRUE) ELSE (|> JOIN feedback ON TRUE) |> SELECT * |> SELECT txt;",
 				code:    "BQP004",
 				wantAST: 1,
 				wantRes: 1,
@@ -781,7 +781,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				wantRes: 1,
 			},
 			{
-				sql:     "FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*);",
 				code:    "BQP004",
 				wantAST: 1,
 				wantRes: 1,
@@ -892,7 +892,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 			}
 		}
 
-		dFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_fix.sql"})
+		dFix, cErr := lRes.Check(t.Context(), "CREATE TABLE proj.ds.dst AS (FROM feedback |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*);", linter.CheckOptions{Filename: "iter11_fix.sql"})
 		require.NoError(t, cErr)
 		var bqp4 []linter.Diagnostic
 		for _, d := range dFix {
@@ -905,7 +905,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 		assert.Equal(t, linter.ApplicabilityDisplayOnly, bqp4[0].Fixes[0].Applicability)
 		assert.Equal(t, "d.id, d.txt", bqp4[0].Fixes[0].Edits[0].NewText)
 
-		dNoFix, cErr := lRes.Check(t.Context(), "FROM feedback |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;", linter.CheckOptions{Filename: "iter11_nofix.sql"})
+		dNoFix, cErr := lRes.Check(t.Context(), "CREATE TABLE proj.ds.dst AS (FROM feedback |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*);", linter.CheckOptions{Filename: "iter11_nofix.sql"})
 		require.NoError(t, cErr)
 		var bqp4NoFix []linter.Diagnostic
 		for _, d := range dNoFix {

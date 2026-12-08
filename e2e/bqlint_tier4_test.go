@@ -380,9 +380,8 @@ func TestTier4_02_BigQueryCorpusAntiPatternDetection(t *testing.T) {
 		all := parseJSONFindings(t, res.stdout)
 
 		expectedCodes := map[string][]string{
-			"ap_00": {"BQP009", "BQP004"},
+			"ap_00": {"BQP009"},
 			"ap_01": {"BQP004"},
-			"ap_02": {"BQP004"},
 			"ap_03": {"BQP006"},
 			"ap_04": {"BQP009"},
 			"ap_05": {"BQP008"},

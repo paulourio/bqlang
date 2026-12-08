@@ -198,14 +198,30 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 
 	store := setupM1TestStore(t)
 
-	t.Run("BQP004 flags persistent SELECT * and attaches DisplayOnly schema fix when resolved", func(t *testing.T) {
+	t.Run("BQP004 flags persistent SELECT * when columns are discarded or persisted and attaches DisplayOnly fix", func(t *testing.T) {
 		t.Parallel()
 
-		astFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", nil, nil, nil)
+		// Top-level SELECT * returns all columns and is accepted.
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", nil, nil, nil))
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", store, nil, nil))
+
+		// CTE narrowing discards unused columns and expands * to only used columns.
+		astNarrow := runSingleRuleOnSQL(t, "BQP004", "WITH c AS (SELECT * FROM users) SELECT user_id FROM c;", nil, nil, nil)
+		require.Len(t, astNarrow, 1)
+		assert.Empty(t, astNarrow[0].Fixes)
+
+		resNarrow := runSingleRuleOnSQL(t, "BQP004", "WITH c AS (SELECT * FROM users) SELECT user_id FROM c;", store, nil, nil)
+		require.Len(t, resNarrow, 1)
+		require.Len(t, resNarrow[0].Fixes, 1)
+		assert.Equal(t, rules.ApplicabilityDisplayOnly, resNarrow[0].Fixes[0].Applicability)
+		assert.Equal(t, "user_id", resNarrow[0].Fixes[0].Edits[0].NewText)
+
+		// Persistent CTAS writes all columns and expands * to the full schema.
+		astFindings := runSingleRuleOnSQL(t, "BQP004", "CREATE TABLE proj.ds.dst AS SELECT * FROM users;", nil, nil, nil)
 		require.Len(t, astFindings, 1)
 		assert.Empty(t, astFindings[0].Fixes)
 
-		resFindings := runSingleRuleOnSQL(t, "BQP004", "SELECT * FROM users;", store, nil, nil)
+		resFindings := runSingleRuleOnSQL(t, "BQP004", "CREATE TABLE proj.ds.dst AS SELECT * FROM users;", store, nil, nil)
 		require.Len(t, resFindings, 1)
 		require.Len(t, resFindings[0].Fixes, 1)
 		assert.Equal(t, rules.ApplicabilityDisplayOnly, resFindings[0].Fixes[0].Applicability)
@@ -240,15 +256,15 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 		t.Parallel()
 
 		assert.NotEmpty(t, runSingleRuleOnSQL(
-			t, "BQP004", "WITH c AS (SELECT 1 AS a) SELECT * FROM c;",
+			t, "BQP004", "CREATE TABLE proj.ds.dst AS WITH c AS (SELECT 1 AS a) SELECT * FROM c;",
 			nil, bqconfig.RuleOptions{"allow_ctes": false}, nil,
 		))
 		assert.NotEmpty(t, runSingleRuleOnSQL(
-			t, "BQP004", "SELECT * EXCEPT(country) FROM users;",
+			t, "BQP004", "CREATE TABLE proj.ds.dst AS SELECT * EXCEPT(country) FROM users;",
 			nil, bqconfig.RuleOptions{"allow_select_star_except": false}, nil,
 		))
 		assert.Empty(t, runSingleRuleOnSQL(
-			t, "BQP004", "SELECT * FROM proj.ds.users;",
+			t, "BQP004", "CREATE TABLE proj.ds.dst AS SELECT * FROM proj.ds.users;",
 			nil, bqconfig.RuleOptions{"exempt_tables": []string{"users"}}, nil,
 		))
 	})
@@ -256,11 +272,11 @@ func TestBQP004AndBQP005SelectStarRules(t *testing.T) {
 	t.Run("BQP004 yields to BQP005 on EXTERNAL table when resolved", func(t *testing.T) {
 		t.Parallel()
 
-		sql := "SELECT * FROM ext_raw;"
+		sql := "CREATE TABLE proj.ds.dst AS SELECT * FROM ext_raw;"
 		assert.Len(t, runSingleRuleOnSQL(t, "BQP004", sql, nil, nil, nil), 1)
 		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", sql, store, nil, nil))
 
-		bqp5 := runSingleRuleOnSQL(t, "BQP005", sql, store, nil, nil)
+		bqp5 := runSingleRuleOnSQL(t, "BQP005", "SELECT * FROM ext_raw;", store, nil, nil)
 		require.Len(t, bqp5, 1)
 		require.Len(t, bqp5[0].Fixes, 1)
 		assert.Equal(t, rules.ApplicabilityDisplayOnly, bqp5[0].Fixes[0].Applicability)
@@ -1680,58 +1696,58 @@ func TestIteration8BQCorrectnessPerfAndPipeScoping(t *testing.T) {
 		}{
 			{
 				name:    "CTE pipe JOIN persistent_tbl2 then SELECT *",
-				sql:     "WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT *;",
+				sql:     "WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT * |> SELECT val;",
 				want:    1,
 				wantFix: false,
 			},
 			{
 				name: "persistent_tbl pipe SELECT explicit cols then SELECT *",
-				sql:  "FROM persistent_tbl |> SELECT id, txt |> SELECT *;",
+				sql:  "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> SELECT id, txt |> SELECT *);",
 				want: 0,
 			},
 			{
 				name: "persistent_tbl pipe SELECT * EXCEPT then SELECT *",
-				sql:  "FROM persistent_tbl |> SELECT * EXCEPT(txt) |> SELECT *;",
+				sql:  "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> SELECT * EXCEPT(txt) |> SELECT *);",
 				want: 0,
 			},
 			{
 				name: "persistent_tbl pipe AGGREGATE then SELECT *",
-				sql:  "FROM persistent_tbl |> AGGREGATE COUNT(*) AS cnt |> SELECT *;",
+				sql:  "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> AGGREGATE COUNT(*) AS cnt |> SELECT *);",
 				want: 0,
 			},
 			{
 				name:    "persistent_tbl pipe EXTEND then SELECT * suppresses incomplete fix",
-				sql:     "FROM persistent_tbl |> EXTEND 1 AS x |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> EXTEND 1 AS x |> SELECT *);",
 				want:    1,
 				wantFix: false,
 			},
 			{
 				name:        "persistent_tbl pipe SELECT * then SELECT * flags first stage only",
-				sql:         "FROM persistent_tbl |> SELECT * |> SELECT *;",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> SELECT * |> SELECT *);",
 				want:        1,
 				wantFix:     true,
 				wantFixText: "id, txt",
 			},
 			{
 				name:        "persistent_tbl pipe AS d then SELECT d.*",
-				sql:         "FROM persistent_tbl |> AS d |> SELECT d.*;",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> AS d |> SELECT d.*);",
 				want:        1,
 				wantFix:     true,
 				wantFixText: "d.id, d.txt",
 			},
 			{
 				name: "persistent_tbl pipe SELECT cols then AS d then SELECT d.*",
-				sql:  "FROM persistent_tbl |> SELECT id, txt |> AS d |> SELECT d.*;",
+				sql:  "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> SELECT id, txt |> AS d |> SELECT d.*);",
 				want: 0,
 			},
 			{
 				name: "CTE pipe JOIN persistent_tbl2 then SELECT c.*",
-				sql:  "WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT c.*;",
+				sql:  "CREATE TABLE proj.ds.dst AS (WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT c.*);",
 				want: 0,
 			},
 			{
 				name:        "CTE pipe JOIN persistent_tbl2 then SELECT p2.*",
-				sql:         "WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT p2.*;",
+				sql:         "CREATE TABLE proj.ds.dst AS (WITH c AS (SELECT id FROM persistent_tbl) FROM c |> JOIN persistent_tbl2 AS p2 ON c.id = p2.id |> SELECT p2.*);",
 				want:        1,
 				wantFix:     true,
 				wantFixText: "p2.id, p2.val",
@@ -2077,7 +2093,7 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 		}{
 			{
 				name:        "SELECT * inside THEN branch sees persistent_tbl",
-				sql:         "FROM persistent_tbl |> IF TRUE THEN (|> SELECT *) ELSE (|> SELECT 1);",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> SELECT *) ELSE (|> SELECT 1));",
 				wantAST:     1,
 				wantRes:     1,
 				wantFix:     true,
@@ -2085,7 +2101,7 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 			},
 			{
 				name:        "SELECT * inside ELSE branch sees persistent_tbl",
-				sql:         "FROM persistent_tbl |> IF FALSE THEN (|> SELECT id) ELSE (|> SELECT *);",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF FALSE THEN (|> SELECT id) ELSE (|> SELECT *));",
 				wantAST:     1,
 				wantRes:     1,
 				wantFix:     true,
@@ -2093,53 +2109,53 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 			},
 			{
 				name:    "both branches project explicit columns before outer SELECT *",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> SELECT id, txt) ELSE (|> SELECT id, txt) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> SELECT id, txt) ELSE (|> SELECT id, txt) |> SELECT *);",
 				wantAST: 0,
 				wantRes: 0,
 			},
 			{
 				name:    "both branches project single id column before outer SELECT * emits zero findings and zero fixes",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSE (|> SELECT id) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSE (|> SELECT id) |> SELECT *);",
 				wantAST: 0,
 				wantRes: 0,
 			},
 			{
 				name:    "IF ELSEIF ELSE all project explicit columns before outer SELECT *",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSEIF FALSE THEN (|> SELECT id) ELSE (|> SELECT id) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSEIF FALSE THEN (|> SELECT id) ELSE (|> SELECT id) |> SELECT *);",
 				wantAST: 0,
 				wantRes: 0,
 			},
 			{
 				name:    "CTE then IF branches join persistent_tbl before outer SELECT *",
-				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN persistent_tbl ON TRUE) ELSE (|> JOIN persistent_tbl ON TRUE) |> SELECT *;",
+				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> JOIN persistent_tbl ON TRUE) ELSE (|> JOIN persistent_tbl ON TRUE) |> SELECT * |> SELECT txt;",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "divergent THEN SELECT id vs ELSE JOIN persistent_tbl2 preserves TierHybrid monotonicity and emits no bogus fix",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSE (|> JOIN persistent_tbl2 AS p2 ON TRUE) |> SELECT *;",
+				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> SELECT id) ELSE (|> JOIN persistent_tbl2 AS p2 ON TRUE) |> SELECT * |> SELECT id;",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "CTE divergent THEN SELECT id vs ELSE JOIN persistent_tbl2 preserves TierHybrid monotonicity and emits no bogus fix",
-				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> SELECT id) ELSE (|> JOIN persistent_tbl2 AS p2 ON TRUE) |> SELECT *;",
+				sql:     "WITH c AS (SELECT 1 AS id) FROM c |> IF TRUE THEN (|> SELECT id) ELSE (|> JOIN persistent_tbl2 AS p2 ON TRUE) |> SELECT * |> SELECT id;",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "one branch EXTEND suppresses DisplayOnly fix even when ELSE preserves schema",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x) ELSE (|> WHERE id > 0) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x) ELSE (|> WHERE id > 0) |> SELECT *);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:        "both branches filter only preserves single persistent_tbl DisplayOnly fix",
-				sql:         "FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0) ELSE (|> WHERE id < 10) |> SELECT *;",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0) ELSE (|> WHERE id < 10) |> SELECT *);",
 				wantAST:     1,
 				wantRes:     1,
 				wantFix:     true,
@@ -2147,21 +2163,21 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 			},
 			{
 				name:    "IF without ELSE preserves incoming persistent_tbl when branch drops it",
-				sql:     "FROM persistent_tbl |> IF FALSE THEN (|> SELECT id) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF FALSE THEN (|> SELECT id) |> SELECT *);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "IF without ELSE with EXTEND suppresses DisplayOnly fix",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x) |> SELECT *);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:        "per-branch pipe AS d preserves single persistent_tbl DisplayOnly fix",
-				sql:         "FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;",
+				sql:         "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*);",
 				wantAST:     1,
 				wantRes:     1,
 				wantFix:     true,
@@ -2169,21 +2185,21 @@ func TestASTPipeIfScopingRegressions(t *testing.T) {
 			},
 			{
 				name:    "per-branch pipe AS d with EXTEND in THEN suppresses DisplayOnly fix",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> EXTEND 1 AS x |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT d.*);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "per-branch pipe AS d with EXTEND in ELSE suppresses DisplayOnly fix",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> EXTEND 1 AS x |> AS d) |> SELECT d.*;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> EXTEND 1 AS x |> AS d) |> SELECT d.*);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
 			},
 			{
 				name:    "per-branch pipe AS d with unqualified SELECT * suppresses fix cleanly",
-				sql:     "FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT *;",
+				sql:     "CREATE TABLE proj.ds.dst AS (FROM persistent_tbl |> IF TRUE THEN (|> WHERE id > 0 |> AS d) ELSE (|> WHERE id < 10 |> AS d) |> SELECT *);",
 				wantAST: 1,
 				wantRes: 1,
 				wantFix: false,
@@ -2853,14 +2869,14 @@ func TestBQM002PipeRecursiveUnionScopingRegressions(t *testing.T) {
 		{
 			name:          "bqp004_select_star_in_recursive_subpipeline_over_table_flagged",
 			code:          "BQP004",
-			sql:           "FROM feedback |> RECURSIVE UNION ALL (|> WHERE id < 2 |> SELECT *);",
+			sql:           "CREATE TABLE proj.ds.dst AS (FROM feedback |> RECURSIVE UNION ALL (|> WHERE id < 2 |> SELECT *));",
 			want:          1,
 			verifyAnalyze: true,
 		},
 		{
 			name:          "bqp004_select_star_in_recursive_subpipeline_over_subquery_clean",
 			code:          "BQP004",
-			sql:           "FROM (SELECT 1 AS id, 'a' AS txt) |> RECURSIVE UNION ALL (|> WHERE id < 2 |> SELECT *);",
+			sql:           "CREATE TABLE proj.ds.dst AS (FROM (SELECT 1 AS id, 'a' AS txt) |> RECURSIVE UNION ALL (|> WHERE id < 2 |> SELECT *));",
 			want:          0,
 			verifyAnalyze: true,
 		},

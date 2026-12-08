@@ -30,6 +30,7 @@ func bqPerfRuleBindings() []RuleBinding {
 			Code:           "BQP004",
 			RequiredTokens: syntax.MaskHasStar,
 			CheckStmt:      checkBQP004,
+			CheckScript:    checkBQP004Script,
 		},
 		{
 			Code:           "BQP005",
@@ -437,12 +438,13 @@ func isTableExemptByConfig(parts []string, exempt map[string]struct{}) bool {
 }
 
 type starCandidate struct {
-	starNodeID  uint32
-	selectID    uint32
-	qualifier   string
-	exceptNames map[string]struct{}
-	hasExcept   bool
-	sources     []fromSourceInfo
+	starNodeID   uint32
+	selectID     uint32
+	qualifier    string
+	exceptNames  map[string]struct{}
+	hasExcept    bool
+	replaceItems []starReplaceItem
+	sources      []fromSourceInfo
 }
 
 func collectStarCandidates(a *sqlir.FlatAST) []starCandidate {
@@ -496,14 +498,16 @@ func buildStarCandidate(a *sqlir.FlatAST, id uint32) (starCandidate, bool) {
 
 	qual := extractStarQualifier(a, id, kind)
 	exceptNames, hasExcept := extractStarExceptNames(a, id, kind)
+	replaceItems := extractStarReplaceItems(a, id, kind)
 
 	return starCandidate{
-		starNodeID:  id,
-		selectID:    selID,
-		qualifier:   qual,
-		exceptNames: exceptNames,
-		hasExcept:   hasExcept,
-		sources:     sources,
+		starNodeID:   id,
+		selectID:     selID,
+		qualifier:    qual,
+		exceptNames:  exceptNames,
+		hasExcept:    hasExcept,
+		replaceItems: replaceItems,
+		sources:      sources,
 	}, true
 }
 
@@ -628,53 +632,6 @@ func filterCandidateSources(cand starCandidate) ([]fromSourceInfo, bool) {
 	return matched, true
 }
 
-func checkBQP004(ctx *StmtContext) {
-	if ctx == nil || ctx.FlatAST == nil {
-		return
-	}
-
-	cands := collectStarCandidates(ctx.FlatAST)
-	if len(cands) == 0 {
-		return
-	}
-
-	opts := loadBQP004Options(ctx.RuleOptions("BQP004"))
-
-	for _, cand := range cands {
-		evaluateBQP004Candidate(ctx, cand, opts)
-	}
-}
-
-func evaluateBQP004Candidate(ctx *StmtContext, cand starCandidate, opts bqp004Options) {
-	if cand.hasExcept && opts.allowSelectStarExcept {
-		return
-	}
-
-	sources, ok := filterCandidateSources(cand)
-	if !ok || !anyPersistentASTSource(ctx.FlatAST, ctx.ScriptTempTables, cand.selectID, sources, opts) {
-		return
-	}
-
-	// TierHybrid monotonicity: resolved mode may suppress external/temp/CTE/exempt
-	// tables and attach DisplayOnly expansion, but never adds new AST findings.
-	var displayFixes []FixSpec
-	if len(ctx.Resolved) > 0 {
-		suppressed, fixes := refineBQP004WithResolved(ctx, cand, sources, opts)
-		if suppressed {
-			return
-		}
-
-		displayFixes = fixes
-	}
-
-	ctx.Report(Finding{
-		Code:    "BQP004",
-		Span:    nodeSpan(ctx.FlatAST, cand.starNodeID),
-		Message: "avoid SELECT * on persistent tables; list explicit columns to reduce scan cost and prevent schema drift",
-		Fixes:   displayFixes,
-	})
-}
-
 func anyPersistentASTSource(
 	a *sqlir.FlatAST,
 	scriptTemps map[string]struct{},
@@ -721,52 +678,6 @@ func isPersistentASTSource(
 	}
 
 	return true
-}
-
-func refineBQP004WithResolved(
-	ctx *StmtContext,
-	cand starCandidate,
-	sources []fromSourceInfo,
-	opts bqp004Options,
-) (suppressed bool, fixes []FixSpec) {
-	matchedScans := matchResolvedScansForCandidate(ctx.FlatAST, ctx.Resolved, sources)
-	if len(matchedScans) == 0 {
-		// If the query resolved cleanly (e.g. only CTEs/WithRefs/values) with zero table scans,
-		// check whether a FlatResolved covers this SELECT span.
-		if hasResolvedSelectWithoutTableScans(ctx.FlatAST, ctx.Resolved, cand.selectID) && opts.allowCTEs {
-			return true, nil
-		}
-
-		return false, nil
-	}
-
-	hasNonYieldingPersistent := false
-	for _, sc := range matchedScans {
-		if sc.IsTemp && opts.allowTempTables {
-			continue
-		}
-
-		if sc.Meta != nil && (sc.Meta.Type == catalog.TableTypeExternal || sc.Meta.ExternalDataConfig != nil) {
-			// BQP005 owns external tables when resolved.
-			continue
-		}
-
-		if isTableExemptByConfig([]string{sc.TableRef.Project, sc.TableRef.Dataset, sc.TableRef.Table}, opts.exemptTables) {
-			continue
-		}
-
-		hasNonYieldingPersistent = true
-	}
-
-	if !hasNonYieldingPersistent {
-		return true, nil
-	}
-
-	if fx, ok := buildStarExpansionFix(ctx.FlatAST, cand, matchedScans); ok {
-		fixes = []FixSpec{fx}
-	}
-
-	return false, fixes
 }
 
 func hasResolvedSelectWithoutTableScans(a *sqlir.FlatAST, resolved []*sqlir.FlatResolved, selID uint32) bool {
@@ -869,12 +780,27 @@ func buildStarExpansionFix(
 		return FixSpec{}, false
 	}
 
+	var replaceByCol map[string]string
+	if len(cand.replaceItems) > 0 {
+		replaceByCol = make(map[string]string, len(cand.replaceItems))
+		for _, item := range cand.replaceItems {
+			replaceByCol[item.aliasLower] = item.rawText
+		}
+	}
+
 	cols := make([]string, 0, len(scans[0].Meta.Schema))
 	for _, col := range scans[0].Meta.Schema {
+		lower := strings.ToLower(col.Name)
 		if cand.hasExcept {
-			if _, excluded := cand.exceptNames[strings.ToLower(col.Name)]; excluded {
+			if _, excluded := cand.exceptNames[lower]; excluded {
 				continue
 			}
+		}
+
+		if rep, ok := replaceByCol[lower]; ok {
+			cols = append(cols, rep)
+
+			continue
 		}
 
 		if cand.qualifier != "" {

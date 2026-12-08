@@ -895,8 +895,8 @@ func TestTier2_FA06_SuppressionBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "fmt_skip.sql"), "-- bqfmt: skip\nSELECT * FROM users WHERE country = NULL\n")
-		writeFile(t, filepath.Join(ws, "lint_skip.sql"), "-- bqlint: skip\nSELECT * FROM users WHERE country = NULL\n")
+		writeFile(t, filepath.Join(ws, "fmt_skip.sql"), "-- bqfmt: skip\nCREATE TABLE ds.dst AS SELECT * FROM users WHERE country = NULL\n")
+		writeFile(t, filepath.Join(ws, "lint_skip.sql"), "-- bqlint: skip\nCREATE TABLE ds.dst AS SELECT * FROM users WHERE country = NULL\n")
 
 		resFmt := runCLI(t, bin, ws, env.env, "", "--format", "json", "fmt_skip.sql")
 		assert.Equal(t, 1, resFmt.exitCode, "stderr: %s", resFmt.stderr)
@@ -1313,7 +1313,7 @@ func TestTier2_FA09_RulesAndStatisticsBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "stats.sql")
-		writeFile(t, qPath, "SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n")
+		writeFile(t, qPath, "CREATE TABLE ds.dst AS SELECT * FROM users WHERE country = NULL;\nSELECT COUNT(1) AS cnt FROM users;\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--fix", "--statistics", "stats.sql")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -1798,7 +1798,7 @@ func TestTier2_FA12_OnboardingBoundaries(t *testing.T) {
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
 		qPath := filepath.Join(ws, "q.sql")
-		writeFile(t, qPath, "SELECT * FROM users\n")
+		writeFile(t, qPath, "CREATE TABLE ds.dst AS SELECT * FROM users\n")
 
 		res1 := runCLI(t, bin, ws, env.env, "", "--add-noqa", "q.sql")
 		assert.Equal(t, 0, res1.exitCode, "stderr: %s", res1.stderr)
@@ -2125,8 +2125,8 @@ func TestTier2_FA14_DiscoveryAndHierarchyBoundaries(t *testing.T) {
 		// section 4); the implicit ancestor cascade was replaced (section 7).
 		writeFile(t, filepath.Join(ws, ".bqlang", "config.toml"), "[lint.per_file_ignores]\n\"sub/ign/*.sql\" = [\"BQP004\"]\n\"other/*.sql\" = [\"BQP004\"]\n")
 		writeFile(t, filepath.Join(ws, "sub", ".bqlang", "config.toml"), "extends = \"..\"\n\n[lint]\nunsafe_fixes = false\n")
-		writeFile(t, filepath.Join(ws, "sub", "ign", "a.sql"), "SELECT * FROM users\n")
-		writeFile(t, filepath.Join(ws, "sub", "active", "b.sql"), "SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "sub", "ign", "a.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
+		writeFile(t, filepath.Join(ws, "sub", "active", "b.sql"), "CREATE TABLE ds.dst AS SELECT * FROM users\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--format", "json", "sub")
 		assert.Equal(t, 1, res.exitCode, "stderr: %s", res.stderr)
@@ -2198,7 +2198,7 @@ func TestTier2_FA15_OfflineResolveBoundaries(t *testing.T) {
 		bin := requireBqlint(t)
 		env := newIsolatedEnv(t)
 		ws := t.TempDir()
-		writeFile(t, filepath.Join(ws, "q.sql"), "SELECT * FROM unknown_tbl WHERE country = NULL\n")
+		writeFile(t, filepath.Join(ws, "q.sql"), "CREATE TABLE ds.dst AS SELECT * FROM unknown_tbl WHERE country = NULL\n")
 
 		res := runCLI(t, bin, ws, env.env, "", "--resolve=true", "--schema-dir", "./does_not_exist", "--project", "my-proj", "--dataset", "analytics", "--format", "json", "q.sql")
 		assert.Equal(t, 1, res.exitCode, "nonexistent schema-dir must not exit 2; stderr=%s", res.stderr)
@@ -2215,7 +2215,7 @@ func TestTier2_FA15_OfflineResolveBoundaries(t *testing.T) {
 		ws := t.TempDir()
 		tier2SetupResolveSchemas(t, ws)
 		sql := strings.Join([]string{
-			"SELECT * FROM orders AS o INNER JOIN uncached_remote_tbl AS r ON o.order_id = r.id WHERE o.user_id NOT IN (SELECT x FROM uncached_other);",
+			"CREATE TABLE ds.dst AS SELECT * FROM orders AS o INNER JOIN uncached_remote_tbl AS r ON o.order_id = r.id WHERE o.user_id NOT IN (SELECT x FROM uncached_other);",
 		}, "\n") + "\n"
 		writeFile(t, filepath.Join(ws, "partial.sql"), sql)
 
