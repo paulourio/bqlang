@@ -245,6 +245,18 @@ CREATE TRIGGER IF NOT EXISTS delete_external_metadata_rows AFTER DELETE ON exter
 BEGIN
 	DELETE FROM external_table_metadata WHERE source_key = OLD.source_key;
 END;
+
+CREATE TABLE IF NOT EXISTS object_label_cache (
+	kind          TEXT NOT NULL,
+	project_lower TEXT NOT NULL,
+	dataset_lower TEXT NOT NULL,
+	name_lower    TEXT NOT NULL,
+	key_lower     TEXT NOT NULL,
+	value_lower   TEXT NOT NULL,
+	PRIMARY KEY (kind, project_lower, dataset_lower, name_lower, key_lower)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_object_label_kv
+	ON object_label_cache (key_lower, value_lower);
 `
 
 var errDiskCacheClosed = errors.New("disk cache closed")
@@ -794,7 +806,17 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 	}
 
 	c.writeCompressed(raw, now, func(ctx context.Context, db *sql.DB, payload []byte) error {
-		_, execErr := db.ExecContext(
+		tx, txErr := db.BeginTx(ctx, nil)
+		if txErr != nil {
+			return fmt.Errorf("begin put table tx: %w", txErr)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		projLower := strings.ToLower(meta.Ref.Project)
+		dsLower := strings.ToLower(meta.Ref.Dataset)
+		tblLower := strings.ToLower(meta.Ref.Table)
+
+		if _, execErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO table_cache (
 				project_lower, dataset_lower, table_lower,
@@ -810,9 +832,9 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 				shard_base_lower = excluded.shard_base_lower,
 				payload          = excluded.payload,
 				fetched_at       = excluded.fetched_at`,
-			strings.ToLower(meta.Ref.Project),
-			strings.ToLower(meta.Ref.Dataset),
-			strings.ToLower(meta.Ref.Table),
+			projLower,
+			dsLower,
+			tblLower,
 			meta.Ref.Project,
 			meta.Ref.Dataset,
 			meta.Ref.Table,
@@ -821,9 +843,15 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			shardBaseLowerOf(meta.Ref.Table, meta.Type),
 			payload,
 			now.UnixNano(),
-		)
+		); execErr != nil {
+			return execErr
+		}
 
-		return execErr
+		if labelErr := replaceSingleObjectLabelsTx(ctx, tx, labelKindTable, projLower, dsLower, tblLower, meta.Labels); labelErr != nil {
+			return labelErr
+		}
+
+		return tx.Commit()
 	})
 	c.markCoverageDirty()
 }
@@ -1326,6 +1354,16 @@ func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef
 		)
 	}
 
+	_, _ = tx.ExecContext(
+		ctx,
+		`DELETE FROM object_label_cache
+		  WHERE kind = ? AND project_lower = ? AND dataset_lower = ? AND name_lower = ?`,
+		labelKindTable,
+		projLower,
+		dsLower,
+		tblLower,
+	)
+
 	_ = tx.Commit()
 }
 
@@ -1485,6 +1523,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		_, _ = db.ExecContext(ctx, pruneLatestPartitionQuery, lpCutoff)
 		_, _ = db.ExecContext(ctx, pruneExternalMetadataQuery, baseCutoff)
 		_, _ = db.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff)
+		pruneOrphanObjectLabels(ctx, db)
 
 		c.enforceCaps(ctx, db)
 		c.markCoverageDirty()
@@ -1571,6 +1610,8 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 	if _, err := tx.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff); err != nil {
 		return false
 	}
+
+	pruneOrphanObjectLabels(ctx, tx)
 
 	return tx.Commit() == nil
 }
@@ -1663,6 +1704,10 @@ func (c *diskCache) enforceRowCap(ctx context.Context, db *sql.DB, table string,
 			       WHERE d.project_lower = dataset_list_entry_cache.project_lower
 			  )`,
 		)
+	}
+
+	if affected > 0 && (table == "table_cache" || spec.cascadeListEntries || spec.cascadeDatasetEntries) {
+		pruneOrphanObjectLabels(ctx, db)
 	}
 
 	return affected > 0
@@ -1964,6 +2009,9 @@ func deleteDiskRowsBatch(ctx context.Context, db *sql.DB, table string, rowIDs [
 	}
 
 	n, _ := res.RowsAffected()
+	if n > 0 && (table == "table_cache" || spec.cascadeListEntries || spec.cascadeDatasetEntries) {
+		pruneOrphanObjectLabels(ctx, tx)
+	}
 	if commitErr := tx.Commit(); commitErr != nil {
 		return false
 	}

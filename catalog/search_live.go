@@ -32,7 +32,8 @@ func (s *Store) Search(ctx context.Context, req SearchRequest, onUpdate func(Sea
 	}
 
 	parsed := parseSearchQuery(req.Query)
-	if req.LocalOnly || !s.opts.BigQueryAPIEnabled || s.rest == nil || parsed.empty() || ctx.Err() != nil || s.isLiveSearchRateLimited() {
+	pred := compileSearchPredicate(req.Predicate)
+	if req.LocalOnly || !s.opts.BigQueryAPIEnabled || s.rest == nil || (parsed.empty() && !pred.hasPositiveTextTerm()) || ctx.Err() != nil || s.isLiveSearchRateLimited() {
 		done := local
 		done.Phase = SearchPhaseDone
 		if onUpdate != nil {
@@ -42,7 +43,7 @@ func (s *Store) Search(ctx context.Context, req SearchRequest, onUpdate func(Sea
 		return done
 	}
 
-	res := s.runLiveSearchFills(ctx, req, parsed)
+	res := s.runLiveSearchFills(ctx, req, parsed, pred)
 	if !res.madeRemoteCall {
 		done := local
 		done.Phase = SearchPhaseDone
@@ -107,12 +108,17 @@ func (s *Store) isProjectVPCBlocked(project string) bool {
 	return s.disk != nil && s.disk.isVPCBlocked(project, s.now())
 }
 
-func (s *Store) runLiveSearchFills(ctx context.Context, req SearchRequest, parsed parsedSearchQuery) liveSearchFillResult {
+func (s *Store) runLiveSearchFills(ctx context.Context, req SearchRequest, parsed parsedSearchQuery, pred compiledSearchPredicate) liveSearchFillResult {
 	var budget liveSearchBudget
-	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
+	filter := buildSearchFilter(req, parsed, pred, s.opts.DefaultProject)
+	if filter.impossible {
+		return budget.result
+	}
 
 	// Step A: Unlisted qualified target (at most 1 remote call).
-	s.fillUnlistedQualifiedTarget(ctx, parsed, filter, &budget)
+	if !parsed.empty() {
+		s.fillUnlistedQualifiedTarget(ctx, parsed, filter, &budget)
+	}
 
 	// For 3-segment queries (proj.ds.tbl), all matching hits live inside (proj, ds),
 	// so Steps B and C must not fetch unrelated projects or datasets.
@@ -150,7 +156,8 @@ func (s *Store) fillUnlistedQualifiedTarget(
 		}
 
 		proj, ds := parsed.segments[0], parsed.segments[1]
-		if proj == "" || ds == "" || isTempDataset(ds) || !filter.allowsProject(proj) {
+		if proj == "" || ds == "" || isTempDataset(ds) || !filter.allowsProject(proj) ||
+			!filter.pred.allowsProjectForLiveFill(proj) || !filter.pred.allowsDatasetForLiveFill(ds) {
 			return
 		}
 
@@ -165,7 +172,7 @@ func (s *Store) fillUnlistedQualifiedTarget(
 		}
 
 		seg0 := parsed.segments[0]
-		if seg0 == "" || !filter.allowsProject(seg0) {
+		if seg0 == "" || !filter.allowsProject(seg0) || !filter.pred.allowsProjectForLiveFill(seg0) {
 			return
 		}
 
@@ -203,9 +210,10 @@ func (s *Store) fillUncachedProjects(
 func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSearchQuery, filter searchFilter) []string {
 	var out []string
 	seen := make(map[string]struct{})
+	pred := filter.pred
 	add := func(proj string) {
 		p := strings.TrimSpace(proj)
-		if p == "" || !filter.allowsProject(p) {
+		if p == "" || !filter.allowsProject(p) || !pred.allowsProjectForLiveFill(p) {
 			return
 		}
 
@@ -242,10 +250,14 @@ func (s *Store) candidateProjectsForLiveFill(req SearchRequest, parsed parsedSea
 
 	add(s.opts.DefaultProject)
 
-	addMatchingProjects(known, parsed.segments[0], add)
+	if len(parsed.segments) == 1 {
+		addMatchingProjects(known, parsed.segments[0], add)
+	} else if term, idx := selectLongestTerm(pred.any.must); idx >= 0 {
+		addMatchingProjects(known, term, add)
+	}
 
-	// For 1-segment queries, also allow filling remaining uncached known projects
-	// up to maxLiveProjectFills so dot-free search populates initial datasets.
+	// For 1-segment or predicate queries, also allow filling remaining uncached
+	// known projects that satisfy Predicate.Project up to maxLiveProjectFills.
 	for _, p := range known {
 		add(p)
 	}
@@ -298,10 +310,12 @@ func (s *Store) fillUncachedDatasets(
 func (s *Store) candidateDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQuery, filter searchFilter) []DatasetRef {
 	var out []DatasetRef
 	seen := make(map[string]struct{})
+	pred := filter.pred
 	add := func(ref DatasetRef) {
 		p := strings.TrimSpace(ref.Project)
 		d := strings.TrimSpace(ref.Dataset)
-		if p == "" || d == "" || isTempDataset(d) || !filter.allowsProject(p) {
+		if p == "" || d == "" || isTempDataset(d) || !filter.allowsProject(p) ||
+			!pred.allowsProjectForLiveFill(p) || !pred.allowsDatasetForLiveFill(d) {
 			return
 		}
 
@@ -321,7 +335,7 @@ func (s *Store) candidateDatasetsForLiveFill(req SearchRequest, parsed parsedSea
 		add(ref)
 	}
 
-	known := s.knownDatasetsForLiveFill(req, parsed)
+	known := s.knownDatasetsForLiveFill(req, parsed, filter)
 	for _, ref := range known {
 		add(ref)
 	}
@@ -329,15 +343,19 @@ func (s *Store) candidateDatasetsForLiveFill(req SearchRequest, parsed parsedSea
 	return out
 }
 
-func (s *Store) knownDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQuery) []DatasetRef {
+func (s *Store) knownDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQuery, filter searchFilter) []DatasetRef {
 	var ordinaryMatched, fuzzyMatched, fallback []DatasetRef
 	var matcher *fuzzyMatcher
 	if len(parsed.segments) == 1 {
 		matcher = newFuzzyMatcher(parsed.segments[0])
+	} else if parsed.empty() {
+		if term, ok := filter.pred.fuzzyTerm(); ok {
+			matcher = newFuzzyMatcher(term)
+		}
 	}
 
 	consider := func(proj, ds string) {
-		switch matchDatasetForLiveFill(proj, ds, req, parsed, s.opts.DefaultProject, matcher) {
+		switch matchDatasetForLiveFill(proj, ds, req, parsed, filter.pred, s.opts.DefaultProject, matcher) {
 		case 3:
 			ordinaryMatched = append(ordinaryMatched, DatasetRef{Project: proj, Dataset: ds})
 		case 2:
@@ -350,7 +368,13 @@ func (s *Store) knownDatasetsForLiveFill(req SearchRequest, parsed parsedSearchQ
 	s.forEachMemoryDataset(consider)
 
 	if s.disk != nil {
-		for _, ref := range s.disk.listKnownDatasetRefs(maxLiveDatasetFills * 8) {
+		var refs []DatasetRef
+		if filter.pred.empty() {
+			refs = s.disk.listKnownDatasetRefs(maxLiveDatasetFills * 8)
+		} else {
+			refs = s.disk.listKnownDatasetRefsMatching(filter.pred, maxLiveDatasetFills*8)
+		}
+		for _, ref := range refs {
 			consider(ref.Project, ref.Dataset)
 		}
 	}
@@ -381,8 +405,9 @@ func (s *Store) forEachMemoryDataset(fn func(proj, ds string)) {
 	}
 }
 
-func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSearchQuery, defaultProject string, matcher *fuzzyMatcher) int {
-	if proj == "" || ds == "" || isTempDataset(ds) {
+func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSearchQuery, pred compiledSearchPredicate, defaultProject string, matcher *fuzzyMatcher) int {
+	if proj == "" || ds == "" || isTempDataset(ds) ||
+		!pred.allowsProjectForLiveFill(proj) || !pred.allowsDatasetForLiveFill(ds) {
 		return 0
 	}
 
@@ -395,17 +420,43 @@ func matchDatasetForLiveFill(proj, ds string, req SearchRequest, parsed parsedSe
 		if strings.EqualFold(ds, parsed.segments[0]) {
 			return 3
 		}
+	case 1:
+		return matchDatasetForSingleTermLiveFill(proj, ds, parsed.segments[0], req, defaultProject, matcher)
 	default:
-		term := parsed.segments[0]
-		if matchesSearchTerm(ds, "", term, len(term) >= minSubstringSearchLen) {
+		return matchDatasetForPredicateLiveFill(proj, ds, req, pred, defaultProject, matcher)
+	}
+
+	return 0
+}
+
+func matchDatasetForSingleTermLiveFill(proj, ds, term string, req SearchRequest, defaultProject string, matcher *fuzzyMatcher) int {
+	if matchesSearchTerm(ds, "", term, len(term) >= minSubstringSearchLen) {
+		return 3
+	}
+	if matcher != nil && matcher.matches(ds) {
+		return 2
+	}
+	if isPreferredLiveProject(proj, req, defaultProject) {
+		return 1
+	}
+
+	return 0
+}
+
+func matchDatasetForPredicateLiveFill(proj, ds string, req SearchRequest, pred compiledSearchPredicate, defaultProject string, matcher *fuzzyMatcher) int {
+	if len(pred.dataset.must) > 0 {
+		return 3
+	}
+	for _, term := range pred.any.must {
+		if containsFoldLower(ds, term) {
 			return 3
 		}
-		if matcher != nil && matcher.matches(ds) {
-			return 2
-		}
-		if isPreferredLiveProject(proj, req, defaultProject) {
-			return 1
-		}
+	}
+	if matcher != nil && matcher.matches(ds) {
+		return 2
+	}
+	if len(pred.project.must) > 0 || isPreferredLiveProject(proj, req, defaultProject) {
+		return 1
 	}
 
 	return 0
@@ -549,6 +600,10 @@ func (s *Store) handleLiveSearchError(negKey, project string, err error, budget 
 }
 
 func (c *diskCache) listKnownDatasetRefs(limit int) []DatasetRef {
+	return c.listKnownDatasetRefsMatching(compiledSearchPredicate{}, limit)
+}
+
+func (c *diskCache) listKnownDatasetRefsMatching(pred compiledSearchPredicate, limit int) []DatasetRef {
 	if limit <= 0 {
 		return nil
 	}
@@ -559,16 +614,22 @@ func (c *diskCache) listKnownDatasetRefs(limit int) []DatasetRef {
 	}
 	defer release()
 
-	ctx := diskReadContext()
-	rows, err := db.QueryContext(
-		ctx,
-		`SELECT project, dataset
-		   FROM dataset_list_entry_cache
-		  WHERE dataset_lower NOT LIKE '\_%' ESCAPE '\'
-		  ORDER BY fetched_at DESC
-		  LIMIT ?`,
-		limit,
+	var (
+		b    strings.Builder
+		args []any
 	)
+	b.WriteString(`SELECT project, dataset FROM dataset_list_entry_cache WHERE dataset_lower NOT LIKE '\_%' ESCAPE '\'`)
+	appendTextFilterSQL(&b, &args, pred.project, "project_lower", "", -1)
+	appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "", -1)
+	for _, term := range pred.any.mustNot {
+		b.WriteString(` AND instr(project_lower, ?) = 0 AND instr(dataset_lower, ?) = 0`)
+		args = append(args, term, term)
+	}
+	b.WriteString(` ORDER BY fetched_at DESC LIMIT ?`)
+	args = append(args, limit)
+
+	ctx := diskReadContext()
+	rows, err := db.QueryContext(ctx, b.String(), args...)
 	if err != nil {
 		return nil
 	}

@@ -22,9 +22,13 @@ const (
 	// redundant idx_table_list_entry_fetched).
 	catalogIndexV3SchemaVersion = 3
 
-	// catalogIndexSchemaVersion marks schema v4 (routine/model object_list_cache,
+	// catalogIndexV4SchemaVersion marks schema v4 (routine/model object_list_cache,
 	// table_cache.shard_base_lower, and partial idx_table_cache_shard).
-	catalogIndexSchemaVersion = 4
+	catalogIndexV4SchemaVersion = 4
+
+	// catalogIndexSchemaVersion marks schema v5 (object_label_cache and
+	// idx_object_label_kv for dataset and table resource labels).
+	catalogIndexSchemaVersion = 5
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -155,7 +159,7 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return ensureCurrentV4Schema(ctx, db)
+		return ensureCurrentV5Schema(ctx, db)
 	}
 
 	if userVersion < catalogIndexV2SchemaVersion {
@@ -180,7 +184,13 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		}
 	}
 
-	return ensureSchemaV4(ctx, db)
+	if userVersion < catalogIndexV4SchemaVersion {
+		if err := ensureSchemaV4(ctx, db); err != nil {
+			return err
+		}
+	}
+
+	return ensureSchemaV5(ctx, db)
 }
 
 func ensureCurrentV4Schema(ctx context.Context, db *sql.DB) error {
@@ -197,10 +207,22 @@ func ensureCurrentV4Schema(ctx context.Context, db *sql.DB) error {
 		}
 	}
 
-	return ensureSchemaV4(ctx, db)
+	return ensureV4TableCacheShardSchema(ctx, db)
 }
 
 func ensureSchemaV4(ctx context.Context, db *sql.DB) error {
+	if err := ensureV4TableCacheShardSchema(ctx, db); err != nil {
+		return err
+	}
+
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
+		return fmt.Errorf("set user_version = 4: %w", err)
+	}
+
+	return nil
+}
+
+func ensureV4TableCacheShardSchema(ctx context.Context, db *sql.DB) error {
 	hasShardBase, err := tableHasColumn(ctx, db, "table_cache", "shard_base_lower")
 	if err != nil {
 		return err
@@ -226,10 +248,6 @@ func ensureSchemaV4(ctx context.Context, db *sql.DB) error {
 		   WHERE shard_base_lower != ''`,
 	); err != nil {
 		return fmt.Errorf("create partial idx_table_cache_shard: %w", err)
-	}
-
-	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 4`); err != nil {
-		return fmt.Errorf("set user_version = 4: %w", err)
 	}
 
 	return nil
@@ -581,6 +599,10 @@ func upsertDatasetEntriesBatch(
 	defer func() { _ = tx.Rollback() }()
 
 	if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt); err != nil {
+		return err
+	}
+
+	if err := replaceDatasetBatchLabelsTx(ctx, tx, projLower, batch, false); err != nil {
 		return err
 	}
 
@@ -1104,6 +1126,10 @@ func writeDatasetListAtomic(
 		}
 	}
 
+	if err := replaceDatasetBatchLabelsTx(ctx, tx, projLower, batch, !keepMatchingFetchedAt); err != nil {
+		return err
+	}
+
 	if keepMatchingFetchedAt {
 		if _, err := tx.ExecContext(
 			ctx,
@@ -1112,6 +1138,10 @@ func writeDatasetListAtomic(
 			fetchedAt,
 		); err != nil {
 			return fmt.Errorf("prune stale dataset_list_entry_cache: %w", err)
+		}
+
+		if err := pruneStaleProjectDatasetLabelsTx(ctx, tx, projLower); err != nil {
+			return err
 		}
 	}
 
@@ -1144,6 +1174,7 @@ func filterPersistentDatasetSummaries(project string, datasets []DatasetSummary)
 			FriendlyName: strings.TrimSpace(ds.FriendlyName),
 			Location:     strings.TrimSpace(ds.Location),
 			Type:         strings.ToUpper(strings.TrimSpace(ds.Type)),
+			Labels:       normalizeLabels(ds.Labels),
 		})
 	}
 
@@ -1155,6 +1186,10 @@ func filterPersistentDatasetSummaries(project string, datasets []DatasetSummary)
 // row in table_list_cache with payload='[]' so maxDiskCacheLists and orphan
 // cascade deletes never wipe out partial datasets.
 func (c *diskCache) putTableListWithFlags(project, dataset string, tables []TableSummary, partial bool, now time.Time) {
+	c.putTableListWithOptions(project, dataset, tables, partial, true, now)
+}
+
+func (c *diskCache) putTableListWithOptions(project, dataset string, tables []TableSummary, partial, replaceLabels bool, now time.Time) {
 	if project == "" || dataset == "" || isTempDataset(dataset) {
 		return
 	}
@@ -1194,7 +1229,7 @@ func (c *diskCache) putTableListWithFlags(project, dataset string, tables []Tabl
 		)
 	}
 
-	if !c.writeTableListChunks(project, dataset, payload, isEmpty, partial, tables[:limit], now) {
+	if !c.writeTableListChunks(project, dataset, payload, isEmpty, partial, replaceLabels, tables[:limit], now) {
 		return
 	}
 
@@ -1204,7 +1239,7 @@ func (c *diskCache) putTableListWithFlags(project, dataset string, tables []Tabl
 func (c *diskCache) writeTableListChunks(
 	project, dataset string,
 	payload []byte,
-	isEmpty, partial bool,
+	isEmpty, partial, replaceLabels bool,
 	items []TableSummary,
 	now time.Time,
 ) bool {
@@ -1212,7 +1247,7 @@ func (c *diskCache) writeTableListChunks(
 	totalCount := len(items)
 	if len(items) <= maxBulkWriteChunkRows {
 		return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
-			return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, totalCount, items, fetchedAt, false)
+			return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, replaceLabels, totalCount, items, fetchedAt, false)
 		})
 	}
 
@@ -1225,14 +1260,14 @@ func (c *diskCache) writeTableListChunks(
 	for start := 0; start < lastStart; start += maxBulkWriteChunkRows {
 		end := start + maxBulkWriteChunkRows
 		if !c.runDiskWriteChunk(now, false, func(ctx context.Context, db *sql.DB) error {
-			return insertTableListEntriesBatch(ctx, db, project, dataset, items[start:end], writeTS)
+			return insertTableListEntriesBatch(ctx, db, project, dataset, items[start:end], writeTS, replaceLabels)
 		}) {
 			return false
 		}
 	}
 
 	return c.runDiskWriteChunk(now, true, func(ctx context.Context, db *sql.DB) error {
-		return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, totalCount, items[lastStart:], writeTS, true)
+		return writeTableListAtomic(ctx, db, project, dataset, payload, isEmpty, partial, replaceLabels, totalCount, items[lastStart:], writeTS, true)
 	})
 }
 
@@ -1241,7 +1276,7 @@ func writeTableListAtomic(
 	db *sql.DB,
 	project, dataset string,
 	payload []byte,
-	isEmpty, isPartial bool,
+	isEmpty, isPartial, replaceLabels bool,
 	entryCount int,
 	batch []TableSummary,
 	fetchedAt int64,
@@ -1312,8 +1347,32 @@ func writeTableListAtomic(
 		}
 	}
 
+	if err := syncTableListLabelsTx(ctx, tx, project, dataset, projLower, dsLower, batch, replaceLabels, keepMatchingFetchedAt); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit table list tx: %w", err)
+	}
+
+	return nil
+}
+
+func syncTableListLabelsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	project, dataset, projLower, dsLower string,
+	batch []TableSummary,
+	replaceLabels, keepMatchingFetchedAt bool,
+) error {
+	if !replaceLabels {
+		return pruneStaleDatasetTableLabelsTx(ctx, tx, projLower, dsLower)
+	}
+	if err := replaceTableBatchLabelsTx(ctx, tx, project, dataset, batch, !keepMatchingFetchedAt); err != nil {
+		return err
+	}
+	if keepMatchingFetchedAt {
+		return pruneStaleDatasetTableLabelsTx(ctx, tx, projLower, dsLower)
 	}
 
 	return nil
@@ -1325,6 +1384,7 @@ func insertTableListEntriesBatch(
 	project, dataset string,
 	batch []TableSummary,
 	fetchedAt int64,
+	replaceLabels bool,
 ) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1334,6 +1394,12 @@ func insertTableListEntriesBatch(
 
 	if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt); err != nil {
 		return err
+	}
+
+	if replaceLabels {
+		if err := replaceTableBatchLabelsTx(ctx, tx, project, dataset, batch, false); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

@@ -104,6 +104,7 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 			Type:         ts.Type,
 			FriendlyName: ts.FriendlyName,
 			CreationTime: ts.CreationTime,
+			Labels:       normalizeLabels(ts.Labels),
 		})
 	}
 
@@ -127,6 +128,9 @@ func mergeNormalizedTableSummary(dst *TableSummary, src TableSummary) {
 	}
 	if dst.CreationTime.IsZero() && !src.CreationTime.IsZero() {
 		dst.CreationTime = src.CreationTime
+	}
+	if len(dst.Labels) == 0 && len(src.Labels) > 0 {
+		dst.Labels = normalizeLabels(src.Labels)
 	}
 }
 
@@ -203,6 +207,7 @@ func (s *Store) collectMemTableMatchesLocked(
 			Ref:          ref,
 			Type:         entry.meta.Type,
 			FriendlyName: entry.meta.FriendlyName,
+			Labels:       normalizeLabels(entry.meta.Labels),
 		})
 	}
 }
@@ -273,6 +278,10 @@ func mergeSearchSummary(byFull map[string]TableSummary, ts TableSummary) {
 
 		if existing.FriendlyName == "" && ts.FriendlyName != "" {
 			existing.FriendlyName = ts.FriendlyName
+		}
+
+		if len(existing.Labels) == 0 && len(ts.Labels) > 0 {
+			existing.Labels = normalizeLabels(ts.Labels)
 		}
 
 		byFull[k] = existing

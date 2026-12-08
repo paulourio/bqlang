@@ -167,6 +167,7 @@ func normalizeDatasetSummaries(project string, datasets []DatasetSummary) []Data
 			FriendlyName: strings.TrimSpace(ds.FriendlyName),
 			Location:     strings.TrimSpace(ds.Location),
 			Type:         strings.ToUpper(strings.TrimSpace(ds.Type)),
+			Labels:       normalizeLabels(ds.Labels),
 		})
 	}
 
@@ -188,10 +189,12 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	cov := s.coverageSnapshot(now)
 
 	parsed := parseSearchQuery(req.Query)
-	if parsed.empty() {
+	pred := compileSearchPredicate(req.Predicate)
+	if parsed.empty() && pred.empty() {
 		return SearchUpdate{
-			Phase:    SearchPhaseLocal,
-			Coverage: cov,
+			Phase:     SearchPhaseLocal,
+			Coverage:  cov,
+			Truncated: pred.truncated,
 		}
 	}
 
@@ -201,17 +204,26 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	}
 	capLimit := min(limit, maxSearchCachedTablesLimit)
 
-	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
+	filter := buildSearchFilter(req, parsed, pred, s.opts.DefaultProject)
+	if filter.impossible {
+		return SearchUpdate{
+			Phase:          SearchPhaseLocal,
+			SourcesQueried: []SearchSource{SearchSourceMemory},
+			Coverage:       cov,
+			Truncated:      pred.truncated,
+		}
+	}
+
 	acc := s.newSearchAccumulator(filter, capLimit)
 
 	sources := []SearchSource{SearchSourceMemory}
-	var diskOK bool
+	var diskOK, hasObjectLabels bool
 	if s.disk != nil && s.disk.canUseSWRIndex() {
 		s.mu.RLock()
 		s.collectMemorySWRHitsLocked(acc, parsed, filter, capLimit, now)
 		s.mu.RUnlock()
 		var extra *searchAccumulator
-		extra, diskOK = s.collectDiskSWRHits(acc, parsed, filter, capLimit, now)
+		extra, diskOK, hasObjectLabels = s.collectDiskSWRHits(acc, parsed, filter, capLimit, now)
 		if extra != nil {
 			s.mu.RLock()
 			s.collectMemorySWRHitsLocked(extra, parsed, filter, capLimit, now)
@@ -233,6 +245,9 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 
 	hits, metas, truncated := acc.finalize(parsed, filter, capLimit)
 	s.populateSearchHitStaleness(hits, metas, now)
+	if hasObjectLabels && s.disk != nil {
+		s.populateDiskSearchHitLabels(hits)
+	}
 
 	if diskOK || slices.ContainsFunc(hits, func(h SearchHit) bool { return h.Source == SearchSourceDiskCache }) {
 		sources = append(sources, SearchSourceDiskCache)
@@ -245,6 +260,19 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 		Coverage:       cov,
 		Truncated:      truncated,
 	}
+}
+
+func (s *Store) populateDiskSearchHitLabels(hits []SearchHit) {
+	if s.disk == nil || len(hits) == 0 {
+		return
+	}
+
+	db, release, err := s.disk.acquireDB(false)
+	if err != nil {
+		return
+	}
+	hydrateSearchHitLabels(diskReadContext(), db, hits)
+	release()
 }
 
 func (c *diskCache) canUseSWRIndex() bool {
@@ -507,33 +535,76 @@ func hasTrailingYearPrefixDigits(s string) bool {
 
 type searchFilter struct {
 	allowedKinds     map[SearchObjectKind]struct{}
+	hasKindFilter    bool
+	impossible       bool
 	allowedProjects  map[string]struct{}
 	priorityProjects map[string]struct{}
 	priorityDatasets map[datasetUsageKey]struct{}
 	collapseShards   bool
+	pred             compiledSearchPredicate
 }
 
-func buildSearchFilter(req SearchRequest, parsed parsedSearchQuery, defaultProject string) searchFilter {
+func buildSearchFilter(req SearchRequest, parsed parsedSearchQuery, pred compiledSearchPredicate, defaultProject string) searchFilter {
 	f := searchFilter{
 		allowedProjects:  lowerStringSet(req.Projects),
 		priorityProjects: lowerStringSet(req.PriorityProjects),
 		priorityDatasets: lowerDatasetSet(req.PriorityDatasets),
+		pred:             pred,
 	}
 
 	if len(req.Kinds) > 0 {
+		f.hasKindFilter = true
 		f.allowedKinds = make(map[SearchObjectKind]struct{}, len(req.Kinds))
 		for _, k := range req.Kinds {
 			f.allowedKinds[k] = struct{}{}
 		}
 	}
 
-	f.collapseShards = !req.DisableShardCollapse && parsed.collapseShards && f.allowsKind(SearchKindShardGroup)
+	if len(pred.leaf.must) > 0 {
+		f = f.withRestrictedKinds(SearchKindsLeaf()...)
+	} else if len(pred.dataset.must) > 0 {
+		f = f.withRestrictedKinds(SearchKindDataset, SearchKindTable, SearchKindShardGroup, SearchKindRoutine, SearchKindModel)
+	}
+	if pred.hasPosLabel {
+		f = f.withRestrictedKinds(SearchKindDataset, SearchKindTable, SearchKindShardGroup)
+	}
+
+	parsedCollapse := parsed.empty() || parsed.collapseShards
+	f.collapseShards = !req.DisableShardCollapse && parsedCollapse && pred.collapseShards && f.allowsKind(SearchKindShardGroup)
 
 	if dp := strings.ToLower(strings.TrimSpace(defaultProject)); dp != "" {
 		if f.priorityProjects == nil {
 			f.priorityProjects = make(map[string]struct{}, 1)
 		}
 		f.priorityProjects[dp] = struct{}{}
+	}
+
+	return f
+}
+
+func (f searchFilter) withRestrictedKinds(allowed ...SearchObjectKind) searchFilter {
+	if f.impossible {
+		return f
+	}
+	if !f.hasKindFilter {
+		f.hasKindFilter = true
+		f.allowedKinds = make(map[SearchObjectKind]struct{}, len(allowed))
+		for _, k := range allowed {
+			f.allowedKinds[k] = struct{}{}
+		}
+
+		return f
+	}
+
+	next := make(map[SearchObjectKind]struct{}, len(allowed))
+	for _, k := range allowed {
+		if _, ok := f.allowedKinds[k]; ok {
+			next[k] = struct{}{}
+		}
+	}
+	f.allowedKinds = next
+	if len(f.allowedKinds) == 0 {
+		f.impossible = true
 	}
 
 	return f
@@ -572,7 +643,7 @@ func lowerDatasetSet(refs []DatasetRef) map[datasetUsageKey]struct{} {
 }
 
 func (f searchFilter) allowsKind(kind SearchObjectKind) bool {
-	if len(f.allowedKinds) == 0 {
+	if !f.hasKindFilter {
 		return true
 	}
 
@@ -665,9 +736,10 @@ func (s *Store) newSearchAccumulator(filter searchFilter, capLimit int) *searchA
 	initCap := min(max(capLimit*2, 64), 256)
 
 	return &searchAccumulator{
-		store:  s,
-		filter: filter,
-		hits:   make(map[searchHitKey]searchAccEntry, initCap),
+		store:     s,
+		filter:    filter,
+		hits:      make(map[searchHitKey]searchAccEntry, initCap),
+		truncated: filter.pred.truncated,
 	}
 }
 
@@ -742,40 +814,33 @@ func mergeSearchHits(dst, src SearchHit) SearchHit {
 		dst, src = src, dst
 	}
 
-	if dst.FriendlyName == "" && src.FriendlyName != "" {
-		dst.FriendlyName = src.FriendlyName
+	dst.FriendlyName = cmp.Or(dst.FriendlyName, src.FriendlyName)
+	dst.Location = cmp.Or(dst.Location, src.Location)
+	dst.TableType = cmp.Or(dst.TableType, src.TableType)
+	dst.RoutineType = cmp.Or(dst.RoutineType, src.RoutineType)
+	dst.ModelType = cmp.Or(dst.ModelType, src.ModelType)
+	if len(dst.Labels) == 0 && len(src.Labels) > 0 {
+		dst.Labels = cloneLabels(src.Labels)
 	}
-
-	if dst.Location == "" && src.Location != "" {
-		dst.Location = src.Location
-	}
-
-	if dst.TableType == "" && src.TableType != "" {
-		dst.TableType = src.TableType
-	}
-
-	if dst.RoutineType == "" {
-		dst.RoutineType = src.RoutineType
-	}
-
-	if dst.ModelType == "" {
-		dst.ModelType = src.ModelType
-	}
-
-	if src.ShardCount > dst.ShardCount {
-		dst.ShardCount = src.ShardCount
-	}
-
-	if compareShardNameRecency(src.NewestShard, dst.NewestShard) > 0 {
-		dst.NewestShard = src.NewestShard
-		if dst.Kind == SearchKindShardGroup {
-			if base := shardBaseOf(src.NewestShard, dst.TableType); base != "" {
-				dst.Name = base
-			}
-		}
-	}
+	dst.ShardCount = max(dst.ShardCount, src.ShardCount)
+	mergeShardNewest(&dst, src)
 
 	return dst
+}
+
+func mergeShardNewest(dst *SearchHit, src SearchHit) {
+	if compareShardNameRecency(src.NewestShard, dst.NewestShard) <= 0 {
+		return
+	}
+	dst.NewestShard = src.NewestShard
+	if len(src.Labels) > 0 {
+		dst.Labels = cloneLabels(src.Labels)
+	}
+	if dst.Kind == SearchKindShardGroup {
+		if base := shardBaseOf(src.NewestShard, dst.TableType); base != "" {
+			dst.Name = base
+		}
+	}
 }
 
 type shardBucketKey struct {
@@ -836,9 +901,14 @@ func (a *searchAccumulator) mergeRawShardIntoExistingGroup(k searchHitKey, e sea
 
 	if compareShardNameRecency(e.hit.Name, grp.hit.NewestShard) > 0 {
 		grp.hit.NewestShard = e.hit.Name
+		if len(e.hit.Labels) > 0 {
+			grp.hit.Labels = cloneLabels(e.hit.Labels)
+		}
 		if base := shardBaseOf(e.hit.Name, e.hit.TableType); base != "" {
 			grp.hit.Name = base
 		}
+	} else if len(grp.hit.Labels) == 0 && len(e.hit.Labels) > 0 {
+		grp.hit.Labels = cloneLabels(e.hit.Labels)
 	}
 	if e.hit.Source == SearchSourceMemory {
 		grp.hit.Source = SearchSourceMemory
@@ -872,6 +942,7 @@ func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []sea
 					NewestShard:  e.hit.Name,
 					TableType:    TableTypeTable,
 					FriendlyName: e.hit.FriendlyName,
+					Labels:       cloneLabels(e.hit.Labels),
 					ShardCount:   1,
 					Source:       e.hit.Source,
 				},
@@ -884,9 +955,14 @@ func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []sea
 		merged.hit.ShardCount++
 		if compareShardNameRecency(e.hit.Name, merged.hit.NewestShard) > 0 {
 			merged.hit.NewestShard = e.hit.Name
+			if len(e.hit.Labels) > 0 {
+				merged.hit.Labels = cloneLabels(e.hit.Labels)
+			}
 			if base := shardBaseOf(e.hit.Name, e.hit.TableType); base != "" {
 				merged.hit.Name = base
 			}
+		} else if len(merged.hit.Labels) == 0 && len(e.hit.Labels) > 0 {
+			merged.hit.Labels = cloneLabels(e.hit.Labels)
 		}
 		if e.hit.Source == SearchSourceMemory {
 			merged.hit.Source = SearchSourceMemory
@@ -918,6 +994,7 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	}
 
 	term := parsed.lastSegment()
+	usePredRank := term == "" && !filter.pred.empty()
 	var underTerm, dashTerm string
 	if term != "" {
 		underTerm = "_" + term
@@ -926,14 +1003,10 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 
 	items := make([]rankedHit, 0, len(a.hits))
 	for k, e := range a.hits {
-		tier := int(e.meta.fuzzyTier)
-		if tier == 0 {
-			tier = searchHitRankLower(k.name, term, underTerm, dashTerm)
-		}
 		items = append(items, rankedHit{
 			hit:      e.hit,
 			meta:     e.meta,
-			tier:     tier,
+			tier:     computeHitRankTier(e, k.name, term, underTerm, dashTerm, usePredRank, filter.pred),
 			priority: filter.priorityOf(k.project, k.dataset),
 			kindOrd:  searchKindOrder(e.hit.Kind),
 			nameLow:  k.name,
@@ -976,10 +1049,22 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	metas := make([]searchHitMeta, n)
 	for i := range n {
 		out[i] = items[i].hit
+		out[i].Labels = cloneLabels(out[i].Labels)
 		metas[i] = items[i].meta
 	}
 
 	return out, metas, truncated
+}
+
+func computeHitRankTier(e searchAccEntry, nameLow, term, underTerm, dashTerm string, usePredRank bool, pred compiledSearchPredicate) int {
+	if e.meta.fuzzyTier != 0 {
+		return int(e.meta.fuzzyTier)
+	}
+	if usePredRank {
+		return pred.rankTierForHit(e.hit.Kind, nameLow)
+	}
+
+	return searchHitRankLower(nameLow, term, underTerm, dashTerm)
 }
 
 func searchHitRankLower(nameLower, term, underTerm, dashTerm string) int {
@@ -1046,8 +1131,12 @@ func matchesSearchTerm(name, friendlyName, term string, allowSubstring bool) boo
 }
 
 func (s *Store) collectMemorySWRHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, filter searchFilter, capLimit int, now time.Time) {
-	if len(parsed.segments) == 1 && filter.allowsKind(SearchKindProject) {
-		s.collectMemoryProjectHitsLocked(acc, parsed.segments[0])
+	if len(parsed.segments) <= 1 && filter.allowsKind(SearchKindProject) {
+		var projTerm string
+		if len(parsed.segments) == 1 {
+			projTerm = parsed.segments[0]
+		}
+		s.collectMemoryProjectHitsLocked(acc, projTerm)
 	}
 
 	if len(parsed.segments) <= 2 && filter.allowsKind(SearchKindDataset) {
@@ -1070,9 +1159,26 @@ func (s *Store) collectMemorySWRHitsLocked(acc *searchAccumulator, parsed parsed
 }
 
 func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term string) {
+	pred := acc.filter.pred
+	hasPred := !pred.empty()
 	allowSub := len(term) >= minSubstringSearchLen
+	matchProject := func(id, friendly string) bool {
+		if acc.fuzzy != nil {
+			if !acc.fuzzy.matcher.matches(id) {
+				return false
+			}
+
+			return !hasPred || pred.matchesProject(id, friendly, true)
+		}
+		if term != "" && !matchesSearchTerm(id, friendly, term, allowSub) {
+			return false
+		}
+
+		return !hasPred || pred.matchesProject(id, friendly, false)
+	}
+
 	for _, entry := range s.projects {
-		if acc.matches(entry.summary.ID, entry.summary.FriendlyName, term, allowSub) {
+		if matchProject(entry.summary.ID, entry.summary.FriendlyName) {
 			acc.add(SearchHit{
 				Kind:         SearchKindProject,
 				Project:      entry.summary.ID,
@@ -1083,21 +1189,24 @@ func (s *Store) collectMemoryProjectHitsLocked(acc *searchAccumulator, term stri
 		}
 	}
 
-	if dp := strings.TrimSpace(s.opts.DefaultProject); dp != "" && acc.matches(dp, "", term, allowSub) {
-		acc.add(SearchHit{
-			Kind:    SearchKindProject,
-			Project: dp,
-			Name:    dp,
-			Source:  SearchSourceMemory,
-		}, searchHitMeta{isStatic: true})
+	if dp := strings.TrimSpace(s.opts.DefaultProject); dp != "" {
+		if _, exists := s.projects[strings.ToLower(dp)]; !exists && matchProject(dp, "") {
+			acc.add(SearchHit{
+				Kind:    SearchKindProject,
+				Project: dp,
+				Name:    dp,
+				Source:  SearchSourceMemory,
+			}, searchHitMeta{isStatic: true})
+		}
 	}
 }
 
 func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery) {
 	var projFilter, dsTerm string
-	if len(parsed.segments) == 1 {
+	switch len(parsed.segments) {
+	case 1:
 		dsTerm = parsed.segments[0]
-	} else {
+	case 2:
 		projFilter = parsed.segments[0]
 		dsTerm = parsed.segments[1]
 	}
@@ -1116,6 +1225,19 @@ func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed pa
 	}
 }
 
+func matchMemoryDataset(acc *searchAccumulator, proj, ds, friendly string, labels map[string]string, dsTerm string, allowSub bool) bool {
+	pred := acc.filter.pred
+	hasPred := !pred.empty()
+	if acc.fuzzy != nil {
+		return acc.fuzzy.matcher.matches(ds) && (!hasPred || pred.matchesDataset(proj, ds, friendly, labels, true))
+	}
+	if dsTerm != "" && !matchesSearchTerm(ds, friendly, dsTerm, allowSub) {
+		return false
+	}
+
+	return !hasPred || pred.matchesDataset(proj, ds, friendly, labels, false)
+}
+
 func (s *Store) collectDatasetEntryHits(
 	acc *searchAccumulator,
 	projLower string,
@@ -1126,7 +1248,7 @@ func (s *Store) collectDatasetEntryHits(
 	meta := searchHitMeta{fetchedAt: entry.loadedAt}
 	if len(entry.summaries) > 0 {
 		for _, ds := range entry.summaries {
-			if isTempDataset(ds.Ref.Dataset) || !acc.matches(ds.Ref.Dataset, ds.FriendlyName, dsTerm, allowSub) {
+			if isTempDataset(ds.Ref.Dataset) || !matchMemoryDataset(acc, ds.Ref.Project, ds.Ref.Dataset, ds.FriendlyName, ds.Labels, dsTerm, allowSub) {
 				continue
 			}
 
@@ -1137,6 +1259,7 @@ func (s *Store) collectDatasetEntryHits(
 				Name:         ds.Ref.Dataset,
 				FriendlyName: ds.FriendlyName,
 				Location:     ds.Location,
+				Labels:       cloneLabels(ds.Labels),
 				Source:       SearchSourceMemory,
 			}, meta)
 		}
@@ -1144,8 +1267,15 @@ func (s *Store) collectDatasetEntryHits(
 		return
 	}
 
+	if s.disk != nil && s.disk.canUseSWRIndex() && datasetNamesLackMetadataForPredicate(acc.filter.pred) {
+		// entry.datasets has only bare dataset IDs (hydrated from dataset_list_cache)
+		// without friendly names or labels; defer to disk's authoritative
+		// dataset_list_entry_cache + object_label_cache so negated filters never leak.
+		return
+	}
+
 	for _, ds := range entry.datasets {
-		if isTempDataset(ds) || !acc.matches(ds, "", dsTerm, allowSub) {
+		if isTempDataset(ds) || !matchMemoryDataset(acc, projLower, ds, "", nil, dsTerm, allowSub) {
 			continue
 		}
 
@@ -1159,36 +1289,58 @@ func (s *Store) collectDatasetEntryHits(
 	}
 }
 
+func datasetNamesLackMetadataForPredicate(pred compiledSearchPredicate) bool {
+	if pred.empty() {
+		return false
+	}
+
+	return len(pred.labels) > 0 || len(pred.dataset.mustNot) > 0 || len(pred.any.mustNot) > 0
+}
+
+func (s *Store) matchesMemoryLeafObject(
+	acc *searchAccumulator,
+	ref TableRef,
+	fetchedAt time.Time,
+	isStatic bool,
+	projFilter, dsFilter, term string,
+	allowSub bool,
+	now time.Time,
+) bool {
+	if ref.Table == "" || isTempDataset(ref.Dataset) {
+		return false
+	}
+	if !isStatic && s.objectListFieldsExpiredLocked(ref.Project, fetchedAt, now) {
+		return false
+	}
+	if projFilter != "" && !strings.EqualFold(ref.Project, projFilter) {
+		return false
+	}
+	if dsFilter != "" && !strings.EqualFold(ref.Dataset, dsFilter) {
+		return false
+	}
+
+	pred := acc.filter.pred
+	hasPred := !pred.empty()
+	if acc.fuzzy != nil {
+		return acc.fuzzy.matcher.matches(ref.Table) && (!hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, true))
+	}
+	if term != "" && !matchesSearchTerm(ref.Table, "", term, allowSub) {
+		return false
+	}
+
+	return !hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, false)
+}
+
 func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
 	projFilter, dsFilter, term := qualifiedFilters(parsed)
 	allowSub := len(term) >= minSubstringSearchLen
 
 	for _, entry := range s.routines.entries {
-		if entry.meta == nil {
+		if entry.meta == nil || !s.matchesMemoryLeafObject(acc, entry.meta.Ref, entry.fetchedAt, entry.static, projFilter, dsFilter, term, allowSub, now) {
 			continue
 		}
 
 		ref := entry.meta.Ref
-		if ref.Table == "" || isTempDataset(ref.Dataset) {
-			continue
-		}
-
-		if !entry.static && s.objectListFieldsExpiredLocked(ref.Project, entry.fetchedAt, now) {
-			continue
-		}
-
-		if projFilter != "" && !strings.EqualFold(ref.Project, projFilter) {
-			continue
-		}
-
-		if dsFilter != "" && !strings.EqualFold(ref.Dataset, dsFilter) {
-			continue
-		}
-
-		if !acc.matches(ref.Table, "", term, allowSub) {
-			continue
-		}
-
 		acc.add(SearchHit{
 			Kind:        SearchKindRoutine,
 			Project:     ref.Project,
@@ -1205,31 +1357,11 @@ func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed pars
 	allowSub := len(term) >= minSubstringSearchLen
 
 	for _, entry := range s.models.entries {
-		if entry.meta == nil {
+		if entry.meta == nil || !s.matchesMemoryLeafObject(acc, entry.meta.Ref, entry.fetchedAt, entry.static, projFilter, dsFilter, term, allowSub, now) {
 			continue
 		}
 
 		ref := entry.meta.Ref
-		if ref.Table == "" || isTempDataset(ref.Dataset) {
-			continue
-		}
-
-		if !entry.static && s.objectListFieldsExpiredLocked(ref.Project, entry.fetchedAt, now) {
-			continue
-		}
-
-		if projFilter != "" && !strings.EqualFold(ref.Project, projFilter) {
-			continue
-		}
-
-		if dsFilter != "" && !strings.EqualFold(ref.Dataset, dsFilter) {
-			continue
-		}
-
-		if !acc.matches(ref.Table, "", term, allowSub) {
-			continue
-		}
-
 		acc.add(SearchHit{
 			Kind:      SearchKindModel,
 			Project:   ref.Project,
@@ -1243,6 +1375,8 @@ func (s *Store) collectMemoryModelHitsLocked(acc *searchAccumulator, parsed pars
 
 func qualifiedFilters(parsed parsedSearchQuery) (projFilter, dsFilter, term string) {
 	switch len(parsed.segments) {
+	case 0:
+		return "", "", ""
 	case 1:
 		return "", "", parsed.segments[0]
 	case 2:
@@ -1304,25 +1438,25 @@ func (s *Store) collectDiskSWRHits(
 	filter searchFilter,
 	capLimit int,
 	now time.Time,
-) (*searchAccumulator, bool) {
+) (*searchAccumulator, bool, bool) {
 	indexTTL := s.disk.effectiveRetentionTTL()
 	retention := max(s.disk.policy.maxTTL(), indexTTL)
 	if retention <= 0 {
-		return acc.fuzzyFallback(parsed, capLimit), false
+		return acc.fuzzyFallback(parsed, capLimit), false, false
 	}
 	db, release, err := s.disk.acquireDB(false)
 	if err != nil {
-		return acc.fuzzyFallback(parsed, capLimit), false
+		return acc.fuzzyFallback(parsed, capLimit), false, false
 	}
-	extra, queryErr := s.collectSearchSnapshot(diskReadContext(), db, acc, parsed, filter, capLimit, now, retention, indexTTL)
+	extra, hasObjectLabels, queryErr := s.collectSearchSnapshot(diskReadContext(), db, acc, parsed, filter, capLimit, now, retention, indexTTL)
 	release()
 	if queryErr != nil {
 		s.disk.resetIfCorrupt(db, queryErr)
 
-		return acc.fuzzyFallback(parsed, capLimit), false
+		return acc.fuzzyFallback(parsed, capLimit), false, false
 	}
 
-	return extra, true
+	return extra, true, hasObjectLabels
 }
 
 // collectSearchSnapshot runs both name passes on the caller's database handle.
@@ -1335,8 +1469,11 @@ func (s *Store) collectSearchSnapshot(
 	capLimit int,
 	now time.Time,
 	retention, indexTTL time.Duration,
-) (*searchAccumulator, error) {
-	var extra *searchAccumulator
+) (*searchAccumulator, bool, error) {
+	var (
+		extra           *searchAccumulator
+		hasObjectLabels bool
+	)
 	queryErr := withSearchSnapshot(ctx, db, func(conn *sql.Conn) error {
 		hasTableCache := false
 		hasObjectLists := false
@@ -1348,8 +1485,24 @@ func (s *Store) collectSearchSnapshot(
 			}
 		}
 
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM object_label_cache)").Scan(&hasObjectLabels); err != nil {
+			return err
+		}
+
 		cutoff := now.Add(-retention).UnixNano()
-		if err := s.queryOrdinaryCatalog(ctx, conn, acc, parsed, filter, cutoff, capLimit, now, indexTTL, &hasTableCache, hasObjectLists); err != nil {
+		if filter.pred.empty() {
+			if err := s.queryOrdinaryCatalog(ctx, conn, acc, parsed, filter, cutoff, capLimit, now, indexTTL, &hasTableCache, hasObjectLists); err != nil {
+				return err
+			}
+			extra = acc.fuzzyFallback(parsed, capLimit)
+			if extra == nil {
+				return nil
+			}
+
+			return s.queryFuzzyCatalog(ctx, conn, extra, parsed, cutoff, now, indexTTL, hasTableCache, hasObjectLists)
+		}
+
+		if err := s.queryPredicateCatalog(ctx, conn, acc, parsed, filter, cutoff, capLimit, now, indexTTL, &hasTableCache, hasObjectLists, hasObjectLabels); err != nil {
 			return err
 		}
 		extra = acc.fuzzyFallback(parsed, capLimit)
@@ -1357,10 +1510,10 @@ func (s *Store) collectSearchSnapshot(
 			return nil
 		}
 
-		return s.queryFuzzyCatalog(ctx, conn, extra, parsed, cutoff, now, indexTTL, hasTableCache, hasObjectLists)
+		return s.queryFuzzyPredicateCatalog(ctx, conn, extra, cutoff, now, indexTTL, hasTableCache, hasObjectLists, hasObjectLabels)
 	})
 
-	return extra, queryErr
+	return extra, hasObjectLabels, queryErr
 }
 
 // Pin both passes to one WAL snapshot. BEGIN on the reserved connection avoids
@@ -1485,13 +1638,26 @@ func (s *Store) scanProjectHits(
 	args []any,
 	maxRows int,
 ) error {
+	_, err := s.scanProjectHitsCount(ctx, db, acc, query, args, maxRows)
+
+	return err
+}
+
+func (s *Store) scanProjectHitsCount(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	query string,
+	args []any,
+	maxRows int,
+) (int, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return 0, nil
 		}
 
-		return err
+		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -1521,7 +1687,7 @@ func (s *Store) scanProjectHits(
 		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
-	return rows.Err()
+	return seen, rows.Err()
 }
 
 func (s *Store) queryDiskDatasetsSWR(
@@ -1628,13 +1794,26 @@ func (s *Store) scanDatasetHits(
 	args []any,
 	maxRows int,
 ) error {
+	_, err := s.scanDatasetHitsCount(ctx, db, acc, query, args, maxRows)
+
+	return err
+}
+
+func (s *Store) scanDatasetHitsCount(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	query string,
+	args []any,
+	maxRows int,
+) (int, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return 0, nil
 		}
 
-		return err
+		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -1666,7 +1845,7 @@ func (s *Store) scanDatasetHits(
 		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
-	return rows.Err()
+	return seen, rows.Err()
 }
 
 func (s *Store) queryDiskTablesSWR(
@@ -2109,13 +2288,27 @@ func (s *Store) scanShardGroupHits(
 	args []any,
 	maxRows int,
 ) error {
+	_, err := s.scanShardGroupHitsCount(ctx, db, acc, filter, query, args, maxRows)
+
+	return err
+}
+
+func (s *Store) scanShardGroupHitsCount(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	filter searchFilter,
+	query string,
+	args []any,
+	maxRows int,
+) (int, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return 0, nil
 		}
 
-		return err
+		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -2173,7 +2366,7 @@ func (s *Store) scanShardGroupHits(
 		}, meta)
 	}
 
-	return rows.Err()
+	return seen, rows.Err()
 }
 
 func (s *Store) scanPlainTableHits(
@@ -2184,13 +2377,26 @@ func (s *Store) scanPlainTableHits(
 	args []any,
 	maxRows int,
 ) error {
+	_, err := s.scanPlainTableHitsCount(ctx, db, acc, query, args, maxRows)
+
+	return err
+}
+
+func (s *Store) scanPlainTableHitsCount(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	query string,
+	args []any,
+	maxRows int,
+) (int, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return 0, nil
 		}
 
-		return err
+		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -2231,5 +2437,5 @@ func (s *Store) scanPlainTableHits(
 		}, searchHitMeta{fetchedAt: time.Unix(0, fetchedAt)})
 	}
 
-	return rows.Err()
+	return seen, rows.Err()
 }

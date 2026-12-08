@@ -32,8 +32,8 @@ const (
 	maxListPages           = 50
 	gcloudTokenTTL         = 5 * time.Minute
 	projectsListFields     = "etag,nextPageToken,projects(id,projectReference/projectId,friendlyName)"
-	datasetsListFields     = "etag,nextPageToken,unreachable,datasets(datasetReference,friendlyName,location,type)"
-	tablesListFields       = "etag,nextPageToken,tables(tableReference,type,friendlyName,creationTime)"
+	datasetsListFields     = "etag,nextPageToken,unreachable,datasets(datasetReference,friendlyName,location,type,labels)"
+	tablesListFields       = "etag,nextPageToken,tables(tableReference,type,friendlyName,creationTime,labels)"
 )
 
 // Sentinel errors returned by RestClient.
@@ -58,10 +58,11 @@ type DatasetRef struct {
 
 // TableSummary holds lightweight metadata returned by tables.list.
 type TableSummary struct {
-	Ref          TableRef  `json:"tableReference"`
-	Type         TableType `json:"type,omitempty"`
-	FriendlyName string    `json:"friendlyName,omitempty"`
-	CreationTime time.Time `json:"creationTime,omitzero"`
+	Ref          TableRef          `json:"tableReference"`
+	Type         TableType         `json:"type,omitempty"`
+	FriendlyName string            `json:"friendlyName,omitempty"`
+	CreationTime time.Time         `json:"creationTime,omitzero"`
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 type projectListResponse struct {
@@ -88,10 +89,11 @@ type datasetListResponse struct {
 }
 
 type tableListWireItem struct {
-	Ref          TableRef  `json:"tableReference"`
-	Type         TableType `json:"type,omitempty"`
-	FriendlyName string    `json:"friendlyName,omitempty"`
-	CreationTime FlexInt64 `json:"creationTime,omitempty"`
+	Ref          TableRef          `json:"tableReference"`
+	Type         TableType         `json:"type,omitempty"`
+	FriendlyName string            `json:"friendlyName,omitempty"`
+	CreationTime FlexInt64         `json:"creationTime,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 type tableListResponse struct {
@@ -575,6 +577,7 @@ func appendDatasetSummaries(dst []DatasetSummary, projectID string, items []Data
 		entry.FriendlyName = strings.TrimSpace(entry.FriendlyName)
 		entry.Location = strings.TrimSpace(entry.Location)
 		entry.Type = strings.ToUpper(strings.TrimSpace(entry.Type))
+		entry.Labels = normalizeLabels(entry.Labels)
 		dst = append(dst, entry)
 	}
 
@@ -736,6 +739,7 @@ func appendTableWireItems(dst []TableSummary, projectID, datasetID string, items
 			Type:         wire.Type,
 			FriendlyName: wire.FriendlyName,
 			CreationTime: createdAt,
+			Labels:       normalizeLabels(wire.Labels),
 		})
 	}
 

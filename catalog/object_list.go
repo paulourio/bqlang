@@ -206,11 +206,20 @@ func buildObjectListHit(kind SearchObjectKind, project, dataset string, entry Ob
 func (s *Store) collectMemoryObjectListsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {
 	project, dataset, term := qualifiedFilters(parsed)
 	allowSub := len(term) >= minSubstringSearchLen
+	pred := acc.filter.pred
+	hasPred := !pred.empty()
+	if hasPred && pred.hasPosLabel {
+		return
+	}
 	for k, list := range s.objectLists {
 		if !acc.filter.allowsKind(k.kind) || !acc.filter.allowsProjectLower(k.project) ||
 			(project != "" && k.project != project) ||
 			(dataset != "" && k.dataset != dataset) ||
 			s.objectListExpiredLocked(list, now) {
+			continue
+		}
+		if hasPred && (!pred.project.matchesSingle(list.project) || !pred.dataset.matchesSingle(list.dataset) ||
+			!pred.any.matchesSingleMustNotOnly(list.project) || !pred.any.matchesSingleMustNotOnly(list.dataset)) {
 			continue
 		}
 
@@ -220,9 +229,14 @@ func (s *Store) collectMemoryObjectListsLocked(acc *searchAccumulator, parsed pa
 
 func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, projLow, dsLow, term string, allowSub bool) {
 	meta := searchHitMeta{fetchedAt: list.fetchedAt}
+	pred := acc.filter.pred
+	hasPred := !pred.empty()
 	if f := acc.fuzzy; f != nil {
 		prio := f.filter.priorityOf(projLow, dsLow)
 		for _, entry := range list.entries {
+			if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, true) {
+				continue
+			}
 			tier, ok := f.matcher.tier(entry.Name)
 			if !ok {
 				continue
@@ -234,15 +248,19 @@ func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, pr
 	}
 
 	for _, entry := range list.entries {
-		if matchesSearchTerm(entry.Name, "", term, allowSub) {
-			key := searchHitKey{
-				kind:    list.kind,
-				project: projLow,
-				dataset: dsLow,
-				name:    strings.ToLower(entry.Name),
-			}
-			acc.addWithKey(key, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
+		if term != "" && !matchesSearchTerm(entry.Name, "", term, allowSub) {
+			continue
 		}
+		if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, false) {
+			continue
+		}
+		key := searchHitKey{
+			kind:    list.kind,
+			project: projLow,
+			dataset: dsLow,
+			name:    strings.ToLower(entry.Name),
+		}
+		acc.addWithKey(key, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
 	}
 }
 

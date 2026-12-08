@@ -3,6 +3,7 @@ package catalog
 import (
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -48,10 +49,11 @@ type ProjectSummary struct {
 
 // DatasetSummary holds lightweight metadata returned by datasets.list.
 type DatasetSummary struct {
-	Ref          DatasetRef `json:"datasetReference"`
-	FriendlyName string     `json:"friendlyName,omitempty"`
-	Location     string     `json:"location,omitempty"`
-	Type         string     `json:"type,omitempty"` // DEFAULT, LINKED, EXTERNAL, BIGLAKE_ICEBERG, etc.
+	Ref          DatasetRef        `json:"datasetReference"`
+	FriendlyName string            `json:"friendlyName,omitempty"`
+	Location     string            `json:"location,omitempty"`
+	Type         string            `json:"type,omitempty"` // DEFAULT, LINKED, EXTERNAL, BIGLAKE_ICEBERG, etc.
+	Labels       map[string]string `json:"labels,omitempty"`
 }
 
 // DatasetListPage holds the normalized result of a datasets.list call,
@@ -66,19 +68,20 @@ type DatasetListPage struct {
 // SearchHit represents a single project, dataset, table, shard group, routine,
 // or model matched by Store.SearchCached or Store.Search.
 type SearchHit struct {
-	Kind         SearchObjectKind `json:"kind"`
-	Project      string           `json:"project"`
-	Dataset      string           `json:"dataset,omitempty"`
-	Name         string           `json:"name"`
-	NewestShard  string           `json:"newestShard,omitempty"` // concrete latest YYYYMMDD table for shard_group
-	TableType    TableType        `json:"tableType,omitempty"`
-	RoutineType  string           `json:"routineType,omitempty"`
-	ModelType    string           `json:"modelType,omitempty"`
-	FriendlyName string           `json:"friendlyName,omitempty"`
-	Location     string           `json:"location,omitempty"`
-	ShardCount   int              `json:"shardCount,omitempty"`
-	Stale        bool             `json:"stale,omitempty"`
-	Source       SearchSource     `json:"source"`
+	Kind         SearchObjectKind  `json:"kind"`
+	Project      string            `json:"project"`
+	Dataset      string            `json:"dataset,omitempty"`
+	Name         string            `json:"name"`
+	NewestShard  string            `json:"newestShard,omitempty"` // concrete latest YYYYMMDD table for shard_group
+	TableType    TableType         `json:"tableType,omitempty"`
+	RoutineType  string            `json:"routineType,omitempty"`
+	ModelType    string            `json:"modelType,omitempty"`
+	FriendlyName string            `json:"friendlyName,omitempty"`
+	Location     string            `json:"location,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	ShardCount   int               `json:"shardCount,omitempty"`
+	Stale        bool              `json:"stale,omitempty"`
+	Source       SearchSource      `json:"source"`
 }
 
 // IndexScope targets one project, one dataset, or the full catalog (empty fields)
@@ -241,9 +244,84 @@ type CatalogIndexStatus struct {
 	LastErrorAt     time.Time     `json:"lastErrorAt,omitzero"`
 }
 
+// TextFilter matches a string case-insensitively: every Must substring must
+// appear, and no MustNot substring may appear. Zero value matches everything.
+type TextFilter struct {
+	Must    []string
+	MustNot []string
+}
+
+// Empty reports whether the filter has no positive or negative terms.
+func (f TextFilter) Empty() bool { return len(f.Must) == 0 && len(f.MustNot) == 0 }
+
+func (f TextFilter) hasEffectiveTerm() bool {
+	for _, s := range f.Must {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	for _, s := range f.MustNot {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// LabelFilter matches BigQuery resource labels case-insensitively.
+// Key and Value are substrings; either may be empty:
+//   - Key="env", Value="prod" matches a label whose key contains "env" and value contains "prod".
+//   - Key="env", Value=""     matches any label whose key contains "env".
+//   - Key="",    Value="prod" matches any label whose value contains "prod".
+//
+// A filter with both Key and Value empty is ignored.
+// Negated drops resources that carry a matching label.
+type LabelFilter struct {
+	Key     string
+	Value   string
+	Negated bool
+}
+
+// SearchPredicate narrows catalog searches across hierarchy levels, free text,
+// and labels. All non-empty fields are ANDed.
+type SearchPredicate struct {
+	Project TextFilter    // matches project ID (and project friendly name on project rows)
+	Dataset TextFilter    // matches dataset ID (and dataset friendly name on dataset rows)
+	Leaf    TextFilter    // matches any dataset leaf: table, view, MV, external, snapshot, shard group, routine, model
+	Any     TextFilter    // bare terms: each term matches project, dataset, name, or friendly name
+	Labels  []LabelFilter // matches resource labels
+}
+
+// Empty reports whether all fields of p are unconstrained.
+func (p SearchPredicate) Empty() bool {
+	if p.Project.hasEffectiveTerm() || p.Dataset.hasEffectiveTerm() || p.Leaf.hasEffectiveTerm() || p.Any.hasEffectiveTerm() {
+		return false
+	}
+
+	for _, lf := range p.Labels {
+		if strings.TrimSpace(lf.Key) != "" || strings.TrimSpace(lf.Value) != "" {
+			return false
+		}
+	}
+
+	return true
+}
+
+// SearchKindsLeaf returns every leaf SearchObjectKind matched by SearchPredicate.Leaf.
+func SearchKindsLeaf() []SearchObjectKind {
+	return []SearchObjectKind{
+		SearchKindTable,
+		SearchKindShardGroup,
+		SearchKindRoutine,
+		SearchKindModel,
+	}
+}
+
 // SearchRequest specifies parameters for Store.SearchCached and Store.Search.
 type SearchRequest struct {
 	Query                string
+	Predicate            SearchPredicate // structured filters (ANDed with Query when both are set)
 	Limit                int
 	Kinds                []SearchObjectKind
 	Projects             []string

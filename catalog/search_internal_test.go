@@ -423,7 +423,7 @@ func TestTieredByteCapEvictsTableBlobsBeforeSearchIndex(t *testing.T) {
 	opts.CacheTTLSeconds = 3600
 
 	dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-	dc.maxBytes = 240 * 1024
+	dc.maxBytes = 280 * 1024
 	dc.pruneWriteInterval = 1
 	t.Cleanup(func() { _ = dc.Close() })
 
@@ -1210,7 +1210,7 @@ func TestSearchAccumulatorFinalizeReconcilesShards(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	parsed := parseSearchQuery("ev")
-	filter := buildSearchFilter(SearchRequest{Query: "ev"}, parsed, "")
+	filter := buildSearchFilter(SearchRequest{Query: "ev"}, parsed, compiledSearchPredicate{collapseShards: true}, "")
 	acc := s.newSearchAccumulator(filter, 10)
 	acc.add(SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "events_20260501", TableType: TableTypeTable, Source: SearchSourceMemory}, searchHitMeta{fetchedAt: now})
 	acc.add(SearchHit{Kind: SearchKindTable, Project: "p", Dataset: "ds", Name: "events_20260502", TableType: TableTypeTable, Source: SearchSourceDiskCache}, searchHitMeta{fetchedAt: now})
@@ -1284,7 +1284,7 @@ func TestFuzzyQueryDiskTruncationExactBound(t *testing.T) {
 		defer release()
 
 		parsed := parseSearchQuery("p.ds.ab")
-		filter := buildSearchFilter(SearchRequest{Query: "p.ds.ab", Kinds: []SearchObjectKind{SearchKindTable}}, parsed, "")
+		filter := buildSearchFilter(SearchRequest{Query: "p.ds.ab", Kinds: []SearchObjectKind{SearchKindTable}}, parsed, compiledSearchPredicate{collapseShards: true}, "")
 		acc := store.newSearchAccumulator(filter, 50)
 		acc.fuzzy = &fuzzyCandidates{matcher: newFuzzyMatcher("ab"), filter: filter, limit: 50, byKind: make(map[SearchObjectKind]*searchTopK)}
 		cutoff := now.Add(-24 * time.Hour).UnixNano()

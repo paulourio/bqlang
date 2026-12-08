@@ -780,7 +780,7 @@ func TestQueryDiskObjectListAllocsPerRun(t *testing.T) {
 	indexTTL := store.disk.effectiveRetentionTTL()
 	cutoff := now.Add(-max(store.disk.policy.maxTTL(), indexTTL)).UnixNano()
 	parsed := parseSearchQuery("alloc_proc_")
-	filter := buildSearchFilter(SearchRequest{Query: "alloc_proc_", Kinds: []SearchObjectKind{SearchKindRoutine}, Limit: 5}, parsed, "")
+	filter := buildSearchFilter(SearchRequest{Query: "alloc_proc_", Kinds: []SearchObjectKind{SearchKindRoutine}, Limit: 5}, parsed, compiledSearchPredicate{collapseShards: true}, "")
 
 	measure := func(limit int) float64 {
 		return testing.AllocsPerRun(20, func() {

@@ -410,14 +410,6 @@ type fuzzyCandidates struct {
 	byKind  map[SearchObjectKind]*searchTopK
 }
 
-func (a *searchAccumulator) matches(name, friendly, term string, allowSubstring bool) bool {
-	if a.fuzzy != nil {
-		return a.fuzzy.matcher.matches(name)
-	}
-
-	return matchesSearchTerm(name, friendly, term, allowSubstring)
-}
-
 func (f *fuzzyCandidates) needsShardMerge(hit SearchHit) bool {
 	return f.filter.collapseShards && (hit.Kind == SearchKindShardGroup ||
 		(hit.Kind == SearchKindTable && shardBaseOf(hit.Name, hit.TableType) != ""))
@@ -460,7 +452,20 @@ func (a *searchAccumulator) fuzzyFallback(parsed parsedSearchQuery, limit int) *
 	if len(a.hits) >= limit {
 		return nil
 	}
-	matcher := newFuzzyMatcher(parsed.lastSegment())
+	var fuzzyTerm string
+	switch {
+	case !parsed.empty() && filter.pred.empty():
+		fuzzyTerm = parsed.lastSegment()
+	case parsed.empty() && !filter.pred.empty():
+		var ok bool
+		fuzzyTerm, ok = filter.pred.fuzzyTerm()
+		if !ok {
+			return nil
+		}
+	default:
+		return nil
+	}
+	matcher := newFuzzyMatcher(fuzzyTerm)
 	if matcher == nil {
 		return nil
 	}

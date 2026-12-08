@@ -631,6 +631,7 @@ type memShardGroup struct {
 	baseLow      string
 	newestShard  string
 	friendlyName string
+	labels       map[string]string
 	count        int
 	latestFetch  time.Time
 	hasStatic    bool
@@ -640,12 +641,14 @@ type memTableCollector struct {
 	store         *Store
 	acc           *searchAccumulator
 	filter        searchFilter
+	hasPred       bool
 	projFilter    string
 	dsFilter      string
 	tblTerm       string
 	allowSub      bool
 	groups        map[shardBucketKey]*memShardGroup
 	seenMemShards map[searchHitKey]struct{}
+	memLabels     map[searchHitKey]map[string]string
 	plainTopK     searchTopK
 }
 
@@ -666,10 +669,12 @@ func (s *Store) collectMemoryTableHitsLocked(
 	capLimit int,
 ) {
 	projFilter, dsFilter, tblTerm := qualifiedFilters(parsed)
+	hasPred := !filter.pred.empty()
 	c := &memTableCollector{
 		store:      s,
 		acc:        acc,
 		filter:     filter,
+		hasPred:    hasPred,
 		projFilter: projFilter,
 		dsFilter:   dsFilter,
 		tblTerm:    tblTerm,
@@ -679,7 +684,7 @@ func (s *Store) collectMemoryTableHitsLocked(
 
 	for _, entry := range s.mem {
 		if entry.meta != nil {
-			c.visitMemEntry(entry.meta.Ref, entry.meta.Type, entry.meta.FriendlyName, entry.fetchedAt, entry.static)
+			c.visitMemEntry(entry.meta.Ref, entry.meta.Type, entry.meta.FriendlyName, entry.meta.Labels, entry.fetchedAt, entry.static)
 		}
 	}
 
@@ -691,10 +696,26 @@ func (s *Store) collectMemoryTableHitsLocked(
 	c.flushGroups()
 }
 
+func (c *memTableCollector) matchesLeaf(project, dataset, name, friendly string, labels map[string]string) bool {
+	if c.acc.fuzzy != nil {
+		if !c.acc.fuzzy.matcher.matches(name) {
+			return false
+		}
+
+		return !c.hasPred || c.filter.pred.matchesLeaf(project, dataset, name, friendly, labels, true)
+	}
+	if c.tblTerm != "" && !matchesSearchTerm(name, friendly, c.tblTerm, c.allowSub) {
+		return false
+	}
+
+	return !c.hasPred || c.filter.pred.matchesLeaf(project, dataset, name, friendly, labels, false)
+}
+
 func (c *memTableCollector) visitMemEntry(
 	ref TableRef,
 	tblType TableType,
 	friendly string,
+	labels map[string]string,
 	fetchedAt time.Time,
 	static bool,
 ) {
@@ -707,18 +728,25 @@ func (c *memTableCollector) visitMemEntry(
 		return
 	}
 
+	dsLow := strings.ToLower(ref.Dataset)
+	tblLow := strings.ToLower(ref.Table)
+	if len(c.filter.pred.labels) > 0 {
+		if c.memLabels == nil {
+			c.memLabels = make(map[searchHitKey]map[string]string, 16)
+		}
+		c.memLabels[searchHitKey{project: projLow, dataset: dsLow, name: tblLow}] = labels
+	}
+
 	if tblType == "" {
 		tblType = TableTypeTable
 	}
 
 	if c.filter.collapseShards {
 		if base := shardBaseOf(ref.Table, tblType); base != "" {
-			if !c.acc.matches(base, friendly, c.tblTerm, c.allowSub) {
+			if !c.matchesLeaf(ref.Project, ref.Dataset, base, friendly, labels) {
 				return
 			}
 
-			dsLow := strings.ToLower(ref.Dataset)
-			tblLow := strings.ToLower(ref.Table)
 			if c.seenMemShards == nil {
 				c.seenMemShards = make(map[searchHitKey]struct{}, 8)
 			}
@@ -728,22 +756,21 @@ func (c *memTableCollector) visitMemEntry(
 				return
 			}
 			c.seenMemShards[shardKey] = struct{}{}
-			c.addShard(ref, projLow, dsLow, base, friendly, fetchedAt, static, true)
+			c.addShard(ref, projLow, dsLow, base, friendly, labels, fetchedAt, static, true)
 
 			return
 		}
 	}
 
-	if !c.filter.allowsKind(SearchKindTable) || !c.acc.matches(ref.Table, friendly, c.tblTerm, c.allowSub) {
+	if !c.filter.allowsKind(SearchKindTable) || !c.matchesLeaf(ref.Project, ref.Dataset, ref.Table, friendly, labels) {
 		return
 	}
 
-	dsLow := strings.ToLower(ref.Dataset)
 	c.acc.addWithKey(searchHitKey{
 		kind:    SearchKindTable,
 		project: projLow,
 		dataset: dsLow,
-		name:    strings.ToLower(ref.Table),
+		name:    tblLow,
 	}, SearchHit{
 		Kind:         SearchKindTable,
 		Project:      ref.Project,
@@ -751,6 +778,7 @@ func (c *memTableCollector) visitMemEntry(
 		Name:         ref.Table,
 		TableType:    tblType,
 		FriendlyName: friendly,
+		Labels:       cloneLabels(labels),
 		Source:       SearchSourceMemory,
 	}, searchHitMeta{fetchedAt: fetchedAt, isStatic: static})
 }
@@ -788,14 +816,12 @@ func (c *memTableCollector) visitTableListSummary(
 	allowPlain bool,
 ) {
 	tblName := ts.Ref.Table
-	tblType := ts.Type
-	if tblType == "" {
-		tblType = TableTypeTable
-	}
+	tblType := cmp.Or(ts.Type, TableTypeTable)
+	labels := c.effectiveTableLabels(scope, tblName, ts.Labels)
 
 	if c.filter.collapseShards {
 		if base := shardBaseOf(tblName, tblType); base != "" {
-			c.visitTableListShard(ts, scope, base, loadedAt)
+			c.visitTableListShard(ts, scope, base, labels, loadedAt)
 
 			return
 		}
@@ -805,38 +831,14 @@ func (c *memTableCollector) visitTableListSummary(
 		return
 	}
 
-	if f := c.acc.fuzzy; f != nil {
-		if !c.filter.collapseShards && f.matcher.datePrefix != "" {
-			if base := shardBaseOf(tblName, tblType); base != "" && !f.matcher.allowsShardDate(tblName, base) {
-				return
-			}
-		}
-		tier, ok := f.matcher.tier(tblName)
-		if !ok {
-			return
-		}
-		f.offerScored(
-			tier,
-			scope.prio,
-			scope.projLow,
-			scope.dsLow,
-			SearchHit{
-				Kind:         SearchKindTable,
-				Project:      ts.Ref.Project,
-				Dataset:      ts.Ref.Dataset,
-				Name:         tblName,
-				TableType:    tblType,
-				FriendlyName: ts.FriendlyName,
-				Source:       SearchSourceMemory,
-			},
-			searchHitMeta{fetchedAt: loadedAt, fuzzyTier: tier},
-		)
+	if c.acc.fuzzy != nil {
+		c.visitTableListFuzzy(ts, scope, tblName, tblType, labels, loadedAt)
 
 		return
 	}
 
-	tier, matched := matchAndRankSearchTerm(tblName, ts.FriendlyName, c.tblTerm, c.allowSub)
-	if !matched || c.plainTopK.canRejectUnique(tier, scope.prio, tblName, scope.projLow, scope.dsLow) {
+	tier, ok := c.matchPlainTableListTier(ts, tblName, labels)
+	if !ok || c.plainTopK.canRejectUnique(tier, scope.prio, tblName, scope.projLow, scope.dsLow) {
 		return
 	}
 
@@ -852,19 +854,99 @@ func (c *memTableCollector) visitTableListSummary(
 			Name:         tblName,
 			TableType:    tblType,
 			FriendlyName: ts.FriendlyName,
+			Labels:       cloneLabels(labels),
 			Source:       SearchSourceMemory,
 		},
 		searchHitMeta{fetchedAt: loadedAt},
 	)
 }
 
+func (c *memTableCollector) effectiveTableLabels(scope *memDatasetScope, tblName string, summaryLabels map[string]string) map[string]string {
+	if c.memLabels == nil {
+		return summaryLabels
+	}
+	if memLbl, ok := c.memLabels[searchHitKey{
+		project: scope.projLow,
+		dataset: scope.dsLow,
+		name:    strings.ToLower(tblName),
+	}]; ok {
+		return memLbl
+	}
+
+	return summaryLabels
+}
+
+func (c *memTableCollector) visitTableListFuzzy(
+	ts *TableSummary,
+	scope *memDatasetScope,
+	tblName string,
+	tblType TableType,
+	labels map[string]string,
+	loadedAt time.Time,
+) {
+	f := c.acc.fuzzy
+	if c.hasPred && !c.filter.pred.matchesLeaf(ts.Ref.Project, ts.Ref.Dataset, tblName, ts.FriendlyName, labels, true) {
+		return
+	}
+	if !c.filter.collapseShards && f.matcher.datePrefix != "" {
+		if base := shardBaseOf(tblName, tblType); base != "" && !f.matcher.allowsShardDate(tblName, base) {
+			return
+		}
+	}
+	tier, ok := f.matcher.tier(tblName)
+	if !ok {
+		return
+	}
+	f.offerScored(
+		tier,
+		scope.prio,
+		scope.projLow,
+		scope.dsLow,
+		SearchHit{
+			Kind:         SearchKindTable,
+			Project:      ts.Ref.Project,
+			Dataset:      ts.Ref.Dataset,
+			Name:         tblName,
+			TableType:    tblType,
+			FriendlyName: ts.FriendlyName,
+			Labels:       cloneLabels(labels),
+			Source:       SearchSourceMemory,
+		},
+		searchHitMeta{fetchedAt: loadedAt, fuzzyTier: tier},
+	)
+}
+
+func (c *memTableCollector) matchPlainTableListTier(ts *TableSummary, tblName string, labels map[string]string) (int, bool) {
+	if !c.hasPred {
+		return matchAndRankSearchTerm(tblName, ts.FriendlyName, c.tblTerm, c.allowSub)
+	}
+
+	var tier int
+	if c.tblTerm != "" {
+		var matched bool
+		tier, matched = matchAndRankSearchTerm(tblName, ts.FriendlyName, c.tblTerm, c.allowSub)
+		if !matched {
+			return 0, false
+		}
+	}
+	if !c.filter.pred.matchesLeaf(ts.Ref.Project, ts.Ref.Dataset, tblName, ts.FriendlyName, labels, false) {
+		return 0, false
+	}
+	if c.tblTerm == "" {
+		tier = c.filter.pred.rankTierForHit(SearchKindTable, strings.ToLower(tblName))
+	}
+
+	return tier, true
+}
+
 func (c *memTableCollector) visitTableListShard(
 	ts *TableSummary,
 	scope *memDatasetScope,
 	base string,
+	labels map[string]string,
 	loadedAt time.Time,
 ) {
-	if !c.acc.matches(base, ts.FriendlyName, c.tblTerm, c.allowSub) {
+	if !c.matchesLeaf(ts.Ref.Project, ts.Ref.Dataset, base, ts.FriendlyName, labels) {
 		return
 	}
 
@@ -877,7 +959,7 @@ func (c *memTableCollector) visitTableListShard(
 		}]
 	}
 
-	c.addShard(ts.Ref, scope.projLow, scope.dsLow, base, ts.FriendlyName, loadedAt, false, !isDuplicate)
+	c.addShard(ts.Ref, scope.projLow, scope.dsLow, base, ts.FriendlyName, labels, loadedAt, false, !isDuplicate)
 }
 
 func (c *memTableCollector) evalDatasetScope(project, dataset string) memDatasetScope {
@@ -897,6 +979,14 @@ func (c *memTableCollector) evalDatasetScope(project, dataset string) memDataset
 
 	if c.dsFilter != "" && !equalFoldLower(dataset, c.dsFilter) {
 		return scope
+	}
+
+	if c.hasPred {
+		p := c.filter.pred
+		if !p.project.matchesSingle(project) || !p.dataset.matchesSingle(dataset) ||
+			!p.any.matchesSingleMustNotOnly(project) || !p.any.matchesSingleMustNotOnly(dataset) {
+			return scope
+		}
 	}
 
 	projLow := strings.ToLower(project)
@@ -928,6 +1018,7 @@ func (c *memTableCollector) matchesScope(ref TableRef) bool {
 func (c *memTableCollector) addShard(
 	ref TableRef,
 	projLow, dsLow, base, friendly string,
+	labels map[string]string,
 	fetchedAt time.Time,
 	static, countShard bool,
 ) {
@@ -948,6 +1039,7 @@ func (c *memTableCollector) addShard(
 			baseLow:      baseLow,
 			newestShard:  ref.Table,
 			friendlyName: friendly,
+			labels:       cloneLabels(labels),
 			latestFetch:  fetchedAt,
 			hasStatic:    static,
 		}
@@ -961,6 +1053,11 @@ func (c *memTableCollector) addShard(
 	if compareShardNameRecency(ref.Table, g.newestShard) > 0 {
 		g.newestShard = ref.Table
 		g.baseName = base
+		if len(labels) > 0 {
+			g.labels = cloneLabels(labels)
+		}
+	} else if len(g.labels) == 0 && len(labels) > 0 {
+		g.labels = cloneLabels(labels)
 	}
 
 	if g.friendlyName == "" && friendly != "" {
@@ -993,6 +1090,7 @@ func (c *memTableCollector) flushGroups() {
 				NewestShard:  g.newestShard,
 				TableType:    TableTypeTable,
 				FriendlyName: g.friendlyName,
+				Labels:       cloneLabels(g.labels),
 				ShardCount:   g.count,
 				Source:       SearchSourceMemory,
 			}, meta)
@@ -1012,6 +1110,7 @@ func (c *memTableCollector) flushGroups() {
 			Name:         g.newestShard,
 			TableType:    TableTypeTable,
 			FriendlyName: g.friendlyName,
+			Labels:       cloneLabels(g.labels),
 			Source:       SearchSourceMemory,
 		}, meta)
 	}

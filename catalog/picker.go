@@ -84,7 +84,10 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 		return u
 	}
 	parsed := parseSearchQuery(req.Query)
-	if parsed.empty() {
+	pred := compileSearchPredicate(req.Predicate)
+	if parsed.empty() && pred.empty() {
+		u.Truncated = pred.truncated
+
 		return u
 	}
 	limit := req.Limit
@@ -93,7 +96,12 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 	}
 	limit = min(limit, maxSearchCachedTablesLimit)
 	now := s.now()
-	filter := buildSearchFilter(req, parsed, s.opts.DefaultProject)
+	filter := buildSearchFilter(req, parsed, pred, s.opts.DefaultProject)
+	if filter.impossible {
+		u.Truncated = pred.truncated
+
+		return u
+	}
 	acc := s.newSearchAccumulator(filter, limit)
 
 	if u.Err = ctx.Err(); u.Err != nil {
@@ -106,12 +114,15 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 		return u
 	}
 
-	var extra *searchAccumulator
+	var (
+		extra           *searchAccumulator
+		hasObjectLabels bool
+	)
 	if r.db == nil {
 		extra = acc.fuzzyFallback(parsed, limit)
 	} else {
 		indexTTL := s.disk.effectiveRetentionTTL()
-		extra, u.Err = s.collectSearchSnapshot(ctx, r.db, acc, parsed, filter, limit, now, max(indexTTL, s.disk.policy.maxTTL()), indexTTL)
+		extra, hasObjectLabels, u.Err = s.collectSearchSnapshot(ctx, r.db, acc, parsed, filter, limit, now, max(indexTTL, s.disk.policy.maxTTL()), indexTTL)
 	}
 	if u.Err = cmp.Or(u.Err, ctx.Err()); u.Err != nil {
 		return u
@@ -129,6 +140,9 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 		return u
 	}
 	u.Hits, _, u.Truncated = acc.finalize(parsed, filter, limit)
+	if hasObjectLabels && r.db != nil {
+		hydrateSearchHitLabels(ctx, r.db, u.Hits)
+	}
 	return u
 }
 
@@ -144,13 +158,31 @@ func lowerTableRef(ref TableRef) TableRef {
 // Returning false ends the walk. Each disk record is detached from SQLite before
 // decoding or calling visit. Large/corrupt records are reported as partial.
 func (r *PickerReader) WalkMetadata(ctx context.Context, visit func(*TableMeta) bool) (partial bool, err error) {
+	return r.WalkMetadataFiltered(ctx, SearchPredicate{}, visit)
+}
+
+// WalkMetadataFiltered visits cached tables matching pred's structural
+// filters (Project, Dataset, Leaf, and Labels), pushing those predicates
+// into SQLite before decoding table_cache.payload. Predicate.Any is ignored
+// here because callers match bare terms against column names and descriptions.
+func (r *PickerReader) WalkMetadataFiltered(
+	ctx context.Context,
+	pred SearchPredicate,
+	visit func(*TableMeta) bool,
+) (partial bool, err error) {
 	if r == nil {
 		return false, ctx.Err()
 	}
 	s := r.store
-	if err := ctx.Err(); err != nil || s == nil {
-		return false, err
+	if ctxErr := ctx.Err(); ctxErr != nil || s == nil {
+		return false, ctxErr
 	}
+
+	structural := pred
+	structural.Any = TextFilter{}
+	compiled := compileSearchPredicate(structural)
+	partial = compiled.truncated
+
 	cfg := s.currentIndexConfig()
 	allowed := func(ref TableRef) bool {
 		return !isTempDataset(ref.Dataset) && projectAllowedByGlobs(ref.Project, cfg.IncludeProjects, cfg.ExcludeProjects)
@@ -161,7 +193,21 @@ func (r *PickerReader) WalkMetadata(ctx context.Context, visit func(*TableMeta) 
 		retention = s.disk.effectiveRetentionTTL()
 	}
 
+	memEntries := s.snapshotRetainedMemoryTables(now, retention, allowed)
+	seen, stopped, ctxErr := walkMemoryMetadata(ctx, memEntries, compiled, visit)
+	if stopped || ctxErr != nil {
+		return partial || stopped, ctxErr
+	}
+
+	diskPartial, diskErr := r.walkDiskMetadata(ctx, now, seen, allowed, compiled, visit)
+
+	return partial || diskPartial, diskErr
+}
+
+func (s *Store) snapshotRetainedMemoryTables(now time.Time, retention time.Duration, allowed func(TableRef) bool) []*TableMeta {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	memEntries := make([]*TableMeta, 0, len(s.mem))
 	for _, entry := range s.mem {
 		m := entry.meta
@@ -173,26 +219,35 @@ func (r *PickerReader) WalkMetadata(ctx context.Context, visit func(*TableMeta) 
 			memEntries = append(memEntries, m)
 		}
 	}
-	s.mu.RUnlock()
 
-	seen := make(map[TableRef]bool, len(memEntries))
+	return memEntries
+}
+
+func walkMemoryMetadata(
+	ctx context.Context,
+	memEntries []*TableMeta,
+	compiled compiledSearchPredicate,
+	visit func(*TableMeta) bool,
+) (seen map[TableRef]bool, stopped bool, err error) {
+	seen = make(map[TableRef]bool, len(memEntries))
 	for _, m := range memEntries {
-		if err := ctx.Err(); err != nil {
-			return partial, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return seen, false, ctxErr
 		}
 		lowerRef := lowerTableRef(m.Ref)
 		if seen[lowerRef] {
 			continue
 		}
 		seen[lowerRef] = true
+		if !compiled.empty() && !compiled.matchesTableStructural(m.Ref, m.Labels) {
+			continue
+		}
 		if !visit(m) {
-			return true, ctx.Err()
+			return seen, true, ctx.Err()
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return partial, err
-	}
-	return r.walkDiskMetadata(ctx, now, seen, allowed, visit)
+
+	return seen, false, ctx.Err()
 }
 
 type pickerDiskMetaRow struct {
@@ -208,6 +263,7 @@ func (r *PickerReader) walkDiskMetadata(
 	now time.Time,
 	seen map[TableRef]bool,
 	allowed func(TableRef) bool,
+	pred compiledSearchPredicate,
 	visit func(*TableMeta) bool,
 ) (partial bool, err error) {
 	s := r.store
@@ -217,10 +273,14 @@ func (r *PickerReader) walkDiskMetadata(
 	retention := s.disk.effectiveRetentionTTL()
 	cutoff := now.Add(-max(s.disk.policy.maxTTL(), retention)).UnixNano()
 
-	pageStmt, err := r.db.PrepareContext(ctx, `SELECT rowid, project_lower, dataset_lower, table_lower, project, dataset, table_name, fetched_at, length(payload)
+	predSQL, predArgs := pred.structuralTablePredicateSQL("table_cache")
+	//nolint:gosec // predSQL contains only static parameterized SQL clauses.
+	pageQuery := `SELECT rowid, project_lower, dataset_lower, table_lower, project, dataset, table_name, fetched_at, length(payload)
  FROM table_cache
- WHERE rowid > ? AND fetched_at >= ? AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
- ORDER BY rowid LIMIT 64`)
+ WHERE rowid > ? AND fetched_at >= ? AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + predSQL + `
+ ORDER BY rowid LIMIT 64`
+
+	pageStmt, err := r.db.PrepareContext(ctx, pageQuery)
 	if err != nil {
 		return partial, fmt.Errorf("prepare retained tables: %w", err)
 	}
@@ -241,8 +301,11 @@ func (r *PickerReader) walkDiskMetadata(
 		allowed:     allowed,
 		visit:       visit,
 		payloadStmt: payloadStmt,
+		predArgs:    predArgs,
+		pageArgs:    make([]any, 2+len(predArgs)),
 		batch:       make([]pickerDiskMetaRow, 0, pickerDiskPageSize),
 	}
+	copy(w.pageArgs[2:], predArgs)
 
 	var cursor int64
 	for {
@@ -275,6 +338,8 @@ type diskMetaWalker struct {
 	allowed     func(TableRef) bool
 	visit       func(*TableMeta) bool
 	payloadStmt *sql.Stmt
+	predArgs    []any
+	pageArgs    []any
 	scanRow     pickerDiskMetaRow
 	batch       []pickerDiskMetaRow
 	payload     []byte
@@ -285,7 +350,9 @@ type diskMetaWalker struct {
 
 func (w *diskMetaWalker) readPage(pageStmt *sql.Stmt, cursor, cutoff int64) error {
 	w.batch = w.batch[:0]
-	rows, err := pageStmt.QueryContext(w.ctx, cursor, cutoff)
+	w.pageArgs[0] = cursor
+	w.pageArgs[1] = cutoff
+	rows, err := pageStmt.QueryContext(w.ctx, w.pageArgs...)
 	if err != nil {
 		return err
 	}

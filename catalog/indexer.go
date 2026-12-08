@@ -1581,16 +1581,21 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 	statusOverride string,
 ) {
 	key := strings.ToLower(project + "." + dataset)
+	tables := page.Tables
+	if !healVPC && len(tables) > 0 {
+		tables = idx.preserveExistingTableLabels(key, project, dataset, tables)
+	}
+
 	idx.store.mu.Lock()
 	delete(idx.store.negCache, "list:tables:"+key)
-	idx.store.putTableListLocked(key, page.Tables, fetchStarted, page.Truncated)
+	idx.store.putTableListLocked(key, tables, fetchStarted, page.Truncated)
 	idx.store.mu.Unlock()
 
 	if idx.store.disk == nil {
 		return
 	}
 
-	idx.store.disk.putTableListWithFlags(project, dataset, page.Tables, page.Truncated, fetchStarted)
+	idx.store.disk.putTableListWithOptions(project, dataset, tables, page.Truncated, healVPC, fetchStarted)
 	if healVPC {
 		idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
 	}
@@ -1623,6 +1628,48 @@ func (idx *catalogIndexer) persistDatasetTablesPage(
 		FetchedAt:       fetchStarted.UnixNano(),
 		ExpiresAt:       fetchStarted.Add(ttl).UnixNano(),
 	}, fetchStarted)
+}
+
+func (idx *catalogIndexer) preserveExistingTableLabels(key, project, dataset string, tables []TableSummary) []TableSummary {
+	existing := idx.existingDatasetTableLabels(key, project, dataset)
+	if len(existing) == 0 {
+		return tables
+	}
+
+	out := make([]TableSummary, len(tables))
+	for i, ts := range tables {
+		if len(ts.Labels) == 0 {
+			if labels := existing[strings.ToLower(ts.Ref.Table)]; len(labels) > 0 {
+				ts.Labels = cloneLabels(labels)
+			}
+		}
+		out[i] = ts
+	}
+
+	return out
+}
+
+func (idx *catalogIndexer) existingDatasetTableLabels(key, project, dataset string) map[string]map[string]string {
+	var existing map[string]map[string]string
+	if idx.store.disk != nil {
+		existing = idx.store.disk.loadDatasetTableLabels(project, dataset)
+	}
+
+	idx.store.mu.RLock()
+	if entry, ok := idx.store.tableLists[key]; ok {
+		for _, ts := range entry.tables {
+			if len(ts.Labels) == 0 {
+				continue
+			}
+			if existing == nil {
+				existing = make(map[string]map[string]string)
+			}
+			existing[strings.ToLower(ts.Ref.Table)] = cloneLabels(ts.Labels)
+		}
+	}
+	idx.store.mu.RUnlock()
+
+	return existing
 }
 
 func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, err error, now time.Time) bool {
