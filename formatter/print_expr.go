@@ -863,11 +863,35 @@ func (p *printer) printDelimitedQuery(q *googlesql.ASTQuery, hint *googlesql.AST
 	openTok, closeTok := subqueryDelimiters(q)
 	p.println(openTok)
 	p.incDepth()
-	p.accept(hint, d)
-	p.accept(q, d)
+
+	pp := p.nest()
+	pp.accept(hint, d)
+	pp.acceptNested(q, d)
+	aligned := pp.alignEncoded(pp.encoded())
+
+	if aligned != "" {
+		if indent := p.indentEncoded(); indent != "" && strings.IndexByte(aligned, '\n') >= 0 {
+			aligned = strings.ReplaceAll(aligned, "\n", "\n"+indent)
+		}
+
+		p.print(aligned)
+	}
+
 	p.decDepth()
 	p.println("")
 	p.print(closeTok)
+}
+
+func (p *printer) indentEncoded() string {
+	n := p.fmt.depth * p.fmt.indentWidth()
+	if n <= 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	p.fmt.sentinels.indent.writeSpaces(&b, n)
+
+	return b.String()
 }
 
 func subqueryDelimiters(q *googlesql.ASTQuery) (string, string) {
