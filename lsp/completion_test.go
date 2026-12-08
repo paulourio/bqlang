@@ -424,3 +424,41 @@ func TestServerCompletionCatalogSearchProgress(t *testing.T) {
 	assert.Equal(t, catalog.SearchPhaseDone, coldHist[len(coldHist)-1].Phase)
 	assert.GreaterOrEqual(t, coldHist[len(coldHist)-1].Matches, 1)
 }
+
+func TestServerCompletionAfterClosedBacktickAndFromTable(t *testing.T) {
+	t.Parallel()
+
+	wsDir, cfgPath, lspOpts := setupTestWorkspace(t)
+	lspOpts.CostEstimationEnabled = false
+	c := startTestServer(t, lsp.ServerOptions{ConfigPath: cfgPath, DefaultLSPOptions: lspOpts})
+
+	initResp := c.call("initialize", defaultInitParams(wsDir))
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", struct{}{})
+
+	openAndComplete := func(name, text string) []wireCompletionItem {
+		uri := pathToURI(filepath.Join(wsDir, name))
+		c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+			TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "bqlang", Version: 1, Text: text},
+		})
+
+		return completeAt(t, c, uri, lsp.Position{Line: 0, Character: len(text)})
+	}
+
+	// Closing backtick fires the "`" trigger character and must return no completions.
+	assert.Empty(t, openAndComplete("closed_from.sql", "FROM `events`"))
+	assert.Empty(t, openAndComplete("closed_select_from.sql", "SELECT * FROM `events`"))
+	assert.Empty(t, openAndComplete("explicit_as.sql", "SELECT * FROM `events` AS "))
+
+	// After space following FROM `events`, only post-FROM clause keywords are offered.
+	items := openAndComplete("after_from_space.sql", "SELECT * FROM `events` ")
+	labels := make([]string, 0, len(items))
+	for _, it := range items {
+		labels = append(labels, it.Label)
+	}
+	assert.Contains(t, labels, "WHERE")
+	assert.Contains(t, labels, "AS")
+	assert.NotContains(t, labels, "ABS")
+	assert.NotContains(t, labels, "COALESCE")
+	assert.NotContains(t, labels, "event_date")
+}

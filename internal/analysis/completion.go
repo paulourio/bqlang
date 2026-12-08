@@ -85,6 +85,10 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool,
 		return withEdits(finalizeCompletions(items, false), prefixStart), nil
 	}
 
+	if isAfterClosedBacktick(snap.Text, snap.Tokens, origOff) {
+		return &CompletionList{IsIncomplete: false, Items: []CompletionItem{}}, nil
+	}
+
 	branchSnap, stmtSQL, localOff := completionBranchAndStatementSlice(snap, origOff)
 	effPrintOpts := statementPrintOptions(branchSnap, origOff)
 
@@ -126,16 +130,16 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool,
 	// capture pending refs before the first run so a fetch that finishes
 	// mid-run still triggers the retry.
 	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, wait)
-	items := e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
-	if wait && len(pending) > 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
+	items, needsTableSchema := e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
+	if wait && needsTableSchema && len(pending) > 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
 		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
 		cleanStmtSQL = repairCursorBacktickStatement(stmtSQL, localOff)
 		effPrintOpts = statementPrintOptions(branchSnap, origOff)
-		items = e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
+		items, needsTableSchema = e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	}
 
-	isIncomplete := hasPendingCompletionTables(branchSnap, cleanStmtSQL)
+	isIncomplete := needsTableSchema && hasPendingCompletionTables(branchSnap, cleanStmtSQL)
 	return finalizeSQLCompletionResult(
 		snap,
 		items,
@@ -206,7 +210,7 @@ func (e *Engine) runSQLCompletion(
 	cleanStmtSQL string,
 	origOff int,
 	localOff int,
-) []CompletionItem {
+) ([]CompletionItem, bool) {
 	var (
 		isAtPipe    bool
 		pipeItems   []CompletionItem
@@ -229,12 +233,12 @@ func (e *Engine) runSQLCompletion(
 	wasm.MaybeReclaim(len(stmtSQL))
 
 	if isAtPipe {
-		return pipeItems
+		return pipeItems, true
 	}
 
 	if phantomAST != nil {
 		if cursorID := findPhantomIdentifierFlat(phantomAST, prefixStart); cursorID != sqlir.InvalidNode {
-			return completeFromPhantomFlatAST(branchSnap, phantomAST, cursorID, origOff, pipeCols)
+			return completeFromPhantomFlatAST(branchSnap, phantomAST, cursorID, stmtSQL, localOff, origOff, pipeCols)
 		}
 	}
 
@@ -840,9 +844,15 @@ func completeTokenFallback(
 	origOff int,
 	localOff int,
 	pipeCols []pipeColumnInfo,
-) []CompletionItem {
+) ([]CompletionItem, bool) {
 	if bt, inBT := inspectCursorBacktick(stmtSQL, nil, localOff); inBT {
-		return completeBacktickTokenFallback(snap, stmtSQL, cleanStmtSQL, bt, origOff, pipeCols)
+		if localOff > 0 && localOff <= len(stmtSQL) {
+			if ptCtx, ok := detectPostTableFromTokens(stmtSQL[:localOff]); ok {
+				return completePostTableContext(ptCtx), false
+			}
+		}
+
+		return completeBacktickTokenFallback(snap, stmtSQL, cleanStmtSQL, bt, origOff, pipeCols), true
 	}
 
 	prefix := ""
@@ -851,11 +861,15 @@ func completeTokenFallback(
 	}
 
 	if items, ok := completeQualifiedFromTokens(snap, cleanStmtSQL, prefix); ok {
-		return items
+		return items, true
 	}
 
 	if isAfterTableKeyword(prefix) {
-		return completeTablePathsFlat(snap, nil, nil)
+		return completeTablePathsFlat(snap, nil, nil), false
+	}
+
+	if ptCtx, ok := detectPostTableFromTokens(prefix); ok {
+		return completePostTableContext(ptCtx), false
 	}
 
 	var items []CompletionItem
@@ -878,7 +892,7 @@ func completeTokenFallback(
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
 
-	return items
+	return items, true
 }
 
 func appendTokenFallbackTableColumns(
