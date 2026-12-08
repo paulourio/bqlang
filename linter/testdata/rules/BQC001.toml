@@ -78,3 +78,21 @@ SELECT u.user_id
   FROM users AS u
  WHERE u.user_id NOT IN (SELECT i.user_id FROM items AS i);
 """
+
+[[cases]]
+description = "CTE IS NOT NULL filter and equality predicate in subquery suppress BQC001"
+kind = "negative"
+resolve = true
+input = """
+WITH
+  cte AS (
+    SELECT i.user_id
+      FROM items AS i
+     WHERE i.user_id IS NOT NULL
+     GROUP BY i.user_id
+  )
+SELECT u.user_id
+  FROM users AS u
+ WHERE u.user_id NOT IN (SELECT c.user_id FROM cte AS c WHERE c.user_id = 1)
+   AND u.user_id NOT IN (SELECT c.user_id FROM cte AS c);
+"""

@@ -465,12 +465,13 @@ func (s *layoutScanner) onJinjaExprOpen(text string) {
 
 	s.sawAnyCode = true
 	s.prevLineEndedArrow = false
+	tokCol := s.col - runeLen(text)
 	if !s.lineHasCode {
 		s.lineHasCode = true
-		s.lineFirstCol = s.col - runeLen(text)
+		s.lineFirstCol = tokCol
 		s.lineAnchorCol = s.lineFirstCol
 	}
-	s.afterSemicolon = false
+	s.markExprToken(tokCol)
 	s.prevWasDot = false
 	s.prevWasAs = false
 	s.prevKW = kwOther
@@ -496,14 +497,14 @@ func (s *layoutScanner) handlePunct(text string, tokCol int) {
 
 	switch ch {
 	case '(':
-		s.afterSemicolon = false
+		s.markExprToken(tokCol)
 		s.pushOpenParen(tokCol)
 		s.setSimplePunctState(kwOpenParen)
 	case ')':
 		s.popMatchingParen()
 		s.setSimplePunctState(kwCloseParen)
 	case '[':
-		s.afterSemicolon = false
+		s.markExprToken(tokCol)
 		s.pushOpenBracket(tokCol)
 		s.setSimplePunctState(kwOpenBracket)
 	case ']':
@@ -1160,6 +1161,7 @@ func (s *layoutScanner) openQuery(tokCol, kwLen int, clause queryClause) {
 }
 
 func (s *layoutScanner) onCase(tokCol int) {
+	s.markExprToken(tokCol)
 	proc := s.atBlockStatementStart()
 	whenCol := tokCol
 	if s.opts.IndentCaseWhen {
@@ -1292,7 +1294,7 @@ func (s *layoutScanner) onQueryClause(kw layoutKW, rawLen, tokCol int, wasAs boo
 	q.clauseFirstExprCol = 0
 	q.hasOn = false
 
-	if tokCol == s.lineFirstCol {
+	if tokCol == s.lineFirstCol && tokCol < q.riverEnd {
 		q.riverBroken = false
 		q.operandCol = tokCol + rawLen + 1
 		if q.riverEnd < tokCol+rawLen {
@@ -1327,19 +1329,7 @@ func (s *layoutScanner) onLogicalOp(rawLen, tokCol int) {
 	if q == nil {
 		return
 	}
-	if q.hasOn {
-		q.onOperandCol = max(q.onOperandCol, tokCol+rawLen+1)
-		s.lineAnchorCol = q.onOperandCol
-
-		return
-	}
-	if q.clause == clauseWhere || q.clause == clauseHaving || q.clause == clauseQualify {
-		q.operandCol = max(q.operandCol, tokCol+rawLen+1)
-		s.lineAnchorCol = q.operandCol
-
-		return
-	}
-	if q.clause == clauseSelect {
+	if q.hasOn || q.clause == clauseWhere || q.clause == clauseHaving || q.clause == clauseQualify || q.clause == clauseSelect {
 		s.lineAnchorCol = tokCol + rawLen + 1
 	}
 }
@@ -1725,6 +1715,9 @@ func applyWithDefaultRule(top *layoutFrame, kw1 layoutKW, k1 syntax.TokenKind, i
 func applyQuerySpecialDefaultRule(top *layoutFrame, kw1 layoutKW, k1 syntax.TokenKind) (col int, handled, ok bool) {
 	if top.kind != frameQuery {
 		return 0, false, false
+	}
+	if top.hasOn && k1 == syntax.TokenOperator {
+		return top.onOperandCol, true, true
 	}
 	if top.clause == clauseInsert {
 		return applyInsertDefaultRule(top, kw1, k1)
