@@ -2,6 +2,20 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.23.0] - 2026-12-08
+
+### Added
+
+- Optional settings `external_information_schema_columns_id` and `external_information_schema_columns_partition` (with camelCase aliases in LSP client configuration and the bundled VS Code extension, documented in `docs/config.md`, `docs/view-partition-discovery.md`, and `lsp/PROTOCOL.md`) let `catalog.Store` ingest a bounded daily snapshot of partitioning and clustering metadata on cold load. The store persists snapshot rows in SQLite `cache.db`, detects standard or custom column names, partition predicate types, boolean flags, and job location (with one fallback from a 1-day slice to a 2-day slice when empty), records `PartitionSource` provenance on `TableMeta` so external metadata supersedes prior heuristic or legacy view cache entries, and copies the contiguous leading prefix of matching clustering columns onto single-table views while preserving `RequirePartitionFilter`.
+
+### Fixed
+
+- Delimited subqueries in the formatter (`IN`, `NOT IN`, `EXISTS`, `ARRAY`, scalar, and quantified `ANY`/`ALL`/`SOME`) align inside a dedicated nested printer and indent each non-empty line via `indentCodec.indentLines`. That isolation stops raw query clause cells from leaking into left-aligned `WHERE ... AND ...` contexts, keeps indentation intact on clauses wider than `SELECT` (such as `QUALIFY`), prevents function-call left-hand operands (`COALESCE(...) IN (...)`) from shifting on the opening line, and preserves linear allocation scaling on deeply nested subqueries.
+- Binary expression comment flushing (`flushCommentsBeforeOperator`) skips closing parentheses alongside whitespace when locating the operator token. Trailing comments after parenthesized left-hand operands stay idempotent across repeated formatting passes.
+- `formatter.LineLayout` keeps `operandCol` and `onOperandCol` fixed across consecutive `AND`/`OR` lines rather than ratcheting four columns right on each Enter+paste edit. It also guards `onQueryClause` from widening the clause river past `riverEnd`, records `clauseFirstExprCol` on group, `CASE`, and template openers, and aligns operator continuations inside `JOIN ... ON` to `onOperandCol`.
+- Rule `BQC001` (`not-in-nullable-subquery`) analyzes three-valued logic predicates across `WHERE`, `HAVING`, `QUALIFY`, inner-join `ON`/`USING`, and pipe `WHERE` clauses, and propagates bounded non-nullability through CTEs, derived tables, set operations, and safe pipe stages. Unsafe shapes (`ROLLUP`/`CUBE`/`GROUPING SETS`, outer-join nullable sides, `NOT(AND)`, empty-set `NOT IN`, and correlated outer qualifiers) still emit warnings.
+- Completion returns an empty list after closed backtick identifiers and explicit `AS` alias keywords. After completed table references in `FROM`, `JOIN`, or DML target clauses, it suggests only valid following SQL clause keywords without waiting on cold table schemas.
+
 ## [1.22.0] - 2026-12-08
 
 ### Added
