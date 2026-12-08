@@ -750,6 +750,78 @@ func TestRegressions(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, got, got2)
 		})
+
+		t.Run("Scalar, EXISTS, and IN subqueries inside WHERE AND right-align their clauses", func(t *testing.T) {
+			t.Parallel()
+
+			input := "SELECT * FROM t " +
+				"WHERE a > 0 " +
+				"AND (SELECT COUNT(*) FROM u WHERE u.id = t.id AND u.val > 0) > 0 " +
+				"AND EXISTS(SELECT 1 FROM v WHERE v.id = t.id) " +
+				"AND t.id IN (SELECT id FROM w WHERE w.active = TRUE) " +
+				"AND b > 0"
+			want := "SELECT *\n" +
+				"  FROM t\n" +
+				" WHERE a > 0\n" +
+				"   AND (\n" +
+				"         SELECT COUNT(*)\n" +
+				"           FROM u\n" +
+				"          WHERE u.id  = t.id\n" +
+				"            AND u.val > 0\n" +
+				"       ) > 0\n" +
+				"   AND EXISTS(\n" +
+				"         SELECT 1\n" +
+				"           FROM v\n" +
+				"          WHERE v.id = t.id\n" +
+				"       )\n" +
+				"   AND t.id IN (\n" +
+				"         SELECT id\n" +
+				"           FROM w\n" +
+				"          WHERE w.active = TRUE\n" +
+				"       )\n" +
+				"   AND b > 0\n"
+
+			got, err := formatter.Format(input, opts)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+
+			got2, err := formatter.Format(got, opts)
+			require.NoError(t, err)
+			assert.Equal(t, got, got2)
+		})
+
+		t.Run("Trailing comments after parenthesized binary LHS before operator stay idempotent", func(t *testing.T) {
+			t.Parallel()
+
+			unaligned := formatter.DefaultPrintOptions()
+			unaligned.AlignLogicalWithClauses = false
+
+			input := "SELECT *\n" +
+				"FROM t\n" +
+				"WHERE a > 0 -- c1\n" +
+				"  AND (\n" +
+				"    b -- c2\n" +
+				"    + c -- c3\n" +
+				"  ) > 0\n" +
+				"  AND d > 0\n"
+
+			for _, tc := range []struct {
+				name string
+				opts *formatter.PrintOptions
+			}{
+				{name: "aligned", opts: opts},
+				{name: "unaligned", opts: unaligned},
+			} {
+				got, err := formatter.Format(input, tc.opts)
+				require.NoError(t, err, tc.name)
+				assert.Contains(t, got, "+ c)", tc.name)
+				assert.Contains(t, got, "-- c3\n", tc.name)
+
+				got2, err := formatter.Format(got, tc.opts)
+				require.NoError(t, err, tc.name)
+				assert.Equal(t, got, got2, tc.name)
+			}
+		})
 	})
 
 	t.Run("Delimited subqueries isolate clause alignment from enclosing expressions", func(t *testing.T) {

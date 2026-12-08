@@ -99,14 +99,16 @@ func TestCompletionFollowsConfiguredCase(t *testing.T) {
 	t.Run("keywords and built-in functions take their styles", func(t *testing.T) {
 		t.Parallel()
 
-		got := completeByKind(t, eng, lowerCfg, "SELECT d.OrderID"+from+" WH", "d WH")
-		require.NotEmpty(t, got[analysis.CompletionKindKeyword])
-		for _, kw := range got[analysis.CompletionKindKeyword] {
+		gotKW := completeByKind(t, eng, lowerCfg, "SELECT d.OrderID"+from+" WH", "d WH")
+		require.NotEmpty(t, gotKW[analysis.CompletionKindKeyword])
+		for _, kw := range gotKW[analysis.CompletionKindKeyword] {
 			assert.Equal(t, strings.ToLower(kw), kw, "keyword %q", kw)
 		}
+		assert.Empty(t, gotKW[analysis.CompletionKindFunction], "post-FROM clause must not suggest functions")
 
-		assert.Contains(t, got[analysis.CompletionKindFunction], "array_agg")
-		assert.NotContains(t, got[analysis.CompletionKindFunction], "ARRAY_AGG")
+		gotExpr := completeByKind(t, eng, lowerCfg, "SELECT d.OrderID"+from+" WHERE ", "WHERE ")
+		assert.Contains(t, gotExpr[analysis.CompletionKindFunction], "array_agg")
+		assert.NotContains(t, gotExpr[analysis.CompletionKindFunction], "ARRAY_AGG")
 	})
 
 	t.Run("namespace members are cased as the qualified name", func(t *testing.T) {
