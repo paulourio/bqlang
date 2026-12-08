@@ -22,6 +22,12 @@ type DirectiveProblem struct {
 	Message string
 }
 
+type stmtByteRange struct {
+	lineStart int
+	end       int
+	hasSemi   bool
+}
+
 // DirectiveOverlay holds the resolved configuration after applying `-- bqlang:`
 // directives from a SQL document.
 type DirectiveOverlay struct {
@@ -35,6 +41,17 @@ type DirectiveOverlay struct {
 	// Problems lists every directive problem across the file (syntax, placement,
 	// unknown/disallowed keys, and invalid values).
 	Problems []DirectiveProblem
+
+	stmts     []stmtByteRange
+	skipFile  bool
+	stmtSkip  map[int]bool
+	offRanges []directives.FormatOffRange
+}
+
+// ContainsDirectiveMarker reports whether src contains a case-insensitive
+// "bqlang:" directive marker.
+func ContainsDirectiveMarker(src string) bool {
+	return syntax.ContainsDirectiveMarker(src)
 }
 
 // ForStatement returns the effective configuration for top-level statement
@@ -49,6 +66,76 @@ func (o *DirectiveOverlay) ForStatement(stmtIndex int) *LoadedConfig {
 	}
 
 	return o.File
+}
+
+// StatementAtOffset returns the 0-based top-level statement index covering
+// byteOffset (including leading horizontal indentation on a statement's first
+// line and trailing lines of an unterminated statement), or -1 when byteOffset
+// lies outside every statement.
+func (o *DirectiveOverlay) StatementAtOffset(byteOffset int) int {
+	if o == nil || byteOffset < 0 {
+		return -1
+	}
+
+	for i, sp := range o.stmts {
+		if byteOffset < sp.lineStart {
+			return -1
+		}
+
+		if byteOffset < sp.end {
+			return i
+		}
+
+		if !sp.hasSemi && (i+1 == len(o.stmts) || byteOffset < o.stmts[i+1].lineStart) {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// ForOffset returns the effective configuration at byteOffset, applying any
+// statement-scoped overrides for StatementAtOffset(byteOffset) and falling
+// back to File.
+func (o *DirectiveOverlay) ForOffset(byteOffset int) *LoadedConfig {
+	if o == nil {
+		return nil
+	}
+
+	if len(o.Statements) > 0 {
+		if si := o.StatementAtOffset(byteOffset); si >= 0 {
+			return o.ForStatement(si)
+		}
+	}
+
+	return o.File
+}
+
+// IsFormatSkippedAt reports whether formatting is disabled at byteOffset by a
+// file-level `format skip`, a statement-level `format skip`, or an active
+// `format off` .. `format on` region.
+func (o *DirectiveOverlay) IsFormatSkippedAt(byteOffset int) bool {
+	if o == nil || byteOffset < 0 {
+		return false
+	}
+
+	if o.skipFile {
+		return true
+	}
+
+	for _, r := range o.offRanges {
+		if byteOffset >= r.StartByte && byteOffset <= r.EndByte {
+			return true
+		}
+	}
+
+	if len(o.stmtSkip) > 0 {
+		if si := o.StatementAtOffset(byteOffset); si >= 0 && o.stmtSkip[si] {
+			return true
+		}
+	}
+
+	return false
 }
 
 // disallowedDirectiveReasons maps configuration schema paths that cannot be
@@ -151,9 +238,16 @@ func (c *LoadedConfig) ResolveDirectives(src string) *DirectiveOverlay {
 		return &DirectiveOverlay{File: c}
 	}
 
-	idx := directives.ParseSource(src)
+	tokens, mask := syntax.ScanWithFlags(src)
+	if !mask.Has(syntax.MaskHasDirective) {
+		return &DirectiveOverlay{File: c}
+	}
 
-	return c.resolveDirectiveIndex(idx)
+	li := syntax.NewLineIndex(src)
+	stmts := syntax.SplitStatements(src, tokens)
+	idx := directives.Parse(src, tokens, mask, li, stmts)
+
+	return c.resolveDirectiveIndex(src, idx, stmts)
 }
 
 // ResolveDirectivesWithTokens is like ResolveDirectives using pre-scanned
@@ -172,9 +266,17 @@ func (c *LoadedConfig) ResolveDirectivesWithTokens(
 		return &DirectiveOverlay{File: c}
 	}
 
+	if stmts == nil {
+		if tokens == nil {
+			tokens, _ = syntax.ScanWithFlags(src)
+		}
+
+		stmts = syntax.SplitStatements(src, tokens)
+	}
+
 	idx := directives.Parse(src, tokens, mask, li, stmts)
 
-	return c.resolveDirectiveIndex(idx)
+	return c.resolveDirectiveIndex(src, idx, stmts)
 }
 
 // ApplyDirectives returns a copy of c with file-level `-- bqlang:` directives
@@ -185,10 +287,25 @@ func (c *LoadedConfig) ApplyDirectives(src string) (*LoadedConfig, []DirectivePr
 	return ov.File, ov.Problems
 }
 
-func (c *LoadedConfig) resolveDirectiveIndex(idx *directives.Index) *DirectiveOverlay {
+func (c *LoadedConfig) resolveDirectiveIndex(src string, idx *directives.Index, stmts []syntax.StatementSpan) *DirectiveOverlay {
 	ov := &DirectiveOverlay{File: c}
 	if idx == nil || !idx.HasAny() {
 		return ov
+	}
+
+	ov.skipFile = idx.FormatSkipFile
+	ov.stmtSkip = idx.StmtFormatSkip
+	ov.offRanges = idx.FormatOffRanges
+
+	if len(stmts) > 0 && (len(idx.StmtSettings) > 0 || len(idx.StmtFormatSkip) > 0) {
+		ov.stmts = make([]stmtByteRange, len(stmts))
+		for i, sp := range stmts {
+			ov.stmts[i] = stmtByteRange{
+				lineStart: extendStmtLineStart(src, sp.Start),
+				end:       sp.End,
+				hasSemi:   sp.HasSemicolon,
+			}
+		}
 	}
 
 	for _, p := range idx.Problems {
@@ -598,4 +715,23 @@ func stringFromScalar(val any, raw string) string {
 	default:
 		return raw
 	}
+}
+
+func extendStmtLineStart(src string, stmtStart int) int {
+	if stmtStart <= 0 || stmtStart > len(src) {
+		return stmtStart
+	}
+
+	lineStart := stmtStart
+	for lineStart > 0 && src[lineStart-1] != '\n' {
+		lineStart--
+	}
+
+	for i := lineStart; i < stmtStart; i++ {
+		if src[i] != ' ' && src[i] != '\t' {
+			return stmtStart
+		}
+	}
+
+	return lineStart
 }
