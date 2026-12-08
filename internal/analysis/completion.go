@@ -119,22 +119,23 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool,
 		return withEdits(list, start), nil
 	}
 
-	cleanStmtSQL, repairedBT := repairCursorBacktickStatement(stmtSQL, localOff)
+	cleanStmtSQL := repairCursorBacktickStatement(stmtSQL, localOff)
 
-	// Note the pending tables before the first run: a fetch that completes
-	// during it is no longer pending afterwards, and the retry must still
-	// see it.
-	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, wait && repairedBT)
+	// Prewarm missing FROM/JOIN tables on interactive completion so broken
+	// statements (such as "SELECT a, |\n FROM t") still fetch schemas, and
+	// capture pending refs before the first run so a fetch that finishes
+	// mid-run still triggers the retry.
+	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, wait)
 	items := e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
-	if wait && len(items) == 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
+	if wait && len(pending) > 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
 		branchSnap, stmtSQL, localOff = completionBranchAndStatementSlice(snap, origOff)
-		cleanStmtSQL, _ = repairCursorBacktickStatement(stmtSQL, localOff)
+		cleanStmtSQL = repairCursorBacktickStatement(stmtSQL, localOff)
 		effPrintOpts = statementPrintOptions(branchSnap, origOff)
 		items = e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	}
 
-	isIncomplete := (len(items) == 0 || !wait) && hasPendingCompletionTables(branchSnap, cleanStmtSQL)
+	isIncomplete := hasPendingCompletionTables(branchSnap, cleanStmtSQL)
 	return finalizeSQLCompletionResult(
 		snap,
 		items,
@@ -250,7 +251,7 @@ func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL strin
 	}
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
-	refs := extractTableRefsFromTokens(stmtSQL, defProj, defDS)
+	refs := extractTableRefsFromTokensWithTemps(stmtSQL, defProj, defDS, snapshotTempTableNames(snap))
 	var pending []catalog.TableRef
 	for _, ref := range refs {
 		if prewarmMisses && !snap.Store.IsPending(ref) {
@@ -265,6 +266,21 @@ func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL strin
 	}
 
 	return pending
+}
+
+func snapshotTempTableNames(snap *DocumentSnapshot) map[string]struct{} {
+	if snap == nil || len(snap.TempTables) == 0 {
+		return nil
+	}
+
+	temps := make(map[string]struct{}, len(snap.TempTables))
+	for _, tt := range snap.TempTables {
+		if tt.Ref.Table != "" {
+			temps[strings.ToLower(tt.Ref.Table)] = struct{}{}
+		}
+	}
+
+	return temps
 }
 
 func hasPendingCompletionTables(snap *DocumentSnapshot, stmtSQL string) bool {
@@ -711,17 +727,17 @@ func convertResolvedOutputColumns(outCols []*googlesql.ResolvedOutputColumn) []p
 // repairCursorBacktickStatement closes an unmatched backtick at localOff in
 // stmtSQL so token-based table discovery and fallback scanning can see clauses
 // (such as "FROM `p.d.t` AS s") that follow the cursor on the same line.
-func repairCursorBacktickStatement(stmtSQL string, localOff int) (string, bool) {
+func repairCursorBacktickStatement(stmtSQL string, localOff int) string {
 	bt, ok := inspectCursorBacktick(stmtSQL, nil, localOff)
 	if !ok || !bt.unclosed {
-		return stmtSQL, false
+		return stmtSQL
 	}
 
 	if spliced, _, valid := spliceBacktickPhantomSQL(stmtSQL, bt); valid {
-		return spliced, true
+		return spliced
 	}
 
-	return stmtSQL[:localOff] + "`" + stmtSQL[localOff:], true
+	return stmtSQL[:localOff] + "`" + stmtSQL[localOff:]
 }
 
 func spliceBacktickPhantomSQL(stmtSQL string, bt cursorBacktick) (spliced string, targetStart int, ok bool) {
@@ -858,8 +874,46 @@ func completeTokenFallback(
 		})
 	}
 
+	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, pipeCols)
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
+
+	return items
+}
+
+func appendTokenFallbackTableColumns(
+	items []CompletionItem,
+	snap *DocumentSnapshot,
+	cleanStmtSQL string,
+	pipeCols []pipeColumnInfo,
+) []CompletionItem {
+	if len(pipeCols) > 0 || snap == nil {
+		return items
+	}
+
+	if len(snap.TempTables) > 0 {
+		for _, t := range statementTablesFromTokens(cleanStmtSQL, nil) {
+			if len(t.parts) != 1 {
+				continue
+			}
+			for _, tt := range snap.TempTables {
+				if tt.Meta != nil && strings.EqualFold(tt.Ref.Table, t.parts[0]) {
+					items = append(items, completeColumnsOfTableMeta(tt.Meta, nil)...)
+				}
+			}
+		}
+	}
+
+	if snap.Store == nil {
+		return items
+	}
+
+	defProj, defDS := storeDefaultProjectDataset(snap)
+	for _, ref := range extractTableRefsFromTokensWithTemps(cleanStmtSQL, defProj, defDS, snapshotTempTableNames(snap)) {
+		if meta, ok := snap.Store.GetTable(ref); ok {
+			items = append(items, completeColumnsOfTableMeta(meta, nil)...)
+		}
+	}
 
 	return items
 }
@@ -906,14 +960,7 @@ func completeBacktickTokenFallback(
 		})
 	}
 
-	if len(pipeCols) == 0 && snap != nil && snap.Store != nil {
-		defProj, defDS := storeDefaultProjectDataset(snap)
-		for _, ref := range extractTableRefsFromTokens(cleanStmtSQL, defProj, defDS) {
-			if meta, ok := snap.Store.GetTable(ref); ok {
-				items = append(items, completeColumnsOfTableMeta(meta, nil)...)
-			}
-		}
-	}
+	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, pipeCols)
 
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 
