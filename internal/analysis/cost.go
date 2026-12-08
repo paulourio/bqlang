@@ -100,6 +100,7 @@ type DocumentCostSummary struct {
 	Version               int                     `json:"version"`
 	Enabled               bool                    `json:"enabled"`
 	Status                CostStatus              `json:"status,omitempty"`
+	Pending               bool                    `json:"pending,omitempty"`
 	TotalBytesProcessed   int64                   `json:"totalBytesProcessed"`
 	TotalBytesBilled      int64                   `json:"totalBytesBilled"`
 	TotalEstimatedCostUSD float64                 `json:"totalEstimatedCostUsd"`
@@ -1217,6 +1218,8 @@ func applyDocumentCostStatusWithDryRun(
 	unavailErr *CostErrorDetail,
 	anyPending bool,
 ) {
+	summary.Pending = anyPending
+
 	if len(localErrors) > 0 {
 		summary.Status = CostStatusError
 		summary.Errors = localErrors
