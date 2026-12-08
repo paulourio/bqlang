@@ -2,6 +2,25 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.22.0] - 2026-12-08
+
+### Added
+
+- Table-path completion (`FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`) now queries `catalog.Store.SearchCached` and `Store.Search` over the 30-day SWR catalog index instead of legacy TTL-bound lookups. It supports subsequence abbreviations, cross-project one-segment paths with full-path `TextEdit` replacement, `YYYYMMDD` shard-group collapsing into backtick-quoted wildcards (expanding individual shards once digits are typed), and priority ranking via `Store.IndexConfig`. The method `Snapshot.CompleteWithHooks` lets callers receive progress updates and schedule bounded background live fills while returning cached hits immediately.
+- The `bqpls` server advertises `capabilities.experimental.bqplsCatalogSearch` and publishes `bqpls/catalogSearch` progress notifications during table-path completion (`lsp/PROTOCOL.md`). When local cached hits exist and unindexed catalog scope remains, the server returns cached items immediately and runs at most one cancelable background `Store.Search` live fill (3 s timeout, drained on shutdown); cold misses run live fills synchronously within that timeout.
+- Package `bqconfig` exposes `ContainsDirectiveMarker`, `DirectiveOverlay.StatementAtOffset`, `DirectiveOverlay.ForOffset`, and `DirectiveOverlay.IsFormatSkippedAt` so editor layout passes can resolve statement-scoped `-- bqlang:` directives and `format skip` / `format off`..`format on` regions at a cursor byte offset.
+- The `DocumentCostSummary` payload exposes a `Pending` boolean field (`"pending,omitempty"`) populated from `anyPending` in `applyDocumentCostStatusWithDryRun`, letting clients distinguish settled offline estimates from estimates still waiting on in-flight dry-runs.
+
+### Changed
+
+- Rule `BQP004` (`select-star-persistent`) now flags `SELECT *` only when columns are discarded downstream (in CTEs, derived tables, pipe chains, `MERGE`/`UPDATE` sources, or `CREATE TEMP TABLE` definitions across scripts) or written to persistent outputs (`CREATE TABLE AS`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `INSERT`, `EXPORT DATA`, `CREATE MODEL`, `CREATE TABLE FUNCTION`, and unreferenced temp tables). Top-level `SELECT *` queries, whole-row reads (`TO_JSON`, `SELECT alias`), `SELECT DISTINCT *`, and set operations pass without warning; under catalog resolution, `BQP004` suppresses when every schema column is consumed and narrows its `DisplayOnly` expansion to referenced columns.
+
+### Fixed
+
+- Interactive `SELECT` and `WHERE` completion prewarms missing `FROM`/`JOIN` tables (skipping temp tables), awaits pending fetches instead of gating on an empty item list, sets `IsIncomplete` while fetches remain pending, and shares table-column extraction across both token-fallback paths when phantom AST parsing fails.
+- Partition-pruning and reference rules (`BQP001`–`BQP006`, `RF02`) now match verified BigQuery behavior for `UNNEST()` queries: `ResolvedArrayScan.JoinExpr` predicates in `JOIN UNNEST(...) ON` are recorded as non-pruning (with `BQP001`/`BQP002` suggesting `WHERE` or `IN UNNEST(...)`), `UNNEST` element and `WITH OFFSET` scan dependencies no longer pass partition pruning on same-table or standalone array joins, pure `FROM UNNEST(...)` scopes are exempt from `BQP006`, and `RF02` counts only non-`UNNEST` `FROM` sources (verified across 21 shapes in `e2e/bqverify_partitions_test.go`).
+- The `catalog.Store.OpenPickerReader` helper passes `_busy_timeout=5000` on its read-only SQLite URI so concurrent cache writes do not immediately fail picker reads with `SQLITE_BUSY`.
+
 ## [1.21.0] - 2026-12-06
 
 ### Added
