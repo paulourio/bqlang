@@ -789,6 +789,39 @@ func TestRegressions(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, got, got2)
 		})
+
+		t.Run("Trailing comments after parenthesized binary LHS before operator stay idempotent", func(t *testing.T) {
+			t.Parallel()
+
+			unaligned := formatter.DefaultPrintOptions()
+			unaligned.AlignLogicalWithClauses = false
+
+			input := "SELECT *\n" +
+				"FROM t\n" +
+				"WHERE a > 0 -- c1\n" +
+				"  AND (\n" +
+				"    b -- c2\n" +
+				"    + c -- c3\n" +
+				"  ) > 0\n" +
+				"  AND d > 0\n"
+
+			for _, tc := range []struct {
+				name string
+				opts *formatter.PrintOptions
+			}{
+				{name: "aligned", opts: opts},
+				{name: "unaligned", opts: unaligned},
+			} {
+				got, err := formatter.Format(input, tc.opts)
+				require.NoError(t, err, tc.name)
+				assert.Contains(t, got, "+ c)", tc.name)
+				assert.Contains(t, got, "-- c3\n", tc.name)
+
+				got2, err := formatter.Format(got, tc.opts)
+				require.NoError(t, err, tc.name)
+				assert.Equal(t, got, got2, tc.name)
+			}
+		})
 	})
 }
 

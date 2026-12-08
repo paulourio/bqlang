@@ -459,13 +459,15 @@ func (p *printer) flushCommentsBeforeOperator(prev, next googlesql.ASTNode) {
 	_, b := p.tree.span(prev)
 	e, _ := p.tree.span(next)
 
-	if opPos := strings.IndexFunc(p.viewErasedInput(b, e), isNonSpace); opPos >= 0 {
+	// A parenthesized prev expression excludes its closing ')' from its AST
+	// span, so skip whitespace and closing parens to reach the operator token.
+	if opPos := strings.IndexFunc(p.viewErasedInput(b, e), isOperatorStart); opPos >= 0 {
 		p.fmt.flushCommentsUpTo(b + opPos)
 	}
 }
 
-func isNonSpace(r rune) bool {
-	return !unicode.IsSpace(r)
+func isOperatorStart(r rune) bool {
+	return !unicode.IsSpace(r) && r != ')'
 }
 
 func (p *printer) visitConcatExpr(n *googlesql.ASTConcatExpr, d printerData) {
