@@ -36,6 +36,7 @@ const (
 	maxDiskCacheLists         = 10_000
 	maxDiskCacheDatasetUsage  = 20_000
 	maxDiskLatestPartitions   = 4_096
+	maxDiskExternalMetaStates = 8
 	maxDiskCacheBytes         = 256 << 20 // 256 MiB SQLite used-pages cap.
 	diskCacheEvictLowWaterPct = 80
 	diskCacheEvictBatchSize   = 64
@@ -220,6 +221,30 @@ CREATE TABLE IF NOT EXISTS latest_partition_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_latest_partition_cache_fetched
 	ON latest_partition_cache (fetched_at);
+
+CREATE TABLE IF NOT EXISTS external_metadata_state (
+	source_key TEXT PRIMARY KEY,
+	fetched_at INTEGER NOT NULL,
+	row_count  INTEGER NOT NULL DEFAULT 0,
+	truncated  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_external_metadata_state_fetched
+	ON external_metadata_state (fetched_at);
+
+CREATE TABLE IF NOT EXISTS external_table_metadata (
+	source_key       TEXT NOT NULL,
+	project_lower    TEXT NOT NULL,
+	dataset_lower    TEXT NOT NULL,
+	table_lower      TEXT NOT NULL,
+	partition_column TEXT NOT NULL DEFAULT '',
+	clustering_json  TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (source_key, project_lower, dataset_lower, table_lower)
+) WITHOUT ROWID;
+
+CREATE TRIGGER IF NOT EXISTS delete_external_metadata_rows AFTER DELETE ON external_metadata_state
+BEGIN
+	DELETE FROM external_table_metadata WHERE source_key = OLD.source_key;
+END;
 `
 
 var errDiskCacheClosed = errors.New("disk cache closed")
@@ -1427,8 +1452,9 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 }
 
 const (
-	pruneLatestPartitionQuery = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
-	pruneIndexMetaQuery       = `DELETE FROM index_meta
+	pruneLatestPartitionQuery  = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
+	pruneExternalMetadataQuery = `DELETE FROM external_metadata_state WHERE fetched_at < ?`
+	pruneIndexMetaQuery        = `DELETE FROM index_meta
 		 WHERE ((scope_kind IN ('vpc_blocked', 'info_schema') OR status IN ('forbidden', 'vpc_blocked'))
 		        AND expires_at > 0 AND expires_at <= ?)
 		    OR (scope_kind NOT IN ('vpc_blocked', 'info_schema')
@@ -1457,6 +1483,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 			_, _ = db.ExecContext(ctx, q.baseQuery, cutoff)
 		}
 		_, _ = db.ExecContext(ctx, pruneLatestPartitionQuery, lpCutoff)
+		_, _ = db.ExecContext(ctx, pruneExternalMetadataQuery, baseCutoff)
 		_, _ = db.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff)
 
 		c.enforceCaps(ctx, db)
@@ -1537,6 +1564,10 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 		return false
 	}
 
+	if _, err := tx.ExecContext(ctx, pruneExternalMetadataQuery, baseCutoff); err != nil {
+		return false
+	}
+
 	if _, err := tx.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff); err != nil {
 		return false
 	}
@@ -1574,6 +1605,10 @@ func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	}
 
 	if c.enforceRowCap(ctx, db, "latest_partition_cache", maxDiskLatestPartitions) {
+		evicted = true
+	}
+
+	if c.enforceRowCap(ctx, db, "external_metadata_state", maxDiskExternalMetaStates) {
 		evicted = true
 	}
 
@@ -1697,6 +1732,15 @@ var diskCacheEvictTargets = []diskCacheEvictTarget{
 		minQuery:          `SELECT MIN(fetched_at) FROM latest_partition_cache`,
 		rowsQuery:         `SELECT rowid FROM latest_partition_cache ORDER BY fetched_at ASC LIMIT ?`,
 		deleteByRowIDPref: `DELETE FROM latest_partition_cache WHERE rowid IN (`,
+	},
+	{
+		table:             "external_metadata_state",
+		tier:              2,
+		countQuery:        `SELECT COUNT(*) FROM external_metadata_state`,
+		deleteOldestQuery: `DELETE FROM external_metadata_state WHERE rowid IN (SELECT rowid FROM external_metadata_state ORDER BY fetched_at ASC LIMIT ?)`,
+		minQuery:          `SELECT MIN(fetched_at) FROM external_metadata_state`,
+		rowsQuery:         `SELECT rowid FROM external_metadata_state ORDER BY fetched_at ASC LIMIT ?`,
+		deleteByRowIDPref: `DELETE FROM external_metadata_state WHERE rowid IN (`,
 	},
 	{
 		table:              "table_list_cache",

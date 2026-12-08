@@ -155,6 +155,9 @@ func applyConcreteInferredPartition(meta *TableMeta, concreteCols []string) bool
 		}
 		if meta.Type == TableTypeView {
 			meta.PartitionProbed = true
+			if meta.PartitionSource != PartitionSourceExternal {
+				meta.PartitionSource = PartitionSourceRequiredError
+			}
 		}
 		meta.Normalize(meta.Ref)
 
@@ -175,6 +178,7 @@ func applyConcreteInferredPartition(meta *TableMeta, concreteCols []string) bool
 	meta.RequirePartitionFilter = true
 	if meta.Type == TableTypeView {
 		meta.PartitionProbed = true
+		meta.PartitionSource = PartitionSourceRequiredError
 	}
 	meta.Normalize(meta.Ref)
 
@@ -234,6 +238,7 @@ func applyBaseTablePartitionToView(viewMeta, baseMeta *TableMeta) bool {
 
 	viewMeta.RequirePartitionFilter = false
 	viewMeta.PartitionProbed = true
+	viewMeta.PartitionSource = PartitionSourceBaseTable
 	viewMeta.Normalize(viewMeta.Ref)
 
 	return true
@@ -259,9 +264,156 @@ func applyOptionalTimePartition(meta *TableMeta, colName string) bool {
 	meta.Partitioning = nil
 	meta.RequirePartitionFilter = false
 	meta.PartitionProbed = true
+	meta.PartitionSource = PartitionSourceHeuristic
 	meta.Normalize(meta.Ref)
 
 	return true
+}
+
+// applyExternalLayoutToView applies authoritative partition and clustering
+// metadata from an external INFORMATION_SCHEMA.COLUMNS snapshot onto a cloned
+// view TableMeta, overriding any prior heuristic or legacy partitioning.
+//
+// When requirePartitionFilter is non-nil, it sets RequirePartitionFilter; when
+// nil, the view's existing RequirePartitionFilter flag is preserved.
+// Clustering fields are mapped as the contiguous leading prefix present in
+// viewMeta.Schema when includeClustering is true.
+//
+// It returns applied=true when the layout mapped authoritatively onto viewMeta,
+// and changed=true when any field on viewMeta was modified.
+func applyExternalLayoutToView(
+	viewMeta *TableMeta,
+	layout ExternalTableLayout,
+	requirePartitionFilter *bool,
+	includeClustering bool,
+) (applied, changed bool) {
+	if viewMeta == nil || viewMeta.Type != TableTypeView {
+		return false, false
+	}
+
+	var partCol *ColumnMeta
+	if layout.PartitionColumn != "" {
+		if col, ok := viewMeta.FindColumn(layout.PartitionColumn); ok {
+			partCol = col
+		}
+	}
+
+	mappedClustering := mapExternalClusteringPrefix(viewMeta, layout.Clustering, includeClustering)
+
+	// If the base table has a named partition column that is not present in the
+	// view's schema (for example, aliased or hidden) and no clustering prefix
+	// matched either, do not overwrite the view's state.
+	if layout.PartitionColumn != "" && partCol == nil && len(mappedClustering) == 0 {
+		return false, false
+	}
+
+	prevPart := viewMeta.EffectivePartitioning()
+	prevReq := viewMeta.EffectiveRequirePartitionFilter()
+	prevCluster := cloneClusteringFields(viewMeta.Clustering)
+	prevProbed := viewMeta.PartitionProbed
+	prevSource := viewMeta.PartitionSource
+
+	reqFilter := prevReq
+	if requirePartitionFilter != nil {
+		reqFilter = *requirePartitionFilter
+	}
+
+	applyExternalPartitionField(viewMeta, layout.PartitionColumn, partCol, reqFilter, prevSource)
+
+	if includeClustering {
+		if len(mappedClustering) > 0 {
+			viewMeta.Clustering = &ClusteringInfo{Fields: mappedClustering}
+		} else {
+			viewMeta.Clustering = nil
+		}
+	}
+
+	viewMeta.PartitionProbed = true
+	viewMeta.PartitionSource = PartitionSourceExternal
+	viewMeta.Normalize(viewMeta.Ref)
+
+	changed = !partitionInfoEqual(prevPart, viewMeta.EffectivePartitioning()) ||
+		prevReq != viewMeta.EffectiveRequirePartitionFilter() ||
+		!slices.Equal(prevCluster, cloneClusteringFields(viewMeta.Clustering)) ||
+		!prevProbed ||
+		prevSource != PartitionSourceExternal
+
+	return true, changed
+}
+
+func mapExternalClusteringPrefix(viewMeta *TableMeta, fields []string, include bool) []string {
+	if !include || len(fields) == 0 {
+		return nil
+	}
+
+	var mapped []string
+	for _, field := range fields {
+		col, ok := viewMeta.FindColumn(field)
+		if !ok {
+			break
+		}
+		mapped = append(mapped, col.Name)
+	}
+
+	return mapped
+}
+
+func applyExternalPartitionField(
+	viewMeta *TableMeta,
+	layoutPartCol string,
+	partCol *ColumnMeta,
+	reqFilter bool,
+	prevSource PartitionSource,
+) {
+	if partCol != nil {
+		if strings.EqualFold(partCol.Type, "INT64") || strings.EqualFold(partCol.Type, "INTEGER") {
+			viewMeta.RangePartitioning = &RangePartitioning{Field: partCol.Name}
+			viewMeta.TimePartitioning = nil
+		} else {
+			viewMeta.TimePartitioning = &TimePartitioning{
+				Field:                  partCol.Name,
+				RequirePartitionFilter: reqFilter,
+			}
+			viewMeta.RangePartitioning = nil
+		}
+		viewMeta.Partitioning = nil
+		viewMeta.RequirePartitionFilter = reqFilter
+
+		return
+	}
+
+	// Base table is present in external metadata (via clustering) and is
+	// authoritatively unpartitioned; clear any wrong heuristic partition
+	// unless BigQuery itself reported require_partition_filter.
+	if layoutPartCol == "" && prevSource != PartitionSourceRequiredError && !reqFilter {
+		viewMeta.TimePartitioning = nil
+		viewMeta.RangePartitioning = nil
+		viewMeta.Partitioning = nil
+		viewMeta.RequirePartitionFilter = false
+	}
+}
+
+func cloneClusteringFields(c *ClusteringInfo) []string {
+	if c == nil || len(c.Fields) == 0 {
+		return nil
+	}
+
+	return slices.Clone(c.Fields)
+}
+
+func partitionInfoEqual(a, b *PartitionInfo) bool {
+	if a == nil && b == nil {
+		return true
+	}
+
+	if a == nil || b == nil {
+		return false
+	}
+
+	return a.Kind == b.Kind &&
+		a.Type == b.Type &&
+		a.Field == b.Field &&
+		a.RequireFilter == b.RequireFilter
 }
 
 func cloneIntRange(r *IntRange) *IntRange {

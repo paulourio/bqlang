@@ -65,6 +65,8 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
       "bigquery-public-data": 2592000
     },
     "semantic_recheck_after_seconds": 60,
+    "external_information_schema_columns_id": "",
+    "external_information_schema_columns_partition": "",
     "diagnostics_enabled": true,
     "require_partition_filter_severity": "warning",
     "missing_partition_filter_severity": "warning",
@@ -83,7 +85,7 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
 }
 ```
 
-Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `semanticRecheckAfterSeconds`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
+Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `semanticRecheckAfterSeconds`, `externalInformationSchemaColumnsId`, `externalInformationSchemaColumnsPartition`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
 
 ### 2.1 Lint Selection
 

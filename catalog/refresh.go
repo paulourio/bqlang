@@ -81,6 +81,7 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 	lowerKey := resolved.NormalizedKey()
 	delete(s.negCache, lowerKey)
 	delete(s.viewProbeNeg, lowerKey)
+	delete(s.extMeta.checked, lowerKey)
 	delete(s.latestParts, lowerKey)
 	s.models.refreshOneLocked(lowerKey)
 	s.routines.refreshOneLocked(lowerKey)
@@ -182,6 +183,14 @@ func (s *Store) RefreshAll() RefreshStats {
 	clear(s.semanticRecheckAt)
 	s.maxSemanticRecheckWindow = 0
 	clear(s.viewProbeNeg)
+	s.extMeta.checked = nil
+	s.extMeta.retryAt = time.Time{}
+	s.extMeta.failures = 0
+	if !s.opts.BigQueryAPIEnabled {
+		s.extMeta.layouts = nil
+		s.extMeta.loaded = false
+		s.extMeta.fetchedAt = time.Time{}
+	}
 	clear(s.latestParts)
 	s.models.refreshAllLocked()
 	s.routines.refreshAllLocked()

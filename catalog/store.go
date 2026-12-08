@@ -190,6 +190,7 @@ type Store struct {
 	pendingPartitionHints    map[dryRunKey]pendingPartitionHint
 	viewProbePending         map[string]struct{}
 	viewProbeNeg             map[string]negCacheEntry
+	extMeta                  externalMetaState
 	latestParts              map[string]*latestPartitionCacheEntry
 	latestPartSeq            uint64
 	latestPartFlights        flightGroup
@@ -278,8 +279,10 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 
 	s.indexer = newCatalogIndexer(s)
 	s.usage = newUsageTracker(s)
+	s.initExternalMetadata()
 
 	s.loadSchemaDirs()
+	s.startExternalMetadataLoader()
 
 	s.wg.Add(1)
 	go s.runPeriodicPruner()
@@ -368,6 +371,7 @@ func (s *Store) Close() error {
 	s.closed = true
 	s.broadcastFetchDoneLocked()
 	s.broadcastViewProbeDoneLocked()
+	s.broadcastExternalMetaDoneLocked()
 	s.cancel()
 	s.mu.Unlock()
 
@@ -657,10 +661,15 @@ func (s *Store) ClearNegativeCache() {
 	s.bumpDryRunGenLocked()
 	clear(s.pendingPartitionHints)
 	clear(s.viewProbeNeg)
+	s.extMeta.retryAt = time.Time{}
+	s.extMeta.failures = 0
+	s.extMeta.checked = nil
 	clear(s.models.neg)
 	clear(s.routines.neg)
 	s.invalidateDiskMissesLocked()
 	s.mu.Unlock()
+
+	s.maybeRetryExternalMetadataLoad()
 }
 
 func (s *Store) runPeriodicPruner() {
@@ -950,17 +959,25 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 	}
 
 	if entry, ok := s.getEntryFromMemory(resolved); ok {
+		meta := entry.meta
 		if !entry.static {
 			if s.isStaleFetch(entry.fetchedAt) {
 				s.enqueueFetchIfNeeded(resolved)
 			}
 
-			s.enqueueViewProbeIfNeeded(entry.meta)
+			if meta != nil && meta.Type == TableTypeView {
+				s.maybeRetryExternalMetadataLoad()
+				if upgraded, ok := s.tryUpgradeCachedViewSync(resolved); ok {
+					meta = upgraded
+				}
+			}
+
+			s.enqueueViewProbeIfNeeded(meta)
 			s.maybeEnqueueSiblingDatasetPrefetch(resolved)
 			s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
 		}
 
-		return entry.meta, true
+		return meta, true
 	}
 
 	if meta, ok := s.tryLoadDiskCache(resolved); ok {
@@ -1056,9 +1073,48 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		s.enqueueFetchIfNeeded(ref)
 	}
 
+	if meta != nil && meta.Type == TableTypeView {
+		s.maybeRetryExternalMetadataLoad()
+		if upgraded, ok := s.tryUpgradeCachedViewSync(ref); ok {
+			meta = upgraded
+		}
+	}
+
 	s.enqueueViewProbeIfNeeded(meta)
 
 	return meta, true
+}
+
+func (s *Store) tryUpgradeCachedViewSync(ref TableRef) (*TableMeta, bool) {
+	if !s.extMeta.configured {
+		return nil, false
+	}
+
+	var (
+		upgraded  *TableMeta
+		fetchedAt time.Time
+		changed   bool
+	)
+
+	now := s.now()
+	s.mu.Lock()
+	if !s.closed && s.hasExternalMetadataEntriesLocked() {
+		if entry, exactKey, ok := s.getEntryFromMemoryLocked(ref, now); ok {
+			upgraded, fetchedAt, changed = s.tryUpgradeViewWithExternalMetaSyncLocked(entry, exactKey)
+			if changed {
+				s.broadcastViewProbeDoneLocked()
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if changed && upgraded != nil {
+		s.writeDiskCache(upgraded, fetchedAt)
+
+		return upgraded, true
+	}
+
+	return nil, false
 }
 
 // cacheDiskRead puts a row read from the disk cache into memory unless the

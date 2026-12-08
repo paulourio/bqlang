@@ -26,7 +26,10 @@ var legacySeverityCodes = map[string]string{
 var editorOnlyLSPKeys = []string{
 	"default_project", "default_dataset", "bigquery_api_enabled", "gcloud_path",
 	"cache_dir", "cache_ttl_seconds", "project_cache_ttl_seconds",
-	"semantic_recheck_after_seconds", "diagnostics_enabled",
+	"semantic_recheck_after_seconds",
+	"external_information_schema_columns_id",
+	"external_information_schema_columns_partition",
+	"diagnostics_enabled",
 	"cost_estimation_enabled", "cost_codelens_enabled", "cost_status_bar_enabled",
 	"cost_hover_enabled", "cost_dry_run_debounce_ms",
 }
