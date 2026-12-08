@@ -1227,10 +1227,10 @@ func TestM12Wave5Regressions(t *testing.T) {
 				wantSrc:     "SELECT CURRENT_DATE AS dt, a.country, b.status FROM users AS a JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 			},
 			{
-				name:        "Scalar UNNEST column with QUALIFY remains exempt from RF02",
-				sql:         "SELECT tag, country FROM users AS a CROSS JOIN UNNEST(a.tags) AS tag QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRF02Cnt: 1,
-				wantSrc:     "SELECT tag, a.country FROM users AS a CROSS JOIN UNNEST(a.tags) AS tag QUALIFY ROW_NUMBER() OVER () = 1;\n",
+				name:        "Scalar UNNEST column with QUALIFY remains exempt from RF02 in multi-table query",
+				sql:         "SELECT tag, country, status FROM users AS a JOIN orders_tbl AS b USING (user_id) CROSS JOIN UNNEST(a.tags) AS tag QUALIFY ROW_NUMBER() OVER () = 1;\n",
+				wantRF02Cnt: 2,
+				wantSrc:     "SELECT tag, a.country, b.status FROM users AS a JOIN orders_tbl AS b USING (user_id) CROSS JOIN UNNEST(a.tags) AS tag QUALIFY ROW_NUMBER() OVER () = 1;\n",
 			},
 			{
 				name:        "Pipe AS + OVER () + SELECT pass-through columns emits active pipe AS qualifier",

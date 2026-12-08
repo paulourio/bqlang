@@ -2246,3 +2246,220 @@ func TestFlatResolvedIsTempAndTVFScanExtraction(t *testing.T) {
 	assert.Equal(t, "orders", tvfFr.TableScans[0].TableRef.Table)
 	assert.NotEmpty(t, tvfFr.PredicateRoots)
 }
+
+func TestArrayScanJoinExprPredicateEvaluation(t *testing.T) {
+	t.Parallel()
+
+	h := newResolvedTestHarness(t)
+
+	eventsMeta := &catalog.TableMeta{
+		Ref:                    catalog.TableRef{Project: "proj", Dataset: "ds", Table: "unnest_events"},
+		Type:                   catalog.TableTypeTable,
+		RequirePartitionFilter: true,
+		TimePartitioning: &catalog.TimePartitioning{
+			Type:                   "DAY",
+			Field:                  "event_date",
+			RequirePartitionFilter: true,
+		},
+		Clustering: &catalog.ClusteringInfo{
+			Fields: []string{"customer_id", "region"},
+		},
+		Schema: []catalog.ColumnMeta{
+			{Name: "id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "event_date", Type: "DATE", Mode: catalog.ModeRequired},
+			{Name: "customer_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "region", Type: "STRING", Mode: catalog.ModeNullable},
+			{Name: "tags", Type: "STRING", Mode: catalog.ModeRepeated},
+			{
+				Name: "items",
+				Type: "STRUCT",
+				Mode: catalog.ModeRepeated,
+				Fields: []catalog.ColumnMeta{
+					{Name: "dt", Type: "DATE", Mode: catalog.ModeNullable},
+					{Name: "cid", Type: "INT64", Mode: catalog.ModeNullable},
+					{Name: "subdates", Type: "DATE", Mode: catalog.ModeRepeated},
+				},
+			},
+		},
+	}
+	eventsMeta.Normalize(eventsMeta.Ref)
+	h.store.PutTable(eventsMeta)
+
+	otherMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "date_batches"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "batch_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "dates", Type: "DATE", Mode: catalog.ModeRepeated},
+		},
+	}
+	otherMeta.Normalize(otherMeta.Ref)
+	h.store.PutTable(otherMeta)
+
+	cases := []struct {
+		name              string
+		sql               string
+		wantPartSarg      bool
+		wantPartRef       bool
+		wantPartArrayJoin bool
+		wantCl1Sarg       bool
+		wantCl1Ref        bool
+	}{
+		{
+			name:              "inner JOIN UNNEST struct ON does not prune partition or cluster",
+			sql:               "SELECT e.id, d FROM unnest_events AS e JOIN UNNEST([STRUCT(DATE '2026-01-01' AS dt, 42 AS cid)]) AS d ON e.event_date = d.dt AND e.customer_id = d.cid",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "inner JOIN UNNEST scalar ON does not prune partition while WHERE prunes cluster",
+			sql:               "SELECT e.id, d FROM unnest_events AS e JOIN UNNEST([DATE '2026-01-01']) AS d ON e.event_date = d WHERE e.customer_id = 42",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "inner JOIN UNNEST USING does not prune partition or cluster",
+			sql:               "SELECT e.id FROM unnest_events AS e JOIN UNNEST([STRUCT(DATE '2026-01-01' AS event_date, 42 AS customer_id)]) USING (event_date, customer_id)",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "inner JOIN UNNEST table array ON constant does not prune partition or cluster",
+			sql:               "SELECT e.id, tag FROM unnest_events AS e JOIN UNNEST(e.tags) AS tag ON e.event_date = DATE '2026-01-01' AND e.customer_id = 42",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "pipe JOIN UNNEST ON does not prune partition or cluster",
+			sql:               "FROM unnest_events AS e |> JOIN UNNEST([STRUCT(DATE '2026-01-01' AS dt, 42 AS cid)]) AS d ON e.event_date = d.dt AND e.customer_id = d.cid |> SELECT e.id",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "multi-ref CTE with JOIN UNNEST ON stays non-sargable",
+			sql:               "WITH a AS (SELECT e.id, e.event_date, e.customer_id FROM unnest_events AS e) SELECT x.id FROM a AS x JOIN UNNEST([DATE '2026-01-01']) AS d1 ON x.event_date = d1 AND x.customer_id = 1 UNION ALL SELECT y.id FROM a AS y JOIN UNNEST([DATE '2026-01-02']) AS d2 ON y.event_date = d2 AND y.customer_id = 2",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "LEFT JOIN UNNEST ON partition does not prune left scan",
+			sql:               "SELECT e.id, d FROM unnest_events AS e LEFT JOIN UNNEST([DATE '2026-01-01']) AS d ON e.event_date = d",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: true,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        false,
+		},
+		{
+			name:              "LEFT JOIN UNNEST with WHERE on partition and cluster prunes",
+			sql:               "SELECT e.id, tag FROM unnest_events AS e LEFT JOIN UNNEST(e.tags) AS tag WHERE e.event_date = DATE '2026-01-01' AND e.customer_id = 42",
+			wantPartSarg:      true,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "same-table UNNEST element comparison in WHERE is not sargable",
+			sql:               "SELECT e.id, item.dt FROM unnest_events AS e CROSS JOIN UNNEST(e.items) AS item WHERE e.event_date = item.dt AND e.customer_id = item.cid",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "same-table nested UNNEST element comparison in WHERE is not sargable",
+			sql:               "SELECT e.id, sd FROM unnest_events AS e CROSS JOIN UNNEST(e.items) AS item CROSS JOIN UNNEST(item.subdates) AS sd WHERE e.event_date = sd",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        false,
+		},
+		{
+			name:              "same-table UNNEST WITH OFFSET comparison in WHERE is not sargable",
+			sql:               "SELECT e.id, tag, off FROM unnest_events AS e CROSS JOIN UNNEST(e.tags) AS tag WITH OFFSET AS off WHERE e.event_date = DATE '2026-01-01' AND e.customer_id = off",
+			wantPartSarg:      true,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       false,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "CROSS JOIN global UNNEST array WHERE equality does not prune partition",
+			sql:               "SELECT e.id, d FROM unnest_events AS e CROSS JOIN UNNEST([DATE '2026-01-01']) AS d WHERE e.event_date = d AND e.customer_id = 42",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "global UNNEST LHS JOIN table ON equality does not prune partition",
+			sql:               "SELECT e.id, d FROM UNNEST([DATE '2026-01-01']) AS d JOIN unnest_events AS e ON e.event_date = d WHERE e.customer_id = 42",
+			wantPartSarg:      false,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "WHERE partition IN UNNEST global array prunes",
+			sql:               "SELECT e.id FROM unnest_events AS e WHERE e.event_date IN UNNEST([DATE '2026-01-01']) AND e.customer_id = 42",
+			wantPartSarg:      true,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+		{
+			name:              "other-table UNNEST element comparison is sargable",
+			sql:               "SELECT e.id, d FROM date_batches AS b CROSS JOIN UNNEST(b.dates) AS d JOIN unnest_events AS e ON e.event_date = d WHERE e.customer_id = 42",
+			wantPartSarg:      true,
+			wantPartRef:       true,
+			wantPartArrayJoin: false,
+			wantCl1Sarg:       true,
+			wantCl1Ref:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fr := h.extractFlat(t, tc.sql)
+			var evScan *sqlir.TableScanInfo
+			for i := range fr.TableScans {
+				if fr.TableScans[i].TableRef.Table == "unnest_events" {
+					evScan = &fr.TableScans[i]
+					break
+				}
+			}
+			require.NotNil(t, evScan, "expected unnest_events scan for %s", tc.sql)
+			assert.Equal(t, tc.wantPartSarg, evScan.PartitionSargable, "PartitionSargable")
+			assert.Equal(t, tc.wantPartRef, evScan.PartitionReferenced, "PartitionReferenced")
+			assert.Equal(t, tc.wantPartArrayJoin, evScan.PartitionInArrayJoinOn, "PartitionInArrayJoinOn")
+			assert.Equal(t, tc.wantCl1Sarg, evScan.IsClusterSargable(1), "IsClusterSargable(1)")
+			assert.Equal(t, tc.wantCl1Ref, evScan.IsClusterReferenced(1), "IsClusterReferenced(1)")
+		})
+	}
+}
