@@ -553,6 +553,23 @@ func (p *printer) acceptLeftAligned(n googlesql.ASTNode, d printerData) {
 	p.print(p.leftAlignEncoded(pp.encoded()))
 }
 
+// printIndentedBlock writes pre-aligned encoded text s starting on a fresh
+// line, indenting every non-empty line by p's current depth without emitting
+// tabwriter cells that could leak into enclosing alignments.
+func (p *printer) printIndentedBlock(s string) {
+	if s == "" {
+		return
+	}
+
+	p.fmt.FlushLine()
+
+	if spaces := p.fmt.depth * p.fmt.indentWidth(); spaces > 0 {
+		s = p.fmt.sentinels.indent.indentLines(s, spaces)
+	}
+
+	p.fmt.writeToken(s)
+}
+
 func (p *printer) printOpenParenIfNeeded(n parenthesizableNode) {
 	if p.isParenNeeded(n) {
 		p.print("(")

@@ -217,28 +217,10 @@ func (a *cellAligner) writeLeadingText(text string) {
 // takeLead adds the spaces and markers that open text to a.lead and returns
 // the rest of text.
 func (a *cellAligner) takeLead(text string) string {
-	for text != "" {
-		if text[0] == ' ' {
-			a.lead++
-			text = text[1:]
+	lead, rest := a.codec.consumeLead(text)
+	a.lead += lead
 
-			continue
-		}
-
-		if text[0] != a.codec.head[0] {
-			break
-		}
-
-		n, ok := a.codec.markerAt(text, 0)
-		if !ok {
-			break
-		}
-
-		a.lead += n
-		text = text[a.codec.markerLen():]
-	}
-
-	return text
+	return rest
 }
 
 // endLine writes the padding of a line that holds nothing else, so that the

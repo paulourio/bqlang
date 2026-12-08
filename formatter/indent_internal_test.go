@@ -194,3 +194,58 @@ func TestPrinterStringHasNoMarkers(t *testing.T) {
 		t.Fatalf("String() = %q, want %q", got, want)
 	}
 }
+
+func TestIndentCodecIndentLines(t *testing.T) {
+	t.Parallel()
+
+	plainIndent := func(s string, spaces int) string {
+		if spaces <= 0 || s == "" {
+			return s
+		}
+
+		pad := strings.Repeat(" ", spaces)
+		lines := strings.Split(s, "\n")
+
+		for i, line := range lines {
+			if strings.TrimLeft(line, " ") == "" {
+				lines[i] = ""
+			} else {
+				lines[i] = pad + line
+			}
+		}
+
+		return strings.Join(lines, "\n")
+	}
+
+	for _, minRun := range []int{1, 4, defaultIndentMinRun("\x1e\x1f")} {
+		c := testIndentCodec(minRun)
+		inputs := []string{
+			"",
+			"SELECT 1",
+			"SELECT abc\n  FROM table_b\n WHERE a = 1\n   AND b IS NOT NULL",
+			"a\n\n   \n" + marker(c, 5) + "\n" + marker(c, 6) + "  b\n",
+			marker(c, 12) + "x\n  " + marker(c, 3) + "y",
+		}
+
+		for _, in := range inputs {
+			for _, spaces := range []int{0, 2, 4, 20} {
+				got := c.indentLines(in, spaces)
+				want := plainIndent(c.expand(in), spaces)
+
+				if c.expand(got) != want {
+					t.Fatalf("minRun=%d spaces=%d in=%q:\n got %q\nwant %q", minRun, spaces, in, c.expand(got), want)
+				}
+
+				if spaces > 0 && in != "" {
+					assertOneLeadingRun(t, c, in, got)
+				}
+			}
+		}
+	}
+
+	// Zero codec indents with plain spaces.
+	var zero indentCodec
+	if got, want := zero.indentLines("a\n\n  b", 2), "  a\n\n    b"; got != want {
+		t.Fatalf("zero.indentLines = %q, want %q", got, want)
+	}
+}

@@ -751,6 +751,181 @@ func TestRegressions(t *testing.T) {
 			assert.Equal(t, got, got2)
 		})
 	})
+
+	t.Run("Delimited subqueries isolate clause alignment from enclosing expressions", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name string
+			opts func() *formatter.PrintOptions
+			in   string
+			want string
+		}{
+			{
+				name: "IN subquery inside WHERE AND",
+				in: "SELECT *\n" +
+					"FROM my_table\n" +
+					"WHERE a = 1\n" +
+					"and identifier IN (SELECT abc\n" +
+					"FROM table_b\n" +
+					"where abc = 'yyyy-mm-dd'\n" +
+					"and bar IS NOT NULL\n" +
+					")\n",
+				want: "SELECT *\n" +
+					"  FROM my_table\n" +
+					" WHERE a = 1\n" +
+					"   AND identifier IN (\n" +
+					"         SELECT abc\n" +
+					"           FROM table_b\n" +
+					"          WHERE abc =      'yyyy-mm-dd'\n" +
+					"            AND bar IS NOT NULL\n" +
+					"       )\n",
+			},
+			{
+				name: "NOT IN, EXISTS, scalar, and quantified subqueries inside WHERE AND",
+				in: "SELECT *\n" +
+					"FROM t1\n" +
+					"WHERE x = 1\n" +
+					"  AND a NOT IN (SELECT b FROM t2 WHERE c = 1 AND d IS NOT NULL)\n" +
+					"  AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t1.id AND t3.active = TRUE)\n" +
+					"  AND val = (SELECT MAX(v) FROM t4 WHERE p = 1 AND q = 2)\n" +
+					"  AND k = ANY (SELECT m FROM t5 WHERE n = 1 AND o IS NOT NULL)\n",
+				want: "SELECT *\n" +
+					"  FROM t1\n" +
+					" WHERE x = 1\n" +
+					"   AND a NOT IN (\n" +
+					"         SELECT b\n" +
+					"           FROM t2\n" +
+					"          WHERE c =      1\n" +
+					"            AND d IS NOT NULL\n" +
+					"       )\n" +
+					"   AND EXISTS(\n" +
+					"         SELECT 1\n" +
+					"           FROM t3\n" +
+					"          WHERE t3.id     = t1.id\n" +
+					"            AND t3.active = TRUE\n" +
+					"       )\n" +
+					"   AND val = (\n" +
+					"         SELECT MAX(v)\n" +
+					"           FROM t4\n" +
+					"          WHERE p = 1\n" +
+					"            AND q = 2\n" +
+					"       )\n" +
+					"   AND k = ANY (\n" +
+					"         SELECT m\n" +
+					"           FROM t5\n" +
+					"          WHERE n =      1\n" +
+					"            AND o IS NOT NULL\n" +
+					"       )\n",
+			},
+			{
+				name: "IN subquery with QUALIFY, UNION ALL, and nested IN inside WHERE AND",
+				in: "SELECT *\n" +
+					"FROM t1\n" +
+					"WHERE x = 1\n" +
+					"  AND id IN (\n" +
+					"    SELECT id FROM t2 WHERE a = 1 AND id2 IN (SELECT id2 FROM t3 WHERE p = 'x' AND q IS NOT NULL)\n" +
+					"    UNION ALL\n" +
+					"    SELECT id FROM t4 WHERE b = 2 QUALIFY ROW_NUMBER() OVER () = 1\n" +
+					"  )\n",
+				want: "SELECT *\n" +
+					"  FROM t1\n" +
+					" WHERE x = 1\n" +
+					"   AND id IN (\n" +
+					"          SELECT id\n" +
+					"            FROM t2\n" +
+					"           WHERE a = 1\n" +
+					"             AND id2 IN (\n" +
+					"                   SELECT id2\n" +
+					"                     FROM t3\n" +
+					"                    WHERE p =      'x'\n" +
+					"                      AND q IS NOT NULL\n" +
+					"                 )\n" +
+					"           UNION ALL\n" +
+					"          SELECT id\n" +
+					"            FROM t4\n" +
+					"           WHERE b = 2\n" +
+					"         QUALIFY ROW_NUMBER() OVER () = 1\n" +
+					"       )\n",
+			},
+			{
+				name: "function call LHS with IN and scalar subquery does not shift opening line",
+				in: "SELECT *\n" +
+					"FROM t1\n" +
+					"WHERE COALESCE(a, b) IN (SELECT abc FROM table_b WHERE abc = 'x' AND bar IS NOT NULL)\n" +
+					"  AND COALESCE(c, d) = (SELECT MAX(v) FROM table_c WHERE y = 1 AND z IS NOT NULL)\n",
+				want: "SELECT *\n" +
+					"  FROM t1\n" +
+					" WHERE COALESCE(a, b) IN (\n" +
+					"         SELECT abc\n" +
+					"           FROM table_b\n" +
+					"          WHERE abc =      'x'\n" +
+					"            AND bar IS NOT NULL\n" +
+					"       )\n" +
+					"   AND COALESCE(c, d) = (\n" +
+					"         SELECT MAX(v)\n" +
+					"           FROM table_c\n" +
+					"          WHERE y =      1\n" +
+					"            AND z IS NOT NULL\n" +
+					"       )\n",
+			},
+			{
+				name: "sole WHERE with function call LHS and IN subquery",
+				in: "SELECT *\n" +
+					"FROM t1\n" +
+					"WHERE COALESCE(a, b) IN (SELECT abc FROM table_b WHERE abc = 'x' AND bar IS NOT NULL)\n",
+				want: "SELECT *\n" +
+					"  FROM t1\n" +
+					" WHERE COALESCE(a, b) IN (\n" +
+					"         SELECT abc\n" +
+					"           FROM table_b\n" +
+					"          WHERE abc =      'x'\n" +
+					"            AND bar IS NOT NULL\n" +
+					"       )\n",
+			},
+			{
+				name: "IN subquery inside WHERE AND with AlignLogicalWithClauses false",
+				opts: func() *formatter.PrintOptions {
+					o := formatter.DefaultPrintOptions()
+					o.AlignLogicalWithClauses = false
+
+					return o
+				},
+				in: "SELECT *\n" +
+					"FROM t1\n" +
+					"WHERE x = 1\n" +
+					"  AND identifier IN (SELECT abc FROM table_b WHERE abc = 'yyyy-mm-dd' AND bar IS NOT NULL)\n",
+				want: "SELECT *\n" +
+					"  FROM t1\n" +
+					" WHERE     x = 1\n" +
+					"       AND identifier IN (\n" +
+					"         SELECT abc\n" +
+					"           FROM table_b\n" +
+					"          WHERE     abc =      'yyyy-mm-dd'\n" +
+					"                AND bar IS NOT NULL\n" +
+					"       )\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				opts := formatter.DefaultPrintOptions()
+				if tc.opts != nil {
+					opts = tc.opts()
+				}
+
+				got, err := formatter.Format(tc.in, opts)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+
+				got2, err := formatter.Format(got, opts)
+				require.NoError(t, err)
+				assert.Equal(t, got, got2)
+			})
+		}
+	})
 }
 
 func TestCodeReviewV113Regressions(t *testing.T) {

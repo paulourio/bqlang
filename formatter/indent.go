@@ -171,6 +171,75 @@ func (c indentCodec) endsWithMarker(s string) bool {
 	return ok
 }
 
+// consumeLead splits the spaces and markers that open text from the rest of
+// text, returning the total leading width and the remaining suffix.
+func (c indentCodec) consumeLead(text string) (int, string) {
+	lead := 0
+
+	for text != "" {
+		if text[0] == ' ' {
+			lead++
+			text = text[1:]
+
+			continue
+		}
+
+		if c.head == "" || text[0] != c.head[0] {
+			break
+		}
+
+		n, ok := c.markerAt(text, 0)
+		if !ok {
+			break
+		}
+
+		lead += n
+		text = text[c.markerLen():]
+	}
+
+	return lead, text
+}
+
+// indentLines prepends spaces to every non-empty line in s, merging them with
+// any leading spaces or markers already on each line so each line keeps one
+// leading run of padding. Whitespace-only lines become empty.
+func (c indentCodec) indentLines(s string, spaces int) string {
+	if spaces <= 0 || s == "" {
+		return s
+	}
+
+	perLine := spaces
+	if c.head != "" && c.markerLen() < perLine {
+		perLine = c.markerLen()
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(s) + (strings.Count(s, "\n")+1)*perLine)
+
+	for first := true; ; first = false {
+		if !first {
+			b.WriteByte('\n')
+		}
+
+		line, rest, hasNL := strings.Cut(s, "\n")
+
+		lead, trimmed := c.consumeLead(line)
+		if trimmed != "" {
+			c.writeSpaces(&b, spaces+lead)
+			b.WriteString(trimmed)
+		}
+
+		if !hasNL {
+			break
+		}
+
+		s = rest
+	}
+
+	return b.String()
+}
+
 // expand replaces every marker in s with the spaces it stands for. It
 // returns s itself when s holds no marker.
 func (c indentCodec) expand(s string) string {

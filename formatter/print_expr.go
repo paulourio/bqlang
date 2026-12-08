@@ -863,8 +863,12 @@ func (p *printer) printDelimitedQuery(q *googlesql.ASTQuery, hint *googlesql.AST
 	openTok, closeTok := subqueryDelimiters(q)
 	p.println(openTok)
 	p.incDepth()
-	p.accept(hint, d)
-	p.accept(q, d)
+
+	pp := p.nest()
+	pp.accept(hint, d)
+	pp.accept(q, d)
+	p.printIndentedBlock(pp.alignEncoded(pp.encoded()))
+
 	p.decDepth()
 	p.println("")
 	p.print(closeTok)
