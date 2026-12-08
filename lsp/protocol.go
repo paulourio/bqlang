@@ -45,7 +45,9 @@
 // In addition to standard LSP 3.17 methods, bqpls provides:
 //   - bqpls/statements (request): top-level statement boundaries, kinds, and source slices.
 //   - bqpls/queryCost (server-to-client notification): per-document dry-run / offline cost summary.
+//   - bqpls/catalogSearch (server-to-client notification): catalog index search progress during table-path completion.
 //   - bqpls/refreshCost (request): force a fresh dry-run cost estimate for an open document.
+//   - bqpls/documentTables (request): tables read and written by an open document.
 //   - Diagnostic.data (DiagnosticFixData): versioned quick-fix and noqa edits, sent only to
 //     clients that declare publishDiagnostics.dataSupport.
 //   - source.fixAll.bqpls code actions and the bqpls.applyFixAll / bqpls.explainRule commands.
@@ -59,6 +61,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/paulourio/bqlang/catalog"
 )
 
 // Standard JSON-RPC 2.0 and LSP 3.17 error codes.
@@ -619,6 +623,18 @@ type ExecuteCommandOptions struct {
 type ExperimentalCapabilities struct {
 	BQPLSStatements     bool `json:"bqplsStatements,omitempty"`
 	BQPLSDocumentTables bool `json:"bqplsDocumentTables,omitempty"`
+	BQPLSCatalogSearch  bool `json:"bqplsCatalogSearch,omitempty"`
+}
+
+// CatalogSearchProgress carries parameters for the bqpls/catalogSearch
+// server-to-client notification emitted during table-path completion.
+type CatalogSearchProgress struct {
+	URI      string                `json:"uri"`
+	Query    string                `json:"query"`
+	Phase    catalog.SearchPhase   `json:"phase"`
+	Matches  int                   `json:"matches"`
+	Coverage catalog.IndexCoverage `json:"coverage"`
+	Error    string                `json:"error,omitempty"`
 }
 
 // DocumentTablesParams carries parameters for bqpls/documentTables.

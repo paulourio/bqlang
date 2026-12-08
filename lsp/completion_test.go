@@ -1,13 +1,18 @@
 package lsp_test
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/lsp"
@@ -254,4 +259,168 @@ func TestServerCompletionBacktickExpressionsRespectAsIs(t *testing.T) {
 		got := applyWireEdit(tc.before, *chosen.TextEdit)
 		assert.Equal(t, tc.want, got, "case %d (%s)", i, tc.name)
 	}
+}
+
+func waitCatalogSearches(
+	t *testing.T,
+	c *testClient,
+	uri string,
+	pred func([]lsp.CatalogSearchProgress) bool,
+) []lsp.CatalogSearchProgress {
+	t.Helper()
+
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+
+	for {
+		c.mu.Lock()
+		hist := append([]lsp.CatalogSearchProgress(nil), c.catalogSearches[uri]...)
+		c.mu.Unlock()
+		if pred(hist) {
+			return hist
+		}
+
+		select {
+		case <-c.searchSig:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for bqpls/catalogSearch on %s (got %+v)", uri, hist)
+
+			return nil
+		}
+	}
+}
+
+func TestServerCompletionCatalogSearchProgress(t *testing.T) {
+	t.Parallel()
+
+	wsDir, cfgPath, baseOpts := setupTestWorkspace(t)
+	cacheDir := t.TempDir()
+	now := time.Now()
+	seedClock := now.Add(-2 * time.Hour)
+
+	// Seed a 2-hour-old cache.db (> 5m cache_ttl_seconds, < 30d SWR retention)
+	// with 2 known datasets, only 1 of which has its table list indexed.
+	seedOpts := bqconfig.CloneOrDefaultLSPOptions(baseOpts)
+	seedOpts.DefaultProject = "proj-a"
+	seedOpts.DefaultDataset = ""
+	seedOpts.CacheDir = cacheDir
+	seedOpts.CacheTTLSeconds = 300
+	seedOpts.BigQueryAPIEnabled = false
+
+	seedStore, err := catalog.NewStore(seedOpts, catalog.WithClock(func() time.Time { return seedClock }))
+	require.NoError(t, err)
+	seedStore.PutProjects([]catalog.ProjectSummary{{ID: "proj-a"}})
+	seedStore.PutDatasetList("proj-a", []catalog.DatasetSummary{
+		{Ref: catalog.DatasetRef{Project: "proj-a", Dataset: "analytics"}},
+		{Ref: catalog.DatasetRef{Project: "proj-a", Dataset: "billing"}},
+	})
+	seedStore.PutTableList("proj-a", "analytics", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "accounts"}, Type: catalog.TableTypeTable},
+	})
+	require.NoError(t, seedStore.Close())
+
+	// Mock BigQuery REST API that fills the unindexed billing dataset and an unlisted project.
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects/proj-a/datasets/billing/tables":
+			_, _ = w.Write([]byte(`{"tables":[{"tableReference":{"projectId":"proj-a","datasetId":"billing","tableId":"bills_summary"},"type":"TABLE"}]}`))
+		case "/projects/unlisted-proj/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[{"datasetReference":{"projectId":"unlisted-proj","datasetId":"raw_data"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	liveOpts := bqconfig.CloneOrDefaultLSPOptions(seedOpts)
+	liveOpts.BigQueryAPIEnabled = true
+	liveOpts.CostEstimationEnabled = false
+
+	sharedStore, err := catalog.NewStore(
+		liveOpts,
+		catalog.WithClock(func() time.Time { return now }),
+		catalog.WithRestClient(catalog.NewRestClient(
+			catalog.WithBaseURL(apiSrv.URL),
+			catalog.WithHTTPClient(apiSrv.Client()),
+			catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sharedStore.Close() })
+
+	c := startTestServer(t, lsp.ServerOptions{
+		ConfigPath:        cfgPath,
+		DefaultLSPOptions: liveOpts,
+		Store:             sharedStore,
+	})
+
+	initResp := c.call("initialize", defaultInitParams(wsDir))
+	require.Nil(t, initResp.Error)
+
+	var initRes lsp.InitializeResult
+	require.NoError(t, json.Unmarshal(initResp.Result, &initRes))
+	require.NotNil(t, initRes.Capabilities.Experimental)
+	assert.True(t, initRes.Capabilities.Experimental.BQPLSCatalogSearch)
+
+	c.notify("initialized", struct{}{})
+
+	// 1. Cached hits first, then background live fill updates coverage and cache.db.
+	uriCached := pathToURI(filepath.Join(wsDir, "cached_then_live.sql"))
+	textCached := "SELECT * FROM a"
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uriCached, LanguageID: "bqlang", Version: 1, Text: textCached},
+	})
+
+	items := completeAt(t, c, uriCached, lsp.Position{Line: 0, Character: len(textCached)})
+	var labels []string
+	for _, it := range items {
+		labels = append(labels, it.Label)
+	}
+	assert.Contains(t, labels, "accounts", "cached SWR hit must be returned immediately")
+
+	hist := waitCatalogSearches(t, c, uriCached, func(h []lsp.CatalogSearchProgress) bool {
+		return len(h) >= 2 && h[len(h)-1].Phase == catalog.SearchPhaseDone
+	})
+	assert.Equal(t, catalog.SearchPhaseLocal, hist[0].Phase)
+	assert.Equal(t, "a", hist[0].Query)
+	assert.Equal(t, 1, hist[0].Coverage.IndexedDatasets)
+	assert.Equal(t, 2, hist[0].Coverage.KnownDatasets)
+
+	last := hist[len(hist)-1]
+	assert.Equal(t, catalog.SearchPhaseDone, last.Phase)
+	assert.Equal(t, 2, last.Coverage.IndexedDatasets)
+
+	// The background fill populated billing; a follow-up completion sees bills_summary immediately.
+	uriFollow := pathToURI(filepath.Join(wsDir, "after_fill.sql"))
+	textFollow := "SELECT * FROM bills"
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uriFollow, LanguageID: "bqlang", Version: 1, Text: textFollow},
+	})
+	followItems := completeAt(t, c, uriFollow, lsp.Position{Line: 0, Character: len(textFollow)})
+	var followDetails []string
+	for _, it := range followItems {
+		followDetails = append(followDetails, it.Detail)
+	}
+	assert.Contains(t, followDetails, "proj-a.billing.bills_summary")
+
+	// 2. Cold miss on an unlisted project runs live fill synchronously and emits local -> done.
+	uriCold := pathToURI(filepath.Join(wsDir, "cold_unlisted.sql"))
+	textCold := "SELECT * FROM unlisted-proj."
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uriCold, LanguageID: "bqlang", Version: 1, Text: textCold},
+	})
+	coldItems := completeAt(t, c, uriCold, lsp.Position{Line: 0, Character: len(textCold)})
+	var coldLabels []string
+	for _, it := range coldItems {
+		coldLabels = append(coldLabels, it.Label)
+	}
+	assert.Contains(t, coldLabels, "raw_data")
+
+	coldHist := waitCatalogSearches(t, c, uriCold, func(h []lsp.CatalogSearchProgress) bool {
+		return len(h) >= 2 && h[len(h)-1].Phase == catalog.SearchPhaseDone
+	})
+	assert.Equal(t, catalog.SearchPhaseLocal, coldHist[0].Phase)
+	assert.Equal(t, catalog.SearchPhaseDone, coldHist[len(coldHist)-1].Phase)
+	assert.GreaterOrEqual(t, coldHist[len(coldHist)-1].Matches, 1)
 }

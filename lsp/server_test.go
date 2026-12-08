@@ -36,16 +36,18 @@ type testClient struct {
 	outR   *io.PipeReader
 	srvErr chan error
 
-	mu             sync.Mutex
-	nextID         int
-	pending        map[string]chan lsp.RPCMessage
-	diagnostics    map[string][]lsp.PublishDiagnosticsParams
-	queryCosts     map[string][]analysis.DocumentCostSummary
-	serverRequests []lsp.RPCMessage
-	diagSig        chan struct{}
-	costSig        chan struct{}
-	reqSig         chan struct{}
-	done           chan struct{}
+	mu              sync.Mutex
+	nextID          int
+	pending         map[string]chan lsp.RPCMessage
+	diagnostics     map[string][]lsp.PublishDiagnosticsParams
+	queryCosts      map[string][]analysis.DocumentCostSummary
+	catalogSearches map[string][]lsp.CatalogSearchProgress
+	serverRequests  []lsp.RPCMessage
+	diagSig         chan struct{}
+	costSig         chan struct{}
+	searchSig       chan struct{}
+	reqSig          chan struct{}
+	done            chan struct{}
 }
 
 func startTestServer(t *testing.T, opts lsp.ServerOptions) *testClient {
@@ -62,20 +64,22 @@ func startTestServer(t *testing.T, opts lsp.ServerOptions) *testClient {
 	outR, outW := io.Pipe()
 
 	c := &testClient{
-		t:           t,
-		srv:         srv,
-		tr:          lsp.NewTransport(outR, inW),
-		inW:         inW,
-		outR:        outR,
-		srvErr:      make(chan error, 1),
-		nextID:      1,
-		pending:     make(map[string]chan lsp.RPCMessage),
-		diagnostics: make(map[string][]lsp.PublishDiagnosticsParams),
-		queryCosts:  make(map[string][]analysis.DocumentCostSummary),
-		diagSig:     make(chan struct{}, 32),
-		costSig:     make(chan struct{}, 32),
-		reqSig:      make(chan struct{}, 32),
-		done:        make(chan struct{}),
+		t:               t,
+		srv:             srv,
+		tr:              lsp.NewTransport(outR, inW),
+		inW:             inW,
+		outR:            outR,
+		srvErr:          make(chan error, 1),
+		nextID:          1,
+		pending:         make(map[string]chan lsp.RPCMessage),
+		diagnostics:     make(map[string][]lsp.PublishDiagnosticsParams),
+		queryCosts:      make(map[string][]analysis.DocumentCostSummary),
+		catalogSearches: make(map[string][]lsp.CatalogSearchProgress),
+		diagSig:         make(chan struct{}, 32),
+		costSig:         make(chan struct{}, 32),
+		searchSig:       make(chan struct{}, 32),
+		reqSig:          make(chan struct{}, 32),
+		done:            make(chan struct{}),
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -143,6 +147,17 @@ func (c *testClient) readLoop() {
 					c.mu.Unlock()
 					select {
 					case c.costSig <- struct{}{}:
+					default:
+					}
+				}
+			case msg.Method == "bqpls/catalogSearch":
+				var p lsp.CatalogSearchProgress
+				if json.Unmarshal(msg.Params, &p) == nil {
+					c.mu.Lock()
+					c.catalogSearches[p.URI] = append(c.catalogSearches[p.URI], p)
+					c.mu.Unlock()
+					select {
+					case c.searchSig <- struct{}{}:
 					default:
 					}
 				}

@@ -40,7 +40,8 @@ In the `initialize` response, `bqpls` advertises custom request support under `c
     },
     "experimental": {
       "bqplsStatements": true,
-      "bqplsDocumentTables": true
+      "bqplsDocumentTables": true,
+      "bqplsCatalogSearch": true
     }
   }
 }
@@ -333,6 +334,42 @@ After `initialized`, when the client sets `workspace.didChangeWatchedFiles.dynam
 | the user file, and the `-config` file when set | a `RelativePattern` when the client sets `relativePatternSupport`, otherwise the absolute path |
 
 A `workspace/didChangeWatchedFiles` event that names any configuration file has the same effect as `bqpls/reloadConfig`; events for other files are ignored.
+
+### 3.8 `bqpls/catalogSearch` (Server -> Client Notification)
+
+Published when `textDocument/completion` searches the catalog index for a table path (after `FROM`, `JOIN`, `INTO`, `UPDATE`, or `TABLE`). A client can feed the payload into its status bar to report search progress and index coverage while live fills run.
+
+- **Capability**: `capabilities.experimental.bqplsCatalogSearch == true`.
+- **Phases**: When live BigQuery `.list` fills will run (either synchronously on a cold miss or asynchronously after cached hits are returned), the server emits `"phase": "local"` with the cached match count and current coverage, followed by `"phase": "done"` once the fills complete. When the local index already answers without remote calls, the server emits a single `"phase": "done"` notification.
+- **Bounds**: At most one background live fill runs per server at a time; a newer completion search cancels any superseded fill so stale `"done"` notifications are never sent. Each live fill is bounded by a 3 s timeout and `catalog.Store.Search`'s per-search request budget (at most 6 BigQuery `.list` calls).
+
+**Notification parameters (`CatalogSearchProgress`):**
+
+```json
+{
+  "uri": "file:///workspace/query.sql",
+  "query": "sales.a",
+  "phase": "done",
+  "matches": 3,
+  "coverage": {
+    "knownProjects": 2,
+    "indexedProjects": 2,
+    "blockedProjects": 0,
+    "knownDatasets": 12,
+    "indexedDatasets": 8,
+    "indexedTables": 410
+  }
+}
+```
+
+| Field | Type | Contract |
+| :--- | :--- | :--- |
+| `uri` | `string` | Document URI of the completion request. |
+| `query` | `string` | Table-path query searched against the catalog index. |
+| `phase` | `string` | `"local"` while live `.list` fills are in flight, or `"done"` once complete. |
+| `matches` | `int` | Number of matching catalog hits returned for the phase. |
+| `coverage` | `IndexCoverage` | Snapshot of `knownProjects`, `indexedProjects`, `blockedProjects`, `knownDatasets`, `indexedDatasets`, and `indexedTables`. |
+| `error` | `string` | Present only when a non-cancellation error stopped live fills; omitted otherwise. |
 
 ## 4. Semantic Token Legend
 

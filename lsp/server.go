@@ -362,6 +362,12 @@ type Server struct {
 	watchRegCancel []context.CancelFunc
 	watchRegWG     sync.WaitGroup
 
+	catalogSearchMu     sync.Mutex
+	catalogSearchClosed bool
+	catalogSearchSeq    uint64
+	catalogSearchCancel context.CancelFunc
+	catalogSearchWG     sync.WaitGroup
+
 	serveMu     sync.Mutex
 	serveCancel context.CancelFunc
 
@@ -652,8 +658,23 @@ func (s *Server) waitBackgroundTasks() {
 	}
 
 	s.watchRegWG.Wait()
+	s.stopCatalogSearchWorkers()
 	s.dryRunTimersWG.Wait()
 	s.recheckTimersWG.Wait()
+}
+
+func (s *Server) stopCatalogSearchWorkers() {
+	s.catalogSearchMu.Lock()
+	s.catalogSearchClosed = true
+	cancel := s.catalogSearchCancel
+	s.catalogSearchCancel = nil
+	s.catalogSearchMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	s.catalogSearchWG.Wait()
 }
 
 func (s *Server) closeOwnedStores() error {
@@ -1122,6 +1143,7 @@ func (s *Server) dispatchRequestItem(
 		if rpcErr == nil {
 			activeCancel()
 			workerWG.Wait()
+			s.stopCatalogSearchWorkers()
 		}
 		s.finishSyncRequest(tr, item, res, rpcErr)
 
@@ -1371,6 +1393,7 @@ func (s *Server) handleInitialize(ctx context.Context, raw json.RawMessage) (any
 			Experimental: &ExperimentalCapabilities{
 				BQPLSStatements:     true,
 				BQPLSDocumentTables: true,
+				BQPLSCatalogSearch:  true,
 			},
 		},
 		ServerInfo: &ServerInfo{
@@ -2176,6 +2199,11 @@ func (s *Server) prepareSignatureHelp(
 	}, nil
 }
 
+const (
+	catalogSearchNotificationMethod = "bqpls/catalogSearch"
+	catalogLiveFillTimeout          = 3 * time.Second
+)
+
 func (s *Server) prepareCompletion(
 	raw json.RawMessage,
 ) (func(context.Context, *Transport) (any, *ResponseError), *ResponseError) {
@@ -2190,9 +2218,20 @@ func (s *Server) prepareCompletion(
 	}
 
 	pos := toSyntaxPosition(params.Position)
+	uri := params.TextDocument.URI
 
-	return func(ctx context.Context, _ *Transport) (any, *ResponseError) {
-		list, err := snap.Complete(ctx, pos)
+	return func(ctx context.Context, tr *Transport) (any, *ResponseError) {
+		hooks := analysis.CompletionHooks{
+			OnCatalogSearch: func(p analysis.CatalogSearchProgress) {
+				s.cancelActiveCatalogLiveFill()
+				s.sendCatalogSearchProgress(tr, uri, p)
+			},
+			ScheduleLiveFill: func(store *catalog.Store, req catalog.SearchRequest) bool {
+				return s.scheduleCatalogLiveFill(tr, uri, store, req)
+			},
+		}
+
+		list, err := snap.CompleteWithHooks(ctx, pos, hooks)
 		if err != nil {
 			return nil, mapAnalysisError(err)
 		}
@@ -2207,6 +2246,94 @@ func (s *Server) prepareCompletion(
 
 		return list, nil
 	}, nil
+}
+
+func (s *Server) cancelActiveCatalogLiveFill() {
+	s.catalogSearchMu.Lock()
+	s.catalogSearchSeq++
+	cancel := s.catalogSearchCancel
+	s.catalogSearchCancel = nil
+	s.catalogSearchMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) scheduleCatalogLiveFill(tr *Transport, uri string, store *catalog.Store, req catalog.SearchRequest) bool {
+	if store == nil || tr == nil {
+		return false
+	}
+
+	s.catalogSearchMu.Lock()
+	if s.catalogSearchClosed || s.isClosed() || s.currentState() != stateInitialized {
+		s.catalogSearchMu.Unlock()
+
+		return false
+	}
+
+	prevCancel := s.catalogSearchCancel
+	s.catalogSearchSeq++
+	seq := s.catalogSearchSeq
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), catalogLiveFillTimeout)
+	s.catalogSearchCancel = cancel
+	s.catalogSearchWG.Add(1)
+	s.catalogSearchMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	go func() {
+		defer s.catalogSearchWG.Done()
+		defer cancel()
+
+		final := store.Search(bgCtx, req, nil)
+
+		s.catalogSearchMu.Lock()
+		superseded := s.catalogSearchSeq != seq
+		closed := s.catalogSearchClosed
+		if !superseded {
+			s.catalogSearchCancel = nil
+		}
+		s.catalogSearchMu.Unlock()
+
+		if closed || superseded || s.currentState() != stateInitialized {
+			return
+		}
+
+		s.sendCatalogSearchProgress(tr, uri, analysis.CatalogSearchProgress{
+			Query:    req.Query,
+			Phase:    catalog.SearchPhaseDone,
+			Matches:  len(final.Hits),
+			Coverage: final.Coverage,
+			Err:      final.Err,
+		})
+	}()
+
+	return true
+}
+
+func (s *Server) sendCatalogSearchProgress(tr *Transport, uri string, p analysis.CatalogSearchProgress) {
+	if tr == nil || s.isClosed() || s.currentState() != stateInitialized {
+		return
+	}
+
+	payload := CatalogSearchProgress{
+		URI:      uri,
+		Query:    p.Query,
+		Phase:    p.Phase,
+		Matches:  p.Matches,
+		Coverage: p.Coverage,
+	}
+	if p.Err != nil && !errors.Is(p.Err, context.Canceled) {
+		payload.Error = p.Err.Error()
+	}
+
+	if err := tr.SendNotification(catalogSearchNotificationMethod, payload); err != nil {
+		s.logger.Debug("catalogSearch notification write failed", slog.String("uri", uri), slog.Any("error", err))
+	}
 }
 
 func (s *Server) prepareInlineCompletion(
