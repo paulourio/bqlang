@@ -92,3 +92,51 @@ func TestDirectiveKeysMatchesAllowlist(t *testing.T) {
 	assert.False(t, allowed)
 	assert.NotEmpty(t, reason)
 }
+
+func TestDirectiveOverlayForOffsetAndFormatSkip(t *testing.T) {
+	t.Parallel()
+
+	base := bqconfig.DefaultLoadedConfig()
+	base.PrintOptions.Indentation = 2
+
+	prefixes := []struct {
+		name   string
+		prefix string
+	}{
+		{"nested_case_in_begin", "BEGIN\n  SELECT CASE WHEN x = 1 THEN CASE WHEN y = 1 THEN 10 END END;\nEND;\n"},
+		{"procedural_case_stmt", "BEGIN\n  CASE x WHEN 1 THEN SELECT 1; END CASE;\nEND;\n"},
+		{"alias_named_begin", "SELECT 1 AS begin;\n"},
+		{"standalone_begin_tx", "BEGIN;\n"},
+		{"comment_in_end_if", "BEGIN\n  IF x THEN SELECT 1; END /* c */ IF;\nEND;\n"},
+		{"backtick_loop_label", "`lbl`: LOOP\n  SELECT 1;\nEND LOOP;\n"},
+		{"jinja_if_with_semi", "{% if cond %}\nSELECT 1;\n{% endif %};\n"},
+		{"unclosed_quote_semi", "SELECT 'unclosed\n;\n"},
+	}
+
+	for _, tc := range prefixes {
+		doc := tc.prefix + "-- bqlang: format.indentation = 4\n    SELECT CASE\n"
+		assert.True(t, bqconfig.ContainsDirectiveMarker(doc), tc.name)
+
+		ov := base.ResolveDirectives(doc)
+		// Leading spaces on the statement's first line and trailing newline of unterminated statement both resolve to stmt 1.
+		firstLineOff := len(tc.prefix) + len("-- bqlang: format.indentation = 4\n")
+		assert.Equal(t, 4, ov.ForOffset(firstLineOff).PrintOptions.Indentation, tc.name)
+		assert.Equal(t, 4, ov.ForOffset(len(doc)).PrintOptions.Indentation, tc.name)
+		assert.Equal(t, 2, ov.ForOffset(0).PrintOptions.Indentation, tc.name)
+		assert.False(t, ov.IsFormatSkippedAt(len(doc)), tc.name)
+	}
+
+	// File-wide format skip.
+	ovSkipFile := base.ResolveDirectives("-- bqlang: format skip\nSELECT 1\n")
+	assert.True(t, ovSkipFile.IsFormatSkippedAt(0))
+	assert.True(t, ovSkipFile.IsFormatSkippedAt(len("-- bqlang: format skip\nSELECT 1\n")))
+
+	// Statement-scoped format skip and format off..on region.
+	regionSQL := "SELECT 1;\n-- bqlang: format skip\nSELECT 2;\nSELECT 3;\n-- bqlang: format off\nSELECT 4;\n-- bqlang: format on\nSELECT 5;\n"
+	ovRegion := base.ResolveDirectives(regionSQL)
+	assert.False(t, ovRegion.IsFormatSkippedAt(0))
+	assert.True(t, ovRegion.IsFormatSkippedAt(len("SELECT 1;\n-- bqlang: format skip\n")))
+	assert.False(t, ovRegion.IsFormatSkippedAt(len("SELECT 1;\n-- bqlang: format skip\nSELECT 2;\n")))
+	assert.True(t, ovRegion.IsFormatSkippedAt(len("SELECT 1;\n-- bqlang: format skip\nSELECT 2;\nSELECT 3;\n-- bqlang: format off\n")))
+	assert.False(t, ovRegion.IsFormatSkippedAt(len(regionSQL)-len("SELECT 5;\n")))
+}
