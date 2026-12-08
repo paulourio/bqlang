@@ -2,6 +2,14 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.24.0] - 2026-12-08
+
+### Added
+
+- Package `catalog` adds `TextFilter`, `LabelFilter`, `SearchPredicate`, `SearchKindsLeaf`, and `SearchRequest.Predicate` for structured multi-term, negated, hierarchy-scoped, and label-based catalog search. `Store.SearchCached`, `Store.Search`, and `PickerReader.Names` push positive and negated predicates into SQLite before `LIMIT`, keep SIMD subsequence fallback active for single-term leaf or bare predicates while enforcing all remaining constraints, narrow live `datasets.list` and `tables.list` fills by project and dataset filters (keeping label-only and negation-only queries local-only), and cap normalized inputs at 32 terms per `TextFilter` and 16 `LabelFilter` entries (`SearchUpdate.Truncated = true` on overflow).
+- `TableSummary`, `DatasetSummary`, and `SearchHit` now carry `Labels map[string]string`, populated from BigQuery `datasets.list` and `tables.list` sparse field projections, `TableMeta`, `PutDatasetList`, and `PutTableList`. The SQLite disk cache migrates to schema v5 (`object_label_cache` `WITHOUT ROWID` and `idx_object_label_kv`), preserves existing table labels across `INFORMATION_SCHEMA` refreshes, removes orphan label rows during expiry and eviction, and hydrates labels onto returned disk hits.
+- `PickerReader.WalkMetadataFiltered` pushes `Project`, `Dataset`, `Leaf`, and `Labels` filters into `table_cache` SQLite queries before reading or decoding payloads while ignoring `Predicate.Any` so callers can match bare terms against column names and descriptions. The existing `PickerReader.WalkMetadata` method delegates to `WalkMetadataFiltered` with an empty predicate.
+
 ## [1.23.0] - 2026-12-08
 
 ### Added
