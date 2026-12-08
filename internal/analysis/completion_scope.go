@@ -18,21 +18,23 @@ func completeFromPhantomFlatAST(
 	snap *DocumentSnapshot,
 	flat *sqlir.FlatAST,
 	cursorID uint32,
+	stmtSQL string,
+	localOff int,
 	origOff int,
 	pipeCols []pipeColumnInfo,
-) []CompletionItem {
+) ([]CompletionItem, bool) {
 	parent := flat.Nodes[cursorID].Parent
 	if parent != sqlir.InvalidNode && flat.Kind(parent) == googlesql.ASTNodeKindAstPathExpression {
 		peParent := flat.Nodes[parent].Parent
 		segs := flatPathSegmentsBeforeCursor(flat, parent)
 		if peParent != sqlir.InvalidNode && flat.Kind(peParent) == googlesql.ASTNodeKindAstTablePathExpression {
-			return completeTablePathsFlat(snap, flat, segs)
+			return completeTablePathsFlat(snap, flat, segs), false
 		}
 
 		if len(segs) > 0 {
 			quoted := flat.IsQuoted(cursorID) || hasQuotedSegmentBeforeCursorFlat(flat, parent, cursorID)
 
-			return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted)
+			return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted), true
 		}
 	}
 
@@ -42,12 +44,16 @@ func completeFromPhantomFlatAST(
 			if segs := flat.PathParts(ex); len(segs) > 0 {
 				quoted := flat.IsQuoted(cursorID) || hasQuotedSegmentBeforeCursorFlat(flat, ex, sqlir.InvalidNode)
 
-				return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted)
+				return completeQualifiedPathFlat(snap, flat, cursorID, segs, origOff, quoted), true
 			}
 		}
 	}
 
-	return completeGeneralScopeFlat(snap, flat, cursorID, origOff, pipeCols)
+	if ptCtx, ok := detectPostTableFromFlatAST(flat, cursorID, stmtSQL, localOff); ok {
+		return completePostTableContext(ptCtx), false
+	}
+
+	return completeGeneralScopeFlat(snap, flat, cursorID, origOff, pipeCols), true
 }
 
 func hasQuotedSegmentBeforeCursorFlat(flat *sqlir.FlatAST, pathID, stopID uint32) bool {

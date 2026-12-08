@@ -76,6 +76,42 @@ type cursorBacktick struct {
 	unclosed bool   // true when the opening '`' has no matching closing '`' on its line
 }
 
+func lineBacktickScanStart(src string, tokens []syntax.Token, off int) int {
+	lineStart := strings.LastIndexAny(src[:off], "\r\n") + 1
+	if len(tokens) == 0 {
+		return 0
+	}
+
+	if tok, _, ok := syntax.TokenAt(tokens, lineStart); ok && int(tok.Start) < lineStart {
+		return int(tok.Start)
+	}
+
+	return lineStart
+}
+
+// isAfterClosedBacktick reports whether off sits immediately after a closed
+// SQL backtick-quoted identifier (e.g. "FROM `table`|" or "SELECT `col`|").
+// Typing the closing backtick fires the "`" trigger character, where no
+// identifier, function, or keyword can follow without "." or whitespace.
+func isAfterClosedBacktick(src string, tokens []syntax.Token, off int) bool {
+	if off <= 0 || off > len(src) || src[off-1] != '`' {
+		return false
+	}
+
+	scanStart := lineBacktickScanStart(src, tokens, off)
+	prefixToks := syntax.Scan(src[scanStart:off])
+	if len(prefixToks) == 0 {
+		return false
+	}
+
+	last := prefixToks[len(prefixToks)-1]
+
+	return last.Mode == syntax.ModeSQL &&
+		last.Kind == syntax.TokenBacktickIdent &&
+		!last.Unclosed &&
+		scanStart+int(last.End) == off
+}
+
 // inspectCursorBacktick reports whether off lies inside a backtick-quoted SQL
 // identifier in src and whether that opening backtick is closed on its line.
 // Scanning src up to off first distinguishes an unmatched backtick typed at the
@@ -83,15 +119,7 @@ type cursorBacktick struct {
 // "SELECT s.` FROM `p.d.t` AS s"), where full-line scanning would pair the two.
 func inspectCursorBacktick(src string, tokens []syntax.Token, off int) (cursorBacktick, bool) {
 	off = min(max(off, 0), len(src))
-	lineStart := strings.LastIndexAny(src[:off], "\r\n") + 1
-	scanStart := lineStart
-	if len(tokens) > 0 {
-		if tok, _, ok := syntax.TokenAt(tokens, lineStart); ok && int(tok.Start) < lineStart {
-			scanStart = int(tok.Start)
-		}
-	} else {
-		scanStart = 0
-	}
+	scanStart := lineBacktickScanStart(src, tokens, off)
 
 	prefixToks := syntax.Scan(src[scanStart:off])
 	if len(prefixToks) == 0 {
