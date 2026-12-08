@@ -13,6 +13,7 @@ func TestBigQueryVerify(t *testing.T) {
 	t.Run("literals", func(t *testing.T) { bqvCheckLiterals(t, e) })
 	t.Run("tables", func(t *testing.T) { bqvCheckTables(t, e) })
 	t.Run("partitions", func(t *testing.T) { bqvCheckPartitionFilters(t, e) })
+	t.Run("unnest_partitions", func(t *testing.T) { bqvCheckUnnestPartitionPruning(t, e) })
 	t.Run("ml", func(t *testing.T) { bqvCheckMLPredict(t, e) })
 	t.Run("claims", func(t *testing.T) { bqvCheckClaims(t, e) })
 	t.Run("list_etag", func(t *testing.T) { bqvCheckListETags(t, e) })

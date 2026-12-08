@@ -359,3 +359,87 @@ func bqvCheckViewPartitions(t *testing.T, e *bqvEnv) {
 		}
 	})
 }
+
+func bqvCheckUnnestPartitionPruning(t *testing.T, e *bqvEnv) {
+	t.Helper()
+
+	var rows []string
+	for i, o := range bqvDayOffsets {
+		rows = append(rows, fmt.Sprintf(
+			"STRUCT(DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY) AS d, %d AS cid, ['a', 'b'] AS tags, [STRUCT(DATE_SUB(CURRENT_DATE(), INTERVAL %d DAY) AS dt, %d AS cid)] AS items, %d AS n)",
+			o, i+1, o, i+1, bqvPayloads[i],
+		))
+	}
+	src := "FROM UNNEST([" + strings.Join(rows, ", ") + "])"
+
+	tOpt := e.table("t_unnest_opt")
+	tReq := e.table("t_unnest_req")
+	tDim := e.table("t_unnest_dim")
+	todayLit := fmt.Sprintf("DATE '%s'", time.Now().UTC().Format("2006-01-02"))
+
+	for _, s := range []string{
+		"CREATE TABLE " + tOpt + " (dt DATE, cid INT64, tags ARRAY<STRING>, items ARRAY<STRUCT<dt DATE, cid INT64>>, payload STRING) PARTITION BY dt CLUSTER BY cid",
+		"INSERT INTO " + tOpt + " (dt, cid, tags, items, payload) SELECT d, cid, tags, items, REPEAT('x', n) " + src,
+		"CREATE TABLE " + tReq + " (dt DATE, cid INT64, tags ARRAY<STRING>, items ARRAY<STRUCT<dt DATE, cid INT64>>, payload STRING) PARTITION BY dt CLUSTER BY cid OPTIONS(require_partition_filter=true)",
+		"INSERT INTO " + tReq + " (dt, cid, tags, items, payload) SELECT d, cid, tags, items, REPEAT('x', n) " + src,
+		"CREATE TABLE " + tDim + " (cid INT64, dim_dt DATE, label STRING)",
+		"INSERT INTO " + tDim + " (cid, dim_dt, label) VALUES (1, CURRENT_DATE(), 'one'), (2, CURRENT_DATE(), 'two')",
+	} {
+		e.mustQuery(t, s, bqvRun{})
+	}
+
+	fullOpt := e.mustQuery(t, "SELECT payload FROM "+tOpt, bqvRun{}).Processed
+	t.Logf("t_unnest_opt full scan bytes=%d", fullOpt)
+
+	cases := []struct {
+		name      string
+		queryFmt  string
+		wantReqOK *bool
+		wantPrune *bool
+		maxBytes  int64
+	}{
+		{"comma_unnest_correlated_where_unqual", "SELECT payload, tag FROM %s, UNNEST(tags) AS tag WHERE dt = CURRENT_DATE()", new(true), new(true), 0},
+		{"left_join_unnest_correlated_where_unqual", "SELECT payload, tag FROM %s LEFT JOIN UNNEST(tags) AS tag WHERE dt = CURRENT_DATE()", new(true), new(true), 0},
+		{"cross_join_unnest_correlated_where", "SELECT t.payload, tag FROM %s AS t CROSS JOIN UNNEST(t.tags) AS tag WHERE t.dt = CURRENT_DATE()", new(true), new(true), 0},
+		{"inner_join_unnest_correlated_on_const", "SELECT t.payload, tag FROM %s AS t JOIN UNNEST(t.tags) AS tag ON t.dt = CURRENT_DATE()", new(false), new(false), 0},
+		{"inner_join_unnest_correlated_on_lit", "SELECT t.payload, tag FROM %s AS t JOIN UNNEST(t.tags) AS tag ON t.dt = " + todayLit, new(false), new(false), 0},
+		{"left_join_unnest_correlated_on_const", "SELECT t.payload, tag FROM %s AS t LEFT JOIN UNNEST(t.tags) AS tag ON t.dt = CURRENT_DATE()", new(false), new(false), 0},
+		{"comma_unnest_global_where", "SELECT t.payload, d FROM %s AS t, UNNEST([CURRENT_DATE()]) AS d WHERE t.dt = d", new(false), new(false), 0},
+		{"cross_join_unnest_global_where", "SELECT t.payload, d FROM %s AS t CROSS JOIN UNNEST([CURRENT_DATE()]) AS d WHERE t.dt = d", new(false), new(false), 0},
+		{"cross_join_unnest_global_lit_where", "SELECT t.payload, d FROM %s AS t CROSS JOIN UNNEST([" + todayLit + "]) AS d WHERE t.dt = d", new(false), new(false), 0},
+		{"inner_join_unnest_global_on", "SELECT t.payload, d FROM %s AS t JOIN UNNEST([CURRENT_DATE()]) AS d ON t.dt = d", new(false), new(false), 0},
+		{"unnest_lhs_inner_join_table_on", "SELECT t.payload, d FROM UNNEST([CURRENT_DATE()]) AS d JOIN %s AS t ON t.dt = d", new(false), new(false), 0},
+		{"unnest_lhs_inner_join_table_lit_on", "SELECT t.payload, d FROM UNNEST([" + todayLit + "]) AS d JOIN %s AS t ON t.dt = d", new(false), new(false), 0},
+		{"inner_join_unnest_global_using", "SELECT t.payload FROM %s AS t JOIN UNNEST([STRUCT(CURRENT_DATE() AS dt)]) USING (dt)", new(false), new(false), 0},
+		{"left_join_unnest_global_on", "SELECT t.payload, d FROM %s AS t LEFT JOIN UNNEST([CURRENT_DATE()]) AS d ON t.dt = d", new(false), new(false), 0},
+		{"in_unnest_scalar", "SELECT payload FROM %s WHERE dt IN UNNEST([CURRENT_DATE()])", new(true), new(true), 0},
+		{"in_unnest_tuple", "SELECT payload FROM %s WHERE (dt, cid) IN UNNEST([STRUCT(CURRENT_DATE(), 2)])", new(false), new(false), 0},
+		{"exists_unnest_correlated", "SELECT t.payload FROM %s AS t WHERE EXISTS (SELECT 1 FROM UNNEST([CURRENT_DATE()]) AS d WHERE t.dt = d)", new(false), new(false), 0},
+		{"same_table_unnest_item_on", "SELECT t.payload FROM %s AS t JOIN UNNEST(t.items) AS item ON t.dt = item.dt", new(false), new(false), 0},
+		{"same_table_unnest_item_where", "SELECT t.payload FROM %s AS t CROSS JOIN UNNEST(t.items) AS item WHERE t.dt = item.dt", new(false), new(false), 0},
+		{"join_other_table_where_unqual", "SELECT t.payload, d.label FROM %s AS t JOIN " + tDim + " AS d ON t.cid = d.cid WHERE dt = CURRENT_DATE()", new(true), new(true), 30 * mib},
+		{"join_other_table_on_part_col", "SELECT t.payload, d.label FROM %s AS t JOIN " + tDim + " AS d ON t.dt = d.dim_dt", new(false), new(false), 30 * mib},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqJob := e.run(t, fmt.Sprintf(tc.queryFmt, tReq), bqvRun{Dry: true})
+			dryOpt := e.mustQuery(t, fmt.Sprintf(tc.queryFmt, tOpt), bqvRun{Dry: true})
+			runOpt := e.mustQuery(t, fmt.Sprintf(tc.queryFmt, tOpt), bqvRun{Cap: tc.maxBytes})
+
+			reqOK := reqJob.Err == ""
+			dryPruned := dryOpt.Processed < fullOpt
+			runPruned := runOpt.Processed < fullOpt
+
+			t.Logf("%-42s req_part_ok=%-5v dry_pruned=%-5v(dry=%d) run_pruned=%-5v(run=%d) full=%d",
+				tc.name, reqOK, dryPruned, dryOpt.Processed, runPruned, runOpt.Processed, fullOpt)
+
+			if tc.wantReqOK != nil && reqOK != *tc.wantReqOK {
+				t.Errorf("%s: require_partition_filter ok=%v (err=%q), want %v", tc.name, reqOK, reqJob.Err, *tc.wantReqOK)
+			}
+			if tc.wantPrune != nil && runPruned != *tc.wantPrune {
+				t.Errorf("%s: run_pruned=%v (run=%d, full=%d), want %v", tc.name, runPruned, runOpt.Processed, fullOpt, *tc.wantPrune)
+			}
+		})
+	}
+}

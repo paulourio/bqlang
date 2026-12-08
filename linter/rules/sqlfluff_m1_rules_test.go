@@ -382,19 +382,32 @@ func TestJinjaReferencesAndStructureM1Rules(t *testing.T) {
 		assert.Equal(t, "a.", resF[0].Fixes[0].Edits[0].NewText)
 		validateRewrittenSQLParsesAndAnalyzes(t, sql, resF[0].Fixes[0], store, true)
 
-		// Exemptions: USING, UNNEST scalar/WITH OFFSET, WITH(), lambda, SELECT alias in GROUP BY/ORDER BY, _TABLE_SUFFIX, pipe EXTEND.
+		// Exemptions: USING, single-table + UNNEST (classic & pipe), multi-table UNNEST scalar/WITH OFFSET, WITH(), lambda, SELECT alias in GROUP BY/ORDER BY, _TABLE_SUFFIX, pipe EXTEND.
 		for _, okSQL := range []string{
 			"SELECT a.user_id, b.order_id FROM users AS a JOIN orders_tbl AS b USING (user_id);",
-			"SELECT u.user_id, el, off FROM users AS u, UNNEST([1, 2]) AS el WITH OFFSET AS off;",
-			"SELECT u.user_id, el, offset FROM users AS u, UNNEST([1, 2]) AS el WITH OFFSET;",
+			"SELECT user_id, country, tag FROM users LEFT JOIN UNNEST(tags) AS tag WHERE country = 'US';",
+			"SELECT user_id, country, el FROM users, UNNEST([1, 2]) AS el WHERE country = 'US';",
+			"SELECT u.user_id, item_id FROM users AS u LEFT JOIN UNNEST([STRUCT(1 AS item_id)]);",
+			"FROM users |> LEFT JOIN UNNEST(tags) AS tag |> WHERE country = 'US' |> SELECT user_id, tag;",
+			"SELECT u.user_id, o.order_id, el, off FROM users AS u JOIN orders_tbl AS o ON u.user_id = o.user_id, UNNEST([1, 2]) AS el WITH OFFSET AS off;",
+			"SELECT u.user_id, o.order_id, el, offset FROM users AS u JOIN orders_tbl AS o ON u.user_id = o.user_id, UNNEST([1, 2]) AS el WITH OFFSET;",
 			"SELECT a.user_id, WITH(x AS a.user_id, x + 1) AS y FROM users AS a JOIN orders_tbl AS b ON a.user_id = b.user_id;",
 			"SELECT a.user_id, ARRAY_TRANSFORM([1, 2], x -> x + 1) FROM users AS a JOIN orders_tbl AS b ON a.user_id = b.user_id;",
 			"SELECT a.country AS cty, COUNT(*) AS cnt FROM users AS a JOIN orders_tbl AS b ON a.user_id = b.user_id GROUP BY cty ORDER BY cty;",
 			"FROM users AS a |> JOIN orders_tbl AS b ON a.user_id = b.user_id |> EXTEND a.country AS cty |> WHERE cty = 'US';",
 			"SELECT a.user_id FROM `p.d.ev_*` AS a JOIN orders_tbl AS b ON a.user_id = b.user_id WHERE _TABLE_SUFFIX = '2026';",
 		} {
-			assert.Empty(t, runSingleRuleOnSQL(t, "RF02", okSQL, nil, nil, nil), "unexpected RF02 for %s", okSQL)
+			assert.Empty(t, runSingleRuleOnSQL(t, "RF02", okSQL, nil, nil, nil), "unexpected AST RF02 for %s", okSQL)
 		}
+
+		// Single-table + UNNEST also stays clean in resolved mode, while 2-table + UNNEST still flags unqualified table columns.
+		assert.Empty(t, runSingleRuleOnSQL(t, "RF02", "SELECT user_id, country, tag FROM users LEFT JOIN UNNEST(tags) AS tag WHERE country = 'US';", store, nil, nil))
+		twoTblUnnest := "SELECT a.user_id, b.order_id, country, el FROM users AS a JOIN orders_tbl AS b ON a.user_id = b.user_id CROSS JOIN UNNEST([1, 2]) AS el;"
+		assert.Len(t, runSingleRuleOnSQL(t, "RF02", twoTblUnnest, nil, nil, nil), 1)
+		twoTblRes := runSingleRuleOnSQL(t, "RF02", twoTblUnnest, store, nil, nil)
+		require.Len(t, twoTblRes, 1)
+		require.Len(t, twoTblRes[0].Fixes, 1)
+		assert.Equal(t, "a.", twoTblRes[0].Fixes[0].Edits[0].NewText)
 
 		// Correlated outer ref must not attach inner alias fix.
 		corrSQL := "WITH u_sub AS (SELECT user_id FROM users) SELECT a.user_id FROM users AS a WHERE EXISTS (SELECT 1 FROM u_sub AS users JOIN orders_tbl AS b ON users.user_id = b.user_id WHERE b.status = country);"

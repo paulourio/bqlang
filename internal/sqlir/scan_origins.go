@@ -31,10 +31,11 @@ type SargableTarget struct {
 // ScanFilterState records whether a scan's partition and clustering columns
 // are referenced or sargably filtered in statement predicates.
 type ScanFilterState struct {
-	PartSargable    bool
-	PartReferenced  bool
-	ClusterSargable map[int]bool
-	ClusterRef      map[int]bool
+	PartSargable      bool
+	PartReferenced    bool
+	PartInArrayJoinOn bool
+	ClusterSargable   map[int]bool
+	ClusterRef        map[int]bool
 }
 
 // NewScanFilterState allocates an empty ScanFilterState.
@@ -687,6 +688,265 @@ func PropagateScanColOrigins(fr *FlatResolved) {
 	}
 
 	fr.ColOrigins = colOrigins
+	fr.arrayColScanDeps, fr.standaloneArrayCols = buildArrayColScanDeps(fr, colOrigins, withByName, recOutByNode)
+}
+
+// buildArrayColScanDeps tracks:
+//  1. base TableScan IDs that UNNEST element and offset columns depend on (via
+//     their array expressions), propagated across projections, CTEs, set
+//     operations, and recursive scans, so same-table comparisons (e.g.
+//     e.dt = unnest_item.dt or e.id = offset) are recognized as referencing scan e;
+//  2. standalone UNNEST element/offset columns whose array expression references
+//     no base table scan (e.g. CROSS JOIN UNNEST([DATE '...']) AS d), because
+//     BigQuery does not prune partitions when comparing a partition column to d
+//     in WHERE or JOIN ON (verified in e2e/bqverify_partitions_test.go).
+func buildArrayColScanDeps(
+	fr *FlatResolved,
+	colOrigins map[int32][]ColOrigin,
+	withByName map[string]int,
+	recOutByNode map[uint32][]int32,
+) (map[int32][]uint32, map[int32]bool) {
+	if fr == nil || len(fr.ArrayScans) == 0 {
+		return nil, nil
+	}
+
+	deps := propagateAllArrayColScanDeps(fr, colOrigins, withByName, recOutByNode)
+	standalone := collectStandaloneArrayCols(fr, colOrigins, deps)
+
+	return deps, standalone
+}
+
+func propagateAllArrayColScanDeps(
+	fr *FlatResolved,
+	colOrigins map[int32][]ColOrigin,
+	withByName map[string]int,
+	recOutByNode map[uint32][]int32,
+) map[int32][]uint32 {
+	deps := make(map[int32][]uint32)
+	changed := true
+	for iter := 0; changed && iter < maxOriginPropIters; iter++ {
+		changed = propagateArrayScanDeps(fr, colOrigins, deps)
+		if len(deps) == 0 {
+			return nil
+		}
+		changed = propagateComputedColDeps(fr, deps) || changed
+		changed = propagateWithRefDeps(fr, deps, withByName) || changed
+		changed = propagateSetOpDeps(fr, deps) || changed
+		changed = propagateRecursiveScanDeps(fr, deps) || changed
+		changed = propagateRecursiveRefDeps(fr, deps, recOutByNode) || changed
+	}
+
+	if len(deps) == 0 {
+		return nil
+	}
+
+	return deps
+}
+
+func collectStandaloneArrayCols(
+	fr *FlatResolved,
+	colOrigins map[int32][]ColOrigin,
+	deps map[int32][]uint32,
+) map[int32]bool {
+	var standalone map[int32]bool
+	for _, as := range fr.ArrayScans {
+		var scans []uint32
+		for _, exprID := range as.ArrayExprIDs {
+			scans = collectExprScanDeps(fr, exprID, colOrigins, deps, scans)
+		}
+		if len(scans) > 0 {
+			continue
+		}
+
+		if standalone == nil {
+			standalone = make(map[int32]bool)
+		}
+		if as.ElemColID != 0 {
+			standalone[as.ElemColID] = true
+		}
+		markNonZeroColIDs(standalone, as.ElementColIDs)
+		if as.OffsetColID != 0 {
+			standalone[as.OffsetColID] = true
+		}
+	}
+
+	return standalone
+}
+
+func propagateArrayScanDeps(
+	fr *FlatResolved,
+	colOrigins map[int32][]ColOrigin,
+	deps map[int32][]uint32,
+) bool {
+	changed := false
+	for _, as := range fr.ArrayScans {
+		var scans []uint32
+		for _, exprID := range as.ArrayExprIDs {
+			scans = collectExprScanDeps(fr, exprID, colOrigins, deps, scans)
+		}
+		if len(scans) == 0 {
+			continue
+		}
+
+		if as.ElemColID != 0 && mergeColScanDeps(deps, as.ElemColID, scans) {
+			changed = true
+		}
+		for _, elemID := range as.ElementColIDs {
+			if elemID != 0 && mergeColScanDeps(deps, elemID, scans) {
+				changed = true
+			}
+		}
+		if as.OffsetColID != 0 && mergeColScanDeps(deps, as.OffsetColID, scans) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func collectExprScanDeps(
+	fr *FlatResolved,
+	exprID uint32,
+	colOrigins map[int32][]ColOrigin,
+	deps map[int32][]uint32,
+	dst []uint32,
+) []uint32 {
+	if exprID == InvalidNode || int(exprID) >= len(fr.Exprs) {
+		return dst
+	}
+
+	subEnd := fr.Exprs[exprID].SubtreeEnd
+	for i := exprID; i < subEnd && int(i) < len(fr.Exprs); i++ {
+		if fr.ExprKind(i) != googlesql.ResolvedNodeKindResolvedColumnRef {
+			continue
+		}
+
+		colID := fr.Exprs[i].ColID
+		for _, orig := range colOrigins[colID] {
+			if !slices.Contains(dst, orig.ScanID) {
+				dst = append(dst, orig.ScanID)
+			}
+		}
+		for _, scanID := range deps[colID] {
+			if !slices.Contains(dst, scanID) {
+				dst = append(dst, scanID)
+			}
+		}
+	}
+
+	return dst
+}
+
+func propagateComputedColDeps(fr *FlatResolved, deps map[int32][]uint32) bool {
+	changed := false
+	for _, cc := range fr.ComputedCols {
+		if cc.ColID == 0 || cc.ExprID == InvalidNode || int(cc.ExprID) >= len(fr.Exprs) {
+			continue
+		}
+
+		subEnd := fr.Exprs[cc.ExprID].SubtreeEnd
+		for i := cc.ExprID; i < subEnd && int(i) < len(fr.Exprs); i++ {
+			if fr.ExprKind(i) != googlesql.ResolvedNodeKindResolvedColumnRef {
+				continue
+			}
+
+			if refDeps := deps[fr.Exprs[i].ColID]; len(refDeps) > 0 && mergeColScanDeps(deps, cc.ColID, refDeps) {
+				changed = true
+			}
+		}
+	}
+
+	return changed
+}
+
+func propagateWithRefDeps(fr *FlatResolved, deps map[int32][]uint32, withByName map[string]int) bool {
+	changed := false
+	for _, wr := range fr.WithRefs {
+		idx := resolveWithEntryIndex(fr, wr, withByName)
+		if idx < 0 || idx >= len(fr.WithEntries) {
+			continue
+		}
+		if linkColScanSliceDeps(wr.ColIDs, fr.WithEntries[idx].OutputColIDs, deps) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func propagateSetOpDeps(fr *FlatResolved, deps map[int32][]uint32) bool {
+	changed := false
+	for _, op := range fr.SetOps {
+		for _, inCols := range op.InputColIDLists {
+			if linkColScanSliceDeps(op.OutputColIDs, inCols, deps) {
+				changed = true
+			}
+		}
+	}
+
+	return changed
+}
+
+func propagateRecursiveScanDeps(fr *FlatResolved, deps map[int32][]uint32) bool {
+	changed := false
+	for _, rs := range fr.RecursiveScans {
+		if linkColScanSliceDeps(rs.OutputColIDs, rs.NonRecursiveColIDs, deps) {
+			changed = true
+		}
+		if linkColScanSliceDeps(rs.OutputColIDs, rs.RecursiveColIDs, deps) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func propagateRecursiveRefDeps(
+	fr *FlatResolved,
+	deps map[int32][]uint32,
+	recOutByNode map[uint32][]int32,
+) bool {
+	changed := false
+	for _, rr := range fr.RecursiveRefs {
+		outCols, ok := recOutByNode[rr.RecursiveScanNode]
+		if !ok {
+			continue
+		}
+		if linkColScanSliceDeps(rr.ColIDs, outCols, deps) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func linkColScanSliceDeps(dstCols, srcCols []int32, deps map[int32][]uint32) bool {
+	changed := false
+	for i := 0; i < len(dstCols) && i < len(srcCols); i++ {
+		srcID := srcCols[i]
+		dstID := dstCols[i]
+		if srcID == 0 || dstID == 0 {
+			continue
+		}
+
+		if mergeColScanDeps(deps, dstID, deps[srcID]) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func mergeColScanDeps(deps map[int32][]uint32, dstID int32, add []uint32) bool {
+	changed := false
+	for _, scanID := range add {
+		if !slices.Contains(deps[dstID], scanID) {
+			deps[dstID] = append(deps[dstID], scanID)
+			changed = true
+		}
+	}
+
+	return changed
 }
 
 func seedTableScanColOrigins(fr *FlatResolved) map[int32][]ColOrigin {
@@ -1772,6 +2032,7 @@ func EvaluateScanPredicateStates(fr *FlatResolved) map[uint32]*ScanFilterState {
 		sc := &fr.TableScans[i]
 		sc.PartitionSargable = false
 		sc.PartitionReferenced = false
+		sc.PartitionInArrayJoinOn = false
 		sc.ClusterSargableMask = 0
 		sc.ClusterRefMask = 0
 		states[sc.ScanID] = NewScanFilterState()
@@ -1784,7 +2045,8 @@ func EvaluateScanPredicateStates(fr *FlatResolved) map[uint32]*ScanFilterState {
 	for _, pred := range fr.PredicateRoots {
 		predScope := enclosingSubqueryScan(fr, pred.ExprID)
 		allowedScans := allowedScansForSubqueryScope(fr, predScope)
-		markAnyReferencedScanCols(fr, pred.ExprID, allowedScans, fr.ColOrigins, states)
+		inArrayJoinOn := pred.OwnerKind == googlesql.ResolvedNodeKindResolvedArrayScan
+		markAnyReferencedScanCols(fr, pred.ExprID, allowedScans, inArrayJoinOn, fr.ColOrigins, states)
 
 		joinAllowed, hasJoinConstraint := allowedScansForJoinOnPredicate(fr, pred)
 		if hasJoinConstraint {
@@ -1829,13 +2091,23 @@ func applySargableTarget(states map[uint32]*ScanFilterState, tgt SargableTarget)
 }
 
 func allowedScansForJoinOnPredicate(fr *FlatResolved, pred PredicateRootInfo) (map[uint32]bool, bool) {
-	if pred.OwnerKind != googlesql.ResolvedNodeKindResolvedJoinScan {
+	switch pred.OwnerKind {
+	case googlesql.ResolvedNodeKindResolvedJoinScan:
+		return allowedScansForJoinScanOn(fr, pred.OwnerNodeIdx)
+	case googlesql.ResolvedNodeKindResolvedArrayScan:
+		// BigQuery does not push ResolvedArrayScan.JoinExpr predicates onto
+		// the input table scan for partition elimination, even on inner joins
+		// with constant filters (verified in e2e/bqverify_partitions_test.go).
+		return map[uint32]bool{}, true
+	default:
 		return nil, false
 	}
+}
 
+func allowedScansForJoinScanOn(fr *FlatResolved, ownerNodeIdx uint32) (map[uint32]bool, bool) {
 	var js *JoinScanInfo
 	for i := range fr.JoinScans {
-		if fr.JoinScans[i].NodeIdx == pred.OwnerNodeIdx {
+		if fr.JoinScans[i].NodeIdx == ownerNodeIdx {
 			js = &fr.JoinScans[i]
 			break
 		}
@@ -1959,17 +2231,19 @@ func predicatePushdownRange(fr *FlatResolved, pred PredicateRootInfo) (start, en
 		return 0, 0, false
 	}
 
-	if pred.OwnerKind != googlesql.ResolvedNodeKindResolvedJoinScan {
-		return owner, fr.Exprs[owner].SubtreeEnd, true
-	}
+	switch pred.OwnerKind {
+	case googlesql.ResolvedNodeKindResolvedJoinScan:
+		for i := range fr.JoinScans {
+			js := &fr.JoinScans[i]
+			if js.NodeIdx != owner {
+				continue
+			}
 
-	for i := range fr.JoinScans {
-		js := &fr.JoinScans[i]
-		if js.NodeIdx != owner {
-			continue
+			return joinPushdownRange(fr, js)
 		}
-
-		return joinPushdownRange(fr, js)
+	case googlesql.ResolvedNodeKindResolvedArrayScan:
+		return 0, 0, false
+	default:
 	}
 
 	return owner, fr.Exprs[owner].SubtreeEnd, true
@@ -2177,6 +2451,7 @@ func syncScanMasksFromStates(fr *FlatResolved, states map[uint32]*ScanFilterStat
 
 		sc.PartitionSargable = st.PartSargable
 		sc.PartitionReferenced = st.PartReferenced
+		sc.PartitionInArrayJoinOn = st.PartInArrayJoinOn
 
 		var sargMask, refMask uint64
 		for rank := range st.ClusterSargable {
@@ -2230,6 +2505,7 @@ func scanFilterStatesFromTableScans(scans []TableScanInfo) map[uint32]*ScanFilte
 		st := NewScanFilterState()
 		st.PartSargable = sc.PartitionSargable
 		st.PartReferenced = sc.PartitionReferenced
+		st.PartInArrayJoinOn = sc.PartitionInArrayJoinOn
 		for bit := range 64 {
 			mask := uint64(1) << bit
 			if (sc.ClusterSargableMask & mask) != 0 {
@@ -2273,6 +2549,7 @@ func markAnyReferencedScanCols(
 	fr *FlatResolved,
 	exprID uint32,
 	allowedScans map[uint32]bool,
+	inArrayJoinOn bool,
 	colOrigins map[int32][]ColOrigin,
 	states map[uint32]*ScanFilterState,
 ) {
@@ -2285,7 +2562,7 @@ func markAnyReferencedScanCols(
 		kind := fr.ExprKind(i)
 		if kind == googlesql.ResolvedNodeKindResolvedSubqueryExpr {
 			if sub, ok := fr.subqueryForExpr(i); ok && sub.InExprID != InvalidNode {
-				markAnyReferencedScanCols(fr, sub.InExprID, allowedScans, colOrigins, states)
+				markAnyReferencedScanCols(fr, sub.InExprID, allowedScans, inArrayJoinOn, colOrigins, states)
 			}
 			i = fr.Exprs[i].SubtreeEnd
 			continue
@@ -2293,7 +2570,7 @@ func markAnyReferencedScanCols(
 		if kind == googlesql.ResolvedNodeKindResolvedGetStructField ||
 			kind == googlesql.ResolvedNodeKindResolvedColumnRef {
 			if !hasCorrelatedBaseRef(fr, i) {
-				recordReferencedOrigins(fr, extractDirectScanOrigins(fr, i, colOrigins), allowedScans, states)
+				recordReferencedOrigins(fr, extractDirectScanOrigins(fr, i, colOrigins), allowedScans, inArrayJoinOn, states)
 			}
 			i = fr.Exprs[i].SubtreeEnd
 			continue
@@ -2306,6 +2583,7 @@ func recordReferencedOrigins(
 	fr *FlatResolved,
 	origins []ColOrigin,
 	allowedScans map[uint32]bool,
+	inArrayJoinOn bool,
 	states map[uint32]*ScanFilterState,
 ) {
 	for _, orig := range origins {
@@ -2325,6 +2603,9 @@ func recordReferencedOrigins(
 
 		if scan.Meta.IsPartitionColumn(orig.ColPath) {
 			st.PartReferenced = true
+			if inArrayJoinOn {
+				st.PartInArrayJoinOn = true
+			}
 		}
 
 		if rank, isCluster := scan.Meta.ClusterRank(orig.ColPath); isCluster {
@@ -2422,7 +2703,7 @@ func evalFunctionSargableTargets(
 			return nil
 		}
 		out := make(map[SargableTarget]struct{})
-		addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), colOrigins)
+		addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), referencesStandaloneArrayColSlice(fr, args[1:]), colOrigins)
 
 		return out
 	default:
@@ -2454,7 +2735,7 @@ func evalLikeTargets(
 	}
 
 	out := make(map[SargableTarget]struct{})
-	addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), colOrigins)
+	addFilteredSideTargets(fr, out, args[0], referencedScanSetForSlice(fr, args[1:], colOrigins), referencesStandaloneArrayColSlice(fr, args[1:]), colOrigins)
 
 	return out
 }
@@ -2512,10 +2793,12 @@ func evalBinaryComparisonTargets(
 
 	lhsScans := referencedScanSet(fr, args[0], colOrigins)
 	rhsScans := referencedScanSet(fr, args[1], colOrigins)
+	lhsStandaloneArr := referencesStandaloneArrayCol(fr, args[0])
+	rhsStandaloneArr := referencesStandaloneArrayCol(fr, args[1])
 
 	out := make(map[SargableTarget]struct{})
-	addFilteredSideTargets(fr, out, args[0], rhsScans, colOrigins)
-	addFilteredSideTargets(fr, out, args[1], lhsScans, colOrigins)
+	addFilteredSideTargets(fr, out, args[0], rhsScans, rhsStandaloneArr, colOrigins)
+	addFilteredSideTargets(fr, out, args[1], lhsScans, lhsStandaloneArr, colOrigins)
 
 	return out
 }
@@ -2531,11 +2814,13 @@ func evalBetweenTargets(
 
 	valScans := referencedScanSet(fr, args[0], colOrigins)
 	boundScans := referencedScanSetForSlice(fr, args[1:], colOrigins)
+	valStandaloneArr := referencesStandaloneArrayCol(fr, args[0])
+	boundStandaloneArr := referencesStandaloneArrayColSlice(fr, args[1:])
 
 	out := make(map[SargableTarget]struct{})
-	addFilteredSideTargets(fr, out, args[0], boundScans, colOrigins)
-	addFilteredSideTargets(fr, out, args[1], valScans, colOrigins)
-	addFilteredSideTargets(fr, out, args[2], valScans, colOrigins)
+	addFilteredSideTargets(fr, out, args[0], boundScans, boundStandaloneArr, colOrigins)
+	addFilteredSideTargets(fr, out, args[1], valScans, valStandaloneArr, colOrigins)
+	addFilteredSideTargets(fr, out, args[2], valScans, valStandaloneArr, colOrigins)
 
 	return out
 }
@@ -2545,13 +2830,48 @@ func addFilteredSideTargets(
 	dst map[SargableTarget]struct{},
 	sideExprID uint32,
 	otherSideScans map[uint32]bool,
+	otherSideStandaloneArray bool,
 	colOrigins map[int32][]ColOrigin,
 ) {
 	for tgt := range targetsFromPrunableExpr(fr, sideExprID, colOrigins) {
-		if !otherSideScans[tgt.ScanID] {
-			dst[tgt] = struct{}{}
+		if otherSideScans[tgt.ScanID] {
+			continue
+		}
+		if tgt.IsPartition && otherSideStandaloneArray {
+			continue
+		}
+		dst[tgt] = struct{}{}
+	}
+}
+
+func referencesStandaloneArrayColSlice(fr *FlatResolved, exprIDs []uint32) bool {
+	if fr == nil || len(fr.standaloneArrayCols) == 0 {
+		return false
+	}
+
+	for _, exprID := range exprIDs {
+		if referencesStandaloneArrayCol(fr, exprID) {
+			return true
 		}
 	}
+
+	return false
+}
+
+func referencesStandaloneArrayCol(fr *FlatResolved, exprID uint32) bool {
+	if fr == nil || len(fr.standaloneArrayCols) == 0 || exprID == InvalidNode || int(exprID) >= len(fr.Exprs) {
+		return false
+	}
+
+	subEnd := fr.Exprs[exprID].SubtreeEnd
+	for i := exprID; i < subEnd && int(i) < len(fr.Exprs); i++ {
+		if fr.ExprKind(i) == googlesql.ResolvedNodeKindResolvedColumnRef &&
+			fr.standaloneArrayCols[fr.Exprs[i].ColID] {
+			return true
+		}
+	}
+
+	return false
 }
 
 func referencedScanSetForSlice(
@@ -2581,8 +2901,12 @@ func referencedScanSet(fr *FlatResolved, exprID uint32, colOrigins map[int32][]C
 			continue
 		}
 
-		for _, orig := range colOrigins[fr.Exprs[i].ColID] {
+		colID := fr.Exprs[i].ColID
+		for _, orig := range colOrigins[colID] {
 			scans[orig.ScanID] = true
+		}
+		for _, scanID := range fr.arrayColScanDeps[colID] {
+			scans[scanID] = true
 		}
 	}
 
