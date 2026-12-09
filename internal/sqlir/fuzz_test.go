@@ -85,6 +85,8 @@ func FuzzFlatASTDecoderEquivalence(f *testing.F) {
 		"SELECT 0 GROUP BY GROUPING SETS ((0 /* c */)), ((.5))",
 		"SELECT col_a FROM t @{force_index=my_idx}",
 		"CREATE OR REPLACE EXTERNAL TABLE ds.t (x INT64) WITH CONNECTION c OPTIONS(max_staleness = STALENESS_INTERVAL)",
+		"CREATE TABLE A0(A A)PARTITION BY A,(0)",
+		"SELECT SUM(a) OVER (PARTITION BY a, (b)) FROM t",
 	}
 	for _, s := range edgeSeeds {
 		f.Add(s)

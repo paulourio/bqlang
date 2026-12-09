@@ -582,6 +582,68 @@ func TestDebugStringEdgeCases(t *testing.T) {
 				assert.Equal(t, []string{"0", "0", "0", "0", "0", "1.5", "TRUE", "NULL"}, leafPayloads)
 			},
 		},
+		{
+			name: "extend right trailing parenthesized partition by and cluster by",
+			sql:  "CREATE TABLE A0(A A)PARTITION BY A,(0) CLUSTER BY A,((1))",
+			check: func(t *testing.T, ast *sqlir.FlatAST) {
+				var parenKinds []googlesql.ASTNodeKind
+				for i := range ast.Nodes {
+					if (ast.Nodes[i].Flags & sqlir.FlagParenthesized) != 0 {
+						parenKinds = append(parenKinds, ast.Kind(uint32(i)))
+					}
+				}
+				assert.Equal(t, []googlesql.ASTNodeKind{
+					googlesql.ASTNodeKindAstIntLiteral,
+					googlesql.ASTNodeKindAstIntLiteral,
+				}, parenKinds)
+			},
+		},
+		{
+			name: "window partition by trailing parenthesized expression and unparenthesized control",
+			sql:  "SELECT SUM(a) OVER (PARTITION BY a, (b)), SUM(a) OVER (PARTITION BY a, b) FROM t",
+			check: func(t *testing.T, ast *sqlir.FlatAST) {
+				var parenKinds []googlesql.ASTNodeKind
+				for i := range ast.Nodes {
+					if (ast.Nodes[i].Flags & sqlir.FlagParenthesized) != 0 {
+						parenKinds = append(parenKinds, ast.Kind(uint32(i)))
+					}
+				}
+				assert.Equal(t, []googlesql.ASTNodeKind{
+					googlesql.ASTNodeKindAstPathExpression,
+				}, parenKinds)
+			},
+		},
+		{
+			name: "pipe assert trailing parenthesized expression",
+			sql:  "FROM t |> ASSERT TRUE, (FALSE)",
+			check: func(t *testing.T, ast *sqlir.FlatAST) {
+				var parenKinds []googlesql.ASTNodeKind
+				for i := range ast.Nodes {
+					if (ast.Nodes[i].Flags & sqlir.FlagParenthesized) != 0 {
+						parenKinds = append(parenKinds, ast.Kind(uint32(i)))
+					}
+				}
+				assert.Equal(t, []googlesql.ASTNodeKind{
+					googlesql.ASTNodeKindAstBooleanLiteral,
+				}, parenKinds)
+			},
+		},
+		{
+			name: "set operation trailing parenthesized query",
+			sql:  "SELECT 1 UNION ALL (SELECT 2) UNION ALL (SELECT 3)",
+			check: func(t *testing.T, ast *sqlir.FlatAST) {
+				var parenKinds []googlesql.ASTNodeKind
+				for i := range ast.Nodes {
+					if (ast.Nodes[i].Flags & sqlir.FlagParenthesized) != 0 {
+						parenKinds = append(parenKinds, ast.Kind(uint32(i)))
+					}
+				}
+				assert.Equal(t, []googlesql.ASTNodeKind{
+					googlesql.ASTNodeKindAstQuery,
+					googlesql.ASTNodeKindAstQuery,
+				}, parenKinds)
+			},
+		},
 	}
 
 	for _, tc := range cases {
