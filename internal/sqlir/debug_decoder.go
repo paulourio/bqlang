@@ -1771,12 +1771,22 @@ func findSurroundingParenTokens(a *FlatAST, n, parent FlatASTNode) (int, int) {
 		return leftIdx, rightIdx
 	}
 
-	// GoogleSQL's grouping_set rule uses WithEndLocation($1, @$) so the child
-	// expression span includes the trailing ')'.
-	if googlesql.ASTNodeKind(parent.Kind) == googlesql.ASTNodeKindAstGroupingSet &&
-		rightIdx < 0 && n.End == parent.End {
-		if closeIdx := findMatchingCloseParen(a, leftIdx, int(n.End)); closeIdx >= 0 {
-			return leftIdx, closeIdx
+	if rightIdx < 0 && n.End == parent.End {
+		// GoogleSQL's grouping_set rule uses WithEndLocation($1, @$) so the child
+		// expression span includes the trailing ')'.
+		if googlesql.ASTNodeKind(parent.Kind) == googlesql.ASTNodeKindAstGroupingSet {
+			if closeIdx := findMatchingCloseParen(a, leftIdx, int(n.End)); closeIdx >= 0 {
+				return leftIdx, closeIdx
+			}
+		}
+
+		// GoogleSQL's 2-arg ExtendNodeRight(parent, child) (such as
+		// partition_by_clause_prefix) extends parent.End only to child.End,
+		// leaving a parenthesized trailing child's closing ')' immediately
+		// after parent.End.
+		if afterIdx := nextNonTriviaSQLToken(a.Tokens, int(n.End), len(a.SQL)); afterIdx >= 0 &&
+			a.Tokens[afterIdx].Text(a.SQL) == ")" {
+			return leftIdx, afterIdx
 		}
 	}
 
@@ -1843,7 +1853,8 @@ func parentOwnsChildParens(
 		return false
 	}
 
-	closeIdx := findMatchingCloseParen(a, openIdx, int(parent.End))
+	closeLimit := max(int(parent.End), int(a.Tokens[rightIdx].End))
+	closeIdx := findMatchingCloseParen(a, openIdx, closeLimit)
 
 	return closeIdx >= 0 && closeIdx == rightIdx
 }
@@ -2078,7 +2089,8 @@ func ownsParensDirectly(kind googlesql.ASTNodeKind) bool {
 		googlesql.ASTNodeKindAstWithExpression,
 		googlesql.ASTNodeKindAstTtlClause,
 		googlesql.ASTNodeKindAstAddTtlAction,
-		googlesql.ASTNodeKindAstReplaceTtlAction:
+		googlesql.ASTNodeKindAstReplaceTtlAction,
+		googlesql.ASTNodeKindAstTypeParameterList:
 		return true
 	default:
 		return false
