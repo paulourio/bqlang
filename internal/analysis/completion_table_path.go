@@ -591,35 +591,13 @@ func emitCatalogSearchProgress(hooks CompletionHooks, query string, phase catalo
 	})
 }
 
-func shouldScheduleBackgroundFill(store *catalog.Store, defProj string, tpCtx tablePathContext, cov catalog.IndexCoverage) bool {
-	if store == nil {
-		return false
-	}
-
-	switch len(tpCtx.segs) {
-	case 0:
-		return cov.KnownProjects == 0 ||
-			cov.IndexedProjects < cov.KnownProjects ||
-			cov.IndexedDatasets < cov.KnownDatasets ||
-			(defProj != "" && !store.DatasetListCached(defProj))
-	case 1:
-		return !store.DatasetListCached(tpCtx.segs[0]) && cov.IndexedDatasets < cov.KnownDatasets
-	case 2:
-		return !store.TableListCached(tpCtx.segs[0], tpCtx.segs[1])
-	default:
-		return false
-	}
-}
-
 func runTablePathCatalogSearch(
 	ctx context.Context,
 	snap *DocumentSnapshot,
-	defProj string,
 	tpCtx tablePathContext,
 	req catalog.SearchRequest,
 	maxWait time.Duration,
 	hooks CompletionHooks,
-	hasLocalMatches bool,
 ) (update catalog.SearchUpdate, scheduledBG bool) {
 	local := snap.Store.SearchCached(req)
 	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
@@ -629,18 +607,26 @@ func runTablePathCatalogSearch(
 		return local, false
 	}
 
-	if len(local.Hits) > 0 || hasLocalMatches {
-		if !hasLocalMatches && hooks.ScheduleLiveFill != nil && shouldScheduleBackgroundFill(snap.Store, defProj, tpCtx, local.Coverage) {
-			emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, len(local.Hits), local.Coverage, nil)
+	if hooks.ScheduleLiveFill != nil {
+		// For any non-empty prefix (or when cached hits already exist on a
+		// trailing-dot path), return cached hits immediately and start or reuse
+		// the background network phase of Store.Search, whether or not the cache
+		// matched. Cold trailing-dot misses (e.g. "FROM unlisted-proj.") still
+		// resolve synchronously so initial container listings appear immediately.
+		if tpCtx.partial != "" || len(local.Hits) > 0 {
 			if hooks.ScheduleLiveFill(snap.Store, req) {
+				emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, len(local.Hits), local.Coverage, nil)
+
 				return local, true
 			}
-		}
 
-		return local, false
+			// A matching live search just finished (reused) or the server cannot
+			// schedule: re-read the local cache to pick up any landed entries.
+			return snap.Store.SearchCached(req), false
+		}
 	}
 
-	emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, 0, local.Coverage, nil)
+	emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseLocal, len(local.Hits), local.Coverage, nil)
 
 	searchCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
@@ -679,8 +665,6 @@ func completeRootTablePath(
 		})
 	}
 
-	hasLocalMatches := tpCtx.partial != "" && hasCompletionItemPrefix(items, tpCtx.partial)
-
 	if snap.Store == nil {
 		return items, false
 	}
@@ -697,7 +681,7 @@ func completeRootTablePath(
 
 	var isIncomplete bool
 	if tpCtx.partial == "" {
-		items, isIncomplete = appendRootDefaultScopeItems(ctx, snap, defProj, defDS, items, ec, maxWait)
+		items, isIncomplete = appendRootDefaultScopeItems(ctx, snap, defProj, defDS, items, ec)
 	}
 
 	for _, tbl := range snap.Store.ListCachedTables() {
@@ -713,7 +697,6 @@ func completeRootTablePath(
 		items,
 		maxWait,
 		hooks,
-		hasLocalMatches,
 	)
 
 	return items, isIncomplete || searchIncomplete
@@ -770,7 +753,6 @@ func appendRootCatalogIndexItems(
 	items []CompletionItem,
 	maxWait time.Duration,
 	hooks CompletionHooks,
-	hasLocalMatches bool,
 ) ([]CompletionItem, bool) {
 	if snap.Store == nil {
 		return items, false
@@ -784,7 +766,7 @@ func appendRootCatalogIndexItems(
 	}
 
 	req := tablePathSearchRequest(snap.Store, tpCtx.partial, maxRootTableSearchItems, rootTableSearchKinds, maxWait == 0)
-	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, defProj, tpCtx, req, maxWait, hooks, hasLocalMatches)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, tpCtx, req, maxWait, hooks)
 
 	for i, hit := range res.Hits {
 		if it, ok := rootSearchHitCompletionItem(snap.Store, hit, i, defProj, defDS, tpCtx.insideBacktick); ok {
@@ -796,9 +778,9 @@ func appendRootCatalogIndexItems(
 		emitCatalogSearchProgress(hooks, req.Query, catalog.SearchPhaseDone, len(res.Hits), res.Coverage, res.Err)
 	}
 
-	// Single-character queries only match prefixes; mark incomplete so typing
-	// a second character triggers substring and abbreviation search as well.
-	return items, res.Truncated || len(tpCtx.partial) < 2
+	// Single-character queries only match prefixes and background live searches
+	// may still be running; mark incomplete so editors re-query for new hits.
+	return items, scheduledBG || res.Truncated || len(tpCtx.partial) < 2
 }
 
 func rootSearchHitCompletionItem(
@@ -1032,12 +1014,12 @@ func appendRootDefaultScopeItems(
 	defProj, defDS string,
 	items []CompletionItem,
 	ec tablePathEditContext,
-	maxWait time.Duration,
 ) ([]CompletionItem, bool) {
 	if defProj == "" {
 		return items, false
 	}
 
+	// Empty prefix stays strictly cache-only (no BigQuery API requests).
 	// SWR-cached datasets in default project (covers entries older than cache_ttl_seconds).
 	dsReq := tablePathSearchRequest(snap.Store, defProj+".", maxQualifiedTableSearchItems, datasetOnlySearchKinds, true)
 	dsRes := snap.Store.SearchCached(dsReq)
@@ -1054,7 +1036,7 @@ func appendRootDefaultScopeItems(
 		}
 	}
 
-	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, "", maxWait)
+	datasets, isIncomplete := snap.Store.DiscoverDatasetsMatching(ctx, defProj, "", 0)
 	for _, ds := range datasets {
 		items = append(items, CompletionItem{
 			Label:        ds,
@@ -1086,7 +1068,7 @@ func appendRootDefaultScopeItems(
 		}
 	}
 
-	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, "", maxWait)
+	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, "", 0)
 	for _, ts := range tbls {
 		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
 	}
@@ -1127,15 +1109,15 @@ func completeAfterOneTableSeg(
 
 	query := seg0 + "." + partial
 	req := tablePathSearchRequest(snap.Store, query, maxQualifiedTableSearchItems, oneSegTableSearchKinds, maxWait == 0)
-	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, defProj, tpCtx, req, maxWait, hooks, hasDSHit)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, tpCtx, req, maxWait, hooks)
 
 	replaceInsideBT := fullPathReplaceInsideBacktick(tpCtx, ec)
 	items, searchDSHit, hasTblHit := appendOneSegSearchHits(items, snap.Store, res.Hits, defProj, tpCtx, ec, replaceInsideBT)
 	hasDSHit = hasDSHit || searchDSHit
 
-	isIncomplete := res.Truncated
+	isIncomplete := scheduledBG || res.Truncated
 	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
-	if maxWait > 0 && apiEnabled && partial != "" && !hasDSHit && !hasTblHit {
+	if !scheduledBG && maxWait > 0 && apiEnabled && partial != "" && !hasDSHit && !hasTblHit {
 		var incExt bool
 		items, incExt = appendOneSegExternalFallback(ctx, snap.Store, defProj, seg0, partial, maxWait, items)
 		isIncomplete = isIncomplete || incExt
@@ -1280,10 +1262,10 @@ func completeTablesInDataset(
 	project, dataset, partial := tpCtx.segs[0], tpCtx.segs[1], tpCtx.partial
 	query := project + "." + dataset + "." + partial
 	req := tablePathSearchRequest(snap.Store, query, maxQualifiedTableSearchItems, twoSegTableSearchKinds, maxWait == 0)
-	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, "", tpCtx, req, maxWait, hooks, false)
+	res, scheduledBG := runTablePathCatalogSearch(ctx, snap, tpCtx, req, maxWait, hooks)
 
 	items := make([]CompletionItem, 0, len(res.Hits))
-	isIncomplete := res.Truncated
+	isIncomplete := scheduledBG || res.Truncated
 	replaceInsideBT := fullPathReplaceInsideBacktick(tpCtx, ec)
 
 	for i, hit := range res.Hits {
@@ -1311,7 +1293,7 @@ func completeTablesInDataset(
 	}
 
 	apiEnabled := snap.Options != nil && snap.Options.BigQueryAPIEnabled
-	if maxWait > 0 && apiEnabled && partial != "" && len(items) == 0 {
+	if !scheduledBG && maxWait > 0 && apiEnabled && partial != "" && len(items) == 0 {
 		tables, inc := snap.Store.DiscoverTablesMatching(ctx, project, dataset, partial, maxWait)
 		isIncomplete = isIncomplete || inc
 		for _, ts := range tables {

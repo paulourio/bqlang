@@ -90,6 +90,7 @@ func (s *Server) executeRefreshTable(ctx context.Context, args []json.RawMessage
 	// refresh semantic tokens and code lenses. Each refetch that completes
 	// later repeats this through the store subscription.
 	if resolved > 0 {
+		s.resetCatalogSearchReuse()
 		s.onCatalogUpdate(ref)
 	}
 
@@ -124,6 +125,7 @@ func (s *Server) executeRefreshCatalog(args []json.RawMessage) (any, *ResponseEr
 		total = total.Add(st.RefreshAll())
 	}
 
+	s.resetCatalogSearchReuse()
 	s.onCatalogUpdate(catalog.TableRef{})
 
 	return total, nil

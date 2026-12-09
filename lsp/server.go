@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -366,6 +367,9 @@ type Server struct {
 	catalogSearchClosed bool
 	catalogSearchSeq    uint64
 	catalogSearchCancel context.CancelFunc
+	catalogSearchKey    string
+	catalogSearchURI    string
+	catalogSearchDone   map[string]time.Time
 	catalogSearchWG     sync.WaitGroup
 
 	serveMu     sync.Mutex
@@ -668,6 +672,9 @@ func (s *Server) stopCatalogSearchWorkers() {
 	s.catalogSearchClosed = true
 	cancel := s.catalogSearchCancel
 	s.catalogSearchCancel = nil
+	s.catalogSearchKey = ""
+	s.catalogSearchURI = ""
+	s.catalogSearchDone = nil
 	s.catalogSearchMu.Unlock()
 
 	if cancel != nil {
@@ -2202,6 +2209,9 @@ func (s *Server) prepareSignatureHelp(
 const (
 	catalogSearchNotificationMethod = "bqpls/catalogSearch"
 	catalogLiveFillTimeout          = 3 * time.Second
+	catalogLiveFillDelay            = 150 * time.Millisecond
+	catalogLiveFillReuseWindow      = 5 * time.Second
+	maxCatalogLiveFillRecent        = 64
 )
 
 func (s *Server) prepareCompletion(
@@ -2221,17 +2231,25 @@ func (s *Server) prepareCompletion(
 	uri := params.TextDocument.URI
 
 	return func(ctx context.Context, tr *Transport) (any, *ResponseError) {
+		var liveFillActive bool
 		hooks := analysis.CompletionHooks{
 			OnCatalogSearch: func(p analysis.CatalogSearchProgress) {
-				s.cancelActiveCatalogLiveFill()
+				if p.Phase == catalog.SearchPhaseDone && !liveFillActive {
+					s.cancelActiveCatalogLiveFill()
+				}
 				s.sendCatalogSearchProgress(tr, uri, p)
 			},
 			ScheduleLiveFill: func(store *catalog.Store, req catalog.SearchRequest) bool {
-				return s.scheduleCatalogLiveFill(tr, uri, store, req)
+				liveFillActive = s.scheduleCatalogLiveFill(tr, uri, store, req)
+
+				return liveFillActive
 			},
 		}
 
 		list, err := snap.CompleteWithHooks(ctx, pos, hooks)
+		if !liveFillActive {
+			s.cancelActiveCatalogLiveFill()
+		}
 		if err != nil {
 			return nil, mapAnalysisError(err)
 		}
@@ -2253,6 +2271,8 @@ func (s *Server) cancelActiveCatalogLiveFill() {
 	s.catalogSearchSeq++
 	cancel := s.catalogSearchCancel
 	s.catalogSearchCancel = nil
+	s.catalogSearchKey = ""
+	s.catalogSearchURI = ""
 	s.catalogSearchMu.Unlock()
 
 	if cancel != nil {
@@ -2260,10 +2280,82 @@ func (s *Server) cancelActiveCatalogLiveFill() {
 	}
 }
 
+func (s *Server) resetCatalogSearchReuse() {
+	s.catalogSearchMu.Lock()
+	s.catalogSearchDone = nil
+	s.catalogSearchMu.Unlock()
+}
+
+func catalogLiveFillKey(store *catalog.Store, req catalog.SearchRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%p|%s|%d|%t|", store, strings.ToLower(strings.TrimSpace(strings.ReplaceAll(req.Query, "`", ""))), req.Limit, req.DisableShardCollapse)
+	for i, k := range req.Kinds {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(string(k))
+	}
+	b.WriteByte('|')
+	for i, p := range req.Projects {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strings.ToLower(strings.TrimSpace(p)))
+	}
+	b.WriteByte('|')
+	for i, p := range req.PriorityProjects {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strings.ToLower(strings.TrimSpace(p)))
+	}
+	b.WriteByte('|')
+	for i, d := range req.PriorityDatasets {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strings.ToLower(strings.TrimSpace(d.Project)))
+		b.WriteByte('.')
+		b.WriteString(strings.ToLower(strings.TrimSpace(d.Dataset)))
+	}
+
+	return b.String()
+}
+
+func (s *Server) recordCatalogSearchDoneLocked(key string, now time.Time) {
+	if s.catalogSearchDone == nil {
+		s.catalogSearchDone = make(map[string]time.Time, 8)
+	}
+	for k, ts := range s.catalogSearchDone {
+		if now.Sub(ts) > catalogLiveFillReuseWindow {
+			delete(s.catalogSearchDone, k)
+		}
+	}
+	if _, exists := s.catalogSearchDone[key]; !exists && len(s.catalogSearchDone) >= maxCatalogLiveFillRecent {
+		var (
+			oldestKey string
+			oldestAt  time.Time
+		)
+		for k, ts := range s.catalogSearchDone {
+			if oldestKey == "" || ts.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = ts
+			}
+		}
+		if oldestKey != "" {
+			delete(s.catalogSearchDone, oldestKey)
+		}
+	}
+	s.catalogSearchDone[key] = now
+}
+
 func (s *Server) scheduleCatalogLiveFill(tr *Transport, uri string, store *catalog.Store, req catalog.SearchRequest) bool {
 	if store == nil || tr == nil {
 		return false
 	}
+
+	key := catalogLiveFillKey(store, req)
+	now := time.Now()
 
 	s.catalogSearchMu.Lock()
 	if s.catalogSearchClosed || s.isClosed() || s.currentState() != stateInitialized {
@@ -2272,12 +2364,41 @@ func (s *Server) scheduleCatalogLiveFill(tr *Transport, uri string, store *catal
 		return false
 	}
 
+	// Reuse an identical live search already in flight without cancelling or
+	// launching a duplicate.
+	if s.catalogSearchCancel != nil && s.catalogSearchKey == key {
+		s.catalogSearchURI = uri
+		s.catalogSearchMu.Unlock()
+
+		return true
+	}
+
+	// Reuse a live search for the exact same prefix that just finished.
+	if completedAt, ok := s.catalogSearchDone[key]; ok {
+		if now.Sub(completedAt) <= catalogLiveFillReuseWindow {
+			prevCancel := s.catalogSearchCancel
+			s.catalogSearchSeq++
+			s.catalogSearchCancel = nil
+			s.catalogSearchKey = ""
+			s.catalogSearchURI = ""
+			s.catalogSearchMu.Unlock()
+			if prevCancel != nil {
+				prevCancel()
+			}
+
+			return false
+		}
+		delete(s.catalogSearchDone, key)
+	}
+
 	prevCancel := s.catalogSearchCancel
 	s.catalogSearchSeq++
 	seq := s.catalogSearchSeq
 
 	bgCtx, cancel := context.WithTimeout(context.Background(), catalogLiveFillTimeout)
 	s.catalogSearchCancel = cancel
+	s.catalogSearchKey = key
+	s.catalogSearchURI = uri
 	s.catalogSearchWG.Add(1)
 	s.catalogSearchMu.Unlock()
 
@@ -2285,34 +2406,59 @@ func (s *Server) scheduleCatalogLiveFill(tr *Transport, uri string, store *catal
 		prevCancel()
 	}
 
-	go func() {
-		defer s.catalogSearchWG.Done()
-		defer cancel()
-
-		final := store.Search(bgCtx, req, nil)
-
-		s.catalogSearchMu.Lock()
-		superseded := s.catalogSearchSeq != seq
-		closed := s.catalogSearchClosed
-		if !superseded {
-			s.catalogSearchCancel = nil
-		}
-		s.catalogSearchMu.Unlock()
-
-		if closed || superseded || s.currentState() != stateInitialized {
-			return
-		}
-
-		s.sendCatalogSearchProgress(tr, uri, analysis.CatalogSearchProgress{
-			Query:    req.Query,
-			Phase:    catalog.SearchPhaseDone,
-			Matches:  len(final.Hits),
-			Coverage: final.Coverage,
-			Err:      final.Err,
-		})
-	}()
+	go s.runCatalogLiveFillWorker(bgCtx, cancel, tr, uri, store, req, key, seq)
 
 	return true
+}
+
+func (s *Server) runCatalogLiveFillWorker(
+	bgCtx context.Context,
+	cancel context.CancelFunc,
+	tr *Transport,
+	uri string,
+	store *catalog.Store,
+	req catalog.SearchRequest,
+	key string,
+	seq uint64,
+) {
+	defer s.catalogSearchWG.Done()
+	defer cancel()
+
+	timer := time.NewTimer(catalogLiveFillDelay)
+	defer timer.Stop()
+	select {
+	case <-bgCtx.Done():
+		return
+	case <-timer.C:
+	}
+
+	final := store.Search(bgCtx, req, nil)
+
+	s.catalogSearchMu.Lock()
+	superseded := s.catalogSearchSeq != seq
+	closed := s.catalogSearchClosed
+	notifyURI := cmp.Or(s.catalogSearchURI, uri)
+	if !superseded {
+		s.catalogSearchCancel = nil
+		s.catalogSearchKey = ""
+		s.catalogSearchURI = ""
+		if !closed && bgCtx.Err() == nil && final.Err == nil {
+			s.recordCatalogSearchDoneLocked(key, time.Now())
+		}
+	}
+	s.catalogSearchMu.Unlock()
+
+	if closed || superseded || s.currentState() != stateInitialized {
+		return
+	}
+
+	s.sendCatalogSearchProgress(tr, notifyURI, analysis.CatalogSearchProgress{
+		Query:    req.Query,
+		Phase:    catalog.SearchPhaseDone,
+		Matches:  len(final.Hits),
+		Coverage: final.Coverage,
+		Err:      final.Err,
+	})
 }
 
 func (s *Server) sendCatalogSearchProgress(tr *Transport, uri string, p analysis.CatalogSearchProgress) {
