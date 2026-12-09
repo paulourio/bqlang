@@ -237,6 +237,7 @@ type StmtContext struct {
 	FlatAST            *sqlir.FlatAST
 	Resolved           []*sqlir.FlatResolved
 	ScriptTempTables   map[string]struct{}
+	ScriptVars         map[string]struct{}
 	HasExprPlaceholder bool
 	UnresolvedRefs     []catalog.TableRef
 	PendingRefs        []catalog.TableRef

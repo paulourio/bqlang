@@ -112,8 +112,8 @@ func checkRF02(ctx *StmtContext) {
 			continue
 		}
 
-		sources := collectFromSources(a, fromID)
-		if countNonUnnestSources(sources) < 2 {
+		sources := classifyRF02Sources(ctx, a, selID, collectFromSources(a, fromID))
+		if countRF02TableSources(sources) < 2 {
 			continue
 		}
 
@@ -137,7 +137,10 @@ func checkRF02SelectScope(
 ) {
 	selectAliases := collectSelectOutputAliasSet(a, selID)
 	sourceAliases := collectFromSourceAliasSet(a, sources)
-	locals := collectRF02LocalBindings(a, selID)
+	locals := collectRF02LocalBindings(ctx, a, selID)
+	if collectRF02UnnestScopeInfo(a, sources, sourceAliases, locals) {
+		return
+	}
 
 	var candidates []rf02Candidate
 	candidates = collectRF02CandidatesInSubtree(a, selID, selectAliases, sourceAliases, locals, ignoreFilter, false, candidates)
@@ -180,36 +183,28 @@ func checkRF02SinglePipeContainer(
 ) {
 	var sources []fromSourceInfo
 	if kind == googlesql.ASTNodeKindAstSubpipeline {
-		sources = subpipelineInitialSources(a, containerID)
+		sources = classifyRF02Sources(ctx, a, containerID, subpipelineInitialSources(a, containerID))
 	}
 
+	pipeLocals := collectRF02LocalBindings(ctx, a, containerID)
 	pipeAddedCols := make(map[string]struct{})
 	for c := a.Nodes[containerID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		ck := a.Kind(c)
 		if ck == googlesql.ASTNodeKindAstPipeJoin {
-			sources = stepPipeSources(a, c, sources)
-			checkRF02PipeJoinOn(ctx, a, c, sources, pipeAddedCols, ignoreFilter, subqIgnoreExt)
+			sources = classifyRF02Sources(ctx, a, containerID, stepPipeSources(a, c, sources))
+			checkRF02PipeJoinOn(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, subqIgnoreExt)
 
 			continue
 		}
 
-		if countNonUnnestSources(sources) >= 2 && isPipeExprStage(ck) {
-			srcAliases := collectFromSourceAliasSet(a, sources)
-			inAliasable := ck == googlesql.ASTNodeKindAstPipeOrderBy
-			cands := collectRF02Range(a, c+1, a.Nodes[c].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, inAliasable, nil)
-			for _, cand := range cands {
-				emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
-			}
+		if countRF02TableSources(sources) >= 2 && isPipeExprStage(ck) {
+			checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, ck == googlesql.ASTNodeKindAstPipeOrderBy, subqIgnoreExt)
 		}
 
 		recordPipeStageAddedCols(a, c, ck, pipeAddedCols)
-		sources = stepPipeSources(a, c, sources)
-		if ck == googlesql.ASTNodeKindAstFromQuery && countNonUnnestSources(sources) >= 2 {
-			srcAliases := collectFromSourceAliasSet(a, sources)
-			cands := collectRF02Range(a, c+1, a.Nodes[c].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, false, nil)
-			for _, cand := range cands {
-				emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
-			}
+		sources = classifyRF02Sources(ctx, a, containerID, stepPipeSources(a, c, sources))
+		if ck == googlesql.ASTNodeKindAstFromQuery && countRF02TableSources(sources) >= 2 {
+			checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, false, subqIgnoreExt)
 		}
 
 		if ck == googlesql.ASTNodeKindAstPipeAs || pipeStageResetsAliasScope(ck) {
@@ -218,16 +213,37 @@ func checkRF02SinglePipeContainer(
 	}
 }
 
+func checkRF02PipeStageRange(
+	ctx *StmtContext,
+	a *sqlir.FlatAST,
+	stageID uint32,
+	sources []fromSourceInfo,
+	pipeLocals, pipeAddedCols map[string]struct{},
+	ignoreFilter rf02IgnoreFilter,
+	inAliasable, subqIgnoreExt bool,
+) {
+	srcAliases := collectFromSourceAliasSet(a, sources)
+	locals := mergeRF02Maps(pipeLocals, pipeAddedCols)
+	if collectRF02UnnestScopeInfo(a, sources, srcAliases, locals) {
+		return
+	}
+
+	cands := collectRF02Range(a, stageID+1, a.Nodes[stageID].SubtreeEnd, nil, srcAliases, locals, ignoreFilter, inAliasable, nil)
+	for _, cand := range cands {
+		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
+	}
+}
+
 func checkRF02PipeJoinOn(
 	ctx *StmtContext,
 	a *sqlir.FlatAST,
 	joinStageID uint32,
 	sources []fromSourceInfo,
-	pipeAddedCols map[string]struct{},
+	pipeLocals, pipeAddedCols map[string]struct{},
 	ignoreFilter rf02IgnoreFilter,
 	subqIgnoreExt bool,
 ) {
-	if countNonUnnestSources(sources) < 2 {
+	if countRF02TableSources(sources) < 2 {
 		return
 	}
 
@@ -242,21 +258,449 @@ func checkRF02PipeJoinOn(
 	}
 
 	srcAliases := collectFromSourceAliasSet(a, sources)
-	cands := collectRF02Range(a, onID+1, a.Nodes[onID].SubtreeEnd, nil, srcAliases, pipeAddedCols, ignoreFilter, false, nil)
+	locals := mergeRF02Maps(pipeLocals, pipeAddedCols)
+	if collectRF02UnnestScopeInfo(a, sources, srcAliases, locals) {
+		return
+	}
+
+	cands := collectRF02Range(a, onID+1, a.Nodes[onID].SubtreeEnd, nil, srcAliases, locals, ignoreFilter, false, nil)
 	for _, cand := range cands {
 		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
 	}
 }
 
-func countNonUnnestSources(sources []fromSourceInfo) int {
+func countRF02TableSources(sources []fromSourceInfo) int {
 	n := 0
+	var seenPipeAs []uint32
 	for _, src := range sources {
-		if src.kind != fromSourceUnnest {
-			n++
+		if src.kind == fromSourceUnnest {
+			continue
 		}
+
+		if src.hasPipeAs && src.pipeAsNode != sqlir.InvalidNode {
+			if slices.Contains(seenPipeAs, src.pipeAsNode) {
+				continue
+			}
+
+			seenPipeAs = append(seenPipeAs, src.pipeAsNode)
+		}
+
+		n++
 	}
 
 	return n
+}
+
+func mergeRF02Maps(a, b map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		out[k] = struct{}{}
+	}
+
+	for k := range b {
+		out[k] = struct{}{}
+	}
+
+	return out
+}
+
+// classifyRF02Sources reclassifies implicit correlated path-expression UNNESTs
+// (e.g. `FROM users AS u, u.events AS e` or `(SELECT ... FROM u.events AS e ...)`)
+// from fromSourceTable to fromSourceUnnest.
+func classifyRF02Sources(
+	ctx *StmtContext,
+	a *sqlir.FlatAST,
+	scopeID uint32,
+	sources []fromSourceInfo,
+) []fromSourceInfo {
+	if len(sources) == 0 {
+		return sources
+	}
+
+	visible := collectRF02OuterSourceAliases(a, scopeID)
+	out := sources
+	cloned := false
+
+	for i, src := range sources {
+		if src.kind == fromSourceTable && a.Kind(src.nodeID) == googlesql.ASTNodeKindAstTablePathExpression {
+			if isRF02ImplicitUnnestSource(ctx, a, src, visible) {
+				if !cloned {
+					out = slices.Clone(sources)
+					cloned = true
+				}
+
+				out[i].kind = fromSourceUnnest
+				src = out[i]
+			}
+		}
+
+		visible = recordRF02VisibleSourceAliases(a, src, visible)
+	}
+
+	return out
+}
+
+func isRF02ImplicitUnnestSource(
+	ctx *StmtContext,
+	a *sqlir.FlatAST,
+	src fromSourceInfo,
+	visible map[string]struct{},
+) bool {
+	if ctx != nil && len(ctx.Resolved) > 0 && resolvedSourceIsArrayScan(ctx.Resolved, a, src.nodeID) {
+		return true
+	}
+
+	if len(visible) == 0 {
+		return false
+	}
+
+	pathID := a.ChildByKind(src.nodeID, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == sqlir.InvalidNode {
+		return false
+	}
+
+	first, count := pathFirstIdentAndCount(a, pathID)
+	if count < 2 || first == "" {
+		return false
+	}
+
+	_, ok := visible[strings.ToLower(first)]
+
+	return ok
+}
+
+func pathFirstIdentAndCount(a *sqlir.FlatAST, pathID uint32) (string, int) {
+	var first string
+	count := 0
+	for ch := a.Nodes[pathID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		if a.Kind(ch) != googlesql.ASTNodeKindAstIdentifier {
+			continue
+		}
+
+		if count == 0 {
+			first = identValue(a, ch)
+		}
+
+		count++
+	}
+
+	return first, count
+}
+
+func resolvedSourceIsArrayScan(resolved []*sqlir.FlatResolved, a *sqlir.FlatAST, nodeID uint32) bool {
+	sp := nodeSpan(a, nodeID)
+	if sp.Start >= sp.End {
+		return false
+	}
+
+	for _, fr := range resolved {
+		if fr == nil {
+			continue
+		}
+
+		for _, arr := range fr.ArrayScans {
+			if arrayScanMatchesSpan(fr, arr, sp) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func arrayScanMatchesSpan(fr *sqlir.FlatResolved, arr sqlir.ArrayScanInfo, sp syntax.ByteSpan) bool {
+	if arr.Start < arr.End && int(arr.Start) >= sp.Start && int(arr.End) <= sp.End {
+		return true
+	}
+
+	for _, exprID := range arr.ArrayExprIDs {
+		if exprID == sqlir.InvalidNode || int(exprID) >= len(fr.Exprs) {
+			continue
+		}
+
+		ae := fr.Exprs[exprID]
+		if ae.Start < ae.End && int(ae.Start) >= sp.Start && int(ae.End) <= sp.End {
+			return true
+		}
+	}
+
+	return false
+}
+
+func recordRF02VisibleSourceAliases(a *sqlir.FlatAST, src fromSourceInfo, dst map[string]struct{}) map[string]struct{} {
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+
+		if dst == nil {
+			dst = make(map[string]struct{}, 4)
+		}
+
+		dst[strings.ToLower(name)] = struct{}{}
+	}
+
+	add(effectiveExposedAlias(a, src))
+	if withOff := findSourceWithOffsetNode(a, src.nodeID); withOff != sqlir.InvalidNode {
+		offAlias := extractNodeAlias(a, withOff)
+		if offAlias == "" {
+			offAlias = "offset"
+		}
+
+		add(offAlias)
+	}
+
+	forEachUnnestExprAlias(a, src.nodeID, add)
+
+	return dst
+}
+
+func collectRF02OuterSourceAliases(a *sqlir.FlatAST, scopeID uint32) map[string]struct{} {
+	var out map[string]struct{}
+	for cur := a.Nodes[scopeID].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		if isRF02OuterScopeBoundary(a.Kind(cur)) {
+			return out
+		}
+
+		out = recordRF02OuterNodeAliases(a, cur, out)
+	}
+
+	return out
+}
+
+func isRF02OuterScopeBoundary(k googlesql.ASTNodeKind) bool {
+	switch k {
+	case googlesql.ASTNodeKindAstTableSubquery,
+		googlesql.ASTNodeKindAstWithClauseEntry,
+		googlesql.ASTNodeKindAstAliasedQuery,
+		googlesql.ASTNodeKindAstQueryStatement,
+		googlesql.ASTNodeKindAstSubpipelineStatement:
+		return true
+	default:
+		return false
+	}
+}
+
+func recordRF02OuterNodeAliases(a *sqlir.FlatAST, cur uint32, out map[string]struct{}) map[string]struct{} {
+	switch a.Kind(cur) {
+	case googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstFromQuery:
+		if fromID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause); fromID != sqlir.InvalidNode {
+			return recordRF02SourcesAliases(a, collectFromSources(a, fromID), out)
+		}
+
+	case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement:
+		if target, ok := collectDMLTargetSource(a, cur); ok {
+			return recordRF02VisibleSourceAliases(a, target, out)
+		}
+
+	case googlesql.ASTNodeKindAstMergeStatement:
+		if target, ok := collectDMLTargetSource(a, cur); ok {
+			out = recordRF02VisibleSourceAliases(a, target, out)
+		}
+
+		return recordRF02SourcesAliases(a, collectMergeUsingSources(a, cur), out)
+
+	default:
+		if isPipeStageNode(a, cur) {
+			return recordRF02SourcesAliases(a, pipeFromSources(a, cur), out)
+		}
+	}
+
+	return out
+}
+
+func recordRF02SourcesAliases(a *sqlir.FlatAST, sources []fromSourceInfo, out map[string]struct{}) map[string]struct{} {
+	for _, src := range sources {
+		out = recordRF02VisibleSourceAliases(a, src, out)
+	}
+
+	return out
+}
+
+func findUnnestExprNode(a *sqlir.FlatAST, nodeID uint32) uint32 {
+	if a == nil || nodeID == sqlir.InvalidNode {
+		return sqlir.InvalidNode
+	}
+
+	switch a.Kind(nodeID) {
+	case googlesql.ASTNodeKindAstUnnestExpression:
+		return nodeID
+	case googlesql.ASTNodeKindAstTablePathExpression,
+		googlesql.ASTNodeKindAstUnnestExpressionWithOptAliasAndOffset:
+		return a.ChildByKind(nodeID, googlesql.ASTNodeKindAstUnnestExpression)
+	default:
+		return sqlir.InvalidNode
+	}
+}
+
+func forEachUnnestExprAlias(a *sqlir.FlatAST, nodeID uint32, fn func(string)) {
+	unnestID := findUnnestExprNode(a, nodeID)
+	if unnestID == sqlir.InvalidNode {
+		return
+	}
+
+	for ch := a.Nodes[unnestID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		if a.Kind(ch) != googlesql.ASTNodeKindAstExpressionWithOptAlias {
+			continue
+		}
+
+		if alias := extractNodeAlias(a, ch); alias != "" {
+			fn(alias)
+		}
+	}
+}
+
+func collectRF02UnnestScopeInfo(
+	a *sqlir.FlatAST,
+	sources []fromSourceInfo,
+	sourceAliases, locals map[string]struct{},
+) bool {
+	hasOpaqueUnaliased := false
+	for _, src := range sources {
+		if src.kind != fromSourceUnnest {
+			continue
+		}
+
+		forEachUnnestExprAlias(a, src.nodeID, func(alias string) {
+			sourceAliases[strings.ToLower(alias)] = struct{}{}
+		})
+
+		if extractNodeAlias(a, src.nodeID) != "" {
+			continue
+		}
+
+		unnestID := findUnnestExprNode(a, src.nodeID)
+		if unnestID == sqlir.InvalidNode {
+			// Unaliased implicit path UNNEST (e.g. `FROM u, u.events`): struct fields
+			// cannot be determined without catalog schema.
+			hasOpaqueUnaliased = true
+
+			continue
+		}
+
+		if !inspectUnaliasedUnnestFields(a, unnestID, locals) {
+			hasOpaqueUnaliased = true
+		}
+	}
+
+	return hasOpaqueUnaliased
+}
+
+func inspectUnaliasedUnnestFields(a *sqlir.FlatAST, unnestID uint32, locals map[string]struct{}) bool {
+	allInspectable := true
+	seenExpr := false
+	for ch := a.Nodes[unnestID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		if a.Kind(ch) != googlesql.ASTNodeKindAstExpressionWithOptAlias {
+			continue
+		}
+
+		seenExpr = true
+		if extractNodeAlias(a, ch) != "" {
+			continue
+		}
+
+		exprID := a.Nodes[ch].FirstChild
+		if exprID == sqlir.InvalidNode {
+			allInspectable = false
+
+			continue
+		}
+
+		if !extractInspectableArrayElemFields(a, exprID, locals) {
+			allInspectable = false
+		}
+	}
+
+	return seenExpr && allInspectable
+}
+
+func extractInspectableArrayElemFields(a *sqlir.FlatAST, exprID uint32, locals map[string]struct{}) bool {
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstExpressionSubquery:
+		qID := a.ChildByKind(exprID, googlesql.ASTNodeKindAstQuery)
+		if qID == sqlir.InvalidNode {
+			return false
+		}
+
+		selID := a.ChildByKind(qID, googlesql.ASTNodeKindAstSelect)
+		if selID == sqlir.InvalidNode {
+			return false
+		}
+
+		// Only `ARRAY(SELECT AS STRUCT ...)` exposes its SELECT columns as
+		// known struct fields; scalar `(SELECT arr)` or `ARRAY(SELECT struct_col)`
+		// may yield opaque struct fields whose names require schema resolution.
+		selAsID := a.ChildByKind(selID, googlesql.ASTNodeKindAstSelectAs)
+		if selAsID == sqlir.InvalidNode || !strings.Contains(strings.ToUpper(a.Text(selAsID)), "STRUCT") {
+			return false
+		}
+
+		listID := a.ChildByKind(selID, googlesql.ASTNodeKindAstSelectList)
+		if listID == sqlir.InvalidNode || selectListHasWildcard(a, listID) {
+			return false
+		}
+
+		for name := range collectSelectOutputAliasSet(a, selID) {
+			locals[name] = struct{}{}
+		}
+
+		return true
+
+	case googlesql.ASTNodeKindAstArrayConstructor:
+		return extractInspectableArrayCtorFields(a, exprID, locals)
+
+	default:
+		return false
+	}
+}
+
+func extractInspectableArrayCtorFields(a *sqlir.FlatAST, arrID uint32, locals map[string]struct{}) bool {
+	for ch := a.Nodes[arrID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		switch a.Kind(ch) {
+		case googlesql.ASTNodeKindAstArrayType:
+			continue
+
+		case googlesql.ASTNodeKindAstStructConstructorWithKeyword:
+			extractStructCtorFields(a, ch, locals)
+
+		case googlesql.ASTNodeKindAstIntLiteral,
+			googlesql.ASTNodeKindAstFloatLiteral,
+			googlesql.ASTNodeKindAstNumericLiteral,
+			googlesql.ASTNodeKindAstBignumericLiteral,
+			googlesql.ASTNodeKindAstStringLiteral,
+			googlesql.ASTNodeKindAstBytesLiteral,
+			googlesql.ASTNodeKindAstBooleanLiteral,
+			googlesql.ASTNodeKindAstNullLiteral,
+			googlesql.ASTNodeKindAstDateOrTimeLiteral,
+			googlesql.ASTNodeKindAstJsonLiteral:
+			// Scalar array literal exposes no struct fields.
+
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
+func extractStructCtorFields(a *sqlir.FlatAST, structID uint32, locals map[string]struct{}) {
+	for arg := a.Nodes[structID].FirstChild; arg != sqlir.InvalidNode; arg = a.Nodes[arg].NextSibling {
+		if a.Kind(arg) != googlesql.ASTNodeKindAstStructConstructorArg {
+			continue
+		}
+
+		if alias := extractNodeAlias(a, arg); alias != "" {
+			locals[strings.ToLower(alias)] = struct{}{}
+
+			continue
+		}
+
+		if inner := a.Nodes[arg].FirstChild; inner != sqlir.InvalidNode && a.Kind(inner) == googlesql.ASTNodeKindAstPathExpression {
+			if tail := pathTail(a.PathParts(inner)); tail != "" {
+				locals[strings.ToLower(tail)] = struct{}{}
+			}
+		}
+	}
 }
 
 func recordPipeStageAddedCols(a *sqlir.FlatAST, stageID uint32, ck googlesql.ASTNodeKind, added map[string]struct{}) {
@@ -368,25 +812,122 @@ func collectFromSourceAliasSet(a *sqlir.FlatAST, sources []fromSourceInfo) map[s
 	return out
 }
 
-func collectRF02LocalBindings(a *sqlir.FlatAST, nodeID uint32) map[string]struct{} {
+func collectRF02LocalBindings(ctx *StmtContext, a *sqlir.FlatAST, nodeID uint32) map[string]struct{} {
 	locals := make(map[string]struct{})
+	if ctx != nil {
+		for k := range ctx.ScriptVars {
+			locals[k] = struct{}{}
+		}
+	}
+
 	for _, dv := range a.Scope().DeclaredVars() {
 		if dv.DeclNode < nodeID {
 			locals[dv.LowerName] = struct{}{}
 		}
 	}
 
+	stoppedOuterScope := false
 	for cur := a.Nodes[nodeID].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
-		if a.Kind(cur) == googlesql.ASTNodeKindAstForInStatement {
-			if varID := a.ChildByKind(cur, googlesql.ASTNodeKindAstIdentifier); varID != sqlir.InvalidNode {
-				if name := identValue(a, varID); name != "" {
-					locals[strings.ToLower(name)] = struct{}{}
-				}
-			}
-		}
+		stoppedOuterScope = collectRF02AncestorLocalBindings(ctx, a, cur, stoppedOuterScope, locals)
 	}
 
 	return locals
+}
+
+func collectRF02AncestorLocalBindings(
+	ctx *StmtContext,
+	a *sqlir.FlatAST,
+	cur uint32,
+	stoppedOuterScope bool,
+	locals map[string]struct{},
+) bool {
+	k := a.Kind(cur)
+	if isRF02OuterScopeBoundary(k) {
+		return true
+	}
+
+	switch k {
+	case googlesql.ASTNodeKindAstForInStatement:
+		if varID := a.ChildByKind(cur, googlesql.ASTNodeKindAstIdentifier); varID != sqlir.InvalidNode {
+			if name := identValue(a, varID); name != "" {
+				locals[strings.ToLower(name)] = struct{}{}
+			}
+		}
+
+	case googlesql.ASTNodeKindAstCreateFunctionStatement,
+		googlesql.ASTNodeKindAstCreateTableFunctionStatement:
+		if declID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFunctionDeclaration); declID != sqlir.InvalidNode {
+			collectRF02FunctionParams(a, a.ChildByKind(declID, googlesql.ASTNodeKindAstFunctionParameters), locals)
+		}
+
+	case googlesql.ASTNodeKindAstCreateProcedureStatement:
+		collectRF02FunctionParams(a, a.ChildByKind(cur, googlesql.ASTNodeKindAstFunctionParameters), locals)
+
+	case googlesql.ASTNodeKindAstSelect, googlesql.ASTNodeKindAstFromQuery:
+		if !stoppedOuterScope {
+			if fromID := a.ChildByKind(cur, googlesql.ASTNodeKindAstFromClause); fromID != sqlir.InvalidNode {
+				outerSrcs := classifyRF02Sources(ctx, a, cur, collectFromSources(a, fromID))
+				collectRF02OuterUnnestLocals(a, outerSrcs, locals)
+			}
+		}
+
+	default:
+		if !stoppedOuterScope && isPipeStageNode(a, cur) {
+			outerSrcs := classifyRF02Sources(ctx, a, cur, pipeFromSources(a, cur))
+			collectRF02OuterUnnestLocals(a, outerSrcs, locals)
+		}
+	}
+
+	return stoppedOuterScope
+}
+
+func collectRF02FunctionParams(a *sqlir.FlatAST, paramsID uint32, locals map[string]struct{}) {
+	if paramsID == sqlir.InvalidNode {
+		return
+	}
+
+	for p := a.Nodes[paramsID].FirstChild; p != sqlir.InvalidNode; p = a.Nodes[p].NextSibling {
+		if a.Kind(p) != googlesql.ASTNodeKindAstFunctionParameter {
+			continue
+		}
+
+		if idNode := a.ChildByKind(p, googlesql.ASTNodeKindAstIdentifier); idNode != sqlir.InvalidNode {
+			if name := identValue(a, idNode); name != "" {
+				locals[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
+}
+
+func collectRF02OuterUnnestLocals(a *sqlir.FlatAST, sources []fromSourceInfo, locals map[string]struct{}) {
+	for _, src := range sources {
+		if src.kind != fromSourceUnnest {
+			continue
+		}
+
+		if exposed := effectiveExposedAlias(a, src); exposed != "" {
+			locals[strings.ToLower(exposed)] = struct{}{}
+		}
+
+		if withOff := findSourceWithOffsetNode(a, src.nodeID); withOff != sqlir.InvalidNode {
+			offAlias := extractNodeAlias(a, withOff)
+			if offAlias == "" {
+				offAlias = "offset"
+			}
+
+			locals[strings.ToLower(offAlias)] = struct{}{}
+		}
+
+		forEachUnnestExprAlias(a, src.nodeID, func(alias string) {
+			locals[strings.ToLower(alias)] = struct{}{}
+		})
+
+		if extractNodeAlias(a, src.nodeID) == "" {
+			if unnestID := findUnnestExprNode(a, src.nodeID); unnestID != sqlir.InvalidNode {
+				inspectUnaliasedUnnestFields(a, unnestID, locals)
+			}
+		}
+	}
 }
 
 func collectRF02CandidatesInSubtree(
@@ -427,6 +968,14 @@ func collectRF02Range(
 			googlesql.ASTNodeKindAstHint,
 			googlesql.ASTNodeKindAstOptionsList,
 			googlesql.ASTNodeKindAstTablePathExpression,
+			googlesql.ASTNodeKindAstSelectAs,
+			googlesql.ASTNodeKindAstSequenceArg,
+			googlesql.ASTNodeKindAstFilterFieldsArg,
+			googlesql.ASTNodeKindAstBracedConstructorLhs,
+			googlesql.ASTNodeKindAstTableClause,
+			googlesql.ASTNodeKindAstModelClause,
+			googlesql.ASTNodeKindAstConnectionClause,
+			googlesql.ASTNodeKindAstWithConnectionClause,
 			// Type subtrees (CAST/SAFE_CAST targets, typed ARRAY/STRUCT
 			// constructors) hold type names as path expressions; they are
 			// never column references.
@@ -442,14 +991,21 @@ func collectRF02Range(
 
 			continue
 
-		case googlesql.ASTNodeKindAstNamedArgument:
+		case googlesql.ASTNodeKindAstNamedArgument,
+			googlesql.ASTNodeKindAstExtractExpression:
 			if first := a.Nodes[i].FirstChild; first != sqlir.InvalidNode {
 				i = a.Nodes[first].SubtreeEnd
 
 				continue
 			}
 
-		case googlesql.ASTNodeKindAstFunctionCall, googlesql.ASTNodeKindAstTvf:
+		case googlesql.ASTNodeKindAstFunctionCall:
+			out = collectRF02InFunctionCall(a, i, selectAliases, sourceAliases, locals, ignoreFilter, parentAliasable, out)
+			i = a.Nodes[i].SubtreeEnd
+
+			continue
+
+		case googlesql.ASTNodeKindAstTvf:
 			callee := a.Nodes[i].FirstChild
 			if callee != sqlir.InvalidNode && a.Kind(callee) == googlesql.ASTNodeKindAstPathExpression {
 				i = a.Nodes[callee].SubtreeEnd
@@ -477,7 +1033,10 @@ func collectRF02Range(
 
 			continue
 
-		case googlesql.ASTNodeKindAstDotIdentifier:
+		case googlesql.ASTNodeKindAstDotIdentifier,
+			googlesql.ASTNodeKindAstDotGeneralizedField,
+			googlesql.ASTNodeKindAstReplaceFieldsArg,
+			googlesql.ASTNodeKindAstNewConstructorArg:
 			if recv := a.Nodes[i].FirstChild; recv != sqlir.InvalidNode {
 				inAl := parentAliasable || isAliasableAncestor(a, i)
 				out = collectRF02Range(a, recv, a.Nodes[recv].SubtreeEnd, selectAliases, sourceAliases, locals, ignoreFilter, inAl, out)
@@ -501,6 +1060,94 @@ func collectRF02Range(
 	}
 
 	return out
+}
+
+func collectRF02InFunctionCall(
+	a *sqlir.FlatAST,
+	callID uint32,
+	selectAliases, sourceAliases, locals map[string]struct{},
+	ignoreFilter rf02IgnoreFilter,
+	parentAliasable bool,
+	out []rf02Candidate,
+) []rf02Candidate {
+	callee := a.Nodes[callID].FirstChild
+	if callee == sqlir.InvalidNode {
+		return out
+	}
+
+	skipIdx, skipFromIdx := -1, -1
+	startChild := callee
+	if a.Kind(callee) == googlesql.ASTNodeKindAstPathExpression {
+		skipIdx, skipFromIdx = rf02SpecialFunctionSkipArgs(a, callee)
+		startChild = a.Nodes[callee].NextSibling
+	}
+
+	argIdx := 0
+	for ch := startChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		if isFunctionCallModifierKind(a.Kind(ch)) {
+			out = collectRF02Range(a, ch, a.Nodes[ch].SubtreeEnd, selectAliases, sourceAliases, locals, ignoreFilter, parentAliasable, out)
+
+			continue
+		}
+
+		if argIdx != skipIdx && (skipFromIdx < 0 || argIdx < skipFromIdx) {
+			out = collectRF02Range(a, ch, a.Nodes[ch].SubtreeEnd, selectAliases, sourceAliases, locals, ignoreFilter, parentAliasable, out)
+		}
+
+		argIdx++
+	}
+
+	return out
+}
+
+// rf02SpecialFunctionSkipArgs returns (skipIdx, skipFromIdx) for arguments
+// that GoogleSQL parses as keyword/field-path ASTPathExpressions (DATEPART,
+// NORMALIZE_MODE, PROPERTY_NAME, or FILTER_FIELDS field paths) rather than
+// column references.
+func rf02SpecialFunctionSkipArgs(a *sqlir.FlatAST, calleeID uint32) (skipIdx, skipFromIdx int) {
+	parts := a.PathParts(calleeID)
+	var name string
+	switch len(parts) {
+	case 1:
+		name = parts[0]
+	case 2:
+		if !strings.EqualFold(parts[0], "SAFE") {
+			return -1, -1
+		}
+
+		name = parts[1]
+	default:
+		return -1, -1
+	}
+
+	switch strings.ToUpper(name) {
+	case "DATE_DIFF", "DATETIME_DIFF", "TIME_DIFF", "TIMESTAMP_DIFF":
+		return 2, -1
+	case "DATE_TRUNC", "DATETIME_TRUNC", "TIME_TRUNC", "TIMESTAMP_TRUNC",
+		"LAST_DAY", "NORMALIZE", "NORMALIZE_AND_CASEFOLD", "PROPERTY_EXISTS":
+		return 1, -1
+	case "FILTER_FIELDS":
+		return -1, 1
+	default:
+		return -1, -1
+	}
+}
+
+func isFunctionCallModifierKind(k googlesql.ASTNodeKind) bool {
+	switch k {
+	case googlesql.ASTNodeKindAstWhereClause,
+		googlesql.ASTNodeKindAstHavingModifier,
+		googlesql.ASTNodeKindAstGroupBy,
+		googlesql.ASTNodeKindAstHaving,
+		googlesql.ASTNodeKindAstClampedBetweenModifier,
+		googlesql.ASTNodeKindAstWithReportModifier,
+		googlesql.ASTNodeKindAstOrderBy,
+		googlesql.ASTNodeKindAstLimitOffset,
+		googlesql.ASTNodeKindAstHint:
+		return true
+	default:
+		return false
+	}
 }
 
 func collectRF02InFromClause(
@@ -637,7 +1284,7 @@ func maybeAppendRF02Path(
 
 	name := parts[0]
 	lower := strings.ToLower(name)
-	if name == "" || strings.EqualFold(name, "_TABLE_SUFFIX") {
+	if name == "" || syntax.IsPseudoColumn(name) || sfaIsPlaceholderName(name) {
 		return out
 	}
 
@@ -676,6 +1323,10 @@ func emitRF02Candidate(
 ) {
 	var fixes []FixSpec
 	if len(ctx.Resolved) > 0 {
+		if isResolvedUnnestStructFieldBySpan(ctx.Resolved, cand.span) {
+			return
+		}
+
 		cr, fr, found := findResolvedColRefBySpan(ctx.Resolved, cand.span)
 		if !found {
 			if isZeroSpanOrderOrPartitionExpr(a, cand.nodeID) {
@@ -2219,7 +2870,7 @@ func resolveZeroSpanOrderByState(
 		}
 
 		for _, cr := range fr.ColRefs {
-			if !isMatchingZeroSpanOrderByRef(fr, cr, candName, subqIgnoreExt) {
+			if !isMatchingZeroSpanOrderByRef(a, fr, sources, cr, candName, subqIgnoreExt) {
 				continue
 			}
 
@@ -2260,7 +2911,9 @@ func mergeOrderByAlias(cur string, ambiguous bool, next string) (string, bool) {
 }
 
 func isMatchingZeroSpanOrderByRef(
+	a *sqlir.FlatAST,
 	fr *sqlir.FlatResolved,
+	sources []fromSourceInfo,
 	cr sqlir.ResolvedColRefInfo,
 	candName string,
 	subqIgnoreExt bool,
@@ -2273,7 +2926,32 @@ func isMatchingZeroSpanOrderByRef(
 		return false
 	}
 
+	if cr.OriginScanID != 0 && !cr.IsCorrelated {
+		if sc, ok := fr.ScanByID(cr.OriginScanID); ok && scanIsStrictlyInsideUnnestSource(a, sources, sc) {
+			return false
+		}
+	}
+
 	return !subqIgnoreExt || !cr.IsCorrelated
+}
+
+func scanIsStrictlyInsideUnnestSource(a *sqlir.FlatAST, sources []fromSourceInfo, sc sqlir.TableScanInfo) bool {
+	if a == nil || (!sc.HasResolvedSpan && sc.Start >= sc.End) {
+		return false
+	}
+
+	for _, src := range sources {
+		if src.kind != fromSourceUnnest {
+			continue
+		}
+
+		srcSp := nodeSpan(a, src.nodeID)
+		if srcSp.Start < srcSp.End && int(sc.Start) >= srcSp.Start && int(sc.End) <= srcSp.End {
+			return true
+		}
+	}
+
+	return false
 }
 
 func isZeroSpanOrderOrPartitionExpr(a *sqlir.FlatAST, id uint32) bool {
@@ -2324,19 +3002,71 @@ func findResolvedColRefBySpan(resolved []*sqlir.FlatResolved, sp syntax.ByteSpan
 	return sqlir.ResolvedColRefInfo{}, nil, false
 }
 
+func isResolvedUnnestStructFieldBySpan(resolved []*sqlir.FlatResolved, sp syntax.ByteSpan) bool {
+	if sp.Start >= sp.End {
+		return false
+	}
+
+	for _, fr := range resolved {
+		if fr == nil || len(fr.ArrayScans) == 0 || len(fr.StructFields) == 0 {
+			continue
+		}
+
+		for _, sf := range fr.StructFields {
+			if int(sf.Start) == sp.Start && int(sf.End) == sp.End && isResolvedUnnestExpr(fr, sf.ExprID, 0) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func isResolvedScalarUnnestCol(fr *sqlir.FlatResolved, cr sqlir.ResolvedColRefInfo) bool {
-	if fr == nil {
+	return isResolvedUnnestColID(fr, cr.ColumnID, 0)
+}
+
+func isResolvedUnnestColID(fr *sqlir.FlatResolved, colID int32, depth int) bool {
+	if fr == nil || colID == 0 || len(fr.ArrayScans) == 0 || depth > 8 {
 		return false
 	}
 
 	for _, arr := range fr.ArrayScans {
-		if arr.ElemColID == cr.ColumnID || arr.OffsetColID == cr.ColumnID ||
-			slices.Contains(arr.ElementColIDs, cr.ColumnID) {
+		if arr.ElemColID == colID || arr.OffsetColID == colID ||
+			slices.Contains(arr.ElementColIDs, colID) {
+			return true
+		}
+	}
+
+	for _, cc := range fr.ComputedCols {
+		if cc.ColID == colID && isResolvedUnnestExpr(fr, cc.ExprID, depth+1) {
 			return true
 		}
 	}
 
 	return false
+}
+
+func isResolvedUnnestExpr(fr *sqlir.FlatResolved, exprID uint32, depth int) bool {
+	if fr == nil || exprID == sqlir.InvalidNode || int(exprID) >= len(fr.Exprs) || depth > 8 {
+		return false
+	}
+
+	e := fr.Exprs[exprID]
+	switch fr.ExprKind(exprID) {
+	case googlesql.ResolvedNodeKindResolvedColumnRef:
+		return isResolvedUnnestColID(fr, e.ColID, depth+1)
+
+	case googlesql.ResolvedNodeKindResolvedGetStructField:
+		if int(e.AuxIdx) < len(fr.StructFields) {
+			return isResolvedUnnestExpr(fr, fr.StructFields[e.AuxIdx].InnerExprID, depth+1)
+		}
+
+		return false
+
+	default:
+		return false
+	}
 }
 
 func resolveOwningSourceAlias(

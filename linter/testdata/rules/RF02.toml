@@ -137,3 +137,40 @@ kind = "positive"
 expect_count = 1
 expect_line = 0
 input = "\uFEFFSELECT a.x, y FROM users AS a INNER JOIN items AS b ON a.user_id = b.user_id;\n"
+
+[[cases]]
+description = "Correlated implicit UNNEST of a single table does not trigger RF02"
+kind = "negative"
+input = """
+SELECT user_id, e.event_id
+  FROM users AS u,
+       u.events AS e;
+"""
+
+[[cases]]
+description = "Date parts, EXTRACT, and NORMALIZE mode arguments are not column references"
+kind = "negative"
+input = """
+SELECT DATE_DIFF(o.order_date, u.signup_date, DAY) AS days,
+       DATE_TRUNC(o.order_date, WEEK(MONDAY)) AS wk,
+       EXTRACT(YEAR FROM o.order_date) AS yr,
+       NORMALIZE(u.name, NFC) AS norm_name
+  FROM users AS u
+       INNER JOIN
+       orders AS o
+       ON u.user_id = o.user_id;
+"""
+
+[[cases]]
+description = "Jinja expression placeholders in multi-table queries do not trigger RF02"
+kind = "jinja"
+filename = "rf02_jinja_placeholder.sql.j2"
+expect_count = 0
+input = """
+SELECT a.user_id, {{ metric_col }} AS m
+  FROM users AS a
+       INNER JOIN
+       items AS b
+       ON a.user_id = b.user_id
+ WHERE b.status = {{ target_status }};
+"""

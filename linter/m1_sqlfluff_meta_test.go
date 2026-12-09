@@ -492,6 +492,28 @@ func TestM12Wave2Regressions(t *testing.T) {
 		}
 	})
 
+	t.Run("RF02 exempts script DECLARE variables and Jinja expression placeholders", func(t *testing.T) {
+		t.Parallel()
+
+		scriptSQL := "DECLARE target_status STRING DEFAULT 'paid';\nSELECT a.user_id, b.order_id FROM users AS a INNER JOIN orders_tbl AS b ON a.user_id = b.user_id WHERE b.status = target_status;\n"
+		dAST, errAST := lUnres.Check(t.Context(), scriptSQL, linter.CheckOptions{Filename: "rf02_script_var.sql"})
+		require.NoError(t, errAST)
+		assert.Equal(t, 0, countDiagCode(dAST, "RF02"))
+
+		dRes, errRes := lRes.Check(t.Context(), scriptSQL, linter.CheckOptions{Filename: "rf02_script_var.sql"})
+		require.NoError(t, errRes)
+		assert.Equal(t, 0, countDiagCode(dRes, "RF02"))
+
+		jinjaSQL := "SELECT a.user_id, {{ metric_expr }} AS m FROM users AS a INNER JOIN orders_tbl AS b ON a.user_id = b.user_id WHERE b.status = {{ target_status }};\n"
+		dJAST, errJAST := lUnres.Check(t.Context(), jinjaSQL, linter.CheckOptions{Filename: "rf02_jinja_expr.sql.j2"})
+		require.NoError(t, errJAST)
+		assert.Equal(t, 0, countDiagCode(dJAST, "RF02"))
+
+		dJRes, errJRes := lRes.Check(t.Context(), jinjaSQL, linter.CheckOptions{Filename: "rf02_jinja_expr.sql.j2"})
+		require.NoError(t, errJRes)
+		assert.Equal(t, 0, countDiagCode(dJRes, "RF02"))
+	})
+
 	t.Run("AL05 flags standalone Pipe FROM tbl AS alias without pipe AS or pipe JOIN", func(t *testing.T) {
 		t.Parallel()
 

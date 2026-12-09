@@ -595,6 +595,131 @@ func TestJinjaReferencesAndStructureM1Rules(t *testing.T) {
 				assert.Equal(t, want, got[i].Fixes[0].Edits[0].NewText)
 			}
 		}
+
+		// Correlated implicit UNNEST, unaliased struct UNNEST, date/time parts, non-column path args,
+		// routine params, pseudo-columns, and pipe |> AS collapse must not false-positive in AST or Resolved mode.
+		unnestStore := setupSQLFluffM1TestStore(t)
+		eventsUserMeta := &catalog.TableMeta{
+			Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "users_nested"},
+			Type: catalog.TableTypeTable,
+			Schema: []catalog.ColumnMeta{
+				{Name: "user_id", Type: "INT64", Mode: catalog.ModeRequired},
+				{Name: "country", Type: "STRING", Mode: catalog.ModeNullable},
+				{Name: "signup_date", Type: "DATE", Mode: catalog.ModeNullable},
+				{Name: "created_at", Type: "TIMESTAMP", Mode: catalog.ModeNullable},
+				{Name: "tags", Type: "STRING", Mode: catalog.ModeRepeated},
+				{Name: "profile", Type: "RECORD", Fields: []catalog.ColumnMeta{
+					{Name: "city", Type: "STRING"},
+					{Name: "badges", Type: "STRING", Mode: catalog.ModeRepeated},
+				}},
+				{Name: "events", Type: "RECORD", Mode: catalog.ModeRepeated, Fields: []catalog.ColumnMeta{
+					{Name: "event_id", Type: "INT64"},
+					{Name: "event_type", Type: "STRING"},
+					{Name: "sub_tags", Type: "STRING", Mode: catalog.ModeRepeated},
+				}},
+			},
+		}
+		eventsUserMeta.Normalize(eventsUserMeta.Ref)
+		unnestStore.PutTable(eventsUserMeta)
+
+		for _, okSQL := range []string{
+			// Implicit correlated UNNEST (comma, CROSS JOIN, LEFT JOIN, chained, struct-nested, CTE, subquery, pipe).
+			"SELECT user_id, e.event_id FROM users_nested AS u, u.events AS e;",
+			"SELECT user_id, event_id FROM users_nested AS u, u.events;",
+			"SELECT user_id, e.event_id FROM users_nested AS u CROSS JOIN u.events AS e;",
+			"SELECT user_id, e.event_id FROM users_nested AS u LEFT JOIN u.events AS e;",
+			"SELECT user_id, e.event_id FROM users_nested, users_nested.events AS e;",
+			"SELECT user_id, st FROM users_nested AS u, u.events AS e, e.sub_tags AS st;",
+			"SELECT user_id, b FROM users_nested AS u, u.profile.badges AS b;",
+			"WITH base AS (SELECT user_id, events FROM users_nested) SELECT user_id, e.event_id FROM base, base.events AS e;",
+			"SELECT u.user_id, (SELECT ARRAY_AGG(status) FROM u.events AS e JOIN orders_tbl AS o ON e.event_id = o.order_id) AS st FROM users_nested AS u;",
+			"SELECT u.user_id, (SELECT COUNT(*) FROM u.events AS e, e.sub_tags AS st WHERE event_type = 'click' AND st = 'a') AS c FROM users_nested AS u;",
+			"FROM users_nested AS u |> CROSS JOIN u.events AS e |> SELECT user_id, e.event_id;",
+			"FROM users_nested AS u, u.tags AS t |> SELECT user_id, t;",
+			"FROM users_nested AS u |> SELECT u.user_id, (SELECT ARRAY_AGG(status) FROM u.events AS e JOIN orders_tbl AS o ON e.event_id = o.order_id) AS st;",
+
+			// Unaliased struct UNNEST and UNNEST(ARRAY(SELECT AS STRUCT ...)) in multi-table queries (including OVER/ORDER BY/WINDOW/QUALIFY).
+			"SELECT u.user_id, o.order_id, event_id, event_type FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(u.events) WHERE event_type = 'click';",
+			"SELECT u.user_id, o.order_id, event_id FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(u.events) QUALIFY ROW_NUMBER() OVER (PARTITION BY u.user_id ORDER BY event_id DESC) = 1;",
+			"SELECT u.user_id, o.order_id, COUNT(*) OVER (PARTITION BY event_type) AS c FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(u.events);",
+			"SELECT u.user_id, o.order_id, ROW_NUMBER() OVER w AS rn FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(u.events) WINDOW w AS (PARTITION BY event_type ORDER BY event_id);",
+			"SELECT u.user_id, o.order_id, st FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(ARRAY(SELECT AS STRUCT o2.status AS st FROM orders_tbl AS o2 WHERE o2.user_id = u.user_id)) ORDER BY st;",
+			"SELECT u.user_id, o.order_id, label FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST([STRUCT('a' AS label, 1 AS w)]) WHERE w > 0;",
+
+			// Outer UNNEST alias referenced in correlated multi-table subquery.
+			"SELECT u.user_id, (SELECT COUNT(*) FROM orders_tbl AS o JOIN users AS u2 ON o.user_id = u2.user_id WHERE o.status = tag) AS c FROM users_nested AS u, UNNEST(u.tags) AS tag;",
+
+			// Pipe |> AS collapses joined sources to one alias in scope.
+			"FROM users_nested AS u |> JOIN orders_tbl AS o ON u.user_id = o.user_id |> AS j |> WHERE country = 'US' |> SELECT j.order_id;",
+
+			// Date/time parts, EXTRACT, NORMALIZE, REPLACE_FIELDS, FILTER_FIELDS, routine params, pseudo-columns.
+			"SELECT DATE_DIFF(u.signup_date, DATE '2026-01-01', DAY), DATE_TRUNC(u.signup_date, MONTH), DATE_TRUNC(u.signup_date, WEEK(MONDAY)), LAST_DAY(u.signup_date, QUARTER) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+			"SELECT SAFE.DATE_DIFF(u.signup_date, DATE '2026-01-01', DAY), (u.signup_date).DATE_TRUNC(MONTH), TIMESTAMP_TRUNC(u.created_at, HOUR, 'UTC') FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+			"SELECT EXTRACT(YEAR FROM u.signup_date), EXTRACT(DATE FROM u.created_at AT TIME ZONE 'UTC'), EXTRACT(WEEK(SUNDAY) FROM u.signup_date) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+			"SELECT NORMALIZE(u.country, NFC), NORMALIZE_AND_CASEFOLD(o.status, NFKC) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+			"SELECT REPLACE_FIELDS(u.profile, 'NYC' AS city), FILTER_FIELDS(u.profile, -city) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+			"SELECT u.user_id FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id WHERE _PARTITIONDATE = DATE '2026-01-01';",
+			"CREATE TEMP FUNCTION fn_cnt(min_id INT64) AS ((SELECT COUNT(*) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id WHERE o.order_id > min_id));",
+			"CREATE TEMP TABLE FUNCTION tvf_cnt(target_status STRING) AS (SELECT u.user_id FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id WHERE o.status = target_status);",
+			"CREATE PROCEDURE proj.ds.proc_cnt(IN cutoff DATE) BEGIN SELECT u.user_id FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id WHERE u.signup_date >= cutoff; END;",
+		} {
+			assert.Empty(t, runSingleRuleOnSQL(t, "RF02", okSQL, nil, nil, nil), "unexpected AST RF02 for %s", okSQL)
+			assert.Empty(t, runSingleRuleOnSQL(t, "RF02", okSQL, unnestStore, nil, nil), "unexpected Resolved RF02 for %s", okSQL)
+		}
+
+		// Positive controls: real unqualified columns inside special functions, inspectable UNNEST,
+		// multi-table + implicit UNNEST, and pipe |> AS followed by another |> JOIN must still be flagged.
+		for _, tc := range []struct {
+			sql      string
+			wantCnt  int
+			wantText []string
+		}{
+			{
+				sql:      "SELECT DATE_DIFF(signup_date, DATE '2026-01-01', DAY), EXTRACT(YEAR FROM signup_date), NORMALIZE(status, NFC) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+				wantCnt:  3,
+				wantText: []string{"u.", "u.", "o."},
+			},
+			{
+				sql:      "SELECT REPLACE_FIELDS(u.profile, status AS city) FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id;",
+				wantCnt:  1,
+				wantText: []string{""},
+			},
+			{
+				sql:      "SELECT u.user_id, o.order_id, country, e.event_id FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id, u.events AS e;",
+				wantCnt:  1,
+				wantText: []string{"u."},
+			},
+			{
+				sql:      "SELECT u.user_id, o.order_id, country, label FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST([STRUCT('a' AS label)]);",
+				wantCnt:  1,
+				wantText: []string{"u."},
+			},
+			{
+				sql:      "SELECT u.user_id, o.order_id, country, st FROM users_nested AS u JOIN orders_tbl AS o ON u.user_id = o.user_id CROSS JOIN UNNEST(ARRAY(SELECT AS STRUCT o2.status AS st FROM orders_tbl AS o2 WHERE o2.user_id = u.user_id));",
+				wantCnt:  1,
+				wantText: []string{"u."},
+			},
+			{
+				sql:      "FROM users_nested AS u |> JOIN orders_tbl AS o ON u.user_id = o.user_id |> AS j |> JOIN ext_raw AS e2 ON j.order_id = e2.id |> SELECT status, payload;",
+				wantCnt:  2,
+				wantText: []string{"j.", "e2."},
+			},
+		} {
+			astGot := runSingleRuleOnSQL(t, "RF02", tc.sql, nil, nil, nil)
+			require.Len(t, astGot, tc.wantCnt, "AST RF02 count mismatch on %s", tc.sql)
+
+			resGot := runSingleRuleOnSQL(t, "RF02", tc.sql, unnestStore, nil, nil)
+			require.Len(t, resGot, tc.wantCnt, "Resolved RF02 count mismatch on %s", tc.sql)
+			for i, want := range tc.wantText {
+				if want == "" {
+					continue
+				}
+
+				require.Len(t, resGot[i].Fixes, 1, "expected Safe fix on %s[%d]", tc.sql, i)
+				assert.Equal(t, rules.ApplicabilitySafe, resGot[i].Fixes[0].Applicability)
+				assert.Equal(t, want, resGot[i].Fixes[0].Edits[0].NewText)
+			}
+		}
 	})
 
 	t.Run("RF05 backticked identifiers vs GCP project/wildcard paths", func(t *testing.T) {

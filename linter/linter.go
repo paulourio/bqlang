@@ -1456,6 +1456,7 @@ func (l *Linter) runStatementRulesWithState(
 	stmtCtx.FlatAST = st.FlatAST
 	stmtCtx.Resolved = st.Resolved
 	stmtCtx.ScriptTempTables = scriptTempTables
+	stmtCtx.ScriptVars = scriptVars
 	stmtCtx.HasExprPlaceholder = st.HasExprPlaceholder
 	stmtCtx.UnresolvedRefs = st.UnresolvedRefs
 	stmtCtx.PendingRefs = st.PendingRefs
