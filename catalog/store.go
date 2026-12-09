@@ -178,6 +178,7 @@ type Store struct {
 	liveSearchRateLimitUntil time.Time
 	indexCfg                 IndexConfig
 	indexer                  *catalogIndexer
+	infoRefreshMu            sync.Mutex // one RefreshInformationSchema at a time
 	usageMu                  sync.Mutex
 	usage                    *usageTracker
 	semanticRecheckAt        map[string]time.Time
