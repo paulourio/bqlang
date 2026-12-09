@@ -3,7 +3,10 @@ package analysis_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -584,4 +587,77 @@ func TestQualifiedTableCompletionCapAndIsIncomplete(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, listOver.Items, 200)
 	assert.True(t, listOver.IsIncomplete)
+}
+
+func TestRootTableCompletionAlwaysSearchesBeyondCacheWhenAPIEnabled(t *testing.T) {
+	t.Parallel()
+
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/projects/proj-a/datasets":
+			_, _ = w.Write([]byte(`{"datasets":[
+				{"datasetReference":{"projectId":"proj-a","datasetId":"analytics"}},
+				{"datasetReference":{"projectId":"proj-a","datasetId":"billing"}}
+			]}`))
+		case "/projects/proj-a/datasets/billing/tables":
+			_, _ = w.Write([]byte(`{"tables":[
+				{"tableReference":{"projectId":"proj-a","datasetId":"billing","tableId":"a2"},"type":"TABLE"}
+			]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj-a"
+	opts.DefaultDataset = "analytics"
+	opts.CacheDir = t.TempDir()
+	opts.CacheTTLSeconds = 3600
+	opts.BigQueryAPIEnabled = true
+
+	store, err := catalog.NewStore(
+		opts,
+		catalog.WithRestClient(catalog.NewRestClient(
+			catalog.WithBaseURL(srv.URL),
+			catalog.WithHTTPClient(srv.Client()),
+			catalog.WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
+		)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Only table a1 is cached locally; a2 lives in uncached dataset billing.
+	store.PutTableList("proj-a", "analytics", []catalog.TableSummary{
+		{Ref: catalog.TableRef{Project: "proj-a", Dataset: "analytics", Table: "a1"}, Type: catalog.TableTypeTable},
+	})
+
+	eng, err := analysis.NewEngine(store, opts)
+	require.NoError(t, err)
+
+	// Empty prefix stays cache-only (zero API calls).
+	const emptySQL = "SELECT * FROM "
+	require.NoError(t, eng.OpenDocument("file:///live_empty.sql", emptySQL, 1, nil))
+	emptyList, err := eng.Complete(t.Context(), "file:///live_empty.sql", syntax.Position{Line: 0, Character: len(emptySQL)})
+	require.NoError(t, err)
+	assert.True(t, emptyList.IsIncomplete)
+	assert.Zero(t, apiCalls.Load(), "empty prefix must not send API requests")
+
+	// Non-empty prefix "a" searches beyond cache even though a1 already matched locally.
+	const oneCharSQL = "SELECT * FROM a"
+	require.NoError(t, eng.OpenDocument("file:///live_a.sql", oneCharSQL, 1, nil))
+	liveList, err := eng.Complete(t.Context(), "file:///live_a.sql", syntax.Position{Line: 0, Character: len(oneCharSQL)})
+	require.NoError(t, err)
+	assert.True(t, liveList.IsIncomplete)
+
+	var labels []string
+	for _, it := range liveList.Items {
+		labels = append(labels, it.Label)
+	}
+	assert.Contains(t, labels, "a1")
+	assert.Contains(t, labels, "a2")
+	assert.Positive(t, apiCalls.Load())
 }
