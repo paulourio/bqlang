@@ -2,6 +2,18 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.25.0] - 2026-12-09
+
+### Added
+
+- Package `catalog` adds `Store.RefreshInformationSchema` to reload table lists across known datasets via `INFORMATION_SCHEMA.TABLES` queries (filtered by optional locations), falling back to `tables.list` for datasets not answered or only partially answered. Concurrent calls serialize on `Store.infoRefreshMu`, run even when the background indexer is disabled, and do not record backoff against background indexing on failure.
+- Table-path completion runs the live network phase of `catalog.Store.Search` for any non-empty prefix when the BigQuery API is enabled, returning cached hits immediately with `isIncomplete` set so editors re-query once live hits land while keeping empty-prefix completion strictly cache-only. Background fills debounce by 150 ms, cancel superseded prefixes on newer keystrokes, reuse in-flight or recently completed searches (5 s window, capped at 64 entries), and reset reuse on explicit catalog or table refresh commands (`lsp/PROTOCOL.md` §3.8).
+
+### Fixed
+
+- Rule `RF02` (`unqualified-column-multi-table`) eliminates false positives on correlated `UNNEST` and multi-table joins while preserving `TierHybrid` monotonicity: implicit path-expression unnests (`FROM t AS u, u.events AS e`, `CROSS`/`LEFT JOIN u.events`, and correlated subqueries over outer array paths) reclassify as `UNNEST` sources; resolved `OVER`, `WINDOW`, `QUALIFY`, and `ORDER BY` clauses recognize unaliased `UNNEST` struct fields and ignore nested scans inside `UNNEST(ARRAY(SELECT ...))`; opaque unaliased `UNNEST` scopes defer cleanly; pipe `|> AS` collapses joined sources to one alias until a subsequent `|> JOIN`; `EXTRACT` parts, `DATE_DIFF`/`DATE_TRUNC`/`LAST_DAY`/`NORMALIZE`/`PROPERTY_EXISTS`/`FILTER_FIELDS`/`REPLACE_FIELDS` special arguments, BigQuery pseudo-columns, Jinja expression placeholders, routine parameters, outer `UNNEST` aliases, and script `DECLARE` variables (via `StmtContext.ScriptVars`) are exempt.
+- `internal/sqlir` recovers `FlagParenthesized` when GoogleSQL's two-argument `ExtendNodeRight` leaves a trailing child's closing `)` immediately after `parent.End` (such as `PARTITION BY a, (0)` and `OVER (PARTITION BY a, (b))`), extends `parentOwnsChildParens` to cover that token, and registers `ASTTypeParameterList` in `ownsParensDirectly`.
+
 ## [1.24.0] - 2026-12-08
 
 ### Added
