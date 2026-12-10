@@ -2,6 +2,18 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.27.0] - 2026-12-10
+
+### Added
+
+- Package `catalog` adds `Store.HotDatasets`, which returns the starred datasets (`IndexConfig.PriorityDatasets`) in their configured order, then the datasets with the highest decayed usage score down to the indexer's warm threshold. It reads only local state and returns at most 32 datasets, leaving out temporary ones.
+- Table-path completion with an empty prefix (`FROM ` with nothing typed) offers, after the default dataset's tables, the cached tables of up to 8 hot datasets, at most 25 from each. It stays cache-only and sends no API requests (`lsp/PROTOCOL.md` §3.8).
+
+### Fixed
+
+- An unqualified table path (`FROM`, `JOIN`, `INTO`, `UPDATE`, `TABLE`) sorts CTEs and temp tables first, then tables and date-shard groups, then datasets, then projects. Before, every matching dataset sorted ahead of every matching table, so `FROM cov` listed the `covid19_*` datasets before any table.
+- Table-path completion accepts a partial segment that starts with a digit (`FROM 3040|`, which lexes as a number) and matches it against table names as a substring or subsequence, inserting the full path. Before, it offered nothing.
+
 ## [1.26.0] - 2026-12-10
 
 ### Added
