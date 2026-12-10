@@ -2,7 +2,7 @@
 
 All notable changes to `bqlang` are documented in this file.
 
-## [Unreleased]
+## [1.28.0] - 2026-12-10
 
 ### Added
 
