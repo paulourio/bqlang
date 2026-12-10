@@ -679,6 +679,16 @@ func (idx *catalogIndexer) runCycle(cfg IndexConfig) {
 	}
 	didWork = didWork || tblWorked
 
+	// Stage 4: regional INFORMATION_SCHEMA.COLUMNS for partition and
+	// clustering columns, once per cache TTL per project and location.
+	colWorked, ok := idx.runStageColumnsInfoSchema(ctx, cfg, activeProjects)
+	if !ok {
+		idx.setState(false, idx.isLeaseHeld(), "idle")
+
+		return
+	}
+	didWork = didWork || colWorked
+
 	idx.finishCycle(didWork)
 }
 

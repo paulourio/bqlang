@@ -393,6 +393,100 @@ func applyExternalPartitionField(
 	}
 }
 
+// applyExternalLayoutToTable applies authoritative partition and clustering
+// metadata from an external INFORMATION_SCHEMA.COLUMNS snapshot onto a cloned
+// non-view TableMeta, ahead of what tables.get or an earlier cache entry
+// reported. A partition column the table already uses keeps its type,
+// expiration and range; RequirePartitionFilter, a table option the snapshot
+// does not carry, is kept. It returns false, leaving meta untouched, when the
+// snapshot names a partition column missing from meta's schema.
+func applyExternalLayoutToTable(meta *TableMeta, layout ExternalTableLayout) bool {
+	if meta == nil || meta.Type == TableTypeView {
+		return false
+	}
+
+	partCol := strings.TrimSpace(layout.PartitionColumn)
+	switch {
+	case partCol == "":
+		// The snapshot lists the table for its clustering columns alone, so no
+		// column partitions it. Ingestion-time partitioning has no column
+		// either, and COLUMNS need not list its pseudo columns: keep it.
+		if !meta.IsIngestionTimePartitioned() {
+			meta.TimePartitioning = nil
+			meta.RangePartitioning = nil
+			meta.Partitioning = nil
+			meta.RequirePartitionFilter = false
+		}
+	case isIngestionPartitionPseudoColumn(partCol):
+		if !meta.IsIngestionTimePartitioned() {
+			setTablePartitionTime(meta, "", "DAY")
+		}
+	default:
+		col, ok := meta.FindColumn(partCol)
+		if !ok {
+			return false
+		}
+
+		setTablePartitionColumn(meta, col)
+	}
+
+	if mapped := mapExternalClusteringPrefix(meta, layout.Clustering, true); len(mapped) > 0 {
+		meta.Clustering = &ClusteringInfo{Fields: mapped}
+	} else if len(layout.Clustering) == 0 {
+		meta.Clustering = nil
+	}
+
+	meta.PartitionSource = PartitionSourceExternal
+	meta.Normalize(meta.Ref)
+
+	return true
+}
+
+func setTablePartitionColumn(meta *TableMeta, col *ColumnMeta) {
+	if prev := meta.EffectivePartitioning(); prev != nil && strings.EqualFold(prev.Field, col.Name) {
+		return
+	}
+
+	if strings.EqualFold(col.Type, "INT64") || strings.EqualFold(col.Type, "INTEGER") {
+		req := meta.EffectiveRequirePartitionFilter()
+		meta.RangePartitioning = &RangePartitioning{Field: col.Name}
+		meta.TimePartitioning = nil
+		meta.Partitioning = nil
+		meta.RequirePartitionFilter = req
+
+		return
+	}
+
+	granularity := "DAY"
+	if prev := meta.TimePartitioning; prev != nil && prev.Type != "" && !strings.EqualFold(col.Type, "DATE") {
+		granularity = prev.Type
+	}
+
+	setTablePartitionTime(meta, col.Name, granularity)
+}
+
+func setTablePartitionTime(meta *TableMeta, field, granularity string) {
+	req := meta.EffectiveRequirePartitionFilter()
+	meta.TimePartitioning = &TimePartitioning{
+		Type:                   granularity,
+		Field:                  field,
+		RequirePartitionFilter: req,
+	}
+	meta.RangePartitioning = nil
+	meta.Partitioning = nil
+	meta.RequirePartitionFilter = req
+}
+
+// externalLayoutStateChanged reports whether the partition, clustering or
+// discovery state differs between before and after.
+func externalLayoutStateChanged(before, after *TableMeta) bool {
+	return !partitionInfoEqual(before.EffectivePartitioning(), after.EffectivePartitioning()) ||
+		before.EffectiveRequirePartitionFilter() != after.EffectiveRequirePartitionFilter() ||
+		!slices.Equal(cloneClusteringFields(before.Clustering), cloneClusteringFields(after.Clustering)) ||
+		before.PartitionProbed != after.PartitionProbed ||
+		before.PartitionSource != after.PartitionSource
+}
+
 func cloneClusteringFields(c *ClusteringInfo) []string {
 	if c == nil || len(c.Fields) == 0 {
 		return nil

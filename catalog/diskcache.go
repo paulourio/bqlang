@@ -37,6 +37,9 @@ const (
 	maxDiskCacheDatasetUsage  = 20_000
 	maxDiskLatestPartitions   = 4_096
 	maxDiskExternalMetaStates = 8
+	// maxDiskLiveColumnsStates caps the per-(project, location) results of
+	// regional INFORMATION_SCHEMA.COLUMNS queries kept in cache.db.
+	maxDiskLiveColumnsStates  = 1_024
 	maxDiskCacheBytes         = 256 << 20 // 256 MiB SQLite used-pages cap.
 	diskCacheEvictLowWaterPct = 80
 	diskCacheEvictBatchSize   = 64
@@ -1653,6 +1656,10 @@ func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 		evicted = true
 	}
 
+	if c.enforceRowCap(ctx, db, liveColumnsEvictTarget, maxDiskLiveColumnsStates) {
+		evicted = true
+	}
+
 	if c.enforceByteCap(ctx, db) {
 		evicted = true
 	}
@@ -1779,12 +1786,23 @@ var diskCacheEvictTargets = []diskCacheEvictTarget{
 		deleteByRowIDPref: `DELETE FROM latest_partition_cache WHERE rowid IN (`,
 	},
 	{
+		// External snapshot sources: every key not in the live namespace.
 		table:             "external_metadata_state",
 		tier:              2,
-		countQuery:        `SELECT COUNT(*) FROM external_metadata_state`,
-		deleteOldestQuery: `DELETE FROM external_metadata_state WHERE rowid IN (SELECT rowid FROM external_metadata_state ORDER BY fetched_at ASC LIMIT ?)`,
-		minQuery:          `SELECT MIN(fetched_at) FROM external_metadata_state`,
-		rowsQuery:         `SELECT rowid FROM external_metadata_state ORDER BY fetched_at ASC LIMIT ?`,
+		countQuery:        `SELECT COUNT(*) FROM external_metadata_state WHERE substr(source_key, 1, 1) <> char(1)`,
+		deleteOldestQuery: `DELETE FROM external_metadata_state WHERE rowid IN (SELECT rowid FROM external_metadata_state WHERE substr(source_key, 1, 1) <> char(1) ORDER BY fetched_at ASC LIMIT ?)`,
+		minQuery:          `SELECT MIN(fetched_at) FROM external_metadata_state WHERE substr(source_key, 1, 1) <> char(1)`,
+		rowsQuery:         `SELECT rowid FROM external_metadata_state WHERE substr(source_key, 1, 1) <> char(1) ORDER BY fetched_at ASC LIMIT ?`,
+		deleteByRowIDPref: `DELETE FROM external_metadata_state WHERE rowid IN (`,
+	},
+	{
+		// Regional INFORMATION_SCHEMA.COLUMNS results (liveColumnsKeyPrefix).
+		table:             liveColumnsEvictTarget,
+		tier:              2,
+		countQuery:        `SELECT COUNT(*) FROM external_metadata_state WHERE substr(source_key, 1, 1) = char(1)`,
+		deleteOldestQuery: `DELETE FROM external_metadata_state WHERE rowid IN (SELECT rowid FROM external_metadata_state WHERE substr(source_key, 1, 1) = char(1) ORDER BY fetched_at ASC LIMIT ?)`,
+		minQuery:          `SELECT MIN(fetched_at) FROM external_metadata_state WHERE substr(source_key, 1, 1) = char(1)`,
+		rowsQuery:         `SELECT rowid FROM external_metadata_state WHERE substr(source_key, 1, 1) = char(1) ORDER BY fetched_at ASC LIMIT ?`,
 		deleteByRowIDPref: `DELETE FROM external_metadata_state WHERE rowid IN (`,
 	},
 	{

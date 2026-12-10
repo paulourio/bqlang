@@ -90,7 +90,9 @@ func (s *Store) needsViewProbeLocked(meta *TableMeta) bool {
 		return false
 	}
 
-	if !meta.PartitionProbed && meta.EffectivePartitioning() == nil {
+	// A view never probed needs Stage 1, even when the external layout gave it
+	// a partition column: only Stage 1 learns RequirePartitionFilter.
+	if !meta.PartitionProbed && (meta.EffectivePartitioning() == nil || meta.PartitionSource == PartitionSourceExternal) {
 		return true
 	}
 
@@ -283,8 +285,11 @@ func (s *Store) executeViewProbe(ref TableRef) viewProbeOutcome {
 	}
 
 	// Already-probed views enter executeViewProbe only for external-metadata
-	// upgrades (overriding prior heuristic or legacy cache entries).
-	if viewMeta.PartitionProbed || viewMeta.EffectivePartitioning() != nil {
+	// upgrades (overriding prior heuristic or legacy cache entries). A view
+	// that took its partition from the external layout before any probe still
+	// runs Stage 1 below.
+	if viewMeta.PartitionProbed ||
+		(viewMeta.EffectivePartitioning() != nil && viewMeta.PartitionSource != PartitionSourceExternal) {
 		return s.runViewExternalUpgradeProbe(billingProject, viewMeta, viewRef)
 	}
 
@@ -297,6 +302,12 @@ func (s *Store) executeViewProbe(ref TableRef) viewProbeOutcome {
 	// Stage 2a: Authoritative external INFORMATION_SCHEMA.COLUMNS metadata lookup.
 	if extOutcome, handled := s.runViewProbeStage2External(viewMeta, viewRef, stage1Res.ReferencedTables); handled {
 		return extOutcome
+	}
+
+	// The external layout already shaped this view; the heuristics below
+	// rank under it.
+	if viewMeta.PartitionSource == PartitionSourceExternal {
+		return viewProbeOutcome{kind: viewProbeOutcomeDone, markExternalChecked: true}
 	}
 
 	// Stage 2b: Single underlying base table inspection via tables.get.
@@ -406,7 +417,7 @@ func (s *Store) tryRequiredPartitionExternalOutcome(
 	viewRef TableRef,
 	partErr RequiredPartitionFilterError,
 ) (viewProbeOutcome, bool) {
-	if !s.extMeta.configured {
+	if !s.layoutSourcesConfigured() {
 		return viewProbeOutcome{}, false
 	}
 
@@ -440,7 +451,7 @@ func (s *Store) runViewProbeStage2External(
 	viewRef TableRef,
 	refTables []TableRef,
 ) (viewProbeOutcome, bool) {
-	if !s.extMeta.configured {
+	if !s.layoutSourcesConfigured() {
 		return viewProbeOutcome{}, false
 	}
 
@@ -553,6 +564,7 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 	if s.disk != nil && !isTempDataset(baseRef.Dataset) && s.ttlForProject(baseRef.Project) > 0 {
 		gen := s.diskGeneration()
 		if meta, fetchedAt, ok := s.disk.getTable(baseRef, s.now()); ok && !s.isStaleFetch(fetchedAt) {
+			meta = s.externalOverlay(meta)
 			s.cacheDiskRead(meta, fetchedAt, gen)
 
 			return meta, true
@@ -571,6 +583,7 @@ func (s *Store) resolveStage2BaseTable(baseRef TableRef) (*TableMeta, bool) {
 
 	s.mu.Lock()
 	delete(s.negCache, strings.ToLower(baseRef.FullName()))
+	meta, _ = s.externalOverlayLocked(meta)
 	s.putLocked(meta, fetchStarted, false)
 	s.broadcastFetchDoneLocked()
 	s.mu.Unlock()

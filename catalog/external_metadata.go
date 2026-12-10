@@ -90,6 +90,9 @@ type externalMetaState struct {
 	retryAt   time.Time
 	failures  int32
 	doneCh    chan struct{}
+	// retryAfterLoad records a ClearNegativeCache that arrived while a load
+	// was in flight: that load's failure sets no backoff and reloads at once.
+	retryAfterLoad bool
 
 	// Buffered channel (cap 1) carrying forceRefresh (true = bypass disk cache).
 	triggerCh chan bool
@@ -332,19 +335,51 @@ func (c *RestClient) runExternalColumnsMetadataQuery(
 	maxBytesBilled int64,
 	labels map[string]string,
 ) (externalColumnsMetadataResult, error) {
-	sqlText := buildExternalColumnsMetadataSQL(tableRef, spec, daysAgo, maxRows)
+	return c.runColumnsLayoutQuery(ctx, columnsLayoutQuery{
+		billing:        billing,
+		sql:            buildExternalColumnsMetadataSQL(tableRef, spec, daysAgo, maxRows),
+		location:       spec.location,
+		source:         tableRef.FullName(),
+		maxRows:        maxRows,
+		maxTables:      maxTables,
+		maxBytesBilled: maxBytesBilled,
+		labels:         labels,
+	})
+}
+
+// columnsLayoutQuery is one bounded query whose rows have the six columns
+// project, dataset, table, column, is-partitioning flag and clustering
+// ordinal, in that order, as both the external snapshot query and the
+// regional INFORMATION_SCHEMA.COLUMNS query return them.
+type columnsLayoutQuery struct {
+	billing        string
+	sql            string
+	location       string
+	source         string // names the source in log lines
+	maxRows        int
+	maxTables      int
+	maxBytesBilled int64
+	labels         map[string]string
+}
+
+func (c *RestClient) runColumnsLayoutQuery(
+	ctx context.Context,
+	q columnsLayoutQuery,
+) (externalColumnsMetadataResult, error) {
+	billing := q.billing
+	maxRows, maxTables := q.maxRows, q.maxTables
 
 	body := bqExternalMetaQueryRequest{
-		Query:              sqlText,
+		Query:              q.sql,
 		UseLegacySQL:       false,
 		JobCreationMode:    "JOB_CREATION_REQUIRED",
 		MaxResults:         externalMetaPageSize,
 		TimeoutMs:          externalMetaQueryTimeoutMs,
-		Location:           spec.location,
-		MaximumBytesBilled: strconv.FormatInt(maxBytesBilled, 10),
+		Location:           q.location,
+		MaximumBytesBilled: strconv.FormatInt(q.maxBytesBilled, 10),
 	}
-	if len(labels) > 0 {
-		body.Labels = maps.Clone(labels)
+	if len(q.labels) > 0 {
+		body.Labels = maps.Clone(q.labels)
 	}
 
 	payload, err := json.Marshal(body)
@@ -367,13 +402,13 @@ func (c *RestClient) runExternalColumnsMetadataQuery(
 	}
 
 	if !resp.JobComplete {
-		resp, err = c.pollExternalMetaQueryJob(ctx, billing, spec.location, resp, tokProvider)
+		resp, err = c.pollExternalMetaQueryJob(ctx, billing, q.location, resp, tokProvider)
 		if err != nil {
 			return externalColumnsMetadataResult{}, err
 		}
 	}
 
-	return c.collectExternalMetaPages(ctx, billing, tableRef, spec.location, maxRows, maxTables, resp, tokProvider)
+	return c.collectExternalMetaPages(ctx, billing, q.source, q.location, maxRows, maxTables, resp, tokProvider)
 }
 
 func decodeAndCheckExternalMetaResponse(raw []byte) (bqExternalMetaQueryResponse, error) {
@@ -488,7 +523,7 @@ type externalLayoutBuilder struct {
 }
 
 type externalMetaAccumulator struct {
-	sourceRef        TableRef
+	source           string
 	maxRows          int
 	maxTables        int
 	logger           *slog.Logger
@@ -553,7 +588,7 @@ func (a *externalMetaAccumulator) builderFor(ctx context.Context, ref TableRef) 
 		if !a.tableLimitWarned {
 			a.tableLimitWarned = true
 			a.logger.WarnContext(ctx, "external metadata table cap reached; remaining tables omitted",
-				slog.String("source", a.sourceRef.FullName()),
+				slog.String("source", a.source),
 				slog.Int("max_tables", a.maxTables))
 		}
 
@@ -569,14 +604,14 @@ func (a *externalMetaAccumulator) builderFor(ctx context.Context, ref TableRef) 
 func (c *RestClient) collectExternalMetaPages(
 	ctx context.Context,
 	billingProject string,
-	sourceRef TableRef,
+	source string,
 	fallbackLoc string,
 	maxRows, maxTables int,
 	firstResp bqExternalMetaQueryResponse,
 	tokProvider TokenProvider,
 ) (externalColumnsMetadataResult, error) {
 	acc := externalMetaAccumulator{
-		sourceRef: sourceRef,
+		source:    source,
 		maxRows:   maxRows,
 		maxTables: maxTables,
 		logger:    c.log(),
@@ -594,7 +629,7 @@ func (c *RestClient) collectExternalMetaPages(
 		if pagesRead >= maxExternalMetaQueryPages {
 			acc.truncated = true
 			c.log().WarnContext(ctx, "external metadata query truncated at page limit",
-				slog.String("source", sourceRef.FullName()),
+				slog.String("source", source),
 				slog.Int("max_pages", maxExternalMetaQueryPages),
 				slog.Int("rows_read", acc.rowsRead))
 
@@ -614,7 +649,7 @@ func (c *RestClient) collectExternalMetaPages(
 	if acc.rowsRead >= maxRows && pageToken != "" {
 		acc.truncated = true
 		c.log().WarnContext(ctx, "external metadata query truncated at row limit",
-			slog.String("source", sourceRef.FullName()),
+			slog.String("source", source),
 			slog.Int("max_rows", maxRows),
 			slog.Int("tables_loaded", len(acc.builders)))
 	}
@@ -955,6 +990,7 @@ func (s *Store) commitExternalMetadata(
 	s.extMeta.retryAt = time.Time{}
 	s.extMeta.failures = 0
 	s.extMeta.checked = nil
+	s.extMeta.retryAfterLoad = false
 	s.broadcastExternalMetaDoneLocked()
 	s.mu.Unlock()
 
@@ -968,6 +1004,15 @@ func (s *Store) recordExternalMetaFailure(deterministic bool) {
 
 	s.mu.Lock()
 	s.extMeta.loading = false
+	if s.extMeta.retryAfterLoad {
+		s.extMeta.retryAfterLoad = false
+		s.broadcastExternalMetaDoneLocked()
+		s.mu.Unlock()
+		s.maybeRetryExternalMetadataLoad()
+
+		return
+	}
+
 	if deterministic {
 		s.extMeta.retryAt = now.Add(externalMetaDeterministicCooldown)
 	} else {
@@ -992,6 +1037,17 @@ func (s *Store) maybeRetryExternalMetadataLoad() {
 
 	now := s.now()
 	ttl := s.externalMetaTTL()
+
+	// Fast path under the read lock: GetTable calls this on every cache hit.
+	s.mu.RLock()
+	settled := s.closed || s.extMeta.loading ||
+		(s.extMeta.loaded && (!s.opts.BigQueryAPIEnabled ||
+			(!isCacheExpired(now, s.extMeta.fetchedAt.UnixNano(), ttl) && !s.isStaleFetch(s.extMeta.fetchedAt))))
+	s.mu.RUnlock()
+
+	if settled {
+		return
+	}
 
 	s.mu.Lock()
 	if s.closed || s.extMeta.loading {
@@ -1058,7 +1114,7 @@ func (s *Store) waitForExternalMetadata(ctx context.Context, maxWait time.Durati
 // LookupExternalTableLayout returns the cached external INFORMATION_SCHEMA.COLUMNS
 // layout for ref, if configured and loaded.
 func (s *Store) LookupExternalTableLayout(ref TableRef) (ExternalTableLayout, bool) {
-	if s == nil || !s.extMeta.configured {
+	if s == nil || !s.layoutSourcesConfigured() {
 		return ExternalTableLayout{}, false
 	}
 
@@ -1078,7 +1134,14 @@ func (s *Store) LookupExternalTableLayout(ref TableRef) (ExternalTableLayout, bo
 	return layout.Clone(), true
 }
 
+// lookupExternalLayoutLocked returns the layout for ref from the regional
+// INFORMATION_SCHEMA.COLUMNS results, which are current, and otherwise from
+// the external snapshot, which is up to a day old.
 func (s *Store) lookupExternalLayoutLocked(ref TableRef) (ExternalTableLayout, bool) {
+	if layout, ok := s.lookupLiveLayoutLocked(ref); ok {
+		return layout, true
+	}
+
 	if !s.extMeta.loaded || len(s.extMeta.layouts) == 0 {
 		return ExternalTableLayout{}, false
 	}
@@ -1089,7 +1152,8 @@ func (s *Store) lookupExternalLayoutLocked(ref TableRef) (ExternalTableLayout, b
 }
 
 func (s *Store) hasExternalMetadataEntriesLocked() bool {
-	return s.extMeta.configured && s.extMeta.loaded && len(s.extMeta.layouts) > 0
+	return (s.extMeta.configured && s.extMeta.loaded && len(s.extMeta.layouts) > 0) ||
+		(s.liveCols.enabled.Load() && s.liveCols.tables > 0)
 }
 
 func (s *Store) isExternalMetaCheckedLocked(viewKey string) bool {
@@ -1117,7 +1181,7 @@ func (s *Store) markExternalMetaCheckedLocked(viewKey string) {
 }
 
 func (s *Store) needsExternalMetadataUpgradeLocked(meta *TableMeta) bool {
-	if meta == nil || meta.Type != TableTypeView || !s.extMeta.configured {
+	if meta == nil || meta.Type != TableTypeView || !s.layoutSourcesConfigured() {
 		return false
 	}
 
@@ -1149,7 +1213,7 @@ func (s *Store) resolveExternalLayoutForView(
 	viewRef TableRef,
 	refTables []TableRef,
 ) (layout ExternalTableLayout, includeClustering, ok bool) {
-	if s == nil || viewMeta == nil || !s.extMeta.configured {
+	if s == nil || viewMeta == nil || !s.layoutSourcesConfigured() {
 		return ExternalTableLayout{}, false, false
 	}
 
@@ -1269,58 +1333,99 @@ func (s *Store) resolveAgreedMultiTablePartitionLocked(
 	return ExternalTableLayout{}, false, false
 }
 
-// tryUpgradeViewWithExternalMetaSyncLocked attempts a zero-network-call upgrade
-// of an already-probed (or offline) view in memory using the loaded external
-// metadata snapshot. Callers must hold s.mu.Lock.
-func (s *Store) tryUpgradeViewWithExternalMetaSyncLocked(
+// externalOverlayLocked returns meta with the loaded external
+// INFORMATION_SCHEMA.COLUMNS layout applied, as a clone, or meta itself when no
+// layout applies or applying it changes nothing. The external layout ranks
+// above tables.get, the disk cache and every view probe heuristic, so it is
+// applied to every non-static entry entering memory. Callers hold s.mu.
+func (s *Store) externalOverlayLocked(meta *TableMeta) (*TableMeta, bool) {
+	if meta == nil || !s.hasExternalMetadataEntriesLocked() {
+		return meta, false
+	}
+
+	ref := meta.Ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	if !ref.IsComplete() {
+		return meta, false
+	}
+
+	var cloned *TableMeta
+
+	if meta.Type == TableTypeView {
+		layout, includeClustering, found := s.resolveExternalLayoutForViewLocked(meta, ref, nil)
+		if !found {
+			return meta, false
+		}
+
+		cloned = meta.Clone()
+		if applied, _ := applyExternalLayoutToView(cloned, layout, nil, includeClustering); !applied {
+			return meta, false
+		}
+
+		// Online, a view never probed still runs the Stage 1 dry-run: it alone
+		// tells whether the view requires a partition filter.
+		if s.opts.BigQueryAPIEnabled && !meta.PartitionProbed {
+			cloned.PartitionProbed = false
+		}
+	} else {
+		layout, found := s.lookupExternalLayoutLocked(ref)
+		if !found {
+			return meta, false
+		}
+
+		cloned = meta.Clone()
+		if !applyExternalLayoutToTable(cloned, layout) {
+			return meta, false
+		}
+	}
+
+	if !externalLayoutStateChanged(meta, cloned) {
+		return meta, false
+	}
+
+	return cloned, true
+}
+
+// externalOverlay is externalOverlayLocked for callers not holding s.mu.
+func (s *Store) externalOverlay(meta *TableMeta) *TableMeta {
+	if s == nil || meta == nil || !s.layoutSourcesConfigured() {
+		return meta
+	}
+
+	s.mu.RLock()
+	overlaid, _ := s.externalOverlayLocked(meta)
+	s.mu.RUnlock()
+
+	return overlaid
+}
+
+// tryUpgradeWithExternalMetaSyncLocked applies the loaded external layout to
+// the in-memory entry at exactKey without network calls. Callers must hold
+// s.mu.Lock.
+func (s *Store) tryUpgradeWithExternalMetaSyncLocked(
 	entry cacheEntry,
 	exactKey string,
 ) (updated *TableMeta, fetchedAt time.Time, changed bool) {
-	if entry.static || entry.meta == nil || entry.meta.Type != TableTypeView {
+	if entry.static || entry.meta == nil {
 		return nil, time.Time{}, false
 	}
 
-	if entry.meta.PartitionSource == PartitionSourceExternal || !s.hasExternalMetadataEntriesLocked() {
+	overlaid, changed := s.externalOverlayLocked(entry.meta)
+	if !changed {
 		return nil, time.Time{}, false
 	}
 
-	// In online mode, unprobed views still run Stage 1 first so BigQuery tells
-	// us RequirePartitionFilter accurately (and expands nested views).
-	if s.opts.BigQueryAPIEnabled && !entry.meta.PartitionProbed {
-		return nil, time.Time{}, false
-	}
+	entry.meta = overlaid
+	s.mem[exactKey] = entry
+	s.memLower[strings.ToLower(exactKey)] = exactKey
+	s.costGen.Add(1)
 
-	viewRef := entry.meta.Ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	if !viewRef.IsComplete() {
-		return nil, time.Time{}, false
-	}
-
-	layout, includeClustering, found := s.resolveExternalLayoutForViewLocked(entry.meta, viewRef, nil)
-	if !found {
-		return nil, time.Time{}, false
-	}
-
-	cloned := entry.meta.Clone()
-	applied, mod := applyExternalLayoutToView(cloned, layout, nil, includeClustering)
-	if !applied {
-		return nil, time.Time{}, false
-	}
-
-	if mod {
-		entry.meta = cloned
-		s.mem[exactKey] = entry
-		s.memLower[strings.ToLower(exactKey)] = exactKey
-		s.costGen.Add(1)
-
-		return cloned, entry.fetchedAt, true
-	}
-
-	return nil, time.Time{}, false
+	return overlaid, entry.fetchedAt, true
 }
 
-// reconcileCachedViewsWithExternalMeta upgrades views already in memory when
-// external metadata finishes loading, notifying subscribers for changed views
-// and enqueuing upgrade probes for views whose base table needs Stage 1 lookup.
+// reconcileCachedViewsWithExternalMeta applies a freshly loaded external
+// snapshot to every table and view already in memory, notifying subscribers of
+// changed entries and enqueuing upgrade probes for views whose base table needs
+// a Stage 1 lookup.
 func (s *Store) reconcileCachedViewsWithExternalMeta() {
 	now := s.now()
 
@@ -1335,7 +1440,11 @@ func (s *Store) reconcileCachedViewsWithExternalMeta() {
 	}
 
 	for _, upd := range upgraded {
-		s.writeDiskCache(upd.meta, upd.fetchedAt)
+		// Tables get the overlay again on every read; only views keep it on
+		// disk, since their probe results live there.
+		if upd.meta.Type == TableTypeView {
+			s.writeDiskCache(upd.meta, upd.fetchedAt)
+		}
 		if len(subs) > 0 {
 			notifyUpdateSubscribers(subs, upd.meta.Ref)
 		}
@@ -1357,11 +1466,11 @@ func (s *Store) collectExternalReconcileUpdatesLocked(now time.Time) ([]enriched
 	)
 
 	for exactKey, entry := range s.mem {
-		if !s.isViewEligibleForExternalReconcileLocked(entry, now) {
+		if entry.static || entry.meta == nil || s.isMemEntryExpiredLocked(entry, now) {
 			continue
 		}
 
-		if updMeta, fetchedAt, changed := s.tryUpgradeViewWithExternalMetaSyncLocked(entry, exactKey); changed {
+		if updMeta, fetchedAt, changed := s.tryUpgradeWithExternalMetaSyncLocked(entry, exactKey); changed {
 			upgraded = append(upgraded, enrichedTableUpdate{
 				meta:      updMeta,
 				fetchedAt: fetchedAt,
@@ -1370,7 +1479,8 @@ func (s *Store) collectExternalReconcileUpdatesLocked(now time.Time) ([]enriched
 			continue
 		}
 
-		if s.opts.BigQueryAPIEnabled {
+		if s.opts.BigQueryAPIEnabled && entry.meta.Type == TableTypeView &&
+			entry.meta.PartitionSource != PartitionSourceExternal {
 			toEnqueue = append(toEnqueue, entry.meta)
 		}
 	}
@@ -1380,18 +1490,6 @@ func (s *Store) collectExternalReconcileUpdatesLocked(now time.Time) ([]enriched
 	}
 
 	return upgraded, toEnqueue
-}
-
-func (s *Store) isViewEligibleForExternalReconcileLocked(entry cacheEntry, now time.Time) bool {
-	if entry.static || entry.meta == nil || entry.meta.Type != TableTypeView {
-		return false
-	}
-
-	if entry.meta.PartitionSource == PartitionSourceExternal {
-		return false
-	}
-
-	return !s.isMemEntryExpiredLocked(entry, now)
 }
 
 // extractSingleViewBaseTable scans viewSQL with the pure-Go syntax scanner and

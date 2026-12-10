@@ -48,6 +48,9 @@ func newRefreshFake(t *testing.T) *refreshFake {
 				{"datasetReference":{"projectId":"corp-prod","datasetId":"ds_eu1"},"location":"EU","type":"DEFAULT"}
 			]}`))
 
+		case isInfoSchemaColumnsRequest(r):
+			writeEmptyColumnsResponse(w)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/bill-proj/queries":
 			var req bqInfoSchemaQueryRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)

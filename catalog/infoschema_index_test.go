@@ -60,6 +60,9 @@ func TestQueryInfoSchemaTablesWirePaginationAndBounds(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
+			case isInfoSchemaColumnsRequest(r):
+				writeEmptyColumnsResponse(w)
+
 			case r.Method == http.MethodPost && r.URL.Path == "/projects/bill-proj/queries":
 				var body bqInfoSchemaQueryRequest
 				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
@@ -277,6 +280,9 @@ func TestInfoSchemaEndToEndLiveFilteringTypesEmptyLinkedAndPartial(t *testing.T)
 				{"datasetReference":{"projectId":"corp-prod","datasetId":"eu_ds4"},"location":"EU","type":"DEFAULT"}
 			]}`))
 
+		case isInfoSchemaColumnsRequest(r):
+			writeEmptyColumnsResponse(w)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/bill-proj/queries":
 			cur := activeIS.Add(1)
 			for {
@@ -441,6 +447,9 @@ func TestInfoSchemaTruncatedDoesNotMarkEmptyAndFallsBack(t *testing.T) {
 				{"datasetReference":{"projectId":"p-trunc","datasetId":"ds2"},"location":"US","type":"DEFAULT"},
 				{"datasetReference":{"projectId":"p-trunc","datasetId":"ds3"},"location":"US","type":"DEFAULT"}
 			]}`))
+		case isInfoSchemaColumnsRequest(r):
+			writeEmptyColumnsResponse(w)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/bill-proj/queries":
 			// Return 2 rows == InfoSchemaMaxTotalRows (2) -> Truncated == true!
 			// ds2 and ds3 have 0 rows in the truncated result -> must NOT be marked empty, must call tables.list!
@@ -529,10 +538,14 @@ func TestInfoSchemaBillingProjectTombstoneAndSwitch(t *testing.T) {
 				{"datasetReference":{"projectId":"target-p","datasetId":"ds2"},"location":"US","type":"DEFAULT"},
 				{"datasetReference":{"projectId":"target-p","datasetId":"ds3"},"location":"US","type":"DEFAULT"}
 			]}`))
+		case isInfoSchemaColumnsRequest(r):
+			writeEmptyColumnsResponse(w)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/billing-a/queries":
 			billACalls.Add(1)
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"VPC Service Controls violation","errors":[{"reason":"vpcServiceControls","message":"VPC Service Controls"}]}}`))
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/billing-b/queries":
 			billBCalls.Add(1)
 			_, _ = w.Write([]byte(`{"jobComplete":true,"jobReference":{"projectId":"billing-b","jobId":"jb-1","location":"US"},"rows":[
@@ -630,6 +643,9 @@ func TestInfoSchemaMissingLocationPreRefresh(t *testing.T) {
 				{"datasetReference":{"projectId":"p-backfill","datasetId":"ds2"},"location":"US","type":"DEFAULT"},
 				{"datasetReference":{"projectId":"p-backfill","datasetId":"ds3"},"location":"US","type":"DEFAULT"}
 			]}`))
+		case isInfoSchemaColumnsRequest(r):
+			writeEmptyColumnsResponse(w)
+
 		case r.Method == http.MethodPost && r.URL.Path == "/projects/bill-proj/queries":
 			isCalls.Add(1)
 			_, _ = w.Write([]byte(`{"jobComplete":true,"jobReference":{"projectId":"bill-proj","jobId":"j-bf","location":"US"},"rows":[
