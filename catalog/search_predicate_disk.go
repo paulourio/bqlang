@@ -673,8 +673,6 @@ func (s *Store) queryDiskPredicateTableShardsByName(
 		if useShardIdx {
 			b.WriteString(` WHERE shard_base_lower != ''`)
 		} else {
-			b.WriteString(` INDEXED BY `)
-			b.WriteString(tableFriendlyIndexName(table))
 			b.WriteString(` WHERE +shard_base_lower != ''`)
 		}
 		b.WriteString(phaseWhere)
@@ -699,7 +697,7 @@ func (s *Store) queryDiskPredicateTableShardsByName(
 		return err
 	}
 	if skipParsedTerm && allowFallback {
-		_, err := runShardWithMode(` AND friendly_lower != '' AND instr(friendly_lower, ?) > 0 AND instr(shard_base_lower, ?) = 0`, []any{driveTerm, driveTerm}, false)
+		_, err := runShardWithMode(` AND rowid IN (SELECT rowid FROM `+table+` WHERE friendly_lower != '' AND instr(friendly_lower, ?) > 0) AND instr(shard_base_lower, ?) = 0`, []any{driveTerm, driveTerm}, false)
 
 		return err
 	}
@@ -727,15 +725,11 @@ func (s *Store) queryDiskPredicateTablePlainByName(
 		plainOnly = ` AND +shard_base_lower = ''`
 	}
 
-	runPlainWithIndex := func(phaseWhere string, phaseArgs []any, indexedBy string) (int, error) {
+	runPlain := func(phaseWhere string, phaseArgs []any) (int, error) {
 		var b strings.Builder
 		args := make([]any, 0, len(retArgs)+len(projArgs)+len(phaseArgs)+12)
 		b.WriteString(`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at FROM `)
 		b.WriteString(table)
-		if indexedBy != "" {
-			b.WriteString(` INDEXED BY `)
-			b.WriteString(indexedBy)
-		}
 		b.WriteString(` WHERE `)
 		b.WriteString(retClause)
 		args = append(args, retArgs...)
@@ -751,15 +745,12 @@ func (s *Store) queryDiskPredicateTablePlainByName(
 
 		return s.scanPlainTableHitsCount(ctx, db, acc, b.String(), args, sqlLimit)
 	}
-	runPlain := func(phaseWhere string, phaseArgs []any) (int, error) {
-		return runPlainWithIndex(phaseWhere, phaseArgs, "")
-	}
 
 	if err := runPrefixThenFallbackSQL(runPlain, "table_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("table_lower", driveTerm, isAnyDrive)); err != nil {
 		return err
 	}
 	if skipParsedTerm && allowFallback {
-		_, err := runPlainWithIndex(` AND friendly_lower != '' AND instr(friendly_lower, ?) > 0`, []any{driveTerm}, tableFriendlyIndexName(table))
+		_, err := runPlain(` AND rowid IN (SELECT rowid FROM `+table+` WHERE friendly_lower != '' AND instr(friendly_lower, ?) > 0)`, []any{driveTerm})
 
 		return err
 	}

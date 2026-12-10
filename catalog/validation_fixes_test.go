@@ -609,19 +609,18 @@ func TestSearchCachedCoveringIndexAndPartialFriendlyIndexPlans(t *testing.T) {
 		 LIMIT 64`, "vents", cutoff)
 	assert.Contains(t, plan1SegShard, "idx_table_list_entry_shard", "1-seg shard substring lost partial shard index: %s", plan1SegShard)
 
-	// 1-seg friendly-name query must use partial idx_table_list_entry_friendly.
+	// 1-seg friendly-name query must use covering partial idx_table_list_entry_friendly without INDEXED BY.
 	plan1SegFriendly := explainQueryPlanLines(t, db, `
 		SELECT `+collapsedMixedSelectCols+`
-		  FROM table_list_entry_cache INDEXED BY idx_table_list_entry_friendly
-		 WHERE friendly_lower != ''
-		   AND instr(friendly_lower, ?) > 0
+		  FROM table_list_entry_cache
+		 WHERE rowid IN (SELECT rowid FROM table_list_entry_cache WHERE friendly_lower != '' AND instr(friendly_lower, ?) > 0)
 		   AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
 		   AND fetched_at >= ?
 		   AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
 		 GROUP BY project_lower, dataset_lower, shard_base_lower,
 		          CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 		 LIMIT 64`, "événements", "événements", cutoff)
-	assert.Contains(t, plan1SegFriendly, "idx_table_list_entry_friendly", "1-seg friendly query lost partial friendly index: %s", plan1SegFriendly)
+	assert.Contains(t, plan1SegFriendly, "COVERING INDEX idx_table_list_entry_friendly", "1-seg friendly query lost partial friendly index: %s", plan1SegFriendly)
 
 	// 2-seg substring must use idx_table_list_entry_ds_table (covering filter on table_lower).
 	plan2SegSub := explainQueryPlanLines(t, db, `
@@ -636,30 +635,139 @@ func TestSearchCachedCoveringIndexAndPartialFriendlyIndexPlans(t *testing.T) {
 		 LIMIT 64`, "sales_05", "orders_fact_04", "orders_fact_04", cutoff)
 	assert.Contains(t, plan2SegSub, "idx_table_list_entry_ds_table (dataset_lower=?)", "2-seg substring lost covering ds_table index: %s", plan2SegSub)
 
-	// 2-seg friendly-name query must seek dataset_lower inside partial idx_table_list_entry_friendly.
+	// 2-seg friendly-name query must seek dataset_lower inside partial idx_table_list_entry_friendly without INDEXED BY.
 	plan2SegFriendly := explainQueryPlanLines(t, db, `
 		SELECT `+collapsedMixedSelectCols+`
-		  FROM table_list_entry_cache INDEXED BY idx_table_list_entry_friendly
+		  FROM table_list_entry_cache
 		 WHERE dataset_lower = ?
 		   AND friendly_lower != ''
+		   AND friendly_lower > ''
 		   AND instr(friendly_lower, ?) > 0
 		   AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
 		   AND fetched_at >= ?
 		 GROUP BY project_lower, dataset_lower, shard_base_lower,
 		          CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
 		 LIMIT 64`, "sales_05", "événements", "événements", cutoff)
-	assert.Contains(t, plan2SegFriendly, "idx_table_list_entry_friendly (dataset_lower=?)", "2-seg friendly query lost partial friendly index: %s", plan2SegFriendly)
+	assert.Contains(t, plan2SegFriendly, "idx_table_list_entry_friendly (dataset_lower=? AND friendly_lower>?)", "2-seg friendly query lost partial friendly index: %s", plan2SegFriendly)
 
-	// table_cache friendly-name query must seek dataset_lower inside partial idx_table_cache_friendly.
+	// 3-seg friendly-name query must use covering partial idx_table_list_entry_friendly without INDEXED BY.
+	plan3SegFriendly := explainQueryPlanLines(t, db, `
+		SELECT `+collapsedMixedSelectCols+`
+		  FROM table_list_entry_cache
+		 WHERE rowid IN (SELECT rowid FROM table_list_entry_cache WHERE dataset_lower = ? AND project_lower = ? AND friendly_lower != '' AND friendly_lower > '' AND instr(friendly_lower, ?) > 0)
+		   AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
+		   AND fetched_at >= ?
+		 GROUP BY project_lower, dataset_lower, shard_base_lower,
+		          CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
+		 LIMIT 64`, "sales_05", "corp-proj", "événements", "événements", cutoff)
+	assert.Contains(t, plan3SegFriendly, "COVERING INDEX idx_table_list_entry_friendly (dataset_lower=? AND friendly_lower>?)", "3-seg friendly query lost partial friendly index: %s", plan3SegFriendly)
+
+	// table_cache friendly-name query must seek dataset_lower inside partial idx_table_cache_friendly without INDEXED BY.
 	planTableCacheFriendly := explainQueryPlanLines(t, db, `
 		SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
-		  FROM table_cache INDEXED BY idx_table_cache_friendly
+		  FROM table_cache
 		 WHERE dataset_lower = ?
 		   AND friendly_lower != ''
+		   AND friendly_lower > ''
 		   AND instr(friendly_lower, ?) > 0
 		   AND fetched_at >= ?
 		 LIMIT 64`, "sales_00", "événements", cutoff)
-	assert.Contains(t, planTableCacheFriendly, "idx_table_cache_friendly (dataset_lower=?)", "table_cache friendly query lost partial friendly index: %s", planTableCacheFriendly)
+	assert.Contains(t, planTableCacheFriendly, "idx_table_cache_friendly (dataset_lower=? AND friendly_lower>?)", "table_cache friendly query lost partial friendly index: %s", planTableCacheFriendly)
+}
+
+func TestSearchCachedGracefulFallbackWhenFriendlyIndexesMissing(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	seedStore, err := NewStore(&bqconfig.LSPOptions{
+		CacheDir:        cacheDir,
+		CacheTTLSeconds: 86400,
+	}, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	seedStore.PutProjects([]ProjectSummary{{ID: "corp-proj", FriendlyName: "Corp"}})
+	seedStore.PutDatasetList("corp-proj", []DatasetSummary{{Ref: DatasetRef{Project: "corp-proj", Dataset: "sales"}}})
+	seedStore.PutTableList("corp-proj", "sales", []TableSummary{
+		{Ref: TableRef{Project: "corp-proj", Dataset: "sales", Table: "orders_daily"}, Type: TableTypeTable, FriendlyName: "Daily Orders"},
+	})
+	meta := &TableMeta{
+		Ref:          TableRef{Project: "corp-proj", Dataset: "sales", Table: "invoices_meta"},
+		Type:         TableTypeTable,
+		FriendlyName: "Invoices Meta",
+		Schema:       []ColumnMeta{{Name: "id", Type: "INT64"}},
+	}
+	seedStore.PutTable(meta)
+	seedStore.disk.putTable(meta, now)
+	seedStore.PutRoutineList("corp-proj", "sales", []ObjectSummary{{Name: "calc_orders_tax", Type: "SCALAR_FUNCTION"}})
+	require.NoError(t, seedStore.Close())
+
+	// Reopen cold store and drop both partial friendly indexes on the open handle
+	// to simulate openAndInitSQLite continuing after an incomplete/timed-out migration.
+	partialStore, err := NewStore(&bqconfig.LSPOptions{
+		CacheDir:        cacheDir,
+		CacheTTLSeconds: 86400,
+	}, WithClock(func() time.Time { return now }))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = partialStore.Close() })
+
+	db, release, err := partialStore.disk.acquireDB(false)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), `
+		DROP INDEX idx_table_list_entry_friendly;
+		DROP INDEX idx_table_cache_friendly;
+	`)
+	release()
+	require.NoError(t, err)
+
+	// Ordinary 1/2/3-seg, table_cache, routine, fuzzy, and predicate searches must all succeed.
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "daily", Limit: 20})), "table:corp-proj/sales/orders_daily")
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "sales.daily", Limit: 20})), "table:corp-proj/sales/orders_daily")
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "corp-proj.sales.daily", Limit: 20})), "table:corp-proj/sales/orders_daily")
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "invoices", Limit: 20})), "table:corp-proj/sales/invoices_meta")
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "sales.invoices", Limit: 20})), "table:corp-proj/sales/invoices_meta")
+	assert.Contains(t, collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "corp-proj.sales.invoices", Limit: 20})), "table:corp-proj/sales/invoices_meta")
+
+	ordersHits := collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "orders", Limit: 20}))
+	assert.Contains(t, ordersHits, "table:corp-proj/sales/orders_daily")
+	assert.Contains(t, ordersHits, "routine:corp-proj/sales/calc_orders_tax")
+
+	fuzzyHits := collectHitKeysSorted(partialStore.SearchCached(SearchRequest{Query: "orddly", Limit: 20}))
+	assert.Contains(t, fuzzyHits, "table:corp-proj/sales/orders_daily")
+
+	predHits := collectHitKeysSorted(partialStore.SearchCached(SearchRequest{
+		Query:     "orders",
+		Predicate: SearchPredicate{Project: TextFilter{MustNot: []string{"none"}}},
+		Limit:     20,
+	}))
+	assert.Contains(t, predHits, "table:corp-proj/sales/orders_daily")
+	assert.Contains(t, predHits, "routine:corp-proj/sales/calc_orders_tax")
+
+	// Also assert queryOrdinaryCatalog and queryPredicateCatalog return nil errors directly.
+	db2, release2, err := partialStore.disk.acquireDB(false)
+	require.NoError(t, err)
+	defer release2()
+
+	err = withSearchSnapshot(t.Context(), db2, func(conn *sql.Conn) error {
+		var hasTC bool
+		for _, q := range []string{"daily", "sales.daily", "corp-proj.sales.daily"} {
+			req := SearchRequest{Query: q, Limit: 20}
+			parsed := parseSearchQuery(req.Query)
+			flt := buildSearchFilter(req, parsed, compiledSearchPredicate{}, "")
+			acc := partialStore.newSearchAccumulator(flt, 20)
+			require.NoError(t, partialStore.queryOrdinaryCatalog(t.Context(), conn, acc, parsed, flt, 0, 20, now, 24*time.Hour, &hasTC, true))
+		}
+
+		reqP := SearchRequest{Query: "orders", Predicate: SearchPredicate{Project: TextFilter{MustNot: []string{"none"}}}, Limit: 20}
+		parsedP := parseSearchQuery(reqP.Query)
+		predP := compileSearchPredicate(reqP.Predicate)
+		fltP := buildSearchFilter(reqP, parsedP, predP, "")
+		accP := partialStore.newSearchAccumulator(fltP, 20)
+		require.NoError(t, partialStore.queryPredicateCatalog(t.Context(), conn, accP, parsedP, fltP, 0, 20, now, 24*time.Hour, &hasTC, true, true))
+
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func TestSearchCachedFriendlyNameAllVariantsUnicodeEquivalence(t *testing.T) {

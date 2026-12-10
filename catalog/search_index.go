@@ -1928,14 +1928,6 @@ func (s *Store) queryDiskTablesSWR(
 	return nil
 }
 
-func tableFriendlyIndexName(table string) string {
-	if table == "table_cache" {
-		return "idx_table_cache_friendly"
-	}
-
-	return "idx_table_list_entry_friendly"
-}
-
 func (s *Store) queryDiskTables1Seg(
 	ctx context.Context,
 	db *sql.Conn,
@@ -2033,9 +2025,8 @@ func (s *Store) queryDiskTables1SegCollapsed(
 	}
 
 	qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
-		               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
-		              WHERE friendly_lower != ''
-		                AND instr(friendly_lower, ?) > 0
+		               FROM ` + table + `
+		              WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE friendly_lower != '' AND instr(friendly_lower, ?) > 0)
 		                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
 		                AND ` + retClause + `
 		                AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
@@ -2089,9 +2080,8 @@ func (s *Store) queryDiskTables1SegFlat(
 	}
 
 	qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
-		               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
-		              WHERE friendly_lower != ''
-		                AND instr(friendly_lower, ?) > 0
+		               FROM ` + table + `
+		              WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE friendly_lower != '' AND instr(friendly_lower, ?) > 0)
 		                AND ` + retClause + `
 		                AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		              LIMIT ?`
@@ -2180,9 +2170,10 @@ func (s *Store) queryDiskTables2SegCollapsed(
 		}
 
 		qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
-			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			               FROM ` + table + `
 			              WHERE dataset_lower = ?
 			                AND friendly_lower != ''
+			                AND friendly_lower > ''
 			                AND instr(friendly_lower, ?) > 0
 			                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
 			                AND ` + retClause + projClause + groupBy
@@ -2244,9 +2235,10 @@ func (s *Store) queryDiskTables2SegFlat(
 		}
 
 		qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
-			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			               FROM ` + table + `
 			              WHERE dataset_lower = ?
 			                AND friendly_lower != ''
+			                AND friendly_lower > ''
 			                AND instr(friendly_lower, ?) > 0
 			                AND ` + retClause + projClause + `
 			              LIMIT ?`
@@ -2328,14 +2320,12 @@ func (s *Store) queryDiskTables3SegCollapsed(
 		}
 
 		qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
-			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
-			              WHERE project_lower = ? AND dataset_lower = ?
-			                AND friendly_lower != ''
-			                AND instr(friendly_lower, ?) > 0
+			               FROM ` + table + `
+			              WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE dataset_lower = ? AND project_lower = ? AND friendly_lower != '' AND friendly_lower > '' AND instr(friendly_lower, ?) > 0)
 			                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
 			                AND ` + retClause + groupBy
 
-		return s.scanShardGroupHits(ctx, db, acc, filter, qFriendlySub, appendSQLArgs([]any{projLower, dsLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0)
+		return s.scanShardGroupHits(ctx, db, acc, filter, qFriendlySub, appendSQLArgs([]any{dsLower, projLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0)
 	}
 
 	return nil
@@ -2386,14 +2376,12 @@ func (s *Store) queryDiskTables3SegFlat(
 		}
 
 		qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
-			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
-			              WHERE project_lower = ? AND dataset_lower = ?
-			                AND friendly_lower != ''
-			                AND instr(friendly_lower, ?) > 0
+			               FROM ` + table + `
+			              WHERE rowid IN (SELECT rowid FROM ` + table + ` WHERE dataset_lower = ? AND project_lower = ? AND friendly_lower != '' AND friendly_lower > '' AND instr(friendly_lower, ?) > 0)
 			                AND ` + retClause + `
 			              LIMIT ?`
 
-		return s.scanPlainTableHits(ctx, db, acc, qFriendlySub, appendSQLArgs([]any{projLower, dsLower, tblTerm}, retArgs, sqlLimit), 0)
+		return s.scanPlainTableHits(ctx, db, acc, qFriendlySub, appendSQLArgs([]any{dsLower, projLower, tblTerm}, retArgs, sqlLimit), 0)
 	}
 
 	return nil

@@ -287,14 +287,14 @@ func ensureV6FriendlyLowerSchema(ctx context.Context, db *sql.DB, forceBackfill 
 				return fmt.Errorf("add column %s.friendly_lower: %w", tbl.name, err)
 			}
 		}
-		if !has || forceBackfill {
-			if err := backfillFriendlyLower(ctx, db, tbl); err != nil {
-				return err
-			}
-		}
 		if tbl.indexSQL != "" {
 			if _, err := db.ExecContext(ctx, tbl.indexSQL); err != nil {
 				return fmt.Errorf("create partial %s: %w", tbl.indexName, err)
+			}
+		}
+		if !has || forceBackfill {
+			if err := backfillFriendlyLower(ctx, db, tbl); err != nil {
+				return err
 			}
 		}
 	}
