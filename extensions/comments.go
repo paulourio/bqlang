@@ -87,7 +87,7 @@ func EraseComments(script string, comments []*Comment) string {
 		end := max(0, min(c.End, len(buf)))
 
 		for i := start; i < end; i++ {
-			if buf[i] != '\n' {
+			if buf[i] != '\n' && buf[i] != '\r' {
 				buf[i] = ' '
 			}
 		}
@@ -215,7 +215,7 @@ func (c *Comment) updateType(input string) {
 
 func (c *Comment) containsLineBreaks() bool {
 	if c.Kind == SlashStar || c.Kind == Jinja2Comment {
-		return strings.Contains(c.Image, "\n")
+		return strings.ContainsAny(c.Image, "\r\n")
 	}
 
 	return false
@@ -231,7 +231,7 @@ func beginsLineAt(input string, start int) bool {
 	start = max(0, min(start, len(input)))
 	i := start
 
-	for i > 0 && input[i-1] != '\n' {
+	for i > 0 && input[i-1] != '\n' && input[i-1] != '\r' {
 		i--
 	}
 
@@ -255,7 +255,7 @@ func endsLineAt(input string, end int) bool {
 	end = max(0, min(end, len(input)))
 	i := end
 
-	for i < len(input) && input[i] != '\n' {
+	for i < len(input) && input[i] != '\n' && input[i] != '\r' {
 		i++
 	}
 

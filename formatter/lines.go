@@ -2,7 +2,6 @@ package formatter
 
 import (
 	"sort"
-	"strings"
 )
 
 // LineTracker indexes newline byte offsets to map byte positions to 0-based line numbers.
@@ -37,14 +36,29 @@ func (t *LineTracker) NextLineBreak(offset int) int {
 }
 
 func (t *LineTracker) initialize(s string) {
-	n := strings.Count(s, "\n")
-	t.StartPos = make([]int, n)
-	offset := 0
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			n++
+		case '\r':
+			n++
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+		}
+	}
 
-	for i := range n {
-		pos := strings.IndexByte(s, '\n')
-		t.StartPos[i] = offset + pos
-		s = s[pos+1:]
-		offset += pos + 1
+	t.StartPos = make([]int, 0, n)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			t.StartPos = append(t.StartPos, i)
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			t.StartPos = append(t.StartPos, i)
+		}
 	}
 }

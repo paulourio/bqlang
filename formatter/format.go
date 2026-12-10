@@ -109,21 +109,6 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		opts = DefaultPrintOptions()
 	}
 
-	dirPlan, opts, skipped := f.prepareDirectivePlan(input, opts)
-	if skipped {
-		return input, nil
-	}
-
-	if f.Logger != nil {
-		f.log(strings.Repeat("\n", 4))
-		f.log("# BigQuery Format\n\n")
-		f.log("## Options")
-
-		if dopts, merr := json.MarshalIndent(opts, "", "  "); merr == nil {
-			f.log(string(dopts) + "\n\n")
-		}
-	}
-
 	comms, elems, extErr := extensions.ExtractAll(input)
 	if extErr != nil {
 		f.warn("Failed to parse extensions: ", extErr)
@@ -137,13 +122,26 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	if len(elems) > 0 {
 		placeholders = newTemplatePlaceholders(input)
 		input = placeholders.ApplyAll(input, elems, comms)
-		if dirPlan != nil && dirPlan.stmt0SeparatedFromHeader {
-			dirPlan.stmt0SplitByte = findStmt0SplitByteInPreprocessed(input)
+	}
+
+	dirPlan, opts, skipped := f.prepareDirectivePlan(input, opts)
+	if skipped {
+		return inputOriginal, nil
+	}
+
+	if f.Logger != nil {
+		f.log(strings.Repeat("\n", 4))
+		f.log("# BigQuery Format\n\n")
+		f.log("## Options")
+
+		if dopts, merr := json.MarshalIndent(opts, "", "  "); merr == nil {
+			f.log(string(dopts) + "\n\n")
 		}
 	}
+
 	sentinels := newFormatSentinels(input, indentMinRun)
 
-	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, opts, sentinels, dirPlan)
+	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, placeholders, opts, sentinels, dirPlan)
 	wasm.MaybeReclaim(len(input))
 	if err != nil {
 		return "", err
@@ -184,6 +182,7 @@ func (f *SQLFormatter) parseAndPrint(
 	inputOriginal, input string,
 	comms []*extensions.Comment,
 	elems []*extensions.TemplateElement,
+	placeholders *templatePlaceholders,
 	opts *PrintOptions,
 	sentinels *formatSentinels,
 	dirPlan *formatDirectives,
@@ -228,13 +227,15 @@ func (f *SQLFormatter) parseAndPrint(
 				sentinels: sentinels,
 				maxLength: opts.SoftMaxColumns,
 			},
-			input:       input,
-			erasedInput: erasedInput,
-			tracker:     tracker,
-			logger:      f.Logger,
-			errs:        errs,
-			tree:        tree,
-			directives:  dirPlan,
+			input:         input,
+			inputOriginal: inputOriginal,
+			placeholders:  placeholders,
+			erasedInput:   erasedInput,
+			tracker:       tracker,
+			logger:        f.Logger,
+			errs:          errs,
+			tree:          tree,
+			directives:    dirPlan,
 		}
 
 		p.accept(root, printerData{})

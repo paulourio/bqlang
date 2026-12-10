@@ -592,6 +592,12 @@ func (s *layoutScanner) markExprToken(tokCol int) {
 }
 
 func (s *layoutScanner) pushOpenParen(tokCol int) {
+	if s.prevKW == kwWith {
+		if top := s.topFrame(); top != nil && top.kind == frameWith {
+			s.stack = s.stack[:len(s.stack)-1]
+		}
+	}
+
 	if s.inRoutineSig || s.isUnmodeledParenOpener() {
 		s.pushFrame(layoutFrame{
 			kind:       frameUnmodeled,
@@ -1087,9 +1093,10 @@ func (s *layoutScanner) isStatementStart() bool {
 	if len(s.stack) == 0 {
 		return true
 	}
-	top := s.stack[len(s.stack)-1].kind
+	top := s.stack[len(s.stack)-1]
 
-	return top == frameBlock || top == frameParen || top == frameWithEntry || top == frameCase
+	return top.kind == frameBlock || top.kind == frameParen || top.kind == frameWithEntry ||
+		(top.kind == frameCase && top.proceduralCase)
 }
 
 func (s *layoutScanner) isStatementOrWithStart() bool {

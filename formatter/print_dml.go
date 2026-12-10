@@ -297,9 +297,9 @@ func (p *printer) visitInsertValuesRow(n *googlesql.ASTInsertValuesRow, d printe
 	p.moveBefore(n)
 
 	values := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
-	simple := len(values) <= 4 && p.areSimpleExprs(values)
+	simple := len(values) <= 4 && p.areSimpleExprs(values) && !p.spanHasLineComment(n)
 
-	printParenList(p, values, simple, d)
+	printParenList(p, n, values, simple, d)
 	p.movePast(n)
 }
 

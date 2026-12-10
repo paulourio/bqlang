@@ -269,11 +269,12 @@ func (p *printer) visitArrayConstructor(n *googlesql.ASTArrayConstructor, d prin
 	}
 
 	elems := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
-	simple := p.areSimpleExprs(elems)
+	simple := p.areSimpleExprs(elems) && !p.spanHasLineComment(n)
 
 	if simple {
 		pp.print("[")
 		printNestedWithSep(pp, elems, d, ",")
+		pp.movePast(n)
 		pp.print("]")
 	} else {
 		pp1 := pp.nest()
@@ -281,7 +282,8 @@ func (p *printer) visitArrayConstructor(n *googlesql.ASTArrayConstructor, d prin
 		pp1.incDepth()
 
 		pp12 := pp1.nest()
-		printCommaList(pp12, elems, d, commaListOpts{multiline: true, itemMode: commaItemAcceptNested})
+		printCommaList(pp12, elems, d, commaListOpts{multiline: true, itemMode: commaItemAcceptNested, flushComments: true})
+		pp12.movePast(n)
 		pp1.print(pp12.unnestLeft())
 		pp1.println("")
 		pp1.decDepth()
@@ -752,9 +754,11 @@ func (p *printer) visitCastExpression(n *googlesql.ASTCastExpression, d printerD
 	fc, _ := n.Format()
 
 	pp.accept(expr, d)
+	pp.moveBefore(typ)
 	pp.print(p.keyword("AS"))
 	pp.accept(typ, d)
 	pp.accept(fc, d)
+	pp.movePast(n)
 	pp.print(")")
 	p.print(pp.unnest())
 }
@@ -966,7 +970,8 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	simple := len(callArgs) <= 4 &&
 		mods.count() <= 1 &&
 		p.areSimpleExprs(callArgs) &&
-		!p.hasComplexFunctionModifier(mods)
+		!p.hasComplexFunctionModifier(mods) &&
+		!p.spanHasLineComment(n)
 
 	pp.printFunctionName(fn, expr, chained)
 	pp.print("(")
@@ -987,6 +992,17 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	pp2 := pp.nest()
 	pp2.printFunctionCallArgs(callArgs, signature, sigOffset, simple, d)
 	p.printFunctionCallModifiers(pp2, mods, simple, len(callArgs) > 0, d)
+
+	hint, _ := n.Hint()
+	if nodeDefined(hint) {
+		hintStart, _ := p.tree.span(hint)
+		if hintStart > 0 {
+			pp2.moveAt(hintStart - 1)
+		}
+	} else {
+		pp2.movePast(n)
+	}
+
 	pp.print(pp2.unnest())
 
 	if !simple {
@@ -996,7 +1012,7 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 
 	pp.print(")")
 
-	if hint, _ := n.Hint(); nodeDefined(hint) {
+	if nodeDefined(hint) {
 		pp.accept(hint, d)
 	}
 
@@ -1024,6 +1040,14 @@ func (p *printer) printFunctionCallArgs(
 ) {
 	for i, arg := range callArgs {
 		if i > 0 {
+			if p.hasComments() {
+				_, b := p.tree.span(callArgs[i-1])
+				e, _ := p.tree.span(arg)
+				if commaPos := strings.IndexByte(p.viewErasedInput(b, e), ','); commaPos >= 0 {
+					p.moveAt(b + commaPos)
+				}
+			}
+
 			p.print(",")
 
 			if !simple {
@@ -1387,7 +1411,25 @@ func (p *printer) visitInExpression(n *googlesql.ASTInExpression, d printerData)
 func (p *printer) visitInList(n *googlesql.ASTInList, d printerData) {
 	p.moveBefore(n)
 	elems := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
-	printParenList(p, elems, p.areSimpleExprs(elems), d)
+	start, end := p.inListSpanWithCloseParen(n)
+	printParenListUntil(p, end, elems, p.areSimpleExprs(elems) && !p.rangeHasLineComment(start, end), d)
+}
+
+func (p *printer) inListSpanWithCloseParen(n *googlesql.ASTInList) (int, int) {
+	start, end := p.tree.span(n)
+	parent := p.tree.parent(n)
+	if !nodeDefined(parent) {
+		return start, end
+	}
+
+	_, pEnd := p.tree.span(parent)
+	if pEnd > end {
+		if closePos := strings.IndexByte(p.viewErasedInput(end, pEnd), ')'); closePos >= 0 {
+			return start, end + closePos + 1
+		}
+	}
+
+	return start, end
 }
 
 func (p *printer) visitIntervalExpr(n *googlesql.ASTIntervalExpr, d printerData) {
@@ -1765,7 +1807,7 @@ func (p *printer) visitStructConstructorWithKeyword(n *googlesql.ASTStructConstr
 	}
 
 	fields := selectChildrenOfType[*googlesql.ASTStructConstructorArg](p.tree, n)
-	printParenBody(p, fields, p.areSimpleStructConstructorArgs(fields), d)
+	printParenBody(p, n, fields, p.areSimpleStructConstructorArgs(fields) && !p.spanHasLineComment(n), d)
 	p.print(")")
 	p.printCloseParenIfNeededWithDepth(n)
 }
@@ -1775,7 +1817,7 @@ func (p *printer) visitStructConstructorWithParens(n *googlesql.ASTStructConstru
 	p.printOpenParenIfNeededWithDepth(n)
 
 	fields := selectChildrenOfType[googlesql.ASTExpressionNode](p.tree, n)
-	printParenList(p, fields, p.areSimpleExprs(fields), d)
+	printParenList(p, n, fields, p.areSimpleExprs(fields) && !p.spanHasLineComment(n), d)
 	p.printCloseParenIfNeededWithDepth(n)
 }
 
@@ -1857,7 +1899,7 @@ func isUnaryParenNeeded(tree *treeCache, n *googlesql.ASTUnaryExpression) bool {
 	pp := precedenceNum(tree, parent)
 	cp := precedenceUnaryExpr(n)
 
-	if pp < 1000 && cp > 0 && pp > cp {
+	if pp < 1000 && cp > 0 && (pp > cp || (cp == 5 && pp == 5)) {
 		return true
 	}
 
@@ -1905,7 +1947,7 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 
 	p.print(p.keyword("WITH") + "(")
 
-	simple := len(cols) <= 2 && p.isSimpleExpr(expr)
+	simple := len(cols) <= 2 && p.isSimpleExpr(expr) && !p.spanHasLineComment(n)
 	for _, c := range cols {
 		ce, _ := c.Expression()
 		if !p.isSimpleExpr(ce) {
@@ -1920,10 +1962,11 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 		p.incDepth()
 	}
 
-	for _, c := range cols {
+	for i, c := range cols {
 		al, _ := c.Alias()
 		ce, _ := c.Expression()
 
+		p.moveBefore(c)
 		if nodeDefined(al) {
 			id, _ := al.Identifier()
 			p.accept(id, d)
@@ -1931,6 +1974,17 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 		}
 
 		p.acceptNested(ce, d)
+		if p.hasComments() {
+			_, b := p.tree.span(c)
+			var next googlesql.ASTNode = expr
+			if i+1 < len(cols) {
+				next = cols[i+1]
+			}
+			e, _ := p.tree.span(next)
+			if commaPos := strings.IndexByte(p.viewErasedInput(b, e), ','); commaPos >= 0 {
+				p.moveAt(b + commaPos)
+			}
+		}
 		p.print(",")
 
 		if !simple {
@@ -1939,6 +1993,7 @@ func (p *printer) visitWithExpression(n *googlesql.ASTWithExpression, d printerD
 	}
 
 	p.acceptNested(expr, d)
+	p.movePast(n)
 
 	if !simple {
 		p.println("")
@@ -2260,7 +2315,7 @@ func (p *printer) visitNewConstructor(n *googlesql.ASTNewConstructor, d printerD
 	p.print(pp.unnest() + "(")
 
 	args := selectChildrenOfType[*googlesql.ASTNewConstructorArg](p.tree, n)
-	printParenBody(p, args, p.areSimpleNewConstructorArgs(args), d)
+	printParenBody(p, n, args, p.areSimpleNewConstructorArgs(args) && !p.spanHasLineComment(n), d)
 	p.print(")")
 	p.printCloseParenIfNeededWithDepth(n)
 }

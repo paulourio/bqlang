@@ -10,12 +10,14 @@ import (
 )
 
 type printer struct {
-	fmt         *formatterState
-	input       string
-	erasedInput string
-	tracker     *locationTracker
-	logger      *log.Logger
-	errs        *errorQueue
+	fmt           *formatterState
+	input         string
+	inputOriginal string
+	placeholders  *templatePlaceholders
+	erasedInput   string
+	tracker       *locationTracker
+	logger        *log.Logger
+	errs          *errorQueue
 	// subtreeCommentLimit, when positive, is an upper bound on any byte offset
 	// flushed by move* inside the current subtree (for example, the line break
 	// ending a statement). When the next queued comment starts past it, move*
@@ -469,19 +471,56 @@ func printNestedWithSep[T googlesql.ASTNode](p *printer, items []T, d printerDat
 	p.print(pp.unnest())
 }
 
-func printParenList[T googlesql.ASTNode](p *printer, items []T, simple bool, d printerData) {
+func printParenList[T googlesql.ASTNode](
+	p *printer,
+	parent googlesql.ASTNode,
+	items []T,
+	simple bool,
+	d printerData,
+) {
+	_, end := p.tree.span(parent)
+	printParenListUntil(p, end, items, simple, d)
+}
+
+func printParenListUntil[T googlesql.ASTNode](
+	p *printer,
+	limit int,
+	items []T,
+	simple bool,
+	d printerData,
+) {
 	p.print("(")
-	printParenBody(p, items, simple, d)
+	printParenBodyUntil(p, limit, items, simple, d)
 	p.print(")")
 }
 
-func printParenBody[T googlesql.ASTNode](p *printer, items []T, simple bool, d printerData) {
+func printParenBody[T googlesql.ASTNode](
+	p *printer,
+	parent googlesql.ASTNode,
+	items []T,
+	simple bool,
+	d printerData,
+) {
+	_, end := p.tree.span(parent)
+	printParenBodyUntil(p, end, items, simple, d)
+}
+
+func printParenBodyUntil[T googlesql.ASTNode](
+	p *printer,
+	limit int,
+	items []T,
+	simple bool,
+	d printerData,
+) {
 	if !simple {
 		p.println("")
 		p.incDepth()
 	}
 
-	printCommaList(p, items, d, commaListOpts{multiline: !simple})
+	printCommaList(p, items, d, commaListOpts{multiline: !simple, flushComments: true})
+	if limit > 0 {
+		p.moveAt(limit - 1)
+	}
 
 	if !simple {
 		p.println("")
@@ -894,11 +933,12 @@ func precedenceUnaryExpr(n *googlesql.ASTUnaryExpression) int {
 		return 0
 	case googlesql.ASTUnaryExpressionEnums_OpNot:
 		return 4
+	case googlesql.ASTUnaryExpressionEnums_OpIsUnknown,
+		googlesql.ASTUnaryExpressionEnums_OpIsNotUnknown:
+		return 5
 	case googlesql.ASTUnaryExpressionEnums_OpBitwiseNot,
 		googlesql.ASTUnaryExpressionEnums_OpMinus,
-		googlesql.ASTUnaryExpressionEnums_OpPlus,
-		googlesql.ASTUnaryExpressionEnums_OpIsUnknown,
-		googlesql.ASTUnaryExpressionEnums_OpIsNotUnknown:
+		googlesql.ASTUnaryExpressionEnums_OpPlus:
 		return 13
 	}
 

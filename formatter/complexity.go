@@ -54,7 +54,7 @@ func (p *printer) isSimpleExpr(n googlesql.ASTExpressionNode) bool {
 	case *googlesql.ASTOrExpr:
 		return p.isSimpleOrExpr(b)
 	case *googlesql.ASTBytesLiteral, *googlesql.ASTStringLiteral:
-		return !strings.Contains(p.nodeInput(n), "\n")
+		return !strings.ContainsAny(p.nodeInput(n), "\r\n")
 	case *googlesql.ASTExtractExpression:
 		lhs, _ := b.LhsExpr()
 		rhs, _ := b.RhsExpr()
@@ -155,7 +155,7 @@ func (p *printer) isSimpleExpr2(n googlesql.ASTExpressionNode) bool {
 
 	switch k {
 	case googlesql.ASTNodeKindAstBytesLiteral, googlesql.ASTNodeKindAstStringLiteral:
-		return !strings.Contains(p.nodeInput(n), "\n")
+		return !strings.ContainsAny(p.nodeInput(n), "\r\n")
 	case googlesql.ASTNodeKindAstBinaryExpression, googlesql.ASTNodeKindAstConcatExpr:
 		parent := p.tree.parent(n)
 		if nodeDefined(parent) && isBinaryOrConcatKind(p.tree.kind(parent)) {
@@ -239,6 +239,33 @@ func (p *printer) isSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int
 	return v
 }
 
+func (p *printer) spanHasLineComment(n googlesql.ASTNode) bool {
+	if !p.hasComments() || !nodeDefined(n) {
+		return false
+	}
+
+	start, end := p.tree.span(n)
+
+	return p.rangeHasLineComment(start, end)
+}
+
+func (p *printer) rangeHasLineComment(start, end int) bool {
+	if !p.hasComments() || end <= start {
+		return false
+	}
+
+	for _, c := range p.fmt.comments.comments {
+		if c.Start >= end {
+			break
+		}
+		if c.Start >= start && isLineCommentKind(c.Kind) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArgs int) bool {
 	args := functionCallArgs(p.tree, n)
 	if len(args) > maxArgs {
@@ -249,7 +276,8 @@ func (p *printer) computeSimpleFunctionCall(n *googlesql.ASTFunctionCall, maxArg
 
 	return mods.count() <= 1 &&
 		p.areSimpleExprs2(args) &&
-		!p.hasComplexFunctionModifier(mods)
+		!p.hasComplexFunctionModifier(mods) &&
+		!p.spanHasLineComment(n)
 }
 
 func isBinaryOrConcatKind(k googlesql.ASTNodeKind) bool {

@@ -18,6 +18,9 @@ const (
 	revertInline
 	revertLeadingComma
 	revertTrailingComma
+	revertLeadingCTE
+	revertTrailingCTE
+	revertCTE
 	revertSelectStmt
 	revertSetStmt
 	revertPrefixKeywords
@@ -35,6 +38,10 @@ type placeholderInfo struct {
 	Token        string
 	Placeholder  string
 	Original     string
+	OrigStart    int
+	OrigEnd      int
+	PreStart     int
+	PreEnd       int
 	Recoverable  bool
 	RevertKind   placeholderRevertKind
 	PrefixTokens []string
@@ -92,22 +99,6 @@ func containsFoldASCII(s, lowerSub string) bool {
 	return false
 }
 
-// hasPrefixFoldASCII reports whether s starts with lowerPrefix using ASCII
-// case-folding without allocating. lowerPrefix must be lowercase ASCII.
-func hasPrefixFoldASCII(s, lowerPrefix string) bool {
-	if len(s) < len(lowerPrefix) {
-		return false
-	}
-
-	for i := range len(lowerPrefix) {
-		if toLowerASCIIByte(s[i]) != lowerPrefix[i] {
-			return false
-		}
-	}
-
-	return true
-}
-
 func toLowerASCIIByte(b byte) byte {
 	if b >= 'A' && b <= 'Z' {
 		return b + ('a' - 'A')
@@ -130,17 +121,21 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 	case ast.TemplateForBlock, ast.TemplateIfBlock:
 		t.counter++
 		tok := t.makeName()
-		r = newControlBlockPlaceholder(e, tok)
+		r = newControlBlockPlaceholderWithInput(e, tok, input)
 	case ast.TemplateVariable, ast.TemplateRawBlock:
 		t.counter++
 		tok := t.makeName()
 
-		atColZero := e.AtLineBegin() && (input == "" || e.Start <= 0 || (e.Start <= len(input) && input[e.Start-1] == '\n'))
-		if atColZero && e.AtLineEnd() && isStandaloneStatementSlot(input, e.Start, e.End) {
+		if e.AtLineBegin() && isStandaloneStatementSlot(input, e.Start, e.End) &&
+			(e.AtLineEnd() || onlyTriviaToLineEnd(input[e.End:])) {
+			semi := ";"
+			if startsWithSemicolon(input[e.End:]) {
+				semi = ""
+			}
 			r = &placeholderInfo{
 				Element:     e,
 				Token:       tok,
-				Placeholder: "SELECT " + tok + ";",
+				Placeholder: "SELECT " + tok + semi,
 				Recoverable: true,
 				RevertKind:  revertSelectStmt,
 			}
@@ -151,11 +146,16 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 		t.counter++
 		tok := t.makeName()
 
-		if e.AtLineBegin() && e.AtLineEnd() && isStandaloneStatementSlot(input, e.Start, e.End) {
+		if e.AtLineBegin() && isStandaloneStatementSlot(input, e.Start, e.End) &&
+			(e.AtLineEnd() || onlyTriviaToLineEnd(input[e.End:])) {
+			semi := ";"
+			if startsWithSemicolon(input[e.End:]) {
+				semi = ""
+			}
 			r = &placeholderInfo{
 				Element:     e,
 				Token:       tok,
-				Placeholder: "SET " + tok + " = 1;",
+				Placeholder: "SET " + tok + " = 1" + semi,
 				Recoverable: true,
 				RevertKind:  revertSetStmt,
 			}
@@ -280,6 +280,31 @@ func isClauseContinuationToken(src string, tok syntax.Token) bool {
 	}
 }
 
+func startsWithSemicolon(suffix string) bool {
+	for _, tok := range syntax.Scan(suffix) {
+		if tok.IsTrivia() {
+			continue
+		}
+
+		return tok.Kind == syntax.TokenPunct && tok.Text(suffix) == ";"
+	}
+
+	return false
+}
+
+func onlyTriviaToLineEnd(suffix string) bool {
+	for _, tok := range syntax.Scan(suffix) {
+		if tok.Kind == syntax.TokenNewline {
+			return true
+		}
+		if !tok.IsTrivia() {
+			return false
+		}
+	}
+
+	return true
+}
+
 func newInlinePlaceholder(e *extensions.TemplateElement, tok string) *placeholderInfo {
 	return &placeholderInfo{
 		Element:     e,
@@ -293,7 +318,7 @@ func newInlinePlaceholder(e *extensions.TemplateElement, tok string) *placeholde
 func eraseNonNewlines(s string) string {
 	buf := []byte(s)
 	for i, b := range buf {
-		if b != '\n' {
+		if b != '\n' && b != '\r' {
 			buf[i] = ' '
 		}
 	}
@@ -309,13 +334,22 @@ func (t *templatePlaceholders) ApplyAll(
 	elems []*extensions.TemplateElement,
 	comms []*extensions.Comment,
 ) string {
+	cumDelta := 0
 	for i, e := range elems {
+		origStart := e.Start - cumDelta
+		origEnd := e.End - cumDelta
+		preStart := e.Start
 		ph := t.newWithInput(e, input)
 		oldEnd := e.End
 
 		var delta int
 
 		input, delta = ph.applyWithDelta(input)
+		ph.OrigStart = origStart
+		ph.OrigEnd = origEnd
+		ph.PreStart = preStart
+		ph.PreEnd = oldEnd + delta
+		cumDelta += delta
 
 		if delta != 0 {
 			for j := i + 1; j < len(elems); j++ {
@@ -335,6 +369,81 @@ func (t *templatePlaceholders) ApplyAll(
 	return input
 }
 
+func (t *templatePlaceholders) preToOrigStart(preOff int) int {
+	if t == nil || len(t.Placeholders) == 0 {
+		return preOff
+	}
+
+	delta := 0
+	for _, ph := range t.Placeholders {
+		if preOff <= ph.PreStart {
+			return preOff - delta
+		}
+		if preOff < ph.PreEnd {
+			return ph.OrigStart
+		}
+		delta = ph.PreEnd - ph.OrigEnd
+	}
+
+	return preOff - delta
+}
+
+func (t *templatePlaceholders) preToOrigEnd(preOff int) int {
+	if t == nil || len(t.Placeholders) == 0 {
+		return preOff
+	}
+
+	delta := 0
+	for _, ph := range t.Placeholders {
+		if preOff < ph.PreStart {
+			return preOff - delta
+		}
+		if preOff <= ph.PreEnd {
+			if preOff == ph.PreStart {
+				return ph.OrigStart
+			}
+
+			return ph.OrigEnd
+		}
+		delta = ph.PreEnd - ph.OrigEnd
+	}
+
+	return preOff - delta
+}
+
+func (t *templatePlaceholders) origToPre(origOff int) int {
+	if t == nil || len(t.Placeholders) == 0 {
+		return origOff
+	}
+
+	delta := 0
+	for _, ph := range t.Placeholders {
+		if origOff <= ph.OrigStart {
+			return origOff + delta
+		}
+		if origOff <= ph.OrigEnd {
+			return ph.PreEnd
+		}
+		delta = ph.PreEnd - ph.OrigEnd
+	}
+
+	return origOff + delta
+}
+
+func (t *templatePlaceholders) endsAtStandaloneElement(origOff int) bool {
+	if t == nil {
+		return false
+	}
+
+	for _, ph := range t.Placeholders {
+		if ph.OrigEnd == origOff && (ph.RevertKind == revertSelectStmt || ph.RevertKind == revertSetStmt) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (t *templatePlaceholders) makeName() string {
 	return t.prefix + strconv.Itoa(t.counter) + "__"
 }
@@ -345,7 +454,8 @@ func (p *placeholderInfo) applyWithDelta(input string) (string, int) {
 	p.Original = input[start:end]
 
 	rep := p.Placeholder
-	if p.Recoverable && len(rep) > 0 {
+	compositeCont := p.RevertKind == revertInline && p.Element.Kind == ast.TemplateVariable
+	if p.Recoverable && len(rep) > 0 && !compositeCont {
 		if start > 0 && isIdentByte(input[start-1]) && isIdentByte(rep[0]) {
 			rep = " " + rep
 		}
@@ -353,6 +463,13 @@ func (p *placeholderInfo) applyWithDelta(input string) (string, int) {
 		if len(rep) >= size && end < len(input) && isIdentByte(input[end]) && isIdentByte(rep[len(rep)-1]) {
 			rep += " "
 		}
+	}
+
+	if compositeCont && len(rep) < size && end < len(input) &&
+		(isIdentByte(input[end]) || strings.HasPrefix(input[end:], "{{")) {
+		delta := len(rep) - size
+
+		return input[:start] + rep + input[end:], delta
 	}
 
 	if len(rep) <= size {
@@ -405,24 +522,93 @@ func (t *templatePlaceholders) RevertAll(result string) string {
 		}
 
 		txt := tok.Text(result)
-		if !t.couldBePlaceholder(tok.Kind, txt) {
+		if ph, ok := byKey[strings.ToLower(txt)]; ok {
+			rev.revertAt(ni, ph)
+
 			continue
 		}
 
-		if ph, ok := byKey[strings.ToLower(txt)]; ok {
-			rev.revertAt(ni, ph)
+		if containsFoldASCII(txt, t.prefix) {
+			rev.revertCompositeInline(tok, txt, t.prefix, byKey)
 		}
 	}
 
 	return applyTemplateEdits(result, rev.edits)
 }
 
-func (t *templatePlaceholders) couldBePlaceholder(kind syntax.TokenKind, txt string) bool {
-	if kind == syntax.TokenParam {
-		return len(txt) > len(t.prefix) && txt[0] == '@' && hasPrefixFoldASCII(txt[1:], t.prefix)
+func (r *templateReverter) revertCompositeInline(
+	tok syntax.Token,
+	txt, prefix string,
+	byKey map[string]*placeholderInfo,
+) {
+	pLen := len(prefix)
+	matched := false
+	for pos := 0; pos+pLen <= len(txt); {
+		rel := indexFoldASCII(txt[pos:], prefix)
+		if rel < 0 {
+			break
+		}
+
+		startRel := pos + rel
+		digitsStart := startRel + pLen
+		digitsEnd := digitsStart
+		for digitsEnd < len(txt) && txt[digitsEnd] >= '0' && txt[digitsEnd] <= '9' {
+			digitsEnd++
+		}
+
+		if digitsEnd > digitsStart && digitsEnd+2 <= len(txt) && txt[digitsEnd:digitsEnd+2] == "__" {
+			endRel := digitsEnd + 2
+			cand := strings.ToLower(txt[startRel:endRel])
+			if ph, ok := byKey[cand]; ok && ph.RevertKind == revertInline {
+				r.edits = append(r.edits, templateEdit{
+					start:       int(tok.Start) + startRel,
+					end:         int(tok.Start) + endRel,
+					replacement: ph.Original,
+				})
+				matched = true
+				pos = endRel
+
+				continue
+			}
+		}
+
+		pos = startRel + pLen
 	}
 
-	return hasPrefixFoldASCII(txt, t.prefix)
+	if matched {
+		_ = tok
+	}
+}
+
+func indexFoldASCII(s, lowerSub string) int {
+	subLen := len(lowerSub)
+	if subLen == 0 {
+		return 0
+	}
+	if subLen > len(s) {
+		return -1
+	}
+
+	first := lowerSub[0]
+	limit := len(s) - subLen
+	for i := 0; i <= limit; i++ {
+		if toLowerASCIIByte(s[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < subLen; j++ {
+			if toLowerASCIIByte(s[i+j]) != lowerSub[j] {
+				matched = false
+
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+
+	return -1
 }
 
 func (t *templatePlaceholders) recoverablePlaceholderMap() map[string]*placeholderInfo {
@@ -533,6 +719,12 @@ func (r *templateReverter) tryStructuredRevert(ni int, ph *placeholderInfo) bool
 		return r.tryRevertLeadingComma(ni, ph)
 	case revertTrailingComma:
 		return r.tryRevertTrailingComma(ni, ph)
+	case revertLeadingCTE:
+		return r.tryRevertLeadingCTE(ni, ph)
+	case revertTrailingCTE:
+		return r.tryRevertTrailingCTE(ni, ph)
+	case revertCTE:
+		return r.tryRevertCTE(ni, ph)
 	case revertSelectStmt:
 		return r.tryRevertSelectStmt(ni, ph)
 	case revertSetStmt:
@@ -570,11 +762,65 @@ func (r *templateReverter) tryRevertLeadingComma(ni int, ph *placeholderInfo) bo
 	}
 
 	ws := r.result[commaTok.End:tok.Start]
-	if !strings.Contains(ws, "\n") {
+	if !strings.ContainsAny(ws, "\r\n") {
 		ws = " "
 	}
 
 	r.edits = append(r.edits, templateEdit{start: int(commaTok.Start), end: int(tok.End), replacement: ws + ph.Original})
+
+	return true
+}
+
+func (r *templateReverter) tryRevertLeadingCTE(ni int, ph *placeholderInfo) bool {
+	if !r.matchAt(ni-1, ",") ||
+		!r.matchAt(ni+1, "AS") ||
+		!r.matchAt(ni+2, "(") ||
+		!r.matchAt(ni+3, "SELECT") ||
+		!r.matchAt(ni+4, "1") ||
+		!r.matchAt(ni+5, ")") {
+		return false
+	}
+
+	commaTok := r.tokens[r.nonTrivia[ni-1]]
+	tok := r.tokens[r.nonTrivia[ni]]
+	closeTok := r.tokens[r.nonTrivia[ni+5]]
+	markUsedRange(r.used, ni-1, ni+5)
+
+	ws := r.result[commaTok.End:tok.Start]
+	if !strings.ContainsAny(ws, "\r\n") {
+		ws = " "
+	}
+
+	r.edits = append(r.edits, templateEdit{start: int(commaTok.Start), end: int(closeTok.End), replacement: ws + ph.Original})
+
+	return true
+}
+
+func (r *templateReverter) tryRevertTrailingCTE(ni int, ph *placeholderInfo) bool {
+	if !r.matchAt(ni+1, "AS") ||
+		!r.matchAt(ni+2, "(") ||
+		!r.matchAt(ni+3, "SELECT") ||
+		!r.matchAt(ni+4, "1") ||
+		!r.matchAt(ni+5, ")") ||
+		!r.matchAt(ni+6, ",") {
+		return false
+	}
+
+	r.emitRangeEdit(ni, ni+6, ph.Original)
+
+	return true
+}
+
+func (r *templateReverter) tryRevertCTE(ni int, ph *placeholderInfo) bool {
+	if !r.matchAt(ni+1, "AS") ||
+		!r.matchAt(ni+2, "(") ||
+		!r.matchAt(ni+3, "SELECT") ||
+		!r.matchAt(ni+4, "1") ||
+		!r.matchAt(ni+5, ")") {
+		return false
+	}
+
+	r.emitRangeEdit(ni, ni+5, ph.Original)
 
 	return true
 }
@@ -611,7 +857,7 @@ func (r *templateReverter) tryRevertSelectStmt(ni int, ph *placeholderInfo) bool
 	}
 
 	lastNI := ni
-	if r.matchAt(ni+1, ";") {
+	if strings.HasSuffix(ph.Placeholder, ";") && r.matchAt(ni+1, ";") {
 		lastNI = ni + 1
 	}
 
@@ -626,7 +872,7 @@ func (r *templateReverter) tryRevertSetStmt(ni int, ph *placeholderInfo) bool {
 	}
 
 	lastNI := ni + 2
-	if r.matchAt(ni+3, ";") {
+	if strings.HasSuffix(ph.Placeholder, ";") && r.matchAt(ni+3, ";") {
 		lastNI = ni + 3
 	}
 
@@ -733,7 +979,7 @@ func lineIndentAt(s string, offset int) string {
 	offset = max(0, min(offset, len(s)))
 	lineStart := offset
 
-	for lineStart > 0 && s[lineStart-1] != '\n' {
+	for lineStart > 0 && s[lineStart-1] != '\n' && s[lineStart-1] != '\r' {
 		lineStart--
 	}
 
@@ -745,10 +991,39 @@ func lineIndentAt(s string, offset int) string {
 	return s[lineStart:indentEnd]
 }
 
-func newControlBlockPlaceholder(e *extensions.TemplateElement, tok string) *placeholderInfo {
+func newControlBlockPlaceholderWithInput(e *extensions.TemplateElement, tok, input string) *placeholderInfo {
 	body := extractTemplateBlockBody(e.Image)
 	if body == "" {
 		return newInlinePlaceholder(e, tok)
+	}
+
+	if input != "" && isCTEListSlot(input, e.Start) && looksLikeCTEEntry(body) {
+		switch {
+		case strings.HasPrefix(body, ","):
+			return &placeholderInfo{
+				Element:     e,
+				Token:       tok,
+				Placeholder: ", " + tok + " AS (SELECT 1)",
+				Recoverable: true,
+				RevertKind:  revertLeadingCTE,
+			}
+		case strings.HasSuffix(body, ","):
+			return &placeholderInfo{
+				Element:     e,
+				Token:       tok,
+				Placeholder: tok + " AS (SELECT 1),",
+				Recoverable: true,
+				RevertKind:  revertTrailingCTE,
+			}
+		default:
+			return &placeholderInfo{
+				Element:     e,
+				Token:       tok,
+				Placeholder: tok + " AS (SELECT 1)",
+				Recoverable: true,
+				RevertKind:  revertCTE,
+			}
+		}
 	}
 
 	if strings.HasPrefix(body, ",") {
@@ -771,23 +1046,272 @@ func newControlBlockPlaceholder(e *extensions.TemplateElement, tok string) *plac
 		}
 	}
 
-	if ph := newKeywordBlockPlaceholder(e, tok, body); ph != nil {
+	if ph := newKeywordBlockPlaceholderWithInput(e, tok, body, input); ph != nil {
 		return ph
 	}
 
 	return newInlinePlaceholder(e, tok)
 }
 
-func newKeywordBlockPlaceholder(
+func newKeywordBlockPlaceholderWithInput(
 	e *extensions.TemplateElement,
-	tok, body string,
+	tok, body, input string,
 ) *placeholderInfo {
 	w1, w2 := leadingSQLKeywords(body)
 	if w1 == "" {
 		return nil
 	}
 
+	if input != "" && isStatementOnlyLeadingKeyword(w1, w2, body) &&
+		isStandaloneStatementSlot(input, e.Start, e.End) {
+		semi := ";"
+		if startsWithSemicolon(input[e.End:]) {
+			semi = ""
+		}
+
+		return &placeholderInfo{
+			Element:     e,
+			Token:       tok,
+			Placeholder: "SELECT " + tok + semi,
+			Recoverable: true,
+			RevertKind:  revertSelectStmt,
+		}
+	}
+
 	return keywordBlockPlaceholder(e, w1, w2, tok)
+}
+
+func isStatementOnlyLeadingKeyword(w1, w2, body string) bool {
+	if isClauseOnlyBlockKeyword(w1, w2) {
+		return false
+	}
+
+	switch w1 {
+	case "SELECT", "WITH", "FROM":
+		return strings.HasSuffix(body, ";") || !isSubqueryOnlyContext(w1)
+	case "CREATE", "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "TRUNCATE",
+		"DECLARE", "SET", "CALL", "EXPORT", "LOAD", "EXECUTE", "RAISE", "RETURN",
+		"ASSERT", "BEGIN", "IF", "WHILE", "LOOP", "FOR", "REPEAT", "CASE",
+		"GRANT", "REVOKE", "COMMIT", "ROLLBACK", "START":
+		return true
+	default:
+		return strings.HasSuffix(body, ";")
+	}
+}
+
+func isSubqueryOnlyContext(string) bool {
+	return false
+}
+
+func isClauseOnlyBlockKeyword(w1, w2 string) bool {
+	switch w1 {
+	case "AND", "OR", "WHERE", "HAVING", "QUALIFY", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WHEN":
+		return true
+	case "GROUP", "ORDER":
+		return w2 == "BY"
+	default:
+		return isJoinLeadingKeywords(w1, w2)
+	}
+}
+
+type cteSlotState struct {
+	inWithCTE      bool
+	afterWith      bool
+	inInsertTarget bool
+	prevUpper      string
+}
+
+func isCTEListSlot(input string, start int) bool {
+	if start <= 0 || start > len(input) {
+		return false
+	}
+
+	stack := []cteSlotState{{}}
+	tokens := syntax.Scan(input[:start])
+
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.IsTrivia() {
+			continue
+		}
+		if tok.Kind == syntax.TokenJinjaBlockOpen {
+			i = skipToJinjaClose(tokens, i, syntax.TokenJinjaBlockClose)
+
+			continue
+		}
+		if tok.Kind == syntax.TokenJinjaExprOpen {
+			i = skipToJinjaClose(tokens, i, syntax.TokenJinjaExprClose)
+			cur := &stack[len(stack)-1]
+			cur.afterWith = false
+			cur.prevUpper = ""
+
+			continue
+		}
+
+		stack = stepCTESlotToken(stack, input, tok)
+	}
+
+	return stack[len(stack)-1].inWithCTE
+}
+
+func skipToJinjaClose(tokens []syntax.Token, i int, closeKind syntax.TokenKind) int {
+	for i+1 < len(tokens) && tokens[i].Kind != closeKind {
+		i++
+	}
+
+	return i
+}
+
+func stepCTESlotToken(stack []cteSlotState, input string, tok syntax.Token) []cteSlotState {
+	cur := &stack[len(stack)-1]
+
+	switch tok.Kind {
+	case syntax.TokenPunct:
+		return stepCTESlotPunct(stack, tok.Text(input))
+	case syntax.TokenOperator:
+		cur.afterWith = false
+		cur.prevUpper = tok.Text(input)
+	case syntax.TokenIdent:
+		upper := strings.ToUpper(tok.Text(input))
+		switch upper {
+		case "WITH":
+			if isWithCTEPredecessor(cur.prevUpper) || cur.inInsertTarget {
+				cur.inWithCTE = true
+				cur.afterWith = true
+			}
+			cur.inInsertTarget = false
+		case "RECURSIVE":
+			cur.afterWith = false
+		case "INSERT":
+			cur.inWithCTE = false
+			cur.afterWith = false
+			cur.inInsertTarget = true
+		case "SELECT", "UPDATE", "DELETE", "MERGE", "FROM", "VALUES":
+			cur.inWithCTE = false
+			cur.afterWith = false
+			cur.inInsertTarget = false
+		default:
+			cur.afterWith = false
+		}
+		cur.prevUpper = upper
+	default:
+		cur.afterWith = false
+		cur.prevUpper = ""
+	}
+
+	return stack
+}
+
+func isWithCTEPredecessor(prevUpper string) bool {
+	switch prevUpper {
+	case "", ";", "(", "|>", "AS", "BEGIN", "THEN", "ELSE", "DO", "LOOP", "REPEAT", ":":
+		return true
+	default:
+		return false
+	}
+}
+
+func stepCTESlotPunct(stack []cteSlotState, text string) []cteSlotState {
+	cur := &stack[len(stack)-1]
+	switch text {
+	case "(":
+		if cur.afterWith {
+			// Inline WITH(...) expression, not a CTE clause.
+			cur.inWithCTE = false
+		}
+		cur.afterWith = false
+		cur.prevUpper = "("
+		stack = append(stack, cteSlotState{})
+	case ")":
+		if len(stack) > 1 {
+			stack = stack[:len(stack)-1]
+		}
+		stack[len(stack)-1].afterWith = false
+		stack[len(stack)-1].prevUpper = ")"
+	case ";":
+		for k := range stack {
+			stack[k] = cteSlotState{}
+		}
+	default:
+		cur.afterWith = false
+		cur.prevUpper = text
+	}
+
+	return stack
+}
+
+func looksLikeCTEEntry(body string) bool {
+	s := strings.TrimSpace(strings.TrimPrefix(body, ","))
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+
+	tokens := syntax.Scan(s)
+	idx := skipCTENameTokens(tokens)
+	if idx < 0 {
+		return false
+	}
+
+	var rest []syntax.Token
+	for i := idx; i < len(tokens) && len(rest) < 2; i++ {
+		if !tokens[i].IsTrivia() {
+			rest = append(rest, tokens[i])
+		}
+	}
+
+	return len(rest) == 2 &&
+		rest[0].Kind == syntax.TokenIdent &&
+		strings.EqualFold(rest[0].Text(s), "AS") &&
+		rest[1].Kind == syntax.TokenPunct &&
+		rest[1].Text(s) == "("
+}
+
+func skipCTENameTokens(tokens []syntax.Token) int {
+	if len(tokens) == 0 {
+		return -1
+	}
+
+	i := 0
+	lastEnd := int32(0)
+	consumed := false
+
+	for i < len(tokens) {
+		tok := tokens[i]
+		if consumed && tok.Start != lastEnd {
+			break
+		}
+
+		switch tok.Kind {
+		case syntax.TokenIdent, syntax.TokenBacktickIdent:
+			if consumed && tok.Kind == syntax.TokenBacktickIdent {
+				return -1
+			}
+			lastEnd = tok.End
+			consumed = true
+			i++
+		case syntax.TokenJinjaExprOpen:
+			closeIdx := skipToJinjaClose(tokens, i, syntax.TokenJinjaExprClose)
+			if tokens[closeIdx].Kind != syntax.TokenJinjaExprClose {
+				return -1
+			}
+			lastEnd = tokens[closeIdx].End
+			consumed = true
+			i = closeIdx + 1
+		default:
+			if !consumed {
+				return -1
+			}
+
+			return i
+		}
+	}
+
+	if !consumed {
+		return -1
+	}
+
+	return i
 }
 
 func keywordBlockPlaceholder(e *extensions.TemplateElement, w1, w2, tok string) *placeholderInfo {
@@ -896,11 +1420,21 @@ func extractTemplateBlockBody(img string) string {
 	bodyStart := -1
 
 	for i := 0; i < len(tokens); i++ {
-		if tokens[i].Kind != syntax.TokenJinjaBlockOpen {
+		tok := tokens[i]
+		if tok.Kind == syntax.TokenComment && depth > 0 {
+			for _, tag := range scanLineCommentTags(img, tok) {
+				if body, done := advanceBlockBranch(img, tag.kw, tag.start, tag.end, &depth, &bodyStart); done {
+					return body
+				}
+			}
+
+			continue
+		}
+		if tok.Kind != syntax.TokenJinjaBlockOpen {
 			continue
 		}
 
-		tagStart := int(tokens[i].Start)
+		tagStart := int(tok.Start)
 		endIdx, kw := readTemplateTagEndAndKeyword(img, tokens, i)
 		tagEnd := int(tokens[endIdx].End)
 
@@ -912,6 +1446,76 @@ func extractTemplateBlockBody(img string) string {
 	}
 
 	return ""
+}
+
+type commentTemplateTag struct {
+	start int
+	end   int
+	kw    string
+}
+
+func scanLineCommentTags(src string, tok syntax.Token) []commentTemplateTag {
+	if tok.Kind != syntax.TokenComment || tok.Start >= tok.End || int(tok.End) > len(src) {
+		return nil
+	}
+	limit := int(tok.End)
+	img := src[tok.Start:limit]
+	if (img[0] != '#' && !strings.HasPrefix(img, "--") && !strings.HasPrefix(img, "//")) || !strings.Contains(img, "{%") {
+		return nil
+	}
+
+	pos := int(tok.Start) + 1
+	if img[0] != '#' {
+		pos++
+	}
+
+	var tags []commentTemplateTag
+	for pos < limit {
+		if src[pos] != '{' || pos+1 >= limit {
+			pos++
+
+			continue
+		}
+
+		tag, nextPos, ok := stepLineCommentJinja(src, pos, limit)
+		if !ok {
+			return tags
+		}
+		if tag.end > tag.start {
+			tags = append(tags, tag)
+		}
+		pos = nextPos
+	}
+
+	return tags
+}
+
+func stepLineCommentJinja(src string, pos, limit int) (commentTemplateTag, int, bool) {
+	switch src[pos+1] {
+	case '#':
+		closeRel := strings.Index(src[pos+2:limit], "#}")
+		if closeRel < 0 {
+			return commentTemplateTag{}, pos, false
+		}
+
+		return commentTemplateTag{}, pos + 2 + closeRel + 2, true
+	case '{':
+		sub := syntax.Scan(src[pos:limit])
+		endIdx := skipToJinjaClose(sub, 0, syntax.TokenJinjaExprClose)
+
+		return commentTemplateTag{}, pos + int(sub[endIdx].End), true
+	case '%':
+		sub := syntax.Scan(src[pos:limit])
+		endIdx, kw := readTemplateTagEndAndKeyword(src[pos:limit], sub, 0)
+		if sub[endIdx].Kind != syntax.TokenJinjaBlockClose {
+			return commentTemplateTag{}, pos, false
+		}
+		tagEnd := pos + int(sub[endIdx].End)
+
+		return commentTemplateTag{start: pos, end: tagEnd, kw: kw}, tagEnd, true
+	default:
+		return commentTemplateTag{}, pos + 1, true
+	}
 }
 
 func readTemplateTagEndAndKeyword(img string, tokens []syntax.Token, openIdx int) (endIdx int, kw string) {
@@ -970,99 +1574,282 @@ func advanceBlockBranch(
 	return "", false
 }
 
-func jinjaTagKeyword(tag string) string {
-	inner := strings.TrimPrefix(tag, "{%")
-	inner = strings.TrimSuffix(inner, "%}")
-	if len(inner) > 0 && (inner[0] == '-' || inner[0] == '+') {
-		inner = inner[1:]
-	}
-
-	if len(inner) > 0 && (inner[len(inner)-1] == '-' || inner[len(inner)-1] == '+') {
-		inner = inner[:len(inner)-1]
-	}
-
-	fields := strings.Fields(inner)
-	if len(fields) == 0 {
+func trimTemplateBodySQL(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
 		return ""
 	}
 
-	return strings.ToLower(fields[0])
-}
-
-func trimTemplateBodySQL(s string) string {
-	for {
-		s = strings.TrimSpace(s)
-		next, stripped := stripLeadingTrivia(s)
-		if !stripped {
-			break
-		}
-
-		s = next
+	tokens := syntax.Scan(s)
+	if len(tokens) == 0 {
+		return ""
 	}
 
-	return strings.TrimSpace(s)
-}
-
-func stripLeadingTrivia(s string) (string, bool) {
-	switch {
-	case strings.HasPrefix(s, "{#"):
-		if idx := strings.Index(s[2:], "#}"); idx >= 0 {
-			return s[idx+4:], true
-		}
-	case strings.HasPrefix(s, "{%"):
-		tagEnd := findJinjaTagEnd(s)
-		if tagEnd > 0 && jinjaTagKeyword(s[:tagEnd]) == "set" {
-			return s[tagEnd:], true
-		}
-	case strings.HasPrefix(s, "/*"):
-		if idx := strings.Index(s[2:], "*/"); idx >= 0 {
-			return s[idx+4:], true
-		}
-	case strings.HasPrefix(s, "--"), strings.HasPrefix(s, "#"), strings.HasPrefix(s, "//"):
-		if _, after, ok := strings.Cut(s, "\n"); ok {
-			return after, true
-		}
-
-		return "", true
+	lead := skipLeadingBodyTrivia(s, tokens)
+	if lead >= len(tokens) {
+		return ""
 	}
 
-	return s, false
+	tail := skipTrailingBodyTrivia(s, tokens, lead)
+	if tail < lead {
+		return ""
+	}
+
+	trimmed := strings.TrimSpace(s[tokens[lead].Start:tokens[tail].End])
+	if trimmed == "" {
+		return ""
+	}
+
+	if tokens[lead].Kind == syntax.TokenJinjaBlockOpen && isSingleClosedControlBlock(s, tokens[lead:tail+1]) {
+		return extractTemplateBlockBody(trimmed)
+	}
+
+	return trimmed
 }
 
-// findJinjaTagEnd returns the byte offset immediately after the closing "%}" of
-// a Jinja tag starting at s[0:], respecting single- and double-quoted strings
-// inside the tag (e.g. '%}' inside quotes), or -1 if unclosed.
-func findJinjaTagEnd(s string) int {
-	var quote byte
-
-	for i := 2; i < len(s); i++ {
-		ch := s[i]
-		if quote != 0 {
-			if ch == '\\' && i+1 < len(s) {
-				i++
-
-				continue
+func readTemplateTagEndInfo(src string, tokens []syntax.Token, openIdx int) (endIdx int, kw string, hasAssign bool) {
+	endIdx = openIdx
+	depth := 0
+	for i := openIdx + 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		endIdx = i
+		switch tok.Kind {
+		case syntax.TokenJinjaBlockClose:
+			return endIdx, kw, hasAssign
+		case syntax.TokenJinjaTagKeyword, syntax.TokenJinjaIdent, syntax.TokenJinjaKeyword:
+			if kw == "" {
+				kw = strings.ToLower(tok.Text(src))
 			}
-
-			if ch == quote {
-				quote = 0
+		case syntax.TokenJinjaPunct:
+			switch tok.Text(src) {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth > 0 {
+					depth--
+				}
 			}
+		case syntax.TokenJinjaOperator:
+			if depth == 0 && tok.Text(src) == "=" {
+				hasAssign = true
+			}
+		default:
+			if tok.Mode != syntax.ModeJinjaTag {
+				return i - 1, kw, hasAssign
+			}
+		}
+	}
+
+	return endIdx, kw, hasAssign
+}
+
+func isTriviaTemplateTag(kw string, hasAssign bool) (standalone, blockOpener bool, closer string) {
+	switch kw {
+	case "set":
+		if hasAssign {
+			return true, false, ""
+		}
+
+		return false, true, "endset"
+	case "do", "import", "from", "include", "extends", "break", "continue", "print", "debug":
+		return true, false, ""
+	case "macro":
+		return false, true, "endmacro"
+	case "raw":
+		return false, true, "endraw"
+	case "filter":
+		return false, true, "endfilter"
+	case "call":
+		return false, true, "endcall"
+	case "with":
+		return false, true, "endwith"
+	case "block":
+		return false, true, "endblock"
+	default:
+		return false, false, ""
+	}
+}
+
+func skipLeadingBodyTrivia(s string, tokens []syntax.Token) int {
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok.IsTrivia() {
+			i++
 
 			continue
 		}
+		if tok.Kind != syntax.TokenJinjaBlockOpen {
+			break
+		}
 
-		switch ch {
-		case '\'', '"':
-			quote = ch
-		case '%':
-			if i+1 < len(s) && s[i+1] == '}' {
-				return i + 2
+		endIdx, kw, hasAssign := readTemplateTagEndInfo(s, tokens, i)
+		standalone, blockOpener, closer := isTriviaTemplateTag(kw, hasAssign)
+		if standalone {
+			i = endIdx + 1
+
+			continue
+		}
+		if blockOpener {
+			if closeEnd := findMatchingBlockCloserEnd(s, tokens, endIdx+1, kw, closer); closeEnd >= 0 {
+				i = closeEnd + 1
+
+				continue
 			}
-		default:
+		}
+
+		break
+	}
+
+	return i
+}
+
+func findMatchingBlockCloserEnd(s string, tokens []syntax.Token, from int, opener, closer string) int {
+	depth := 1
+	for i := from; i < len(tokens); i++ {
+		if tokens[i].Kind != syntax.TokenJinjaBlockOpen {
+			continue
+		}
+		endIdx, kw, hasAssign := readTemplateTagEndInfo(s, tokens, i)
+		if kw == opener && (opener != "set" || !hasAssign) {
+			depth++
+		} else if kw == closer {
+			depth--
+			if depth == 0 {
+				return endIdx
+			}
+		}
+		i = endIdx
+	}
+
+	return -1
+}
+
+func skipTrailingBodyTrivia(s string, tokens []syntax.Token, lead int) int {
+	j := len(tokens) - 1
+	for j >= lead {
+		tok := tokens[j]
+		if tok.IsTrivia() {
+			j--
+
+			continue
+		}
+		if tok.Kind != syntax.TokenJinjaBlockClose {
+			break
+		}
+
+		openIdx := findBlockOpenBackward(tokens, lead, j)
+		if openIdx < lead {
+			break
+		}
+
+		_, kw, hasAssign := readTemplateTagEndInfo(s, tokens, openIdx)
+		standalone, _, _ := isTriviaTemplateTag(kw, hasAssign)
+		if standalone {
+			j = openIdx - 1
+
+			continue
+		}
+		if opener, ok := triviaCloserToOpener(kw); ok {
+			if openerIdx := findMatchingBlockOpenerStart(s, tokens, lead, openIdx-1, opener, kw); openerIdx >= lead {
+				j = openerIdx - 1
+
+				continue
+			}
+		}
+
+		break
+	}
+
+	return j
+}
+
+func findBlockOpenBackward(tokens []syntax.Token, lead, closeIdx int) int {
+	for i := closeIdx - 1; i >= lead; i-- {
+		if tokens[i].Kind == syntax.TokenJinjaBlockOpen {
+			return i
+		}
+		if tokens[i].Mode != syntax.ModeJinjaTag {
+			return -1
 		}
 	}
 
 	return -1
+}
+
+func triviaCloserToOpener(closer string) (string, bool) {
+	switch closer {
+	case "endset":
+		return "set", true
+	case "endmacro":
+		return "macro", true
+	case "endraw":
+		return "raw", true
+	case "endfilter":
+		return "filter", true
+	case "endcall":
+		return "call", true
+	case "endwith":
+		return "with", true
+	case "endblock":
+		return "block", true
+	default:
+		return "", false
+	}
+}
+
+func findMatchingBlockOpenerStart(s string, tokens []syntax.Token, lead, from int, opener, closer string) int {
+	depth := 1
+	for i := from; i >= lead; i-- {
+		if tokens[i].Kind != syntax.TokenJinjaBlockClose {
+			continue
+		}
+		openIdx := findBlockOpenBackward(tokens, lead, i)
+		if openIdx < lead {
+			return -1
+		}
+		_, kw, hasAssign := readTemplateTagEndInfo(s, tokens, openIdx)
+		if kw == closer {
+			depth++
+		} else if kw == opener && (opener != "set" || !hasAssign) {
+			depth--
+			if depth == 0 {
+				return openIdx
+			}
+		}
+		i = openIdx
+	}
+
+	return -1
+}
+
+func isSingleClosedControlBlock(s string, slice []syntax.Token) bool {
+	if len(slice) < 2 || slice[0].Kind != syntax.TokenJinjaBlockOpen || slice[len(slice)-1].Kind != syntax.TokenJinjaBlockClose {
+		return false
+	}
+
+	depth := 0
+	for i := 0; i < len(slice); i++ {
+		if slice[i].Kind != syntax.TokenJinjaBlockOpen {
+			continue
+		}
+		endIdx, kw, _ := readTemplateTagEndInfo(s, slice, i)
+		switch kw {
+		case "if", "for":
+			depth++
+		case "endif", "endfor":
+			depth--
+			if depth == 0 {
+				return endIdx == len(slice)-1
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+		i = endIdx
+	}
+
+	return false
 }
 
 func leadingSQLKeywords(s string) (string, string) {

@@ -101,9 +101,12 @@ func splitLines(s string) ([]string, bool) {
 	}
 
 	noTrailingNL := !strings.HasSuffix(s, "\n")
-	trimmed := strings.TrimSuffix(s, "\n")
+	lines := strings.SplitAfter(s, "\n")
+	if !noTrailingNL {
+		lines = lines[:len(lines)-1]
+	}
 
-	return strings.Split(trimmed, "\n"), noTrailingNL
+	return lines, noTrailingNL
 }
 
 func computeLineEdits(oldLines, newLines []string) []diffLine {
@@ -127,6 +130,10 @@ func computeLineEdits(oldLines, newLines []string) []diffLine {
 
 	for i := oldEnd; i < len(oldLines); i++ {
 		edits = append(edits, diffLine{op: diffEqual, text: oldLines[i]})
+	}
+
+	for i := range edits {
+		edits[i].text = strings.TrimSuffix(edits[i].text, "\n")
 	}
 
 	return edits

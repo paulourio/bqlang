@@ -188,11 +188,17 @@ func (p *printer) emitVerbatimStatements(
 	firstStart, _ := p.tree.span(firstNode)
 	_, lastEnd := p.tree.span(lastNode)
 
-	rawStart := extendVerbatimStart(p.input, firstStart)
-	rawEnd, hadTrailingSemi := extendVerbatimEnd(p.input, lastEnd)
+	origFirstStart := p.placeholders.preToOrigStart(firstStart)
+	origLastEnd := p.placeholders.preToOrigEnd(lastEnd)
 
-	p.emitVerbatimText(p.input[rawStart:rawEnd])
-	p.discardCommentsBefore(rawEnd)
+	rawStart := extendVerbatimStart(p.inputOriginal, origFirstStart)
+	rawEnd, hadTrailingSemi := extendVerbatimEnd(p.inputOriginal, origLastEnd)
+	if !hadTrailingSemi && p.placeholders.endsAtStandaloneElement(origLastEnd) {
+		hadTrailingSemi = true
+	}
+
+	p.emitVerbatimText(p.inputOriginal[rawStart:rawEnd])
+	p.discardCommentsBefore(p.placeholders.origToPre(rawEnd))
 
 	return lastNode, hadTrailingSemi
 }
@@ -201,7 +207,7 @@ func (p *printer) emitVerbatimStatements(
 // line when nothing else precedes the statement on that line.
 func extendVerbatimStart(input string, stmtStart int) int {
 	lineStart := stmtStart
-	for lineStart > 0 && input[lineStart-1] != '\n' {
+	for lineStart > 0 && input[lineStart-1] != '\n' && input[lineStart-1] != '\r' {
 		lineStart--
 	}
 
@@ -232,20 +238,15 @@ func extendVerbatimEnd(input string, stmtEnd int) (int, bool) {
 	}
 
 	lineEnd := pos
-	for lineEnd < len(input) && input[lineEnd] != '\n' {
+	for lineEnd < len(input) && input[lineEnd] != '\n' && input[lineEnd] != '\r' {
 		lineEnd++
 	}
 
-	end := lineEnd
-	if end > pos && input[end-1] == '\r' {
-		end--
-	}
-
-	if strings.TrimSpace(input[pos:end]) == "" {
+	if strings.TrimSpace(input[pos:lineEnd]) == "" {
 		return pos, hadSemi
 	}
 
-	return end, hadSemi
+	return lineEnd, hadSemi
 }
 
 func (p *printer) emitVerbatimText(raw string) {

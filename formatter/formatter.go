@@ -135,10 +135,12 @@ func (p *formatterState) flushCommentsUpTo(pos int) {
 func (p *formatterState) emitComment(c *extensions.Comment) {
 	image := p.sentinels.escapeControlBytes(c.Image)
 	if c.IsMultiline() {
+		image = strings.ReplaceAll(image, "\r\n", "\n")
+		image = strings.ReplaceAll(image, "\r", "\n")
 		image = strings.ReplaceAll(image, "\n", p.sentinels.lineBreak)
 	}
 
-	trimmed := strings.TrimRight(image, "\n")
+	trimmed := strings.TrimRight(image, "\r\n")
 	if isLineCommentKind(c.Kind) {
 		if p.opts == nil || p.opts.AlignTrailingComments {
 			trimmed = p.sentinels.trailingComment + trimmed

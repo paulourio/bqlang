@@ -152,8 +152,10 @@ func (p *printer) printGraphDynamicClause(n googlesql.ASTNode, kw string, expr g
 	}
 
 	p.moveBefore(n)
-	p.print(p.keyword(kw) + " (" + p.toAlignedString(expr, d) + ")")
+	p.print(p.keyword(kw) + " (")
+	p.print(p.toAlignedString(expr, d))
 	p.movePast(n)
+	p.print(")")
 }
 
 func (p *printer) visitGraphNodeTableReference(n *googlesql.ASTGraphNodeTableReference, d printerData) {

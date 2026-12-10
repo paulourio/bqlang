@@ -332,8 +332,6 @@ func (p *printer) printGroupingFunc(kw string, n googlesql.ASTNode, d printerDat
 }
 
 func (p *printer) visitHint(n *googlesql.ASTHint, d printerData) {
-	var b strings.Builder
-
 	p.moveBefore(n)
 
 	if shards, _ := n.NumShardsHint(); nodeDefined(shards) {
@@ -343,28 +341,52 @@ func (p *printer) visitHint(n *googlesql.ASTHint, d printerData) {
 
 	entries := selectChildrenOfType[*googlesql.ASTHintEntry](p.tree, n)
 	if len(entries) > 0 {
-		b.WriteString("@{")
-
 		for i, h := range entries {
-			if i > 0 {
-				b.WriteString(", ")
+			var eb strings.Builder
+			if i == 0 {
+				eb.WriteString("@{")
+			} else {
+				p.flushCommentsBeforeComma(entries[i-1], h)
+				p.print(",")
 			}
 
 			if qual, _ := h.Qualifier(); nodeDefined(qual) {
-				b.WriteString(p.toString(qual, d))
-				b.WriteString(".")
+				eb.WriteString(p.toString(qual, d))
+				eb.WriteString(".")
 			}
 
 			name, _ := h.Name()
 			val, _ := h.Value()
 
-			b.WriteString(p.toString(name, d))
-			b.WriteString("=")
-			b.WriteString(p.toString(val, d))
+			eb.WriteString(p.toString(name, d))
+			eb.WriteString("=")
+			eb.WriteString(p.toString(val, d))
+
+			p.print(eb.String())
 		}
 
-		b.WriteString("}")
-		p.print(b.String())
+		p.movePast(n)
+		if p.fmt.currentLineHasLineComment() {
+			p.println("")
+		}
+
+		if p.fmt.buffer.Len() == 0 {
+			p.print("}")
+		} else {
+			p.fmt.writeToken("}")
+		}
+	}
+}
+
+func (p *printer) flushCommentsBeforeComma(prev, next googlesql.ASTNode) {
+	if !p.hasComments() {
+		return
+	}
+
+	_, b := p.tree.span(prev)
+	e, _ := p.tree.span(next)
+	if commaPos := strings.IndexByte(p.viewErasedInput(b, e), ','); commaPos >= 0 {
+		p.moveAt(b + commaPos)
 	}
 }
 

@@ -197,7 +197,7 @@ func (p *printer) visitCallStatement(n *googlesql.ASTCallStatement, d printerDat
 	p.accept(procName, d)
 
 	args := selectChildrenOfType[*googlesql.ASTTVFArgument](p.tree, n)
-	simple := len(args) < 4 && p.areSimpleTVFArguments(args)
+	simple := len(args) < 4 && p.areSimpleTVFArguments(args) && !p.spanHasLineComment(n)
 
 	pp := p.nest()
 
@@ -214,11 +214,15 @@ func (p *printer) visitCallStatement(n *googlesql.ASTCallStatement, d printerDat
 	}
 
 	if simple {
-		p.print("(" + pp.unnestLeft() + ")")
+		p.print("(")
+		p.print(pp.unnestLeft())
+		p.movePast(n)
+		p.print(")")
 	} else {
 		p.println("(")
 		p.incDepth()
 		p.print(pp.unnestLeft())
+		p.movePast(n)
 		p.println("")
 		p.decDepth()
 		p.print(")")

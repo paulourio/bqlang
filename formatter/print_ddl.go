@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/goccy/go-googlesql"
+
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 func (p *printer) visitAddColumnAction(n *googlesql.ASTAddColumnAction, d printerData) {
@@ -713,7 +715,7 @@ func (p *printer) visitCreateProcedureStatement(n *googlesql.ASTCreateProcedureS
 
 		langName, _ := lang.GetAsString()
 		if quoted, _ := lang.IsQuoted(); quoted {
-			langName = "`" + langName + "`"
+			langName = syntax.QuoteBacktick(langName)
 		}
 
 		p.print(p.identifier(langName))
@@ -928,7 +930,7 @@ func (p *printer) visitColumnWithOptionsList(n *googlesql.ASTColumnWithOptionsLi
 		return !nodeDefined(ol)
 	})
 
-	printParenList(p, cols, simple, d)
+	printParenList(p, n, cols, simple && !p.spanHasLineComment(n), d)
 	p.movePast(n)
 }
 
@@ -1718,7 +1720,7 @@ func (p *printer) visitPrimaryKey(n *googlesql.ASTPrimaryKey, d printerData) {
 func (p *printer) visitPrimaryKeyElementList(n *googlesql.ASTPrimaryKeyElementList, d printerData) {
 	p.moveBefore(n)
 	elems := selectChildrenOfType[*googlesql.ASTPrimaryKeyElement](p.tree, n)
-	printParenList(p, elems, len(elems) <= 4, d)
+	printParenList(p, n, elems, len(elems) <= 4 && !p.spanHasLineComment(n), d)
 	p.movePast(n)
 }
 
