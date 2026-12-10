@@ -18,6 +18,20 @@ const (
 	maxQualifiedTableSearchItems = 200
 )
 
+// Sort keys of a root table path (FROM, JOIN, ...), which expects a table: CTEs
+// and temp tables first, then tables and date-shard groups, then datasets,
+// then projects, which are only steps toward a table. Within tables, the
+// default dataset's come first, then tables with cached metadata (tables
+// queries used), then catalog search hits in the search's own ranking.
+const (
+	rootSortLocal        = "0_"
+	rootSortDefaultTable = "1_0_"
+	rootSortUsedTable    = "1_1_"
+	rootSortSearchTable  = "1_2_"
+	rootSortDataset      = "2_"
+	rootSortProject      = "3_"
+)
+
 var (
 	rootTableSearchKinds     = []catalog.SearchObjectKind{catalog.SearchKindProject, catalog.SearchKindDataset, catalog.SearchKindTable, catalog.SearchKindShardGroup}
 	oneSegTableSearchKinds   = []catalog.SearchObjectKind{catalog.SearchKindDataset, catalog.SearchKindTable, catalog.SearchKindShardGroup}
@@ -651,7 +665,7 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "CTE"},
 			Kind:         CompletionKindStruct,
 			Detail:       "CTE",
-			SortText:     "0_" + cte,
+			SortText:     rootSortLocal + cte,
 		})
 	}
 
@@ -661,7 +675,7 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "TEMP TABLE"},
 			Kind:         CompletionKindClass,
 			Detail:       "TEMP TABLE",
-			SortText:     "0_" + tt.Ref.Table,
+			SortText:     rootSortLocal + tt.Ref.Table,
 		})
 	}
 
@@ -675,7 +689,7 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "GCP Project"},
 			Kind:         CompletionKindModule,
 			Detail:       "GCP Project",
-			SortText:     "1_" + proj,
+			SortText:     rootSortProject + proj,
 		})
 	}
 
@@ -728,18 +742,18 @@ func appendRootCachedMemTableItems(
 	}
 
 	if isTableInDefaultDataset(tbl.Ref, defProj, defDS) {
-		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, rootSortUsedTable))
 	} else if tbl.Ref.IsComplete() {
 		ts := catalog.TableSummary{
 			Ref:          tbl.Ref,
 			Type:         tbl.Type,
 			FriendlyName: tbl.FriendlyName,
 		}
-		items = append(items, qualifiedTableCompletionItem(store, ts, "4_"+tbl.Ref.FullName(), insideBacktick))
+		items = append(items, qualifiedTableCompletionItem(store, ts, rootSortUsedTable+tbl.Ref.FullName(), insideBacktick))
 	}
 
 	if tbl.Ref.Dataset != "" && isTableInDefaultProject(tbl.Ref, defProj) {
-		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, "4_"))
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, rootSortUsedTable))
 	}
 
 	return items
@@ -802,7 +816,7 @@ func rootSearchHitCompletionItem(
 			Kind:          CompletionKindModule,
 			Detail:        "GCP Project",
 			Documentation: friendlyNameDoc(hit.FriendlyName),
-			SortText:      fmt.Sprintf("1_%03d_%s", rank, hit.Project),
+			SortText:      fmt.Sprintf("%s%03d_%s", rootSortProject, rank, hit.Project),
 		}, true
 
 	case catalog.SearchKindDataset:
@@ -810,7 +824,7 @@ func rootSearchHitCompletionItem(
 			return CompletionItem{}, false
 		}
 
-		return rootDatasetCompletionItem(hit, fmt.Sprintf("2_%03d_%s.%s", rank, hit.Project, hit.Dataset), defProj, insideBacktick), true
+		return rootDatasetCompletionItem(hit, fmt.Sprintf("%s%03d_%s.%s", rootSortDataset, rank, hit.Project, hit.Dataset), defProj, insideBacktick), true
 
 	case catalog.SearchKindTable:
 		ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name}
@@ -823,9 +837,9 @@ func rootSearchHitCompletionItem(
 			Type:         hit.TableType,
 			FriendlyName: hit.FriendlyName,
 		}
-		sortText := fmt.Sprintf("3_%03d_%s", rank, ref.FullName())
+		sortText := fmt.Sprintf("%s%03d_%s", rootSortSearchTable, rank, ref.FullName())
 		if isTableInDefaultDataset(ref, defProj, defDS) {
-			return tableSummaryCompletionItem(store, ts, fmt.Sprintf("2_%03d_", rank)), true
+			return tableSummaryCompletionItem(store, ts, fmt.Sprintf("%s%03d_", rootSortDefaultTable, rank)), true
 		}
 
 		return qualifiedTableCompletionItem(store, ts, sortText, insideBacktick), true
@@ -835,7 +849,7 @@ func rootSearchHitCompletionItem(
 			return CompletionItem{}, false
 		}
 
-		sortText := fmt.Sprintf("3_%03d_%s.%s.%s*", rank, hit.Project, hit.Dataset, hit.Name)
+		sortText := fmt.Sprintf("%s%03d_%s.%s.%s*", rootSortSearchTable, rank, hit.Project, hit.Dataset, hit.Name)
 
 		return qualifiedShardGroupCompletionItem(hit, sortText, insideBacktick), true
 
@@ -1031,7 +1045,7 @@ func appendRootDefaultScopeItems(
 				Kind:          CompletionKindModule,
 				Detail:        "Dataset (" + defProj + ")",
 				Documentation: friendlyNameDoc(hit.FriendlyName),
-				SortText:      "2_" + hit.Dataset,
+				SortText:      rootSortDataset + hit.Dataset,
 			})
 		}
 	}
@@ -1043,7 +1057,7 @@ func appendRootDefaultScopeItems(
 			LabelDetails: &CompletionItemLabelDetails{Description: "Dataset"},
 			Kind:         CompletionKindModule,
 			Detail:       "Dataset (" + defProj + ")",
-			SortText:     "2_" + ds,
+			SortText:     rootSortDataset + ds,
 		})
 	}
 
@@ -1061,16 +1075,16 @@ func appendRootDefaultScopeItems(
 				Type:         hit.TableType,
 				FriendlyName: hit.FriendlyName,
 			}
-			items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
+			items = append(items, tableSummaryCompletionItem(snap.Store, ts, rootSortDefaultTable))
 		case catalog.SearchKindShardGroup:
-			items = append(items, qualifiedShardGroupCompletionItem(hit, fmt.Sprintf("2_%03d_%s*", i, hit.Name), false))
+			items = append(items, qualifiedShardGroupCompletionItem(hit, fmt.Sprintf("%s%03d_%s*", rootSortDefaultTable, i, hit.Name), false))
 		default:
 		}
 	}
 
 	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, "", 0)
 	for _, ts := range tbls {
-		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
+		items = append(items, tableSummaryCompletionItem(snap.Store, ts, rootSortDefaultTable))
 	}
 
 	_ = ec
