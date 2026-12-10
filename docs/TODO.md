@@ -2,6 +2,23 @@
 
 This file tracks open work for `bqlang`. Delivered optimizations, benchmark histories, and past release notes live in [`CHANGELOG.md`](../CHANGELOG.md) and [`bqlint-roadmap.md`](bqlint-roadmap.md) §7. Each item below states only what remains unfinished and the condition that closes it.
 
+## Table discovery and Go to Definition
+
+Offline checks reproduced these P2 correctness bugs on `40a0508a` (v1.25.0). The first three also reproduced through bqui's editor bridge with bqlang v1.24.0.
+
+### Table discovery
+
+- [ ] **Keep the source table when its alias matches the dataset.** For `SELECT demo.id FROM demo.events AS demo`, `DocumentTables` returns an empty list. It should report a read of `demo.events`, as it does when the alias is `e`. See `internal/analysis/document_tables.go`.
+- [ ] **Resolve a permanent table after its temporary namesake is dropped.** With `demo` as the default dataset and a permanent `demo.events`, create a temp table named `events`, drop it, then run `SELECT id FROM events`. Both `DocumentTables` and `ParsedInput.TableRefs` omit this read. The final reference should resolve to `demo.events`, as it does when qualified. A read before the drop should still resolve to the temp table.
+- [ ] **Keep case-distinct table names in the same statement.** In a case-sensitive dataset, join `demo.events` and `demo.Events`. The editor and linter list only the first spelling. Both lists should contain both tables in either join order. See `TableRef.NormalizedKey` in `catalog/model.go`.
+- [ ] **Exclude implicit array joins from linter metadata requests.** For `WITH seed AS (SELECT [1, 2] AS items) SELECT item FROM seed AS s CROSS JOIN s.items AS item`, `ParsedInput.TableRefs` reports `s.items` as an external table. The list should be empty, as it is for `CROSS JOIN UNNEST(s.items) AS item`. The CLI uses this list to fetch metadata.
+
+### Go to Definition
+
+- [ ] **Jump to the current temp-table declaration after recreation.** Create `sample_items` with column `n`, drop it, then create it again with column `m`. Go to Definition on `sample_items` in `SELECT m FROM sample_items` jumps to the first declaration. It should jump to the second. A reference before the drop should still jump to the first.
+- [ ] **Resolve a temp table qualified with `_SESSION`.** After `CREATE TEMP TABLE sample_items AS SELECT 1 AS n`, Go to Definition on `sample_items` in `FROM _SESSION.sample_items` returns no location. Both the qualified and unqualified spellings should jump to the declaration.
+- [ ] **Resolve a forward CTE reference in `WITH RECURSIVE`.** In `WITH RECURSIVE copy AS (SELECT n FROM seed), seed AS (SELECT 1 AS n) SELECT n FROM copy`, Go to Definition on `seed` in `FROM seed` returns no location. It should jump to the declaration of `seed`, as it does when that CTE comes first.
+
 ## Upstream (`go-googlesql` / `googlesql-wasm`)
 
 - [ ] **Expose deterministic `ParserOutput.Close()` in `go-googlesql`.** In `go-googlesql@v0.4.0`, `*googlesql.ParserOutput` reclaims C++ parse arenas inside WASM linear memory only via `runtime.SetFinalizer`, forcing `internal/wasm` to trigger coalesced synchronous GC + finalizer drains (`DefaultGCOpsInterval = 32` ops or `DefaultReclaimBytes = 48 KiB`) to stay inside the `43.52 MiB` reserve. Expose explicit `Close()` disposal on `ParserOutput` and `AnalyzerOutput` upstream so `bqlang` can free arenas deterministically without synchronous GC cycles.
