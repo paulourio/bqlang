@@ -67,6 +67,8 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
     "semantic_recheck_after_seconds": 60,
     "external_information_schema_columns_id": "",
     "external_information_schema_columns_partition": "",
+    "external_information_schema_partitions_id": "",
+    "external_information_schema_partitions_partition": "",
     "diagnostics_enabled": true,
     "require_partition_filter_severity": "warning",
     "missing_partition_filter_severity": "warning",
@@ -85,7 +87,7 @@ Both `initialize.initializationOptions` and `workspace/didChangeConfiguration.se
 }
 ```
 
-Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `semanticRecheckAfterSeconds`, `externalInformationSchemaColumnsId`, `externalInformationSchemaColumnsPartition`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
+Equivalent `camelCase` keys are `defaultProject`, `defaultDataset`, `schemaDirs`, `bigqueryApiEnabled`, `gcloudPath`, `cacheDir`, `cacheTtlSeconds`, `projectCacheTtlSeconds`, `semanticRecheckAfterSeconds`, `externalInformationSchemaColumnsId`, `externalInformationSchemaColumnsPartition`, `externalInformationSchemaPartitionsId`, `externalInformationSchemaPartitionsPartition`, `diagnosticsEnabled`, `requirePartitionFilterSeverity`, `missingPartitionFilterSeverity`, `clusteringFilterSeverity`, `costEstimationEnabled`, `costCodeLensEnabled`, `costStatusBarEnabled`, `costHoverEnabled`, `costDiagnosticSeverity`, `costWarningThresholdBytes`, `costWarningThresholdUsd`, `costPricePerTibUsd`, `costCurrencySymbol`, and `costDryRunDebounceMs`.
 
 ### 2.1 Lint Selection
 
@@ -342,7 +344,7 @@ A `workspace/didChangeWatchedFiles` event that names any configuration file has 
 Published when `textDocument/completion` searches the catalog index for a table path (after `FROM`, `JOIN`, `INTO`, `UPDATE`, or `TABLE`). A client can feed the payload into its status bar to report search progress and index coverage while live fills run.
 
 - **Capability**: `capabilities.experimental.bqplsCatalogSearch == true`.
-- **Phases**: For any non-empty table prefix when the BigQuery API is enabled, completion returns cached hits at once (marking `isIncomplete: true`) and starts the network phase of `catalog.Store.Search` in the background, emitting `"phase": "local"` followed by `"phase": "done"` once fills complete. Cold trailing-dot misses (such as `unlisted-proj.`) still run synchronously and emit `"phase": "local"` then `"phase": "done"`. The empty prefix (`FROM ` with nothing typed) stays cache-only and sends no API requests. When the BigQuery API is disabled or a just-finished live search is reused, the server emits a single `"phase": "done"` notification.
+- **Phases**: For any non-empty table prefix when the BigQuery API is enabled, completion returns cached hits at once (marking `isIncomplete: true`) and starts the network phase of `catalog.Store.Search` in the background, emitting `"phase": "local"` followed by `"phase": "done"` once fills complete. Cold trailing-dot misses (such as `unlisted-proj.`) still run synchronously and emit `"phase": "local"` then `"phase": "done"`. The empty prefix (`FROM ` with nothing typed) stays cache-only and sends no API requests; besides the default dataset's tables, it offers the cached tables of up to 8 starred or recently used datasets (`catalog.Store.HotDatasets`), at most 25 from each. An unqualified table path sorts CTEs and temp tables first, then tables and date-shard groups, then datasets, then projects. When the BigQuery API is disabled or a just-finished live search is reused, the server emits a single `"phase": "done"` notification.
 - **Bounds**: At most one background live fill runs per server at a time. A newer prefix cancels any superseded fill after a short settle delay (150 ms) so a burst of keystrokes leaves at most one live search per settled prefix and stale `"done"` notifications are never sent; repeated requests for the same prefix reuse an in-flight fill or one that finished within the last 5 seconds (cleared by `bqpls.refreshTable` and `bqpls.refreshCatalog`). Each live fill is bounded by a 3 s timeout and `catalog.Store.Search`'s per-search request budget (at most 6 BigQuery `.list` calls).
 
 **Notification parameters (`CatalogSearchProgress`):**

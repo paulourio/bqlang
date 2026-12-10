@@ -16,6 +16,27 @@ const (
 	tableDiscoveryTimeout        = 3 * time.Second
 	maxRootTableSearchItems      = 50
 	maxQualifiedTableSearchItems = 200
+
+	// maxHotTableDatasets and maxHotTablesPerDataset bound the tables an
+	// empty root table path offers from starred and most-used datasets.
+	maxHotTableDatasets    = 8
+	maxHotTablesPerDataset = 25
+)
+
+// Sort keys of a root table path (FROM, JOIN, ...), which expects a table: CTEs
+// and temp tables first, then tables and date-shard groups, then datasets,
+// then projects, which are only steps toward a table. Within tables, the
+// default dataset's come first, then tables with cached metadata (tables
+// queries used), then catalog search hits in the search's own ranking, then
+// the tables of starred and most-used datasets (empty prefix only).
+const (
+	rootSortLocal        = "0_"
+	rootSortDefaultTable = "1_0_"
+	rootSortUsedTable    = "1_1_"
+	rootSortSearchTable  = "1_2_"
+	rootSortHotTable     = "1_3_"
+	rootSortDataset      = "2_"
+	rootSortProject      = "3_"
 )
 
 var (
@@ -195,7 +216,7 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 	}
 
 	// If cursor is on a trailing partial path segment (e.g. "FROM proj.ds.sh|", "FROM my-proj|", or "FROM sh|"), step past it.
-	if seg, nextIdx, ok := walkBackwardTablePathSeg(prefix, toks, idx); ok && toks[idx].Kind != syntax.TokenBacktickIdent {
+	if seg, nextIdx, ok := walkBackwardTablePathSeg(prefix, toks, idx, true); ok && toks[idx].Kind != syntax.TokenBacktickIdent {
 		partial = seg
 		idx = nextIdx
 		if idx < 0 {
@@ -290,7 +311,7 @@ func collectPrecedingDottedPath(prefix string, toks []syntax.Token, startIdx int
 	for idx >= 0 {
 		if toks[idx].Kind == syntax.TokenPunct && toks[idx].Text(prefix) == "." {
 			segIdx := tokscan.PrevNonTrivia(toks, idx-1)
-			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx)
+			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx, false)
 			if !segOK || rawSeg == "" {
 				return nil, -1, false
 			}
@@ -363,7 +384,11 @@ func walkBackwardDotTerminatedNumberSeg(prefix string, toks []syntax.Token, endI
 	return raw, tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
 
-func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (seg string, prevIdx int, ok bool) {
+// walkBackwardTablePathSeg reads the path segment ending at token endIdx.
+// With partial, the segment is the one being typed and may start with a
+// digit ("FROM 3040|" lexes as a number): table search matches it as a
+// substring or subsequence, and the completion inserts a full path.
+func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int, partial bool) (seg string, prevIdx int, ok bool) {
 	if endIdx < 0 || endIdx >= len(toks) {
 		return "", -1, false
 	}
@@ -382,7 +407,7 @@ func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (s
 	}
 
 	startIdx := walkBackwardHyphenStart(prefix, toks, endIdx)
-	if toks[startIdx].Kind != syntax.TokenIdent {
+	if k := toks[startIdx].Kind; k != syntax.TokenIdent && (!partial || k != syntax.TokenNumber) {
 		return "", -1, false
 	}
 
@@ -651,7 +676,7 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "CTE"},
 			Kind:         CompletionKindStruct,
 			Detail:       "CTE",
-			SortText:     "0_" + cte,
+			SortText:     rootSortLocal + cte,
 		})
 	}
 
@@ -664,7 +689,7 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "TEMP TABLE"},
 			Kind:         CompletionKindClass,
 			Detail:       "TEMP TABLE",
-			SortText:     "0_" + tt.Ref.Table,
+			SortText:     rootSortLocal + tt.Ref.Table,
 		})
 	}
 
@@ -678,13 +703,14 @@ func completeRootTablePath(
 			LabelDetails: &CompletionItemLabelDetails{Description: "GCP Project"},
 			Kind:         CompletionKindModule,
 			Detail:       "GCP Project",
-			SortText:     "1_" + proj,
+			SortText:     rootSortProject + proj,
 		})
 	}
 
 	var isIncomplete bool
 	if tpCtx.partial == "" {
 		items, isIncomplete = appendRootDefaultScopeItems(ctx, snap, defProj, defDS, items, ec)
+		items = appendRootHotTableItems(snap, defProj, defDS, tpCtx.insideBacktick, items)
 	}
 
 	for _, tbl := range snap.Store.ListCachedTables() {
@@ -703,6 +729,40 @@ func completeRootTablePath(
 	)
 
 	return items, isIncomplete || searchIncomplete
+}
+
+// appendRootHotTableItems offers, for an empty root table path, the cached
+// tables of the starred and most-used datasets (catalog.Store.HotDatasets),
+// so a FROM lists tables before a character is typed. It reads the catalog
+// cache only; the default dataset is left to appendRootDefaultScopeItems.
+func appendRootHotTableItems(snap *DocumentSnapshot, defProj, defDS string, insideBacktick bool, items []CompletionItem) []CompletionItem {
+	for i, ds := range snap.Store.HotDatasets(maxHotTableDatasets) {
+		if isTableInDefaultDataset(catalog.TableRef{Project: ds.Project, Dataset: ds.Dataset}, defProj, defDS) {
+			continue
+		}
+
+		req := tablePathSearchRequest(snap.Store, ds.Project+"."+ds.Dataset+".", maxHotTablesPerDataset, tableAndShardSearchKinds, true)
+		for j, hit := range snap.Store.SearchCached(req).Hits {
+			sortText := fmt.Sprintf("%s%02d_%03d_", rootSortHotTable, i, j)
+
+			switch hit.Kind {
+			case catalog.SearchKindTable:
+				ts := catalog.TableSummary{
+					Ref:          catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name},
+					Type:         hit.TableType,
+					FriendlyName: hit.FriendlyName,
+				}
+				if ts.Ref.IsComplete() {
+					items = append(items, qualifiedTableCompletionItem(snap.Store, ts, sortText+ts.Ref.FullName(), insideBacktick))
+				}
+			case catalog.SearchKindShardGroup:
+				items = append(items, qualifiedShardGroupCompletionItem(hit, sortText+hit.Name+"*", insideBacktick))
+			default:
+			}
+		}
+	}
+
+	return items
 }
 
 func isTableInDefaultProject(ref catalog.TableRef, defProj string) bool {
@@ -731,18 +791,18 @@ func appendRootCachedMemTableItems(
 	}
 
 	if isTableInDefaultDataset(tbl.Ref, defProj, defDS) {
-		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "3_"))
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, rootSortUsedTable))
 	} else if tbl.Ref.IsComplete() {
 		ts := catalog.TableSummary{
 			Ref:          tbl.Ref,
 			Type:         tbl.Type,
 			FriendlyName: tbl.FriendlyName,
 		}
-		items = append(items, qualifiedTableCompletionItem(store, ts, "4_"+tbl.Ref.FullName(), insideBacktick))
+		items = append(items, qualifiedTableCompletionItem(store, ts, rootSortUsedTable+tbl.Ref.FullName(), insideBacktick))
 	}
 
 	if tbl.Ref.Dataset != "" && isTableInDefaultProject(tbl.Ref, defProj) {
-		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, "4_"))
+		items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, rootSortUsedTable))
 	}
 
 	return items
@@ -805,7 +865,7 @@ func rootSearchHitCompletionItem(
 			Kind:          CompletionKindModule,
 			Detail:        "GCP Project",
 			Documentation: friendlyNameDoc(hit.FriendlyName),
-			SortText:      fmt.Sprintf("1_%03d_%s", rank, hit.Project),
+			SortText:      fmt.Sprintf("%s%03d_%s", rootSortProject, rank, hit.Project),
 		}, true
 
 	case catalog.SearchKindDataset:
@@ -813,7 +873,7 @@ func rootSearchHitCompletionItem(
 			return CompletionItem{}, false
 		}
 
-		return rootDatasetCompletionItem(hit, fmt.Sprintf("2_%03d_%s.%s", rank, hit.Project, hit.Dataset), defProj, insideBacktick), true
+		return rootDatasetCompletionItem(hit, fmt.Sprintf("%s%03d_%s.%s", rootSortDataset, rank, hit.Project, hit.Dataset), defProj, insideBacktick), true
 
 	case catalog.SearchKindTable:
 		ref := catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name}
@@ -826,9 +886,9 @@ func rootSearchHitCompletionItem(
 			Type:         hit.TableType,
 			FriendlyName: hit.FriendlyName,
 		}
-		sortText := fmt.Sprintf("3_%03d_%s", rank, ref.FullName())
+		sortText := fmt.Sprintf("%s%03d_%s", rootSortSearchTable, rank, ref.FullName())
 		if isTableInDefaultDataset(ref, defProj, defDS) {
-			return tableSummaryCompletionItem(store, ts, fmt.Sprintf("2_%03d_", rank)), true
+			return tableSummaryCompletionItem(store, ts, fmt.Sprintf("%s%03d_", rootSortDefaultTable, rank)), true
 		}
 
 		return qualifiedTableCompletionItem(store, ts, sortText, insideBacktick), true
@@ -838,7 +898,7 @@ func rootSearchHitCompletionItem(
 			return CompletionItem{}, false
 		}
 
-		sortText := fmt.Sprintf("3_%03d_%s.%s.%s*", rank, hit.Project, hit.Dataset, hit.Name)
+		sortText := fmt.Sprintf("%s%03d_%s.%s.%s*", rootSortSearchTable, rank, hit.Project, hit.Dataset, hit.Name)
 
 		return qualifiedShardGroupCompletionItem(hit, sortText, insideBacktick), true
 
@@ -1034,7 +1094,7 @@ func appendRootDefaultScopeItems(
 				Kind:          CompletionKindModule,
 				Detail:        "Dataset (" + defProj + ")",
 				Documentation: friendlyNameDoc(hit.FriendlyName),
-				SortText:      "2_" + hit.Dataset,
+				SortText:      rootSortDataset + hit.Dataset,
 			})
 		}
 	}
@@ -1046,7 +1106,7 @@ func appendRootDefaultScopeItems(
 			LabelDetails: &CompletionItemLabelDetails{Description: "Dataset"},
 			Kind:         CompletionKindModule,
 			Detail:       "Dataset (" + defProj + ")",
-			SortText:     "2_" + ds,
+			SortText:     rootSortDataset + ds,
 		})
 	}
 
@@ -1064,16 +1124,16 @@ func appendRootDefaultScopeItems(
 				Type:         hit.TableType,
 				FriendlyName: hit.FriendlyName,
 			}
-			items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
+			items = append(items, tableSummaryCompletionItem(snap.Store, ts, rootSortDefaultTable))
 		case catalog.SearchKindShardGroup:
-			items = append(items, qualifiedShardGroupCompletionItem(hit, fmt.Sprintf("2_%03d_%s*", i, hit.Name), false))
+			items = append(items, qualifiedShardGroupCompletionItem(hit, fmt.Sprintf("%s%03d_%s*", rootSortDefaultTable, i, hit.Name), false))
 		default:
 		}
 	}
 
 	tbls, incT := snap.Store.DiscoverTablesMatching(ctx, defProj, defDS, "", 0)
 	for _, ts := range tbls {
-		items = append(items, tableSummaryCompletionItem(snap.Store, ts, "2_"))
+		items = append(items, tableSummaryCompletionItem(snap.Store, ts, rootSortDefaultTable))
 	}
 
 	_ = ec

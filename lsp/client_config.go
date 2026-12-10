@@ -17,58 +17,62 @@ type rawClientLSPSettings struct {
 	LSP   json.RawMessage `json:"lsp,omitempty"`
 
 	// camelCase (VS Code extension settings)
-	DefaultProjectCamel                     *string         `json:"defaultProject,omitempty"`
-	DefaultDatasetCamel                     *string         `json:"defaultDataset,omitempty"`
-	SchemaDirsCamel                         *[]string       `json:"schemaDirs,omitempty"`
-	BigQueryAPIEnabledCamel                 *bool           `json:"bigqueryApiEnabled,omitempty"`
-	GcloudPathCamel                         *string         `json:"gcloudPath,omitempty"`
-	CacheDirCamel                           *string         `json:"cacheDir,omitempty"`
-	CacheTTLSecondsCamel                    *int            `json:"cacheTtlSeconds,omitempty"`
-	ProjectCacheTTLSecondsCamel             *map[string]int `json:"projectCacheTtlSeconds,omitempty"`
-	SemanticRecheckAfterSecondsCamel        *int            `json:"semanticRecheckAfterSeconds,omitempty"`
-	ExternalInfoSchemaColumnsIDCamel        *string         `json:"externalInformationSchemaColumnsId,omitempty"`
-	ExternalInfoSchemaColumnsPartitionCamel *string         `json:"externalInformationSchemaColumnsPartition,omitempty"`
-	DiagnosticsEnabledCamel                 *bool           `json:"diagnosticsEnabled,omitempty"`
-	RequirePartitionFilterSeverityCamel     *string         `json:"requirePartitionFilterSeverity,omitempty"`
-	MissingPartitionFilterSeverityCamel     *string         `json:"missingPartitionFilterSeverity,omitempty"`
-	ClusteringFilterSeverityCamel           *string         `json:"clusteringFilterSeverity,omitempty"`
-	CostEstimationEnabledCamel              *bool           `json:"costEstimationEnabled,omitempty"`
-	CostCodeLensEnabledCamel                *bool           `json:"costCodeLensEnabled,omitempty"`
-	CostStatusBarEnabledCamel               *bool           `json:"costStatusBarEnabled,omitempty"`
-	CostHoverEnabledCamel                   *bool           `json:"costHoverEnabled,omitempty"`
-	CostDiagnosticSeverityCamel             *string         `json:"costDiagnosticSeverity,omitempty"`
-	CostWarningThresholdBytesCamel          *int64          `json:"costWarningThresholdBytes,omitempty"`
-	CostWarningThresholdUSDCamel            *float64        `json:"costWarningThresholdUsd,omitempty"`
-	CostPricePerTiBUSDCamel                 *float64        `json:"costPricePerTibUsd,omitempty"`
-	CostCurrencySymbolCamel                 *string         `json:"costCurrencySymbol,omitempty"`
-	CostDryRunDebounceMsCamel               *int            `json:"costDryRunDebounceMs,omitempty"`
+	DefaultProjectCamel                        *string         `json:"defaultProject,omitempty"`
+	DefaultDatasetCamel                        *string         `json:"defaultDataset,omitempty"`
+	SchemaDirsCamel                            *[]string       `json:"schemaDirs,omitempty"`
+	BigQueryAPIEnabledCamel                    *bool           `json:"bigqueryApiEnabled,omitempty"`
+	GcloudPathCamel                            *string         `json:"gcloudPath,omitempty"`
+	CacheDirCamel                              *string         `json:"cacheDir,omitempty"`
+	CacheTTLSecondsCamel                       *int            `json:"cacheTtlSeconds,omitempty"`
+	ProjectCacheTTLSecondsCamel                *map[string]int `json:"projectCacheTtlSeconds,omitempty"`
+	SemanticRecheckAfterSecondsCamel           *int            `json:"semanticRecheckAfterSeconds,omitempty"`
+	ExternalInfoSchemaColumnsIDCamel           *string         `json:"externalInformationSchemaColumnsId,omitempty"`
+	ExternalInfoSchemaColumnsPartitionCamel    *string         `json:"externalInformationSchemaColumnsPartition,omitempty"`
+	ExternalInfoSchemaPartitionsIDCamel        *string         `json:"externalInformationSchemaPartitionsId,omitempty"`
+	ExternalInfoSchemaPartitionsPartitionCamel *string         `json:"externalInformationSchemaPartitionsPartition,omitempty"`
+	DiagnosticsEnabledCamel                    *bool           `json:"diagnosticsEnabled,omitempty"`
+	RequirePartitionFilterSeverityCamel        *string         `json:"requirePartitionFilterSeverity,omitempty"`
+	MissingPartitionFilterSeverityCamel        *string         `json:"missingPartitionFilterSeverity,omitempty"`
+	ClusteringFilterSeverityCamel              *string         `json:"clusteringFilterSeverity,omitempty"`
+	CostEstimationEnabledCamel                 *bool           `json:"costEstimationEnabled,omitempty"`
+	CostCodeLensEnabledCamel                   *bool           `json:"costCodeLensEnabled,omitempty"`
+	CostStatusBarEnabledCamel                  *bool           `json:"costStatusBarEnabled,omitempty"`
+	CostHoverEnabledCamel                      *bool           `json:"costHoverEnabled,omitempty"`
+	CostDiagnosticSeverityCamel                *string         `json:"costDiagnosticSeverity,omitempty"`
+	CostWarningThresholdBytesCamel             *int64          `json:"costWarningThresholdBytes,omitempty"`
+	CostWarningThresholdUSDCamel               *float64        `json:"costWarningThresholdUsd,omitempty"`
+	CostPricePerTiBUSDCamel                    *float64        `json:"costPricePerTibUsd,omitempty"`
+	CostCurrencySymbolCamel                    *string         `json:"costCurrencySymbol,omitempty"`
+	CostDryRunDebounceMsCamel                  *int            `json:"costDryRunDebounceMs,omitempty"`
 
 	// snake_case (legacy .bqfmt.toml [lsp] / Neovim convention)
-	DefaultProjectSnake                     *string         `json:"default_project,omitempty"`
-	DefaultDatasetSnake                     *string         `json:"default_dataset,omitempty"`
-	SchemaDirsSnake                         *[]string       `json:"schema_dirs,omitempty"`
-	BigQueryAPIEnabledSnake                 *bool           `json:"bigquery_api_enabled,omitempty"`
-	GcloudPathSnake                         *string         `json:"gcloud_path,omitempty"`
-	CacheDirSnake                           *string         `json:"cache_dir,omitempty"`
-	CacheTTLSecondsSnake                    *int            `json:"cache_ttl_seconds,omitempty"`
-	ProjectCacheTTLSecondsSnake             *map[string]int `json:"project_cache_ttl_seconds,omitempty"`
-	SemanticRecheckAfterSecondsSnake        *int            `json:"semantic_recheck_after_seconds,omitempty"`
-	ExternalInfoSchemaColumnsIDSnake        *string         `json:"external_information_schema_columns_id,omitempty"`
-	ExternalInfoSchemaColumnsPartitionSnake *string         `json:"external_information_schema_columns_partition,omitempty"`
-	DiagnosticsEnabledSnake                 *bool           `json:"diagnostics_enabled,omitempty"`
-	RequirePartitionFilterSeveritySnake     *string         `json:"require_partition_filter_severity,omitempty"`
-	MissingPartitionFilterSeveritySnake     *string         `json:"missing_partition_filter_severity,omitempty"`
-	ClusteringFilterSeveritySnake           *string         `json:"clustering_filter_severity,omitempty"`
-	CostEstimationEnabledSnake              *bool           `json:"cost_estimation_enabled,omitempty"`
-	CostCodeLensEnabledSnake                *bool           `json:"cost_codelens_enabled,omitempty"`
-	CostStatusBarEnabledSnake               *bool           `json:"cost_status_bar_enabled,omitempty"`
-	CostHoverEnabledSnake                   *bool           `json:"cost_hover_enabled,omitempty"`
-	CostDiagnosticSeveritySnake             *string         `json:"cost_diagnostic_severity,omitempty"`
-	CostWarningThresholdBytesSnake          *int64          `json:"cost_warning_threshold_bytes,omitempty"`
-	CostWarningThresholdUSDSnake            *float64        `json:"cost_warning_threshold_usd,omitempty"`
-	CostPricePerTiBUSDSnake                 *float64        `json:"cost_price_per_tib_usd,omitempty"`
-	CostCurrencySymbolSnake                 *string         `json:"cost_currency_symbol,omitempty"`
-	CostDryRunDebounceMsSnake               *int            `json:"cost_dry_run_debounce_ms,omitempty"`
+	DefaultProjectSnake                        *string         `json:"default_project,omitempty"`
+	DefaultDatasetSnake                        *string         `json:"default_dataset,omitempty"`
+	SchemaDirsSnake                            *[]string       `json:"schema_dirs,omitempty"`
+	BigQueryAPIEnabledSnake                    *bool           `json:"bigquery_api_enabled,omitempty"`
+	GcloudPathSnake                            *string         `json:"gcloud_path,omitempty"`
+	CacheDirSnake                              *string         `json:"cache_dir,omitempty"`
+	CacheTTLSecondsSnake                       *int            `json:"cache_ttl_seconds,omitempty"`
+	ProjectCacheTTLSecondsSnake                *map[string]int `json:"project_cache_ttl_seconds,omitempty"`
+	SemanticRecheckAfterSecondsSnake           *int            `json:"semantic_recheck_after_seconds,omitempty"`
+	ExternalInfoSchemaColumnsIDSnake           *string         `json:"external_information_schema_columns_id,omitempty"`
+	ExternalInfoSchemaColumnsPartitionSnake    *string         `json:"external_information_schema_columns_partition,omitempty"`
+	ExternalInfoSchemaPartitionsIDSnake        *string         `json:"external_information_schema_partitions_id,omitempty"`
+	ExternalInfoSchemaPartitionsPartitionSnake *string         `json:"external_information_schema_partitions_partition,omitempty"`
+	DiagnosticsEnabledSnake                    *bool           `json:"diagnostics_enabled,omitempty"`
+	RequirePartitionFilterSeveritySnake        *string         `json:"require_partition_filter_severity,omitempty"`
+	MissingPartitionFilterSeveritySnake        *string         `json:"missing_partition_filter_severity,omitempty"`
+	ClusteringFilterSeveritySnake              *string         `json:"clustering_filter_severity,omitempty"`
+	CostEstimationEnabledSnake                 *bool           `json:"cost_estimation_enabled,omitempty"`
+	CostCodeLensEnabledSnake                   *bool           `json:"cost_codelens_enabled,omitempty"`
+	CostStatusBarEnabledSnake                  *bool           `json:"cost_status_bar_enabled,omitempty"`
+	CostHoverEnabledSnake                      *bool           `json:"cost_hover_enabled,omitempty"`
+	CostDiagnosticSeveritySnake                *string         `json:"cost_diagnostic_severity,omitempty"`
+	CostWarningThresholdBytesSnake             *int64          `json:"cost_warning_threshold_bytes,omitempty"`
+	CostWarningThresholdUSDSnake               *float64        `json:"cost_warning_threshold_usd,omitempty"`
+	CostPricePerTiBUSDSnake                    *float64        `json:"cost_price_per_tib_usd,omitempty"`
+	CostCurrencySymbolSnake                    *string         `json:"cost_currency_symbol,omitempty"`
+	CostDryRunDebounceMsSnake                  *int            `json:"cost_dry_run_debounce_ms,omitempty"`
 }
 
 // parseClientLSPOptions decodes editor/extension LSP settings from initialize
@@ -135,6 +139,16 @@ func applyClientStringFields(p *rawClientLSPSettings, opts *bqconfig.LSPOptions,
 	if s, ok := pickNonEmptyString(p.ExternalInfoSchemaColumnsPartitionCamel, p.ExternalInfoSchemaColumnsPartitionSnake); ok {
 		opts.ExternalInfoSchemaColumnsPartition = s
 		def.ExternalInfoSchemaColumnsPartition = true
+	}
+
+	if s, ok := pickNonEmptyString(p.ExternalInfoSchemaPartitionsIDCamel, p.ExternalInfoSchemaPartitionsIDSnake); ok {
+		opts.ExternalInfoSchemaPartitionsID = s
+		def.ExternalInfoSchemaPartitionsID = true
+	}
+
+	if s, ok := pickNonEmptyString(p.ExternalInfoSchemaPartitionsPartitionCamel, p.ExternalInfoSchemaPartitionsPartitionSnake); ok {
+		opts.ExternalInfoSchemaPartitionsPartition = s
+		def.ExternalInfoSchemaPartitionsPartition = true
 	}
 
 	if dirs := pickStringSlice(p.SchemaDirsCamel, p.SchemaDirsSnake); len(dirs) > 0 {

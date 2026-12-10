@@ -97,20 +97,26 @@ type LSPOptions struct {
 	SemanticRecheckAfterSeconds        int            `toml:"semantic_recheck_after_seconds" json:"semantic_recheck_after_seconds"`
 	ExternalInfoSchemaColumnsID        string         `toml:"external_information_schema_columns_id" json:"external_information_schema_columns_id"`
 	ExternalInfoSchemaColumnsPartition string         `toml:"external_information_schema_columns_partition" json:"external_information_schema_columns_partition"`
-	DiagnosticsEnabled                 bool           `toml:"diagnostics_enabled" json:"diagnostics_enabled"`
-	RequirePartitionFilterSeverity     Severity       `toml:"require_partition_filter_severity" json:"require_partition_filter_severity"`
-	MissingPartitionFilterSeverity     Severity       `toml:"missing_partition_filter_severity" json:"missing_partition_filter_severity"`
-	ClusteringFilterSeverity           Severity       `toml:"clustering_filter_severity" json:"clustering_filter_severity"`
-	CostEstimationEnabled              bool           `toml:"cost_estimation_enabled" json:"cost_estimation_enabled"`
-	CostCodeLensEnabled                bool           `toml:"cost_codelens_enabled" json:"cost_codelens_enabled"`
-	CostStatusBarEnabled               bool           `toml:"cost_status_bar_enabled" json:"cost_status_bar_enabled"`
-	CostHoverEnabled                   bool           `toml:"cost_hover_enabled" json:"cost_hover_enabled"`
-	CostDiagnosticSeverity             Severity       `toml:"cost_diagnostic_severity" json:"cost_diagnostic_severity"`
-	CostWarningThresholdBytes          int64          `toml:"cost_warning_threshold_bytes" json:"cost_warning_threshold_bytes"`
-	CostWarningThresholdUSD            float64        `toml:"cost_warning_threshold_usd" json:"cost_warning_threshold_usd"`
-	CostPricePerTiBUSD                 float64        `toml:"cost_price_per_tib_usd" json:"cost_price_per_tib_usd"`
-	CostCurrencySymbol                 string         `toml:"cost_currency_symbol" json:"cost_currency_symbol"`
-	CostDryRunDebounceMs               int            `toml:"cost_dry_run_debounce_ms" json:"cost_dry_run_debounce_ms"`
+	// ExternalInfoSchemaPartitionsID names a table or view holding a copy of
+	// INFORMATION_SCHEMA.PARTITIONS across projects, for clients that list
+	// partitions of tables the caller cannot read (authorized views). The
+	// catalog does not read it.
+	ExternalInfoSchemaPartitionsID        string   `toml:"external_information_schema_partitions_id" json:"external_information_schema_partitions_id"`
+	ExternalInfoSchemaPartitionsPartition string   `toml:"external_information_schema_partitions_partition" json:"external_information_schema_partitions_partition"`
+	DiagnosticsEnabled                    bool     `toml:"diagnostics_enabled" json:"diagnostics_enabled"`
+	RequirePartitionFilterSeverity        Severity `toml:"require_partition_filter_severity" json:"require_partition_filter_severity"`
+	MissingPartitionFilterSeverity        Severity `toml:"missing_partition_filter_severity" json:"missing_partition_filter_severity"`
+	ClusteringFilterSeverity              Severity `toml:"clustering_filter_severity" json:"clustering_filter_severity"`
+	CostEstimationEnabled                 bool     `toml:"cost_estimation_enabled" json:"cost_estimation_enabled"`
+	CostCodeLensEnabled                   bool     `toml:"cost_codelens_enabled" json:"cost_codelens_enabled"`
+	CostStatusBarEnabled                  bool     `toml:"cost_status_bar_enabled" json:"cost_status_bar_enabled"`
+	CostHoverEnabled                      bool     `toml:"cost_hover_enabled" json:"cost_hover_enabled"`
+	CostDiagnosticSeverity                Severity `toml:"cost_diagnostic_severity" json:"cost_diagnostic_severity"`
+	CostWarningThresholdBytes             int64    `toml:"cost_warning_threshold_bytes" json:"cost_warning_threshold_bytes"`
+	CostWarningThresholdUSD               float64  `toml:"cost_warning_threshold_usd" json:"cost_warning_threshold_usd"`
+	CostPricePerTiBUSD                    float64  `toml:"cost_price_per_tib_usd" json:"cost_price_per_tib_usd"`
+	CostCurrencySymbol                    string   `toml:"cost_currency_symbol" json:"cost_currency_symbol"`
+	CostDryRunDebounceMs                  int      `toml:"cost_dry_run_debounce_ms" json:"cost_dry_run_debounce_ms"`
 }
 
 // DefaultLSPOptions returns the default language server configuration.
@@ -285,46 +291,56 @@ const (
 )
 
 func (o *LSPOptions) validateExternalMetadataOptions() error {
-	if err := validateExternalMetadataID(o.ExternalInfoSchemaColumnsID); err != nil {
+	if err := validateExternalMetadataID("external_information_schema_columns_id", o.ExternalInfoSchemaColumnsID); err != nil {
 		return err
 	}
 
-	return validateExternalMetadataPartition(o.ExternalInfoSchemaColumnsPartition)
+	if err := validateExternalMetadataPartition("external_information_schema_columns_partition",
+		o.ExternalInfoSchemaColumnsPartition); err != nil {
+		return err
+	}
+
+	if err := validateExternalMetadataID("external_information_schema_partitions_id", o.ExternalInfoSchemaPartitionsID); err != nil {
+		return err
+	}
+
+	return validateExternalMetadataPartition("external_information_schema_partitions_partition",
+		o.ExternalInfoSchemaPartitionsPartition)
 }
 
-func validateExternalMetadataID(raw string) error {
+func validateExternalMetadataID(key, raw string) error {
 	if raw == "" {
 		return nil
 	}
 
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || !utf8.ValidString(raw) || utf8.RuneCountInString(trimmed) > maxExternalMetadataIDRunes {
-		return fmt.Errorf("Validate external_information_schema_columns_id=%q: %w", raw, ErrInvalidLSPOption)
+		return fmt.Errorf("Validate %s=%q: %w", key, raw, ErrInvalidLSPOption)
 	}
 
 	for _, r := range trimmed {
 		if unicode.IsControl(r) || r == ';' || r == '\'' || r == '"' {
-			return fmt.Errorf("Validate external_information_schema_columns_id=%q: %w", raw, ErrInvalidLSPOption)
+			return fmt.Errorf("Validate %s=%q: %w", key, raw, ErrInvalidLSPOption)
 		}
 	}
 
 	return nil
 }
 
-func validateExternalMetadataPartition(raw string) error {
+func validateExternalMetadataPartition(key, raw string) error {
 	if raw == "" {
 		return nil
 	}
 
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || !utf8.ValidString(raw) || utf8.RuneCountInString(trimmed) > maxExternalMetadataPartitionRunes {
-		return fmt.Errorf("Validate external_information_schema_columns_partition=%q: %w", raw, ErrInvalidLSPOption)
+		return fmt.Errorf("Validate %s=%q: %w", key, raw, ErrInvalidLSPOption)
 	}
 
 	for _, r := range trimmed {
 		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 		if !isAlphaNum && r != '_' && r != '$' && r != '-' {
-			return fmt.Errorf("Validate external_information_schema_columns_partition=%q: %w", raw, ErrInvalidLSPOption)
+			return fmt.Errorf("Validate %s=%q: %w", key, raw, ErrInvalidLSPOption)
 		}
 	}
 
@@ -396,31 +412,33 @@ func ExtendProjectCacheTTLs(dst *map[string]int, src map[string]int) {
 // LSPDefinedFields tracks which [lsp] fields were explicitly specified in a
 // config file or editor settings payload so per-field precedence can be applied.
 type LSPDefinedFields struct {
-	DefaultProject                     bool
-	DefaultDataset                     bool
-	SchemaDirs                         bool
-	BigQueryAPIEnabled                 bool
-	GcloudPath                         bool
-	CacheDir                           bool
-	CacheTTLSeconds                    bool
-	ProjectCacheTTLSeconds             bool
-	SemanticRecheckAfterSeconds        bool
-	ExternalInfoSchemaColumnsID        bool
-	ExternalInfoSchemaColumnsPartition bool
-	DiagnosticsEnabled                 bool
-	RequirePartitionFilterSeverity     bool
-	MissingPartitionFilterSeverity     bool
-	ClusteringFilterSeverity           bool
-	CostEstimationEnabled              bool
-	CostCodeLensEnabled                bool
-	CostStatusBarEnabled               bool
-	CostHoverEnabled                   bool
-	CostDiagnosticSeverity             bool
-	CostWarningThresholdBytes          bool
-	CostWarningThresholdUSD            bool
-	CostPricePerTiBUSD                 bool
-	CostCurrencySymbol                 bool
-	CostDryRunDebounceMs               bool
+	DefaultProject                        bool
+	DefaultDataset                        bool
+	SchemaDirs                            bool
+	BigQueryAPIEnabled                    bool
+	GcloudPath                            bool
+	CacheDir                              bool
+	CacheTTLSeconds                       bool
+	ProjectCacheTTLSeconds                bool
+	SemanticRecheckAfterSeconds           bool
+	ExternalInfoSchemaColumnsID           bool
+	ExternalInfoSchemaColumnsPartition    bool
+	ExternalInfoSchemaPartitionsID        bool
+	ExternalInfoSchemaPartitionsPartition bool
+	DiagnosticsEnabled                    bool
+	RequirePartitionFilterSeverity        bool
+	MissingPartitionFilterSeverity        bool
+	ClusteringFilterSeverity              bool
+	CostEstimationEnabled                 bool
+	CostCodeLensEnabled                   bool
+	CostStatusBarEnabled                  bool
+	CostHoverEnabled                      bool
+	CostDiagnosticSeverity                bool
+	CostWarningThresholdBytes             bool
+	CostWarningThresholdUSD               bool
+	CostPricePerTiBUSD                    bool
+	CostCurrencySymbol                    bool
+	CostDryRunDebounceMs                  bool
 }
 
 // Any reports whether at least one LSP field was explicitly defined.
@@ -436,6 +454,8 @@ func (d LSPDefinedFields) Any() bool {
 		d.SemanticRecheckAfterSeconds ||
 		d.ExternalInfoSchemaColumnsID ||
 		d.ExternalInfoSchemaColumnsPartition ||
+		d.ExternalInfoSchemaPartitionsID ||
+		d.ExternalInfoSchemaPartitionsPartition ||
 		d.DiagnosticsEnabled ||
 		d.RequirePartitionFilterSeverity ||
 		d.MissingPartitionFilterSeverity ||
@@ -540,6 +560,14 @@ func applyDefinedLSPOptions(dst, src *LSPOptions, def LSPDefinedFields) {
 
 	if def.ExternalInfoSchemaColumnsPartition {
 		dst.ExternalInfoSchemaColumnsPartition = src.ExternalInfoSchemaColumnsPartition
+	}
+
+	if def.ExternalInfoSchemaPartitionsID {
+		dst.ExternalInfoSchemaPartitionsID = src.ExternalInfoSchemaPartitionsID
+	}
+
+	if def.ExternalInfoSchemaPartitionsPartition {
+		dst.ExternalInfoSchemaPartitionsPartition = src.ExternalInfoSchemaPartitionsPartition
 	}
 
 	if def.DiagnosticsEnabled {
@@ -721,31 +749,33 @@ func decodeLSPOptions(
 	lspOpts.ProjectCacheTTLSeconds = NormalizeProjectCacheTTLs(lspOpts.ProjectCacheTTLSeconds)
 
 	def := LSPDefinedFields{
-		DefaultProject:                     md.IsDefined("lsp", "default_project"),
-		DefaultDataset:                     md.IsDefined("lsp", "default_dataset"),
-		SchemaDirs:                         md.IsDefined("lsp", "schema_dirs"),
-		BigQueryAPIEnabled:                 md.IsDefined("lsp", "bigquery_api_enabled"),
-		GcloudPath:                         md.IsDefined("lsp", "gcloud_path"),
-		CacheDir:                           md.IsDefined("lsp", "cache_dir"),
-		CacheTTLSeconds:                    md.IsDefined("lsp", "cache_ttl_seconds"),
-		ProjectCacheTTLSeconds:             md.IsDefined("lsp", "project_cache_ttl_seconds"),
-		SemanticRecheckAfterSeconds:        md.IsDefined("lsp", "semantic_recheck_after_seconds"),
-		ExternalInfoSchemaColumnsID:        md.IsDefined("lsp", "external_information_schema_columns_id"),
-		ExternalInfoSchemaColumnsPartition: md.IsDefined("lsp", "external_information_schema_columns_partition"),
-		DiagnosticsEnabled:                 md.IsDefined("lsp", "diagnostics_enabled"),
-		RequirePartitionFilterSeverity:     md.IsDefined("lsp", "require_partition_filter_severity"),
-		MissingPartitionFilterSeverity:     md.IsDefined("lsp", "missing_partition_filter_severity"),
-		ClusteringFilterSeverity:           md.IsDefined("lsp", "clustering_filter_severity"),
-		CostEstimationEnabled:              md.IsDefined("lsp", "cost_estimation_enabled"),
-		CostCodeLensEnabled:                md.IsDefined("lsp", "cost_codelens_enabled"),
-		CostStatusBarEnabled:               md.IsDefined("lsp", "cost_status_bar_enabled"),
-		CostHoverEnabled:                   md.IsDefined("lsp", "cost_hover_enabled"),
-		CostDiagnosticSeverity:             md.IsDefined("lsp", "cost_diagnostic_severity"),
-		CostWarningThresholdBytes:          md.IsDefined("lsp", "cost_warning_threshold_bytes"),
-		CostWarningThresholdUSD:            md.IsDefined("lsp", "cost_warning_threshold_usd"),
-		CostPricePerTiBUSD:                 md.IsDefined("lsp", "cost_price_per_tib_usd"),
-		CostCurrencySymbol:                 md.IsDefined("lsp", "cost_currency_symbol"),
-		CostDryRunDebounceMs:               md.IsDefined("lsp", "cost_dry_run_debounce_ms"),
+		DefaultProject:                        md.IsDefined("lsp", "default_project"),
+		DefaultDataset:                        md.IsDefined("lsp", "default_dataset"),
+		SchemaDirs:                            md.IsDefined("lsp", "schema_dirs"),
+		BigQueryAPIEnabled:                    md.IsDefined("lsp", "bigquery_api_enabled"),
+		GcloudPath:                            md.IsDefined("lsp", "gcloud_path"),
+		CacheDir:                              md.IsDefined("lsp", "cache_dir"),
+		CacheTTLSeconds:                       md.IsDefined("lsp", "cache_ttl_seconds"),
+		ProjectCacheTTLSeconds:                md.IsDefined("lsp", "project_cache_ttl_seconds"),
+		SemanticRecheckAfterSeconds:           md.IsDefined("lsp", "semantic_recheck_after_seconds"),
+		ExternalInfoSchemaColumnsID:           md.IsDefined("lsp", "external_information_schema_columns_id"),
+		ExternalInfoSchemaColumnsPartition:    md.IsDefined("lsp", "external_information_schema_columns_partition"),
+		ExternalInfoSchemaPartitionsID:        md.IsDefined("lsp", "external_information_schema_partitions_id"),
+		ExternalInfoSchemaPartitionsPartition: md.IsDefined("lsp", "external_information_schema_partitions_partition"),
+		DiagnosticsEnabled:                    md.IsDefined("lsp", "diagnostics_enabled"),
+		RequirePartitionFilterSeverity:        md.IsDefined("lsp", "require_partition_filter_severity"),
+		MissingPartitionFilterSeverity:        md.IsDefined("lsp", "missing_partition_filter_severity"),
+		ClusteringFilterSeverity:              md.IsDefined("lsp", "clustering_filter_severity"),
+		CostEstimationEnabled:                 md.IsDefined("lsp", "cost_estimation_enabled"),
+		CostCodeLensEnabled:                   md.IsDefined("lsp", "cost_codelens_enabled"),
+		CostStatusBarEnabled:                  md.IsDefined("lsp", "cost_status_bar_enabled"),
+		CostHoverEnabled:                      md.IsDefined("lsp", "cost_hover_enabled"),
+		CostDiagnosticSeverity:                md.IsDefined("lsp", "cost_diagnostic_severity"),
+		CostWarningThresholdBytes:             md.IsDefined("lsp", "cost_warning_threshold_bytes"),
+		CostWarningThresholdUSD:               md.IsDefined("lsp", "cost_warning_threshold_usd"),
+		CostPricePerTiBUSD:                    md.IsDefined("lsp", "cost_price_per_tib_usd"),
+		CostCurrencySymbol:                    md.IsDefined("lsp", "cost_currency_symbol"),
+		CostDryRunDebounceMs:                  md.IsDefined("lsp", "cost_dry_run_debounce_ms"),
 	}
 
 	ResolveLSPPaths(lspOpts, baseDir)
