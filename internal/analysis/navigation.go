@@ -582,6 +582,10 @@ func definitionFromPathExpr(
 		return definitionFromTablePathExpr(ctx, pe, idNode, name), true
 	}
 
+	if isTempTableDDLTargetPath(peParent, pe) {
+		return definitionFromTempTablePathExpr(ctx, pe, idNode, name), true
+	}
+
 	if locs, ok := definitionFromRoutineCall(ctx, peParent, pe, idNode); ok {
 		return locs, true
 	}
@@ -3807,6 +3811,77 @@ func isDotStarQualifier(pe *googlesql.ASTPathExpression) bool {
 	return false
 }
 
+func isTempTableDDLTargetPath(peParent googlesql.ASTNode, pe *googlesql.ASTPathExpression) bool {
+	if isNilNode(peParent) || isNilNode(pe) {
+		return false
+	}
+
+	switch stmt := peParent.(type) {
+	case *googlesql.ASTDropStatement:
+		if sok, err := stmt.SchemaObjectKind(); err != nil || sok != googlesql.SchemaObjectKindKTable {
+			return false
+		}
+		nm, _ := stmt.Name()
+
+		return isSameASTNode(nm, pe)
+	case *googlesql.ASTAlterTableStatement:
+		tp, _ := stmt.Path()
+
+		return isSameASTNode(tp, pe)
+	default:
+		return false
+	}
+}
+
+func tempTableNameFromASTPath(
+	pe *googlesql.ASTPathExpression,
+	idNode *googlesql.ASTIdentifier,
+	name string,
+) (string, bool) {
+	num, _ := pe.NumNames()
+	switch num {
+	case 1:
+		raw := tableRefFromPath([]string{name}, "", "")
+		if raw.Table == "" {
+			return name, true
+		}
+		if raw.Dataset != "" && !strings.EqualFold(raw.Dataset, "_SESSION") {
+			return "", false
+		}
+
+		return raw.Table, true
+	case 2, 3:
+		dsNode, _ := pe.Name(num - 2)
+		tblNode, _ := pe.Name(num - 1)
+		if isNilNode(dsNode) || isNilNode(tblNode) || !isSameASTNode(tblNode, idNode) {
+			return "", false
+		}
+		dsStr, _ := dsNode.GetAsString()
+		if !strings.EqualFold(dsStr, "_SESSION") {
+			return "", false
+		}
+
+		return name, true
+	default:
+		return "", false
+	}
+}
+
+func definitionFromTempTablePathExpr(
+	ctx defASTContext,
+	pe *googlesql.ASTPathExpression,
+	idNode *googlesql.ASTIdentifier,
+	name string,
+) []Location {
+	if lookupName, ok := tempTableNameFromASTPath(pe, idNode, name); ok {
+		if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, lookupName, ctx.origOff); len(locs) > 0 {
+			return locs
+		}
+	}
+
+	return []Location{}
+}
+
 func definitionFromTablePathExpr(
 	ctx defASTContext,
 	pe *googlesql.ASTPathExpression,
@@ -3814,30 +3889,13 @@ func definitionFromTablePathExpr(
 	name string,
 ) []Location {
 	num, _ := pe.NumNames()
-	switch num {
-	case 1:
+	if num == 1 {
 		if loc, ok := findEnclosingCTEDefinition(ctx, pe, name); ok {
 			return []Location{loc}
 		}
-
-		if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
-			return locs
-		}
-	case 2:
-		n0, _ := pe.Name(0)
-		n1, _ := pe.Name(1)
-		if !isNilNode(n0) && !isNilNode(n1) {
-			n0Str, _ := n0.GetAsString()
-			if strings.EqualFold(n0Str, "_SESSION") && isSameASTNode(n1, idNode) {
-				if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
-					return locs
-				}
-			}
-		}
 	}
 
-	// External catalog tables return empty locations without falling through to script symbols.
-	return []Location{}
+	return definitionFromTempTablePathExpr(ctx, pe, idNode, name)
 }
 
 func definitionFromQualifierSegment(

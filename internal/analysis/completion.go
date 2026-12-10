@@ -213,24 +213,51 @@ func (e *Engine) runSQLCompletion(
 	localOff int,
 ) ([]CompletionItem, bool) {
 	var (
-		isAtPipe      bool
-		pipeItems     []CompletionItem
-		pipeCols      []pipeColumnInfo
-		forLoopScopes []forLoopScope
-		phantomAST    *sqlir.FlatAST
-		prefixStart   int
+		isAtPipe        bool
+		pipePrefix      string
+		pipeStagePrefix string
+		pipeRepairCands []string
+		pipeHasUnclosed bool
+		forFrames       []forLoopFrame
+		pipeItems       []CompletionItem
+		pipeCols        []pipeColumnInfo
+		forLoopScopes   []forLoopScope
+		phantomAST      *sqlir.FlatAST
+		prefixStart     int
 	)
 
+	// Run pure-Go token scanning and candidate preparation outside wasm.WithLock
+	// so plain SQL does zero extra scans and WASM lock hold time stays minimal.
+	if localOff > 0 && localOff <= len(stmtSQL) {
+		sub := stmtSQL[:localOff]
+		if strings.Contains(sub, "|>") {
+			pipeToks := syntax.Scan(sub)
+			if pfx, ok := detectPipeCompletionPrefixFromTokens(sub, pipeToks); ok {
+				isAtPipe = true
+				pipePrefix = pfx
+				pipeRepairCands, pipeHasUnclosed = repairUnclosedPipePrefixFromTokens(pfx, sliceTokensBeforeOffset(pipeToks, len(pfx)))
+			} else if pipeStart, ok := findLastPipeOperatorAtCursorDepth(sub, pipeToks); ok {
+				pipeStagePrefix = sub[:pipeStart]
+				pipeRepairCands, pipeHasUnclosed = repairUnclosedPipePrefixFromTokens(pipeStagePrefix, sliceTokensBeforeOffset(pipeToks, pipeStart))
+			}
+		}
+
+		if !isAtPipe {
+			forFrames = detectEnclosingForInQueries(stmtSQL, localOff)
+		}
+	}
+
 	wasm.WithLock(func() {
-		if pipePrefix, ok := detectPipeCompletionPrefix(stmtSQL, localOff); ok {
-			isAtPipe = true
-			pipeItems = e.completeAfterPipeWASM(branchSnap, pipePrefix)
+		if isAtPipe {
+			pipeItems = e.completeAfterPipePreparedWASM(branchSnap, pipePrefix, pipeRepairCands, pipeHasUnclosed)
 
 			return
 		}
 
-		pipeCols = e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
-		for _, frame := range slices.Backward(detectEnclosingForInQueries(stmtSQL, localOff)) {
+		if pipeStagePrefix != "" {
+			pipeCols = e.analyzePipePrefixColumnsPreparedWASM(branchSnap, pipeStagePrefix, pipeRepairCands, pipeHasUnclosed)
+		}
+		for _, frame := range slices.Backward(forFrames) {
 			cols := e.analyzeForLoopQueryColumnsWASM(branchSnap, frame.query)
 			forLoopScopes = append(forLoopScopes, forLoopScope{
 				varName: frame.varName,
@@ -552,19 +579,29 @@ func projectedStatementSpans(snap *DocumentSnapshot) []syntax.StatementSpan {
 func completionStatementSlice(snap *DocumentSnapshot, origOff int) (stmtSQL string, localOff int) {
 	shadowOff := snap.Projected.OffsetMap.OrigByteToShadow(origOff)
 	spans := projectedStatementSpans(snap)
+	if len(spans) == 0 {
+		return "", 0
+	}
 
-	for i, sp := range spans {
-		endLimit := sp.End
-		if !sp.HasSemicolon {
-			if i+1 < len(spans) {
-				endLimit = spans[i+1].Start
-			} else {
-				endLimit = len(snap.Projected.SQL)
-			}
+	sqlLen := len(snap.Projected.SQL)
+
+	// Binary search for the first span whose effective endLimit >= shadowOff.
+	// endLimit is monotonically non-decreasing across sorted spans.
+	lo, hi := 0, len(spans)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if spanEffectiveEnd(spans, mid, sqlLen) < shadowOff {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
+	}
 
-		if shadowOff >= sp.Start && shadowOff <= endLimit {
+	if lo < len(spans) {
+		sp := spans[lo]
+		if shadowOff >= sp.Start && shadowOff <= spanEffectiveEnd(spans, lo, sqlLen) {
 			sliceEnd := max(sp.End, shadowOff)
+
 			return snap.Projected.SQL[sp.Start:sliceEnd], shadowOff - sp.Start
 		}
 	}
@@ -572,12 +609,41 @@ func completionStatementSlice(snap *DocumentSnapshot, origOff int) (stmtSQL stri
 	return "", 0
 }
 
+func spanEffectiveEnd(spans []syntax.StatementSpan, i, sqlLen int) int {
+	sp := spans[i]
+	if sp.HasSemicolon {
+		return sp.End
+	}
+	if i+1 < len(spans) {
+		return spans[i+1].Start
+	}
+
+	return sqlLen
+}
+
+// maxCompletionForInFrames caps how many enclosing FOR...IN loop headers
+// completion analyzes per request so deeply nested loops cannot trigger
+// unbounded WASM ScriptAnalyzer runs.
+const maxCompletionForInFrames = 8
+
+// maxPipeRepairCandidates caps unclosed pipe-prefix repair candidates so a
+// large query with missing tables cannot amplify WASM parse/analyze work.
+const maxPipeRepairCandidates = 2
+
 func detectPipeCompletionPrefix(stmtSQL string, localOff int) (string, bool) {
 	if localOff <= 0 || localOff > len(stmtSQL) {
 		return "", false
 	}
 
-	prefixTokens := syntax.Scan(stmtSQL[:localOff])
+	sub := stmtSQL[:localOff]
+	if !strings.Contains(sub, "|>") {
+		return "", false
+	}
+
+	return detectPipeCompletionPrefixFromTokens(sub, syntax.Scan(sub))
+}
+
+func detectPipeCompletionPrefixFromTokens(sub string, prefixTokens []syntax.Token) (string, bool) {
 	i := len(prefixTokens) - 1
 	if i >= 0 && prefixTokens[i].Kind == syntax.TokenIdent {
 		i--
@@ -587,11 +653,20 @@ func detectPipeCompletionPrefix(stmtSQL string, localOff int) (string, bool) {
 		i--
 	}
 
-	if i >= 0 && prefixTokens[i].Kind == syntax.TokenOperator && prefixTokens[i].Text(stmtSQL[:localOff]) == "|>" {
-		return stmtSQL[:prefixTokens[i].Start], true
+	if i >= 0 && prefixTokens[i].Kind == syntax.TokenOperator && prefixTokens[i].Text(sub) == "|>" {
+		return sub[:prefixTokens[i].Start], true
 	}
 
 	return "", false
+}
+
+func sliceTokensBeforeOffset(toks []syntax.Token, off int) []syntax.Token {
+	end := len(toks)
+	for end > 0 && int(toks[end-1].End) > off {
+		end--
+	}
+
+	return toks[:end]
 }
 
 func (e *Engine) latestPipeStageColumnsWASM(snap *DocumentSnapshot, stmtSQL string, localOff int) []pipeColumnInfo {
@@ -599,9 +674,17 @@ func (e *Engine) latestPipeStageColumnsWASM(snap *DocumentSnapshot, stmtSQL stri
 		return nil
 	}
 
-	toks := syntax.Scan(stmtSQL[:localOff])
-	if pipeStart, ok := findLastPipeOperatorAtCursorDepth(stmtSQL[:localOff], toks); ok {
-		return e.analyzePipePrefixColumnsWASM(snap, stmtSQL[:pipeStart])
+	sub := stmtSQL[:localOff]
+	if !strings.Contains(sub, "|>") {
+		return nil
+	}
+
+	toks := syntax.Scan(sub)
+	if pipeStart, ok := findLastPipeOperatorAtCursorDepth(sub, toks); ok {
+		pfx := sub[:pipeStart]
+		cands, hasUnclosed := repairUnclosedPipePrefixFromTokens(pfx, sliceTokensBeforeOffset(toks, pipeStart))
+
+		return e.analyzePipePrefixColumnsPreparedWASM(snap, pfx, cands, hasUnclosed)
 	}
 
 	return nil
@@ -609,14 +692,19 @@ func (e *Engine) latestPipeStageColumnsWASM(snap *DocumentSnapshot, stmtSQL stri
 
 func findLastPipeOperatorAtCursorDepth(sql string, toks []syntax.Token) (int, bool) {
 	depth := 0
-	for _, tok := range slices.Backward(toks) {
+	for i, tok := range slices.Backward(toks) {
 		if tok.Kind == syntax.TokenPunct {
 			switch tok.Text(sql) {
 			case ")", "]":
 				depth++
 			case "(", "[":
-				depth--
-				if depth < 0 {
+				if depth > 0 {
+					depth--
+				} else if tok.Text(sql) == "(" && isSubqueryOpenParen(sql, toks, i) {
+					return -1, false
+				}
+			case ";":
+				if depth == 0 {
 					return -1, false
 				}
 			}
@@ -632,8 +720,42 @@ func findLastPipeOperatorAtCursorDepth(sql string, toks []syntax.Token) (int, bo
 	return -1, false
 }
 
-func (e *Engine) completeAfterPipeWASM(snap *DocumentSnapshot, pipePrefix string) []CompletionItem {
-	cols := e.analyzePipePrefixColumnsWASM(snap, pipePrefix)
+func isSubqueryOpenParen(sql string, toks []syntax.Token, openIdx int) bool {
+	i := nextNonTriviaIndex(toks, openIdx+1)
+	if i < 0 {
+		return false
+	}
+
+	tok := toks[i]
+	if tok.Kind != syntax.TokenIdent {
+		return false
+	}
+
+	switch strings.ToUpper(tok.Text(sql)) {
+	case "SELECT", "FROM", "VALUES", "TABLE":
+		return true
+	case "WITH":
+		// WITH(x AS 1, ...) is a WITH expression, not a CTE subquery.
+		next := nextNonTriviaIndex(toks, i+1)
+
+		return next < 0 || toks[next].Kind != syntax.TokenPunct || toks[next].Text(sql) != "("
+	default:
+		return false
+	}
+}
+
+func nextNonTriviaIndex(toks []syntax.Token, start int) int {
+	for i := start; i < len(toks); i++ {
+		if !toks[i].IsTrivia() {
+			return i
+		}
+	}
+
+	return -1
+}
+
+func (e *Engine) completeAfterPipePreparedWASM(snap *DocumentSnapshot, pipePrefix string, repairCands []string, hasUnclosed bool) []CompletionItem {
+	cols := e.analyzePipePrefixColumnsPreparedWASM(snap, pipePrefix, repairCands, hasUnclosed)
 	items := make([]CompletionItem, 0, len(cols)+len(pipeOperatorKeywords))
 
 	for i, c := range cols {
@@ -691,29 +813,62 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 		return nil
 	}
 
-	if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, prefixSQL); ok {
-		return cols
+	var (
+		cands       []string
+		hasUnclosed bool
+	)
+	if strings.ContainsRune(prefixSQL, '(') {
+		cands, hasUnclosed = repairUnclosedPipePrefixFromTokens(prefixSQL, syntax.Scan(prefixSQL))
 	}
 
-	for _, candidate := range repairUnclosedPipePrefixSQL(prefixSQL) {
-		if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, candidate); ok {
+	return e.analyzePipePrefixColumnsPreparedWASM(snap, prefixSQL, cands, hasUnclosed)
+}
+
+func (e *Engine) analyzePipePrefixColumnsPreparedWASM(
+	snap *DocumentSnapshot,
+	prefixSQL string,
+	repairCands []string,
+	hasUnclosed bool,
+) []pipeColumnInfo {
+	if strings.TrimSpace(prefixSQL) == "" {
+		return nil
+	}
+
+	// Skip the raw parse when prefixSQL is already known to have unbalanced
+	// open parentheses; GoogleSQL cannot parse it and would only burn a full
+	// WASM parse before trying repair candidates.
+	if !hasUnclosed {
+		if cols, _, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, prefixSQL); ok {
 			return cols
+		}
+	}
+
+	for _, candidate := range repairCands {
+		cols, parsed, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, candidate)
+		if ok {
+			return cols
+		}
+		// If a full-prefix repaired candidate parsed cleanly and only failed
+		// semantic analysis (e.g. an uncached/missing table), do not re-parse
+		// another large repair candidate.
+		if parsed && len(candidate) >= len(prefixSQL) {
+			break
 		}
 	}
 
 	return nil
 }
 
-func (e *Engine) parseAndAnalyzePipePrefixColsWASM(snap *DocumentSnapshot, prefixSQL string) ([]pipeColumnInfo, bool) {
+func (e *Engine) parseAndAnalyzePipePrefixColsWASM(snap *DocumentSnapshot, prefixSQL string) (cols []pipeColumnInfo, parsed, ok bool) {
 	out, stmt, err := e.parseSingleStatementWASM(prefixSQL)
 	if err != nil || isNilNode(stmt) {
-		return nil, false
+		return nil, false, false
 	}
 	defer runtime.KeepAlive(out)
 
 	sa, err := sqlir.NewScriptAnalyzer(snap.Store, e.analyzerOpts, sqlir.ScriptAnalyzerOptions{})
 	if err != nil {
-		return nil, false
+		return nil, true, false
 	}
 	defer runtime.KeepAlive(sa)
 
@@ -727,69 +882,92 @@ func (e *Engine) parseAndAnalyzePipePrefixColsWASM(snap *DocumentSnapshot, prefi
 		sa.TypeFactory(),
 	)
 	if aErr != nil || resOut == nil {
-		return nil, false
+		return nil, true, false
 	}
 	defer runtime.KeepAlive(resOut)
 
 	rs, rErr := resOut.ResolvedStatement()
 	if rErr != nil || isNilNode(rs) {
-		return nil, false
+		return nil, true, false
 	}
 
-	cols := extractPipeOutputColumns(rs)
+	cols = extractPipeOutputColumns(rs)
 
-	return cols, len(cols) > 0
+	return cols, true, len(cols) > 0
 }
 
 func repairUnclosedPipePrefixSQL(prefixSQL string) []string {
-	toks := syntax.Scan(prefixSQL)
-	var openOffsets []int
-	var openNonTriviaIdx []int
-	nonTrivia := make([]syntax.Token, 0, len(toks))
+	if !strings.ContainsRune(prefixSQL, '(') {
+		return nil
+	}
 
+	cands, _ := repairUnclosedPipePrefixFromTokens(prefixSQL, syntax.Scan(prefixSQL))
+
+	return cands
+}
+
+func collectUnclosedOpenParens(prefixSQL string, toks []syntax.Token) (nonTrivia []syntax.Token, openOffsets, openNonTriviaIdx []int) {
+	nonTrivia = make([]syntax.Token, 0, len(toks))
 	for _, tok := range toks {
 		if tok.IsTrivia() {
 			continue
 		}
 		idx := len(nonTrivia)
 		nonTrivia = append(nonTrivia, tok)
-		if tok.Kind == syntax.TokenPunct {
-			switch tok.Text(prefixSQL) {
-			case "(":
-				openOffsets = append(openOffsets, int(tok.Start))
-				openNonTriviaIdx = append(openNonTriviaIdx, idx)
-			case ")":
-				if len(openOffsets) > 0 {
-					openOffsets = openOffsets[:len(openOffsets)-1]
-					openNonTriviaIdx = openNonTriviaIdx[:len(openNonTriviaIdx)-1]
-				}
+		if tok.Kind != syntax.TokenPunct {
+			continue
+		}
+		switch tok.Text(prefixSQL) {
+		case "(":
+			openOffsets = append(openOffsets, int(tok.Start))
+			openNonTriviaIdx = append(openNonTriviaIdx, idx)
+		case ")":
+			if len(openOffsets) > 0 {
+				openOffsets = openOffsets[:len(openOffsets)-1]
+				openNonTriviaIdx = openNonTriviaIdx[:len(openNonTriviaIdx)-1]
 			}
 		}
 	}
 
+	return nonTrivia, openOffsets, openNonTriviaIdx
+}
+
+func repairUnclosedPipePrefixFromTokens(prefixSQL string, toks []syntax.Token) ([]string, bool) {
+	nonTrivia, openOffsets, openNonTriviaIdx := collectUnclosedOpenParens(prefixSQL, toks)
 	if len(openOffsets) == 0 {
-		return nil
+		return nil, false
 	}
 
-	var candidates []string
+	candidates := make([]string, 0, maxPipeRepairCandidates)
 	lastOpen := openOffsets[len(openOffsets)-1]
 	lastOpenTokIdx := openNonTriviaIdx[len(openNonTriviaIdx)-1]
+	withIdx := findEnclosingWithTokIdx(prefixSQL, nonTrivia, lastOpenTokIdx)
 
-	// CTE body: WITH ..., c AS (FROM ... |> ...
-	if cteName, ok := enclosingCTENameBeforeOpenParen(prefixSQL, nonTrivia, lastOpenTokIdx); ok {
-		//nolint:unqueryvet // probe CTE output schema for pipe completion
-		candidates = append(candidates, prefixSQL+strings.Repeat(")", len(openOffsets))+"\nSELECT * FROM "+cteName)
+	// Emit at most one full-prefix repair candidate: either close the enclosing
+	// CTE body (WITH ..., c AS (FROM ... |> ...) or hoist prior completed CTEs
+	// before an inner subquery. Never allocate two full-prefix copies.
+	addedFullPrefix := false
+	if withIdx >= 0 {
+		if cteName, ok := enclosingCTENameBeforeOpenParen(prefixSQL, nonTrivia, lastOpenTokIdx); ok {
+			//nolint:unqueryvet // probe CTE output schema for pipe completion
+			candidates = append(candidates, prefixSQL+strings.Repeat(")", len(openOffsets))+"\nSELECT * FROM "+cteName)
+			addedFullPrefix = true
+		}
 	}
 
 	// Standalone inner query inside (...):
 	if inner := strings.TrimSpace(prefixSQL[lastOpen+1:]); inner != "" {
-		if withPrefix := withClausePrefixBefore(prefixSQL, nonTrivia, lastOpenTokIdx); withPrefix != "" && !startsWithIdent(inner, "WITH") {
-			candidates = append(candidates, withPrefix+"\n"+inner)
+		if !addedFullPrefix && withIdx >= 0 {
+			if withPrefix := withClausePrefixBefore(prefixSQL, nonTrivia, withIdx, lastOpenTokIdx); withPrefix != "" && !startsWithIdent(inner, "WITH") {
+				candidates = append(candidates, withPrefix+"\n"+inner)
+			}
 		}
-		candidates = append(candidates, inner)
+		if len(candidates) < maxPipeRepairCandidates {
+			candidates = append(candidates, inner)
+		}
 	}
 
-	return candidates
+	return candidates, true
 }
 
 func startsWithIdent(sql, kw string) bool {
@@ -804,8 +982,7 @@ func startsWithIdent(sql, kw string) bool {
 	return false
 }
 
-func withClausePrefixBefore(sql string, nonTrivia []syntax.Token, beforeTokIdx int) string {
-	withIdx := findEnclosingWithTokIdx(sql, nonTrivia, beforeTokIdx)
+func withClausePrefixBefore(sql string, nonTrivia []syntax.Token, withIdx, beforeTokIdx int) string {
 	if withIdx < 0 {
 		return ""
 	}
@@ -991,6 +1168,10 @@ func detectEnclosingForInQueries(stmtSQL string, localOff int) []forLoopFrame {
 	}
 
 	sub := stmtSQL[:localOff]
+	if !containsASCIIFold(sub, "FOR") {
+		return nil
+	}
+
 	nt := tokscan.NonTrivia(syntax.Scan(sub))
 
 	var stack []forLoopFrame
@@ -1013,7 +1194,52 @@ func detectEnclosingForInQueries(stmtSQL string, localOff int) []forLoopFrame {
 		}
 	}
 
+	if len(stack) > maxCompletionForInFrames {
+		// Keep the innermost frames closest to the cursor.
+		stack = stack[len(stack)-maxCompletionForInFrames:]
+	}
+
 	return stack
+}
+
+// containsASCIIFold reports whether s contains upperNeedle (which must be
+// non-empty uppercase ASCII) using ASCII case-insensitive matching with zero
+// allocations.
+func containsASCIIFold(s, upperNeedle string) bool {
+	n := len(upperNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+
+	firstUpper := upperNeedle[0]
+	firstLower := firstUpper | 0x20
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstUpper && c != firstLower {
+			continue
+		}
+
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if b != upperNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+
+	return false
 }
 
 func parseForInLoopHeader(sub string, nt []syntax.Token, i int) (varName, query string, nextIdx int, ok bool) {
@@ -1055,7 +1281,7 @@ func parseForInLoopHeader(sub string, nt []syntax.Token, i int) (varName, query 
 }
 
 func (e *Engine) analyzeForLoopQueryColumnsWASM(snap *DocumentSnapshot, querySQL string) []pipeColumnInfo {
-	if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, querySQL); ok {
+	if cols, _, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, querySQL); ok {
 		return cols
 	}
 
@@ -1316,7 +1542,7 @@ func completeWithExprVarsFromTokens(sqlPrefix string) []CompletionItem {
 }
 
 func collectWithExprVarNamesFromTokens(sqlPrefix string) []string {
-	if sqlPrefix == "" {
+	if sqlPrefix == "" || !containsASCIIFold(sqlPrefix, "WITH") {
 		return nil
 	}
 

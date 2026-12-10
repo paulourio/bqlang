@@ -167,6 +167,30 @@ func statementPrintOptions(snap *DocumentSnapshot, off int) *formatter.PrintOpti
 }
 
 func statementIndexAtByte(snap *DocumentSnapshot, off int) int {
+	if snap == nil {
+		return -1
+	}
+
+	if snap.origSpansOrdered {
+		lo, hi := 0, len(snap.Statements)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if snap.Statements[mid].OrigSpan.End < off {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(snap.Statements) {
+			sp := snap.Statements[lo].OrigSpan
+			if off >= sp.Start && off <= sp.End {
+				return lo
+			}
+		}
+
+		return -1
+	}
+
 	for i := range snap.Statements {
 		sp := snap.Statements[i].OrigSpan
 		if off >= sp.Start && off <= sp.End {
@@ -179,6 +203,25 @@ func statementIndexAtByte(snap *DocumentSnapshot, off int) int {
 
 func statementIndexOf(snap *DocumentSnapshot, st *AnalyzedStatement) int {
 	if snap == nil || st == nil {
+		return -1
+	}
+
+	if snap.origSpansOrdered {
+		lo, hi := 0, len(snap.Statements)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if snap.Statements[mid].OrigSpan.End < st.OrigSpan.Start {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for i := lo; i < len(snap.Statements) && snap.Statements[i].OrigSpan.Start <= st.OrigSpan.End; i++ {
+			if snap.Statements[i] == st || snap.Statements[i].OrigSpan == st.OrigSpan {
+				return i
+			}
+		}
+
 		return -1
 	}
 

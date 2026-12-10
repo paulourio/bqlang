@@ -765,14 +765,14 @@ func sessionTempDefinitionFromTokens(
 	curTok syntax.Token,
 	targetName string,
 ) []Location {
-	if tokIdx >= 2 &&
-		nonTrivia[tokIdx-2].Kind == syntax.TokenIdent &&
-		strings.EqualFold(nonTrivia[tokIdx-2].Text(st.SQL), "_SESSION") {
-		parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
-		scopes := tokenScopesFromParenIndex(&parenIdx)
-		if isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, parenIdx.TokScopeID, tokIdx-2) {
-			if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
-				return locs
+	if tokIdx >= 2 {
+		if qual, ok := tokscan.IdentValue(st.SQL, nonTrivia[tokIdx-2]); ok && strings.EqualFold(qual, "_SESSION") {
+			parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
+			scopes := tokenScopesFromParenIndex(&parenIdx)
+			if isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, parenIdx.TokScopeID, tokIdx-2) {
+				if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
+					return locs
+				}
 			}
 		}
 	}

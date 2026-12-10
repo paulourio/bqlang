@@ -211,6 +211,10 @@ func (s *ScopeIndex) isCTEVisibleFrom(entry CTEEntry, fromNode uint32) bool {
 		return entry.IsRecursive
 	}
 
+	if entry.IsRecursive {
+		return true
+	}
+
 	return fromNode >= entry.EntryNode || !s.ast.Contains(entry.WithClauseNode, fromNode)
 }
 

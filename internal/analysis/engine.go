@@ -619,15 +619,13 @@ type AnalyzedStatement struct {
 	*statementData
 	ShadowSpan    syntax.ByteSpan
 	OrigSpan      syntax.ByteSpan
-	HasSemicolon  bool
 	ASTStmt       googlesql.ASTStatementNode
 	ResolvedStmt  googlesql.ResolvedStatementNode
 	ResolvedStmts []googlesql.ResolvedStatementNode
 	Catalog       *catalog.Catalog
-	DeclaredVars  []DeclaredVarInfo
 	TempTables    []TempTableInfo
-	RoutineDecls  []sqlir.RoutineDeclInfo
 	astEntry      *cachedAST
+	HasSemicolon  bool
 }
 
 // statementData holds statement-relative Go results shared by immutable snapshots.
@@ -653,10 +651,10 @@ type statementData struct {
 	ASTTableRefs       [][]string
 	DryRunEligible     bool
 	StmtKind           StatementKind
+	HasExprPlaceholder bool
 	UnresolvedRefs     []catalog.TableRef
 	PendingRefs        []catalog.TableRef
 	Routines           []catalog.ScriptRoutine
-	HasExprPlaceholder bool
 }
 
 // BranchAnalysis holds secondary {% elif %} / {% else %} AST tokens and syntax errors.
@@ -1716,10 +1714,11 @@ func (e *Engine) analyzeCachedStatementLocked(
 	if cached, ok := entry.resolvedCache[key]; ok && !ss.catalogChanges.stale(cached) &&
 		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
-		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
-		st.RoutineDecls = reprojectRoutineDecls(om, shadowStart, cached.routineDecls)
-		ss.ReplayOverlay(st.DeclaredVars, st.TempTables, cached.routines)
-		ss.ReplayRoutineDecls(st.RoutineDecls)
+		declaredVars, tempTables := reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
+		st.TempTables = tempTables
+		routineDecls := reprojectRoutineDecls(om, shadowStart, cached.routineDecls)
+		ss.ReplayOverlay(declaredVars, tempTables, cached.routines)
+		ss.ReplayRoutineDecls(routineDecls)
 
 		return cached, true
 	}
@@ -1764,10 +1763,8 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.ScannedTables = res.scannedTables
 	st.UnresolvedRefs = res.unresolvedRefs
 	st.PendingRefs = res.pendingRefs
-	st.DeclaredVars = res.declaredVars
 	st.TempTables = res.tempTables
 	st.Routines = res.routines
-	st.RoutineDecls = res.routineDecls
 	st.HasExprPlaceholder = res.hasExprPlaceholder
 }
 

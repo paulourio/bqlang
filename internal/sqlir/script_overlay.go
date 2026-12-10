@@ -96,12 +96,24 @@ func (s *ScriptAnalyzer) replayOverlayTables(tables []TempTableInfo, scratch []b
 }
 
 func (s *ScriptAnalyzer) replayDroppedOverlayTable(tt TempTableInfo, scratch []byte) bool {
-	if s.overlay.RemoveTable(tempTableDropParts(tt), tt.Ref.Project, tt.Ref.Dataset) {
+	defProj, defDS := s.defaultProjectDataset()
+	if !tt.IsTemp {
+		if prev := s.overlayTables[tt.Ref.NormalizedKey()]; prev == nil || prev.IsTemp {
+			if !s.trackDecls {
+				return false
+			}
+
+			s.allTempTbls = append(s.allTempTbls, tt)
+			s.recordTableDigest(&tt, scratch)
+
+			return true
+		}
+	}
+
+	if s.overlay.RemoveTable(tempTableDropParts(tt), defProj, defDS) {
 		s.catStale = true
 	}
-	if s.overlayTables != nil {
-		delete(s.overlayTables, tt.Ref.NormalizedKey())
-	}
+	s.deleteOverlayTableRefs(tt.Ref, defProj, defDS, tt.IsTemp)
 	if !s.trackDecls {
 		return false
 	}
@@ -558,10 +570,17 @@ func (s *ScriptAnalyzer) dropOverlayTableLocked(
 	}
 
 	norm := compactPathParts(namePath)
-	isTempDrop := len(norm) == 1 || (len(norm) == 2 && strings.EqualFold(norm[0], "_SESSION"))
+	isTempDrop := isOverlayTempDropPath(norm, defProj)
 	hadTemp := s.hasTempOverlayTable(ref, defProj, defDS, isTempDrop)
 
-	removed := s.overlay.RemoveTable(norm, defProj, defDS)
+	var removed bool
+	if isTempDrop {
+		removed = s.overlay.RemoveTable(norm, defProj, defDS)
+	} else if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && !prev.IsTemp {
+		// Qualified permanent DROP TABLE must never evict a live temp table
+		// that shares the default dataset key in s.overlay / s.overlayTables.
+		removed = s.overlay.RemoveTable(norm, defProj, defDS)
+	}
 	s.deleteOverlayTableRefs(ref, defProj, defDS, isTempDrop)
 	if removed {
 		s.catStale = true
@@ -599,12 +618,32 @@ func compactPathParts(namePath []string) []string {
 	return norm
 }
 
-func (s *ScriptAnalyzer) hasTempOverlayTable(ref catalog.TableRef, defProj, defDS string, isTempDrop bool) bool {
-	if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && prev.IsTemp {
+func isOverlayTempDropPath(norm []string, defProj string) bool {
+	if len(norm) == 0 {
+		return false
+	}
+
+	rawRef := catalog.TableRefFromPath(norm, "", "")
+	if rawRef.Table == "" {
+		return false
+	}
+	if rawRef.Project == "" && rawRef.Dataset == "" {
 		return true
 	}
+	if strings.EqualFold(rawRef.Dataset, "_SESSION") &&
+		(rawRef.Project == "" || defProj == "" || strings.EqualFold(rawRef.Project, defProj)) {
+		return true
+	}
+
+	return false
+}
+
+func (s *ScriptAnalyzer) hasTempOverlayTable(ref catalog.TableRef, defProj, defDS string, isTempDrop bool) bool {
 	if !isTempDrop {
 		return false
+	}
+	if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && prev.IsTemp {
+		return true
 	}
 
 	for _, ds := range []string{"_SESSION", defDS} {
@@ -622,10 +661,15 @@ func (s *ScriptAnalyzer) deleteOverlayTableRefs(ref catalog.TableRef, defProj, d
 		return
 	}
 
-	delete(s.overlayTables, ref.NormalizedKey())
 	if !isTempDrop {
+		if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && !prev.IsTemp {
+			delete(s.overlayTables, ref.NormalizedKey())
+		}
+
 		return
 	}
+
+	delete(s.overlayTables, ref.NormalizedKey())
 
 	sessionRef := catalog.TableRef{Project: defProj, Dataset: "_SESSION", Table: ref.Table}
 	delete(s.overlayTables, sessionRef.NormalizedKey())

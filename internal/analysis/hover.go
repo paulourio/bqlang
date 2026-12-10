@@ -100,12 +100,13 @@ func (s *Snapshot) Hover(ctx context.Context, pos syntax.Position) (*Hover, erro
 		return nil, nil //nolint:nilnil // offset outside statement SQL
 	}
 
-	return s.hoverStatementWithRetry(ctx, pos, st, tok, localOff)
+	return s.hoverStatementWithRetry(ctx, pos, origOff, st, tok, localOff)
 }
 
 func (s *Snapshot) hoverStatementWithRetry(
 	ctx context.Context,
 	pos syntax.Position,
+	origOff int,
 	st *AnalyzedStatement,
 	tok syntax.Token,
 	localOff int,
@@ -121,7 +122,6 @@ func (s *Snapshot) hoverStatementWithRetry(
 	checkPendingBefore := needsResolved || st.AnalyzeErr != nil ||
 		len(st.PendingRefs) > 0 || len(st.UnresolvedRefs) > 0 || len(st.InnerResults) > 0
 
-	origOff := snap.LineIndex.ByteOffset(pos)
 	var pending []catalog.TableRef
 	if checkPendingBefore {
 		pending = pendingStatementTableRefs(snap, st, origOff)

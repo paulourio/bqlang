@@ -215,16 +215,20 @@ func statementStarts(snap *DocumentSnapshot) []int {
 // statementIndexAt returns the index of the last statement starting at or
 // before offset.
 func statementIndexAt(starts []int, offset int) int {
-	idx := 0
-	for i, s := range starts {
-		if s > offset {
-			break
+	lo, hi := 0, len(starts)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if starts[mid] <= offset {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
-
-		idx = i
+	}
+	if lo == 0 {
+		return 0
 	}
 
-	return idx
+	return lo - 1
 }
 
 type statementTable struct {
@@ -388,34 +392,119 @@ func isDocumentTableRead(
 }
 
 func isPrecedingTableAlias(a *sqlir.FlatAST, scope *sqlir.ScopeIndex, tr sqlir.TableRefEntry) bool {
-	target := strings.ToLower(tr.Parts[0])
-	for _, entry := range scope.FromTables(tr.ScopeNode) {
-		if entry.LowerAlias == target && entry.Node < tr.Node {
-			return true
-		}
-	}
-
-	if a == nil || int(tr.ScopeNode) >= len(a.Nodes) {
+	if a == nil || scope == nil || len(tr.Parts) == 0 {
 		return false
 	}
 
-	for cur := a.Nodes[tr.ScopeNode].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
-		for _, entry := range scope.FromTables(cur) {
-			if entry.LowerAlias == target && entry.Node != tr.Node {
-				return true
-			}
+	target := strings.ToLower(tr.Parts[0])
+	for cur := tr.ScopeNode; cur != sqlir.InvalidNode && int(cur) < len(a.Nodes); cur = a.Nodes[cur].Parent {
+		sameScope := cur == tr.ScopeNode
+		if !sameScope && inScopeDerivedTable(a, tr.Node, cur) {
+			continue
+		}
+
+		if matchesDocumentTableAliasEntries(a, scope.FromTables(cur), tr, target, sameScope) {
+			return true
+		}
+
+		if matchesDocumentPipeFromChildAlias(a, scope, cur, tr, target) {
+			return true
 		}
 	}
 
 	return false
 }
 
-func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts []string, nodeID uint32) bool {
-	if !isTempDeclParts(parts) {
+func matchesDocumentTableAliasEntries(
+	a *sqlir.FlatAST,
+	entries []sqlir.FromTableEntry,
+	tr sqlir.TableRefEntry,
+	target string,
+	sameScope bool,
+) bool {
+	for _, entry := range entries {
+		if entry.LowerAlias != target || entry.Node == tr.Node || a.Contains(entry.Node, tr.Node) {
+			continue
+		}
+
+		if entry.Node < tr.Node {
+			return true
+		}
+
+		// In SQL SELECT, FROM aliases appear after the SELECT list in pre-order
+		// AST numbering, so correlated subqueries in SELECT/WHERE/HAVING inside
+		// a strict descendant scope still see enclosing FROM aliases.
+		if !sameScope && !inScopeFromClause(a, tr.Node, entry.ScopeNode) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesDocumentPipeFromChildAlias(
+	a *sqlir.FlatAST,
+	scope *sqlir.ScopeIndex,
+	cur uint32,
+	tr sqlir.TableRefEntry,
+	target string,
+) bool {
+	k := a.Kind(cur)
+	if k != googlesql.ASTNodeKindAstQuery && k != googlesql.ASTNodeKindAstSubpipeline {
 		return false
 	}
 
-	name := strings.ToLower(parts[len(parts)-1])
+	for ch := a.Nodes[cur].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		if a.Kind(ch) == googlesql.ASTNodeKindAstFromQuery &&
+			matchesDocumentTableAliasEntries(a, scope.FromTables(ch), tr, target, ch == tr.ScopeNode) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func inScopeFromClause(a *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
+	for cur := nodeID; cur != sqlir.InvalidNode && cur != scopeNode && int(cur) < len(a.Nodes); cur = a.Nodes[cur].Parent {
+		if a.Nodes[cur].Parent == scopeNode {
+			return a.Kind(cur) == googlesql.ASTNodeKindAstFromClause
+		}
+	}
+
+	return false
+}
+
+// inScopeDerivedTable reports whether nodeID sits inside a derived table
+// (ASTTableSubquery) directly in scopeNode's FROM/JOIN/PIPE_JOIN/FROM_QUERY,
+// where sibling FROM aliases of scopeNode are not visible in GoogleSQL.
+func inScopeDerivedTable(a *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
+	sawTableSubquery := false
+	for cur := nodeID; cur != sqlir.InvalidNode && cur != scopeNode && int(cur) < len(a.Nodes); cur = a.Nodes[cur].Parent {
+		switch a.Kind(cur) {
+		case googlesql.ASTNodeKindAstTableSubquery:
+			sawTableSubquery = true
+		case googlesql.ASTNodeKindAstOnClause,
+			googlesql.ASTNodeKindAstUsingClause,
+			googlesql.ASTNodeKindAstWhereClause,
+			googlesql.ASTNodeKindAstSelectList,
+			googlesql.ASTNodeKindAstHaving,
+			googlesql.ASTNodeKindAstQualify,
+			googlesql.ASTNodeKindAstExpressionSubquery,
+			googlesql.ASTNodeKindAstInExpression:
+			sawTableSubquery = false
+		default:
+		}
+	}
+
+	return sawTableSubquery
+}
+
+func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts []string, nodeID uint32) bool {
+	name, ok := tempDeclName(parts)
+	if !ok {
+		return false
+	}
+
 	_, active := temps[name]
 
 	for _, ev := range localEvents {
@@ -427,8 +516,28 @@ func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts
 	return active
 }
 
-func isTempDeclParts(parts []string) bool {
-	return len(parts) == 1 || (len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION"))
+// tempDeclName extracts the lowercased temp table name when parts names an
+// unqualified table or a _SESSION-qualified table (including single-backtick
+// `_SESSION.events`).
+func tempDeclName(parts []string) (string, bool) {
+	if len(parts) == 0 {
+		return "", false
+	}
+
+	raw := tableRefFromPath(parts, "", "")
+	if raw.Table == "" {
+		return "", false
+	}
+
+	if raw.Project == "" && raw.Dataset == "" {
+		return strings.ToLower(raw.Table), true
+	}
+
+	if strings.EqualFold(raw.Dataset, "_SESSION") {
+		return strings.ToLower(raw.Table), true
+	}
+
+	return "", false
 }
 
 func isDropTablePayload(payload string) bool {
@@ -449,9 +558,9 @@ func collectLocalTempEvents(a *sqlir.FlatAST) []localTempEvent {
 				continue
 			}
 
-			if p := firstChildPath(a, id); isTempDeclParts(p) {
+			if name, ok := tempDeclName(firstChildPath(a, id)); ok {
 				out = append(out, localTempEvent{
-					name:   strings.ToLower(p[len(p)-1]),
+					name:   name,
 					nodeID: a.Nodes[id].SubtreeEnd,
 				})
 			}
@@ -460,9 +569,9 @@ func collectLocalTempEvents(a *sqlir.FlatAST) []localTempEvent {
 				continue
 			}
 
-			if p := firstChildPath(a, id); isTempDeclParts(p) {
+			if name, ok := tempDeclName(firstChildPath(a, id)); ok {
 				out = append(out, localTempEvent{
-					name:    strings.ToLower(p[len(p)-1]),
+					name:    name,
 					nodeID:  id,
 					dropped: true,
 				})
@@ -524,8 +633,8 @@ func matchDropTempTableName(sql string, nonTrivia []syntax.Token, i int) (string
 	}
 
 	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
-	if isTempDeclParts(parts) {
-		return strings.ToLower(parts[len(parts)-1]), nextIdx, true
+	if name, ok := tempDeclName(parts); ok {
+		return name, nextIdx, true
 	}
 
 	return "", nextIdx, false
@@ -564,8 +673,8 @@ func matchCreateTempTableName(sql string, nonTrivia []syntax.Token, i int) (stri
 	}
 
 	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
-	if len(parts) == 1 || (len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION")) {
-		return strings.ToLower(parts[len(parts)-1]), nextIdx, true
+	if name, ok := tempDeclName(parts); ok {
+		return name, nextIdx, true
 	}
 
 	return "", nextIdx, false
