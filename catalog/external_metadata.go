@@ -90,6 +90,9 @@ type externalMetaState struct {
 	retryAt   time.Time
 	failures  int32
 	doneCh    chan struct{}
+	// retryAfterLoad records a ClearNegativeCache that arrived while a load
+	// was in flight: that load's failure sets no backoff and reloads at once.
+	retryAfterLoad bool
 
 	// Buffered channel (cap 1) carrying forceRefresh (true = bypass disk cache).
 	triggerCh chan bool
@@ -955,6 +958,7 @@ func (s *Store) commitExternalMetadata(
 	s.extMeta.retryAt = time.Time{}
 	s.extMeta.failures = 0
 	s.extMeta.checked = nil
+	s.extMeta.retryAfterLoad = false
 	s.broadcastExternalMetaDoneLocked()
 	s.mu.Unlock()
 
@@ -968,6 +972,15 @@ func (s *Store) recordExternalMetaFailure(deterministic bool) {
 
 	s.mu.Lock()
 	s.extMeta.loading = false
+	if s.extMeta.retryAfterLoad {
+		s.extMeta.retryAfterLoad = false
+		s.broadcastExternalMetaDoneLocked()
+		s.mu.Unlock()
+		s.maybeRetryExternalMetadataLoad()
+
+		return
+	}
+
 	if deterministic {
 		s.extMeta.retryAt = now.Add(externalMetaDeterministicCooldown)
 	} else {

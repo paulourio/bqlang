@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,4 +281,50 @@ func TestExternalMetadataAppliesToUnprobedViewWhenStage1Rejected(t *testing.T) {
 	assert.Equal(t, catalog.PartitionSourceExternal, probed.PartitionSource)
 	require.NotNil(t, probed.Clustering)
 	assert.Equal(t, []string{"tenant_id"}, probed.Clustering.Fields)
+}
+
+func TestExternalMetadataClearNegativeCacheDuringFailingLoadRetries(t *testing.T) {
+	t.Parallel()
+
+	var queries atomic.Int32
+	firstArrived := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/queries") {
+			if queries.Add(1) == 1 {
+				close(firstArrived)
+				<-release
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error": {"code": 503, "message": "temporary outage"}}`))
+
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jobComplete": true,
+				"rows":        []map[string]any{extMetaWireRow("proj", "raw", "events", "event_dt", "YES", nil)},
+			})
+
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	// A fixed clock keeps any failure backoff from ever expiring.
+	fixedNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newExternalMetaTestStore(t, srv.URL, t.TempDir(), extSnapshotRef.FullName(), "", true,
+		catalog.WithClock(func() time.Time { return fixedNow }))
+	t.Cleanup(func() { _ = store.Close() })
+
+	<-firstArrived
+	store.ClearNegativeCache() // the first load is still in flight
+	close(release)
+
+	waitForExternalLayout(t, store, extEventsRef)
+	assert.Equal(t, int32(2), queries.Load())
 }

@@ -665,6 +665,7 @@ func (s *Store) ClearNegativeCache() {
 	s.extMeta.retryAt = time.Time{}
 	s.extMeta.failures = 0
 	s.extMeta.checked = nil
+	s.extMeta.retryAfterLoad = s.extMeta.loading
 	clear(s.models.neg)
 	clear(s.routines.neg)
 	s.invalidateDiskMissesLocked()
