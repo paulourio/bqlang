@@ -1297,7 +1297,7 @@ func TestM12Wave5Regressions(t *testing.T) {
 			}
 		}
 
-		// FULL JOIN USING keeps coalesced user_id unfixed (no unsafe a.user_id rewrite) while qualifying country and status.
+		// FULL JOIN USING suppresses RF02 on coalesced user_id (no unsafe a.user_id rewrite) while qualifying country and status.
 		fullJoinSQL := "SELECT user_id, country, status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n"
 		fullFix, fullErr := lRes.Fix(t.Context(), fullJoinSQL, linter.FixOptions{
 			CheckOptions: linter.CheckOptions{Filename: "full_join_qualify.sql"},
@@ -1306,7 +1306,7 @@ func TestM12Wave5Regressions(t *testing.T) {
 		require.NoError(t, fullErr)
 		assert.True(t, fullFix.Changed)
 		assert.Equal(t, "SELECT user_id, a.country, b.status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n", fullFix.Source)
-		assert.Equal(t, 1, countDiagCode(fullFix.Remaining, "RF02"))
+		assert.Equal(t, 0, countDiagCode(fullFix.Remaining, "RF02"))
 		assert.Equal(t, 0, countDiagCode(fullFix.Remaining, "AL05"))
 		assert.Equal(t, 0, countDiagCode(fullFix.Remaining, "semantic"))
 		assert.Equal(t, 0, countDiagCode(fullFix.Remaining, "syntax"))
@@ -1320,7 +1320,7 @@ func TestM12Wave5Regressions(t *testing.T) {
 		require.NoError(t, mixedErr)
 		assert.True(t, mixedFix.Changed)
 		assert.Equal(t, "SELECT l.user_id, l.country, r.status FROM (SELECT user_id, a.country FROM users AS a FULL JOIN orders_tbl USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS l JOIN (SELECT a.user_id, b.status FROM users AS a LEFT JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS r USING (user_id);\n", mixedFix.Source)
-		assert.Equal(t, 1, countDiagCode(mixedFix.Remaining, "RF02"))
+		assert.Equal(t, 0, countDiagCode(mixedFix.Remaining, "RF02"))
 		assert.Equal(t, 0, countDiagCode(mixedFix.Remaining, "AL05"))
 		assert.Equal(t, 0, countDiagCode(mixedFix.Remaining, "semantic"))
 		assert.Equal(t, 0, countDiagCode(mixedFix.Remaining, "syntax"))
@@ -1420,19 +1420,19 @@ func TestM12Wave6Regressions(t *testing.T) {
 				name:        "subquery INNER->FULL USING preserves coalesced user_id",
 				sql:         "SELECT x.user_id, x.country, x.status, x.event_id FROM (SELECT user_id, country, status, event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
 				wantSrc:     "SELECT x.user_id, x.country, x.status, x.event_id FROM (SELECT user_id, a.country, b.status, c.event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "CTE INNER->FULL USING preserves coalesced user_id",
 				sql:         "WITH q AS (SELECT user_id, country, status, event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) SELECT q.user_id, q.country, q.status, q.event_id FROM q;\n",
 				wantSrc:     "WITH q AS (SELECT user_id, a.country, b.status, c.event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) SELECT q.user_id, q.country, q.status, q.event_id FROM q;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "subquery LEFT->FULL USING preserves coalesced user_id",
 				sql:         "SELECT x.user_id FROM (SELECT user_id, country, status, event_id FROM users AS a LEFT JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
 				wantSrc:     "SELECT x.user_id FROM (SELECT user_id, a.country, b.status, c.event_id FROM users AS a LEFT JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "subquery LEFT->RIGHT USING qualifies user_id with c.",
@@ -1444,13 +1444,13 @@ func TestM12Wave6Regressions(t *testing.T) {
 				name:        "subquery FULL->LEFT USING preserves coalesced user_id",
 				sql:         "SELECT x.user_id FROM (SELECT user_id, country, status, event_id FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
 				wantSrc:     "SELECT x.user_id FROM (SELECT user_id, a.country, b.status, c.event_id FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS x;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "subquery INNER->FULL and sibling INNER->LEFT with identical aliases stay isolated",
 				sql:         "SELECT l.user_id, r.user_id AS r_uid FROM (SELECT user_id, country, status, event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS l JOIN (SELECT user_id, country, status, event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS r USING (user_id);\n",
 				wantSrc:     "SELECT l.user_id, r.user_id AS r_uid FROM (SELECT user_id, a.country, b.status, c.event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS l JOIN (SELECT a.user_id, a.country, b.status, c.event_id FROM users AS a INNER JOIN orders_tbl AS b USING (user_id) LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1) AS r USING (user_id);\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 		}
 
@@ -1472,13 +1472,13 @@ func TestM12Wave6Regressions(t *testing.T) {
 				name:        "FULL JOIN USING with a.user_id before bare user_id",
 				sql:         "SELECT a.user_id, user_id, country, status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT a.user_id, user_id, a.country, b.status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "FULL JOIN USING with b.user_id before bare user_id",
 				sql:         "SELECT b.user_id, user_id, country, status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT b.user_id, user_id, a.country, b.status FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 			},
 			{
 				name:        "LEFT JOIN USING with b.user_id before bare user_id and QUALIFY",
@@ -1711,7 +1711,7 @@ func TestM12Wave7Regressions(t *testing.T) {
 				name:        "FULL JOIN subquery LEFT JOIN USING QUALIFY",
 				sql:         "SELECT user_id, country, event_id FROM (SELECT user_id, country FROM users AS a FULL JOIN orders_tbl AS b USING (user_id)) AS a LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT a.user_id, a.country, c.event_id FROM (SELECT user_id, a.country FROM users AS a FULL JOIN orders_tbl USING (user_id)) AS a LEFT JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 				forbid:      []string{"c.user_id"},
 			},
 			{
@@ -1736,7 +1736,7 @@ func TestM12Wave7Regressions(t *testing.T) {
 				name:        "scalar subquery FULL JOIN USING preserves coalesced user_id",
 				sql:         "SELECT user_id, event_id FROM (SELECT 1 AS user_id) AS a FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT user_id, c.event_id FROM (SELECT 1 AS user_id) FULL JOIN telemetry AS c USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 				forbid:      []string{"a.user_id", "c.user_id"},
 			},
 			{
@@ -1821,7 +1821,7 @@ func TestM12Wave7Regressions(t *testing.T) {
 				name:        "c RIGHT JOIN (a FULL JOIN b USING) preserves coalesced user_id",
 				sql:         "SELECT user_id, event_id, country, status FROM telemetry AS c RIGHT JOIN (users AS a FULL JOIN orders_tbl AS b USING (user_id)) USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT user_id, c.event_id, a.country, b.status FROM telemetry AS c RIGHT JOIN (users AS a FULL JOIN orders_tbl AS b USING (user_id)) USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 				forbid:      []string{"a.user_id", "b.user_id", "c.user_id"},
 			},
 			{
@@ -1834,7 +1834,7 @@ func TestM12Wave7Regressions(t *testing.T) {
 				name:        "(t1 FULL JOIN t2) INNER JOIN (t3 FULL JOIN t4) preserves coalesced id",
 				sql:         "SELECT id, left_only, right_only, extra_col, tail_col FROM (t1 AS a FULL JOIN t2 AS b USING (id)) INNER JOIN (t3 AS c FULL JOIN t4 AS d USING (id)) USING (id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
 				wantSrc:     "SELECT id, a.left_only, b.right_only, c.extra_col, d.tail_col FROM (t1 AS a FULL JOIN t2 AS b USING (id)) INNER JOIN (t3 AS c FULL JOIN t4 AS d USING (id)) USING (id) QUALIFY ROW_NUMBER() OVER () = 1;\n",
-				wantRemRF02: 1,
+				wantRemRF02: 0,
 				forbid:      []string{"a.id", "b.id", "c.id", "d.id"},
 			},
 			{

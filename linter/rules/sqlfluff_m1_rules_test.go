@@ -502,9 +502,8 @@ func TestJinjaReferencesAndStructureM1Rules(t *testing.T) {
 		assert.Equal(t, "a.", leftDupF[1].Fixes[0].Edits[0].NewText)
 
 		fullDupF := runSingleRuleOnSQL(t, "RF02", "SELECT a.user_id, user_id, country FROM users AS a FULL JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;", store, nil, nil)
-		require.Len(t, fullDupF, 2)
-		assert.Empty(t, fullDupF[0].Fixes)
-		assert.Equal(t, "a.", fullDupF[1].Fixes[0].Edits[0].NewText)
+		require.Len(t, fullDupF, 1)
+		assert.Equal(t, "a.", fullDupF[0].Fixes[0].Edits[0].NewText)
 
 		rightDupF := runSingleRuleOnSQL(t, "RF02", "SELECT a.user_id, user_id, status FROM users AS a RIGHT JOIN orders_tbl AS b USING (user_id) QUALIFY ROW_NUMBER() OVER () = 1;", store, nil, nil)
 		require.Len(t, rightDupF, 2)

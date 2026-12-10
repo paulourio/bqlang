@@ -197,6 +197,7 @@ func (m RuleMeta) presets() bqconfig.RulePresetSet {
 type noqaCodeStrings struct {
 	sqlLine        string // " -- noqa: CODE"
 	jinjaLine      string // " {# noqa: CODE #}"
+	jinjaTrimLine  string // "{# noqa: CODE -#}"
 	commaCode      string // ", CODE"
 	spaceCode      string // " CODE"
 	blockBefore    string // "/* noqa: CODE */ "
@@ -360,6 +361,7 @@ func buildGlobalRegistry() *ruleRegistry {
 		reg.noqaStrings[id] = noqaCodeStrings{
 			sqlLine:        " -- noqa: " + m.Code,
 			jinjaLine:      " {# noqa: " + m.Code + " #}",
+			jinjaTrimLine:  "{# noqa: " + m.Code + " -#}",
 			commaCode:      ", " + m.Code,
 			spaceCode:      " " + m.Code,
 			blockBefore:    "/* noqa: " + m.Code + " */ ",

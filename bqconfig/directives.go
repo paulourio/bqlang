@@ -390,7 +390,15 @@ func applyFormatDirective(cfg *LoadedConfig, field string, s directives.Setting)
 		cfg.PrintOptions = formatter.DefaultPrintOptions()
 	}
 
-	return cfg.PrintOptions.SetOption(field, s.Value)
+	if err := cfg.PrintOptions.SetOption(field, s.Value); err != nil {
+		return err
+	}
+
+	if field == "indentation" {
+		cfg.FormatIndentationDefined = true
+	}
+
+	return nil
 }
 
 func applyCostDirective(cfg *LoadedConfig, field string, s directives.Setting) error {
@@ -537,7 +545,12 @@ func applyLintSeverityDirective(cfg *LoadedConfig, ruleSel string, s directives.
 		return fmt.Errorf("lint.severity.%s expects a severity string", ruleSel)
 	}
 
-	if _, isPreset := LookupRulePreset(ruleSel); isPreset {
+	trimmedSel := strings.TrimSpace(ruleSel)
+	if trimmedSel == "" {
+		return errors.New("lint.severity: empty rule selector")
+	}
+
+	if isRulePresetSelector(trimmedSel) {
 		return fmt.Errorf("lint.severity.%s: rule sets are not severity keys; use a rule code, prefix, or ALL", ruleSel)
 	}
 
@@ -550,7 +563,7 @@ func applyLintSeverityDirective(cfg *LoadedConfig, ruleSel string, s directives.
 		cfg.Lint.Severity = make(map[string]Severity)
 	}
 
-	cfg.Lint.Severity[ruleSel] = sev
+	cfg.Lint.Severity[CanonicalRuleCode(trimmedSel)] = sev
 	cfg.LintDefined.Severity = true
 	cfg.src = nil
 
@@ -568,12 +581,22 @@ func applyLintRuleOptionDirective(cfg *LoadedConfig, rest string, s directives.S
 		return fmt.Errorf("lint.rules.%s: unknown rule %q", rest, ruleKey)
 	}
 
+	optSpec, optFound := findRuleOptionSpec(spec.options, optName)
+	if !optFound {
+		return fmt.Errorf("lint.rules.%s: unknown option %q", rest, optName)
+	}
+
+	coercedVal, err := coerceDirectiveRuleOptionValue(optSpec, s)
+	if err != nil {
+		return fmt.Errorf("lint.rules.%s: %w", rest, err)
+	}
+
 	cand := make(RuleOptions)
-	if existing, exists := cfg.Lint.Rules[ruleKey]; exists {
+	if existing, exists := cfg.Lint.RuleConfig(spec.canonicalKey); exists {
 		maps.Copy(cand, existing)
 	}
 
-	cand[optName] = s.Value
+	cand[optSpec.Name] = coercedVal
 	if err := validateRuleSchemaMap(cand, spec); err != nil {
 		return fmt.Errorf("lint.rules.%s: %w", rest, err)
 	}
@@ -582,11 +605,58 @@ func applyLintRuleOptionDirective(cfg *LoadedConfig, rest string, s directives.S
 		cfg.Lint.Rules = make(map[string]RuleOptions)
 	}
 
-	cfg.Lint.Rules[ruleKey] = cand
+	for k := range cfg.Lint.Rules {
+		if k != spec.canonicalKey && normalizeRuleConfigKey(k) == spec.canonicalKey {
+			delete(cfg.Lint.Rules, k)
+		}
+	}
+
+	cfg.Lint.Rules[spec.canonicalKey] = cand
 	cfg.LintDefined.Rules = true
 	cfg.src = nil
 
 	return nil
+}
+
+func coerceDirectiveRuleOptionValue(optSpec RuleOptionSpec, s directives.Setting) (any, error) {
+	switch optSpec.Type {
+	case RuleOptionBool:
+		b, ok := s.Value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("%s expects a boolean", optSpec.Name)
+		}
+
+		return b, nil
+	case RuleOptionInt:
+		switch v := s.Value.(type) {
+		case int:
+			return v, nil
+		case int64:
+			if v < math.MinInt || v > math.MaxInt {
+				return nil, fmt.Errorf("%s=%d overflows int", optSpec.Name, v)
+			}
+
+			return int(v), nil
+		default:
+			return nil, fmt.Errorf("%s expects an integer", optSpec.Name)
+		}
+	case RuleOptionString:
+		v, ok := s.Value.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s expects a string", optSpec.Name)
+		}
+
+		return v, nil
+	case RuleOptionStringArray:
+		vals, ok := s.Value.([]string)
+		if !ok {
+			return nil, fmt.Errorf("%s expects a list of strings", optSpec.Name)
+		}
+
+		return slices.Clone(vals), nil
+	default:
+		return s.Value, nil
+	}
 }
 
 func applyLintScalarOrList(cfg *LoadedConfig, field string, s directives.Setting) error {
@@ -633,11 +703,25 @@ func applyLintScalarOrList(cfg *LoadedConfig, field string, s directives.Setting
 
 		return nil
 	case "select":
-		return setRuleSelectorList(&cfg.Lint.Select, &cfg.LintDefined.Select, "lint.select", s.Value, false)
+		if err := setRuleSelectorList(&cfg.Lint.Select, &cfg.LintDefined.Select, "lint.select", s.Value, false); err != nil {
+			return err
+		}
+
+		cfg.Lint.ExtendSelect = nil
+		cfg.LintDefined.ExtendSelect = false
+
+		return nil
 	case "extend_select":
 		return setRuleSelectorList(&cfg.Lint.ExtendSelect, &cfg.LintDefined.ExtendSelect, "lint.extend_select", s.Value, true)
 	case "ignore":
-		return setRuleSelectorList(&cfg.Lint.Ignore, &cfg.LintDefined.Ignore, "lint.ignore", s.Value, false)
+		if err := setRuleSelectorList(&cfg.Lint.Ignore, &cfg.LintDefined.Ignore, "lint.ignore", s.Value, false); err != nil {
+			return err
+		}
+
+		cfg.Lint.ExtendIgnore = nil
+		cfg.LintDefined.ExtendIgnore = false
+
+		return nil
 	case "extend_ignore":
 		return setRuleSelectorList(&cfg.Lint.ExtendIgnore, &cfg.LintDefined.ExtendIgnore, "lint.extend_ignore", s.Value, true)
 	case "fixable":

@@ -124,6 +124,7 @@ type CheckOptions struct {
 	ClientLSP         *bqconfig.LSPOptions
 	ClientLSPDefined  bqconfig.LSPDefinedFields
 	Resolve           *bqconfig.ResolveMode
+	fallbackResolve   *bqconfig.ResolveMode
 	Store             *catalog.Store
 	StmtCache         *StmtArenaCache
 }
@@ -146,6 +147,7 @@ type InnerAnalyzeErr = sqlir.InnerAnalyzeResult
 type PreparedStatement struct {
 	ShadowSpan         syntax.ByteSpan
 	OrigSpan           syntax.ByteSpan
+	HasSemicolon       bool
 	SQL                string
 	ParseErr           error
 	ParseErrLine       int
@@ -321,9 +323,8 @@ func (l *Linter) CheckWithMeta(ctx context.Context, src string, opts CheckOption
 		modelRefs   []catalog.TableRef
 		routineRefs []catalog.TableRef
 	)
-	if parsed.eff.resolve && parsed.eff.store != nil {
-		defProj := parsed.eff.store.DefaultProject()
-		defDS := parsed.eff.store.DefaultDataset()
+	if (parsed.eff.resolve || parsed.anyStmtResolve) && parsed.eff.store != nil {
+		defProj, defDS := effectiveDefaultProjectDataset(parsed.eff, parsed.eff.store)
 		refs = CollectPreparedTableRefs(prepared, defProj, defDS)
 		modelRefs = CollectPreparedModelRefs(prepared, defProj, defDS)
 		routineRefs = CollectPreparedRoutineRefs(prepared, defProj, defDS)
@@ -363,7 +364,7 @@ func (l *Linter) CheckPrepared(ctx context.Context, input PreparedInput) ([]Diag
 		ClientLSP:         input.ClientLSP,
 		ClientLSPDefined:  input.ClientLSPDefined,
 		Store:             input.Store,
-		Resolve:           resolvePtr,
+		fallbackResolve:   resolvePtr,
 	})
 	if err != nil {
 		return nil, err
@@ -544,6 +545,10 @@ func (l *Linter) effectiveResolveMode(
 		return cfg.Lint.Resolve
 	}
 
+	if opts.fallbackResolve != nil {
+		return *opts.fallbackResolve
+	}
+
 	if prec.ClientLint != nil && prec.ClientLintDefined.Resolve {
 		return prec.ClientLint.Resolve
 	}
@@ -589,7 +594,7 @@ func (l *Linter) prepareInput(
 	opts CheckOptions,
 	eff effectiveConfig,
 ) (PreparedInput, error) {
-	return l.prepareInputWithMode(ctx, src, opts, eff, eff.resolve)
+	return l.prepareInputWithMode(ctx, src, opts, eff, true)
 }
 
 func precCLI(p bqconfig.PrecedenceInput) *bqconfig.LintOverrides {
@@ -654,13 +659,24 @@ func (l *Linter) checkPreparedWithConfig(
 	input PreparedInput,
 	eff effectiveConfig,
 ) ([]Diagnostic, error) {
+	diags, _, _, _, err := l.checkPreparedWithDirectives(ctx, input, eff)
+
+	return diags, err
+}
+
+func (l *Linter) checkPreparedWithDirectives(
+	ctx context.Context,
+	input PreparedInput,
+	eff effectiveConfig,
+) ([]Diagnostic, effectiveConfig, map[int]effectiveConfig, *bqconfig.DirectiveOverlay, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, effectiveConfig{}, nil, nil, err
 	}
 
 	if err := syntax.CheckSourceSize(len(input.Source)); err != nil {
-		return nil, err
+		return nil, effectiveConfig{}, nil, nil, err
 	}
+
 	li := input.LineIndex
 	if li == nil {
 		li = syntax.NewLineIndex(input.Source)
@@ -683,7 +699,13 @@ func (l *Linter) checkPreparedWithConfig(
 	)
 
 	if mask.Has(syntax.MaskHasDirective) {
-		dirOverlay = eff.loaded.ResolveDirectivesWithTokens(input.Source, tokens, mask, li, nil)
+		dirOverlay = eff.loaded.ResolveDirectivesWithTokens(
+			input.Source,
+			tokens,
+			mask,
+			li,
+			projectedStatementSpans(input),
+		)
 		if dirOverlay.File != eff.loaded {
 			eff = l.resolveEffectiveConfigForLoaded(eff.checkOpts, dirOverlay.File)
 		}
@@ -704,19 +726,19 @@ func (l *Linter) checkPreparedWithConfig(
 	}
 
 	out := make([]Diagnostic, 0, initCap)
-	out = appendCompilerDiagnostics(out, input, li, tokens)
+	out = appendCompilerDiagnostics(out, input, eff, stmtEffs, dirOverlay, li, tokens)
 
 	if noqa.FileSkipped() {
 		noqa.MarkFileSkipUsed()
 		sortDiagnostics(out)
 
-		return out, nil
+		return out, eff, stmtEffs, dirOverlay, nil
 	}
 
-	if eff.enabledRules.IsEmpty() && len(stmtEffs) == 0 {
+	if eff.enabledRules.IsEmpty() && !anyStmtRulesEnabled(stmtEffs) {
 		sortDiagnostics(out)
 
-		return out, nil
+		return out, eff, stmtEffs, dirOverlay, nil
 	}
 
 	out = l.runLintRules(ctx, out, input, eff, stmtEffs, dirOverlay, li, tokens, mask, noqa)
@@ -724,13 +746,122 @@ func (l *Linter) checkPreparedWithConfig(
 	// partial, and a caller that cached or published them would report a
 	// file as cleaner than it is.
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, effectiveConfig{}, nil, nil, err
 	}
 
 	sortDiagnostics(out)
 	l.lastDiagCount.Store(int64(len(out)))
 
-	return out, nil
+	return out, eff, stmtEffs, dirOverlay, nil
+}
+
+func projectedStatementSpans(input PreparedInput) []syntax.StatementSpan {
+	if len(input.Statements) == 0 {
+		if input.Projected.OffsetMap != nil || input.TriggerMask.Has(syntax.MaskHasJinja) {
+			return []syntax.StatementSpan{}
+		}
+
+		return nil
+	}
+
+	out := make([]syntax.StatementSpan, len(input.Statements))
+	for i := range input.Statements {
+		st := &input.Statements[i]
+		span := st.OrigSpan
+		if span.End <= span.Start && st.ShadowSpan.End > st.ShadowSpan.Start && input.Projected.OffsetMap == nil {
+			span = st.ShadowSpan
+		}
+
+		out[i] = syntax.StatementSpan{
+			Start:        span.Start,
+			End:          span.End,
+			HasSemicolon: st.HasSemicolon,
+		}
+	}
+
+	return out
+}
+
+func effectiveAtOffset(
+	base effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	origOffset int,
+) effectiveConfig {
+	if len(stmtEffs) == 0 || dirOverlay == nil {
+		return base
+	}
+
+	if si := dirOverlay.StatementAtOffset(origOffset); si >= 0 {
+		if ov, ok := stmtEffs[si]; ok {
+			return ov
+		}
+	}
+
+	return base
+}
+
+func effectiveDefaultProjectDataset(eff effectiveConfig, store *catalog.Store) (string, string) {
+	var defProj, defDS string
+	if store != nil {
+		defProj = store.DefaultProject()
+		defDS = store.DefaultDataset()
+	}
+
+	if eff.precInput.ClientLSP != nil {
+		if eff.precInput.ClientLSPDefined.DefaultProject {
+			defProj = eff.precInput.ClientLSP.DefaultProject
+		}
+
+		if eff.precInput.ClientLSPDefined.DefaultDataset {
+			defDS = eff.precInput.ClientLSP.DefaultDataset
+		}
+	}
+
+	if eff.loaded != nil && eff.loaded.LSP != nil {
+		if eff.loaded.LSPDefined.DefaultProject {
+			defProj = eff.loaded.LSP.DefaultProject
+		}
+
+		if eff.loaded.LSPDefined.DefaultDataset {
+			defDS = eff.loaded.LSP.DefaultDataset
+		}
+	}
+
+	return defProj, defDS
+}
+
+func anyStmtRulesEnabled(stmtEffs map[int]effectiveConfig) bool {
+	for _, se := range stmtEffs {
+		if !se.enabledRules.IsEmpty() {
+			return true
+		}
+	}
+
+	return false
+}
+
+func anyStmtResolves(stmtEffs map[int]effectiveConfig) bool {
+	for _, se := range stmtEffs {
+		if se.resolve {
+			return true
+		}
+	}
+
+	return false
+}
+
+func unionEnabledRules(eff effectiveConfig, stmtEffs map[int]effectiveConfig) effectiveConfig {
+	if len(stmtEffs) == 0 {
+		return eff
+	}
+
+	out := eff
+	for _, se := range stmtEffs {
+		out.enabledRules = out.enabledRules.Or(se.enabledRules)
+	}
+
+	return out
 }
 
 func (l *Linter) runLintRules(
@@ -753,16 +884,24 @@ func (l *Linter) runLintRules(
 	}
 
 	emit := func(st *PreparedStatement, f rules.Finding) {
-		if d, ok := l.findingToDiagnostic(input, li, noqa, eff, st, f); ok {
+		findingEff := eff
+		if len(stmtEffs) > 0 && dirOverlay != nil {
+			os, _ := mapFindingSpan(input, st, f.Span, f.IsOrigSpan)
+			findingEff = effectiveAtOffset(eff, stmtEffs, dirOverlay, os)
+		}
+
+		if d, ok := l.findingToDiagnostic(input, li, noqa, findingEff, st, f); ok {
 			out = append(out, d)
 		}
 	}
 
-	l.runLexicalRules(input, eff, tokens, mask, printOpts, ruleOptsFn, emit)
+	allEnabledEff := unionEnabledRules(eff, stmtEffs)
+
+	l.runLexicalRules(input, allEnabledEff, tokens, mask, printOpts, ruleOptsFn, emit)
 	out = l.runCachedStatementPass(ctx, out, input, eff, stmtEffs, li, noqa, printOpts, ruleOptsFn)
-	out = l.runBranchRules(out, input, eff, li, noqa, printOpts, ruleOptsFn)
-	l.runScriptRules(input, eff, printOpts, ruleOptsFn, emit)
-	out = l.appendNoqaDiagnostics(out, input, eff, li, mask, noqa)
+	out = l.runBranchRules(out, input, eff, stmtEffs, dirOverlay, li, noqa, printOpts, ruleOptsFn)
+	l.runScriptRules(input, eff, stmtEffs, dirOverlay, printOpts, ruleOptsFn, emit)
+	out = l.appendNoqaDiagnostics(out, input, eff, stmtEffs, dirOverlay, li, mask, noqa)
 	out = l.appendDirectiveDiagnostics(out, input, eff, dirOverlay, li)
 
 	return out
@@ -836,8 +975,8 @@ func (l *Linter) runCachedStatementPass(
 			)
 		}
 
-		nextTemps := collectCreatedTempTables(scriptTempTables, st.FlatAST)
-		if len(nextTemps) != len(scriptTempTables) {
+		nextTemps, tempsChanged := updateScriptTempTables(scriptTempTables, st.FlatAST)
+		if tempsChanged {
 			scriptTempTables = nextTemps
 			scriptTempDigest = digestNameSet(kh, scriptTempTables)
 		}
@@ -952,15 +1091,22 @@ func (l *Linter) evalCachedStatementFindings(
 ) []rules.Finding {
 	jinjaCF := stmtHasJinjaBlockTag(input, st)
 	var analyzeErrs []rules.AnalyzeError
-	if st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0 {
+	if eff.resolve && (st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0) {
 		analyzeErrs = stmtAnalyzeErrors(st)
+	}
+
+	effSt := st
+	if !eff.resolve && len(st.Resolved) > 0 {
+		copySt := *st
+		copySt.Resolved = nil
+		effSt = &copySt
 	}
 
 	key, cacheable := buildStmtLintCacheKey(
 		kh,
 		eff.stmtConfigDigest,
 		input.Source,
-		st,
+		effSt,
 		jinjaCF,
 		scriptTempDigest,
 		scriptVarDigest,
@@ -968,7 +1114,7 @@ func (l *Linter) evalCachedStatementFindings(
 	)
 
 	if cacheable {
-		if cached, hit := l.stmtLint.get(key, st.Resolved); hit {
+		if cached, hit := l.stmtLint.get(key, effSt.Resolved); hit {
 			return cached
 		}
 	}
@@ -976,21 +1122,41 @@ func (l *Linter) evalCachedStatementFindings(
 	scratch.rawFindings = scratch.rawFindings[:0]
 	scratch.hasOrigSpan = false
 	l.runStatementRulesWithState(
-		eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn,
+		eff, effSt, scriptTempTables, scriptVars, printOpts, ruleOptsFn,
 		jinjaCF, analyzeErrs, &scratch.astCtx, &scratch.stmtCtx, scratch.collector(),
 	)
 
 	if cacheable && !scratch.hasOrigSpan {
-		l.stmtLint.put(key, st.Resolved, scratch.rawFindings)
+		l.stmtLint.put(key, effSt.Resolved, scratch.rawFindings)
 	}
 
 	return scratch.rawFindings
+}
+
+func isRuleActiveInEffective(eff effectiveConfig, id RuleID) bool {
+	return eff.enabledRules.Has(id) && eff.severities[id] != bqconfig.SeverityOff
+}
+
+func isRuleActiveAnywhere(eff effectiveConfig, stmtEffs map[int]effectiveConfig, id RuleID) bool {
+	if isRuleActiveInEffective(eff, id) {
+		return true
+	}
+
+	for _, se := range stmtEffs {
+		if isRuleActiveInEffective(se, id) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (l *Linter) appendNoqaDiagnostics(
 	out []Diagnostic,
 	input PreparedInput,
 	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	li *syntax.LineIndex,
 	mask syntax.TokenTriggerMask,
 	noqa *SuppressionIndex,
@@ -999,90 +1165,152 @@ func (l *Linter) appendNoqaDiagnostics(
 		return out
 	}
 
+	out = l.appendBQL001Diagnostics(out, input, eff, stmtEffs, dirOverlay, li, noqa)
+	out = l.appendBQL002Diagnostics(out, input, eff, stmtEffs, dirOverlay, li, noqa)
+
+	return out
+}
+
+func (l *Linter) appendBQL001Diagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+) []Diagnostic {
+	idBQL001, ok := lookupRuleID("BQL001")
+	if !ok || !isRuleActiveAnywhere(eff, stmtEffs, idBQL001) || l.registry.bindings[idBQL001].CheckLexical != nil {
+		return out
+	}
+
+	m := &l.registry.rules[idBQL001]
 	srcLen := len(input.Source)
 
-	if idBQL001, ok := lookupRuleID("BQL001"); ok &&
-		eff.enabledRules.Has(idBQL001) &&
-		eff.severities[idBQL001] != bqconfig.SeverityOff &&
-		l.registry.bindings[idBQL001].CheckLexical == nil {
-		m := &l.registry.rules[idBQL001]
-		sev := eff.severities[idBQL001]
-		if sev == "" {
-			sev = bqconfig.SeverityWarning
-		}
+	unverifiable, blanketUnverifiable := l.unverifiableNoqaRules(input, eff)
+	branchUnverifiable, branchBlanketUnverifiable := l.secondaryBranchUnverifiableNoqaRules(input, eff, unverifiable, blanketUnverifiable)
 
-		unverifiable, blanketUnverifiable := l.unverifiableNoqaRules(input, eff)
-		branchUnverifiable, branchBlanketUnverifiable := l.secondaryBranchUnverifiableNoqaRules(input, eff, unverifiable, blanketUnverifiable)
-		unused := noqa.unusedDirectivesForRun(
-			unverifiable,
-			blanketUnverifiable,
-			input.Projected.Branches,
-			branchUnverifiable,
-			branchBlanketUnverifiable,
-		)
-		for _, u := range unused {
-			os := clampOffset(u.Span.Start, srcLen)
-			oe := clampOffset(max(u.Span.End, os), srcLen)
-			r := li.RangeAt(os, oe)
+	var dirUnverFn func(*NoqaDirective) (RuleSet, bool)
+	if len(stmtEffs) > 0 && dirOverlay != nil {
+		dirUnverFn = func(d *NoqaDirective) (RuleSet, bool) {
+			targetOff := clampOffset(noqa.directiveTargetOffset(d), srcLen)
+			dirEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, targetOff)
 
-			var fixes []Fix
-			if u.RemoveEdit.Start >= 0 && u.RemoveEdit.End > u.RemoveEdit.Start && u.RemoveEdit.End <= srcLen &&
-				!editViolatesJinjaI2(input, "BQL001", u.RemoveEdit) {
-				fixes = []Fix{{
-					Description:   "Remove unused noqa directive",
-					Applicability: ApplicabilitySafe,
-					Cosmetic:      true,
-					Edits:         []Edit{u.RemoveEdit},
-				}}
-			}
-
-			out = append(out, Diagnostic{
-				Code:     m.Code,
-				Slug:     m.Slug,
-				Category: m.Category,
-				Severity: sev,
-				Start:    os,
-				End:      oe,
-				Range:    toLinterRange(r),
-				Message:  fmt.Sprintf("unused suppression directive %q", u.Raw),
-				RuleTags: slices.Clone(m.Tags),
-				DocURL:   m.DocURL,
-				Fixes:    fixes,
-				NoqaEdit: nil,
-			})
+			return l.unverifiableNoqaRules(input, dirEff)
 		}
 	}
 
-	if idBQL002, ok := lookupRuleID("BQL002"); ok &&
-		eff.enabledRules.Has(idBQL002) &&
-		eff.severities[idBQL002] != bqconfig.SeverityOff &&
-		l.registry.bindings[idBQL002].CheckLexical == nil {
-		m := &l.registry.rules[idBQL002]
-		sev := eff.severities[idBQL002]
+	unused := noqa.unusedDirectivesForRunWith(
+		unverifiable,
+		blanketUnverifiable,
+		input.Projected.Branches,
+		branchUnverifiable,
+		branchBlanketUnverifiable,
+		dirUnverFn,
+	)
+	for _, u := range unused {
+		os := clampOffset(u.Span.Start, srcLen)
+		oe := clampOffset(max(u.Span.End, os), srcLen)
+
+		targetOff := clampOffset(u.targetOffset, srcLen)
+		dirEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, targetOff)
+		if !isRuleActiveInEffective(dirEff, idBQL001) {
+			continue
+		}
+
+		out = append(out, buildBQL001Diagnostic(input, li, m, u, dirEff.severities[idBQL001], os, oe, srcLen))
+	}
+
+	return out
+}
+
+func buildBQL001Diagnostic(
+	input PreparedInput,
+	li *syntax.LineIndex,
+	m *RuleMeta,
+	u UnusedNoqa,
+	sev bqconfig.Severity,
+	os, oe, srcLen int,
+) Diagnostic {
+	if sev == "" {
+		sev = bqconfig.SeverityWarning
+	}
+
+	var fixes []Fix
+	if u.RemoveEdit.Start >= 0 && u.RemoveEdit.End > u.RemoveEdit.Start && u.RemoveEdit.End <= srcLen &&
+		!editViolatesJinjaI2(input, "BQL001", u.RemoveEdit) {
+		fixes = []Fix{{
+			Description:   "Remove unused noqa directive",
+			Applicability: ApplicabilitySafe,
+			Cosmetic:      true,
+			Edits:         []Edit{u.RemoveEdit},
+		}}
+	}
+
+	return Diagnostic{
+		Code:     m.Code,
+		Slug:     m.Slug,
+		Category: m.Category,
+		Severity: sev,
+		Start:    os,
+		End:      oe,
+		Range:    toLinterRange(li.RangeAt(os, oe)),
+		Message:  fmt.Sprintf("unused suppression directive %q", u.Raw),
+		RuleTags: slices.Clone(m.Tags),
+		DocURL:   m.DocURL,
+		Fixes:    fixes,
+		NoqaEdit: nil,
+	}
+}
+
+func (l *Linter) appendBQL002Diagnostics(
+	out []Diagnostic,
+	input PreparedInput,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	li *syntax.LineIndex,
+	noqa *SuppressionIndex,
+) []Diagnostic {
+	idBQL002, ok := lookupRuleID("BQL002")
+	if !ok || !isRuleActiveAnywhere(eff, stmtEffs, idBQL002) || l.registry.bindings[idBQL002].CheckLexical != nil {
+		return out
+	}
+
+	m := &l.registry.rules[idBQL002]
+	srcLen := len(input.Source)
+
+	for _, e := range noqa.UnknownEntries() {
+		os := clampOffset(e.Span.Start, srcLen)
+		oe := clampOffset(max(e.Span.End, os), srcLen)
+
+		dirEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, os)
+		if !isRuleActiveInEffective(dirEff, idBQL002) {
+			continue
+		}
+
+		sev := dirEff.severities[idBQL002]
 		if sev == "" {
 			sev = bqconfig.SeverityWarning
 		}
 
-		for _, e := range noqa.UnknownEntries() {
-			os := clampOffset(e.Span.Start, srcLen)
-			oe := clampOffset(max(e.Span.End, os), srcLen)
-			r := li.RangeAt(os, oe)
+		r := li.RangeAt(os, oe)
 
-			out = append(out, Diagnostic{
-				Code:     m.Code,
-				Slug:     m.Slug,
-				Category: m.Category,
-				Severity: sev,
-				Start:    os,
-				End:      oe,
-				Range:    toLinterRange(r),
-				Message:  fmt.Sprintf("unknown rule code %q in suppression directive", e.Raw),
-				RuleTags: slices.Clone(m.Tags),
-				DocURL:   m.DocURL,
-				Fixes:    nil,
-				NoqaEdit: nil,
-			})
-		}
+		out = append(out, Diagnostic{
+			Code:     m.Code,
+			Slug:     m.Slug,
+			Category: m.Category,
+			Severity: sev,
+			Start:    os,
+			End:      oe,
+			Range:    toLinterRange(r),
+			Message:  fmt.Sprintf("unknown rule code %q in suppression directive", e.Raw),
+			RuleTags: slices.Clone(m.Tags),
+			DocURL:   m.DocURL,
+			Fixes:    nil,
+			NoqaEdit: nil,
+		})
 	}
 
 	return out
@@ -1215,59 +1443,146 @@ func isProceduralContainerKind(kind googlesql.ASTNodeKind) bool {
 	}
 }
 
-func hasAllTempTableKeys(existing map[string]struct{}, temps []sqlir.TempTableEntry) bool {
-	for _, tt := range temps {
-		if tt.LowerPath == "" {
-			continue
-		}
+func dropStatementIsTable(payload string) bool {
+	obj, _, _ := strings.Cut(strings.TrimSpace(payload), "|")
 
-		if _, ok := existing[tt.LowerPath]; !ok {
-			return false
-		}
-
-		if len(tt.Parts) == 1 {
-			if _, ok := existing["_session."+tt.LowerPath]; !ok {
-				return false
-			}
-		} else if len(tt.Parts) == 2 && strings.EqualFold(tt.Parts[0], "_session") {
-			if _, ok := existing[strings.ToLower(tt.Parts[1])]; !ok {
-				return false
-			}
-		}
-	}
-
-	return true
+	return strings.EqualFold(obj, "TABLE")
 }
 
-func collectCreatedTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) map[string]struct{} {
-	if flatAST == nil || !flatAST.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) {
-		return existing
+func tempTableNameKeys(parts []string) (lowerPath, sessionAlias string) {
+	if len(parts) == 0 {
+		return "", ""
 	}
 
-	temps := flatAST.Scope().TempTables()
-	if len(temps) == 0 || hasAllTempTableKeys(existing, temps) {
-		return existing
+	lowerParts := make([]string, len(parts))
+	for i, p := range parts {
+		lowerParts[i] = strings.ToLower(p)
 	}
 
-	next := make(map[string]struct{}, len(existing)+len(temps)*2)
-	for k := range existing {
-		next[k] = struct{}{}
+	lowerPath = strings.Join(lowerParts, ".")
+	if len(lowerParts) == 1 {
+		sessionAlias = "_session." + lowerPath
+	} else if len(lowerParts) == 2 && lowerParts[0] == "_session" {
+		sessionAlias = lowerParts[1]
 	}
 
-	for _, tt := range temps {
-		if tt.LowerPath == "" {
+	return lowerPath, sessionAlias
+}
+
+type tempTableMutation struct {
+	create       bool
+	lowerPath    string
+	sessionAlias string
+}
+
+func extractTempTableMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMutation, bool) {
+	var isCreate bool
+	switch flatAST.Kind(uid) {
+	case googlesql.ASTNodeKindAstCreateTableStatement:
+		if flatAST.Nodes[uid].Flags&sqlir.FlagTemp == 0 {
+			return tempTableMutation{}, false
+		}
+		isCreate = true
+	case googlesql.ASTNodeKindAstDropStatement:
+		if !dropStatementIsTable(flatAST.Payload(uid)) {
+			return tempTableMutation{}, false
+		}
+	default:
+		return tempTableMutation{}, false
+	}
+
+	pathID := flatAST.ChildByKind(uid, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == sqlir.InvalidNode {
+		return tempTableMutation{}, false
+	}
+
+	lp, sa := tempTableNameKeys(flatAST.PathParts(pathID))
+	if lp == "" {
+		return tempTableMutation{}, false
+	}
+
+	return tempTableMutation{create: isCreate, lowerPath: lp, sessionAlias: sa}, true
+}
+
+// updateScriptTempTables applies CREATE TEMP TABLE and DROP TABLE events in
+// node-index (source) order across flatAST, returning the updated temp-table
+// name set and whether the set changed relative to existing.
+func updateScriptTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST) (map[string]struct{}, bool) {
+	if flatAST == nil {
+		return existing, false
+	}
+
+	if !flatAST.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) &&
+		!flatAST.HasKind(googlesql.ASTNodeKindAstDropStatement) {
+		return existing, false
+	}
+
+	var (
+		next    map[string]struct{}
+		changed bool
+	)
+
+	for id := range flatAST.Nodes {
+		mut, ok := extractTempTableMutation(flatAST, uint32(id))
+		if !ok {
 			continue
 		}
 
-		next[tt.LowerPath] = struct{}{}
-		if len(tt.Parts) == 1 {
-			next["_session."+tt.LowerPath] = struct{}{}
-		} else if len(tt.Parts) == 2 && strings.EqualFold(tt.Parts[0], "_session") {
-			next[strings.ToLower(tt.Parts[1])] = struct{}{}
+		cur := existing
+		if next != nil {
+			cur = next
 		}
+
+		if !tempTableMutationChangesSet(cur, mut) {
+			continue
+		}
+
+		if next == nil {
+			next = make(map[string]struct{}, len(existing)+4)
+			for k := range existing {
+				next[k] = struct{}{}
+			}
+		}
+
+		applyTempTableMutation(next, mut)
+		changed = true
 	}
 
-	return next
+	if !changed {
+		return existing, false
+	}
+
+	return next, true
+}
+
+func tempTableMutationChangesSet(cur map[string]struct{}, mut tempTableMutation) bool {
+	_, hasLP := cur[mut.lowerPath]
+	hasSA := false
+	if mut.sessionAlias != "" {
+		_, hasSA = cur[mut.sessionAlias]
+	}
+
+	if mut.create {
+		return !hasLP || (mut.sessionAlias != "" && !hasSA)
+	}
+
+	return hasLP || hasSA
+}
+
+func applyTempTableMutation(set map[string]struct{}, mut tempTableMutation) {
+	if mut.create {
+		set[mut.lowerPath] = struct{}{}
+		if mut.sessionAlias != "" {
+			set[mut.sessionAlias] = struct{}{}
+		}
+
+		return
+	}
+
+	delete(set, mut.lowerPath)
+	if mut.sessionAlias != "" {
+		delete(set, mut.sessionAlias)
+	}
 }
 
 // collectDeclaredVars returns existing extended with the lower-cased names of
@@ -1358,18 +1673,25 @@ func (l *Linter) runStatementRules(
 	emit func(*PreparedStatement, rules.Finding),
 ) {
 	var (
-		astCtx      rules.ASTContext
-		stmtCtx     rules.StmtContext
-		analyzeErrs []rules.AnalyzeError
+		astCtx  rules.ASTContext
+		stmtCtx rules.StmtContext
 	)
 
-	if st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0 {
+	var analyzeErrs []rules.AnalyzeError
+	if eff.resolve && (st.AnalyzeErr != nil || len(st.InnerAnalyzeErrs) > 0) {
 		analyzeErrs = stmtAnalyzeErrors(st)
+	}
+
+	effSt := st
+	if !eff.resolve && len(st.Resolved) > 0 {
+		copySt := *st
+		copySt.Resolved = nil
+		effSt = &copySt
 	}
 
 	l.runStatementRulesWithState(
 		eff,
-		st,
+		effSt,
 		scriptTempTables,
 		scriptVars,
 		printOpts,
@@ -1397,7 +1719,7 @@ func (l *Linter) runStatementASTRules(
 	}
 
 	astActive := eff.enabledRules
-	if len(st.Resolved) == 0 {
+	if !eff.resolve || len(st.Resolved) == 0 {
 		astActive = astActive.AndNot(l.registry.resolutionRequired)
 	}
 
@@ -1411,7 +1733,7 @@ func (l *Linter) runStatementASTRules(
 	}
 
 	var primaryResolved *sqlir.FlatResolved
-	if len(st.Resolved) > 0 && !isProceduralContainerKind(st.FlatAST.Kind(0)) {
+	if eff.resolve && len(st.Resolved) > 0 && !isProceduralContainerKind(st.FlatAST.Kind(0)) {
 		primaryResolved = st.Resolved[0]
 	}
 
@@ -1454,7 +1776,11 @@ func (l *Linter) runStatementRulesWithState(
 
 	stmtCtx.StmtSQL = st.SQL
 	stmtCtx.FlatAST = st.FlatAST
-	stmtCtx.Resolved = st.Resolved
+	if eff.resolve {
+		stmtCtx.Resolved = st.Resolved
+	} else {
+		stmtCtx.Resolved = nil
+	}
 	stmtCtx.ScriptTempTables = scriptTempTables
 	stmtCtx.ScriptVars = scriptVars
 	stmtCtx.HasExprPlaceholder = st.HasExprPlaceholder
@@ -1473,8 +1799,8 @@ func (l *Linter) runStatementRulesWithState(
 		}
 
 		m := &l.registry.rules[id]
-		if m.ResolutionMode == ResolutionRequired && len(st.Resolved) == 0 &&
-			(!b.RunOnAnalyzeError || len(stmtCtx.AnalyzeErrors) == 0) {
+		if m.ResolutionMode == ResolutionRequired && (!eff.resolve || (len(st.Resolved) == 0 &&
+			(!b.RunOnAnalyzeError || len(stmtCtx.AnalyzeErrors) == 0))) {
 			return true
 		}
 
@@ -1544,11 +1870,14 @@ func releaseScriptStmts(holder *[]rules.ScriptStmt, buf []rules.ScriptStmt) {
 func (l *Linter) runScriptRules(
 	input PreparedInput,
 	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	printOpts *formatter.PrintOptions,
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	emit func(*PreparedStatement, rules.Finding),
 ) {
-	active := eff.enabledRules
+	allEff := unionEnabledRules(eff, stmtEffs)
+	active := allEff.enabledRules
 	if l.registry == globalRegistry {
 		active = active.And(l.registry.hasScriptHandler)
 		if active.IsEmpty() {
@@ -1556,7 +1885,7 @@ func (l *Linter) runScriptRules(
 		}
 	}
 
-	if !hasAnyResolved(input.Statements) {
+	if (!eff.resolve && !anyStmtResolves(stmtEffs)) || !hasAnyResolved(input.Statements) {
 		active = active.AndNot(l.registry.resolutionRequired)
 		if active.IsEmpty() {
 			return
@@ -1580,17 +1909,7 @@ func (l *Linter) runScriptRules(
 		}
 
 		if !built {
-			holder, scriptStmts = acquireScriptStmts(len(input.Statements))
-			for i := range input.Statements {
-				st := &input.Statements[i]
-				scriptStmts[i] = rules.ScriptStmt{
-					SQL:        st.SQL,
-					ShadowSpan: st.ShadowSpan,
-					OrigSpan:   st.OrigSpan,
-					FlatAST:    st.FlatAST,
-					Resolved:   st.Resolved,
-				}
-			}
+			holder, scriptStmts = buildScriptStmts(input.Statements, eff, stmtEffs, dirOverlay)
 			scCtx = rules.ScriptContext{
 				FilePath:    input.Filename,
 				Source:      input.Source,
@@ -1614,6 +1933,39 @@ func (l *Linter) runScriptRules(
 	if built {
 		releaseScriptStmts(holder, scriptStmts)
 	}
+}
+
+func buildScriptStmts(
+	stmts []PreparedStatement,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+) (*[]rules.ScriptStmt, []rules.ScriptStmt) {
+	holder, scriptStmts := acquireScriptStmts(len(stmts))
+	for i := range stmts {
+		st := &stmts[i]
+		stEff := eff
+		if len(stmtEffs) > 0 && dirOverlay != nil {
+			if ov, ok := stmtEffs[i]; ok {
+				stEff = ov
+			}
+		}
+
+		var resolved []*sqlir.FlatResolved
+		if stEff.resolve {
+			resolved = st.Resolved
+		}
+
+		scriptStmts[i] = rules.ScriptStmt{
+			SQL:        st.SQL,
+			ShadowSpan: st.ShadowSpan,
+			OrigSpan:   st.OrigSpan,
+			FlatAST:    st.FlatAST,
+			Resolved:   resolved,
+		}
+	}
+
+	return holder, scriptStmts
 }
 
 // scriptTriggers returns the union of the lexical triggers and node kinds of
@@ -1749,6 +2101,9 @@ func mapFindingSpan(
 func appendCompilerDiagnostics(
 	out []Diagnostic,
 	input PreparedInput,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	li *syntax.LineIndex,
 	tokens []syntax.Token,
 ) []Diagnostic {
@@ -1760,6 +2115,11 @@ func appendCompilerDiagnostics(
 				out = append(out, d)
 			}
 
+			continue
+		}
+
+		stmtEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, st.OrigSpan.Start)
+		if !stmtEff.resolve {
 			continue
 		}
 

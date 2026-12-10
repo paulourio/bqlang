@@ -123,7 +123,7 @@ func (l *Linter) FixPrepared(ctx context.Context, input PreparedInput, opts FixO
 
 	if opts.Resolve == nil && input.ResolveMode != "" {
 		rm := input.ResolveMode
-		opts.Resolve = &rm
+		opts.fallbackResolve = &rm
 	}
 
 	return l.runFixLoop(ctx, input.Source, &input, opts)
@@ -141,6 +141,9 @@ type fixLoopState struct {
 	origInput        PreparedInput
 	curInput         PreparedInput
 	cachedPrepared   *PreparedInput
+	curEff           effectiveConfig
+	curStmtEffs      map[int]effectiveConfig
+	curDirOverlay    *bqconfig.DirectiveOverlay
 	seenHashes       map[[32]byte]struct{}
 	appliedByRule    map[string]int
 	appliedFixes     []AppliedFix
@@ -192,6 +195,7 @@ func (l *Linter) runFixLoop(
 	state := &fixLoopState{
 		origSrc:          origSrc,
 		curSrc:           origSrc,
+		curEff:           eff,
 		seenHashes:       map[[32]byte]struct{}{sha256.Sum256([]byte(origSrc)): {}},
 		appliedByRule:    make(map[string]int),
 		quarantinedCodes: make(map[string]string),
@@ -202,9 +206,9 @@ func (l *Linter) runFixLoop(
 			return nil, ctxErr
 		}
 
-		done, cycleErr := l.stepFixIteration(ctx, iter, initialPrepared, opts, eff, settings, state)
+		done, cycleErr := l.stepFixIteration(ctx, iter, initialPrepared, opts, eff, state)
 		if cycleErr != nil {
-			return state.result(eff), cycleErr
+			return state.result(), cycleErr
 		}
 
 		if done {
@@ -214,11 +218,11 @@ func (l *Linter) runFixLoop(
 		}
 	}
 
-	if err := l.finalizeFixLoop(ctx, opts, eff, settings, state); err != nil {
+	if err := l.finalizeFixLoop(ctx, opts, eff, state); err != nil {
 		return nil, err
 	}
 
-	return state.result(eff), nil
+	return state.result(), nil
 }
 
 func (l *Linter) stepFixIteration(
@@ -227,10 +231,9 @@ func (l *Linter) stepFixIteration(
 	initialPrepared *PreparedInput,
 	opts FixOptions,
 	eff effectiveConfig,
-	settings fixLoopSettings,
 	state *fixLoopState,
 ) (done bool, err error) {
-	curInput, diags, err := l.prepareForFixIteration(
+	curInput, diags, curEff, curStmtEffs, curDirOverlay, err := l.prepareForFixIteration(
 		ctx, iter, state.curSrc, initialPrepared, state.cachedPrepared, opts.CheckOptions, eff,
 	)
 	if err != nil {
@@ -239,25 +242,33 @@ func (l *Linter) stepFixIteration(
 
 	state.curInput = curInput
 	state.cachedPrepared = nil
+	state.curEff = curEff
+	state.curStmtEffs = curStmtEffs
+	state.curDirOverlay = curDirOverlay
 	state.diags = diags
 	if iter == 0 {
 		state.origInput = curInput
 	}
 
-	return l.planAndApplyBatch(ctx, opts, eff, settings, state)
+	return l.planAndApplyBatch(ctx, opts, curEff, state)
 }
 
 func (l *Linter) planAndApplyBatch(
 	ctx context.Context,
 	opts FixOptions,
 	eff effectiveConfig,
-	settings fixLoopSettings,
 	state *fixLoopState,
 ) (done bool, err error) {
 	for {
-		activeFixable := eff.fixableRules.AndNot(state.quarantinedSet)
-		batchCands, batchEdits := selectFixBatch(
-			state.curInput, state.diags, activeFixable, state.quarantinedCodes, settings.unsafeFixes,
+		batchCands, batchEdits := selectFixBatchWithOverlay(
+			state.curInput,
+			state.diags,
+			opts,
+			eff,
+			state.curStmtEffs,
+			state.curDirOverlay,
+			state.quarantinedSet,
+			state.quarantinedCodes,
 		)
 		if len(batchEdits) == 0 {
 			return true, nil
@@ -344,7 +355,6 @@ func (l *Linter) finalizeFixLoop(
 	ctx context.Context,
 	opts FixOptions,
 	eff effectiveConfig,
-	settings fixLoopSettings,
 	state *fixLoopState,
 ) error {
 	var (
@@ -353,15 +363,25 @@ func (l *Linter) finalizeFixLoop(
 		preFormatDiags  []Diagnostic
 		preFormatCached *PreparedInput
 	)
+	formatEff := state.curEff
+	var (
+		preFormatEff        effectiveConfig
+		preFormatStmtEffs   map[int]effectiveConfig
+		preFormatDirOverlay *bqconfig.DirectiveOverlay
+	)
 	if state.curSrc != state.origSrc {
+		formatSettings := resolveFixLoopSettings(opts, formatEff)
 		formattedSrc, formattedChanged := l.applyFormatAfterFix(
-			state.origSrc, state.curSrc, state.origInput, state.curInput, eff, settings,
+			state.origSrc, state.curSrc, state.origInput, state.curInput, formatEff, formatSettings,
 		)
 		if formattedChanged {
 			preFormatSrc = state.curSrc
 			preFormatInput = state.curInput
 			preFormatDiags = state.diags
 			preFormatCached = state.cachedPrepared
+			preFormatEff = state.curEff
+			preFormatStmtEffs = state.curStmtEffs
+			preFormatDirOverlay = state.curDirOverlay
 			state.curSrc = formattedSrc
 			state.formatted = true
 			state.cachedPrepared = nil
@@ -372,19 +392,28 @@ func (l *Linter) finalizeFixLoop(
 		return nil
 	}
 
-	curInput, diags, err := l.checkFixLoopSource(ctx, state.curSrc, state.cachedPrepared, opts.CheckOptions, eff)
+	curInput, diags, curEff, curStmtEffs, curDirOverlay, err := l.checkFixLoopSource(
+		ctx, state.curSrc, state.cachedPrepared, opts.CheckOptions, eff,
+	)
 	if err != nil {
 		return err
 	}
 
 	state.curInput = curInput
+	state.curEff = curEff
+	state.curStmtEffs = curStmtEffs
+	state.curDirOverlay = curDirOverlay
 	if !state.formatted {
 		state.diags = diags
 
 		return nil
 	}
 
-	return l.finishFormattedFixCheck(ctx, opts, eff, state, preFormatSrc, preFormatInput, preFormatDiags, preFormatCached, diags)
+	return l.finishFormattedFixCheck(
+		ctx, opts, eff, state,
+		preFormatSrc, preFormatInput, preFormatDiags, preFormatCached,
+		preFormatEff, preFormatStmtEffs, preFormatDirOverlay, diags,
+	)
 }
 
 func (l *Linter) finishFormattedFixCheck(
@@ -396,13 +425,21 @@ func (l *Linter) finishFormattedFixCheck(
 	preFormatInput PreparedInput,
 	preFormatDiags []Diagnostic,
 	preFormatCached *PreparedInput,
+	preFormatEff effectiveConfig,
+	preFormatStmtEffs map[int]effectiveConfig,
+	preFormatDirOverlay *bqconfig.DirectiveOverlay,
 	postDiags []Diagnostic,
 ) error {
 	baselineDiags := preFormatDiags
 	baselineInput := preFormatInput
+	baselineEff := preFormatEff
+	baselineStmtEffs := preFormatStmtEffs
+	baselineOverlay := preFormatDirOverlay
 	if !state.converged {
 		var err error
-		baselineInput, baselineDiags, err = l.checkFixLoopSource(ctx, preFormatSrc, preFormatCached, opts.CheckOptions, eff)
+		baselineInput, baselineDiags, baselineEff, baselineStmtEffs, baselineOverlay, err = l.checkFixLoopSource(
+			ctx, preFormatSrc, preFormatCached, opts.CheckOptions, eff,
+		)
 		if err != nil {
 			return err
 		}
@@ -414,6 +451,9 @@ func (l *Linter) finishFormattedFixCheck(
 		state.curSrc = preFormatSrc
 		state.curInput = baselineInput
 		state.diags = baselineDiags
+		state.curEff = baselineEff
+		state.curStmtEffs = baselineStmtEffs
+		state.curDirOverlay = baselineOverlay
 		state.formatted = false
 
 		return nil
@@ -430,21 +470,21 @@ func (l *Linter) checkFixLoopSource(
 	cached *PreparedInput,
 	opts CheckOptions,
 	eff effectiveConfig,
-) (PreparedInput, []Diagnostic, error) {
+) (PreparedInput, []Diagnostic, effectiveConfig, map[int]effectiveConfig, *bqconfig.DirectiveOverlay, error) {
 	if cached != nil {
-		diags, err := l.checkPreparedWithConfig(ctx, *cached, eff)
+		diags, curEff, stmtEffs, dirOverlay, err := l.checkPreparedWithDirectives(ctx, *cached, eff)
 
-		return *cached, diags, err
+		return *cached, diags, curEff, stmtEffs, dirOverlay, err
 	}
 
 	prepared, err := l.prepareInput(ctx, src, opts, eff)
 	if err != nil {
-		return PreparedInput{}, nil, err
+		return PreparedInput{}, nil, effectiveConfig{}, nil, nil, err
 	}
 
-	diags, err := l.checkPreparedWithConfig(ctx, prepared, eff)
+	diags, curEff, stmtEffs, dirOverlay, err := l.checkPreparedWithDirectives(ctx, prepared, eff)
 
-	return prepared, diags, err
+	return prepared, diags, curEff, stmtEffs, dirOverlay, err
 }
 
 func formatIntroducedDiagnostics(before, after []Diagnostic) bool {
@@ -468,17 +508,18 @@ func formatIntroducedDiagnostics(before, after []Diagnostic) bool {
 	return false
 }
 
-func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
-	skipped := collectSkippedFixes(s.curInput, s.diags, eff.fixableRules, s.quarantinedCodes)
+func (s *fixLoopState) result() *FixResult {
+	skipped := collectSkippedFixesWithOverlay(
+		s.curInput, s.diags, s.curEff, s.curStmtEffs, s.curDirOverlay, s.quarantinedCodes,
+	)
 
 	var (
 		refs        []catalog.TableRef
 		modelRefs   []catalog.TableRef
 		routineRefs []catalog.TableRef
 	)
-	if eff.resolve && eff.store != nil {
-		defProj := eff.store.DefaultProject()
-		defDS := eff.store.DefaultDataset()
+	if s.curEff.resolve && s.curEff.store != nil {
+		defProj, defDS := effectiveDefaultProjectDataset(s.curEff, s.curEff.store)
 		refs = CollectPreparedTableRefs(s.curInput, defProj, defDS)
 		modelRefs = CollectPreparedModelRefs(s.curInput, defProj, defDS)
 		routineRefs = CollectPreparedRoutineRefs(s.curInput, defProj, defDS)
@@ -501,10 +542,12 @@ func (s *fixLoopState) result(eff effectiveConfig) *FixResult {
 	}
 }
 
-func collectSkippedFixes(
+func collectSkippedFixesWithOverlay(
 	input PreparedInput,
 	diags []Diagnostic,
-	fixableRules RuleSet,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	quarantinedCodes map[string]string,
 ) []SkippedFix {
 	var out []SkippedFix
@@ -515,13 +558,14 @@ func collectSkippedFixes(
 			continue
 		}
 
+		stmtEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, d.Start)
 		codeUpper := strings.ToUpper(strings.TrimSpace(d.Code))
 		for _, fx := range d.Fixes {
 			if fx.Applicability == ApplicabilityNone {
 				continue
 			}
 
-			reason := classifySkipReason(input, d.Code, codeUpper, fx, fixableRules, quarantinedCodes)
+			reason := classifySkipReason(input, d.Code, codeUpper, fx, stmtEff.fixableRules, quarantinedCodes)
 			if reason == "" {
 				continue
 			}
@@ -629,32 +673,32 @@ func (l *Linter) prepareForFixIteration(
 	cachedPrepared *PreparedInput,
 	opts CheckOptions,
 	eff effectiveConfig,
-) (PreparedInput, []Diagnostic, error) {
+) (PreparedInput, []Diagnostic, effectiveConfig, map[int]effectiveConfig, *bqconfig.DirectiveOverlay, error) {
 	if iter == 0 && initialPrepared != nil {
 		prepared, err := l.normalizePreparedForFix(ctx, *initialPrepared, opts, eff)
 		if err != nil {
-			return PreparedInput{}, nil, err
+			return PreparedInput{}, nil, effectiveConfig{}, nil, nil, err
 		}
 
-		diags, err := l.checkPreparedWithConfig(ctx, prepared, eff)
+		diags, curEff, stmtEffs, dirOverlay, err := l.checkPreparedWithDirectives(ctx, prepared, eff)
 
-		return prepared, diags, err
+		return prepared, diags, curEff, stmtEffs, dirOverlay, err
 	}
 
 	if cachedPrepared != nil {
-		diags, err := l.checkPreparedWithConfig(ctx, *cachedPrepared, eff)
+		diags, curEff, stmtEffs, dirOverlay, err := l.checkPreparedWithDirectives(ctx, *cachedPrepared, eff)
 
-		return *cachedPrepared, diags, err
+		return *cachedPrepared, diags, curEff, stmtEffs, dirOverlay, err
 	}
 
 	prepared, err := l.prepareInput(ctx, curSrc, opts, eff)
 	if err != nil {
-		return PreparedInput{}, nil, err
+		return PreparedInput{}, nil, effectiveConfig{}, nil, nil, err
 	}
 
-	diags, err := l.checkPreparedWithConfig(ctx, prepared, eff)
+	diags, curEff, stmtEffs, dirOverlay, err := l.checkPreparedWithDirectives(ctx, prepared, eff)
 
-	return prepared, diags, err
+	return prepared, diags, curEff, stmtEffs, dirOverlay, err
 }
 
 func (l *Linter) normalizePreparedForFix(
@@ -718,6 +762,28 @@ func selectFixBatch(
 	unsafeFixes bool,
 ) ([]fixCandidate, []Edit) {
 	cands := collectEligibleFixes(input, diags, fixableRules, quarantinedCodes, unsafeFixes)
+
+	return selectBatchFromCandidates(input.Source, cands)
+}
+
+func selectFixBatchWithOverlay(
+	input PreparedInput,
+	diags []Diagnostic,
+	opts FixOptions,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	quarantinedSet RuleSet,
+	quarantinedCodes map[string]string,
+) ([]fixCandidate, []Edit) {
+	cands := collectEligibleFixesWithOverlay(
+		input, diags, opts, eff, stmtEffs, dirOverlay, quarantinedSet, quarantinedCodes,
+	)
+
+	return selectBatchFromCandidates(input.Source, cands)
+}
+
+func selectBatchFromCandidates(src string, cands []fixCandidate) ([]fixCandidate, []Edit) {
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -748,7 +814,7 @@ func selectFixBatch(
 		return nil, nil
 	}
 
-	_, batchEdits := reconcileBatchCandidatesI3(input.Source, batchCands)
+	_, batchEdits := reconcileBatchCandidatesI3(src, batchCands)
 
 	return batchCands, batchEdits
 }
@@ -995,6 +1061,23 @@ func extractAL05FixAlias(fx Fix) (string, bool) {
 	return "", false
 }
 
+func resolveUnsafeFixesForEffective(opts FixOptions, eff effectiveConfig) bool {
+	if opts.UnsafeFixes {
+		return true
+	}
+
+	switch {
+	case eff.precInput.CLI != nil && eff.precInput.CLI.UnsafeFixes != nil:
+		return *eff.precInput.CLI.UnsafeFixes
+	case eff.lint != nil:
+		return eff.lint.UnsafeFixes
+	case eff.loaded != nil && eff.loaded.Lint != nil:
+		return eff.loaded.Lint.UnsafeFixes
+	default:
+		return false
+	}
+}
+
 func collectEligibleFixes(
 	input PreparedInput,
 	diags []Diagnostic,
@@ -1025,6 +1108,50 @@ func collectEligibleFixes(
 		}
 
 		if cand, ok := firstEligibleFix(input, srcLen, d, ruleID, unsafeFixes); ok {
+			cands = append(cands, cand)
+		}
+	}
+
+	return cands
+}
+
+func collectEligibleFixesWithOverlay(
+	input PreparedInput,
+	diags []Diagnostic,
+	opts FixOptions,
+	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
+	quarantinedSet RuleSet,
+	quarantinedCodes map[string]string,
+) []fixCandidate {
+	var cands []fixCandidate
+	srcLen := len(input.Source)
+
+	for _, d := range diags {
+		codeUpper := strings.ToUpper(strings.TrimSpace(d.Code))
+		if codeUpper == "SYNTAX" || codeUpper == "SEMANTIC" {
+			continue
+		}
+
+		if _, q := quarantinedCodes[codeUpper]; q {
+			continue
+		}
+
+		stmtEff := effectiveAtOffset(eff, stmtEffs, dirOverlay, d.Start)
+		fixable := stmtEff.fixableRules.AndNot(quarantinedSet)
+
+		ruleID := InvalidRuleID
+		if id, ok := lookupRuleID(d.Code); ok {
+			if !fixable.Has(id) {
+				continue
+			}
+
+			ruleID = id
+		}
+
+		stmtUnsafe := resolveUnsafeFixesForEffective(opts, stmtEff)
+		if cand, ok := firstEligibleFix(input, srcLen, d, ruleID, stmtUnsafe); ok {
 			cands = append(cands, cand)
 		}
 	}

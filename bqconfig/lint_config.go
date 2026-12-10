@@ -1095,24 +1095,24 @@ func rebaseLintOptions(src *LintOptions, fromBaseDir, toBaseDir string) *LintOpt
 		return out
 	}
 
-	relChild, err := filepath.Rel(fromBaseDir, toBaseDir)
-	if err != nil {
-		return out
+	absFrom, absTo := fromBaseDir, toBaseDir
+	if filepath.IsAbs(fromBaseDir) != filepath.IsAbs(toBaseDir) {
+		if a, err := filepath.Abs(fromBaseDir); err == nil {
+			absFrom = a
+		}
+
+		if b, err := filepath.Abs(toBaseDir); err == nil {
+			absTo = b
+		}
 	}
 
-	relSlash := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(relChild)), "\\", "/")
-	if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
-		return out
-	}
-
-	dirSegs := strings.Split(relSlash, "/")
-	out.Exclude = rebaseGlobSlice(out.Exclude, dirSegs)
-	out.ExtendExclude = rebaseGlobSlice(out.ExtendExclude, dirSegs)
+	out.Exclude = rebaseGlobSlice(out.Exclude, absFrom, absTo)
+	out.ExtendExclude = rebaseGlobSlice(out.ExtendExclude, absFrom, absTo)
 
 	if len(out.PerFileIgnores) > 0 {
 		rebasedIgnores := make(map[string][]string, len(out.PerFileIgnores))
 		for pat, rules := range out.PerFileIgnores {
-			for _, rebasedPat := range rebaseGlob(pat, dirSegs) {
+			for _, rebasedPat := range rebaseGlobWithDirs(pat, absFrom, absTo) {
 				rebasedIgnores[rebasedPat] = appendUniqueStrings(rebasedIgnores[rebasedPat], rules)
 			}
 		}
@@ -1123,20 +1123,20 @@ func rebaseLintOptions(src *LintOptions, fromBaseDir, toBaseDir string) *LintOpt
 	return out
 }
 
-func rebaseGlobSlice(patterns, dirSegs []string) []string {
+func rebaseGlobSlice(patterns []string, fromBaseDir, toBaseDir string) []string {
 	if patterns == nil {
 		return nil
 	}
 
 	var out []string
 	for _, pat := range patterns {
-		out = appendUniqueStrings(out, rebaseGlob(pat, dirSegs))
+		out = appendUniqueStrings(out, rebaseGlobWithDirs(pat, fromBaseDir, toBaseDir))
 	}
 
 	return out
 }
 
-func rebaseGlob(pattern string, dirSegs []string) []string {
+func rebaseGlobWithDirs(pattern, fromBaseDir, toBaseDir string) []string {
 	norm := normalizeGlobPattern(pattern)
 	if norm == "" {
 		return nil
@@ -1147,8 +1147,107 @@ func rebaseGlob(pattern string, dirSegs []string) []string {
 	}
 
 	patSegs := collapseDoubleStars(strings.Split(norm, "/"))
+	upCount := 0
+	for upCount < len(patSegs) && patSegs[upCount] == ".." {
+		upCount++
+	}
 
-	return rebaseGlobSegments(patSegs, dirSegs)
+	restSegs := patSegs[upCount:]
+	anchorDir := rebaseAnchorDir(fromBaseDir, upCount)
+
+	if fromIsAncestorOf(fromBaseDir, toBaseDir) {
+		out, _ := rebaseRelativeChildGlob(anchorDir, toBaseDir, restSegs)
+
+		return out
+	}
+
+	if out, handled := rebaseRelativeChildGlob(anchorDir, toBaseDir, restSegs); handled && len(out) > 0 {
+		return out
+	}
+
+	return rebaseRelativeSiblingGlob(anchorDir, toBaseDir, restSegs)
+}
+
+func fromIsAncestorOf(fromBaseDir, toBaseDir string) bool {
+	rel, err := filepath.Rel(fromBaseDir, toBaseDir)
+	if err != nil {
+		return false
+	}
+
+	relSlash := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(rel)), "\\", "/")
+
+	return relSlash == "." || (relSlash != ".." && !strings.HasPrefix(relSlash, "../"))
+}
+
+func rebaseAnchorDir(fromBaseDir string, upCount int) string {
+	if upCount == 0 {
+		return fromBaseDir
+	}
+
+	ups := strings.Repeat(".."+string(filepath.Separator), upCount)
+
+	return filepath.Clean(filepath.Join(fromBaseDir, ups))
+}
+
+func rebaseRelativeChildGlob(anchorDir, toBaseDir string, restSegs []string) ([]string, bool) {
+	relChild, err := filepath.Rel(anchorDir, toBaseDir)
+	if err != nil {
+		return nil, false
+	}
+
+	relSlash := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(relChild)), "\\", "/")
+	switch {
+	case relSlash == ".":
+		return nonEmptyGlobJoin(restSegs), true
+	case relSlash != ".." && !strings.HasPrefix(relSlash, "../"):
+		if len(restSegs) == 0 {
+			return nil, true
+		}
+
+		return rebaseGlobSegments(restSegs, strings.Split(relSlash, "/")), true
+	default:
+		return nil, false
+	}
+}
+
+func rebaseRelativeSiblingGlob(anchorDir, toBaseDir string, restSegs []string) []string {
+	if relFrom, err := filepath.Rel(toBaseDir, anchorDir); err == nil {
+		relFromSlash := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(relFrom)), "\\", "/")
+		if relFromSlash == "." {
+			return nonEmptyGlobJoin(restSegs)
+		}
+
+		prefixSegs := strings.Split(relFromSlash, "/")
+		combined := make([]string, 0, len(prefixSegs)+len(restSegs))
+		combined = append(combined, prefixSegs...)
+		combined = append(combined, restSegs...)
+
+		return nonEmptyGlobJoin(combined)
+	}
+
+	absAnchor := anchorDir
+	if abs, err := filepath.Abs(anchorDir); err == nil {
+		absAnchor = abs
+	}
+
+	absSlash := strings.TrimRight(normalizeDriveCase(strings.ReplaceAll(filepath.ToSlash(absAnchor), "\\", "/")), "/")
+	if absSlash == "" {
+		absSlash = "/"
+	}
+
+	if len(restSegs) == 0 {
+		return []string{absSlash}
+	}
+
+	return []string{normalizeGlobPattern(absSlash + "/" + strings.Join(restSegs, "/"))}
+}
+
+func nonEmptyGlobJoin(segs []string) []string {
+	if len(segs) == 0 {
+		return nil
+	}
+
+	return []string{strings.Join(segs, "/")}
 }
 
 type globRebaser struct {

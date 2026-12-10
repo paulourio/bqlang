@@ -278,10 +278,11 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 		printOpts *formatter.PrintOptions
 	)
 
-	if eff.resolve && eff.store != nil {
-		defProj = eff.store.DefaultProject()
-		defDS = eff.store.DefaultDataset()
-		bqAPI = eff.store.BigQueryAPIEnabled()
+	if eff.resolve {
+		defProj, defDS = effectiveDefaultProjectDataset(eff, eff.store)
+		if eff.store != nil {
+			bqAPI = eff.store.BigQueryAPIEnabled()
+		}
 	}
 
 	if eff.loaded != nil {
@@ -368,7 +369,7 @@ func ComputeSchemaDigestWithCatalog(
 	writeHashInt64(h, int64(len(sorted)))
 
 	for _, ref := range sorted {
-		writeHashString(h, ref.NormalizedKey())
+		writeHashString(h, casePreservingTableKey(ref))
 
 		meta, ok := lookupRefForSchemaDigest(ctx, store, ref, waitTimeout)
 		if !ok || meta == nil {
@@ -540,7 +541,7 @@ func sortUniqueTableRefs(refs []catalog.TableRef) []catalog.TableRef {
 	keys := make([]string, 0, len(refs))
 
 	for _, ref := range refs {
-		k := ref.NormalizedKey()
+		k := casePreservingTableKey(ref)
 		if k == "" {
 			continue
 		}
@@ -591,7 +592,7 @@ func lookupRefForSchemaDigest(
 }
 
 func hashTableMeta(h *hashBuf, meta *catalog.TableMeta) {
-	writeHashString(h, meta.Ref.NormalizedKey())
+	writeHashString(h, casePreservingTableKey(meta.Ref))
 	writeHashString(h, string(meta.Type))
 	writeHashBool(h, meta.EffectiveRequirePartitionFilter())
 	hashPartitionInfo(h, meta.EffectivePartitioning())

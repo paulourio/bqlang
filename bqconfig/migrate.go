@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 
@@ -200,6 +201,10 @@ func migratedSeverities(lint, lsp map[string]any, notes []string) (map[string]an
 			continue
 		}
 
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+			continue
+		}
+
 		if lint == nil {
 			lint = map[string]any{}
 		}
@@ -254,11 +259,19 @@ func migratedCost(lsp map[string]any) (map[string]any, []string) {
 	}
 
 	if v, ok := lsp["cost_diagnostic_severity"]; ok {
-		cost["severity"] = v
+		if s, isStr := v.(string); !isStr || strings.TrimSpace(s) != "" {
+			cost["severity"] = v
+		}
 	}
 
 	if v, ok := lsp["cost_price_per_tib_usd"]; ok {
 		cost["price_per_tib"] = toFloat(v)
+	}
+
+	if v, ok := lsp["cost_currency_symbol"]; ok {
+		if s, isStr := v.(string); isStr && strings.TrimSpace(s) != "" {
+			cost["currency_symbol"] = s
+		}
 	}
 
 	return cost, notes

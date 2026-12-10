@@ -447,41 +447,55 @@ func rf03RefInAliasableClause(a *sqlir.FlatAST, refNode, selID uint32) bool {
 func collectRF03Refs(a *sqlir.FlatAST, selID uint32, alias string, shadows rf03Shadows) []rf03Ref {
 	var out []rf03Ref
 	for _, ref := range rf03ScopeRefs(a, selID) {
-		if a.Kind(ref.Node) != googlesql.ASTNodeKindAstPathExpression || len(ref.Parts) == 0 {
-			continue
+		if outRef, ok := classifyRF03Ref(a, selID, alias, shadows, ref); ok {
+			out = append(out, outRef)
 		}
-
-		head := ref.Parts[0]
-		lowerHead := strings.ToLower(head)
-		if m3bIsOpaqueName(head) || isBoundByLambdaOrWithInSubtree(a, ref.Node, selID, lowerHead) ||
-			hasAncestorKind(a, ref.Node, googlesql.ASTNodeKindAstDotStar, googlesql.ASTNodeKindAstDotStarWithModifiers) {
-			continue
-		}
-
-		if strings.EqualFold(head, alias) {
-			if len(ref.Parts) >= 2 && !m3bIsOpaqueName(ref.Parts[1]) {
-				out = append(out, rf03Ref{node: ref.Node, qualified: true, name: ref.Parts[1]})
-			}
-
-			continue
-		}
-
-		if _, shadowed := shadows.nonColumn[lowerHead]; shadowed {
-			continue
-		}
-
-		if _, shadowed := shadows.implicitSelect[lowerHead]; shadowed && rf03RefInAliasableClause(a, ref.Node, selID) {
-			continue
-		}
-
-		if _, declared := a.Scope().LookupDeclaredVar(head, ref.Node); declared {
-			continue
-		}
-
-		out = append(out, rf03Ref{node: ref.Node, qualified: false, name: head})
 	}
 
 	return out
+}
+
+func classifyRF03Ref(
+	a *sqlir.FlatAST,
+	selID uint32,
+	alias string,
+	shadows rf03Shadows,
+	ref sqlir.ColRefEntry,
+) (rf03Ref, bool) {
+	if a.Kind(ref.Node) != googlesql.ASTNodeKindAstPathExpression || len(ref.Parts) == 0 {
+		return rf03Ref{}, false
+	}
+
+	head := ref.Parts[0]
+	lowerHead := strings.ToLower(head)
+	if m3bIsOpaqueName(head) || isBoundByLambdaOrWithInSubtree(a, ref.Node, selID, lowerHead) ||
+		hasAncestorKind(a, ref.Node, googlesql.ASTNodeKindAstDotStar, googlesql.ASTNodeKindAstDotStarWithModifiers) {
+		return rf03Ref{}, false
+	}
+
+	if strings.EqualFold(head, alias) {
+		// T.T / T.T.field...: table alias matches a STRUCT column name, so the
+		// leading table qualifier is mandatory in GoogleSQL.
+		if len(ref.Parts) >= 2 && !strings.EqualFold(ref.Parts[1], alias) && !m3bIsOpaqueName(ref.Parts[1]) {
+			return rf03Ref{node: ref.Node, qualified: true, name: ref.Parts[1]}, true
+		}
+
+		return rf03Ref{}, false
+	}
+
+	if _, shadowed := shadows.nonColumn[lowerHead]; shadowed {
+		return rf03Ref{}, false
+	}
+
+	if _, shadowed := shadows.implicitSelect[lowerHead]; shadowed && rf03RefInAliasableClause(a, ref.Node, selID) {
+		return rf03Ref{}, false
+	}
+
+	if _, declared := a.Scope().LookupDeclaredVar(head, ref.Node); declared {
+		return rf03Ref{}, false
+	}
+
+	return rf03Ref{node: ref.Node, qualified: false, name: head}, true
 }
 
 // rf03ScopeRefs returns the column references bound by selID, including the

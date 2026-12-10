@@ -117,7 +117,7 @@ func checkRF02(ctx *StmtContext) {
 			continue
 		}
 
-		checkRF02SelectScope(ctx, a, selID, sources, ignoreFilter, subqIgnoreExt)
+		checkRF02SelectScope(ctx, a, selID, fromID, sources, ignoreFilter, subqIgnoreExt)
 	}
 
 	// 2. Pipe pipelines where a stage operates on >= 2 active sources
@@ -130,7 +130,7 @@ func checkRF02(ctx *StmtContext) {
 func checkRF02SelectScope(
 	ctx *StmtContext,
 	a *sqlir.FlatAST,
-	selID uint32,
+	selID, fromID uint32,
 	sources []fromSourceInfo,
 	ignoreFilter rf02IgnoreFilter,
 	subqIgnoreExt bool,
@@ -141,6 +141,8 @@ func checkRF02SelectScope(
 	if collectRF02UnnestScopeInfo(a, sources, sourceAliases, locals) {
 		return
 	}
+
+	fullUsingCols := collectFullJoinUsingColsInFrom(a, fromID)
 
 	var candidates []rf02Candidate
 	candidates = collectRF02CandidatesInSubtree(a, selID, selectAliases, sourceAliases, locals, ignoreFilter, false, candidates)
@@ -153,6 +155,12 @@ func checkRF02SelectScope(
 	}
 
 	for _, cand := range candidates {
+		if len(ctx.Resolved) == 0 {
+			if _, isFullUsing := fullUsingCols[strings.ToLower(cand.name)]; isFullUsing {
+				continue
+			}
+		}
+
 		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
 	}
 }
@@ -188,27 +196,36 @@ func checkRF02SinglePipeContainer(
 
 	pipeLocals := collectRF02LocalBindings(ctx, a, containerID)
 	pipeAddedCols := make(map[string]struct{})
+	var fullUsingCols map[string]struct{}
 	for c := a.Nodes[containerID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
 		ck := a.Kind(c)
 		if ck == googlesql.ASTNodeKindAstPipeJoin {
 			sources = classifyRF02Sources(ctx, a, containerID, stepPipeSources(a, c, sources))
-			checkRF02PipeJoinOn(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, subqIgnoreExt)
+			fullUsingCols = stepPipeJoinFullUsingCols(a, c, fullUsingCols)
+			checkRF02PipeJoinOn(ctx, a, c, sources, pipeLocals, pipeAddedCols, fullUsingCols, ignoreFilter, subqIgnoreExt)
 
 			continue
 		}
 
 		if countRF02TableSources(sources) >= 2 && isPipeExprStage(ck) {
-			checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, ck == googlesql.ASTNodeKindAstPipeOrderBy, subqIgnoreExt)
+			checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, fullUsingCols, ignoreFilter, ck == googlesql.ASTNodeKindAstPipeOrderBy, subqIgnoreExt)
 		}
 
 		recordPipeStageAddedCols(a, c, ck, pipeAddedCols)
 		sources = classifyRF02Sources(ctx, a, containerID, stepPipeSources(a, c, sources))
-		if ck == googlesql.ASTNodeKindAstFromQuery && countRF02TableSources(sources) >= 2 {
-			checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, ignoreFilter, false, subqIgnoreExt)
+		if ck == googlesql.ASTNodeKindAstFromQuery {
+			if fromID := a.ChildByKind(c, googlesql.ASTNodeKindAstFromClause); fromID != sqlir.InvalidNode {
+				fullUsingCols = mergeStringSet(fullUsingCols, collectFullJoinUsingColsInFrom(a, fromID))
+			}
+
+			if countRF02TableSources(sources) >= 2 {
+				checkRF02PipeStageRange(ctx, a, c, sources, pipeLocals, pipeAddedCols, fullUsingCols, ignoreFilter, false, subqIgnoreExt)
+			}
 		}
 
 		if ck == googlesql.ASTNodeKindAstPipeAs || pipeStageResetsAliasScope(ck) {
 			clear(pipeAddedCols)
+			fullUsingCols = nil
 		}
 	}
 }
@@ -218,7 +235,7 @@ func checkRF02PipeStageRange(
 	a *sqlir.FlatAST,
 	stageID uint32,
 	sources []fromSourceInfo,
-	pipeLocals, pipeAddedCols map[string]struct{},
+	pipeLocals, pipeAddedCols, fullUsingCols map[string]struct{},
 	ignoreFilter rf02IgnoreFilter,
 	inAliasable, subqIgnoreExt bool,
 ) {
@@ -230,6 +247,12 @@ func checkRF02PipeStageRange(
 
 	cands := collectRF02Range(a, stageID+1, a.Nodes[stageID].SubtreeEnd, nil, srcAliases, locals, ignoreFilter, inAliasable, nil)
 	for _, cand := range cands {
+		if len(ctx.Resolved) == 0 {
+			if _, isFullUsing := fullUsingCols[strings.ToLower(cand.name)]; isFullUsing {
+				continue
+			}
+		}
+
 		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
 	}
 }
@@ -239,7 +262,7 @@ func checkRF02PipeJoinOn(
 	a *sqlir.FlatAST,
 	joinStageID uint32,
 	sources []fromSourceInfo,
-	pipeLocals, pipeAddedCols map[string]struct{},
+	pipeLocals, pipeAddedCols, fullUsingCols map[string]struct{},
 	ignoreFilter rf02IgnoreFilter,
 	subqIgnoreExt bool,
 ) {
@@ -265,6 +288,12 @@ func checkRF02PipeJoinOn(
 
 	cands := collectRF02Range(a, onID+1, a.Nodes[onID].SubtreeEnd, nil, srcAliases, locals, ignoreFilter, false, nil)
 	for _, cand := range cands {
+		if len(ctx.Resolved) == 0 {
+			if _, isFullUsing := fullUsingCols[strings.ToLower(cand.name)]; isFullUsing {
+				continue
+			}
+		}
+
 		emitRF02Candidate(ctx, a, sources, cand, subqIgnoreExt)
 	}
 }
@@ -1323,49 +1352,10 @@ func emitRF02Candidate(
 ) {
 	var fixes []FixSpec
 	if len(ctx.Resolved) > 0 {
-		if isResolvedUnnestStructFieldBySpan(ctx.Resolved, cand.span) {
+		var handled bool
+		fixes, handled = emitRF02ResolvedCandidate(ctx, a, sources, cand, subqIgnoreExt)
+		if handled {
 			return
-		}
-
-		cr, fr, found := findResolvedColRefBySpan(ctx.Resolved, cand.span)
-		if !found {
-			if isZeroSpanOrderOrPartitionExpr(a, cand.nodeID) {
-				emitRF02ZeroSpanOrderBy(ctx, a, sources, cand, subqIgnoreExt)
-
-				return
-			}
-
-			if isPassThroughSelectColExpr(a, cand.nodeID) {
-				emitRF02PassThroughSelectCol(ctx, a, sources, cand, subqIgnoreExt)
-			}
-
-			// Resolved mode succeeded and proved this identifier is not a table column ref
-			// (e.g. SELECT alias, DECLARE var, system variable, or non-table expression).
-			return
-		}
-
-		if subqIgnoreExt && cr.IsCorrelated {
-			return
-		}
-
-		if isResolvedScalarUnnestCol(fr, cr) {
-			return
-		}
-
-		if alias := resolveOwningSourceAlias(a, fr, sources, cr); alias != "" {
-			fixes = []FixSpec{
-				{
-					Description:   fmt.Sprintf("Qualify column with %s.", alias),
-					Applicability: ApplicabilitySafe,
-					Edits: []EditSpec{
-						{
-							Start:   cand.span.Start,
-							End:     cand.span.Start,
-							NewText: alias + ".",
-						},
-					},
-				},
-			}
 		}
 	}
 
@@ -1377,6 +1367,58 @@ func emitRF02Candidate(
 	})
 }
 
+func emitRF02ResolvedCandidate(
+	ctx *StmtContext,
+	a *sqlir.FlatAST,
+	sources []fromSourceInfo,
+	cand rf02Candidate,
+	subqIgnoreExt bool,
+) ([]FixSpec, bool) {
+	if isResolvedUnnestStructFieldBySpan(ctx.Resolved, cand.span) {
+		return nil, true
+	}
+
+	cr, fr, found := findResolvedColRefBySpan(ctx.Resolved, cand.span)
+	if !found {
+		if isZeroSpanOrderOrPartitionExpr(a, cand.nodeID) {
+			emitRF02ZeroSpanOrderBy(ctx, a, sources, cand, subqIgnoreExt)
+
+			return nil, true
+		}
+
+		if isPassThroughSelectColExpr(a, cand.nodeID) {
+			emitRF02PassThroughSelectCol(ctx, a, sources, cand, subqIgnoreExt)
+		}
+
+		// Resolved mode succeeded and proved this identifier is not a table column ref
+		// (e.g. SELECT alias, DECLARE var, system variable, or non-table expression).
+		return nil, true
+	}
+
+	if (subqIgnoreExt && cr.IsCorrelated) || isResolvedScalarUnnestCol(fr, cr) || isResolvedFullJoinMergedCol(fr, cr.ColumnID) {
+		return nil, true
+	}
+
+	alias, shouldEmit := resolveOwningSourceAlias(a, fr, sources, cr, cand)
+	if !shouldEmit {
+		return nil, true
+	}
+
+	if alias == "" {
+		return nil, false
+	}
+
+	return []FixSpec{{
+		Description:   fmt.Sprintf("Qualify column with %s.", alias),
+		Applicability: ApplicabilitySafe,
+		Edits: []EditSpec{{
+			Start:   cand.span.Start,
+			End:     cand.span.Start,
+			NewText: alias + ".",
+		}},
+	}}, false
+}
+
 func emitRF02ZeroSpanOrderBy(
 	ctx *StmtContext,
 	a *sqlir.FlatAST,
@@ -1384,7 +1426,7 @@ func emitRF02ZeroSpanOrderBy(
 	cand rf02Candidate,
 	subqIgnoreExt bool,
 ) {
-	inScopeAlias, shouldEmit := resolveZeroSpanOrderByState(ctx.Resolved, a, sources, cand.name, subqIgnoreExt)
+	inScopeAlias, shouldEmit := resolveZeroSpanOrderByState(ctx.Resolved, a, sources, cand, subqIgnoreExt)
 	if !shouldEmit {
 		return
 	}
@@ -1494,7 +1536,7 @@ func resolvePassThroughSelectColState(
 				return shared, true
 			}
 
-			return disambiguatePassThroughSourceAlias(fr, a, sources, cand), true
+			return disambiguatePassThroughSourceAlias(fr, a, sources, cand)
 		}
 
 		if isCorrelatedPassThroughSubqueryCol(fr, cand) {
@@ -2056,25 +2098,25 @@ func disambiguatePassThroughSourceAlias(
 	a *sqlir.FlatAST,
 	sources []fromSourceInfo,
 	cand rf02Candidate,
-) string {
+) (alias string, shouldEmit bool) {
 	scopeSpan := passThroughScopeSpan(a, cand.nodeID)
 	for _, js := range slices.Backward(fr.JoinScans) {
 		if !joinScanBelongsToScope(fr, a, sources, scopeSpan, js) {
 			continue
 		}
 
-		if alias, decided := disambiguatePassThroughFromJoinScan(fr, a, sources, scopeSpan, js, cand.name); decided {
-			return alias
+		if alias, decided, emit := disambiguatePassThroughFromJoinScan(fr, a, sources, scopeSpan, js, cand.name); decided {
+			return alias, emit
 		}
 	}
 
 	if isOutermostQuerySelectCol(a, cand.nodeID) {
 		if alias, decided := disambiguatePassThroughFromOutputCols(fr, a, sources, cand); decided {
-			return alias
+			return alias, true
 		}
 	}
 
-	return ""
+	return "", true
 }
 
 func disambiguatePassThroughFromOutputCols(
@@ -2151,9 +2193,9 @@ func disambiguatePassThroughFromJoinScan(
 	scopeSpan syntax.ByteSpan,
 	js sqlir.JoinScanInfo,
 	candName string,
-) (alias string, decided bool) {
+) (alias string, decided, shouldEmit bool) {
 	if !joinScanHasColName(fr, js.OutputColIDs, candName) {
-		return "", false
+		return "", false, false
 	}
 
 	inLeft := joinScanHasColName(fr, js.LeftColIDs, candName)
@@ -2162,19 +2204,27 @@ func disambiguatePassThroughFromJoinScan(
 	switch js.JoinType {
 	case googlesql.ResolvedJoinScanEnums_JoinTypeFull:
 		if inLeft && inRight {
-			return "", true
+			return "", true, false
 		}
 
-		return resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, true), true
+		alias, emit := resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, true)
+
+		return alias, true, emit
 
 	case googlesql.ResolvedJoinScanEnums_JoinTypeRight:
-		return resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, false), true
+		alias, emit := resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, false)
+
+		return alias, true, emit
 
 	case googlesql.ResolvedJoinScanEnums_JoinTypeLeft:
-		return resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, true), true
+		alias, emit := resolveFirstMatchingJoinBranch(fr, a, sources, scopeSpan, js, candName, inLeft, inRight, true)
+
+		return alias, true, emit
 
 	default:
-		return resolveInnerJoinBranchAlias(fr, a, sources, scopeSpan, js, candName, inLeft, inRight), true
+		alias, emit := resolveInnerJoinBranchAlias(fr, a, sources, scopeSpan, js, candName, inLeft, inRight)
+
+		return alias, true, emit
 	}
 }
 
@@ -2186,7 +2236,7 @@ func resolveFirstMatchingJoinBranch(
 	js sqlir.JoinScanInfo,
 	candName string,
 	inLeft, inRight, preferLeft bool,
-) string {
+) (string, bool) {
 	if preferLeft {
 		if inLeft {
 			return resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.LeftScanNode, js.LeftColIDs, candName)
@@ -2196,7 +2246,7 @@ func resolveFirstMatchingJoinBranch(
 			return resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.RightScanNode, js.RightColIDs, candName)
 		}
 
-		return ""
+		return "", true
 	}
 
 	if inRight {
@@ -2207,7 +2257,7 @@ func resolveFirstMatchingJoinBranch(
 		return resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.LeftScanNode, js.LeftColIDs, candName)
 	}
 
-	return ""
+	return "", true
 }
 
 func resolveInnerJoinBranchAlias(
@@ -2218,20 +2268,31 @@ func resolveInnerJoinBranchAlias(
 	js sqlir.JoinScanInfo,
 	candName string,
 	inLeft, inRight bool,
-) string {
+) (string, bool) {
+	suppressed := false
 	if inLeft {
-		if resolved := resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.LeftScanNode, js.LeftColIDs, candName); resolved != "" {
-			return resolved
+		alias, emit := resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.LeftScanNode, js.LeftColIDs, candName)
+		if !emit {
+			suppressed = true
+		} else if alias != "" {
+			return alias, true
 		}
 	}
 
 	if inRight {
-		if resolved := resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.RightScanNode, js.RightColIDs, candName); resolved != "" {
-			return resolved
+		alias, emit := resolveSingleJoinBranch(fr, a, sources, scopeSpan, js.RightScanNode, js.RightColIDs, candName)
+		if !emit {
+			suppressed = true
+		} else if alias != "" {
+			return alias, true
 		}
 	}
 
-	return ""
+	if suppressed {
+		return "", false
+	}
+
+	return "", true
 }
 
 func resolveSingleJoinBranch(
@@ -2242,20 +2303,223 @@ func resolveSingleJoinBranch(
 	branchNode uint32,
 	branchColIDs []int32,
 	candName string,
-) string {
+) (string, bool) {
 	if inner, ok := findBranchJoinScan(fr, a, sources, scopeSpan, branchNode); ok {
 		if joinScanHasColName(fr, inner.OutputColIDs, candName) {
-			alias, _ := disambiguatePassThroughFromJoinScan(fr, a, sources, scopeSpan, inner, candName)
+			alias, _, emit := disambiguatePassThroughFromJoinScan(fr, a, sources, scopeSpan, inner, candName)
 
-			return alias
+			return alias, emit
 		}
 	}
 
 	if resolved := resolveBranchSubtreeSingleSource(fr, a, sources, branchNode, candName); resolved != "" {
-		return resolved
+		return resolved, true
 	}
 
-	return resolvePassThroughAliasFromColIDs(fr, a, sources, branchColIDs, candName)
+	return resolvePassThroughAliasFromColIDs(fr, a, sources, branchColIDs, candName), true
+}
+
+func stepPipeJoinFullUsingCols(a *sqlir.FlatAST, pipeJoinID uint32, cur map[string]struct{}) map[string]struct{} {
+	if joinID := a.ChildByKind(pipeJoinID, googlesql.ASTNodeKindAstJoin); joinID != sqlir.InvalidNode {
+		return applyJoinFullUsingCols(a, joinID, cur, nil)
+	}
+
+	return cur
+}
+
+func collectFullJoinUsingColsInFrom(a *sqlir.FlatAST, fromID uint32) map[string]struct{} {
+	if a == nil || fromID == sqlir.InvalidNode {
+		return nil
+	}
+
+	var out map[string]struct{}
+	for ch := a.Nodes[fromID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+		out = mergeStringSet(out, collectFullJoinUsingColsInExpr(a, ch))
+	}
+
+	return out
+}
+
+func collectFullJoinUsingColsInExpr(a *sqlir.FlatAST, nodeID uint32) map[string]struct{} {
+	if a == nil || nodeID == sqlir.InvalidNode {
+		return nil
+	}
+
+	switch a.Kind(nodeID) {
+	case googlesql.ASTNodeKindAstParenthesizedJoin:
+		for ch := a.Nodes[nodeID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+			switch a.Kind(ch) {
+			case googlesql.ASTNodeKindAstJoin, googlesql.ASTNodeKindAstParenthesizedJoin:
+				return collectFullJoinUsingColsInExpr(a, ch)
+			default:
+			}
+		}
+
+		return nil
+
+	case googlesql.ASTNodeKindAstJoin:
+		var lhs, rhs uint32
+		lhs, rhs = sqlir.InvalidNode, sqlir.InvalidNode
+		for ch := a.Nodes[nodeID].FirstChild; ch != sqlir.InvalidNode; ch = a.Nodes[ch].NextSibling {
+			switch a.Kind(ch) {
+			case googlesql.ASTNodeKindAstHint,
+				googlesql.ASTNodeKindAstOnClause,
+				googlesql.ASTNodeKindAstUsingClause:
+				continue
+			default:
+				if lhs == sqlir.InvalidNode {
+					lhs = ch
+				} else if rhs == sqlir.InvalidNode {
+					rhs = ch
+				}
+			}
+		}
+
+		return applyJoinFullUsingCols(
+			a,
+			nodeID,
+			collectFullJoinUsingColsInExpr(a, lhs),
+			collectFullJoinUsingColsInExpr(a, rhs),
+		)
+
+	default:
+		return nil
+	}
+}
+
+func applyJoinFullUsingCols(
+	a *sqlir.FlatAST,
+	joinID uint32,
+	lhsCols, rhsCols map[string]struct{},
+) map[string]struct{} {
+	usingCols := extractUsingColSet(a, joinID)
+	payload := a.Payload(joinID)
+
+	out := copyNonUsingCols(nil, lhsCols, usingCols)
+	out = copyNonUsingCols(out, rhsCols, usingCols)
+
+	for k := range usingCols {
+		if usingKeyIsFullMerged(payload, lhsCols, rhsCols, k) {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[k] = struct{}{}
+		}
+	}
+
+	return out
+}
+
+func copyNonUsingCols(out, src, usingCols map[string]struct{}) map[string]struct{} {
+	for k := range src {
+		if _, inUsing := usingCols[k]; inUsing {
+			continue
+		}
+
+		if out == nil {
+			out = make(map[string]struct{})
+		}
+		out[k] = struct{}{}
+	}
+
+	return out
+}
+
+func usingKeyIsFullMerged(payload string, lhsCols, rhsCols map[string]struct{}, key string) bool {
+	switch {
+	case joinPayloadHas(payload, "FULL"):
+		return true
+	case joinPayloadHas(payload, "LEFT"):
+		_, ok := lhsCols[key]
+
+		return ok
+	case joinPayloadHas(payload, "RIGHT"):
+		_, ok := rhsCols[key]
+
+		return ok
+	default:
+		_, inL := lhsCols[key]
+		_, inR := rhsCols[key]
+
+		return inL && inR
+	}
+}
+
+func extractUsingColSet(a *sqlir.FlatAST, joinID uint32) map[string]struct{} {
+	usingID := a.ChildByKind(joinID, googlesql.ASTNodeKindAstUsingClause)
+	if usingID == sqlir.InvalidNode {
+		return nil
+	}
+
+	var out map[string]struct{}
+	for ch := usingID + 1; ch < a.Nodes[usingID].SubtreeEnd; ch++ {
+		if a.Kind(ch) == googlesql.ASTNodeKindAstIdentifier {
+			if name := identValue(a, ch); name != "" {
+				if out == nil {
+					out = make(map[string]struct{})
+				}
+				out[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
+
+	return out
+}
+
+func joinPayloadHas(payload, target string) bool {
+	for part := range strings.SplitSeq(payload, ", ") {
+		if part == target {
+			return true
+		}
+	}
+
+	return false
+}
+
+func mergeStringSet(dst, src map[string]struct{}) map[string]struct{} {
+	if len(src) == 0 {
+		return dst
+	}
+
+	if dst == nil {
+		dst = make(map[string]struct{}, len(src))
+	}
+
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+
+	return dst
+}
+
+func isResolvedFullJoinMergedCol(fr *sqlir.FlatResolved, colID int32) bool {
+	if fr == nil || colID == 0 {
+		return false
+	}
+
+	idx, ok := fr.ColByID[colID]
+	if !ok || uint64(idx) >= uint64(len(fr.Columns)) {
+		return false
+	}
+
+	colName := fr.Columns[idx].Name
+	if colName == "" {
+		return false
+	}
+
+	for _, js := range fr.JoinScans {
+		if js.JoinType != googlesql.ResolvedJoinScanEnums_JoinTypeFull {
+			continue
+		}
+
+		if slices.Contains(js.OutputColIDs, colID) &&
+			joinScanHasColName(fr, js.LeftColIDs, colName) &&
+			joinScanHasColName(fr, js.RightColIDs, colName) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func findBranchJoinScan(
@@ -2860,7 +3124,7 @@ func resolveZeroSpanOrderByState(
 	resolved []*sqlir.FlatResolved,
 	a *sqlir.FlatAST,
 	sources []fromSourceInfo,
-	candName string,
+	cand rf02Candidate,
 	subqIgnoreExt bool,
 ) (inScopeAlias string, shouldEmit bool) {
 	var ambiguous bool
@@ -2870,19 +3134,27 @@ func resolveZeroSpanOrderByState(
 		}
 
 		for _, cr := range fr.ColRefs {
-			if !isMatchingZeroSpanOrderByRef(a, fr, sources, cr, candName, subqIgnoreExt) {
+			if !isMatchingZeroSpanOrderByRef(a, fr, sources, cr, cand.name, subqIgnoreExt) {
+				continue
+			}
+
+			nextAlias, emit, handled := resolveZeroSpanOrderByOriginless(fr, a, sources, cr, cand)
+			if handled {
+				if !emit {
+					return "", false
+				}
+
+				shouldEmit = true
+				inScopeAlias, ambiguous = mergeOrderByAlias(inScopeAlias, ambiguous, nextAlias)
+
 				continue
 			}
 
 			shouldEmit = true
-			if cr.IsCorrelated || cr.OriginScanID == 0 {
-				continue
-			}
-
 			inScopeAlias, ambiguous = mergeOrderByAlias(
 				inScopeAlias,
 				ambiguous,
-				resolveAliasByOriginScanForCol(a, fr, sources, cr.OriginScanID, candName),
+				resolveAliasByOriginScanForCol(a, fr, sources, cr.OriginScanID, cand.name),
 			)
 		}
 	}
@@ -2892,6 +3164,26 @@ func resolveZeroSpanOrderByState(
 	}
 
 	return inScopeAlias, shouldEmit
+}
+
+func resolveZeroSpanOrderByOriginless(
+	fr *sqlir.FlatResolved,
+	a *sqlir.FlatAST,
+	sources []fromSourceInfo,
+	cr sqlir.ResolvedColRefInfo,
+	cand rf02Candidate,
+) (alias string, emit, handled bool) {
+	if !cr.IsCorrelated && cr.OriginScanID != 0 {
+		return "", true, false
+	}
+
+	if !cr.IsCorrelated && len(collectPassThroughMatchingSources(fr, a, sources, cand.name)) > 1 {
+		alias, emit = disambiguatePassThroughSourceAlias(fr, a, sources, cand)
+
+		return alias, emit, true
+	}
+
+	return "", true, true
 }
 
 func mergeOrderByAlias(cur string, ambiguous bool, next string) (string, bool) {
@@ -2922,7 +3214,7 @@ func isMatchingZeroSpanOrderByRef(
 		return false
 	}
 
-	if isResolvedScalarUnnestCol(fr, cr) {
+	if isResolvedScalarUnnestCol(fr, cr) || isResolvedFullJoinMergedCol(fr, cr.ColumnID) {
 		return false
 	}
 
@@ -3074,9 +3366,10 @@ func resolveOwningSourceAlias(
 	fr *sqlir.FlatResolved,
 	sources []fromSourceInfo,
 	cr sqlir.ResolvedColRefInfo,
-) string {
+	cand rf02Candidate,
+) (string, bool) {
 	if fr == nil || cr.IsCorrelated {
-		return ""
+		return "", true
 	}
 
 	colName := cr.Name
@@ -3088,32 +3381,36 @@ func resolveOwningSourceAlias(
 
 	if cr.OriginScanID != 0 {
 		if alias := resolveAliasByOriginScanForCol(a, fr, sources, cr.OriginScanID, colName); alias != "" {
-			return alias
+			return alias, true
 		}
 	}
 
 	if alias := resolveAliasByColumnTableName(a, fr, sources, cr.ColumnID); alias != "" {
-		return alias
+		return alias, true
 	}
 
 	if colName == "" {
-		return ""
+		return "", true
 	}
 
 	matched := collectPassThroughMatchingSources(fr, a, sources, colName)
 	if len(matched) == 1 {
-		return formatQualifierFromSource(a, matched[0])
+		return formatQualifierFromSource(a, matched[0]), true
 	}
 
 	if len(matched) > 1 {
 		if shared, ok := sharedPipeAsQualifier(a, matched); ok {
-			return shared
+			return shared, true
 		}
 
-		return resolveComputedOrWithRefSourceAlias(fr, a, matched, cr.ColumnID)
+		if alias := resolveComputedOrWithRefSourceAlias(fr, a, matched, cr.ColumnID); alias != "" {
+			return alias, true
+		}
+
+		return disambiguatePassThroughSourceAlias(fr, a, sources, cand)
 	}
 
-	return ""
+	return "", true
 }
 
 func resolveAliasByOriginScanForCol(

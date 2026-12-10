@@ -1155,9 +1155,6 @@ func (j *fileJob) loadConfig(configTarget string, isStdin bool) error {
 	}
 
 	resolveMode := j.s.effectiveResolveMode(loaded)
-	if resolveMode == bqconfig.ResolveModeFalse {
-		j.s.warnRequiredRulesWithoutResolve()
-	}
 
 	store, lspOpts, err := j.s.resolveStoreForConfig(loaded, resolveMode)
 	if err != nil {
@@ -1170,6 +1167,52 @@ func (j *fileJob) loadConfig(configTarget string, isStdin bool) error {
 	j.lspOpts = lspOpts
 
 	return nil
+}
+
+func (j *fileJob) applyFileDirectives(src string) (bool, error) {
+	if j.loaded == nil || src == "" || !bqconfig.ContainsDirectiveMarker(src) {
+		return false, nil
+	}
+
+	ov := j.loaded.ResolveDirectives(src)
+	if ov == nil || ov.File == nil {
+		return false, nil
+	}
+
+	changed := ov.File != j.loaded
+	fileCfg := ov.File
+	resolveMode := j.s.effectiveResolveMode(fileCfg)
+	storeMode := resolveMode
+	if storeMode != bqconfig.ResolveModeTrue && len(ov.Statements) > 0 {
+		for _, stmtCfg := range ov.Statements {
+			m := j.s.effectiveResolveMode(stmtCfg)
+			if m == bqconfig.ResolveModeTrue {
+				storeMode = bqconfig.ResolveModeTrue
+
+				break
+			}
+
+			if storeMode == bqconfig.ResolveModeFalse && m == bqconfig.ResolveModeAuto {
+				storeMode = bqconfig.ResolveModeAuto
+			}
+		}
+	}
+
+	if !changed && storeMode == j.resolveMode && (storeMode == bqconfig.ResolveModeFalse || j.store != nil) {
+		return false, nil
+	}
+
+	store, lspOpts, err := j.s.resolveStoreForConfig(fileCfg, storeMode)
+	if err != nil {
+		return false, err
+	}
+
+	j.loaded = fileCfg
+	j.resolveMode = resolveMode
+	j.store = store
+	j.lspOpts = lspOpts
+
+	return true, nil
 }
 
 func (j *fileJob) checkOptions() linter.CheckOptions {
@@ -1315,23 +1358,9 @@ func (s *session) runChunkResolveWorkers(
 }
 
 func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
-	if err := j.loadConfig(j.entry.Path, false); err != nil {
+	if err := j.prepareMetadata(ctx); err != nil {
 		return fileOutcome{err: err}, true
 	}
-
-	stat, perm, err := fileStatMeta(j.entry)
-	if err != nil {
-		return fileOutcome{err: err}, true
-	}
-
-	j.stat, j.perm = stat, perm
-
-	lintCache, err := j.s.lintCacheForConfig(j.loaded)
-	if err != nil {
-		return fileOutcome{err: err}, true
-	}
-
-	j.lintCache = lintCache
 
 	fixMode := j.s.isFixMode()
 	shouldResolve, statOutcome, statHit, statErr := j.tryStatCacheHit(ctx, fixMode)
@@ -1340,6 +1369,10 @@ func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
 	}
 
 	if statHit {
+		if j.resolveMode == bqconfig.ResolveModeFalse {
+			j.s.warnRequiredRulesWithoutResolve()
+		}
+
 		return statOutcome, true
 	}
 
@@ -1351,6 +1384,17 @@ func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
 	j.rawBytes = rawBytes
 	j.src = string(rawBytes)
 
+	dirChanged, dirErr := j.applyFileDirectives(j.src)
+	if dirErr != nil {
+		return fileOutcome{err: dirErr}, true
+	}
+
+	var digestErr error
+	shouldResolve, digestErr = j.refreshDirectivesAndCache(dirChanged, shouldResolve)
+	if digestErr != nil {
+		return fileOutcome{err: digestErr}, true
+	}
+
 	if j.lintCache != nil && !fixMode {
 		hit := j.lintCache.GetByContent(ctx, j.entry.AbsPath, j.cfgDigest, j.stat, j.rawBytes, shouldResolve, j.store, j.s.opts.FetchTimeout)
 		if hit.Hit {
@@ -1358,6 +1402,33 @@ func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
 		}
 	}
 
+	return j.prepareUncached(ctx)
+}
+
+func (j *fileJob) prepareMetadata(ctx context.Context) error {
+	_ = ctx
+	if err := j.loadConfig(j.entry.Path, false); err != nil {
+		return err
+	}
+
+	stat, perm, err := fileStatMeta(j.entry)
+	if err != nil {
+		return err
+	}
+
+	j.stat, j.perm = stat, perm
+
+	lintCache, err := j.s.lintCacheForConfig(j.loaded)
+	if err != nil {
+		return err
+	}
+
+	j.lintCache = lintCache
+
+	return nil
+}
+
+func (j *fileJob) prepareUncached(ctx context.Context) (fileOutcome, bool) {
 	switch {
 	case j.store == nil:
 		j.mode = jobUnresolved
@@ -1391,6 +1462,25 @@ func (j *fileJob) prepare(ctx context.Context) (fileOutcome, bool) {
 	j.parsed = parsed
 
 	return fileOutcome{}, false
+}
+
+func (j *fileJob) refreshDirectivesAndCache(dirChanged, shouldResolve bool) (bool, error) {
+	if j.resolveMode == bqconfig.ResolveModeFalse {
+		j.s.warnRequiredRulesWithoutResolve()
+	}
+
+	if !dirChanged || j.lintCache == nil {
+		return shouldResolve, nil
+	}
+
+	cfgDigest, nextShouldResolve, err := j.s.linter.CacheConfigDigest(j.s.opts.Version, j.checkOptions())
+	if err != nil {
+		return false, err
+	}
+
+	j.cfgDigest = cfgDigest
+
+	return nextShouldResolve, nil
 }
 
 func (j *fileJob) tryStatCacheHit(ctx context.Context, fixMode bool) (shouldResolve bool, outcome fileOutcome, hit bool, err error) {
@@ -1434,10 +1524,11 @@ func (j *fileJob) finish(ctx context.Context) fileOutcome {
 		}, fix)
 	case jobPoolResolve:
 		resp, hasPending = j.dispatch(ctx, checkRequest{
-			Path:    j.entry.Path,
-			Source:  j.src,
-			Fix:     fix,
-			Resolve: true,
+			Path:        j.entry.Path,
+			Source:      j.src,
+			Fix:         fix,
+			Resolve:     true,
+			ResolveMode: j.resolveMode,
 		}, fix)
 	case jobPrefetchResolve:
 		resp, hasPending = j.dispatchPrefetched(ctx, fix)
@@ -1667,6 +1758,14 @@ func (s *session) processSingleContent(
 		return fileOutcome{err: err}
 	}
 
+	if _, err := job.applyFileDirectives(src); err != nil {
+		return fileOutcome{err: err}
+	}
+
+	if job.resolveMode == bqconfig.ResolveModeFalse {
+		s.warnRequiredRulesWithoutResolve()
+	}
+
 	if job.store == nil {
 		job.mode = jobUnresolved
 	}
@@ -1762,7 +1861,7 @@ func (s *session) cachedOutcome(
 	diags []linter.Diagnostic,
 ) fileOutcome {
 	var srcText string
-	if s.opts.Format.needsSource() && len(diags) > 0 {
+	if (s.opts.Format.needsSource() || !s.opts.FailOnSet) && len(diags) > 0 {
 		if raw, err := readBoundedFile(entry, s.fdSem); err == nil {
 			srcText = string(raw)
 		}
@@ -1781,28 +1880,33 @@ func (s *session) buildCheckOutcome(
 		keepSrc = srcText
 	}
 
+	failOnLoaded := loaded
+	if !s.opts.FailOnSet && srcText != "" && bqconfig.ContainsDirectiveMarker(srcText) {
+		if ov := loaded.ResolveDirectives(srcText); ov != nil && ov.File != nil {
+			failOnLoaded = ov.File
+		}
+	}
+
 	return fileOutcome{
 		findings:   DiagnosticsToFindings(displayPath, s.opts.Profile.SourceName(), diags),
 		sourceText: keepSrc,
-		failOn:     s.effectiveFailOn(loaded),
+		failOn:     s.effectiveFailOn(failOnLoaded),
 	}
 }
 
 func (s *session) buildCheckOptions(
 	filename string,
 	loaded *bqconfig.LoadedConfig,
-	resolveMode bqconfig.ResolveMode,
+	_ bqconfig.ResolveMode,
 	store *catalog.Store,
 ) linter.CheckOptions {
-	rm := resolveMode
-
 	return linter.CheckOptions{
 		Filename:         filename,
 		Config:           loaded,
 		Overrides:        s.overrides,
 		ClientLSP:        s.cliLSP,
 		ClientLSPDefined: s.cliLSPDef,
-		Resolve:          &rm,
+		Resolve:          s.opts.ResolveOverride,
 		Store:            store,
 		StmtCache:        s.stmtCache,
 	}

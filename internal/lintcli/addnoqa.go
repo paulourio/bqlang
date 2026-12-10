@@ -48,6 +48,7 @@ type noqaLine struct {
 
 type noqaInsert struct {
 	at   int
+	end  int
 	text string
 }
 
@@ -96,6 +97,7 @@ func planNoqaBaseline(src string, diags []linter.Diagnostic) noqaPlan {
 		indent := leadingHorizWS(src[at:li.LineEnd(nl.line)])
 		inserts = append(inserts, noqaInsert{
 			at:   at,
+			end:  at,
 			text: indent + "-- bqlint: ignore-next-line " + strings.Join(nl.codes, ", ") + newline,
 		})
 		added = append(added, noqaAddition{Line: nl.line, Codes: nl.codes, NextLine: true})
@@ -117,6 +119,7 @@ func planNoqaBaseline(src string, diags []linter.Diagnostic) noqaPlan {
 		joined := strings.Join(codes, ", ")
 		inserts = append(inserts, noqaInsert{
 			at:   nl.edit.Start,
+			end:  nl.edit.End,
 			text: strings.Replace(nl.edit.NewText, nl.code, joined, 1),
 		})
 		added = append(added, noqaAddition{Line: nl.line, Codes: codes})
@@ -229,7 +232,13 @@ func applyInserts(src string, inserts []noqaInsert) string {
 	}
 
 	sorted := slices.Clone(inserts)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].at < sorted[j].at })
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].at != sorted[j].at {
+			return sorted[i].at < sorted[j].at
+		}
+
+		return sorted[i].end < sorted[j].end
+	})
 
 	var b strings.Builder
 	b.Grow(len(src) + 32*len(sorted))
@@ -237,7 +246,7 @@ func applyInserts(src string, inserts []noqaInsert) string {
 	for _, in := range sorted {
 		b.WriteString(src[prev:in.at])
 		b.WriteString(in.text)
-		prev = in.at
+		prev = max(prev, in.end)
 	}
 
 	b.WriteString(src[prev:])

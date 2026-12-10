@@ -245,9 +245,29 @@ func m3bIsDelimitedContext(a *sqlir.FlatAST, id uint32) bool {
 	}
 }
 
+// m3bIsChainedReceiver reports whether node id is the receiver (first argument)
+// of a dot-chained ASTFunctionCall (e.g. `<expr>.TRIM()`).
+func m3bIsChainedReceiver(a *sqlir.FlatAST, id uint32) bool {
+	parent := a.Nodes[id].Parent
+	if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstFunctionCall {
+		return false
+	}
+
+	return a.Nodes[parent].Flags&sqlir.FlagChainedCall != 0 && firstCallArg(a, parent) == id
+}
+
 // m3bWrapIfNeeded parenthesizes text when replacing node id with a
-// non-primary expression could rebind surrounding operators.
+// non-primary expression could rebind surrounding operators, or when replacing
+// a dot-chained call receiver with an unparenthesized path or literal.
 func m3bWrapIfNeeded(a *sqlir.FlatAST, id uint32, text string, primary bool) string {
+	if m3bIsChainedReceiver(a, id) {
+		if !primary || len(text) == 0 || text[len(text)-1] != ')' {
+			return "(" + text + ")"
+		}
+
+		return text
+	}
+
 	if primary || m3bIsDelimitedContext(a, id) {
 		return text
 	}

@@ -285,6 +285,12 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 		return checkResponse{Err: err.Error()}
 	}
 
+	if r.Source != "" && bqconfig.ContainsDirectiveMarker(r.Source) {
+		if ov := loaded.ResolveDirectives(r.Source); ov != nil && ov.File != nil && ov.File != loaded {
+			loaded = ov.File
+		}
+	}
+
 	// The parent marks the files it lints against a catalog store; the
 	// others include resolve = "auto" with nothing to resolve against.
 	// Making the same store decision here keeps both sides' check options
@@ -314,7 +320,12 @@ func (s *session) checkLocally(ctx context.Context, r checkRequest) checkRespons
 		return s.resolvePrefetchedLocally(ctx, r, loaded, resolveMode)
 	}
 
-	store, lspOpts, err := s.resolveStoreForConfig(loaded, resolveMode)
+	storeMode := resolveMode
+	if r.Resolve && storeMode != bqconfig.ResolveModeTrue {
+		storeMode = bqconfig.ResolveModeTrue
+	}
+
+	store, lspOpts, err := s.resolveStoreForConfig(loaded, storeMode)
 	if err != nil {
 		return checkResponse{Err: err.Error()}
 	}
@@ -488,7 +499,11 @@ func collectPrefetchedMeta(
 			continue
 		}
 
-		key := meta.Ref.NormalizedKey()
+		key := catalog.TableRef{
+			Project: strings.ToLower(meta.Ref.Project),
+			Dataset: meta.Ref.Dataset,
+			Table:   meta.Ref.Table,
+		}.FullName()
 		if _, dup := seenTables[key]; dup {
 			continue
 		}
@@ -504,7 +519,11 @@ func collectPrefetchedMeta(
 			continue
 		}
 
-		key := meta.Ref.NormalizedKey()
+		key := catalog.TableRef{
+			Project: strings.ToLower(meta.Ref.Project),
+			Dataset: meta.Ref.Dataset,
+			Table:   meta.Ref.Table,
+		}.FullName()
 		if _, dup := seenModels[key]; dup {
 			continue
 		}

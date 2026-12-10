@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // gitlabFingerprints returns one stable fingerprint per finding for the
@@ -16,12 +18,12 @@ import (
 // issue across commits. Without source text the message stands in for the
 // line content.
 func gitlabFingerprints(findings []Finding, sources map[string]string) []string {
-	lineCache := make(map[string][]string)
+	lineIdxCache := make(map[string]*syntax.LineIndex)
 	occ := make(map[string]int, len(findings))
 	out := make([]string, len(findings))
 
 	for i, f := range findings {
-		content, ok := sourceLine(lineCache, sources, f.File, f.Line)
+		content, ok := sourceLine(lineIdxCache, sources, f.File, f.Line)
 		if !ok {
 			content = "\x01" + f.Message
 		}
@@ -37,21 +39,28 @@ func gitlabFingerprints(findings []Finding, sources map[string]string) []string 
 	return out
 }
 
-func sourceLine(cache map[string][]string, sources map[string]string, file string, line int) (string, bool) {
-	lines, ok := cache[file]
+func sourceLine(cache map[string]*syntax.LineIndex, sources map[string]string, file string, line int) (string, bool) {
+	if line < 1 {
+		return "", false
+	}
+
+	li, ok := cache[file]
 	if !ok {
 		src, hasSrc := sources[file]
 		if !hasSrc {
 			return "", false
 		}
 
-		lines = strings.Split(src, "\n")
-		cache[file] = lines
+		li = syntax.NewLineIndex(src)
+		cache[file] = li
 	}
 
-	if line < 1 || line > len(lines) {
+	line0 := line - 1
+	if line0 >= li.LineCount() {
 		return "", false
 	}
 
-	return strings.TrimSuffix(lines[line-1], "\r"), true
+	src := sources[file]
+
+	return src[li.LineStart(line0):li.LineEnd(line0)], true
 }

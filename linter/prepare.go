@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-googlesql"
 
@@ -27,11 +28,12 @@ type parsedStatement struct {
 // ParsedInput holds stage-1/2 parsed statements and FlatAST arenas prior to
 // optional catalog resolution via AnalyzeParsed.
 type ParsedInput struct {
-	Prepared  PreparedInput
-	stmts     []parsedStatement
-	eff       effectiveConfig
-	allowRes  bool
-	tableRefs map[string][]catalog.TableRef
+	Prepared       PreparedInput
+	stmts          []parsedStatement
+	eff            effectiveConfig
+	allowRes       bool
+	anyStmtResolve bool
+	tableRefs      map[string][]catalog.TableRef
 }
 
 // Release clears retained ParserOutput/ASTStatementNode references so WASM memory
@@ -289,7 +291,7 @@ func (l *Linter) ParseInput(ctx context.Context, src string, opts CheckOptions) 
 		return nil, err
 	}
 
-	return l.parseInputWithMode(ctx, src, opts, eff, eff.resolve)
+	return l.parseInputWithMode(ctx, src, opts, eff, true)
 }
 
 // AnalyzeParsed executes semantic catalog analysis on p reusing parsed AST
@@ -329,6 +331,11 @@ func (l *Linter) AnalyzeParsed(
 
 	p.Prepared.ResolveMode = effectivePreparedResolveMode(p.Prepared.ResolveMode, p.eff.resolveMode)
 
+	analysisStore, cleanupOverlay := buildAnalysisStoreForDefaults(ctx, p, store)
+	if cleanupOverlay != nil {
+		defer cleanupOverlay()
+	}
+
 	analyzerOpts, err := l.ensureAnalyzerOptions()
 	if err != nil {
 		p.Release()
@@ -344,7 +351,7 @@ func (l *Linter) AnalyzeParsed(
 	}
 
 	wasm.WithLock(func() {
-		sa, _ := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+		sa, _ := sqlir.NewScriptAnalyzer(analysisStore, analyzerOpts, sqlir.ScriptAnalyzerOptions{
 			ParserOpts: parserOpts,
 			ForLint:    true,
 		})
@@ -375,6 +382,128 @@ func (l *Linter) AnalyzeParsed(
 	wasm.MaybeReclaim(len(p.Prepared.Source))
 
 	return p.Prepared, nil
+}
+
+func buildAnalysisStoreForDefaults(
+	ctx context.Context,
+	p *ParsedInput,
+	base *catalog.Store,
+) (*catalog.Store, func()) {
+	defProj, defDS := effectiveDefaultProjectDataset(p.eff, base)
+	if defProj == base.DefaultProject() && defDS == base.DefaultDataset() {
+		return base, nil
+	}
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = defProj
+	opts.DefaultDataset = defDS
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = ""
+
+	ov, err := catalog.NewStore(opts)
+	if err != nil {
+		return base, nil
+	}
+
+	for _, meta := range base.ListCachedTables() {
+		if meta != nil {
+			ov.PutTable(meta)
+		}
+	}
+
+	seedOverlayRefs(ctx, base, ov, p.TableRefs(defProj, defDS), p.ModelRefs(defProj, defDS), p.RoutineRefs(defProj, defDS))
+
+	return ov, func() { _ = ov.Close() }
+}
+
+func seedOverlayRefs(
+	ctx context.Context,
+	base, ov *catalog.Store,
+	tableRefs, modelRefs, routineRefs []catalog.TableRef,
+) {
+	const waitLimit = 15 * time.Second
+	allowWait := base.BigQueryAPIEnabled()
+
+	for _, ref := range tableRefs {
+		if meta, ok := lookupOverlayTable(ctx, base, ref, allowWait, waitLimit); ok {
+			ov.PutTable(meta)
+		}
+	}
+
+	for _, ref := range modelRefs {
+		meta, ok := base.GetModel(ref)
+		if (!ok || meta == nil) && allowWait && ctx.Err() == nil {
+			meta, ok = base.WaitForModel(ctx, ref, waitLimit)
+		}
+
+		if ok && meta != nil {
+			ov.PutModel(meta)
+		}
+	}
+
+	for _, ref := range routineRefs {
+		seedOverlayRoutine(ctx, base, ov, ref, allowWait, waitLimit)
+	}
+}
+
+func seedOverlayRoutine(
+	ctx context.Context,
+	base, ov *catalog.Store,
+	ref catalog.TableRef,
+	allowWait bool,
+	waitLimit time.Duration,
+) {
+	if meta, ok := base.GetRoutine(ref); ok && meta != nil {
+		ov.PutRoutine(meta)
+
+		return
+	}
+
+	if allowWait && ctx.Err() == nil {
+		if meta, ok := base.WaitForRoutine(ctx, ref, waitLimit); ok && meta != nil {
+			ov.PutRoutine(meta)
+
+			return
+		}
+	}
+
+	if base.IsRoutineNotFound(ref) {
+		ov.MarkRoutineNotFound(ref)
+	}
+}
+
+func lookupOverlayTable(
+	ctx context.Context,
+	base *catalog.Store,
+	ref catalog.TableRef,
+	allowWait bool,
+	waitLimit time.Duration,
+) (*catalog.TableMeta, bool) {
+	if prefix, isWild := strings.CutSuffix(ref.Table, "*"); isWild {
+		if meta, ok := base.MatchWildcardTable(ref.Project, ref.Dataset, prefix); ok && meta != nil {
+			return meta, true
+		}
+
+		if allowWait && ctx.Err() == nil {
+			meta, ok := base.WaitForTable(ctx, ref, waitLimit)
+
+			return meta, ok && meta != nil
+		}
+
+		return nil, false
+	}
+
+	if meta, ok := base.GetTable(ref); ok && meta != nil {
+		return meta, true
+	}
+
+	if allowWait && ctx.Err() == nil {
+		meta, ok := base.WaitForTable(ctx, ref, waitLimit)
+
+		return meta, ok && meta != nil
+	}
+
+	return nil, false
 }
 
 func effectivePreparedResolveMode(cur, eff bqconfig.ResolveMode) bqconfig.ResolveMode {
@@ -438,6 +567,18 @@ func containsKey[V any](m map[string]V, k string) bool {
 	return ok
 }
 
+func casePreservingTableKey(ref catalog.TableRef) string {
+	if !ref.IsComplete() {
+		return ""
+	}
+
+	return catalog.TableRef{
+		Project: strings.ToLower(ref.Project),
+		Dataset: ref.Dataset,
+		Table:   ref.Table,
+	}.FullName()
+}
+
 // CollectPreparedTableRefs extracts sorted unique external catalog.TableRef values
 // from prepared statements in pure Go, excluding CTEs and temp tables.
 func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDataset string) []catalog.TableRef {
@@ -457,28 +598,28 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 
 		scope := flat.Scope()
 		for _, tr := range scope.TableRefs() {
-			ref, ok := resolveExternalTableRef(scope, tr, scriptTempTables, defaultProject, defaultDataset)
+			ref, ok := resolveExternalTableRef(flat, scope, tr, scriptTempTables, defaultProject, defaultDataset)
 			if !ok {
 				continue
 			}
 
-			normKey := ref.NormalizedKey()
-			if _, exists := seen[normKey]; exists {
+			key := casePreservingTableKey(ref)
+			if _, exists := seen[key]; exists {
 				continue
 			}
 
-			seen[normKey] = ref
-			keys = append(keys, normKey)
+			seen[key] = ref
+			keys = append(keys, key)
 		}
 
 		for _, ref := range tvfTableArgRefs(flat, scope, scriptTempTables, defaultProject, defaultDataset) {
-			if normKey := ref.NormalizedKey(); !containsKey(seen, normKey) {
-				seen[normKey] = ref
-				keys = append(keys, normKey)
+			if key := casePreservingTableKey(ref); !containsKey(seen, key) {
+				seen[key] = ref
+				keys = append(keys, key)
 			}
 		}
 
-		scriptTempTables = collectCreatedTempTables(scriptTempTables, flat)
+		scriptTempTables, _ = updateScriptTempTables(scriptTempTables, flat)
 	}
 
 	slices.Sort(keys)
@@ -492,6 +633,7 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 }
 
 func resolveExternalTableRef(
+	flat *sqlir.FlatAST,
 	scope *sqlir.ScopeIndex,
 	tr sqlir.TableRefEntry,
 	scriptTempTables map[string]struct{},
@@ -507,15 +649,17 @@ func resolveExternalTableRef(
 			return catalog.TableRef{}, false
 		}
 
-		if scope.IsTempTable(parts) {
+		if isTempTableLiveAtNode(flat, scriptTempTables, parts, tr.Node) {
 			return catalog.TableRef{}, false
+		}
+	} else {
+		if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
+			if isTempTableLiveAtNode(flat, scriptTempTables, parts, tr.Node) {
+				return catalog.TableRef{}, false
+			}
 		}
 
-		if _, isScriptTemp := scriptTempTables[strings.ToLower(parts[0])]; isScriptTemp {
-			return catalog.TableRef{}, false
-		}
-	} else if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
-		if _, isScriptTemp := scriptTempTables["_session."+strings.ToLower(parts[1])]; isScriptTemp {
+		if hasPrecedingTableAlias(flat, scope, tr, parts[0]) {
 			return catalog.TableRef{}, false
 		}
 	}
@@ -526,6 +670,127 @@ func resolveExternalTableRef(
 	}
 
 	return ref, true
+}
+
+func isTempTableLiveAtNode(
+	flat *sqlir.FlatAST,
+	initialTemps map[string]struct{},
+	parts []string,
+	targetNode uint32,
+) bool {
+	lp, sa := tempTableNameKeys(parts)
+	if lp == "" {
+		return false
+	}
+
+	live := containsKey(initialTemps, lp) || (sa != "" && containsKey(initialTemps, sa))
+	if flat == nil || targetNode == sqlir.InvalidNode ||
+		(!flat.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) &&
+			!flat.HasKind(googlesql.ASTNodeKindAstDropStatement)) {
+		return live
+	}
+
+	limit := min(int(targetNode), len(flat.Nodes))
+	for id := range limit {
+		uid := uint32(id)
+		if flat.Contains(uid, targetNode) {
+			continue
+		}
+
+		mut, ok := extractTempTableMutation(flat, uid)
+		if !ok {
+			continue
+		}
+
+		if mut.lowerPath == lp || (sa != "" && mut.lowerPath == sa) || (mut.sessionAlias != "" && mut.sessionAlias == lp) {
+			live = mut.create
+		}
+	}
+
+	return live
+}
+
+func hasPrecedingTableAlias(
+	flat *sqlir.FlatAST,
+	scope *sqlir.ScopeIndex,
+	tr sqlir.TableRefEntry,
+	alias string,
+) bool {
+	if flat == nil || scope == nil || alias == "" {
+		return false
+	}
+
+	target := strings.ToLower(alias)
+	for cur := tr.ScopeNode; cur != sqlir.InvalidNode && int(cur) < len(flat.Nodes); cur = flat.Nodes[cur].Parent {
+		if matchesTableAliasEntries(flat, scope.FromTables(cur), tr, target, cur == tr.ScopeNode) {
+			return true
+		}
+
+		if matchesPipeFromChildAlias(flat, scope, cur, tr, target) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesTableAliasEntries(
+	flat *sqlir.FlatAST,
+	entries []sqlir.FromTableEntry,
+	tr sqlir.TableRefEntry,
+	target string,
+	sameScope bool,
+) bool {
+	for _, entry := range entries {
+		if entry.LowerAlias != target || entry.Node == tr.Node || flat.Contains(entry.Node, tr.Node) {
+			continue
+		}
+
+		if entry.Node < tr.Node {
+			return true
+		}
+
+		// In SQL SELECT, FROM aliases appear after the SELECT list in pre-order
+		// AST numbering, so scalar/correlated subqueries in SELECT/WHERE/HAVING
+		// inside a strict descendant scope still see enclosing FROM aliases.
+		if !sameScope && !inScopeFromClause(flat, tr.Node, entry.ScopeNode) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func matchesPipeFromChildAlias(
+	flat *sqlir.FlatAST,
+	scope *sqlir.ScopeIndex,
+	cur uint32,
+	tr sqlir.TableRefEntry,
+	target string,
+) bool {
+	k := flat.Kind(cur)
+	if k != googlesql.ASTNodeKindAstQuery && k != googlesql.ASTNodeKindAstSubpipeline {
+		return false
+	}
+
+	for ch := flat.Nodes[cur].FirstChild; ch != sqlir.InvalidNode; ch = flat.Nodes[ch].NextSibling {
+		if flat.Kind(ch) == googlesql.ASTNodeKindAstFromQuery &&
+			matchesTableAliasEntries(flat, scope.FromTables(ch), tr, target, ch == tr.ScopeNode) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func inScopeFromClause(flat *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
+	for cur := nodeID; cur != sqlir.InvalidNode && cur != scopeNode && int(cur) < len(flat.Nodes); cur = flat.Nodes[cur].Parent {
+		if flat.Nodes[cur].Parent == scopeNode {
+			return flat.Kind(cur) == googlesql.ASTNodeKindAstFromClause
+		}
+	}
+
+	return false
 }
 
 func splitCleanedTableParts(parts []string) []string {
@@ -564,16 +829,16 @@ func (l *Linter) prepareInputWithMode(
 	src string,
 	opts CheckOptions,
 	eff effectiveConfig,
-	allowResolve bool,
+	allowDirectiveResolve bool,
 ) (PreparedInput, error) {
-	parsed, err := l.parseInputWithMode(ctx, src, opts, eff, allowResolve)
+	parsed, err := l.parseInputWithMode(ctx, src, opts, eff, allowDirectiveResolve)
 	if err != nil {
 		return PreparedInput{}, err
 	}
 
 	var store *catalog.Store
-	if allowResolve {
-		store = eff.store
+	if parsed.allowRes {
+		store = parsed.eff.store
 	}
 
 	return l.AnalyzeParsed(ctx, parsed, store)
@@ -584,7 +849,7 @@ func (l *Linter) parseInputWithMode(
 	src string,
 	opts CheckOptions,
 	eff effectiveConfig,
-	allowResolve bool,
+	allowDirectiveResolve bool,
 ) (*ParsedInput, error) {
 	if err := syntax.CheckSourceSize(len(src)); err != nil {
 		return nil, err
@@ -596,47 +861,35 @@ func (l *Linter) parseInputWithMode(
 		return nil, err
 	}
 
-	var prepStore *catalog.Store
-	prepResolveMode := eff.resolveMode
-	if allowResolve {
-		prepStore = eff.store
-	} else {
-		prepResolveMode = bqconfig.ResolveModeFalse
+	var spans []syntax.StatementSpan
+	nonBlank := strings.TrimSpace(src) != ""
+	if nonBlank {
+		spans = nonBlankStatementSpans(proj.SQL, src, tokens)
 	}
 
-	in := PreparedInput{
-		Filename:          opts.Filename,
-		Source:            src,
-		LineIndex:         li,
-		Tokens:            tokens,
-		TriggerMask:       mask,
-		Projected:         proj,
-		Config:            eff.loaded,
-		Overrides:         precCLI(eff.precInput),
-		ClientLint:        eff.precInput.ClientLint,
-		ClientLintDefined: eff.precInput.ClientLintDefined,
-		ClientLSP:         eff.precInput.ClientLSP,
-		ClientLSPDefined:  eff.precInput.ClientLSPDefined,
-		Store:             prepStore,
-		ResolveMode:       prepResolveMode,
+	var anyStmtRes bool
+	if allowDirectiveResolve && mask.Has(syntax.MaskHasDirective) && eff.loaded != nil {
+		eff, anyStmtRes = l.resolveInputDirectiveConfig(src, opts, eff, tokens, mask, li, proj.OffsetMap, spans)
 	}
 
+	allowResolve := allowDirectiveResolve && (eff.resolve || anyStmtRes)
+
+	in := buildInitialPreparedInput(opts, src, li, tokens, mask, proj, eff, allowResolve)
 	keepParserAST := allowResolve && eff.store != nil
-	if strings.TrimSpace(src) == "" {
-		return &ParsedInput{Prepared: in, eff: eff, allowRes: keepParserAST}, nil
+	if !nonBlank {
+		return &ParsedInput{Prepared: in, eff: eff, allowRes: keepParserAST, anyStmtResolve: anyStmtRes}, nil
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	spans := nonBlankStatementSpans(proj.SQL, src, tokens)
 	stmtCache := l.activeStmtCache(opts)
 	if !keepParserAST && stmtCache != nil && len(proj.Branches) == 0 {
 		if prebuilt, ok := tryPrebuildStatementsFromCache(spans, proj, stmtCache); ok {
 			in.Statements = prebuilt
 
-			return &ParsedInput{Prepared: in, eff: eff, allowRes: false}, nil
+			return &ParsedInput{Prepared: in, eff: eff, allowRes: false, anyStmtResolve: anyStmtRes}, nil
 		}
 	}
 
@@ -645,6 +898,32 @@ func (l *Linter) parseInputWithMode(
 		return nil, err
 	}
 
+	prepStmts, parsedStmts, branchErrs, branches := parseStatementsAndBranches(
+		src, tokens, proj, spans, parserOpts, stmtCache, keepParserAST,
+	)
+
+	in.Statements = prepStmts
+	in.BranchErrors = branchErrs
+	in.Branches = branches
+
+	return &ParsedInput{
+		Prepared:       in,
+		stmts:          parsedStmts,
+		eff:            eff,
+		allowRes:       keepParserAST,
+		anyStmtResolve: anyStmtRes,
+	}, nil
+}
+
+func parseStatementsAndBranches(
+	src string,
+	tokens []syntax.Token,
+	proj syntax.ProjectedSQL,
+	spans []syntax.StatementSpan,
+	parserOpts *googlesql.ParserOptions,
+	stmtCache *StmtArenaCache,
+	keepParserAST bool,
+) ([]PreparedStatement, []parsedStatement, []BranchSyntaxError, []PreparedBranch) {
 	prepStmts := make([]PreparedStatement, 0, len(spans))
 	parsedStmts := make([]parsedStatement, 0, len(spans))
 	var (
@@ -667,16 +946,77 @@ func (l *Linter) parseInputWithMode(
 	})
 	wasm.MaybeReclaim(len(src))
 
-	in.Statements = prepStmts
-	in.BranchErrors = branchErrs
-	in.Branches = branches
+	return prepStmts, parsedStmts, branchErrs, branches
+}
 
-	return &ParsedInput{
-		Prepared: in,
-		stmts:    parsedStmts,
-		eff:      eff,
-		allowRes: keepParserAST,
-	}, nil
+func buildInitialPreparedInput(
+	opts CheckOptions,
+	src string,
+	li *syntax.LineIndex,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	proj syntax.ProjectedSQL,
+	eff effectiveConfig,
+	allowResolve bool,
+) PreparedInput {
+	var prepStore *catalog.Store
+	prepResolveMode := eff.resolveMode
+	if allowResolve {
+		prepStore = eff.store
+	} else {
+		prepResolveMode = bqconfig.ResolveModeFalse
+	}
+
+	return PreparedInput{
+		Filename:          opts.Filename,
+		Source:            src,
+		LineIndex:         li,
+		Tokens:            tokens,
+		TriggerMask:       mask,
+		Projected:         proj,
+		Config:            eff.loaded,
+		Overrides:         precCLI(eff.precInput),
+		ClientLint:        eff.precInput.ClientLint,
+		ClientLintDefined: eff.precInput.ClientLintDefined,
+		ClientLSP:         eff.precInput.ClientLSP,
+		ClientLSPDefined:  eff.precInput.ClientLSPDefined,
+		Store:             prepStore,
+		ResolveMode:       prepResolveMode,
+	}
+}
+
+func (l *Linter) resolveInputDirectiveConfig(
+	src string,
+	opts CheckOptions,
+	eff effectiveConfig,
+	tokens []syntax.Token,
+	mask syntax.TokenTriggerMask,
+	li *syntax.LineIndex,
+	om *syntax.OffsetMap,
+	spans []syntax.StatementSpan,
+) (effectiveConfig, bool) {
+	origSpans := make([]syntax.StatementSpan, len(spans))
+	for i, sp := range spans {
+		os, oe := shadowSpanToBestOrig(om, sp.Start, sp.End)
+		origSpans[i] = syntax.StatementSpan{
+			Start:        os,
+			End:          oe,
+			HasSemicolon: sp.HasSemicolon,
+		}
+	}
+
+	dirOverlay := eff.loaded.ResolveDirectivesWithTokens(src, tokens, mask, li, origSpans)
+	if dirOverlay.File != eff.loaded {
+		eff = l.resolveEffectiveConfigForLoaded(opts, dirOverlay.File)
+	}
+
+	for _, stmtCfg := range dirOverlay.Statements {
+		if l.resolveEffectiveConfigForLoaded(opts, stmtCfg).resolve {
+			return eff, true
+		}
+	}
+
+	return eff, false
 }
 
 // nonBlankStatementSpans splits the projected SQL into its non-blank
@@ -731,6 +1071,7 @@ func preparedStmtFromEntry(
 	return PreparedStatement{
 		ShadowSpan:   syntax.ByteSpan{Start: sp.Start, End: sp.End},
 		OrigSpan:     syntax.ByteSpan{Start: os, End: oe},
+		HasSemicolon: sp.HasSemicolon,
 		SQL:          stmtSQL,
 		ParseErr:     entry.ParseErr,
 		ParseErrLine: entry.ParseErrLine,

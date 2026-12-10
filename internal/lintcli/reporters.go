@@ -12,6 +12,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/paulourio/bqlang/bqconfig"
+	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/linter"
 )
 
@@ -256,7 +257,7 @@ func writeTextFindings(w io.Writer, findings []Finding) error {
 }
 
 func writeFullFindings(w io.Writer, findings []Finding, sources map[string]string) error {
-	linesCache := make(map[string][]string)
+	lineIdxCache := make(map[string]*syntax.LineIndex)
 
 	for _, f := range findings {
 		codePart := ""
@@ -268,7 +269,7 @@ func writeFullFindings(w io.Writer, findings []Finding, sources map[string]strin
 			return fmt.Errorf("write full finding header: %w", err)
 		}
 
-		if err := writeFullSnippet(w, f, sources, linesCache); err != nil {
+		if err := writeFullSnippet(w, f, sources, lineIdxCache); err != nil {
 			return err
 		}
 	}
@@ -280,28 +281,30 @@ func writeFullSnippet(
 	w io.Writer,
 	f Finding,
 	sources map[string]string,
-	linesCache map[string][]string,
+	lineIdxCache map[string]*syntax.LineIndex,
 ) error {
 	if f.Line <= 0 {
 		return nil
 	}
 
-	lines, ok := linesCache[f.File]
+	li, ok := lineIdxCache[f.File]
 	if !ok {
 		src, hasSrc := sources[f.File]
 		if !hasSrc {
 			return nil
 		}
 
-		lines = strings.Split(src, "\n")
-		linesCache[f.File] = lines
+		li = syntax.NewLineIndex(src)
+		lineIdxCache[f.File] = li
 	}
 
-	if f.Line > len(lines) {
+	line0 := f.Line - 1
+	if line0 >= li.LineCount() {
 		return nil
 	}
 
-	lineText := strings.TrimSuffix(lines[f.Line-1], "\r")
+	src := sources[f.File]
+	lineText := src[li.LineStart(line0):li.LineEnd(line0)]
 	prefix, carets := buildSnippetCaret(lineText, f.Column, f.EndLine, f.Line, f.EndColumn)
 	lineNum := strconv.Itoa(f.Line)
 	pad := strings.Repeat(" ", len(lineNum))

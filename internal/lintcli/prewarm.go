@@ -120,6 +120,18 @@ func prewarmBatch(ctx context.Context, targets []*prewarmTarget, timeout time.Du
 	wg.Wait()
 }
 
+func prewarmRefDedupKey(ref catalog.TableRef, kind prewarmKind) string {
+	if kind == prewarmTable && ref.IsComplete() {
+		return catalog.TableRef{
+			Project: strings.ToLower(ref.Project),
+			Dataset: ref.Dataset,
+			Table:   ref.Table,
+		}.FullName()
+	}
+
+	return ref.NormalizedKey()
+}
+
 func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 	type dedupKey struct {
 		store *catalog.Store
@@ -136,7 +148,7 @@ func collectUniquePrewarmItems(targets []*prewarmTarget) []prewarmItem {
 		}
 
 		add := func(ref catalog.TableRef, kind prewarmKind) {
-			k := dedupKey{store: t.store, ref: ref.NormalizedKey(), kind: kind}
+			k := dedupKey{store: t.store, ref: prewarmRefDedupKey(ref, kind), kind: kind}
 			if idx, exists := byKey[k]; exists {
 				if t.bigQueryAPI {
 					items[idx].waitAPI = true

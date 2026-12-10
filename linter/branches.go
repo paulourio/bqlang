@@ -199,6 +199,8 @@ func (l *Linter) runBranchRules(
 	out []Diagnostic,
 	input PreparedInput,
 	eff effectiveConfig,
+	stmtEffs map[int]effectiveConfig,
+	dirOverlay *bqconfig.DirectiveOverlay,
 	li *syntax.LineIndex,
 	noqa *SuppressionIndex,
 	printOpts *formatter.PrintOptions,
@@ -211,7 +213,16 @@ func (l *Linter) runBranchRules(
 
 	out = appendBranchBudgetNotice(out, input, branches, li)
 
-	c := branchCollector{l: l, li: li, noqa: noqa, eff: eff, out: out, seen: make(map[branchDiagKey]struct{}, len(out))}
+	c := branchCollector{
+		l:          l,
+		li:         li,
+		noqa:       noqa,
+		eff:        eff,
+		stmtEffs:   stmtEffs,
+		dirOverlay: dirOverlay,
+		out:        out,
+		seen:       make(map[branchDiagKey]struct{}, len(out)),
+	}
 	for _, d := range out {
 		c.seen[branchDiagKey{d.Code, d.Start, d.End}] = struct{}{}
 	}
@@ -234,7 +245,7 @@ func (l *Linter) runBranchRules(
 				c.add(brInput, br, st, f)
 			}
 
-			scriptTempTables = collectCreatedTempTables(scriptTempTables, st.FlatAST)
+			scriptTempTables, _ = updateScriptTempTables(scriptTempTables, st.FlatAST)
 			scriptVars = collectDeclaredVars(scriptVars, st.FlatAST)
 		}
 	}
@@ -299,7 +310,7 @@ func collectBranchContextRange(
 			continue
 		}
 
-		temps = collectCreatedTempTables(temps, st.FlatAST)
+		temps, _ = updateScriptTempTables(temps, st.FlatAST)
 		vars = collectDeclaredVars(vars, st.FlatAST)
 	}
 
@@ -309,12 +320,14 @@ func collectBranchContextRange(
 // branchCollector gathers the report-only findings of secondary branches,
 // once each, skipping those the primary pass already reported.
 type branchCollector struct {
-	l    *Linter
-	li   *syntax.LineIndex
-	noqa *SuppressionIndex
-	eff  effectiveConfig
-	out  []Diagnostic
-	seen map[branchDiagKey]struct{}
+	l          *Linter
+	li         *syntax.LineIndex
+	noqa       *SuppressionIndex
+	eff        effectiveConfig
+	stmtEffs   map[int]effectiveConfig
+	dirOverlay *bqconfig.DirectiveOverlay
+	out        []Diagnostic
+	seen       map[branchDiagKey]struct{}
 }
 
 type branchDiagKey struct {
@@ -334,8 +347,9 @@ func (c *branchCollector) add(brInput PreparedInput, br *PreparedBranch, st *Pre
 		return
 	}
 
+	findingEff := effectiveAtOffset(c.eff, c.stmtEffs, c.dirOverlay, os)
 	f.Fixes = nil
-	if d, ok := c.l.findingToDiagnostic(brInput, c.li, c.noqa, c.eff, st, f); ok {
+	if d, ok := c.l.findingToDiagnostic(brInput, c.li, c.noqa, findingEff, st, f); ok {
 		c.seen[branchDiagKey{d.Code, d.Start, d.End}] = struct{}{}
 		c.out = append(c.out, d)
 	}

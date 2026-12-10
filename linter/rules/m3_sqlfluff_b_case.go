@@ -30,7 +30,7 @@ func checkST02Node(ctx *ASTContext, nodeIdx uint32) {
 
 	rw, ok := st02BooleanRewrite(ctx, kids)
 	if !ok {
-		rw, ok = st02NullCheckRewrite(ctx, kids)
+		rw, ok = st02NullCheckRewrite(ctx, nodeIdx, kids)
 	}
 
 	if !ok {
@@ -105,7 +105,7 @@ func st02BooleanRewrite(ctx *ASTContext, kids []uint32) (st02Rewrite, bool) {
 // st02NullCheckRewrite handles CASE WHEN x IS NULL THEN y ELSE x END and
 // CASE WHEN x IS NOT NULL THEN x ELSE y END -> COALESCE(x, y), collapsing to
 // x when y is NULL.
-func st02NullCheckRewrite(ctx *ASTContext, kids []uint32) (st02Rewrite, bool) {
+func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Rewrite, bool) {
 	a := ctx.FlatAST
 	subject, isNot, ok := st02IsNullSubject(a, kids[0])
 	if !ok {
@@ -135,6 +135,10 @@ func st02NullCheckRewrite(ctx *ASTContext, kids []uint32) (st02Rewrite, bool) {
 
 	subjectText := m3bOuterText(a, ctx.StmtSQL, subject)
 	if other == sqlir.InvalidNode || a.Kind(other) == googlesql.ASTNodeKindAstNullLiteral {
+		if st02UnaliasedSelectGainsImplicitName(a, caseID, subject) {
+			app = ApplicabilityUnsafe
+		}
+
 		return st02Rewrite{
 			text:    subjectText,
 			primary: m3bIsPrimaryExpr(a, subject),
@@ -150,6 +154,30 @@ func st02NullCheckRewrite(ctx *ASTContext, kids []uint32) (st02Rewrite, bool) {
 		message: "unnecessary CASE null check; use COALESCE",
 		app:     app,
 	}, true
+}
+
+func st02UnaliasedSelectGainsImplicitName(a *sqlir.FlatAST, caseID, subject uint32) bool {
+	if a.Nodes[caseID].Flags&sqlir.FlagParenthesized != 0 || a.Nodes[subject].Flags&sqlir.FlagParenthesized != 0 {
+		return false
+	}
+
+	parent := a.Nodes[caseID].Parent
+	if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstSelectColumn {
+		return false
+	}
+
+	if selectColExprNode(a, parent) != caseID || a.ChildByKind(parent, googlesql.ASTNodeKindAstAlias) != sqlir.InvalidNode {
+		return false
+	}
+
+	switch a.Kind(subject) {
+	case googlesql.ASTNodeKindAstPathExpression,
+		googlesql.ASTNodeKindAstIdentifier,
+		googlesql.ASTNodeKindAstDotIdentifier:
+		return true
+	default:
+		return false
+	}
 }
 
 func st02IsNullSubject(a *sqlir.FlatAST, condID uint32) (subject uint32, isNot, ok bool) {

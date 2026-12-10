@@ -56,10 +56,11 @@ type NoqaDirective struct {
 // UnusedNoqa describes an unused suppression directive or entry and a safe
 // removal edit for M1 BQL001 (`unused-noqa`).
 type UnusedNoqa struct {
-	Line       int
-	Span       syntax.ByteSpan
-	Raw        string
-	RemoveEdit Edit
+	Line         int
+	Span         syntax.ByteSpan
+	Raw          string
+	RemoveEdit   Edit
+	targetOffset int
 }
 
 type noqaRange struct {
@@ -435,6 +436,24 @@ func (idx *SuppressionIndex) unusedDirectivesForRun(
 	branchUnverifiable RuleSet,
 	branchBlanketUnverifiable bool,
 ) []UnusedNoqa {
+	return idx.unusedDirectivesForRunWith(
+		unverifiable,
+		blanketUnverifiable,
+		secondaryBranches,
+		branchUnverifiable,
+		branchBlanketUnverifiable,
+		nil,
+	)
+}
+
+func (idx *SuppressionIndex) unusedDirectivesForRunWith(
+	unverifiable RuleSet,
+	blanketUnverifiable bool,
+	secondaryBranches []syntax.BranchSpan,
+	branchUnverifiable RuleSet,
+	branchBlanketUnverifiable bool,
+	dirUnverFn func(*NoqaDirective) (RuleSet, bool),
+) []UnusedNoqa {
 	if idx == nil {
 		return nil
 	}
@@ -444,15 +463,78 @@ func (idx *SuppressionIndex) unusedDirectivesForRun(
 		d := &idx.directives[i]
 		dirUnver := unverifiable
 		dirBlanket := blanketUnverifiable
+		if dirUnverFn != nil {
+			dirUnver, dirBlanket = dirUnverFn(d)
+		}
+
 		if len(secondaryBranches) > 0 && idx.directiveTargetsSecondaryBranch(i, d, secondaryBranches) {
-			dirUnver = branchUnverifiable
-			dirBlanket = branchBlanketUnverifiable
+			if dirUnverFn != nil {
+				dirUnver = dirUnver.Or(branchUnverifiable)
+				dirBlanket = dirBlanket || branchBlanketUnverifiable
+			} else {
+				dirUnver = branchUnverifiable
+				dirBlanket = branchBlanketUnverifiable
+			}
 		}
 
 		out = idx.appendUnusedForDirective(out, d, dirUnver, dirBlanket)
 	}
 
 	return out
+}
+
+func (idx *SuppressionIndex) directiveTargetOffset(d *NoqaDirective) int {
+	if idx == nil || d == nil {
+		return 0
+	}
+
+	if d.Kind == DirectiveIgnoreNextLine {
+		return idx.firstNonWSOnLine(d.TargetStartLine, d.CommentSpan.Start)
+	}
+
+	if d.Kind == DirectiveCodes || d.Kind == DirectiveBlanket {
+		return idx.lastCodeByteBefore(d.Line, d.CommentSpan.Start)
+	}
+
+	return d.CommentSpan.Start
+}
+
+func (idx *SuppressionIndex) firstNonWSOnLine(line, fallback int) int {
+	if idx == nil || idx.lineIdx == nil || line < 0 || line >= idx.lineIdx.LineCount() {
+		return fallback
+	}
+
+	start := idx.lineIdx.LineStart(line)
+	end := idx.lineIdx.LineEnd(line)
+	for pos := start; pos < end && pos < len(idx.source); pos++ {
+		switch idx.source[pos] {
+		case ' ', '\t':
+			continue
+		default:
+			return pos
+		}
+	}
+
+	return start
+}
+
+func (idx *SuppressionIndex) lastCodeByteBefore(line, commentStart int) int {
+	if idx == nil || idx.lineIdx == nil || line < 0 || line >= idx.lineIdx.LineCount() {
+		return commentStart
+	}
+
+	start := idx.lineIdx.LineStart(line)
+	limit := min(commentStart, len(idx.source))
+	for pos := limit - 1; pos >= start; pos-- {
+		switch idx.source[pos] {
+		case ' ', '\t', ';':
+			continue
+		default:
+			return pos
+		}
+	}
+
+	return commentStart
 }
 
 func (idx *SuppressionIndex) directiveTargetsSecondaryBranch(
@@ -555,15 +637,17 @@ func (idx *SuppressionIndex) appendUnusedForDirective(
 	unverifiable RuleSet,
 	blanketUnverifiable bool,
 ) []UnusedNoqa {
+	targetOff := idx.directiveTargetOffset(d)
 	if d.Blanket || len(d.Entries) == 0 {
 		// A code-less "noqa:" suppresses nothing, so only a true blanket can be
 		// in use by a rule this run could not execute.
 		if !d.BlanketUsed && (!d.Blanket || !blanketUnverifiable) {
 			out = append(out, UnusedNoqa{
-				Line:       d.Line,
-				Span:       d.CommentSpan,
-				Raw:        idx.source[d.CommentSpan.Start:d.CommentSpan.End],
-				RemoveEdit: idx.buildDirectiveRemoveEdit(d),
+				Line:         d.Line,
+				Span:         d.CommentSpan,
+				Raw:          idx.source[d.CommentSpan.Start:d.CommentSpan.End],
+				RemoveEdit:   idx.buildDirectiveRemoveEdit(d),
+				targetOffset: targetOff,
 			})
 		}
 
@@ -581,10 +665,11 @@ func (idx *SuppressionIndex) appendUnusedForDirective(
 
 	if lastKept < 0 {
 		return append(out, UnusedNoqa{
-			Line:       d.Line,
-			Span:       d.CommentSpan,
-			Raw:        idx.source[d.CommentSpan.Start:d.CommentSpan.End],
-			RemoveEdit: idx.buildDirectiveRemoveEdit(d),
+			Line:         d.Line,
+			Span:         d.CommentSpan,
+			Raw:          idx.source[d.CommentSpan.Start:d.CommentSpan.End],
+			RemoveEdit:   idx.buildDirectiveRemoveEdit(d),
+			targetOffset: targetOff,
 		})
 	}
 
@@ -595,10 +680,11 @@ func (idx *SuppressionIndex) appendUnusedForDirective(
 		}
 
 		out = append(out, UnusedNoqa{
-			Line:       d.Line,
-			Span:       e.Span,
-			Raw:        e.Raw,
-			RemoveEdit: buildEntryRemoveEdit(d, j, lastKept),
+			Line:         d.Line,
+			Span:         e.Span,
+			Raw:          e.Raw,
+			RemoveEdit:   buildEntryRemoveEdit(d, j, lastKept),
+			targetOffset: targetOff,
 		})
 	}
 
@@ -670,6 +756,7 @@ func noqaStringsForCode(code string) noqaCodeStrings {
 	return noqaCodeStrings{
 		sqlLine:        " -- noqa: " + code,
 		jinjaLine:      " {# noqa: " + code + " #}",
+		jinjaTrimLine:  "{# noqa: " + code + " -#}",
 		commaCode:      ", " + code,
 		spaceCode:      " " + code,
 		blockBefore:    "/* noqa: " + code + " */ ",
@@ -750,11 +837,55 @@ func (idx *SuppressionIndex) appendNonEmptyLineNoqaEdit(snips noqaCodeStrings, l
 		return buildBeforeCommentNoqaEdit(snips, idx.source, int(tok.Start), lineStart)
 	}
 
+	if trimTok, hasTrim := rightTrimJinjaCloseToken(idx.source, idx.tokens, tok, lineStart); hasTrim {
+		return &Edit{
+			Start:   int(trimTok.End),
+			End:     lineEnd,
+			NewText: snips.jinjaTrimLine,
+		}
+	}
+
 	if tok.IsJinja() || tok.Mode != syntax.ModeSQL {
 		return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.jinjaLine}
 	}
 
 	return &Edit{Start: lineEnd, End: lineEnd, NewText: snips.sqlLine}
+}
+
+func rightTrimJinjaCloseToken(
+	src string,
+	tokens []syntax.Token,
+	tok syntax.Token,
+	lineStart int,
+) (syntax.Token, bool) {
+	cand := tok
+	if tok.Kind == syntax.TokenWhitespace {
+		if int(tok.Start) <= lineStart {
+			return syntax.Token{}, false
+		}
+
+		prev, _, ok := syntax.TokenAt(tokens, int(tok.Start)-1)
+		if !ok {
+			return syntax.Token{}, false
+		}
+
+		cand = prev
+	}
+
+	if cand.Unclosed {
+		return syntax.Token{}, false
+	}
+
+	switch cand.Kind {
+	case syntax.TokenJinjaExprClose:
+		return cand, strings.HasSuffix(cand.Text(src), "-}}")
+	case syntax.TokenJinjaBlockClose:
+		return cand, strings.HasSuffix(cand.Text(src), "-%}")
+	case syntax.TokenJinjaComment:
+		return cand, strings.HasSuffix(cand.Text(src), "-#}")
+	default:
+		return syntax.Token{}, false
+	}
 }
 
 func buildBeforeCommentNoqaEdit(snips noqaCodeStrings, src string, insertAt, lineStart int) *Edit {
