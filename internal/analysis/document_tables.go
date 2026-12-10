@@ -254,10 +254,9 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 	// from the statement kind below, so they are skipped here.
 	targets := make(map[uint32]struct{})
 	for i := range a.Nodes {
-		if isTargetStatement(a.Kind(uint32(i))) {
-			if c := a.Nodes[i].FirstChild; c != sqlir.InvalidNode {
-				targets[c] = struct{}{}
-			}
+		id := uint32(i)
+		if pathNode := statementTargetPathNode(a, id); pathNode != sqlir.InvalidNode {
+			targets[pathNode] = struct{}{}
 		}
 	}
 
@@ -267,7 +266,10 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 		switch a.Kind(id) {
 		case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement,
 			googlesql.ASTNodeKindAstAlterTableStatement, googlesql.ASTNodeKindAstCreateSnapshotTableStatement,
-			googlesql.ASTNodeKindAstCreateExternalTableStatement:
+			googlesql.ASTNodeKindAstCreateExternalTableStatement, googlesql.ASTNodeKindAstCloneDataStatement,
+			googlesql.ASTNodeKindAstCreateIndexStatement, googlesql.ASTNodeKindAstAlterIndexStatement,
+			googlesql.ASTNodeKindAstCreateRowAccessPolicyStatement, googlesql.ASTNodeKindAstAlterRowAccessPolicyStatement,
+			googlesql.ASTNodeKindAstDropRowAccessPolicyStatement, googlesql.ASTNodeKindAstDropAllRowAccessPoliciesStatement:
 			out = appendWriteTarget(out, a, temps, localEvents, id, false)
 		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
 			googlesql.ASTNodeKindAstMergeStatement:
@@ -298,18 +300,38 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 	return out
 }
 
-func isTargetStatement(k googlesql.ASTNodeKind) bool {
-	switch k {
+func statementTargetPathNode(a *sqlir.FlatAST, stmt uint32) uint32 {
+	switch a.Kind(stmt) {
 	case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement,
 		googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
 		googlesql.ASTNodeKindAstMergeStatement, googlesql.ASTNodeKindAstCreateTableStatement,
 		googlesql.ASTNodeKindAstCreateViewStatement, googlesql.ASTNodeKindAstCreateMaterializedViewStatement,
 		googlesql.ASTNodeKindAstAlterTableStatement, googlesql.ASTNodeKindAstAuxLoadDataStatement,
-		googlesql.ASTNodeKindAstCreateSnapshotTableStatement, googlesql.ASTNodeKindAstCreateExternalTableStatement:
-		return true
+		googlesql.ASTNodeKindAstCreateSnapshotTableStatement, googlesql.ASTNodeKindAstCreateExternalTableStatement,
+		googlesql.ASTNodeKindAstCloneDataStatement:
+		if c := a.Nodes[stmt].FirstChild; c != sqlir.InvalidNode && a.Kind(c) == googlesql.ASTNodeKindAstPathExpression {
+			return c
+		}
+	case googlesql.ASTNodeKindAstCreateRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstAlterRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstDropRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstDropAllRowAccessPoliciesStatement:
+		return a.ChildByKind(stmt, googlesql.ASTNodeKindAstPathExpression)
+	case googlesql.ASTNodeKindAstCreateIndexStatement,
+		googlesql.ASTNodeKindAstAlterIndexStatement:
+		first := a.ChildByKind(stmt, googlesql.ASTNodeKindAstPathExpression)
+		if first == sqlir.InvalidNode {
+			return sqlir.InvalidNode
+		}
+		for c := a.Nodes[first].NextSibling; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+			if a.Kind(c) == googlesql.ASTNodeKindAstPathExpression {
+				return c
+			}
+		}
 	default:
-		return false
 	}
+
+	return sqlir.InvalidNode
 }
 
 func appendTableClauseRead(
@@ -342,8 +364,13 @@ func appendWriteTarget(
 	stmt uint32,
 	reads bool,
 ) []statementTable {
-	p := firstChildPath(a, stmt)
-	if p == nil || isTempPathAt(temps, localEvents, p, stmt) {
+	pathNode := statementTargetPathNode(a, stmt)
+	if pathNode == sqlir.InvalidNode {
+		return out
+	}
+
+	p := a.PathParts(pathNode)
+	if len(p) == 0 || isTempPathAt(temps, localEvents, p, stmt) {
 		return out
 	}
 

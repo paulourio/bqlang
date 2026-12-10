@@ -598,10 +598,14 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 		dRes, err := lRes.Check(t.Context(), string(raw), linter.CheckOptions{Filename: ddlPath})
 		require.NoError(t, err)
 
+		// Script overlay preserves DDL PARTITION BY / CLUSTER BY / require_partition_filter
+		// from earlier CREATE OR REPLACE TABLE statements in ddl_and_dml_patterns.sql,
+		// so only the genuinely unpruned downstream queries emit BQP002/BQP003 while
+		// CLONE, SNAPSHOT, MATERIALIZED VIEW, SEARCH INDEX, INSERT, and TRUNCATE emit zero BQP001-BQP003.
 		for _, d := range dRes {
-			assert.NotEqual(t, "BQP002", d.Code, "unexpected BQP002 on %s: %+v", ddlPath, d)
+			assert.NotEqual(t, "BQP001", d.Code, "unexpected BQP001 on %s: %+v", ddlPath, d)
 			if d.Severity == bqconfig.SeverityWarning || d.Severity == bqconfig.SeverityError {
-				assert.Equal(t, "semantic", d.Code, "unexpected non-semantic lint diagnostic on %s: %+v", ddlPath, d)
+				assert.Contains(t, []string{"semantic", "BQP002", "BQP003"}, d.Code, "unexpected non-semantic lint diagnostic on %s: %+v", ddlPath, d)
 			}
 		}
 
@@ -676,7 +680,7 @@ func TestM1LinterIteration8Regressions(t *testing.T) {
 				sql:     "TRUNCATE TABLE req_orders;",
 				code:    "BQP001",
 				wantAST: 0,
-				wantRes: 1,
+				wantRes: 0,
 			},
 			{
 				sql:     "SELECT x.user_id FROM other_tbl AS x WHERE x.user_id NOT IN (SELECT u.user_id FROM users_req AS u WHERE u.user_id NOT IN (SELECT o.req_id FROM opt_orders AS o));",

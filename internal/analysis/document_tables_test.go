@@ -398,6 +398,27 @@ func TestDocumentTablesTODO01To04AndExternalTable(t *testing.T) {
 			},
 		},
 		{
+			name: "LIKE, INDEX, ROW ACCESS POLICY, and CLONE DATA roles",
+			sql: strings.Join([]string{
+				"CREATE TABLE dst_like LIKE demo.events;",
+				"CREATE SEARCH INDEX idx_e ON demo.events (ALL COLUMNS);",
+				"ALTER SEARCH INDEX idx_e ON demo.events REBUILD;",
+				"CREATE ROW ACCESS POLICY rap ON demo.events GRANT TO ('user:a@example.com') FILTER USING (TRUE);",
+				"DROP ALL ROW ACCESS POLICIES ON demo.events;",
+				"CLONE DATA INTO dst_clone FROM demo.events;",
+			}, "\n"),
+			want: []string{
+				"0 write my-proj.analytics.dst_like meta=false",
+				"0 read my-proj.demo.events meta=true",
+				"1 write my-proj.demo.events meta=true",
+				"2 write my-proj.demo.events meta=true",
+				"3 write my-proj.demo.events meta=true",
+				"4 write my-proj.demo.events meta=true",
+				"5 write my-proj.analytics.dst_clone meta=false",
+				"5 read my-proj.demo.events meta=true",
+			},
+		},
+		{
 			name: "TODO-04 implicit array join excluded",
 			sql:  "WITH seed AS (SELECT [1, 2] AS items) SELECT item FROM seed AS s CROSS JOIN s.items AS item;",
 			want: nil,

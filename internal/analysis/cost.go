@@ -1346,6 +1346,10 @@ func buildOfflineStatementEstimateValues(
 	defProj, defDS string,
 	price float64,
 ) (StatementCostEstimate, bool) {
+	if st == nil {
+		return StatementCostEstimate{}, false
+	}
+
 	tables := collectOfflineTablesForStmt(snap, st, defProj, defDS)
 	if len(tables) == 0 {
 		return StatementCostEstimate{}, false
@@ -1495,6 +1499,17 @@ func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) 
 func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, defProj, defDS string) []TableCostBreakdown {
 	if len(st.ScannedTables) > 0 {
 		return refreshScannedTables(snap, st.ScannedTables)
+	}
+
+	// When semantic analysis succeeded with zero data-reading scans (for example
+	// CREATE VIEW, CLONE, TRUNCATE TABLE, or INSERT ... VALUES), do not fall back
+	// to AST table references.
+	if len(st.FlatResolved) > 0 {
+		return nil
+	}
+
+	if st.FlatAST != nil && !isOfflineCostEligibleFlatAST(st.FlatAST) {
+		return nil
 	}
 
 	if snap.Store == nil || len(st.ASTTableRefs) == 0 {
@@ -1758,6 +1773,48 @@ func mapCostDiagnosticSeverity(opts *bqconfig.LSPOptions) (DiagnosticSeverity, b
 	return mapConfigSeverity(opts.CostDiagnosticSeverity)
 }
 
+func isOfflineCostEligibleFlatAST(flat *sqlir.FlatAST) bool {
+	if flat == nil || len(flat.Nodes) == 0 {
+		return false
+	}
+
+	root := uint32(0)
+	if flat.Kind(root) == googlesql.ASTNodeKindAstHintedStatement {
+		if inner := flat.Nodes[root].FirstChild; inner != sqlir.InvalidNode {
+			for c := inner; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+				if flat.Kind(c) != googlesql.ASTNodeKindAstHint {
+					root = c
+					break
+				}
+			}
+		}
+	}
+
+	switch flat.Kind(root) {
+	case googlesql.ASTNodeKindAstQueryStatement,
+		googlesql.ASTNodeKindAstStatementWithPipeOperators,
+		googlesql.ASTNodeKindAstInsertStatement,
+		googlesql.ASTNodeKindAstUpdateStatement,
+		googlesql.ASTNodeKindAstDeleteStatement,
+		googlesql.ASTNodeKindAstMergeStatement,
+		googlesql.ASTNodeKindAstExportDataStatement,
+		googlesql.ASTNodeKindAstCreateModelStatement,
+		googlesql.ASTNodeKindAstVariableDeclaration,
+		googlesql.ASTNodeKindAstSingleAssignment,
+		googlesql.ASTNodeKindAstBeginEndBlock,
+		googlesql.ASTNodeKindAstIfStatement,
+		googlesql.ASTNodeKindAstCaseStatement,
+		googlesql.ASTNodeKindAstWhileStatement,
+		googlesql.ASTNodeKindAstRepeatStatement,
+		googlesql.ASTNodeKindAstForInStatement:
+		return true
+	case googlesql.ASTNodeKindAstCreateTableStatement:
+		return flat.ChildByKind(root, googlesql.ASTNodeKindAstQuery) != sqlir.InvalidNode
+	default:
+		return false
+	}
+}
+
 func isDryRunEligibleFlatAST(flat *sqlir.FlatAST) bool {
 	if flat == nil || len(flat.Nodes) == 0 {
 		return false
@@ -1823,7 +1880,7 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 	if len(fr.TableScans) == 1 {
 		sc := fr.TableScans[0]
 		meta := sc.Meta
-		if meta == nil {
+		if !sc.IsDataReadScan() || meta == nil {
 			return nil
 		}
 
@@ -1846,7 +1903,7 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 
 	for _, sc := range fr.TableScans {
 		meta := sc.Meta
-		if meta == nil {
+		if !sc.IsDataReadScan() || meta == nil {
 			continue
 		}
 

@@ -125,6 +125,30 @@ type ColOrigin struct {
 	PartitionOnly bool
 }
 
+// TableScanUsage classifies why a ResolvedTableScan appears in a statement.
+type TableScanUsage uint8
+
+const (
+	// ScanUsageQueryRead is a regular data-reading scan (FROM, JOIN, subquery,
+	// CTAS/EXPORT/INSERT query source).
+	ScanUsageQueryRead TableScanUsage = iota
+	// ScanUsageDMLReadWriteTarget is a filterable DML target scan (UPDATE,
+	// DELETE, MERGE, or conditional TRUNCATE TABLE ... WHERE).
+	ScanUsageDMLReadWriteTarget
+	// ScanUsageWriteOnlyTarget is a write-only DML target that reads no target
+	// rows and accepts no target partition filter (INSERT INTO, unconditional
+	// TRUNCATE TABLE).
+	ScanUsageWriteOnlyTarget
+	// ScanUsageDDLMetadata is a non-query DDL table reference (CLONE, SNAPSHOT,
+	// COPY, CLONE DATA, CREATE/ALTER INDEX, CREATE/ALTER ROW ACCESS POLICY,
+	// ALTER TABLE, CREATE PROPERTY GRAPH).
+	ScanUsageDDLMetadata
+	// ScanUsageDeferredDefinition is a scan inside a stored definition DDL
+	// statement (CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE TABLE FUNCTION)
+	// that is not executed as an ad-hoc query scan at DDL time.
+	ScanUsageDeferredDefinition
+)
+
 // TableScanInfo describes one resolved table scan with 1-based ScanID.
 type TableScanInfo struct {
 	ScanID                 uint32
@@ -135,6 +159,7 @@ type TableScanInfo struct {
 	Alias                  string
 	Start                  uint32
 	End                    uint32
+	Usage                  TableScanUsage
 	HasResolvedSpan        bool
 	IsTemp                 bool
 	IsWildcard             bool
@@ -153,6 +178,12 @@ type TableScanInfo struct {
 	ColumnIDs              []int32
 	TableColNames          []string
 	IsPseudo               []bool
+}
+
+// IsDataReadScan reports whether the scan reads base table rows at execution
+// time and is subject to partition/clustering pruning and scan cost estimation.
+func (s TableScanInfo) IsDataReadScan() bool {
+	return s.Usage == ScanUsageQueryRead || s.Usage == ScanUsageDMLReadWriteTarget
 }
 
 // LocalSpan returns the statement-local byte span of the table scan.
@@ -1088,6 +1119,25 @@ type rawResolvedBuilder struct {
 	scanColIDs     []int32
 	isValueTable   bool
 	forLint        bool
+	scanUsage      TableScanUsage
+}
+
+func (b *rawResolvedBuilder) withScanUsageLocked(usage TableScanUsage, fn func()) {
+	prev := b.scanUsage
+	b.scanUsage = usage
+	fn()
+	b.scanUsage = prev
+}
+
+func (b *rawResolvedBuilder) visitChildNodesLocked(n googlesql.ResolvedNode, idx uint32) {
+	children, err := n.GetChildNodes()
+	if err != nil {
+		return
+	}
+
+	for _, child := range children {
+		b.visitNodeLocked(child, idx, ResolvedRoleOther)
+	}
 }
 
 func extractRawResolvedLocked(
@@ -1366,12 +1416,20 @@ func (b *rawResolvedBuilder) dispatchScanOrStmtLocked(
 		b.extractInsertStmtLocked(idx, node)
 	case *googlesql.ResolvedCreateTableAsSelectStmt:
 		b.extractCTASStmtLocked(idx, node)
-	case *googlesql.ResolvedCreateViewStmt:
-		b.extractCreateViewBaseLocked(idx, node.ResolvedCreateViewBase)
-	case *googlesql.ResolvedCreateMaterializedViewStmt:
-		b.extractCreateViewBaseLocked(idx, node.ResolvedCreateViewBase)
-	case *googlesql.ResolvedCreateTableStmt:
-		b.extractCreateTableStmtLocked(idx, node)
+	case *googlesql.ResolvedCreateViewStmt,
+		*googlesql.ResolvedCreateMaterializedViewStmt,
+		*googlesql.ResolvedCreateTableFunctionStmt,
+		*googlesql.ResolvedCreateTableStmt,
+		*googlesql.ResolvedCreateSnapshotTableStmt,
+		*googlesql.ResolvedCloneDataStmt,
+		*googlesql.ResolvedCreateIndexStmt,
+		*googlesql.ResolvedAlterIndexStmt,
+		*googlesql.ResolvedCreateRowAccessPolicyStmt,
+		*googlesql.ResolvedAlterRowAccessPolicyStmt,
+		*googlesql.ResolvedAlterAllRowAccessPoliciesStmt,
+		*googlesql.ResolvedAlterTableStmt,
+		*googlesql.ResolvedCreatePropertyGraphStmt:
+		b.dispatchDDLStmtLocked(n, idx)
 	case *googlesql.ResolvedPipeIfScan:
 		b.extractPipeIfScanLocked(idx, node)
 	case *googlesql.ResolvedPipeCreateTableScan:
@@ -1399,6 +1457,57 @@ func (b *rawResolvedBuilder) dispatchScanOrStmtLocked(
 	}
 
 	return true
+}
+
+func (b *rawResolvedBuilder) visitOptionalNodeLocked(
+	n googlesql.ResolvedNode,
+	err error,
+	parentIdx uint32,
+	role FlatResolvedNodeRole,
+) {
+	if err == nil && !isNilResolvedNode(n) {
+		b.visitNodeLocked(n, parentIdx, role)
+	}
+}
+
+func (b *rawResolvedBuilder) dispatchDDLStmtLocked(n googlesql.ResolvedNode, idx uint32) {
+	switch node := n.(type) {
+	case *googlesql.ResolvedCreateViewStmt:
+		b.withScanUsageLocked(ScanUsageDeferredDefinition, func() {
+			b.extractCreateViewBaseLocked(idx, node.ResolvedCreateViewBase)
+		})
+	case *googlesql.ResolvedCreateMaterializedViewStmt:
+		b.withScanUsageLocked(ScanUsageDeferredDefinition, func() {
+			b.extractCreateViewBaseLocked(idx, node.ResolvedCreateViewBase)
+			rs, err := node.ReplicaSource()
+			b.visitOptionalNodeLocked(rs, err, idx, ResolvedRoleInputScan)
+			b.visitExprSliceLocked(idx, func() ([]googlesql.ResolvedExprNode, error) { return node.PartitionByList() })
+			b.visitExprSliceLocked(idx, func() ([]googlesql.ResolvedExprNode, error) { return node.ClusterByList() })
+		})
+	case *googlesql.ResolvedCreateTableFunctionStmt:
+		b.withScanUsageLocked(ScanUsageDeferredDefinition, func() {
+			q, err := node.Query()
+			b.visitOptionalNodeLocked(q, err, idx, ResolvedRoleQuery)
+		})
+	case *googlesql.ResolvedCreateTableStmt:
+		b.extractCreateTableStmtLocked(idx, node)
+	case *googlesql.ResolvedCreateSnapshotTableStmt:
+		b.withScanUsageLocked(ScanUsageDDLMetadata, func() {
+			cf, err := node.CloneFrom()
+			b.visitOptionalNodeLocked(cf, err, idx, ResolvedRoleInputScan)
+		})
+	case *googlesql.ResolvedCloneDataStmt:
+		b.withScanUsageLocked(ScanUsageDDLMetadata, func() {
+			tt, ttErr := node.TargetTable()
+			b.visitOptionalNodeLocked(tt, ttErr, idx, ResolvedRoleTargetScan)
+			cf, cfErr := node.CloneFrom()
+			b.visitOptionalNodeLocked(cf, cfErr, idx, ResolvedRoleInputScan)
+		})
+	default:
+		b.withScanUsageLocked(ScanUsageDDLMetadata, func() {
+			b.visitChildNodesLocked(n, idx)
+		})
+	}
 }
 
 func (b *rawResolvedBuilder) dispatchExprOrAuxLocked(n googlesql.ResolvedNode, idx uint32) bool {
@@ -1464,10 +1573,8 @@ func (b *rawResolvedBuilder) extractTableScanLocked(idx uint32, scan *googlesql.
 		}
 	}
 
-	if forSysTime, err := scan.ForSystemTimeExpr(); err == nil && !isNilResolvedNode(forSysTime) {
-		hasSysTime = true
-		b.visitNodeLocked(forSysTime, idx, ResolvedRoleOther)
-	}
+	scanUsage := b.scanUsage
+	hasSysTime = b.visitTableScanSystemTimeLocked(idx, scan, scanUsage)
 
 	if meta != nil && meta.Ref.FullName() != "" {
 		fullName = meta.Ref.FullName()
@@ -1489,6 +1596,7 @@ func (b *rawResolvedBuilder) extractTableScanLocked(idx uint32, scan *googlesql.
 		Alias:             alias,
 		Start:             spanStart,
 		End:               spanEnd,
+		Usage:             scanUsage,
 		HasResolvedSpan:   hasResolved,
 		IsTemp:            meta != nil && meta.IsTemp,
 		IsWildcard:        isWildcard,
@@ -1511,6 +1619,29 @@ func (b *rawResolvedBuilder) extractTableScanLocked(idx uint32, scan *googlesql.
 
 	b.exprs[idx].AuxIdx = intToUint32(len(b.tableScans))
 	b.tableScans = append(b.tableScans, info)
+}
+
+func (b *rawResolvedBuilder) visitTableScanSystemTimeLocked(
+	idx uint32,
+	scan *googlesql.ResolvedTableScan,
+	scanUsage TableScanUsage,
+) bool {
+	forSysTime, err := scan.ForSystemTimeExpr()
+	if err != nil || isNilResolvedNode(forSysTime) {
+		return false
+	}
+
+	if scanUsage == ScanUsageDDLMetadata {
+		b.withScanUsageLocked(ScanUsageQueryRead, func() {
+			b.visitNodeLocked(forSysTime, idx, ResolvedRoleOther)
+		})
+
+		return true
+	}
+
+	b.visitNodeLocked(forSysTime, idx, ResolvedRoleOther)
+
+	return true
 }
 
 func (b *rawResolvedBuilder) populateTableScanColumnsLocked(
@@ -2396,13 +2527,15 @@ func (b *rawResolvedBuilder) extractCreateViewBaseLocked(idx uint32, node *googl
 }
 
 func (b *rawResolvedBuilder) extractCreateTableStmtLocked(idx uint32, node *googlesql.ResolvedCreateTableStmt) {
-	if cf, err := node.CloneFrom(); err == nil && !isNilResolvedNode(cf) {
-		b.visitNodeLocked(cf, idx, ResolvedRoleInputScan)
-	}
+	b.withScanUsageLocked(ScanUsageDDLMetadata, func() {
+		if cf, err := node.CloneFrom(); err == nil && !isNilResolvedNode(cf) {
+			b.visitNodeLocked(cf, idx, ResolvedRoleInputScan)
+		}
 
-	if cf, err := node.CopyFrom(); err == nil && !isNilResolvedNode(cf) {
-		b.visitNodeLocked(cf, idx, ResolvedRoleInputScan)
-	}
+		if cf, err := node.CopyFrom(); err == nil && !isNilResolvedNode(cf) {
+			b.visitNodeLocked(cf, idx, ResolvedRoleInputScan)
+		}
+	})
 
 	b.visitExprSliceLocked(idx, func() ([]googlesql.ResolvedExprNode, error) { return node.PartitionByList() })
 	b.visitExprSliceLocked(idx, func() ([]googlesql.ResolvedExprNode, error) { return node.ClusterByList() })
@@ -2424,7 +2557,9 @@ func (b *rawResolvedBuilder) extractDeleteStmtLocked(
 	node *googlesql.ResolvedDeleteStmt,
 ) {
 	if ts, err := node.TableScan(); err == nil {
-		b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		b.withScanUsageLocked(ScanUsageDMLReadWriteTarget, func() {
+			b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		})
 	}
 
 	if we, err := node.WhereExpr(); err == nil && !isNilResolvedNode(we) {
@@ -2456,11 +2591,20 @@ func (b *rawResolvedBuilder) extractTruncateStmtLocked(
 	kind googlesql.ResolvedNodeKind,
 	node *googlesql.ResolvedTruncateStmt,
 ) {
+	we, weErr := node.WhereExpr()
+	hasWhere := weErr == nil && !isNilResolvedNode(we)
+
 	if ts, err := node.TableScan(); err == nil {
-		b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		targetUsage := ScanUsageWriteOnlyTarget
+		if hasWhere {
+			targetUsage = ScanUsageDMLReadWriteTarget
+		}
+		b.withScanUsageLocked(targetUsage, func() {
+			b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		})
 	}
 
-	if we, err := node.WhereExpr(); err == nil && !isNilResolvedNode(we) {
+	if hasWhere {
 		weIdx := b.visitNodeLocked(we, idx, ResolvedRoleWhereExpr)
 		if weIdx != InvalidNode {
 			b.predicateRoots = append(b.predicateRoots, PredicateRootInfo{
@@ -2478,7 +2622,9 @@ func (b *rawResolvedBuilder) extractUpdateStmtLocked(
 	node *googlesql.ResolvedUpdateStmt,
 ) {
 	if ts, err := node.TableScan(); err == nil {
-		b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		b.withScanUsageLocked(ScanUsageDMLReadWriteTarget, func() {
+			b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		})
 	}
 
 	if items, err := node.UpdateItemList(); err == nil {
@@ -2522,7 +2668,10 @@ func (b *rawResolvedBuilder) extractMergeStmtLocked(
 ) {
 	var targetScanID uint32
 	if ts, err := node.TableScan(); err == nil && !isNilResolvedNode(ts) {
-		tsIdx := b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		var tsIdx uint32
+		b.withScanUsageLocked(ScanUsageDMLReadWriteTarget, func() {
+			tsIdx = b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		})
 		if tsIdx != InvalidNode && b.exprs[tsIdx].AuxIdx != InvalidNode {
 			targetScanID = b.exprs[tsIdx].AuxIdx + 1
 		}
@@ -2630,7 +2779,10 @@ func (b *rawResolvedBuilder) extractMergeWhenLocked(
 func (b *rawResolvedBuilder) extractInsertStmtLocked(idx uint32, node *googlesql.ResolvedInsertStmt) {
 	var targetScanID uint32
 	if ts, err := node.TableScan(); err == nil && !isNilResolvedNode(ts) {
-		tsIdx := b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		var tsIdx uint32
+		b.withScanUsageLocked(ScanUsageWriteOnlyTarget, func() {
+			tsIdx = b.visitNodeLocked(ts, idx, ResolvedRoleTargetScan)
+		})
 		if tsIdx != InvalidNode && b.exprs[tsIdx].AuxIdx != InvalidNode {
 			targetScanID = b.exprs[tsIdx].AuxIdx + 1
 		}

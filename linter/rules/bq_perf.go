@@ -105,10 +105,6 @@ func checkBQP002(ctx *StmtContext) {
 	for _, fr := range ctx.Resolved {
 		scans, states := ctx.ScanTargets(fr)
 		for _, sc := range scans {
-			if isUnconditionalTruncateTargetScan(fr, sc) {
-				continue
-			}
-
 			if f, ok := evaluateBQP002Scan(sc, states[sc.ScanID]); ok {
 				ctx.Report(f)
 			}
@@ -124,10 +120,6 @@ func checkBQP003(ctx *StmtContext) {
 	for _, fr := range ctx.Resolved {
 		scans, states := ctx.ScanTargets(fr)
 		for _, sc := range scans {
-			if isUnconditionalTruncateTargetScan(fr, sc) {
-				continue
-			}
-
 			if f, ok := evaluateBQP003Scan(sc, states[sc.ScanID]); ok {
 				ctx.Report(f)
 			}
@@ -149,72 +141,37 @@ func EvalBQPerf(fr *sqlir.FlatResolved, enableBQP001, enableBQP002, enableBQP003
 
 	var out []Finding
 	for _, sc := range scans {
-		out = append(out, evalBQPerfScan(fr, sc, states[sc.ScanID], enableBQP001, enableBQP002, enableBQP003)...)
+		out = append(out, evalBQPerfScan(sc, states[sc.ScanID], enableBQP001, enableBQP002, enableBQP003)...)
 	}
 
 	return out
 }
 
 func evalBQPerfScan(
-	fr *sqlir.FlatResolved,
 	sc sqlir.TableScanInfo,
 	st *sqlir.ScanFilterState,
 	enableBQP001, enableBQP002, enableBQP003 bool,
 ) []Finding {
 	var out []Finding
-	skipTruncate := isUnconditionalTruncateTargetScan(fr, sc)
 	if enableBQP001 {
 		if f, ok := evaluateBQP001Scan(sc, st); ok {
 			out = append(out, f)
 		}
 	}
 
-	if enableBQP002 && !skipTruncate {
+	if enableBQP002 {
 		if f, ok := evaluateBQP002Scan(sc, st); ok {
 			out = append(out, f)
 		}
 	}
 
-	if enableBQP003 && !skipTruncate {
+	if enableBQP003 {
 		if f, ok := evaluateBQP003Scan(sc, st); ok {
 			out = append(out, f)
 		}
 	}
 
 	return out
-}
-
-func isUnconditionalTruncateTargetScan(fr *sqlir.FlatResolved, sc sqlir.TableScanInfo) bool {
-	if fr == nil || sc.NodeIdx == sqlir.InvalidNode || int(sc.NodeIdx) >= len(fr.Exprs) {
-		return false
-	}
-
-	expr := fr.Exprs[sc.NodeIdx]
-	if sqlir.FlatResolvedNodeRole(expr.Role) != sqlir.ResolvedRoleTargetScan {
-		return false
-	}
-
-	parentIdx := expr.Parent
-	if parentIdx == sqlir.InvalidNode || int(parentIdx) >= len(fr.Exprs) {
-		return false
-	}
-
-	if fr.ExprKind(parentIdx) != googlesql.ResolvedNodeKindResolvedTruncateStmt {
-		return false
-	}
-
-	hasWhere := false
-	fr.ForEachExprChild(parentIdx, func(cid uint32) bool {
-		if int(cid) < len(fr.Exprs) && sqlir.FlatResolvedNodeRole(fr.Exprs[cid].Role) == sqlir.ResolvedRoleWhereExpr {
-			hasWhere = true
-
-			return false
-		}
-
-		return true
-	})
-
-	return !hasWhere
 }
 
 func evaluateBQP001Scan(sc sqlir.TableScanInfo, st *sqlir.ScanFilterState) (Finding, bool) {
@@ -683,7 +640,7 @@ func isPersistentASTSource(
 func hasResolvedSelectWithoutTableScans(a *sqlir.FlatAST, resolved []*sqlir.FlatResolved, selID uint32) bool {
 	selNode := a.Nodes[selID]
 	for _, fr := range resolved {
-		if fr == nil || len(fr.TableScans) > 0 {
+		if fr == nil || hasDataReadTableScans(fr) {
 			continue
 		}
 
@@ -691,6 +648,16 @@ func hasResolvedSelectWithoutTableScans(a *sqlir.FlatAST, resolved []*sqlir.Flat
 			if e.Start >= selNode.Start && e.End <= selNode.End {
 				return true
 			}
+		}
+	}
+
+	return false
+}
+
+func hasDataReadTableScans(fr *sqlir.FlatResolved) bool {
+	for _, sc := range fr.TableScans {
+		if sc.IsDataReadScan() {
+			return true
 		}
 	}
 

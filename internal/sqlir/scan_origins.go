@@ -2053,7 +2053,15 @@ func EvaluateScanPredicateStates(fr *FlatResolved) map[uint32]*ScanFilterState {
 			allowedScans = intersectScanSets(allowedScans, joinAllowed)
 		}
 
+		mergeTargetScanID := mergeTargetScanForPredicate(fr, pred)
+
 		for tgt := range EvalSargableTargets(fr, pred.ExprID, false, fr.ColOrigins) {
+			if mergeTargetScanID != 0 && tgt.ScanID == mergeTargetScanID {
+				// MERGE target pruning depends jointly on ON and every target-reading WHEN clause;
+				// handled by evaluateMergeTargetPredicates below.
+				continue
+			}
+
 			if allowedScans != nil && !allowedScans[tgt.ScanID] {
 				continue
 			}
@@ -2068,12 +2076,179 @@ func EvaluateScanPredicateStates(fr *FlatResolved) map[uint32]*ScanFilterState {
 		}
 	}
 
+	evaluateMergeTargetPredicates(fr, states)
 	applyIntersectedMultiRefCTETargets(fr, refsByEntry, multiRefTargets, states)
 
 	syncScanMasksFromStates(fr, states)
 	fr.predicatesEvaluated = true
 
 	return states
+}
+
+func mergeTargetScanForPredicate(fr *FlatResolved, pred PredicateRootInfo) uint32 {
+	if pred.OwnerKind != googlesql.ResolvedNodeKindResolvedMergeStmt || len(fr.MergeStmts) == 0 {
+		return 0
+	}
+
+	for i := range fr.MergeStmts {
+		if fr.MergeStmts[i].NodeIdx == pred.OwnerNodeIdx {
+			return fr.MergeStmts[i].TargetScanID
+		}
+	}
+
+	return 0
+}
+
+func isLiteralFalseExpr(fr *FlatResolved, exprID uint32) bool {
+	if fr == nil || exprID == InvalidNode || uint64(exprID) >= uint64(len(fr.Exprs)) {
+		return false
+	}
+
+	e := fr.Exprs[exprID]
+	if fr.ExprKind(exprID) != googlesql.ResolvedNodeKindResolvedLiteral || e.AuxIdx == InvalidNode || int(e.AuxIdx) >= len(fr.Literals) {
+		return false
+	}
+
+	lit := fr.Literals[e.AuxIdx]
+
+	return !lit.IsNull && strings.EqualFold(lit.SQLLiteral, "false")
+}
+
+func mergeTargetSargableSet(fr *FlatResolved, exprID, targetScanID uint32) map[SargableTarget]bool {
+	if exprID == InvalidNode || targetScanID == 0 {
+		return nil
+	}
+
+	var out map[SargableTarget]bool
+	for tgt := range EvalSargableTargets(fr, exprID, false, fr.ColOrigins) {
+		if tgt.ScanID != targetScanID {
+			continue
+		}
+		if out == nil {
+			out = make(map[SargableTarget]bool)
+		}
+		out[tgt] = true
+	}
+
+	return out
+}
+
+// evaluateMergeTargetPredicates applies BigQuery's MERGE target pruning rules:
+//   - WHEN NOT MATCHED BY SOURCE evaluates target rows where ON is false, so
+//     every such clause must independently constrain the target partition/cluster
+//     column (an ON predicate alone cannot prune it).
+//   - WHEN MATCHED is pruned if ON is literal FALSE, ON constrains the target,
+//     or every WHEN MATCHED clause constrains the target.
+//   - WHEN NOT MATCHED BY TARGET requires scanning target rows matching ON
+//     unless ON is literal FALSE, so target pruning requires ON to constrain it.
+func evaluateMergeTargetPredicates(fr *FlatResolved, states map[uint32]*ScanFilterState) {
+	for i := range fr.MergeStmts {
+		evaluateSingleMergeTarget(fr, &fr.MergeStmts[i], states)
+	}
+}
+
+type mergeWhenAnalysis struct {
+	hasNotMatchedByTarget  bool
+	matchedWhenTargets     []map[SargableTarget]bool
+	notMatchedBySrcTargets []map[SargableTarget]bool
+}
+
+func evaluateSingleMergeTarget(fr *FlatResolved, ms *MergeStmtInfo, states map[uint32]*ScanFilterState) {
+	if ms.TargetScanID == 0 {
+		return
+	}
+
+	onFalse := isLiteralFalseExpr(fr, ms.MergeExprID)
+	onTargets := mergeTargetSargableSet(fr, ms.MergeExprID, ms.TargetScanID)
+	candidates := make(map[SargableTarget]struct{}, len(onTargets))
+	addSargableCandidates(candidates, onTargets)
+
+	whens := collectMergeWhenTargets(fr, ms, states, candidates)
+
+	for tgt := range candidates {
+		if mergeTargetPrunedByClauseSet(tgt, onFalse, onTargets, whens) {
+			applySargableTarget(states, tgt)
+		}
+	}
+}
+
+func collectMergeWhenTargets(
+	fr *FlatResolved,
+	ms *MergeStmtInfo,
+	states map[uint32]*ScanFilterState,
+	candidates map[SargableTarget]struct{},
+) mergeWhenAnalysis {
+	var out mergeWhenAnalysis
+	for _, w := range ms.Whens {
+		switch w.MatchType {
+		case googlesql.ResolvedMergeWhenEnums_MatchTypeNotMatchedByTarget:
+			out.hasNotMatchedByTarget = true
+		case googlesql.ResolvedMergeWhenEnums_MatchTypeMatched:
+			wt := extractMergeWhenTargets(fr, w.MatchExprID, ms.TargetScanID, states, candidates)
+			out.matchedWhenTargets = append(out.matchedWhenTargets, wt)
+		case googlesql.ResolvedMergeWhenEnums_MatchTypeNotMatchedBySource:
+			wt := extractMergeWhenTargets(fr, w.MatchExprID, ms.TargetScanID, states, candidates)
+			out.notMatchedBySrcTargets = append(out.notMatchedBySrcTargets, wt)
+		default:
+		}
+	}
+
+	return out
+}
+
+func extractMergeWhenTargets(
+	fr *FlatResolved,
+	matchExprID, targetScanID uint32,
+	states map[uint32]*ScanFilterState,
+	candidates map[SargableTarget]struct{},
+) map[SargableTarget]bool {
+	if matchExprID != InvalidNode {
+		markAnyReferencedScanCols(fr, matchExprID, nil, false, fr.ColOrigins, states)
+	}
+
+	wt := mergeTargetSargableSet(fr, matchExprID, targetScanID)
+	addSargableCandidates(candidates, wt)
+
+	return wt
+}
+
+func addSargableCandidates(dst map[SargableTarget]struct{}, src map[SargableTarget]bool) {
+	for tgt := range src {
+		dst[tgt] = struct{}{}
+	}
+}
+
+func mergeTargetPrunedByClauseSet(
+	tgt SargableTarget,
+	onFalse bool,
+	onTargets map[SargableTarget]bool,
+	whens mergeWhenAnalysis,
+) bool {
+	if whens.hasNotMatchedByTarget && !onFalse && !onTargets[tgt] {
+		return false
+	}
+
+	if len(whens.matchedWhenTargets) > 0 && !onFalse && !onTargets[tgt] {
+		if !allTargetSetsContain(whens.matchedWhenTargets, tgt) {
+			return false
+		}
+	}
+
+	if len(whens.notMatchedBySrcTargets) > 0 && !allTargetSetsContain(whens.notMatchedBySrcTargets, tgt) {
+		return false
+	}
+
+	return true
+}
+
+func allTargetSetsContain(sets []map[SargableTarget]bool, tgt SargableTarget) bool {
+	for _, s := range sets {
+		if !s[tgt] {
+			return false
+		}
+	}
+
+	return true
 }
 
 func applySargableTarget(states map[uint32]*ScanFilterState, tgt SargableTarget) {
@@ -2489,7 +2664,7 @@ func AnalyzeScanTargets(fr *FlatResolved) ([]TableScanInfo, map[uint32]*ScanFilt
 
 	var targets []TableScanInfo
 	for _, sc := range fr.TableScans {
-		if sc.Meta == nil || (!sc.PartitionRequired && !sc.PartitionOptional && !sc.HasClustering) {
+		if !sc.IsDataReadScan() || sc.Meta == nil || (!sc.PartitionRequired && !sc.PartitionOptional && !sc.HasClustering) {
 			continue
 		}
 
@@ -2537,7 +2712,7 @@ func CollectSargablePartitionScans(fr *FlatResolved) map[uint32]bool {
 	}
 
 	for _, sc := range fr.TableScans {
-		if sc.PartitionSargable {
+		if sc.IsDataReadScan() && sc.PartitionSargable {
 			out[sc.ScanID] = true
 		}
 	}

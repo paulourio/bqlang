@@ -545,6 +545,12 @@ func (s *ScopeIndex) indexNode(id uint32, kind googlesql.ASTNodeKind) {
 		s.indexVarDecl(id)
 	case googlesql.ASTNodeKindAstCreateTableStatement:
 		s.indexTempTable(id)
+		s.indexSecondTablePathChild(id) // LIKE source table
+	case googlesql.ASTNodeKindAstCreateExternalTableStatement:
+		s.indexSecondTablePathChild(id) // LIKE source table
+	case googlesql.ASTNodeKindAstCreateIndexStatement,
+		googlesql.ASTNodeKindAstAlterIndexStatement:
+		s.indexSecondTablePathChild(id) // First path is index name; second is target table.
 	case googlesql.ASTNodeKindAstDeleteStatement,
 		googlesql.ASTNodeKindAstUpdateStatement,
 		googlesql.ASTNodeKindAstMergeStatement,
@@ -556,7 +562,14 @@ func (s *ScopeIndex) indexNode(id uint32, kind googlesql.ASTNodeKind) {
 		googlesql.ASTNodeKindAstAlterTableStatement,
 		googlesql.ASTNodeKindAstCloneDataSource,
 		googlesql.ASTNodeKindAstCopyDataSource,
-		googlesql.ASTNodeKindAstGraphElementTable:
+		googlesql.ASTNodeKindAstGraphElementTable,
+		googlesql.ASTNodeKindAstCreateRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstAlterRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstDropRowAccessPolicyStatement,
+		googlesql.ASTNodeKindAstDropAllRowAccessPoliciesStatement,
+		googlesql.ASTNodeKindAstAuxLoadDataStatement,
+		googlesql.ASTNodeKindAstForeignKeyReference,
+		googlesql.ASTNodeKindAstCloneDataStatement:
 		s.indexTablePathChild(id)
 	default:
 	}
@@ -678,6 +691,25 @@ func (s *ScopeIndex) indexUnnestOptAlias(id uint32) {
 
 func (s *ScopeIndex) indexTablePathChild(id uint32) {
 	pathID := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+	s.appendTablePathRef(id, pathID)
+}
+
+func (s *ScopeIndex) indexSecondTablePathChild(id uint32) {
+	first := s.ast.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+	if first == InvalidNode {
+		return
+	}
+
+	for c := s.ast.Nodes[first].NextSibling; c != InvalidNode; c = s.ast.Nodes[c].NextSibling {
+		if s.ast.Kind(c) == googlesql.ASTNodeKindAstPathExpression {
+			s.appendTablePathRef(id, c)
+
+			return
+		}
+	}
+}
+
+func (s *ScopeIndex) appendTablePathRef(nodeID, pathID uint32) {
 	if pathID == InvalidNode {
 		return
 	}
@@ -689,9 +721,9 @@ func (s *ScopeIndex) indexTablePathChild(id uint32) {
 
 	n := s.ast.Nodes[pathID]
 	s.tableRefs = append(s.tableRefs, TableRefEntry{
-		Node:      id,
+		Node:      nodeID,
 		PathNode:  pathID,
-		ScopeNode: enclosingTableScope(s.ast, id),
+		ScopeNode: enclosingTableScope(s.ast, nodeID),
 		Parts:     parts,
 		Start:     n.Start,
 		End:       n.End,

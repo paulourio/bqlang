@@ -55,9 +55,8 @@ func m3BQPerfRuleBindings() []RuleBinding {
 			},
 		},
 		{
-			Code:          "BQP016",
-			ASTKinds:      []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstCreateTableStatement},
-			RequiredKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstPartitionBy},
+			Code:     "BQP016",
+			ASTKinds: []googlesql.ASTNodeKind{googlesql.ASTNodeKindAstCreateTableStatement},
 			CheckASTNode: func(ctx *ASTContext, nodeIdx uint32) {
 				checkBQP016Node(ctx, nodeIdx)
 			},
@@ -421,10 +420,6 @@ func checkBQP016Node(ctx *ASTContext, nodeIdx uint32) {
 	}
 
 	partID := a.ChildByKind(nodeIdx, googlesql.ASTNodeKindAstPartitionBy)
-	if partID == sqlir.InvalidNode {
-		return
-	}
-
 	optsID := a.ChildByKind(nodeIdx, googlesql.ASTNodeKindAstOptionsList)
 	valueID, found := optionsEntryValue(a, optsID, "require_partition_filter")
 	if found {
@@ -439,6 +434,10 @@ func checkBQP016Node(ctx *ASTContext, nodeIdx uint32) {
 			Message: "partitioned table explicitly sets require_partition_filter = FALSE; queries without a partition filter will scan every partition",
 		})
 
+		return
+	}
+
+	if partID == sqlir.InvalidNode {
 		return
 	}
 

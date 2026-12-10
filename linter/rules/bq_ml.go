@@ -637,6 +637,9 @@ func resolvedScopeScansAreBounded(ctx *StmtContext, fr *sqlir.FlatResolved, scop
 	_, states := ctx.ScanTargets(fr)
 	relevant := 0
 	for _, sc := range fr.TableScans {
+		if !sc.IsDataReadScan() {
+			continue
+		}
 		if sc.HasResolvedSpan && (sc.Start < scopeNode.Start || sc.End > scopeNode.End) {
 			continue
 		}

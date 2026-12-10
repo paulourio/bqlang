@@ -1,6 +1,7 @@
 package linter_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -149,6 +150,8 @@ func TestM1BigQueryGoogleSQLCorpusZeroWarnings(t *testing.T) {
 				switch filepath.Base(path) {
 				case "graph_and_gql_patterns.sql":
 					assertExpectedGraphAndGQLDiagnostics(t, diags, true)
+				case "ddl_and_dml_patterns.sql":
+					assertExpectedDDLAndDMLDiagnostics(t, diags)
 				default:
 					assert.Empty(t, diags, "unexpected diagnostics under resolve=true in %s: %+v", path, diags)
 				}
@@ -303,6 +306,27 @@ func assertExpectedGraphAndGQLDiagnostics(t *testing.T, diags []linter.Diagnosti
 	if resolved {
 		assert.Positive(t, semanticCount, "expected catalog semantic diagnostic for undefined property graph under resolve=true")
 	}
+}
+
+func assertExpectedDDLAndDMLDiagnostics(t *testing.T, diags []linter.Diagnostic) {
+	t.Helper()
+
+	// Pattern 1.2 creates customer_order_fact with PARTITION BY order_dt, CLUSTER BY customer_id, order_status_cd,
+	// require_partition_filter = TRUE, and Pattern 1.3 creates monthly_customer_summary_agg with
+	// PARTITION BY summary_month_dt. Script overlay preserves these DDL definitions, so later queries in the file
+	// that omit those filters report exact BQP002/BQP003 findings, while CLONE/SNAPSHOT/MV/INDEX/INSERT/TRUNCATE
+	// report zero findings.
+	var got []string
+	for _, d := range diags {
+		got = append(got, fmt.Sprintf("L%d:%s", d.Range.Start.Line+1, d.Code))
+	}
+
+	assert.Equal(t, []string{
+		"L68:BQP003",
+		"L197:BQP002",
+		"L204:BQP003",
+		"L213:BQP003",
+	}, got, "unexpected diagnostics in ddl_and_dml_patterns.sql: %+v", diags)
 }
 
 func newCorpusCatalogStore(t *testing.T, baseDir string, includeStrict bool, strictDir string) *catalog.Store {
