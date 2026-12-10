@@ -694,33 +694,69 @@ func findLastPipeOperatorAtCursorDepth(sql string, toks []syntax.Token) (int, bo
 	depth := 0
 	for i, tok := range slices.Backward(toks) {
 		if tok.Kind == syntax.TokenPunct {
-			switch tok.Text(sql) {
-			case ")", "]":
-				depth++
-			case "(", "[":
-				if depth > 0 {
-					depth--
-				} else if tok.Text(sql) == "(" && isSubqueryOpenParen(sql, toks, i) {
-					return -1, false
-				}
-			case ";":
-				if depth == 0 {
-					return -1, false
-				}
+			nextDepth, stop := stepPipeScanPunct(sql, toks, i, depth)
+			if stop {
+				return -1, false
 			}
+			depth = nextDepth
 
 			continue
 		}
 
-		if depth == 0 && tok.Kind == syntax.TokenOperator && tok.Text(sql) == "|>" {
+		if depth != 0 {
+			continue
+		}
+
+		if tok.Kind == syntax.TokenOperator && tok.Text(sql) == "|>" {
 			return int(tok.Start), true
+		}
+
+		if isNonPipeSelectToken(sql, toks, i) {
+			return -1, false
 		}
 	}
 
 	return -1, false
 }
 
+func stepPipeScanPunct(sql string, toks []syntax.Token, i, depth int) (nextDepth int, stop bool) {
+	switch toks[i].Text(sql) {
+	case ")", "]":
+		return depth + 1, false
+	case "(", "[":
+		if depth > 0 {
+			return depth - 1, false
+		}
+		if toks[i].Text(sql) == "(" && isSubqueryOpenParen(sql, toks, i) {
+			return depth, true
+		}
+	case ";":
+		if depth == 0 {
+			return depth, true
+		}
+	}
+
+	return depth, false
+}
+
+// isNonPipeSelectToken reports whether toks[i] is a SELECT keyword not
+// immediately preceded by `|>`, indicating an enclosing non-pipe SELECT query
+// such as `IN ((SELECT ...) UNION ALL SELECT |`.
+func isNonPipeSelectToken(sql string, toks []syntax.Token, i int) bool {
+	if toks[i].Kind != syntax.TokenIdent || !strings.EqualFold(toks[i].Text(sql), "SELECT") {
+		return false
+	}
+
+	prev := prevNonTriviaIndex(toks, i-1)
+
+	return prev < 0 || toks[prev].Kind != syntax.TokenOperator || toks[prev].Text(sql) != "|>"
+}
+
 func isSubqueryOpenParen(sql string, toks []syntax.Token, openIdx int) bool {
+	if isFuncCallOpenParen(sql, toks, openIdx) {
+		return false
+	}
+
 	i := nextNonTriviaIndex(toks, openIdx+1)
 	if i < 0 {
 		return false
@@ -732,8 +768,21 @@ func isSubqueryOpenParen(sql string, toks []syntax.Token, openIdx int) bool {
 	}
 
 	switch strings.ToUpper(tok.Text(sql)) {
-	case "SELECT", "FROM", "VALUES", "TABLE":
+	case "SELECT", "FROM":
 		return true
+	case "TABLE":
+		// `(TABLE my_tbl)` is a table query only when TABLE is followed by a
+		// table name (not an operator/comma/keyword such as `(table > 0)`).
+		next := nextNonTriviaIndex(toks, i+1)
+		if next < 0 {
+			return false
+		}
+		nt := toks[next]
+		if nt.Kind == syntax.TokenBacktickIdent {
+			return true
+		}
+
+		return nt.Kind == syntax.TokenIdent && !isNonTableKeyword(nt.Text(sql))
 	case "WITH":
 		// WITH(x AS 1, ...) is a WITH expression, not a CTE subquery.
 		next := nextNonTriviaIndex(toks, i+1)
@@ -742,6 +791,43 @@ func isSubqueryOpenParen(sql string, toks []syntax.Token, openIdx int) bool {
 	default:
 		return false
 	}
+}
+
+func isFuncCallOpenParen(sql string, toks []syntax.Token, openIdx int) bool {
+	prev := prevNonTriviaIndex(toks, openIdx-1)
+	if prev < 0 {
+		return false
+	}
+
+	tok := toks[prev]
+	if tok.Kind == syntax.TokenBacktickIdent {
+		return true
+	}
+	if tok.Kind != syntax.TokenIdent {
+		return false
+	}
+
+	switch strings.ToUpper(tok.Text(sql)) {
+	case "IN", "EXISTS", "ARRAY",
+		"AS", "FROM", "JOIN", "USING", "ON", "WHERE", "AND", "OR", "NOT", "XOR",
+		"SELECT", "DISTINCT", "ALL", "UNION", "INTERSECT", "EXCEPT", "CORRESPONDING",
+		"WHEN", "THEN", "ELSE", "CASE", "HAVING", "QUALIFY", "LIMIT", "OFFSET", "BY",
+		"EXTEND", "SET", "AGGREGATE", "RETURN", "ASSERT", "DO", "INTO", "LIKE",
+		"BETWEEN", "IS", "OVER", "WITH", "RECURSIVE", "TABLE":
+		return false
+	default:
+		return true
+	}
+}
+
+func prevNonTriviaIndex(toks []syntax.Token, start int) int {
+	for i := start; i >= 0; i-- {
+		if !toks[i].IsTrivia() {
+			return i
+		}
+	}
+
+	return -1
 }
 
 func nextNonTriviaIndex(toks []syntax.Token, start int) int {

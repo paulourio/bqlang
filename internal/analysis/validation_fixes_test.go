@@ -113,6 +113,18 @@ func TestV2_2_WithRecursiveForwardCTEsDocumentTablesAndDefinition(t *testing.T) 
 	dtNonRec, err := eng.DocumentTables(ctx, nonRecURI, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"0 read my-proj.analytics.b"}, formatValidationDocTables(dtNonRec))
+
+	// P2-4: pipe `|> WITH` / `|> WITH RECURSIVE` must not bind earlier `FROM` table.
+	for i, sql := range []string{
+		"FROM early_ref |> WITH early_ref AS (SELECT 1 AS id) |> SELECT *;",
+		"FROM early_ref |> WITH RECURSIVE early_ref AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM early_ref WHERE id < 2) |> SELECT *;",
+	} {
+		uri := fmt.Sprintf("file:///p2_4_pipe_with_%d.sql", i)
+		require.NoError(t, eng.OpenDocument(uri, sql, 1, nil))
+		dtPipe, pErr := eng.DocumentTables(ctx, uri, nil)
+		require.NoError(t, pErr)
+		assert.Equal(t, []string{"0 read my-proj.analytics.early_ref"}, formatValidationDocTables(dtPipe), sql)
+	}
 }
 
 func TestV2_3_DocumentTablesAliasResolutionAndPipeArrayJoins(t *testing.T) {
@@ -205,6 +217,26 @@ func TestV2_4_DocumentTablesSingleBacktickSessionTempLifecycle(t *testing.T) {
 	dt, err := eng.DocumentTables(ctx, uri, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"3 read my-proj.analytics.events"}, formatValidationDocTables(dt))
+
+	// P2-5: standalone _SESSION references (2-part, single-backtick, 3-part, unparsed)
+	// and `CREATE TABLE _SESSION.<name>` without TEMP keyword must never leak as catalog tables.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"standalone_unquoted", "SELECT a FROM _SESSION.events;"},
+		{"standalone_single_bt", "SELECT a FROM `_SESSION.events`;"},
+		{"standalone_3part_bt", "SELECT a FROM `my-proj._SESSION.events`;"},
+		{"standalone_2tok_proj_session", "SELECT a FROM `my-proj._SESSION`.events;"},
+		{"create_table_session_no_temp_kw", "CREATE TABLE `_SESSION.events` (a INT64);\nSELECT a FROM events;"},
+		{"unparsed_standalone_single_bt", "SELECT a FROM `_SESSION.events` WHERE ((( +"},
+	} {
+		u := "file:///p2_5_" + tc.name + ".sql"
+		require.NoError(t, eng.OpenDocument(u, tc.sql, 1, nil))
+		res, dErr := eng.DocumentTables(ctx, u, nil)
+		require.NoError(t, dErr)
+		assert.Empty(t, formatValidationDocTables(res), tc.name)
+	}
 }
 
 func TestV2_6_PipeCompletionInsideUnclosedParens(t *testing.T) {
@@ -246,6 +278,45 @@ func TestV2_6_PipeCompletionInsideUnclosedParens(t *testing.T) {
 		assert.Contains(t, fields, "cid")
 		assert.Contains(t, fields, "cname")
 	})
+
+	t.Run("P2-6 TRIM(FROM and values/table column names preserve pipe columns", func(t *testing.T) {
+		t.Parallel()
+
+		const sqlValues = "FROM orders |> EXTEND id + 1 AS values |> WHERE (values > 0 AND "
+		const uriValues = "file:///p2_6_values.sql"
+		require.NoError(t, eng.OpenDocument(uriValues, sqlValues, 1, nil))
+		clValues, err := eng.Complete(ctx, uriValues, reproPosAfter(t, sqlValues, "AND "))
+		require.NoError(t, err)
+		assert.Contains(t, reproFieldLabels(clValues), "values")
+
+		const sqlTable = "FROM customers |> EXTEND cname AS `table` |> WHERE COALESCE(table, "
+		const uriTable = "file:///p2_6_table_col.sql"
+		require.NoError(t, eng.OpenDocument(uriTable, sqlTable, 1, nil))
+		clTable, err := eng.Complete(ctx, uriTable, reproPosAfter(t, sqlTable, ", "))
+		require.NoError(t, err)
+		assert.Contains(t, reproFieldLabels(clTable), "table")
+
+		const sqlTrim = "FROM customers |> RENAME cname AS trimmed_src |> EXTEND TRIM(FROM "
+		const uriTrim = "file:///p2_6_trim_from.sql"
+		require.NoError(t, eng.OpenDocument(uriTrim, sqlTrim, 1, nil))
+		clTrim, err := eng.Complete(ctx, uriTrim, reproPosAfter(t, sqlTrim, "TRIM(FROM "))
+		require.NoError(t, err)
+		assert.Contains(t, reproFieldLabels(clTrim), "trimmed_src")
+		assert.NotContains(t, reproFieldLabels(clTrim), "cname")
+	})
+
+	t.Run("P2-6 parenthesized set-op subquery does not leak outer pipe columns", func(t *testing.T) {
+		t.Parallel()
+
+		const sql = "FROM orders |> EXTEND (id + 1) AS next_id |> WHERE id IN ((SELECT cid FROM customers) UNION ALL SELECT  FROM customers"
+		const uri = "file:///p2_6_union_subquery.sql"
+		require.NoError(t, eng.OpenDocument(uri, sql, 1, nil))
+		cl, err := eng.Complete(ctx, uri, reproPosAfter(t, sql, "UNION ALL SELECT "))
+		require.NoError(t, err)
+		fields := reproFieldLabels(cl)
+		assert.Contains(t, fields, "cid")
+		assert.NotContains(t, fields, "next_id")
+	})
 }
 
 func TestV2_7_DefinitionOnSessionDropAlterAndBacktickFallback(t *testing.T) {
@@ -282,4 +353,34 @@ func TestV2_7_DefinitionOnSessionDropAlterAndBacktickFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, defFallbackBT, 1)
 	assert.Equal(t, decl2, defFallbackBT[0].Range.Start)
+
+	// P3-1: unparsed single-backtick `_SESSION.sample_items` and 3-part `` `my-proj`._SESSION.sample_items ``.
+	sql2 := strings.Join([]string{
+		"CREATE TEMP TABLE sample_items (n INT64);",
+		"SELECT n FROM `_SESSION.sample_items` WHERE ((( +;",
+		"SELECT n FROM `my-proj`._SESSION.sample_items WHERE ((( +;",
+		"SELECT n FROM `my-proj._SESSION`.sample_items WHERE ((( +",
+	}, "\n")
+	const uri2 = "file:///p3_1_unparsed_session.sql"
+	require.NoError(t, eng.OpenDocument(uri2, sql2, 1, nil))
+	li2 := syntax.NewLineIndex(sql2)
+	declP3 := li2.PositionAt(strings.Index(sql2, "sample_items (n INT64)"))
+
+	for _, tc := range []struct {
+		name   string
+		needle string
+	}{
+		{"single_bt_unparsed", "sample_items` WHERE"},
+		{"three_part_unparsed", "_SESSION.sample_items WHERE ((( +;"},
+		{"two_tok_proj_session_unparsed", "._SESSION`.sample_items WHERE ((( +"},
+	} {
+		off := strings.Index(sql2, tc.needle)
+		require.GreaterOrEqual(t, off, 0, tc.name)
+		// Position on `sample_items`.
+		siOff := off + strings.Index(tc.needle, "sample_items")
+		defs, dErr := eng.Definition(ctx, uri2, li2.PositionAt(siOff))
+		require.NoError(t, dErr, tc.name)
+		require.Len(t, defs, 1, tc.name)
+		assert.Equal(t, declP3, defs[0].Range.Start, tc.name)
+	}
 }

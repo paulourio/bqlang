@@ -500,9 +500,14 @@ func inScopeDerivedTable(a *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
 }
 
 func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts []string, nodeID uint32) bool {
-	name, ok := tempDeclName(parts)
+	name, isSession, ok := tempDeclName(parts)
 	if !ok {
 		return false
+	}
+	// _SESSION-qualified paths always refer to session temporary tables, never
+	// physical catalog tables, even without a CREATE TEMP TABLE in the file.
+	if isSession {
+		return true
 	}
 
 	_, active := temps[name]
@@ -518,26 +523,31 @@ func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts
 
 // tempDeclName extracts the lowercased temp table name when parts names an
 // unqualified table or a _SESSION-qualified table (including single-backtick
-// `_SESSION.events`).
-func tempDeclName(parts []string) (string, bool) {
+// `_SESSION.events`, `proj._SESSION.events`, and `proj._SESSION`.events).
+func tempDeclName(parts []string) (name string, isSession, ok bool) {
 	if len(parts) == 0 {
-		return "", false
+		return "", false, false
 	}
 
-	raw := tableRefFromPath(parts, "", "")
+	var raw catalog.TableRef
+	if len(parts) == 2 && strings.IndexByte(parts[0], '.') >= 0 {
+		raw = catalog.TableRefFromPath(parts, "", "")
+	} else {
+		raw = tableRefFromPath(parts, "", "")
+	}
 	if raw.Table == "" {
-		return "", false
+		return "", false, false
 	}
 
 	if raw.Project == "" && raw.Dataset == "" {
-		return strings.ToLower(raw.Table), true
+		return strings.ToLower(raw.Table), false, true
 	}
 
 	if strings.EqualFold(raw.Dataset, "_SESSION") {
-		return strings.ToLower(raw.Table), true
+		return strings.ToLower(raw.Table), true, true
 	}
 
-	return "", false
+	return "", false, false
 }
 
 func isDropTablePayload(payload string) bool {
@@ -554,22 +564,22 @@ func collectLocalTempEvents(a *sqlir.FlatAST) []localTempEvent {
 		k := a.Kind(id)
 		switch k {
 		case googlesql.ASTNodeKindAstCreateTableStatement, googlesql.ASTNodeKindAstAuxLoadDataStatement:
-			if a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
+			isTempFlag := a.Nodes[id].Flags&sqlir.FlagTemp != 0
+			name, isSession, ok := tempDeclName(firstChildPath(a, id))
+			if !ok || (!isTempFlag && !isSession) {
 				continue
 			}
 
-			if name, ok := tempDeclName(firstChildPath(a, id)); ok {
-				out = append(out, localTempEvent{
-					name:   name,
-					nodeID: a.Nodes[id].SubtreeEnd,
-				})
-			}
+			out = append(out, localTempEvent{
+				name:   name,
+				nodeID: a.Nodes[id].SubtreeEnd,
+			})
 		case googlesql.ASTNodeKindAstDropStatement:
 			if !isDropTablePayload(a.Payload(id)) {
 				continue
 			}
 
-			if name, ok := tempDeclName(firstChildPath(a, id)); ok {
+			if name, _, ok := tempDeclName(firstChildPath(a, id)); ok {
 				out = append(out, localTempEvent{
 					name:    name,
 					nodeID:  id,
@@ -633,7 +643,7 @@ func matchDropTempTableName(sql string, nonTrivia []syntax.Token, i int) (string
 	}
 
 	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
-	if name, ok := tempDeclName(parts); ok {
+	if name, _, ok := tempDeclName(parts); ok {
 		return name, nextIdx, true
 	}
 
@@ -656,10 +666,10 @@ func matchCreateTempTableName(sql string, nonTrivia []syntax.Token, i int) (stri
 		j += 2
 	}
 
-	if !isTokenKeyword(sql, nonTrivia, j, "TEMP") && !isTokenKeyword(sql, nonTrivia, j, "TEMPORARY") {
-		return "", i, false
+	hasTempKW := isTokenKeyword(sql, nonTrivia, j, "TEMP") || isTokenKeyword(sql, nonTrivia, j, "TEMPORARY")
+	if hasTempKW {
+		j++
 	}
-	j++
 
 	if !isTokenKeyword(sql, nonTrivia, j, "TABLE") {
 		return "", i, false
@@ -673,7 +683,7 @@ func matchCreateTempTableName(sql string, nonTrivia []syntax.Token, i int) (stri
 	}
 
 	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
-	if name, ok := tempDeclName(parts); ok {
+	if name, isSession, ok := tempDeclName(parts); ok && (hasTempKW || isSession) {
 		return name, nextIdx, true
 	}
 

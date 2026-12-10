@@ -202,4 +202,19 @@ func TestScopeIndexWithRecursiveForwardCTEVisibility(t *testing.T) {
 		assert.True(t, sawBRef)
 		assert.True(t, sawARef)
 	})
+
+	t.Run("pipe WITH and WITH RECURSIVE do not bind earlier FROM stage", func(t *testing.T) {
+		for _, sql := range []string{
+			"FROM early_ref |> WITH early_ref AS (SELECT 1 AS id) |> SELECT *",
+			"FROM early_ref |> WITH RECURSIVE early_ref AS (SELECT 1 AS id UNION ALL SELECT id + 1 FROM early_ref WHERE id < 2) |> SELECT *",
+		} {
+			flat := extract(sql)
+			sc := flat.Scope()
+			refs := sc.TableRefs()
+			require.NotEmpty(t, refs)
+			// The first ref is the base `FROM early_ref` preceding `|> WITH`.
+			_, ok := sc.LookupCTE("early_ref", refs[0].Node)
+			assert.False(t, ok, "base FROM ref before |> WITH must not bind to later pipe CTE in %q", sql)
+		}
+	})
 }

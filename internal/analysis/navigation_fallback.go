@@ -765,15 +765,41 @@ func sessionTempDefinitionFromTokens(
 	curTok syntax.Token,
 	targetName string,
 ) []Location {
-	if tokIdx >= 2 {
-		if qual, ok := tokscan.IdentValue(st.SQL, nonTrivia[tokIdx-2]); ok && strings.EqualFold(qual, "_SESSION") {
-			parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
-			scopes := tokenScopesFromParenIndex(&parenIdx)
-			if isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, parenIdx.TokScopeID, tokIdx-2) {
-				if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
-					return locs
-				}
-			}
+	if tokIdx < 2 {
+		return []Location{}
+	}
+
+	qual, ok := tokscan.IdentValue(st.SQL, nonTrivia[tokIdx-2])
+	if !ok {
+		return []Location{}
+	}
+
+	pathStartIdx := -1
+	switch {
+	case strings.EqualFold(qual, "_SESSION"):
+		pathStartIdx = tokIdx - 2
+		// Support 3-part `proj._SESSION.tbl` / `` `proj`._SESSION.tbl ``.
+		if tokIdx >= 4 &&
+			nonTrivia[tokIdx-3].Kind == syntax.TokenPunct && nonTrivia[tokIdx-3].Text(st.SQL) == "." &&
+			isIdentOrBacktick(nonTrivia[tokIdx-4]) {
+			pathStartIdx = tokIdx - 4
+		}
+	case strings.IndexByte(qual, '.') >= 0:
+		// Support 2-token `` `proj._SESSION`.tbl `` (including domain-scoped projects).
+		if dot := strings.LastIndexByte(qual, '.'); dot >= 0 && strings.EqualFold(qual[dot+1:], "_SESSION") {
+			pathStartIdx = tokIdx - 2
+		}
+	}
+
+	if pathStartIdx < 0 {
+		return []Location{}
+	}
+
+	parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
+	scopes := tokenScopesFromParenIndex(&parenIdx)
+	if isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, parenIdx.TokScopeID, pathStartIdx) {
+		if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
+			return locs
 		}
 	}
 
@@ -851,8 +877,10 @@ func resolveStandaloneTokenDef(
 			}
 		}
 
-		if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
-			return locs
+		if lookupName, ok := standaloneTempTableLookupName(targetName); ok {
+			if locs := lookupTempTableDefinition(uri, snap, lookupName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
+				return locs
+			}
 		}
 
 		return []Location{}
@@ -872,6 +900,19 @@ func resolveStandaloneTokenDef(
 	}
 
 	return resolveLoopOrScriptTokenDef(uri, snap, st, nonTrivia, tokIdx, curTok, targetName, info)
+}
+
+func standaloneTempTableLookupName(targetName string) (string, bool) {
+	if strings.IndexByte(targetName, '.') < 0 {
+		return targetName, true
+	}
+
+	raw := tableRefFromPath([]string{targetName}, "", "")
+	if !strings.EqualFold(raw.Dataset, "_SESSION") || raw.Table == "" {
+		return "", false
+	}
+
+	return raw.Table, true
 }
 
 func resolveLoopOrScriptTokenDef(

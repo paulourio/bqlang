@@ -207,6 +207,12 @@ func (s *ScopeIndex) LookupCTE(name string, fromNode uint32) (CTEEntry, bool) {
 }
 
 func (s *ScopeIndex) isCTEVisibleFrom(entry CTEEntry, fromNode uint32) bool {
+	// A WITH clause (including pipe `|> WITH`) never binds references that
+	// precede it in pre-order AST numbering (e.g. `FROM t |> WITH t AS (...)`).
+	if fromNode < entry.WithClauseNode {
+		return false
+	}
+
 	if entry.QueryNode != InvalidNode && (fromNode == entry.QueryNode || s.ast.Contains(entry.QueryNode, fromNode)) {
 		return entry.IsRecursive
 	}

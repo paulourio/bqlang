@@ -1659,6 +1659,12 @@ func isAfterTableKeyword(prefix string) bool {
 	}
 
 	kw := strings.ToUpper(toks[i].Text(prefix))
-
-	return kw == "FROM" || kw == "JOIN" || kw == "INTO" || kw == "TABLE" || kw == "UPDATE"
+	switch kw {
+	case "JOIN", "INTO", "TABLE", "UPDATE":
+		return true
+	case "FROM":
+		return !isExpressionFromKeyword(prefix, toks, i)
+	default:
+		return false
+	}
 }

@@ -30,6 +30,10 @@ func lookupCTEByScopeWalk(a *sqlir.FlatAST, name string, fromNode uint32) (sqlir
 				continue
 			}
 
+			if fromNode < e.WithClauseNode {
+				continue
+			}
+
 			visible := e.IsRecursive || fromNode >= e.EntryNode || !a.Contains(e.WithClauseNode, fromNode)
 			if e.QueryNode != sqlir.InvalidNode && (fromNode == e.QueryNode || a.Contains(e.QueryNode, fromNode)) {
 				visible = e.IsRecursive
