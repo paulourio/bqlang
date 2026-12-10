@@ -19,7 +19,7 @@ type formatDirectives struct {
 	stmtOpts                 map[int]*PrintOptions
 	stmtSkipped              map[int]bool
 	stmtRegion               map[int]int // stmt index -> region index (-1 for standalone format skip)
-	regionClosed             []bool
+	regionRanges             []directives.FormatOffRange
 	stmtHasDirective         map[int]bool
 	stmt0SeparatedFromHeader bool
 	stmt0SplitByte           int
@@ -129,10 +129,7 @@ func (fd *formatDirectives) applyStatementOptions(stmtSettings map[int][]directi
 }
 
 func (fd *formatDirectives) computeSkippedStatements(idx *directives.Index, stmts []syntax.StatementSpan) {
-	fd.regionClosed = make([]bool, len(idx.FormatOffRanges))
-	for ri, r := range idx.FormatOffRanges {
-		fd.regionClosed[ri] = r.Closed
-	}
+	fd.regionRanges = append([]directives.FormatOffRange(nil), idx.FormatOffRanges...)
 
 	for i, sp := range stmts {
 		regionIdx := -1
@@ -174,6 +171,16 @@ func (p *printer) flushHeaderBeforeStmt0Directive() {
 	p.printBlankLine()
 }
 
+func (p *printer) isStatementInFormatOffRegion(idx int) bool {
+	if p.directives == nil {
+		return false
+	}
+
+	regIdx, ok := p.directives.stmtRegion[idx]
+
+	return ok && regIdx >= 0 && regIdx < len(p.directives.regionRanges)
+}
+
 func (p *printer) emitVerbatimStatements(
 	n *googlesql.ASTStatementList,
 	startIdx int,
@@ -181,9 +188,6 @@ func (p *printer) emitVerbatimStatements(
 ) (lastNode googlesql.ASTNode, hadTrailingSemi bool) {
 	firstNode := p.tree.child(n, startIdx)
 	lastNode = p.tree.child(n, endIdx)
-
-	p.moveBefore(firstNode)
-	p.fmt.FlushLine()
 
 	firstStart, _ := p.tree.span(firstNode)
 	_, lastEnd := p.tree.span(lastNode)
@@ -197,10 +201,114 @@ func (p *printer) emitVerbatimStatements(
 		hadTrailingSemi = true
 	}
 
+	if p.isStatementInFormatOffRegion(startIdx) {
+		reg := p.directives.regionRanges[p.directives.stmtRegion[startIdx]]
+		// Flush comments only up to the opening `format off` directive so any
+		// leading comments inside the disabled region keep verbatim indentation.
+		p.flushUpToFormatOffDirective(p.placeholders.origToPre(reg.StartByte))
+		p.fmt.FlushLine()
+
+		if bodyStart, ok := afterDirectiveLineBreak(p.inputOriginal, reg.StartByte); ok && bodyStart < rawStart {
+			rawStart = bodyStart
+		}
+		if reg.Closed {
+			if bodyEnd, ok := beforeDirectiveLineBreak(p.inputOriginal, reg.EndByte, rawStart); ok && bodyEnd > rawEnd {
+				rawEnd = bodyEnd
+			}
+		}
+	} else {
+		p.moveBefore(firstNode)
+		p.fmt.FlushLine()
+	}
+
 	p.emitVerbatimText(p.inputOriginal[rawStart:rawEnd])
 	p.discardCommentsBefore(p.placeholders.origToPre(rawEnd))
 
 	return lastNode, hadTrailingSemi
+}
+
+func (p *printer) flushUpToFormatOffDirective(regStartPre int) {
+	if !p.hasComments() {
+		return
+	}
+
+	// Find the opening `format off` comment among comments <= regStartPre.
+	comms := p.fmt.comments.comments
+	offIdx := -1
+	for i, c := range comms {
+		if c.Start > regStartPre {
+			break
+		}
+		offIdx = i
+	}
+	if offIdx > 0 {
+		prevEnd := comms[offIdx-1].End
+		offStart := comms[offIdx].Start
+		if prevEnd < offStart && strings.Count(p.viewInput(prevEnd, offStart), "\n") > 0 {
+			p.moveAt(prevEnd)
+			p.fmt.FlushLine()
+			p.printBlankLine()
+		}
+	}
+
+	p.moveAt(regStartPre)
+}
+
+// afterDirectiveLineBreak advances past horizontal whitespace and a single line
+// break following a `format off` directive comment.
+func afterDirectiveLineBreak(input string, pos int) (int, bool) {
+	if pos < 0 || pos >= len(input) {
+		return pos, false
+	}
+
+	i := pos
+	for i < len(input) && (input[i] == ' ' || input[i] == '\t') {
+		i++
+	}
+	if i >= len(input) {
+		return i, false
+	}
+	switch input[i] {
+	case '\n':
+		return i + 1, true
+	case '\r':
+		if i+1 < len(input) && input[i+1] == '\n' {
+			return i + 2, true
+		}
+
+		return i + 1, true
+	default:
+		return pos, false
+	}
+}
+
+// beforeDirectiveLineBreak backs up from a `format on` directive comment start
+// over its leading indentation and the single preceding line break so trailing
+// comments inside the `format off` region are emitted verbatim.
+func beforeDirectiveLineBreak(input string, pos, minPos int) (int, bool) {
+	if pos <= minPos || pos > len(input) {
+		return pos, false
+	}
+
+	i := pos
+	for i > minPos && (input[i-1] == ' ' || input[i-1] == '\t') {
+		i--
+	}
+	if i <= minPos {
+		return pos, false
+	}
+	switch input[i-1] {
+	case '\n':
+		if i-2 >= minPos && input[i-2] == '\r' {
+			return i - 2, true
+		}
+
+		return i - 1, true
+	case '\r':
+		return i - 1, true
+	default:
+		return pos, false
+	}
 }
 
 // extendVerbatimStart includes leading spaces/tabs on the statement's first

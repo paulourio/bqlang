@@ -164,78 +164,34 @@ func (ex *syntaxExtractor) handleJinjaBlock(openIdx int) (int, error) {
 }
 
 func (ex *syntaxExtractor) processJinjaTagsInLineComment(tok syntax.Token) error {
-	limit := int(tok.End)
-	if !strings.Contains(ex.input[tok.Start:limit], "{%") {
+	var applyErr error
+	errOffset, errKind := syntax.WalkLineCommentJinjaTags(ex.input, tok, func(tag syntax.LineCommentJinjaTag) bool {
+		if err := ex.applyJinjaBlockTag(tag.Keyword, tag.HasAssign, tag.Start, tag.End); err != nil {
+			applyErr = err
+
+			return false
+		}
+
+		return true
+	})
+	if applyErr != nil {
+		return applyErr
+	}
+
+	switch errKind {
+	case syntax.LineCommentJinjaOK:
 		return nil
-	}
-
-	pos := int(tok.Start) + 1
-	if ex.input[tok.Start] != '#' {
-		pos++
-	}
-
-	for pos < limit {
-		if ex.input[pos] != '{' || pos+1 >= limit {
-			pos++
-
-			continue
-		}
-
-		nextPos, done, err := ex.stepLineCommentJinja(pos, limit)
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-		pos = nextPos
-	}
-
-	return nil
-}
-
-func (ex *syntaxExtractor) stepLineCommentJinja(pos, limit int) (nextPos int, done bool, err error) {
-	switch ex.input[pos+1] {
-	case '#':
-		closeRel := strings.Index(ex.input[pos+2:limit], "#}")
-		if closeRel < 0 {
-			return pos, true, nil
-		}
-
-		return pos + 2 + closeRel + 2, false, nil
-	case '{':
-		sub := syntax.Scan(ex.input[pos:limit])
-		endIdx, err := scanJinjaExprEnd(sub, 0)
-		if err != nil {
-			return pos, true, fmt.Errorf("%w: unclosed Jinja expression at offset %d", ErrParseExtension, pos)
-		}
-
-		return pos + int(sub[endIdx].End), false, nil
-	case '%':
-		sub := syntax.Scan(ex.input[pos:limit])
-		endIdx, kw, hasAssign, err := scanJinjaBlockTag(ex.input[pos:limit], sub, 0)
-		if err != nil {
-			return pos, true, fmt.Errorf("%w: invalid Jinja block tag at offset %d", ErrParseExtension, pos)
-		}
-		tagEnd := pos + int(sub[endIdx].End)
-		if err := ex.applyJinjaBlockTag(kw, hasAssign, pos, tagEnd); err != nil {
-			return tagEnd, true, err
-		}
-
-		return tagEnd, false, nil
+	case syntax.LineCommentJinjaUnclosedExpr:
+		return fmt.Errorf("%w: unclosed Jinja expression at offset %d", ErrParseExtension, errOffset)
+	case syntax.LineCommentJinjaUnclosedBlock, syntax.LineCommentJinjaEmptyBlock:
+		return fmt.Errorf("%w: invalid Jinja block tag at offset %d", ErrParseExtension, errOffset)
 	default:
-		return pos + 1, false, nil
+		return nil
 	}
 }
 
 func isLineCommentToken(input string, tok syntax.Token) bool {
-	if int(tok.Start) >= int(tok.End) || int(tok.Start) < 0 || int(tok.End) > len(input) {
-		return false
-	}
-
-	img := input[tok.Start:tok.End]
-
-	return img[0] == '#' || strings.HasPrefix(img, "--") || strings.HasPrefix(img, "//")
+	return syntax.IsSQLLineCommentToken(input, tok)
 }
 
 func scanJinjaExprEnd(tokens []syntax.Token, openIdx int) (int, error) {

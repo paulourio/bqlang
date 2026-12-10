@@ -1,6 +1,7 @@
 package formatter
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -254,11 +255,15 @@ func (p *printer) rangeHasLineComment(start, end int) bool {
 		return false
 	}
 
-	for _, c := range p.fmt.comments.comments {
-		if c.Start >= end {
+	comms := p.fmt.comments.comments
+	idx := sort.Search(len(comms), func(i int) bool {
+		return comms[i].Start >= start
+	})
+	for i := idx; i < len(comms); i++ {
+		if comms[i].Start >= end {
 			break
 		}
-		if c.Start >= start && isLineCommentKind(c.Kind) {
+		if isLineCommentKind(comms[i].Kind) {
 			return true
 		}
 	}

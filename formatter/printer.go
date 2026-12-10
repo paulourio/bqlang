@@ -478,7 +478,10 @@ func printParenList[T googlesql.ASTNode](
 	simple bool,
 	d printerData,
 ) {
-	_, end := p.tree.span(parent)
+	var end int
+	if p.hasComments() {
+		_, end = p.tree.span(parent)
+	}
 	printParenListUntil(p, end, items, simple, d)
 }
 
@@ -501,7 +504,10 @@ func printParenBody[T googlesql.ASTNode](
 	simple bool,
 	d printerData,
 ) {
-	_, end := p.tree.span(parent)
+	var end int
+	if p.hasComments() {
+		_, end = p.tree.span(parent)
+	}
 	printParenBodyUntil(p, end, items, simple, d)
 }
 
@@ -645,6 +651,22 @@ func (p *printer) printCloseParenIfNeededWithDepth(n parenthesizableNode) {
 		p.decDepth()
 		p.print(")")
 	}
+}
+
+// endsWithLineComment reports whether the final line of s contains a line
+// comment sentinel, meaning a closing delimiter cannot be appended on the same line.
+func (p *printer) endsWithLineComment(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	line := s
+	if nl := strings.LastIndexByte(s, '\n'); nl >= 0 {
+		line = s[nl+1:]
+	}
+
+	return strings.Contains(line, p.fmt.sentinels.trailingComment) ||
+		strings.Contains(line, p.fmt.sentinels.unalignedLineComment)
 }
 
 // isParenNeeded returns whether n prints inside parentheses: it was written

@@ -361,8 +361,8 @@ func (p *printer) visitBinaryExpression(n *googlesql.ASTBinaryExpression, d prin
 		p.accept(rhs, d)
 	}
 	p.movePast(rhs)
-	p.movePast(n)
 	p.printCloseParenIfNeeded(n)
+	p.movePast(n)
 }
 
 func (p *printer) printBinaryOp(n *googlesql.ASTBinaryExpression, lhsAlign, rhsAlign string) {
@@ -507,8 +507,8 @@ func (p *printer) visitConcatExpr(n *googlesql.ASTConcatExpr, d printerData) {
 		p.movePast(operand)
 	}
 
-	p.movePast(n)
 	p.printCloseParenIfNeeded(n)
+	p.movePast(n)
 }
 
 func (p *printer) visitBitwiseShiftExpression(n *googlesql.ASTBitwiseShiftExpression, d printerData) {
@@ -862,10 +862,15 @@ func (p *printer) visitExpressionSubquery(n *googlesql.ASTExpressionSubquery, d 
 
 	hint, _ := n.Hint()
 	q, _ := n.Query()
-	p.printDelimitedQuery(q, hint, d)
+	p.printDelimitedQuery(n, q, hint, d)
 }
 
-func (p *printer) printDelimitedQuery(q *googlesql.ASTQuery, hint *googlesql.ASTHint, d printerData) {
+func (p *printer) printDelimitedQuery(
+	parent googlesql.ASTNode,
+	q *googlesql.ASTQuery,
+	hint *googlesql.ASTHint,
+	d printerData,
+) {
 	openTok, closeTok := subqueryDelimiters(q)
 	p.println(openTok)
 	p.incDepth()
@@ -873,6 +878,7 @@ func (p *printer) printDelimitedQuery(q *googlesql.ASTQuery, hint *googlesql.AST
 	pp := p.nest()
 	pp.accept(hint, d)
 	pp.accept(q, d)
+	pp.movePast(parent)
 	p.printIndentedBlock(pp.alignEncoded(pp.encoded()))
 
 	p.decDepth()
@@ -994,13 +1000,15 @@ func (p *printer) visitFunctionCall(n *googlesql.ASTFunctionCall, d printerData)
 	p.printFunctionCallModifiers(pp2, mods, simple, len(callArgs) > 0, d)
 
 	hint, _ := n.Hint()
-	if nodeDefined(hint) {
-		hintStart, _ := p.tree.span(hint)
-		if hintStart > 0 {
-			pp2.moveAt(hintStart - 1)
+	if p.hasComments() {
+		if nodeDefined(hint) {
+			hintStart, _ := p.tree.span(hint)
+			if hintStart > 0 {
+				pp2.moveAt(hintStart - 1)
+			}
+		} else {
+			pp2.movePast(n)
 		}
-	} else {
-		pp2.movePast(n)
 	}
 
 	pp.print(pp2.unnest())
@@ -1401,7 +1409,7 @@ func (p *printer) visitInExpression(n *googlesql.ASTInExpression, d printerData)
 	p.accept(unnest, d)
 
 	if nodeDefined(q) {
-		p.printDelimitedQuery(q, nil, d)
+		p.printDelimitedQuery(n, q, nil, d)
 	}
 
 	p.printCloseParenIfNeeded(n)
@@ -1416,6 +1424,10 @@ func (p *printer) visitInList(n *googlesql.ASTInList, d printerData) {
 }
 
 func (p *printer) inListSpanWithCloseParen(n *googlesql.ASTInList) (int, int) {
+	if !p.hasComments() {
+		return 0, 0
+	}
+
 	start, end := p.tree.span(n)
 	parent := p.tree.parent(n)
 	if !nodeDefined(parent) {
@@ -2082,7 +2094,7 @@ func (p *printer) visitLikeExpression(n *googlesql.ASTLikeExpression, d printerD
 		p.print(p.keyword("LIKE"))
 	}
 
-	p.printQuantifiedRHS(op, hint, inList, unnest, q, d)
+	p.printQuantifiedRHS(n, op, hint, inList, unnest, q, d)
 	p.printCloseParenIfNeeded(n)
 	p.movePast(n)
 }
@@ -2104,12 +2116,13 @@ func (p *printer) visitQuantifiedComparisonExpression(
 
 	p.accept(lhs, d)
 	p.print(sqlOp)
-	p.printQuantifiedRHS(quant, hint, inList, unnest, q, d)
+	p.printQuantifiedRHS(n, quant, hint, inList, unnest, q, d)
 	p.printCloseParenIfNeeded(n)
 	p.movePast(n)
 }
 
 func (p *printer) printQuantifiedRHS(
+	parent googlesql.ASTNode,
 	quant *googlesql.ASTAnySomeAllOp,
 	hint *googlesql.ASTHint,
 	inList *googlesql.ASTInList,
@@ -2139,7 +2152,7 @@ func (p *printer) printQuantifiedRHS(
 	p.accept(unnest, d)
 
 	if nodeDefined(q) {
-		p.printDelimitedQuery(q, nil, d)
+		p.printDelimitedQuery(parent, q, nil, d)
 	}
 }
 
@@ -2252,6 +2265,10 @@ func (p *printer) visitReplaceFieldsExpression(n *googlesql.ASTReplaceFieldsExpr
 }
 
 func (p *printer) hasCommentsInside(n googlesql.ASTNode) bool {
+	if !p.hasComments() {
+		return false
+	}
+
 	_, end := p.tree.span(n)
 	if end <= 0 {
 		return false

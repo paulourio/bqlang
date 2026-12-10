@@ -801,6 +801,10 @@ func (p *printer) formatGraphPathPattern(n *googlesql.ASTGraphPathPattern, d pri
 			b.WriteString(p.toAlignedString(expr, d))
 		}
 
+		if p.endsWithLineComment(b.String()) {
+			b.WriteByte('\n')
+		}
+
 		b.WriteByte(')')
 	} else {
 		b.WriteString(core)
@@ -963,7 +967,15 @@ func (p *printer) formatGraphNodePattern(n *googlesql.ASTGraphNodePattern, d pri
 		return "()"
 	}
 
-	return "(" + p.formatGraphElementFiller(filler, d) + ")"
+	pp := p.nest()
+	pp.print(pp.formatGraphElementFiller(filler, d))
+	pp.movePast(n)
+	body := strings.TrimSpace(pp.String())
+	if p.endsWithLineComment(body) {
+		return "(" + body + "\n)"
+	}
+
+	return "(" + body + ")"
 }
 
 func (p *printer) visitGraphEdgePattern(n *googlesql.ASTGraphEdgePattern, d printerData) {
@@ -980,7 +992,14 @@ func (p *printer) formatGraphEdgePattern(n *googlesql.ASTGraphEdgePattern, d pri
 	left, right, abbr := edgePatternDelimiters(n)
 	if filler, _ := n.Filler(); nodeDefined(filler) {
 		b.WriteString(left)
-		b.WriteString(p.formatGraphElementFiller(filler, d))
+		pp := p.nest()
+		pp.print(pp.formatGraphElementFiller(filler, d))
+		pp.movePastGraphEdgeFiller(n, filler)
+		body := strings.TrimSpace(pp.String())
+		b.WriteString(body)
+		if p.endsWithLineComment(body) {
+			b.WriteByte('\n')
+		}
 		b.WriteString(right)
 	} else {
 		b.WriteString(abbr)
@@ -995,6 +1014,25 @@ func (p *printer) formatGraphEdgePattern(n *googlesql.ASTGraphEdgePattern, d pri
 	}
 
 	return b.String()
+}
+
+func (p *printer) movePastGraphEdgeFiller(
+	edge *googlesql.ASTGraphEdgePattern,
+	filler *googlesql.ASTGraphElementPatternFiller,
+) {
+	if !p.hasComments() {
+		return
+	}
+
+	_, fEnd := p.tree.span(filler)
+	_, nEnd := p.tree.span(edge)
+	if closePos := strings.IndexByte(p.viewErasedInput(fEnd, nEnd), ']'); closePos >= 0 {
+		p.moveAt(fEnd + closePos)
+
+		return
+	}
+
+	p.movePast(filler)
 }
 
 func edgePatternDelimiters(n *googlesql.ASTGraphEdgePattern) (string, string, string) {
@@ -1069,7 +1107,30 @@ func (p *printer) formatGraphElementFiller(
 		parts = append(parts, p.keyword("COST")+" "+p.toAlignedString(cost, d))
 	}
 
-	return strings.Join(parts, " ")
+	return p.joinGraphParts(parts)
+}
+
+func (p *printer) joinGraphParts(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+
+	var b strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			if p.endsWithLineComment(parts[i-1]) {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(part)
+	}
+
+	return b.String()
 }
 
 func (p *printer) visitGraphPropertySpecification(
@@ -1084,13 +1145,22 @@ func (p *printer) formatGraphPropertySpec(
 	d printerData,
 ) string {
 	kvs := selectChildrenOfType[*googlesql.ASTGraphPropertyNameAndValue](p.tree, n)
-	parts := make([]string, 0, len(kvs))
+	pp := p.nest()
+	for i, kv := range kvs {
+		if i > 0 {
+			pp.flushCommentsBeforeComma(kvs[i-1], kv)
+			pp.print(",")
+		}
+		pp.print(pp.formatGraphPropertyNameAndValue(kv, d))
+	}
+	pp.movePast(n)
 
-	for _, kv := range kvs {
-		parts = append(parts, p.formatGraphPropertyNameAndValue(kv, d))
+	body := strings.TrimSpace(pp.String())
+	if p.endsWithLineComment(body) {
+		return "{" + body + "\n}"
 	}
 
-	return "{" + strings.Join(parts, ", ") + "}"
+	return "{" + body + "}"
 }
 
 func (p *printer) visitGraphPropertyNameAndValue(
@@ -1142,6 +1212,10 @@ func (p *printer) formatGraphLabelExpr(n googlesql.ASTGraphLabelExpressionNode, 
 	}
 
 	if p.tree.isParenthesized(n) {
+		if p.endsWithLineComment(body) {
+			return "(" + body + "\n)"
+		}
+
 		return "(" + body + ")"
 	}
 

@@ -286,10 +286,12 @@ func projectBatch(src string, tokens []Token, targets []BranchSpan) batchProject
 func projectBatchFull(src string, tokens []Token, targets []BranchSpan) batchProjection {
 	blocks := analyzeJinjaBlocks(src, tokens)
 	p := projector{
-		src:      src,
-		tokens:   tokens,
-		blocks:   blocks,
-		selected: selectBranches(blocks, targets),
+		src:              src,
+		tokens:           tokens,
+		blocks:           blocks,
+		selected:         selectBranches(blocks, targets),
+		buf:              make([]byte, 0, len(src)+64),
+		identBridgeStart: -1,
 	}
 	if len(targets) > 1 {
 		p.members = make(map[int]int, len(targets))
@@ -297,15 +299,14 @@ func projectBatchFull(src string, tokens []Token, targets []BranchSpan) batchPro
 			p.members[t.BlockStart] = t.TagStart
 		}
 	}
-	p.buf.Grow(len(src) + 64)
 	p.run()
 
 	return batchProjection{
 		ProjectedSQL: ProjectedSQL{
-			SQL: p.buf.String(),
+			SQL: string(p.buf),
 			OffsetMap: &OffsetMap{
 				origLen:   len(src),
-				shadowLen: p.buf.Len(),
+				shadowLen: len(p.buf),
 				segments:  p.segments,
 			},
 			Branches: p.branches,
@@ -345,9 +346,11 @@ func analyzeJinjaBlocks(src string, tokens []Token) map[int]*jinjaBlockMeta {
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		if tok.Kind == TokenComment && len(stack) > 0 {
-			for _, tag := range scanLineCommentJinjaBlockTags(src, tok) {
-				metas, stack = stepMetaBlockTag(metas, byTagStart, stack, tag.kw, tag.hasAssign, tag.start, tag.end, len(src))
-			}
+			WalkLineCommentJinjaTags(src, tok, func(tag LineCommentJinjaTag) bool {
+				metas, stack = stepMetaBlockTag(metas, byTagStart, stack, tag.Keyword, tag.HasAssign, tag.Start, tag.End, len(src))
+
+				return true
+			})
 
 			continue
 		}
@@ -516,12 +519,13 @@ type projector struct {
 	// keep their primary branch; nil projects every block's primary branch.
 	selected map[int]int
 
-	buf         strings.Builder
-	segments    []offsetSegment
-	branches    []BranchSpan
-	exprs       []ExprPlaceholder
-	stack       []projFrame
-	inStatement bool
+	buf              []byte
+	identBridgeStart int
+	segments         []offsetSegment
+	branches         []BranchSpan
+	exprs            []ExprPlaceholder
+	stack            []projFrame
+	inStatement      bool
 
 	// The fields below are set only when several targets are projected
 	// together; members maps each target's block start to its TagStart.
@@ -581,13 +585,26 @@ func (p *projector) run() {
 				// A leading byte order mark becomes equal-length spaces.
 				p.appendBlanked(int(tok.Start), int(tok.End), segOneToOne)
 			default:
-				p.appendCopied(int(tok.Start), int(tok.End))
-				p.trackStatementState(tok)
-				p.trackBatchState(tok)
+				p.copyAndTrackToken(i, tok)
 			}
 		}
 	}
 	p.flushUnclosedBranches()
+}
+
+func (p *projector) copyAndTrackToken(i int, tok Token) {
+	if p.identBridgeStart >= 0 && p.identBridgeStart < len(p.buf) &&
+		(tok.Kind == TokenNumber || (tok.Kind == TokenIdent && !p.isSQLClauseOrOperatorKeywordAt(i))) {
+		p.bridgeBlankedIdentRun()
+	}
+	p.appendCopied(int(tok.Start), int(tok.End))
+	if tok.Kind == TokenIdent && !IsReservedKeyword(tok.Text(p.src)) {
+		p.identBridgeStart = len(p.buf)
+	} else {
+		p.identBridgeStart = -1
+	}
+	p.trackStatementState(tok)
+	p.trackBatchState(tok)
 }
 
 func isNonQueryBlockKeyword(kw string) bool {
@@ -660,18 +677,22 @@ func (p *projector) trackBatchState(tok Token) {
 
 func (p *projector) handleCommentToken(tok Token) {
 	if len(p.stack) > 0 {
-		if tags := scanLineCommentJinjaBlockTags(p.src, tok); len(tags) > 0 {
-			cursor := int(tok.Start)
-			for _, tag := range tags {
-				kind := segOneToOne
-				if p.isBlanking() {
-					kind = segJinjaBlanked
-				}
-				p.appendBlanked(cursor, tag.start, kind)
-				p.applyBlockTagAndTrackDirty(tag.kw, tag.start, tag.end)
-				p.appendBlanked(tag.start, tag.end, segJinjaBlanked)
-				cursor = tag.end
+		cursor := int(tok.Start)
+		sawTag := false
+		WalkLineCommentJinjaTags(p.src, tok, func(tag LineCommentJinjaTag) bool {
+			sawTag = true
+			kind := segOneToOne
+			if p.isBlanking() {
+				kind = segJinjaBlanked
 			}
+			p.appendBlanked(cursor, tag.Start, kind)
+			p.applyBlockTagAndTrackDirty(tag.Keyword, tag.Start, tag.End)
+			p.appendBlanked(tag.Start, tag.End, segJinjaBlanked)
+			cursor = tag.End
+
+			return true
+		})
+		if sawTag {
 			kind := segOneToOne
 			if p.isBlanking() {
 				kind = segJinjaBlanked
@@ -906,7 +927,11 @@ func (p *projector) handleExprTag(openIdx int) int {
 		rep = "SELECT " + name + ";"
 	}
 
-	shadowStart := p.buf.Len()
+	if !standalone && p.identBridgeStart >= 0 && p.identBridgeStart < len(p.buf) {
+		p.bridgeBlankedIdentRun()
+	}
+
+	shadowStart := len(p.buf)
 	shadowEnd := shadowStart + len(rep)
 
 	trailing := ""
@@ -920,6 +945,11 @@ func (p *projector) handleExprTag(openIdx int) int {
 	p.appendReplaced(origStart, origEnd, rep)
 	if trailing != "" {
 		p.appendReplaced(origEnd, origEnd, trailing)
+	}
+	if !standalone && trailing == "" {
+		p.identBridgeStart = len(p.buf)
+	} else {
+		p.identBridgeStart = -1
 	}
 	p.exprs = append(p.exprs, ExprPlaceholder{
 		Index:       exprIdx,
@@ -951,7 +981,7 @@ func (p *projector) handleExprTag(openIdx int) int {
 // every projection showing the expression makes the same decision.
 func (p *projector) standaloneExpr(endIdx int) bool {
 	if p.members == nil {
-		return !p.inStatement && atLineBegin(p.buf.String(), p.buf.Len()) && p.atLineEndOrCommentIn(endIdx, false)
+		return !p.inStatement && atLineBeginBytes(p.buf) && p.atLineEndOrCommentIn(endIdx, false)
 	}
 	if !p.stmtDirty && p.inStatement {
 		p.lineDirty = false
@@ -960,7 +990,7 @@ func (p *projector) standaloneExpr(endIdx int) bool {
 	}
 
 	member, inBody := p.enclosingMember()
-	lineBegin := atLineBegin(p.buf.String(), p.buf.Len())
+	lineBegin := atLineBeginBytes(p.buf)
 	decided := !p.lineDirty && !lineBegin
 	standalone := false
 	if (!p.inStatement && lineBegin) || !decided {
@@ -993,40 +1023,52 @@ func (p *projector) enclosingMember() (int, bool) {
 	return 0, false
 }
 
+func (p *projector) bridgeBlankedIdentRun() {
+	for i := p.identBridgeStart; i < len(p.buf); i++ {
+		if p.buf[i] == ' ' {
+			p.buf[i] = '_'
+		}
+	}
+}
+
 func (p *projector) appendCopied(origStart, origEnd int) {
 	if origStart >= origEnd {
 		return
 	}
-	shadowStart := p.buf.Len()
-	p.buf.WriteString(p.src[origStart:origEnd])
-	p.recordSpan(origStart, origEnd, shadowStart, p.buf.Len(), segOneToOne)
+	shadowStart := len(p.buf)
+	p.buf = append(p.buf, p.src[origStart:origEnd]...)
+	p.recordSpan(origStart, origEnd, shadowStart, len(p.buf), segOneToOne)
 }
 
 func (p *projector) appendBlanked(origStart, origEnd int, kind segmentKind) {
 	if origStart >= origEnd {
 		return
 	}
-	shadowStart := p.buf.Len()
+	if kind != segJinjaBlanked {
+		p.identBridgeStart = -1
+	}
+	shadowStart := len(p.buf)
 	for i := origStart; i < origEnd; i++ {
 		b := p.src[i]
 		if b == '\n' || b == '\r' {
-			p.buf.WriteByte(b)
+			p.buf = append(p.buf, b)
 			p.lineDirty = false
+			p.identBridgeStart = -1
 		} else {
-			p.buf.WriteByte(' ')
+			p.buf = append(p.buf, ' ')
 		}
 	}
-	p.recordSpan(origStart, origEnd, shadowStart, p.buf.Len(), kind)
+	p.recordSpan(origStart, origEnd, shadowStart, len(p.buf), kind)
 }
 
 func (p *projector) appendReplaced(origStart, origEnd int, rep string) {
-	shadowStart := p.buf.Len()
-	p.buf.WriteString(rep)
+	shadowStart := len(p.buf)
+	p.buf = append(p.buf, rep...)
 	p.segments = append(p.segments, offsetSegment{
 		origStart:   origStart,
 		origEnd:     origEnd,
 		shadowStart: shadowStart,
-		shadowEnd:   p.buf.Len(),
+		shadowEnd:   len(p.buf),
 		kind:        segSubstituted,
 	})
 }
@@ -1101,9 +1143,8 @@ func readJinjaTagInfo(src string, tokens []Token, openIdx int) (endIdx int, kw s
 	return endIdx, kw, hasAssign
 }
 
-func atLineBegin(src string, offset int) bool {
-	for i := offset - 1; i >= 0; i-- {
-		b := src[i]
+func atLineBeginBytes(buf []byte) bool {
+	for _, b := range slices.Backward(buf) {
 		if b == '\n' || b == '\r' {
 			return true
 		}
@@ -1186,10 +1227,12 @@ func (p *projector) advanceSimStackComment(
 	tok Token,
 	dependent, unselected bool,
 ) ([]projFrame, bool) {
-	for _, tag := range scanLineCommentJinjaBlockTags(p.src, tok) {
-		dependent = dependent || (!unselected && p.opensSelectedBlock(tag.start))
-		simStack = p.applyBlockTagToStack(simStack, tag.kw, tag.start, tag.end, false, unselected)
-	}
+	WalkLineCommentJinjaTags(p.src, tok, func(tag LineCommentJinjaTag) bool {
+		dependent = dependent || (!unselected && p.opensSelectedBlock(tag.Start))
+		simStack = p.applyBlockTagToStack(simStack, tag.Keyword, tag.Start, tag.End, false, unselected)
+
+		return true
+	})
 
 	return simStack, dependent
 }
@@ -1214,86 +1257,126 @@ func (p *projector) isTrailingSQLClauseKeyword(endIdx, origEnd int) bool {
 	if next.Kind != TokenIdent || int(next.Start) != origEnd {
 		return false
 	}
-	switch strings.ToUpper(next.Text(p.src)) {
-	case "FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT",
-		"WINDOW", "UNION", "INTERSECT", "EXCEPT", "JOIN", "INNER", "LEFT",
-		"RIGHT", "FULL", "CROSS", "ON", "USING", "AS", "AND", "OR",
-		"SELECT", "INTO", "SET", "VALUES":
+
+	return p.isSQLClauseOrOperatorKeywordAt(endIdx + 1)
+}
+
+func (p *projector) nextNonTriviaToken(from int) (Token, int, bool) {
+	for i := from; i < len(p.tokens); i++ {
+		if !p.tokens[i].IsTrivia() {
+			return p.tokens[i], i, true
+		}
+	}
+
+	return Token{}, -1, false
+}
+
+func (p *projector) isSQLClauseOrOperatorKeywordAt(identIdx int) bool {
+	upper := strings.ToUpper(p.tokens[identIdx].Text(p.src))
+	if isUnconditionalTrailingSQLKeyword(upper) {
+		return true
+	}
+
+	return p.isContextSensitiveTrailingSQLKeyword(upper, identIdx)
+}
+
+func isUnconditionalTrailingSQLKeyword(upper string) bool {
+	switch upper {
+	case "FROM", "WHERE", "HAVING", "QUALIFY", "LIMIT", "OFFSET", "WINDOW",
+		"UNION", "INTERSECT", "EXCEPT", "JOIN", "INNER", "LEFT", "RIGHT",
+		"FULL", "CROSS", "ON", "USING", "AS", "AND", "OR", "XOR",
+		"SELECT", "INTO", "BETWEEN", "LIKE", "RLIKE", "COLLATE",
+		"WHEN", "THEN", "ELSE", "END", "RETURNING", "FETCH":
 		return true
 	default:
 		return false
 	}
 }
 
-type commentJinjaTag struct {
-	start     int
-	end       int
-	kw        string
-	hasAssign bool
-}
-
-func isSQLLineCommentToken(src string, tok Token) bool {
-	if tok.Kind != TokenComment || tok.Start >= tok.End || int(tok.End) > len(src) {
+func (p *projector) isContextSensitiveTrailingSQLKeyword(upper string, identIdx int) bool {
+	after, afterIdx, ok := p.nextNonTriviaToken(identIdx + 1)
+	switch upper {
+	case "ORDER", "GROUP", "PARTITION", "CLUSTER":
+		return ok && after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "BY")
+	case "VALUES":
+		return ok && after.Kind == TokenPunct && after.Text(p.src) == "("
+	case "SET":
+		return ok && p.isSetAssignmentAfter(after, afterIdx)
+	case "IS":
+		return ok && after.Kind == TokenIdent && isTrailingIsPartner(after.Text(p.src))
+	case "NOT":
+		return ok && after.Kind == TokenIdent && isTrailingNotPartner(after.Text(p.src))
+	case "IN":
+		return ok && ((after.Kind == TokenPunct && after.Text(p.src) == "(") ||
+			(after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "UNNEST")))
+	case "OVER":
+		return ok && ((after.Kind == TokenPunct && after.Text(p.src) == "(") ||
+			(after.Kind == TokenIdent && !IsReservedKeyword(after.Text(p.src))))
+	case "ASC", "DESC":
+		return p.isOrderDirFollower(after, ok)
+	case "NULLS":
+		return ok && after.Kind == TokenIdent &&
+			(strings.EqualFold(after.Text(p.src), "FIRST") || strings.EqualFold(after.Text(p.src), "LAST"))
+	default:
 		return false
 	}
-	img := src[tok.Start:tok.End]
-
-	return img[0] == '#' || strings.HasPrefix(img, "--") || strings.HasPrefix(img, "//")
 }
 
-func scanLineCommentJinjaBlockTags(src string, tok Token) []commentJinjaTag {
-	if !isSQLLineCommentToken(src, tok) {
-		return nil
+func (p *projector) isSetAssignmentAfter(after Token, afterIdx int) bool {
+	if after.Kind == TokenPunct && after.Text(p.src) == "(" {
+		return true
 	}
-	limit := int(tok.End)
-	if !strings.Contains(src[tok.Start:limit], "{%") {
-		return nil
+	if after.Kind != TokenIdent && after.Kind != TokenBacktickIdent {
+		return false
 	}
-
-	pos := int(tok.Start) + 1
-	if src[tok.Start] != '#' {
-		pos++
+	after2, _, ok2 := p.nextNonTriviaToken(afterIdx + 1)
+	if !ok2 {
+		return false
 	}
+	t2 := after2.Text(p.src)
 
-	var tags []commentJinjaTag
-	for pos < limit {
-		if src[pos] != '{' || pos+1 >= limit {
-			pos++
+	return (after2.Kind == TokenOperator && t2 == "=") || (after2.Kind == TokenPunct && t2 == ".")
+}
 
-			continue
-		}
+func isTrailingIsPartner(word string) bool {
+	switch strings.ToUpper(word) {
+	case "NULL", "NOT", "TRUE", "FALSE", "UNKNOWN", "DISTINCT":
+		return true
+	default:
+		return false
+	}
+}
 
-		switch src[pos+1] {
-		case '#':
-			if closeRel := strings.Index(src[pos+2:limit], "#}"); closeRel >= 0 {
-				pos = pos + 2 + closeRel + 2
-			} else {
-				return tags
-			}
-		case '{':
-			sub := Scan(src[pos:limit])
-			endIdx := findExprCloseIdx(sub, 0)
-			pos += int(sub[endIdx].End)
-		case '%':
-			sub := Scan(src[pos:limit])
-			endIdx, kw, hasAssign := readJinjaTagInfo(src[pos:limit], sub, 0)
-			if sub[endIdx].Kind != TokenJinjaBlockClose {
-				return tags
-			}
-			tagEnd := pos + int(sub[endIdx].End)
-			tags = append(tags, commentJinjaTag{
-				start:     pos,
-				end:       tagEnd,
-				kw:        kw,
-				hasAssign: hasAssign,
-			})
-			pos = tagEnd
+func isTrailingNotPartner(word string) bool {
+	switch strings.ToUpper(word) {
+	case "IN", "LIKE", "BETWEEN", "RLIKE", "NULL":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *projector) isOrderDirFollower(after Token, ok bool) bool {
+	if !ok {
+		return true
+	}
+	if after.Kind == TokenPunct {
+		switch after.Text(p.src) {
+		case ",", ")", ";":
+			return true
 		default:
-			pos++
+			return false
 		}
 	}
-
-	return tags
+	if after.Kind != TokenIdent {
+		return false
+	}
+	switch strings.ToUpper(after.Text(p.src)) {
+	case "NULLS", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW":
+		return true
+	default:
+		return false
+	}
 }
 
 type sqlBlockKind uint8
@@ -1440,9 +1523,11 @@ func (s *stmtSplitter) step(idx int) int {
 		return s.handleJinjaExpr(idx)
 	}
 	if tok.Kind == TokenComment && len(s.jinjaStack) > 0 {
-		for _, tag := range scanLineCommentJinjaBlockTags(s.src, tok) {
-			s.applyJinjaBlockKeyword(tag.kw, tag.hasAssign)
-		}
+		WalkLineCommentJinjaTags(s.src, tok, func(tag LineCommentJinjaTag) bool {
+			s.applyJinjaBlockKeyword(tag.Keyword, tag.HasAssign)
+
+			return true
+		})
 
 		return idx
 	}

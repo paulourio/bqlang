@@ -30,7 +30,15 @@ func (p *printer) visitAssignmentFromStruct(n *googlesql.ASTAssignmentFromStruct
 	expr, _ := n.StructExpression()
 
 	p.print(p.keyword("SET") + " (")
-	p.print(p.toString(vars, d) + ")")
+	p.print(p.toString(vars, d))
+	if p.hasComments() {
+		_, vEnd := p.tree.span(vars)
+		eStart, _ := p.tree.span(expr)
+		if closePos := strings.IndexByte(p.viewErasedInput(vEnd, eStart), ')'); closePos >= 0 {
+			p.moveAt(vEnd + closePos)
+		}
+	}
+	p.print(")")
 	p.print("=")
 	p.accept(expr, d)
 	p.movePast(n)

@@ -108,6 +108,17 @@ func toLowerASCIIByte(b byte) byte {
 }
 
 func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input string) *placeholderInfo {
+	return t.newWithContext(e, input, e.Start, e.End, nil, nil, 0, 0)
+}
+
+func (t *templatePlaceholders) newWithContext(
+	e *extensions.TemplateElement,
+	origInput string,
+	origStart, origEnd int,
+	tracker *prefixSlotTracker,
+	origTokens []syntax.Token,
+	elemLo, elemHi int,
+) *placeholderInfo {
 	var r *placeholderInfo
 
 	switch e.Kind {
@@ -121,15 +132,15 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 	case ast.TemplateForBlock, ast.TemplateIfBlock:
 		t.counter++
 		tok := t.makeName()
-		r = newControlBlockPlaceholderWithInput(e, tok, input)
+		r = newControlBlockPlaceholderWithContext(e, tok, origInput, origStart, origEnd, tracker, origTokens, elemLo, elemHi)
 	case ast.TemplateVariable, ast.TemplateRawBlock:
 		t.counter++
 		tok := t.makeName()
 
-		if e.AtLineBegin() && isStandaloneStatementSlot(input, e.Start, e.End) &&
-			(e.AtLineEnd() || onlyTriviaToLineEnd(input[e.End:])) {
+		if e.AtLineBegin() && isStandaloneStatementSlotWithContext(origInput, origStart, origEnd, tracker) &&
+			(e.AtLineEnd() || onlyTriviaToLineEnd(origInput[origEnd:])) {
 			semi := ";"
-			if startsWithSemicolon(input[e.End:]) {
+			if startsWithSemicolon(origInput[origEnd:]) {
 				semi = ""
 			}
 			r = &placeholderInfo{
@@ -146,10 +157,10 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 		t.counter++
 		tok := t.makeName()
 
-		if e.AtLineBegin() && isStandaloneStatementSlot(input, e.Start, e.End) &&
-			(e.AtLineEnd() || onlyTriviaToLineEnd(input[e.End:])) {
+		if e.AtLineBegin() && isStandaloneStatementSlotWithContext(origInput, origStart, origEnd, tracker) &&
+			(e.AtLineEnd() || onlyTriviaToLineEnd(origInput[origEnd:])) {
 			semi := ";"
-			if startsWithSemicolon(input[e.End:]) {
+			if startsWithSemicolon(origInput[origEnd:]) {
 				semi = ""
 			}
 			r = &placeholderInfo{
@@ -170,6 +181,175 @@ func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input
 	t.Placeholders = append(t.Placeholders, r)
 
 	return r
+}
+
+// prefixSlotTracker incrementally maintains the lexical state of all SQL and
+// substituted placeholders before the current template element in O(N) total
+// time across ApplyAll.
+type prefixSlotTracker struct {
+	src             string
+	tokens          []syntax.Token
+	tokIdx          int
+	parenDepth      int
+	hasPrev         bool
+	lastWasBoundary bool
+	cteStack        []cteSlotState
+}
+
+func newPrefixSlotTracker(src string, tokens []syntax.Token) prefixSlotTracker {
+	return prefixSlotTracker{
+		src:      src,
+		tokens:   tokens,
+		cteStack: []cteSlotState{{}},
+	}
+}
+
+func (tr *prefixSlotTracker) advanceTo(origOffset int) {
+	for tr.tokIdx < len(tr.tokens) && int(tr.tokens[tr.tokIdx].Start) < origOffset {
+		tok := tr.tokens[tr.tokIdx]
+		tr.tokIdx++
+		if tok.IsTrivia() {
+			continue
+		}
+		if tok.Kind == syntax.TokenJinjaBlockOpen {
+			tr.tokIdx = skipToJinjaClose(tr.tokens, tr.tokIdx-1, syntax.TokenJinjaBlockClose) + 1
+
+			continue
+		}
+		if tok.Kind == syntax.TokenJinjaExprOpen {
+			tr.tokIdx = skipToJinjaClose(tr.tokens, tr.tokIdx-1, syntax.TokenJinjaExprClose) + 1
+			cur := &tr.cteStack[len(tr.cteStack)-1]
+			cur.afterWith = false
+			cur.prevUpper = ""
+			tr.hasPrev = true
+			tr.lastWasBoundary = false
+
+			continue
+		}
+
+		tr.stepSQLToken(tok)
+	}
+}
+
+func (tr *prefixSlotTracker) skipTokensUntil(origEnd int) (elemLo, elemHi, splitEnd int) {
+	elemLo = tr.tokIdx
+	for tr.tokIdx < len(tr.tokens) && int(tr.tokens[tr.tokIdx].Start) < origEnd {
+		tr.tokIdx++
+	}
+	elemHi = tr.tokIdx
+	if elemHi > elemLo && int(tr.tokens[elemHi-1].End) > origEnd {
+		splitEnd = int(tr.tokens[elemHi-1].End)
+	}
+
+	return elemLo, elemHi, splitEnd
+}
+
+func (tr *prefixSlotTracker) stepSQLTail(tail string) {
+	for _, tok := range syntax.Scan(tail) {
+		if tok.IsTrivia() {
+			continue
+		}
+		if tok.Kind == syntax.TokenPunct {
+			tr.parenDepth = adjustBracketDepth(tr.parenDepth, tok.Text(tail))
+		}
+		tr.hasPrev = true
+		tr.lastWasBoundary = isStatementBoundaryToken(tail, tok)
+		tr.cteStack = stepCTESlotToken(tr.cteStack, tail, tok)
+	}
+}
+
+func (tr *prefixSlotTracker) stepSQLToken(tok syntax.Token) {
+	if tok.Kind == syntax.TokenPunct {
+		tr.parenDepth = adjustBracketDepth(tr.parenDepth, tok.Text(tr.src))
+	}
+	tr.hasPrev = true
+	tr.lastWasBoundary = isStatementBoundaryToken(tr.src, tok)
+	tr.cteStack = stepCTESlotToken(tr.cteStack, tr.src, tok)
+}
+
+func (tr *prefixSlotTracker) applyPlaceholder(ph *placeholderInfo) {
+	if ph == nil || ph.RevertKind == revertNone {
+		return
+	}
+
+	tr.hasPrev = true
+	tr.lastWasBoundary = false
+
+	switch ph.RevertKind {
+	case revertSelectStmt:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.inWithCTE = false
+		cur.afterWith = false
+		cur.inInsertTarget = false
+		cur.prevUpper = ph.Token
+		if strings.HasSuffix(ph.Placeholder, ";") {
+			tr.resetAtSemicolon()
+		}
+	case revertSetStmt:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.afterWith = false
+		cur.prevUpper = ""
+		if strings.HasSuffix(ph.Placeholder, ";") {
+			tr.resetAtSemicolon()
+		}
+	case revertLeadingCTE, revertCTE:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.afterWith = false
+		cur.prevUpper = ")"
+	case revertTrailingCTE:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.afterWith = false
+		cur.prevUpper = ","
+	case revertTrailingComma:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.afterWith = false
+		cur.prevUpper = ","
+	case revertPrefixKeywords:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		for _, w := range ph.PrefixTokens {
+			if w == "SELECT" {
+				cur.inWithCTE = false
+				cur.inInsertTarget = false
+			}
+		}
+		cur.afterWith = false
+		cur.prevUpper = ph.Token
+	default:
+		cur := &tr.cteStack[len(tr.cteStack)-1]
+		cur.afterWith = false
+		cur.prevUpper = ph.Token
+	}
+}
+
+func (tr *prefixSlotTracker) resetAtSemicolon() {
+	tr.lastWasBoundary = true
+	for k := range tr.cteStack {
+		tr.cteStack[k] = cteSlotState{}
+	}
+}
+
+func (tr *prefixSlotTracker) atStatementBoundary() bool {
+	return tr.parenDepth == 0 && (!tr.hasPrev || tr.lastWasBoundary)
+}
+
+func (tr *prefixSlotTracker) inWithCTE() bool {
+	return tr.cteStack[len(tr.cteStack)-1].inWithCTE
+}
+
+func isStandaloneStatementSlotWithContext(
+	input string,
+	start, end int,
+	tracker *prefixSlotTracker,
+) bool {
+	if tracker != nil {
+		if !tracker.atStatementBoundary() {
+			return false
+		}
+
+		return !startsWithClauseContinuation(input[end:])
+	}
+
+	return isStandaloneStatementSlot(input, start, end)
 }
 
 // isStandaloneStatementSlot reports whether byte span [start, end) sits at a
@@ -222,17 +402,103 @@ func adjustBracketDepth(depth int, text string) int {
 	return depth
 }
 
+func skipLeadingSQLTrivia(s string, stopAtNewline bool) int {
+	i := 0
+	for i < len(s) {
+		next, advanced := stepLeadingSQLTrivia(s, i, stopAtNewline)
+		if !advanced {
+			return next
+		}
+		i = next
+	}
+
+	return i
+}
+
+func stepLeadingSQLTrivia(s string, i int, stopAtNewline bool) (int, bool) {
+	switch s[i] {
+	case ' ', '\t', '\f', '\v':
+		return i + 1, true
+	case '\n', '\r':
+		if stopAtNewline {
+			return i, false
+		}
+
+		return i + 1, true
+	case '#':
+		return skipToLineEnd(s, i+1), true
+	case '-':
+		if i+1 < len(s) && s[i+1] == '-' {
+			return skipToLineEnd(s, i+2), true
+		}
+
+		return i, false
+	case '/':
+		return stepSlashCommentTrivia(s, i)
+	case '{':
+		if i+1 < len(s) && s[i+1] == '#' {
+			return skipDelimitedTrivia(s, i+2, "#}"), true
+		}
+
+		return i, false
+	default:
+		return i, false
+	}
+}
+
+func stepSlashCommentTrivia(s string, i int) (int, bool) {
+	if i+1 >= len(s) {
+		return i, false
+	}
+	if s[i+1] == '/' {
+		return skipToLineEnd(s, i+2), true
+	}
+	if s[i+1] == '*' {
+		return skipDelimitedTrivia(s, i+2, "*/"), true
+	}
+
+	return i, false
+}
+
+func skipToLineEnd(s string, i int) int {
+	for i < len(s) && s[i] != '\n' && s[i] != '\r' {
+		i++
+	}
+
+	return i
+}
+
+func skipDelimitedTrivia(s string, i int, closing string) int {
+	if closeRel := strings.Index(s[i:], closing); closeRel >= 0 {
+		return i + closeRel + len(closing)
+	}
+
+	return len(s)
+}
+
 func startsWithClauseContinuation(suffix string) bool {
-	if suffix == "" {
+	i := skipLeadingSQLTrivia(suffix, false)
+	if i >= len(suffix) {
 		return false
 	}
 
-	for _, tok := range syntax.Scan(suffix) {
-		if tok.IsTrivia() {
-			continue
+	b := suffix[i]
+	switch b {
+	case ',', ')', ']':
+		return true
+	case '.':
+		return i+1 >= len(suffix) || suffix[i+1] < '0' || suffix[i+1] > '9'
+	case '+', '-', '*', '/', '%', '=', '<', '>', '&', '|', '^', '~', '!':
+		return true
+	}
+
+	if isAlphaByte(b) || b == '_' {
+		end := i + 1
+		for end < len(suffix) && isIdentByte(suffix[end]) {
+			end++
 		}
 
-		return isClauseContinuationToken(suffix, tok)
+		return isClauseContinuationWord(suffix[i:end])
 	}
 
 	return false
@@ -255,54 +521,27 @@ func isStatementBoundaryToken(src string, tok syntax.Token) bool {
 	}
 }
 
-func isClauseContinuationToken(src string, tok syntax.Token) bool {
-	switch tok.Kind {
-	case syntax.TokenOperator:
+func isClauseContinuationWord(word string) bool {
+	switch strings.ToUpper(word) {
+	case "FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT",
+		"WINDOW", "UNION", "INTERSECT", "EXCEPT", "JOIN", "INNER", "LEFT",
+		"RIGHT", "FULL", "CROSS", "ON", "USING", "AS", "AND", "OR":
 		return true
-	case syntax.TokenPunct:
-		switch tok.Text(src) {
-		case ",", ")", "]", ".":
-			return true
-		default:
-			return false
-		}
-	case syntax.TokenIdent:
-		switch strings.ToUpper(tok.Text(src)) {
-		case "FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT",
-			"WINDOW", "UNION", "INTERSECT", "EXCEPT", "JOIN", "INNER", "LEFT",
-			"RIGHT", "FULL", "CROSS", "ON", "USING", "AS", "AND", "OR":
-			return true
-		default:
-			return false
-		}
 	default:
 		return false
 	}
 }
 
 func startsWithSemicolon(suffix string) bool {
-	for _, tok := range syntax.Scan(suffix) {
-		if tok.IsTrivia() {
-			continue
-		}
+	i := skipLeadingSQLTrivia(suffix, false)
 
-		return tok.Kind == syntax.TokenPunct && tok.Text(suffix) == ";"
-	}
-
-	return false
+	return i < len(suffix) && suffix[i] == ';'
 }
 
 func onlyTriviaToLineEnd(suffix string) bool {
-	for _, tok := range syntax.Scan(suffix) {
-		if tok.Kind == syntax.TokenNewline {
-			return true
-		}
-		if !tok.IsTrivia() {
-			return false
-		}
-	}
+	i := skipLeadingSQLTrivia(suffix, true)
 
-	return true
+	return i >= len(suffix) || suffix[i] == '\n' || suffix[i] == '\r'
 }
 
 func newInlinePlaceholder(e *extensions.TemplateElement, tok string) *placeholderInfo {
@@ -328,45 +567,119 @@ func eraseNonNewlines(s string) string {
 
 // ApplyAll replaces all template elements in input with valid SQL placeholders,
 // shifting byte offsets of subsequent template elements and comments whenever a
-// short template element expands to a longer placeholder.
+// template element expands or shrinks relative to its placeholder.
 func (t *templatePlaceholders) ApplyAll(
 	input string,
 	elems []*extensions.TemplateElement,
 	comms []*extensions.Comment,
 ) string {
+	if len(elems) == 0 {
+		return input
+	}
+
+	origInput := input
+	origTokens := syntax.Scan(origInput)
+	tracker := newPrefixSlotTracker(origInput, origTokens)
+
+	var out strings.Builder
+	out.Grow(len(origInput) + len(elems)*16)
+
+	origCursor := 0
 	cumDelta := 0
-	for i, e := range elems {
-		origStart := e.Start - cumDelta
-		origEnd := e.End - cumDelta
-		preStart := e.Start
-		ph := t.newWithInput(e, input)
-		oldEnd := e.End
+	var lastOutByte byte
+	hasLastOut := false
 
-		var delta int
+	for _, e := range elems {
+		origStart := e.Start
+		origEnd := e.End
+		preStart := origStart + cumDelta
 
-		input, delta = ph.applyWithDelta(input)
+		if origStart > origCursor {
+			chunk := origInput[origCursor:origStart]
+			out.WriteString(chunk)
+			lastOutByte = chunk[len(chunk)-1]
+			hasLastOut = true
+		}
+
+		tracker.advanceTo(origStart)
+		elemLo, elemHi, splitEnd := tracker.skipTokensUntil(origEnd)
+		tokLo, tokHi := elemLo, elemHi
+		if splitEnd > origEnd {
+			// Element closed inside a SQL line comment token (e.g. `-- note{% endif %};`);
+			// fall back to scanning e.Image so trailing SQL past origEnd is excluded.
+			tokLo, tokHi = 0, 0
+		}
+
+		ph := t.newWithContext(e, origInput, origStart, origEnd, &tracker, origTokens, tokLo, tokHi)
+		ph.Original = origInput[origStart:origEnd]
+
+		written, padCount, delta := ph.formatReplacement(origEnd-origStart, lastOutByte, hasLastOut, origInput[origEnd:])
+		out.WriteString(written)
+		if padCount > 0 {
+			writeSpaces(&out, padCount)
+			lastOutByte = ' '
+			hasLastOut = true
+		} else if len(written) > 0 {
+			lastOutByte = written[len(written)-1]
+			hasLastOut = true
+		}
+
+		e.Start = preStart
+		e.End = origEnd + cumDelta + delta
 		ph.OrigStart = origStart
 		ph.OrigEnd = origEnd
 		ph.PreStart = preStart
-		ph.PreEnd = oldEnd + delta
+		ph.PreEnd = e.End
+
+		tracker.applyPlaceholder(ph)
+		if splitEnd > origEnd {
+			tracker.stepSQLTail(origInput[origEnd:splitEnd])
+		}
+		origCursor = origEnd
 		cumDelta += delta
+	}
 
-		if delta != 0 {
-			for j := i + 1; j < len(elems); j++ {
-				elems[j].Start += delta
-				elems[j].End += delta
-			}
+	if origCursor < len(origInput) {
+		out.WriteString(origInput[origCursor:])
+	}
 
-			for _, c := range comms {
-				if c.Start >= oldEnd {
-					c.Start += delta
-					c.End += delta
-				}
-			}
+	if cumDelta != 0 || t.hasAnyDelta() {
+		t.shiftComments(comms)
+	}
+
+	return out.String()
+}
+
+func (t *templatePlaceholders) hasAnyDelta() bool {
+	for _, ph := range t.Placeholders {
+		if ph.PreEnd-ph.PreStart != ph.OrigEnd-ph.OrigStart {
+			return true
 		}
 	}
 
-	return input
+	return false
+}
+
+func (t *templatePlaceholders) shiftComments(comms []*extensions.Comment) {
+	if len(comms) == 0 || len(t.Placeholders) == 0 {
+		return
+	}
+
+	phIdx := 0
+	cumShift := 0
+	for i, c := range comms {
+		if i > 0 && c.Start < comms[i-1].Start {
+			phIdx = 0
+			cumShift = 0
+		}
+		for phIdx < len(t.Placeholders) && t.Placeholders[phIdx].OrigEnd <= c.Start {
+			ph := t.Placeholders[phIdx]
+			cumShift = ph.PreEnd - ph.OrigEnd
+			phIdx++
+		}
+		c.Start += cumShift
+		c.End += cumShift
+	}
 }
 
 func (t *templatePlaceholders) preToOrigStart(preOff int) int {
@@ -448,39 +761,60 @@ func (t *templatePlaceholders) makeName() string {
 	return t.prefix + strconv.Itoa(t.counter) + "__"
 }
 
-func (p *placeholderInfo) applyWithDelta(input string) (string, int) {
-	start, end := p.Element.Start, p.Element.End
-	size := end - start
-	p.Original = input[start:end]
+func (p *placeholderInfo) isInlineComposite(prevByte byte, hasPrev bool, suffix string) bool {
+	if p.RevertKind != revertInline {
+		return false
+	}
 
+	switch p.Element.Kind {
+	case ast.TemplateVariable:
+		return true
+	case ast.TemplateIfBlock, ast.TemplateForBlock, ast.TemplateRawBlock:
+		if strings.ContainsAny(p.Original, "\r\n") {
+			return false
+		}
+
+		return (hasPrev && isIdentByte(prevByte)) || isIdentOrTagStart(suffix)
+	default:
+		return false
+	}
+}
+
+func isIdentOrTagStart(suffix string) bool {
+	if len(suffix) == 0 {
+		return false
+	}
+
+	return isIdentByte(suffix[0]) || strings.HasPrefix(suffix, "{{") || strings.HasPrefix(suffix, "{%")
+}
+
+func (p *placeholderInfo) formatReplacement(
+	size int,
+	prevByte byte,
+	hasPrev bool,
+	suffix string,
+) (written string, padCount, delta int) {
 	rep := p.Placeholder
-	compositeCont := p.RevertKind == revertInline && p.Element.Kind == ast.TemplateVariable
+	compositeCont := p.isInlineComposite(prevByte, hasPrev, suffix)
 	if p.Recoverable && len(rep) > 0 && !compositeCont {
-		if start > 0 && isIdentByte(input[start-1]) && isIdentByte(rep[0]) {
+		if hasPrev && isIdentByte(prevByte) && isIdentByte(rep[0]) {
 			rep = " " + rep
 		}
 
-		if len(rep) >= size && end < len(input) && isIdentByte(input[end]) && isIdentByte(rep[len(rep)-1]) {
+		if len(rep) >= size && len(suffix) > 0 && isIdentByte(suffix[0]) && isIdentByte(rep[len(rep)-1]) {
 			rep += " "
 		}
 	}
 
-	if compositeCont && len(rep) < size && end < len(input) &&
-		(isIdentByte(input[end]) || strings.HasPrefix(input[end:], "{{")) {
-		delta := len(rep) - size
-
-		return input[:start] + rep + input[end:], delta
+	if compositeCont && len(rep) < size && isIdentOrTagStart(suffix) {
+		return rep, 0, len(rep) - size
 	}
 
 	if len(rep) <= size {
-		pad := strings.Repeat(" ", size-len(rep))
-
-		return input[:start] + rep + pad + input[end:], 0
+		return rep, size - len(rep), 0
 	}
 
-	delta := len(rep) - size
-
-	return input[:start] + rep + input[end:], delta
+	return rep, 0, len(rep) - size
 }
 
 type templateEdit struct {
@@ -522,15 +856,17 @@ func (t *templatePlaceholders) RevertAll(result string) string {
 		}
 
 		txt := tok.Text(result)
+		if !containsFoldASCII(txt, t.prefix) {
+			continue
+		}
+
 		if ph, ok := byKey[strings.ToLower(txt)]; ok {
 			rev.revertAt(ni, ph)
 
 			continue
 		}
 
-		if containsFoldASCII(txt, t.prefix) {
-			rev.revertCompositeInline(tok, txt, t.prefix, byKey)
-		}
+		rev.revertCompositeInline(tok, txt, t.prefix, byKey)
 	}
 
 	return applyTemplateEdits(result, rev.edits)
@@ -991,13 +1327,25 @@ func lineIndentAt(s string, offset int) string {
 	return s[lineStart:indentEnd]
 }
 
-func newControlBlockPlaceholderWithInput(e *extensions.TemplateElement, tok, input string) *placeholderInfo {
-	body := extractTemplateBlockBody(e.Image)
+func newControlBlockPlaceholderWithContext(
+	e *extensions.TemplateElement,
+	tok, input string,
+	origStart, origEnd int,
+	tracker *prefixSlotTracker,
+	origTokens []syntax.Token,
+	elemLo, elemHi int,
+) *placeholderInfo {
+	var body string
+	if origTokens != nil && elemLo < elemHi {
+		body = extractTemplateBlockBodyTokens(input, origTokens, elemLo, elemHi)
+	} else {
+		body = extractTemplateBlockBody(e.Image)
+	}
 	if body == "" {
 		return newInlinePlaceholder(e, tok)
 	}
 
-	if input != "" && isCTEListSlot(input, e.Start) && looksLikeCTEEntry(body) {
+	if input != "" && looksLikeCTEEntry(body) && isCTEListSlotWithContext(input, origStart, tracker) {
 		switch {
 		case strings.HasPrefix(body, ","):
 			return &placeholderInfo{
@@ -1046,16 +1394,26 @@ func newControlBlockPlaceholderWithInput(e *extensions.TemplateElement, tok, inp
 		}
 	}
 
-	if ph := newKeywordBlockPlaceholderWithInput(e, tok, body, input); ph != nil {
+	if ph := newKeywordBlockPlaceholderWithContext(e, tok, body, input, origStart, origEnd, tracker); ph != nil {
 		return ph
 	}
 
 	return newInlinePlaceholder(e, tok)
 }
 
-func newKeywordBlockPlaceholderWithInput(
+func isCTEListSlotWithContext(input string, start int, tracker *prefixSlotTracker) bool {
+	if tracker != nil {
+		return tracker.inWithCTE()
+	}
+
+	return isCTEListSlot(input, start)
+}
+
+func newKeywordBlockPlaceholderWithContext(
 	e *extensions.TemplateElement,
 	tok, body, input string,
+	origStart, origEnd int,
+	tracker *prefixSlotTracker,
 ) *placeholderInfo {
 	w1, w2 := leadingSQLKeywords(body)
 	if w1 == "" {
@@ -1063,9 +1421,9 @@ func newKeywordBlockPlaceholderWithInput(
 	}
 
 	if input != "" && isStatementOnlyLeadingKeyword(w1, w2, body) &&
-		isStandaloneStatementSlot(input, e.Start, e.End) {
+		isStandaloneStatementSlotWithContext(input, origStart, origEnd, tracker) {
 		semi := ";"
-		if startsWithSemicolon(input[e.End:]) {
+		if startsWithSemicolon(input[origEnd:]) {
 			semi = ""
 		}
 
@@ -1243,7 +1601,7 @@ func stepCTESlotPunct(stack []cteSlotState, text string) []cteSlotState {
 func looksLikeCTEEntry(body string) bool {
 	s := strings.TrimSpace(strings.TrimPrefix(body, ","))
 	s = strings.TrimSpace(s)
-	if s == "" {
+	if s == "" || !strings.Contains(s, "(") {
 		return false
 	}
 
@@ -1412,20 +1770,70 @@ func isJoinLeadingKeywords(w1, w2 string) bool {
 	return false
 }
 
+const (
+	// maxTemplateBlockNestingDepth caps recursive unwrapping of nested
+	// {% if %}/{% for %} blocks in extractTemplateBlockBody. Blocks nested
+	// deeper than this limit fall back to an opaque inline placeholder.
+	maxTemplateBlockNestingDepth = 32
+	// maxTemplateBlockUnwrapSteps bounds total branch unwrapping work across
+	// branching trees of empty control blocks.
+	maxTemplateBlockUnwrapSteps = 64
+)
+
 // extractTemplateBlockBody returns the trimmed SQL body of the first non-empty
-// top-level branch inside a Jinja2 {% if %} or {% for %} block.
+// top-level branch inside a Jinja2 {% if %} or {% for %} block, unwrapping
+// nested control blocks up to maxTemplateBlockNestingDepth.
 func extractTemplateBlockBody(img string) string {
 	tokens := syntax.Scan(img)
-	depth := 0
-	bodyStart := -1
 
-	for i := 0; i < len(tokens); i++ {
+	return extractTemplateBlockBodyTokens(img, tokens, 0, len(tokens))
+}
+
+func extractTemplateBlockBodyTokens(img string, tokens []syntax.Token, lo, hi int) string {
+	steps := 0
+	body, _ := unwrapTemplateBlockBody(img, tokens, lo, hi, 1, &steps)
+
+	return body
+}
+
+func unwrapTemplateBlockBody(
+	img string,
+	tokens []syntax.Token,
+	lo, hi int,
+	nestDepth int,
+	steps *int,
+) (string, bool) {
+	if nestDepth > maxTemplateBlockNestingDepth || *steps >= maxTemplateBlockUnwrapSteps {
+		return "", true
+	}
+	*steps++
+
+	blockDepth := 0
+	bodyStartTok := -1
+	bodyStartByte := -1
+
+	for i := lo; i < hi; i++ {
 		tok := tokens[i]
-		if tok.Kind == syntax.TokenComment && depth > 0 {
-			for _, tag := range scanLineCommentTags(img, tok) {
-				if body, done := advanceBlockBranch(img, tag.kw, tag.start, tag.end, &depth, &bodyStart); done {
-					return body
+		if tok.Kind == syntax.TokenComment && blockDepth > 0 {
+			var foundBody string
+			var found, hitLimit bool
+			syntax.WalkLineCommentJinjaTags(img, tok, func(tag syntax.LineCommentJinjaTag) bool {
+				body, done, lim := advanceBlockBranchComment(
+					img, tag.Keyword, tag.Start, tag.End,
+					&blockDepth, &bodyStartTok, &bodyStartByte, nestDepth, steps,
+				)
+				if done {
+					foundBody = body
+					found = true
+					hitLimit = lim
+
+					return false
 				}
+
+				return true
+			})
+			if found {
+				return foundBody, hitLimit
 			}
 
 			continue
@@ -1438,84 +1846,17 @@ func extractTemplateBlockBody(img string) string {
 		endIdx, kw := readTemplateTagEndAndKeyword(img, tokens, i)
 		tagEnd := int(tokens[endIdx].End)
 
-		if body, done := advanceBlockBranch(img, kw, tagStart, tagEnd, &depth, &bodyStart); done {
-			return body
+		if body, done, lim := advanceBlockBranchTokens(
+			img, tokens, kw, i, endIdx, tagStart, tagEnd,
+			&blockDepth, &bodyStartTok, &bodyStartByte, nestDepth, steps,
+		); done {
+			return body, lim
 		}
 
 		i = endIdx
 	}
 
-	return ""
-}
-
-type commentTemplateTag struct {
-	start int
-	end   int
-	kw    string
-}
-
-func scanLineCommentTags(src string, tok syntax.Token) []commentTemplateTag {
-	if tok.Kind != syntax.TokenComment || tok.Start >= tok.End || int(tok.End) > len(src) {
-		return nil
-	}
-	limit := int(tok.End)
-	img := src[tok.Start:limit]
-	if (img[0] != '#' && !strings.HasPrefix(img, "--") && !strings.HasPrefix(img, "//")) || !strings.Contains(img, "{%") {
-		return nil
-	}
-
-	pos := int(tok.Start) + 1
-	if img[0] != '#' {
-		pos++
-	}
-
-	var tags []commentTemplateTag
-	for pos < limit {
-		if src[pos] != '{' || pos+1 >= limit {
-			pos++
-
-			continue
-		}
-
-		tag, nextPos, ok := stepLineCommentJinja(src, pos, limit)
-		if !ok {
-			return tags
-		}
-		if tag.end > tag.start {
-			tags = append(tags, tag)
-		}
-		pos = nextPos
-	}
-
-	return tags
-}
-
-func stepLineCommentJinja(src string, pos, limit int) (commentTemplateTag, int, bool) {
-	switch src[pos+1] {
-	case '#':
-		closeRel := strings.Index(src[pos+2:limit], "#}")
-		if closeRel < 0 {
-			return commentTemplateTag{}, pos, false
-		}
-
-		return commentTemplateTag{}, pos + 2 + closeRel + 2, true
-	case '{':
-		sub := syntax.Scan(src[pos:limit])
-		endIdx := skipToJinjaClose(sub, 0, syntax.TokenJinjaExprClose)
-
-		return commentTemplateTag{}, pos + int(sub[endIdx].End), true
-	case '%':
-		sub := syntax.Scan(src[pos:limit])
-		endIdx, kw := readTemplateTagEndAndKeyword(src[pos:limit], sub, 0)
-		if sub[endIdx].Kind != syntax.TokenJinjaBlockClose {
-			return commentTemplateTag{}, pos, false
-		}
-		tagEnd := pos + int(sub[endIdx].End)
-
-		return commentTemplateTag{start: pos, end: tagEnd, kw: kw}, tagEnd, true
-	default:
-		return commentTemplateTag{}, pos + 1, true
-	}
+	return "", false
 }
 
 func readTemplateTagEndAndKeyword(img string, tokens []syntax.Token, openIdx int) (endIdx int, kw string) {
@@ -1542,69 +1883,142 @@ func readTemplateTagEndAndKeyword(img string, tokens []syntax.Token, openIdx int
 	return endIdx, kw
 }
 
-func advanceBlockBranch(
-	img, kw string,
-	tagStart, tagEnd int,
-	depth, bodyStart *int,
-) (string, bool) {
+func advanceBlockBranchTokens(
+	img string,
+	tokens []syntax.Token,
+	kw string,
+	openIdx, endIdx, tagStart, tagEnd int,
+	blockDepth, bodyStartTok, bodyStartByte *int,
+	nestDepth int,
+	steps *int,
+) (string, bool, bool) {
 	switch kw {
 	case "if", "for":
-		*depth++
-		if *depth == 1 {
-			*bodyStart = tagEnd
+		*blockDepth++
+		if *blockDepth == 1 {
+			*bodyStartTok = endIdx + 1
+			*bodyStartByte = tagEnd
 		}
 	case "elif", "else":
-		if *depth == 1 && *bodyStart >= 0 {
-			if body := trimTemplateBodySQL(img[*bodyStart:tagStart]); body != "" {
-				return body, true
+		if *blockDepth == 1 && *bodyStartByte >= 0 {
+			body, hitLimit := evalBranchBody(img, tokens, *bodyStartTok, openIdx, *bodyStartByte, tagStart, nestDepth, steps)
+			if hitLimit || body != "" {
+				return body, true, hitLimit
 			}
 
-			*bodyStart = tagEnd
+			*bodyStartTok = endIdx + 1
+			*bodyStartByte = tagEnd
 		}
 	case "endif", "endfor":
-		if *depth == 1 && *bodyStart >= 0 {
-			return trimTemplateBodySQL(img[*bodyStart:tagStart]), true
+		if *blockDepth == 1 && *bodyStartByte >= 0 {
+			body, hitLimit := evalBranchBody(img, tokens, *bodyStartTok, openIdx, *bodyStartByte, tagStart, nestDepth, steps)
+
+			return body, true, hitLimit
 		}
 
-		if *depth > 0 {
-			*depth--
+		if *blockDepth > 0 {
+			*blockDepth--
 		}
 	}
 
-	return "", false
+	return "", false, false
 }
 
-func trimTemplateBodySQL(s string) string {
+func advanceBlockBranchComment(
+	img, kw string,
+	tagStart, tagEnd int,
+	blockDepth, bodyStartTok, bodyStartByte *int,
+	nestDepth int,
+	steps *int,
+) (string, bool, bool) {
+	switch kw {
+	case "if", "for":
+		*blockDepth++
+		if *blockDepth == 1 {
+			*bodyStartTok = -1
+			*bodyStartByte = tagEnd
+		}
+	case "elif", "else":
+		if *blockDepth == 1 && *bodyStartByte >= 0 {
+			body, hitLimit := trimTemplateBodySQLDepth(img[*bodyStartByte:tagStart], nestDepth, steps)
+			if hitLimit || body != "" {
+				return body, true, hitLimit
+			}
+
+			*bodyStartTok = -1
+			*bodyStartByte = tagEnd
+		}
+	case "endif", "endfor":
+		if *blockDepth == 1 && *bodyStartByte >= 0 {
+			body, hitLimit := trimTemplateBodySQLDepth(img[*bodyStartByte:tagStart], nestDepth, steps)
+
+			return body, true, hitLimit
+		}
+
+		if *blockDepth > 0 {
+			*blockDepth--
+		}
+	}
+
+	return "", false, false
+}
+
+func evalBranchBody(
+	img string,
+	tokens []syntax.Token,
+	bodyStartTok, bodyEndTok, bodyStartByte, bodyEndByte int,
+	nestDepth int,
+	steps *int,
+) (string, bool) {
+	if bodyStartTok >= 0 {
+		return trimTemplateBodyTokens(img, tokens, bodyStartTok, bodyEndTok, nestDepth, steps)
+	}
+
+	return trimTemplateBodySQLDepth(img[bodyStartByte:bodyEndByte], nestDepth, steps)
+}
+
+func trimTemplateBodySQLDepth(s string, nestDepth int, steps *int) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return ""
+		return "", false
 	}
 
 	tokens := syntax.Scan(s)
 	if len(tokens) == 0 {
-		return ""
+		return "", false
 	}
 
-	lead := skipLeadingBodyTrivia(s, tokens)
-	if lead >= len(tokens) {
-		return ""
+	return trimTemplateBodyTokens(s, tokens, 0, len(tokens), nestDepth, steps)
+}
+
+func trimTemplateBodyTokens(
+	s string,
+	tokens []syntax.Token,
+	lo, hi int,
+	nestDepth int,
+	steps *int,
+) (string, bool) {
+	if lo >= hi {
+		return "", false
 	}
 
-	tail := skipTrailingBodyTrivia(s, tokens, lead)
+	lead := skipLeadingBodyTriviaRange(s, tokens, lo, hi)
+	if lead >= hi {
+		return "", false
+	}
+
+	tail := skipTrailingBodyTriviaRange(s, tokens, lead, hi)
 	if tail < lead {
-		return ""
+		return "", false
 	}
 
-	trimmed := strings.TrimSpace(s[tokens[lead].Start:tokens[tail].End])
-	if trimmed == "" {
-		return ""
+	if tokens[lead].Kind == syntax.TokenJinjaBlockOpen &&
+		tokens[tail].Kind == syntax.TokenJinjaBlockClose &&
+		isSingleClosedControlBlock(s, tokens[lead:tail+1]) {
+		return unwrapTemplateBlockBody(s, tokens, lead, tail+1, nestDepth+1, steps)
 	}
 
-	if tokens[lead].Kind == syntax.TokenJinjaBlockOpen && isSingleClosedControlBlock(s, tokens[lead:tail+1]) {
-		return extractTemplateBlockBody(trimmed)
-	}
-
-	return trimmed
+	return strings.TrimSpace(s[tokens[lead].Start:tokens[tail].End]), false
 }
 
 func readTemplateTagEndInfo(src string, tokens []syntax.Token, openIdx int) (endIdx int, kw string, hasAssign bool) {
@@ -1670,9 +2084,9 @@ func isTriviaTemplateTag(kw string, hasAssign bool) (standalone, blockOpener boo
 	}
 }
 
-func skipLeadingBodyTrivia(s string, tokens []syntax.Token) int {
-	i := 0
-	for i < len(tokens) {
+func skipLeadingBodyTriviaRange(s string, tokens []syntax.Token, lo, hi int) int {
+	i := lo
+	for i < hi {
 		tok := tokens[i]
 		if tok.IsTrivia() {
 			i++
@@ -1683,7 +2097,7 @@ func skipLeadingBodyTrivia(s string, tokens []syntax.Token) int {
 			break
 		}
 
-		endIdx, kw, hasAssign := readTemplateTagEndInfo(s, tokens, i)
+		endIdx, kw, hasAssign := readTemplateTagEndInfo(s, tokens[:hi], i)
 		standalone, blockOpener, closer := isTriviaTemplateTag(kw, hasAssign)
 		if standalone {
 			i = endIdx + 1
@@ -1691,7 +2105,7 @@ func skipLeadingBodyTrivia(s string, tokens []syntax.Token) int {
 			continue
 		}
 		if blockOpener {
-			if closeEnd := findMatchingBlockCloserEnd(s, tokens, endIdx+1, kw, closer); closeEnd >= 0 {
+			if closeEnd := findMatchingBlockCloserEnd(s, tokens[:hi], endIdx+1, kw, closer); closeEnd >= 0 {
 				i = closeEnd + 1
 
 				continue
@@ -1725,8 +2139,8 @@ func findMatchingBlockCloserEnd(s string, tokens []syntax.Token, from int, opene
 	return -1
 }
 
-func skipTrailingBodyTrivia(s string, tokens []syntax.Token, lead int) int {
-	j := len(tokens) - 1
+func skipTrailingBodyTriviaRange(s string, tokens []syntax.Token, lead, hi int) int {
+	j := hi - 1
 	for j >= lead {
 		tok := tokens[j]
 		if tok.IsTrivia() {
@@ -1743,7 +2157,7 @@ func skipTrailingBodyTrivia(s string, tokens []syntax.Token, lead int) int {
 			break
 		}
 
-		_, kw, hasAssign := readTemplateTagEndInfo(s, tokens, openIdx)
+		_, kw, hasAssign := readTemplateTagEndInfo(s, tokens[:hi], openIdx)
 		standalone, _, _ := isTriviaTemplateTag(kw, hasAssign)
 		if standalone {
 			j = openIdx - 1
@@ -1751,7 +2165,7 @@ func skipTrailingBodyTrivia(s string, tokens []syntax.Token, lead int) int {
 			continue
 		}
 		if opener, ok := triviaCloserToOpener(kw); ok {
-			if openerIdx := findMatchingBlockOpenerStart(s, tokens, lead, openIdx-1, opener, kw); openerIdx >= lead {
+			if openerIdx := findMatchingBlockOpenerStart(s, tokens[:hi], lead, openIdx-1, opener, kw); openerIdx >= lead {
 				j = openerIdx - 1
 
 				continue

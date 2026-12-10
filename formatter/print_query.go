@@ -1139,7 +1139,9 @@ func (p *printer) visitScript(n *googlesql.ASTScript, d printerData) {
 	if err == nil && nodeDefined(sl) {
 		p.tree.setParent(sl, n)
 		p.flushHeaderBeforeStmt0Directive()
-		p.moveBefore(sl)
+		if !p.isStatementInFormatOffRegion(0) {
+			p.moveBefore(sl)
+		}
 		p.accept(sl, d)
 
 		return
@@ -1550,7 +1552,9 @@ func (p *printer) visitStatementList(n *googlesql.ASTStatementList, d printerDat
 	prevHadSemi := false
 
 	num := p.tree.numChildren(n)
-	p.moveBefore(n)
+	if !topLevel || !p.isStatementInFormatOffRegion(0) {
+		p.moveBefore(n)
+	}
 
 	for i := 0; i < num; i++ {
 		c := p.tree.child(n, i)
@@ -1641,7 +1645,7 @@ func (p *printer) emitStatementSeparator(
 }
 
 func (p *printer) flushFormatOnForStmt(idx int) {
-	if regIdx, ok := p.directives.stmtRegion[idx]; ok && regIdx >= 0 && p.directives.regionClosed[regIdx] {
+	if regIdx, ok := p.directives.stmtRegion[idx]; ok && regIdx >= 0 && p.directives.regionRanges[regIdx].Closed {
 		p.flushMatchingFormatOn()
 	}
 }
@@ -1733,12 +1737,12 @@ func (p *printer) visitTableElementList(n *googlesql.ASTTableElementList, d prin
 
 	pp := p.nest()
 	printCommaList(pp, elems, d, commaListOpts{multiline: true, flushComments: true})
+	pp.movePast(n)
 
 	p.print(pp.unnestLeft())
 	p.println("")
 	p.decDepth()
 	p.print(")")
-	p.movePast(n)
 }
 
 func (p *printer) visitTablePathExpression(n *googlesql.ASTTablePathExpression, d printerData) {
