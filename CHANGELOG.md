@@ -2,6 +2,17 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.26.0] - 2026-12-10
+
+### Added
+
+- With `IndexConfig.UseInformationSchema` on, package `catalog` reads the partitioning and clustering columns of every table per project and location from `INFORMATION_SCHEMA.COLUMNS` and ranks them above the external snapshot, `tables.get`, and `cache.db` (`docs/view-partition-discovery.md`). The pairs are the indexed projects crossed with the new `IndexConfig.InfoSchemaLocations`, or each project's dataset locations when that list is empty. The background index loads each pair once per cache TTL and after `Store.RefreshAll`, and `Store.RefreshInformationSchema` reloads them at once, counting the queries in `InfoSchemaRefresh.ColumnQueries`. When BigQuery denies the regional view, the store reads the dataset-qualified views, 20 datasets per `UNION ALL` query, splits a denied batch until the unreadable dataset is alone, and skips that dataset for 24 hours. Results persist in `cache.db` (at most 1,024 pairs), and memory holds at most 200,000 tables.
+
+### Fixed
+
+- Partitioning and clustering from the external `INFORMATION_SCHEMA.COLUMNS` snapshot now outrank `tables.get` and the `cache.db` entry for tables as well as views. The store applies the snapshot to every non-static entry as it enters memory and to every entry in memory after each load, and a view whose base table is in the snapshot takes its layout even when the Stage 1 dry run fails.
+- `Store.ClearNegativeCache` during a failing snapshot load retries the load when it ends instead of waiting out the failure backoff.
+
 ## [1.25.0] - 2026-12-09
 
 ### Added
