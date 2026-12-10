@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -14,10 +15,13 @@ var ErrInfoSchemaRefreshOffline = errors.New("catalog: INFORMATION_SCHEMA refres
 
 // InfoSchemaRefresh reports what RefreshInformationSchema loaded.
 type InfoSchemaRefresh struct {
-	Queries  int // INFORMATION_SCHEMA.TABLES queries run: one per project and location
-	Datasets int // datasets whose tables the queries answered
-	Listed   int // datasets listed one by one with tables.list (not answered, or partial)
-	Failed   int // datasets whose listing failed
+	Queries int // INFORMATION_SCHEMA.TABLES queries run: one per project and location
+	// ColumnQueries counts the INFORMATION_SCHEMA.COLUMNS queries run, one
+	// per project and location, when IndexConfig.UseInformationSchema is on.
+	ColumnQueries int
+	Datasets      int // datasets whose tables the queries answered
+	Listed        int // datasets listed one by one with tables.list (not answered, or partial)
+	Failed        int // datasets whose listing failed
 }
 
 // RefreshInformationSchema reloads the tables of every dataset the catalog
@@ -33,6 +37,11 @@ type InfoSchemaRefresh struct {
 // failed query that is not a limit or a tombstone stops the refresh and
 // returns its error. A dataset that fails to list is counted in Failed and
 // the first such error is returned after the rest are done.
+//
+// With IndexConfig.UseInformationSchema on, it also reloads the partitioning
+// and clustering columns of the same projects and locations, with one
+// regional INFORMATION_SCHEMA.COLUMNS query each, or, where BigQuery denies
+// the regional view, with batched queries of the dataset views.
 func (s *Store) RefreshInformationSchema(ctx context.Context, locations []string) (InfoSchemaRefresh, error) {
 	var out InfoSchemaRefresh
 
@@ -73,6 +82,10 @@ func (s *Store) RefreshInformationSchema(ctx context.Context, locations []string
 	}
 
 	fallback = append(fallback, groupFallback...)
+
+	if err := idx.refreshLiveColumns(ctx, cfg, billing, groups, &out); err != nil {
+		return out, err
+	}
 
 	listErr, ctxErr := idx.listInfoSchemaFallback(ctx, cfg, fallback, &out)
 	if ctxErr != nil {
@@ -205,6 +218,47 @@ func (idx *catalogIndexer) refreshInfoSchemaGroups(
 	}
 
 	return fallback, nil
+}
+
+// refreshLiveColumns reloads the regional COLUMNS result of each group's
+// project and location, fresh or not. Only cancellation and rate limiting
+// stop it; a failed query is logged and tombstoned as in the index.
+func (idx *catalogIndexer) refreshLiveColumns(
+	ctx context.Context,
+	cfg IndexConfig,
+	billing string,
+	groups []infoSchemaRegionGroup,
+	out *InfoSchemaRefresh,
+) error {
+	if !cfg.UseInformationSchema {
+		return nil
+	}
+
+	for _, grp := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		t := liveColumnsTarget{project: grp.project, location: grp.location}
+		if idx.isLiveColumnsTombstoned(billing, t, idx.store.now()) {
+			continue
+		}
+
+		queried, ok := idx.loadLiveColumns(ctx, cfg, billing, t)
+		if queried {
+			out.ColumnQueries++
+		}
+
+		if !ok {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			return fmt.Errorf("%w: INFORMATION_SCHEMA.COLUMNS refresh stopped", ErrRateLimited)
+		}
+	}
+
+	return nil
 }
 
 func (idx *catalogIndexer) listInfoSchemaFallback(

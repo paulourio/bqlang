@@ -130,6 +130,7 @@ type IndexConfig struct {
 	InfoSchemaMaxTotalRows   int               // outer LIMIT cap per (project, location) (default 50_000)
 	InfoSchemaMaxBytesBilled int64             // maximumBytesBilled safety cap (default 100 MiB)
 	InfoSchemaLabels         map[string]string // optional BigQuery job labels
+	InfoSchemaLocations      []string          // locations for INFORMATION_SCHEMA.COLUMNS queries; empty: each dataset's own location
 	MaxConcurrency           int               // background .list workers (default 2)
 	MaxRequestsPerSecond     float64           // background .list token-bucket rate (default 3.0)
 }
@@ -162,6 +163,7 @@ func normalizeIndexConfig(cfg IndexConfig) IndexConfig {
 	out.PriorityDatasets = slices.Clone(cfg.PriorityDatasets)
 	out.IncludeProjects = slices.Clone(cfg.IncludeProjects)
 	out.ExcludeProjects = slices.Clone(cfg.ExcludeProjects)
+	out.InfoSchemaLocations = slices.Clone(cfg.InfoSchemaLocations)
 	if cfg.InfoSchemaLabels != nil {
 		out.InfoSchemaLabels = maps.Clone(cfg.InfoSchemaLabels)
 	}

@@ -236,6 +236,60 @@ func writeExternalMetadataRows(
 	return written, false, nil
 }
 
+// listLiveColumnsKeys returns the source keys of regional
+// INFORMATION_SCHEMA.COLUMNS results fetched within ttl, newest first, at
+// most maxDiskLiveColumnsStates of them.
+func (c *diskCache) listLiveColumnsKeys(now time.Time, ttl time.Duration) []string {
+	if c == nil || ttl <= 0 {
+		return nil
+	}
+
+	db, release, err := c.acquireDB(false)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errDiskCacheClosed) {
+			c.logger.Debug("disk cache open failed for INFORMATION_SCHEMA.COLUMNS list", slog.Any("error", err))
+		}
+
+		return nil
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), diskExternalMetaTimeout)
+	defer cancel()
+
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT source_key
+		   FROM external_metadata_state
+		  WHERE substr(source_key, 1, 1) = char(1)
+		    AND fetched_at >= ?
+		  ORDER BY fetched_at DESC
+		  LIMIT ?`,
+		now.Add(-ttl).UnixNano(),
+		maxDiskLiveColumnsStates,
+	)
+	if err != nil {
+		c.logger.Debug("disk cache INFORMATION_SCHEMA.COLUMNS list failed", slog.Any("error", err))
+
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+
+	var keys []string
+	for rows.Next() {
+		var key string
+		if rows.Scan(&key) == nil && strings.HasPrefix(key, liveColumnsKeyPrefix) {
+			keys = append(keys, key)
+		}
+	}
+
+	if rows.Err() != nil {
+		return nil
+	}
+
+	return keys
+}
+
 func encodeClusteringJSON(fields []string) string {
 	if len(fields) == 0 {
 		return ""

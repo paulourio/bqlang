@@ -324,17 +324,9 @@ func isValidInfoSchemaProject(project string) bool {
 // backtick-escaped project identifier supporting domain-scoped projects (e.g.
 // example.com:proj).
 func buildInfoSchemaTablesSQL(projectID, location string, maxPerDataset, maxTotalRows int) (string, error) {
-	proj := strings.TrimSpace(projectID)
-	loc := strings.TrimSpace(location)
-	if len(loc) > len("region-") && strings.EqualFold(loc[:len("region-")], "region-") {
-		loc = loc[len("region-"):]
-	}
-	if !isValidInfoSchemaProject(proj) {
-		return "", fmt.Errorf("%w: invalid project id %q for INFORMATION_SCHEMA", ErrInvalidTableRef, projectID)
-	}
-
-	if !isValidInfoSchemaRegion(loc) {
-		return "", fmt.Errorf("%w: invalid location %q for INFORMATION_SCHEMA", ErrInvalidTableRef, location)
+	proj, loc, err := infoSchemaRegionTarget(projectID, location)
+	if err != nil {
+		return "", err
 	}
 
 	perDS := clampInfoSchemaCap(maxPerDataset, defaultInfoSchemaMaxPerDataset, maxAllowedInfoSchemaPerDataset)

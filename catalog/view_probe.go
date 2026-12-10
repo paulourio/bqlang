@@ -417,7 +417,7 @@ func (s *Store) tryRequiredPartitionExternalOutcome(
 	viewRef TableRef,
 	partErr RequiredPartitionFilterError,
 ) (viewProbeOutcome, bool) {
-	if !s.extMeta.configured {
+	if !s.layoutSourcesConfigured() {
 		return viewProbeOutcome{}, false
 	}
 
@@ -451,7 +451,7 @@ func (s *Store) runViewProbeStage2External(
 	viewRef TableRef,
 	refTables []TableRef,
 ) (viewProbeOutcome, bool) {
-	if !s.extMeta.configured {
+	if !s.layoutSourcesConfigured() {
 		return viewProbeOutcome{}, false
 	}
 

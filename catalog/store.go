@@ -192,6 +192,7 @@ type Store struct {
 	viewProbePending         map[string]struct{}
 	viewProbeNeg             map[string]negCacheEntry
 	extMeta                  externalMetaState
+	liveCols                 liveColumnsState
 	latestParts              map[string]*latestPartitionCacheEntry
 	latestPartSeq            uint64
 	latestPartFlights        flightGroup
@@ -284,6 +285,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 
 	s.loadSchemaDirs()
 	s.startExternalMetadataLoader()
+	s.syncLiveColumns(s.indexCfg)
 
 	s.wg.Add(1)
 	go s.runPeriodicPruner()
@@ -413,6 +415,8 @@ func (s *Store) SetIndexConfig(cfg IndexConfig) {
 	s.indexCfg = norm
 	idx := s.indexer
 	s.mu.Unlock()
+
+	s.syncLiveColumns(norm)
 
 	if s.disk != nil {
 		s.disk.setRetentionTTL(norm.RetentionTTL)
@@ -1091,7 +1095,7 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 // layout already shaped is left alone: putLocked applies the layout to every
 // entry entering memory, and each snapshot load reapplies it to them all.
 func (s *Store) tryUpgradeCachedSync(ref TableRef, cur *TableMeta) (*TableMeta, bool) {
-	if !s.extMeta.configured || cur == nil || cur.PartitionSource == PartitionSourceExternal {
+	if !s.layoutSourcesConfigured() || cur == nil || cur.PartitionSource == PartitionSourceExternal {
 		return nil, false
 	}
 
