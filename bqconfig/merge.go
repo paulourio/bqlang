@@ -127,10 +127,11 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 
 	if parent != nil {
 		out = parent.cloneLayers()
-		// Rebase parent's directory-relative lint globs into child.baseDir
-		// before applying child's unset entries so per_file_ignores unsets
-		// match child-relative globs.
-		out.lint = rebaseLintOptions(out.lint, parent.baseDir, child.baseDir)
+		// Rebase parent's originating-directory lint globs directly into
+		// child.baseDir before applying child's unset entries so
+		// per_file_ignores unsets match child-relative globs without losing
+		// globs across intermediate extends directories.
+		applyRebasedAnchoredGlobs(out.lint, out.lintGlobs, child.baseDir)
 	}
 
 	out.configPath, out.baseDir, out.legacy = child.configPath, child.baseDir, child.legacy
@@ -155,6 +156,7 @@ func mergeChild(parent, child *parsedConfig) (*parsedConfig, error) {
 	out.lspDefined = orDefined(out.lspDefined, child.lspDefined)
 	out.lint = MergeLintOptionsOver(out.lint, child.lint, child.lintDefined, nil, LintDefinedFields{})
 	out.lintDefined = mergeLintDefinedFields(out.lintDefined, child.lintDefined)
+	out.lintGlobs.mergeChild(child.lintGlobs, child.lintDefined)
 	if child.lintDefined.Select && !child.lintDefined.ExtendSelect {
 		out.lintDefined.ExtendSelect = false
 		delete(out.sources, "lint.extend_select")
@@ -276,6 +278,7 @@ func (c *parsedConfig) cloneLayers() *parsedConfig {
 		lspDefined:  c.lspDefined,
 		lint:        cloneLintOptions(c.lint),
 		lintDefined: c.lintDefined,
+		lintGlobs:   c.lintGlobs.clone(),
 		maxBytes:    c.maxBytes,
 		labels:      c.labels.clone(),
 		billing:     cloneBilling(c.billing),
@@ -389,6 +392,15 @@ func (c *parsedConfig) unsetLint(p []string) {
 			f.SetBool(false)
 		}
 	}
+
+	switch p[0] {
+	case "exclude":
+		c.lintGlobs.exclude = nil
+	case "extend_exclude":
+		c.lintGlobs.extendExclude = nil
+	case "per_file_ignores":
+		c.lintGlobs.perFileIgnores = nil
+	}
 }
 
 func (c *parsedConfig) unsetLintMapEntry(field string, args []string) {
@@ -404,6 +416,7 @@ func (c *parsedConfig) unsetLintMapEntry(field string, args []string) {
 	case "per_file_ignores":
 		delete(c.lint.PerFileIgnores, args[0])
 		delete(c.lint.PerFileIgnores, normalizeGlobPattern(args[0]))
+		c.lintGlobs.unsetPerFileIgnore(c.baseDir, args[0])
 		if len(c.lint.PerFileIgnores) == 0 {
 			c.lint.PerFileIgnores = nil
 			c.lintDefined.PerFileIgnores = false

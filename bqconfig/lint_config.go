@@ -1089,6 +1089,203 @@ func mergeLintDefinedBehavior(dst *LintDefinedFields, src LintDefinedFields) {
 	dst.Preview = dst.Preview || src.Preview
 }
 
+type anchoredGlob struct {
+	baseDir string
+	pattern string
+}
+
+type anchoredPerFileIgnore struct {
+	baseDir string
+	pattern string
+	rules   []string
+}
+
+type anchoredLintGlobs struct {
+	exclude        []anchoredGlob
+	extendExclude  []anchoredGlob
+	perFileIgnores []anchoredPerFileIgnore
+}
+
+func newAnchoredLintGlobs(baseDir string, opts *LintOptions, def LintDefinedFields) anchoredLintGlobs {
+	if opts == nil {
+		return anchoredLintGlobs{}
+	}
+
+	var g anchoredLintGlobs
+	if def.Exclude && len(opts.Exclude) > 0 {
+		g.exclude = make([]anchoredGlob, 0, len(opts.Exclude))
+		for _, pat := range opts.Exclude {
+			g.exclude = append(g.exclude, anchoredGlob{baseDir: baseDir, pattern: pat})
+		}
+	}
+
+	if def.ExtendExclude && len(opts.ExtendExclude) > 0 {
+		g.extendExclude = make([]anchoredGlob, 0, len(opts.ExtendExclude))
+		for _, pat := range opts.ExtendExclude {
+			g.extendExclude = append(g.extendExclude, anchoredGlob{baseDir: baseDir, pattern: pat})
+		}
+	}
+
+	if def.PerFileIgnores && len(opts.PerFileIgnores) > 0 {
+		pats := make([]string, 0, len(opts.PerFileIgnores))
+		for pat := range opts.PerFileIgnores {
+			pats = append(pats, pat)
+		}
+
+		slices.Sort(pats)
+		g.perFileIgnores = make([]anchoredPerFileIgnore, 0, len(pats))
+		for _, pat := range pats {
+			g.perFileIgnores = append(g.perFileIgnores, anchoredPerFileIgnore{
+				baseDir: baseDir,
+				pattern: pat,
+				rules:   slices.Clone(opts.PerFileIgnores[pat]),
+			})
+		}
+	}
+
+	return g
+}
+
+func (g *anchoredLintGlobs) clone() anchoredLintGlobs {
+	if g == nil {
+		return anchoredLintGlobs{}
+	}
+
+	out := anchoredLintGlobs{
+		exclude:       slices.Clone(g.exclude),
+		extendExclude: slices.Clone(g.extendExclude),
+	}
+	if len(g.perFileIgnores) > 0 {
+		out.perFileIgnores = make([]anchoredPerFileIgnore, len(g.perFileIgnores))
+		for i, entry := range g.perFileIgnores {
+			out.perFileIgnores[i] = anchoredPerFileIgnore{
+				baseDir: entry.baseDir,
+				pattern: entry.pattern,
+				rules:   slices.Clone(entry.rules),
+			}
+		}
+	}
+
+	return out
+}
+
+func (g *anchoredLintGlobs) mergeChild(child anchoredLintGlobs, def LintDefinedFields) {
+	if def.Exclude {
+		g.exclude = slices.Clone(child.exclude)
+		g.extendExclude = nil
+	}
+
+	if def.ExtendExclude && len(child.extendExclude) > 0 {
+		g.extendExclude = append(g.extendExclude, child.extendExclude...)
+	}
+
+	if def.PerFileIgnores && len(child.perFileIgnores) > 0 {
+		for _, entry := range child.perFileIgnores {
+			g.perFileIgnores = append(g.perFileIgnores, anchoredPerFileIgnore{
+				baseDir: entry.baseDir,
+				pattern: entry.pattern,
+				rules:   slices.Clone(entry.rules),
+			})
+		}
+	}
+}
+
+func (g *anchoredLintGlobs) unsetPerFileIgnore(targetBaseDir, rawKey string) {
+	if len(g.perFileIgnores) == 0 {
+		return
+	}
+
+	normKey := normalizeGlobPattern(rawKey)
+	next := make([]anchoredPerFileIgnore, 0, len(g.perFileIgnores))
+	for _, entry := range g.perFileIgnores {
+		rebased := rebaseAnchoredPattern(entry.pattern, entry.baseDir, targetBaseDir)
+		removed := false
+		var kept []string
+		for _, pat := range rebased {
+			if pat == rawKey || pat == normKey {
+				removed = true
+			} else {
+				kept = append(kept, pat)
+			}
+		}
+
+		if !removed {
+			next = append(next, entry)
+
+			continue
+		}
+
+		for _, pat := range kept {
+			next = append(next, anchoredPerFileIgnore{
+				baseDir: targetBaseDir,
+				pattern: pat,
+				rules:   slices.Clone(entry.rules),
+			})
+		}
+	}
+
+	g.perFileIgnores = next
+}
+
+func applyRebasedAnchoredGlobs(dst *LintOptions, globs anchoredLintGlobs, toBaseDir string) {
+	if dst == nil {
+		return
+	}
+
+	if len(globs.exclude) > 0 {
+		var out []string
+		for _, entry := range globs.exclude {
+			out = appendUniqueStrings(out, rebaseAnchoredPattern(entry.pattern, entry.baseDir, toBaseDir))
+		}
+
+		dst.Exclude = out
+	}
+
+	if len(globs.extendExclude) > 0 {
+		var out []string
+		for _, entry := range globs.extendExclude {
+			out = appendUniqueStrings(out, rebaseAnchoredPattern(entry.pattern, entry.baseDir, toBaseDir))
+		}
+
+		dst.ExtendExclude = out
+	}
+
+	if len(globs.perFileIgnores) > 0 {
+		rebasedIgnores := make(map[string][]string, len(globs.perFileIgnores))
+		for _, entry := range globs.perFileIgnores {
+			for _, pat := range rebaseAnchoredPattern(entry.pattern, entry.baseDir, toBaseDir) {
+				rebasedIgnores[pat] = appendUniqueStrings(rebasedIgnores[pat], entry.rules)
+			}
+		}
+
+		dst.PerFileIgnores = rebasedIgnores
+	}
+}
+
+func rebaseAnchoredPattern(pattern, fromBaseDir, toBaseDir string) []string {
+	if fromBaseDir == "" || toBaseDir == "" || fromBaseDir == toBaseDir {
+		norm := normalizeGlobPattern(pattern)
+		if norm == "" {
+			return nil
+		}
+
+		return []string{norm}
+	}
+
+	absFrom, absTo := fromBaseDir, toBaseDir
+	if filepath.IsAbs(fromBaseDir) != filepath.IsAbs(toBaseDir) {
+		if a, err := filepath.Abs(fromBaseDir); err == nil {
+			absFrom = a
+		}
+
+		if b, err := filepath.Abs(toBaseDir); err == nil {
+			absTo = b
+		}
+	}
+
+	return rebaseGlobWithDirs(pattern, absFrom, absTo)
+}
+
 func rebaseLintOptions(src *LintOptions, fromBaseDir, toBaseDir string) *LintOptions {
 	out := cloneLintOptions(src)
 	if fromBaseDir == "" || toBaseDir == "" || fromBaseDir == toBaseDir {

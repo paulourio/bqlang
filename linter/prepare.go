@@ -551,7 +551,9 @@ func isLocalTVFTableArg(parts []string, scope *sqlir.ScopeIndex, temps map[strin
 		})
 	}
 
-	return len(parts) == 2 && strings.EqualFold(parts[0], "_session")
+	_, isSession := sessionTempTableName(parts)
+
+	return isSession
 }
 
 func containsKey[V any](m map[string]V, k string) bool {
@@ -732,7 +734,7 @@ func resolveExternalTableRef(
 			return catalog.TableRef{}, false
 		}
 	} else {
-		if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
+		if _, isSession := sessionTempTableName(parts); isSession {
 			return catalog.TableRef{}, false
 		}
 
@@ -815,7 +817,12 @@ func hasPrecedingTableAlias(
 
 	target := strings.ToLower(alias)
 	for cur := tr.ScopeNode; cur != sqlir.InvalidNode && int(cur) < len(flat.Nodes); cur = flat.Nodes[cur].Parent {
-		if matchesTableAliasEntries(flat, scope.FromTables(cur), tr, target, cur == tr.ScopeNode) {
+		sameScope := cur == tr.ScopeNode
+		if !sameScope && inScopeDerivedTable(flat, tr.Node, cur) {
+			continue
+		}
+
+		if matchesTableAliasEntries(flat, scope.FromTables(cur), tr, target, sameScope) {
 			return true
 		}
 
@@ -825,6 +832,31 @@ func hasPrecedingTableAlias(
 	}
 
 	return false
+}
+
+// inScopeDerivedTable reports whether nodeID sits inside a derived table
+// (ASTTableSubquery) directly in scopeNode's FROM/JOIN/PIPE_JOIN/FROM_QUERY,
+// where sibling FROM aliases of scopeNode are not visible in GoogleSQL.
+func inScopeDerivedTable(flat *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
+	sawTableSubquery := false
+	for cur := nodeID; cur != sqlir.InvalidNode && cur != scopeNode && int(cur) < len(flat.Nodes); cur = flat.Nodes[cur].Parent {
+		switch flat.Kind(cur) {
+		case googlesql.ASTNodeKindAstTableSubquery:
+			sawTableSubquery = true
+		case googlesql.ASTNodeKindAstOnClause,
+			googlesql.ASTNodeKindAstUsingClause,
+			googlesql.ASTNodeKindAstWhereClause,
+			googlesql.ASTNodeKindAstSelectList,
+			googlesql.ASTNodeKindAstHaving,
+			googlesql.ASTNodeKindAstQualify,
+			googlesql.ASTNodeKindAstExpressionSubquery,
+			googlesql.ASTNodeKindAstInExpression:
+			sawTableSubquery = false
+		default:
+		}
+	}
+
+	return sawTableSubquery
 }
 
 func matchesTableAliasEntries(

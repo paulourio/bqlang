@@ -1449,6 +1449,21 @@ func dropStatementIsTable(payload string) bool {
 	return strings.EqualFold(obj, "TABLE")
 }
 
+func sessionTempTableName(cleaned []string) (string, bool) {
+	switch len(cleaned) {
+	case 2:
+		if strings.EqualFold(cleaned[0], "_session") {
+			return cleaned[1], true
+		}
+	case 3:
+		if strings.EqualFold(cleaned[1], "_session") {
+			return cleaned[2], true
+		}
+	}
+
+	return "", false
+}
+
 func tempTableNameKeys(parts []string) (lowerPath, sessionAlias string) {
 	cleaned := splitCleanedTableParts(parts)
 	if len(cleaned) == 0 {
@@ -1462,8 +1477,8 @@ func tempTableNameKeys(parts []string) (lowerPath, sessionAlias string) {
 		return lowerPath, sessionAlias
 	}
 
-	if len(cleaned) == 2 && strings.EqualFold(cleaned[0], "_session") {
-		sessionAlias = strings.ToLower(cleaned[1])
+	if name, ok := sessionTempTableName(cleaned); ok {
+		sessionAlias = strings.ToLower(name)
 		lowerPath = "_session." + sessionAlias
 
 		return lowerPath, sessionAlias
@@ -1496,13 +1511,14 @@ type tempTableMutation struct {
 }
 
 func extractTempTableMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMutation, bool) {
-	var isCreate bool
+	var (
+		isCreate    bool
+		requireSess bool
+	)
 	switch flatAST.Kind(uid) {
 	case googlesql.ASTNodeKindAstCreateTableStatement:
-		if flatAST.Nodes[uid].Flags&sqlir.FlagTemp == 0 {
-			return tempTableMutation{}, false
-		}
 		isCreate = true
+		requireSess = flatAST.Nodes[uid].Flags&sqlir.FlagTemp == 0
 	case googlesql.ASTNodeKindAstDropStatement:
 		if !dropStatementIsTable(flatAST.Payload(uid)) {
 			return tempTableMutation{}, false
@@ -1516,7 +1532,14 @@ func extractTempTableMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMuta
 		return tempTableMutation{}, false
 	}
 
-	lp, sa := tempTableNameKeys(flatAST.PathParts(pathID))
+	parts := flatAST.PathParts(pathID)
+	if requireSess {
+		if _, ok := sessionTempTableName(splitCleanedTableParts(parts)); !ok {
+			return tempTableMutation{}, false
+		}
+	}
+
+	lp, sa := tempTableNameKeys(parts)
 	if lp == "" {
 		return tempTableMutation{}, false
 	}

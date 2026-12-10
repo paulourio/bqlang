@@ -604,3 +604,184 @@ func TestV3_7CollectPreparedTableRefsBeginEndTempScaling(t *testing.T) {
 	t.Logf("BEGIN..END CollectPreparedTableRefs N=%d: %d B/op (%d allocs/op)", n, bytesPerOp, allocsPerOp)
 	assert.Less(t, allocsPerOp, uint64(12000), "precomputed temp mutations must eliminate per-ref BEGIN..END walks")
 }
+
+func TestP1_4DerivedTableAfterOuterAliasMatchingDatasetUnderDefaultDatasetOverride(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	makeStore := func(defDS string) *catalog.Store {
+		opts := bqconfig.DefaultLSPOptions()
+		opts.DefaultProject = "proj"
+		opts.DefaultDataset = defDS
+		opts.BigQueryAPIEnabled = false
+		opts.CacheDir = ""
+
+		st, err := catalog.NewStore(opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = st.Close() })
+
+		st.PutTable(&catalog.TableMeta{
+			Ref:  catalog.TableRef{Project: "proj", Dataset: "ds_other", Table: "orders"},
+			Type: catalog.TableTypeTable,
+			Schema: []catalog.ColumnMeta{
+				{Name: "id", Type: "INT64"},
+				{Name: "amount", Type: "FLOAT64"},
+				{Name: "dt", Type: "DATE"},
+			},
+			TimePartitioning: &catalog.TimePartitioning{
+				Type:                   "DAY",
+				Field:                  "dt",
+				RequirePartitionFilter: true,
+			},
+		})
+		st.PutTable(&catalog.TableMeta{
+			Ref:  catalog.TableRef{Project: "proj", Dataset: "ds_other", Table: "events"},
+			Type: catalog.TableTypeTable,
+			Schema: []catalog.ColumnMeta{
+				{Name: "id", Type: "INT64"},
+			},
+		})
+
+		return st
+	}
+
+	baseStore := makeStore("ds_default")
+	sameStore := makeStore("ds_other")
+
+	lOverride, err := linter.New(linter.WithResolve(bqconfig.ResolveModeTrue), linter.WithStore(baseStore))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lOverride.Close() })
+
+	lSame, err := linter.New(linter.WithResolve(bqconfig.ResolveModeTrue), linter.WithStore(sameStore))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lSame.Close() })
+
+	cfg := bqconfig.DefaultLoadedConfig()
+	cfg.Lint.Select = []string{"BQP001"}
+	cfg.LintDefined.Select = true
+	cfg.LSP.DefaultProject = "proj"
+	cfg.LSP.DefaultDataset = "ds_other"
+	cfg.LSPDefined.DefaultProject = true
+	cfg.LSPDefined.DefaultDataset = true
+
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "sql_join_derived_table_after_outer_alias_matching_dataset",
+			sql:  "SELECT ds_other.id, sub.amount FROM ds_other.events AS ds_other JOIN (SELECT id, amount FROM ds_other.orders WHERE amount = 1.5) AS sub ON ds_other.id = sub.id;\n",
+		},
+		{
+			name: "pipe_join_derived_table_after_outer_alias_matching_dataset",
+			sql:  "FROM ds_other.events AS ds_other |> JOIN (SELECT id, amount FROM ds_other.orders WHERE amount = 1.5) AS sub ON ds_other.id = sub.id;\n",
+		},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			parsed, err := lOverride.ParseInput(ctx, tc.sql, linter.CheckOptions{Filename: tc.name + ".sql", Config: cfg, Store: baseStore})
+			require.NoError(t, err)
+			refs := parsed.TableRefs("proj", "ds_other")
+			parsed.Release()
+
+			assert.ElementsMatch(t, []catalog.TableRef{
+				{Project: "proj", Dataset: "ds_other", Table: "events"},
+				{Project: "proj", Dataset: "ds_other", Table: "orders"},
+			}, refs)
+
+			dSame, err := lSame.Check(ctx, tc.sql, linter.CheckOptions{Filename: tc.name + ".sql", Config: cfg, Store: sameStore})
+			require.NoError(t, err)
+			require.Len(t, dSame, 1)
+			assert.Equal(t, "BQP001", dSame[0].Code)
+
+			dOv, err := lOverride.Check(ctx, tc.sql, linter.CheckOptions{Filename: tc.name + ".sql", Config: cfg, Store: baseStore})
+			require.NoError(t, err)
+			require.Len(t, dOv, 1, "default_dataset override must report BQP001 identically to sameStore")
+			assert.Equal(t, "BQP001", dOv[0].Code)
+		})
+	}
+}
+
+func TestP2_5ThreePartSessionAndCreateTableSessionTracking(t *testing.T) {
+	t.Parallel()
+
+	l := newReproLinter(t, nil, bqconfig.ResolveModeFalse, []string{"AL01"}, nil)
+	ctx := t.Context()
+
+	cases := []struct {
+		name     string
+		sql      string
+		wantRefs []catalog.TableRef
+	}{
+		{
+			name:     "standalone_3part_unquoted",
+			sql:      "SELECT a FROM proj._SESSION.events;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "standalone_3part_single_backtick",
+			sql:      "SELECT a FROM `proj._SESSION.events`;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "drop_3part_single_backtick_restores_permanent_ref",
+			sql:      "CREATE TEMP TABLE events (a INT64);\nDROP TABLE `proj._SESSION.events`;\nSELECT id FROM events;\n",
+			wantRefs: []catalog.TableRef{{Project: "proj", Dataset: "demo", Table: "events"}},
+		},
+		{
+			name:     "drop_3part_unquoted_restores_permanent_ref",
+			sql:      "CREATE TEMP TABLE events (a INT64);\nDROP TABLE proj._SESSION.events;\nSELECT id FROM events;\n",
+			wantRefs: []catalog.TableRef{{Project: "proj", Dataset: "demo", Table: "events"}},
+		},
+		{
+			name:     "create_temp_3part_single_backtick_excluded",
+			sql:      "CREATE TEMP TABLE `proj._SESSION.events` (a INT64);\nSELECT a FROM events;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "tvf_3part_single_backtick_excluded",
+			sql:      "SELECT * FROM my_tvf(TABLE `proj._SESSION.events`);\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "create_table_session_without_temp_keyword",
+			sql:      "CREATE TABLE _SESSION.events (a INT64);\nSELECT a FROM events;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "create_table_single_backtick_session_without_temp_keyword",
+			sql:      "CREATE TABLE `_SESSION.events` (a INT64);\nSELECT a FROM events;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "create_table_3part_single_backtick_session_without_temp_keyword",
+			sql:      "CREATE TABLE `proj._SESSION.events` (a INT64);\nSELECT a FROM events;\n",
+			wantRefs: nil,
+		},
+		{
+			name:     "begin_end_drop_3part_session_restores_permanent_ref",
+			sql:      "BEGIN\n  CREATE TEMP TABLE events AS SELECT 1 AS a;\n  DROP TABLE proj._SESSION.events;\n  SELECT id FROM events;\nEND;\n",
+			wantRefs: []catalog.TableRef{{Project: "proj", Dataset: "demo", Table: "events"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := l.ParseInput(ctx, tc.sql, linter.CheckOptions{Filename: tc.name + ".sql"})
+			require.NoError(t, err)
+			defer p.Release()
+
+			got := p.TableRefs("proj", "demo")
+			if len(tc.wantRefs) == 0 {
+				assert.Empty(t, got)
+			} else {
+				assert.Equal(t, tc.wantRefs, got)
+			}
+		})
+	}
+}

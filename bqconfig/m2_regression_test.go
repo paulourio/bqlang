@@ -176,3 +176,150 @@ func TestV1_6ChainedThreeLevelExtendsRebasesRelativeSiblingGlobs(t *testing.T) {
 	assert.False(t, bqconfig.ResolveRule(st02, loadedSub.PrecedenceInput(filepath.Join(ws, "team-a", "gen", "q.sql"))).Enabled)
 	assert.True(t, bqconfig.ResolveRule(st02, loadedSub.PrecedenceInput(filepath.Join(ws, "team-a", "sub", "gen", "q.sql"))).Enabled)
 }
+
+func TestP2_3ExtendsThroughIntermediateChildDirPreservesSiblingAndDoubleStarGlobs(t *testing.T) {
+	t.Parallel()
+
+	cv04 := bqconfig.RuleSpec{Code: "CV04", Slug: "count-star", DefaultEnabled: true, DefaultSeverity: bqconfig.SeverityWarning}
+	al01 := bqconfig.RuleSpec{Code: "AL01", Slug: "explicit-table-alias", DefaultEnabled: true, DefaultSeverity: bqconfig.SeverityWarning}
+
+	t.Run("root_base_through_child_configs_dir_to_sibling_team", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		ws := filepath.Join(homeDir, "ws")
+
+		rootBase := filepath.Join(ws, "base.toml")
+		strictToml := filepath.Join(ws, "configs", "strict.toml")
+		teamACfg := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a"))
+
+		for _, p := range []string{rootBase, strictToml, teamACfg} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+		}
+
+		rootContent := strings.Join([]string{
+			"[lint]",
+			`exclude = ["team-a/gen/**", "migrations/**"]`,
+			"",
+			"[lint.per_file_ignores]",
+			`"team-a/gen/**" = ["CV04"]`,
+		}, "\n")
+		require.NoError(t, os.WriteFile(rootBase, []byte(rootContent), 0o600))
+		require.NoError(t, os.WriteFile(strictToml, []byte("extends = \"../base.toml\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(teamACfg, []byte("extends = \"../configs/strict.toml\"\n"), 0o600))
+
+		loader, err := bqconfig.NewLoader("", bqconfig.WithHome(homeDir), bqconfig.WithUserConfig(""))
+		require.NoError(t, err)
+
+		target := filepath.Join(ws, "team-a", "gen", "q.sql")
+		loaded, err := loader.ConfigFor(target, false)
+		require.NoError(t, err)
+
+		relTarget := bqconfig.NormalizeMatchPath(loaded.BaseDir, target)
+		assert.Contains(t, loaded.Lint.Exclude, "gen/**")
+		assert.True(t, bqconfig.MatchGlob("gen/**", relTarget))
+		assert.False(t, bqconfig.ResolveRule(cv04, loaded.PrecedenceInput(target)).Enabled)
+		assert.True(t, bqconfig.ResolveRule(cv04, loaded.PrecedenceInput(filepath.Join(ws, "team-a", "migrations", "m.sql"))).Enabled)
+	})
+
+	t.Run("shared_up_doublestar_via_configs_to_team_a", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		ws := filepath.Join(homeDir, "ws")
+
+		sharedBase := filepath.Join(ws, "shared", "base.toml")
+		strictToml := filepath.Join(ws, "configs", "strict.toml")
+		teamACfg := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a"))
+
+		for _, p := range []string{sharedBase, strictToml, teamACfg} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+		}
+
+		sharedContent := strings.Join([]string{
+			"[lint]",
+			`exclude = ["../**/gen/**"]`,
+			"",
+			"[lint.per_file_ignores]",
+			`"../**/gen/**" = ["AL01"]`,
+		}, "\n")
+		require.NoError(t, os.WriteFile(sharedBase, []byte(sharedContent), 0o600))
+		require.NoError(t, os.WriteFile(strictToml, []byte("extends = \"../shared/base.toml\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(teamACfg, []byte("extends = \"../configs/strict.toml\"\n"), 0o600))
+
+		loader, err := bqconfig.NewLoader("", bqconfig.WithHome(homeDir), bqconfig.WithUserConfig(""))
+		require.NoError(t, err)
+
+		target := filepath.Join(ws, "team-a", "gen", "q.sql")
+		loaded, err := loader.ConfigFor(target, false)
+		require.NoError(t, err)
+
+		relTarget := bqconfig.NormalizeMatchPath(loaded.BaseDir, target)
+		excluded := false
+		for _, pat := range loaded.Lint.Exclude {
+			if bqconfig.MatchGlob(pat, relTarget) {
+				excluded = true
+			}
+		}
+
+		assert.True(t, excluded, "expected Exclude=%v to match %q", loaded.Lint.Exclude, relTarget)
+		assert.False(t, bqconfig.ResolveRule(al01, loaded.PrecedenceInput(target)).Enabled)
+	})
+
+	t.Run("four_level_extends_windows_backslash_globs", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		ws := filepath.Join(homeDir, "ws")
+
+		baseToml := filepath.Join(ws, "shared", "base.toml")
+		lvl1Toml := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a"))
+		lvl2Toml := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a", "sub"))
+		lvl3Toml := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a", "sub", "leaf"))
+
+		for _, p := range []string{baseToml, lvl1Toml, lvl2Toml, lvl3Toml} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+		}
+
+		require.NoError(t, os.WriteFile(baseToml, []byte("[lint]\nexclude = ['..\\team-b\\gen\\**', 'gen\\**']\n"), 0o600))
+		require.NoError(t, os.WriteFile(lvl1Toml, []byte("extends = \"../shared/base.toml\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(lvl2Toml, []byte("extends = \"../.bqlang/config.toml\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(lvl3Toml, []byte("extends = \"../.bqlang/config.toml\"\n"), 0o600))
+
+		loader, err := bqconfig.NewLoader("", bqconfig.WithHome(homeDir), bqconfig.WithUserConfig(""))
+		require.NoError(t, err)
+
+		loaded, err := loader.ConfigFor(filepath.Join(ws, "team-a", "sub", "leaf", "q.sql"), false)
+		require.NoError(t, err)
+		assert.Contains(t, loaded.Lint.Exclude, "../../../team-b/gen/**")
+		assert.Contains(t, loaded.Lint.Exclude, "../../../shared/gen/**")
+	})
+
+	t.Run("intermediate_unset_removes_inherited_globs_for_descendants", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		ws := filepath.Join(homeDir, "ws")
+
+		rootBase := filepath.Join(ws, "base.toml")
+		midCfg := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a"))
+		subCfg := bqconfig.FolderConfigPath(filepath.Join(ws, "team-a", "sub"))
+
+		for _, p := range []string{rootBase, midCfg, subCfg} {
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o750))
+		}
+
+		require.NoError(t, os.WriteFile(rootBase, []byte("[lint.per_file_ignores]\n\"team-a/sub/q.sql\" = [\"CV04\"]\n"), 0o600))
+		require.NoError(t, os.WriteFile(midCfg, []byte("extends = \"../base.toml\"\nunset = ['lint.per_file_ignores.\"sub/q.sql\"']\n"), 0o600))
+		require.NoError(t, os.WriteFile(subCfg, []byte("extends = \"../.bqlang/config.toml\"\n"), 0o600))
+
+		loader, err := bqconfig.NewLoader("", bqconfig.WithHome(homeDir), bqconfig.WithUserConfig(""))
+		require.NoError(t, err)
+
+		target := filepath.Join(ws, "team-a", "sub", "q.sql")
+		loaded, err := loader.ConfigFor(target, false)
+		require.NoError(t, err)
+		assert.Empty(t, loaded.Lint.PerFileIgnores)
+		assert.True(t, bqconfig.ResolveRule(cv04, loaded.PrecedenceInput(target)).Enabled)
+	})
+}

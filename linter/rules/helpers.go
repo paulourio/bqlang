@@ -339,6 +339,12 @@ func isTempTableRef(a *sqlir.FlatAST, scriptTemps map[string]struct{}, parts []s
 		return ok
 	}
 
+	if cleaned := splitQualifiedParts(parts); len(cleaned) == 3 && strings.EqualFold(cleaned[1], "_session") {
+		_, ok := scriptTemps[strings.ToLower(cleaned[2])]
+
+		return ok
+	}
+
 	return false
 }
 

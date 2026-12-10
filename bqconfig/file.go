@@ -75,6 +75,7 @@ type parsedConfig struct {
 	lspDefined  LSPDefinedFields
 	lint        *LintOptions
 	lintDefined LintDefinedFields
+	lintGlobs   anchoredLintGlobs
 	maxBytes    int64 // [cost] max_bytes_billed; 0 = none
 
 	labels  labelLayer
@@ -213,6 +214,8 @@ func parseFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	if cfg.lint, cfg.lintDefined, err = decodeLintOptions(cfgPath, cfg.baseDir, md, raw.Lint); err != nil {
 		return nil, err
 	}
+
+	cfg.lintGlobs = newAnchoredLintGlobs(cfg.baseDir, cfg.lint, cfg.lintDefined)
 
 	if err = cfg.decodeCost(md, raw.Cost); err != nil {
 		return nil, err
@@ -507,6 +510,8 @@ func parseLegacyFile(cfgPath string, data []byte) (*parsedConfig, error) {
 	if cfg.lint, cfg.lintDefined, err = decodeLintOptions(cfgPath, cfg.baseDir, md, raw.Lint); err != nil {
 		return nil, err
 	}
+
+	cfg.lintGlobs = newAnchoredLintGlobs(cfg.baseDir, cfg.lint, cfg.lintDefined)
 
 	switch {
 	case hasStyles:
