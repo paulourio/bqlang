@@ -425,9 +425,7 @@ func TestRunBigQueryAPIPrewarmInsertSelectAndTruncate(t *testing.T) {
 	assert.Equal(t, "BQP003", insertFindings[1].Code)
 	assert.Contains(t, insertFindings[1].Message, "tbl_insert_src")
 
-	require.Len(t, truncFindings, 1)
-	assert.Equal(t, "BQP001", truncFindings[0].Code)
-	assert.Contains(t, truncFindings[0].Message, "tbl_trunc")
+	require.Empty(t, truncFindings, "unconditional TRUNCATE TABLE is a 0-byte metadata operation and must not emit BQP001")
 }
 
 func TestStoreCacheKeyIncludesProjectCacheTTLSeconds(t *testing.T) {

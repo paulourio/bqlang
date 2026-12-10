@@ -384,7 +384,7 @@ func TestBQPTruncateTableIteration8(t *testing.T) {
 		return emitted
 	}
 
-	t.Run("unconditional TRUNCATE TABLE suppresses BQP002 and BQP003 while preserving BQP001", func(t *testing.T) {
+	t.Run("unconditional TRUNCATE TABLE suppresses BQP001, BQP002, and BQP003", func(t *testing.T) {
 		t.Parallel()
 
 		frOpt := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE opt_orders;")
@@ -396,17 +396,17 @@ func TestBQPTruncateTableIteration8(t *testing.T) {
 		assert.Empty(t, checkWithStmtCtx(frTel))
 
 		frReq := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE req_orders;")
-		evalReq := rules.EvalBQPerf(frReq, true, true, true)
-		require.Len(t, evalReq, 1)
-		assert.Equal(t, "BQP001", evalReq[0].Code)
-
-		stmtReq := checkWithStmtCtx(frReq)
-		require.Len(t, stmtReq, 1)
-		assert.Equal(t, "BQP001", stmtReq[0].Code)
+		assert.Empty(t, rules.EvalBQPerf(frReq, true, true, true))
+		assert.Empty(t, checkWithStmtCtx(frReq))
 	})
 
-	t.Run("conditional TRUNCATE TABLE WHERE still evaluates BQP002 and BQP003", func(t *testing.T) {
+	t.Run("conditional TRUNCATE TABLE WHERE still evaluates BQP001, BQP002, and BQP003", func(t *testing.T) {
 		t.Parallel()
+
+		frReqBad := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE req_orders WHERE status = 'A';")
+		evalReqBad := rules.EvalBQPerf(frReqBad, true, true, true)
+		require.Len(t, evalReqBad, 1)
+		assert.Equal(t, "BQP001", evalReqBad[0].Code)
 
 		frNonPart := extractFlatResolvedForSQL(t, store, "TRUNCATE TABLE opt_orders WHERE status = 'A';")
 		evalNonPart := rules.EvalBQPerf(frNonPart, true, true, true)
@@ -492,5 +492,135 @@ func TestBQPUnnestJoinAndPureUnnestBQP006(t *testing.T) {
 		corrSub := "SELECT o.order_id FROM opt_orders AS o WHERE EXISTS (SELECT 1 FROM UNNEST([1]) AS d WHERE FORMAT_TIMESTAMP('%Y', o.order_ts) = '2026');"
 		assert.Len(t, runSingleRuleOnSQL(t, "BQP006", corrSub, nil, nil, nil), 1)
 		assert.Empty(t, runSingleRuleOnSQL(t, "BQP006", corrSub, store, nil, nil))
+	})
+}
+
+func TestBQPNonScanDDLDMLAndMergePruning(t *testing.T) {
+	t.Parallel()
+
+	store := setupPerfTestStore(t)
+
+	// Add an unpartitioned staging table and a required+clustered table with vector column.
+	srcMeta := &catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "unpart_src"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "order_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "customer_id", Type: "INT64", Mode: catalog.ModeRequired},
+			{Name: "status", Type: "STRING", Mode: catalog.ModeNullable},
+			{Name: "emb", Type: "FLOAT64", Mode: catalog.ModeRepeated},
+			{Name: "order_ts", Type: "TIMESTAMP", Mode: catalog.ModeRequired},
+			{Name: "ship_ts", Type: "TIMESTAMP", Mode: catalog.ModeNullable},
+		},
+	}
+	srcMeta.Normalize(srcMeta.Ref)
+	store.PutTable(srcMeta)
+
+	reqClust := &catalog.TableMeta{
+		Ref:                    catalog.TableRef{Project: "proj", Dataset: "ds", Table: "req_clustered"},
+		Type:                   catalog.TableTypeTable,
+		RequirePartitionFilter: true,
+		TimePartitioning: &catalog.TimePartitioning{
+			Type:                   "DAY",
+			Field:                  "order_ts",
+			RequirePartitionFilter: true,
+		},
+		Clustering: &catalog.ClusteringInfo{
+			Fields: []string{"customer_id", "status"},
+		},
+		Schema: srcMeta.Schema,
+	}
+	reqClust.Normalize(reqClust.Ref)
+	store.PutTable(reqClust)
+
+	t.Run("non-read DDL and deferred definitions suppress BQP001-BQP003", func(t *testing.T) {
+		t.Parallel()
+
+		for _, sql := range []string{
+			"CREATE TABLE proj.ds.cloned CLONE proj.ds.req_clustered;",
+			"CREATE TABLE IF NOT EXISTS proj.ds.cloned CLONE proj.ds.req_clustered FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR);",
+			"CREATE SNAPSHOT TABLE proj.ds.snap CLONE proj.ds.req_clustered;",
+			"CREATE TABLE proj.ds.copied COPY proj.ds.req_clustered;",
+			"CREATE SEARCH INDEX idx_s ON proj.ds.req_clustered (ALL COLUMNS);",
+			"CREATE VECTOR INDEX idx_v ON proj.ds.req_clustered (emb) OPTIONS (index_type = 'IVF');",
+			"ALTER SEARCH INDEX idx_s ON proj.ds.req_clustered REBUILD;",
+			"ALTER VECTOR INDEX idx_v ON proj.ds.req_clustered REBUILD;",
+			"CREATE ROW ACCESS POLICY rap ON proj.ds.req_clustered GRANT TO ('user:a@example.com') FILTER USING (status = 'ACTIVE');",
+			"CREATE VIEW proj.ds.v_req AS SELECT order_id, order_ts FROM proj.ds.req_clustered;",
+			"CREATE MATERIALIZED VIEW proj.ds.mv_req PARTITION BY d AS SELECT DATE(order_ts) AS d, COUNT(*) AS n FROM proj.ds.req_clustered GROUP BY d;",
+			"CREATE TABLE FUNCTION proj.ds.tvf_req() AS (SELECT order_id, order_ts FROM proj.ds.req_clustered);",
+		} {
+			fr := extractFlatResolvedForSQL(t, store, sql)
+			assert.Empty(t, rules.EvalBQPerf(fr, true, true, true), "unexpected BQP001-003 for: %s", sql)
+		}
+	})
+
+	t.Run("INSERT target scan suppresses BQP001-BQP003 while source scans are still checked", func(t *testing.T) {
+		t.Parallel()
+
+		for _, okSQL := range []string{
+			"INSERT INTO proj.ds.req_clustered (order_id, customer_id, status, emb, order_ts, ship_ts) VALUES (1, 10, 'OK', [1.0], TIMESTAMP '2026-03-01 00:00:00Z', NULL);",
+			"INSERT INTO proj.ds.req_clustered (order_id, customer_id, status, emb, order_ts, ship_ts) SELECT order_id, customer_id, status, emb, order_ts, ship_ts FROM proj.ds.unpart_src;",
+			"INSERT INTO proj.ds.req_clustered (order_id, customer_id, status, emb, order_ts, ship_ts) SELECT order_id, customer_id, status, emb, order_ts, ship_ts FROM proj.ds.req_clustered WHERE order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND customer_id = 42;",
+			"FROM proj.ds.unpart_src |> SELECT order_id, customer_id, status, emb, order_ts, ship_ts |> INSERT INTO proj.ds.req_clustered (order_id, customer_id, status, emb, order_ts, ship_ts);",
+		} {
+			fr := extractFlatResolvedForSQL(t, store, okSQL)
+			assert.Empty(t, rules.EvalBQPerf(fr, true, true, true), "unexpected BQP001-003 for: %s", okSQL)
+		}
+
+		// Negative control: unfiltered SELECT source inside INSERT must still report BQP001 and BQP003.
+		badSrc := "INSERT INTO proj.ds.unpart_src (order_id, customer_id, status, emb, order_ts, ship_ts) SELECT order_id, customer_id, status, emb, order_ts, ship_ts FROM proj.ds.req_clustered;"
+		findings := rules.EvalBQPerf(extractFlatResolvedForSQL(t, store, badSrc), true, true, true)
+		require.Len(t, findings, 2)
+		assert.Equal(t, []string{"BQP001", "BQP003"}, []string{findings[0].Code, findings[1].Code})
+	})
+
+	t.Run("MERGE WHEN pruning and unguarded WHEN NOT MATCHED BY SOURCE", func(t *testing.T) {
+		t.Parallel()
+
+		for _, okSQL := range []string{
+			"MERGE INTO proj.ds.req_clustered AS t USING proj.ds.unpart_src AS s ON t.order_id = s.order_id WHEN MATCHED AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND t.customer_id = 42 THEN UPDATE SET status = s.status;",
+			"MERGE INTO proj.ds.req_clustered AS t USING proj.ds.unpart_src AS s ON FALSE WHEN NOT MATCHED AND s.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' THEN INSERT (order_id, customer_id, status, emb, order_ts, ship_ts) VALUES (s.order_id, s.customer_id, s.status, s.emb, s.order_ts, s.ship_ts) WHEN NOT MATCHED BY SOURCE AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND t.customer_id = 42 THEN DELETE;",
+			"MERGE INTO proj.ds.req_clustered AS t USING proj.ds.unpart_src AS s ON t.order_id = s.order_id AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND t.customer_id = 42 WHEN MATCHED THEN UPDATE SET status = s.status WHEN NOT MATCHED BY SOURCE AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND t.customer_id = 42 THEN DELETE;",
+		} {
+			fr := extractFlatResolvedForSQL(t, store, okSQL)
+			assert.Empty(t, rules.EvalBQPerf(fr, true, true, true), "unexpected BQP001-003 for: %s", okSQL)
+		}
+
+		// Negative control 1: ON filter cannot prune an unguarded WHEN NOT MATCHED BY SOURCE.
+		unguarded := "MERGE INTO proj.ds.req_clustered AS t USING proj.ds.unpart_src AS s ON t.order_id = s.order_id AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' WHEN NOT MATCHED BY SOURCE THEN DELETE;"
+		uFindings := rules.EvalBQPerf(extractFlatResolvedForSQL(t, store, unguarded), true, true, true)
+		require.Len(t, uFindings, 2)
+		assert.Equal(t, []string{"BQP001", "BQP003"}, []string{uFindings[0].Code, uFindings[1].Code})
+
+		// Negative control 2: WHEN MATCHED filter alone cannot prune when WHEN NOT MATCHED BY TARGET uses a non-FALSE ON.
+		withInsert := "MERGE INTO proj.ds.req_clustered AS t USING proj.ds.unpart_src AS s ON t.order_id = s.order_id WHEN MATCHED AND t.order_ts = TIMESTAMP '2026-03-01 00:00:00Z' AND t.customer_id = 42 THEN UPDATE SET status = s.status WHEN NOT MATCHED THEN INSERT (order_id, customer_id, status, emb, order_ts, ship_ts) VALUES (s.order_id, s.customer_id, s.status, s.emb, s.order_ts, s.ship_ts);"
+		iFindings := rules.EvalBQPerf(extractFlatResolvedForSQL(t, store, withInsert), true, true, true)
+		require.Len(t, iFindings, 2)
+		assert.Equal(t, []string{"BQP001", "BQP003"}, []string{iFindings[0].Code, iFindings[1].Code})
+	})
+
+	t.Run("BQP004 allows scalar CTE inside INSERT INTO target", func(t *testing.T) {
+		t.Parallel()
+
+		sql := "INSERT INTO proj.ds.opt_orders (order_id, order_ts, ship_ts, status) WITH cte AS (SELECT 1 AS order_id, TIMESTAMP '2026-03-01 00:00:00Z' AS order_ts, CAST(NULL AS TIMESTAMP) AS ship_ts, 'OK' AS status) SELECT * FROM cte;"
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP004", sql, store, map[string]any{"allow_ctes": true}, nil))
+	})
+
+	t.Run("BQP016 flags explicit require_partition_filter = FALSE on CLONE and LIKE", func(t *testing.T) {
+		t.Parallel()
+
+		for _, badSQL := range []string{
+			"CREATE TABLE proj.ds.cloned CLONE proj.ds.req_clustered OPTIONS (require_partition_filter = FALSE);",
+			"CREATE TABLE proj.ds.liked LIKE proj.ds.req_clustered OPTIONS (require_partition_filter = FALSE);",
+		} {
+			got := runSingleRuleOnSQL(t, "BQP016", badSQL, nil, nil, nil)
+			require.Len(t, got, 1, "expected BQP016 for: %s", badSQL)
+			assert.Equal(t, "BQP016", got[0].Code)
+		}
+
+		// Control: CLONE/LIKE without explicit FALSE does not fire AST-only BQP016.
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP016", "CREATE TABLE proj.ds.cloned CLONE proj.ds.req_clustered;", nil, nil, nil))
+		assert.Empty(t, runSingleRuleOnSQL(t, "BQP016", "CREATE TABLE proj.ds.liked LIKE proj.ds.req_clustered;", nil, nil, nil))
 	})
 }

@@ -298,13 +298,20 @@ func TestTier4_01_BigQueryCorpusCompliantZeroWarnings(t *testing.T) {
 			"compliant/cf_21_gql_bounded_acyclic.sql",
 			"compliant/cf_22_gql_scalar_element_return.sql",
 			"compliant/cf_23_gql_is_null.sql",
-			"examples/ddl_and_dml_patterns.sql",
 		}
 		for _, rel := range semanticOnlyFiles {
 			for _, f := range tier4FindingsForFile(allFindings, rel) {
 				if (f.Severity == "warning" || f.Severity == "error") && f.Code != "semantic" {
 					t.Errorf("unexpected non-semantic %s (%s) in %s: %s", f.Code, f.Severity, rel, f.Message)
 				}
+			}
+		}
+		// ddl_and_dml_patterns.sql creates partitioned/clustered tables via CREATE OR REPLACE TABLE
+		// and queries them later in the same script; verify only expected BQP002/BQP003 findings
+		// fire on those queries (zero BQP001 on CLONE/SNAPSHOT/MV/INDEX/INSERT/TRUNCATE).
+		for _, f := range tier4FindingsForFile(allFindings, "examples/ddl_and_dml_patterns.sql") {
+			if (f.Severity == "warning" || f.Severity == "error") && f.Code != "BQP002" && f.Code != "BQP003" {
+				t.Errorf("unexpected %s (%s) in examples/ddl_and_dml_patterns.sql: %s", f.Code, f.Severity, f.Message)
 			}
 		}
 		// The corpus file is valid, so it emits no semantic finding. A copy

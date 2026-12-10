@@ -493,7 +493,7 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 
 	if dropStmt, ok := rs.(*googlesql.ResolvedDropStmt); ok && !isNilResolvedNode(dropStmt) {
 		objType, _ := dropStmt.ObjectType()
-		if strings.EqualFold(objType, "TABLE") {
+		if strings.EqualFold(objType, "TABLE") || strings.EqualFold(objType, "SNAPSHOT TABLE") {
 			namePath, _ := dropStmt.NamePath()
 			s.dropOverlayTableLocked(om, shadowStart, astStmt, namePath, res)
 		}
@@ -507,24 +507,30 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 		return
 	}
 
-	namePath, cols, isTemp, isReplace, ok := extractResolvedCreateTableLocked(rs)
+	if setOptsStmt, ok := rs.(*googlesql.ResolvedAlterTableSetOptionsStmt); ok && !isNilResolvedNode(setOptsStmt) {
+		s.applyAlterTableSetOptionsToOverlayLocked(om, shadowStart, astStmt, setOptsStmt, res)
+
+		return
+	}
+
+	spec, ok := s.extractResolvedCreateTableLocked(rs)
 	if !ok {
 		return
 	}
 
 	defProj, defDS := s.defaultProjectDataset()
-	ref := catalog.TableRefFromPath(namePath, defProj, defDS)
+	ref := catalog.TableRefFromPath(spec.namePath, defProj, defDS)
 	if ref.Table == "" {
 		return
 	}
 
-	if !isTemp && !isReplace && s.store != nil {
+	if !spec.isTemp && !spec.isReplace && s.store != nil {
 		if _, exists := s.store.GetTable(ref); exists {
 			return
 		}
 	}
 
-	meta := catalog.NewOverlayTableMeta(ref, cols, isTemp)
+	meta := buildOverlayTableMetaLocked(ref, spec)
 	if err := s.overlay.AddTableMeta(meta); err != nil {
 		return
 	}
@@ -543,7 +549,7 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 		OrigSpan:      origSpan,
 		StmtLocalSpan: stmtLocalSpan,
 		StmtOrigSpan:  stmtOrigSpan,
-		IsTemp:        isTemp,
+		IsTemp:        spec.isTemp,
 	}
 	s.allTempTbls = append(s.allTempTbls, info)
 	res.TempTables = append(res.TempTables, info)
@@ -704,8 +710,17 @@ func (s *ScriptAnalyzer) applyAlterTableToOverlayLocked(
 	}
 
 	cols := slices.Clone(base.Schema)
+	updated := base.Clone()
 	changed := false
 	for _, act := range actions {
+		if setOpt, isSetOpt := act.(*googlesql.ResolvedSetOptionsAction); isSetOpt && !isNilResolvedNode(setOpt) {
+			if opts, oErr := setOpt.OptionList(); oErr == nil && applyResolvedTableOptionsLocked(updated, opts) {
+				changed = true
+			}
+
+			continue
+		}
+
 		var ok bool
 		cols, ok = applyAlterColumnActionLocked(ref, cols, act)
 		if ok {
@@ -717,9 +732,71 @@ func (s *ScriptAnalyzer) applyAlterTableToOverlayLocked(
 		return
 	}
 
-	updated := base.Clone()
 	updated.Schema = cols
 	updated.IsOverlay = true
+	updated.Normalize(updated.Ref)
+	s.putOverlayTable(key, updated)
+	if err := s.overlay.AddTableMeta(updated); err != nil {
+		return
+	}
+
+	if !s.trackDecls {
+		return
+	}
+
+	localSpan, origSpan, stmtLocalSpan, stmtOrigSpan := extractDDLTableSpans(om, shadowStart, astStmt)
+	info := TempTableInfo{
+		Ref:           updated.Ref,
+		Meta:          updated,
+		LocalSpan:     localSpan,
+		OrigSpan:      origSpan,
+		StmtLocalSpan: stmtLocalSpan,
+		StmtOrigSpan:  stmtOrigSpan,
+		IsAlter:       true,
+		IsTemp:        updated.IsTemp,
+	}
+	s.allTempTbls = append(s.allTempTbls, info)
+	res.TempTables = append(res.TempTables, info)
+	var stackBuf [256]byte
+	s.recordTableDigest(&info, stackBuf[:0])
+	s.recomputeOverlayDigest()
+}
+
+func (s *ScriptAnalyzer) applyAlterTableSetOptionsToOverlayLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
+	stmt *googlesql.ResolvedAlterTableSetOptionsStmt,
+	res *ScriptStatementResult,
+) {
+	namePath, err := stmt.NamePath()
+	if err != nil || len(namePath) == 0 {
+		return
+	}
+
+	opts, err := stmt.OptionList()
+	if err != nil || len(opts) == 0 {
+		return
+	}
+
+	defProj, defDS := s.defaultProjectDataset()
+	ref := catalog.TableRefFromPath(namePath, defProj, defDS)
+	if ref.Table == "" {
+		return
+	}
+
+	base, key := s.resolveAlterBaseTableLocked(namePath, ref, defProj, defDS)
+	if base == nil {
+		return
+	}
+
+	updated := base.Clone()
+	if !applyResolvedTableOptionsLocked(updated, opts) {
+		return
+	}
+
+	updated.IsOverlay = true
+	updated.Normalize(updated.Ref)
 	s.putOverlayTable(key, updated)
 	if err := s.overlay.AddTableMeta(updated); err != nil {
 		return
@@ -848,57 +925,427 @@ func applyAddColumnActionLocked(
 	return append(cols, addedMeta.Schema[0]), true
 }
 
-func extractResolvedCreateTableLocked(
+type resolvedCreateTableSpec struct {
+	namePath     []string
+	cols         []catalog.OverlayColumn
+	srcMeta      *catalog.TableMeta
+	tableType    catalog.TableType
+	partExprs    []googlesql.ResolvedExprNode
+	clusterExprs []googlesql.ResolvedExprNode
+	options      []*googlesql.ResolvedOption
+	isTemp       bool
+	isReplace    bool
+}
+
+func (s *ScriptAnalyzer) extractResolvedCreateTableLocked(
 	rs googlesql.ResolvedStatementNode,
-) (namePath []string, cols []catalog.OverlayColumn, isTemp, isReplace, ok bool) {
+) (resolvedCreateTableSpec, bool) {
 	switch stmt := rs.(type) {
 	case *googlesql.ResolvedCreateTableAsSelectStmt:
-		scope, scopeErr := stmt.CreateScope()
-		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
-		mode, modeErr := stmt.CreateMode()
-		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
-		namePath, _ = stmt.NamePath()
-		outCols, _ := stmt.OutputColumnList()
-		for _, oc := range outCols {
-			if isNilResolvedNode(oc) {
-				continue
-			}
+		return s.extractResolvedCTASLocked(stmt), true
+	case *googlesql.ResolvedCreateTableStmt:
+		return s.extractResolvedCreateTableStmtLocked(stmt), true
+	case *googlesql.ResolvedCreateSnapshotTableStmt:
+		return s.extractResolvedSnapshotTableLocked(stmt), true
+	default:
+		return resolvedCreateTableSpec{}, false
+	}
+}
 
-			nm, _ := oc.Name()
-			rc, _ := oc.Column()
-			if !isNilResolvedNode(rc) {
-				tp, _ := rc.Type()
-				cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
-			}
+func (s *ScriptAnalyzer) extractResolvedCTASLocked(
+	stmt *googlesql.ResolvedCreateTableAsSelectStmt,
+) resolvedCreateTableSpec {
+	scope, scopeErr := stmt.CreateScope()
+	mode, modeErr := stmt.CreateMode()
+	namePath, _ := stmt.NamePath()
+	outCols, _ := stmt.OutputColumnList()
+	cols := make([]catalog.OverlayColumn, 0, len(outCols))
+	for _, oc := range outCols {
+		if isNilResolvedNode(oc) {
+			continue
 		}
 
-		return namePath, cols, isTemp, isReplace, true
-	case *googlesql.ResolvedCreateTableStmt:
-		scope, scopeErr := stmt.CreateScope()
-		isTemp = scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp
-		mode, modeErr := stmt.CreateMode()
-		isReplace = modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace
-		namePath, _ = stmt.NamePath()
-		colDefs, _ := stmt.ColumnDefinitionList()
-		for _, cd := range colDefs {
-			if isNilResolvedNode(cd) {
-				continue
-			}
-
-			nm, _ := cd.Name()
-			tp, _ := cd.Type()
+		nm, _ := oc.Name()
+		rc, _ := oc.Column()
+		if !isNilResolvedNode(rc) {
+			tp, _ := rc.Type()
 			cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
 		}
+	}
 
-		return namePath, cols, isTemp, isReplace, true
+	var srcMeta *catalog.TableMeta
+	if likeTbl, err := stmt.LikeTable(); err == nil && !isNilResolvedNode(likeTbl) && s.cat != nil {
+		srcMeta, _ = s.cat.LookupTable(likeTbl)
+	}
+
+	partExprs, _ := stmt.PartitionByList()
+	clusterExprs, _ := stmt.ClusterByList()
+	opts, _ := stmt.OptionList()
+
+	return resolvedCreateTableSpec{
+		namePath:     namePath,
+		cols:         cols,
+		srcMeta:      srcMeta,
+		tableType:    catalog.TableTypeTable,
+		partExprs:    partExprs,
+		clusterExprs: clusterExprs,
+		options:      opts,
+		isTemp:       scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp,
+		isReplace:    modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace,
+	}
+}
+
+func (s *ScriptAnalyzer) extractResolvedCreateTableStmtLocked(
+	stmt *googlesql.ResolvedCreateTableStmt,
+) resolvedCreateTableSpec {
+	scope, scopeErr := stmt.CreateScope()
+	mode, modeErr := stmt.CreateMode()
+	namePath, _ := stmt.NamePath()
+	colDefs, _ := stmt.ColumnDefinitionList()
+	cols := make([]catalog.OverlayColumn, 0, len(colDefs))
+	for _, cd := range colDefs {
+		if isNilResolvedNode(cd) {
+			continue
+		}
+
+		nm, _ := cd.Name()
+		tp, _ := cd.Type()
+		cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
+	}
+
+	srcMeta, scanCols := s.extractCreateTableSourceLocked(stmt)
+	if len(cols) == 0 && len(scanCols) > 0 {
+		cols = scanCols
+	}
+
+	partExprs, _ := stmt.PartitionByList()
+	clusterExprs, _ := stmt.ClusterByList()
+	opts, _ := stmt.OptionList()
+
+	return resolvedCreateTableSpec{
+		namePath:     namePath,
+		cols:         cols,
+		srcMeta:      srcMeta,
+		tableType:    catalog.TableTypeTable,
+		partExprs:    partExprs,
+		clusterExprs: clusterExprs,
+		options:      opts,
+		isTemp:       scopeErr == nil && scope == googlesql.ResolvedCreateStatementEnums_CreateScopeCreateTemp,
+		isReplace:    modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace,
+	}
+}
+
+func (s *ScriptAnalyzer) extractResolvedSnapshotTableLocked(
+	stmt *googlesql.ResolvedCreateSnapshotTableStmt,
+) resolvedCreateTableSpec {
+	mode, modeErr := stmt.CreateMode()
+	namePath, _ := stmt.NamePath()
+	opts, _ := stmt.OptionList()
+
+	var (
+		srcMeta  *catalog.TableMeta
+		scanCols []catalog.OverlayColumn
+	)
+	if cf, err := stmt.CloneFrom(); err == nil && !isNilResolvedNode(cf) {
+		srcMeta, scanCols = s.extractScanSourceTableLocked(cf)
+	}
+
+	return resolvedCreateTableSpec{
+		namePath:  namePath,
+		cols:      scanCols,
+		srcMeta:   srcMeta,
+		tableType: catalog.TableTypeSnapshot,
+		options:   opts,
+		isTemp:    false,
+		isReplace: modeErr == nil && mode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateOrReplace,
+	}
+}
+
+func (s *ScriptAnalyzer) extractCreateTableSourceLocked(
+	stmt *googlesql.ResolvedCreateTableStmt,
+) (*catalog.TableMeta, []catalog.OverlayColumn) {
+	if cf, err := stmt.CloneFrom(); err == nil && !isNilResolvedNode(cf) {
+		return s.extractScanSourceTableLocked(cf)
+	}
+
+	if cf, err := stmt.CopyFrom(); err == nil && !isNilResolvedNode(cf) {
+		return s.extractScanSourceTableLocked(cf)
+	}
+
+	if likeTbl, err := stmt.LikeTable(); err == nil && !isNilResolvedNode(likeTbl) && s.cat != nil {
+		if meta, ok := s.cat.LookupTable(likeTbl); ok {
+			return meta, nil
+		}
+	}
+
+	return nil, nil
+}
+
+func (s *ScriptAnalyzer) extractScanSourceTableLocked(
+	scan googlesql.ResolvedScanNode,
+) (*catalog.TableMeta, []catalog.OverlayColumn) {
+	ts := findResolvedTableScanLocked(scan, 0)
+	if ts == nil {
+		return nil, nil
+	}
+
+	var srcMeta *catalog.TableMeta
+	if tbl, err := ts.Table(); err == nil && !isNilResolvedNode(tbl) && s.cat != nil {
+		srcMeta, _ = s.cat.LookupTable(tbl)
+	}
+
+	if srcMeta != nil && len(srcMeta.Schema) > 0 {
+		return srcMeta, nil
+	}
+
+	colList, err := ts.ColumnList()
+	if err != nil || len(colList) == 0 {
+		return srcMeta, nil
+	}
+
+	cols := make([]catalog.OverlayColumn, 0, len(colList))
+	for _, rc := range colList {
+		if isNilResolvedNode(rc) {
+			continue
+		}
+		nm, _ := rc.Name()
+		tp, _ := rc.Type()
+		if nm == "" || strings.EqualFold(nm, "_PARTITIONTIME") || strings.EqualFold(nm, "_PARTITIONDATE") || strings.EqualFold(nm, "_TABLE_SUFFIX") {
+			continue
+		}
+		cols = append(cols, catalog.OverlayColumn{Name: nm, Type: tp})
+	}
+
+	return srcMeta, cols
+}
+
+func findResolvedTableScanLocked(n googlesql.ResolvedNode, depth int) *googlesql.ResolvedTableScan {
+	if isNilResolvedNode(n) || depth > 8 {
+		return nil
+	}
+
+	if ts, ok := n.(*googlesql.ResolvedTableScan); ok {
+		return ts
+	}
+
+	children, err := n.GetChildNodes()
+	if err != nil {
+		return nil
+	}
+
+	for _, child := range children {
+		if ts := findResolvedTableScanLocked(child, depth+1); ts != nil {
+			return ts
+		}
+	}
+
+	return nil
+}
+
+func buildOverlayTableMetaLocked(ref catalog.TableRef, spec resolvedCreateTableSpec) *catalog.TableMeta {
+	meta := catalog.NewOverlayTableMeta(ref, spec.cols, spec.isTemp)
+	if spec.tableType != "" {
+		meta.Type = spec.tableType
+	}
+
+	if len(meta.Schema) == 0 && spec.srcMeta != nil && len(spec.srcMeta.Schema) > 0 {
+		meta.Schema = slices.Clone(spec.srcMeta.Schema)
+	}
+
+	if !spec.isTemp {
+		if spec.srcMeta != nil {
+			inheritTablePartitioningAndClustering(meta, spec.srcMeta)
+		}
+
+		applyResolvedPartitionByLocked(meta, spec.partExprs)
+		applyResolvedClusterByLocked(meta, spec.clusterExprs)
+		applyResolvedTableOptionsLocked(meta, spec.options)
+		meta.Normalize(ref)
+	}
+
+	return meta
+}
+
+func inheritTablePartitioningAndClustering(dst, src *catalog.TableMeta) {
+	if dst == nil || src == nil {
+		return
+	}
+
+	if src.TimePartitioning != nil {
+		tp := *src.TimePartitioning
+		dst.TimePartitioning = &tp
+	}
+
+	if src.RangePartitioning != nil {
+		rp := *src.RangePartitioning
+		if src.RangePartitioning.Range != nil {
+			r := *src.RangePartitioning.Range
+			rp.Range = &r
+		}
+		dst.RangePartitioning = &rp
+	}
+
+	if src.Clustering != nil && len(src.Clustering.Fields) > 0 {
+		dst.Clustering = &catalog.ClusteringInfo{
+			Fields: slices.Clone(src.Clustering.Fields),
+		}
+	}
+
+	dst.RequirePartitionFilter = src.EffectiveRequirePartitionFilter()
+}
+
+func applyResolvedPartitionByLocked(meta *catalog.TableMeta, partExprs []googlesql.ResolvedExprNode) {
+	if meta == nil || len(partExprs) == 0 {
+		return
+	}
+
+	colName, isRangeBucket := extractPartitionExprInfoLocked(partExprs[0], 0)
+	if isRangeBucket && colName != "" {
+		meta.RangePartitioning = &catalog.RangePartitioning{Field: colName}
+		meta.TimePartitioning = nil
+		meta.Partitioning = nil
+
+		return
+	}
+
+	if strings.EqualFold(colName, "_PARTITIONDATE") || strings.EqualFold(colName, "_PARTITIONTIME") {
+		meta.TimePartitioning = &catalog.TimePartitioning{Type: "DAY"}
+		meta.RangePartitioning = nil
+		meta.Partitioning = nil
+
+		return
+	}
+
+	if colName != "" {
+		meta.TimePartitioning = &catalog.TimePartitioning{Type: "DAY", Field: colName}
+		meta.RangePartitioning = nil
+		meta.Partitioning = nil
+	}
+}
+
+func extractPartitionExprInfoLocked(n googlesql.ResolvedNode, depth int) (colName string, isRangeBucket bool) {
+	if isNilResolvedNode(n) || depth > 8 {
+		return "", false
+	}
+
+	switch node := n.(type) {
+	case *googlesql.ResolvedColumnRef:
+		if col, err := node.Column(); err == nil && !isNilResolvedNode(col) {
+			nm, _ := col.Name()
+
+			return nm, false
+		}
+	case *googlesql.ResolvedFunctionCall:
+		if fn, err := node.Function(); err == nil && !isNilResolvedNode(fn) {
+			if fnName, nErr := fn.Name(); nErr == nil && strings.EqualFold(fnName, "RANGE_BUCKET") {
+				isRangeBucket = true
+			}
+		}
+	}
+
+	children, err := n.GetChildNodes()
+	if err != nil {
+		return "", isRangeBucket
+	}
+
+	for _, child := range children {
+		if nm, childRange := extractPartitionExprInfoLocked(child, depth+1); nm != "" {
+			return nm, isRangeBucket || childRange
+		}
+	}
+
+	return "", isRangeBucket
+}
+
+func applyResolvedClusterByLocked(meta *catalog.TableMeta, clusterExprs []googlesql.ResolvedExprNode) {
+	if meta == nil || len(clusterExprs) == 0 {
+		return
+	}
+
+	fields := make([]string, 0, len(clusterExprs))
+	for _, expr := range clusterExprs {
+		if nm, _ := extractPartitionExprInfoLocked(expr, 0); nm != "" {
+			fields = append(fields, nm)
+		}
+	}
+
+	if len(fields) > 0 {
+		meta.Clustering = &catalog.ClusteringInfo{Fields: fields}
+	}
+}
+
+func applyResolvedTableOptionsLocked(meta *catalog.TableMeta, opts []*googlesql.ResolvedOption) bool {
+	if meta == nil || len(opts) == 0 {
+		return false
+	}
+
+	changed := false
+	for _, opt := range opts {
+		val, ok := resolvedBoolOptionValueLocked(opt, "require_partition_filter")
+		if !ok {
+			continue
+		}
+
+		meta.RequirePartitionFilter = val
+		if meta.TimePartitioning != nil {
+			meta.TimePartitioning.RequirePartitionFilter = val
+		}
+		meta.Partitioning = nil
+		changed = true
+	}
+
+	return changed
+}
+
+func resolvedBoolOptionValueLocked(opt *googlesql.ResolvedOption, key string) (bool, bool) {
+	if isNilResolvedNode(opt) {
+		return false, false
+	}
+
+	name, err := opt.Name()
+	if err != nil || !strings.EqualFold(name, key) {
+		return false, false
+	}
+
+	valExpr, vErr := opt.Value()
+	if vErr != nil || isNilResolvedNode(valExpr) {
+		return false, false
+	}
+
+	lit, ok := valExpr.(*googlesql.ResolvedLiteral)
+	if !ok || isNilResolvedNode(lit) {
+		return false, false
+	}
+
+	val, valErr := lit.Value()
+	if valErr != nil || isNilResolvedNode(val) {
+		return false, false
+	}
+
+	sqlLit, litErr := val.GetSQLLiteral()
+	if litErr != nil {
+		return false, false
+	}
+
+	switch {
+	case strings.EqualFold(sqlLit, "true"):
+		return true, true
+	case strings.EqualFold(sqlLit, "false"):
+		return false, true
 	default:
-		return nil, nil, false, false, false
+		return false, false
 	}
 }
 
 func ddlTargetNameNode(astStmt googlesql.ASTStatementNode) googlesql.ASTNode {
 	switch s := astStmt.(type) {
 	case *googlesql.ASTCreateTableStatement:
+		if !isNilASTNode(s) {
+			n, _ := s.Name()
+
+			return n
+		}
+	case *googlesql.ASTCreateSnapshotTableStatement:
 		if !isNilASTNode(s) {
 			n, _ := s.Name()
 

@@ -1,6 +1,7 @@
 package analysis_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -326,4 +327,85 @@ func TestCurrencySymbolReachesAllSurfacesAndInvalidatesCache(t *testing.T) {
 	require.NotNil(t, hover)
 	assert.Contains(t, hover.Contents.Value, "full scan €6.25")
 	assert.NotContains(t, hover.Contents.Value, "$")
+}
+
+func TestOfflineCostSkipsNonReadDDLAndInsertTargets(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	opts.BigQueryAPIEnabled = false
+	opts.CostEstimationEnabled = true
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	bigTbl := makeSizedTable("big_part", 1_000_000, 100<<30, true)
+	bigTbl.RequirePartitionFilter = true
+	bigTbl.TimePartitioning.RequirePartitionFilter = true
+	bigTbl.Normalize(bigTbl.Ref)
+	store.PutTable(bigTbl)
+
+	smallTbl := makeSizedTable("small_src", 100, 1<<20, false)
+	smallTbl.Normalize(smallTbl.Ref)
+	store.PutTable(smallTbl)
+
+	eng, err := analysis.NewEngine(store, opts)
+	require.NoError(t, err)
+
+	docCfg := &analysis.DocumentConfig{Store: store, Options: opts}
+
+	zeroCostSQLs := []struct {
+		name string
+		sql  string
+	}{
+		{"clone", "CREATE TABLE proj.ds.dst CLONE proj.ds.big_part;"},
+		{"snapshot", "CREATE SNAPSHOT TABLE proj.ds.snap CLONE proj.ds.big_part;"},
+		{"copy", "CREATE TABLE proj.ds.copied COPY proj.ds.big_part;"},
+		{"truncate", "TRUNCATE TABLE proj.ds.big_part;"},
+		{"create_view", "CREATE VIEW proj.ds.v AS SELECT id, dt FROM proj.ds.big_part;"},
+		{"create_mv", "CREATE MATERIALIZED VIEW proj.ds.mv PARTITION BY dt AS SELECT dt, COUNT(*) AS n FROM proj.ds.big_part GROUP BY dt;"},
+		{"create_tvf", "CREATE TABLE FUNCTION proj.ds.tvf() AS (SELECT id, dt FROM proj.ds.big_part);"},
+		{"create_search_index", "CREATE SEARCH INDEX idx ON proj.ds.big_part (ALL COLUMNS);"},
+		{"create_rap", "CREATE ROW ACCESS POLICY rap ON proj.ds.big_part GRANT TO ('user:a@example.com') FILTER USING (id > 0);"},
+		{"insert_values", "INSERT INTO proj.ds.big_part (id, dt) VALUES (1, DATE '2026-03-01');"},
+	}
+
+	for i, tc := range zeroCostSQLs {
+		uri := fmt.Sprintf("file:///zero_cost_%d.sql", i)
+		eng.OpenDocument(uri, tc.sql, 1, docCfg)
+		summary, costErr := eng.DocumentCost(t.Context(), uri)
+		require.NoError(t, costErr)
+		assert.Empty(t, summary.Statements, "expected zero offline cost statements for %s (%s), got %+v", tc.name, tc.sql, summary.Statements)
+		eng.CloseDocument(uri)
+	}
+
+	// INSERT INTO big_part SELECT ... FROM small_src bills only small_src (1 MiB).
+	uriIns := "file:///insert_select_cost.sql"
+	eng.OpenDocument(uriIns, "INSERT INTO proj.ds.big_part (id, dt) SELECT id, dt FROM proj.ds.small_src;", 1, docCfg)
+	insSum, err := eng.DocumentCost(t.Context(), uriIns)
+	require.NoError(t, err)
+	require.Len(t, insSum.Statements, 1)
+	assert.Equal(t, int64(1<<20), insSum.Statements[0].BytesProcessed)
+	eng.CloseDocument(uriIns)
+
+	// MERGE WHEN MATCHED AND <partition> marks PartitionFiltered=true;
+	// MERGE ON <partition> with unguarded WHEN NOT MATCHED BY SOURCE marks PartitionFiltered=false.
+	uriMergeOK := "file:///merge_when_cost.sql"
+	eng.OpenDocument(uriMergeOK, "MERGE INTO proj.ds.big_part t USING proj.ds.small_src s ON t.id = s.id WHEN MATCHED AND t.dt = DATE '2026-03-01' THEN DELETE;", 1, docCfg)
+	mOK, err := eng.DocumentCost(t.Context(), uriMergeOK)
+	require.NoError(t, err)
+	require.Len(t, mOK.Statements, 1)
+	assert.True(t, mOK.Statements[0].PartitionFiltered)
+	eng.CloseDocument(uriMergeOK)
+
+	uriMergeBad := "file:///merge_unguarded_cost.sql"
+	eng.OpenDocument(uriMergeBad, "MERGE INTO proj.ds.big_part t USING proj.ds.small_src s ON t.id = s.id AND t.dt = DATE '2026-03-01' WHEN NOT MATCHED BY SOURCE THEN DELETE;", 1, docCfg)
+	mBad, err := eng.DocumentCost(t.Context(), uriMergeBad)
+	require.NoError(t, err)
+	require.Len(t, mBad.Statements, 1)
+	assert.False(t, mBad.Statements[0].PartitionFiltered)
+	eng.CloseDocument(uriMergeBad)
 }
