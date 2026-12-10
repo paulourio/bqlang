@@ -16,18 +16,25 @@ const (
 	tableDiscoveryTimeout        = 3 * time.Second
 	maxRootTableSearchItems      = 50
 	maxQualifiedTableSearchItems = 200
+
+	// maxHotTableDatasets and maxHotTablesPerDataset bound the tables an
+	// empty root table path offers from starred and most-used datasets.
+	maxHotTableDatasets    = 8
+	maxHotTablesPerDataset = 25
 )
 
 // Sort keys of a root table path (FROM, JOIN, ...), which expects a table: CTEs
 // and temp tables first, then tables and date-shard groups, then datasets,
 // then projects, which are only steps toward a table. Within tables, the
 // default dataset's come first, then tables with cached metadata (tables
-// queries used), then catalog search hits in the search's own ranking.
+// queries used), then catalog search hits in the search's own ranking, then
+// the tables of starred and most-used datasets (empty prefix only).
 const (
 	rootSortLocal        = "0_"
 	rootSortDefaultTable = "1_0_"
 	rootSortUsedTable    = "1_1_"
 	rootSortSearchTable  = "1_2_"
+	rootSortHotTable     = "1_3_"
 	rootSortDataset      = "2_"
 	rootSortProject      = "3_"
 )
@@ -696,6 +703,7 @@ func completeRootTablePath(
 	var isIncomplete bool
 	if tpCtx.partial == "" {
 		items, isIncomplete = appendRootDefaultScopeItems(ctx, snap, defProj, defDS, items, ec)
+		items = appendRootHotTableItems(snap, defProj, defDS, tpCtx.insideBacktick, items)
 	}
 
 	for _, tbl := range snap.Store.ListCachedTables() {
@@ -714,6 +722,40 @@ func completeRootTablePath(
 	)
 
 	return items, isIncomplete || searchIncomplete
+}
+
+// appendRootHotTableItems offers, for an empty root table path, the cached
+// tables of the starred and most-used datasets (catalog.Store.HotDatasets),
+// so a FROM lists tables before a character is typed. It reads the catalog
+// cache only; the default dataset is left to appendRootDefaultScopeItems.
+func appendRootHotTableItems(snap *DocumentSnapshot, defProj, defDS string, insideBacktick bool, items []CompletionItem) []CompletionItem {
+	for i, ds := range snap.Store.HotDatasets(maxHotTableDatasets) {
+		if isTableInDefaultDataset(catalog.TableRef{Project: ds.Project, Dataset: ds.Dataset}, defProj, defDS) {
+			continue
+		}
+
+		req := tablePathSearchRequest(snap.Store, ds.Project+"."+ds.Dataset+".", maxHotTablesPerDataset, tableAndShardSearchKinds, true)
+		for j, hit := range snap.Store.SearchCached(req).Hits {
+			sortText := fmt.Sprintf("%s%02d_%03d_", rootSortHotTable, i, j)
+
+			switch hit.Kind {
+			case catalog.SearchKindTable:
+				ts := catalog.TableSummary{
+					Ref:          catalog.TableRef{Project: hit.Project, Dataset: hit.Dataset, Table: hit.Name},
+					Type:         hit.TableType,
+					FriendlyName: hit.FriendlyName,
+				}
+				if ts.Ref.IsComplete() {
+					items = append(items, qualifiedTableCompletionItem(snap.Store, ts, sortText+ts.Ref.FullName(), insideBacktick))
+				}
+			case catalog.SearchKindShardGroup:
+				items = append(items, qualifiedShardGroupCompletionItem(hit, sortText+hit.Name+"*", insideBacktick))
+			default:
+			}
+		}
+	}
+
+	return items
 }
 
 func isTableInDefaultProject(ref catalog.TableRef, defProj string) bool {

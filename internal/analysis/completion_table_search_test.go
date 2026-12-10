@@ -50,8 +50,10 @@ func TestRootTableCompletionSearchesAllCachedProjectsAndDatasets(t *testing.T) {
 	opts.CacheTTLSeconds = 3600
 
 	// Populate persistent disk cache with tables from other projects/datasets,
-	// then close it so the engine opens with cold memory.
-	seedStore, err := catalog.NewStore(opts)
+	// then close it so the engine opens with cold memory. The listings are
+	// ten days old: a dataset listed (opened) recently is in use, and an
+	// empty FROM offers its tables.
+	seedStore, err := catalog.NewStore(opts, catalog.WithClock(func() time.Time { return time.Now().Add(-10 * 24 * time.Hour) }))
 	require.NoError(t, err)
 	seedStore.PutTableList("project", "dataset", []catalog.TableSummary{
 		{Ref: catalog.TableRef{Project: "project", Dataset: "dataset", Table: "name"}, Type: catalog.TableTypeTable, FriendlyName: "Primary name table"},
