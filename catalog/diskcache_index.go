@@ -26,9 +26,14 @@ const (
 	// table_cache.shard_base_lower, and partial idx_table_cache_shard).
 	catalogIndexV4SchemaVersion = 4
 
-	// catalogIndexSchemaVersion marks schema v5 (object_label_cache and
+	// catalogIndexV5SchemaVersion marks schema v5 (object_label_cache and
 	// idx_object_label_kv for dataset and table resource labels).
-	catalogIndexSchemaVersion = 5
+	catalogIndexV5SchemaVersion = 5
+
+	// catalogIndexSchemaVersion marks schema v6 (Unicode-folded friendly_lower
+	// columns on project_cache, dataset_list_entry_cache,
+	// table_list_entry_cache, and table_cache).
+	catalogIndexSchemaVersion = 6
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -140,7 +145,7 @@ func (c *diskCache) indexRetentionTTL() time.Duration {
 }
 
 func (c *diskCache) canPersistProjects() bool {
-	return c.policy.baseTTL > 0
+	return c.policy.maxTTL() > 0
 }
 
 func (c *diskCache) markCoverageDirty() {
@@ -159,9 +164,17 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return ensureCurrentV5Schema(ctx, db)
+		return ensureCurrentV6Schema(ctx, db)
 	}
 
+	if err := c.ensureLegacySchemas(ctx, db, userVersion); err != nil {
+		return err
+	}
+
+	return ensureSchemaV6(ctx, db)
+}
+
+func (c *diskCache) ensureLegacySchemas(ctx context.Context, db *sql.DB, userVersion int) error {
 	if userVersion < catalogIndexV2SchemaVersion {
 		if err := ensureV2ColumnsAndIndexes(ctx, db); err != nil {
 			return err
@@ -190,7 +203,144 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		}
 	}
 
-	return ensureSchemaV5(ctx, db)
+	if userVersion < catalogIndexV5SchemaVersion {
+		if err := ensureSchemaV5(ctx, db); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+type friendlyLowerTableSQL struct {
+	name      string
+	addColSQL string
+	selectSQL string
+	updateSQL string
+}
+
+var friendlyLowerTables = []friendlyLowerTableSQL{
+	{
+		name:      "project_cache",
+		addColSQL: `ALTER TABLE project_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM project_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		updateSQL: `UPDATE project_cache SET friendly_lower = ? WHERE rowid = ?`,
+	},
+	{
+		name:      "dataset_list_entry_cache",
+		addColSQL: `ALTER TABLE dataset_list_entry_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM dataset_list_entry_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		updateSQL: `UPDATE dataset_list_entry_cache SET friendly_lower = ? WHERE rowid = ?`,
+	},
+	{
+		name:      "table_list_entry_cache",
+		addColSQL: `ALTER TABLE table_list_entry_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM table_list_entry_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		updateSQL: `UPDATE table_list_entry_cache SET friendly_lower = ? WHERE rowid = ?`,
+	},
+	{
+		name:      "table_cache",
+		addColSQL: `ALTER TABLE table_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM table_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		updateSQL: `UPDATE table_cache SET friendly_lower = ? WHERE rowid = ?`,
+	},
+}
+
+func ensureCurrentV6Schema(ctx context.Context, db *sql.DB) error {
+	if err := ensureCurrentV5Schema(ctx, db); err != nil {
+		return err
+	}
+
+	return ensureV6FriendlyLowerSchema(ctx, db, false)
+}
+
+func ensureSchemaV6(ctx context.Context, db *sql.DB) error {
+	if err := ensureV6FriendlyLowerSchema(ctx, db, true); err != nil {
+		return err
+	}
+
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 6`); err != nil {
+		return fmt.Errorf("set user_version = 6: %w", err)
+	}
+
+	return nil
+}
+
+func ensureV6FriendlyLowerSchema(ctx context.Context, db *sql.DB, forceBackfill bool) error {
+	for _, tbl := range friendlyLowerTables {
+		has, err := tableHasColumn(ctx, db, tbl.name, "friendly_lower")
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := db.ExecContext(ctx, tbl.addColSQL); err != nil {
+				return fmt.Errorf("add column %s.friendly_lower: %w", tbl.name, err)
+			}
+		}
+		if !has || forceBackfill {
+			if err := backfillFriendlyLower(ctx, db, tbl); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func backfillFriendlyLower(ctx context.Context, db *sql.DB, tbl friendlyLowerTableSQL) error {
+	rows, err := db.QueryContext(ctx, tbl.selectSQL)
+	if err != nil {
+		return fmt.Errorf("query %s for friendly_lower backfill: %w", tbl.name, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type rowUpdate struct {
+		rowID int64
+		lower string
+	}
+	var updates []rowUpdate
+	for rows.Next() {
+		var (
+			rowID    int64
+			friendly string
+		)
+		if scanErr := rows.Scan(&rowID, &friendly); scanErr != nil {
+			continue
+		}
+		if lower := strings.ToLower(friendly); lower != "" {
+			updates = append(updates, rowUpdate{rowID: rowID, lower: lower})
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return fmt.Errorf("iterate %s for friendly_lower backfill: %w", tbl.name, rowsErr)
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin %s friendly_lower backfill tx: %w", tbl.name, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, tbl.updateSQL)
+	if err != nil {
+		return fmt.Errorf("prepare %s friendly_lower backfill: %w", tbl.name, err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, u := range updates {
+		if _, err := stmt.ExecContext(ctx, u.lower, u.rowID); err != nil {
+			return fmt.Errorf("update %s.friendly_lower: %w", tbl.name, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit %s friendly_lower backfill tx: %w", tbl.name, err)
+	}
+
+	return nil
 }
 
 func ensureCurrentV4Schema(ctx context.Context, db *sql.DB) error {
@@ -417,8 +567,12 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 	switch table {
 	case "table_cache":
 		query = `PRAGMA table_info(table_cache)`
+	case "project_cache":
+		query = `PRAGMA table_info(project_cache)`
 	case "dataset_list_cache":
 		query = `PRAGMA table_info(dataset_list_cache)`
+	case "dataset_list_entry_cache":
+		query = `PRAGMA table_info(dataset_list_entry_cache)`
 	case "table_list_cache":
 		query = `PRAGMA table_info(table_list_cache)`
 	case "table_list_entry_cache":
@@ -619,10 +773,10 @@ const (
 	// dataset_list_entry_cache), safely below SQLite's legacy 999-parameter limit
 	// while cutting per-row ExecContext overhead by ~64x (P1-2).
 	maxMultiRowInsertBatch     = 64
-	datasetEntryInsertColCount = 8
-	tableListEntryInsertColCnt = 10
-	datasetEntryValueTuple     = "(?,?,?,?,?,?,?,?)"
-	tableListEntryValueTuple   = "(?,?,?,?,?,?,?,?,?,?)"
+	datasetEntryInsertColCount = 9
+	tableListEntryInsertColCnt = 11
+	datasetEntryValueTuple     = "(?,?,?,?,?,?,?,?,?)"
+	tableListEntryValueTuple   = "(?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 var (
@@ -650,21 +804,22 @@ func repeatSQLValueTuples(tuple string, n int) string {
 func buildDatasetEntryInsertSQL(rows int) string {
 	return `INSERT INTO dataset_list_entry_cache (
 			project_lower, dataset_lower, project, dataset,
-			friendly_name, location, dataset_type, fetched_at
+			friendly_name, friendly_lower, location, dataset_type, fetched_at
 		) VALUES ` + repeatSQLValueTuples(datasetEntryValueTuple, rows) + `
 		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
-			project       = excluded.project,
-			dataset       = excluded.dataset,
-			friendly_name = excluded.friendly_name,
-			location      = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
-			dataset_type  = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
-			fetched_at    = excluded.fetched_at`
+			project        = excluded.project,
+			dataset        = excluded.dataset,
+			friendly_name  = excluded.friendly_name,
+			friendly_lower = excluded.friendly_lower,
+			location       = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
+			dataset_type   = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
+			fetched_at     = excluded.fetched_at`
 }
 
 func buildTableListEntryInsertSQL(rows int) string {
 	return `INSERT INTO table_list_entry_cache (
 			project_lower, dataset_lower, table_lower,
-			project, dataset, table_name, table_type, friendly_name,
+			project, dataset, table_name, table_type, friendly_name, friendly_lower,
 			shard_base_lower, fetched_at
 		) VALUES ` + repeatSQLValueTuples(tableListEntryValueTuple, rows) + `
 		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
@@ -673,6 +828,7 @@ func buildTableListEntryInsertSQL(rows int) string {
 			table_name       = excluded.table_name,
 			table_type       = excluded.table_type,
 			friendly_name    = excluded.friendly_name,
+			friendly_lower   = excluded.friendly_lower,
 			shard_base_lower = excluded.shard_base_lower,
 			fetched_at       = excluded.fetched_at`
 }
@@ -778,6 +934,7 @@ func insertDatasetEntriesTx(
 			project,
 			name,
 			ds.FriendlyName,
+			strings.ToLower(ds.FriendlyName),
 			ds.Location,
 			ds.Type,
 			fetchedAt,
@@ -873,10 +1030,23 @@ func applyShardBackfillChunk(ctx context.Context, db *sql.DB, chunk []shardBackf
 }
 
 // putProjects persists project summaries into project_cache when disk caching
-// is enabled (CacheTTLSeconds > 0).
+// is enabled for those projects (baseTTL > 0 or per-project TTL > 0).
 func (c *diskCache) putProjects(projects []ProjectSummary, now time.Time) {
 	if len(projects) == 0 || !c.canPersistProjects() {
 		return
+	}
+
+	if c.policy.baseTTL <= 0 {
+		filtered := make([]ProjectSummary, 0, len(projects))
+		for _, p := range projects {
+			if c.policy.ttlForProject(p.ID) > 0 {
+				filtered = append(filtered, p)
+			}
+		}
+		projects = filtered
+		if len(projects) == 0 {
+			return
+		}
 	}
 
 	maxProj := c.maxProjects
@@ -923,12 +1093,13 @@ func upsertProjectsBatch(ctx context.Context, db *sql.DB, batch []ProjectSummary
 
 	stmt, err := tx.PrepareContext(
 		ctx,
-		`INSERT INTO project_cache (project_lower, project, friendly_name, fetched_at)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO project_cache (project_lower, project, friendly_name, friendly_lower, fetched_at)
+		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(project_lower) DO UPDATE SET
-		     project       = excluded.project,
-		     friendly_name = CASE WHEN excluded.friendly_name != '' THEN excluded.friendly_name ELSE project_cache.friendly_name END,
-		     fetched_at    = excluded.fetched_at`,
+		     project        = excluded.project,
+		     friendly_name  = CASE WHEN excluded.friendly_name != '' THEN excluded.friendly_name ELSE project_cache.friendly_name END,
+		     friendly_lower = CASE WHEN excluded.friendly_name != '' THEN excluded.friendly_lower ELSE project_cache.friendly_lower END,
+		     fetched_at     = excluded.fetched_at`,
 	)
 	if err != nil {
 		return fmt.Errorf("prepare project_cache insert: %w", err)
@@ -941,7 +1112,8 @@ func upsertProjectsBatch(ctx context.Context, db *sql.DB, batch []ProjectSummary
 			continue
 		}
 
-		if _, err := stmt.ExecContext(ctx, strings.ToLower(id), id, strings.TrimSpace(p.FriendlyName), fetchedAt); err != nil {
+		friendly := strings.TrimSpace(p.FriendlyName)
+		if _, err := stmt.ExecContext(ctx, strings.ToLower(id), id, friendly, strings.ToLower(friendly), fetchedAt); err != nil {
 			return fmt.Errorf("insert project_cache: %w", err)
 		}
 	}
@@ -1452,6 +1624,7 @@ func insertTableListEntriesTx(
 			ts.Ref.Table,
 			string(ts.Type),
 			ts.FriendlyName,
+			strings.ToLower(ts.FriendlyName),
 			shardBaseLowerOf(ts.Ref.Table, ts.Type),
 			fetchedAt,
 		); err != nil {
@@ -1523,6 +1696,10 @@ func (c *diskCache) getIndexMeta(scopeKind, billing, project, dataset string) (i
 
 func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 	if row.ScopeKind == "" || !c.canPersistProjects() {
+		return
+	}
+
+	if proj := strings.TrimSpace(row.ProjectLower); proj != "" && c.policy.ttlForProject(proj) <= 0 {
 		return
 	}
 
@@ -1765,12 +1942,8 @@ func (c *diskCache) touchProjectsFetchedAt(expectEmpty bool, now time.Time) bool
 // Serialized with bulkWriteMu to avoid racing with multi-chunk dataset writes,
 // and returns false if the non-partial parent row was evicted.
 func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) bool {
-	if !c.canPersistProjects() {
-		return false
-	}
-
 	projLower := strings.ToLower(strings.TrimSpace(project))
-	if projLower == "" {
+	if projLower == "" || c.policy.ttlForProject(projLower) <= 0 {
 		return false
 	}
 
@@ -1816,13 +1989,9 @@ func (c *diskCache) touchDatasetListFetchedAt(project string, now time.Time) boo
 // Not Modified. Serialized with bulkWriteMu to avoid racing with multi-chunk
 // table writes, and returns false if the non-partial parent row was evicted.
 func (c *diskCache) touchTableListFetchedAt(project, dataset string, now time.Time) bool {
-	if !c.canPersistProjects() {
-		return false
-	}
-
 	projLower := strings.ToLower(strings.TrimSpace(project))
 	dsLower := strings.ToLower(strings.TrimSpace(dataset))
-	if projLower == "" || dsLower == "" || isTempDataset(dsLower) {
+	if projLower == "" || dsLower == "" || isTempDataset(dsLower) || c.policy.ttlForProject(projLower) <= 0 {
 		return false
 	}
 

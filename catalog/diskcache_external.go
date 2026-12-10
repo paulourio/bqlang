@@ -66,6 +66,7 @@ func (c *diskCache) getExternalMetadata(
 		`SELECT project_lower, dataset_lower, table_lower, partition_column, clustering_json
 		   FROM external_table_metadata
 		  WHERE source_key = ?
+		    AND dataset_lower NOT LIKE '\_%' ESCAPE '\'
 		  LIMIT ?`,
 		sourceKey,
 		maxTables,
@@ -77,8 +78,16 @@ func (c *diskCache) getExternalMetadata(
 	}
 	defer func() { _ = rows.Close() }()
 
-	initCap := max(0, min(rowCount, maxTables))
-	layouts = make(map[string]ExternalTableLayout, initCap)
+	layouts, ok = c.decodeExternalMetadataRows(rows, max(0, min(rowCount, maxTables)))
+	if !ok {
+		return nil, time.Time{}, false, false
+	}
+
+	return layouts, time.Unix(0, fetchedAtNS).UTC(), truncatedInt != 0, true
+}
+
+func (c *diskCache) decodeExternalMetadataRows(rows *sql.Rows, initCap int) (map[string]ExternalTableLayout, bool) {
+	layouts := make(map[string]ExternalTableLayout, initCap)
 
 	for rows.Next() {
 		var (
@@ -89,7 +98,11 @@ func (c *diskCache) getExternalMetadata(
 		if scanErr := rows.Scan(&proj, &ds, &tbl, &partCol, &clusterJSON); scanErr != nil {
 			c.logger.Debug("disk cache external metadata scan failed", slog.Any("error", scanErr))
 
-			return nil, time.Time{}, false, false
+			return nil, false
+		}
+
+		if proj == "" || ds == "" || tbl == "" || isTempDataset(ds) {
+			continue
 		}
 
 		var clustering []string
@@ -113,10 +126,10 @@ func (c *diskCache) getExternalMetadata(
 	if rowsErr := rows.Err(); rowsErr != nil {
 		c.logger.Debug("disk cache external metadata rows error", slog.Any("error", rowsErr))
 
-		return nil, time.Time{}, false, false
+		return nil, false
 	}
 
-	return layouts, time.Unix(0, fetchedAtNS).UTC(), truncatedInt != 0, true
+	return layouts, true
 }
 
 func (c *diskCache) putExternalMetadata(
@@ -222,7 +235,7 @@ func writeExternalMetadataRows(
 		proj := strings.ToLower(strings.TrimSpace(layout.Ref.Project))
 		ds := strings.ToLower(strings.TrimSpace(layout.Ref.Dataset))
 		tbl := strings.ToLower(strings.TrimSpace(layout.Ref.Table))
-		if proj == "" || ds == "" || tbl == "" {
+		if proj == "" || ds == "" || tbl == "" || isTempDataset(ds) {
 			continue
 		}
 

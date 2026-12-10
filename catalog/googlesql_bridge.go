@@ -279,6 +279,99 @@ func (o *ScriptOverlay) buildConstantsCatalog() (*googlesql.SimpleCatalog, error
 	return cat, nil
 }
 
+func isSessionOverlayParts(parts []string, defaultProj string) (name string, isThreePart, ok bool) {
+	if len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION") {
+		return parts[1], false, true
+	}
+
+	if len(parts) == 3 && strings.EqualFold(parts[1], "_SESSION") && (defaultProj == "" || strings.EqualFold(parts[0], defaultProj)) {
+		return parts[2], true, true
+	}
+
+	return "", false, false
+}
+
+func overlayTempAliasKeys(parts []string, defaultProj, defaultDS string) []string {
+	if len(parts) == 1 {
+		name := parts[0]
+
+		return []string{
+			strings.ToLower(name),
+			"_session." + strings.ToLower(name),
+			strings.ToLower(normalizeTableParts([]string{"_SESSION", name}, defaultProj, defaultDS).FullName()),
+			strings.ToLower(normalizeTableParts([]string{name}, defaultProj, defaultDS).FullName()),
+		}
+	}
+
+	if name, isThreePart, ok := isSessionOverlayParts(parts, defaultProj); ok {
+		keys := []string{
+			strings.ToLower(name),
+			strings.ToLower(normalizeTableParts([]string{name}, defaultProj, defaultDS).FullName()),
+		}
+		if isThreePart {
+			keys = append(keys, "_session."+strings.ToLower(name))
+		}
+
+		return keys
+	}
+
+	return nil
+}
+
+// RemoveTable deletes any script overlay table entry matching parts
+// (including unqualified <-> _SESSION.<name> aliases) under defaultProj/defaultDS.
+// Returns true if an entry was removed.
+func (o *ScriptOverlay) RemoveTable(parts []string, defaultProj, defaultDS string) bool {
+	if o == nil || len(parts) == 0 {
+		return false
+	}
+
+	normParts := normalizePathParts(parts)
+	if len(normParts) == 0 || len(normParts) > 3 {
+		return false
+	}
+
+	rawKey := strings.ToLower(strings.Join(normParts, "."))
+	normKey := strings.ToLower(normalizeTableParts(normParts, defaultProj, defaultDS).FullName())
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if len(o.tables) == 0 {
+		return false
+	}
+
+	removed := o.removeMatchingTableLocked(normParts, rawKey, normKey, defaultProj, defaultDS)
+	if removed {
+		o.nextVersion++
+	}
+
+	return removed
+}
+
+func (o *ScriptOverlay) removeMatchingTableLocked(parts []string, rawKey, normKey, defaultProj, defaultDS string) bool {
+	removed := false
+	for _, k := range overlayTempAliasKeys(parts, defaultProj, defaultDS) {
+		if entry, ok := o.tables[k]; ok && entry.meta != nil && entry.meta.IsTemp {
+			delete(o.tables, k)
+			removed = true
+		}
+	}
+
+	if len(parts) == 1 && removed {
+		return true
+	}
+
+	for _, k := range []string{rawKey, normKey} {
+		if _, ok := o.tables[k]; ok {
+			delete(o.tables, k)
+			removed = true
+		}
+	}
+
+	return removed
+}
+
 func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (overlayTableEntry, bool) {
 	if o == nil || len(parts) == 0 {
 		return overlayTableEntry{}, false
@@ -296,6 +389,12 @@ func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (o
 
 	if entry, ok := o.tables[rawKey]; ok {
 		return entry, true
+	}
+
+	for _, k := range overlayTempAliasKeys(parts, defaultProj, defaultDS) {
+		if entry, ok := o.tables[k]; ok && entry.meta != nil && entry.meta.IsTemp {
+			return entry, true
+		}
 	}
 
 	if entry, ok := o.tables[normKey]; ok {

@@ -408,9 +408,9 @@ func appendTextFilterSQL(
 		if friendlyCol != "" {
 			b.WriteString(` AND (instr(`)
 			b.WriteString(col)
-			b.WriteString(`, ?) > 0 OR instr(LOWER(`)
+			b.WriteString(`, ?) > 0 OR instr(`)
 			b.WriteString(friendlyCol)
-			b.WriteString(`), ?) > 0)`)
+			b.WriteString(`, ?) > 0)`)
 			*args = append(*args, term, term)
 		} else {
 			b.WriteString(` AND instr(`)
@@ -426,9 +426,9 @@ func appendTextFilterSQL(
 		b.WriteString(`, ?) = 0`)
 		*args = append(*args, term)
 		if friendlyCol != "" {
-			b.WriteString(` AND instr(LOWER(`)
+			b.WriteString(` AND instr(`)
 			b.WriteString(friendlyCol)
-			b.WriteString(`), ?) = 0`)
+			b.WriteString(`, ?) = 0`)
 			*args = append(*args, term)
 		}
 	}
@@ -465,7 +465,7 @@ func anyFilterCols(projCol, dsCol, nameCol, friendlyCol string) []string {
 		cols = append(cols, nameCol)
 	}
 	if friendlyCol != "" {
-		cols = append(cols, `LOWER(`+friendlyCol+`)`)
+		cols = append(cols, friendlyCol)
 	}
 
 	return cols

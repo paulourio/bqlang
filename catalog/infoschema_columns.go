@@ -159,27 +159,39 @@ func buildInfoSchemaDatasetColumnsSQL(projectID string, datasets []string, maxRo
 		return "", fmt.Errorf("%w: no datasets for INFORMATION_SCHEMA.COLUMNS", ErrInvalidTableRef)
 	}
 
-	var b strings.Builder
+	var (
+		b     strings.Builder
+		added int
+	)
 	b.WriteString(" SELECT table_catalog, table_schema, table_name, column_name,\n" +
 		"        is_partitioning_column, clustering_ordinal_position\n" +
 		"   FROM (")
 
-	for i, ds := range datasets {
+	for _, ds := range datasets {
 		if !isValidInfoSchemaDataset(ds) {
 			return "", fmt.Errorf("%w: invalid dataset id %q for INFORMATION_SCHEMA", ErrInvalidTableRef, ds)
 		}
+		if isTempDataset(ds) {
+			continue
+		}
 
-		if i > 0 {
+		if added > 0 {
 			b.WriteString("\n         UNION ALL")
 		}
+		added++
 
 		fmt.Fprintf(&b, "\n         SELECT table_catalog, table_schema, table_name, column_name,\n"+
 			"                is_partitioning_column, clustering_ordinal_position\n"+
 			"           FROM `%s`.`%s`.INFORMATION_SCHEMA.COLUMNS", proj, ds)
 	}
 
+	if added == 0 {
+		return "", fmt.Errorf("%w: no persistent datasets for INFORMATION_SCHEMA.COLUMNS", ErrInvalidTableRef)
+	}
+
 	fmt.Fprintf(&b, "\n        )\n"+
-		"  WHERE is_partitioning_column = 'YES' OR clustering_ordinal_position IS NOT NULL\n"+
+		"  WHERE NOT STARTS_WITH(table_schema, '_')\n"+
+		"    AND (is_partitioning_column = 'YES' OR clustering_ordinal_position IS NOT NULL)\n"+
 		"  LIMIT %d",
 		clampInfoSchemaCap(maxRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows))
 
@@ -300,7 +312,16 @@ func (s *Store) warmLoadLiveColumns() {
 			continue
 		}
 
-		layouts, fetchedAt, truncated, found := s.disk.getExternalMetadata(key, now, ttl, maxTables)
+		effTTL := ttl
+		if s.policy.baseTTL <= 0 {
+			projTTL := s.policy.ttlForProject(project)
+			if projTTL <= 0 {
+				continue
+			}
+			effTTL = max(ttl, projTTL)
+		}
+
+		layouts, fetchedAt, truncated, found := s.disk.getExternalMetadata(key, now, effTTL, maxTables)
 		if !found || s.isStaleFetch(fetchedAt) {
 			continue
 		}
@@ -326,8 +347,9 @@ func (s *Store) storeLiveColumnsGroup(
 	res externalColumnsMetadataResult,
 	fetchedAt time.Time,
 ) {
-	if s.disk != nil && s.policy.baseTTL > 0 {
-		s.disk.putExternalMetadata(liveColumnsKey(project, location), res.Layouts, fetchedAt, res.Truncated, s.liveColumnsMaxTables())
+	layouts := filterPersistentLayouts(res.Layouts)
+	if s.disk != nil && s.policy.ttlForProject(project) > 0 {
+		s.disk.putExternalMetadata(liveColumnsKey(project, location), layouts, fetchedAt, res.Truncated, s.liveColumnsMaxTables())
 	}
 
 	s.mu.Lock()
@@ -336,10 +358,37 @@ func (s *Store) storeLiveColumnsGroup(
 
 		return
 	}
-	s.commitLiveColumnsGroupLocked(project, location, res.Layouts, fetchedAt, res.Truncated)
+	s.commitLiveColumnsGroupLocked(project, location, layouts, fetchedAt, res.Truncated)
 	s.mu.Unlock()
 
 	s.reconcileCachedViewsWithExternalMeta()
+}
+
+func filterPersistentLayouts(layouts map[string]ExternalTableLayout) map[string]ExternalTableLayout {
+	if len(layouts) == 0 {
+		return layouts
+	}
+
+	var hasTemp bool
+	for _, layout := range layouts {
+		if isTempDataset(layout.Ref.Dataset) {
+			hasTemp = true
+
+			break
+		}
+	}
+	if !hasTemp {
+		return layouts
+	}
+
+	filtered := make(map[string]ExternalTableLayout, len(layouts))
+	for k, layout := range layouts {
+		if !isTempDataset(layout.Ref.Dataset) {
+			filtered[k] = layout
+		}
+	}
+
+	return filtered
 }
 
 func (s *Store) commitLiveColumnsGroupLocked(

@@ -58,9 +58,10 @@ func (s *Store) ListProjects() []string {
 			addProject(entry.meta.Ref.Project)
 		}
 	}
-	projRetention := max(s.policy.baseTTL, s.indexCfg.RetentionTTL)
 	for _, entry := range s.projects {
-		if s.policy.baseTTL <= 0 || projRetention <= 0 || now.Sub(entry.loadedAt) <= projRetention {
+		ttl := s.policy.ttlForProject(entry.summary.ID)
+		projRetention := max(ttl, s.indexCfg.RetentionTTL)
+		if ttl <= 0 || projRetention <= 0 || now.Sub(entry.loadedAt) <= projRetention {
 			addProject(entry.summary.ID)
 		}
 	}
@@ -329,7 +330,7 @@ func (s *Store) putTableListLocked(key string, tables []TableSummary, loadedAt t
 
 func (s *Store) evictTableListLocked(now time.Time) {
 	for k, entry := range s.tableLists {
-		projLower, _, _ := strings.Cut(k, ".")
+		projLower := tableListProjectLower(k)
 		ttl := s.policy.ttlForProject(projLower)
 		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
 			delete(s.tableLists, k)

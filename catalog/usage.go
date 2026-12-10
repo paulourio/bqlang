@@ -409,8 +409,28 @@ func (u *usageTracker) snapshotPendingAndMem() (pending map[datasetUsageKey]pend
 // flushUsageHits persists batched usage increments using a single atomic SQLite
 // exponential-decay UPSERT per dataset so concurrent processes never lose
 // updates via read-modify-write (M2).
+func (c *diskCache) filterPersistableUsageHits(hits []pendingUsageHit) []pendingUsageHit {
+	if c.policy.baseTTL > 0 {
+		return hits
+	}
+
+	filtered := make([]pendingUsageHit, 0, len(hits))
+	for _, h := range hits {
+		if c.policy.ttlForProject(h.projectLower) > 0 {
+			filtered = append(filtered, h)
+		}
+	}
+
+	return filtered
+}
+
 func (c *diskCache) flushUsageHits(hits []pendingUsageHit) {
 	if len(hits) == 0 || !c.canPersistProjects() {
+		return
+	}
+
+	hits = c.filterPersistableUsageHits(hits)
+	if len(hits) == 0 {
 		return
 	}
 
@@ -482,7 +502,7 @@ func execUsageChunk(ctx context.Context, tx *sql.Tx, query string, chunk []pendi
 // the background indexer still lists the dataset while preserving the observed
 // newest_table_ns and letting pruneExpired reap abandoned placeholders.
 func (c *diskCache) updateDatasetNewestTableNS(project, dataset string, newestNS int64, now time.Time) {
-	if newestNS <= 0 || !c.canPersistProjects() {
+	if newestNS <= 0 || c.policy.ttlForProject(project) <= 0 {
 		return
 	}
 

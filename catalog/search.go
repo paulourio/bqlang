@@ -219,7 +219,7 @@ func (s *Store) collectMemTableListMatchesLocked(
 	now time.Time,
 ) {
 	for key, entry := range s.tableLists {
-		projLower, _, _ := strings.Cut(key, ".")
+		projLower := tableListProjectLower(key)
 		ttl := s.policy.ttlForProject(projLower)
 		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
 			continue
@@ -336,6 +336,14 @@ func rankSearchMatches(byFull map[string]TableSummary, lowerQuery string, limit 
 	}
 
 	return out
+}
+
+func tableListProjectLower(key string) string {
+	if dot := strings.LastIndexByte(key, '.'); dot >= 0 {
+		return key[:dot]
+	}
+
+	return key
 }
 
 func (p cacheTTLPolicy) maxTTL() time.Duration {

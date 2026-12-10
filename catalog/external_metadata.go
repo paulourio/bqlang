@@ -231,13 +231,14 @@ func buildExternalColumnsMetadataSQL(
 		maxRows = maxExternalMetaRows
 	}
 
+	tempCond := "NOT STARTS_WITH(" + quoteBQIdent(spec.datasetCol) + ", '_')"
 	partCond := quoteBQIdent(spec.isPartCol) + " = 'YES'"
 	if spec.isPartBool {
 		partCond = quoteBQIdent(spec.isPartCol) + " = TRUE"
 	}
 
 	clusterCond := quoteBQIdent(spec.clusterPosCol) + " IS NOT NULL"
-	filterCond := "(" + partCond + " OR " + clusterCond + ")"
+	filterCond := tempCond + "\n  AND (" + partCond + " OR " + clusterCond + ")"
 
 	var whereClause string
 	if spec.partColName != "" {
@@ -554,7 +555,7 @@ func (a *externalMetaAccumulator) consumeRow(ctx context.Context, row []bqInfoSc
 	ds := strings.TrimSpace(row[1].V.asString())
 	tbl := strings.TrimSpace(row[2].V.asString())
 	col := strings.TrimSpace(row[3].V.asString())
-	if proj == "" || ds == "" || tbl == "" || col == "" {
+	if proj == "" || ds == "" || tbl == "" || col == "" || isTempDataset(ds) {
 		return
 	}
 

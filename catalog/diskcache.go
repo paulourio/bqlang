@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS table_cache (
 	table_name       TEXT NOT NULL,
 	table_type       TEXT NOT NULL DEFAULT '',
 	friendly_name    TEXT NOT NULL DEFAULT '',
+	friendly_lower   TEXT NOT NULL DEFAULT '',
 	shard_base_lower TEXT NOT NULL DEFAULT '',
 	payload          BLOB NOT NULL,
 	fetched_at       INTEGER NOT NULL,
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS table_list_entry_cache (
 	table_name       TEXT NOT NULL,
 	table_type       TEXT NOT NULL DEFAULT '',
 	friendly_name    TEXT NOT NULL DEFAULT '',
+	friendly_lower   TEXT NOT NULL DEFAULT '',
 	shard_base_lower TEXT NOT NULL DEFAULT '',
 	fetched_at       INTEGER NOT NULL,
 	PRIMARY KEY (project_lower, dataset_lower, table_lower)
@@ -155,23 +157,25 @@ BEGIN
 END;
 
 CREATE TABLE IF NOT EXISTS project_cache (
-	project_lower TEXT PRIMARY KEY,
-	project       TEXT NOT NULL,
-	friendly_name TEXT NOT NULL DEFAULT '',
-	fetched_at    INTEGER NOT NULL
+	project_lower  TEXT PRIMARY KEY,
+	project        TEXT NOT NULL,
+	friendly_name  TEXT NOT NULL DEFAULT '',
+	friendly_lower TEXT NOT NULL DEFAULT '',
+	fetched_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_project_cache_fetched
 	ON project_cache (fetched_at);
 
 CREATE TABLE IF NOT EXISTS dataset_list_entry_cache (
-	project_lower TEXT NOT NULL,
-	dataset_lower TEXT NOT NULL,
-	project       TEXT NOT NULL,
-	dataset       TEXT NOT NULL,
-	friendly_name TEXT NOT NULL DEFAULT '',
-	location      TEXT NOT NULL DEFAULT '',
-	dataset_type  TEXT NOT NULL DEFAULT '',
-	fetched_at    INTEGER NOT NULL,
+	project_lower  TEXT NOT NULL,
+	dataset_lower  TEXT NOT NULL,
+	project        TEXT NOT NULL,
+	dataset        TEXT NOT NULL,
+	friendly_name  TEXT NOT NULL DEFAULT '',
+	friendly_lower TEXT NOT NULL DEFAULT '',
+	location       TEXT NOT NULL DEFAULT '',
+	dataset_type   TEXT NOT NULL DEFAULT '',
+	fetched_at     INTEGER NOT NULL,
 	PRIMARY KEY (project_lower, dataset_lower)
 );
 CREATE INDEX IF NOT EXISTS idx_dataset_list_entry_dataset
@@ -823,15 +827,16 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			ctx,
 			`INSERT INTO table_cache (
 				project_lower, dataset_lower, table_lower,
-				project, dataset, table_name, table_type, friendly_name,
+				project, dataset, table_name, table_type, friendly_name, friendly_lower,
 				shard_base_lower, payload, fetched_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
 				project          = excluded.project,
 				dataset          = excluded.dataset,
 				table_name       = excluded.table_name,
 				table_type       = excluded.table_type,
 				friendly_name    = excluded.friendly_name,
+				friendly_lower   = excluded.friendly_lower,
 				shard_base_lower = excluded.shard_base_lower,
 				payload          = excluded.payload,
 				fetched_at       = excluded.fetched_at`,
@@ -843,6 +848,7 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			meta.Ref.Table,
 			string(meta.Type),
 			meta.FriendlyName,
+			strings.ToLower(meta.FriendlyName),
 			shardBaseLowerOf(meta.Ref.Table, meta.Type),
 			payload,
 			now.UnixNano(),
@@ -1493,9 +1499,10 @@ var diskCacheProjectPruneQueries = []diskCachePrunePair{
 }
 
 const (
-	pruneLatestPartitionQuery  = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
-	pruneExternalMetadataQuery = `DELETE FROM external_metadata_state WHERE fetched_at < ?`
-	pruneIndexMetaQuery        = `DELETE FROM index_meta
+	pruneLatestPartitionQuery         = `DELETE FROM latest_partition_cache WHERE dataset_lower LIKE '\_%' ESCAPE '\' OR fetched_at < ?`
+	pruneExternalMetadataQuery        = `DELETE FROM external_metadata_state WHERE fetched_at < ?`
+	pruneExternalTableMetadataTempSQL = `DELETE FROM external_table_metadata WHERE dataset_lower LIKE '\_%' ESCAPE '\'`
+	pruneIndexMetaQuery               = `DELETE FROM index_meta
 		 WHERE ((scope_kind IN ('vpc_blocked', 'info_schema') OR status IN ('forbidden', 'vpc_blocked'))
 		        AND expires_at > 0 AND expires_at <= ?)
 		    OR (scope_kind NOT IN ('vpc_blocked', 'info_schema')
@@ -1525,6 +1532,7 @@ func (c *diskCache) pruneExpired(ctx context.Context, db *sql.DB, now time.Time)
 		}
 		_, _ = db.ExecContext(ctx, pruneLatestPartitionQuery, lpCutoff)
 		_, _ = db.ExecContext(ctx, pruneExternalMetadataQuery, baseCutoff)
+		_, _ = db.ExecContext(ctx, pruneExternalTableMetadataTempSQL)
 		_, _ = db.ExecContext(ctx, pruneIndexMetaQuery, nowNS, indexCutoff)
 		pruneOrphanObjectLabels(ctx, db)
 
@@ -1607,6 +1615,10 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 	}
 
 	if _, err := tx.ExecContext(ctx, pruneExternalMetadataQuery, baseCutoff); err != nil {
+		return false
+	}
+
+	if _, err := tx.ExecContext(ctx, pruneExternalTableMetadataTempSQL); err != nil {
 		return false
 	}
 

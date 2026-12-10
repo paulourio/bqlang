@@ -424,7 +424,7 @@ func (s *Store) SetIndexConfig(cfg IndexConfig) {
 
 	if idx != nil {
 		idx.limiter.setRate(norm.MaxRequestsPerSecond)
-		canRun := norm.Enabled && s.opts.BigQueryAPIEnabled && s.opts.CacheTTLSeconds > 0
+		canRun := norm.Enabled && s.opts.BigQueryAPIEnabled && s.policy.maxTTL() > 0
 		if !canRun {
 			idx.activeAtomic.Store(false)
 			idx.releaseLease()
@@ -470,7 +470,7 @@ func (s *Store) StartBackgroundIndex() {
 
 		return
 	}
-	canRun := s.opts.BigQueryAPIEnabled && s.opts.CacheTTLSeconds > 0 && s.indexCfg.Enabled
+	canRun := s.opts.BigQueryAPIEnabled && s.policy.maxTTL() > 0 && s.indexCfg.Enabled
 	s.mu.Unlock()
 
 	s.indexer.mu.Lock()
@@ -486,7 +486,7 @@ func (s *Store) StartBackgroundIndex() {
 
 func (s *Store) ensureIndexerLoopStarted() {
 	s.mu.Lock()
-	if s.closed || !s.opts.BigQueryAPIEnabled || s.opts.CacheTTLSeconds <= 0 || !s.indexCfg.Enabled {
+	if s.closed || !s.opts.BigQueryAPIEnabled || s.policy.maxTTL() <= 0 || !s.indexCfg.Enabled {
 		s.mu.Unlock()
 
 		return
@@ -584,7 +584,7 @@ func (s *Store) CatalogIndexStatus() CatalogIndexStatus {
 	cov := s.coverageSnapshot(s.now())
 	if s.indexer == nil {
 		return CatalogIndexStatus{
-			Enabled:  cfg.Enabled && s.opts.CacheTTLSeconds > 0,
+			Enabled:  cfg.Enabled && s.policy.maxTTL() > 0,
 			Coverage: cov,
 		}
 	}
@@ -741,7 +741,7 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 	}
 
 	for key, entry := range s.tableLists {
-		projLower, _, _ := strings.Cut(key, ".")
+		projLower := tableListProjectLower(key)
 		ttl := s.policy.ttlForProject(projLower)
 		if ttl > 0 && now.Sub(entry.loadedAt) > ttl {
 			delete(s.tableLists, key)
@@ -763,16 +763,17 @@ func (s *Store) pruneMemoryLocked(now time.Time) {
 }
 
 func (s *Store) pruneProjectCacheLocked(now time.Time) {
-	if s.policy.baseTTL <= 0 {
-		return
-	}
-
-	projRetention := max(s.policy.baseTTL, s.indexCfg.RetentionTTL)
-	if projRetention <= 0 {
-		return
-	}
-
 	for projLower, entry := range s.projects {
+		ttl := s.policy.ttlForProject(projLower)
+		if ttl <= 0 {
+			continue
+		}
+
+		projRetention := max(ttl, s.indexCfg.RetentionTTL)
+		if projRetention <= 0 {
+			continue
+		}
+
 		if now.Sub(entry.loadedAt) > projRetention {
 			delete(s.projects, projLower)
 		}

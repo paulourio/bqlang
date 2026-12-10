@@ -453,7 +453,7 @@ func (idx *catalogIndexer) isRateLimited(now time.Time) (time.Duration, bool) {
 func (idx *catalogIndexer) status(cfg IndexConfig, cov IndexCoverage) CatalogIndexStatus {
 	idx.mu.Lock()
 	st := CatalogIndexStatus{
-		Enabled:         cfg.Enabled && idx.store.opts.CacheTTLSeconds > 0,
+		Enabled:         cfg.Enabled && idx.store.policy.maxTTL() > 0,
 		Running:         idx.running,
 		LeaseHeld:       idx.leaseHeld,
 		Stage:           idx.stage,
@@ -567,7 +567,7 @@ func (idx *catalogIndexer) runLoop() {
 
 func (idx *catalogIndexer) prepareLoopTick() (waitDur time.Duration, runNow bool) {
 	cfg := idx.store.currentIndexConfig()
-	if !cfg.Enabled || !idx.store.opts.BigQueryAPIEnabled || idx.store.opts.CacheTTLSeconds <= 0 {
+	if !cfg.Enabled || !idx.store.opts.BigQueryAPIEnabled || idx.store.policy.maxTTL() <= 0 {
 		idx.releaseLease()
 
 		return idx.idlePoll, false
@@ -877,7 +877,7 @@ func (idx *catalogIndexer) touchProjectsNotModified(cfg IndexConfig, prev indexM
 		return false
 	}
 
-	ttl := max(cfg.WarmRefreshTTL, idx.store.policy.baseTTL)
+	ttl := max(cfg.WarmRefreshTTL, idx.store.policy.maxTTL())
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "projects",
 		ETag:            firstNonEmpty(refreshedETag, prev.ETag),
@@ -917,7 +917,7 @@ func (idx *catalogIndexer) persistProjectsPage(
 	status := listMetaStatus(len(ids), page.Truncated)
 	streak := nextUnchangedStreak(prev, hasPrev, status, hash)
 
-	ttl := max(cfg.WarmRefreshTTL, idx.store.policy.baseTTL)
+	ttl := max(cfg.WarmRefreshTTL, idx.store.policy.maxTTL())
 	idx.store.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:       "projects",
 		ETag:            page.ETag,

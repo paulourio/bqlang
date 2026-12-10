@@ -134,9 +134,9 @@ func appendParsedTermSQL(b *strings.Builder, args *[]any, col, friendlyCol, term
 	if friendlyCol != "" {
 		b.WriteString(` AND (instr(`)
 		b.WriteString(col)
-		b.WriteString(`, ?) > 0 OR instr(LOWER(`)
+		b.WriteString(`, ?) > 0 OR instr(`)
 		b.WriteString(friendlyCol)
-		b.WriteString(`), ?) > 0)`)
+		b.WriteString(`, ?) > 0)`)
 		*args = append(*args, term, term)
 	} else {
 		b.WriteString(` AND instr(`)
@@ -184,10 +184,10 @@ func (s *Store) queryDiskPredicateProjects(
 	buildRest := func(skipProjIdx, skipAnyIdx int, skipParsed bool) (string, []any) {
 		var b strings.Builder
 		var args []any
-		appendTextFilterSQL(&b, &args, pred.project, "project_lower", "friendly_name", skipProjIdx)
-		appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "", "", "friendly_name", skipAnyIdx)
+		appendTextFilterSQL(&b, &args, pred.project, "project_lower", "friendly_lower", skipProjIdx)
+		appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "", "", "friendly_lower", skipAnyIdx)
 		if !skipParsed && qTerm != "" {
-			appendParsedTermSQL(&b, &args, "project_lower", "friendly_name", qTerm)
+			appendParsedTermSQL(&b, &args, "project_lower", "friendly_lower", qTerm)
 		}
 
 		return b.String(), args
@@ -210,7 +210,7 @@ func (s *Store) queryDiskPredicateProjects(
 
 		var p2 strings.Builder
 		var p2Args []any
-		p2.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(LOWER(friendly_name), ?) > 0)`)
+		p2.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(friendly_lower, ?) > 0)`)
 		p2Args = append(p2Args, term, term)
 		appendNotPrefixRangeSQL(&p2, &p2Args, "project_lower", term, upper, hasUpper)
 		p2.WriteString(restSQL)
@@ -235,7 +235,7 @@ func (s *Store) queryDiskPredicateProjects(
 
 		var p2 strings.Builder
 		var p2Args []any
-		p2.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(LOWER(friendly_name), ?) > 0)`)
+		p2.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(friendly_lower, ?) > 0)`)
 		p2Args = append(p2Args, term, term)
 		appendNotPrefixRangeSQL(&p2, &p2Args, "project_lower", term, upper, hasUpper)
 		p2.WriteString(restSQL)
@@ -258,7 +258,7 @@ func (s *Store) queryDiskPredicateProjects(
 
 		var p2 strings.Builder
 		var p2Args []any
-		p2.WriteString(` AND (instr(project_lower, ?) > 1 OR instr(LOWER(friendly_name), ?) > 0)`)
+		p2.WriteString(` AND (instr(project_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)`)
 		p2Args = append(p2Args, qTerm, qTerm)
 		p2.WriteString(restSQL)
 		p2Args = append(p2Args, restArgs...)
@@ -349,11 +349,11 @@ func (s *Store) queryDiskPredicateDatasets(
 		var b strings.Builder
 		var args []any
 		appendTextFilterSQL(&b, &args, pred.project, "project_lower", "", skipProjIdx)
-		appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_name", skipDSIdx)
-		appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_name", skipAnyIdx)
+		appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_lower", skipDSIdx)
+		appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_lower", skipAnyIdx)
 		appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "dataset_list_entry_cache.project_lower", "dataset_list_entry_cache.dataset_lower", "''", -1)
 		if !skipParsedDS && qDS != "" {
-			appendParsedTermSQL(&b, &args, "dataset_lower", "friendly_name", qDS)
+			appendParsedTermSQL(&b, &args, "dataset_lower", "friendly_lower", qDS)
 		}
 
 		return b.String(), args
@@ -388,7 +388,7 @@ func runDatasetPredicatePlan(
 		return runPrefixThenFallbackSQL(run, "dataset_lower", term, restSQL, restArgs, sqlLimit, true, func(upper string, hasUpper bool) (string, []any) {
 			var b strings.Builder
 			args := []any{term, term}
-			b.WriteString(` AND (instr(dataset_lower, ?) > 0 OR instr(LOWER(friendly_name), ?) > 0)`)
+			b.WriteString(` AND (instr(dataset_lower, ?) > 0 OR instr(friendly_lower, ?) > 0)`)
 			appendNotPrefixRangeSQL(&b, &args, "dataset_lower", term, upper, hasUpper)
 
 			return b.String(), args
@@ -401,7 +401,7 @@ func runDatasetPredicatePlan(
 		return runPrefixThenFallbackSQL(run, "dataset_lower", term, restSQL, restArgs, sqlLimit, true, func(upper string, hasUpper bool) (string, []any) {
 			var b strings.Builder
 			args := []any{term, term, term}
-			b.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(dataset_lower, ?) > 0 OR instr(LOWER(friendly_name), ?) > 0)`)
+			b.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(dataset_lower, ?) > 0 OR instr(friendly_lower, ?) > 0)`)
 			appendNotPrefixRangeSQL(&b, &args, "dataset_lower", term, upper, hasUpper)
 
 			return b.String(), args
@@ -419,7 +419,7 @@ func runDatasetPredicatePlan(
 		restSQL, restArgs := buildRest(-1, -1, -1, true)
 
 		return runPrefixThenFallbackSQL(run, "dataset_lower", qDS, restSQL, restArgs, sqlLimit, len(qDS) >= minSubstringSearchLen, func(string, bool) (string, []any) {
-			return ` AND (instr(dataset_lower, ?) > 1 OR instr(LOWER(friendly_name), ?) > 0)`, []any{qDS, qDS}
+			return ` AND (instr(dataset_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)`, []any{qDS, qDS}
 		})
 
 	default:
@@ -461,8 +461,8 @@ func (s *Store) queryDiskPredicateDatasetsByLabel(
 	b.WriteString(projClause)
 	args = append(args, projArgs...)
 	appendTextFilterSQL(&b, &args, pred.project, "t.project_lower", "", -1)
-	appendTextFilterSQL(&b, &args, pred.dataset, "t.dataset_lower", "t.friendly_name", -1)
-	appendAnyFilterSQL(&b, &args, pred.any, "t.project_lower", "t.dataset_lower", "", "t.friendly_name", -1)
+	appendTextFilterSQL(&b, &args, pred.dataset, "t.dataset_lower", "t.friendly_lower", -1)
+	appendAnyFilterSQL(&b, &args, pred.any, "t.project_lower", "t.dataset_lower", "", "t.friendly_lower", -1)
 	appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "t.project_lower", "t.dataset_lower", "''", driveIdx)
 	b.WriteString(` ORDER BY t.dataset_lower ASC, t.project_lower ASC LIMIT ?`)
 	args = append(args, sqlLimit+1)
@@ -571,7 +571,7 @@ func appendTableCommonFiltersSQL(
 	projCol := prefix + "project_lower"
 	dsCol := prefix + "dataset_lower"
 	tblCol := prefix + "table_lower"
-	friendlyCol := prefix + "friendly_name"
+	friendlyCol := prefix + "friendly_lower"
 
 	if qProj != "" {
 		b.WriteString(` AND `)
@@ -586,7 +586,7 @@ func appendTableCommonFiltersSQL(
 		*args = append(*args, qDS)
 	}
 	if !skipParsedTerm && qTerm != "" {
-		appendParsedTermSQL(b, args, nameExpr, "", qTerm)
+		appendParsedTermSQL(b, args, nameExpr, friendlyCol, qTerm)
 	}
 
 	appendTextFilterSQL(b, args, pred.project, projCol, "", skipProjIdx)
@@ -596,19 +596,23 @@ func appendTableCommonFiltersSQL(
 	appendLabelFiltersSQL(b, args, pred.labels, labelKindTable, projCol, dsCol, tblCol, skipLabelIdx)
 }
 
-func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive bool) func(upper string, hasUpper bool) (string, []any) {
+func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive, isParsedQueryDrive bool) func(upper string, hasUpper bool) (string, []any) {
 	return func(upper string, hasUpper bool) (string, []any) {
-		if !isAnyDrive {
-			return ` AND instr(` + nameCol + `, ?) > 1`, []any{driveTerm}
-		}
-		var b strings.Builder
-		args := []any{driveTerm, driveTerm, driveTerm, driveTerm}
-		b.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(dataset_lower, ?) > 0 OR instr(`)
-		b.WriteString(nameCol)
-		b.WriteString(`, ?) > 0 OR instr(LOWER(friendly_name), ?) > 0)`)
-		appendNotPrefixRangeSQL(&b, &args, nameCol, driveTerm, upper, hasUpper)
+		if isAnyDrive {
+			var b strings.Builder
+			args := []any{driveTerm, driveTerm, driveTerm, driveTerm}
+			b.WriteString(` AND (instr(project_lower, ?) > 0 OR instr(dataset_lower, ?) > 0 OR instr(`)
+			b.WriteString(nameCol)
+			b.WriteString(`, ?) > 0 OR instr(friendly_lower, ?) > 0)`)
+			appendNotPrefixRangeSQL(&b, &args, nameCol, driveTerm, upper, hasUpper)
 
-		return b.String(), args
+			return b.String(), args
+		}
+		if isParsedQueryDrive {
+			return ` AND (instr(` + nameCol + `, ?) > 1 OR instr(friendly_lower, ?) > 0)`, []any{driveTerm, driveTerm}
+		}
+
+		return ` AND instr(` + nameCol + `, ?) > 1`, []any{driveTerm}
 	}
 }
 
@@ -650,7 +654,7 @@ func (s *Store) queryDiskPredicateTableByName(
 
 			return s.scanShardGroupHitsCount(ctx, db, acc, filter, b.String(), args, sqlLimit)
 		}
-		if err := runPrefixThenFallbackSQL(runShard, "shard_base_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("shard_base_lower", driveTerm, isAnyDrive)); err != nil {
+		if err := runPrefixThenFallbackSQL(runShard, "shard_base_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("shard_base_lower", driveTerm, isAnyDrive, skipParsedTerm)); err != nil {
 			return err
 		}
 	}
@@ -685,7 +689,7 @@ func (s *Store) queryDiskPredicateTableByName(
 		return s.scanPlainTableHitsCount(ctx, db, acc, b.String(), args, sqlLimit)
 	}
 
-	return runPrefixThenFallbackSQL(runPlain, "table_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("table_lower", driveTerm, isAnyDrive))
+	return runPrefixThenFallbackSQL(runPlain, "table_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("table_lower", driveTerm, isAnyDrive, skipParsedTerm))
 }
 
 type tableContainerDrive struct {
@@ -1127,8 +1131,8 @@ func (s *Store) queryFuzzyPredicateProjects(ctx context.Context, db *sql.Conn, a
 	args = append(args, fctx.retArgs...)
 	b.WriteString(fctx.projClause)
 	args = append(args, fctx.projArgs...)
-	appendTextFilterSQL(&b, &args, pred.project, "project_lower", "friendly_name", -1)
-	appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "", "", "friendly_name", fctx.skipAnyMustIdx)
+	appendTextFilterSQL(&b, &args, pred.project, "project_lower", "friendly_lower", -1)
+	appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "", "", "friendly_lower", fctx.skipAnyMustIdx)
 	b.WriteString(` ORDER BY project_lower LIMIT ?`)
 	args = append(args, fctx.probeLimit)
 
@@ -1153,8 +1157,8 @@ func (s *Store) queryFuzzyPredicateDatasets(ctx context.Context, db *sql.Conn, a
 	b.WriteString(fctx.projClause)
 	args = append(args, fctx.projArgs...)
 	appendTextFilterSQL(&b, &args, pred.project, "project_lower", "", -1)
-	appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_name", -1)
-	appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_name", fctx.skipAnyMustIdx)
+	appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_lower", -1)
+	appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_lower", fctx.skipAnyMustIdx)
 	appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "dataset_list_entry_cache.project_lower", "dataset_list_entry_cache.dataset_lower", "''", -1)
 	b.WriteString(` ORDER BY dataset_lower LIMIT ?`)
 	args = append(args, fctx.probeLimit)

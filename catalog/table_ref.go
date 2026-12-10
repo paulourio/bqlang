@@ -3,6 +3,8 @@ package catalog
 import (
 	"fmt"
 	"strings"
+
+	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 // ParseTableRef parses a table reference as written in SQL or BigQuery error
@@ -34,16 +36,17 @@ func TableRefFromPath(parts []string, defaultProject, defaultDataset string) Tab
 }
 
 func normalizeTableParts(parts []string, defaultProject, defaultDataset string) TableRef {
-	switch len(parts) {
-	case 1:
+	if len(parts) == 1 {
 		return TableRef{Project: defaultProject, Dataset: defaultDataset, Table: parts[0]}
-	case 2:
-		return TableRef{Project: defaultProject, Dataset: parts[0], Table: parts[1]}
-	case 3:
-		return TableRef{Project: parts[0], Dataset: parts[1], Table: parts[2]}
-	default:
-		return TableRef{}
 	}
+	if len(parts) == 2 {
+		return TableRef{Project: defaultProject, Dataset: parts[0], Table: parts[1]}
+	}
+	if len(parts) == 3 {
+		return TableRef{Project: parts[0], Dataset: parts[1], Table: parts[2]}
+	}
+
+	return TableRef{}
 }
 
 func normalizePathParts(path []string) []string {
@@ -55,7 +58,11 @@ func normalizePathParts(path []string) []string {
 	for _, raw := range path {
 		seg := strings.TrimSpace(raw)
 		if len(seg) >= 2 && seg[0] == '`' && seg[len(seg)-1] == '`' {
-			seg = seg[1 : len(seg)-1]
+			unescaped, ok := syntax.UnquoteBacktick(seg)
+			if !ok {
+				return nil
+			}
+			seg = unescaped
 		}
 
 		if strings.TrimSpace(seg) == "" {
@@ -190,7 +197,12 @@ func unwrapTableSegment(raw string) (string, bool) {
 			return "", false
 		}
 
-		seg = seg[1 : len(seg)-1]
+		unescaped, ok := syntax.UnquoteBacktick(seg)
+		if !ok {
+			return "", false
+		}
+
+		seg = unescaped
 	}
 
 	if strings.TrimSpace(seg) == "" {
