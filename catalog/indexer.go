@@ -149,6 +149,7 @@ type catalogIndexer struct {
 	rateLimitFailures int
 	rateLimitUntil    time.Time
 	lastError         string
+	lastErrorScope    string
 	lastErrorAt       time.Time
 	excludedProjects  []string
 	forceFullPending  bool
@@ -379,12 +380,15 @@ func (idx *catalogIndexer) hasPrefetch() bool {
 	return n > 0
 }
 
-func (idx *catalogIndexer) resetRateLimit() {
+// resetHealth forgets the rate-limit backoff and the last error, as a
+// re-index does.
+func (idx *catalogIndexer) resetHealth() {
 	idx.mu.Lock()
-	changed := idx.rateLimited || idx.rateLimitFailures > 0 || !idx.rateLimitUntil.IsZero()
+	changed := idx.rateLimited || idx.rateLimitFailures > 0 || !idx.rateLimitUntil.IsZero() || idx.lastError != ""
 	idx.rateLimited = false
 	idx.rateLimitFailures = 0
 	idx.rateLimitUntil = time.Time{}
+	idx.clearLastErrorLocked()
 	idx.mu.Unlock()
 
 	if changed {
@@ -392,7 +396,13 @@ func (idx *catalogIndexer) resetRateLimit() {
 	}
 }
 
-func (idx *catalogIndexer) recordRateLimit(err error) {
+func (idx *catalogIndexer) clearLastErrorLocked() {
+	idx.lastError, idx.lastErrorScope, idx.lastErrorAt = "", "", time.Time{}
+}
+
+// recordRateLimit backs the index off. A rate limit is a state of its
+// own (RateLimited), not an error: it ends by itself.
+func (idx *catalogIndexer) recordRateLimit(scope string, err error) {
 	now := idx.store.now()
 
 	idx.mu.Lock()
@@ -403,19 +413,22 @@ func (idx *catalogIndexer) recordRateLimit(err error) {
 	}
 	idx.rateLimited = true
 	idx.rateLimitUntil = now.Add(backoff)
-	idx.lastError = err.Error()
-	idx.lastErrorAt = now
 	idx.mu.Unlock()
 
+	idx.store.logger.Info("catalog index: rate limited",
+		slog.String("scope", scope), slog.Duration("backoff", backoff), slog.Any("error", err))
 	idx.store.notifyIndexStatusSubscribers()
 }
 
+// recordSuccess notes a request that worked: the index is healthy again,
+// so the rate-limit backoff and the last error end.
 func (idx *catalogIndexer) recordSuccess() {
 	idx.mu.Lock()
-	changed := idx.rateLimited || idx.rateLimitFailures > 0
+	changed := idx.rateLimited || idx.rateLimitFailures > 0 || idx.lastError != ""
 	idx.rateLimited = false
 	idx.rateLimitFailures = 0
 	idx.rateLimitUntil = time.Time{}
+	idx.clearLastErrorLocked()
 	idx.mu.Unlock()
 
 	if changed {
@@ -423,14 +436,39 @@ func (idx *catalogIndexer) recordSuccess() {
 	}
 }
 
-func (idx *catalogIndexer) recordError(err error) {
+// isScopeRefusal reports a failure that concerns one scope only: no access
+// to it (HTTP 403, VPC Service Controls), a dataset or table gone since it
+// was listed, a query that would bill past its cap, or a reference
+// BigQuery rejects. The index skips that scope and stays healthy; failed
+// credentials, server errors and network errors are not refusals.
+func isScopeRefusal(err error) bool {
+	return errors.Is(err, errAccessDenied) ||
+		errors.Is(err, ErrVPCServiceControls) ||
+		errors.Is(err, ErrTableNotFound) ||
+		errors.Is(err, errQueryLimitExceeded) ||
+		errors.Is(err, ErrInvalidTableRef)
+}
+
+// recordError logs a failed index request for scope (such as "tables of
+// p.ds"). A scope refusal is logged and nothing more. Any other failure
+// becomes the status's LastError until a later request succeeds.
+func (idx *catalogIndexer) recordError(scope string, err error) {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
 
+	if isScopeRefusal(err) {
+		idx.store.logger.Info("catalog index: skipped", slog.String("scope", scope), slog.Any("error", err))
+
+		return
+	}
+
+	idx.store.logger.Warn("catalog index: request failed", slog.String("scope", scope), slog.Any("error", err))
+
 	now := idx.store.now()
 	idx.mu.Lock()
 	idx.lastError = err.Error()
+	idx.lastErrorScope = scope
 	idx.lastErrorAt = now
 	idx.mu.Unlock()
 
@@ -462,6 +500,7 @@ func (idx *catalogIndexer) status(cfg IndexConfig, cov IndexCoverage) CatalogInd
 		LastFullIndexAt: idx.lastFullIndexAt,
 		RateLimited:     idx.rateLimited,
 		LastError:       idx.lastError,
+		LastErrorScope:  idx.lastErrorScope,
 		LastErrorAt:     idx.lastErrorAt,
 	}
 	idx.mu.Unlock()
@@ -848,12 +887,14 @@ func (idx *catalogIndexer) runStageProjects(ctx context.Context, cfg IndexConfig
 }
 
 func (idx *catalogIndexer) handleProjectsListError(err error, now time.Time) bool {
+	const scope = "the project list"
+
 	if errors.Is(err, ErrRateLimited) {
-		idx.recordRateLimit(err)
+		idx.recordRateLimit(scope, err)
 
 		return false
 	}
-	idx.recordError(err)
+	idx.recordError(scope, err)
 	idx.recordTransientListNeg("projects", "", "", now)
 
 	return false
@@ -1215,6 +1256,19 @@ func (idx *catalogIndexer) touchProjectDatasetsNotModified(
 	}, fetchStarted)
 
 	return true
+}
+
+// listScopeName names a list request for logs and the status's
+// LastErrorScope.
+func listScopeName(scopeKind, project, dataset string) string {
+	switch scopeKind {
+	case "project":
+		return "datasets of " + project
+	case "dataset":
+		return "tables of " + project + "." + dataset
+	default:
+		return "the project list"
+	}
 }
 
 func listNegCacheKey(scopeKind, project, dataset string) string {
@@ -1698,13 +1752,15 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 		return false
 	}
 
+	scope := listScopeName(scopeKind, project, dataset)
+
 	if errors.Is(err, ErrRateLimited) {
-		idx.recordRateLimit(err)
+		idx.recordRateLimit(scope, err)
 
 		return false
 	}
 
-	idx.recordError(err)
+	idx.recordError(scope, err)
 
 	if idx.store.disk == nil {
 		idx.recordTransientListNeg(scopeKind, project, dataset, now)
@@ -1718,7 +1774,10 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 		return true
 	}
 
-	if errors.Is(err, ErrUnauthorized) {
+	// Only a denial tombstones the scope for a day; credentials that
+	// failed (HTTP 401, no token) back off like any transient error, so
+	// the index recovers as soon as they work again.
+	if errors.Is(err, errAccessDenied) {
 		idx.store.disk.putIndexMeta(indexMetaRow{
 			ScopeKind:    scopeKind,
 			ProjectLower: strings.ToLower(project),

@@ -364,10 +364,7 @@ func extractBigQueryErrorMessage(body []byte) string {
 		}
 	}
 
-	snippet := strings.TrimSpace(string(body))
-	if len(snippet) > 256 {
-		snippet = snippet[:256]
-	}
+	snippet := capErrorSnippet(strings.TrimSpace(string(body)))
 
 	return snippet
 }

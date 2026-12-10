@@ -200,7 +200,7 @@ func (idx *catalogIndexer) refreshInfoSchemaGroups(
 			Labels:         cfg.InfoSchemaLabels,
 		})
 		if err != nil {
-			if !idx.handleInfoSchemaError(billing, grp.project, err, idx.store.now()) {
+			if !idx.handleInfoSchemaError(billing, grp, err, idx.store.now()) {
 				return nil, err
 			}
 

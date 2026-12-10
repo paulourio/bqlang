@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -891,6 +892,11 @@ func (c *RestClient) readBoundedResponse(r io.Reader) ([]byte, error) {
 // permission denials (which must not hijack global ADC credentials).
 var errHTTPUnauthorized = errors.New("http 401 unauthorized")
 
+// errAccessDenied marks a permission denial on one object (HTTP 403, or an
+// accessDenied job error). Credentials that fail (HTTP 401, or no token)
+// refuse every request instead, and never carry it.
+var errAccessDenied = errors.New("access denied")
+
 func mapHTTPStatus(statusCode int, body []byte) error {
 	if statusCode == http.StatusOK {
 		return nil
@@ -901,8 +907,16 @@ func mapHTTPStatus(statusCode int, body []byte) error {
 
 	switch statusCode {
 	case http.StatusNotFound:
+		if detail != "" {
+			return fmt.Errorf("%w: http %d: %s", ErrTableNotFound, statusCode, detail)
+		}
+
 		return fmt.Errorf("%w: http %d", ErrTableNotFound, statusCode)
 	case http.StatusUnauthorized:
+		if detail != "" {
+			return fmt.Errorf("%w: %w: http %d: %s", ErrUnauthorized, errHTTPUnauthorized, statusCode, detail)
+		}
+
 		return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errHTTPUnauthorized, statusCode)
 	case http.StatusTooManyRequests:
 		if detail != "" {
@@ -950,11 +964,26 @@ func googleErrorDetail(env *googleAPIErrorBody, body []byte) string {
 		snippet = strings.TrimSpace(string(body))
 	}
 
-	if len(snippet) > 256 {
-		snippet = snippet[:256]
+	return capErrorSnippet(snippet)
+}
+
+// maxErrorSnippetBytes bounds the server text an error keeps: room for
+// BigQuery's longest messages (a permission denial names the object and
+// every permission it lacks), small enough to log and show whole.
+const maxErrorSnippetBytes = 1024
+
+// capErrorSnippet cuts s to maxErrorSnippetBytes at a rune boundary.
+func capErrorSnippet(s string) string {
+	if len(s) <= maxErrorSnippetBytes {
+		return s
 	}
 
-	return snippet
+	cut := maxErrorSnippetBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+
+	return s[:cut]
 }
 
 func classifyForbiddenError(statusCode int, env *googleAPIErrorBody, detail string) error {
@@ -977,10 +1006,10 @@ func classifyForbiddenError(statusCode int, env *googleAPIErrorBody, detail stri
 	}
 
 	if detail != "" {
-		return fmt.Errorf("%w: http %d: %s", ErrUnauthorized, statusCode, detail)
+		return fmt.Errorf("%w: %w: http %d: %s", ErrUnauthorized, errAccessDenied, statusCode, detail)
 	}
 
-	return fmt.Errorf("%w: http %d", ErrUnauthorized, statusCode)
+	return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errAccessDenied, statusCode)
 }
 
 func isRateLimitErrorBody(env *googleAPIErrorBody) bool {

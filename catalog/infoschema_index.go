@@ -276,7 +276,7 @@ func classifyQueryResponseErrors(errs []bqQueryErrorProto) error {
 	for _, e := range errs {
 		switch strings.ToLower(strings.TrimSpace(e.Reason)) {
 		case "accessdenied", "forbidden":
-			return fmt.Errorf("%w: query response error (%s): %s", ErrUnauthorized, e.Reason, firstMsg)
+			return fmt.Errorf("%w: %w: query response error (%s): %s", ErrUnauthorized, errAccessDenied, e.Reason, firstMsg)
 		}
 	}
 
@@ -1015,7 +1015,7 @@ func (idx *catalogIndexer) executeInfoSchemaRegion(
 		Labels:         cfg.InfoSchemaLabels,
 	})
 	if err != nil {
-		if !idx.handleInfoSchemaError(billingProject, grp.project, err, idx.store.now()) {
+		if !idx.handleInfoSchemaError(billingProject, grp, err, idx.store.now()) {
 			return nil, nil, false
 		}
 
@@ -1028,28 +1028,30 @@ func (idx *catalogIndexer) executeInfoSchemaRegion(
 	return fallback, partialFollowUp, true
 }
 
-func (idx *catalogIndexer) handleInfoSchemaError(billingProject, project string, err error, now time.Time) bool {
+func (idx *catalogIndexer) handleInfoSchemaError(billingProject string, grp infoSchemaRegionGroup, err error, now time.Time) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
 
+	scope := "INFORMATION_SCHEMA.TABLES of " + grp.project + " in " + grp.location
+
 	if errors.Is(err, ErrRateLimited) {
-		idx.recordRateLimit(err)
+		idx.recordRateLimit(scope, err)
 
 		return false
 	}
 
-	idx.recordError(err)
+	idx.recordError(scope, err)
 
-	shouldTombstone := errors.Is(err, ErrVPCServiceControls) ||
-		errors.Is(err, ErrUnauthorized) ||
-		errors.Is(err, errQueryLimitExceeded)
+	// Failed credentials (HTTP 401, no token) are no reason to stop
+	// asking for a day.
+	shouldTombstone := isAccessDenied(err) || errors.Is(err, errQueryLimitExceeded)
 
 	if shouldTombstone && idx.store.disk != nil {
 		idx.store.disk.putIndexMeta(indexMetaRow{
 			ScopeKind:    "info_schema",
 			BillingLower: strings.ToLower(billingProject),
-			ProjectLower: strings.ToLower(project),
+			ProjectLower: strings.ToLower(grp.project),
 			Status:       "forbidden",
 			Reason:       err.Error(),
 			FetchedAt:    now.UnixNano(),

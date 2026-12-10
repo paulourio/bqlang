@@ -784,11 +784,11 @@ func isDatasetColumnsDenial(err error) bool {
 	return errors.Is(err, ErrAPIError) && strings.Contains(strings.ToLower(err.Error()), "notfound")
 }
 
-// isAccessDenied reports a permission denial (HTTP 403 or an accessDenied
-// job error), not an HTTP 401, which means the credentials themselves
-// failed and says nothing about one view.
+// isAccessDenied reports a permission denial (HTTP 403, an accessDenied
+// job error, or VPC Service Controls). Credentials that failed (HTTP 401,
+// or no token) say nothing about one view and are not denials.
 func isAccessDenied(err error) bool {
-	return errors.Is(err, ErrUnauthorized) && !errors.Is(err, errHTTPUnauthorized)
+	return errors.Is(err, errAccessDenied) || errors.Is(err, ErrVPCServiceControls)
 }
 
 func (idx *catalogIndexer) hasColumnsMeta(scope, billing, project, key string, now time.Time) bool {
@@ -823,20 +823,17 @@ func (idx *catalogIndexer) handleLiveColumnsError(billing string, t liveColumnsT
 		return false
 	}
 
+	scope := "INFORMATION_SCHEMA.COLUMNS of " + t.project + " in " + t.location
+
 	if errors.Is(err, ErrRateLimited) {
-		idx.recordRateLimit(err)
+		idx.recordRateLimit(scope, err)
 
 		return false
 	}
 
-	idx.recordError(err)
-	idx.store.logger.Warn("INFORMATION_SCHEMA.COLUMNS query failed",
-		slog.String("project", t.project),
-		slog.String("location", t.location),
-		slog.Any("error", err))
+	idx.recordError(scope, err)
 
-	tombstone := errors.Is(err, ErrVPCServiceControls) ||
-		isAccessDenied(err) ||
+	tombstone := isAccessDenied(err) ||
 		errors.Is(err, errQueryLimitExceeded) ||
 		errors.Is(err, ErrInvalidTableRef)
 

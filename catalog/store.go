@@ -546,7 +546,7 @@ func (s *Store) ResetIndexState(project string) {
 	if s.indexer != nil {
 		s.indexer.clearSiblingPrefetchCooldown(projLower)
 		s.indexer.clearLocationRefreshed(projLower)
-		s.indexer.resetRateLimit()
+		s.indexer.resetHealth()
 		s.indexer.wake()
 	}
 }

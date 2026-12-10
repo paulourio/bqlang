@@ -242,8 +242,15 @@ type CatalogIndexStatus struct {
 	Coverage        IndexCoverage `json:"coverage"`
 	LastFullIndexAt time.Time     `json:"lastFullIndexAt,omitzero"`
 	RateLimited     bool          `json:"rateLimited,omitempty"`
-	LastError       string        `json:"lastError,omitempty"`
-	LastErrorAt     time.Time     `json:"lastErrorAt,omitzero"`
+	// LastError is the newest failure that is not a scope refusal (no
+	// access to one project or dataset, one gone since it was listed, a
+	// query past its byte cap): those are skipped and only logged. A
+	// later successful request or ResetIndexState clears it.
+	LastError string `json:"lastError,omitempty"`
+	// LastErrorScope names what LastError's request read, such as
+	// "tables of p.ds".
+	LastErrorScope string    `json:"lastErrorScope,omitempty"`
+	LastErrorAt    time.Time `json:"lastErrorAt,omitzero"`
 }
 
 // TextFilter matches a string case-insensitively: every Must substring must

@@ -2165,7 +2165,7 @@ func TestRestClientGcloudFallbackPaginationAndHTTPErrors(t *testing.T) {
 
 	var seenAuth []string
 	var authMu sync.Mutex
-	longBody := strings.Repeat("Z", 320)
+	longBody := strings.Repeat("Z", 1100)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authMu.Lock()
@@ -2233,7 +2233,7 @@ func TestRestClientGcloudFallbackPaginationAndHTTPErrors(t *testing.T) {
 	_, err = client.ListTables(t.Context(), "", "d1")
 	require.ErrorIs(t, err, catalog.ErrInvalidTableRef)
 
-	// HTTP status mapping (401, 403, 404, 500 with >256-byte snippet truncation).
+	// HTTP status mapping (401, 403, 404, 500 with >1 KiB snippet truncation).
 	_, err = client.FetchTable(t.Context(), catalog.TableRef{Project: "p1", Dataset: "d1", Table: "unauth"})
 	require.ErrorIs(t, err, catalog.ErrUnauthorized)
 
@@ -2245,8 +2245,8 @@ func TestRestClientGcloudFallbackPaginationAndHTTPErrors(t *testing.T) {
 
 	_, err = client.FetchTable(t.Context(), catalog.TableRef{Project: "p1", Dataset: "d1", Table: "err500"})
 	require.ErrorIs(t, err, catalog.ErrAPIError)
-	assert.Contains(t, err.Error(), strings.Repeat("Z", 256))
-	assert.NotContains(t, err.Error(), strings.Repeat("Z", 257))
+	assert.Contains(t, err.Error(), strings.Repeat("Z", 1024))
+	assert.NotContains(t, err.Error(), strings.Repeat("Z", 1025))
 
 	// Empty gcloud output must fail with ErrUnauthorized.
 	emptyBin := t.TempDir()
