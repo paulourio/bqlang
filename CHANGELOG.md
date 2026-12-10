@@ -2,6 +2,12 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Package `bqconfig` adds the LSP options `external_information_schema_partitions_id` and `external_information_schema_partitions_partition` (`externalInformationSchemaPartitionsId`, `externalInformationSchemaPartitionsPartition` in client settings). They name a copy of `INFORMATION_SCHEMA.PARTITIONS` and its snapshot partition column, are validated like the `columns` options, merge across config layers, and migrate from legacy `[lsp]` tables. The catalog does not read them; clients use them to list partitions that an authorized view hides (`docs/config.md`).
+
 ## [1.26.0] - 2026-12-10
 
 ### Added

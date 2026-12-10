@@ -29,6 +29,8 @@ var editorOnlyLSPKeys = []string{
 	"semantic_recheck_after_seconds",
 	"external_information_schema_columns_id",
 	"external_information_schema_columns_partition",
+	"external_information_schema_partitions_id",
+	"external_information_schema_partitions_partition",
 	"diagnostics_enabled",
 	"cost_estimation_enabled", "cost_codelens_enabled", "cost_status_bar_enabled",
 	"cost_hover_enabled", "cost_dry_run_debounce_ms",
