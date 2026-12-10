@@ -147,7 +147,6 @@ type InnerAnalyzeErr = sqlir.InnerAnalyzeResult
 type PreparedStatement struct {
 	ShadowSpan         syntax.ByteSpan
 	OrigSpan           syntax.ByteSpan
-	HasSemicolon       bool
 	SQL                string
 	ParseErr           error
 	ParseErrLine       int
@@ -161,6 +160,7 @@ type PreparedStatement struct {
 	FlatAST            *sqlir.FlatAST
 	Resolved           []*sqlir.FlatResolved
 	HasExprPlaceholder bool
+	HasSemicolon       bool
 	UnresolvedRefs     []catalog.TableRef
 	PendingRefs        []catalog.TableRef
 }
@@ -1450,23 +1450,43 @@ func dropStatementIsTable(payload string) bool {
 }
 
 func tempTableNameKeys(parts []string) (lowerPath, sessionAlias string) {
-	if len(parts) == 0 {
+	cleaned := splitCleanedTableParts(parts)
+	if len(cleaned) == 0 {
 		return "", ""
 	}
 
-	lowerParts := make([]string, len(parts))
-	for i, p := range parts {
+	if len(cleaned) == 1 {
+		lowerPath = strings.ToLower(cleaned[0])
+		sessionAlias = "_session." + lowerPath
+
+		return lowerPath, sessionAlias
+	}
+
+	if len(cleaned) == 2 && strings.EqualFold(cleaned[0], "_session") {
+		sessionAlias = strings.ToLower(cleaned[1])
+		lowerPath = "_session." + sessionAlias
+
+		return lowerPath, sessionAlias
+	}
+
+	lowerParts := make([]string, len(cleaned))
+	for i, p := range cleaned {
 		lowerParts[i] = strings.ToLower(p)
 	}
 
-	lowerPath = strings.Join(lowerParts, ".")
-	if len(lowerParts) == 1 {
-		sessionAlias = "_session." + lowerPath
-	} else if len(lowerParts) == 2 && lowerParts[0] == "_session" {
-		sessionAlias = lowerParts[1]
+	return strings.Join(lowerParts, "."), ""
+}
+
+func (m tempTableMutation) bareName() string {
+	if m.sessionAlias == "" {
+		return ""
 	}
 
-	return lowerPath, sessionAlias
+	if strings.HasPrefix(m.lowerPath, "_session.") {
+		return m.sessionAlias
+	}
+
+	return m.lowerPath
 }
 
 type tempTableMutation struct {

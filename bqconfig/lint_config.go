@@ -1155,7 +1155,7 @@ func rebaseGlobWithDirs(pattern, fromBaseDir, toBaseDir string) []string {
 	restSegs := patSegs[upCount:]
 	anchorDir := rebaseAnchorDir(fromBaseDir, upCount)
 
-	if fromIsAncestorOf(fromBaseDir, toBaseDir) {
+	if fromIsAncestorOf(fromBaseDir, toBaseDir) && upCount == 0 {
 		out, _ := rebaseRelativeChildGlob(anchorDir, toBaseDir, restSegs)
 
 		return out
@@ -1210,23 +1210,36 @@ func rebaseRelativeChildGlob(anchorDir, toBaseDir string, restSegs []string) ([]
 	}
 }
 
+func isLiteralGlobSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "*?[\\")
+}
+
 func rebaseRelativeSiblingGlob(anchorDir, toBaseDir string, restSegs []string) []string {
-	if relFrom, err := filepath.Rel(toBaseDir, anchorDir); err == nil {
+	effectiveAnchor := anchorDir
+	tailIdx := 0
+	for tailIdx < len(restSegs) && isLiteralGlobSegment(restSegs[tailIdx]) {
+		effectiveAnchor = filepath.Join(effectiveAnchor, restSegs[tailIdx])
+		tailIdx++
+	}
+
+	tailSegs := restSegs[tailIdx:]
+
+	if relFrom, err := filepath.Rel(toBaseDir, effectiveAnchor); err == nil {
 		relFromSlash := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(relFrom)), "\\", "/")
 		if relFromSlash == "." {
-			return nonEmptyGlobJoin(restSegs)
+			return nonEmptyGlobJoin(tailSegs)
 		}
 
 		prefixSegs := strings.Split(relFromSlash, "/")
-		combined := make([]string, 0, len(prefixSegs)+len(restSegs))
+		combined := make([]string, 0, len(prefixSegs)+len(tailSegs))
 		combined = append(combined, prefixSegs...)
-		combined = append(combined, restSegs...)
+		combined = append(combined, tailSegs...)
 
 		return nonEmptyGlobJoin(combined)
 	}
 
-	absAnchor := anchorDir
-	if abs, err := filepath.Abs(anchorDir); err == nil {
+	absAnchor := effectiveAnchor
+	if abs, err := filepath.Abs(effectiveAnchor); err == nil {
 		absAnchor = abs
 	}
 
@@ -1235,11 +1248,11 @@ func rebaseRelativeSiblingGlob(anchorDir, toBaseDir string, restSegs []string) [
 		absSlash = "/"
 	}
 
-	if len(restSegs) == 0 {
+	if len(tailSegs) == 0 {
 		return []string{absSlash}
 	}
 
-	return []string{normalizeGlobPattern(absSlash + "/" + strings.Join(restSegs, "/"))}
+	return []string{normalizeGlobPattern(absSlash + "/" + strings.Join(tailSegs, "/"))}
 }
 
 func nonEmptyGlobJoin(segs []string) []string {

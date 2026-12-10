@@ -405,12 +405,6 @@ func buildAnalysisStoreForDefaults(
 		return base, nil
 	}
 
-	for _, meta := range base.ListCachedTables() {
-		if meta != nil {
-			ov.PutTable(meta)
-		}
-	}
-
 	seedOverlayRefs(ctx, base, ov, p.TableRefs(defProj, defDS), p.ModelRefs(defProj, defDS), p.RoutineRefs(defProj, defDS))
 
 	return ov, func() { _ = ov.Close() }
@@ -557,8 +551,7 @@ func isLocalTVFTableArg(parts []string, scope *sqlir.ScopeIndex, temps map[strin
 		})
 	}
 
-	return len(parts) == 2 && strings.EqualFold(parts[0], "_session") &&
-		containsKey(temps, "_session."+strings.ToLower(parts[1]))
+	return len(parts) == 2 && strings.EqualFold(parts[0], "_session")
 }
 
 func containsKey[V any](m map[string]V, k string) bool {
@@ -596,9 +589,10 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 			continue
 		}
 
+		stmtMuts := collectStmtTempTableMutations(flat)
 		scope := flat.Scope()
 		for _, tr := range scope.TableRefs() {
-			ref, ok := resolveExternalTableRef(flat, scope, tr, scriptTempTables, defaultProject, defaultDataset)
+			ref, ok := resolveExternalTableRef(flat, scope, tr, scriptTempTables, &stmtMuts, defaultProject, defaultDataset)
 			if !ok {
 				continue
 			}
@@ -619,7 +613,7 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 			}
 		}
 
-		scriptTempTables, _ = updateScriptTempTables(scriptTempTables, flat)
+		scriptTempTables = applyStmtTempTableMutations(scriptTempTables, stmtMuts.all)
 	}
 
 	slices.Sort(keys)
@@ -632,11 +626,96 @@ func CollectPreparedTableRefs(prepared PreparedInput, defaultProject, defaultDat
 	return out
 }
 
+type stmtTempTableMutation struct {
+	nodeID   uint32
+	bareName string
+	mut      tempTableMutation
+}
+
+type stmtTempMutations struct {
+	all    []stmtTempTableMutation
+	byName map[string][]stmtTempTableMutation
+}
+
+const stmtTempMutationMapThreshold = 8
+
+func collectStmtTempTableMutations(flat *sqlir.FlatAST) stmtTempMutations {
+	if flat == nil ||
+		(!flat.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) &&
+			!flat.HasKind(googlesql.ASTNodeKindAstDropStatement)) {
+		return stmtTempMutations{}
+	}
+
+	var all []stmtTempTableMutation
+	for id := range flat.Nodes {
+		uid := uint32(id)
+		mut, ok := extractTempTableMutation(flat, uid)
+		if !ok {
+			continue
+		}
+
+		all = append(all, stmtTempTableMutation{
+			nodeID:   uid,
+			bareName: mut.bareName(),
+			mut:      mut,
+		})
+	}
+
+	if len(all) <= stmtTempMutationMapThreshold {
+		return stmtTempMutations{all: all}
+	}
+
+	byName := make(map[string][]stmtTempTableMutation, len(all))
+	for _, m := range all {
+		if m.bareName == "" {
+			continue
+		}
+
+		byName[m.bareName] = append(byName[m.bareName], m)
+	}
+
+	return stmtTempMutations{all: all, byName: byName}
+}
+
+func applyStmtTempTableMutations(existing map[string]struct{}, muts []stmtTempTableMutation) map[string]struct{} {
+	if len(muts) == 0 {
+		return existing
+	}
+
+	var next map[string]struct{}
+	for _, m := range muts {
+		cur := existing
+		if next != nil {
+			cur = next
+		}
+
+		if !tempTableMutationChangesSet(cur, m.mut) {
+			continue
+		}
+
+		if next == nil {
+			next = make(map[string]struct{}, len(existing)+4)
+			for k := range existing {
+				next[k] = struct{}{}
+			}
+		}
+
+		applyTempTableMutation(next, m.mut)
+	}
+
+	if next == nil {
+		return existing
+	}
+
+	return next
+}
+
 func resolveExternalTableRef(
 	flat *sqlir.FlatAST,
 	scope *sqlir.ScopeIndex,
 	tr sqlir.TableRefEntry,
 	scriptTempTables map[string]struct{},
+	stmtMuts *stmtTempMutations,
 	defaultProject, defaultDataset string,
 ) (catalog.TableRef, bool) {
 	parts := splitCleanedTableParts(tr.Parts)
@@ -649,14 +728,12 @@ func resolveExternalTableRef(
 			return catalog.TableRef{}, false
 		}
 
-		if isTempTableLiveAtNode(flat, scriptTempTables, parts, tr.Node) {
+		if isTempTableLiveAtNode(flat, scriptTempTables, stmtMuts, parts[0], tr.Node) {
 			return catalog.TableRef{}, false
 		}
 	} else {
 		if len(parts) == 2 && strings.EqualFold(parts[0], "_session") {
-			if isTempTableLiveAtNode(flat, scriptTempTables, parts, tr.Node) {
-				return catalog.TableRef{}, false
-			}
+			return catalog.TableRef{}, false
 		}
 
 		if hasPrecedingTableAlias(flat, scope, tr, parts[0]) {
@@ -675,36 +752,52 @@ func resolveExternalTableRef(
 func isTempTableLiveAtNode(
 	flat *sqlir.FlatAST,
 	initialTemps map[string]struct{},
-	parts []string,
+	stmtMuts *stmtTempMutations,
+	name string,
 	targetNode uint32,
 ) bool {
-	lp, sa := tempTableNameKeys(parts)
-	if lp == "" {
+	if name == "" {
 		return false
 	}
 
-	live := containsKey(initialTemps, lp) || (sa != "" && containsKey(initialTemps, sa))
-	if flat == nil || targetNode == sqlir.InvalidNode ||
-		(!flat.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) &&
-			!flat.HasKind(googlesql.ASTNodeKindAstDropStatement)) {
+	hasInitial := len(initialTemps) > 0
+	hasStmt := stmtMuts != nil && len(stmtMuts.all) > 0
+	if !hasInitial && !hasStmt {
+		return false
+	}
+
+	live := false
+	if hasInitial {
+		_, live = initialTemps[strings.ToLower(name)]
+	}
+
+	if !hasStmt || flat == nil || targetNode == sqlir.InvalidNode {
 		return live
 	}
 
-	limit := min(int(targetNode), len(flat.Nodes))
-	for id := range limit {
-		uid := uint32(id)
-		if flat.Contains(uid, targetNode) {
+	muts := stmtMuts.all
+	if stmtMuts.byName != nil {
+		muts = stmtMuts.byName[strings.ToLower(name)]
+	}
+
+	for _, m := range muts {
+		if m.nodeID >= targetNode {
+			break
+		}
+
+		if m.bareName == "" {
 			continue
 		}
 
-		mut, ok := extractTempTableMutation(flat, uid)
-		if !ok {
+		if stmtMuts.byName == nil && !strings.EqualFold(m.bareName, name) {
 			continue
 		}
 
-		if mut.lowerPath == lp || (sa != "" && mut.lowerPath == sa) || (mut.sessionAlias != "" && mut.sessionAlias == lp) {
-			live = mut.create
+		if flat.Contains(m.nodeID, targetNode) {
+			continue
 		}
+
+		live = m.mut.create
 	}
 
 	return live
@@ -794,6 +887,25 @@ func inScopeFromClause(flat *sqlir.FlatAST, nodeID, scopeNode uint32) bool {
 }
 
 func splitCleanedTableParts(parts []string) []string {
+	if len(parts) == 0 {
+		return nil
+	}
+
+	needsSplit := len(parts) > 3
+	if !needsSplit {
+		for _, raw := range parts {
+			if raw == "" || strings.IndexByte(raw, '.') >= 0 || strings.IndexByte(raw, '`') >= 0 {
+				needsSplit = true
+
+				break
+			}
+		}
+	}
+
+	if !needsSplit {
+		return parts
+	}
+
 	cleaned := make([]string, 0, len(parts))
 	for _, raw := range parts {
 		if seg := strings.Trim(raw, "`"); seg != "" {

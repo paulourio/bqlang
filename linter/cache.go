@@ -124,6 +124,7 @@ type CacheConfigInput struct {
 	// buildFingerprint); CacheConfigDigest fills it in.
 	Build              [32]byte
 	Resolve            bool
+	StatementResolve   bool
 	DefaultProject     string
 	DefaultDataset     string
 	BigQueryAPIEnabled bool
@@ -144,8 +145,11 @@ func ComputeConfigDigest(in CacheConfigInput) [32]byte {
 	writeHashString(h, in.Version)
 	_, _ = h.Write(in.Build[:])
 	writeHashBool(h, in.Resolve)
+	if in.StatementResolve {
+		writeHashBool(h, true)
+	}
 
-	if in.Resolve {
+	if in.Resolve || in.StatementResolve {
 		writeHashString(h, in.DefaultProject)
 		writeHashString(h, in.DefaultDataset)
 		writeHashBool(h, in.BigQueryAPIEnabled)
@@ -211,8 +215,8 @@ func normalizeSchemaDirs(dirs []string) []string {
 	return slices.Compact(out)
 }
 
-func effectiveSchemaDirs(eff effectiveConfig) []string {
-	if !eff.resolve {
+func effectiveSchemaDirs(eff effectiveConfig, includeCatalog bool) []string {
+	if !includeCatalog {
 		return nil
 	}
 
@@ -256,6 +260,14 @@ func writeRuleOptionsHash(h *hashBuf, opts map[string]bqconfig.RuleOptions) {
 // CacheConfigDigest computes the per-file config digest and effective resolution flag
 // using the exact same precedence rules as Check.
 func (l *Linter) CacheConfigDigest(version string, opts CheckOptions) ([32]byte, bool, error) {
+	return l.CacheConfigDigestForFile(version, opts, false)
+}
+
+// CacheConfigDigestForFile computes the per-file config digest and whether
+// schema-digest validation applies, accounting for files whose file-level
+// resolve mode is false while one or more statements enable lint.resolve via a
+// statement-level directive.
+func (l *Linter) CacheConfigDigestForFile(version string, opts CheckOptions, hasStmtResolve bool) ([32]byte, bool, error) {
 	if l == nil {
 		return [32]byte{}, false, errors.New("linter: nil Linter")
 	}
@@ -265,12 +277,13 @@ func (l *Linter) CacheConfigDigest(version string, opts CheckOptions) ([32]byte,
 		return [32]byte{}, false, err
 	}
 
-	in := cacheConfigInputFromEffective(version, eff)
+	stmtRes := !eff.resolve && hasStmtResolve && eff.store != nil
+	in := cacheConfigInputFromEffective(version, eff, stmtRes)
 
-	return ComputeConfigDigest(in), eff.resolve, nil
+	return ComputeConfigDigest(in), eff.resolve || stmtRes, nil
 }
 
-func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheConfigInput {
+func cacheConfigInputFromEffective(version string, eff effectiveConfig, stmtResolve bool) CacheConfigInput {
 	var (
 		defProj   string
 		defDS     string
@@ -278,7 +291,8 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 		printOpts *formatter.PrintOptions
 	)
 
-	if eff.resolve {
+	includeCatalog := eff.resolve || stmtResolve
+	if includeCatalog {
 		defProj, defDS = effectiveDefaultProjectDataset(eff, eff.store)
 		if eff.store != nil {
 			bqAPI = eff.store.BigQueryAPIEnabled()
@@ -307,10 +321,11 @@ func cacheConfigInputFromEffective(version string, eff effectiveConfig) CacheCon
 		Version:            version,
 		Build:              buildFingerprint(),
 		Resolve:            eff.resolve,
+		StatementResolve:   stmtResolve,
 		DefaultProject:     defProj,
 		DefaultDataset:     defDS,
 		BigQueryAPIEnabled: bqAPI,
-		SchemaDirs:         effectiveSchemaDirs(eff),
+		SchemaDirs:         effectiveSchemaDirs(eff, includeCatalog),
 		PrintOptions:       printOpts,
 		UnsafeFixes:        unsafeFixes,
 		FormatAfterFix:     formatAfterFix,

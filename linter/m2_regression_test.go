@@ -1,9 +1,12 @@
 package linter_test
 
 import (
+	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -327,4 +330,277 @@ func TestP216FixJinjaStatementDirective(t *testing.T) {
 	assert.Contains(t, res.Source, "COUNT(1)")
 	require.Len(t, res.Remaining, 1)
 	assert.Equal(t, "CV04", res.Remaining[0].Code)
+}
+
+func TestV1_1ST02ParenthesizedAndStructImplicitNames(t *testing.T) {
+	t.Parallel()
+
+	store := newM2RegressionStore(t)
+	lUnres := newReproLinter(t, nil, bqconfig.ResolveModeFalse, []string{"ST02"}, nil)
+
+	cases := []struct {
+		name     string
+		sql      string
+		wantSafe bool
+	}{
+		{
+			name:     "parenthesized_case_in_cte",
+			sql:      "WITH cte AS (SELECT a, (CASE WHEN a IS NOT NULL THEN a END) FROM proj.demo.events) SELECT a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "parenthesized_subject_in_cte",
+			sql:      "WITH cte AS (SELECT a, CASE WHEN (a) IS NOT NULL THEN (a) END FROM proj.demo.events) SELECT a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "struct_constructor_unaliased_field",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN a IS NOT NULL THEN a END) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "struct_constructor_null_then_null_else_subject",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN a IS NULL THEN NULL ELSE a END) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "struct_constructor_parenthesized_case",
+			sql:      "WITH cte AS (SELECT STRUCT(a, (CASE WHEN a IS NOT NULL THEN a END)) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "struct_constructor_parenthesized_subject",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN (a) IS NOT NULL THEN (a) END) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: false,
+		},
+		{
+			name:     "struct_constructor_coalesce_rewrite",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN a IS NULL THEN '0' ELSE a END) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: true,
+		},
+		{
+			name:     "struct_constructor_coalesce_parenthesized_subject",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN (a) IS NULL THEN '0' ELSE (a) END) AS s FROM proj.demo.events) SELECT s.a FROM cte",
+			wantSafe: true,
+		},
+		{
+			name:     "struct_constructor_explicit_alias_stays_safe",
+			sql:      "WITH cte AS (SELECT STRUCT(a, CASE WHEN a IS NOT NULL THEN a END AS b) AS s FROM proj.demo.events) SELECT s.a, s.b FROM cte",
+			wantSafe: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Empty(t, checkCompilerErrors(t, store, tc.sql), "original SQL must compile cleanly: %s", tc.sql)
+
+			diags, err := lUnres.Check(t.Context(), tc.sql, linter.CheckOptions{Filename: "st02_v1_1.sql"})
+			require.NoError(t, err)
+			require.Len(t, diags, 1)
+			require.Len(t, diags[0].Fixes, 1)
+			if tc.wantSafe {
+				assert.Equal(t, linter.ApplicabilitySafe, diags[0].Fixes[0].Applicability)
+			} else {
+				assert.Equal(t, linter.ApplicabilityUnsafe, diags[0].Fixes[0].Applicability)
+			}
+
+			res, err := lUnres.Fix(t.Context(), tc.sql, linter.FixOptions{
+				CheckOptions: linter.CheckOptions{Filename: "st02_v1_1.sql"},
+				UnsafeFixes:  false,
+			})
+			require.NoError(t, err)
+			assert.Empty(t, checkCompilerErrors(t, store, res.Source), "fixed SQL must compile cleanly: %s -> %s", tc.sql, res.Source)
+		})
+	}
+}
+
+func TestV2_4SingleBacktickSessionTempTableTracking(t *testing.T) {
+	t.Parallel()
+
+	l := newReproLinter(t, nil, bqconfig.ResolveModeFalse, []string{"AL01"}, nil)
+	ctx := t.Context()
+
+	t.Run("drop_single_backtick_session_restores_permanent_ref", func(t *testing.T) {
+		t.Parallel()
+		sql := strings.Join([]string{
+			"CREATE TEMP TABLE events (a INT64);",
+			"DROP TABLE `_SESSION.events`;",
+			"SELECT id FROM events;",
+		}, "\n")
+		p, err := l.ParseInput(ctx, sql, linter.CheckOptions{Filename: "v2_4_drop.sql"})
+		require.NoError(t, err)
+		defer p.Release()
+
+		assert.Equal(t, []catalog.TableRef{{Project: "proj", Dataset: "demo", Table: "events"}}, p.TableRefs("proj", "demo"))
+	})
+
+	t.Run("create_and_read_single_backtick_session_excluded", func(t *testing.T) {
+		t.Parallel()
+		sql := strings.Join([]string{
+			"CREATE TEMP TABLE `_SESSION.events` (a INT64);",
+			"SELECT a FROM events;",
+			"SELECT a FROM `_SESSION.events`;",
+		}, "\n")
+		p, err := l.ParseInput(ctx, sql, linter.CheckOptions{Filename: "v2_4_create.sql"})
+		require.NoError(t, err)
+		defer p.Release()
+
+		assert.Empty(t, p.TableRefs("proj", "demo"))
+	})
+
+	t.Run("standalone_single_backtick_session_never_leaks_external", func(t *testing.T) {
+		t.Parallel()
+		sql := "SELECT a FROM `_SESSION.events`;\n"
+		p, err := l.ParseInput(ctx, sql, linter.CheckOptions{Filename: "v2_4_standalone.sql"})
+		require.NoError(t, err)
+		defer p.Release()
+
+		assert.Empty(t, p.TableRefs("proj", "demo"))
+	})
+
+	t.Run("begin_end_drop_single_backtick_session_restores_permanent_ref", func(t *testing.T) {
+		t.Parallel()
+		sql := strings.Join([]string{
+			"BEGIN",
+			"  CREATE TEMP TABLE events AS SELECT 1 AS temp_col;",
+			"  SELECT temp_col FROM `_SESSION.events`;",
+			"  DROP TABLE `_SESSION.events`;",
+			"  SELECT id FROM events;",
+			"END;",
+		}, "\n")
+		p, err := l.ParseInput(ctx, sql, linter.CheckOptions{Filename: "v2_4_begin.sql"})
+		require.NoError(t, err)
+		defer p.Release()
+
+		assert.Equal(t, []catalog.TableRef{{Project: "proj", Dataset: "demo", Table: "events"}}, p.TableRefs("proj", "demo"))
+	})
+
+	t.Run("tvf_table_arg_single_backtick_session_excluded", func(t *testing.T) {
+		t.Parallel()
+		sql := "SELECT * FROM my_tvf(TABLE `_SESSION.events`);\n"
+		p, err := l.ParseInput(ctx, sql, linter.CheckOptions{Filename: "v2_4_tvf.sql"})
+		require.NoError(t, err)
+		defer p.Release()
+
+		assert.Empty(t, p.TableRefs("proj", "demo"))
+	})
+}
+
+func TestV3_StructPreparedStatementSize(t *testing.T) {
+	t.Parallel()
+
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		assert.Equal(t, uintptr(256), unsafe.Sizeof(linter.PreparedStatement{}),
+			"PreparedStatement must remain packed at 256 bytes on 64-bit platforms")
+	}
+}
+
+func measureDefaultDatasetOverrideCheck(t *testing.T, cachedTables int) (bytesPerOp, allocsPerOp uint64) {
+	t.Helper()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds_default"
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = ""
+
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	cols := make([]catalog.ColumnMeta, 15)
+	for c := range cols {
+		cols[c] = catalog.ColumnMeta{Name: fmt.Sprintf("col_%02d", c), Type: "STRING"}
+	}
+
+	for i := range cachedTables {
+		ds := "ds_default"
+		if i%2 == 1 {
+			ds = "ds_other"
+		}
+
+		store.PutTable(&catalog.TableMeta{
+			Ref:    catalog.TableRef{Project: "proj", Dataset: ds, Table: fmt.Sprintf("tbl_%04d", i)},
+			Type:   catalog.TableTypeTable,
+			Schema: cols,
+		})
+	}
+
+	l, err := linter.New(linter.WithResolve(bqconfig.ResolveModeTrue), linter.WithStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	cfg := bqconfig.DefaultLoadedConfig()
+	cfg.LSP.DefaultProject = "proj"
+	cfg.LSP.DefaultDataset = "ds_other"
+	cfg.LSPDefined.DefaultProject = true
+	cfg.LSPDefined.DefaultDataset = true
+
+	checkOpts := linter.CheckOptions{Filename: "override.sql", Config: cfg, Store: store}
+	const sql = "SELECT col_00 FROM tbl_0001;\n"
+
+	diags, err := l.Check(t.Context(), sql, checkOpts)
+	require.NoError(t, err)
+	require.Empty(t, diags)
+
+	var m0, m1 runtime.MemStats
+	const runs = 5
+	runtime.ReadMemStats(&m0)
+	for range runs {
+		diags, err = l.Check(t.Context(), sql, checkOpts)
+		require.NoError(t, err)
+		require.Empty(t, diags)
+	}
+	runtime.ReadMemStats(&m1)
+
+	return (m1.TotalAlloc - m0.TotalAlloc) / runs, (m1.Mallocs - m0.Mallocs) / runs
+}
+
+func TestV3_4BuildAnalysisStoreForDefaultsAllocationBound(t *testing.T) {
+	b10, a10 := measureDefaultDatasetOverrideCheck(t, 10)
+	b5000, a5000 := measureDefaultDatasetOverrideCheck(t, 5000)
+
+	t.Logf("default_dataset override: 10 tables=%d B (%d allocs) | 5000 tables=%d B (%d allocs)", b10, a10, b5000, a5000)
+	assert.Less(t, b5000, uint64(200*1024), "5000-cached-table default_dataset override must stay O(|referenced_tables|) (< 200 KB)")
+	assert.LessOrEqual(t, a5000, a10*2+200, "allocs must not scale with unrelated cached tables")
+}
+
+func TestV3_7CollectPreparedTableRefsBeginEndTempScaling(t *testing.T) {
+	ctx := t.Context()
+	l, err := linter.New(linter.WithResolve(bqconfig.ResolveModeFalse))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	const n = 2000
+	var blk strings.Builder
+	blk.WriteString("BEGIN\n  CREATE TEMP TABLE tmp_local AS SELECT 1 AS id;\n")
+	for i := range n {
+		fmt.Fprintf(&blk, "  SELECT id FROM ext_tbl_%d;\n", i)
+	}
+	blk.WriteString("END;\n")
+
+	opts := linter.CheckOptions{Filename: "v3_7.sql", Config: bqconfig.DefaultLoadedConfig()}
+	p, err := l.ParseInput(ctx, blk.String(), opts)
+	require.NoError(t, err)
+	prep, err := l.AnalyzeParsed(ctx, p, nil)
+	require.NoError(t, err)
+
+	// Warm once.
+	refs := linter.CollectPreparedTableRefs(prep, "proj", "ds")
+	require.Len(t, refs, n)
+
+	var m0, m1 runtime.MemStats
+	const runs = 5
+	runtime.ReadMemStats(&m0)
+	for range runs {
+		refs = linter.CollectPreparedTableRefs(prep, "proj", "ds")
+		require.Len(t, refs, n)
+	}
+	runtime.ReadMemStats(&m1)
+
+	allocsPerOp := (m1.Mallocs - m0.Mallocs) / runs
+	bytesPerOp := (m1.TotalAlloc - m0.TotalAlloc) / runs
+	t.Logf("BEGIN..END CollectPreparedTableRefs N=%d: %d B/op (%d allocs/op)", n, bytesPerOp, allocsPerOp)
+	assert.Less(t, allocsPerOp, uint64(12000), "precomputed temp mutations must eliminate per-ref BEGIN..END walks")
 }

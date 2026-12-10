@@ -279,7 +279,7 @@ func TestLintCacheConfigDigestSensitivity(t *testing.T) {
 	rebuilt.Build[0] = 1
 	assert.NotEqual(t, baseSum, linter.ComputeConfigDigest(rebuilt))
 
-	// When Resolve == false, DefaultProject/DefaultDataset do not alter config digest.
+	// When Resolve == false and StatementResolve == false, DefaultProject/DefaultDataset do not alter config digest.
 	noResA := base
 	noResA.Resolve = false
 	noResA.DefaultProject = "proj-a"
@@ -287,6 +287,16 @@ func TestLintCacheConfigDigestSensitivity(t *testing.T) {
 	noResB.Resolve = false
 	noResB.DefaultProject = "proj-b"
 	assert.Equal(t, linter.ComputeConfigDigest(noResA), linter.ComputeConfigDigest(noResB))
+
+	// When StatementResolve == true with Resolve == false, digest differs from both
+	// Resolve == false and Resolve == true and tracks catalog defaults / schema dirs.
+	stmtResA := noResA
+	stmtResA.StatementResolve = true
+	stmtResB := noResB
+	stmtResB.StatementResolve = true
+	assert.NotEqual(t, linter.ComputeConfigDigest(noResA), linter.ComputeConfigDigest(stmtResA))
+	assert.NotEqual(t, baseSum, linter.ComputeConfigDigest(stmtResA))
+	assert.NotEqual(t, linter.ComputeConfigDigest(stmtResA), linter.ComputeConfigDigest(stmtResB))
 }
 
 func TestLintCachePerFileSchemaDigestInvalidation(t *testing.T) {

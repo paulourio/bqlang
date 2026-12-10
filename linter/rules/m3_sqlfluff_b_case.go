@@ -157,12 +157,15 @@ func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Re
 }
 
 func st02UnaliasedSelectGainsImplicitName(a *sqlir.FlatAST, caseID, subject uint32) bool {
-	if a.Nodes[caseID].Flags&sqlir.FlagParenthesized != 0 || a.Nodes[subject].Flags&sqlir.FlagParenthesized != 0 {
+	parent := a.Nodes[caseID].Parent
+	if parent == sqlir.InvalidNode {
 		return false
 	}
 
-	parent := a.Nodes[caseID].Parent
-	if parent == sqlir.InvalidNode || a.Kind(parent) != googlesql.ASTNodeKindAstSelectColumn {
+	switch a.Kind(parent) {
+	case googlesql.ASTNodeKindAstSelectColumn,
+		googlesql.ASTNodeKindAstStructConstructorArg:
+	default:
 		return false
 	}
 

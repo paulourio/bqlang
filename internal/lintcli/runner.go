@@ -1143,6 +1143,7 @@ type fileJob struct {
 	mode        fileJobMode
 	parsed      *linter.ParsedInput
 	prewarmed   bool
+	stmtResolve bool
 	tableRefs   []catalog.TableRef
 	modelRefs   []catalog.TableRef
 	routineRefs []catalog.TableRef
@@ -1182,23 +1183,10 @@ func (j *fileJob) applyFileDirectives(src string) (bool, error) {
 	changed := ov.File != j.loaded
 	fileCfg := ov.File
 	resolveMode := j.s.effectiveResolveMode(fileCfg)
-	storeMode := resolveMode
-	if storeMode != bqconfig.ResolveModeTrue && len(ov.Statements) > 0 {
-		for _, stmtCfg := range ov.Statements {
-			m := j.s.effectiveResolveMode(stmtCfg)
-			if m == bqconfig.ResolveModeTrue {
-				storeMode = bqconfig.ResolveModeTrue
+	storeMode := j.s.effectiveDirectiveStoreMode(resolveMode, ov.Statements)
 
-				break
-			}
-
-			if storeMode == bqconfig.ResolveModeFalse && m == bqconfig.ResolveModeAuto {
-				storeMode = bqconfig.ResolveModeAuto
-			}
-		}
-	}
-
-	if !changed && storeMode == j.resolveMode && (storeMode == bqconfig.ResolveModeFalse || j.store != nil) {
+	stmtResolve := resolveMode == bqconfig.ResolveModeFalse && storeMode != bqconfig.ResolveModeFalse
+	if !changed && storeMode == j.resolveMode && stmtResolve == j.stmtResolve && (storeMode == bqconfig.ResolveModeFalse || j.store != nil) {
 		return false, nil
 	}
 
@@ -1209,10 +1197,35 @@ func (j *fileJob) applyFileDirectives(src string) (bool, error) {
 
 	j.loaded = fileCfg
 	j.resolveMode = resolveMode
+	j.stmtResolve = resolveMode == bqconfig.ResolveModeFalse && store != nil
 	j.store = store
 	j.lspOpts = lspOpts
 
 	return true, nil
+}
+
+func (s *session) effectiveDirectiveStoreMode(
+	fileMode bqconfig.ResolveMode,
+	stmts map[int]*bqconfig.LoadedConfig,
+) bqconfig.ResolveMode {
+	if fileMode == bqconfig.ResolveModeTrue || len(stmts) == 0 {
+		return fileMode
+	}
+
+	storeMode := fileMode
+	for _, stmtCfg := range stmts {
+		switch s.effectiveResolveMode(stmtCfg) {
+		case bqconfig.ResolveModeTrue:
+			return bqconfig.ResolveModeTrue
+		case bqconfig.ResolveModeAuto:
+			if storeMode == bqconfig.ResolveModeFalse {
+				storeMode = bqconfig.ResolveModeAuto
+			}
+		case bqconfig.ResolveModeFalse:
+		}
+	}
+
+	return storeMode
 }
 
 func (j *fileJob) checkOptions() linter.CheckOptions {
@@ -1473,7 +1486,7 @@ func (j *fileJob) refreshDirectivesAndCache(dirChanged, shouldResolve bool) (boo
 		return shouldResolve, nil
 	}
 
-	cfgDigest, nextShouldResolve, err := j.s.linter.CacheConfigDigest(j.s.opts.Version, j.checkOptions())
+	cfgDigest, nextShouldResolve, err := j.s.linter.CacheConfigDigestForFile(j.s.opts.Version, j.checkOptions(), j.stmtResolve)
 	if err != nil {
 		return false, err
 	}
