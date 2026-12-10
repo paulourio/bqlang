@@ -855,8 +855,8 @@ func TestInfoSchemaPartialStateRoutingAndNoIdleRecrawl(t *testing.T) {
 func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 	t.Parallel()
 
-	// 1. POST /queries uses doPOSTWithTimeout (>= 20s) so a 60ms server response succeeds
-	// even when RestClient.timeout is 20ms, and polling sends &timeoutMs=... to jobReference.projectId.
+	// 1. POST /queries uses doPOSTWithTimeout (>= 20s) so a 300ms server response succeeds
+	// even when RestClient.timeout is 100ms, and polling sends &timeoutMs=... to jobReference.projectId.
 	var (
 		seenPollProj    string
 		seenPollTimeout string
@@ -865,7 +865,7 @@ func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 	srvDelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
-			time.Sleep(55 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"jobComplete":false,"jobReference":{"projectId":"routed-job-proj","jobId":"j-slow","location":"US"}}`))
 
@@ -882,7 +882,7 @@ func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 	restDelay := NewRestClient(
 		WithBaseURL(srvDelay.URL),
 		WithHTTPClient(srvDelay.Client()),
-		WithTimeout(20*time.Millisecond),
+		WithTimeout(100*time.Millisecond), // the poll GET gets 100ms: 20ms missed under load
 		WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
 	)
 	res, err := restDelay.queryInfoSchemaTables(context.Background(), infoSchemaTablesRequest{
@@ -922,7 +922,7 @@ func TestInfoSchemaPOSTTimeoutPollBoundsAndLatestPartitionErrors(t *testing.T) {
 		c := NewRestClient(
 			WithBaseURL(srv.URL),
 			WithHTTPClient(srv.Client()),
-			WithTimeout(20*time.Millisecond), // yields 5ms poll delay while avoiding -race request deadline flakes
+			WithTimeout(200*time.Millisecond), // 50ms poll delay; a 20ms request deadline missed under -race and load
 			WithTokenProvider(func(context.Context) (string, error) { return "", nil }),
 		)
 		_, qErr := c.queryInfoSchemaTables(context.Background(), infoSchemaTablesRequest{

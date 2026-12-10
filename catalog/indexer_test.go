@@ -112,6 +112,13 @@ func TestIndexerLeaseCoordinationHeartbeatExpiryAndCloseRelease(t *testing.T) {
 	}, "s1 must acquire lease and finish initial pass")
 	assert.Equal(t, int32(1), listCalls.Load())
 
+	// From here the test drives s1's lease by hand. Stop s1's background
+	// loop as a crash would, without releasing the lease: left running, it
+	// renews on its own whenever it wakes while the fake clock jumps ahead,
+	// and s2 then finds the lease still held at +80s under load.
+	s1.cancel()
+	s1.wg.Wait()
+
 	// Store 2 on the same cache.db cannot steal the active lease and stays passive.
 	s2 := makeStore(true)
 	t.Cleanup(func() { _ = s2.Close() })
