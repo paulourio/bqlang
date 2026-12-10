@@ -846,6 +846,10 @@ func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 		return
 	}
 
+	if !static {
+		meta, _ = s.externalOverlayLocked(meta)
+	}
+
 	prev, existed := s.mem[key]
 	wasDynamic := existed && !prev.static
 	limit := s.memLimit()
@@ -966,9 +970,9 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 				s.enqueueFetchIfNeeded(resolved)
 			}
 
-			if meta != nil && meta.Type == TableTypeView {
+			if meta != nil {
 				s.maybeRetryExternalMetadataLoad()
-				if upgraded, ok := s.tryUpgradeCachedViewSync(resolved); ok {
+				if upgraded, ok := s.tryUpgradeCachedSync(resolved, meta); ok {
 					meta = upgraded
 				}
 			}
@@ -1068,17 +1072,12 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
+	s.maybeRetryExternalMetadataLoad()
+	meta = s.externalOverlay(meta)
 	s.cacheDiskRead(meta, fetchedAt, gen)
 
 	if s.isStaleFetch(fetchedAt) {
 		s.enqueueFetchIfNeeded(ref)
-	}
-
-	if meta != nil && meta.Type == TableTypeView {
-		s.maybeRetryExternalMetadataLoad()
-		if upgraded, ok := s.tryUpgradeCachedViewSync(ref); ok {
-			meta = upgraded
-		}
 	}
 
 	s.enqueueViewProbeIfNeeded(meta)
@@ -1086,8 +1085,20 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 	return meta, true
 }
 
-func (s *Store) tryUpgradeCachedViewSync(ref TableRef) (*TableMeta, bool) {
-	if !s.extMeta.configured {
+// tryUpgradeCachedSync applies the loaded external layout to the in-memory
+// entry for ref, cur being the entry's metadata as last read. An entry the
+// layout already shaped is left alone: putLocked applies the layout to every
+// entry entering memory, and each snapshot load reapplies it to them all.
+func (s *Store) tryUpgradeCachedSync(ref TableRef, cur *TableMeta) (*TableMeta, bool) {
+	if !s.extMeta.configured || cur == nil || cur.PartitionSource == PartitionSourceExternal {
+		return nil, false
+	}
+
+	s.mu.RLock()
+	_, wouldChange := s.externalOverlayLocked(cur)
+	s.mu.RUnlock()
+
+	if !wouldChange {
 		return nil, false
 	}
 
@@ -1101,7 +1112,7 @@ func (s *Store) tryUpgradeCachedViewSync(ref TableRef) (*TableMeta, bool) {
 	s.mu.Lock()
 	if !s.closed && s.hasExternalMetadataEntriesLocked() {
 		if entry, exactKey, ok := s.getEntryFromMemoryLocked(ref, now); ok {
-			upgraded, fetchedAt, changed = s.tryUpgradeViewWithExternalMetaSyncLocked(entry, exactKey)
+			upgraded, fetchedAt, changed = s.tryUpgradeWithExternalMetaSyncLocked(entry, exactKey)
 			if changed {
 				s.broadcastViewProbeDoneLocked()
 			}
@@ -1109,13 +1120,15 @@ func (s *Store) tryUpgradeCachedViewSync(ref TableRef) (*TableMeta, bool) {
 	}
 	s.mu.Unlock()
 
-	if changed && upgraded != nil {
-		s.writeDiskCache(upgraded, fetchedAt)
-
-		return upgraded, true
+	if !changed || upgraded == nil {
+		return nil, false
 	}
 
-	return nil, false
+	if upgraded.Type == TableTypeView {
+		s.writeDiskCache(upgraded, fetchedAt)
+	}
+
+	return upgraded, true
 }
 
 // cacheDiskRead puts a row read from the disk cache into memory unless the

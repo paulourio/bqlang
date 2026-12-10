@@ -40,6 +40,8 @@ const (
 
 // PartitionSource records how a view's partition and clustering metadata were
 // discovered so authoritative external metadata can override cached heuristics.
+// On a table it is PartitionSourceExternal when the external snapshot replaced
+// what tables.get reported, and empty otherwise.
 type PartitionSource string
 
 // Supported PartitionSource values.
