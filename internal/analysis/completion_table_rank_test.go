@@ -42,7 +42,7 @@ func TestRootTableCompletionRanksTablesAndOffersHotDatasets(t *testing.T) {
 		{Ref: catalog.DatasetRef{Project: "pub", Dataset: "covid19_nyt"}},
 	})
 	seed.PutTableList("pub", "covid19_nyt", []catalog.TableSummary{
-		table("pub", "covid19_nyt", "covid_cases"),
+		table("pub", "covid19_nyt", "covid_cases"), table("pub", "covid19_nyt", "sales_3040_daily"), table("pub", "covid19_nyt", "a3b0c4d0"),
 	})
 	seed.PutTableList("hot", "starred", []catalog.TableSummary{table("hot", "starred", "orders"), table("hot", "starred", "users")})
 	seed.PutTableList("hot", "used", []catalog.TableSummary{table("hot", "used", "events")})
@@ -85,6 +85,18 @@ func TestRootTableCompletionRanksTablesAndOffersHotDatasets(t *testing.T) {
 		ds := findCompletionByDetail(t, list, "pub.covid19_aha")
 
 		assert.Less(t, tbl.SortText, ds.SortText)
+	})
+
+	t.Run("a prefix starting with a digit matches tables by substring, then subsequence", func(t *testing.T) {
+		t.Parallel()
+
+		list, src := complete("rank_digits", "SELECT * FROM 3040|")
+		sub := findCompletionByDetail(t, list, "pub.covid19_nyt.sales_3040_daily")
+
+		assert.Equal(t, "SELECT * FROM pub.covid19_nyt.sales_3040_daily", applyCompletionEdit(t, src, sub))
+
+		list, _ = complete("rank_digits_fuzzy", "SELECT * FROM 3b0|")
+		_ = findCompletionByDetail(t, list, "pub.covid19_nyt.a3b0c4d0")
 	})
 
 	t.Run("an empty prefix offers starred then used datasets' tables", func(t *testing.T) {

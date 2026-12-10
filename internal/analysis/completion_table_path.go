@@ -216,7 +216,7 @@ func detectDottedTablePath(prefix string, toks []syntax.Token) (tablePathContext
 	}
 
 	// If cursor is on a trailing partial path segment (e.g. "FROM proj.ds.sh|", "FROM my-proj|", or "FROM sh|"), step past it.
-	if seg, nextIdx, ok := walkBackwardTablePathSeg(prefix, toks, idx); ok && toks[idx].Kind != syntax.TokenBacktickIdent {
+	if seg, nextIdx, ok := walkBackwardTablePathSeg(prefix, toks, idx, true); ok && toks[idx].Kind != syntax.TokenBacktickIdent {
 		partial = seg
 		idx = nextIdx
 		if idx < 0 {
@@ -311,7 +311,7 @@ func collectPrecedingDottedPath(prefix string, toks []syntax.Token, startIdx int
 	for idx >= 0 {
 		if toks[idx].Kind == syntax.TokenPunct && toks[idx].Text(prefix) == "." {
 			segIdx := tokscan.PrevNonTrivia(toks, idx-1)
-			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx)
+			rawSeg, prevIdx, segOK := walkBackwardTablePathSeg(prefix, toks, segIdx, false)
 			if !segOK || rawSeg == "" {
 				return nil, -1, false
 			}
@@ -384,7 +384,11 @@ func walkBackwardDotTerminatedNumberSeg(prefix string, toks []syntax.Token, endI
 	return raw, tokscan.PrevNonTrivia(toks, startIdx-1), true
 }
 
-func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (seg string, prevIdx int, ok bool) {
+// walkBackwardTablePathSeg reads the path segment ending at token endIdx.
+// With partial, the segment is the one being typed and may start with a
+// digit ("FROM 3040|" lexes as a number): table search matches it as a
+// substring or subsequence, and the completion inserts a full path.
+func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int, partial bool) (seg string, prevIdx int, ok bool) {
 	if endIdx < 0 || endIdx >= len(toks) {
 		return "", -1, false
 	}
@@ -403,7 +407,7 @@ func walkBackwardTablePathSeg(prefix string, toks []syntax.Token, endIdx int) (s
 	}
 
 	startIdx := walkBackwardHyphenStart(prefix, toks, endIdx)
-	if toks[startIdx].Kind != syntax.TokenIdent {
+	if k := toks[startIdx].Kind; k != syntax.TokenIdent && (!partial || k != syntax.TokenNumber) {
 		return "", -1, false
 	}
 
