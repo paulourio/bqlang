@@ -516,6 +516,7 @@ type cachedResolved struct {
 	declaredVars   []DeclaredVarInfo
 	tempTables     []TempTableInfo
 	routines       []catalog.ScriptRoutine
+	routineDecls   []sqlir.RoutineDeclInfo
 	// loopQueries keeps the parse trees of FOR ... IN queries alive for as
 	// long as their analysis is.
 	loopQueries        []*googlesql.ParserOutput
@@ -567,6 +568,7 @@ func (r *cachedResolved) computeBytes() int {
 		cap(r.declaredVars)*112 +
 		cap(r.tempTables)*96 +
 		cap(r.routines)*128 +
+		cap(r.routineDecls)*64 +
 		cap(r.catalogDeps)*16 +
 		cap(r.suggestTargets)*16
 	for _, fr := range r.flatResolved {
@@ -617,12 +619,14 @@ type AnalyzedStatement struct {
 	*statementData
 	ShadowSpan    syntax.ByteSpan
 	OrigSpan      syntax.ByteSpan
+	HasSemicolon  bool
 	ASTStmt       googlesql.ASTStatementNode
 	ResolvedStmt  googlesql.ResolvedStatementNode
 	ResolvedStmts []googlesql.ResolvedStatementNode
 	Catalog       *catalog.Catalog
 	DeclaredVars  []DeclaredVarInfo
 	TempTables    []TempTableInfo
+	RoutineDecls  []sqlir.RoutineDeclInfo
 	astEntry      *cachedAST
 }
 
@@ -702,6 +706,7 @@ type DocumentSnapshot struct {
 	// Routines lists the functions, table functions, and procedures the
 	// script defines, in statement order.
 	Routines            []catalog.ScriptRoutine
+	RoutineDecls        []sqlir.RoutineDeclInfo
 	HasPendingTables    bool
 	HasUnresolvedRefs   bool
 	StatementsTruncated bool
@@ -1349,6 +1354,7 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		DeclaredVars:         ss.DeclaredVars(),
 		TempTables:           ss.TempTables(),
 		Routines:             ss.Routines(),
+		RoutineDecls:         ss.RoutineDecls(),
 		HasPendingTables:     hasPending,
 		HasUnresolvedRefs:    hasUnresolved,
 		StatementsTruncated:  pass.truncated,
@@ -1486,6 +1492,7 @@ func (e *Engine) analyzeStatementsLocked(
 		*st = AnalyzedStatement{
 			ShadowSpan:    syntax.ByteSpan{Start: sp.Start, End: sp.End},
 			OrigSpan:      syntax.ByteSpan{Start: origStart, End: origEnd},
+			HasSemicolon:  sp.HasSemicolon,
 			ASTStmt:       cachedAST.astStmt,
 			astEntry:      cachedAST,
 			statementData: &scratch,
@@ -1710,7 +1717,9 @@ func (e *Engine) analyzeCachedStatementLocked(
 		!ss.anyUnresolvedNowCached(cached.unresolvedRefs) {
 		applyCachedResolvedToStmt(st, cached)
 		st.DeclaredVars, st.TempTables = reprojectDeclarations(om, shadowStart, cached.declaredVars, cached.tempTables)
+		st.RoutineDecls = reprojectRoutineDecls(om, shadowStart, cached.routineDecls)
 		ss.ReplayOverlay(st.DeclaredVars, st.TempTables, cached.routines)
+		ss.ReplayRoutineDecls(st.RoutineDecls)
 
 		return cached, true
 	}
@@ -1758,6 +1767,7 @@ func applyCachedResolvedToStmt(st *AnalyzedStatement, res *cachedResolved) {
 	st.DeclaredVars = res.declaredVars
 	st.TempTables = res.tempTables
 	st.Routines = res.routines
+	st.RoutineDecls = res.routineDecls
 	st.HasExprPlaceholder = res.hasExprPlaceholder
 }
 
@@ -1812,6 +1822,7 @@ func (e *Engine) processParsedStatementWASM(
 	res.declaredVars = out.DeclaredVars
 	res.tempTables = out.TempTables
 	res.routines = out.Routines
+	res.routineDecls = out.RoutineDecls
 	res.hasExprPlaceholder = out.HasExprPlaceholder
 }
 

@@ -71,6 +71,14 @@ func (s *ScriptAnalyzer) replayDeclaredVars(vars []DeclaredVarInfo, scratch []by
 func (s *ScriptAnalyzer) replayOverlayTables(tables []TempTableInfo, scratch []byte) bool {
 	digestChanged := false
 	for _, tt := range tables {
+		if tt.Dropped {
+			if s.replayDroppedOverlayTable(tt, scratch) {
+				digestChanged = true
+			}
+
+			continue
+		}
+
 		if tt.Meta == nil {
 			continue
 		}
@@ -85,6 +93,52 @@ func (s *ScriptAnalyzer) replayOverlayTables(tables []TempTableInfo, scratch []b
 	}
 
 	return digestChanged
+}
+
+func (s *ScriptAnalyzer) replayDroppedOverlayTable(tt TempTableInfo, scratch []byte) bool {
+	if s.overlay.RemoveTable(tempTableDropParts(tt), tt.Ref.Project, tt.Ref.Dataset) {
+		s.catStale = true
+	}
+	if s.overlayTables != nil {
+		delete(s.overlayTables, tt.Ref.NormalizedKey())
+	}
+	if !s.trackDecls {
+		return false
+	}
+
+	s.allTempTbls = append(s.allTempTbls, tt)
+	s.recordTableDigest(&tt, scratch)
+
+	return true
+}
+
+func tempTableDropParts(tt TempTableInfo) []string {
+	if tt.IsTemp {
+		return []string{"_SESSION", tt.Ref.Table}
+	}
+
+	var parts []string
+	if tt.Ref.Project != "" {
+		parts = append(parts, tt.Ref.Project)
+	}
+	if tt.Ref.Dataset != "" {
+		parts = append(parts, tt.Ref.Dataset)
+	}
+	if tt.Ref.Table != "" {
+		parts = append(parts, tt.Ref.Table)
+	}
+
+	return parts
+}
+
+// ReplayRoutineDecls appends cached routine declaration spans onto s when
+// replaying a cached statement hit.
+func (s *ScriptAnalyzer) ReplayRoutineDecls(decls []RoutineDeclInfo) {
+	if s == nil || !s.trackDecls || len(decls) == 0 {
+		return
+	}
+
+	s.allRoutineDecls = append(s.allRoutineDecls, decls...)
 }
 
 func (s *ScriptAnalyzer) replayRoutines(routines []catalog.ScriptRoutine, scratch []byte) bool {
@@ -280,6 +334,9 @@ func (s *ScriptAnalyzer) bindOverlayVarOnly(
 // registerRoutineFromResolvedLocked makes a function, table function, or
 // procedure that rs defines visible to the statements after it.
 func (s *ScriptAnalyzer) registerRoutineFromResolvedLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
 	rs googlesql.ResolvedStatementNode,
 	res *ScriptStatementResult,
 ) {
@@ -292,7 +349,7 @@ func (s *ScriptAnalyzer) registerRoutineFromResolvedLocked(
 		return
 	}
 
-	s.addScriptRoutine(r, res)
+	s.addScriptRoutine(r, routineDeclFromAST(om, shadowStart, astStmt, r), res)
 }
 
 // registerRoutineFromDeclarationLocked makes a routine whose CREATE statement
@@ -300,6 +357,9 @@ func (s *ScriptAnalyzer) registerRoutineFromResolvedLocked(
 // statement declares, so its calls are checked against that signature instead
 // of failing with "function not found".
 func (s *ScriptAnalyzer) registerRoutineFromDeclarationLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
 	flatAST *FlatAST,
 	res *ScriptStatementResult,
 ) {
@@ -314,10 +374,10 @@ func (s *ScriptAnalyzer) registerRoutineFromDeclarationLocked(
 		return
 	}
 
-	s.addScriptRoutine(r, res)
+	s.addScriptRoutine(r, routineDeclFromAST(om, shadowStart, astStmt, r), res)
 }
 
-func (s *ScriptAnalyzer) addScriptRoutine(r catalog.ScriptRoutine, res *ScriptStatementResult) {
+func (s *ScriptAnalyzer) addScriptRoutine(r catalog.ScriptRoutine, decl *RoutineDeclInfo, res *ScriptStatementResult) {
 	if s.trackDecls {
 		r = r.WithFingerprint()
 	}
@@ -329,9 +389,83 @@ func (s *ScriptAnalyzer) addScriptRoutine(r catalog.ScriptRoutine, res *ScriptSt
 
 	s.allRoutines = append(s.allRoutines, r)
 	res.Routines = append(res.Routines, r)
+	if decl != nil {
+		s.allRoutineDecls = append(s.allRoutineDecls, *decl)
+		res.RoutineDecls = append(res.RoutineDecls, *decl)
+	}
 	var stackBuf [256]byte
 	s.recordRoutineDigest(&r, stackBuf[:0])
 	s.recomputeOverlayDigest()
+}
+
+func routineDeclFromAST(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
+	r catalog.ScriptRoutine,
+) *RoutineDeclInfo {
+	nameNode := routineDeclNameNode(astStmt)
+	if isNilASTNode(nameNode) {
+		return nil
+	}
+
+	ls, le, ok := astNodeByteRangeLocked(nameNode)
+	if !ok {
+		return nil
+	}
+
+	os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
+	stmtLocalSpan := syntax.ByteSpan{Start: ls, End: le}
+	stmtOrigSpan := syntax.ByteSpan{Start: os, End: oe}
+	if ss, se, hasStmt := astNodeByteRangeLocked(astStmt); hasStmt {
+		stmtLocalSpan = syntax.ByteSpan{Start: ss, End: se}
+		sos, soe := shadowSpanToBestOrig(om, shadowStart+ss, shadowStart+se)
+		stmtOrigSpan = syntax.ByteSpan{Start: sos, End: soe}
+	}
+
+	return &RoutineDeclInfo{
+		Kind:          r.Kind,
+		Name:          slices.Clone(r.Name),
+		LocalSpan:     syntax.ByteSpan{Start: ls, End: le},
+		OrigSpan:      syntax.ByteSpan{Start: os, End: oe},
+		StmtLocalSpan: stmtLocalSpan,
+		StmtOrigSpan:  stmtOrigSpan,
+	}
+}
+
+func routineDeclNameNode(astStmt googlesql.ASTStatementNode) googlesql.ASTNode {
+	switch st := astStmt.(type) {
+	case *googlesql.ASTCreateFunctionStatement:
+		if !isNilASTNode(st) {
+			if fd, err := st.FunctionDeclaration(); err == nil && !isNilASTNode(fd) {
+				n, _ := fd.Name()
+
+				return n
+			}
+		}
+	case *googlesql.ASTCreateTableFunctionStatement:
+		if !isNilASTNode(st) {
+			if fd, err := st.FunctionDeclaration(); err == nil && !isNilASTNode(fd) {
+				n, _ := fd.Name()
+
+				return n
+			}
+		}
+	case *googlesql.ASTCreateProcedureStatement:
+		if !isNilASTNode(st) {
+			n, _ := st.Name()
+
+			return n
+		}
+	case *googlesql.ASTCreateModelStatement:
+		if !isNilASTNode(st) {
+			n, _ := st.Name()
+
+			return n
+		}
+	}
+
+	return nil
 }
 
 func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
@@ -345,8 +479,18 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 		return
 	}
 
+	if dropStmt, ok := rs.(*googlesql.ResolvedDropStmt); ok && !isNilResolvedNode(dropStmt) {
+		objType, _ := dropStmt.ObjectType()
+		if strings.EqualFold(objType, "TABLE") {
+			namePath, _ := dropStmt.NamePath()
+			s.dropOverlayTableLocked(om, shadowStart, astStmt, namePath, res)
+		}
+
+		return
+	}
+
 	if alterStmt, ok := rs.(*googlesql.ResolvedAlterTableStmt); ok && !isNilResolvedNode(alterStmt) {
-		s.applyAlterTableToOverlayLocked(alterStmt, res)
+		s.applyAlterTableToOverlayLocked(om, shadowStart, astStmt, alterStmt, res)
 
 		return
 	}
@@ -378,16 +522,17 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 		return
 	}
 
-	var localSpan, origSpan syntax.ByteSpan
-	if nameNode := ddlTargetNameNode(astStmt); !isNilASTNode(nameNode) {
-		if ls, le, hasRange := astNodeByteRangeLocked(nameNode); hasRange {
-			os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
-			localSpan = syntax.ByteSpan{Start: ls, End: le}
-			origSpan = syntax.ByteSpan{Start: os, End: oe}
-		}
-	}
+	localSpan, origSpan, stmtLocalSpan, stmtOrigSpan := extractDDLTableSpans(om, shadowStart, astStmt)
 
-	info := TempTableInfo{Ref: ref, Meta: meta, LocalSpan: localSpan, OrigSpan: origSpan}
+	info := TempTableInfo{
+		Ref:           ref,
+		Meta:          meta,
+		LocalSpan:     localSpan,
+		OrigSpan:      origSpan,
+		StmtLocalSpan: stmtLocalSpan,
+		StmtOrigSpan:  stmtOrigSpan,
+		IsTemp:        isTemp,
+	}
 	s.allTempTbls = append(s.allTempTbls, info)
 	res.TempTables = append(res.TempTables, info)
 	var stackBuf [256]byte
@@ -395,7 +540,105 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 	s.recomputeOverlayDigest()
 }
 
+func (s *ScriptAnalyzer) dropOverlayTableLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
+	namePath []string,
+	res *ScriptStatementResult,
+) {
+	if s.overlay == nil || len(namePath) == 0 {
+		return
+	}
+
+	defProj, defDS := s.defaultProjectDataset()
+	ref := catalog.TableRefFromPath(namePath, defProj, defDS)
+	if ref.Table == "" {
+		return
+	}
+
+	norm := compactPathParts(namePath)
+	isTempDrop := len(norm) == 1 || (len(norm) == 2 && strings.EqualFold(norm[0], "_SESSION"))
+	hadTemp := s.hasTempOverlayTable(ref, defProj, defDS, isTempDrop)
+
+	removed := s.overlay.RemoveTable(norm, defProj, defDS)
+	s.deleteOverlayTableRefs(ref, defProj, defDS, isTempDrop)
+	if removed {
+		s.catStale = true
+	}
+
+	if !s.trackDecls || (!removed && !isTempDrop) {
+		return
+	}
+
+	localSpan, origSpan, stmtLocalSpan, stmtOrigSpan := extractDDLTableSpans(om, shadowStart, astStmt)
+	info := TempTableInfo{
+		Ref:           ref,
+		LocalSpan:     localSpan,
+		OrigSpan:      origSpan,
+		StmtLocalSpan: stmtLocalSpan,
+		StmtOrigSpan:  stmtOrigSpan,
+		Dropped:       true,
+		IsTemp:        isTempDrop || hadTemp,
+	}
+	s.allTempTbls = append(s.allTempTbls, info)
+	res.TempTables = append(res.TempTables, info)
+	var stackBuf [256]byte
+	s.recordTableDigest(&info, stackBuf[:0])
+	s.recomputeOverlayDigest()
+}
+
+func compactPathParts(namePath []string) []string {
+	norm := make([]string, 0, len(namePath))
+	for _, p := range namePath {
+		if p != "" {
+			norm = append(norm, p)
+		}
+	}
+
+	return norm
+}
+
+func (s *ScriptAnalyzer) hasTempOverlayTable(ref catalog.TableRef, defProj, defDS string, isTempDrop bool) bool {
+	if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && prev.IsTemp {
+		return true
+	}
+	if !isTempDrop {
+		return false
+	}
+
+	for _, ds := range []string{"_SESSION", defDS} {
+		cand := catalog.TableRef{Project: defProj, Dataset: ds, Table: ref.Table}
+		if prev := s.overlayTables[cand.NormalizedKey()]; prev != nil && prev.IsTemp {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *ScriptAnalyzer) deleteOverlayTableRefs(ref catalog.TableRef, defProj, defDS string, isTempDrop bool) {
+	if s.overlayTables == nil {
+		return
+	}
+
+	delete(s.overlayTables, ref.NormalizedKey())
+	if !isTempDrop {
+		return
+	}
+
+	sessionRef := catalog.TableRef{Project: defProj, Dataset: "_SESSION", Table: ref.Table}
+	delete(s.overlayTables, sessionRef.NormalizedKey())
+	defaultRef := catalog.TableRef{Project: defProj, Dataset: defDS, Table: ref.Table}
+	if prev := s.overlayTables[defaultRef.NormalizedKey()]; prev != nil && prev.IsTemp {
+		delete(s.overlayTables, defaultRef.NormalizedKey())
+	}
+}
+
 func (s *ScriptAnalyzer) applyAlterTableToOverlayLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
 	stmt *googlesql.ResolvedAlterTableStmt,
 	res *ScriptStatementResult,
 ) {
@@ -406,14 +649,7 @@ func (s *ScriptAnalyzer) applyAlterTableToOverlayLocked(
 		return
 	}
 
-	key := ref.NormalizedKey()
-	base := s.overlayTables[key]
-	if base == nil && s.store != nil {
-		if tm, ok := s.store.GetTable(ref); ok {
-			base = tm
-		}
-	}
-
+	base, key := s.resolveAlterBaseTableLocked(namePath, ref, defProj, defDS)
 	if base == nil {
 		return
 	}
@@ -449,12 +685,72 @@ func (s *ScriptAnalyzer) applyAlterTableToOverlayLocked(
 		return
 	}
 
-	info := TempTableInfo{Ref: ref, Meta: updated}
+	localSpan, origSpan, stmtLocalSpan, stmtOrigSpan := extractDDLTableSpans(om, shadowStart, astStmt)
+	info := TempTableInfo{
+		Ref:           updated.Ref,
+		Meta:          updated,
+		LocalSpan:     localSpan,
+		OrigSpan:      origSpan,
+		StmtLocalSpan: stmtLocalSpan,
+		StmtOrigSpan:  stmtOrigSpan,
+		IsAlter:       true,
+		IsTemp:        updated.IsTemp,
+	}
 	s.allTempTbls = append(s.allTempTbls, info)
 	res.TempTables = append(res.TempTables, info)
 	var stackBuf [256]byte
 	s.recordTableDigest(&info, stackBuf[:0])
 	s.recomputeOverlayDigest()
+}
+
+func extractDDLTableSpans(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
+) (localSpan, origSpan, stmtLocalSpan, stmtOrigSpan syntax.ByteSpan) {
+	if nameNode := ddlTargetNameNode(astStmt); !isNilASTNode(nameNode) {
+		if ls, le, hasRange := astNodeByteRangeLocked(nameNode); hasRange {
+			os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
+			localSpan = syntax.ByteSpan{Start: ls, End: le}
+			origSpan = syntax.ByteSpan{Start: os, End: oe}
+		}
+	}
+
+	if !isNilASTNode(astStmt) {
+		if ss, se, hasStmt := astNodeByteRangeLocked(astStmt); hasStmt {
+			sos, soe := shadowSpanToBestOrig(om, shadowStart+ss, shadowStart+se)
+			stmtLocalSpan = syntax.ByteSpan{Start: ss, End: se}
+			stmtOrigSpan = syntax.ByteSpan{Start: sos, End: soe}
+		}
+	}
+
+	return localSpan, origSpan, stmtLocalSpan, stmtOrigSpan
+}
+
+func (s *ScriptAnalyzer) resolveAlterBaseTableLocked(
+	namePath []string,
+	ref catalog.TableRef,
+	defProj, defDS string,
+) (*catalog.TableMeta, string) {
+	key := ref.NormalizedKey()
+	base := s.overlayTables[key]
+	if base == nil && (len(namePath) == 1 || (len(namePath) == 2 && strings.EqualFold(namePath[0], "_SESSION"))) {
+		altRef := catalog.TableRef{Project: defProj, Dataset: "_SESSION", Table: ref.Table}
+		if len(namePath) == 2 && strings.EqualFold(namePath[0], "_SESSION") {
+			altRef = catalog.TableRef{Project: defProj, Dataset: defDS, Table: ref.Table}
+		}
+		if alt := s.overlayTables[altRef.NormalizedKey()]; alt != nil && alt.IsTemp {
+			base = alt
+			key = altRef.NormalizedKey()
+		}
+	}
+	if base == nil && s.store != nil {
+		if tm, ok := s.store.GetTable(ref); ok {
+			base = tm
+		}
+	}
+
+	return base, key
 }
 
 func applyAlterColumnActionLocked(
@@ -557,10 +853,25 @@ func extractResolvedCreateTableLocked(
 }
 
 func ddlTargetNameNode(astStmt googlesql.ASTStatementNode) googlesql.ASTNode {
-	if ct, ok := astStmt.(*googlesql.ASTCreateTableStatement); ok && !isNilASTNode(ct) {
-		n, _ := ct.Name()
+	switch s := astStmt.(type) {
+	case *googlesql.ASTCreateTableStatement:
+		if !isNilASTNode(s) {
+			n, _ := s.Name()
 
-		return n
+			return n
+		}
+	case *googlesql.ASTAlterTableStatement:
+		if !isNilASTNode(s) {
+			n, _ := s.Path()
+
+			return n
+		}
+	case *googlesql.ASTDropStatement:
+		if !isNilASTNode(s) {
+			n, _ := s.Name()
+
+			return n
+		}
 	}
 
 	return astStmt
@@ -585,7 +896,14 @@ func (s *ScriptAnalyzer) recordTableDigest(tt *TempTableInfo, scratch []byte) {
 	scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Dataset)
 	scratch = append(scratch, '.')
 	scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Table)
-	scratch = appendTableMetaDigest(scratch, tt.Meta)
+	if tt.Dropped {
+		scratch = append(scratch, ':', 'D')
+		if tt.IsTemp {
+			scratch = append(scratch, 'T')
+		}
+	} else {
+		scratch = appendTableMetaDigest(scratch, tt.Meta)
+	}
 	scratch = append(scratch, 0)
 	s.tblHash = sha256.Sum256(scratch)
 	s.overlayCount++

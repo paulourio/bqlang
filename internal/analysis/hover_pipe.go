@@ -315,7 +315,7 @@ func (e *Engine) hoverQueryPrefixWASM(snap *DocumentSnapshot, st *AnalyzedStatem
 
 	fields := make([]selectHoverField, len(cols))
 	for i, c := range cols {
-		fields[i] = selectHoverField(c)
+		fields[i] = selectHoverField{name: c.name, typ: c.typ}
 	}
 
 	noun := "columns"

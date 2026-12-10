@@ -243,3 +243,119 @@ func TestScriptAnalyzerAlterTableOverlayM8AndForIn(t *testing.T) {
 	require.NoError(t, results[1].AnalyzeErr)
 	assert.Len(t, results[1].FlatResolved, 2, "FOR...IN query and loop body should both resolve")
 }
+
+func TestScriptAnalyzerDropTempTableResolvesPermanentAndReplay(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, wasm.Init())
+	parserOpts, err := wasm.NewParserOptions()
+	require.NoError(t, err)
+	analyzerOpts, sysTF, err := wasm.NewAnalyzerOptions()
+	require.NoError(t, err)
+	defer runtime.KeepAlive(sysTF)
+
+	store, _ := newTestScriptStore(t)
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "proj", Dataset: "ds", Table: "events"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "perm_id", Type: "INT64", Mode: catalog.ModeNullable},
+		},
+	})
+
+	src := strings.Join([]string{
+		"CREATE TEMP TABLE events AS SELECT 1 AS temp_col;",
+		"SELECT temp_col FROM events;",
+		"DROP TABLE events;",
+		"SELECT perm_id FROM events;",
+	}, "\n")
+
+	var (
+		results        []sqlir.ScriptStatementResult
+		recordedTables []sqlir.TempTableInfo
+		origDigest     [32]byte
+		replayedDigest [32]byte
+		postDropErr    error
+	)
+
+	wasm.WithLock(func() {
+		sa, saErr := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+			ParserOpts:        parserOpts,
+			TrackDeclarations: true,
+		})
+		require.NoError(t, saErr)
+
+		results = runScriptStatements(t, sa, parserOpts, src)
+		recordedTables = sa.TempTables()
+		origDigest = sa.OverlayDigest()
+
+		saReplay, rErr := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+			ParserOpts:        parserOpts,
+			TrackDeclarations: true,
+		})
+		require.NoError(t, rErr)
+		saReplay.ReplayOverlay(nil, recordedTables, nil)
+		replayedDigest = saReplay.OverlayDigest()
+
+		postRes := runScriptStatements(t, saReplay, parserOpts, "SELECT perm_id FROM events;")
+		require.Len(t, postRes, 1)
+		postDropErr = postRes[0].AnalyzeErr
+	})
+
+	require.Len(t, results, 4)
+	assert.NoError(t, results[0].AnalyzeErr)
+	assert.NoError(t, results[1].AnalyzeErr, "temp table should resolve before DROP TABLE")
+	assert.NoError(t, results[2].AnalyzeErr, "DROP TABLE on temp table should succeed")
+	assert.NoError(t, results[3].AnalyzeErr, "permanent table should resolve after DROP TABLE")
+	assert.Equal(t, origDigest, replayedDigest, "ReplayOverlay must reproduce post-DROP digest")
+	assert.NoError(t, postDropErr, "replayed ScriptAnalyzer must resolve permanent table after DROP TABLE")
+}
+
+func TestScriptAnalyzerErrorSystemVariableScopedToExceptionHandler(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, wasm.Init())
+	parserOpts, err := wasm.NewParserOptions()
+	require.NoError(t, err)
+	analyzerOpts, sysTF, err := wasm.NewAnalyzerOptions()
+	require.NoError(t, err)
+	defer runtime.KeepAlive(sysTF)
+
+	store, _ := newTestScriptStore(t)
+
+	var (
+		validRes   []sqlir.ScriptStatementResult
+		invalidRes []sqlir.ScriptStatementResult
+	)
+	wasm.WithLock(func() {
+		saValid, saErr := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+			ParserOpts: parserOpts,
+		})
+		require.NoError(t, saErr)
+		validRes = runScriptStatements(t, saValid, parserOpts, strings.Join([]string{
+			"BEGIN",
+			"  SELECT id FROM users;",
+			"EXCEPTION WHEN ERROR THEN",
+			"  SELECT @@error.message, @@error.stack_trace, @@error.statement_text, @@error.formatted_stack_trace;",
+			"END;",
+		}, "\n"))
+
+		saInvalid, saErr := sqlir.NewScriptAnalyzer(store, analyzerOpts, sqlir.ScriptAnalyzerOptions{
+			ParserOpts: parserOpts,
+		})
+		require.NoError(t, saErr)
+		invalidRes = runScriptStatements(t, saInvalid, parserOpts, strings.Join([]string{
+			"BEGIN",
+			"  SELECT @@error.message;",
+			"EXCEPTION WHEN ERROR THEN",
+			"  SELECT 1;",
+			"END;",
+		}, "\n"))
+	})
+
+	require.Len(t, validRes, 1)
+	require.NoError(t, validRes[0].AnalyzeErr, "@@error.* must be valid inside EXCEPTION WHEN ERROR THEN")
+
+	require.Len(t, invalidRes, 1)
+	assert.Error(t, invalidRes[0].AnalyzeErr, "@@error.* must fail inside TRY body outside EXCEPTION handler")
+}

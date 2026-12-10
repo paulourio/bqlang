@@ -121,14 +121,15 @@ func (s *Snapshot) hoverStatementWithRetry(
 	checkPendingBefore := needsResolved || st.AnalyzeErr != nil ||
 		len(st.PendingRefs) > 0 || len(st.UnresolvedRefs) > 0 || len(st.InnerResults) > 0
 
+	origOff := snap.LineIndex.ByteOffset(pos)
 	var pending []catalog.TableRef
 	if checkPendingBefore {
-		pending = pendingStatementTableRefs(snap, st)
+		pending = pendingStatementTableRefs(snap, st, origOff)
 	}
 
 	h := e.evalStatementHover(snap, st, tok, localOff)
 	if h == nil && !checkPendingBefore {
-		pending = pendingStatementTableRefs(snap, st)
+		pending = pendingStatementTableRefs(snap, st, origOff)
 	}
 	if (h == nil || needsResolved) && waitCompletionTables(ctx, snap.Store, pending) {
 		for _, ref := range pending {
@@ -140,7 +141,7 @@ func (s *Snapshot) hoverStatementWithRetry(
 	return h, nil
 }
 
-func pendingStatementTableRefs(snap *DocumentSnapshot, st *AnalyzedStatement) []catalog.TableRef {
+func pendingStatementTableRefs(snap *DocumentSnapshot, st *AnalyzedStatement, origOff int) []catalog.TableRef {
 	if snap == nil || snap.Store == nil || st == nil || st.SQL == "" {
 		return nil
 	}
@@ -162,7 +163,7 @@ func pendingStatementTableRefs(snap *DocumentSnapshot, st *AnalyzedStatement) []
 		return pending
 	}
 
-	return pendingCompletionTableRefs(snap, st.SQL)
+	return pendingCompletionTableRefs(snap, st.SQL, origOff)
 }
 
 // evalStatementHover evaluates hover directly from pure-Go FlatAST and
@@ -257,7 +258,7 @@ func formatQueryPrefixHover(
 
 	fields := make([]selectHoverField, len(cols))
 	for i, c := range cols {
-		fields[i] = selectHoverField(c)
+		fields[i] = selectHoverField{name: c.name, typ: c.typ}
 	}
 
 	noun := "columns"
@@ -1226,6 +1227,10 @@ func hoverFlatFunction(
 	}
 
 	fc := &fr.FunctionCalls[e.AuxIdx]
+	if strings.HasPrefix(fc.FullName, "$") || strings.HasPrefix(fc.FullName, "GoogleSQL:$") {
+		return nil
+	}
+
 	name := fc.SQLName
 	if name == "" {
 		name = fc.FullName
@@ -1263,12 +1268,12 @@ func hoverFromFlatParserAST(
 
 	if tok.Kind == syntax.TokenIdent || tok.Kind == syntax.TokenBacktickIdent {
 		stmtToks := syntax.Scan(st.SQL)
-		fullName, s, e := dottedNameAroundOffsetInTokens(st.SQL, stmtToks, localOff)
-		if fullName != "" {
-			if h := hoverTableTokenFallback(snap, st, stmtToks, fullName, s, e); h != nil {
+		if dp, ok := tokscan.ReadDottedPathAround(st.SQL, stmtToks, localOff); ok && len(dp.Parts) > 0 {
+			if h := hoverTableTokenFallback(snap, st, stmtToks, dp.Parts, dp.Start, dp.End); h != nil {
 				return h
 			}
-			if h := hoverFunctionTokenFallback(snap, st, fullName, s, e); h != nil {
+			fullName := strings.Join(dp.Parts, ".")
+			if h := hoverFunctionTokenFallback(snap, st, fullName, dp.Start, dp.End); h != nil {
 				return h
 			}
 		}
@@ -1292,24 +1297,30 @@ func hoverTableTokenFallback(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	stmtToks []syntax.Token,
-	fullName string,
+	parts []string,
 	s, e int,
 ) *Hover {
-	if snap.Store == nil {
+	if snap == nil || len(parts) == 0 {
 		return nil
 	}
 
-	defProj, defDS := storeDefaultProjectDataset(snap)
-	ref := tableRefFromPath([]string{fullName}, defProj, defDS)
-	if meta, ok := snap.Store.GetTable(ref); ok {
+	origOff := -1
+	if st != nil {
+		if snap.Projected.OffsetMap != nil {
+			origOff, _ = shadowSpanToBestOrig(snap.Projected.OffsetMap, st.ShadowSpan.Start+s, st.ShadowSpan.Start+e)
+		} else {
+			origOff = st.OrigSpan.Start
+		}
+	}
+
+	if meta := lookupTableMetaByPartsAt(snap, parts, origOff); meta != nil {
 		return makeTableHover(snap, st, meta, s, e)
 	}
 
 	// Also support hovering a table alias (e.g., `a` in `SELECT a. FROM ... AS a`) in incomplete SQL.
-	if !strings.Contains(fullName, ".") {
-		if parts := findTablePartsForAliasInTokens(st.SQL, stmtToks, fullName); len(parts) > 0 {
-			aliasRef := tableRefFromPath(parts, defProj, defDS)
-			if meta, ok := snap.Store.GetTable(aliasRef); ok {
+	if len(parts) == 1 && st != nil {
+		if aliasParts := findTablePartsForAliasInTokens(st.SQL, stmtToks, parts[0]); len(aliasParts) > 0 {
+			if meta := lookupTableMetaByPartsAt(snap, aliasParts, origOff); meta != nil {
 				return makeTableHover(snap, st, meta, s, e)
 			}
 		}
@@ -1423,18 +1434,13 @@ func hoverTableOrCTEByPathFlat(
 		}
 	}
 
-	for _, tt := range snap.TempTables {
-		if strings.EqualFold(tt.Ref.Table, parts[len(parts)-1]) && tt.Meta != nil {
-			return makeTableHover(snap, st, tt.Meta, s, e)
-		}
+	origOff := st.OrigSpan.Start
+	if s >= 0 && e > s && snap.Projected.OffsetMap != nil {
+		origOff, _ = shadowSpanToBestOrig(snap.Projected.OffsetMap, st.ShadowSpan.Start+s, st.ShadowSpan.Start+e)
 	}
 
-	if snap.Store != nil {
-		defProj, defDS := storeDefaultProjectDataset(snap)
-		ref := tableRefFromPath(parts, defProj, defDS)
-		if meta, ok := snap.Store.GetTable(ref); ok {
-			return makeTableHover(snap, st, meta, s, e)
-		}
+	if meta := lookupTableMetaByPartsAt(snap, parts, origOff); meta != nil {
+		return makeTableHover(snap, st, meta, s, e)
 	}
 
 	return nil

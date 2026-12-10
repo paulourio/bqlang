@@ -16,6 +16,7 @@ import (
 	"github.com/paulourio/bqlang/internal/funcdocs"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/tokscan"
 	"github.com/paulourio/bqlang/internal/wasm"
 )
 
@@ -129,7 +130,7 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool,
 	// statements (such as "SELECT a, |\n FROM t") still fetch schemas, and
 	// capture pending refs before the first run so a fetch that finishes
 	// mid-run still triggers the retry.
-	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, wait)
+	pending := pendingCompletionTableRefsWithPrewarm(branchSnap, cleanStmtSQL, origOff, wait)
 	items, needsTableSchema := e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	if wait && needsTableSchema && len(pending) > 0 && waitCompletionTables(ctx, branchSnap.Store, pending) {
 		snap = s.refreshSnapshotAfterTableFetch(pending)
@@ -139,7 +140,7 @@ func (s *Snapshot) complete(ctx context.Context, pos syntax.Position, wait bool,
 		items, needsTableSchema = e.runSQLCompletion(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff)
 	}
 
-	isIncomplete := needsTableSchema && hasPendingCompletionTables(branchSnap, cleanStmtSQL)
+	isIncomplete := needsTableSchema && hasPendingCompletionTables(branchSnap, cleanStmtSQL, origOff)
 	return finalizeSQLCompletionResult(
 		snap,
 		items,
@@ -212,11 +213,12 @@ func (e *Engine) runSQLCompletion(
 	localOff int,
 ) ([]CompletionItem, bool) {
 	var (
-		isAtPipe    bool
-		pipeItems   []CompletionItem
-		pipeCols    []pipeColumnInfo
-		phantomAST  *sqlir.FlatAST
-		prefixStart int
+		isAtPipe      bool
+		pipeItems     []CompletionItem
+		pipeCols      []pipeColumnInfo
+		forLoopScopes []forLoopScope
+		phantomAST    *sqlir.FlatAST
+		prefixStart   int
 	)
 
 	wasm.WithLock(func() {
@@ -228,6 +230,13 @@ func (e *Engine) runSQLCompletion(
 		}
 
 		pipeCols = e.latestPipeStageColumnsWASM(branchSnap, stmtSQL, localOff)
+		for _, frame := range slices.Backward(detectEnclosingForInQueries(stmtSQL, localOff)) {
+			cols := e.analyzeForLoopQueryColumnsWASM(branchSnap, frame.query)
+			forLoopScopes = append(forLoopScopes, forLoopScope{
+				varName: frame.varName,
+				cols:    cols,
+			})
+		}
 		phantomAST, prefixStart = e.parsePhantomFlatASTWASM(stmtSQL, localOff)
 	})
 	wasm.MaybeReclaim(len(stmtSQL))
@@ -238,24 +247,24 @@ func (e *Engine) runSQLCompletion(
 
 	if phantomAST != nil {
 		if cursorID := findPhantomIdentifierFlat(phantomAST, prefixStart); cursorID != sqlir.InvalidNode {
-			return completeFromPhantomFlatAST(branchSnap, phantomAST, cursorID, stmtSQL, localOff, origOff, pipeCols)
+			return completeFromPhantomFlatAST(branchSnap, phantomAST, cursorID, stmtSQL, localOff, origOff, pipeCols, forLoopScopes)
 		}
 	}
 
-	return completeTokenFallback(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff, pipeCols)
+	return completeTokenFallback(branchSnap, stmtSQL, cleanStmtSQL, origOff, localOff, pipeCols, forLoopScopes)
 }
 
-func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string) []catalog.TableRef {
-	return pendingCompletionTableRefsWithPrewarm(snap, stmtSQL, false)
+func pendingCompletionTableRefs(snap *DocumentSnapshot, stmtSQL string, origOff int) []catalog.TableRef {
+	return pendingCompletionTableRefsWithPrewarm(snap, stmtSQL, origOff, false)
 }
 
-func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL string, prewarmMisses bool) []catalog.TableRef {
+func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL string, origOff int, prewarmMisses bool) []catalog.TableRef {
 	if snap == nil || snap.Store == nil || stmtSQL == "" {
 		return nil
 	}
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
-	refs := extractTableRefsFromTokensWithTemps(stmtSQL, defProj, defDS, snapshotTempTableNames(snap))
+	refs := extractTableRefsFromTokensWithTemps(stmtSQL, defProj, defDS, snapshotTempTableNamesAt(snap, origOff))
 	var pending []catalog.TableRef
 	for _, ref := range refs {
 		if prewarmMisses && !snap.Store.IsPending(ref) {
@@ -272,14 +281,15 @@ func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL strin
 	return pending
 }
 
-func snapshotTempTableNames(snap *DocumentSnapshot) map[string]struct{} {
-	if snap == nil || len(snap.TempTables) == 0 {
+func snapshotTempTableNamesAt(snap *DocumentSnapshot, origOff int) map[string]struct{} {
+	active := activeTempTablesAt(snap, origOff)
+	if len(active) == 0 {
 		return nil
 	}
 
-	temps := make(map[string]struct{}, len(snap.TempTables))
-	for _, tt := range snap.TempTables {
-		if tt.Ref.Table != "" {
+	temps := make(map[string]struct{}, len(active))
+	for _, tt := range active {
+		if (tt.IsTemp || (tt.Meta != nil && tt.Meta.IsTemp)) && tt.Ref.Table != "" {
 			temps[strings.ToLower(tt.Ref.Table)] = struct{}{}
 		}
 	}
@@ -287,8 +297,8 @@ func snapshotTempTableNames(snap *DocumentSnapshot) map[string]struct{} {
 	return temps
 }
 
-func hasPendingCompletionTables(snap *DocumentSnapshot, stmtSQL string) bool {
-	return len(pendingCompletionTableRefs(snap, stmtSQL)) > 0
+func hasPendingCompletionTables(snap *DocumentSnapshot, stmtSQL string, origOff int) bool {
+	return len(pendingCompletionTableRefs(snap, stmtSQL, origOff)) > 0
 }
 
 // waitCompletionTables waits, up to completionFetchWaitTimeout in all, for
@@ -590,13 +600,36 @@ func (e *Engine) latestPipeStageColumnsWASM(snap *DocumentSnapshot, stmtSQL stri
 	}
 
 	toks := syntax.Scan(stmtSQL[:localOff])
-	for _, tok := range slices.Backward(toks) {
-		if tok.Kind == syntax.TokenOperator && tok.Text(stmtSQL[:localOff]) == "|>" {
-			return e.analyzePipePrefixColumnsWASM(snap, stmtSQL[:tok.Start])
-		}
+	if pipeStart, ok := findLastPipeOperatorAtCursorDepth(stmtSQL[:localOff], toks); ok {
+		return e.analyzePipePrefixColumnsWASM(snap, stmtSQL[:pipeStart])
 	}
 
 	return nil
+}
+
+func findLastPipeOperatorAtCursorDepth(sql string, toks []syntax.Token) (int, bool) {
+	depth := 0
+	for _, tok := range slices.Backward(toks) {
+		if tok.Kind == syntax.TokenPunct {
+			switch tok.Text(sql) {
+			case ")", "]":
+				depth++
+			case "(", "[":
+				depth--
+				if depth < 0 {
+					return -1, false
+				}
+			}
+
+			continue
+		}
+
+		if depth == 0 && tok.Kind == syntax.TokenOperator && tok.Text(sql) == "|>" {
+			return int(tok.Start), true
+		}
+	}
+
+	return -1, false
 }
 
 func (e *Engine) completeAfterPipeWASM(snap *DocumentSnapshot, pipePrefix string) []CompletionItem {
@@ -638,8 +671,19 @@ var pipeOperatorKeywords = []string{
 }
 
 type pipeColumnInfo struct {
-	name string
-	typ  string
+	name   string
+	typ    string
+	fields []catalog.ColumnMeta
+}
+
+type forLoopFrame struct {
+	varName string
+	query   string
+}
+
+type forLoopScope struct {
+	varName string
+	cols    []pipeColumnInfo
 }
 
 func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL string) []pipeColumnInfo {
@@ -647,15 +691,29 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 		return nil
 	}
 
+	if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, prefixSQL); ok {
+		return cols
+	}
+
+	for _, candidate := range repairUnclosedPipePrefixSQL(prefixSQL) {
+		if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, candidate); ok {
+			return cols
+		}
+	}
+
+	return nil
+}
+
+func (e *Engine) parseAndAnalyzePipePrefixColsWASM(snap *DocumentSnapshot, prefixSQL string) ([]pipeColumnInfo, bool) {
 	out, stmt, err := e.parseSingleStatementWASM(prefixSQL)
 	if err != nil || isNilNode(stmt) {
-		return nil
+		return nil, false
 	}
 	defer runtime.KeepAlive(out)
 
 	sa, err := sqlir.NewScriptAnalyzer(snap.Store, e.analyzerOpts, sqlir.ScriptAnalyzerOptions{})
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer runtime.KeepAlive(sa)
 
@@ -669,21 +727,241 @@ func (e *Engine) analyzePipePrefixColumnsWASM(snap *DocumentSnapshot, prefixSQL 
 		sa.TypeFactory(),
 	)
 	if aErr != nil || resOut == nil {
-		return nil
+		return nil, false
 	}
 	defer runtime.KeepAlive(resOut)
 
 	rs, rErr := resOut.ResolvedStatement()
 	if rErr != nil || isNilNode(rs) {
+		return nil, false
+	}
+
+	cols := extractPipeOutputColumns(rs)
+
+	return cols, len(cols) > 0
+}
+
+func repairUnclosedPipePrefixSQL(prefixSQL string) []string {
+	toks := syntax.Scan(prefixSQL)
+	var openOffsets []int
+	var openNonTriviaIdx []int
+	nonTrivia := make([]syntax.Token, 0, len(toks))
+
+	for _, tok := range toks {
+		if tok.IsTrivia() {
+			continue
+		}
+		idx := len(nonTrivia)
+		nonTrivia = append(nonTrivia, tok)
+		if tok.Kind == syntax.TokenPunct {
+			switch tok.Text(prefixSQL) {
+			case "(":
+				openOffsets = append(openOffsets, int(tok.Start))
+				openNonTriviaIdx = append(openNonTriviaIdx, idx)
+			case ")":
+				if len(openOffsets) > 0 {
+					openOffsets = openOffsets[:len(openOffsets)-1]
+					openNonTriviaIdx = openNonTriviaIdx[:len(openNonTriviaIdx)-1]
+				}
+			}
+		}
+	}
+
+	if len(openOffsets) == 0 {
 		return nil
 	}
 
-	return extractPipeOutputColumns(rs)
+	var candidates []string
+	lastOpen := openOffsets[len(openOffsets)-1]
+	lastOpenTokIdx := openNonTriviaIdx[len(openNonTriviaIdx)-1]
+
+	// CTE body: WITH ..., c AS (FROM ... |> ...
+	if cteName, ok := enclosingCTENameBeforeOpenParen(prefixSQL, nonTrivia, lastOpenTokIdx); ok {
+		//nolint:unqueryvet // probe CTE output schema for pipe completion
+		candidates = append(candidates, prefixSQL+strings.Repeat(")", len(openOffsets))+"\nSELECT * FROM "+cteName)
+	}
+
+	// Standalone inner query inside (...):
+	if inner := strings.TrimSpace(prefixSQL[lastOpen+1:]); inner != "" {
+		if withPrefix := withClausePrefixBefore(prefixSQL, nonTrivia, lastOpenTokIdx); withPrefix != "" && !startsWithIdent(inner, "WITH") {
+			candidates = append(candidates, withPrefix+"\n"+inner)
+		}
+		candidates = append(candidates, inner)
+	}
+
+	return candidates
+}
+
+func startsWithIdent(sql, kw string) bool {
+	for _, tok := range syntax.Scan(sql) {
+		if tok.IsTrivia() {
+			continue
+		}
+
+		return tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), kw)
+	}
+
+	return false
+}
+
+func withClausePrefixBefore(sql string, nonTrivia []syntax.Token, beforeTokIdx int) string {
+	withIdx := findEnclosingWithTokIdx(sql, nonTrivia, beforeTokIdx)
+	if withIdx < 0 {
+		return ""
+	}
+
+	i := withIdx + 1
+	if i < beforeTokIdx && nonTrivia[i].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[i].Text(sql), "RECURSIVE") {
+		i++
+	}
+
+	lastCTEEnd := -1
+	for i < beforeTokIdx {
+		endTokIdx, endByte, ok := scanOneCompletedCTE(sql, nonTrivia, i, beforeTokIdx)
+		if !ok {
+			break
+		}
+		lastCTEEnd = endByte
+		i = endTokIdx + 1
+		if i < beforeTokIdx && nonTrivia[i].Kind == syntax.TokenPunct && nonTrivia[i].Text(sql) == "," {
+			i++
+			continue
+		}
+		break
+	}
+
+	if lastCTEEnd <= int(nonTrivia[withIdx].Start) {
+		return ""
+	}
+
+	return sql[nonTrivia[withIdx].Start:lastCTEEnd]
+}
+
+func findEnclosingWithTokIdx(sql string, nonTrivia []syntax.Token, beforeTokIdx int) int {
+	depth := 0
+	for i := beforeTokIdx - 1; i >= 0; i-- {
+		tok := nonTrivia[i]
+		if tok.Kind == syntax.TokenPunct {
+			switch tok.Text(sql) {
+			case ")", "]":
+				depth++
+			case "(", "[":
+				depth--
+				if depth < 0 {
+					return -1
+				}
+			}
+
+			continue
+		}
+
+		if depth == 0 && tok.Kind == syntax.TokenIdent && strings.EqualFold(tok.Text(sql), "WITH") {
+			if i+1 < beforeTokIdx && nonTrivia[i+1].Kind == syntax.TokenIdent {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
+func scanOneCompletedCTE(sql string, nonTrivia []syntax.Token, startIdx, limitIdx int) (closeTokIdx, closeByte int, ok bool) {
+	i := startIdx
+	if i >= limitIdx || (nonTrivia[i].Kind != syntax.TokenIdent && nonTrivia[i].Kind != syntax.TokenBacktickIdent) {
+		return 0, 0, false
+	}
+	i++
+
+	if i < limitIdx && nonTrivia[i].Kind == syntax.TokenPunct && nonTrivia[i].Text(sql) == "(" {
+		endColList := skipBalancedParensBefore(sql, nonTrivia, i, limitIdx)
+		if endColList < 0 {
+			return 0, 0, false
+		}
+		i = endColList + 1
+	}
+
+	if i >= limitIdx || nonTrivia[i].Kind != syntax.TokenIdent || !strings.EqualFold(nonTrivia[i].Text(sql), "AS") {
+		return 0, 0, false
+	}
+	i++
+
+	if i >= limitIdx || nonTrivia[i].Kind != syntax.TokenPunct || nonTrivia[i].Text(sql) != "(" {
+		return 0, 0, false
+	}
+
+	closeIdx := skipBalancedParensBefore(sql, nonTrivia, i, limitIdx)
+	if closeIdx < 0 {
+		return 0, 0, false
+	}
+
+	return closeIdx, int(nonTrivia[closeIdx].End), true
+}
+
+func skipBalancedParensBefore(sql string, nonTrivia []syntax.Token, openIdx, limitIdx int) int {
+	depth := 0
+	for i := openIdx; i < limitIdx; i++ {
+		if nonTrivia[i].Kind != syntax.TokenPunct {
+			continue
+		}
+		switch nonTrivia[i].Text(sql) {
+		case "(":
+			depth++
+		case ")":
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
+func enclosingCTENameBeforeOpenParen(sql string, nonTrivia []syntax.Token, openIdx int) (string, bool) {
+	if openIdx < 2 {
+		return "", false
+	}
+
+	if nonTrivia[openIdx-1].Kind != syntax.TokenIdent || !strings.EqualFold(nonTrivia[openIdx-1].Text(sql), "AS") {
+		return "", false
+	}
+
+	nameIdx := openIdx - 2
+	if nonTrivia[nameIdx].Kind == syntax.TokenPunct && nonTrivia[nameIdx].Text(sql) == ")" {
+		depth := 1
+		nameIdx--
+		for nameIdx >= 0 && depth > 0 {
+			if nonTrivia[nameIdx].Kind == syntax.TokenPunct {
+				switch nonTrivia[nameIdx].Text(sql) {
+				case ")":
+					depth++
+				case "(":
+					depth--
+				}
+			}
+			nameIdx--
+		}
+	}
+
+	if nameIdx < 0 || (nonTrivia[nameIdx].Kind != syntax.TokenIdent && nonTrivia[nameIdx].Kind != syntax.TokenBacktickIdent) {
+		return "", false
+	}
+
+	return nonTrivia[nameIdx].Text(sql), true
 }
 
 func extractPipeOutputColumns(rs googlesql.ResolvedStatementNode) []pipeColumnInfo {
 	switch s := rs.(type) {
 	case *googlesql.ResolvedQueryStmt:
+		outCols, _ := s.OutputColumnList()
+		return convertResolvedOutputColumns(outCols)
+	case *googlesql.ResolvedCreateTableAsSelectStmt:
+		outCols, _ := s.OutputColumnList()
+		return convertResolvedOutputColumns(outCols)
+	case *googlesql.ResolvedCreateViewStmt:
+		outCols, _ := s.OutputColumnList()
+		return convertResolvedOutputColumns(outCols)
+	case *googlesql.ResolvedCreateMaterializedViewStmt:
 		outCols, _ := s.OutputColumnList()
 		return convertResolvedOutputColumns(outCols)
 	case *googlesql.ResolvedGeneralizedQueryStmt:
@@ -707,21 +985,142 @@ func extractPipeOutputColumns(rs googlesql.ResolvedStatementNode) []pipeColumnIn
 	return nil
 }
 
+func detectEnclosingForInQueries(stmtSQL string, localOff int) []forLoopFrame {
+	if localOff <= 0 || localOff > len(stmtSQL) {
+		return nil
+	}
+
+	sub := stmtSQL[:localOff]
+	nt := tokscan.NonTrivia(syntax.Scan(sub))
+
+	var stack []forLoopFrame
+	for i := 0; i < len(nt); i++ {
+		if nt[i].Kind != syntax.TokenIdent || !strings.EqualFold(nt[i].Text(sub), "FOR") {
+			continue
+		}
+
+		if i > 0 && nt[i-1].Kind == syntax.TokenIdent && strings.EqualFold(nt[i-1].Text(sub), "END") {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+
+			continue
+		}
+
+		if vName, query, nextIdx, matched := parseForInLoopHeader(sub, nt, i); matched {
+			stack = append(stack, forLoopFrame{varName: vName, query: query})
+			i = nextIdx
+		}
+	}
+
+	return stack
+}
+
+func parseForInLoopHeader(sub string, nt []syntax.Token, i int) (varName, query string, nextIdx int, ok bool) {
+	if i+3 >= len(nt) {
+		return "", "", i, false
+	}
+	if (nt[i+1].Kind != syntax.TokenIdent && nt[i+1].Kind != syntax.TokenBacktickIdent) ||
+		nt[i+2].Kind != syntax.TokenIdent || !strings.EqualFold(nt[i+2].Text(sub), "IN") ||
+		nt[i+3].Kind != syntax.TokenPunct || nt[i+3].Text(sub) != "(" {
+		return "", "", i, false
+	}
+
+	depth := 1
+	j := i + 4
+	for j < len(nt) && depth > 0 {
+		if nt[j].Kind == syntax.TokenPunct {
+			switch nt[j].Text(sub) {
+			case "(":
+				depth++
+			case ")":
+				depth--
+			}
+		}
+		j++
+	}
+
+	if depth != 0 || j >= len(nt) || nt[j].Kind != syntax.TokenIdent || !strings.EqualFold(nt[j].Text(sub), "DO") {
+		return "", "", i, false
+	}
+
+	vName := strings.Trim(nt[i+1].Text(sub), "`")
+	qStart := int(nt[i+3].End)
+	qEnd := int(nt[j-1].Start)
+	if qEnd <= qStart {
+		return "", "", i, false
+	}
+
+	return vName, sub[qStart:qEnd], j, true
+}
+
+func (e *Engine) analyzeForLoopQueryColumnsWASM(snap *DocumentSnapshot, querySQL string) []pipeColumnInfo {
+	if cols, ok := e.parseAndAnalyzePipePrefixColsWASM(snap, querySQL); ok {
+		return cols
+	}
+
+	// Fallback: parse query AST and extract explicit/implicit SELECT aliases.
+	out, stmt, err := e.parseSingleStatementWASM(querySQL)
+	if err != nil || isNilNode(stmt) {
+		return nil
+	}
+	defer runtime.KeepAlive(out)
+
+	toks, mask := syntax.ScanWithFlags(querySQL)
+	flat, flatErr := sqlir.ExtractFlatASTLocked(querySQL, stmt, toks, mask)
+	if flatErr != nil || flat == nil {
+		return nil
+	}
+
+	qID := flat.ChildByKind(0, googlesql.ASTNodeKindAstQuery)
+	if qID == sqlir.InvalidNode {
+		return nil
+	}
+
+	names := extractSelectAliasesFromFlatQuery(flat, qID)
+	cols := make([]pipeColumnInfo, 0, len(names))
+	for _, nm := range names {
+		cols = append(cols, pipeColumnInfo{name: nm})
+	}
+
+	return cols
+}
+
 func convertResolvedOutputColumns(outCols []*googlesql.ResolvedOutputColumn) []pipeColumnInfo {
-	cols := make([]pipeColumnInfo, 0, len(outCols))
+	overlayCols := make([]catalog.OverlayColumn, 0, len(outCols))
+	typeStrings := make([]string, 0, len(outCols))
 	for _, oc := range outCols {
 		if isNilNode(oc) {
 			continue
 		}
 		name, _ := oc.Name()
-		rc, _ := oc.Column()
-		typStr := ""
-		if !isNilNode(rc) {
-			tp, _ := rc.Type()
-			typStr = formatGoogleSQLType(tp)
+		if name == "" {
+			continue
 		}
-		if name != "" {
-			cols = append(cols, pipeColumnInfo{name: name, typ: typStr})
+		rc, _ := oc.Column()
+		var tp googlesql.Googlesql_TypeNode
+		if !isNilNode(rc) {
+			tp, _ = rc.Type()
+		}
+		overlayCols = append(overlayCols, catalog.OverlayColumn{Name: name, Type: tp})
+		typeStrings = append(typeStrings, formatGoogleSQLType(tp))
+	}
+
+	if len(overlayCols) == 0 {
+		return nil
+	}
+
+	schema := catalog.NewOverlayTableMeta(catalog.TableRef{}, overlayCols, false).Schema
+	cols := make([]pipeColumnInfo, len(overlayCols))
+	for i, cm := range schema {
+		typ := typeStrings[i]
+		if typ == "" {
+			typ = cm.SQLType()
+		}
+		cols[i] = pipeColumnInfo{
+			name:   cm.Name,
+			typ:    typ,
+			fields: cm.Fields,
 		}
 	}
 
@@ -844,6 +1243,7 @@ func completeTokenFallback(
 	origOff int,
 	localOff int,
 	pipeCols []pipeColumnInfo,
+	forLoopScopes []forLoopScope,
 ) ([]CompletionItem, bool) {
 	if bt, inBT := inspectCursorBacktick(stmtSQL, nil, localOff); inBT {
 		if localOff > 0 && localOff <= len(stmtSQL) {
@@ -852,7 +1252,7 @@ func completeTokenFallback(
 			}
 		}
 
-		return completeBacktickTokenFallback(snap, stmtSQL, cleanStmtSQL, bt, origOff, pipeCols), true
+		return completeBacktickTokenFallback(snap, stmtSQL, cleanStmtSQL, bt, origOff, pipeCols, forLoopScopes), true
 	}
 
 	prefix := ""
@@ -860,12 +1260,12 @@ func completeTokenFallback(
 		prefix = stmtSQL[:localOff]
 	}
 
-	if items, ok := completeQualifiedFromTokens(snap, cleanStmtSQL, prefix); ok {
+	if items, ok := completeQualifiedFromTokens(snap, cleanStmtSQL, prefix, origOff, forLoopScopes); ok {
 		return items, true
 	}
 
 	if isAfterTableKeyword(prefix) {
-		return completeTablePathsFlat(snap, nil, nil), false
+		return completeTablePathsFlat(snap, nil, nil, origOff), false
 	}
 
 	if ptCtx, ok := detectPostTableFromTokens(prefix); ok {
@@ -888,17 +1288,160 @@ func completeTokenFallback(
 		})
 	}
 
-	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, pipeCols)
+	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, origOff, pipeCols)
+	items = append(items, completeWithExprVarsFromTokens(prefix)...)
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 	items = append(items, clauseKeywordCompletions()...)
 
 	return items, true
 }
 
+func completeWithExprVarsFromTokens(sqlPrefix string) []CompletionItem {
+	names := collectWithExprVarNamesFromTokens(sqlPrefix)
+	if len(names) == 0 {
+		return nil
+	}
+
+	items := make([]CompletionItem, 0, len(names))
+	for _, name := range names {
+		items = append(items, CompletionItem{
+			Label:    name,
+			Kind:     CompletionKindVariable,
+			Detail:   "WITH expression variable",
+			SortText: "0_" + name,
+		})
+	}
+
+	return items
+}
+
+func collectWithExprVarNamesFromTokens(sqlPrefix string) []string {
+	if sqlPrefix == "" {
+		return nil
+	}
+
+	nonTrivia := tokscan.NonTrivia(syntax.Scan(sqlPrefix))
+	if len(nonTrivia) == 0 {
+		return nil
+	}
+
+	stack := collectOpenWithExprFrames(sqlPrefix, nonTrivia)
+	if len(stack) == 0 {
+		return nil
+	}
+
+	var names []string
+	seen := make(map[string]struct{})
+	for _, startIdx := range slices.Backward(stack) {
+		names = extractWithFrameVarNames(sqlPrefix, nonTrivia, startIdx, seen, names)
+	}
+
+	return names
+}
+
+func collectOpenWithExprFrames(sqlPrefix string, nonTrivia []syntax.Token) []int {
+	type withFrame struct {
+		startTokIdx int
+		depth       int
+	}
+
+	var stack []withFrame
+	depth := 0
+	for i, tok := range nonTrivia {
+		if tok.Kind != syntax.TokenPunct {
+			continue
+		}
+
+		switch tok.Text(sqlPrefix) {
+		case "(", "[":
+			depth++
+			if tok.Text(sqlPrefix) == "(" && i > 0 && nonTrivia[i-1].Kind == syntax.TokenIdent &&
+				strings.EqualFold(nonTrivia[i-1].Text(sqlPrefix), "WITH") {
+				stack = append(stack, withFrame{startTokIdx: i + 1, depth: depth})
+			}
+		case ")", "]":
+			if len(stack) > 0 && stack[len(stack)-1].depth == depth {
+				stack = stack[:len(stack)-1]
+			}
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+
+	starts := make([]int, len(stack))
+	for i, f := range stack {
+		starts[i] = f.startTokIdx
+	}
+
+	return starts
+}
+
+func extractWithFrameVarNames(
+	sqlPrefix string,
+	nonTrivia []syntax.Token,
+	startTokIdx int,
+	seen map[string]struct{},
+	names []string,
+) []string {
+	relDepth := 0
+	itemStart := startTokIdx
+	for i := startTokIdx; i < len(nonTrivia); i++ {
+		tok := nonTrivia[i]
+		if tok.Kind != syntax.TokenPunct {
+			continue
+		}
+
+		switch tok.Text(sqlPrefix) {
+		case "(", "[":
+			relDepth++
+		case ")", "]":
+			if relDepth > 0 {
+				relDepth--
+			}
+		case ",":
+			if relDepth == 0 {
+				names = appendWithItemVarName(sqlPrefix, nonTrivia, itemStart, i, seen, names)
+				itemStart = i + 1
+			}
+		}
+	}
+
+	return names
+}
+
+func appendWithItemVarName(
+	sqlPrefix string,
+	nonTrivia []syntax.Token,
+	itemStart, commaIdx int,
+	seen map[string]struct{},
+	names []string,
+) []string {
+	if commaIdx-itemStart < 3 ||
+		nonTrivia[itemStart+1].Kind != syntax.TokenIdent ||
+		!strings.EqualFold(nonTrivia[itemStart+1].Text(sqlPrefix), "AS") {
+		return names
+	}
+
+	name, ok := tokscan.IdentValue(sqlPrefix, nonTrivia[itemStart])
+	if !ok {
+		return names
+	}
+
+	lower := strings.ToLower(name)
+	if _, dup := seen[lower]; !dup {
+		seen[lower] = struct{}{}
+		names = append(names, name)
+	}
+
+	return names
+}
+
 func appendTokenFallbackTableColumns(
 	items []CompletionItem,
 	snap *DocumentSnapshot,
 	cleanStmtSQL string,
+	origOff int,
 	pipeCols []pipeColumnInfo,
 ) []CompletionItem {
 	if len(pipeCols) > 0 || snap == nil {
@@ -907,12 +1450,9 @@ func appendTokenFallbackTableColumns(
 
 	if len(snap.TempTables) > 0 {
 		for _, t := range statementTablesFromTokens(cleanStmtSQL, nil) {
-			if len(t.parts) != 1 {
-				continue
-			}
-			for _, tt := range snap.TempTables {
-				if tt.Meta != nil && strings.EqualFold(tt.Ref.Table, t.parts[0]) {
-					items = append(items, completeColumnsOfTableMeta(tt.Meta, nil)...)
+			if len(t.parts) == 1 || (len(t.parts) == 2 && strings.EqualFold(t.parts[0], "_SESSION")) {
+				if meta := lookupTableMetaByPartsAt(snap, t.parts, origOff); meta != nil && meta.IsTemp {
+					items = append(items, completeColumnsOfTableMeta(meta, nil)...)
 				}
 			}
 		}
@@ -923,7 +1463,7 @@ func appendTokenFallbackTableColumns(
 	}
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
-	for _, ref := range extractTableRefsFromTokensWithTemps(cleanStmtSQL, defProj, defDS, snapshotTempTableNames(snap)) {
+	for _, ref := range extractTableRefsFromTokensWithTemps(cleanStmtSQL, defProj, defDS, snapshotTempTableNamesAt(snap, origOff)) {
 		if meta, ok := snap.Store.GetTable(ref); ok {
 			items = append(items, completeColumnsOfTableMeta(meta, nil)...)
 		}
@@ -939,6 +1479,7 @@ func completeBacktickTokenFallback(
 	bt cursorBacktick,
 	origOff int,
 	pipeCols []pipeColumnInfo,
+	forLoopScopes []forLoopScope,
 ) []CompletionItem {
 	beforeBT := stmtSQL[:bt.open]
 	if strings.IndexByte(bt.inner, '.') >= 0 {
@@ -947,13 +1488,13 @@ func completeBacktickTokenFallback(
 			return nil
 		}
 
-		items, _ := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, true)
+		items := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, origOff, true, forLoopScopes)
 
 		return items
 	}
 
 	if segs, hasDot := readTrailingDottedSegments(beforeBT); hasDot {
-		items, _ := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, true)
+		items := completeQualifiedSegmentsFromTokens(snap, cleanStmtSQL, beforeBT, segs, origOff, true, forLoopScopes)
 
 		return items
 	}
@@ -974,7 +1515,7 @@ func completeBacktickTokenFallback(
 		})
 	}
 
-	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, pipeCols)
+	items = appendTokenFallbackTableColumns(items, snap, cleanStmtSQL, origOff, pipeCols)
 
 	items = append(items, completeVariablesAndFunctions(snap, origOff)...)
 

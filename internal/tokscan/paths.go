@@ -98,7 +98,9 @@ func ReadDottedPathInto(cur *Cursor, partsDst []string, isStopIdent func(string)
 
 func validPathStart(src string, tok syntax.Token, isStopIdent func(string) bool) bool {
 	if tok.Kind == syntax.TokenBacktickIdent {
-		return strings.Trim(tok.Text(src), "`") != ""
+		val, ok := IdentValue(src, tok)
+
+		return ok && val != ""
 	}
 	if tok.Kind != syntax.TokenIdent {
 		return false
@@ -109,8 +111,8 @@ func validPathStart(src string, tok syntax.Token, isStopIdent func(string) bool)
 
 func appendSegmentParts(dst []string, src string, tok syntax.Token) []string {
 	if tok.Kind == syntax.TokenBacktickIdent {
-		raw := strings.Trim(tok.Text(src), "`")
-		if raw == "" {
+		raw, ok := IdentValue(src, tok)
+		if !ok || raw == "" {
 			return dst
 		}
 		for seg := range strings.SplitSeq(raw, ".") {
@@ -135,7 +137,12 @@ func ReadDottedPathBackward(src string, toks []syntax.Token, endIdx int) ([]stri
 		return nil, -1
 	}
 
-	parts := []string{strings.Trim(toks[idx].Text(src), "`")}
+	firstSeg, ok := IdentValue(src, toks[idx])
+	if !ok {
+		return nil, -1
+	}
+
+	parts := []string{firstSeg}
 	firstIdx := idx
 
 	for {
@@ -149,7 +156,12 @@ func ReadDottedPathBackward(src string, toks []syntax.Token, endIdx int) ([]stri
 			break
 		}
 
-		parts = append(parts, strings.Trim(toks[segIdx].Text(src), "`"))
+		segVal, ok := IdentValue(src, toks[segIdx])
+		if !ok {
+			break
+		}
+
+		parts = append(parts, segVal)
 		firstIdx = segIdx
 	}
 
@@ -170,20 +182,30 @@ func ReadDottedPathAround(src string, toks []syntax.Token, byteOff int) (DottedP
 	if !ok || !c.IsIdentAt(curIdx) {
 		return DottedPath{}, false
 	}
+	if _, ok := IdentValue(src, toks[curIdx]); !ok {
+		return DottedPath{}, false
+	}
 
 	lo := curIdx
 	for lo >= 2 && c.IsPunctAt(lo-1, ".") && c.IsIdentAt(lo-2) {
+		if _, ok := IdentValue(src, toks[lo-2]); !ok {
+			break
+		}
 		lo -= 2
 	}
 
 	hi := curIdx
 	for hi+2 < len(toks) && c.IsPunctAt(hi+1, ".") && c.IsIdentAt(hi+2) {
+		if _, ok := IdentValue(src, toks[hi+2]); !ok {
+			break
+		}
 		hi += 2
 	}
 
 	parts := make([]string, 0, (hi-lo)/2+1)
 	for i := lo; i <= hi; i += 2 {
-		parts = append(parts, strings.Trim(toks[i].Text(src), "`"))
+		val, _ := IdentValue(src, toks[i])
+		parts = append(parts, val)
 	}
 
 	return DottedPath{

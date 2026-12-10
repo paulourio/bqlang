@@ -302,3 +302,130 @@ func TestDocumentTablesMAJ01AndMAJ02Regressions(t *testing.T) {
 		})
 	}
 }
+
+func TestDocumentTablesTODO01To04AndExternalTable(t *testing.T) {
+	t.Parallel()
+
+	eng := newDocTablesEngine(t, "demo.events", "demo.Events", "seed")
+
+	tests := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "TODO-01 alias matches dataset",
+			sql:  "SELECT demo.id FROM demo.events AS demo;",
+			want: []string{
+				"0 read my-proj.demo.events meta=true",
+			},
+		},
+		{
+			name: "TODO-01 alias differs from dataset control",
+			sql:  "SELECT e.id FROM demo.events AS e;",
+			want: []string{
+				"0 read my-proj.demo.events meta=true",
+			},
+		},
+		{
+			name: "TODO-02 permanent table read after DROP TEMP TABLE",
+			sql: strings.Join([]string{
+				"CREATE TEMP TABLE events AS SELECT 1 AS id;",
+				"SELECT id FROM events;",
+				"DROP TABLE events;",
+				"SELECT id FROM `demo.events`;",
+				"CREATE TEMP TABLE _SESSION.events AS SELECT 2 AS id;",
+				"SELECT id FROM events;",
+				"DROP TABLE IF EXISTS _SESSION.events;",
+				"SELECT id FROM `demo.events`;",
+			}, "\n"),
+			want: []string{
+				"3 read my-proj.demo.events meta=true",
+				"7 read my-proj.demo.events meta=true",
+			},
+		},
+		{
+			name: "TODO-02 default dataset permanent table read after DROP TEMP TABLE",
+			sql: strings.Join([]string{
+				"CREATE TEMP TABLE seed AS SELECT 1 AS id;",
+				"SELECT id FROM seed;",
+				"DROP TABLE seed;",
+				"SELECT id FROM seed;",
+			}, "\n"),
+			want: []string{
+				"3 read my-proj.analytics.seed meta=true",
+			},
+		},
+		{
+			name: "TODO-02 BEGIN END intra-statement DROP TEMP TABLE",
+			sql: strings.Join([]string{
+				"BEGIN",
+				"  CREATE TEMP TABLE seed AS SELECT 1 AS id;",
+				"  SELECT id FROM seed;",
+				"  DROP TABLE seed;",
+				"  SELECT id FROM seed;",
+				"END;",
+			}, "\n"),
+			want: []string{
+				"0 read my-proj.analytics.seed meta=true",
+			},
+		},
+		{
+			name: "TODO-02 unparsed DROP TEMP TABLE",
+			sql: strings.Join([]string{
+				"CREATE TEMP TABLE seed AS SELECT 1 AS id;",
+				"DROP TABLE seed;",
+				"SELECT id FROM seed WHERE;",
+			}, "\n"),
+			want: []string{
+				"2 read my-proj.analytics.seed meta=true",
+			},
+		},
+		{
+			name: "TODO-03 case-distinct tables lower first",
+			sql:  "SELECT a.id, b.id FROM demo.events AS a JOIN demo.Events AS b ON a.id = b.id;",
+			want: []string{
+				"0 read my-proj.demo.events meta=true",
+				"0 read my-proj.demo.Events meta=true",
+			},
+		},
+		{
+			name: "TODO-03 case-distinct tables upper first",
+			sql:  "SELECT a.id, b.id FROM demo.Events AS a JOIN demo.events AS b ON a.id = b.id;",
+			want: []string{
+				"0 read my-proj.demo.Events meta=true",
+				"0 read my-proj.demo.events meta=true",
+			},
+		},
+		{
+			name: "TODO-04 implicit array join excluded",
+			sql:  "WITH seed AS (SELECT [1, 2] AS items) SELECT item FROM seed AS s CROSS JOIN s.items AS item;",
+			want: nil,
+		},
+		{
+			name: "TODO-04 correlated subquery array join excluded",
+			sql:  "WITH seed AS (SELECT [1, 2] AS items) SELECT (SELECT COUNT(*) FROM s.items AS x) FROM seed AS s;",
+			want: nil,
+		},
+		{
+			name: "P2-05 CREATE EXTERNAL TABLE write target",
+			sql:  "CREATE EXTERNAL TABLE ext_tbl (id INT64) OPTIONS (format = 'CSV', uris = ['gs://b/f.csv']);",
+			want: []string{
+				"0 write my-proj.analytics.ext_tbl meta=false",
+			},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			uri := fmt.Sprintf("file:///todo_doc_tables_%d.sql", i)
+			require.NoError(t, eng.OpenDocument(uri, tc.sql, 1, nil))
+
+			res, err := eng.DocumentTables(t.Context(), uri, nil)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.want, formatDocTables(res))
+		})
+	}
+}

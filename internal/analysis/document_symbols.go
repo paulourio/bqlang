@@ -182,6 +182,10 @@ func collectFlatStmtSymbols(flat *sqlir.FlatAST, id uint32) []stmtSymbol {
 		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 		q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
 		return namedFlatStmtSymbol(flat, id, nm, "VIEW", SymbolKindInterface, collectFlatStmtSymbols(flat, q))
+	case googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
+		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
+		q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
+		return namedFlatStmtSymbol(flat, id, nm, "MATERIALIZED VIEW", SymbolKindInterface, collectFlatStmtSymbols(flat, q))
 	case googlesql.ASTNodeKindAstCreateFunctionStatement:
 		fd := flat.ChildByKind(id, googlesql.ASTNodeKindAstFunctionDeclaration)
 		nm := sqlir.InvalidNode
@@ -189,6 +193,14 @@ func collectFlatStmtSymbols(flat *sqlir.FlatAST, id uint32) []stmtSymbol {
 			nm = flat.ChildByKind(fd, googlesql.ASTNodeKindAstPathExpression)
 		}
 		return namedFlatStmtSymbol(flat, id, nm, "FUNCTION", SymbolKindFunction, nil)
+	case googlesql.ASTNodeKindAstCreateTableFunctionStatement:
+		fd := flat.ChildByKind(id, googlesql.ASTNodeKindAstFunctionDeclaration)
+		nm := sqlir.InvalidNode
+		if fd != sqlir.InvalidNode {
+			nm = flat.ChildByKind(fd, googlesql.ASTNodeKindAstPathExpression)
+		}
+		q := flat.ChildByKind(id, googlesql.ASTNodeKindAstQuery)
+		return namedFlatStmtSymbol(flat, id, nm, "TABLE FUNCTION", SymbolKindFunction, collectFlatStmtSymbols(flat, q))
 	case googlesql.ASTNodeKindAstCreateProcedureStatement:
 		nm := flat.ChildByKind(id, googlesql.ASTNodeKindAstPathExpression)
 		body := flat.ChildByKind(id, googlesql.ASTNodeKindAstScript)

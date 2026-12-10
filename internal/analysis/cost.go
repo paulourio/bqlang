@@ -732,7 +732,7 @@ func appendStatementTableRefs(dst []catalog.TableRef, st *AnalyzedStatement, def
 }
 
 func isScriptDocument(snap *DocumentSnapshot) bool {
-	return len(snap.DeclaredVars) > 0 || len(snap.TempTables) > 0
+	return len(snap.DeclaredVars) > 0 || len(snap.TempTables) > 0 || len(snap.Routines) > 0
 }
 
 func wholeScriptDryRunSQL(snap *DocumentSnapshot) (string, bool) {

@@ -84,7 +84,22 @@ func applySnapshotDirectives(snap *DocumentSnapshot) {
 		}
 	}
 
-	ov := base.ResolveDirectivesWithTokens(snap.Text, snap.Tokens, snap.TriggerMask, snap.LineIndex, nil)
+	var stmtSpans []syntax.StatementSpan
+	if snap.Statements != nil {
+		stmtSpans = make([]syntax.StatementSpan, 0, len(snap.Statements))
+		for _, st := range snap.Statements {
+			if st == nil {
+				continue
+			}
+			stmtSpans = append(stmtSpans, syntax.StatementSpan{
+				Start:        st.OrigSpan.Start,
+				End:          st.OrigSpan.End,
+				HasSemicolon: st.HasSemicolon,
+			})
+		}
+	}
+
+	ov := base.ResolveDirectivesWithTokens(snap.Text, snap.Tokens, snap.TriggerMask, snap.LineIndex, stmtSpans)
 	if ov == nil {
 		return
 	}

@@ -47,12 +47,15 @@ func IdentValue(src string, tok syntax.Token) (string, bool) {
 	case syntax.TokenIdent:
 		return tok.Text(src), true
 	case syntax.TokenBacktickIdent:
+		if tok.Unclosed {
+			return "", false
+		}
 		raw := tok.Text(src)
-		if len(raw) < 2 || !strings.HasSuffix(raw, "`") {
+		if len(raw) < 2 || raw[0] != '`' || raw[len(raw)-1] != '`' {
 			return "", false
 		}
 
-		return raw[1 : len(raw)-1], true
+		return syntax.UnquoteBacktick(raw)
 	default:
 		return "", false
 	}

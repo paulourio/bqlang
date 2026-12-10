@@ -2447,6 +2447,12 @@ func hoverColumnRefFromFlatParserAST(snap *DocumentSnapshot, st *AnalyzedStateme
 		return nil
 	}
 
+	if len(parts) == 1 {
+		if h := hoverWithExprVarFlat(snap, st, flat, pe, parts[0], s, e); h != nil {
+			return h
+		}
+	}
+
 	ctes := collectFlatASTCTEs(flat)
 	fromItems := collectFlatEnclosingFromItems(snap, flat, pe)
 	if len(fromItems) == 0 {
@@ -2455,10 +2461,8 @@ func hoverColumnRefFromFlatParserAST(snap *DocumentSnapshot, st *AnalyzedStateme
 
 	// If cursor is on the qualifier prefix (e.g. `j` in `j.word_qty`), hover the CTE or table.
 	if len(parts) >= 2 {
-		if firstID := flat.ChildByKind(pe, googlesql.ASTNodeKindAstIdentifier); firstID != sqlir.InvalidNode {
-			if fs, fe, hasF := flat.NodeSpan(firstID); hasF && localOff >= fs && localOff < fe {
-				return hoverFlatParserQualifier(snap, st, flat, fromItems, ctes, parts[0], fs, fe)
-			}
+		if h, handled := hoverFlatParserQualifierAt(snap, st, flat, fromItems, ctes, pe, parts[0], localOff); handled {
+			return h
 		}
 	}
 
@@ -2482,6 +2486,29 @@ func hoverColumnRefFromFlatParserAST(snap *DocumentSnapshot, st *AnalyzedStateme
 	}
 
 	return makeResultCardHover(snap, st, colName, matched.sqlType, matched.roleTag, matched.exprSQL, matched.deps, s, e)
+}
+
+func hoverFlatParserQualifierAt(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	flat *sqlir.FlatAST,
+	fromItems []parserFromItem,
+	ctes map[string]sqlir.CTEEntry,
+	pe uint32,
+	qual string,
+	localOff int,
+) (*Hover, bool) {
+	firstID := flat.ChildByKind(pe, googlesql.ASTNodeKindAstIdentifier)
+	if firstID == sqlir.InvalidNode {
+		return nil, false
+	}
+
+	fs, fe, hasF := flat.NodeSpan(firstID)
+	if !hasF || localOff < fs || localOff >= fe {
+		return nil, false
+	}
+
+	return hoverFlatParserQualifier(snap, st, flat, fromItems, ctes, qual, fs, fe), true
 }
 
 func isFlatTablePathExpr(flat *sqlir.FlatAST, pe uint32) bool {
@@ -3025,4 +3052,164 @@ func flatParserSetOpLabel(flat *sqlir.FlatAST, stmtSQL string, so uint32) string
 	default:
 		return "UNION"
 	}
+}
+
+type withExprVarFlat struct {
+	name      string
+	identID   uint32
+	exprID    uint32
+	exprStart int
+	exprEnd   int
+}
+
+func collectWithExprVarsFlat(flat *sqlir.FlatAST, nodeID uint32) []withExprVarFlat {
+	if flat == nil || nodeID == sqlir.InvalidNode || int(nodeID) >= len(flat.Nodes) {
+		return nil
+	}
+
+	var out []withExprVarFlat
+	for cur := flat.Nodes[nodeID].Parent; cur != sqlir.InvalidNode; cur = flat.Nodes[cur].Parent {
+		if flat.Kind(cur) == googlesql.ASTNodeKindAstWithExpression {
+			out = appendWithExprVarsFromNode(flat, cur, nodeID, out)
+		}
+	}
+
+	return out
+}
+
+func appendWithExprVarsFromNode(flat *sqlir.FlatAST, withNode, nodeID uint32, out []withExprVarFlat) []withExprVarFlat {
+	varsList := flat.ChildByKind(withNode, googlesql.ASTNodeKindAstSelectList)
+	if varsList == sqlir.InvalidNode {
+		return out
+	}
+
+	inVarsList := flat.Contains(varsList, nodeID)
+	var cols []uint32
+	for c := flat.Nodes[varsList].FirstChild; c != sqlir.InvalidNode; c = flat.Nodes[c].NextSibling {
+		if flat.Kind(c) != googlesql.ASTNodeKindAstSelectColumn {
+			continue
+		}
+		if inVarsList && (c == nodeID || flat.Contains(c, nodeID)) {
+			break
+		}
+		cols = append(cols, c)
+	}
+
+	for _, sc := range slices.Backward(cols) {
+		if v, ok := extractWithExprVarFromSelectCol(flat, sc); ok {
+			out = append(out, v)
+		}
+	}
+
+	return out
+}
+
+func extractWithExprVarFromSelectCol(flat *sqlir.FlatAST, sc uint32) (withExprVarFlat, bool) {
+	al := flat.ChildByKind(sc, googlesql.ASTNodeKindAstAlias)
+	if al == sqlir.InvalidNode {
+		return withExprVarFlat{}, false
+	}
+	id := flat.ChildByKind(al, googlesql.ASTNodeKindAstIdentifier)
+	if id == sqlir.InvalidNode {
+		return withExprVarFlat{}, false
+	}
+	name := flat.IdentName(id)
+	if name == "" {
+		return withExprVarFlat{}, false
+	}
+
+	exprID := flat.Nodes[sc].FirstChild
+	var es, ee int
+	if exprID != sqlir.InvalidNode && flat.Kind(exprID) != googlesql.ASTNodeKindAstAlias {
+		es, ee, _ = flat.NodeSpan(exprID)
+	}
+
+	return withExprVarFlat{
+		name:      name,
+		identID:   id,
+		exprID:    exprID,
+		exprStart: es,
+		exprEnd:   ee,
+	}, true
+}
+
+func hoverWithExprVarFlat(
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	flat *sqlir.FlatAST,
+	pe uint32,
+	varName string,
+	s, e int,
+) *Hover {
+	for _, v := range collectWithExprVarsFlat(flat, pe) {
+		if !strings.EqualFold(v.name, varName) {
+			continue
+		}
+
+		sqlType := lookupWithExprVarType(st.FlatResolved, v)
+		return makeSimpleTypeHover(snap, st, v.name, sqlType, s, e)
+	}
+
+	return nil
+}
+
+func lookupWithExprVarType(frList []*sqlir.FlatResolved, v withExprVarFlat) string {
+	var fallback string
+	for _, fr := range frList {
+		if fr == nil {
+			continue
+		}
+
+		if tn, exact := lookupWithVarComputedType(fr, v); tn != "" {
+			if exact {
+				return tn
+			}
+			if fallback == "" {
+				fallback = tn
+			}
+		}
+
+		if fallback == "" {
+			fallback = lookupWithVarColumnType(fr, v.name)
+		}
+	}
+
+	return fallback
+}
+
+func lookupWithVarComputedType(fr *sqlir.FlatResolved, v withExprVarFlat) (typ string, exact bool) {
+	var fallback string
+	for _, cc := range fr.ComputedCols {
+		col, ok := fr.ColumnByID(cc.ColID)
+		if !ok || !strings.EqualFold(col.Name, v.name) {
+			continue
+		}
+		tn := fr.TypeName(col.TypeID)
+		if tn == "" {
+			continue
+		}
+		if v.exprEnd > v.exprStart && int(cc.ExprID) < len(fr.Exprs) {
+			ex := fr.Exprs[cc.ExprID]
+			if int(ex.Start) == v.exprStart && int(ex.End) == v.exprEnd {
+				return tn, true
+			}
+		}
+		if fallback == "" {
+			fallback = tn
+		}
+	}
+
+	return fallback, false
+}
+
+func lookupWithVarColumnType(fr *sqlir.FlatResolved, name string) string {
+	for i := range fr.Columns {
+		if strings.EqualFold(fr.Columns[i].Name, name) {
+			if tn := fr.TypeName(fr.Columns[i].TypeID); tn != "" {
+				return tn
+			}
+		}
+	}
+
+	return ""
 }

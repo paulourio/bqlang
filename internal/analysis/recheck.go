@@ -37,9 +37,10 @@ func (s *Snapshot) SemanticFailures() []StatementSemanticFailure {
 		return nil
 	}
 
-	defProj, defDS := snapshotDefaults(snap)
+	defProj, defDS := storeDefaultProjectDataset(snap)
 	temps := make(map[string]struct{})
 	overlayKeys := make(map[string]struct{})
+	priorSnapIdx := 0
 
 	var out []StatementSemanticFailure
 
@@ -48,19 +49,21 @@ func (s *Snapshot) SemanticFailures() []StatementSemanticFailure {
 			continue
 		}
 
-		addPriorSnapOverlays(snap.TempTables, st.OrigSpan.Start, overlayKeys, temps)
+		priorSnapIdx = addPriorSnapOverlays(snap.TempTables, priorSnapIdx, st.OrigSpan.Start, overlayKeys, temps)
 
 		if st.ParseErr != nil {
 			if st.SQL != "" {
 				addUnparsedTempTables(st.SQL, temps)
 			}
 			addOverlayTables(st.TempTables, overlayKeys, temps)
+			priorSnapIdx = skipPastSnapOverlays(snap.TempTables, priorSnapIdx, st.OrigSpan.End)
 
 			continue
 		}
 
 		if st.FlatAST == nil {
 			addOverlayTables(st.TempTables, overlayKeys, temps)
+			priorSnapIdx = skipPastSnapOverlays(snap.TempTables, priorSnapIdx, st.OrigSpan.End)
 
 			continue
 		}
@@ -77,6 +80,7 @@ func (s *Snapshot) SemanticFailures() []StatementSemanticFailure {
 
 		addFlatASTTempTables(st.FlatAST, temps)
 		addOverlayTables(st.TempTables, overlayKeys, temps)
+		priorSnapIdx = skipPastSnapOverlays(snap.TempTables, priorSnapIdx, st.OrigSpan.End)
 	}
 
 	return out
@@ -164,15 +168,7 @@ func extractStatementReadTables(
 		return nil
 	}
 
-	var innerOverlays map[string]struct{}
-	if len(st.InnerResults) > 0 && len(st.TempTables) > 0 {
-		innerOverlays = make(map[string]struct{}, len(st.TempTables))
-		for _, tt := range st.TempTables {
-			if k := tt.Ref.NormalizedKey(); k != "" {
-				innerOverlays[k] = struct{}{}
-			}
-		}
-	}
+	innerOverlays := collectInnerOverlayKeys(st)
 
 	seen := make(map[string]struct{}, len(tables))
 	var out []catalog.TableRef
@@ -187,20 +183,21 @@ func extractStatementReadTables(
 			continue
 		}
 
-		key := ref.NormalizedKey()
-		if _, isOverlay := overlayKeys[key]; isOverlay {
+		normKey := ref.NormalizedKey()
+		if _, isOverlay := overlayKeys[normKey]; isOverlay {
 			continue
 		}
 
-		if _, isInnerOverlay := innerOverlays[key]; isInnerOverlay {
+		if _, isInnerOverlay := innerOverlays[normKey]; isInnerOverlay {
 			continue
 		}
 
-		if _, dup := seen[key]; dup {
+		caseKey := casePreservingTableKey(ref)
+		if _, dup := seen[caseKey]; dup {
 			continue
 		}
 
-		seen[key] = struct{}{}
+		seen[caseKey] = struct{}{}
 		out = append(out, ref)
 	}
 
@@ -209,15 +206,35 @@ func extractStatementReadTables(
 
 func addPriorSnapOverlays(
 	snapTemps []TempTableInfo,
+	startIdx int,
 	stmtStart int,
 	overlayKeys map[string]struct{},
 	temps map[string]struct{},
-) {
-	for _, tt := range snapTemps {
-		if tt.OrigSpan.End > 0 && tt.OrigSpan.End <= stmtStart {
-			recordOverlayTable(tt, overlayKeys, temps)
+) int {
+	i := startIdx
+	for i < len(snapTemps) {
+		tt := snapTemps[i]
+		if tt.OrigSpan.End <= 0 || tt.OrigSpan.End > stmtStart {
+			break
 		}
+		recordOverlayTable(tt, overlayKeys, temps)
+		i++
 	}
+
+	return i
+}
+
+func skipPastSnapOverlays(snapTemps []TempTableInfo, startIdx, stmtEnd int) int {
+	i := startIdx
+	for i < len(snapTemps) {
+		tt := snapTemps[i]
+		if tt.OrigSpan.End <= 0 || tt.OrigSpan.End > stmtEnd {
+			break
+		}
+		i++
+	}
+
+	return i
 }
 
 func addOverlayTables(
@@ -235,6 +252,17 @@ func recordOverlayTable(
 	overlayKeys map[string]struct{},
 	temps map[string]struct{},
 ) {
+	if tt.Dropped {
+		if k := tt.Ref.NormalizedKey(); k != "" {
+			delete(overlayKeys, k)
+		}
+		if tt.IsTemp && tt.Ref.Table != "" {
+			delete(temps, strings.ToLower(tt.Ref.Table))
+		}
+
+		return
+	}
+
 	if k := tt.Ref.NormalizedKey(); k != "" {
 		overlayKeys[k] = struct{}{}
 	}
@@ -242,4 +270,25 @@ func recordOverlayTable(
 	if tt.Meta != nil && tt.Meta.IsTemp && tt.Ref.Table != "" {
 		temps[strings.ToLower(tt.Ref.Table)] = struct{}{}
 	}
+}
+
+func collectInnerOverlayKeys(st *AnalyzedStatement) map[string]struct{} {
+	if len(st.InnerResults) == 0 || len(st.TempTables) == 0 {
+		return nil
+	}
+
+	keys := make(map[string]struct{}, len(st.TempTables))
+	for _, tt := range st.TempTables {
+		k := tt.Ref.NormalizedKey()
+		if k == "" {
+			continue
+		}
+		if tt.Dropped {
+			delete(keys, k)
+		} else {
+			keys[k] = struct{}{}
+		}
+	}
+
+	return keys
 }

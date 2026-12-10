@@ -91,8 +91,13 @@ func scanWithClauseAt(
 			depth = idx.Scopes[scopeID].Depth
 		}
 
+		name, ok := IdentValue(src, nameTok)
+		if !ok {
+			break
+		}
+
 		out = append(out, CTE{
-			Name:         strings.Trim(nameTok.Text(src), "`"),
+			Name:         name,
 			NameStart:    int(nameTok.Start),
 			NameEnd:      int(nameTok.End),
 			NameIdx:      nameIdx,
@@ -120,8 +125,8 @@ func isCTENameToken(src string, tok syntax.Token, isValidName func(syntax.Token)
 	if !IsIdentOrBacktick(tok) {
 		return false
 	}
-	name := strings.Trim(tok.Text(src), "`")
-	if name == "" {
+	name, ok := IdentValue(src, tok)
+	if !ok || name == "" {
 		return false
 	}
 
@@ -400,13 +405,17 @@ func readOptionalAlias(
 	cur := NewCursor(src, nonTrivia)
 	if cur.EqualFoldAt(pos, "AS") && pos+1 < limit && IsIdentOrBacktick(nonTrivia[pos+1]) {
 		if isAliasStop == nil || nonTrivia[pos+1].Kind == syntax.TokenBacktickIdent || !isAliasStop(nonTrivia[pos+1].Text(src)) {
-			return strings.Trim(nonTrivia[pos+1].Text(src), "`"), true, pos + 2
+			if alias, ok := IdentValue(src, nonTrivia[pos+1]); ok {
+				return alias, true, pos + 2
+			}
 		}
 	}
 
 	if IsIdentOrBacktick(nonTrivia[pos]) {
 		if nonTrivia[pos].Kind == syntax.TokenBacktickIdent || isAliasStop == nil || !isAliasStop(nonTrivia[pos].Text(src)) {
-			return strings.Trim(nonTrivia[pos].Text(src), "`"), false, pos + 1
+			if alias, ok := IdentValue(src, nonTrivia[pos]); ok {
+				return alias, false, pos + 1
+			}
 		}
 	}
 

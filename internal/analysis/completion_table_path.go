@@ -655,7 +655,10 @@ func completeRootTablePath(
 		})
 	}
 
-	for _, tt := range snap.TempTables {
+	for _, tt := range activeTempTablesAt(snap, ec.origOff) {
+		if !tt.IsTemp && (tt.Meta == nil || !tt.Meta.IsTemp) {
+			continue
+		}
 		items = append(items, CompletionItem{
 			Label:        tt.Ref.Table,
 			LabelDetails: &CompletionItemLabelDetails{Description: "TEMP TABLE"},

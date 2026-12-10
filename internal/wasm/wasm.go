@@ -47,7 +47,9 @@ var (
 var (
 	mu sync.Mutex
 
-	sharedParserOpts *googlesql.ParserOptions
+	sharedParserOpts            *googlesql.ParserOptions
+	sharedExceptionAnalyzerOpts *googlesql.AnalyzerOptions
+	sharedExceptionAnalyzerTF   *googlesql.TypeFactory
 
 	ops          atomic.Uint64
 	pendingOps   atomic.Uint64
@@ -556,6 +558,39 @@ func configureAnalyzerOptions(ao *googlesql.AnalyzerOptions, tf *googlesql.TypeF
 	return nil
 }
 
+// SharedExceptionAnalyzerOptionsLocked returns the shared canonical
+// *googlesql.AnalyzerOptions with BigQuery @@error.* system variables
+// registered for use inside EXCEPTION WHEN ERROR THEN handlers.
+// Caller must hold WithLock.
+func SharedExceptionAnalyzerOptionsLocked() (*googlesql.AnalyzerOptions, error) {
+	if sharedExceptionAnalyzerOpts != nil && sharedExceptionAnalyzerTF != nil {
+		return sharedExceptionAnalyzerOpts, nil
+	}
+
+	tf, err := googlesql.NewTypeFactory()
+	if err != nil {
+		return nil, fmt.Errorf("wasm.SharedExceptionAnalyzerOptionsLocked type factory: %w", err)
+	}
+
+	ao, err := googlesql.NewAnalyzerOptions(DefaultLanguageOptions())
+	if err != nil {
+		return nil, fmt.Errorf("wasm.SharedExceptionAnalyzerOptionsLocked: %w", err)
+	}
+
+	if cfgErr := configureAnalyzerOptions(ao, tf); cfgErr != nil {
+		return nil, cfgErr
+	}
+
+	if err := RegisterBigQueryErrorSystemVariables(ao, tf); err != nil {
+		return nil, err
+	}
+
+	sharedExceptionAnalyzerOpts = ao
+	sharedExceptionAnalyzerTF = tf
+
+	return ao, nil
+}
+
 // RegisterBigQuerySystemVariables registers BigQuery @@system variables on opts.
 func RegisterBigQuerySystemVariables(opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) error {
 	if opts == nil {
@@ -602,15 +637,48 @@ func RegisterBigQuerySystemVariables(opts *googlesql.AnalyzerOptions, tf *google
 		{[]string{"script", "job_id"}, strType},
 		{[]string{"script", "label"}, strType},
 		{[]string{"script", "statement_text"}, strType},
-		{[]string{"error", "message"}, strType},
-		{[]string{"error", "stack_trace"}, strType},
-		{[]string{"error", "statement_text"}, strType},
-		{[]string{"error", "formatted_stack_trace"}, strType},
 	}
 
 	for _, v := range vars {
 		if err := opts.AddSystemVariable(v.path, v.typ); err != nil {
 			return fmt.Errorf("RegisterBigQuerySystemVariables %v: %w", v.path, err)
+		}
+	}
+
+	return nil
+}
+
+// RegisterBigQueryErrorSystemVariables registers BigQuery @@error.* system
+// variables on opts. These variables are valid only inside EXCEPTION WHEN ERROR
+// THEN handler blocks.
+func RegisterBigQueryErrorSystemVariables(opts *googlesql.AnalyzerOptions, tf *googlesql.TypeFactory) error {
+	if opts == nil {
+		return errors.New("RegisterBigQueryErrorSystemVariables: nil AnalyzerOptions")
+	}
+
+	if tf == nil {
+		var err error
+		tf, err = googlesql.NewTypeFactory()
+		if err != nil {
+			return fmt.Errorf("RegisterBigQueryErrorSystemVariables: %w", err)
+		}
+	}
+
+	strType, err := tf.GetString()
+	if err != nil {
+		return fmt.Errorf("RegisterBigQueryErrorSystemVariables string type: %w", err)
+	}
+
+	vars := [][]string{
+		{"error", "message"},
+		{"error", "stack_trace"},
+		{"error", "statement_text"},
+		{"error", "formatted_stack_trace"},
+	}
+
+	for _, path := range vars {
+		if err := opts.AddSystemVariable(path, strType); err != nil {
+			return fmt.Errorf("RegisterBigQueryErrorSystemVariables %v: %w", path, err)
 		}
 	}
 

@@ -96,7 +96,7 @@ func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTa
 		return inlineTable{}, false
 	}
 
-	defProj, defDS := snapshotDefaults(snap)
+	defProj, defDS := storeDefaultProjectDataset(snap)
 
 	meta, ok := snap.Store.GetTable(tableRefFromPath(parts, defProj, defDS))
 	if !ok || meta == nil || len(meta.Schema) == 0 {
@@ -135,21 +135,11 @@ func (t inlineTable) hasColumn(name string) bool {
 // quoteName backticks a column name that is not a plain identifier or that
 // a keyword would take.
 func quoteName(name string) string {
-	plain := name != ""
-	for i := range len(name) {
-		c := name[i]
-		if !isIdentByte(c) || (i == 0 && '0' <= c && c <= '9') {
-			plain = false
-
-			break
-		}
+	if _, kw := lookupUpperASCII(bareAliasExcludedKeywords, name); kw {
+		return syntax.QuoteBacktick(name)
 	}
 
-	if _, kw := lookupUpperASCII(bareAliasExcludedKeywords, name); kw || !plain {
-		return "`" + name + "`"
-	}
-
-	return name
+	return syntax.QuoteIdentIfNeeded(name)
 }
 
 // boilerplateSuggestions returns the column list or join column the

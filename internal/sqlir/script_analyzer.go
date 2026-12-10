@@ -9,28 +9,47 @@ import (
 
 	"github.com/paulourio/bqlang/catalog"
 	"github.com/paulourio/bqlang/internal/syntax"
+	"github.com/paulourio/bqlang/internal/wasm"
 )
 
-// DeclaredVarInfo records a DECLARE variable extracted from a script statement.
+// DeclaredVarInfo records a DECLARE or FOR...IN variable extracted from a script statement.
 type DeclaredVarInfo struct {
-	Name          string
-	TypeSQL       string
-	TypeName      string
-	LocalStart    int
-	LocalEnd      int
-	LocalScopeEnd int
-	OrigSpan      syntax.ByteSpan
-	BlockScoped   bool
-	ScopeSpan     syntax.ByteSpan
+	Name            string
+	TypeSQL         string
+	TypeName        string
+	Fields          []catalog.ColumnMeta
+	LocalStart      int
+	LocalEnd        int
+	LocalScopeStart int
+	LocalScopeEnd   int
+	OrigSpan        syntax.ByteSpan
+	BlockScoped     bool
+	ScopeSpan       syntax.ByteSpan
 }
 
-// TempTableInfo records a CREATE [TEMP] TABLE or ALTER TABLE overlay schema
-// extracted from a statement.
+// TempTableInfo records a CREATE [TEMP] TABLE, ALTER TABLE, or DROP TABLE
+// overlay event extracted from a statement.
 type TempTableInfo struct {
-	Ref       catalog.TableRef
-	Meta      *catalog.TableMeta
-	LocalSpan syntax.ByteSpan
-	OrigSpan  syntax.ByteSpan
+	Ref           catalog.TableRef
+	Meta          *catalog.TableMeta
+	LocalSpan     syntax.ByteSpan
+	OrigSpan      syntax.ByteSpan
+	StmtLocalSpan syntax.ByteSpan
+	StmtOrigSpan  syntax.ByteSpan
+	Dropped       bool
+	IsAlter       bool
+	IsTemp        bool
+}
+
+// RoutineDeclInfo records the declaration span of a script-defined routine
+// (FUNCTION, AGGREGATE FUNCTION, TABLE FUNCTION, PROCEDURE, or MODEL).
+type RoutineDeclInfo struct {
+	Kind          catalog.RoutineKind
+	Name          []string
+	LocalSpan     syntax.ByteSpan
+	OrigSpan      syntax.ByteSpan
+	StmtLocalSpan syntax.ByteSpan
+	StmtOrigSpan  syntax.ByteSpan
 }
 
 // InnerAnalyzeResult records per-statement analysis errors and ref resolution
@@ -95,6 +114,7 @@ type ScriptStatementResult struct {
 	DeclaredVars       []DeclaredVarInfo
 	TempTables         []TempTableInfo
 	Routines           []catalog.ScriptRoutine
+	RoutineDecls       []RoutineDeclInfo
 	HasExprPlaceholder bool
 }
 
@@ -137,15 +157,16 @@ type ScriptAnalyzer struct {
 	forLint         bool
 
 	// Declaration & overlay digest state (populated only when trackDecls is true).
-	declaredVars map[string]DeclaredVarInfo
-	allDeclVars  []DeclaredVarInfo
-	allTempTbls  []TempTableInfo
-	allRoutines  []catalog.ScriptRoutine
-	varHash      [32]byte
-	tblHash      [32]byte
-	routineHash  [32]byte
-	overlayCount uint64
-	overlayHash  [32]byte
+	declaredVars    map[string]DeclaredVarInfo
+	allDeclVars     []DeclaredVarInfo
+	allTempTbls     []TempTableInfo
+	allRoutines     []catalog.ScriptRoutine
+	allRoutineDecls []RoutineDeclInfo
+	varHash         [32]byte
+	tblHash         [32]byte
+	routineHash     [32]byte
+	overlayCount    uint64
+	overlayHash     [32]byte
 
 	// loopUntyped names the variables of enclosing FOR ... IN loops whose
 	// query failed to analyze; see catalog.IsUntypedLoopVariableError.
@@ -301,6 +322,15 @@ func (s *ScriptAnalyzer) Routines() []catalog.ScriptRoutine {
 	}
 
 	return slices.Clone(s.allRoutines)
+}
+
+// RoutineDecls returns a copy of all script routine declaration spans recorded so far.
+func (s *ScriptAnalyzer) RoutineDecls() []RoutineDeclInfo {
+	if s == nil || len(s.allRoutineDecls) == 0 {
+		return nil
+	}
+
+	return slices.Clone(s.allRoutineDecls)
 }
 
 func (s *ScriptAnalyzer) defaultProjectDataset() (string, string) {
@@ -484,6 +514,14 @@ func (s *ScriptAnalyzer) walkBeginEndLocked(
 		bs, be, hasSpan = astNodeByteRangeLocked(blk)
 	}
 
+	prevOpts := s.analyzerOpts
+	if excOpts, err := wasm.SharedExceptionAnalyzerOptionsLocked(); err == nil && excOpts != nil {
+		s.analyzerOpts = excOpts
+	}
+	defer func() {
+		s.analyzerOpts = prevOpts
+	}()
+
 	walkASTChildrenLocked(hl, func(child googlesql.ASTNode) {
 		h, ok := child.(*googlesql.ASTExceptionHandler)
 		if !ok || isNilASTNode(h) {
@@ -659,16 +697,7 @@ func (s *ScriptAnalyzer) bindForInVariableLocked(
 
 	out := s.analyzeSQLNodeLocked(querySQL, queryStmt, queryFlat, om, shadowStart, onResolved, res)
 
-	var (
-		recType googlesql.Googlesql_TypeNode
-		typed   bool
-	)
-	if out != nil {
-		if rs, rsErr := out.ResolvedStatement(); rsErr == nil && !isNilResolvedNode(rs) {
-			recType, typed = catalog.LoopRecordType(s.tf, rs)
-		}
-	}
-
+	recType, fields, typed := s.extractLoopRecordTypeLocked(out)
 	runtime.KeepAlive(out)
 	runtime.KeepAlive(parsed)
 
@@ -686,12 +715,70 @@ func (s *ScriptAnalyzer) bindForInVariableLocked(
 		return noop
 	}
 
+	if s.trackDecls {
+		s.recordForInDeclaredVarLocked(forIn, variable, qe, recType, fields, om, shadowStart, res)
+	}
+
 	s.catStale = true
 
 	return func() {
 		unbind()
 		s.catStale = true
 	}
+}
+
+func (s *ScriptAnalyzer) extractLoopRecordTypeLocked(out *googlesql.AnalyzerOutput) (googlesql.Googlesql_TypeNode, []catalog.ColumnMeta, bool) {
+	if out == nil {
+		return nil, nil, false
+	}
+
+	rs, rsErr := out.ResolvedStatement()
+	if rsErr != nil || isNilResolvedNode(rs) {
+		return nil, nil, false
+	}
+
+	recType, typed := catalog.LoopRecordType(s.tf, rs)
+	if !typed {
+		return nil, nil, false
+	}
+
+	var fields []catalog.ColumnMeta
+	if s.trackDecls {
+		fields = loopQueryColumnMetasLocked(rs)
+	}
+
+	return recType, fields, true
+}
+
+func loopQueryColumnMetasLocked(rs googlesql.ResolvedStatementNode) []catalog.ColumnMeta {
+	query, ok := rs.(*googlesql.ResolvedQueryStmt)
+	if !ok || isNilResolvedNode(query) {
+		return nil
+	}
+
+	cols, err := query.OutputColumnList()
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+
+	overlayCols := make([]catalog.OverlayColumn, 0, len(cols))
+	for _, oc := range cols {
+		if isNilResolvedNode(oc) {
+			continue
+		}
+		colName, _ := oc.Name()
+		rc, colErr := oc.Column()
+		if colErr != nil || isNilResolvedNode(rc) {
+			continue
+		}
+		tp, typeErr := rc.Type()
+		if typeErr != nil || isNilResolvedNode(tp) {
+			continue
+		}
+		overlayCols = append(overlayCols, catalog.OverlayColumn{Name: colName, Type: tp})
+	}
+
+	return catalog.NewOverlayTableMeta(catalog.TableRef{}, overlayCols, false).Schema
 }
 
 func (s *ScriptAnalyzer) walkStmtListLocked(
@@ -763,7 +850,8 @@ func (s *ScriptAnalyzer) analyzeSQLNodeLocked(
 	cat.SetCallArguments(-1)
 
 	if err != nil {
-		s.registerRoutineFromDeclarationLocked(flatAST, res)
+		s.registerRoutineFromDeclarationLocked(om, shadowStart, astStmt, flatAST, res)
+		s.dropUnresolvedTableIfDropStmtLocked(om, shadowStart, astStmt, res)
 	}
 
 	defProj, defDS := s.defaultProjectDataset()
@@ -782,6 +870,80 @@ func (s *ScriptAnalyzer) analyzeSQLNodeLocked(
 	}
 
 	return s.recordResolvedSuccessLocked(stmtSQL, astStmt, flatAST, out, cat, om, shadowStart, stmtUnresolved, stmtPending, onResolved, res)
+}
+
+func (s *ScriptAnalyzer) dropUnresolvedTableIfDropStmtLocked(
+	om *syntax.OffsetMap,
+	shadowStart int,
+	astStmt googlesql.ASTStatementNode,
+	res *ScriptStatementResult,
+) {
+	dropAST, ok := astStmt.(*googlesql.ASTDropStatement)
+	if !ok || isNilASTNode(dropAST) {
+		return
+	}
+
+	if sok, sokErr := dropAST.SchemaObjectKind(); sokErr != nil || sok != googlesql.SchemaObjectKindKTable {
+		return
+	}
+
+	nameNode, _ := dropAST.Name()
+	if isNilASTNode(nameNode) {
+		return
+	}
+
+	if namePath, pathErr := nameNode.ToIdentifierVector(); pathErr == nil {
+		s.dropOverlayTableLocked(om, shadowStart, astStmt, namePath, res)
+	}
+}
+
+func (s *ScriptAnalyzer) recordForInDeclaredVarLocked(
+	forIn *googlesql.ASTForInStatement,
+	variable *googlesql.ASTIdentifier,
+	qe int,
+	recType googlesql.Googlesql_TypeNode,
+	fields []catalog.ColumnMeta,
+	om *syntax.OffsetMap,
+	shadowStart int,
+	res *ScriptStatementResult,
+) {
+	name, err := variable.GetAsString()
+	if err != nil || name == "" {
+		return
+	}
+
+	var ls, le int
+	if vs, ve, hasVar := astNodeByteRangeLocked(variable); hasVar {
+		ls, le = vs, ve
+	}
+	os, oe := shadowSpanToBestOrig(om, shadowStart+ls, shadowStart+le)
+	scopeStartLocal := ls
+	scopeStartOrig := os
+	if qe > ls {
+		scopeStartLocal = qe
+		scopeStartOrig, _ = shadowSpanToBestOrig(om, shadowStart+qe, shadowStart+qe)
+	}
+
+	fs, fe, hasLoop := astNodeByteRangeLocked(forIn)
+	scopeEndOrig := oe
+	if hasLoop {
+		_, scopeEndOrig = shadowSpanToBestOrig(om, shadowStart+fs, shadowStart+fe)
+	}
+
+	info := DeclaredVarInfo{
+		Name:            name,
+		TypeName:        formatGoogleSQLTypeLocked(recType),
+		Fields:          fields,
+		LocalStart:      ls,
+		LocalEnd:        le,
+		LocalScopeStart: scopeStartLocal,
+		LocalScopeEnd:   fe,
+		OrigSpan:        syntax.ByteSpan{Start: os, End: oe},
+		BlockScoped:     true,
+		ScopeSpan:       syntax.ByteSpan{Start: scopeStartOrig, End: scopeEndOrig},
+	}
+	s.allDeclVars = append(s.allDeclVars, info)
+	res.DeclaredVars = append(res.DeclaredVars, info)
 }
 
 func (s *ScriptAnalyzer) handleAnalyzeErrorLocked(
@@ -889,7 +1051,7 @@ func (s *ScriptAnalyzer) recordResolvedSuccessLocked(
 	}
 
 	s.registerTempTableFromResolvedLocked(om, shadowStart, astStmt, rs, res)
-	s.registerRoutineFromResolvedLocked(rs, res)
+	s.registerRoutineFromResolvedLocked(om, shadowStart, astStmt, rs, res)
 	runtime.KeepAlive(out)
 
 	return out

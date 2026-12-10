@@ -727,7 +727,7 @@ func definitionFromTokens(
 	}
 
 	if tokIdx > 0 && nonTrivia[tokIdx-1].Kind == syntax.TokenPunct && nonTrivia[tokIdx-1].Text(st.SQL) == "." {
-		return []Location{}
+		return sessionTempDefinitionFromTokens(uri, snap, st, nonTrivia, tokIdx, curTok, targetName)
 	}
 
 	parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
@@ -750,10 +750,34 @@ func definitionFromTokens(
 
 	afterTableKW := info.tablePos[tokIdx] || isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, tokScopeIDs, tokIdx)
 	if followedByDot {
-		return resolveQualifiedTokenDef(uri, snap, st, curTok, targetName, afterTableKW, info)
+		return resolveQualifiedTokenDef(uri, snap, st, nonTrivia, tokIdx, curTok, targetName, afterTableKW, info)
 	}
 
-	return resolveStandaloneTokenDef(uri, snap, st, curTok, targetName, afterTableKW, ctes, info)
+	return resolveStandaloneTokenDef(uri, snap, st, nonTrivia, tokIdx, curTok, targetName, afterTableKW, ctes, info)
+}
+
+func sessionTempDefinitionFromTokens(
+	uri string,
+	snap *DocumentSnapshot,
+	st *AnalyzedStatement,
+	nonTrivia []syntax.Token,
+	tokIdx int,
+	curTok syntax.Token,
+	targetName string,
+) []Location {
+	if tokIdx >= 2 &&
+		nonTrivia[tokIdx-2].Kind == syntax.TokenIdent &&
+		strings.EqualFold(nonTrivia[tokIdx-2].Text(st.SQL), "_SESSION") {
+		parenIdx := tokscan.BuildParenScopeIndex(st.SQL, nonTrivia)
+		scopes := tokenScopesFromParenIndex(&parenIdx)
+		if isPrecededByTableKeyword(st.SQL, nonTrivia, scopes, parenIdx.TokScopeID, tokIdx-2) {
+			if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
+				return locs
+			}
+		}
+	}
+
+	return []Location{}
 }
 
 func resolveColTargetTokenDef(
@@ -782,6 +806,8 @@ func resolveQualifiedTokenDef(
 	uri string,
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
+	nonTrivia []syntax.Token,
+	tokIdx int,
 	curTok syntax.Token,
 	targetName string,
 	afterTableKW bool,
@@ -801,13 +827,15 @@ func resolveQualifiedTokenDef(
 		return []Location{}
 	}
 
-	return resolveLoopOrScriptTokenDef(uri, snap, st, curTok, targetName, info)
+	return resolveLoopOrScriptTokenDef(uri, snap, st, nonTrivia, tokIdx, curTok, targetName, info)
 }
 
 func resolveStandaloneTokenDef(
 	uri string,
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
+	nonTrivia []syntax.Token,
+	tokIdx int,
 	curTok syntax.Token,
 	targetName string,
 	afterTableKW bool,
@@ -823,7 +851,7 @@ func resolveStandaloneTokenDef(
 			}
 		}
 
-		if locs := lookupTempTableDefinition(uri, snap, targetName); len(locs) > 0 {
+		if locs := lookupTempTableDefinition(uri, snap, targetName, origOffsetForToken(snap, st, curTok)); len(locs) > 0 {
 			return locs
 		}
 
@@ -843,13 +871,15 @@ func resolveStandaloneTokenDef(
 		}
 	}
 
-	return resolveLoopOrScriptTokenDef(uri, snap, st, curTok, targetName, info)
+	return resolveLoopOrScriptTokenDef(uri, snap, st, nonTrivia, tokIdx, curTok, targetName, info)
 }
 
 func resolveLoopOrScriptTokenDef(
 	uri string,
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
+	nonTrivia []syntax.Token,
+	tokIdx int,
 	curTok syntax.Token,
 	targetName string,
 	info tokenAliasInfo,
@@ -872,16 +902,40 @@ func resolveLoopOrScriptTokenDef(
 		return []Location{}
 	}
 
-	origOff := int(curTok.Start)
-	if snap != nil && snap.Projected.OffsetMap != nil && st != nil {
-		origOff, _ = shadowSpanToBestOrig(snap.Projected.OffsetMap, st.ShadowSpan.Start+int(curTok.Start), st.ShadowSpan.Start+int(curTok.End))
-	}
+	origOff := origOffsetForToken(snap, st, curTok)
 
 	if locs := lookupScriptSymbolDefinition(uri, snap, targetName, origOff); len(locs) > 0 {
 		return locs
 	}
 
+	if tokIdx+1 < len(nonTrivia) && nonTrivia[tokIdx+1].Kind == syntax.TokenPunct && nonTrivia[tokIdx+1].Text(st.SQL) == "(" {
+		if locs := lookupRoutineDefinition(uri, snap, []string{targetName}, []catalog.RoutineKind{
+			catalog.RoutineScalarFunction,
+			catalog.RoutineAggregateFunction,
+			catalog.RoutineTableFunction,
+		}, origOff); len(locs) > 0 {
+			return locs
+		}
+	}
+
+	if tokIdx > 0 && nonTrivia[tokIdx-1].Kind == syntax.TokenIdent && strings.EqualFold(nonTrivia[tokIdx-1].Text(st.SQL), "CALL") {
+		if locs := lookupRoutineDefinition(uri, snap, []string{targetName}, []catalog.RoutineKind{
+			catalog.RoutineProcedure,
+		}, origOff); len(locs) > 0 {
+			return locs
+		}
+	}
+
 	return []Location{}
+}
+
+func origOffsetForToken(snap *DocumentSnapshot, st *AnalyzedStatement, curTok syntax.Token) int {
+	origOff := int(curTok.Start)
+	if snap != nil && snap.Projected.OffsetMap != nil && st != nil {
+		origOff, _ = shadowSpanToBestOrig(snap.Projected.OffsetMap, st.ShadowSpan.Start+int(curTok.Start), st.ShadowSpan.Start+int(curTok.End))
+	}
+
+	return origOff
 }
 
 func isOffsetInByteSpans(spans []syntax.ByteSpan, off int) bool {

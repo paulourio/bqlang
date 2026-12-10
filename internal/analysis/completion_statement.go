@@ -43,7 +43,7 @@ var createKinds = []statementKind{
 	{kind: "MATERIALIZED VIEW", orReplace: true, ifCheck: true},
 	{kind: "FUNCTION", orReplace: true, temp: true, ifCheck: true},
 	{kind: "AGGREGATE FUNCTION", orReplace: true, temp: true, ifCheck: true},
-	{kind: "TABLE FUNCTION", orReplace: true, ifCheck: true},
+	{kind: "TABLE FUNCTION", orReplace: true, temp: true, ifCheck: true},
 	{kind: "PROCEDURE", orReplace: true, ifCheck: true},
 	{kind: "SCHEMA", ifCheck: true},
 	{kind: "EXTERNAL SCHEMA", ifCheck: true},

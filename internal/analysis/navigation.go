@@ -3,6 +3,7 @@ package analysis
 import (
 	"context"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -578,7 +579,11 @@ func definitionFromPathExpr(
 ) ([]Location, bool) {
 	peParent := astParent(pe)
 	if _, isTP := peParent.(*googlesql.ASTTablePathExpression); isTP || isDMLTargetPath(peParent, pe) {
-		return definitionFromTablePathExpr(ctx, pe, name), true
+		return definitionFromTablePathExpr(ctx, pe, idNode, name), true
+	}
+
+	if locs, ok := definitionFromRoutineCall(ctx, peParent, pe, idNode); ok {
+		return locs, true
 	}
 
 	if isNonScriptPathExpr(peParent, pe) {
@@ -784,6 +789,10 @@ func definitionFromSingleIdentPath(
 	idNode *googlesql.ASTIdentifier,
 	name string,
 ) []Location {
+	if loc, ok := findEnclosingWithExprVarDefinition(ctx, pe, name); ok {
+		return []Location{loc}
+	}
+
 	if locs, handled := resolvedColumnRefDef(ctx, pe, idNode, name); handled {
 		return locs
 	}
@@ -3801,16 +3810,29 @@ func isDotStarQualifier(pe *googlesql.ASTPathExpression) bool {
 func definitionFromTablePathExpr(
 	ctx defASTContext,
 	pe *googlesql.ASTPathExpression,
+	idNode *googlesql.ASTIdentifier,
 	name string,
 ) []Location {
 	num, _ := pe.NumNames()
-	if num == 1 {
+	switch num {
+	case 1:
 		if loc, ok := findEnclosingCTEDefinition(ctx, pe, name); ok {
 			return []Location{loc}
 		}
 
-		if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, name); len(locs) > 0 {
+		if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
 			return locs
+		}
+	case 2:
+		n0, _ := pe.Name(0)
+		n1, _ := pe.Name(1)
+		if !isNilNode(n0) && !isNilNode(n1) {
+			n0Str, _ := n0.GetAsString()
+			if strings.EqualFold(n0Str, "_SESSION") && isSameASTNode(n1, idNode) {
+				if locs := lookupTempTableDefinition(ctx.uri, ctx.snap, name, ctx.origOff); len(locs) > 0 {
+					return locs
+				}
+			}
 		}
 	}
 
@@ -3823,6 +3845,10 @@ func definitionFromQualifierSegment(
 	pe *googlesql.ASTPathExpression,
 	name string,
 ) []Location {
+	if loc, ok := findEnclosingWithExprVarDefinition(ctx, pe, name); ok {
+		return []Location{loc}
+	}
+
 	if isMatchRecognizePatternVarRef(pe, name) {
 		return []Location{}
 	}
@@ -4665,8 +4691,6 @@ func matchCTEInWithClause(wc *googlesql.ASTWithClause, scopeNode googlesql.ASTNo
 	if entryIdx := withClauseEntryIndexContaining(wc, scopeNode); entryIdx >= 0 {
 		if rec, _ := wc.Recursive(); !rec {
 			limit = entryIdx
-		} else {
-			limit = entryIdx + 1
 		}
 	}
 
@@ -4698,8 +4722,10 @@ func declaredVarInScopeAt(dv DeclaredVarInfo, origOff int) bool {
 	if dv.OrigSpan.End > dv.OrigSpan.Start && origOff < dv.OrigSpan.Start {
 		return false
 	}
-	if dv.BlockScoped && dv.ScopeSpan.End > dv.ScopeSpan.Start && origOff >= dv.ScopeSpan.End {
-		return false
+	if dv.BlockScoped && dv.ScopeSpan.End > dv.ScopeSpan.Start {
+		if origOff < dv.ScopeSpan.Start || origOff >= dv.ScopeSpan.End {
+			return false
+		}
 	}
 
 	return true
@@ -4729,12 +4755,25 @@ func lookupScriptSymbolDefinition(uri string, snap *DocumentSnapshot, name strin
 		}}
 	}
 
-	return lookupTempTableDefinition(uri, snap, name)
+	return lookupTempTableDefinition(uri, snap, name, origOff)
 }
 
-func lookupTempTableDefinition(uri string, snap *DocumentSnapshot, name string) []Location {
-	for _, tt := range snap.TempTables {
-		if strings.EqualFold(tt.Ref.Table, name) && tt.OrigSpan.End > tt.OrigSpan.Start {
+func lookupTempTableDefinition(uri string, snap *DocumentSnapshot, name string, origOff int) []Location {
+	if snap == nil {
+		return nil
+	}
+
+	for _, tt := range slices.Backward(snap.TempTables) {
+		if (!tt.IsTemp && (tt.Meta == nil || !tt.Meta.IsTemp)) || !strings.EqualFold(tt.Ref.Table, name) {
+			continue
+		}
+		if origOff >= 0 && tempTableEffectiveEnd(tt) > origOff {
+			continue
+		}
+		if tt.Dropped {
+			return nil
+		}
+		if !tt.IsAlter && tt.OrigSpan.End > tt.OrigSpan.Start {
 			return []Location{{
 				URI:   uri,
 				Range: snap.LineIndex.RangeAt(tt.OrigSpan.Start, tt.OrigSpan.End),
@@ -4743,6 +4782,169 @@ func lookupTempTableDefinition(uri string, snap *DocumentSnapshot, name string) 
 	}
 
 	return nil
+}
+
+func definitionFromRoutineCall(
+	ctx defASTContext,
+	peParent googlesql.ASTNode,
+	pe *googlesql.ASTPathExpression,
+	idNode *googlesql.ASTIdentifier,
+) ([]Location, bool) {
+	var (
+		isCall    bool
+		wantKinds []catalog.RoutineKind
+	)
+
+	switch p := peParent.(type) {
+	case *googlesql.ASTFunctionCall:
+		fnPath, _ := p.Function()
+		if isSameASTNode(fnPath, pe) && !isRepairedDanglingDotPath(pe) {
+			isCall = true
+			wantKinds = []catalog.RoutineKind{catalog.RoutineScalarFunction, catalog.RoutineAggregateFunction}
+		}
+	case *googlesql.ASTTVF:
+		tvfName, _ := p.Name()
+		if isSameASTNode(tvfName, pe) {
+			isCall = true
+			wantKinds = []catalog.RoutineKind{catalog.RoutineTableFunction}
+		}
+	case *googlesql.ASTCallStatement:
+		procName, _ := p.ProcedureName()
+		if isSameASTNode(procName, pe) {
+			isCall = true
+			wantKinds = []catalog.RoutineKind{catalog.RoutineProcedure}
+		}
+	}
+
+	if !isCall {
+		return nil, false
+	}
+
+	last, _ := pe.LastName()
+	if !isSameASTNode(last, idNode) {
+		return []Location{}, true
+	}
+
+	parts, _ := pe.ToIdentifierVector()
+	if locs := lookupRoutineDefinition(ctx.uri, ctx.snap, parts, wantKinds, ctx.origOff); len(locs) > 0 {
+		return locs, true
+	}
+
+	return []Location{}, true
+}
+
+func lookupRoutineDefinition(
+	uri string,
+	snap *DocumentSnapshot,
+	parts []string,
+	wantKinds []catalog.RoutineKind,
+	origOff int,
+) []Location {
+	if snap == nil || len(parts) == 0 || len(snap.RoutineDecls) == 0 {
+		return nil
+	}
+
+	defProj, defDS := storeDefaultProjectDataset(snap)
+	for _, rd := range slices.Backward(snap.RoutineDecls) {
+		if len(wantKinds) > 0 && !slices.Contains(wantKinds, rd.Kind) {
+			continue
+		}
+		if origOff >= 0 && rd.OrigSpan.End > origOff {
+			continue
+		}
+		if !routineNameMatches(rd.Name, parts, defProj, defDS) {
+			continue
+		}
+		if rd.OrigSpan.End > rd.OrigSpan.Start {
+			return []Location{{
+				URI:   uri,
+				Range: snap.LineIndex.RangeAt(rd.OrigSpan.Start, rd.OrigSpan.End),
+			}}
+		}
+	}
+
+	return nil
+}
+
+func routineNameMatches(declName, callParts []string, defProj, defDS string) bool {
+	if len(declName) == len(callParts) {
+		for i := range declName {
+			if !strings.EqualFold(declName[i], callParts[i]) {
+				goto checkNormalized
+			}
+		}
+
+		return true
+	}
+
+checkNormalized:
+	if len(declName) <= 1 && len(callParts) <= 1 {
+		return false
+	}
+
+	declRef := tableRefFromPath(declName, defProj, defDS)
+	callRef := tableRefFromPath(callParts, defProj, defDS)
+
+	return declRef.Table != "" && declRef.NormalizedKey() == callRef.NormalizedKey()
+}
+
+func findEnclosingWithExprVarDefinition(
+	ctx defASTContext,
+	pe *googlesql.ASTPathExpression,
+	varName string,
+) (Location, bool) {
+	prevChild := googlesql.ASTNode(pe)
+	for cur := astParent(pe); !isNilNode(cur); cur = astParent(cur) {
+		we, ok := cur.(*googlesql.ASTWithExpression)
+		if !ok || isNilNode(we) {
+			prevChild = cur
+
+			continue
+		}
+
+		if vars, _ := we.Variables(); !isNilNode(vars) {
+			if loc, found := findWithExprVarDeclInList(ctx, vars, pe, varName, isSameASTNode(prevChild, vars)); found {
+				return loc, true
+			}
+		}
+
+		prevChild = cur
+	}
+
+	return Location{}, false
+}
+
+func findWithExprVarDeclInList(
+	ctx defASTContext,
+	vars *googlesql.ASTSelectList,
+	pe *googlesql.ASTPathExpression,
+	varName string,
+	inVarsList bool,
+) (Location, bool) {
+	n := astNumChildren(vars)
+	limit := n
+	if inVarsList {
+		for i := range n {
+			if isNodeWithinSubtree(pe)(astChild(vars, i), nil) {
+				limit = i
+
+				break
+			}
+		}
+	}
+
+	for i := limit - 1; i >= 0; i-- {
+		sc, ok := astChild(vars, i).(*googlesql.ASTSelectColumn)
+		if !ok || isNilNode(sc) {
+			continue
+		}
+		al, _ := sc.Alias()
+		if id := matchASTAliasIdent(al, nil); !isNilNode(id) && matchesIdentName(id, varName) {
+			return locationForASTNode(ctx, id)
+		}
+	}
+
+	return Location{}, false
 }
 
 func locationForASTNode(ctx defASTContext, n googlesql.ASTNode) (Location, bool) {

@@ -374,9 +374,8 @@ type Server struct {
 
 	serveMu     sync.Mutex
 	serveCancel context.CancelFunc
-
-	closeMu sync.Mutex
-	closed  bool
+	serving     bool
+	closed      bool
 }
 
 // NewServer creates a Server with a shared bqconfig.Loader, default catalog.Store,
@@ -547,8 +546,30 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	refreshCtx, refreshCancel := context.WithCancel(serveCtx)
 
 	s.serveMu.Lock()
+	if s.closed {
+		s.serveMu.Unlock()
+		refreshCancel()
+		serveCancel()
+
+		return nil
+	}
+	if s.serving {
+		s.serveMu.Unlock()
+		refreshCancel()
+		serveCancel()
+
+		return errors.New("lsp.Server.Serve: already serving")
+	}
+	s.serving = true
 	s.serveCancel = serveCancel
 	s.serveMu.Unlock()
+
+	defer func() {
+		s.serveMu.Lock()
+		s.serving = false
+		s.serveCancel = nil
+		s.serveMu.Unlock()
+	}()
 
 	tr := NewTransport(r, w)
 	cmdQueue := newCommandQueue()
@@ -615,9 +636,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 }
 
 func (s *Server) isClosed() bool {
-	s.closeMu.Lock()
+	s.serveMu.Lock()
 	closed := s.closed
-	s.closeMu.Unlock()
+	s.serveMu.Unlock()
 
 	return closed
 }
@@ -626,21 +647,19 @@ func (s *Server) isClosed() bool {
 // all server-owned catalog stores (leaving any injected ServerOptions.Store open).
 // It is safe to call multiple times and must not be called from Store callbacks.
 func (s *Server) Close() error {
-	s.closeMu.Lock()
+	s.serveMu.Lock()
 	if s.closed {
-		s.closeMu.Unlock()
+		s.serveMu.Unlock()
 
 		return nil
 	}
 	s.closed = true
-	s.closeMu.Unlock()
+	cancel := s.serveCancel
+	s.serveMu.Unlock()
 
 	s.cancelAllDryRunTimers()
 	s.cancelAllSemanticRecheckTimers()
 
-	s.serveMu.Lock()
-	cancel := s.serveCancel
-	s.serveMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}

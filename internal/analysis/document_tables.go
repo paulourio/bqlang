@@ -112,7 +112,7 @@ func (s *Snapshot) DocumentTables(ctx context.Context, extraRefs []string) (Docu
 
 	snap := s.snap
 
-	defProj, defDS := snapshotDefaults(snap)
+	defProj, defDS := storeDefaultProjectDataset(snap)
 	lookup := func(ref catalog.TableRef) *catalog.TableMeta {
 		if snap.Store == nil {
 			return nil
@@ -171,7 +171,7 @@ func documentStatementTables(
 		idx := statementIndexAt(starts, st.OrigSpan.Start)
 		for _, t := range tables {
 			ref := tableRefFromPath(t.parts, defProj, defDS)
-			key := fmt.Sprintf("%d\x00%s\x00%s", idx, t.role, ref.NormalizedKey())
+			key := fmt.Sprintf("%d\x00%s\x00%s", idx, t.role, casePreservingTableKey(ref))
 
 			if _, dup := seen[key]; dup || ref.Table == "" {
 				continue
@@ -191,16 +191,12 @@ func documentStatementTables(
 	return out
 }
 
-func snapshotDefaults(snap *DocumentSnapshot) (string, string) {
-	if snap.Store != nil {
-		return snap.Store.DefaultProject(), snap.Store.DefaultDataset()
-	}
-
-	if snap.Options != nil {
-		return snap.Options.DefaultProject, snap.Options.DefaultDataset
-	}
-
-	return "", ""
+func casePreservingTableKey(ref catalog.TableRef) string {
+	return catalog.TableRef{
+		Project: strings.ToLower(ref.Project),
+		Dataset: ref.Dataset,
+		Table:   ref.Table,
+	}.FullName()
 }
 
 // statementStarts returns the start offsets of the statements Statements
@@ -236,9 +232,10 @@ type statementTable struct {
 	role  TableRole
 }
 
-type localTempTable struct {
-	name       string
-	subtreeEnd uint32
+type localTempEvent struct {
+	name    string
+	nodeID  uint32
+	dropped bool
 }
 
 // statementTables classifies the table paths of one statement's AST. Nested
@@ -247,7 +244,7 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 	var out []statementTable
 
 	scope := a.Scope()
-	localTemps := collectLocalTempTables(a)
+	localEvents := collectLocalTempEvents(a)
 
 	// The scope's table refs include statement targets. Their roles come
 	// from the statement kind below, so they are skipped here.
@@ -260,30 +257,37 @@ func statementTables(a *sqlir.FlatAST, temps map[string]struct{}) []statementTab
 		}
 	}
 
+	for i := range a.Nodes {
+		id := uint32(i)
+
+		switch a.Kind(id) {
+		case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement,
+			googlesql.ASTNodeKindAstAlterTableStatement, googlesql.ASTNodeKindAstCreateSnapshotTableStatement,
+			googlesql.ASTNodeKindAstCreateExternalTableStatement:
+			out = appendWriteTarget(out, a, temps, localEvents, id, false)
+		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
+			googlesql.ASTNodeKindAstMergeStatement:
+			out = appendWriteTarget(out, a, temps, localEvents, id, true)
+		case googlesql.ASTNodeKindAstCreateTableStatement, googlesql.ASTNodeKindAstCreateViewStatement,
+			googlesql.ASTNodeKindAstCreateMaterializedViewStatement, googlesql.ASTNodeKindAstAuxLoadDataStatement:
+			if a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
+				out = appendWriteTarget(out, a, temps, localEvents, id, false)
+			}
+		default:
+		}
+	}
+
 	for _, tr := range scope.TableRefs() {
 		_, isTarget := targets[tr.PathNode]
-		if !isTarget && isDocumentTableRead(scope, tr, temps, localTemps) {
+		if !isTarget && isDocumentTableRead(a, scope, tr, temps, localEvents) {
 			out = append(out, statementTable{parts: tr.Parts, role: TableRoleRead})
 		}
 	}
 
 	for i := range a.Nodes {
 		id := uint32(i)
-
-		switch a.Kind(id) {
-		case googlesql.ASTNodeKindAstTableClause:
-			out = appendTableClauseRead(out, a, scope, temps, localTemps, id)
-		case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement:
-			out = appendWriteTarget(out, a, temps, localTemps, id, false)
-		case googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
-			googlesql.ASTNodeKindAstMergeStatement:
-			out = appendWriteTarget(out, a, temps, localTemps, id, true)
-		case googlesql.ASTNodeKindAstCreateTableStatement, googlesql.ASTNodeKindAstCreateViewStatement,
-			googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
-			if a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
-				out = appendWriteTarget(out, a, temps, localTemps, id, false)
-			}
-		default:
+		if a.Kind(id) == googlesql.ASTNodeKindAstTableClause {
+			out = appendTableClauseRead(out, a, scope, temps, localEvents, id)
 		}
 	}
 
@@ -295,7 +299,9 @@ func isTargetStatement(k googlesql.ASTNodeKind) bool {
 	case googlesql.ASTNodeKindAstInsertStatement, googlesql.ASTNodeKindAstTruncateStatement,
 		googlesql.ASTNodeKindAstUpdateStatement, googlesql.ASTNodeKindAstDeleteStatement,
 		googlesql.ASTNodeKindAstMergeStatement, googlesql.ASTNodeKindAstCreateTableStatement,
-		googlesql.ASTNodeKindAstCreateViewStatement, googlesql.ASTNodeKindAstCreateMaterializedViewStatement:
+		googlesql.ASTNodeKindAstCreateViewStatement, googlesql.ASTNodeKindAstCreateMaterializedViewStatement,
+		googlesql.ASTNodeKindAstAlterTableStatement, googlesql.ASTNodeKindAstAuxLoadDataStatement,
+		googlesql.ASTNodeKindAstCreateSnapshotTableStatement, googlesql.ASTNodeKindAstCreateExternalTableStatement:
 		return true
 	default:
 		return false
@@ -307,11 +313,11 @@ func appendTableClauseRead(
 	a *sqlir.FlatAST,
 	scope *sqlir.ScopeIndex,
 	temps map[string]struct{},
-	localTemps []localTempTable,
+	localEvents []localTempEvent,
 	id uint32,
 ) []statementTable {
 	p := firstChildPath(a, id)
-	if p == nil || isTempPathAt(temps, localTemps, p, id) {
+	if p == nil || isTempPathAt(temps, localEvents, p, id) {
 		return out
 	}
 
@@ -328,12 +334,12 @@ func appendWriteTarget(
 	out []statementTable,
 	a *sqlir.FlatAST,
 	temps map[string]struct{},
-	localTemps []localTempTable,
+	localEvents []localTempEvent,
 	stmt uint32,
 	reads bool,
 ) []statementTable {
 	p := firstChildPath(a, stmt)
-	if p == nil || isTempPathAt(temps, localTemps, p, stmt) {
+	if p == nil || isTempPathAt(temps, localEvents, p, stmt) {
 		return out
 	}
 
@@ -355,15 +361,16 @@ func firstChildPath(a *sqlir.FlatAST, id uint32) []string {
 }
 
 // isDocumentTableRead rejects the table paths that name no catalog table: a
-// CTE, a temp table, and a path starting with a table alias in scope, such
-// as the correlated array path u.tags.
+// CTE, a temp table, and a path starting with a preceding table alias in scope,
+// such as the correlated array path u.tags.
 func isDocumentTableRead(
+	a *sqlir.FlatAST,
 	scope *sqlir.ScopeIndex,
 	tr sqlir.TableRefEntry,
 	temps map[string]struct{},
-	localTemps []localTempTable,
+	localEvents []localTempEvent,
 ) bool {
-	if len(tr.Parts) == 0 || isTempPathAt(temps, localTemps, tr.Parts, tr.Node) {
+	if len(tr.Parts) == 0 || isTempPathAt(temps, localEvents, tr.Parts, tr.Node) {
 		return false
 	}
 
@@ -373,55 +380,94 @@ func isDocumentTableRead(
 		}
 	}
 
-	if len(tr.Parts) > 1 {
-		if _, isAlias := scope.LookupTableAlias(tr.Parts[0], tr.ScopeNode); isAlias {
-			return false
-		}
+	if len(tr.Parts) > 1 && isPrecedingTableAlias(a, scope, tr) {
+		return false
 	}
 
 	return true
 }
 
-func isTempPathAt(temps map[string]struct{}, localTemps []localTempTable, parts []string, nodeID uint32) bool {
-	if len(parts) == 0 {
-		return false
-	}
-
-	switch {
-	case len(parts) == 1:
-	case len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION"):
-	default:
-		return false
-	}
-
-	name := strings.ToLower(parts[len(parts)-1])
-	if _, ok := temps[name]; ok {
-		return true
-	}
-
-	for _, lt := range localTemps {
-		if lt.name == name && nodeID >= lt.subtreeEnd {
+func isPrecedingTableAlias(a *sqlir.FlatAST, scope *sqlir.ScopeIndex, tr sqlir.TableRefEntry) bool {
+	target := strings.ToLower(tr.Parts[0])
+	for _, entry := range scope.FromTables(tr.ScopeNode) {
+		if entry.LowerAlias == target && entry.Node < tr.Node {
 			return true
+		}
+	}
+
+	if a == nil || int(tr.ScopeNode) >= len(a.Nodes) {
+		return false
+	}
+
+	for cur := a.Nodes[tr.ScopeNode].Parent; cur != sqlir.InvalidNode; cur = a.Nodes[cur].Parent {
+		for _, entry := range scope.FromTables(cur) {
+			if entry.LowerAlias == target && entry.Node != tr.Node {
+				return true
+			}
 		}
 	}
 
 	return false
 }
 
-func collectLocalTempTables(a *sqlir.FlatAST) []localTempTable {
-	var out []localTempTable
+func isTempPathAt(temps map[string]struct{}, localEvents []localTempEvent, parts []string, nodeID uint32) bool {
+	if !isTempDeclParts(parts) {
+		return false
+	}
+
+	name := strings.ToLower(parts[len(parts)-1])
+	_, active := temps[name]
+
+	for _, ev := range localEvents {
+		if ev.name == name && nodeID >= ev.nodeID {
+			active = !ev.dropped
+		}
+	}
+
+	return active
+}
+
+func isTempDeclParts(parts []string) bool {
+	return len(parts) == 1 || (len(parts) == 2 && strings.EqualFold(parts[0], "_SESSION"))
+}
+
+func isDropTablePayload(payload string) bool {
+	kind, _, _ := strings.Cut(strings.TrimSpace(payload), "|")
+
+	return strings.EqualFold(kind, "TABLE")
+}
+
+func collectLocalTempEvents(a *sqlir.FlatAST) []localTempEvent {
+	var out []localTempEvent
 
 	for i := range a.Nodes {
 		id := uint32(i)
-		if a.Kind(id) != googlesql.ASTNodeKindAstCreateTableStatement || a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
-			continue
-		}
+		k := a.Kind(id)
+		switch k {
+		case googlesql.ASTNodeKindAstCreateTableStatement, googlesql.ASTNodeKindAstAuxLoadDataStatement:
+			if a.Nodes[id].Flags&sqlir.FlagTemp == 0 {
+				continue
+			}
 
-		if p := firstChildPath(a, id); len(p) > 0 {
-			out = append(out, localTempTable{
-				name:       strings.ToLower(p[len(p)-1]),
-				subtreeEnd: a.Nodes[id].SubtreeEnd,
-			})
+			if p := firstChildPath(a, id); isTempDeclParts(p) {
+				out = append(out, localTempEvent{
+					name:   strings.ToLower(p[len(p)-1]),
+					nodeID: a.Nodes[id].SubtreeEnd,
+				})
+			}
+		case googlesql.ASTNodeKindAstDropStatement:
+			if !isDropTablePayload(a.Payload(id)) {
+				continue
+			}
+
+			if p := firstChildPath(a, id); isTempDeclParts(p) {
+				out = append(out, localTempEvent{
+					name:    strings.ToLower(p[len(p)-1]),
+					nodeID:  id,
+					dropped: true,
+				})
+			}
+		default:
 		}
 	}
 
@@ -429,27 +475,60 @@ func collectLocalTempTables(a *sqlir.FlatAST) []localTempTable {
 }
 
 func addFlatASTTempTables(a *sqlir.FlatAST, temps map[string]struct{}) {
-	for _, lt := range collectLocalTempTables(a) {
-		temps[lt.name] = struct{}{}
+	for _, ev := range collectLocalTempEvents(a) {
+		if ev.dropped {
+			delete(temps, ev.name)
+		} else {
+			temps[ev.name] = struct{}{}
+		}
 	}
 }
 
 // addUnparsedTempTables scans an unparsed statement for CREATE [OR REPLACE]
-// (TEMP|TEMPORARY) TABLE [IF NOT EXISTS] <name> and records the temp table
-// name so subsequent statements do not report it as a catalog table.
+// (TEMP|TEMPORARY) TABLE [IF NOT EXISTS] <name> and DROP TABLE [IF EXISTS]
+// <name>, updating temps so subsequent statements track live temp tables.
 func addUnparsedTempTables(sql string, temps map[string]struct{}) {
 	nonTrivia := tokscan.NonTrivia(syntax.Scan(sql))
 	for i := 0; i < len(nonTrivia); i++ {
-		name, nextIdx, ok := matchCreateTempTableName(sql, nonTrivia, i)
-		if !ok {
+		if name, nextIdx, ok := matchCreateTempTableName(sql, nonTrivia, i); ok {
+			temps[name] = struct{}{}
+			if nextIdx > i {
+				i = nextIdx - 1
+			}
+
 			continue
 		}
 
-		temps[name] = struct{}{}
-		if nextIdx > i {
-			i = nextIdx - 1
+		if name, nextIdx, ok := matchDropTempTableName(sql, nonTrivia, i); ok {
+			delete(temps, name)
+			if nextIdx > i {
+				i = nextIdx - 1
+			}
 		}
 	}
+}
+
+func matchDropTempTableName(sql string, nonTrivia []syntax.Token, i int) (string, int, bool) {
+	if !isTokenKeyword(sql, nonTrivia, i, "DROP") {
+		return "", i, false
+	}
+
+	j := i + 1
+	if !isTokenKeyword(sql, nonTrivia, j, "TABLE") {
+		return "", i, false
+	}
+	j++
+
+	if isTokenKeyword(sql, nonTrivia, j, "IF") && isTokenKeyword(sql, nonTrivia, j+1, "EXISTS") {
+		j += 2
+	}
+
+	parts, nextIdx, _ := tokscan.ReadTablePath(sql, nonTrivia, j, isNonTableKeyword)
+	if isTempDeclParts(parts) {
+		return strings.ToLower(parts[len(parts)-1]), nextIdx, true
+	}
+
+	return "", nextIdx, false
 }
 
 func isTokenKeyword(sql string, nonTrivia []syntax.Token, idx int, kw string) bool {
