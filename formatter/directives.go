@@ -2,6 +2,7 @@ package formatter
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-googlesql"
@@ -215,6 +216,11 @@ func (p *printer) emitVerbatimStatements(
 			if bodyEnd, ok := beforeDirectiveLineBreak(p.inputOriginal, reg.EndByte, rawStart); ok && bodyEnd > rawEnd {
 				rawEnd = bodyEnd
 			}
+		} else if bodyEnd := trimTrailingSingleLineBreak(p.inputOriginal, reg.EndByte, rawStart); bodyEnd > rawEnd {
+			rawEnd = bodyEnd
+		}
+		if !hadTrailingSemi && rawEnd > origLastEnd && trailingVerbatimHasSemicolon(p.inputOriginal[origLastEnd:rawEnd]) {
+			hadTrailingSemi = true
 		}
 	} else {
 		p.moveBefore(firstNode)
@@ -309,6 +315,40 @@ func beforeDirectiveLineBreak(input string, pos, minPos int) (int, bool) {
 	default:
 		return pos, false
 	}
+}
+
+// trimTrailingSingleLineBreak trims at most one trailing line break from
+// input[minPos:pos] so unclosed `format off` regions preserve trailing indented
+// comments without adding an extra blank line on FlushLine.
+func trimTrailingSingleLineBreak(input string, pos, minPos int) int {
+	if pos <= minPos || pos > len(input) {
+		return pos
+	}
+	switch input[pos-1] {
+	case '\n':
+		if pos-2 >= minPos && input[pos-2] == '\r' {
+			return pos - 2
+		}
+
+		return pos - 1
+	case '\r':
+		return pos - 1
+	default:
+		return pos
+	}
+}
+
+func trailingVerbatimHasSemicolon(tail string) bool {
+	tokens := syntax.Scan(tail)
+	for _, tok := range slices.Backward(tokens) {
+		if tok.IsTrivia() {
+			continue
+		}
+
+		return tok.Kind == syntax.TokenPunct && tok.Text(tail) == ";"
+	}
+
+	return false
 }
 
 // extendVerbatimStart includes leading spaces/tabs on the statement's first

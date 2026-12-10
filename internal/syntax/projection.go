@@ -521,6 +521,7 @@ type projector struct {
 
 	buf              []byte
 	identBridgeStart int
+	caseDepth        int
 	segments         []offsetSegment
 	branches         []BranchSpan
 	exprs            []ExprPlaceholder
@@ -574,7 +575,9 @@ func (p *projector) run() {
 			if p.isBlanking() {
 				kind = segJinjaBlanked
 			}
-			p.appendBlanked(int(tok.Start), int(tok.End), kind)
+			// Jinja comments render to empty text, so single-line {# ... #}
+			// inside a composite identifier must keep identBridgeStart active.
+			p.appendBlankedKeepBridge(int(tok.Start), int(tok.End), kind)
 		case TokenJinjaRawBody:
 			p.appendBlanked(int(tok.Start), int(tok.End), segJinjaBlanked)
 		default:
@@ -593,18 +596,61 @@ func (p *projector) run() {
 }
 
 func (p *projector) copyAndTrackToken(i int, tok Token) {
+	bridged := false
 	if p.identBridgeStart >= 0 && p.identBridgeStart < len(p.buf) &&
 		(tok.Kind == TokenNumber || (tok.Kind == TokenIdent && !p.isSQLClauseOrOperatorKeywordAt(i))) {
 		p.bridgeBlankedIdentRun()
+		bridged = true
 	}
 	p.appendCopied(int(tok.Start), int(tok.End))
-	if tok.Kind == TokenIdent && !IsReservedKeyword(tok.Text(p.src)) {
-		p.identBridgeStart = len(p.buf)
-	} else {
-		p.identBridgeStart = -1
-	}
+	p.updateIdentBridgeAfterCopy(tok, bridged)
+	p.trackCaseDepth(tok)
 	p.trackStatementState(tok)
 	p.trackBatchState(tok)
+}
+
+func (p *projector) updateIdentBridgeAfterCopy(tok Token, bridged bool) {
+	if tok.Kind == TokenIdent && !IsReservedKeyword(tok.Text(p.src)) {
+		p.identBridgeStart = len(p.buf)
+
+		return
+	}
+	if bridged && tok.Kind == TokenNumber && isASCIIDigits(tok.Text(p.src)) {
+		p.identBridgeStart = len(p.buf)
+
+		return
+	}
+	p.identBridgeStart = -1
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (p *projector) trackCaseDepth(tok Token) {
+	if tok.Kind == TokenPunct && tok.Text(p.src) == ";" {
+		p.caseDepth = 0
+
+		return
+	}
+	if tok.Kind != TokenIdent {
+		return
+	}
+	word := tok.Text(p.src)
+	if strings.EqualFold(word, "CASE") {
+		p.caseDepth++
+	} else if strings.EqualFold(word, "END") && p.caseDepth > 0 {
+		p.caseDepth--
+	}
 }
 
 func isNonQueryBlockKeyword(kw string) bool {
@@ -1047,6 +1093,13 @@ func (p *projector) appendBlanked(origStart, origEnd int, kind segmentKind) {
 	if kind != segJinjaBlanked {
 		p.identBridgeStart = -1
 	}
+	p.appendBlankedKeepBridge(origStart, origEnd, kind)
+}
+
+func (p *projector) appendBlankedKeepBridge(origStart, origEnd int, kind segmentKind) {
+	if origStart >= origEnd {
+		return
+	}
 	shadowStart := len(p.buf)
 	for i := origStart; i < origEnd; i++ {
 		b := p.src[i]
@@ -1261,14 +1314,89 @@ func (p *projector) isTrailingSQLClauseKeyword(endIdx, origEnd int) bool {
 	return p.isSQLClauseOrOperatorKeywordAt(endIdx + 1)
 }
 
-func (p *projector) nextNonTriviaToken(from int) (Token, int, bool) {
+// nextProjectedSQLToken returns the next token after from that will appear in
+// the projected SQL stream, skipping whitespace, SQL/Jinja comments, Jinja
+// block tags, and blanked branches. For a {{ ... }} expression it returns the
+// opening TokenJinjaExprOpen along with its closing TokenJinjaExprClose index.
+func (p *projector) nextProjectedSQLToken(from int) (Token, int, bool) {
+	inBody := false
+	if p.members != nil {
+		_, inBody = p.enclosingMember()
+	}
+
+	sim := projectedLookahead{p: p, inBody: inBody}
 	for i := from; i < len(p.tokens); i++ {
-		if !p.tokens[i].IsTrivia() {
-			return p.tokens[i], i, true
+		tok := p.tokens[i]
+		if nextIdx, skipped := sim.skipTriviaOrBlock(i, tok); skipped {
+			i = nextIdx
+
+			continue
 		}
+		if sim.isBlanking() {
+			if tok.Kind == TokenJinjaExprOpen {
+				i = findExprCloseIdx(p.tokens, i)
+			}
+
+			continue
+		}
+		if tok.Kind == TokenJinjaExprOpen {
+			return tok, findExprCloseIdx(p.tokens, i), true
+		}
+
+		return tok, i, true
 	}
 
 	return Token{}, -1, false
+}
+
+type projectedLookahead struct {
+	p        *projector
+	inBody   bool
+	cloned   bool
+	simStack []projFrame
+}
+
+func (l *projectedLookahead) ensureCloned() {
+	if !l.cloned {
+		l.simStack = slices.Clone(l.p.stack)
+		l.cloned = true
+	}
+}
+
+func (l *projectedLookahead) activeStack() []projFrame {
+	if l.cloned {
+		return l.simStack
+	}
+
+	return l.p.stack
+}
+
+func (l *projectedLookahead) isBlanking() bool {
+	if l.cloned {
+		return isStackBlanking(l.simStack)
+	}
+
+	return l.p.isBlanking()
+}
+
+func (l *projectedLookahead) skipTriviaOrBlock(i int, tok Token) (int, bool) {
+	if tok.IsTrivia() || tok.Kind == TokenJinjaComment || tok.Kind == TokenJinjaRawBody {
+		if tok.Kind == TokenComment && len(l.activeStack()) > 0 {
+			l.ensureCloned()
+			l.simStack, _ = l.p.advanceSimStackComment(l.simStack, tok, false, l.inBody)
+		}
+
+		return i, true
+	}
+	if tok.Kind == TokenJinjaBlockOpen {
+		l.ensureCloned()
+		var closedIdx int
+		l.simStack, closedIdx, _, _ = l.p.advanceSimStackBlock(l.simStack, i, false, l.inBody)
+
+		return closedIdx, true
+	}
+
+	return i, false
 }
 
 func (p *projector) isSQLClauseOrOperatorKeywordAt(identIdx int) bool {
@@ -1282,11 +1410,11 @@ func (p *projector) isSQLClauseOrOperatorKeywordAt(identIdx int) bool {
 
 func isUnconditionalTrailingSQLKeyword(upper string) bool {
 	switch upper {
-	case "FROM", "WHERE", "HAVING", "QUALIFY", "LIMIT", "OFFSET", "WINDOW",
-		"UNION", "INTERSECT", "EXCEPT", "JOIN", "INNER", "LEFT", "RIGHT",
-		"FULL", "CROSS", "ON", "USING", "AS", "AND", "OR", "XOR",
+	case "FROM", "WHERE", "HAVING", "QUALIFY", "WINDOW",
+		"UNION", "INTERSECT", "EXCEPT", "JOIN",
+		"USING", "AS", "AND", "OR", "XOR",
 		"SELECT", "INTO", "BETWEEN", "LIKE", "RLIKE", "COLLATE",
-		"WHEN", "THEN", "ELSE", "END", "RETURNING", "FETCH":
+		"WHEN", "THEN", "ELSE", "RETURNING", "FETCH":
 		return true
 	default:
 		return false
@@ -1294,29 +1422,93 @@ func isUnconditionalTrailingSQLKeyword(upper string) bool {
 }
 
 func (p *projector) isContextSensitiveTrailingSQLKeyword(upper string, identIdx int) bool {
-	after, afterIdx, ok := p.nextNonTriviaToken(identIdx + 1)
+	if upper == "END" {
+		return p.caseDepth > 0
+	}
+
+	after, afterIdx, ok := p.nextProjectedSQLToken(identIdx + 1)
+	if upper == "ASC" || upper == "DESC" {
+		return p.isOrderDirFollower(after, ok)
+	}
+	if !ok {
+		return false
+	}
+
+	return p.matchContextKeywordFollower(upper, after, afterIdx)
+}
+
+func (p *projector) matchContextKeywordFollower(upper string, after Token, afterIdx int) bool {
 	switch upper {
 	case "ORDER", "GROUP", "PARTITION", "CLUSTER":
-		return ok && after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "BY")
+		return after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "BY")
+	case "FULL", "LEFT", "RIGHT":
+		return after.Kind == TokenIdent &&
+			(strings.EqualFold(after.Text(p.src), "JOIN") || strings.EqualFold(after.Text(p.src), "OUTER"))
+	case "INNER", "CROSS":
+		return after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "JOIN")
 	case "VALUES":
-		return ok && after.Kind == TokenPunct && after.Text(p.src) == "("
+		return (after.Kind == TokenPunct && after.Text(p.src) == "(") || after.Kind == TokenJinjaExprOpen
 	case "SET":
-		return ok && p.isSetAssignmentAfter(after, afterIdx)
+		return p.isSetAssignmentAfter(after, afterIdx)
 	case "IS":
-		return ok && after.Kind == TokenIdent && isTrailingIsPartner(after.Text(p.src))
+		return after.Kind == TokenIdent && isTrailingIsPartner(after.Text(p.src))
 	case "NOT":
-		return ok && after.Kind == TokenIdent && isTrailingNotPartner(after.Text(p.src))
+		return after.Kind == TokenIdent && isTrailingNotPartner(after.Text(p.src))
 	case "IN":
-		return ok && ((after.Kind == TokenPunct && after.Text(p.src) == "(") ||
-			(after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "UNNEST")))
+		return (after.Kind == TokenPunct && after.Text(p.src) == "(") ||
+			(after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "UNNEST"))
 	case "OVER":
-		return ok && ((after.Kind == TokenPunct && after.Text(p.src) == "(") ||
-			(after.Kind == TokenIdent && !IsReservedKeyword(after.Text(p.src))))
-	case "ASC", "DESC":
-		return p.isOrderDirFollower(after, ok)
+		return (after.Kind == TokenPunct && after.Text(p.src) == "(") ||
+			(after.Kind == TokenIdent && !IsReservedKeyword(after.Text(p.src)))
 	case "NULLS":
-		return ok && after.Kind == TokenIdent &&
+		return after.Kind == TokenIdent &&
 			(strings.EqualFold(after.Text(p.src), "FIRST") || strings.EqualFold(after.Text(p.src), "LAST"))
+	case "ON":
+		return p.isOnConditionStarter(after)
+	case "LIMIT":
+		return isLimitValueStarter(p.src, after)
+	case "OFFSET":
+		return isOffsetValueStarter(p.src, after)
+	case "ESCAPE":
+		return after.Kind == TokenString || after.Kind == TokenParam || after.Kind == TokenJinjaExprOpen
+	case "TABLESAMPLE":
+		return after.Kind == TokenIdent && strings.EqualFold(after.Text(p.src), "SYSTEM")
+	case "PIVOT", "UNPIVOT":
+		return after.Kind == TokenPunct && after.Text(p.src) == "("
+	default:
+		return false
+	}
+}
+
+func (p *projector) isOnConditionStarter(after Token) bool {
+	switch after.Kind {
+	case TokenBacktickIdent, TokenNumber, TokenString, TokenParam, TokenSysVar, TokenJinjaExprOpen:
+		return true
+	case TokenPunct:
+		return after.Text(p.src) == "("
+	case TokenIdent:
+		return !isUnconditionalTrailingSQLKeyword(strings.ToUpper(after.Text(p.src)))
+	default:
+		return false
+	}
+}
+
+func isLimitValueStarter(src string, after Token) bool {
+	if isOffsetValueStarter(src, after) {
+		return true
+	}
+
+	return after.Kind == TokenIdent && strings.EqualFold(after.Text(src), "ALL")
+}
+
+func isOffsetValueStarter(src string, after Token) bool {
+	switch after.Kind {
+	case TokenNumber, TokenParam, TokenJinjaExprOpen:
+		return true
+	case TokenPunct:
+		t := after.Text(src)
+
+		return t == "(" || t == "?"
 	default:
 		return false
 	}
@@ -1326,10 +1518,10 @@ func (p *projector) isSetAssignmentAfter(after Token, afterIdx int) bool {
 	if after.Kind == TokenPunct && after.Text(p.src) == "(" {
 		return true
 	}
-	if after.Kind != TokenIdent && after.Kind != TokenBacktickIdent {
+	if after.Kind != TokenIdent && after.Kind != TokenBacktickIdent && after.Kind != TokenJinjaExprOpen {
 		return false
 	}
-	after2, _, ok2 := p.nextNonTriviaToken(afterIdx + 1)
+	after2, _, ok2 := p.nextProjectedSQLToken(afterIdx + 1)
 	if !ok2 {
 		return false
 	}

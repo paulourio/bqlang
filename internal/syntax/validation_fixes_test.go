@@ -47,7 +47,16 @@ func TestValidationFixes_V1_4_ProjectSQLKeywordPaddingAndBlockComposite(t *testi
 			{"ORDER_BY", "SELECT {{ expr }}ORDER BY a", "__bqpls_expr_0__ ORDER BY a"},
 			{"GROUP_BY", "SELECT {{ expr }}GROUP BY a", "__bqpls_expr_0__ GROUP BY a"},
 			{"UPDATE_SET", "UPDATE {{ tbl }}SET a = 1 WHERE TRUE", "__bqpls_expr_0__ SET a = 1"},
+			{"UPDATE_SET_JINJA_COL", "UPDATE {{ tbl }}SET {{ col }} = 1 WHERE TRUE", "__bqpls_expr_0__ SET __bqpls_expr_1__ = 1"},
 			{"INSERT_VALUES", "INSERT INTO {{ tbl }}VALUES (1)", "__bqpls_expr_0__ VALUES (1)"},
+			{"NOT_FOLLOWED_BY_IF_IN", "SELECT {{ expr }}NOT {% if use_in %}IN (1, 2){% else %}LIKE 'a%'{% endif %} FROM tbl", "__bqpls_expr_0__ NOT "},
+			{"IS_FOLLOWED_BY_IF_NOT_NULL", "SELECT {{ expr }}IS {% if neg %}NOT {% endif %}NULL FROM tbl", "__bqpls_expr_0__ IS "},
+			{"IN_FOLLOWED_BY_IF_TUPLE", "SELECT {{ expr }}IN {% if prod %}(1, 2){% else %}(3, 4){% endif %} FROM tbl", "__bqpls_expr_0__ IN "},
+			{"ASC_FOLLOWED_BY_IF_NULLS", "SELECT a FROM tbl ORDER BY {{ expr }}ASC{% if nulls %} NULLS LAST{% endif %}", "__bqpls_expr_0__ ASC"},
+			{"CASE_END", "SELECT CASE WHEN a THEN {{ y }}END + 1 FROM tbl", "__bqpls_expr_0__ END + 1"},
+			{"TRAILING_TABLESAMPLE", "SELECT * FROM {{ tbl }}TABLESAMPLE SYSTEM (10 PERCENT)", "__bqpls_expr_0__ TABLESAMPLE SYSTEM"},
+			{"TRAILING_PIVOT", "SELECT * FROM {{ tbl }}PIVOT(SUM(x) FOR y IN ('a'))", "__bqpls_expr_0__ PIVOT("},
+			{"TRAILING_UNPIVOT", "SELECT * FROM {{ tbl }}UNPIVOT(x FOR y IN (a, b))", "__bqpls_expr_0__ UNPIVOT("},
 		}
 
 		for _, tc := range cases {
@@ -55,13 +64,23 @@ func TestValidationFixes_V1_4_ProjectSQLKeywordPaddingAndBlockComposite(t *testi
 				t.Parallel()
 				proj := parseShadow(t, tc.src)
 				assert.Contains(t, proj.SQL, tc.want)
+				for _, br := range proj.Branches {
+					bp := syntax.ProjectBranch(tc.src, nil, br)
+					_, err := googlesql.ParseScript(bp.SQL, bqlang.DefaultParserOptions(), bqlang.DefaultErrorMessageOptions())
+					require.NoError(t, err, "ProjectBranch(%q) -> %q", tc.src, bp.SQL)
+				}
 			})
 		}
 
-		// OVER keyword must still be separated from the placeholder rather than glued.
-		overSrc := "SELECT {{ fn }}OVER (PARTITION BY a) FROM tbl"
-		overProj := syntax.ProjectSQL(overSrc, syntax.Scan(overSrc))
-		assert.Contains(t, overProj.SQL, "__bqpls_expr_0__ OVER (PARTITION BY a)")
+		// Keywords that separate cleanly in ProjectSQL even when BigQuery grammar restricts the surrounding shape.
+		for _, tc := range []struct{ src, want string }{
+			{"SELECT {{ fn }}OVER (PARTITION BY a) FROM tbl", "__bqpls_expr_0__ OVER (PARTITION BY a)"},
+			{"INSERT INTO {{ tbl }}VALUES {{ row_tuple }}", "__bqpls_expr_0__ VALUES __bqpls_expr_1__"},
+			{`SELECT x LIKE {{ pat }}ESCAPE '\\' FROM tbl`, `__bqpls_expr_0__ ESCAPE '\\'`},
+		} {
+			proj := syntax.ProjectSQL(tc.src, syntax.Scan(tc.src))
+			assert.Contains(t, proj.SQL, tc.want)
+		}
 	})
 
 	t.Run("prefix composite identifiers whose suffix matches context-sensitive keyword stay glued", func(t *testing.T) {
@@ -80,6 +99,13 @@ func TestValidationFixes_V1_4_ProjectSQLKeywordPaddingAndBlockComposite(t *testi
 			{"table_group", "SELECT * FROM {{ env_prefix }}group", "__bqpls_expr_0__group"},
 			{"table_set", "SELECT * FROM {{ env_prefix }}set", "__bqpls_expr_0__set"},
 			{"table_values", "SELECT * FROM {{ env_prefix }}values", "__bqpls_expr_0__values"},
+			{"table_full", "SELECT * FROM {{ env_prefix }}full", "__bqpls_expr_0__full"},
+			{"expr_left", "SELECT {{ env_prefix }}left + 1 FROM tbl", "__bqpls_expr_0__left + 1"},
+			{"expr_right", "SELECT {{ env_prefix }}right + 1 FROM tbl", "__bqpls_expr_0__right + 1"},
+			{"expr_end", "SELECT {{ env_prefix }}end + 1 FROM tbl", "__bqpls_expr_0__end + 1"},
+			{"expr_on", "SELECT {{ env_prefix }}on + 1 FROM tbl", "__bqpls_expr_0__on + 1"},
+			{"expr_offset", "SELECT {{ env_prefix }}offset + 1 FROM tbl", "__bqpls_expr_0__offset + 1"},
+			{"expr_limit", "SELECT {{ env_prefix }}limit + 1 FROM tbl", "__bqpls_expr_0__limit + 1"},
 		}
 
 		for _, tc := range cases {
@@ -101,6 +127,13 @@ func TestValidationFixes_V1_4_ProjectSQLKeywordPaddingAndBlockComposite(t *testi
 			{"suffix_if_else", "SELECT events_{% if prod %}prod{% else %}dev{% endif %} AS e FROM tbl"},
 			{"prefix_if", "SELECT {% if pre %}pre_{% endif %}col + 1 FROM tbl"},
 			{"expr_then_if", "SELECT {{ a }}{% if v2 %}_v2{% endif %} + 1 FROM tbl"},
+			{"digit_bridge_table_alias", "SELECT * FROM events_202{% if y %}6{% else %}5{% endif %}_01 AS e"},
+			{"digit_bridge_expr_digits", "SELECT events_202{% if y %}6{% else %}5{% endif %}01 + 1 FROM tbl"},
+			{"jinja_comment_in_ident", "SELECT * FROM events_{# note #}prod AS e"},
+			{"jinja_comment_inside_if_ident", "SELECT * FROM events_{% if prod %}{# note #}prod{% else %}dev{% endif %} AS e"},
+			{"if_suffix_full", "SELECT * FROM load_{% if full %}full{% else %}inc{% endif %}"},
+			{"if_suffix_on", "SELECT flag_{% if on %}on{% else %}off{% endif %} + 1 FROM tbl"},
+			{"if_suffix_end", "SELECT ts_{% if end %}end{% else %}start{% endif %} + 1 FROM tbl"},
 		}
 
 		for _, tc := range cases {

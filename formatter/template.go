@@ -108,13 +108,22 @@ func toLowerASCIIByte(b byte) byte {
 }
 
 func (t *templatePlaceholders) newWithInput(e *extensions.TemplateElement, input string) *placeholderInfo {
-	return t.newWithContext(e, input, e.Start, e.End, nil, nil, 0, 0)
+	var prevByte byte
+	hasPrev := false
+	if e.Start > 0 && e.Start <= len(input) {
+		prevByte = input[e.Start-1]
+		hasPrev = true
+	}
+
+	return t.newWithContext(e, input, e.Start, e.End, prevByte, hasPrev, nil, nil, 0, 0)
 }
 
 func (t *templatePlaceholders) newWithContext(
 	e *extensions.TemplateElement,
 	origInput string,
 	origStart, origEnd int,
+	prevOutByte byte,
+	hasPrevOut bool,
 	tracker *prefixSlotTracker,
 	origTokens []syntax.Token,
 	elemLo, elemHi int,
@@ -123,16 +132,24 @@ func (t *templatePlaceholders) newWithContext(
 
 	switch e.Kind {
 	case ast.TemplateComment:
-		r = &placeholderInfo{
-			Element:     e,
-			Placeholder: eraseNonNewlines(e.Image),
-			Recoverable: false,
-			RevertKind:  revertNone,
+		if isCompositeTemplateComment(e, origInput, origStart, origEnd, prevOutByte, hasPrevOut) {
+			t.counter++
+			tok := t.makeName()
+			r = newInlinePlaceholder(e, tok)
+		} else {
+			r = &placeholderInfo{
+				Element:     e,
+				Placeholder: eraseNonNewlines(e.Image),
+				Recoverable: false,
+				RevertKind:  revertNone,
+			}
 		}
 	case ast.TemplateForBlock, ast.TemplateIfBlock:
 		t.counter++
 		tok := t.makeName()
-		r = newControlBlockPlaceholderWithContext(e, tok, origInput, origStart, origEnd, tracker, origTokens, elemLo, elemHi)
+		r = newControlBlockPlaceholderWithContext(
+			e, tok, origInput, origStart, origEnd, prevOutByte, hasPrevOut, tracker, origTokens, elemLo, elemHi,
+		)
 	case ast.TemplateVariable, ast.TemplateRawBlock:
 		t.counter++
 		tok := t.makeName()
@@ -573,8 +590,21 @@ func (t *templatePlaceholders) ApplyAll(
 	elems []*extensions.TemplateElement,
 	comms []*extensions.Comment,
 ) string {
+	out, _ := t.ApplyAllWithComments(input, elems, comms)
+
+	return out
+}
+
+// ApplyAllWithComments behaves like ApplyAll and also filters out inline
+// Jinja comments ({# ... #}) that were promoted into composite-identifier
+// placeholders so the comment printer does not emit them a second time.
+func (t *templatePlaceholders) ApplyAllWithComments(
+	input string,
+	elems []*extensions.TemplateElement,
+	comms []*extensions.Comment,
+) (string, []*extensions.Comment) {
 	if len(elems) == 0 {
-		return input
+		return input, comms
 	}
 
 	origInput := input
@@ -588,6 +618,8 @@ func (t *templatePlaceholders) ApplyAll(
 	cumDelta := 0
 	var lastOutByte byte
 	hasLastOut := false
+	prevWasPlaceholder := false
+	hasPromotedComment := false
 
 	for _, e := range elems {
 		origStart := e.Start
@@ -599,6 +631,7 @@ func (t *templatePlaceholders) ApplyAll(
 			out.WriteString(chunk)
 			lastOutByte = chunk[len(chunk)-1]
 			hasLastOut = true
+			prevWasPlaceholder = false
 		}
 
 		tracker.advanceTo(origStart)
@@ -610,8 +643,14 @@ func (t *templatePlaceholders) ApplyAll(
 			tokLo, tokHi = 0, 0
 		}
 
-		ph := t.newWithContext(e, origInput, origStart, origEnd, &tracker, origTokens, tokLo, tokHi)
+		ph := t.newWithContext(
+			e, origInput, origStart, origEnd, lastOutByte, prevWasPlaceholder && hasLastOut,
+			&tracker, origTokens, tokLo, tokHi,
+		)
 		ph.Original = origInput[origStart:origEnd]
+		if e.Kind == ast.TemplateComment && ph.Recoverable {
+			hasPromotedComment = true
+		}
 
 		written, padCount, delta := ph.formatReplacement(origEnd-origStart, lastOutByte, hasLastOut, origInput[origEnd:])
 		out.WriteString(written)
@@ -619,9 +658,11 @@ func (t *templatePlaceholders) ApplyAll(
 			writeSpaces(&out, padCount)
 			lastOutByte = ' '
 			hasLastOut = true
+			prevWasPlaceholder = false
 		} else if len(written) > 0 {
 			lastOutByte = written[len(written)-1]
 			hasLastOut = true
+			prevWasPlaceholder = ph.RevertKind == revertInline
 		}
 
 		e.Start = preStart
@@ -643,11 +684,40 @@ func (t *templatePlaceholders) ApplyAll(
 		out.WriteString(origInput[origCursor:])
 	}
 
+	if hasPromotedComment {
+		comms = t.filterPromotedComments(comms)
+	}
 	if cumDelta != 0 || t.hasAnyDelta() {
 		t.shiftComments(comms)
 	}
 
-	return out.String()
+	return out.String(), comms
+}
+
+func (t *templatePlaceholders) filterPromotedComments(comms []*extensions.Comment) []*extensions.Comment {
+	if len(comms) == 0 {
+		return comms
+	}
+
+	promoted := make(map[int]struct{})
+	for _, ph := range t.Placeholders {
+		if ph.Element != nil && ph.Element.Kind == ast.TemplateComment && ph.Recoverable {
+			promoted[ph.OrigStart] = struct{}{}
+		}
+	}
+	if len(promoted) == 0 {
+		return comms
+	}
+
+	filtered := make([]*extensions.Comment, 0, len(comms))
+	for _, c := range comms {
+		if _, skip := promoted[c.Start]; skip {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+
+	return filtered
 }
 
 func (t *templatePlaceholders) hasAnyDelta() bool {
@@ -769,7 +839,7 @@ func (p *placeholderInfo) isInlineComposite(prevByte byte, hasPrev bool, suffix 
 	switch p.Element.Kind {
 	case ast.TemplateVariable:
 		return true
-	case ast.TemplateIfBlock, ast.TemplateForBlock, ast.TemplateRawBlock:
+	case ast.TemplateIfBlock, ast.TemplateForBlock, ast.TemplateRawBlock, ast.TemplateComment:
 		if strings.ContainsAny(p.Original, "\r\n") {
 			return false
 		}
@@ -785,7 +855,97 @@ func isIdentOrTagStart(suffix string) bool {
 		return false
 	}
 
-	return isIdentByte(suffix[0]) || strings.HasPrefix(suffix, "{{") || strings.HasPrefix(suffix, "{%")
+	return isIdentByte(suffix[0]) ||
+		strings.HasPrefix(suffix, "{{") ||
+		strings.HasPrefix(suffix, "{%") ||
+		strings.HasPrefix(suffix, "{#")
+}
+
+func hasNonKeywordIdentPrefix(origInput string, origStart int, prevOutByte byte, prevWasPlaceholder bool) bool {
+	if origStart > 0 && origStart <= len(origInput) && isIdentByte(origInput[origStart-1]) {
+		i := origStart - 1
+		for i > 0 && isIdentByte(origInput[i-1]) {
+			i--
+		}
+		word := origInput[i:origStart]
+		if !isAlphaByte(word[0]) && word[0] != '_' {
+			return false
+		}
+
+		return !syntax.IsReservedKeyword(word)
+	}
+
+	return prevWasPlaceholder && isIdentByte(prevOutByte)
+}
+
+func hasNonKeywordIdentSuffix(origInput string, origEnd int) bool {
+	if origEnd < 0 || origEnd >= len(origInput) || !isIdentByte(origInput[origEnd]) {
+		return false
+	}
+	i := origEnd + 1
+	for i < len(origInput) && isIdentByte(origInput[i]) {
+		i++
+	}
+
+	return !syntax.IsReservedKeyword(origInput[origEnd:i])
+}
+
+func isCompositeIdentBody(body string) bool {
+	if body == "" {
+		return false
+	}
+	for i := 0; i < len(body); {
+		if isIdentByte(body[i]) {
+			i++
+
+			continue
+		}
+		if strings.HasPrefix(body[i:], "{{") {
+			closeRel := strings.Index(body[i+2:], "}}")
+			if closeRel < 0 {
+				return false
+			}
+			i += 2 + closeRel + 2
+
+			continue
+		}
+
+		return false
+	}
+
+	return true
+}
+
+func isCompositeTemplateComment(
+	e *extensions.TemplateElement,
+	origInput string,
+	origStart, origEnd int,
+	prevOutByte byte,
+	prevWasPlaceholder bool,
+) bool {
+	if origInput == "" || strings.ContainsAny(e.Image, "\r\n") {
+		return false
+	}
+	left := hasNonKeywordIdentPrefix(origInput, origStart, prevOutByte, prevWasPlaceholder)
+	right := hasNonKeywordIdentSuffix(origInput, origEnd) ||
+		(origEnd < len(origInput) && (strings.HasPrefix(origInput[origEnd:], "{{") || strings.HasPrefix(origInput[origEnd:], "{%")))
+
+	return left && right
+}
+
+func isAttachedCompositeControlBlock(
+	e *extensions.TemplateElement,
+	body, origInput string,
+	origStart, origEnd int,
+	prevOutByte byte,
+	prevWasPlaceholder bool,
+) bool {
+	if origInput == "" || strings.ContainsAny(e.Image, "\r\n") || !isCompositeIdentBody(body) {
+		return false
+	}
+
+	return hasNonKeywordIdentPrefix(origInput, origStart, prevOutByte, prevWasPlaceholder) ||
+		hasNonKeywordIdentSuffix(origInput, origEnd)
 }
 
 func (p *placeholderInfo) formatReplacement(
@@ -1331,6 +1491,8 @@ func newControlBlockPlaceholderWithContext(
 	e *extensions.TemplateElement,
 	tok, input string,
 	origStart, origEnd int,
+	prevOutByte byte,
+	prevWasPlaceholder bool,
 	tracker *prefixSlotTracker,
 	origTokens []syntax.Token,
 	elemLo, elemHi int,
@@ -1342,6 +1504,27 @@ func newControlBlockPlaceholderWithContext(
 		body = extractTemplateBlockBody(e.Image)
 	}
 	if body == "" {
+		if input != "" && e.AtLineBegin() &&
+			isStandaloneStatementSlotWithContext(input, origStart, origEnd, tracker) &&
+			(e.AtLineEnd() || onlyTriviaToLineEnd(input[origEnd:])) {
+			semi := ";"
+			if startsWithSemicolon(input[origEnd:]) {
+				semi = ""
+			}
+
+			return &placeholderInfo{
+				Element:     e,
+				Token:       tok,
+				Placeholder: "SELECT " + tok + semi,
+				Recoverable: true,
+				RevertKind:  revertSelectStmt,
+			}
+		}
+
+		return newInlinePlaceholder(e, tok)
+	}
+
+	if isAttachedCompositeControlBlock(e, body, input, origStart, origEnd, prevOutByte, prevWasPlaceholder) {
 		return newInlinePlaceholder(e, tok)
 	}
 

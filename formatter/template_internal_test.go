@@ -106,10 +106,19 @@ func TestValidationFixes_V3_1_TemplateBlockNestingBounds(t *testing.T) {
 		img := buildNested(maxTemplateBlockNestingDepth + 1)
 		assert.Empty(t, extractTemplateBlockBody(img))
 
-		ph := newTemplatePlaceholders(img)
-		elem := extensions.NewTemplateElement(ast.TemplateIfBlock, 0, len(img), img, img)
-		info := ph.newWithInput(elem, img)
-		assert.Equal(t, revertInline, info.RevertKind)
+		// Standalone slot falls back to an opaque SELECT placeholder so Format succeeds.
+		phStandalone := newTemplatePlaceholders(img)
+		elemStandalone := extensions.NewTemplateElement(ast.TemplateIfBlock, 0, len(img), img, img)
+		infoStandalone := phStandalone.newWithInput(elemStandalone, img)
+		assert.Equal(t, revertSelectStmt, infoStandalone.RevertKind)
+
+		// Inline expression slot falls back to an opaque inline placeholder.
+		inlineSQL := "SELECT " + img + " FROM tbl"
+		start := len("SELECT ")
+		phInline := newTemplatePlaceholders(inlineSQL)
+		elemInline := extensions.NewTemplateElement(ast.TemplateIfBlock, start, start+len(img), img, inlineSQL)
+		infoInline := phInline.newWithInput(elemInline, inlineSQL)
+		assert.Equal(t, revertInline, infoInline.RevertKind)
 	})
 
 	t.Run("depth_5000_bounded_allocations", func(t *testing.T) {

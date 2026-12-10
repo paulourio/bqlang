@@ -121,7 +121,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 	inputOriginal := input
 	if len(elems) > 0 {
 		placeholders = newTemplatePlaceholders(input)
-		input = placeholders.ApplyAll(input, elems, comms)
+		input, comms = placeholders.ApplyAllWithComments(input, elems, comms)
 	}
 
 	dirPlan, opts, skipped := f.prepareDirectivePlan(input, opts)

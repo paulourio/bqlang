@@ -112,6 +112,14 @@ func stepLineCommentJinjaAt(
 		if !yield(tag) {
 			return tag.End, true, LineCommentJinjaOK
 		}
+		if tag.Keyword == "raw" {
+			endRawPos := findEndRawTag(src[:limit], tag.End)
+			if endRawPos < 0 {
+				return limit, true, LineCommentJinjaOK
+			}
+
+			return endRawPos, false, LineCommentJinjaOK
+		}
 
 		return tag.End, false, LineCommentJinjaOK
 	default:

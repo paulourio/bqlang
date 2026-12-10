@@ -72,6 +72,26 @@ func TestValidationFixes_V1_2_CompositeIdentifiersWithControlOrRawBlocks(t *test
 			in:   "SELECT col_{% for s in suffixes %}{{ s }}{% endfor %} FROM tbl",
 			bad:  "col_ AS ",
 		},
+		{
+			name: "jinja_comment_inside_table_ident",
+			in:   "SELECT * FROM events_{# inline note #}prod",
+			bad:  "events_ AS ",
+		},
+		{
+			name: "keyword_branch_or_and_suffix",
+			in:   "SELECT op_{% if flag %}or{% else %}and{% endif %} FROM tbl",
+			bad:  "op_ {% if",
+		},
+		{
+			name: "keyword_branch_select_update_suffix",
+			in:   "SELECT is_{% if flag %}select{% else %}update{% endif %} FROM tbl",
+			bad:  "is_ ",
+		},
+		{
+			name: "keyword_branch_join_filter_suffix",
+			in:   "SELECT step_{% if flag %}join{% else %}filter{% endif %} FROM tbl",
+			bad:  "step_ ",
+		},
 	}
 
 	for _, tc := range noSpuriousAS {
@@ -90,6 +110,8 @@ func TestValidationFixes_V1_2_CompositeIdentifiersWithControlOrRawBlocks(t *test
 		{"prefix_if_with_operator", "SELECT {% if pre %}pre_{% endif %}col + 1 FROM tbl"},
 		{"long_var_then_if_with_operator", "SELECT {{ very_long_variable_name_12345 }}{% if v2 %}_v2{% endif %} + 1 FROM tbl"},
 		{"raw_block_with_operator", "SELECT col_{% raw %}RawPart{% endraw %} + 1 FROM tbl"},
+		{"jinja_comment_ident_with_alias", "SELECT * FROM events_{# inline note #}prod AS e"},
+		{"raw_block_prefix_with_expr_suffix", "SELECT {% raw %}raw_col{% endraw %}_{{ sfx }} FROM tbl"},
 	}
 
 	for _, tc := range withAliasOrOp {
@@ -155,13 +177,46 @@ func TestValidationFixes_V1_7_FormatOffPreservesLeadingIndentedComments(t *testi
 			in:   "-- file header\n\n-- bqlang: format off\n   -- inner indent\nSELECT   1;\n-- bqlang: format on\n",
 			want: "-- file header\n\n-- bqlang: format off\n   -- inner indent\nSELECT   1;\n-- bqlang: format on\n",
 		},
+		{
+			name: "semi_on_own_line_after_comment_inside_format_off",
+			in:   "-- bqlang: format off\nSELECT   1\n  -- comment before semi\n;\n-- bqlang: format on\nSELECT 2;\n",
+			want: "-- bqlang: format off\nSELECT   1\n  -- comment before semi\n;\n-- bqlang: format on\n\nSELECT 2;\n",
+		},
+		{
+			name: "unclosed_format_off_preserves_trailing_indented_comment",
+			in:   "-- bqlang: format off\n    -- leading 4 spaces\nselect   b   from   t2;\n    -- trailing 4 spaces\n",
+			want: "-- bqlang: format off\n    -- leading 4 spaces\nselect   b   from   t2;\n    -- trailing 4 spaces\n",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := assertFormatIdempotentAndValid(t, tc.in, false)
+			got := assertFormatIdempotentAndValid(t, tc.in, true)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestValidationFixes_P2_2_DeepNestedStandaloneBlockPreservedVerbatim(t *testing.T) {
+	t.Parallel()
+
+	buildNested := func(depth int) string {
+		var pre, post strings.Builder
+		for range depth {
+			pre.WriteString("{% if c %}\n")
+			post.WriteString("{% endif %}\n")
+		}
+
+		return pre.String() + "select   1   from   tbl;\n" + post.String()
+	}
+
+	for _, depth := range []int{32, 33, 40} {
+		t.Run(fmt.Sprintf("depth_%d", depth), func(t *testing.T) {
+			t.Parallel()
+			in := buildNested(depth)
+			got := assertFormatIdempotentAndValid(t, in, false)
+			assert.Equal(t, in, got)
 		})
 	}
 }

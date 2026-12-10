@@ -134,4 +134,18 @@ func TestValidationFixes_V3_2_ExtractAllLineCommentLinearScaling(t *testing.T) {
 			require.ErrorIs(t, err, extensions.ErrParseExtension, "src=%q", src)
 		}
 	})
+
+	t.Run("raw block inside line comment skips unclosed braces and non-tags", func(t *testing.T) {
+		cases := []string{
+			"{% if outer %}\n-- {% raw %} {{ unclosed {% not_a_tag %} {% endraw %} {% endif %}\n",
+			"{% if outer %}\n-- {% raw %}\nSELECT '{{ unclosed', '{% not_a_tag %}'\n-- {% endraw %}\n{% endif %}\n",
+		}
+		for _, src := range cases {
+			comms, elems, err := extensions.ExtractAll(src)
+			require.NoError(t, err, "src=%q", src)
+			assert.Empty(t, comms)
+			require.Len(t, elems, 1)
+			assert.Equal(t, ast.TemplateIfBlock, elems[0].Kind)
+		}
+	})
 }
