@@ -2,6 +2,15 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.28.2] - 2026-12-10
+
+### Fixed
+
+- Packages `internal/sqlir`, `linter`, and `internal/analysis` classify `TableScanInfo` entries by `TableScanUsage` (`TableScanInfo.IsDataReadScan`) so non-read `ResolvedTableScan` nodes no longer trigger false `BQP001`–`BQP003` diagnostics, inflate offline `DocumentCost` estimates, or interfere with `BQP004` scalar-CTE and `BQM002` bounded-scan checks: `CREATE TABLE ... CLONE`, `CREATE SNAPSHOT TABLE ... CLONE`, `CREATE TABLE ... COPY`, `CLONE DATA`, `CREATE`/`ALTER` `SEARCH` and `VECTOR` indexes, `CREATE`/`ALTER` row access policies, `CREATE PROPERTY GRAPH`, `CREATE VIEW`, `CREATE MATERIALIZED VIEW`, `CREATE TABLE FUNCTION`, `INSERT INTO` / `|> INSERT INTO` targets, and unconditional `TRUNCATE TABLE` are excluded from read-scan checks while preserving `Hover`, navigation, and `DocumentTables`.
+- `EvaluateScanPredicateStates` in `internal/sqlir` evaluates `MERGE` target partition and clustering pruning jointly across `ON` and target-reading `WHEN` clauses, pruning `WHEN MATCHED AND` and `ON FALSE ... WHEN NOT MATCHED BY SOURCE AND` patterns while blocking `ON`-only target pruning whenever an unguarded `WHEN NOT MATCHED BY SOURCE` clause is present.
+- `ScriptOverlay` in `internal/sqlir` preserves schemas, `PARTITION BY`, `CLUSTER BY`, and `OPTIONS(require_partition_filter = ...)` across `CREATE TABLE` (`CLONE`, `COPY`, `LIKE`, explicit DDL), `CREATE`/`DROP SNAPSHOT TABLE`, and `ALTER TABLE ... SET OPTIONS`, fixing zero-column overlay errors on script clones and copies; rule `BQP016` also flags explicit `require_partition_filter = FALSE` on `CLONE` and `LIKE` statements.
+- `ScopeIndex` and `DocumentTables` index `CREATE [EXTERNAL] TABLE ... LIKE`, `CREATE`/`ALTER` indexes, `CREATE`/`ALTER`/`DROP` row access policies, `LOAD DATA`, `FOREIGN KEY ... REFERENCES`, and `CLONE DATA` table paths so `bqlint --bigquery-api` prewarms them on a cold store and table roles stay accurate.
+
 ## [1.28.1] - 2026-12-10
 
 ### Fixed
