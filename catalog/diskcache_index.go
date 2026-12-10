@@ -217,32 +217,42 @@ type friendlyLowerTableSQL struct {
 	addColSQL string
 	selectSQL string
 	updateSQL string
+	indexName string
+	indexSQL  string
 }
 
 var friendlyLowerTables = []friendlyLowerTableSQL{
 	{
 		name:      "project_cache",
 		addColSQL: `ALTER TABLE project_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
-		selectSQL: `SELECT rowid, friendly_name FROM project_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM project_cache WHERE rowid > ? AND friendly_name != '' AND friendly_lower = '' ORDER BY rowid ASC LIMIT ?`,
 		updateSQL: `UPDATE project_cache SET friendly_lower = ? WHERE rowid = ?`,
 	},
 	{
 		name:      "dataset_list_entry_cache",
 		addColSQL: `ALTER TABLE dataset_list_entry_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
-		selectSQL: `SELECT rowid, friendly_name FROM dataset_list_entry_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM dataset_list_entry_cache WHERE rowid > ? AND friendly_name != '' AND friendly_lower = '' ORDER BY rowid ASC LIMIT ?`,
 		updateSQL: `UPDATE dataset_list_entry_cache SET friendly_lower = ? WHERE rowid = ?`,
 	},
 	{
 		name:      "table_list_entry_cache",
 		addColSQL: `ALTER TABLE table_list_entry_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
-		selectSQL: `SELECT rowid, friendly_name FROM table_list_entry_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM table_list_entry_cache WHERE rowid > ? AND friendly_name != '' AND friendly_lower = '' ORDER BY rowid ASC LIMIT ?`,
 		updateSQL: `UPDATE table_list_entry_cache SET friendly_lower = ? WHERE rowid = ?`,
+		indexName: "idx_table_list_entry_friendly",
+		indexSQL: `CREATE INDEX IF NOT EXISTS idx_table_list_entry_friendly
+			   ON table_list_entry_cache (dataset_lower, friendly_lower, project_lower)
+			   WHERE friendly_lower != ''`,
 	},
 	{
 		name:      "table_cache",
 		addColSQL: `ALTER TABLE table_cache ADD COLUMN friendly_lower TEXT NOT NULL DEFAULT ''`,
-		selectSQL: `SELECT rowid, friendly_name FROM table_cache WHERE friendly_name != '' AND friendly_lower = ''`,
+		selectSQL: `SELECT rowid, friendly_name FROM table_cache WHERE rowid > ? AND friendly_name != '' AND friendly_lower = '' ORDER BY rowid ASC LIMIT ?`,
 		updateSQL: `UPDATE table_cache SET friendly_lower = ? WHERE rowid = ?`,
+		indexName: "idx_table_cache_friendly",
+		indexSQL: `CREATE INDEX IF NOT EXISTS idx_table_cache_friendly
+			   ON table_cache (dataset_lower, friendly_lower, project_lower)
+			   WHERE friendly_lower != ''`,
 	},
 }
 
@@ -282,23 +292,65 @@ func ensureV6FriendlyLowerSchema(ctx context.Context, db *sql.DB, forceBackfill 
 				return err
 			}
 		}
+		if tbl.indexSQL != "" {
+			if _, err := db.ExecContext(ctx, tbl.indexSQL); err != nil {
+				return fmt.Errorf("create partial %s: %w", tbl.indexName, err)
+			}
+		}
 	}
 
 	return nil
 }
 
+type friendlyLowerRowUpdate struct {
+	rowID int64
+	lower string
+}
+
 func backfillFriendlyLower(ctx context.Context, db *sql.DB, tbl friendlyLowerTableSQL) error {
-	rows, err := db.QueryContext(ctx, tbl.selectSQL)
+	var (
+		lastRowID int64
+		updates   = make([]friendlyLowerRowUpdate, 0, maxBulkWriteChunkRows)
+	)
+
+	for {
+		fetched, nextRowID, err := readFriendlyLowerChunk(ctx, db, tbl, lastRowID, &updates)
+		if err != nil {
+			return err
+		}
+		if fetched == 0 {
+			return nil
+		}
+		lastRowID = nextRowID
+
+		if len(updates) > 0 {
+			if err := writeFriendlyLowerChunk(ctx, db, tbl, updates); err != nil {
+				return err
+			}
+		}
+
+		if fetched < maxBulkWriteChunkRows {
+			return nil
+		}
+	}
+}
+
+func readFriendlyLowerChunk(
+	ctx context.Context,
+	db *sql.DB,
+	tbl friendlyLowerTableSQL,
+	afterRowID int64,
+	updates *[]friendlyLowerRowUpdate,
+) (fetched int, lastRowID int64, err error) {
+	rows, err := db.QueryContext(ctx, tbl.selectSQL, afterRowID, maxBulkWriteChunkRows)
 	if err != nil {
-		return fmt.Errorf("query %s for friendly_lower backfill: %w", tbl.name, err)
+		return 0, afterRowID, fmt.Errorf("query %s for friendly_lower backfill: %w", tbl.name, err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	type rowUpdate struct {
-		rowID int64
-		lower string
-	}
-	var updates []rowUpdate
+	*updates = (*updates)[:0]
+	lastRowID = afterRowID
+
 	for rows.Next() {
 		var (
 			rowID    int64
@@ -307,17 +359,20 @@ func backfillFriendlyLower(ctx context.Context, db *sql.DB, tbl friendlyLowerTab
 		if scanErr := rows.Scan(&rowID, &friendly); scanErr != nil {
 			continue
 		}
+		fetched++
+		lastRowID = rowID
 		if lower := strings.ToLower(friendly); lower != "" {
-			updates = append(updates, rowUpdate{rowID: rowID, lower: lower})
+			*updates = append(*updates, friendlyLowerRowUpdate{rowID: rowID, lower: lower})
 		}
 	}
 	if rowsErr := rows.Err(); rowsErr != nil {
-		return fmt.Errorf("iterate %s for friendly_lower backfill: %w", tbl.name, rowsErr)
-	}
-	if len(updates) == 0 {
-		return nil
+		return fetched, lastRowID, fmt.Errorf("iterate %s for friendly_lower backfill: %w", tbl.name, rowsErr)
 	}
 
+	return fetched, lastRowID, nil
+}
+
+func writeFriendlyLowerChunk(ctx context.Context, db *sql.DB, tbl friendlyLowerTableSQL, updates []friendlyLowerRowUpdate) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin %s friendly_lower backfill tx: %w", tbl.name, err)
@@ -1645,7 +1700,113 @@ func boolToInt(v bool) int {
 
 // index_meta structured helpers (M4).
 
+const maxMemIndexMetaEntries = 4096
+
+type indexMetaKey struct {
+	scopeKind    string
+	billingLower string
+	projectLower string
+	datasetLower string
+}
+
+func (c *diskCache) usesMemoryIndexMeta(projLower string) bool {
+	return projLower != "" && c.policy.ttlForProject(projLower) <= 0
+}
+
+func (c *diskCache) getMemIndexMeta(key indexMetaKey) (indexMetaRow, bool) {
+	c.memIndexMetaMu.RLock()
+	row, ok := c.memIndexMeta[key]
+	c.memIndexMetaMu.RUnlock()
+
+	return row, ok
+}
+
+func (c *diskCache) putMemIndexMeta(row indexMetaRow, now time.Time) {
+	key := indexMetaKey{
+		scopeKind:    row.ScopeKind,
+		billingLower: row.BillingLower,
+		projectLower: row.ProjectLower,
+		datasetLower: row.DatasetLower,
+	}
+
+	c.memIndexMetaMu.Lock()
+	if c.memIndexMeta == nil {
+		c.memIndexMeta = make(map[indexMetaKey]indexMetaRow)
+	}
+	if prev, exists := c.memIndexMeta[key]; exists {
+		row.NewestTableNS = max(prev.NewestTableNS, row.NewestTableNS)
+	} else if len(c.memIndexMeta) >= maxMemIndexMetaEntries {
+		evictMemIndexMetaLocked(c.memIndexMeta, now.UnixNano())
+	}
+	c.memIndexMeta[key] = row
+	c.memIndexMetaMu.Unlock()
+}
+
+func evictMemIndexMetaLocked(m map[indexMetaKey]indexMetaRow, nowNS int64) {
+	for k, v := range m {
+		if v.ExpiresAt <= nowNS {
+			delete(m, k)
+		}
+	}
+	if len(m) < maxMemIndexMetaEntries {
+		return
+	}
+
+	var (
+		oldestKey indexMetaKey
+		oldestNS  int64
+		hasOldest bool
+	)
+	for k, v := range m {
+		if !hasOldest || v.FetchedAt < oldestNS {
+			oldestKey = k
+			oldestNS = v.FetchedAt
+			hasOldest = true
+		}
+	}
+	if hasOldest {
+		delete(m, oldestKey)
+	}
+}
+
+func (c *diskCache) clearMemVPCBlocked() {
+	c.memIndexMetaMu.Lock()
+	for k := range c.memIndexMeta {
+		if k.scopeKind == "vpc_blocked" {
+			delete(c.memIndexMeta, k)
+		}
+	}
+	c.memIndexMetaMu.Unlock()
+}
+
+func (c *diskCache) deleteMemIndexMeta(projLower string) {
+	c.memIndexMetaMu.Lock()
+	if projLower == "" {
+		clear(c.memIndexMeta)
+	} else {
+		for k := range c.memIndexMeta {
+			if k.projectLower == projLower {
+				delete(c.memIndexMeta, k)
+			}
+		}
+	}
+	c.memIndexMetaMu.Unlock()
+}
+
 func (c *diskCache) getIndexMeta(scopeKind, billing, project, dataset string) (indexMetaRow, bool) {
+	billingLower := strings.ToLower(strings.TrimSpace(billing))
+	projLower := strings.ToLower(strings.TrimSpace(project))
+	dsLower := strings.ToLower(strings.TrimSpace(dataset))
+
+	if c.usesMemoryIndexMeta(projLower) {
+		return c.getMemIndexMeta(indexMetaKey{
+			scopeKind:    scopeKind,
+			billingLower: billingLower,
+			projectLower: projLower,
+			datasetLower: dsLower,
+		})
+	}
+
 	db, release, err := c.acquireDB(false)
 	if err != nil {
 		return indexMetaRow{}, false
@@ -1664,9 +1825,9 @@ func (c *diskCache) getIndexMeta(scopeKind, billing, project, dataset string) (i
 		    AND project_lower = ?
 		    AND dataset_lower = ?`,
 		scopeKind,
-		strings.ToLower(strings.TrimSpace(billing)),
-		strings.ToLower(strings.TrimSpace(project)),
-		strings.ToLower(strings.TrimSpace(dataset)),
+		billingLower,
+		projLower,
+		dsLower,
 	).Scan(
 		&row.ScopeKind,
 		&row.BillingLower,
@@ -1695,13 +1856,16 @@ func (c *diskCache) getIndexMeta(scopeKind, billing, project, dataset string) (i
 }
 
 func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
-	if row.ScopeKind == "" || !c.canPersistProjects() {
+	if row.ScopeKind == "" {
 		return
 	}
 
-	if proj := strings.TrimSpace(row.ProjectLower); proj != "" && c.policy.ttlForProject(proj) <= 0 {
-		return
-	}
+	billingLower := strings.ToLower(strings.TrimSpace(row.BillingLower))
+	projLower := strings.ToLower(strings.TrimSpace(row.ProjectLower))
+	dsLower := strings.ToLower(strings.TrimSpace(row.DatasetLower))
+	row.BillingLower = billingLower
+	row.ProjectLower = projLower
+	row.DatasetLower = dsLower
 
 	if row.FetchedAt <= 0 {
 		row.FetchedAt = now.UnixNano()
@@ -1711,14 +1875,20 @@ func (c *diskCache) putIndexMeta(row indexMetaRow, now time.Time) {
 		row.ExpiresAt = now.Add(c.indexRetentionTTL()).UnixNano()
 	}
 
+	if c.usesMemoryIndexMeta(projLower) {
+		c.putMemIndexMeta(row, now)
+
+		return
+	}
+
+	if !c.canPersistProjects() {
+		return
+	}
+
 	db, release, err := c.acquireDB(true)
 	if err != nil {
 		return
 	}
-
-	billingLower := strings.ToLower(strings.TrimSpace(row.BillingLower))
-	projLower := strings.ToLower(strings.TrimSpace(row.ProjectLower))
-	dsLower := strings.ToLower(strings.TrimSpace(row.DatasetLower))
 
 	ctx, cancel := context.WithTimeout(context.Background(), diskCacheOpTimeout)
 	_, execErr := db.ExecContext(
@@ -1814,6 +1984,7 @@ func (c *diskCache) clearVPCBlockedIfProjectWasBlocked(project string, now time.
 		return
 	}
 
+	c.clearMemVPCBlocked()
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
 		_, _ = db.ExecContext(ctx, `DELETE FROM index_meta WHERE scope_kind = 'vpc_blocked'`)
 	})

@@ -36,7 +36,7 @@ func TestDiskReadRacingNotFoundKeepsTableRemoved(t *testing.T) {
 	ref := TableRef{Project: "proj", Dataset: "ds", Table: "gone"}
 	meta := &TableMeta{Ref: ref, Type: TableTypeTable, Schema: []ColumnMeta{{Name: "id", Type: "INT64"}}}
 
-	run := func(t *testing.T, remove bool) (*Store, *TableMeta) {
+	run := func(t *testing.T, remove bool) *Store {
 		t.Helper()
 
 		dir := t.TempDir()
@@ -48,16 +48,16 @@ func TestDiskReadRacingNotFoundKeepsTableRemoved(t *testing.T) {
 			s.afterDiskRead = func(TableRef) { s.forgetMissingTable(ref) }
 		}
 
-		got, ok := s.GetTable(ref)
+		_, ok := s.GetTable(ref)
 		require.True(t, ok, "the lookup began before the removal, so it returns the row it read")
 
-		return s, got
+		return s
 	}
 
 	t.Run("control", func(t *testing.T) {
 		t.Parallel()
 
-		s, _ := run(t, false)
+		s := run(t, false)
 		_, inMem := s.getEntryFromMemory(ref)
 		assert.True(t, inMem, "without a removal the read fills memory")
 	})
@@ -65,7 +65,7 @@ func TestDiskReadRacingNotFoundKeepsTableRemoved(t *testing.T) {
 	t.Run("removed during the read", func(t *testing.T) {
 		t.Parallel()
 
-		s, _ := run(t, true)
+		s := run(t, true)
 		_, inMem := s.getEntryFromMemory(ref)
 		assert.False(t, inMem, "the removed table must not come back into memory")
 

@@ -596,7 +596,7 @@ func appendTableCommonFiltersSQL(
 	appendLabelFiltersSQL(b, args, pred.labels, labelKindTable, projCol, dsCol, tblCol, skipLabelIdx)
 }
 
-func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive, isParsedQueryDrive bool) func(upper string, hasUpper bool) (string, []any) {
+func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive bool) func(upper string, hasUpper bool) (string, []any) {
 	return func(upper string, hasUpper bool) (string, []any) {
 		if isAnyDrive {
 			var b strings.Builder
@@ -607,9 +607,6 @@ func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive, isParsedQue
 			appendNotPrefixRangeSQL(&b, &args, nameCol, driveTerm, upper, hasUpper)
 
 			return b.String(), args
-		}
-		if isParsedQueryDrive {
-			return ` AND (instr(` + nameCol + `, ?) > 1 OR instr(friendly_lower, ?) > 0)`, []any{driveTerm, driveTerm}
 		}
 
 		return ` AND instr(` + nameCol + `, ?) > 1`, []any{driveTerm}
@@ -634,45 +631,111 @@ func (s *Store) queryDiskPredicateTableByName(
 	allowFallback := !skipParsedTerm || len(driveTerm) >= minSubstringSearchLen
 
 	if filter.collapseShards {
-		runShard := func(phaseWhere string, phaseArgs []any) (int, error) {
-			var b strings.Builder
-			args := make([]any, 0, len(retArgs)+len(projArgs)+len(phaseArgs)+12)
-			b.WriteString(`SELECT project, dataset, shard_base_lower, SUBSTR(MAX(SUBSTR(table_name, -8) || table_name), 9), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at) FROM `)
-			b.WriteString(table)
-			b.WriteString(` WHERE shard_base_lower != ''`)
-			b.WriteString(phaseWhere)
-			args = append(args, phaseArgs...)
-			b.WriteString(` AND `)
-			b.WriteString(retClause)
-			args = append(args, retArgs...)
-			b.WriteString(publicDatasetsSQL)
-			b.WriteString(projClause)
-			args = append(args, projArgs...)
-			appendTableCommonFiltersSQL(&b, &args, filter.pred, table, "shard_base_lower", qProj, qDS, qTerm, -1, -1, skipLeafIdx, skipAnyIdx, -1, skipParsedTerm)
-			b.WriteString(` GROUP BY shard_base_lower, project_lower, dataset_lower ORDER BY shard_base_lower ASC, project_lower ASC, dataset_lower ASC LIMIT ?`)
-			args = append(args, sqlLimit+1)
-
-			return s.scanShardGroupHitsCount(ctx, db, acc, filter, b.String(), args, sqlLimit)
-		}
-		if err := runPrefixThenFallbackSQL(runShard, "shard_base_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("shard_base_lower", driveTerm, isAnyDrive, skipParsedTerm)); err != nil {
+		if err := s.queryDiskPredicateTableShardsByName(
+			ctx, db, acc, table, qProj, qDS, qTerm, filter,
+			retClause, retArgs, projClause, projArgs,
+			sqlLimit, driveTerm, skipLeafIdx, skipAnyIdx, skipParsedTerm, isAnyDrive, allowFallback,
+		); err != nil {
 			return err
 		}
+		if !filter.allowsKind(SearchKindTable) {
+			return nil
+		}
 	}
 
-	if filter.collapseShards && !filter.allowsKind(SearchKindTable) {
-		return nil
+	return s.queryDiskPredicateTablePlainByName(
+		ctx, db, acc, table, qProj, qDS, qTerm, filter,
+		retClause, retArgs, projClause, projArgs,
+		sqlLimit, driveTerm, skipLeafIdx, skipAnyIdx, skipParsedTerm, isAnyDrive, allowFallback,
+	)
+}
+
+func (s *Store) queryDiskPredicateTableShardsByName(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	table, qProj, qDS, qTerm string,
+	filter searchFilter,
+	retClause string,
+	retArgs []any,
+	projClause string,
+	projArgs []any,
+	sqlLimit int,
+	driveTerm string,
+	skipLeafIdx, skipAnyIdx int,
+	skipParsedTerm, isAnyDrive, allowFallback bool,
+) error {
+	runShardWithMode := func(phaseWhere string, phaseArgs []any, useShardIdx bool) (int, error) {
+		var b strings.Builder
+		args := make([]any, 0, len(retArgs)+len(projArgs)+len(phaseArgs)+12)
+		b.WriteString(`SELECT project, dataset, shard_base_lower, SUBSTR(MAX(SUBSTR(table_name, -8) || table_name), 9), MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at) FROM `)
+		b.WriteString(table)
+		if useShardIdx {
+			b.WriteString(` WHERE shard_base_lower != ''`)
+		} else {
+			b.WriteString(` INDEXED BY `)
+			b.WriteString(tableFriendlyIndexName(table))
+			b.WriteString(` WHERE +shard_base_lower != ''`)
+		}
+		b.WriteString(phaseWhere)
+		args = append(args, phaseArgs...)
+		b.WriteString(` AND `)
+		b.WriteString(retClause)
+		args = append(args, retArgs...)
+		b.WriteString(publicDatasetsSQL)
+		b.WriteString(projClause)
+		args = append(args, projArgs...)
+		appendTableCommonFiltersSQL(&b, &args, filter.pred, table, "shard_base_lower", qProj, qDS, qTerm, -1, -1, skipLeafIdx, skipAnyIdx, -1, skipParsedTerm)
+		b.WriteString(` GROUP BY shard_base_lower, project_lower, dataset_lower ORDER BY shard_base_lower ASC, project_lower ASC, dataset_lower ASC LIMIT ?`)
+		args = append(args, sqlLimit+1)
+
+		return s.scanShardGroupHitsCount(ctx, db, acc, filter, b.String(), args, sqlLimit)
+	}
+	runShard := func(phaseWhere string, phaseArgs []any) (int, error) {
+		return runShardWithMode(phaseWhere, phaseArgs, true)
 	}
 
+	if err := runPrefixThenFallbackSQL(runShard, "shard_base_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("shard_base_lower", driveTerm, isAnyDrive)); err != nil {
+		return err
+	}
+	if skipParsedTerm && allowFallback {
+		_, err := runShardWithMode(` AND friendly_lower != '' AND instr(friendly_lower, ?) > 0 AND instr(shard_base_lower, ?) = 0`, []any{driveTerm, driveTerm}, false)
+
+		return err
+	}
+
+	return nil
+}
+
+func (s *Store) queryDiskPredicateTablePlainByName(
+	ctx context.Context,
+	db *sql.Conn,
+	acc *searchAccumulator,
+	table, qProj, qDS, qTerm string,
+	filter searchFilter,
+	retClause string,
+	retArgs []any,
+	projClause string,
+	projArgs []any,
+	sqlLimit int,
+	driveTerm string,
+	skipLeafIdx, skipAnyIdx int,
+	skipParsedTerm, isAnyDrive, allowFallback bool,
+) error {
 	plainOnly := ""
 	if filter.collapseShards {
 		plainOnly = ` AND +shard_base_lower = ''`
 	}
 
-	runPlain := func(phaseWhere string, phaseArgs []any) (int, error) {
+	runPlainWithIndex := func(phaseWhere string, phaseArgs []any, indexedBy string) (int, error) {
 		var b strings.Builder
 		args := make([]any, 0, len(retArgs)+len(projArgs)+len(phaseArgs)+12)
 		b.WriteString(`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at FROM `)
 		b.WriteString(table)
+		if indexedBy != "" {
+			b.WriteString(` INDEXED BY `)
+			b.WriteString(indexedBy)
+		}
 		b.WriteString(` WHERE `)
 		b.WriteString(retClause)
 		args = append(args, retArgs...)
@@ -688,8 +751,20 @@ func (s *Store) queryDiskPredicateTableByName(
 
 		return s.scanPlainTableHitsCount(ctx, db, acc, b.String(), args, sqlLimit)
 	}
+	runPlain := func(phaseWhere string, phaseArgs []any) (int, error) {
+		return runPlainWithIndex(phaseWhere, phaseArgs, "")
+	}
 
-	return runPrefixThenFallbackSQL(runPlain, "table_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("table_lower", driveTerm, isAnyDrive, skipParsedTerm))
+	if err := runPrefixThenFallbackSQL(runPlain, "table_lower", driveTerm, "", nil, sqlLimit, allowFallback, tableNameFallbackBuilder("table_lower", driveTerm, isAnyDrive)); err != nil {
+		return err
+	}
+	if skipParsedTerm && allowFallback {
+		_, err := runPlainWithIndex(` AND friendly_lower != '' AND instr(friendly_lower, ?) > 0`, []any{driveTerm}, tableFriendlyIndexName(table))
+
+		return err
+	}
+
+	return nil
 }
 
 type tableContainerDrive struct {

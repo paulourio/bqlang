@@ -362,23 +362,118 @@ func (o *ScriptOverlay) removeMatchingTableLocked(parts []string, rawKey, normKe
 		return true
 	}
 
+	_, _, isSession := isSessionOverlayParts(parts, defaultProj)
+	isQualifiedPermanent := len(parts) >= 2 && !isSession
+
 	for _, k := range []string{rawKey, normKey} {
-		if _, ok := o.tables[k]; ok {
-			delete(o.tables, k)
-			removed = true
+		entry, ok := o.tables[k]
+		if !ok {
+			continue
 		}
+		if isQualifiedPermanent && entry.meta != nil && entry.meta.IsTemp {
+			continue
+		}
+		delete(o.tables, k)
+		removed = true
 	}
 
 	return removed
+}
+
+func appendLowerKeyPart(dst []byte, s string) []byte {
+	start := len(dst)
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x80 {
+			return append(dst[:start], strings.ToLower(s)...)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+
+	return dst
+}
+
+func appendLowerJoinDot(dst []byte, parts []string) []byte {
+	for i, p := range parts {
+		if i > 0 {
+			dst = append(dst, '.')
+		}
+		dst = appendLowerKeyPart(dst, p)
+	}
+
+	return dst
+}
+
+func appendLowerTableRefKey(dst []byte, ref TableRef) []byte {
+	switch {
+	case ref.Project != "" && ref.Dataset != "" && ref.Table != "":
+		dst = appendLowerKeyPart(dst, ref.Project)
+		dst = append(dst, '.')
+		dst = appendLowerKeyPart(dst, ref.Dataset)
+		dst = append(dst, '.')
+
+		return appendLowerKeyPart(dst, ref.Table)
+	case ref.Dataset != "" && ref.Table != "":
+		dst = appendLowerKeyPart(dst, ref.Dataset)
+		dst = append(dst, '.')
+
+		return appendLowerKeyPart(dst, ref.Table)
+	case ref.Project != "" && ref.Dataset != "":
+		dst = appendLowerKeyPart(dst, ref.Project)
+		dst = append(dst, '.')
+
+		return appendLowerKeyPart(dst, ref.Dataset)
+	default:
+		return appendLowerKeyPart(dst, ref.Table)
+	}
+}
+
+func (o *ScriptOverlay) lookupTempKeyLocked(key []byte) (overlayTableEntry, bool) {
+	if entry, ok := o.tables[string(key)]; ok && entry.meta != nil && entry.meta.IsTemp {
+		return entry, true
+	}
+
+	return overlayTableEntry{}, false
+}
+
+func (o *ScriptOverlay) lookupTempAliasLocked(stackBuf *[256]byte, parts []string, defaultProj, defaultDS string) (overlayTableEntry, bool) {
+	if len(parts) == 1 {
+		name := parts[0]
+		if entry, ok := o.lookupTempKeyLocked(appendLowerKeyPart(append(stackBuf[:0], "_session."...), name)); ok {
+			return entry, true
+		}
+		if entry, ok := o.lookupTempKeyLocked(appendLowerTableRefKey(stackBuf[:0], TableRef{Project: defaultProj, Dataset: "_SESSION", Table: name})); ok {
+			return entry, true
+		}
+
+		return o.lookupTempKeyLocked(appendLowerTableRefKey(stackBuf[:0], TableRef{Project: defaultProj, Dataset: defaultDS, Table: name}))
+	}
+
+	name, isThreePart, ok := isSessionOverlayParts(parts, defaultProj)
+	if !ok {
+		return overlayTableEntry{}, false
+	}
+
+	if entry, found := o.lookupTempKeyLocked(appendLowerKeyPart(stackBuf[:0], name)); found {
+		return entry, true
+	}
+	if entry, found := o.lookupTempKeyLocked(appendLowerTableRefKey(stackBuf[:0], TableRef{Project: defaultProj, Dataset: defaultDS, Table: name})); found {
+		return entry, true
+	}
+	if isThreePart {
+		return o.lookupTempKeyLocked(appendLowerKeyPart(append(stackBuf[:0], "_session."...), name))
+	}
+
+	return overlayTableEntry{}, false
 }
 
 func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (overlayTableEntry, bool) {
 	if o == nil || len(parts) == 0 {
 		return overlayTableEntry{}, false
 	}
-
-	rawKey := strings.ToLower(strings.Join(parts, "."))
-	normKey := strings.ToLower(normalizeTableParts(parts, defaultProj, defaultDS).FullName())
 
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -387,17 +482,16 @@ func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (o
 		return overlayTableEntry{}, false
 	}
 
-	if entry, ok := o.tables[rawKey]; ok {
+	var stackBuf [256]byte
+	if entry, ok := o.tables[string(appendLowerJoinDot(stackBuf[:0], parts))]; ok {
 		return entry, true
 	}
 
-	for _, k := range overlayTempAliasKeys(parts, defaultProj, defaultDS) {
-		if entry, ok := o.tables[k]; ok && entry.meta != nil && entry.meta.IsTemp {
-			return entry, true
-		}
+	if entry, ok := o.lookupTempAliasLocked(&stackBuf, parts, defaultProj, defaultDS); ok {
+		return entry, true
 	}
 
-	if entry, ok := o.tables[normKey]; ok {
+	if entry, ok := o.tables[string(appendLowerTableRefKey(stackBuf[:0], normalizeTableParts(parts, defaultProj, defaultDS)))]; ok {
 		return entry, true
 	}
 

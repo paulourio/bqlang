@@ -126,6 +126,10 @@ func (s *Store) canPersistUsage() bool {
 	return s.disk != nil && s.disk.canPersistProjects()
 }
 
+func (s *Store) canPersistProjectUsage(project string) bool {
+	return s.disk != nil && s.policy.ttlForProject(project) > 0
+}
+
 func (u *usageTracker) record(project, dataset string, coalesce bool) {
 	projLower := strings.ToLower(strings.TrimSpace(project))
 	dsLower := strings.ToLower(strings.TrimSpace(dataset))
@@ -136,7 +140,7 @@ func (u *usageTracker) record(project, dataset string, coalesce bool) {
 	now := u.store.now()
 	nowNS := now.UnixNano()
 	key := datasetUsageKey{projectLower: projLower, datasetLower: dsLower}
-	canPersist := u.store.canPersistUsage()
+	canPersist := u.store.canPersistProjectUsage(projLower)
 
 	u.store.usageMu.Lock()
 	if coalesce && !u.allowCoalescedLocked(key, now) {
@@ -229,7 +233,7 @@ func (u *usageTracker) evictCoalesceLocked(now time.Time) {
 }
 
 func (u *usageTracker) bufferPendingLocked(key datasetUsageKey, nowNS int64) bool {
-	if !u.store.canPersistUsage() {
+	if !u.store.canPersistProjectUsage(key.projectLower) {
 		return false
 	}
 
@@ -380,7 +384,7 @@ func (u *usageTracker) flush() {
 }
 
 func (u *usageTracker) lookupPendingOrMem(key datasetUsageKey) (pending pendingUsageHit, hasPending bool, mem usageRow, hasMem bool) {
-	canPersist := u.store.canPersistUsage()
+	canPersist := u.store.canPersistProjectUsage(key.projectLower)
 	u.store.usageMu.Lock()
 	if canPersist {
 		pending, hasPending = u.pending[key]
@@ -393,12 +397,11 @@ func (u *usageTracker) lookupPendingOrMem(key datasetUsageKey) (pending pendingU
 }
 
 func (u *usageTracker) snapshotPendingAndMem() (pending map[datasetUsageKey]pendingUsageHit, mem map[datasetUsageKey]usageRow) {
-	canPersist := u.store.canPersistUsage()
 	u.store.usageMu.Lock()
-	if canPersist && len(u.pending) > 0 {
+	if len(u.pending) > 0 {
 		pending = maps.Clone(u.pending)
 	}
-	if !canPersist && len(u.memUsage) > 0 {
+	if len(u.memUsage) > 0 {
 		mem = maps.Clone(u.memUsage)
 	}
 	u.store.usageMu.Unlock()
@@ -1171,7 +1174,7 @@ func isPriorityProject(cfg IndexConfig, projLower string) bool {
 }
 
 func (s *Store) resolvedUsageForDataset(key datasetUsageKey, snap scheduleSnapshot, nowNS int64) (score float64, lastHitNS int64) {
-	canPersist := s.canPersistUsage()
+	canPersist := s.canPersistProjectUsage(key.projectLower)
 	var row usageRow
 	if canPersist {
 		row = snap.usage[key]
@@ -1226,7 +1229,7 @@ func (s *Store) rolledUpProjectSignals(projLower string, snap scheduleSnapshot, 
 
 func (s *Store) rollupPendingOrMemProjectUsage(projLower string, snap scheduleSnapshot, nowNS int64) (maxScore float64, maxLastHitNS int64) {
 	pending, mem := s.usage.snapshotPendingAndMem()
-	if !s.canPersistUsage() {
+	if !s.canPersistProjectUsage(projLower) {
 		for key, row := range mem {
 			if key.projectLower != projLower {
 				continue
@@ -1362,14 +1365,13 @@ func (s *Store) projectUsageScoresAt(now time.Time) map[string]float64 {
 	}
 
 	pending, mem := s.usage.snapshotPendingAndMem()
-	if !canPersist {
-		for key, row := range mem {
-			sc := decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
-			if sc > out[key.projectLower] {
-				out[key.projectLower] = sc
-			}
+	for key, row := range mem {
+		sc := decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
+		if sc > out[key.projectLower] {
+			out[key.projectLower] = sc
 		}
-
+	}
+	if !canPersist {
 		return out
 	}
 
@@ -1402,11 +1404,10 @@ func (s *Store) datasetUsageScoresAt(now time.Time) map[string]float64 {
 	}
 
 	pending, mem := s.usage.snapshotPendingAndMem()
+	for key, row := range mem {
+		out[key.projectLower+"."+key.datasetLower] = decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
+	}
 	if !canPersist {
-		for key, row := range mem {
-			out[key.projectLower+"."+key.datasetLower] = decayUsageScore(row.hitScore, row.lastHitAt, nowNS)
-		}
-
 		return out
 	}
 

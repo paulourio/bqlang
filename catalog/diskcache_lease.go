@@ -70,6 +70,7 @@ func (c *diskCache) releaseLease(ownerID string) {
 
 func (c *diskCache) deleteIndexMeta(project string) {
 	projLower := strings.ToLower(strings.TrimSpace(project))
+	c.deleteMemIndexMeta(projLower)
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
 		if projLower == "" {
 			_, _ = db.ExecContext(ctx, `DELETE FROM index_meta`)

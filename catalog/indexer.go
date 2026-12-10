@@ -963,6 +963,9 @@ func (idx *catalogIndexer) selectActiveProjects(cfg IndexConfig) (filtered, excl
 
 	filtered = make([]string, 0, len(candidates))
 	for low, id := range candidates {
+		if idx.store.policy.ttlForProject(id) <= 0 {
+			continue
+		}
 		if !projectAllowedByGlobs(id, cfg.IncludeProjects, cfg.ExcludeProjects) {
 			excluded = append(excluded, low)
 
@@ -1188,7 +1191,11 @@ func (idx *catalogIndexer) touchProjectDatasetsNotModified(
 		return hasMem && !entry.partial
 	}
 
-	if !idx.store.disk.touchDatasetListFetchedAt(project, fetchStarted) {
+	if idx.store.policy.ttlForProject(project) <= 0 {
+		if !hasMem || entry.partial {
+			return false
+		}
+	} else if !idx.store.disk.touchDatasetListFetchedAt(project, fetchStarted) {
 		return false
 	}
 	idx.store.healVPCBlockedIfNeeded(project, fetchStarted)
@@ -1557,7 +1564,11 @@ func (idx *catalogIndexer) touchDatasetTablesNotModified(
 		return hasMem && !entry.partial
 	}
 
-	if !idx.store.disk.touchTableListFetchedAt(project, dataset, fetchStarted) {
+	if idx.store.policy.ttlForProject(project) <= 0 {
+		if !hasMem || entry.partial {
+			return false
+		}
+	} else if !idx.store.disk.touchTableListFetchedAt(project, dataset, fetchStarted) {
 		return false
 	}
 	idx.store.healVPCBlockedIfNeeded(project, fetchStarted)

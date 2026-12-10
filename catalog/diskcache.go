@@ -74,8 +74,9 @@ CREATE INDEX IF NOT EXISTS idx_table_cache_fetched
 	ON table_cache (fetched_at);
 CREATE INDEX IF NOT EXISTS idx_table_cache_table
 	ON table_cache (table_lower);
--- idx_table_cache_shard (partial WHERE shard_base_lower != '') is created
--- in ensureSchemaMigrations after ALTER TABLE adds shard_base_lower on v0..v4 DBs.
+-- idx_table_cache_shard (partial WHERE shard_base_lower != '') and
+-- idx_table_cache_friendly (partial WHERE friendly_lower != '') are created
+-- in ensureSchemaMigrations after ALTER TABLE adds those columns on legacy DBs.
 
 CREATE TABLE IF NOT EXISTS dataset_list_cache (
 	project_lower TEXT PRIMARY KEY,
@@ -117,8 +118,9 @@ CREATE INDEX IF NOT EXISTS idx_table_list_entry_table
 	ON table_list_entry_cache (table_lower);
 CREATE INDEX IF NOT EXISTS idx_table_list_entry_ds_table
 	ON table_list_entry_cache (dataset_lower, table_lower);
--- idx_table_list_entry_shard (partial WHERE shard_base_lower != '') is created
--- in ensureSchemaMigrations after ALTER TABLE adds shard_base_lower on v0/v1 DBs.
+-- idx_table_list_entry_shard (partial WHERE shard_base_lower != '') and
+-- idx_table_list_entry_friendly (partial WHERE friendly_lower != '') are created
+-- in ensureSchemaMigrations after ALTER TABLE adds those columns on legacy DBs.
 
 CREATE TABLE IF NOT EXISTS object_list_cache (
 	id            INTEGER PRIMARY KEY,
@@ -397,6 +399,12 @@ type diskCache struct {
 	scheduleLoaded      bool
 	scheduleDirty       bool
 	scheduleGen         uint64
+
+	// Bounded in-memory index_meta fallback for TTL=0 projects so session
+	// freshness and 403/VPC-SC tombstones never persist to cache.db yet
+	// prevent repeated API re-crawls within a session.
+	memIndexMetaMu sync.RWMutex
+	memIndexMeta   map[indexMetaKey]indexMetaRow
 }
 
 func newDiskCache(dir string, policy cacheTTLPolicy, logger *slog.Logger, now func() time.Time) *diskCache {

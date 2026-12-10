@@ -723,12 +723,12 @@ func TestDiskCacheRowAndByteCaps(t *testing.T) {
 		opts.CacheTTLSeconds = 3600
 
 		dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-		dc.maxBytes = 220 * 1024
+		dc.maxBytes = 256 * 1024
 		dc.pruneWriteInterval = 1
 		t.Cleanup(func() { _ = dc.Close() })
 
 		// Build per-table schemas so gzipped rows span multiple SQLite pages
-		// above the v2 empty-schema baseline.
+		// above the v6 empty-schema baseline.
 		const totalTables = 90
 		for i := range totalTables {
 			clock.Advance(time.Second)

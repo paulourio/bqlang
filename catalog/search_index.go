@@ -1928,6 +1928,14 @@ func (s *Store) queryDiskTablesSWR(
 	return nil
 }
 
+func tableFriendlyIndexName(table string) string {
+	if table == "table_cache" {
+		return "idx_table_cache_friendly"
+	}
+
+	return "idx_table_list_entry_friendly"
+}
+
 func (s *Store) queryDiskTables1Seg(
 	ctx context.Context,
 	db *sql.Conn,
@@ -2002,26 +2010,41 @@ func (s *Store) queryDiskTables1SegCollapsed(
 		                 MAX(table_type), MAX(friendly_name), COUNT(*), MAX(fetched_at)
 		            FROM ` + table + `
 		           WHERE shard_base_lower != ''
-		             AND (instr(shard_base_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)
+		             AND instr(shard_base_lower, ?) > 1
 		             AND ` + retClause + `
 		             AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		           GROUP BY shard_base_lower, project_lower, dataset_lower
 		           LIMIT ?`
-	argsShardSub := appendSQLArgs(appendSQLArgs([]any{term, term}, retArgs), projArgs, sqlLimit)
+	argsShardSub := appendSQLArgs(appendSQLArgs([]any{term}, retArgs), projArgs, sqlLimit)
 	if err := s.scanShardGroupHits(ctx, db, acc, filter, qShardSub, argsShardSub, 0); err != nil {
 		return err
 	}
 
 	qPlainSub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 		            FROM ` + table + `
-		           WHERE (instr(table_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)
+		           WHERE instr(table_lower, ?) > 1
 		             AND +shard_base_lower = ''
 		             AND ` + retClause + `
 		             AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		           LIMIT ?`
-	argsPlainSub := appendSQLArgs(appendSQLArgs([]any{term, term}, retArgs), projArgs, sqlLimit)
+	argsPlainSub := appendSQLArgs(appendSQLArgs([]any{term}, retArgs), projArgs, sqlLimit)
+	if err := s.scanPlainTableHits(ctx, db, acc, qPlainSub, argsPlainSub, 0); err != nil {
+		return err
+	}
 
-	return s.scanPlainTableHits(ctx, db, acc, qPlainSub, argsPlainSub, 0)
+	qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
+		               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+		              WHERE friendly_lower != ''
+		                AND instr(friendly_lower, ?) > 0
+		                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
+		                AND ` + retClause + `
+		                AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
+		              GROUP BY project_lower, dataset_lower, shard_base_lower,
+		                       CASE WHEN shard_base_lower != '' THEN '' ELSE table_lower END
+		              LIMIT ?`
+	argsFriendlySub := appendSQLArgs(appendSQLArgs([]any{term, term}, retArgs), projArgs, sqlLimit)
+
+	return s.scanShardGroupHits(ctx, db, acc, filter, qFriendlySub, argsFriendlySub, 0)
 }
 
 func (s *Store) queryDiskTables1SegFlat(
@@ -2056,13 +2079,25 @@ func (s *Store) queryDiskTables1SegFlat(
 
 	qSub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 		       FROM ` + table + `
-		      WHERE (instr(table_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)
+		      WHERE instr(table_lower, ?) > 1
 		        AND ` + retClause + `
 		        AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
 		      LIMIT ?`
-	argsSub := appendSQLArgs(appendSQLArgs([]any{term, term}, retArgs), projArgs, sqlLimit)
+	argsSub := appendSQLArgs(appendSQLArgs([]any{term}, retArgs), projArgs, sqlLimit)
+	if err := s.scanPlainTableHits(ctx, db, acc, qSub, argsSub, 0); err != nil {
+		return err
+	}
 
-	return s.scanPlainTableHits(ctx, db, acc, qSub, argsSub, 0)
+	qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+		              WHERE friendly_lower != ''
+		                AND instr(friendly_lower, ?) > 0
+		                AND ` + retClause + `
+		                AND dataset_lower NOT LIKE '\_%' ESCAPE '\'` + projClause + `
+		              LIMIT ?`
+	argsFriendlySub := appendSQLArgs(appendSQLArgs([]any{term}, retArgs), projArgs, sqlLimit)
+
+	return s.scanPlainTableHits(ctx, db, acc, qFriendlySub, argsFriendlySub, 0)
 }
 
 func (s *Store) queryDiskTables2Seg(
@@ -2136,11 +2171,24 @@ func (s *Store) queryDiskTables2SegCollapsed(
 		qSub := `SELECT ` + collapsedMixedSelectCols + `
 			       FROM ` + table + `
 			      WHERE dataset_lower = ?
-			        AND (instr(CASE WHEN shard_base_lower != '' THEN shard_base_lower ELSE table_lower END, ?) > 1 OR instr(friendly_lower, ?) > 0)
+			        AND instr(table_lower, ?) > 1
+			        AND (shard_base_lower = '' OR instr(shard_base_lower, ?) > 1)
 			        AND ` + retClause + projClause + groupBy
 		argsSub := appendSQLArgs(appendSQLArgs([]any{dsLower, tblTerm, tblTerm}, retArgs), projArgs, sqlLimit)
+		if err := s.scanShardGroupHits(ctx, db, acc, filter, qSub, argsSub, 0); err != nil {
+			return err
+		}
 
-		return s.scanShardGroupHits(ctx, db, acc, filter, qSub, argsSub, 0)
+		qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
+			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			              WHERE dataset_lower = ?
+			                AND friendly_lower != ''
+			                AND instr(friendly_lower, ?) > 0
+			                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
+			                AND ` + retClause + projClause + groupBy
+		argsFriendlySub := appendSQLArgs(appendSQLArgs([]any{dsLower, tblTerm, tblTerm}, retArgs), projArgs, sqlLimit)
+
+		return s.scanShardGroupHits(ctx, db, acc, filter, qFriendlySub, argsFriendlySub, 0)
 	}
 
 	return nil
@@ -2187,12 +2235,24 @@ func (s *Store) queryDiskTables2SegFlat(
 		qSub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 			       FROM ` + table + `
 			      WHERE dataset_lower = ?
-			        AND (instr(table_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)
+			        AND instr(table_lower, ?) > 1
 			        AND ` + retClause + projClause + `
 			      LIMIT ?`
-		argsSub := appendSQLArgs(appendSQLArgs([]any{dsLower, tblTerm, tblTerm}, retArgs), projArgs, sqlLimit)
+		argsSub := appendSQLArgs(appendSQLArgs([]any{dsLower, tblTerm}, retArgs), projArgs, sqlLimit)
+		if err := s.scanPlainTableHits(ctx, db, acc, qSub, argsSub, 0); err != nil {
+			return err
+		}
 
-		return s.scanPlainTableHits(ctx, db, acc, qSub, argsSub, 0)
+		qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			              WHERE dataset_lower = ?
+			                AND friendly_lower != ''
+			                AND instr(friendly_lower, ?) > 0
+			                AND ` + retClause + projClause + `
+			              LIMIT ?`
+		argsFriendlySub := appendSQLArgs(appendSQLArgs([]any{dsLower, tblTerm}, retArgs), projArgs, sqlLimit)
+
+		return s.scanPlainTableHits(ctx, db, acc, qFriendlySub, argsFriendlySub, 0)
 	}
 
 	return nil
@@ -2260,10 +2320,22 @@ func (s *Store) queryDiskTables3SegCollapsed(
 		qSub := `SELECT ` + collapsedMixedSelectCols + `
 			       FROM ` + table + `
 			      WHERE project_lower = ? AND dataset_lower = ?
-			        AND (instr(CASE WHEN shard_base_lower != '' THEN shard_base_lower ELSE table_lower END, ?) > 1 OR instr(friendly_lower, ?) > 0)
+			        AND instr(table_lower, ?) > 1
+			        AND (shard_base_lower = '' OR instr(shard_base_lower, ?) > 1)
 			        AND ` + retClause + groupBy
+		if err := s.scanShardGroupHits(ctx, db, acc, filter, qSub, appendSQLArgs([]any{projLower, dsLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0); err != nil {
+			return err
+		}
 
-		return s.scanShardGroupHits(ctx, db, acc, filter, qSub, appendSQLArgs([]any{projLower, dsLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0)
+		qFriendlySub := `SELECT ` + collapsedMixedSelectCols + `
+			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			              WHERE project_lower = ? AND dataset_lower = ?
+			                AND friendly_lower != ''
+			                AND instr(friendly_lower, ?) > 0
+			                AND (shard_base_lower = '' OR instr(shard_base_lower, ?) = 0)
+			                AND ` + retClause + groupBy
+
+		return s.scanShardGroupHits(ctx, db, acc, filter, qFriendlySub, appendSQLArgs([]any{projLower, dsLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0)
 	}
 
 	return nil
@@ -2306,11 +2378,22 @@ func (s *Store) queryDiskTables3SegFlat(
 		qSub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
 			       FROM ` + table + `
 			      WHERE project_lower = ? AND dataset_lower = ?
-			        AND (instr(table_lower, ?) > 1 OR instr(friendly_lower, ?) > 0)
+			        AND instr(table_lower, ?) > 1
 			        AND ` + retClause + `
 			      LIMIT ?`
+		if err := s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{projLower, dsLower, tblTerm}, retArgs, sqlLimit), 0); err != nil {
+			return err
+		}
 
-		return s.scanPlainTableHits(ctx, db, acc, qSub, appendSQLArgs([]any{projLower, dsLower, tblTerm, tblTerm}, retArgs, sqlLimit), 0)
+		qFriendlySub := `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+			               FROM ` + table + ` INDEXED BY ` + tableFriendlyIndexName(table) + `
+			              WHERE project_lower = ? AND dataset_lower = ?
+			                AND friendly_lower != ''
+			                AND instr(friendly_lower, ?) > 0
+			                AND ` + retClause + `
+			              LIMIT ?`
+
+		return s.scanPlainTableHits(ctx, db, acc, qFriendlySub, appendSQLArgs([]any{projLower, dsLower, tblTerm}, retArgs, sqlLimit), 0)
 	}
 
 	return nil
