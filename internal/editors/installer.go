@@ -200,7 +200,7 @@ func Export(target ExportTarget, outPath string, opts Options) error {
 			return fmt.Errorf("Export mkdir: %w", err)
 		}
 
-		if err := os.WriteFile(cleanOut, data, filePerm); err != nil {
+		if err := os.WriteFile(cleanOut, data, filePerm); err != nil { //nolint:gosec // editor extension files are read by the editor and its tools: 0644
 			return fmt.Errorf("Export write vsix: %w", err)
 		}
 
@@ -605,7 +605,7 @@ func writeFileTree(rootDir string, files []archiveEntry) error {
 			return fmt.Errorf("create parent dir for %s: %w", dst, err)
 		}
 
-		if err := os.WriteFile(dst, f.data, filePerm); err != nil {
+		if err := os.WriteFile(dst, f.data, filePerm); err != nil { //nolint:gosec // editor extension files are read by the editor and its tools: 0644
 			return fmt.Errorf("write %s: %w", dst, err)
 		}
 	}
