@@ -2,6 +2,34 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.30.0] - 2026-12-11
+
+### Added
+
+- Package `catalog` adds `SearchPredicate.Window` (`TimeWindow{Since, Until}`, either bound optional). Catalog search keeps a dataset, table, shard group, routine or model when its creation or last modification time falls in the window, drops objects with neither time, and drops projects. The window is applied in memory and pushed into `cache.db` queries before `LIMIT`. The method `TimeWindow.Matches` exposes the same test, and every hit a windowed search returns passes it.
+- `SearchHit` gains `CreationTime` and `ModifiedTime` (`creationTime`, `modifiedTime` in JSON, omitted when unknown), filled from `cache.db` for windowed searches. The type `DatasetSummary` gains both times, `TableSummary` gains `ModifiedTime`, and `ObjectSummary` gains both times, which `PutRoutineList` and `PutModelList` callers fill from `routines.list` and `models.list`.
+- Package `catalog` adds `Store.RefreshObjectTimes`, which reads dataset times from regional `INFORMATION_SCHEMA.SCHEMATA` and table modification times from regional `INFORMATION_SCHEMA.TABLE_STORAGE` for the index's projects and locations.
+  - It runs only when called, never from the background index, and at most once a day per project and location.
+  - It reads only rows newer than the last time it received, minus one hour. After a run cut by a row or page cap, the next run starts at that time, so it keeps making progress.
+  - When `TABLE_STORAGE` is refused or over its limits, it reads `dataset.__TABLES__`, 20 datasets per query, and does not try `TABLE_STORAGE` again for 30 days or until `RefreshInformationSchema`. A refused `__TABLES__` batch is split until the failing dataset is alone, and that dataset is skipped for 24 hours.
+  - It keeps every time it receives, up to 200,000 tables and 50,000 datasets, so a table or dataset listed after the refresh still gets its time.
+  - A call returns at once when every pair is fresh, joins a call already running, stops when its last caller cancels, covers at most 64 pairs, and reports progress in `CatalogIndexStatus.ObjectTimes`.
+  - Each query is billed, at least 10 MB for the regional views, under `InfoSchemaMaxBytesBilled`.
+- `ObjectTimesRequest.PartitionsCopy` makes `RefreshObjectTimes` also read table modification times from a user's copy of `INFORMATION_SCHEMA.PARTITIONS`.
+  - It sends one aggregated query a day that reads only rows newer than the last time received, minus one day, under the caller's byte limit, and runs even with `UseInformationSchema` off.
+  - It also covers tables the user cannot read, such as those behind authorized views.
+  - Errors, refusals included, are reported in `CatalogIndexStatus.ObjectTimes.CopyError` until a query succeeds or the caller stops passing a copy.
+- A view's modification time is the latest of its own and its base tables' times, through views of views up to depth 4. Search with or without a window, `SearchCachedTables`, `DiscoverTables` and `PickerReader.Names` all report that time.
+  - Base tables come from the view SQL of cached `tables.get` entries and, during `RefreshObjectTimes`, from `INFORMATION_SCHEMA.VIEWS` for views that changed, have no lineage yet, or were read more than seven days ago.
+  - Tables passed to a table function as `TABLE x` count as base tables, and a wildcard table counts with the newest of the tables it covers.
+  - Base tables with no known time are skipped. A view with legacy SQL or more than 16 base tables keeps its own time.
+- `RefreshInformationSchema` makes the next `RefreshObjectTimes` run a full one, refused regional views included.
+
+### Changed
+
+- `cache.db` schema v9 adds creation and modification times to the table, dataset, routine and model listings and to cached `tables.get` entries, filling the latter from their stored payloads. It also adds the stored object times, view lineage, and the base tables' time of views. Listings cached by older versions gain times when next re-listed; their stored ETags are cleared so that re-listing reads them. Older bqlang versions keep working on a v9 cache.
+- Older bqlang versions drop the times of the listings they rewrite on a v9 cache, until the next full refresh: `RefreshInformationSchema` followed by `RefreshObjectTimes`.
+
 ## [1.29.1] - 2026-12-11
 
 ### Fixed
