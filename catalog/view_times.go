@@ -79,6 +79,7 @@ type lineageReader struct {
 	ctx      context.Context //nolint:containedctx // scoped to one disk operation
 	bases    *sql.Stmt
 	own      *sql.Stmt
+	wildcard *sql.Stmt
 	failures int
 }
 
@@ -114,11 +115,29 @@ func newLineageReader(ctx context.Context, q interface {
 		return nil, err
 	}
 
+	// A wildcard base (`d.events_*`) reads every table whose name starts
+	// with the prefix; its time is the newest of theirs. ?3 and ?4 bound the
+	// prefix range.
+	r.wildcard, err = q.PrepareContext(ctx, `SELECT coalesce(max(t), 0) FROM (
+		 SELECT max(creation_ns, modified_ns) AS t FROM table_list_entry_cache
+		  WHERE project_lower = ?1 AND dataset_lower = ?2 AND table_lower >= ?3 AND table_lower < ?4
+		  UNION ALL
+		 SELECT max(creation_ns, modified_ns) FROM table_cache
+		  WHERE project_lower = ?1 AND dataset_lower = ?2 AND table_lower >= ?3 AND table_lower < ?4
+		  UNION ALL
+		 SELECT max(creation_ns, modified_ns) FROM stored_table_times
+		  WHERE project_lower = ?1 AND dataset_lower = ?2 AND table_lower >= ?3 AND table_lower < ?4)`)
+	if err != nil {
+		r.close()
+
+		return nil, err
+	}
+
 	return r, nil
 }
 
 func (r *lineageReader) close() {
-	for _, stmt := range []*sql.Stmt{r.bases, r.own} {
+	for _, stmt := range []*sql.Stmt{r.bases, r.own, r.wildcard} {
 		if stmt != nil {
 			_ = stmt.Close()
 		}
@@ -135,8 +154,17 @@ func (r *lineageReader) basesOf(k tableKey) []tableKey {
 }
 
 func (r *lineageReader) ownTime(k tableKey) int64 {
-	var ns int64
-	if err := r.own.QueryRowContext(r.ctx, k.project, k.dataset, k.table).Scan(&ns); err != nil {
+	var (
+		ns  int64
+		row *sql.Row
+	)
+	if prefix, ok := strings.CutSuffix(k.table, "*"); ok {
+		row = r.wildcard.QueryRowContext(r.ctx, k.project, k.dataset, prefix, prefix+"\xff")
+	} else {
+		row = r.own.QueryRowContext(r.ctx, k.project, k.dataset, k.table)
+	}
+
+	if err := row.Scan(&ns); err != nil {
 		r.failures++
 
 		return 0
@@ -221,7 +249,7 @@ func putOneViewLineageTx(ctx context.Context, tx *sql.Tx, v viewDefinition, now 
 		status = lineageStatusUnknown
 	)
 	if v.standardSQL {
-		if got, ok := extractViewBaseTables(v.query, v.ref.Project, v.ref.Dataset, v.ref, maxViewBaseTables); ok {
+		if got, ok := extractViewBaseTables(v.query, v.ref.Project, v.ref.Dataset, v.ref); ok {
 			refs, status = got, lineageStatusOK
 		}
 	}
@@ -303,9 +331,14 @@ func (r *recomputeSet) add(k tableKey) bool {
 // lineage state) and every view that reads one of them, up to maxViewDepth
 // levels up, at most limit views; capped reports that the limit cut them.
 func viewsToRecompute(ctx context.Context, db *sql.DB, changed []TableRef, limit int) (views []tableKey, capped bool, err error) {
+	// A view reading a wildcard base (`d.events_*`) depends on every table
+	// whose name starts with the prefix.
 	dependents, err := db.PrepareContext(ctx, `SELECT view_project_lower, view_dataset_lower, view_table_lower
 		   FROM view_lineage
-		  WHERE base_project_lower = ? AND base_dataset_lower = ? AND base_table_lower = ?`)
+		  WHERE base_project_lower = ?1 AND base_dataset_lower = ?2
+		    AND (base_table_lower = ?3
+		         OR (base_table_lower LIKE '%*'
+		             AND substr(?3, 1, length(base_table_lower) - 1) = substr(base_table_lower, 1, length(base_table_lower) - 1)))`)
 	if err != nil {
 		return nil, false, err
 	}

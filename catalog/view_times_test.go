@@ -506,3 +506,30 @@ func TestStaticViewMatchesWindow(t *testing.T) {
 	out := TimeWindow{Since: timesNow.Add(-10 * time.Minute)}
 	assert.Empty(t, s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: out}, Limit: 20}).Hits, "control: outside the window")
 }
+
+// A view over a wildcard table takes the newest time of the tables the
+// wildcard covers, and is recomputed when one of them changes.
+func TestViewOverWildcardTable(t *testing.T) {
+	t.Parallel()
+
+	s := defaultTimesStore(t, newTimesFake(t), newTimesClock())
+	day1, day2 := timesNow.Add(-48*time.Hour), timesNow.Add(-24*time.Hour)
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{
+		{Ref: viewRef("events_20261201"), Type: TableTypeTable, CreationTime: day1},
+		{Ref: viewRef("events_20261202"), Type: TableTypeTable, CreationTime: day2},
+		{Ref: viewRef("eventsx"), Type: TableTypeTable, CreationTime: timesNow}, // control: no prefix match
+		{Ref: viewRef("v"), Type: TableTypeView},
+	})
+	putView(s, viewRef("v"), "SELECT * FROM `corp-prod.ds_a.events_*`", time.Time{})
+
+	_, base := lineageStatus(t, s, viewRef("v"))
+	assert.Equal(t, timeNS(day2), base)
+
+	recent := timesNow.Add(-time.Hour)
+	rows := []tableTimeRow{{dataset: "ds_a", table: "events_20261202", times: objectTimes{created: timeNS(day2), modified: timeNS(recent)}}}
+	require.True(t, s.disk.applyTableTimes("corp-prod", rows, timesNow))
+	s.disk.recomputeViewTimes(tableRowRefs("corp-prod", rows), extraViewsNone, maxViewRecomputes, timesNow)
+
+	_, base = lineageStatus(t, s, viewRef("v"))
+	assert.Equal(t, timeNS(recent), base, "a changed shard reaches the view")
+}

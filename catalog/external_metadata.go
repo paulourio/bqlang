@@ -1501,7 +1501,7 @@ func extractSingleViewBaseTable(
 	viewSQL, defaultProject, defaultDataset string,
 	viewRef TableRef,
 ) (TableRef, bool) {
-	refs, ok := extractViewBaseTables(viewSQL, defaultProject, defaultDataset, viewRef, 2)
+	refs, ok := extractBaseTables(viewSQL, defaultProject, defaultDataset, viewRef, 2, false)
 	if !ok || len(refs) != 1 {
 		return TableRef{}, false
 	}
@@ -1510,14 +1510,25 @@ func extractSingleViewBaseTable(
 }
 
 // extractViewBaseTables returns every distinct base table viewSQL reads, in
-// order of first appearance, resolved against the defaults; CTE names,
-// subqueries, UNNEST, TVFs and viewRef itself are left out. It returns
-// false when a reference is ambiguous or unresolvable, when there are more
-// than maxRefs, or when the SQL is larger than maxViewQueryExtractBytes.
-func extractViewBaseTables(
+// order of first appearance, resolved against the defaults. CTE names,
+// subqueries, UNNEST, array paths of a FROM item in scope (`t, t.arr`),
+// INFORMATION_SCHEMA views and viewRef itself are left out. A table-valued
+// function is not a base table, but the tables passed to it as `TABLE x`
+// are. A wildcard table (`d.events_*`) is kept as written. It returns false
+// when a reference is ambiguous or unresolvable, when there are more than
+// maxRefs, or when the SQL is larger than maxViewQueryExtractBytes.
+func extractViewBaseTables(viewSQL, defaultProject, defaultDataset string, viewRef TableRef) ([]TableRef, bool) {
+	return extractBaseTables(viewSQL, defaultProject, defaultDataset, viewRef, maxViewBaseTables, true)
+}
+
+// extractBaseTables scans viewSQL for base tables. The single-table probe
+// passes lineage=false and keeps its stricter rules: any table-valued
+// function or second reference fails it.
+func extractBaseTables(
 	viewSQL, defaultProject, defaultDataset string,
 	viewRef TableRef,
 	maxRefs int,
+	lineage bool,
 ) ([]TableRef, bool) {
 	if len(viewSQL) == 0 || len(viewSQL) > maxViewQueryExtractBytes {
 		return nil, false
@@ -1537,6 +1548,7 @@ func extractViewBaseTables(
 		cteNames:       collectViewCTENames(code, viewSQL),
 		inFromList:     []bool{false},
 		maxRefs:        maxRefs,
+		lineage:        lineage,
 	}
 
 	return ex.extract()
@@ -1566,9 +1578,13 @@ type viewBaseTableExtractor struct {
 	viewKey        string
 	cteNames       map[string]struct{}
 
-	maxRefs    int
-	refs       []TableRef
-	seen       map[string]struct{}
+	maxRefs int
+	refs    []TableRef
+	seen    map[string]struct{}
+	// lineage enables the rules of extractViewBaseTables: TVF arguments,
+	// array paths of FROM items in scope, INFORMATION_SCHEMA skipped.
+	lineage    bool
+	aliases    map[string]struct{} // FROM item aliases and table names seen
 	parenFuncs []string
 	inFromList []bool
 	depth      int
@@ -1614,6 +1630,12 @@ func (e *viewBaseTableExtractor) step(i int) (int, bool) {
 		return e.consumeTableAfter(i)
 	}
 
+	// TABLE x passed to a table-valued function: ML.PREDICT(MODEL m,
+	// TABLE x), GAP_FILL(TABLE x, ...).
+	if e.lineage && e.depth > 0 && tok.IsSQLWord(e.src, "TABLE") {
+		return e.consumeTableAfter(i)
+	}
+
 	if e.inFromList[e.depth] {
 		if tok.IsSQLPunct(e.src, ",") {
 			return e.consumeTableAfter(i)
@@ -1649,13 +1671,85 @@ func (e *viewBaseTableExtractor) popParen() {
 func (e *viewBaseTableExtractor) consumeTableAfter(i int) (int, bool) {
 	nextIdx, ref, hasRef, ambiguous := parseTableRefAt(e.code, e.src, i+1)
 	if ambiguous {
+		// A table-valued function is not a base table; the step loop
+		// reads the TABLE arguments inside its parentheses.
+		if e.lineage && nextIdx < len(e.code) && e.code[nextIdx].IsSQLPunct(e.src, "(") {
+			return nextIdx - 1, true
+		}
+
 		return i, false
 	}
+
+	if hasRef && e.lineage {
+		skip := e.isArrayPath(ref) || isInformationSchemaRef(ref)
+		e.recordAlias(ref, nextIdx)
+		if skip {
+			return nextIdx - 1, true
+		}
+	}
+
 	if hasRef && !e.recordRef(ref) {
 		return i, false
 	}
 
 	return nextIdx - 1, true
+}
+
+// isArrayPath reports a FROM item that reads an array of an earlier item in
+// scope (`FROM t, t.arr` or `CROSS JOIN t.arr`), not a table.
+func (e *viewBaseTableExtractor) isArrayPath(ref TableRef) bool {
+	first := ref.Dataset
+	if ref.Project != "" {
+		first = ref.Project
+	}
+
+	_, ok := e.aliases[strings.ToLower(first)]
+
+	return ok && first != ""
+}
+
+func isInformationSchemaRef(ref TableRef) bool {
+	return strings.EqualFold(ref.Dataset, "INFORMATION_SCHEMA") ||
+		strings.EqualFold(ref.Table, "INFORMATION_SCHEMA") ||
+		strings.HasPrefix(strings.ToLower(ref.Dataset), "region-") ||
+		strings.HasPrefix(strings.ToLower(ref.Project), "region-")
+}
+
+// recordAlias remembers the name a FROM item is known by: its explicit
+// alias (`AS t` or `t`) after idx, and its table name.
+func (e *viewBaseTableExtractor) recordAlias(ref TableRef, idx int) {
+	if e.aliases == nil {
+		e.aliases = map[string]struct{}{}
+	}
+	e.aliases[strings.ToLower(ref.Table)] = struct{}{}
+
+	if idx < len(e.code) && e.code[idx].IsSQLWord(e.src, "AS") {
+		idx++
+	}
+	if idx >= len(e.code) {
+		return
+	}
+
+	tok := e.code[idx]
+	if (tok.Kind == syntax.TokenIdent || tok.Kind == syntax.TokenBacktickIdent) && !isFromItemKeyword(tok, e.src) {
+		e.aliases[strings.ToLower(strings.Trim(tok.Text(e.src), "`"))] = struct{}{}
+	}
+}
+
+// isFromItemKeyword reports a word that may follow a FROM item and is not
+// its alias.
+func isFromItemKeyword(tok syntax.Token, src string) bool {
+	if isFromClauseTerminator(tok, src) {
+		return true
+	}
+
+	switch strings.ToUpper(tok.Text(src)) {
+	case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "ON", "USING", "FOR",
+		"TABLESAMPLE", "PIVOT", "UNPIVOT", "MATCH_RECOGNIZE", "AS", "WITH":
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *viewBaseTableExtractor) recordRef(ref TableRef) bool {

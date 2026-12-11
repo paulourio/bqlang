@@ -147,15 +147,36 @@ func TestExtractViewBaseTables(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, ok := extractViewBaseTables(tc.query, "def-proj", "def_ds", viewRef, 16)
+			got, ok := extractViewBaseTables(tc.query, "def-proj", "def_ds", viewRef)
 			require.True(t, ok)
 			assert.Equal(t, tc.want, got)
 		})
 	}
 
-	// A table-valued function cannot be resolved to its tables.
-	_, ok := extractViewBaseTables("SELECT * FROM `raw-proj.raw_ds.orders` JOIN `raw-proj.raw_ds.fn`(1) f ON TRUE",
-		"def-proj", "def_ds", viewRef, 16)
+	// Table-valued functions, array paths and INFORMATION_SCHEMA.
+	for _, tc := range []struct {
+		query string
+		want  []TableRef
+	}{
+		{"SELECT * FROM `raw-proj.raw_ds.orders` JOIN `raw-proj.raw_ds.fn`(1) f ON TRUE", []TableRef{ref("raw-proj", "raw_ds", "orders")}},
+		{"SELECT * FROM ML.PREDICT(MODEL `p.d.m`, TABLE `p.d.a`)", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM GAP_FILL(TABLE `p.d.a`, ts_column => 'ts', bucket_width => INTERVAL 1 HOUR)", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM APPENDS(TABLE `p.d.a`, NULL, NULL)", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM `p.d.a` t, t.arr AS x", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM `p.d.a` t CROSS JOIN t.arr", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM `p.d.a` CROSS JOIN a.arr", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM `region-us`.INFORMATION_SCHEMA.JOBS JOIN `p.d.a` USING (id)", []TableRef{ref("p", "d", "a")}},
+		{"SELECT * FROM `p.d.events_*` WHERE _TABLE_SUFFIX > '2026'", []TableRef{ref("p", "d", "events_*")}},
+		// Control: a table in another dataset is a base, not an array path.
+		{"SELECT * FROM `p.d.a` t JOIN other.b USING (id)", []TableRef{ref("p", "d", "a"), ref("def-proj", "other", "b")}},
+	} {
+		got, ok := extractViewBaseTables(tc.query, "def-proj", "def_ds", viewRef)
+		require.True(t, ok, tc.query)
+		assert.Equal(t, tc.want, got, tc.query)
+	}
+
+	// The single-table probe keeps failing on a table-valued function.
+	_, ok := extractSingleViewBaseTable("SELECT * FROM ML.PREDICT(MODEL `p.d.m`, TABLE `p.d.a`)", "def-proj", "def_ds", viewRef)
 	assert.False(t, ok)
 
 	// The base cap: 16 bases pass, 17 fail.
@@ -167,10 +188,10 @@ func TestExtractViewBaseTables(t *testing.T) {
 
 		return strings.Join(parts, " UNION ALL ")
 	}
-	got, ok2 := extractViewBaseTables(manyBases(16), "def-proj", "def_ds", viewRef, 16)
+	got, ok2 := extractViewBaseTables(manyBases(16), "def-proj", "def_ds", viewRef)
 	require.True(t, ok2, "control: exactly the cap")
 	assert.Len(t, got, 16)
-	_, ok = extractViewBaseTables(manyBases(17), "def-proj", "def_ds", viewRef, 16)
+	_, ok = extractViewBaseTables(manyBases(17), "def-proj", "def_ds", viewRef)
 	assert.False(t, ok, "one base past the cap")
 }
 
