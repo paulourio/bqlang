@@ -656,6 +656,10 @@ type memTableCollector struct {
 	// no lineage, so a view's own time in the window could pass a view
 	// whose time with its base tables lies past the window's end.
 	deferViews bool
+	// needTimes is set under a time window: only then do listing entries
+	// need their times while matching. Otherwise a listing's times are
+	// read only for the hits and groups it produces (listTimes).
+	needTimes bool
 }
 
 type memDatasetScope struct {
@@ -687,6 +691,7 @@ func (s *Store) collectMemoryTableHitsLocked(
 		allowSub:   len(tblTerm) >= minSubstringSearchLen,
 		plainTopK:  newUniqueSearchTopK(capLimit),
 		deferViews: filter.pred.window.set && s.disk != nil,
+		needTimes:  filter.pred.window.set,
 	}
 
 	for _, entry := range s.mem {
@@ -766,7 +771,7 @@ func (c *memTableCollector) visitMemEntry(
 				return
 			}
 			c.seenMemShards[shardKey] = struct{}{}
-			c.addShard(ref, projLow, dsLow, base, friendly, labels, times, fetchedAt, static, true)
+			c.addShard(ref, nil, projLow, dsLow, base, friendly, labels, times, fetchedAt, static, true)
 
 			return
 		}
@@ -873,8 +878,8 @@ func (c *memTableCollector) visitTableListSummary(
 			FriendlyName: ts.FriendlyName,
 			Labels:       cloneLabels(labels),
 			Source:       SearchSourceMemory,
-			CreationTime: times.createdTime(),
-			ModifiedTime: times.modifiedTime(),
+			CreationTime: c.listTimes(ts, times).createdTime(),
+			ModifiedTime: c.listTimes(ts, times).modifiedTime(),
 		},
 		searchHitMeta{fetchedAt: loadedAt},
 	)
@@ -900,6 +905,10 @@ func (c *memTableCollector) rememberMemTable(key searchHitKey, labels map[string
 // effectiveTableTimes merges a listing's times with those of the same table
 // in memory (tables.get), collected by visitMemEntry for windowed searches.
 func (c *memTableCollector) effectiveTableTimes(scope *memDatasetScope, ts *TableSummary) objectTimes {
+	if !c.needTimes {
+		return objectTimes{}
+	}
+
 	times := timesOf(ts.CreationTime, ts.ModifiedTime)
 	if c.memTimes == nil {
 		return times
@@ -910,6 +919,16 @@ func (c *memTableCollector) effectiveTableTimes(scope *memDatasetScope, ts *Tabl
 		dataset: scope.dsLow,
 		name:    strings.ToLower(ts.Ref.Table),
 	}])
+}
+
+// listTimes returns the times a hit or group built from listing entry ts
+// carries: the merged times matched under a window, else the entry's own.
+func (c *memTableCollector) listTimes(ts *TableSummary, matched objectTimes) objectTimes {
+	if c.needTimes || ts == nil {
+		return matched
+	}
+
+	return timesOf(ts.CreationTime, ts.ModifiedTime)
 }
 
 func (c *memTableCollector) effectiveTableLabels(scope *memDatasetScope, tblName string, summaryLabels map[string]string) map[string]string {
@@ -963,8 +982,8 @@ func (c *memTableCollector) visitTableListFuzzy(
 			FriendlyName: ts.FriendlyName,
 			Labels:       cloneLabels(labels),
 			Source:       SearchSourceMemory,
-			CreationTime: times.createdTime(),
-			ModifiedTime: times.modifiedTime(),
+			CreationTime: c.listTimes(ts, times).createdTime(),
+			ModifiedTime: c.listTimes(ts, times).modifiedTime(),
 		},
 		searchHitMeta{fetchedAt: loadedAt, fuzzyTier: tier},
 	)
@@ -1014,7 +1033,7 @@ func (c *memTableCollector) visitTableListShard(
 		}]
 	}
 
-	c.addShard(ts.Ref, scope.projLow, scope.dsLow, base, ts.FriendlyName, labels, times, loadedAt, false, !isDuplicate)
+	c.addShard(ts.Ref, ts, scope.projLow, scope.dsLow, base, ts.FriendlyName, labels, times, loadedAt, false, !isDuplicate)
 }
 
 func (c *memTableCollector) evalDatasetScope(project, dataset string) memDatasetScope {
@@ -1072,6 +1091,7 @@ func (c *memTableCollector) matchesScope(ref TableRef) bool {
 
 func (c *memTableCollector) addShard(
 	ref TableRef,
+	ts *TableSummary, // the listing entry, nil for a tables.get entry
 	projLow, dsLow, base, friendly string,
 	labels map[string]string,
 	times objectTimes,
@@ -1096,7 +1116,7 @@ func (c *memTableCollector) addShard(
 			newestShard:  ref.Table,
 			friendlyName: friendly,
 			labels:       cloneLabels(labels),
-			times:        times,
+			times:        c.listTimes(ts, times),
 			latestFetch:  fetchedAt,
 			hasStatic:    static,
 		}
@@ -1111,13 +1131,13 @@ func (c *memTableCollector) addShard(
 	case recency > 0:
 		g.newestShard = ref.Table
 		g.baseName = base
-		g.times = times
+		g.times = c.listTimes(ts, times)
 		if len(labels) > 0 {
 			g.labels = cloneLabels(labels)
 		}
 	case recency == 0:
 		// The same shard seen in memory and in a listing.
-		g.times = mergeHitTimes(g.times, times)
+		g.times = mergeHitTimes(g.times, c.listTimes(ts, times))
 		if len(g.labels) == 0 && len(labels) > 0 {
 			g.labels = cloneLabels(labels)
 		}

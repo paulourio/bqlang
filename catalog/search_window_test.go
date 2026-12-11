@@ -341,3 +341,25 @@ func TestTimeWindowMatches(t *testing.T) {
 	assert.False(t, w.Empty())
 	assert.False(t, SearchPredicate{Window: w}.Empty())
 }
+
+// Hits built from listings carry their times without a window too, for
+// plain tables and for shard groups (their newest shard's times).
+func TestSearchHitTimesWithoutWindow(t *testing.T) {
+	t.Parallel()
+
+	for _, st := range newWindowStores(t) {
+		if st.name == "cold" {
+			continue // disk hits carry times only for windowed searches (D3)
+		}
+
+		hits := st.store.SearchCached(SearchRequest{Query: "t_created_in", Limit: 10}).Hits
+		h, ok := findHit(hits, SearchKindTable, "t_created_in")
+		require.True(t, ok, st.name)
+		assert.Equal(t, windowTestNow.Add(-2*time.Hour), h.CreationTime, st.name)
+		for _, g := range st.store.SearchCached(SearchRequest{Query: "ev_", Limit: 10}).Hits {
+			if g.Kind == SearchKindShardGroup {
+				assert.Equal(t, windowTestOld(), g.CreationTime, "%s: newest shard (ev_20260103) time", st.name)
+			}
+		}
+	}
+}
