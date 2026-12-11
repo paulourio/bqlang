@@ -103,15 +103,21 @@ func copyKey(c PartitionsCopy) string {
 }
 
 // copyTimePredicate filters col of typ to values after the @w watermark
-// (Unix microseconds). A DATE column keeps the watermark's own day.
-func copyTimePredicate(col, typ string) string {
+// (Unix microseconds), or at it too when inclusive. A DATE column keeps the
+// watermark's own day.
+func copyTimePredicate(col, typ string, inclusive bool) string {
+	op := ">"
+	if inclusive {
+		op = ">="
+	}
+
 	switch typ {
 	case "DATE":
 		return "`" + col + "` >= DATE(TIMESTAMP_MICROS(@w))"
 	case "DATETIME":
-		return "`" + col + "` > DATETIME(TIMESTAMP_MICROS(@w))"
+		return "`" + col + "` " + op + " DATETIME(TIMESTAMP_MICROS(@w))"
 	default:
-		return "`" + col + "` > TIMESTAMP_MICROS(@w)"
+		return "`" + col + "` " + op + " TIMESTAMP_MICROS(@w)"
 	}
 }
 
@@ -122,7 +128,13 @@ func copyTimePredicate(col, typ string) string {
 // prunes partitions. That is safe because a copy row's partition time
 // (when its records were last updated) is never earlier than the time it
 // records, so every row past the time bound also passes the partition bound.
-func buildPartitionsCopyTimesSQL(c PartitionsCopy, maxRows int) string {
+//
+// Rows come in (millisecond, project.dataset.table) order. With keyset, the
+// run continues a capped one: it reads the watermark's millisecond again
+// and skips the rows up to @key, the last one received. Without it, a DATE
+// copy, whose times are all midnights, or more tables than the cap sharing
+// a millisecond would return the same capped rows on every run.
+func buildPartitionsCopyTimesSQL(c PartitionsCopy, maxRows int, keyset bool) string {
 	var b strings.Builder
 
 	fmt.Fprintf(&b, " SELECT `%s`, `%s`, `%s`,\n"+
@@ -131,13 +143,22 @@ func buildPartitionsCopyTimesSQL(c PartitionsCopy, maxRows int) string {
 		"  WHERE %s",
 		c.ProjectColumn, c.DatasetColumn, c.TableColumn, c.TimeColumn,
 		c.Table.Project, c.Table.Dataset, c.Table.Table,
-		copyTimePredicate(c.TimeColumn, c.TimeType))
+		copyTimePredicate(c.TimeColumn, c.TimeType, keyset))
 
 	if c.PartitionColumn != "" && !strings.EqualFold(c.PartitionColumn, c.TimeColumn) {
-		fmt.Fprintf(&b, "\n    AND %s", copyTimePredicate(c.PartitionColumn, c.PartitionType))
+		fmt.Fprintf(&b, "\n    AND %s", copyTimePredicate(c.PartitionColumn, c.PartitionType, keyset))
 	}
 
-	fmt.Fprintf(&b, "\n  GROUP BY 1, 2, 3\n  ORDER BY modified_us ASC\n  LIMIT %d", max(maxRows, 1)+1)
+	b.WriteString("\n  GROUP BY 1, 2, 3")
+
+	if keyset {
+		fmt.Fprintf(&b, "\n HAVING DIV(modified_us, 1000) > DIV(@w, 1000)"+
+			"\n     OR (DIV(modified_us, 1000) = DIV(@w, 1000)"+
+			"\n         AND CONCAT(`%s`, '.', `%s`, '.', `%s`) > @key)",
+			c.ProjectColumn, c.DatasetColumn, c.TableColumn)
+	}
+
+	fmt.Fprintf(&b, "\n  ORDER BY DIV(modified_us, 1000) ASC, 1, 2, 3\n  LIMIT %d", max(maxRows, 1)+1)
 
 	return b.String()
 }
@@ -192,7 +213,13 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 
 	st.update(r, func(o *ObjectTimesRefresh) { o.CopyQueried = true })
 
-	since := s.readWatermark(cp.project(), cp.key).since(copyWatermarkSlack)
+	wm := s.readWatermark(cp.project(), cp.key)
+	keyset := wm.capped && wm.lastKey != ""
+
+	params := []bqQueryParam{int64QueryParam("w", wm.since(copyWatermarkSlack))}
+	if keyset {
+		params = append(params, stringQueryParam("key", wm.lastKey))
+	}
 
 	maxBytes := cp.spec.MaxBytesBilled
 	if maxBytes <= 0 {
@@ -203,10 +230,10 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 		billing:        plan.billing,
 		location:       cp.spec.Location,
 		source:         scope,
-		sql:            buildPartitionsCopyTimesSQL(cp.spec, maxRows),
+		sql:            buildPartitionsCopyTimesSQL(cp.spec, maxRows, keyset),
 		maxBytesBilled: maxBytes,
 		labels:         plan.cfg.InfoSchemaLabels,
-		params:         []bqQueryParam{int64QueryParam("w", since)},
+		params:         params,
 	}, maxRows)
 
 	switch idx.classifyTimesErr(ctx, scope, err) {
@@ -240,7 +267,12 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 	}
 
 	if newest > 0 {
-		s.writeWatermark(cp.project(), cp.key, newest, truncated)
+		lastKey := ""
+		if truncated && len(rows) > 0 {
+			f := &rows[len(rows)-1].F
+			lastKey = queryCellString(f[0].V) + "." + queryCellString(f[1].V) + "." + queryCellString(f[2].V)
+		}
+		s.writeWatermarkAfter(cp.project(), cp.key, newest, truncated, lastKey)
 	}
 
 	s.clearCopyError()

@@ -607,6 +607,9 @@ func (p *pairTimesRun) watermarkKey(view string) string {
 type timesWatermark struct {
 	ns     int64
 	capped bool
+	// lastKey names the last row a capped run received, for sources that
+	// continue after it within the same millisecond (the PARTITIONS copy).
+	lastKey string
 }
 
 // since turns w into the @w lower bound in Unix microseconds: the watermark
@@ -632,12 +635,18 @@ func (s *Store) readWatermark(project, key string) timesWatermark {
 		return timesWatermark{}
 	}
 
-	return timesWatermark{ns: row.NewestTableNS, capped: row.Status == "capped"}
+	return timesWatermark{ns: row.NewestTableNS, capped: row.Status == "capped", lastKey: row.ContentHash}
 }
 
 // writeWatermark stores newest as the watermark of (project, key). The
 // stored time never moves back.
 func (s *Store) writeWatermark(project, key string, newest int64, capped bool) {
+	s.writeWatermarkAfter(project, key, newest, capped, "")
+}
+
+// writeWatermarkAfter is writeWatermark that also records the last row key
+// of a capped run.
+func (s *Store) writeWatermarkAfter(project, key string, newest int64, capped bool, lastKey string) {
 	status := "ok"
 	if capped {
 		status = "capped"
@@ -649,6 +658,7 @@ func (s *Store) writeWatermark(project, key string, newest int64, capped bool) {
 		ProjectLower:  project,
 		DatasetLower:  key,
 		NewestTableNS: newest,
+		ContentHash:   lastKey,
 		Status:        status,
 		FetchedAt:     now.UnixNano(),
 		ExpiresAt:     now.Add(objectTimesWatermarkTTL).UnixNano(),

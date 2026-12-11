@@ -209,7 +209,7 @@ func TestPartitionsCopyTypesAndValidation(t *testing.T) {
 
 	base := *testPartitionsCopy()
 
-	ts := buildPartitionsCopyTimesSQL(base, 10)
+	ts := buildPartitionsCopyTimesSQL(base, 10, false)
 	assert.Contains(t, ts, "WHERE `updated_at` > TIMESTAMP_MICROS(@w)")
 	assert.Contains(t, ts, "UNIX_MICROS(MAX(TIMESTAMP(`updated_at`)))")
 	assert.Contains(t, ts, "LIMIT 11")
@@ -217,18 +217,18 @@ func TestPartitionsCopyTypesAndValidation(t *testing.T) {
 
 	dt := base
 	dt.TimeType = "DATETIME"
-	assert.Contains(t, buildPartitionsCopyTimesSQL(dt, 10), "`updated_at` > DATETIME(TIMESTAMP_MICROS(@w))")
+	assert.Contains(t, buildPartitionsCopyTimesSQL(dt, 10, false), "`updated_at` > DATETIME(TIMESTAMP_MICROS(@w))")
 
 	d := base
 	d.TimeColumn, d.TimeType = "last_modified_date", "DATE"
 	d.PartitionColumn, d.PartitionType = "updated_at", "TIMESTAMP"
-	sqlText := buildPartitionsCopyTimesSQL(d, 10)
+	sqlText := buildPartitionsCopyTimesSQL(d, 10, false)
 	assert.Contains(t, sqlText, "`last_modified_date` >= DATE(TIMESTAMP_MICROS(@w))")
 	assert.Contains(t, sqlText, "\n    AND `updated_at` > TIMESTAMP_MICROS(@w)", "the partition column prunes partitions")
 
 	same := base
 	same.PartitionColumn, same.PartitionType = "updated_at", "TIMESTAMP"
-	assert.NotContains(t, buildPartitionsCopyTimesSQL(same, 10), "\n    AND ", "no second filter on the time column itself")
+	assert.NotContains(t, buildPartitionsCopyTimesSQL(same, 10, false), "\n    AND ", "no second filter on the time column itself")
 
 	for name, mutate := range map[string]func(c *PartitionsCopy){
 		"column name":    func(c *PartitionsCopy) { c.TableColumn = "table id; --" },
@@ -419,4 +419,37 @@ func TestObjectTimesRealRefusalBodies(t *testing.T) {
 
 	// Control: a server error is no refusal.
 	assert.False(t, isObjectTimesRefusal(queryRejection(mapDryRunHTTPStatus(500, []byte(`{"error":{"code":500,"message":"backend"}}`)))))
+}
+
+// A DATE copy gives every table modified on one day the same midnight time.
+// More tables than the row cap on that day still all arrive over runs,
+// because a capped run continues after the last table it received.
+func TestPartitionsCopyCappedTiesResume(t *testing.T) {
+	t.Parallel()
+
+	day := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		for _, name := range []string{"c1", "c2", "c3"} {
+			f.copyRows = append(f.copyRows, copyFakeRow{TableRef{Project: "corp-prod", Dataset: "ds_a", Table: name}, day})
+		}
+	})
+	clock := newTimesClock()
+	s := timesStore(t, f, clock, timesStoreOpts{cacheDir: t.TempDir(), useIS: true, maxRows: 2})
+	req := copyRequest()
+	req.PartitionsCopy.TimeColumn, req.PartitionsCopy.TimeType = "last_modified_date", "DATE"
+
+	for range 2 {
+		_, err := s.RefreshObjectTimes(t.Context(), req)
+		require.NoError(t, err)
+		clock.advance(24*time.Hour + time.Second)
+	}
+	assert.Len(t, storedTableTimes(t, s), 3, "the second run continued after c2")
+
+	q := f.queries(viewCopy)
+	require.Len(t, q, 2)
+	assert.NotContains(t, q[0].Query, "HAVING", "control: an uncapped watermark needs no keyset")
+	assert.Contains(t, q[1].Query, "CONCAT(`project_id`, '.', `dataset_id`, '.', `table_id`) > @key")
+	key, _ := stringParam(q[1], "key")
+	assert.Equal(t, "corp-prod.ds_a.c2", key)
 }

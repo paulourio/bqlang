@@ -204,6 +204,16 @@ func (f *timesFake) serveQuery(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(f.rowsJSON(view, req, limit)))
 }
 
+func stringParam(req bqInfoSchemaQueryRequest, name string) (string, bool) {
+	for _, p := range req.QueryParameters {
+		if p.Name == name {
+			return p.ParameterValue.Value, true
+		}
+	}
+
+	return "", false
+}
+
 func arrayParam(req bqInfoSchemaQueryRequest, name string) []string {
 	var out []string
 	for _, p := range req.QueryParameters {
@@ -266,9 +276,18 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 			}
 		}
 	case viewCopy:
+		// The copy query orders by (millisecond, key) and, after a capped
+		// run, continues past @key within the watermark's millisecond.
 		w := paramValue(req, "w")
+		key, keyset := stringParam(req, "key")
 		for _, r := range f.copyRows {
-			if r.modified.UnixMicro() > w {
+			ms, wms := r.modified.UnixMilli(), w/1000
+			k := r.ref.Project + "." + r.ref.Dataset + "." + r.ref.Table
+			pass := r.modified.UnixMicro() > w
+			if keyset {
+				pass = ms > wms || (ms == wms && k > key)
+			}
+			if pass {
 				rows = append(rows, out{r.modified, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"%d"}]}`,
 					r.ref.Project, r.ref.Dataset, r.ref.Table, r.modified.UnixMicro())})
 			}

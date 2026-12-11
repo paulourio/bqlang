@@ -75,6 +75,15 @@ type bqQueryParamScalar struct {
 	ArrayValues []bqQueryParamScalar `json:"arrayValues,omitempty"`
 }
 
+// stringQueryParam returns the named STRING parameter name = v.
+func stringQueryParam(name, v string) bqQueryParam {
+	return bqQueryParam{
+		Name:           name,
+		ParameterType:  bqQueryParamType{Type: "STRING"},
+		ParameterValue: bqQueryParamScalar{Value: v},
+	}
+}
+
 // stringArrayQueryParam returns the named ARRAY<STRING> parameter name = vals.
 func stringArrayQueryParam(name string, vals []string) bqQueryParam {
 	values := make([]bqQueryParamScalar, len(vals))
