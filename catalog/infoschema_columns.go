@@ -537,7 +537,7 @@ func (idx *catalogIndexer) liveColumnsTargets(cfg IndexConfig, projects []string
 }
 
 func (idx *catalogIndexer) isLiveColumnsTombstoned(billingProject string, t liveColumnsTarget, now time.Time) bool {
-	return idx.hasColumnsMeta(infoSchemaColumnsScope, billingProject, t.project, t.location, now)
+	return idx.hasIndexMetaScope(infoSchemaColumnsScope, billingProject, t.project, t.location, now)
 }
 
 // runStageColumnsInfoSchema loads the regional COLUMNS result of every target
@@ -618,7 +618,7 @@ func (idx *catalogIndexer) loadLiveColumns(
 		err error
 	)
 
-	regionDenied := idx.hasColumnsMeta(infoSchemaColumnsRegionScope, billing, t.project, t.location, s.now())
+	regionDenied := idx.hasIndexMetaScope(infoSchemaColumnsRegionScope, billing, t.project, t.location, s.now())
 	if !regionDenied {
 		if waitErr := idx.limiter.wait(ctx); waitErr != nil {
 			return false, false
@@ -631,7 +631,7 @@ func (idx *catalogIndexer) loadLiveColumns(
 				slog.String("project", t.project),
 				slog.String("location", t.location),
 				slog.Any("error", err))
-			idx.putColumnsMeta(infoSchemaColumnsRegionScope, billing, t.project, t.location, err, s.now())
+			idx.putIndexMetaScope(infoSchemaColumnsRegionScope, billing, t.project, t.location, err, s.now())
 
 			regionDenied = true
 		}
@@ -659,8 +659,8 @@ func (idx *catalogIndexer) loadLiveColumns(
 }
 
 // liveColumnsDatasets lists the datasets of t's project in t's location,
-// sorted, without hidden datasets or ones whose view was denied.
-func (idx *catalogIndexer) liveColumnsDatasets(billing string, t liveColumnsTarget, now time.Time) []string {
+// sorted, without hidden datasets or ones tombstoned under tombstoneScope.
+func (idx *catalogIndexer) liveColumnsDatasets(billing string, t liveColumnsTarget, now time.Time, tombstoneScope string) []string {
 	_, loc, err := infoSchemaRegionTarget(t.project, t.location)
 	if err != nil {
 		return nil
@@ -681,7 +681,7 @@ func (idx *catalogIndexer) liveColumnsDatasets(billing string, t liveColumnsTarg
 		}
 		seen[low] = struct{}{}
 
-		if !idx.hasColumnsMeta(infoSchemaColumnsDatasetScope, billing, t.project, ds.Ref.Dataset, now) {
+		if !idx.hasIndexMetaScope(tombstoneScope, billing, t.project, ds.Ref.Dataset, now) {
 			out = append(out, ds.Ref.Dataset)
 		}
 	})
@@ -706,42 +706,27 @@ func (idx *catalogIndexer) loadDatasetColumns(
 	maxQueries := cmp.Or(s.liveCols.maxDatasetQueries, maxColumnsDatasetQueries)
 	rowsLeft := clampInfoSchemaCap(req.MaxRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows)
 
-	var queue [][]string
-	for batch := range slices.Chunk(idx.liveColumnsDatasets(req.BillingProject, t, s.now()), batchSize) {
-		queue = append(queue, batch)
+	var batches [][]string
+	for batch := range slices.Chunk(idx.liveColumnsDatasets(req.BillingProject, t, s.now(), infoSchemaColumnsDatasetScope), batchSize) {
+		batches = append(batches, batch)
 	}
 
 	out.Layouts = make(map[string]ExternalTableLayout)
-	queries := 0
 
-	for len(queue) > 0 {
-		if queries >= maxQueries || rowsLeft <= 0 {
-			out.Truncated = true
-			s.logger.WarnContext(ctx, "INFORMATION_SCHEMA.COLUMNS dataset fallback stopped at its cap",
-				slog.String("project", t.project),
-				slog.String("location", t.location),
-				slog.Int("max_queries", maxQueries))
+	queried, capped, err := idx.runDatasetBatches(ctx, datasetBatchRun{
+		batches:    batches,
+		maxQueries: maxQueries,
+		rowsLeft:   &rowsLeft,
+		run: func(batch []string, rowsLeft int) (int, error) {
+			batchReq := req
+			batchReq.Datasets = batch
+			batchReq.MaxRows = rowsLeft
 
-			break
-		}
+			res, qErr := s.rest.queryInfoSchemaColumns(ctx, batchReq)
+			if qErr != nil {
+				return 0, qErr
+			}
 
-		batch := queue[0]
-		queue = queue[1:]
-
-		if err := idx.limiter.wait(ctx); err != nil {
-			return out, queries > 0, err
-		}
-
-		queries++
-		batchReq := req
-		batchReq.Datasets = batch
-		batchReq.MaxRows = rowsLeft
-
-		res, err := s.rest.queryInfoSchemaColumns(ctx, batchReq)
-
-		switch {
-		case err == nil:
-			rowsLeft -= res.RowsRead
 			out.RowsRead += res.RowsRead
 			out.PagesRead += res.PagesRead
 			out.Truncated = out.Truncated || res.Truncated
@@ -754,23 +739,84 @@ func (idx *catalogIndexer) loadDatasetColumns(
 				out.Layouts[key] = layout
 			}
 
-		case !isDatasetColumnsDenial(err):
-			return out, true, err
+			return res.RowsRead, nil
+		},
+		splittable: isDatasetColumnsDenial,
+		onAlone: func(ds string, err error) {
+			s.logger.InfoContext(ctx, "INFORMATION_SCHEMA.COLUMNS denied for dataset; skipping it",
+				slog.String("project", t.project),
+				slog.String("dataset", ds),
+				slog.Any("error", err))
+			idx.putIndexMetaScope(infoSchemaColumnsDatasetScope, req.BillingProject, t.project, ds, err, s.now())
+		},
+	})
+	if capped {
+		out.Truncated = true
+		s.logger.WarnContext(ctx, "INFORMATION_SCHEMA.COLUMNS dataset fallback stopped at its cap",
+			slog.String("project", t.project),
+			slog.String("location", t.location),
+			slog.Int("max_queries", maxQueries))
+	}
+
+	return out, queried, err
+}
+
+// datasetBatchRun is one run of runDatasetBatches.
+type datasetBatchRun struct {
+	batches    [][]string
+	maxQueries int
+	// rowsLeft is the row budget; run's row count is taken from it.
+	rowsLeft *int
+	// run queries one batch with the rows left and returns the rows read.
+	run func(batch []string, rowsLeft int) (rows int, err error)
+	// splittable reports an error caused by one dataset of the batch.
+	splittable func(error) bool
+	// onAlone handles a single dataset whose query failed with a
+	// splittable error.
+	onAlone func(dataset string, err error)
+}
+
+// runDatasetBatches queries batches of datasets in order, one query at a
+// time through the index limiter. A batch that fails with a splittable error
+// is split in half until the failing dataset is alone, which onAlone then
+// handles. It stops at r.maxQueries queries or when the row budget runs
+// out (capped), and at the first other error, which it returns.
+func (idx *catalogIndexer) runDatasetBatches(ctx context.Context, r datasetBatchRun) (queried, capped bool, err error) {
+	queue := r.batches
+	queries := 0
+
+	for len(queue) > 0 {
+		if queries >= r.maxQueries || *r.rowsLeft <= 0 {
+			return queries > 0, true, nil
+		}
+
+		batch := queue[0]
+		queue = queue[1:]
+
+		if err := idx.limiter.wait(ctx); err != nil {
+			return queries > 0, false, err
+		}
+
+		queries++
+		rows, err := r.run(batch, *r.rowsLeft)
+
+		switch {
+		case err == nil:
+			*r.rowsLeft -= rows
+
+		case !r.splittable(err):
+			return true, false, err
 
 		case len(batch) > 1:
 			mid := len(batch) / 2
 			queue = append([][]string{batch[:mid], batch[mid:]}, queue...)
 
 		default:
-			s.logger.InfoContext(ctx, "INFORMATION_SCHEMA.COLUMNS denied for dataset; skipping it",
-				slog.String("project", t.project),
-				slog.String("dataset", batch[0]),
-				slog.Any("error", err))
-			idx.putColumnsMeta(infoSchemaColumnsDatasetScope, req.BillingProject, t.project, batch[0], err, s.now())
+			r.onAlone(batch[0], err)
 		}
 	}
 
-	return out, queries > 0, nil
+	return queries > 0, false, nil
 }
 
 // isDatasetColumnsDenial reports whether err fails a dataset-view batch because
@@ -791,7 +837,9 @@ func isAccessDenied(err error) bool {
 	return errors.Is(err, errAccessDenied) || errors.Is(err, ErrVPCServiceControls)
 }
 
-func (idx *catalogIndexer) hasColumnsMeta(scope, billing, project, key string, now time.Time) bool {
+// hasIndexMetaScope reports whether index_meta holds an unexpired row for
+// (scope, billing, project, key), such as a tombstone.
+func (idx *catalogIndexer) hasIndexMetaScope(scope, billing, project, key string, now time.Time) bool {
 	if idx.store.disk == nil {
 		return false
 	}
@@ -801,7 +849,9 @@ func (idx *catalogIndexer) hasColumnsMeta(scope, billing, project, key string, n
 	return ok && row.ExpiresAt > now.UnixNano()
 }
 
-func (idx *catalogIndexer) putColumnsMeta(scope, billing, project, key string, err error, now time.Time) {
+// putIndexMetaScope tombstones (scope, billing, project, key) for a day,
+// recording err as the reason.
+func (idx *catalogIndexer) putIndexMetaScope(scope, billing, project, key string, err error, now time.Time) {
 	if idx.store.disk == nil {
 		return
 	}
@@ -838,7 +888,7 @@ func (idx *catalogIndexer) handleLiveColumnsError(billing string, t liveColumnsT
 		errors.Is(err, ErrInvalidTableRef)
 
 	if tombstone {
-		idx.putColumnsMeta(infoSchemaColumnsScope, billing, t.project, t.location, err, now)
+		idx.putIndexMetaScope(infoSchemaColumnsScope, billing, t.project, t.location, err, now)
 	}
 
 	return true

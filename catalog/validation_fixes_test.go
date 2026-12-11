@@ -197,15 +197,15 @@ func TestZeroBaseTTLWithPinnedProjectTTLNoIndexerLoopAndUsageRetained(t *testing
 	assert.Equal(t, int32(1), ephemeralTableCalls.Load(), "explicit TTL=0 tables refresh must reuse in-memory freshness")
 
 	// 403 tombstone for TTL=0 project is tracked in memory and respected across checks.
-	s.indexer.putColumnsMeta(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", ErrUnauthorized, now)
-	assert.True(t, s.indexer.hasColumnsMeta(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", now))
+	s.indexer.putIndexMetaScope(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", ErrUnauthorized, now)
+	assert.True(t, s.indexer.hasIndexMetaScope(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", now))
 
 	// VPC-SC tombstone for TTL=0 project works in memory and resets via ResetIndexState.
 	s.disk.markVPCBlocked("ephemeral-proj", "vpc-sc", now)
 	assert.True(t, s.disk.isVPCBlocked("ephemeral-proj", now))
 	s.ResetIndexState("ephemeral-proj")
 	assert.False(t, s.disk.isVPCBlocked("ephemeral-proj", now))
-	assert.False(t, s.indexer.hasColumnsMeta(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", now))
+	assert.False(t, s.indexer.hasIndexMetaScope(infoSchemaColumnsScope, "pinned-proj", "ephemeral-proj", "US", now))
 
 	require.NoError(t, s.Close())
 

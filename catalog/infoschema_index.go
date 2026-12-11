@@ -393,42 +393,99 @@ func (c *RestClient) queryInfoSchemaTables(ctx context.Context, req infoSchemaTa
 		return infoSchemaTablesResult{}, fmt.Errorf("%w: billing project, target project, and location are required", ErrInvalidTableRef)
 	}
 
-	if err := ctx.Err(); err != nil {
-		return infoSchemaTablesResult{}, fmt.Errorf("queryInfoSchemaTables context: %w", err)
-	}
-
 	maxTotal := clampInfoSchemaCap(req.MaxTotalRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows)
 	sqlText, err := buildInfoSchemaTablesSQL(target, loc, req.MaxPerDataset, maxTotal)
 	if err != nil {
 		return infoSchemaTablesResult{}, err
 	}
 
-	payload, err := marshalInfoSchemaQueryRequest(sqlText, loc, req.MaxBytesBilled, req.Labels)
+	var rows []TableSummary
+	pages, truncated, err := c.runInfoSchemaRowsQuery(ctx, infoSchemaRowsQuery{
+		billing:        billing,
+		location:       loc,
+		source:         target + " region-" + strings.ToLower(loc) + " INFORMATION_SCHEMA.TABLES",
+		sql:            sqlText,
+		maxBytesBilled: req.MaxBytesBilled,
+		labels:         req.Labels,
+	}, func(page []bqInfoSchemaRow, more bool) {
+		if rows == nil {
+			initCap := len(page)
+			if more {
+				initCap = min(maxTotal, max(initCap*4, infoSchemaPageSize*2))
+			}
+			rows = make([]TableSummary, 0, initCap)
+		}
+		rows = appendInfoSchemaRows(rows, target, page)
+	})
 	if err != nil {
 		return infoSchemaTablesResult{}, err
 	}
 
+	if len(rows) >= maxTotal {
+		truncated = true
+		if len(rows) > maxTotal {
+			rows = rows[:maxTotal]
+		}
+	}
+
+	return infoSchemaTablesResult{
+		Rows:      rows,
+		Truncated: truncated,
+		PagesRead: pages,
+	}, nil
+}
+
+// infoSchemaRowsQuery is one bounded INFORMATION_SCHEMA query whose rows have
+// at most four columns (bqInfoSchemaRow).
+type infoSchemaRowsQuery struct {
+	billing        string
+	location       string
+	source         string // names the query in log lines
+	sql            string
+	maxBytesBilled int64
+	labels         map[string]string
+}
+
+// runInfoSchemaRowsQuery runs q in its location, polls the job until it
+// completes, and passes each page of rows to visit, with more set while
+// another page follows. It reads at most maxInfoSchemaQueryPages pages;
+// truncated reports that the page cap cut the result. Row caps belong to the
+// caller, through the SQL LIMIT and visit.
+func (c *RestClient) runInfoSchemaRowsQuery(
+	ctx context.Context,
+	q infoSchemaRowsQuery,
+	visit func(rows []bqInfoSchemaRow, more bool),
+) (pages int, truncated bool, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, false, fmt.Errorf("INFORMATION_SCHEMA query context: %w", ctxErr)
+	}
+
+	payload, err := marshalInfoSchemaQueryRequest(q.sql, q.location, q.maxBytesBilled, q.labels)
+	if err != nil {
+		return 0, false, err
+	}
+
 	tokProvider := c.queryTokenProvider()
-	endpoint := fmt.Sprintf("%sprojects/%s/queries", c.baseURL, url.PathEscape(billing))
+	endpoint := fmt.Sprintf("%sprojects/%s/queries", c.baseURL, url.PathEscape(q.billing))
 	httpTimeout := max(c.timeout, time.Duration(infoSchemaQueryTimeoutMs)*time.Millisecond+5*time.Second)
 	raw, err := c.doPOSTWithTimeout(ctx, endpoint, payload, tokProvider, httpTimeout)
 	if err != nil {
-		return infoSchemaTablesResult{}, err
+		return 0, false, err
 	}
 
 	resp, err := decodeAndCheckInfoSchemaResponse(raw)
 	if err != nil {
-		return infoSchemaTablesResult{}, err
+		return 0, false, err
 	}
 
 	if !resp.JobComplete {
-		resp, err = c.pollInfoSchemaQueryJob(ctx, billing, loc, resp, tokProvider)
+		resp, err = c.pollInfoSchemaQueryJob(ctx, q.billing, q.location, resp, tokProvider)
 		if err != nil {
-			return infoSchemaTablesResult{}, err
+			return 0, false, err
 		}
 	}
 
-	return c.collectInfoSchemaPages(ctx, billing, target, loc, maxTotal, resp, tokProvider)
+	return c.collectInfoSchemaPages(ctx, q, resp, tokProvider, visit)
 }
 
 func marshalInfoSchemaQueryRequest(
@@ -539,80 +596,62 @@ func (c *RestClient) pollInfoSchemaQueryJob(
 
 func (c *RestClient) collectInfoSchemaPages(
 	ctx context.Context,
-	billingProject, targetProject, fallbackLoc string,
-	maxTotalRows int,
+	q infoSchemaRowsQuery,
 	firstResp bqInfoSchemaQueryResponse,
 	tokProvider TokenProvider,
-) (infoSchemaTablesResult, error) {
-	initCap := len(firstResp.Rows)
-	if firstResp.PageToken != "" {
-		initCap = min(maxTotalRows, max(initCap*4, infoSchemaPageSize*2))
-	}
-
-	rows := make([]TableSummary, 0, initCap)
-	rows = appendInfoSchemaRows(rows, targetProject, firstResp.Rows)
-	pagesRead := 1
+	visit func(rows []bqInfoSchemaRow, more bool),
+) (pagesRead int, truncated bool, err error) {
+	visit(firstResp.Rows, firstResp.PageToken != "")
+	pagesRead = 1
+	rowsRead := len(firstResp.Rows)
 	pageToken := firstResp.PageToken
 	jobID := firstResp.JobReference.JobID
 	jobProj := firstResp.JobReference.ProjectID
 	if jobProj == "" {
-		jobProj = billingProject
+		jobProj = q.billing
 	}
 	loc := firstResp.JobReference.Location
 	if loc == "" {
-		loc = fallbackLoc
+		loc = q.location
 	}
-
-	truncated := false
 
 	for pageToken != "" {
 		if pagesRead >= maxInfoSchemaQueryPages {
-			truncated = true
 			c.log().WarnContext(ctx, "bigquery INFORMATION_SCHEMA query truncated at page limit",
-				slog.String("project", targetProject),
+				slog.String("source", q.source),
 				slog.String("location", loc),
 				slog.Int("max_pages", maxInfoSchemaQueryPages),
-				slog.Int("rows_returned", len(rows)))
+				slog.Int("rows_returned", rowsRead))
 
-			break
+			return pagesRead, true, nil
 		}
 
 		if jobID == "" {
-			return infoSchemaTablesResult{}, fmt.Errorf("%w: paginated INFORMATION_SCHEMA response missing jobId", ErrAPIError)
+			return pagesRead, false, fmt.Errorf("%w: paginated INFORMATION_SCHEMA response missing jobId", ErrAPIError)
 		}
 
 		if err := ctx.Err(); err != nil {
-			return infoSchemaTablesResult{}, fmt.Errorf("collectInfoSchemaPages context: %w", err)
+			return pagesRead, false, fmt.Errorf("collectInfoSchemaPages context: %w", err)
 		}
 
 		pageURL := buildQueryResultsURL(c.baseURL, jobProj, jobID, loc, pageToken, 0)
 		raw, err := c.doGETWithToken(ctx, pageURL, tokProvider)
 		if err != nil {
-			return infoSchemaTablesResult{}, err
+			return pagesRead, false, err
 		}
 
 		pageResp, err := decodeAndCheckInfoSchemaResponse(raw)
 		if err != nil {
-			return infoSchemaTablesResult{}, err
+			return pagesRead, false, err
 		}
 
 		pagesRead++
-		rows = appendInfoSchemaRows(rows, targetProject, pageResp.Rows)
+		rowsRead += len(pageResp.Rows)
 		pageToken = pageResp.PageToken
+		visit(pageResp.Rows, pageToken != "")
 	}
 
-	if len(rows) >= maxTotalRows {
-		truncated = true
-		if len(rows) > maxTotalRows {
-			rows = rows[:maxTotalRows]
-		}
-	}
-
-	return infoSchemaTablesResult{
-		Rows:      rows,
-		Truncated: truncated,
-		PagesRead: pagesRead,
-	}, nil
+	return pagesRead, false, nil
 }
 
 func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken string, timeoutMs int64) string {
