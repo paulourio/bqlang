@@ -139,12 +139,13 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 	if u.Err = ctx.Err(); u.Err != nil {
 		return u
 	}
+	acc.timesCheck = windowCheck(ctx, r.db, filter.pred.window)
 	u.Hits, _, u.Truncated = acc.finalize(parsed, filter, limit)
 	if hasObjectLabels && r.db != nil {
 		hydrateSearchHitLabels(ctx, r.db, u.Hits)
 	}
 	if r.db != nil {
-		u.Hits = finishHitTimes(ctx, r.db, u.Hits, filter.pred.window)
+		u.Hits = viewHitTimes(ctx, r.db, u.Hits, filter.pred.window)
 	}
 	return u
 }

@@ -245,7 +245,10 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 		}
 	}
 
+	var release func()
+	acc.timesCheck, release = s.windowTimesCheck(filter.pred.window)
 	hits, metas, truncated := acc.finalize(parsed, filter, capLimit)
+	release()
 	s.populateSearchHitStaleness(hits, metas, now)
 	if hasObjectLabels && s.disk != nil {
 		s.populateDiskSearchHitLabels(hits)
@@ -278,21 +281,31 @@ func (s *Store) populateDiskSearchHitLabels(hits []SearchHit) {
 	release()
 }
 
+// windowTimesCheck returns the accumulator check of a windowed search
+// (windowCheck) on a cache.db read connection, and the release of that
+// connection. Unwindowed searches get no check.
+func (s *Store) windowTimesCheck(w compiledTimeWindow) (check func([]SearchHit) []bool, release func()) {
+	release = func() {}
+	if !w.set {
+		return nil, release
+	}
+
+	if s.disk != nil {
+		if db, rel, err := s.disk.acquireDB(false); err == nil {
+			return windowCheck(diskReadContext(), db, w), rel
+		}
+	}
+
+	return windowCheck(diskReadContext(), nil, w), release
+}
+
 // finishSearchHitTimes completes hit times from cache.db (finishHitTimes):
 // hydration for windowed searches, base tables' times for views, and the
 // final window check. Unwindowed searches without view hits read nothing.
 func (s *Store) finishSearchHitTimes(hits []SearchHit, w compiledTimeWindow) []SearchHit {
 	hasView := slices.ContainsFunc(hits, func(h SearchHit) bool { return h.TableType == TableTypeView })
-	if len(hits) == 0 || (!w.set && !hasView) {
+	if len(hits) == 0 || w.set || !hasView || s.disk == nil {
 		return hits
-	}
-
-	if s.disk == nil {
-		if !w.set {
-			return hits
-		}
-
-		return slices.DeleteFunc(hits, func(h SearchHit) bool { return !w.matches(hitTimes(&h)) })
 	}
 
 	db, release, err := s.disk.acquireDB(false)
@@ -301,7 +314,7 @@ func (s *Store) finishSearchHitTimes(hits []SearchHit, w compiledTimeWindow) []S
 	}
 	defer release()
 
-	return finishHitTimes(diskReadContext(), db, hits, w)
+	return viewHitTimes(diskReadContext(), db, hits, w)
 }
 
 func (c *diskCache) canUseSWRIndex() bool {
@@ -795,6 +808,9 @@ type searchAccumulator struct {
 	hits       map[searchHitKey]searchAccEntry
 	truncated  bool
 	reconciled bool
+	// timesCheck, set for windowed searches, completes the candidates'
+	// times and reports which to keep; finalize applies it before LIMIT.
+	timesCheck func(hits []SearchHit) []bool
 }
 
 func (s *Store) newSearchAccumulator(filter searchFilter, capLimit int) *searchAccumulator {
@@ -1058,6 +1074,7 @@ func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []sea
 
 func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilter, capLimit int) ([]SearchHit, []searchHitMeta, bool) {
 	a.reconcileShards(filter)
+	a.applyTimesCheck()
 	if len(a.hits) == 0 {
 		return nil, nil, a.truncated
 	}
@@ -1134,6 +1151,34 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	}
 
 	return out, metas, truncated
+}
+
+// applyTimesCheck runs timesCheck over every candidate, keeps the completed
+// times of those it keeps and drops the others.
+func (a *searchAccumulator) applyTimesCheck() {
+	if a.timesCheck == nil || len(a.hits) == 0 {
+		return
+	}
+
+	keys := make([]searchHitKey, 0, len(a.hits))
+	hits := make([]SearchHit, 0, len(a.hits))
+	for k, e := range a.hits {
+		keys = append(keys, k)
+		hits = append(hits, e.hit)
+	}
+
+	keep := a.timesCheck(hits)
+	for i, k := range keys {
+		if !keep[i] {
+			delete(a.hits, k)
+
+			continue
+		}
+
+		e := a.hits[k]
+		e.hit.CreationTime, e.hit.ModifiedTime = hits[i].CreationTime, hits[i].ModifiedTime
+		a.hits[k] = e
+	}
 }
 
 func computeHitRankTier(e searchAccEntry, nameLow, term, underTerm, dashTerm string, usePredRank bool, pred compiledSearchPredicate) int {

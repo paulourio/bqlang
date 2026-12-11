@@ -562,3 +562,41 @@ func TestViewsSQLReadAgainWhenOld(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, f.queries(viewViews), 2, "read again after 7 days")
 }
+
+// The window check runs before LIMIT: a candidate that only a stale source
+// put in the window does not take the slot of one that matches.
+func TestSearchWindowCheckBeforeLimit(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: timesRecent}}
+	})
+	s := defaultTimesStore(t, f, newTimesClock())
+	mid := timesOld.Add(24 * time.Hour)
+	s.PutTable(&TableMeta{
+		Ref:  viewRef("t1"),
+		Type: TableTypeTable, CreationTime: FlexInt64(timesOld.UnixMilli()), LastModifiedTime: FlexInt64(mid.UnixMilli()),
+	})
+	s.PutTableList("corp-prod", "ds_b", []TableSummary{
+		{Ref: TableRef{Project: "corp-prod", Dataset: "ds_b", Table: "t2"}, Type: TableTypeTable, CreationTime: mid},
+	})
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+
+	w := TimeWindow{Since: mid.Add(-time.Hour), Until: mid.Add(time.Hour)}
+	for _, limit := range []int{1, 2} {
+		u := s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: w}, Limit: limit})
+		assert.Equal(t, []string{"table:t2"}, windowHitIDs(u.Hits), "limit %d", limit)
+		if limit > 1 {
+			assert.False(t, u.Truncated, "limit %d", limit)
+		}
+	}
+
+	r, err := s.OpenPickerReader(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	u := r.Names(t.Context(), SearchRequest{Predicate: SearchPredicate{Window: w}, Limit: 1})
+	require.NoError(t, u.Err)
+	assert.Equal(t, []string{"table:t2"}, windowHitIDs(u.Hits), "PickerReader.Names")
+}

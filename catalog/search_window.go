@@ -291,22 +291,41 @@ func applyViewTimesToSummaries(ctx context.Context, db sqlQuerier, tables []Tabl
 	}
 }
 
-// finishHitTimes completes the times of hits read from db: for a windowed
-// search it hydrates the times only cache.db holds, every view hit gets its
-// base tables' time, and, under a window, a hit whose merged times fail it is
-// dropped, so every returned hit passes TimeWindow.Matches.
-func finishHitTimes(ctx context.Context, db sqlQuerier, hits []SearchHit, w compiledTimeWindow) []SearchHit {
-	if w.set {
-		hydrateSearchHitTimes(ctx, db, hits)
-	}
-
-	applyViewTimesToHits(ctx, db, hits)
-
+// viewHitTimes gives the view hits of an unwindowed search their base
+// tables' time. Windowed searches complete their times before LIMIT
+// (windowCheck).
+func viewHitTimes(ctx context.Context, db sqlQuerier, hits []SearchHit, w compiledTimeWindow) []SearchHit {
 	if !w.set {
-		return hits
+		applyViewTimesToHits(ctx, db, hits)
 	}
 
-	return slices.DeleteFunc(hits, func(h SearchHit) bool { return !w.matches(hitTimes(&h)) })
+	return hits
+}
+
+// windowCheck returns the accumulator check of a windowed search: it
+// hydrates every candidate's times from db (nil: memory only), gives views
+// their base tables' time, and keeps the candidates whose merged times pass
+// w. It runs before ranking and LIMIT, so a candidate that only a stale
+// source put in the window does not take the place of one that matches, and
+// every returned hit passes TimeWindow.Matches.
+func windowCheck(ctx context.Context, db *sql.DB, w compiledTimeWindow) func(hits []SearchHit) []bool {
+	if !w.set {
+		return nil
+	}
+
+	return func(hits []SearchHit) []bool {
+		if db != nil {
+			hydrateSearchHitTimes(ctx, db, hits)
+			applyViewTimesToHits(ctx, db, hits)
+		}
+
+		keep := make([]bool, len(hits))
+		for i := range hits {
+			keep[i] = w.matches(hitTimes(&hits[i]))
+		}
+
+		return keep
+	}
 }
 
 // withViewTimes applies applyViewTimesToSummaries through the store's
