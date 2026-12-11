@@ -106,7 +106,7 @@ func newLineageReader(ctx context.Context, q interface {
 		 SELECT max(creation_ns, modified_ns) FROM table_cache
 		  WHERE project_lower = ?1 AND dataset_lower = ?2 AND table_lower = ?3
 		  UNION ALL
-		 SELECT modified_ns FROM external_table_times
+		 SELECT max(creation_ns, modified_ns) FROM stored_table_times
 		  WHERE project_lower = ?1 AND dataset_lower = ?2 AND table_lower = ?3)`)
 	if err != nil {
 		r.close()

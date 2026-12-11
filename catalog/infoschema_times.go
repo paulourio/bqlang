@@ -873,15 +873,19 @@ func (idx *catalogIndexer) putIndexMetaScopeFor(scope, billing, project, key str
 	}, now)
 }
 
-// clearStorageRefusals forgets the TABLE_STORAGE refusals of projects, so
-// the next object times run tries the view again.
-func (idx *catalogIndexer) clearStorageRefusals(projects []string) {
+// resetObjectTimes makes the next object times run of projects a full one:
+// it forgets the regional TABLE_STORAGE and VIEWS refusals, so those views
+// are tried again, and the watermarks, so every time is read again. That
+// restores times an older bqlang erased when it rewrote a listing.
+func (idx *catalogIndexer) resetObjectTimes(projects []string) {
 	if idx.store.disk == nil {
 		return
 	}
 
 	for _, p := range projects {
-		idx.store.disk.deleteIndexMetaScope(storageRegionScope, p)
+		for _, scope := range []string{storageRegionScope, viewsRegionScope, objectTimesWatermarkScope} {
+			idx.store.disk.deleteIndexMetaScope(scope, p)
+		}
 	}
 }
 

@@ -379,10 +379,12 @@ type diskCache struct {
 	maxDatasetUsage    int
 	maxIndexedTables   int
 	maxIndexedDatasets int
-	maxExternalTimes   int // test override of maxExternalTableTimes
-	maxBytes           int64
-	pruneWriteInterval uint64
-	retentionNS        atomic.Int64 // pruning reads this while holding the database lifecycle lock
+	// Test overrides of maxStoredTableTimes and maxStoredDatasetTimes.
+	maxStoredTableTimes   int
+	maxStoredDatasetTimes int
+	maxBytes              int64
+	pruneWriteInterval    uint64
+	retentionNS           atomic.Int64 // pruning reads this while holding the database lifecycle lock
 
 	mu                sync.RWMutex
 	bulkWriteMu       sync.Mutex

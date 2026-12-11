@@ -1128,3 +1128,109 @@ func TestBuildInfoSchemaTimesSQL(t *testing.T) {
 	_, _, err = buildDatasetTablesTimesSQL("proj", []string{"_temp"}, []int64{0}, 9)
 	require.ErrorIs(t, err, ErrInvalidTableRef)
 }
+
+// A time received for a table or dataset the cache has not listed yet is
+// kept and applied when the listing arrives, even after the watermark has
+// moved past it.
+func TestObjectTimesKeptForObjectsListedLater(t *testing.T) {
+	t.Parallel()
+
+	t3Mod := timesNow.Add(-5 * time.Hour)
+	seed := func(f *timesFake) {
+		f.storage = []timesFakeRow{
+			{ds: "ds_a", tbl: "t3", created: timesOld, modified: t3Mod},
+			{ds: "ds_a", tbl: "t1", created: timesOld, modified: timesRecent},
+		}
+		f.schemata = []timesFakeRow{{ds: "ds_c", created: timesOld, modified: t3Mod}}
+	}
+	listLater := func(s *Store) {
+		s.PutTableList("corp-prod", "ds_a", []TableSummary{
+			{Ref: viewRef("t1"), Type: TableTypeTable, CreationTime: timesOld},
+			{Ref: viewRef("t3"), Type: TableTypeTable, CreationTime: timesOld},
+		})
+		s.PutDatasetList("corp-prod", []DatasetSummary{
+			{Ref: DatasetRef{Project: "corp-prod", Dataset: "ds_a"}, Location: "US", CreationTime: timesOld},
+			{Ref: DatasetRef{Project: "corp-prod", Dataset: "ds_c"}, Location: "US", CreationTime: timesOld},
+		})
+	}
+	window := TimeWindow{Since: t3Mod.Add(-time.Minute), Until: t3Mod.Add(time.Minute)}
+
+	for _, listedFirst := range []bool{false, true} {
+		f := newTimesFake(t)
+		f.set(seed)
+		clock := newTimesClock()
+		s := defaultTimesStore(t, f, clock)
+		if listedFirst {
+			listLater(s) // control: listed before the run
+		}
+
+		_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		require.NoError(t, err)
+		if !listedFirst {
+			listLater(s)
+		}
+
+		clock.advance(24*time.Hour + time.Second)
+		_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		require.NoError(t, err)
+		require.Greater(t, paramValue(f.queries(viewStorage)[1], "w"), t3Mod.UnixMicro(), "the second run no longer reads t3")
+
+		assert.Equal(t, timeNS(t3Mod), storedEntryTimes(t, s, "ds_a", "t3").modified, "listed first: %v", listedFirst)
+		assert.Equal(t, timeNS(t3Mod), storedEntryTimes(t, s, "ds_c", "").modified, "listed first: %v", listedFirst)
+		ids := windowHitIDs(s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: window}, Limit: 50}).Hits)
+		assert.Contains(t, ids, "table:t3", "listed first: %v", listedFirst)
+		assert.Contains(t, ids, "dataset:ds_c", "listed first: %v", listedFirst)
+	}
+}
+
+// A stored time for an earlier incarnation of a table (another creation
+// time) does not reach the table listed now.
+func TestStoredTimesIgnoreEarlierIncarnation(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t9", created: timesOld, modified: timesRecent}}
+	})
+	s := defaultTimesStore(t, f, newTimesClock())
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+
+	recreated := timesNow.Add(-time.Minute)
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{{Ref: viewRef("t9"), Type: TableTypeTable, CreationTime: recreated}})
+	got := storedEntryTimes(t, s, "ds_a", "t9")
+	assert.Equal(t, timeNS(recreated), got.created)
+	assert.Zero(t, got.modified)
+}
+
+// RefreshInformationSchema makes the next run a full one, which restores
+// times an older bqlang erased when it rewrote a listing.
+func TestRefreshInformationSchemaResetsTimesWatermarks(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: timesRecent}}
+	})
+	clock := newTimesClock()
+	s := defaultTimesStore(t, f, clock)
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+
+	// An older bqlang rewrote the listing without the time columns.
+	_, err = openRawCacheDB(t, s.opts.CacheDir).ExecContext(t.Context(),
+		`UPDATE table_list_entry_cache SET creation_ns = 0, modified_ns = 0; DELETE FROM stored_table_times`)
+	require.NoError(t, err)
+
+	clock.advance(24*time.Hour + time.Second)
+	_, _ = s.RefreshInformationSchema(t.Context(), []string{"US"})
+	// The fake answers the TABLES query with no rows; list t1 again.
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{{Ref: viewRef("t1"), Type: TableTypeTable, CreationTime: timesOld}})
+	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+
+	q := f.queries(viewStorage)
+	require.Len(t, q, 2)
+	assert.Equal(t, int64(0), paramValue(q[1], "w"), "a full read after RefreshInformationSchema")
+	assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_a", "t1").modified)
+}

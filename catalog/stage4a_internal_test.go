@@ -723,7 +723,7 @@ func TestDiskCacheRowAndByteCaps(t *testing.T) {
 		opts.CacheTTLSeconds = 3600
 
 		dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-		dc.maxBytes = 256 * 1024
+		dc.maxBytes = 288 * 1024 // schemas v8 and v9 add eight empty tables and indexes (32 KiB) to the baseline
 		dc.pruneWriteInterval = 1
 		t.Cleanup(func() { _ = dc.Close() })
 

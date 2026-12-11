@@ -232,7 +232,7 @@ func (p *pairTimesRun) regionViews(ctx context.Context, scope string, pending []
 
 	class := p.classify(ctx, scope, err)
 	if class == timesErrRefusal {
-		p.idx.putIndexMetaScope(viewsRegionScope, p.billing, p.t.project, p.t.location, err, p.idx.store.now())
+		p.idx.putIndexMetaScopeFor(viewsRegionScope, p.billing, p.t.project, p.t.location, err, p.idx.store.now(), storageRefusalTTL)
 	}
 
 	return class

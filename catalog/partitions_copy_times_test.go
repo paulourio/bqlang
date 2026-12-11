@@ -32,11 +32,11 @@ func copyRequest() ObjectTimesRequest {
 	return ObjectTimesRequest{PartitionsCopy: testPartitionsCopy()}
 }
 
-func externalTimes(t *testing.T, s *Store) map[string]int64 {
+func storedTableTimes(t *testing.T, s *Store) map[string]int64 {
 	t.Helper()
 
 	db := openRawCacheDB(t, s.opts.CacheDir)
-	rows, err := db.QueryContext(t.Context(), `SELECT project_lower || '.' || dataset_lower || '.' || table_lower, modified_ns FROM external_table_times`)
+	rows, err := db.QueryContext(t.Context(), `SELECT project_lower || '.' || dataset_lower || '.' || table_lower, modified_ns FROM stored_table_times`)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 
@@ -78,7 +78,7 @@ func TestPartitionsCopyTimesApply(t *testing.T) {
 	assert.Equal(t, map[string]int64{
 		"corp-prod.ds_a.t1":    timeNS(timesRecent),
 		"other.private.hidden": timeNS(timesRecent.Add(-time.Minute)),
-	}, externalTimes(t, s), "rows for tables the cache never listed are kept")
+	}, storedTableTimes(t, s), "rows for tables the cache never listed are kept")
 
 	assert.Contains(t, lastHourIDs(s, clock), "table:t1")
 	hits := s.SearchCached(SearchRequest{Predicate: SearchPredicate{Leaf: TextFilter{Must: []string{"t1"}}, Window: TimeWindow{Since: clock.now().Add(-time.Hour)}}, Limit: 10}).Hits
@@ -101,7 +101,7 @@ func TestPartitionsCopyNoNewerRowsWritesNothing(t *testing.T) {
 
 	sentinel := timeNS(timesNow.Add(-5 * time.Hour))
 	db := openRawCacheDB(t, s.opts.CacheDir)
-	_, err = db.ExecContext(t.Context(), `UPDATE external_table_times SET modified_ns = ?`, sentinel)
+	_, err = db.ExecContext(t.Context(), `UPDATE stored_table_times SET modified_ns = ?`, sentinel)
 	require.NoError(t, err)
 	_, err = db.ExecContext(t.Context(), `UPDATE table_list_entry_cache SET modified_ns = ? WHERE table_lower = 't1'`, sentinel)
 	require.NoError(t, err)
@@ -114,7 +114,7 @@ func TestPartitionsCopyNoNewerRowsWritesNothing(t *testing.T) {
 	require.Len(t, reqs, 2)
 	assert.Equal(t, timesRecent.Add(-copyWatermarkSlack).UnixMicro(), paramValue(reqs[1], "w"), "@w is the last max minus a day")
 	assert.Zero(t, out.CopyRows)
-	assert.Equal(t, map[string]int64{"corp-prod.ds_a.t1": sentinel}, externalTimes(t, s))
+	assert.Equal(t, map[string]int64{"corp-prod.ds_a.t1": sentinel}, storedTableTimes(t, s))
 	assert.Equal(t, sentinel, storedEntryTimes(t, s, "ds_a", "t1").modified)
 }
 
@@ -145,7 +145,7 @@ func TestPartitionsCopyCappedResumes(t *testing.T) {
 			assert.Equal(t, i < tc.runs-1, out.Capped, "cap %d run %d", tc.maxRows, i)
 			clock.advance(24*time.Hour + time.Second)
 		}
-		assert.Len(t, externalTimes(t, s), 3, "cap %d", tc.maxRows)
+		assert.Len(t, storedTableTimes(t, s), 3, "cap %d", tc.maxRows)
 	}
 }
 
@@ -337,16 +337,16 @@ func TestExternalTableTimesCap(t *testing.T) {
 		})
 		logs := &safeLogBuffer{}
 		s := timesStore(t, f, newTimesClock(), timesStoreOpts{cacheDir: t.TempDir(), useIS: true, logs: logs})
-		s.disk.maxExternalTimes = 3
+		s.disk.maxStoredTableTimes = 3
 
 		_, err := s.RefreshObjectTimes(t.Context(), copyRequest())
 		require.NoError(t, err)
 
-		got := externalTimes(t, s)
+		got := storedTableTimes(t, s)
 		assert.Len(t, got, 3, "%d rows", tc.rows)
 		_, hasOldest := got["p.d.a"]
 		assert.Equal(t, !tc.evicted, hasOldest, "the oldest time goes first")
-		assert.Equal(t, tc.evicted, strings.Contains(logs.String(), "max_external_table_times=3"), "%d rows", tc.rows)
+		assert.Equal(t, tc.evicted, strings.Contains(logs.String(), "max_rows=3"), "%d rows", tc.rows)
 	}
 }
 
@@ -359,7 +359,7 @@ func TestSchemaV7ToV8Migration(t *testing.T) {
 	require.NoError(t, s.Close())
 
 	db := openRawCacheDB(t, dir)
-	_, err := db.ExecContext(t.Context(), `DROP TABLE external_table_times; PRAGMA user_version = 7;`)
+	_, err := db.ExecContext(t.Context(), `DROP TABLE stored_table_times; DROP TABLE stored_dataset_times; PRAGMA user_version = 7;`)
 	require.NoError(t, err)
 
 	for range 2 {
@@ -370,11 +370,11 @@ func TestSchemaV7ToV8Migration(t *testing.T) {
 		var version, n int
 		require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version))
 		assert.Equal(t, catalogIndexSchemaVersion, version)
-		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM external_table_times`).Scan(&n))
+		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM stored_table_times`).Scan(&n))
 		assert.Zero(t, n)
 	}
 
-	// A v7-style list write (no external_table_times reference) still works.
+	// A v7-style list write (no stored_table_times reference) still works.
 	_, err = db.ExecContext(t.Context(), `INSERT INTO table_list_entry_cache (project_lower, dataset_lower, table_lower, project, dataset, table_name, fetched_at)
 		VALUES ('p', 'd', 'u', 'p', 'd', 'u', 1)`)
 	require.NoError(t, err)

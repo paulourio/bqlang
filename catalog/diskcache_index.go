@@ -40,8 +40,8 @@ const (
 	// list entries).
 	catalogIndexV7SchemaVersion = 7
 
-	// catalogIndexV8SchemaVersion marks schema v8 (external_table_times, the
-	// modification times of a PARTITIONS copy).
+	// catalogIndexV8SchemaVersion marks schema v8 (stored_table_times and
+	// stored_dataset_times, every object time a refresh received).
 	catalogIndexV8SchemaVersion = 8
 
 	// catalogIndexSchemaVersion marks schema v9 (view lineage and
@@ -1428,6 +1428,12 @@ func writeDatasetListAtomic(
 		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt, carried); err != nil {
 			return err
 		}
+
+		// Covers the earlier chunks of a chunked write too: the pickup is
+		// per project.
+		if err := pickUpStoredDatasetTimesTx(ctx, tx, projLower); err != nil {
+			return err
+		}
 	}
 
 	if err := replaceDatasetBatchLabelsTx(ctx, tx, projLower, batch, !keepMatchingFetchedAt); err != nil {
@@ -1650,7 +1656,7 @@ func writeTableListAtomic(
 			return err
 		}
 
-		if err := pickUpExternalTableTimesTx(ctx, tx, projLower, dsLower); err != nil {
+		if err := pickUpStoredTableTimesTx(ctx, tx, projLower, dsLower); err != nil {
 			return err
 		}
 
@@ -1721,7 +1727,7 @@ func insertTableListEntriesBatch(
 		return err
 	}
 
-	if err := pickUpExternalTableTimesTx(ctx, tx, strings.ToLower(project), strings.ToLower(dataset)); err != nil {
+	if err := pickUpStoredTableTimesTx(ctx, tx, strings.ToLower(project), strings.ToLower(dataset)); err != nil {
 		return err
 	}
 

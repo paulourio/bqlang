@@ -423,7 +423,7 @@ func TestTieredByteCapEvictsTableBlobsBeforeSearchIndex(t *testing.T) {
 	opts.CacheTTLSeconds = 3600
 
 	dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-	dc.maxBytes = 304 * 1024 // schema v9 adds six empty tables and indexes (24 KiB) to the baseline
+	dc.maxBytes = 312 * 1024 // schemas v8 and v9 add eight empty tables and indexes (32 KiB) to the baseline
 	dc.pruneWriteInterval = 1
 	t.Cleanup(func() { _ = dc.Close() })
 
