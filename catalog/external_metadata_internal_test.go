@@ -104,6 +104,76 @@ func TestExtractSingleViewBaseTable(t *testing.T) {
 	}
 }
 
+func TestExtractViewBaseTables(t *testing.T) {
+	t.Parallel()
+
+	viewRef := TableRef{Project: "view-proj", Dataset: "v_ds", Table: "v_orders"}
+	ref := func(p, d, tbl string) TableRef { return TableRef{Project: p, Dataset: d, Table: tbl} }
+
+	tests := []struct {
+		name  string
+		query string
+		want  []TableRef
+	}{
+		{
+			name: "FROM, JOIN and comma lists, duplicates collapsed",
+			query: "SELECT * FROM `raw-proj.raw_ds.orders` o JOIN customers c ON o.cid = c.id, `raw-proj.raw_ds.items` " +
+				"WHERE o.id IN (SELECT id FROM `raw-proj.raw_ds.orders`)",
+			want: []TableRef{ref("raw-proj", "raw_ds", "orders"), ref("def-proj", "def_ds", "customers"), ref("raw-proj", "raw_ds", "items")},
+		},
+		{
+			name:  "CTE names excluded",
+			query: "WITH f AS (SELECT * FROM `raw-proj.raw_ds.orders`) SELECT * FROM f JOIN `raw-proj.raw_ds.items` USING (id)",
+			want:  []TableRef{ref("raw-proj", "raw_ds", "orders"), ref("raw-proj", "raw_ds", "items")},
+		},
+		{
+			name:  "UNNEST skipped",
+			query: "SELECT * FROM `raw-proj.raw_ds.orders` o, UNNEST(o.items) AS item",
+			want:  []TableRef{ref("raw-proj", "raw_ds", "orders")},
+		},
+		{
+			name:  "domain-scoped project",
+			query: "SELECT * FROM `example.com:proj.ds.t`",
+			want:  []TableRef{ref("example.com:proj", "ds", "t")},
+		},
+		{
+			name:  "the view itself is not its own base",
+			query: "SELECT * FROM `view-proj.v_ds.v_orders` UNION ALL SELECT * FROM `raw-proj.raw_ds.orders`",
+			want:  []TableRef{ref("raw-proj", "raw_ds", "orders")},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, ok := extractViewBaseTables(tc.query, "def-proj", "def_ds", viewRef, 16)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	// A table-valued function cannot be resolved to its tables.
+	_, ok := extractViewBaseTables("SELECT * FROM `raw-proj.raw_ds.orders` JOIN `raw-proj.raw_ds.fn`(1) f ON TRUE",
+		"def-proj", "def_ds", viewRef, 16)
+	assert.False(t, ok)
+
+	// The base cap: 16 bases pass, 17 fail.
+	manyBases := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf("SELECT * FROM `raw-proj.raw_ds.t%02d`", i)
+		}
+
+		return strings.Join(parts, " UNION ALL ")
+	}
+	got, ok2 := extractViewBaseTables(manyBases(16), "def-proj", "def_ds", viewRef, 16)
+	require.True(t, ok2, "control: exactly the cap")
+	assert.Len(t, got, 16)
+	_, ok = extractViewBaseTables(manyBases(17), "def-proj", "def_ds", viewRef, 16)
+	assert.False(t, ok, "one base past the cap")
+}
+
 func TestExternalMetadataBoundsTableCapAndRowCap(t *testing.T) {
 	t.Parallel()
 

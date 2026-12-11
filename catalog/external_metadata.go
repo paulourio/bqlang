@@ -1501,13 +1501,31 @@ func extractSingleViewBaseTable(
 	viewSQL, defaultProject, defaultDataset string,
 	viewRef TableRef,
 ) (TableRef, bool) {
-	if len(viewSQL) == 0 || len(viewSQL) > maxViewQueryExtractBytes {
+	refs, ok := extractViewBaseTables(viewSQL, defaultProject, defaultDataset, viewRef, 2)
+	if !ok || len(refs) != 1 {
 		return TableRef{}, false
+	}
+
+	return refs[0], true
+}
+
+// extractViewBaseTables returns every distinct base table viewSQL reads, in
+// order of first appearance, resolved against the defaults; CTE names,
+// subqueries, UNNEST, TVFs and viewRef itself are left out. It returns
+// false when a reference is ambiguous or unresolvable, when there are more
+// than maxRefs, or when the SQL is larger than maxViewQueryExtractBytes.
+func extractViewBaseTables(
+	viewSQL, defaultProject, defaultDataset string,
+	viewRef TableRef,
+	maxRefs int,
+) ([]TableRef, bool) {
+	if len(viewSQL) == 0 || len(viewSQL) > maxViewQueryExtractBytes {
+		return nil, false
 	}
 
 	code := scanSQLCodeTokens(viewSQL)
 	if len(code) == 0 {
-		return TableRef{}, false
+		return nil, false
 	}
 
 	ex := viewBaseTableExtractor{
@@ -1518,6 +1536,7 @@ func extractSingleViewBaseTable(
 		viewKey:        viewRef.WithDefaults(defaultProject, defaultDataset).NormalizedKey(),
 		cteNames:       collectViewCTENames(code, viewSQL),
 		inFromList:     []bool{false},
+		maxRefs:        maxRefs,
 	}
 
 	return ex.extract()
@@ -1547,27 +1566,24 @@ type viewBaseTableExtractor struct {
 	viewKey        string
 	cteNames       map[string]struct{}
 
-	foundRef   TableRef
-	foundKey   string
+	maxRefs    int
+	refs       []TableRef
+	seen       map[string]struct{}
 	parenFuncs []string
 	inFromList []bool
 	depth      int
 }
 
-func (e *viewBaseTableExtractor) extract() (TableRef, bool) {
+func (e *viewBaseTableExtractor) extract() ([]TableRef, bool) {
 	for i := 0; i < len(e.code); i++ {
 		next, ok := e.step(i)
 		if !ok {
-			return TableRef{}, false
+			return nil, false
 		}
 		i = next
 	}
 
-	if e.foundKey == "" {
-		return TableRef{}, false
-	}
-
-	return e.foundRef, true
+	return e.refs, true
 }
 
 func (e *viewBaseTableExtractor) step(i int) (int, bool) {
@@ -1663,14 +1679,21 @@ func (e *viewBaseTableExtractor) recordRef(ref TableRef) bool {
 		return true
 	}
 
-	if e.foundKey == "" {
-		e.foundKey = key
-		e.foundRef = resolved
-
+	if _, dup := e.seen[key]; dup {
 		return true
 	}
 
-	return key == e.foundKey
+	if len(e.refs) >= e.maxRefs {
+		return false
+	}
+
+	if e.seen == nil {
+		e.seen = make(map[string]struct{}, e.maxRefs)
+	}
+	e.seen[key] = struct{}{}
+	e.refs = append(e.refs, resolved)
+
+	return true
 }
 
 func isExprFromFunction(upperName string) bool {
