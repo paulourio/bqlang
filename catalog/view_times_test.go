@@ -641,3 +641,42 @@ func TestSchemaV9FromEarlierBuild(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_master WHERE name LIKE '%external_table_times%'`).Scan(&n))
 	assert.Zero(t, n, "the orphaned table and its index are dropped")
 }
+
+// More views than the per-run cap sharing one modification time all come
+// back over runs: a capped run resumes after the last view it read.
+func TestViewsTiedAtWatermarkResume(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	defs := map[string]string{}
+	listing := []TableSummary{{Ref: viewRef("t1"), Type: TableTypeTable, CreationTime: timesOld}}
+	for _, name := range []string{"v0", "v1", "v2"} {
+		defs["ds_a."+name] = "SELECT * FROM `corp-prod.ds_a.t1`"
+		listing = append(listing, TableSummary{Ref: viewRef(name), Type: TableTypeView, CreationTime: timesOld})
+	}
+	f.set(func(f *timesFake) { f.viewDefs = defs })
+	clock := newTimesClock()
+	s := defaultTimesStore(t, f, clock)
+	s.PutTableList("corp-prod", "ds_a", listing)
+
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+	require.Len(t, f.queries(viewViews), 1, "every view has lineage now")
+
+	// All three views change at the same instant.
+	_, err = openRawCacheDB(t, s.opts.CacheDir).ExecContext(t.Context(),
+		`UPDATE table_list_entry_cache SET modified_ns = ? WHERE table_type = 'VIEW'`, timeNS(timesNow.Add(time.Hour)))
+	require.NoError(t, err)
+	s.objectTimes.maxViewsPerRun = 2
+
+	for range 3 {
+		clock.advance(24*time.Hour + time.Second)
+		_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		require.NoError(t, err)
+	}
+
+	q := f.queries(viewViews)
+	require.Len(t, q, 3, "two runs read the tied views; the third finds nothing new")
+	assert.Equal(t, []string{"ds_a.v0", "ds_a.v1"}, sortedCopy(keysParam(q[1])))
+	assert.Equal(t, []string{"ds_a.v2"}, keysParam(q[2]))
+}

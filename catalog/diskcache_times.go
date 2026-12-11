@@ -210,7 +210,11 @@ func (c *diskCache) applyCopyTimes(rows []copyTimeRow, now time.Time) bool {
 	return c.enforceStoredTimesCap(storedTableTimesCap, now)
 }
 
-// enforceStoredTimesCap deletes the oldest rows of t past its cap.
+// enforceStoredTimesCap deletes the oldest rows of t past its cap, oldest by
+// modified_ns (its index). A row with only a creation time (modified_ns 0,
+// such as a new empty table) therefore goes first even when it is recent:
+// with no modification known it matters least to a window, and its
+// creation time comes back with the table listing anyway.
 func (c *diskCache) enforceStoredTimesCap(t storedTimesTable, now time.Time) bool {
 	limit := t.cap(c)
 

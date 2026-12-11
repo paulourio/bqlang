@@ -39,8 +39,8 @@ type pendingView struct {
 }
 
 // viewsNeedingLineage returns the views of project's datasets whose own
-// modification time is past the watermark (at it too, after a capped run, so
-// views tied at the cut are not skipped), that have no lineage yet, or
+// modification time is past the watermark (or at it and past the last view
+// read, after a capped run), that have no lineage yet, or
 // whose SQL was read before staleBefore; at most limit, oldest first. VIEWS
 // has no modification column, so a view's own time, learned by the other
 // times queries, says when its SQL may have
@@ -73,9 +73,13 @@ func (c *diskCache) viewsNeedingLineage(
 func queryPendingViews(
 	ctx context.Context, db *sql.DB, projLower, datasetsJSON string, wm timesWatermark, staleBefore int64, limit int,
 ) ([]pendingView, error) {
-	since := wm.ns
-	if wm.capped {
-		since-- // >= the watermark: views tied at the cut come back
+	// After a capped run, views tied at the watermark continue after the
+	// last one read, in (modified_ns, dataset.view) order, so more views
+	// than the cap sharing one time all come back over runs. Otherwise the
+	// tie key sorts after every name and the tie branch never matches.
+	tieKey := "\xff"
+	if wm.capped && wm.lastKey != "" {
+		tieKey = wm.lastKey
 	}
 
 	rows, err := db.QueryContext(ctx, `SELECT e.project, e.dataset, e.table_name, e.modified_ns
@@ -84,10 +88,13 @@ func queryPendingViews(
 		     ON s.view_project_lower = e.project_lower
 		    AND s.view_dataset_lower = e.dataset_lower
 		    AND s.view_table_lower = e.table_lower
-		  WHERE e.project_lower = ? AND e.table_type = 'VIEW'
-		    AND (e.modified_ns > ? OR s.view_table_lower IS NULL OR s.read_at < ?)
-		    AND e.dataset_lower IN (SELECT value FROM json_each(?))
-		  ORDER BY e.modified_ns ASC LIMIT ?`, projLower, since, staleBefore, datasetsJSON, limit)
+		  WHERE e.project_lower = ?1 AND e.table_type = 'VIEW'
+		    AND (e.modified_ns > ?2
+		         OR (e.modified_ns = ?2 AND e.dataset_lower || '.' || e.table_lower > ?3)
+		         OR s.view_table_lower IS NULL OR s.read_at < ?4)
+		    AND e.dataset_lower IN (SELECT value FROM json_each(?5))
+		  ORDER BY e.modified_ns ASC, e.dataset_lower || '.' || e.table_lower ASC
+		  LIMIT ?6`, projLower, wm.ns, tieKey, staleBefore, datasetsJSON, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -224,12 +231,16 @@ func (p *pairTimesRun) views(ctx context.Context) timesErrClass {
 	}
 
 	if class == timesErrNone {
-		newest := int64(0)
-		for _, v := range pending {
-			newest = max(newest, v.modified)
+		// pending is in (modified_ns, dataset.view) order: its last view
+		// is where a capped run resumes.
+		last := pending[len(pending)-1]
+		capped := len(pending) >= s.objectTimes.viewsPerRunCap()
+		lastKey := ""
+		if capped {
+			lastKey = strings.ToLower(last.ref.Dataset) + "." + strings.ToLower(last.ref.Table)
 		}
-		if newest > 0 {
-			s.writeWatermark(p.t.project, key, newest, len(pending) >= s.objectTimes.viewsPerRunCap())
+		if last.modified > 0 || capped {
+			s.writeWatermarkAfter(p.t.project, key, last.modified, capped, lastKey)
 		}
 	}
 
