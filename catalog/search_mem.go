@@ -745,7 +745,9 @@ func (c *memTableCollector) visitMemEntry(
 		tblType = TableTypeTable
 	}
 
-	if c.deferViews && tblType == TableTypeView {
+	// A static view (PutTable, schema_dirs) lives in memory only, so
+	// cache.db cannot match it; it has no lineage either.
+	if c.deferViews && tblType == TableTypeView && !static {
 		return
 	}
 

@@ -196,8 +196,9 @@ func (r *PickerReader) WalkMetadataFiltered(
 		retention = s.disk.effectiveRetentionTTL()
 	}
 
-	memEntries := s.snapshotRetainedMemoryTables(now, retention, allowed)
-	seen, stopped, ctxErr := walkMemoryMetadata(ctx, memEntries, compiled, r.db != nil, visit)
+	memEntries, static := s.snapshotRetainedMemoryTables(now, retention, allowed)
+	deferViews := func(m *TableMeta) bool { return r.db != nil && !static[m] }
+	seen, stopped, ctxErr := walkMemoryMetadata(ctx, memEntries, compiled, deferViews, visit)
 	if stopped || ctxErr != nil {
 		return partial || stopped, ctxErr
 	}
@@ -207,11 +208,17 @@ func (r *PickerReader) WalkMetadataFiltered(
 	return partial || diskPartial, diskErr
 }
 
-func (s *Store) snapshotRetainedMemoryTables(now time.Time, retention time.Duration, allowed func(TableRef) bool) []*TableMeta {
+// snapshotRetainedMemoryTables returns the memory tables a walk visits and
+// the static ones among them (PutTable, schema_dirs), which live in memory
+// only.
+func (s *Store) snapshotRetainedMemoryTables(
+	now time.Time, retention time.Duration, allowed func(TableRef) bool,
+) (memEntries []*TableMeta, static map[*TableMeta]bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	memEntries := make([]*TableMeta, 0, len(s.mem))
+	memEntries = make([]*TableMeta, 0, len(s.mem))
+	static = make(map[*TableMeta]bool)
 	for _, entry := range s.mem {
 		m := entry.meta
 		if m == nil || !allowed(m.Ref) {
@@ -221,16 +228,19 @@ func (s *Store) snapshotRetainedMemoryTables(now time.Time, retention time.Durat
 		if entry.static || entry.fetchedAt.IsZero() || ttl <= 0 || now.Sub(entry.fetchedAt) <= max(ttl, retention) {
 			memEntries = append(memEntries, m)
 		}
+		if entry.static {
+			static[m] = true
+		}
 	}
 
-	return memEntries
+	return memEntries, static
 }
 
 func walkMemoryMetadata(
 	ctx context.Context,
 	memEntries []*TableMeta,
 	compiled compiledSearchPredicate,
-	deferViews bool,
+	deferViews func(*TableMeta) bool,
 	visit func(*TableMeta) bool,
 ) (seen map[TableRef]bool, stopped bool, err error) {
 	seen = make(map[TableRef]bool, len(memEntries))
@@ -239,8 +249,9 @@ func walkMemoryMetadata(
 			return seen, false, ctxErr
 		}
 		// Memory has no view lineage: under a time window, cache.db
-		// matches views on max(own, base tables).
-		if deferViews && compiled.window.set && m.Type == TableTypeView {
+		// matches views on max(own, base tables). Static views live in
+		// memory only and stay here.
+		if compiled.window.set && m.Type == TableTypeView && deferViews(m) {
 			continue
 		}
 		lowerRef := lowerTableRef(m.Ref)

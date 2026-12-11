@@ -463,3 +463,46 @@ func TestSearchWindowReturnedHitsPassMatches(t *testing.T) {
 	_, ok := findHit(s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: current}, Limit: 10}).Hits, SearchKindTable, "t1")
 	assert.True(t, ok)
 }
+
+// A static view (public PutTable, schema_dirs) lives in memory only; it
+// matches a window on its own time even with a cache dir, as a static table
+// does.
+func TestStaticViewMatchesWindow(t *testing.T) {
+	t.Parallel()
+
+	s := newTimesTestStore(t, t.TempDir(), timesNow)
+	t.Cleanup(func() { _ = s.Close() })
+
+	recent := timesNow.Add(-time.Hour)
+	for _, m := range []*TableMeta{
+		{
+			Ref: TableRef{Project: "p", Dataset: "d", Table: "sv"}, Type: TableTypeView, View: &ViewDefinition{Query: "SELECT 1"},
+			CreationTime: FlexInt64(recent.UnixMilli()), LastModifiedTime: FlexInt64(recent.UnixMilli()),
+		},
+		{
+			Ref: TableRef{Project: "p", Dataset: "d", Table: "st"}, Type: TableTypeTable,
+			CreationTime: FlexInt64(recent.UnixMilli()), LastModifiedTime: FlexInt64(recent.UnixMilli()),
+		},
+	} {
+		s.PutTable(m)
+	}
+
+	in := TimeWindow{Since: timesNow.Add(-2 * time.Hour), Until: timesNow}
+	assert.Equal(t, []string{"table:st", "table:sv"}, windowHitIDs(s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: in}, Limit: 20}).Hits))
+
+	r, err := s.OpenPickerReader(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	var walked []string
+	_, err = r.WalkMetadataFiltered(t.Context(), SearchPredicate{Window: in}, func(m *TableMeta) bool {
+		walked = append(walked, m.Ref.Table)
+		return true
+	})
+	require.NoError(t, err)
+	slices.Sort(walked)
+	assert.Equal(t, []string{"st", "sv"}, walked)
+
+	out := TimeWindow{Since: timesNow.Add(-10 * time.Minute)}
+	assert.Empty(t, s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: out}, Limit: 20}).Hits, "control: outside the window")
+}
