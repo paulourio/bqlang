@@ -897,6 +897,12 @@ var errHTTPUnauthorized = errors.New("http 401 unauthorized")
 // refuse every request instead, and never carry it.
 var errAccessDenied = errors.New("access denied")
 
+// errInvalidObject marks an HTTP 400 "invalid" on a metadata request: the
+// request names one object and BigQuery refuses that object in its
+// current state, such as a linked dataset whose link was removed
+// ("Linked dataset p:ds is unlinked"). Requests to other objects work.
+var errInvalidObject = errors.New("object refused as invalid")
+
 func mapHTTPStatus(statusCode int, body []byte) error {
 	if statusCode == http.StatusOK {
 		return nil
@@ -904,6 +910,10 @@ func mapHTTPStatus(statusCode int, body []byte) error {
 
 	env := decodeGoogleErrorEnvelope(body)
 	detail := googleErrorDetail(env, body)
+
+	if statusCode == http.StatusBadRequest && hasErrorReason(env, "invalid") {
+		return fmt.Errorf("%w: %w: http %d: %s", ErrAPIError, errInvalidObject, statusCode, detail)
+	}
 
 	switch statusCode {
 	case http.StatusNotFound:
@@ -1010,6 +1020,21 @@ func classifyForbiddenError(statusCode int, env *googleAPIErrorBody, detail stri
 	}
 
 	return fmt.Errorf("%w: %w: http %d", ErrUnauthorized, errAccessDenied, statusCode)
+}
+
+// hasErrorReason reports whether env lists reason among its errors.
+func hasErrorReason(env *googleAPIErrorBody, reason string) bool {
+	if env == nil {
+		return false
+	}
+
+	for _, item := range env.Errors {
+		if strings.EqualFold(strings.TrimSpace(item.Reason), reason) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func isRateLimitErrorBody(env *googleAPIErrorBody) bool {

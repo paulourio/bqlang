@@ -58,6 +58,14 @@ func healthStore(t *testing.T) (*Store, *healthLog, *atomic.Bool) {
 		case "/projects/p/datasets/gone/tables":
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":{"code":404,"message":"Not found: Dataset p:gone"}}`))
+		case "/projects/p/datasets/unlinked/tables":
+			// BigQuery's reply for bigquery-public-data.gretel_synthetic_text_to_sql
+			// (recorded 2026-12-11), renamed into project p.
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Linked dataset p:unlinked is unlinked.","errors":[{"message":"Linked dataset p:unlinked is unlinked.","domain":"global","reason":"invalid"}],"status":"INVALID_ARGUMENT"}}`))
+		case "/projects/p/datasets/badreq/tables":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"Bad request","errors":[{"reason":"badRequest"}],"status":"INVALID_ARGUMENT"}}`))
 		case "/projects/p/datasets/broken/tables":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":{"code":500,"message":"Backend error"}}`))
@@ -111,7 +119,8 @@ func healthStore(t *testing.T) (*Store, *healthLog, *atomic.Bool) {
 	return store, log, tokenErr
 }
 
-// A refused scope (403, VPC-SC, a dataset gone) is logged and skipped,
+// A refused scope (403, VPC-SC, a dataset gone, an unlinked linked
+// dataset) is logged and skipped,
 // and leaves the index healthy; another failure is the status's error
 // until a later request succeeds.
 func TestIndexHealthScopeRefusalsStayHealthy(t *testing.T) {
@@ -125,7 +134,7 @@ func TestIndexHealthScopeRefusalsStayHealthy(t *testing.T) {
 		store.indexer.refreshDatasetTables(t.Context(), cfg, "p", ds, true)
 	}
 
-	for _, ds := range []string{"denied", "vpc", "gone"} {
+	for _, ds := range []string{"denied", "vpc", "gone", "unlinked"} {
 		refresh(ds)
 		st := store.CatalogIndexStatus()
 		assert.Empty(t, st.LastError, "a refusal of %s must not degrade the index", ds)
@@ -139,6 +148,19 @@ func TestIndexHealthScopeRefusalsStayHealthy(t *testing.T) {
 	row, ok := store.disk.getIndexMeta("dataset", "", "p", "denied")
 	require.True(t, ok)
 	assert.Equal(t, "forbidden", row.Status)
+
+	// So does an unlinked dataset: its state lasts, so it is not retried
+	// on every pass.
+	row, ok = store.disk.getIndexMeta("dataset", "", "p", "unlinked")
+	require.True(t, ok)
+	assert.Equal(t, "forbidden", row.Status)
+	assert.Contains(t, row.Reason, "is unlinked")
+
+	// Control: an HTTP 400 for another reason is still an error.
+	refresh("badreq")
+	assert.Contains(t, store.CatalogIndexStatus().LastError, "Bad request")
+	refresh("good")
+	require.Empty(t, store.CatalogIndexStatus().LastError)
 
 	// Control: a server error is a real problem, named with its scope.
 	refresh("broken")
@@ -218,6 +240,14 @@ func TestIsScopeRefusalClassifiesQueryErrors(t *testing.T) {
 	assert.False(t, isScopeRefusal(mapHTTPStatus(http.StatusUnauthorized, nil)))
 	assert.False(t, isAccessDenied(mapHTTPStatus(http.StatusUnauthorized, nil)))
 	assert.True(t, isScopeRefusal(mapHTTPStatus(http.StatusForbidden, nil)))
+
+	unlinked := mapHTTPStatus(http.StatusBadRequest, []byte(`{"error":{"code":400,"message":"Linked dataset p:ds is unlinked.","errors":[{"domain":"global","reason":"invalid"}]}}`))
+	assert.True(t, isScopeRefusal(unlinked))
+	require.ErrorIs(t, unlinked, ErrAPIError)
+	assert.Contains(t, unlinked.Error(), "Linked dataset p:ds is unlinked.")
+
+	assert.False(t, isScopeRefusal(mapHTTPStatus(http.StatusBadRequest, []byte(`{"error":{"code":400,"message":"x","errors":[{"reason":"badRequest"}]}}`))))
+	assert.False(t, isScopeRefusal(mapHTTPStatus(http.StatusBadRequest, nil)))
 }
 
 func TestCapErrorSnippetCutsAtRuneBoundary(t *testing.T) {

@@ -438,13 +438,15 @@ func (idx *catalogIndexer) recordSuccess() {
 
 // isScopeRefusal reports a failure that concerns one scope only: no access
 // to it (HTTP 403, VPC Service Controls), a dataset or table gone since it
-// was listed, a query that would bill past its cap, or a reference
-// BigQuery rejects. The index skips that scope and stays healthy; failed
+// was listed, an object BigQuery refuses in its current state (HTTP 400
+// "invalid", such as an unlinked linked dataset), a query that would bill
+// past its cap, or a reference BigQuery rejects. The index skips that scope and stays healthy; failed
 // credentials, server errors and network errors are not refusals.
 func isScopeRefusal(err error) bool {
 	return errors.Is(err, errAccessDenied) ||
 		errors.Is(err, ErrVPCServiceControls) ||
 		errors.Is(err, ErrTableNotFound) ||
+		errors.Is(err, errInvalidObject) ||
 		errors.Is(err, errQueryLimitExceeded) ||
 		errors.Is(err, ErrInvalidTableRef)
 }
@@ -1774,10 +1776,11 @@ func (idx *catalogIndexer) handleListError(scopeKind, project, dataset string, e
 		return true
 	}
 
-	// Only a denial tombstones the scope for a day; credentials that
-	// failed (HTTP 401, no token) back off like any transient error, so
-	// the index recovers as soon as they work again.
-	if errors.Is(err, errAccessDenied) {
+	// Only a denial or an object BigQuery refuses (an unlinked linked
+	// dataset) tombstones the scope for a day; credentials that failed
+	// (HTTP 401, no token) back off like any transient error, so the
+	// index recovers as soon as they work again.
+	if errors.Is(err, errAccessDenied) || errors.Is(err, errInvalidObject) {
 		idx.store.disk.putIndexMeta(indexMetaRow{
 			ScopeKind:    scopeKind,
 			ProjectLower: strings.ToLower(project),
