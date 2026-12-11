@@ -199,7 +199,10 @@ func (s *Store) objectListExpiredLocked(list *objectList, now time.Time) bool {
 }
 
 func buildObjectListHit(kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource) SearchHit {
-	hit := SearchHit{Kind: kind, Project: project, Dataset: dataset, Name: entry.Name, Source: source}
+	hit := SearchHit{
+		Kind: kind, Project: project, Dataset: dataset, Name: entry.Name, Source: source,
+		CreationTime: entry.CreationTime, ModifiedTime: entry.ModifiedTime,
+	}
 	if kind == SearchKindRoutine {
 		hit.RoutineType = entry.Type
 	} else {
@@ -240,7 +243,7 @@ func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, pr
 	if f := acc.fuzzy; f != nil {
 		prio := f.filter.priorityOf(projLow, dsLow)
 		for _, entry := range list.entries {
-			if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, true) {
+			if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, entryTimes(entry), true) {
 				continue
 			}
 			tier, ok := f.matcher.tier(entry.Name)
@@ -257,7 +260,7 @@ func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, pr
 		if term != "" && !matchesSearchTerm(entry.Name, "", term, allowSub) {
 			continue
 		}
-		if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, false) {
+		if hasPred && !pred.matchesLeaf(list.project, list.dataset, entry.Name, "", nil, entryTimes(entry), false) {
 			continue
 		}
 		key := searchHitKey{
@@ -268,6 +271,10 @@ func collectMemoryObjectListEntries(acc *searchAccumulator, list *objectList, pr
 		}
 		acc.addWithKey(key, buildObjectListHit(list.kind, list.project, list.dataset, entry, SearchSourceMemory), meta)
 	}
+}
+
+func entryTimes(entry ObjectSummary) objectTimes {
+	return timesOf(entry.CreationTime, entry.ModifiedTime)
 }
 
 func addObjectListHit(acc *searchAccumulator, kind SearchObjectKind, project, dataset string, entry ObjectSummary, source SearchSource, fetchedAt time.Time) {

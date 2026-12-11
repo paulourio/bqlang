@@ -39,7 +39,8 @@ func (s *Store) queryPredicateCatalog(
 	retClause, retArgs := s.policy.projectRetentionPredicate("", now, indexTTL, cutoff)
 	labelsReady := !pred.hasPosLabel || hasObjectLabels
 
-	if len(parsed.segments) <= 1 && filter.allowsKind(SearchKindProject) && !pred.hasPosLabel && len(pred.leaf.must) == 0 && len(pred.dataset.must) == 0 {
+	if len(parsed.segments) <= 1 && filter.allowsKind(SearchKindProject) && !pred.hasPosLabel && !pred.window.set &&
+		len(pred.leaf.must) == 0 && len(pred.dataset.must) == 0 {
 		if err := s.queryDiskPredicateProjects(ctx, db, acc, parsed, filter, retClause, retArgs, sqlLimit); err != nil {
 			return err
 		}
@@ -352,6 +353,7 @@ func (s *Store) queryDiskPredicateDatasets(
 		appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_lower", skipDSIdx)
 		appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_lower", skipAnyIdx)
 		appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "dataset_list_entry_cache.project_lower", "dataset_list_entry_cache.dataset_lower", "''", -1)
+		appendTimeWindowSQL(&b, &args, pred.window, "creation_ns", "modified_ns")
 		if !skipParsedDS && qDS != "" {
 			appendParsedTermSQL(&b, &args, "dataset_lower", "friendly_lower", qDS)
 		}
@@ -464,6 +466,7 @@ func (s *Store) queryDiskPredicateDatasetsByLabel(
 	appendTextFilterSQL(&b, &args, pred.dataset, "t.dataset_lower", "t.friendly_lower", -1)
 	appendAnyFilterSQL(&b, &args, pred.any, "t.project_lower", "t.dataset_lower", "", "t.friendly_lower", -1)
 	appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "t.project_lower", "t.dataset_lower", "''", driveIdx)
+	appendTimeWindowSQL(&b, &args, pred.window, "t.creation_ns", "t.modified_ns")
 	b.WriteString(` ORDER BY t.dataset_lower ASC, t.project_lower ASC LIMIT ?`)
 	args = append(args, sqlLimit+1)
 
@@ -594,6 +597,7 @@ func appendTableCommonFiltersSQL(
 	appendTextFilterSQL(b, args, pred.leaf, nameExpr, "", skipLeafIdx)
 	appendAnyFilterSQL(b, args, pred.any, projCol, dsCol, nameExpr, friendlyCol, skipAnyIdx)
 	appendLabelFiltersSQL(b, args, pred.labels, labelKindTable, projCol, dsCol, tblCol, skipLabelIdx)
+	appendTimeWindowSQL(b, args, pred.window, prefix+"creation_ns", prefix+"modified_ns")
 }
 
 func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive bool) func(upper string, hasUpper bool) (string, []any) {
@@ -1015,6 +1019,7 @@ func (s *Store) queryDiskPredicateObjectList(
 		appendTextFilterSQL(&b, &args, pred.dataset, "p.dataset_lower", "", skipDSIdx)
 		appendTextFilterSQL(&b, &args, pred.leaf, "e.name_lower", "", skipLeafIdx)
 		appendAnyFilterSQL(&b, &args, pred.any, "p.project_lower", "p.dataset_lower", "e.name_lower", "", skipAnyIdx)
+		appendTimeWindowSQL(&b, &args, pred.window, "e.creation_ns", "e.modified_ns")
 		if !skipParsed && qTerm != "" {
 			appendParsedTermSQL(&b, &args, "e.name_lower", "", qTerm)
 		}
@@ -1185,7 +1190,7 @@ func (s *Store) queryFuzzyPredicateCatalog(
 func (s *Store) queryFuzzyPredicateProjects(ctx context.Context, db *sql.Conn, acc *searchAccumulator, fctx fuzzyPredicateCtx) error {
 	filter := acc.filter
 	pred := filter.pred
-	if !filter.allowsKind(SearchKindProject) || pred.hasPosLabel || len(pred.leaf.must) > 0 || len(pred.dataset.must) > 0 {
+	if !filter.allowsKind(SearchKindProject) || pred.hasPosLabel || pred.window.set || len(pred.leaf.must) > 0 || len(pred.dataset.must) > 0 {
 		return nil
 	}
 
@@ -1226,6 +1231,7 @@ func (s *Store) queryFuzzyPredicateDatasets(ctx context.Context, db *sql.Conn, a
 	appendTextFilterSQL(&b, &args, pred.dataset, "dataset_lower", "friendly_lower", -1)
 	appendAnyFilterSQL(&b, &args, pred.any, "project_lower", "dataset_lower", "", "friendly_lower", fctx.skipAnyMustIdx)
 	appendLabelFiltersSQL(&b, &args, pred.labels, labelKindDataset, "dataset_list_entry_cache.project_lower", "dataset_list_entry_cache.dataset_lower", "''", -1)
+	appendTimeWindowSQL(&b, &args, pred.window, "creation_ns", "modified_ns")
 	b.WriteString(` ORDER BY dataset_lower LIMIT ?`)
 	args = append(args, fctx.probeLimit)
 
@@ -1348,6 +1354,7 @@ func (s *Store) queryFuzzyPredicateObjectLists(
 		appendTextFilterSQL(&b, &args, pred.dataset, "p.dataset_lower", "", -1)
 		appendTextFilterSQL(&b, &args, pred.leaf, "e.name_lower", "", fctx.skipLeafMustIdx)
 		appendAnyFilterSQL(&b, &args, pred.any, "p.project_lower", "p.dataset_lower", "e.name_lower", "", fctx.skipAnyMustIdx)
+		appendTimeWindowSQL(&b, &args, pred.window, "e.creation_ns", "e.modified_ns")
 		b.WriteString(` ORDER BY e.name_lower, p.project_lower, p.dataset_lower LIMIT ?`)
 		args = append(args, fctx.probeLimit)
 		if _, err := s.scanObjectListHitsCount(ctx, db, acc, kind, b.String(), args, maxDiskSearchRows); err != nil {

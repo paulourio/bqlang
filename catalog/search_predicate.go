@@ -37,6 +37,7 @@ type compiledSearchPredicate struct {
 	hasPosLabel    bool
 	collapseShards bool
 	truncated      bool
+	window         compiledTimeWindow
 }
 
 func compileSearchPredicate(p SearchPredicate) compiledSearchPredicate {
@@ -46,6 +47,7 @@ func compileSearchPredicate(p SearchPredicate) compiledSearchPredicate {
 	out.leaf, out.truncated = compileTextFilter(p.Leaf, out.truncated)
 	out.any, out.truncated = compileTextFilter(p.Any, out.truncated)
 	out.labels, out.hasPosLabel, out.truncated = compileLabelFilters(p.Labels, out.truncated)
+	out.window = compileTimeWindow(p.Window)
 
 	out.collapseShards = !slices.ContainsFunc(out.leaf.must, queryTargetsShardDigits) &&
 		!slices.ContainsFunc(out.any.must, queryTargetsShardDigits)
@@ -121,7 +123,7 @@ func compileLabelFilters(filters []LabelFilter, truncated bool) (out []compiledL
 }
 
 func (p compiledSearchPredicate) empty() bool {
-	return p.project.empty() && p.dataset.empty() && p.leaf.empty() && p.any.empty() && len(p.labels) == 0
+	return p.project.empty() && p.dataset.empty() && p.leaf.empty() && p.any.empty() && len(p.labels) == 0 && !p.window.set
 }
 
 func (p compiledSearchPredicate) hasPositiveTextTerm() bool {
@@ -239,7 +241,7 @@ func hasMatchingLabel(labels map[string]string, keySub, valSub string) bool {
 }
 
 func (p compiledSearchPredicate) matchesProject(project, friendly string, skipAnyMust bool) bool {
-	if len(p.leaf.must) > 0 || len(p.dataset.must) > 0 || p.hasPosLabel {
+	if len(p.leaf.must) > 0 || len(p.dataset.must) > 0 || p.hasPosLabel || p.window.set {
 		return false
 	}
 	if !p.project.matchesWithFriendly(project, friendly) {
@@ -249,8 +251,10 @@ func (p compiledSearchPredicate) matchesProject(project, friendly string, skipAn
 	return p.any.matchesAnyFields(project, "", "", friendly, skipAnyMust)
 }
 
-func (p compiledSearchPredicate) matchesDataset(project, dataset, friendly string, labels map[string]string, skipAnyMust bool) bool {
-	if len(p.leaf.must) > 0 {
+func (p compiledSearchPredicate) matchesDataset(
+	project, dataset, friendly string, labels map[string]string, times objectTimes, skipAnyMust bool,
+) bool {
+	if len(p.leaf.must) > 0 || !p.window.matches(times) {
 		return false
 	}
 	if !p.project.matchesSingle(project) {
@@ -266,8 +270,10 @@ func (p compiledSearchPredicate) matchesDataset(project, dataset, friendly strin
 	return matchesCompiledLabels(p.labels, labels)
 }
 
-func (p compiledSearchPredicate) matchesLeaf(project, dataset, name, friendly string, labels map[string]string, skipFuzzyMust bool) bool {
-	if !p.project.matchesSingle(project) {
+func (p compiledSearchPredicate) matchesLeaf(
+	project, dataset, name, friendly string, labels map[string]string, times objectTimes, skipFuzzyMust bool,
+) bool {
+	if !p.window.matches(times) || !p.project.matchesSingle(project) {
 		return false
 	}
 	if !p.dataset.matchesSingle(dataset) {
@@ -288,10 +294,10 @@ func (p compiledSearchPredicate) matchesLeaf(project, dataset, name, friendly st
 	return matchesCompiledLabels(p.labels, labels)
 }
 
-// matchesTableStructural evaluates Project, Dataset, Leaf, and Labels for
-// PickerReader.WalkMetadataFiltered. Predicate.Any is intentionally ignored.
-func (p compiledSearchPredicate) matchesTableStructural(ref TableRef, labels map[string]string) bool {
-	if !p.project.matchesSingle(ref.Project) {
+// matchesTableStructural evaluates Project, Dataset, Leaf, Labels and Window
+// for PickerReader.WalkMetadataFiltered. Predicate.Any is intentionally ignored.
+func (p compiledSearchPredicate) matchesTableStructural(ref TableRef, labels map[string]string, times objectTimes) bool {
+	if !p.window.matches(times) || !p.project.matchesSingle(ref.Project) {
 		return false
 	}
 	if !p.dataset.matchesSingle(ref.Dataset) {
@@ -560,6 +566,7 @@ func (p compiledSearchPredicate) structuralTablePredicateSQL(tableAlias string) 
 	appendTextFilterSQL(&b, &args, p.dataset, prefix+"dataset_lower", "", -1)
 	appendTextFilterSQL(&b, &args, p.leaf, prefix+"table_lower", "", -1)
 	appendLabelFiltersSQL(&b, &args, p.labels, labelKindTable, prefix+"project_lower", prefix+"dataset_lower", prefix+"table_lower", -1)
+	appendTimeWindowSQL(&b, &args, p.window, prefix+"creation_ns", prefix+"modified_ns")
 
 	return b.String(), args
 }

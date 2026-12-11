@@ -143,6 +143,9 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 	if hasObjectLabels && r.db != nil {
 		hydrateSearchHitLabels(ctx, r.db, u.Hits)
 	}
+	if filter.pred.window.set && r.db != nil {
+		hydrateSearchHitTimes(ctx, r.db, u.Hits)
+	}
 	return u
 }
 
@@ -239,7 +242,7 @@ func walkMemoryMetadata(
 			continue
 		}
 		seen[lowerRef] = true
-		if !compiled.empty() && !compiled.matchesTableStructural(m.Ref, m.Labels) {
+		if !compiled.empty() && !compiled.matchesTableStructural(m.Ref, m.Labels, timesFromMeta(m)) {
 			continue
 		}
 		if !visit(m) {

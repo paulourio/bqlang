@@ -69,6 +69,12 @@ type DatasetListPage struct {
 
 // SearchHit represents a single project, dataset, table, shard group, routine,
 // or model matched by Store.SearchCached or Store.Search.
+//
+// CreationTime and ModifiedTime are the object's times as far as the cache
+// knows them; zero means unknown. Hits built from memory always carry the
+// times at hand. Times stored only in cache.db are filled when the request's
+// SearchPredicate.Window is set, so unwindowed searches pay nothing for them.
+// A shard group carries the times of its newest shard.
 type SearchHit struct {
 	Kind         SearchObjectKind  `json:"kind"`
 	Project      string            `json:"project"`
@@ -84,6 +90,8 @@ type SearchHit struct {
 	ShardCount   int               `json:"shardCount,omitempty"`
 	Stale        bool              `json:"stale,omitempty"`
 	Source       SearchSource      `json:"source"`
+	CreationTime time.Time         `json:"creationTime,omitzero"`
+	ModifiedTime time.Time         `json:"modifiedTime,omitzero"`
 }
 
 // IndexScope targets one project, one dataset, or the full catalog (empty fields)
@@ -302,6 +310,27 @@ type SearchPredicate struct {
 	Leaf    TextFilter    // matches any dataset leaf: table, view, MV, external, snapshot, shard group, routine, model
 	Any     TextFilter    // bare terms: each term matches project, dataset, name, or friendly name
 	Labels  []LabelFilter // matches resource labels
+	Window  TimeWindow    // keeps objects created or modified in the window; drops projects
+}
+
+// TimeWindow bounds catalog search by object time. A zero Since has no lower
+// bound and a zero Until no upper bound; the zero value is unconstrained.
+// Both bounds are inclusive and compared at millisecond precision, the
+// precision BigQuery reports.
+type TimeWindow struct {
+	Since, Until time.Time
+}
+
+// Empty reports whether w is unconstrained.
+func (w TimeWindow) Empty() bool {
+	return w.Since.IsZero() && w.Until.IsZero()
+}
+
+// Matches reports whether created or modified falls in w. A zero time is
+// unknown: an object with neither time fails a non-empty window, and the
+// empty window matches everything. Catalog search applies the same test.
+func (w TimeWindow) Matches(created, modified time.Time) bool {
+	return compileTimeWindow(w).matches(timesOf(created, modified))
 }
 
 // Empty reports whether all fields of p are unconstrained.
@@ -316,7 +345,7 @@ func (p SearchPredicate) Empty() bool {
 		}
 	}
 
-	return true
+	return p.Window.Empty()
 }
 
 // SearchKindsLeaf returns every leaf SearchObjectKind matched by SearchPredicate.Leaf.

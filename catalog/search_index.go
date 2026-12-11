@@ -250,6 +250,9 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	if hasObjectLabels && s.disk != nil {
 		s.populateDiskSearchHitLabels(hits)
 	}
+	if filter.pred.window.set && s.disk != nil {
+		s.populateDiskSearchHitTimes(hits)
+	}
 
 	if diskOK || slices.ContainsFunc(hits, func(h SearchHit) bool { return h.Source == SearchSourceDiskCache }) {
 		sources = append(sources, SearchSourceDiskCache)
@@ -274,6 +277,22 @@ func (s *Store) populateDiskSearchHitLabels(hits []SearchHit) {
 		return
 	}
 	hydrateSearchHitLabels(diskReadContext(), db, hits)
+	release()
+}
+
+// populateDiskSearchHitTimes fills hit times stored only in cache.db
+// (INFORMATION_SCHEMA modification times, listings of another process). It
+// runs only for windowed searches, so other searches pay nothing.
+func (s *Store) populateDiskSearchHitTimes(hits []SearchHit) {
+	if s.disk == nil || len(hits) == 0 {
+		return
+	}
+
+	db, release, err := s.disk.acquireDB(false)
+	if err != nil {
+		return
+	}
+	hydrateSearchHitTimes(diskReadContext(), db, hits)
 	release()
 }
 
@@ -570,6 +589,13 @@ func buildSearchFilter(req SearchRequest, parsed parsedSearchQuery, pred compile
 	if pred.hasPosLabel {
 		f = f.withRestrictedKinds(SearchKindDataset, SearchKindTable, SearchKindShardGroup)
 	}
+	if pred.window.set {
+		// Projects have no times.
+		f = f.withRestrictedKinds(SearchKindDataset, SearchKindTable, SearchKindShardGroup, SearchKindRoutine, SearchKindModel)
+		if pred.window.inverted() {
+			f.impossible = true
+		}
+	}
 
 	parsedCollapse := parsed.empty() || parsed.collapseShards
 	f.collapseShards = !req.DisableShardCollapse && parsedCollapse && pred.collapseShards && f.allowsKind(SearchKindShardGroup)
@@ -854,6 +880,10 @@ func mergeSearchHits(dst, src SearchHit) SearchHit {
 		dst.Labels = cloneLabels(src.Labels)
 	}
 	dst.ShardCount = max(dst.ShardCount, src.ShardCount)
+	if dst.NewestShard == src.NewestShard {
+		// Same object (or same newest shard) from two sources.
+		setHitTimes(&dst, mergeHitTimes(hitTimes(&dst), hitTimes(&src)))
+	}
 	mergeShardNewest(&dst, src)
 
 	return dst
@@ -864,6 +894,7 @@ func mergeShardNewest(dst *SearchHit, src SearchHit) {
 		return
 	}
 	dst.NewestShard = src.NewestShard
+	dst.CreationTime, dst.ModifiedTime = src.CreationTime, src.ModifiedTime
 	if len(src.Labels) > 0 {
 		dst.Labels = cloneLabels(src.Labels)
 	}
@@ -930,16 +961,23 @@ func (a *searchAccumulator) mergeRawShardIntoExistingGroup(k searchHitKey, e sea
 		return false
 	}
 
-	if compareShardNameRecency(e.hit.Name, grp.hit.NewestShard) > 0 {
+	switch recency := compareShardNameRecency(e.hit.Name, grp.hit.NewestShard); {
+	case recency > 0:
 		grp.hit.NewestShard = e.hit.Name
+		grp.hit.CreationTime, grp.hit.ModifiedTime = e.hit.CreationTime, e.hit.ModifiedTime
 		if len(e.hit.Labels) > 0 {
 			grp.hit.Labels = cloneLabels(e.hit.Labels)
 		}
 		if base := shardBaseOf(e.hit.Name, e.hit.TableType); base != "" {
 			grp.hit.Name = base
 		}
-	} else if len(grp.hit.Labels) == 0 && len(e.hit.Labels) > 0 {
-		grp.hit.Labels = cloneLabels(e.hit.Labels)
+	default:
+		if recency == 0 {
+			setHitTimes(&grp.hit, mergeHitTimes(hitTimes(&grp.hit), hitTimes(&e.hit)))
+		}
+		if len(grp.hit.Labels) == 0 && len(e.hit.Labels) > 0 {
+			grp.hit.Labels = cloneLabels(e.hit.Labels)
+		}
 	}
 	if e.hit.Source == SearchSourceMemory {
 		grp.hit.Source = SearchSourceMemory
@@ -976,6 +1014,8 @@ func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []sea
 					Labels:       cloneLabels(e.hit.Labels),
 					ShardCount:   1,
 					Source:       e.hit.Source,
+					CreationTime: e.hit.CreationTime,
+					ModifiedTime: e.hit.ModifiedTime,
 				},
 				meta: e.meta,
 			}
@@ -986,6 +1026,7 @@ func (a *searchAccumulator) collapseRawShardBucket(bk shardBucketKey, keys []sea
 		merged.hit.ShardCount++
 		if compareShardNameRecency(e.hit.Name, merged.hit.NewestShard) > 0 {
 			merged.hit.NewestShard = e.hit.Name
+			merged.hit.CreationTime, merged.hit.ModifiedTime = e.hit.CreationTime, e.hit.ModifiedTime
 			if len(e.hit.Labels) > 0 {
 				merged.hit.Labels = cloneLabels(e.hit.Labels)
 			}
@@ -1256,17 +1297,19 @@ func (s *Store) collectMemoryDatasetHitsLocked(acc *searchAccumulator, parsed pa
 	}
 }
 
-func matchMemoryDataset(acc *searchAccumulator, proj, ds, friendly string, labels map[string]string, dsTerm string, allowSub bool) bool {
+func matchMemoryDataset(
+	acc *searchAccumulator, proj, ds, friendly string, labels map[string]string, times objectTimes, dsTerm string, allowSub bool,
+) bool {
 	pred := acc.filter.pred
 	hasPred := !pred.empty()
 	if acc.fuzzy != nil {
-		return acc.fuzzy.matcher.matches(ds) && (!hasPred || pred.matchesDataset(proj, ds, friendly, labels, true))
+		return acc.fuzzy.matcher.matches(ds) && (!hasPred || pred.matchesDataset(proj, ds, friendly, labels, times, true))
 	}
 	if dsTerm != "" && !matchesSearchTerm(ds, friendly, dsTerm, allowSub) {
 		return false
 	}
 
-	return !hasPred || pred.matchesDataset(proj, ds, friendly, labels, false)
+	return !hasPred || pred.matchesDataset(proj, ds, friendly, labels, times, false)
 }
 
 func (s *Store) collectDatasetEntryHits(
@@ -1279,7 +1322,9 @@ func (s *Store) collectDatasetEntryHits(
 	meta := searchHitMeta{fetchedAt: entry.loadedAt}
 	if len(entry.summaries) > 0 {
 		for _, ds := range entry.summaries {
-			if isTempDataset(ds.Ref.Dataset) || !matchMemoryDataset(acc, ds.Ref.Project, ds.Ref.Dataset, ds.FriendlyName, ds.Labels, dsTerm, allowSub) {
+			times := timesOf(ds.CreationTime, ds.ModifiedTime)
+			if isTempDataset(ds.Ref.Dataset) ||
+				!matchMemoryDataset(acc, ds.Ref.Project, ds.Ref.Dataset, ds.FriendlyName, ds.Labels, times, dsTerm, allowSub) {
 				continue
 			}
 
@@ -1292,6 +1337,8 @@ func (s *Store) collectDatasetEntryHits(
 				Location:     ds.Location,
 				Labels:       cloneLabels(ds.Labels),
 				Source:       SearchSourceMemory,
+				CreationTime: ds.CreationTime,
+				ModifiedTime: ds.ModifiedTime,
 			}, meta)
 		}
 
@@ -1306,7 +1353,7 @@ func (s *Store) collectDatasetEntryHits(
 	}
 
 	for _, ds := range entry.datasets {
-		if isTempDataset(ds) || !matchMemoryDataset(acc, projLower, ds, "", nil, dsTerm, allowSub) {
+		if isTempDataset(ds) || !matchMemoryDataset(acc, projLower, ds, "", nil, objectTimes{}, dsTerm, allowSub) {
 			continue
 		}
 
@@ -1325,7 +1372,7 @@ func datasetNamesLackMetadataForPredicate(pred compiledSearchPredicate) bool {
 		return false
 	}
 
-	return len(pred.labels) > 0 || len(pred.dataset.mustNot) > 0 || len(pred.any.mustNot) > 0
+	return len(pred.labels) > 0 || len(pred.dataset.mustNot) > 0 || len(pred.any.mustNot) > 0 || pred.window.set
 }
 
 func (s *Store) matchesMemoryLeafObject(
@@ -1353,13 +1400,15 @@ func (s *Store) matchesMemoryLeafObject(
 	pred := acc.filter.pred
 	hasPred := !pred.empty()
 	if acc.fuzzy != nil {
-		return acc.fuzzy.matcher.matches(ref.Table) && (!hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, true))
+		// Routines and models fetched with .get carry no times here; the
+		// same object seeded through PutRoutineList or PutModelList does.
+		return acc.fuzzy.matcher.matches(ref.Table) && (!hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, objectTimes{}, true))
 	}
 	if term != "" && !matchesSearchTerm(ref.Table, "", term, allowSub) {
 		return false
 	}
 
-	return !hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, false)
+	return !hasPred || pred.matchesLeaf(ref.Project, ref.Dataset, ref.Table, "", nil, objectTimes{}, false)
 }
 
 func (s *Store) collectMemoryRoutineHitsLocked(acc *searchAccumulator, parsed parsedSearchQuery, now time.Time) {

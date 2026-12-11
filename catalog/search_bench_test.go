@@ -277,3 +277,66 @@ func BenchmarkGetTableDuringBulkWrite(b *testing.B) {
 	close(stopCh)
 	writerWG.Wait()
 }
+
+// BenchmarkSearchCachedWindowOnly measures a window-only predicate (for
+// example past:1d alone) over 100,000 table list entries on disk, the one
+// query shape that scans table_list_entry_cache without a driving index.
+func BenchmarkSearchCachedWindowOnly(b *testing.B) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = b.TempDir()
+	opts.CacheTTLSeconds = 86400
+	opts.BigQueryAPIEnabled = false
+
+	store, err := NewStore(opts, WithClock(func() time.Time { return now }))
+	if err != nil {
+		b.Fatalf("NewStore: %v", err)
+	}
+	b.Cleanup(func() { _ = store.Close() })
+
+	const (
+		numProjects = 20
+		numDatasets = 10
+		numTables   = 500
+	)
+	store.disk.maxIndexedTables = 1_000_000
+	store.disk.maxLists = 10_000
+
+	for p := range numProjects {
+		projID := fmt.Sprintf("corp-proj-%02d", p)
+		for d := range numDatasets {
+			dsID := fmt.Sprintf("sales_%02d", d)
+			tables := make([]TableSummary, 0, numTables)
+			for i := range numTables {
+				tables = append(tables, TableSummary{
+					Ref:          TableRef{Project: projID, Dataset: dsID, Table: fmt.Sprintf("orders_fact_%04d", i)},
+					Type:         TableTypeTable,
+					CreationTime: now.Add(-time.Duration(i) * time.Hour),
+				})
+			}
+			store.disk.putTableList(projID, dsID, tables, now)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		hours int
+	}{
+		{"selective_1pct", 5},
+		{"broad_90pct", 450},
+	} {
+		req := SearchRequest{
+			Predicate: SearchPredicate{Window: TimeWindow{Since: now.Add(-time.Duration(tc.hours)*time.Hour + time.Minute)}},
+			Limit:     50,
+		}
+		_ = store.SearchCached(req)
+		b.Run(tc.name+"_100k", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if res := store.SearchCached(req); len(res.Hits) == 0 {
+					b.Fatal("expected hits")
+				}
+			}
+		})
+	}
+}
