@@ -298,15 +298,9 @@ func (p *pairTimesRun) datasetViews(ctx context.Context, pending []pendingView) 
 // views it returns.
 func (p *pairTimesRun) viewsQuery(ctx context.Context, source, sqlText string, keys []string) error {
 	idx := p.idx
-	if err := idx.limiter.wait(ctx); err != nil {
-		return err
-	}
-
 	p.report(func(o *ObjectTimesRefresh) { o.ViewQueries++ })
 
-	var rows []bqInfoSchemaRow
-
-	_, _, err := idx.store.rest.runInfoSchemaRowsQuery(ctx, infoSchemaRowsQuery{
+	rows, _, err := idx.timesQuery(ctx, infoSchemaRowsQuery{
 		billing:        p.billing,
 		location:       strings.TrimSpace(p.t.location),
 		source:         source,
@@ -315,14 +309,10 @@ func (p *pairTimesRun) viewsQuery(ctx context.Context, source, sqlText string, k
 		labels:         p.cfg.InfoSchemaLabels,
 		params:         []bqQueryParam{stringArrayQueryParam("keys", keys)},
 		pageSize:       viewsPageSize,
-	}, func(page []bqInfoSchemaRow, _ bool) {
-		rows = append(rows, page...)
-	})
+	}, len(keys))
 	if err != nil {
 		return err
 	}
-
-	idx.recordSuccess()
 
 	defs := parseViewRows(p.t.project, rows)
 	changed := idx.store.disk.putViewLineage(defs, idx.store.now())

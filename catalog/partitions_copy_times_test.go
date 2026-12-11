@@ -379,3 +379,44 @@ func TestSchemaV7ToV8Migration(t *testing.T) {
 		VALUES ('p', 'd', 'u', 'p', 'd', 'u', 1)`)
 	require.NoError(t, err)
 }
+
+// A copy query BigQuery rejects reports an ordinary query rejection, not a
+// dry run, in CopyError.
+func TestPartitionsCopyRejectionText(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) { f.status[viewCopy], f.reason[viewCopy] = http.StatusBadRequest, "invalidQuery" })
+	s := defaultTimesStore(t, f, newTimesClock())
+
+	_, err := s.RefreshObjectTimes(t.Context(), copyRequest())
+	require.NoError(t, err)
+
+	msg := s.CatalogIndexStatus().ObjectTimes.CopyError
+	assert.Contains(t, msg, "bigquery query rejected: query refused as invalid")
+	assert.NotContains(t, msg, "dry run")
+	assert.Empty(t, s.CatalogIndexStatus().LastError, "a rejected copy query is a refusal")
+}
+
+// The error bodies BigQuery sent for the refusals seen against the engine
+// classify as refusals, also after the rewording.
+func TestObjectTimesRealRefusalBodies(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		code int
+		body string
+	}{
+		"TABLE_STORAGE 403": {403, `{"error":{"code":403,"message":"Access Denied: Table p:region-us.INFORMATION_SCHEMA.TABLE_STORAGE: User does not have permission to query table p:region-us.INFORMATION_SCHEMA.TABLE_STORAGE, or perhaps it does not exist.","errors":[{"message":"Access Denied","domain":"global","reason":"accessDenied"}],"status":"PERMISSION_DENIED"}}`},
+		"VIEWS 403":         {403, `{"error":{"code":403,"message":"Access Denied: Table p:region-us.INFORMATION_SCHEMA.VIEWS: User does not have the required permissions","errors":[{"message":"Access Denied","domain":"global","reason":"accessDenied"}],"status":"PERMISSION_DENIED"}}`},
+		"invalidQuery 400":  {400, `{"error":{"code":400,"message":"Unrecognized name: storage_last_modified_time at [2:23]","errors":[{"message":"Unrecognized name","domain":"global","reason":"invalidQuery"}],"status":"INVALID_ARGUMENT"}}`},
+		"notFound 404":      {404, `{"error":{"code":404,"message":"Not found: Dataset p:gone was not found in location US","errors":[{"message":"Not found","domain":"global","reason":"notFound"}],"status":"NOT_FOUND"}}`},
+	} {
+		err := queryRejection(mapDryRunHTTPStatus(c.code, []byte(c.body)))
+		assert.True(t, isObjectTimesRefusal(err), name)
+		assert.NotContains(t, err.Error(), "dry run", name)
+	}
+
+	// Control: a server error is no refusal.
+	assert.False(t, isObjectTimesRefusal(queryRejection(mapDryRunHTTPStatus(500, []byte(`{"error":{"code":500,"message":"backend"}}`)))))
+}

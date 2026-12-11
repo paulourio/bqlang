@@ -489,22 +489,30 @@ func isObjectTimesRefusal(err error) bool {
 }
 
 func (p *pairTimesRun) classify(ctx context.Context, scope string, err error) timesErrClass {
+	return p.idx.classifyTimesErr(ctx, scope, err)
+}
+
+// classifyTimesErr sorts the error of a times query by the error table of
+// the plan: cancellation and rate limits stop the run (a rate limit backs
+// the index off), refusals are logged at Info, and anything else becomes
+// LastError.
+func (idx *catalogIndexer) classifyTimesErr(ctx context.Context, scope string, err error) timesErrClass {
 	switch {
 	case err == nil:
 		return timesErrNone
 	case ctx.Err() != nil || errors.Is(err, context.Canceled):
 		return timesErrStop
 	case errors.Is(err, ErrRateLimited):
-		p.idx.recordRateLimit(scope, err)
+		idx.recordRateLimit(scope, err)
 
 		return timesErrStop
 	case isObjectTimesRefusal(err):
-		p.idx.store.logger.InfoContext(ctx, "object times: view refused; skipping it",
+		idx.store.logger.InfoContext(ctx, "object times: view refused; skipping it",
 			slog.String("scope", scope), slog.Any("error", err))
 
 		return timesErrRefusal
 	default:
-		p.idx.recordError(scope, err)
+		idx.recordError(scope, err)
 
 		return timesErrFailure
 	}
@@ -630,23 +638,17 @@ func (p *pairTimesRun) maxRows() int {
 	return clampInfoSchemaCap(p.cfg.InfoSchemaMaxTotalRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows)
 }
 
-// query runs one times query and returns its rows and whether a page or
-// row cap cut them, counting the query and the rows in the report.
+// query runs one times query of the pair (timesQuery), counting the query,
+// its rows and a cap in the report.
 func (p *pairTimesRun) query(
 	ctx context.Context,
 	source, sqlText string,
 	params []bqQueryParam,
 	maxRows int,
 ) ([]bqInfoSchemaRow, bool, error) {
-	if err := p.idx.limiter.wait(ctx); err != nil {
-		return nil, false, err
-	}
-
-	var rows []bqInfoSchemaRow
-
 	p.report(func(o *ObjectTimesRefresh) { o.Queries++ })
 
-	_, truncated, err := p.idx.store.rest.runInfoSchemaRowsQuery(ctx, infoSchemaRowsQuery{
+	rows, capped, err := p.idx.timesQuery(ctx, infoSchemaRowsQuery{
 		billing:        p.billing,
 		location:       strings.TrimSpace(p.t.location),
 		source:         source,
@@ -654,33 +656,71 @@ func (p *pairTimesRun) query(
 		maxBytesBilled: p.cfg.InfoSchemaMaxBytesBilled,
 		labels:         p.cfg.InfoSchemaLabels,
 		params:         params,
-	}, func(page []bqInfoSchemaRow, _ bool) {
-		rows = append(rows, page...)
-	})
+	}, maxRows)
 	if err != nil {
 		return nil, false, err
 	}
 
-	// The SQL asks for one row past the cap, so a reply of exactly
-	// maxRows rows is complete and one more means the cap cut it.
+	p.report(func(o *ObjectTimesRefresh) {
+		o.Rows += len(rows)
+		o.Capped = o.Capped || capped
+	})
+
+	return rows, capped, nil
+}
+
+// queryRejectedError reports an HTTP 400 on jobs.query. The POST path maps
+// such replies with the dry-run wording; a times query is no dry run, and
+// its error reaches users (CopyError). It still matches every sentinel of
+// the original error.
+type queryRejectedError struct {
+	msg   string
+	cause error
+}
+
+func (e *queryRejectedError) Error() string { return "bigquery query rejected: " + e.msg }
+
+func (e *queryRejectedError) Unwrap() []error { return []error{ErrAPIError, e.cause} }
+
+func queryRejection(err error) error {
+	if !errors.Is(err, ErrDryRunRejected) {
+		return err
+	}
+
+	return &queryRejectedError{msg: strings.TrimPrefix(err.Error(), ErrDryRunRejected.Error()+": "), cause: err}
+}
+
+// timesQuery runs one bounded times query through the index limiter and
+// returns at most maxRows rows. The SQL asks for one row past the cap, so a
+// reply of exactly maxRows rows is complete and one more, like a page cap,
+// means the cap cut it (capped, with a warning).
+func (idx *catalogIndexer) timesQuery(ctx context.Context, q infoSchemaRowsQuery, maxRows int) ([]bqInfoSchemaRow, bool, error) {
+	if err := idx.limiter.wait(ctx); err != nil {
+		return nil, false, err
+	}
+
+	var rows []bqInfoSchemaRow
+
+	_, capped, err := idx.store.rest.runInfoSchemaRowsQuery(ctx, q, func(page []bqInfoSchemaRow, _ bool) {
+		rows = append(rows, page...)
+	})
+	if err != nil {
+		return nil, false, queryRejection(err)
+	}
+
 	if len(rows) > maxRows {
-		truncated = true
+		capped = true
 		rows = rows[:maxRows]
 	}
 
-	p.report(func(o *ObjectTimesRefresh) {
-		o.Rows += len(rows)
-		o.Capped = o.Capped || truncated
-	})
-
-	if truncated {
-		p.idx.store.logger.WarnContext(ctx, "object times query stopped at its cap; the next run resumes from the last row",
-			slog.String("source", source), slog.Int("max_rows", maxRows))
+	if capped {
+		idx.store.logger.WarnContext(ctx, "object times query stopped at its cap; the next run resumes from the last row",
+			slog.String("source", q.source), slog.Int("max_rows", maxRows))
 	}
 
-	p.idx.recordSuccess()
+	idx.recordSuccess()
 
-	return rows, truncated, nil
+	return rows, capped, nil
 }
 
 // schemata reads dataset times from the regional SCHEMATA view.

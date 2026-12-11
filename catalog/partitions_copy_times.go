@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // a cache key, not a security boundary
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -181,10 +179,6 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 	scope := "PARTITIONS copy " + cp.spec.Table.FullName()
 	maxRows := clampInfoSchemaCap(plan.cfg.InfoSchemaMaxTotalRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows)
 
-	if err := idx.limiter.wait(ctx); err != nil {
-		return err
-	}
-
 	st.update(r, func(o *ObjectTimesRefresh) { o.CopyQueried = true })
 
 	since := s.readWatermark(cp.project(), cp.key).since(copyWatermarkSlack)
@@ -194,9 +188,7 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 		maxBytes = plan.cfg.InfoSchemaMaxBytesBilled
 	}
 
-	var rows []bqInfoSchemaRow
-
-	_, truncated, err := s.rest.runInfoSchemaRowsQuery(ctx, infoSchemaRowsQuery{
+	rows, truncated, err := idx.timesQuery(ctx, infoSchemaRowsQuery{
 		billing:        plan.billing,
 		location:       cp.spec.Location,
 		source:         scope,
@@ -204,44 +196,32 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 		maxBytesBilled: maxBytes,
 		labels:         plan.cfg.InfoSchemaLabels,
 		params:         []bqQueryParam{int64QueryParam("w", since)},
-	}, func(page []bqInfoSchemaRow, _ bool) {
-		rows = append(rows, page...)
-	})
+	}, maxRows)
 
-	switch {
-	case err == nil:
-	case ctx.Err() != nil || errors.Is(err, context.Canceled):
-		return ctx.Err()
-	case errors.Is(err, ErrRateLimited):
-		idx.recordRateLimit(scope, err)
+	switch idx.classifyTimesErr(ctx, scope, err) {
+	case timesErrNone:
+	case timesErrStop:
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 
 		return fmt.Errorf("%w: object times refresh stopped", ErrRateLimited)
-	case isObjectTimesRefusal(err):
-		s.logger.InfoContext(ctx, "object times: PARTITIONS copy refused", slog.String("scope", scope), slog.Any("error", err))
+	case timesErrRefusal:
+		// A copy that cannot be read is a setting to fix: show it, and
+		// try again tomorrow or when the setting changes (a new key).
 		s.setCopyError(scope, err)
 		s.markCopyFresh(plan.billing, cp)
 
 		return nil
-	default:
-		idx.recordError(scope, err)
+	case timesErrFailure:
 		s.setCopyError(scope, err)
 
 		return nil
 	}
 
-	if len(rows) > maxRows {
-		truncated = true
-		rows = rows[:maxRows]
-	}
-
-	if truncated {
-		s.logger.WarnContext(ctx, "PARTITIONS copy query stopped at its cap; the next run resumes from the last row",
-			slog.String("source", scope), slog.Int("max_rows", maxRows))
-	}
-
 	parsed, newest := parseCopyTimeRows(rows)
 	if !s.disk.applyCopyTimes(parsed, s.now()) {
-		err := fmt.Errorf("%w: could not write copy times to cache.db", ErrAPIError)
+		err = fmt.Errorf("%w: could not write copy times to cache.db", ErrAPIError)
 		idx.recordError(scope, err)
 		s.setCopyError(scope, err)
 
@@ -252,7 +232,6 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 		s.writeWatermark(cp.project(), cp.key, newest, truncated)
 	}
 
-	idx.recordSuccess()
 	s.setCopyError("", nil)
 	s.markCopyFresh(plan.billing, cp)
 	st.mu.Lock()
