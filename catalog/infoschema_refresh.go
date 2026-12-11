@@ -42,6 +42,9 @@ type InfoSchemaRefresh struct {
 // and clustering columns of the same projects and locations, with one
 // regional INFORMATION_SCHEMA.COLUMNS query each, or, where BigQuery denies
 // the regional view, with batched queries of the dataset views.
+//
+// It also forgets the TABLE_STORAGE refusals RefreshObjectTimes remembers
+// for those projects, so its next run tries that view again.
 func (s *Store) RefreshInformationSchema(ctx context.Context, locations []string) (InfoSchemaRefresh, error) {
 	var out InfoSchemaRefresh
 
@@ -64,6 +67,11 @@ func (s *Store) RefreshInformationSchema(ctx context.Context, locations []string
 	now := s.now()
 
 	projects, _ := idx.selectActiveProjects(cfg)
+
+	// A refresh the user asked for retries TABLE_STORAGE on the next
+	// RefreshObjectTimes run, which otherwise remembers a refusal for 30
+	// days. It sends no times query itself.
+	idx.clearStorageRefusals(projects)
 
 	firstErr, err := s.fetchMissingDatasetLists(ctx, projects)
 	if err != nil {

@@ -922,6 +922,12 @@ var errAccessDenied = errors.New("access denied")
 // ("Linked dataset p:ds is unlinked"). Requests to other objects work.
 var errInvalidObject = errors.New("object refused as invalid")
 
+// errInvalidQuery marks an HTTP 400 "invalidQuery" on jobs.query: BigQuery
+// rejected the SQL, such as an INFORMATION_SCHEMA view that is not enabled
+// in a project. It is not a scope refusal; callers that expect it for one
+// view classify it themselves.
+var errInvalidQuery = errors.New("query refused as invalid")
+
 func mapHTTPStatus(statusCode int, body []byte) error {
 	if statusCode == http.StatusOK {
 		return nil

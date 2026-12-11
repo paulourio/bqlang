@@ -54,6 +54,32 @@ type bqInfoSchemaQueryRequest struct {
 	Location           string            `json:"location"`
 	MaximumBytesBilled string            `json:"maximumBytesBilled,omitempty"`
 	Labels             map[string]string `json:"labels,omitempty"`
+	ParameterMode      string            `json:"parameterMode,omitempty"`
+	QueryParameters    []bqQueryParam    `json:"queryParameters,omitempty"`
+}
+
+// bqQueryParam is one named scalar query parameter.
+type bqQueryParam struct {
+	Name           string             `json:"name"`
+	ParameterType  bqQueryParamType   `json:"parameterType"`
+	ParameterValue bqQueryParamScalar `json:"parameterValue"`
+}
+
+type bqQueryParamType struct {
+	Type string `json:"type"`
+}
+
+type bqQueryParamScalar struct {
+	Value string `json:"value"`
+}
+
+// int64QueryParam returns the named INT64 parameter name = v.
+func int64QueryParam(name string, v int64) bqQueryParam {
+	return bqQueryParam{
+		Name:           name,
+		ParameterType:  bqQueryParamType{Type: "INT64"},
+		ParameterValue: bqQueryParamScalar{Value: strconv.FormatInt(v, 10)},
+	}
 }
 
 type bqQueryErrorProto struct {
@@ -286,6 +312,12 @@ func classifyQueryResponseErrors(errs []bqQueryErrorProto) error {
 		}
 	}
 
+	for _, e := range errs {
+		if strings.EqualFold(strings.TrimSpace(e.Reason), "invalidQuery") {
+			return fmt.Errorf("%w: %w: query response error (%s): %s", ErrAPIError, errInvalidQuery, e.Reason, firstMsg)
+		}
+	}
+
 	return fmt.Errorf("%w: query response error (%s): %s", ErrAPIError, errs[0].Reason, firstMsg)
 }
 
@@ -444,6 +476,7 @@ type infoSchemaRowsQuery struct {
 	sql            string
 	maxBytesBilled int64
 	labels         map[string]string
+	params         []bqQueryParam // named parameters (@name in sql)
 }
 
 // runInfoSchemaRowsQuery runs q in its location, polls the job until it
@@ -460,7 +493,7 @@ func (c *RestClient) runInfoSchemaRowsQuery(
 		return 0, false, fmt.Errorf("INFORMATION_SCHEMA query context: %w", ctxErr)
 	}
 
-	payload, err := marshalInfoSchemaQueryRequest(q.sql, q.location, q.maxBytesBilled, q.labels)
+	payload, err := marshalInfoSchemaQueryRequest(q.sql, q.location, q.maxBytesBilled, q.labels, q.params)
 	if err != nil {
 		return 0, false, err
 	}
@@ -492,6 +525,7 @@ func marshalInfoSchemaQueryRequest(
 	sqlText, location string,
 	maxBytesBilled int64,
 	labels map[string]string,
+	params []bqQueryParam,
 ) ([]byte, error) {
 	if maxBytesBilled <= 0 {
 		maxBytesBilled = defaultInfoSchemaMaxBytesBilled
@@ -508,6 +542,10 @@ func marshalInfoSchemaQueryRequest(
 	}
 	if len(labels) > 0 {
 		body.Labels = maps.Clone(labels)
+	}
+	if len(params) > 0 {
+		body.ParameterMode = "NAMED"
+		body.QueryParameters = params
 	}
 
 	payload, err := json.Marshal(body)

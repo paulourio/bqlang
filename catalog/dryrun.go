@@ -338,8 +338,13 @@ func mapDryRunHTTPStatus(statusCode int, body []byte) error {
 			msg = fmt.Sprintf("http %d", statusCode)
 		}
 
-		if env := decodeGoogleErrorEnvelope(body); isQueryLimitExceededErrorBody(env) {
+		env := decodeGoogleErrorEnvelope(body)
+		if isQueryLimitExceededErrorBody(env) {
 			return fmt.Errorf("%w: %w: %s", ErrDryRunRejected, errQueryLimitExceeded, msg)
+		}
+
+		if hasErrorReason(env, "invalidQuery") {
+			return fmt.Errorf("%w: %w: %s", ErrDryRunRejected, errInvalidQuery, msg)
 		}
 
 		return fmt.Errorf("%w: %s", ErrDryRunRejected, msg)

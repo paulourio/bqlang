@@ -261,6 +261,17 @@ type CatalogIndexStatus struct {
 	// "tables of p.ds".
 	LastErrorScope string    `json:"lastErrorScope,omitempty"`
 	LastErrorAt    time.Time `json:"lastErrorAt,omitzero"`
+	// ObjectTimes reports Store.RefreshObjectTimes, which runs apart from
+	// the background index.
+	ObjectTimes ObjectTimesStatus `json:"objectTimes"`
+}
+
+// ObjectTimesStatus reports the progress of Store.RefreshObjectTimes.
+type ObjectTimesStatus struct {
+	Running    bool      `json:"running,omitempty"`
+	PairsDone  int       `json:"pairsDone,omitempty"`  // (project, location) pairs finished in the current or last run
+	PairsTotal int       `json:"pairsTotal,omitempty"` // pairs the current or last run set out to refresh
+	LastRunAt  time.Time `json:"lastRunAt,omitzero"`   // when the last run ended
 }
 
 // TextFilter matches a string case-insensitively: every Must substring must

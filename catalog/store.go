@@ -193,6 +193,7 @@ type Store struct {
 	viewProbeNeg             map[string]negCacheEntry
 	extMeta                  externalMetaState
 	liveCols                 liveColumnsState
+	objectTimes              objectTimesState // RefreshObjectTimes runs; see infoschema_times.go
 	latestParts              map[string]*latestPartitionCacheEntry
 	latestPartSeq            uint64
 	latestPartFlights        flightGroup
@@ -589,7 +590,10 @@ func (s *Store) CatalogIndexStatus() CatalogIndexStatus {
 		}
 	}
 
-	return s.indexer.status(cfg, cov)
+	st := s.indexer.status(cfg, cov)
+	st.ObjectTimes = s.objectTimes.snapshot()
+
+	return st
 }
 
 // SubscribeIndexStatus registers fn to run whenever the background catalog
