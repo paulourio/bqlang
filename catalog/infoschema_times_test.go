@@ -154,6 +154,9 @@ func (f *timesFake) serveQuery(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests[view] = append(f.requests[view], req)
 	status, reason, inBody := f.status[view], f.reason[view], f.inBody[view]
+	if st, ok := f.status[view+"@"+req.Location]; ok {
+		status, reason = st, f.reason[view+"@"+req.Location]
+	}
 	block, blocked := f.block, f.blocked
 	var bad bool
 	for ds := range f.badDS {
@@ -1233,4 +1236,99 @@ func TestRefreshInformationSchemaResetsTimesWatermarks(t *testing.T) {
 	require.Len(t, q, 2)
 	assert.Equal(t, int64(0), paramValue(q[1], "w"), "a full read after RefreshInformationSchema")
 	assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_a", "t1").modified)
+}
+
+// A caller whose pairs a cancelled run covers waits for that run to end and
+// then runs its own, instead of joining it and getting its cancellation.
+func TestObjectTimesDoesNotJoinCancelledRun(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	s := defaultTimesStore(t, f, newTimesClock())
+
+	stale := &objectTimesRun{
+		pairs:     map[string]struct{}{liveColumnsKey("corp-prod", "US"): {}},
+		done:      make(chan struct{}),
+		cancel:    func() {},
+		cancelled: true,
+	}
+	s.objectTimes.mu.Lock()
+	s.objectTimes.run = stale
+	s.objectTimes.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("the call joined a cancelled run: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	s.objectTimes.mu.Lock()
+	s.objectTimes.run = nil
+	s.objectTimes.mu.Unlock()
+	close(stale.done)
+
+	require.NoError(t, <-done)
+	assert.Len(t, f.queries(viewSchemata), 1, "it ran the pair itself")
+}
+
+// Times applied before a run stops (here, a rate limit on the next pair)
+// still reach the views that read those tables.
+func TestObjectTimesEarlyStopStillRecomputesViews(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	first, later := timesNow.Add(-5*time.Hour), timesNow.Add(-time.Hour)
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: first}}
+	})
+	clock := newTimesClock()
+	s := defaultTimesStore(t, f, clock)
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{
+		{Ref: viewRef("t1"), Type: TableTypeTable, CreationTime: timesOld},
+		{Ref: viewRef("v"), Type: TableTypeView},
+	})
+	putView(s, viewRef("v"), "SELECT * FROM `corp-prod.ds_a.t1`", time.Time{})
+
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{Locations: []string{"US"}})
+	require.NoError(t, err)
+	_, base := lineageStatus(t, s, viewRef("v"))
+	require.Equal(t, timeNS(first), base)
+
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: later}}
+		f.status[viewSchemata+"@EU"], f.reason[viewSchemata+"@EU"] = http.StatusTooManyRequests, "rateLimitExceeded"
+	})
+	clock.advance(24*time.Hour + time.Second)
+	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{Locations: []string{"US", "EU"}})
+	require.ErrorIs(t, err, ErrRateLimited)
+
+	_, base = lineageStatus(t, s, viewRef("v"))
+	assert.Equal(t, timeNS(later), base)
+}
+
+// The copy error goes once the caller stops passing a copy.
+func TestPartitionsCopyErrorClearedWithoutCopy(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) { f.status[viewCopy], f.reason[viewCopy] = http.StatusForbidden, "accessDenied" })
+	s := defaultTimesStore(t, f, newTimesClock())
+
+	_, err := s.RefreshObjectTimes(t.Context(), copyRequest())
+	require.NoError(t, err)
+	require.NotEmpty(t, s.CatalogIndexStatus().ObjectTimes.CopyError)
+
+	_, err = s.RefreshObjectTimes(t.Context(), copyRequest())
+	require.NoError(t, err)
+	assert.NotEmpty(t, s.CatalogIndexStatus().ObjectTimes.CopyError, "control: still configured")
+
+	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, s.CatalogIndexStatus().ObjectTimes.CopyError)
 }

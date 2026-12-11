@@ -155,19 +155,30 @@ func (s *Store) copyFresh(billing string, p *copyPlan, now time.Time) bool {
 	return s.indexer.hasIndexMetaScope(objectTimesScope, billing, p.project(), p.key, now)
 }
 
-// setCopyError records the copy's last error in the status; nil clears it.
+// setCopyError records the copy's last error in the status.
 func (s *Store) setCopyError(scope string, err error) {
 	st := &s.objectTimes
 
 	st.mu.Lock()
-	if err == nil {
-		st.status.CopyError, st.status.CopyErrorAt = "", time.Time{}
-	} else {
-		st.status.CopyError, st.status.CopyErrorAt = scope+": "+err.Error(), s.now()
-	}
+	st.status.CopyError, st.status.CopyErrorAt = scope+": "+err.Error(), s.now()
 	st.mu.Unlock()
 
 	s.notifyIndexStatusSubscribers()
+}
+
+// clearCopyError forgets the copy error, notifying subscribers only when
+// there was one.
+func (s *Store) clearCopyError() {
+	st := &s.objectTimes
+
+	st.mu.Lock()
+	had := st.status.CopyError != ""
+	st.status.CopyError, st.status.CopyErrorAt = "", time.Time{}
+	st.mu.Unlock()
+
+	if had {
+		s.notifyIndexStatusSubscribers()
+	}
 }
 
 // refreshCopyTimes runs the copy query of plan and applies its rows. It
@@ -232,7 +243,7 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 		s.writeWatermark(cp.project(), cp.key, newest, truncated)
 	}
 
-	s.setCopyError("", nil)
+	s.clearCopyError()
 	s.markCopyFresh(plan.billing, cp)
 	st.mu.Lock()
 	r.result.CopyRows += len(rows)

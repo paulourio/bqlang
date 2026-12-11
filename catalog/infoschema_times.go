@@ -113,9 +113,12 @@ type objectTimesRun struct {
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int
-	result  ObjectTimesRefresh
-	err     error
-	changed objectTimesChanged
+	// cancelled is set when the last waiter left; the run is stopping, so
+	// no new caller may join it.
+	cancelled bool
+	result    ObjectTimesRefresh
+	err       error
+	changed   objectTimesChanged
 }
 
 func (r *objectTimesRun) covers(keys []string) bool {
@@ -173,7 +176,7 @@ func (s *Store) RefreshObjectTimes(ctx context.Context, req ObjectTimesRequest) 
 		r := st.run
 
 		switch {
-		case r != nil && r.covers(plan.keys()):
+		case r != nil && !r.cancelled && r.covers(plan.keys()):
 			r.waiters++
 			st.mu.Unlock()
 
@@ -241,7 +244,9 @@ func (s *Store) planObjectTimes(req ObjectTimesRequest) (objectTimesPlan, error)
 	billing := idx.infoSchemaBillingProject(cfg)
 	plan := objectTimesPlan{cfg: cfg, billing: billing}
 
-	if req.PartitionsCopy != nil {
+	if req.PartitionsCopy == nil {
+		s.clearCopyError()
+	} else {
 		spec, err := validatePartitionsCopy(*req.PartitionsCopy)
 		if err == nil && billing == "" {
 			err = errors.New("no billing project")
@@ -350,7 +355,9 @@ func (s *Store) startObjectTimesRunLocked(plan objectTimesPlan) *objectTimesRun 
 		s.notifyIndexStatusSubscribers()
 	})
 
-	go s.notifyIndexStatusSubscribers()
+	// st.mu is held here and subscribers may read the status, so notify
+	// from a goroutine the Store waits for on Close.
+	s.wg.Go(s.notifyIndexStatusSubscribers)
 
 	return r
 }
@@ -373,6 +380,7 @@ func (s *Store) awaitObjectTimes(ctx context.Context, r *objectTimesRun) (Object
 
 		r.waiters--
 		if r.waiters == 0 {
+			r.cancelled = true
 			r.cancel()
 		}
 
@@ -392,6 +400,16 @@ func (st *objectTimesState) update(r *objectTimesRun, fn func(*ObjectTimesRefres
 func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *objectTimesRun) error {
 	idx := s.indexer
 	st := &s.objectTimes
+
+	// Times applied before a cancel or a rate limit still reach the views
+	// that read those tables. The recompute uses its own bounded disk
+	// context, not the run's.
+	defer func() {
+		st.mu.Lock()
+		changed := r.changed
+		st.mu.Unlock()
+		changed.recompute(s.disk, s.now())
+	}()
 
 	for _, p := range plan.due {
 		// Another process sharing cache.db may have refreshed the pair.
@@ -441,15 +459,8 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 	}
 
 	if plan.copy != nil && plan.copy.due && !s.copyFresh(plan.billing, plan.copy, s.now()) {
-		if err := s.refreshCopyTimes(ctx, plan, r); err != nil {
-			return err
-		}
+		return s.refreshCopyTimes(ctx, plan, r)
 	}
-
-	st.mu.Lock()
-	changed := r.changed
-	st.mu.Unlock()
-	changed.recompute(s.disk, s.now())
 
 	return nil
 }
