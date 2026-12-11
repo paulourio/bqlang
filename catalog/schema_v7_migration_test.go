@@ -83,7 +83,7 @@ func TestSchemaV6ToV7MigrationAddsTimesAndBackfillsTableCache(t *testing.T) {
 		db := openRawCacheDB(t, cacheDir)
 		var version int
 		require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version))
-		assert.Equal(t, 7, version)
+		assert.Equal(t, catalogIndexSchemaVersion, version)
 
 		for _, table := range timeColumnTables {
 			for _, col := range []string{"creation_ns", "modified_ns"} {

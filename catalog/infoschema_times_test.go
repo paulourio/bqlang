@@ -32,6 +32,7 @@ type timesFake struct {
 	schemata  []timesFakeRow
 	storage   []timesFakeRow
 	tables    []timesFakeRow // __TABLES__ rows
+	copyRows  []copyFakeRow  // PARTITIONS copy rows, one per table
 	requests  map[string][]bqInfoSchemaQueryRequest
 	status    map[string]int    // HTTP status per view
 	reason    map[string]string // error reason per view
@@ -47,10 +48,16 @@ type timesFakeRow struct {
 	created, modified time.Time
 }
 
+type copyFakeRow struct {
+	ref      TableRef
+	modified time.Time
+}
+
 const (
 	viewSchemata = "SCHEMATA"
 	viewStorage  = "TABLE_STORAGE"
 	viewTables   = "__TABLES__"
+	viewCopy     = "COPY"
 )
 
 var (
@@ -101,6 +108,8 @@ var (
 
 func timesViewOf(query string) string {
 	switch {
+	case strings.Contains(query, "`meta_ds`.`partitions`"):
+		return viewCopy
 	case strings.Contains(query, "INFORMATION_SCHEMA.SCHEMATA"):
 		return viewSchemata
 	case strings.Contains(query, "INFORMATION_SCHEMA.TABLE_STORAGE"):
@@ -223,6 +232,14 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 		for _, r := range f.storage {
 			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
 				rows = append(rows, out{newest(r), fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
+			}
+		}
+	case viewCopy:
+		w := paramValue(req, "w")
+		for _, r := range f.copyRows {
+			if r.modified.UnixMicro() > w {
+				rows = append(rows, out{r.modified, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"%d"}]}`,
+					r.ref.Project, r.ref.Dataset, r.ref.Table, r.modified.UnixMicro())})
 			}
 		}
 	case viewTables:
@@ -569,7 +586,7 @@ func TestObjectTimesCappedRunResumes(t *testing.T) {
 		clock.advance(24*time.Hour + time.Second)
 		_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
 		require.NoError(t, err)
-		assert.Equal(t, t2.Add(-objectTimesWatermarkSlack).UnixMicro(), paramValue(f.queries(viewStorage)[1], "w"))
+		assert.Equal(t, t2.UnixMicro(), paramValue(f.queries(viewStorage)[1], "w"), "after a capped run the slack is left out, so the run makes progress")
 		assert.Equal(t, timeNS(t3), storedEntryTimes(t, s, "ds_a", "t3").modified)
 	})
 

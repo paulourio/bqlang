@@ -272,6 +272,11 @@ type ObjectTimesStatus struct {
 	PairsDone  int       `json:"pairsDone,omitempty"`  // (project, location) pairs finished in the current or last run
 	PairsTotal int       `json:"pairsTotal,omitempty"` // pairs the current or last run set out to refresh
 	LastRunAt  time.Time `json:"lastRunAt,omitzero"`   // when the last run ended
+	// CopyError is the last failure of the PARTITIONS copy query,
+	// refusals included: a copy that cannot be read is a setting to fix.
+	// A successful copy query clears it.
+	CopyError   string    `json:"copyError,omitempty"`
+	CopyErrorAt time.Time `json:"copyErrorAt,omitzero"`
 }
 
 // TextFilter matches a string case-insensitively: every Must substring must

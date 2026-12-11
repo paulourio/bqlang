@@ -35,10 +35,14 @@ const (
 	// table_list_entry_cache, and table_cache).
 	catalogIndexV6SchemaVersion = 6
 
-	// catalogIndexSchemaVersion marks schema v7 (creation_ns and modified_ns
+	// catalogIndexV7SchemaVersion marks schema v7 (creation_ns and modified_ns
 	// object times on table_cache and the table, dataset, routine and model
 	// list entries).
-	catalogIndexSchemaVersion = 7
+	catalogIndexV7SchemaVersion = 7
+
+	// catalogIndexSchemaVersion marks schema v8 (external_table_times, the
+	// modification times of a PARTITIONS copy).
+	catalogIndexSchemaVersion = 8
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -169,7 +173,15 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return ensureCurrentV7Schema(ctx, db)
+		return ensureCurrentV8Schema(ctx, db)
+	}
+
+	if userVersion >= catalogIndexV7SchemaVersion {
+		if err := ensureCurrentV7Schema(ctx, db); err != nil {
+			return err
+		}
+
+		return ensureSchemaV8(ctx, db)
 	}
 
 	if userVersion >= catalogIndexV6SchemaVersion {
@@ -186,7 +198,11 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		}
 	}
 
-	return ensureSchemaV7(ctx, db)
+	if err := ensureSchemaV7(ctx, db); err != nil {
+		return err
+	}
+
+	return ensureSchemaV8(ctx, db)
 }
 
 func (c *diskCache) ensureLegacySchemas(ctx context.Context, db *sql.DB, userVersion int) error {
@@ -1613,6 +1629,10 @@ func writeTableListAtomic(
 		if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt, carried); err != nil {
 			return err
 		}
+
+		if err := pickUpExternalTableTimesTx(ctx, tx, projLower, dsLower); err != nil {
+			return err
+		}
 	}
 
 	if keepMatchingFetchedAt {
@@ -1674,6 +1694,10 @@ func insertTableListEntriesBatch(
 	defer func() { _ = tx.Rollback() }()
 
 	if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt, nil); err != nil {
+		return err
+	}
+
+	if err := pickUpExternalTableTimesTx(ctx, tx, strings.ToLower(project), strings.ToLower(dataset)); err != nil {
 		return err
 	}
 

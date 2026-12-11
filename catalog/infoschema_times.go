@@ -61,6 +61,10 @@ var ErrObjectTimesUnavailable = errors.New("catalog: object times unavailable")
 type ObjectTimesRequest struct {
 	Projects  []string
 	Locations []string
+	// PartitionsCopy, when set, also reads table modification times from a
+	// user's copy of INFORMATION_SCHEMA.PARTITIONS, once a day, even with
+	// IndexConfig.UseInformationSchema off.
+	PartitionsCopy *PartitionsCopy
 }
 
 // ObjectTimesRefresh reports one RefreshObjectTimes call. Calls that join a
@@ -73,6 +77,9 @@ type ObjectTimesRefresh struct {
 	Rows    int  // rows received, all newer than their watermark
 	Failed  int  // pairs left due by an error that is not a refusal
 	Capped  bool // the pair cap or a row, page or query cap cut the run
+
+	CopyQueried bool // the PARTITIONS copy was queried
+	CopyRows    int  // table times the copy query returned
 }
 
 // objectTimesState coalesces RefreshObjectTimes calls: one run at a time per
@@ -107,9 +114,9 @@ type objectTimesRun struct {
 	err     error
 }
 
-func (r *objectTimesRun) covers(pairs []liveColumnsTarget) bool {
-	for _, p := range pairs {
-		if _, ok := r.pairs[liveColumnsKey(p.project, p.location)]; !ok {
+func (r *objectTimesRun) covers(keys []string) bool {
+	for _, k := range keys {
+		if _, ok := r.pairs[k]; !ok {
 			return false
 		}
 	}
@@ -119,9 +126,17 @@ func (r *objectTimesRun) covers(pairs []liveColumnsTarget) bool {
 
 // RefreshObjectTimes reads object times into cache.db for the pairs req
 // selects, so a SearchPredicate.Window matches datasets and tables on their
-// modification times. It needs the BigQuery API, a billing project,
-// IndexConfig.UseInformationSchema and a cache directory, and returns
-// ErrObjectTimesUnavailable at once without them.
+// modification times. It needs the BigQuery API, a billing project and a
+// cache directory, and the INFORMATION_SCHEMA queries also need
+// IndexConfig.UseInformationSchema; when neither those queries nor a valid
+// req.PartitionsCopy can run, it returns ErrObjectTimesUnavailable at once.
+//
+// With req.PartitionsCopy, it also reads each table's latest time from the
+// user's copy of INFORMATION_SCHEMA.PARTITIONS: one aggregated query a day
+// past its own watermark (minus a day), under the copy's byte limit. Copy
+// times are kept for tables the cache has not listed too, such as those
+// behind authorized views. A copy failure, refusals included, shows in
+// CatalogIndexStatus.ObjectTimes.CopyError.
 //
 // A pair refreshed within the last day is skipped, so a call whose pairs are
 // all fresh returns at once without a request. At most 64 pairs are covered
@@ -146,7 +161,7 @@ func (s *Store) RefreshObjectTimes(ctx context.Context, req ObjectTimesRequest) 
 
 	st := &s.objectTimes
 	for {
-		if len(plan.due) == 0 {
+		if plan.idle() {
 			return plan.report, nil
 		}
 
@@ -154,7 +169,7 @@ func (s *Store) RefreshObjectTimes(ctx context.Context, req ObjectTimesRequest) 
 		r := st.run
 
 		switch {
-		case r != nil && r.covers(plan.due):
+		case r != nil && r.covers(plan.keys()):
 			r.waiters++
 			st.mu.Unlock()
 
@@ -186,7 +201,26 @@ type objectTimesPlan struct {
 	billing string
 	pairs   []liveColumnsTarget // after the cap
 	due     []liveColumnsTarget // pairs not fresh
+	copy    *copyPlan           // nil: no copy, or an invalid one
 	report  ObjectTimesRefresh
+}
+
+// idle reports a plan with nothing due.
+func (p objectTimesPlan) idle() bool {
+	return len(p.due) == 0 && (p.copy == nil || !p.copy.due)
+}
+
+// keys names the plan's due work, as objectTimesRun.pairs does.
+func (p objectTimesPlan) keys() []string {
+	out := make([]string, 0, len(p.due)+1)
+	for _, t := range p.due {
+		out = append(out, liveColumnsKey(t.project, t.location))
+	}
+	if p.copy != nil && p.copy.due {
+		out = append(out, p.copy.key)
+	}
+
+	return out
 }
 
 func (s *Store) planObjectTimes(req ObjectTimesRequest) (objectTimesPlan, error) {
@@ -200,13 +234,30 @@ func (s *Store) planObjectTimes(req ObjectTimesRequest) (objectTimesPlan, error)
 
 	idx := s.indexer
 	cfg := s.currentIndexConfig()
-	if !cfg.UseInformationSchema {
-		return objectTimesPlan{}, fmt.Errorf("%w: INFORMATION_SCHEMA is off", ErrObjectTimesUnavailable)
+	billing := idx.infoSchemaBillingProject(cfg)
+	plan := objectTimesPlan{cfg: cfg, billing: billing}
+
+	if req.PartitionsCopy != nil {
+		spec, err := validatePartitionsCopy(*req.PartitionsCopy)
+		if err == nil && billing == "" {
+			err = errors.New("no billing project")
+		}
+
+		if err != nil {
+			s.setCopyError("PARTITIONS copy "+spec.Table.FullName(), err)
+		} else {
+			plan.copy = &copyPlan{spec: spec, key: copyKey(spec)}
+		}
 	}
 
-	billing := idx.infoSchemaBillingProject(cfg)
-	if billing == "" {
+	switch {
+	case billing == "" && plan.copy == nil:
 		return objectTimesPlan{}, fmt.Errorf("%w: no billing project", ErrObjectTimesUnavailable)
+	case !cfg.UseInformationSchema && plan.copy == nil:
+		return objectTimesPlan{}, fmt.Errorf("%w: INFORMATION_SCHEMA is off", ErrObjectTimesUnavailable)
+	case !cfg.UseInformationSchema || billing == "":
+		// Only the copy runs.
+		return s.replanObjectTimes(plan), nil
 	}
 
 	projects := slices.Clone(req.Projects)
@@ -219,7 +270,7 @@ func (s *Store) planObjectTimes(req ObjectTimesRequest) (objectTimesPlan, error)
 		targetCfg.InfoSchemaLocations = req.Locations
 	}
 
-	plan := objectTimesPlan{cfg: cfg, billing: billing, pairs: idx.liveColumnsTargets(targetCfg, projects)}
+	plan.pairs = idx.liveColumnsTargets(targetCfg, projects)
 
 	maxPairs := cmp.Or(s.objectTimes.maxPairs, maxObjectTimesPairs)
 	if len(plan.pairs) > maxPairs {
@@ -247,6 +298,10 @@ func (s *Store) replanObjectTimes(plan objectTimesPlan) objectTimesPlan {
 
 	plan.report.Fresh = len(plan.pairs) - len(plan.due)
 
+	if plan.copy != nil {
+		plan.copy.due = !s.copyFresh(plan.billing, plan.copy, now)
+	}
+
 	return plan
 }
 
@@ -263,13 +318,15 @@ func (s *Store) startObjectTimesRunLocked(plan objectTimesPlan) *objectTimesRun 
 		waiters: 1,
 		result:  plan.report,
 	}
-	for _, p := range plan.due {
-		r.pairs[liveColumnsKey(p.project, p.location)] = struct{}{}
+	for _, k := range plan.keys() {
+		r.pairs[k] = struct{}{}
 	}
 
 	st := &s.objectTimes
 	st.run = r
-	st.status = ObjectTimesStatus{Running: true, PairsTotal: len(plan.due), LastRunAt: st.status.LastRunAt}
+	st.status.Running = true
+	st.status.PairsDone = 0
+	st.status.PairsTotal = len(plan.due)
 
 	s.wg.Go(func() {
 		defer cancel()
@@ -372,6 +429,10 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 		st.status.PairsDone++
 		st.mu.Unlock()
 		s.notifyIndexStatusSubscribers()
+	}
+
+	if plan.copy != nil && plan.copy.due && !s.copyFresh(plan.billing, plan.copy, s.now()) {
+		return s.refreshCopyTimes(ctx, plan, r)
 	}
 
 	return nil
@@ -483,55 +544,77 @@ func (p *pairTimesRun) watermarkKey(view string) string {
 	return strings.ToLower(p.t.location) + "#" + view
 }
 
-// watermark returns the stored watermark of key (0: none).
-func (p *pairTimesRun) watermark(key string) int64 {
-	row, ok := p.idx.store.disk.getIndexMeta(objectTimesWatermarkScope, "", p.t.project, key)
-	if !ok || row.ExpiresAt <= p.idx.store.now().UnixNano() {
+// timesWatermark is the newest row time a view's last run received (0:
+// none). capped records that a cap cut that run.
+type timesWatermark struct {
+	ns     int64
+	capped bool
+}
+
+// since turns w into the @w lower bound in Unix microseconds: the watermark
+// minus slack, so rows that landed late are read again. After a capped run
+// the slack is left out: re-reading it could return the same capped rows
+// forever when more rows than the cap fall inside it.
+func (w timesWatermark) since(slack time.Duration) int64 {
+	if w.ns <= 0 {
 		return 0
 	}
 
-	return row.NewestTableNS
+	if w.capped {
+		return w.ns / int64(time.Microsecond)
+	}
+
+	return max(w.ns-int64(slack), 0) / int64(time.Microsecond)
 }
 
-// advanceWatermark stores newest as key's watermark; it never moves back.
-func (p *pairTimesRun) advanceWatermark(key string, newest int64) {
-	now := p.idx.store.now()
-	p.idx.store.disk.putIndexMeta(indexMetaRow{
+// readWatermark returns the stored watermark of (project, key).
+func (s *Store) readWatermark(project, key string) timesWatermark {
+	row, ok := s.disk.getIndexMeta(objectTimesWatermarkScope, "", project, key)
+	if !ok || row.ExpiresAt <= s.now().UnixNano() {
+		return timesWatermark{}
+	}
+
+	return timesWatermark{ns: row.NewestTableNS, capped: row.Status == "capped"}
+}
+
+// writeWatermark stores newest as the watermark of (project, key). The
+// stored time never moves back.
+func (s *Store) writeWatermark(project, key string, newest int64, capped bool) {
+	status := "ok"
+	if capped {
+		status = "capped"
+	}
+
+	now := s.now()
+	s.disk.putIndexMeta(indexMetaRow{
 		ScopeKind:     objectTimesWatermarkScope,
-		ProjectLower:  p.t.project,
+		ProjectLower:  project,
 		DatasetLower:  key,
 		NewestTableNS: newest,
-		Status:        "ok",
+		Status:        status,
 		FetchedAt:     now.UnixNano(),
 		ExpiresAt:     now.Add(objectTimesWatermarkTTL).UnixNano(),
 	}, now)
 }
 
-// sinceMicros turns a watermark into the @w lower bound: the watermark minus
-// the slack, in Unix microseconds (0 without a watermark).
-func sinceMicros(watermark int64) int64 {
-	if watermark <= 0 {
-		return 0
-	}
-
-	return max(watermark-int64(objectTimesWatermarkSlack), 0) / int64(time.Microsecond)
+func (p *pairTimesRun) since(key string) int64 {
+	return p.idx.store.readWatermark(p.t.project, key).since(objectTimesWatermarkSlack)
 }
 
 func (p *pairTimesRun) maxRows() int {
 	return clampInfoSchemaCap(p.cfg.InfoSchemaMaxTotalRows, defaultInfoSchemaMaxTotalRows, maxAllowedInfoSchemaTotalRows)
 }
 
-// query runs one times query and returns its rows, counting the query and
-// the rows in the report and marking it capped when a page or row cap cut
-// the result.
+// query runs one times query and returns its rows and whether a page or
+// row cap cut them, counting the query and the rows in the report.
 func (p *pairTimesRun) query(
 	ctx context.Context,
 	source, sqlText string,
 	params []bqQueryParam,
 	maxRows int,
-) ([]bqInfoSchemaRow, error) {
+) ([]bqInfoSchemaRow, bool, error) {
 	if err := p.idx.limiter.wait(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var rows []bqInfoSchemaRow
@@ -550,7 +633,7 @@ func (p *pairTimesRun) query(
 		rows = append(rows, page...)
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// The SQL asks for one row past the cap, so a reply of exactly
@@ -572,7 +655,7 @@ func (p *pairTimesRun) query(
 
 	p.idx.recordSuccess()
 
-	return rows, nil
+	return rows, truncated, nil
 }
 
 // schemata reads dataset times from the regional SCHEMATA view.
@@ -588,16 +671,19 @@ func (p *pairTimesRun) schemata(ctx context.Context) timesErrClass {
 
 	sqlText, err := buildSchemataTimesSQL(p.t.project, p.t.location, maxRows)
 	if err == nil {
-		var rows []bqInfoSchemaRow
+		var (
+			rows   []bqInfoSchemaRow
+			capped bool
+		)
 
-		rows, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", sinceMicros(p.watermark(key)))}, maxRows)
+		rows, capped, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", p.since(key))}, maxRows)
 		if err == nil {
 			parsed, newest := parseDatasetTimeRows(rows)
 			if !idx.store.disk.applyDatasetTimes(p.t.project, parsed, idx.store.now()) {
 				return p.classify(ctx, scope, fmt.Errorf("%w: could not write dataset times to cache.db", ErrAPIError))
 			}
 			if newest > 0 {
-				p.advanceWatermark(key, newest)
+				idx.store.writeWatermark(p.t.project, key, newest, capped)
 			}
 
 			return timesErrNone
@@ -623,16 +709,19 @@ func (p *pairTimesRun) tableStorage(ctx context.Context) timesErrClass {
 
 	sqlText, err := buildTableStorageTimesSQL(p.t.project, p.t.location, maxRows)
 	if err == nil {
-		var rows []bqInfoSchemaRow
+		var (
+			rows   []bqInfoSchemaRow
+			capped bool
+		)
 
-		rows, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", sinceMicros(p.watermark(key)))}, maxRows)
+		rows, capped, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", p.since(key))}, maxRows)
 		if err == nil {
 			parsed, newest := parseTableTimeRows(rows)
 			if !idx.store.disk.applyTableTimes(p.t.project, parsed, idx.store.now()) {
 				return p.classify(ctx, scope, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError))
 			}
 			if newest > 0 {
-				p.advanceWatermark(key, newest)
+				idx.store.writeWatermark(p.t.project, key, newest, capped)
 			}
 
 			return timesErrNone
@@ -703,7 +792,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 
 	marks := make([]int64, len(batch))
 	for i, ds := range batch {
-		marks[i] = sinceMicros(p.watermark(datasetTablesWatermarkKey(ds))) / 1000
+		marks[i] = p.since(datasetTablesWatermarkKey(ds)) / 1000
 	}
 
 	sqlText, params, err := buildDatasetTablesTimesSQL(p.t.project, batch, marks, rowsLeft)
@@ -711,7 +800,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 		return 0, err
 	}
 
-	rows, err := p.query(ctx, scope, sqlText, params, rowsLeft)
+	rows, capped, err := p.query(ctx, scope, sqlText, params, rowsLeft)
 	if err != nil {
 		return 0, err
 	}
@@ -728,7 +817,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 	}
 	for ds, ns := range newest {
 		if ns > 0 {
-			p.advanceWatermark(datasetTablesWatermarkKey(ds), ns)
+			idx.store.writeWatermark(p.t.project, datasetTablesWatermarkKey(ds), ns, capped)
 		}
 	}
 
