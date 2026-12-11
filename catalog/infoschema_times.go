@@ -92,11 +92,25 @@ type objectTimesState struct {
 	run    *objectTimesRun
 	status ObjectTimesStatus
 
-	// Test overrides of maxObjectTimesPairs, storageDatasetBatch and
-	// maxStorageDatasetQueries; fixed after NewStore.
+	// Test overrides of maxObjectTimesPairs, storageDatasetBatch,
+	// maxStorageDatasetQueries, maxViewsPerRun, viewsDatasetBatch and
+	// maxChangedTables; fixed after NewStore.
 	maxPairs          int
 	datasetBatch      int
 	maxDatasetQueries int
+	maxViewsPerRun    int
+	viewsDatasetBatch int
+	maxChangedTables  int
+}
+
+func (st *objectTimesState) viewsPerRunCap() int { return cmp.Or(st.maxViewsPerRun, maxViewsPerRun) }
+
+func (st *objectTimesState) viewsBatchSize() int {
+	return cmp.Or(st.viewsDatasetBatch, viewsDatasetBatch)
+}
+
+func (st *objectTimesState) changedTablesCap() int {
+	return cmp.Or(st.maxChangedTables, maxChangedTables)
 }
 
 func (st *objectTimesState) snapshot() ObjectTimesStatus {
@@ -426,7 +440,7 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 				},
 				changed: func(refs []TableRef) {
 					st.mu.Lock()
-					r.changed.add(refs)
+					r.changed.add(refs, st.changedTablesCap())
 					st.mu.Unlock()
 				},
 			}

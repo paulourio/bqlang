@@ -248,7 +248,7 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 	st.mu.Lock()
 	r.result.CopyRows += len(rows)
 	r.result.Capped = r.result.Capped || truncated
-	r.changed.add(copyRowRefs(parsed))
+	r.changed.add(copyRowRefs(parsed), st.changedTablesCap())
 	st.mu.Unlock()
 
 	return nil

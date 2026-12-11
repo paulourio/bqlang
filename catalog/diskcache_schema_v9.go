@@ -10,8 +10,9 @@ import (
 // view's direct base tables; idx_view_lineage_base finds the views that read
 // a table. view_lineage_state holds, per view, the hash of the SQL the
 // lineage came from, whether it resolved (ok) or not (unknown: extraction
-// failed or passed maxViewBaseTables), and the derived base time that
-// base_modified_ns mirrors on the listing and tables.get rows.
+// failed or passed maxViewBaseTables), the derived base time that
+// base_modified_ns mirrors on the listing and tables.get rows, and when the
+// view's SQL was last read (read_at).
 const viewLineageDDL = `
 CREATE TABLE IF NOT EXISTS view_lineage (
 	view_project_lower TEXT NOT NULL,
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS view_lineage_state (
 	status             TEXT NOT NULL,
 	base_modified_ns   INTEGER NOT NULL DEFAULT 0,
 	computed_at        INTEGER NOT NULL,
+	read_at            INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (view_project_lower, view_dataset_lower, view_table_lower)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_view_lineage_state_computed

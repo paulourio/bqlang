@@ -533,3 +533,32 @@ func TestViewOverWildcardTable(t *testing.T) {
 	_, base = lineageStatus(t, s, viewRef("v"))
 	assert.Equal(t, timeNS(recent), base, "a changed shard reaches the view")
 }
+
+// A view's SQL is read again after viewSQLMaxAge even when its own time
+// never moves (TABLE_STORAGE may not report views).
+func TestViewsSQLReadAgainWhenOld(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) { f.viewDefs = map[string]string{"ds_a.v": "SELECT * FROM `corp-prod.ds_a.t1`"} })
+	clock := newTimesClock()
+	s := defaultTimesStore(t, f, clock)
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{
+		{Ref: viewRef("t1"), Type: TableTypeTable, CreationTime: timesOld},
+		{Ref: viewRef("v"), Type: TableTypeView, CreationTime: timesOld},
+	})
+
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+	require.Len(t, f.queries(viewViews), 1)
+
+	clock.advance(6 * 24 * time.Hour)
+	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+	assert.Len(t, f.queries(viewViews), 1, "control: read 6 days ago")
+
+	clock.advance(24*time.Hour + time.Second)
+	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+	assert.Len(t, f.queries(viewViews), 2, "read again after 7 days")
+}

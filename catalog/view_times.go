@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1" //nolint:gosec // a change detector, not a security boundary
 	"database/sql"
@@ -30,6 +31,19 @@ const (
 	lineageStatusUnknown = "unknown"
 )
 
+// viewLimits overrides the view lineage bounds in tests; zero fields use
+// the constants.
+type viewLimits struct {
+	lineageViews, recomputes, putTableDependents, lineageNodes int
+}
+
+func (l viewLimits) lineageViewsCap() int { return cmp.Or(l.lineageViews, maxLineageViews) }
+func (l viewLimits) recomputesCap() int   { return cmp.Or(l.recomputes, maxViewRecomputes) }
+func (l viewLimits) putTableDependentsCap() int {
+	return cmp.Or(l.putTableDependents, maxPutTableDependents)
+}
+func (l viewLimits) lineageNodesCap() int { return cmp.Or(l.lineageNodes, maxViewLineageNodes) }
+
 // tableKey is a lowercased table reference.
 type tableKey struct {
 	project, dataset, table string
@@ -40,12 +54,12 @@ func keyOf(ref TableRef) tableKey {
 }
 
 // resolveViewTime returns the latest own time of view's bases, walking the
-// lineage breadth first up to maxViewDepth hops and maxViewLineageNodes refs.
+// lineage breadth first up to maxViewDepth hops and maxNodes refs.
 // A base that is itself a view counts with its own time, and its bases are
 // walked in turn; a visited set stops cycles. Refs with no known time (0)
 // are skipped, so with none known the result is 0 and the view keeps its
 // own time.
-func resolveViewTime(view tableKey, bases func(tableKey) []tableKey, own func(tableKey) int64) int64 {
+func resolveViewTime(view tableKey, maxNodes int, bases func(tableKey) []tableKey, own func(tableKey) int64) int64 {
 	visited := map[tableKey]struct{}{view: {}}
 	frontier := []tableKey{view}
 
@@ -59,7 +73,8 @@ func resolveViewTime(view tableKey, bases func(tableKey) []tableKey, own func(ta
 				if _, seen := visited[base]; seen {
 					continue
 				}
-				if len(visited) > maxViewLineageNodes {
+				// visited holds the view itself plus the refs read so far.
+				if len(visited)-1 >= maxNodes {
 					return newest
 				}
 				visited[base] = struct{}{}
@@ -215,10 +230,6 @@ func (c *diskCache) putViewLineage(views []viewDefinition, now time.Time) []Tabl
 			}
 		}
 
-		if err := evictLineageTx(ctx, tx); err != nil {
-			return err
-		}
-
 		return tx.Commit()
 	})
 	if !ok {
@@ -239,7 +250,12 @@ func putOneViewLineageTx(ctx context.Context, tx *sql.Tx, v viewDefinition, now 
 		k.project, k.dataset, k.table).Scan(&stored)
 	switch {
 	case err == nil && stored == hash:
-		return false, nil
+		// Unchanged SQL: only note that it was read.
+		_, err = tx.ExecContext(ctx, `UPDATE view_lineage_state SET read_at = ?
+		  WHERE view_project_lower = ? AND view_dataset_lower = ? AND view_table_lower = ?`,
+			now.UnixNano(), k.project, k.dataset, k.table)
+
+		return false, err
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		return false, err
 	}
@@ -271,37 +287,54 @@ func putOneViewLineageTx(ctx context.Context, tx *sql.Tx, v viewDefinition, now 
 	}
 
 	_, err = tx.ExecContext(ctx, `INSERT INTO view_lineage_state (
-		view_project_lower, view_dataset_lower, view_table_lower, sql_hash, status, base_modified_ns, computed_at)
-		VALUES (?, ?, ?, ?, ?, 0, ?)
+		view_project_lower, view_dataset_lower, view_table_lower, sql_hash, status, base_modified_ns, computed_at, read_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?6, ?6)
 		ON CONFLICT (view_project_lower, view_dataset_lower, view_table_lower) DO UPDATE SET
-			sql_hash = excluded.sql_hash, status = excluded.status, computed_at = excluded.computed_at`,
+			sql_hash = excluded.sql_hash, status = excluded.status,
+			computed_at = excluded.computed_at, read_at = excluded.read_at`,
 		k.project, k.dataset, k.table, hash, status, now.UnixNano())
 
 	return err == nil, err
 }
 
-// evictLineageTx keeps view_lineage_state within maxLineageViews, dropping
-// the least recently computed views and their lineage.
-func evictLineageTx(ctx context.Context, tx *sql.Tx) error {
+// evictLineage keeps view_lineage_state within its cap, dropping the least
+// recently computed views and their lineage. It runs with the periodic
+// prune (enforceCaps), so a tables.get write never counts the state rows.
+// It reports whether it dropped any.
+func (c *diskCache) evictLineage(ctx context.Context, db *sql.DB) bool {
+	limit := c.viewLimits.lineageViewsCap()
+
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM view_lineage_state`).Scan(&n); err != nil {
-		return err
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM view_lineage_state`).Scan(&n); err != nil || n <= limit {
+		return false
 	}
-	if n <= maxLineageViews {
-		return nil
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false
 	}
+	defer func() { _ = tx.Rollback() }()
 
 	const oldest = `SELECT view_project_lower, view_dataset_lower, view_table_lower FROM view_lineage_state
 		 ORDER BY computed_at ASC LIMIT ?`
 	if _, err := tx.ExecContext(ctx, `DELETE FROM view_lineage
-		  WHERE (view_project_lower, view_dataset_lower, view_table_lower) IN (`+oldest+`)`, n-maxLineageViews); err != nil {
-		return err
+		  WHERE (view_project_lower, view_dataset_lower, view_table_lower) IN (`+oldest+`)`, n-limit); err != nil {
+		return false
 	}
 
-	_, err := tx.ExecContext(ctx, `DELETE FROM view_lineage_state
-		  WHERE (view_project_lower, view_dataset_lower, view_table_lower) IN (`+oldest+`)`, n-maxLineageViews)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM view_lineage_state
+		  WHERE (view_project_lower, view_dataset_lower, view_table_lower) IN (`+oldest+`)`, n-limit); err != nil {
+		return false
+	}
 
-	return err
+	if tx.Commit() != nil {
+		return false
+	}
+
+	c.logger.WarnContext(ctx, "view lineage exceeds its cap; the least recently computed views were dropped",
+		slog.Int("max_views", limit), slog.Int("dropped", n-limit))
+
+	return true
 }
 
 // recomputeSet collects views to recompute, in order, up to limit.
@@ -506,7 +539,7 @@ func (c *diskCache) writeViewTimes(ctx context.Context, db *sql.DB, views []tabl
 	defer reader.close()
 
 	for _, v := range views {
-		ns := resolveViewTime(v, reader.basesOf, reader.ownTime)
+		ns := resolveViewTime(v, c.viewLimits.lineageNodesCap(), reader.basesOf, reader.ownTime)
 		for _, q := range []string{
 			`UPDATE view_lineage_state SET base_modified_ns = ?1, computed_at = ?5
 			  WHERE view_project_lower = ?2 AND view_dataset_lower = ?3 AND view_table_lower = ?4`,
@@ -556,10 +589,34 @@ func viewDefinitionOf(meta *TableMeta) (viewDefinition, bool) {
 // afterPutTable keeps view times current after a tables.get write: a view's
 // lineage is refreshed from its SQL, and the view and the views reading the
 // table are recomputed.
+//
+// A table no view reads, which is most of them, costs one indexed read on a
+// read connection and takes no write connection.
 func (c *diskCache) afterPutTable(meta *TableMeta, now time.Time) {
 	if v, ok := viewDefinitionOf(meta); ok {
 		c.putViewLineage([]viewDefinition{v}, now)
+	} else if !c.hasDependentViews(meta.Ref) {
+		return
 	}
 
-	c.recomputeViewTimes([]TableRef{meta.Ref}, extraViewsNone, maxPutTableDependents, now)
+	c.recomputeViewTimes([]TableRef{meta.Ref}, extraViewsNone, c.viewLimits.putTableDependentsCap(), now)
+}
+
+// hasDependentViews reports whether a stored view reads ref, directly or
+// through a wildcard base.
+func (c *diskCache) hasDependentViews(ref TableRef) bool {
+	k := keyOf(ref)
+	found := false
+
+	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
+		var one int
+		found = db.QueryRowContext(ctx, `SELECT 1 FROM view_lineage
+		  WHERE base_project_lower = ?1 AND base_dataset_lower = ?2
+		    AND (base_table_lower = ?3
+		         OR (base_table_lower LIKE '%*'
+		             AND substr(?3, 1, length(base_table_lower) - 1) = substr(base_table_lower, 1, length(base_table_lower) - 1)))
+		  LIMIT 1`, k.project, k.dataset, k.table).Scan(&one) == nil
+	})
+
+	return found
 }

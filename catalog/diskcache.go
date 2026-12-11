@@ -379,6 +379,7 @@ type diskCache struct {
 	maxDatasetUsage    int
 	maxIndexedTables   int
 	maxIndexedDatasets int
+	viewLimits         viewLimits // test overrides of the view lineage bounds
 	// Test overrides of maxStoredTableTimes and maxStoredDatasetTimes.
 	maxStoredTableTimes   int
 	maxStoredDatasetTimes int
@@ -1668,6 +1669,7 @@ func (c *diskCache) pruneExpiredWithProjectTTLs(
 // incremental_vacuum.
 func (c *diskCache) enforceCaps(ctx context.Context, db *sql.DB) {
 	evicted := c.enforceRowCap(ctx, db, "table_cache", c.maxTables)
+	c.evictLineage(ctx, db)
 	if c.enforceRowCap(ctx, db, "table_list_cache", c.maxLists) {
 		evicted = true
 	}

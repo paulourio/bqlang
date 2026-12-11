@@ -23,6 +23,10 @@ const (
 	viewsPageSize          = 50
 	maxViewDefinitionBytes = 262_144
 	viewsDatasetBatch      = 20
+	// viewSQLMaxAge re-reads a view's SQL this long after it was last
+	// read, even when the view's own time never moved: TABLE_STORAGE may
+	// not report views at all.
+	viewSQLMaxAge = 7 * 24 * time.Hour
 
 	viewsRegionScope  = "info_schema_views_region"
 	viewsDatasetScope = "info_schema_views_dataset"
@@ -35,11 +39,15 @@ type pendingView struct {
 }
 
 // viewsNeedingLineage returns the views of project's datasets whose own
-// modification time is past sinceNS or that have no lineage yet, at most
-// limit, oldest first. VIEWS has no modification column, so a view's own
-// time, learned by the other times queries, says when its SQL may have
+// modification time is past the watermark (at it too, after a capped run, so
+// views tied at the cut are not skipped), that have no lineage yet, or
+// whose SQL was read before staleBefore; at most limit, oldest first. VIEWS
+// has no modification column, so a view's own time, learned by the other
+// times queries, says when its SQL may have
 // changed.
-func (c *diskCache) viewsNeedingLineage(project string, datasets []string, sinceNS int64, limit int) ([]pendingView, error) {
+func (c *diskCache) viewsNeedingLineage(
+	project string, datasets []string, wm timesWatermark, staleBefore time.Time, limit int,
+) ([]pendingView, error) {
 	lowered := make([]string, len(datasets))
 	for i, ds := range datasets {
 		lowered[i] = strings.ToLower(ds)
@@ -56,13 +64,20 @@ func (c *diskCache) viewsNeedingLineage(project string, datasets []string, since
 	)
 
 	c.withExistingDB(func(ctx context.Context, db *sql.DB) {
-		out, readErr = queryPendingViews(ctx, db, strings.ToLower(project), string(dsJSON), sinceNS, limit)
+		out, readErr = queryPendingViews(ctx, db, strings.ToLower(project), string(dsJSON), wm, staleBefore.UnixNano(), limit)
 	})
 
 	return out, readErr
 }
 
-func queryPendingViews(ctx context.Context, db *sql.DB, projLower, datasetsJSON string, sinceNS int64, limit int) ([]pendingView, error) {
+func queryPendingViews(
+	ctx context.Context, db *sql.DB, projLower, datasetsJSON string, wm timesWatermark, staleBefore int64, limit int,
+) ([]pendingView, error) {
+	since := wm.ns
+	if wm.capped {
+		since-- // >= the watermark: views tied at the cut come back
+	}
+
 	rows, err := db.QueryContext(ctx, `SELECT e.project, e.dataset, e.table_name, e.modified_ns
 		   FROM table_list_entry_cache e
 		   LEFT JOIN view_lineage_state s
@@ -70,9 +85,9 @@ func queryPendingViews(ctx context.Context, db *sql.DB, projLower, datasetsJSON 
 		    AND s.view_dataset_lower = e.dataset_lower
 		    AND s.view_table_lower = e.table_lower
 		  WHERE e.project_lower = ? AND e.table_type = 'VIEW'
-		    AND (e.modified_ns > ? OR s.view_table_lower IS NULL)
+		    AND (e.modified_ns > ? OR s.view_table_lower IS NULL OR s.read_at < ?)
 		    AND e.dataset_lower IN (SELECT value FROM json_each(?))
-		  ORDER BY e.modified_ns ASC LIMIT ?`, projLower, sinceNS, datasetsJSON, limit)
+		  ORDER BY e.modified_ns ASC LIMIT ?`, projLower, since, staleBefore, datasetsJSON, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +205,8 @@ func (p *pairTimesRun) views(ctx context.Context) timesErrClass {
 
 	// The view times come from this cache, not from a lagging view, so
 	// the watermark needs no slack.
-	pending, err := s.disk.viewsNeedingLineage(p.t.project, datasets, s.readWatermark(p.t.project, key).ns, maxViewsPerRun)
+	pending, err := s.disk.viewsNeedingLineage(p.t.project, datasets, s.readWatermark(p.t.project, key),
+		now.Add(-viewSQLMaxAge), s.objectTimes.viewsPerRunCap())
 	if err != nil {
 		return p.classify(ctx, scope, fmt.Errorf("%w: read views from cache.db: %w", ErrAPIError, err))
 	}
@@ -213,7 +229,7 @@ func (p *pairTimesRun) views(ctx context.Context) timesErrClass {
 			newest = max(newest, v.modified)
 		}
 		if newest > 0 {
-			s.writeWatermark(p.t.project, key, newest, len(pending) >= maxViewsPerRun)
+			s.writeWatermark(p.t.project, key, newest, len(pending) >= s.objectTimes.viewsPerRunCap())
 		}
 	}
 
@@ -251,11 +267,11 @@ func (p *pairTimesRun) datasetViews(ctx context.Context, pending []pendingView) 
 	}
 
 	var batches [][]string
-	for batch := range slices.Chunk(datasets, viewsDatasetBatch) {
+	for batch := range slices.Chunk(datasets, p.idx.store.objectTimes.viewsBatchSize()) {
 		batches = append(batches, batch)
 	}
 
-	rowsLeft := maxViewsPerRun
+	rowsLeft := len(pending)
 
 	var failScope string
 
@@ -332,12 +348,12 @@ type objectTimesChanged struct {
 
 const maxChangedTables = 4 * maxViewRecomputes
 
-func (c *objectTimesChanged) add(refs []TableRef) {
+func (c *objectTimesChanged) add(refs []TableRef, limit int) {
 	if c.overflow {
 		return
 	}
 
-	if len(c.refs)+len(refs) > maxChangedTables {
+	if len(c.refs)+len(refs) > limit {
 		c.overflow, c.refs = true, nil
 
 		return
@@ -349,13 +365,14 @@ func (c *objectTimesChanged) add(refs []TableRef) {
 // recompute recomputes the views that read changed tables, plus the views
 // with lineage that have no derived time yet.
 func (c *objectTimesChanged) recompute(disk *diskCache, now time.Time) {
+	limit := disk.viewLimits.recomputesCap()
 	if c.overflow {
-		disk.recomputeViewTimes(nil, extraViewsAll, maxViewRecomputes, now)
+		disk.recomputeViewTimes(nil, extraViewsAll, limit, now)
 
 		return
 	}
 
-	disk.recomputeViewTimes(c.refs, extraViewsStale, maxViewRecomputes, now)
+	disk.recomputeViewTimes(c.refs, extraViewsStale, limit, now)
 }
 
 func tableRowRefs(project string, rows []tableTimeRow) []TableRef {
