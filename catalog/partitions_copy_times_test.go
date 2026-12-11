@@ -453,3 +453,33 @@ func TestPartitionsCopyCappedTiesResume(t *testing.T) {
 	key, _ := stringParam(q[1], "key")
 	assert.Equal(t, "corp-prod.ds_a.c2", key)
 }
+
+// A capped copy read resumes in the order the query sorts by, the same
+// string the keyset compares: `acme-prod.d.t2` sorts before `acme.d.t1`
+// ('-' < '.'), so a cap of 1 between them still reads both over two runs.
+func TestPartitionsCopyResumeOrderMatchesKeyset(t *testing.T) {
+	t.Parallel()
+
+	at := timesNow.Add(-time.Hour)
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		f.copyRows = []copyFakeRow{
+			{TableRef{Project: "acme", Dataset: "d", Table: "t1"}, at},
+			{TableRef{Project: "acme-prod", Dataset: "d", Table: "t2"}, at},
+		}
+	})
+	clock := newTimesClock()
+	s := timesStore(t, f, clock, timesStoreOpts{cacheDir: t.TempDir(), useIS: true, maxRows: 1})
+
+	for range 2 {
+		_, err := s.RefreshObjectTimes(t.Context(), copyRequest())
+		require.NoError(t, err)
+		clock.advance(24*time.Hour + time.Second)
+	}
+
+	assert.Equal(t, map[string]int64{"acme.d.t1": timeNS(at), "acme-prod.d.t2": timeNS(at)}, storedTableTimes(t, s))
+	q := f.queries(viewCopy)
+	require.Len(t, q, 2)
+	key, _ := stringParam(q[1], "key")
+	assert.Equal(t, "acme-prod.d.t2", key, "the first run read acme-prod first")
+}

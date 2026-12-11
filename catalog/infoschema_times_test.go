@@ -238,6 +238,7 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 	type out struct {
 		at   time.Time
 		json string
+		key  string // secondary sort key
 	}
 
 	var rows []out
@@ -262,14 +263,14 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 		w := paramValue(req, "w")
 		for _, r := range f.schemata {
 			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
-				rows = append(rows, out{newest(r), fmt.Sprintf(`{"f":[{"v":%q},{"v":%s},{"v":%s},{"v":null}]}`, r.ds, micros(r.created), micros(r.modified))})
+				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%s},{"v":%s},{"v":null}]}`, r.ds, micros(r.created), micros(r.modified))})
 			}
 		}
 	case viewStorage:
 		w := paramValue(req, "w")
 		for _, r := range f.storage {
 			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
-				rows = append(rows, out{newest(r), fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
+				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
 			}
 		}
 	case viewViews:
@@ -285,14 +286,17 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 				if len(q) > maxDef {
 					def = "null"
 				}
-				rows = append(rows, out{time.Time{}, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":"YES"}]}`, ds, tbl, def)})
+				rows = append(rows, out{at: time.Time{}, json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":"YES"}]}`, ds, tbl, def)})
 			}
 		}
 	case viewCopy:
-		// The copy query orders by (millisecond, key) and, after a capped
-		// run, continues past @key within the watermark's millisecond.
+		// The copy query orders by millisecond, then by the string
+		// project.dataset.table when its ORDER BY says CONCAT, else column
+		// by column; after a capped run it continues past @key within the
+		// watermark's millisecond.
 		w := paramValue(req, "w")
 		key, keyset := stringParam(req, "key")
+		byConcat := strings.Contains(req.Query, "ORDER BY DIV(modified_us, 1000) ASC, CONCAT(")
 		for _, r := range f.copyRows {
 			ms, wms := r.modified.UnixMilli(), w/1000
 			k := r.ref.Project + "." + r.ref.Dataset + "." + r.ref.Table
@@ -301,8 +305,12 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 				pass = ms > wms || (ms == wms && k > key)
 			}
 			if pass {
-				rows = append(rows, out{r.modified, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"%d"}]}`,
-					r.ref.Project, r.ref.Dataset, r.ref.Table, r.modified.UnixMicro())})
+				sortKey := k
+				if !byConcat {
+					sortKey = r.ref.Project + "\x00" + r.ref.Dataset + "\x00" + r.ref.Table
+				}
+				rows = append(rows, out{r.modified.Truncate(time.Millisecond), fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"%d"}]}`,
+					r.ref.Project, r.ref.Dataset, r.ref.Table, r.modified.UnixMicro()), sortKey})
 			}
 		}
 	case viewTables:
@@ -316,13 +324,19 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 				continue
 			}
 			if r.created.UnixMilli() > w || r.modified.UnixMilli() > w {
-				rows = append(rows, out{newest(r), fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":"%d"},{"v":"%d"}]}`,
+				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":"%d"},{"v":"%d"}]}`,
 					r.ds, r.tbl, r.created.UnixMilli()*1000, r.modified.UnixMilli()*1000)})
 			}
 		}
 	}
 
-	slices.SortStableFunc(rows, func(a, b out) int { return a.at.Compare(b.at) })
+	slices.SortStableFunc(rows, func(a, b out) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+
+		return strings.Compare(a.key, b.key)
+	})
 	if len(rows) > limit {
 		rows = rows[:limit]
 	}

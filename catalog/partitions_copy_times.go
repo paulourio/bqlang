@@ -129,7 +129,8 @@ func copyTimePredicate(col, typ string, inclusive bool) string {
 // (when its records were last updated) is never earlier than the time it
 // records, so every row past the time bound also passes the partition bound.
 //
-// Rows come in (millisecond, project.dataset.table) order. With keyset, the
+// Rows come in (millisecond, CONCAT(project, '.', dataset, '.', table))
+// order. With keyset, the
 // run continues a capped one: it reads the watermark's millisecond again
 // and skips the rows up to @key, the last one received. Without it, a DATE
 // copy, whose times are all midnights, or more tables than the cap sharing
@@ -158,7 +159,11 @@ func buildPartitionsCopyTimesSQL(c PartitionsCopy, maxRows int, keyset bool) str
 			c.ProjectColumn, c.DatasetColumn, c.TableColumn)
 	}
 
-	fmt.Fprintf(&b, "\n  ORDER BY DIV(modified_us, 1000) ASC, 1, 2, 3\n  LIMIT %d", max(maxRows, 1)+1)
+	// The order is the keyset's own expression: a column-by-column order
+	// disagrees with the string compare when one project ID is a prefix of
+	// another (`acme` and `acme-prod`), and a resume would skip rows.
+	fmt.Fprintf(&b, "\n  ORDER BY DIV(modified_us, 1000) ASC, CONCAT(`%s`, '.', `%s`, '.', `%s`) ASC\n  LIMIT %d",
+		c.ProjectColumn, c.DatasetColumn, c.TableColumn, max(maxRows, 1)+1)
 
 	return b.String()
 }
