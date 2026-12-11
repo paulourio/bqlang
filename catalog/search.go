@@ -175,7 +175,7 @@ func (s *Store) SearchCachedTables(query string, limit int) []TableSummary {
 		return nil
 	}
 
-	return rankSearchMatches(byFull, lowerQuery, capLimit)
+	return s.withViewTimes(rankSearchMatches(byFull, lowerQuery, capLimit))
 }
 
 func (s *Store) collectMemorySearchMatches(

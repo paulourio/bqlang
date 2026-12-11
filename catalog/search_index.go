@@ -250,9 +250,7 @@ func (s *Store) SearchCached(req SearchRequest) SearchUpdate {
 	if hasObjectLabels && s.disk != nil {
 		s.populateDiskSearchHitLabels(hits)
 	}
-	if filter.pred.window.set && s.disk != nil {
-		s.populateDiskSearchHitTimes(hits)
-	}
+	hits = s.finishSearchHitTimes(hits, filter.pred.window)
 
 	if diskOK || slices.ContainsFunc(hits, func(h SearchHit) bool { return h.Source == SearchSourceDiskCache }) {
 		sources = append(sources, SearchSourceDiskCache)
@@ -280,20 +278,30 @@ func (s *Store) populateDiskSearchHitLabels(hits []SearchHit) {
 	release()
 }
 
-// populateDiskSearchHitTimes fills hit times stored only in cache.db
-// (INFORMATION_SCHEMA modification times, listings of another process). It
-// runs only for windowed searches, so other searches pay nothing.
-func (s *Store) populateDiskSearchHitTimes(hits []SearchHit) {
-	if s.disk == nil || len(hits) == 0 {
-		return
+// finishSearchHitTimes completes hit times from cache.db (finishHitTimes):
+// hydration for windowed searches, base tables' times for views, and the
+// final window check. Unwindowed searches without view hits read nothing.
+func (s *Store) finishSearchHitTimes(hits []SearchHit, w compiledTimeWindow) []SearchHit {
+	hasView := slices.ContainsFunc(hits, func(h SearchHit) bool { return h.TableType == TableTypeView })
+	if len(hits) == 0 || (!w.set && !hasView) {
+		return hits
+	}
+
+	if s.disk == nil {
+		if !w.set {
+			return hits
+		}
+
+		return slices.DeleteFunc(hits, func(h SearchHit) bool { return !w.matches(hitTimes(&h)) })
 	}
 
 	db, release, err := s.disk.acquireDB(false)
 	if err != nil {
-		return
+		return hits
 	}
-	hydrateSearchHitTimes(diskReadContext(), db, hits)
-	release()
+	defer release()
+
+	return finishHitTimes(diskReadContext(), db, hits, w)
 }
 
 func (c *diskCache) canUseSWRIndex() bool {

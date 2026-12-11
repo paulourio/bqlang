@@ -308,17 +308,17 @@ func TestViewWindowPushdownBeforeLimit(t *testing.T) {
 
 	recent := timesNow.Add(-time.Hour)
 	// ds_v, not ds_a: every timesStore lists ds_a afresh when it opens.
-	viewRef := func(name string) TableRef { return TableRef{Project: "corp-prod", Dataset: "ds_v", Table: name} }
+	dsvRef := func(name string) TableRef { return TableRef{Project: "corp-prod", Dataset: "ds_v", Table: name} }
 	listing := make([]TableSummary, 0, 1102)
 	for i := range 1100 {
-		listing = append(listing, TableSummary{Ref: viewRef(fmt.Sprintf("a_old_view_%04d", i)), Type: TableTypeView, CreationTime: timesOld})
+		listing = append(listing, TableSummary{Ref: dsvRef(fmt.Sprintf("a_old_view_%04d", i)), Type: TableTypeView, CreationTime: timesOld})
 	}
 	listing = append(listing,
-		TableSummary{Ref: viewRef("z_new_view"), Type: TableTypeView, CreationTime: timesOld},
-		TableSummary{Ref: viewRef("base"), Type: TableTypeTable, CreationTime: recent},
+		TableSummary{Ref: dsvRef("z_new_view"), Type: TableTypeView, CreationTime: timesOld},
+		TableSummary{Ref: dsvRef("base"), Type: TableTypeTable, CreationTime: recent},
 	)
 	seed.PutTableList("corp-prod", "ds_v", listing)
-	putView(seed, viewRef("z_new_view"), "SELECT * FROM `corp-prod.ds_v.base`", timesOld)
+	putView(seed, dsvRef("z_new_view"), "SELECT * FROM `corp-prod.ds_v.base`", timesOld)
 	require.NoError(t, seed.Close())
 
 	// Only the listing row, with its derived base time, can match: the
@@ -377,4 +377,89 @@ func TestSchemaV8ToV9Migration(t *testing.T) {
 	_, err = db.ExecContext(t.Context(), `INSERT INTO table_list_entry_cache (project_lower, dataset_lower, table_lower, project, dataset, table_name, fetched_at, creation_ns, modified_ns)
 		VALUES ('p', 'd', 'u', 'p', 'd', 'u', 1, 0, 0)`)
 	require.NoError(t, err)
+}
+
+// A view has one modification time, max(own, base tables), in every API
+// that returns times.
+func TestViewTimeSameInEveryAPI(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	clock := newTimesClock()
+	s := defaultTimesStore(t, f, clock)
+	vOwn := timesNow.Add(-10 * time.Hour)
+	t2Time := timesNow.Add(-time.Hour)
+	s.PutTableList("corp-prod", "ds_a", []TableSummary{
+		{Ref: viewRef("t2"), Type: TableTypeTable},
+		{Ref: viewRef("vv"), Type: TableTypeView},
+	})
+	putView(s, viewRef("vv"), "SELECT * FROM `corp-prod.ds_a.t2`", vOwn)
+	f.set(func(f *timesFake) { f.copyRows = []copyFakeRow{{viewRef("t2"), t2Time}} })
+	_, err := s.RefreshObjectTimes(t.Context(), copyRequest())
+	require.NoError(t, err)
+
+	want := t2Time.Truncate(time.Millisecond)
+	cold := newTimesTestStore(t, s.opts.CacheDir, timesNow)
+	t.Cleanup(func() { _ = cold.Close() })
+
+	hitTime := func(name string, hits []SearchHit) {
+		t.Helper()
+		h, ok := findHit(hits, SearchKindTable, "vv")
+		require.True(t, ok, name)
+		assert.Equal(t, want, h.ModifiedTime, name)
+	}
+	summaryTime := func(name string, tables []TableSummary) {
+		t.Helper()
+		i := slices.IndexFunc(tables, func(ts TableSummary) bool { return ts.Ref.Table == "vv" })
+		require.GreaterOrEqual(t, i, 0, name)
+		assert.Equal(t, want, tables[i].ModifiedTime, name)
+	}
+
+	window := TimeWindow{Since: t2Time.Add(-time.Minute), Until: t2Time.Add(time.Minute)}
+	for _, st := range []windowStores{{"warm", s}, {"cold", cold}} {
+		hitTime(st.name+" SearchCached windowed", st.store.SearchCached(SearchRequest{
+			Predicate: SearchPredicate{Leaf: TextFilter{Must: []string{"vv"}}, Window: window}, Limit: 20,
+		}).Hits)
+		hitTime(st.name+" SearchCached", st.store.SearchCached(SearchRequest{Query: "vv", Limit: 20}).Hits)
+		summaryTime(st.name+" SearchCachedTables", st.store.SearchCachedTables("vv", 10))
+		tables, _ := st.store.DiscoverTables(t.Context(), "corp-prod", "ds_a", 0)
+		summaryTime(st.name+" DiscoverTables", tables)
+
+		r, err := st.store.OpenPickerReader(t.Context())
+		require.NoError(t, err)
+		hitTime(st.name+" PickerReader.Names", r.Names(t.Context(), SearchRequest{Query: "vv", Limit: 20}).Hits)
+		hitTime(st.name+" PickerReader.Names windowed", r.Names(t.Context(), SearchRequest{
+			Predicate: SearchPredicate{Leaf: TextFilter{Must: []string{"vv"}}, Window: window}, Limit: 20,
+		}).Hits)
+		require.NoError(t, r.Close())
+	}
+}
+
+// A hit returned under a window passes TimeWindow.Matches on the times it
+// carries, even when only a stale source's time put it in the window.
+func TestSearchWindowReturnedHitsPassMatches(t *testing.T) {
+	t.Parallel()
+
+	f := newTimesFake(t)
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: timesRecent}}
+	})
+	s := defaultTimesStore(t, f, newTimesClock())
+	mid := timesOld.Add(24 * time.Hour)
+	s.PutTable(&TableMeta{
+		Ref:  viewRef("t1"),
+		Type: TableTypeTable, CreationTime: FlexInt64(timesOld.UnixMilli()), LastModifiedTime: FlexInt64(mid.UnixMilli()),
+	})
+	_, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+	require.NoError(t, err)
+
+	stale := TimeWindow{Since: mid.Add(-time.Hour), Until: mid.Add(time.Hour)}
+	for _, h := range s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: stale}, Limit: 10}).Hits {
+		assert.True(t, stale.Matches(h.CreationTime, h.ModifiedTime), "%s %s", h.Kind, h.Name)
+	}
+
+	// Control: the current time still finds t1.
+	current := TimeWindow{Since: timesRecent.Add(-time.Minute), Until: timesRecent.Add(time.Minute)}
+	_, ok := findHit(s.SearchCached(SearchRequest{Predicate: SearchPredicate{Window: current}, Limit: 10}).Hits, SearchKindTable, "t1")
+	assert.True(t, ok)
 }

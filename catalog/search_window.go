@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -187,4 +188,141 @@ func queryHitTimes(ctx context.Context, db sqlQuerier, kind SearchObjectKind, hi
 	}
 
 	return out, rows.Err()
+}
+
+// viewTimesBatch caps the view keys of one base-time lookup (3 parameters
+// each).
+const viewTimesBatch = hydrateTimesBatch
+
+// queryViewBaseTimes returns the derived base time of each view in refs that
+// has one, keyed by its lowercased reference. Lookup errors leave views out.
+func queryViewBaseTimes(ctx context.Context, db sqlQuerier, refs []TableRef) map[tableKey]int64 {
+	out := map[tableKey]int64{}
+
+	for chunk := range slices.Chunk(refs, viewTimesBatch) {
+		_ = queryViewBaseTimesChunk(ctx, db, chunk, out)
+	}
+
+	return out
+}
+
+func queryViewBaseTimesChunk(ctx context.Context, db sqlQuerier, refs []TableRef, out map[tableKey]int64) error {
+	var (
+		b    strings.Builder
+		args []any
+	)
+	for i, ref := range refs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k := keyOf(ref)
+		b.WriteString(`(?,?,?)`)
+		args = append(args, k.project, k.dataset, k.table)
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT view_project_lower, view_dataset_lower, view_table_lower, base_modified_ns
+		   FROM view_lineage_state
+		  WHERE base_modified_ns != 0
+		    AND (view_project_lower, view_dataset_lower, view_table_lower) IN (VALUES `+b.String()+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			k  tableKey
+			ns int64
+		)
+		if err := rows.Scan(&k.project, &k.dataset, &k.table, &ns); err != nil {
+			return err
+		}
+		out[k] = ns
+	}
+
+	return rows.Err()
+}
+
+// applyViewTimesToHits raises the modification time of view hits to their
+// base tables' time, so a view has one modification time, max(own, bases),
+// whatever API returns it.
+func applyViewTimesToHits(ctx context.Context, db sqlQuerier, hits []SearchHit) {
+	var refs []TableRef
+	for i := range hits {
+		if hits[i].Kind == SearchKindTable && hits[i].TableType == TableTypeView {
+			refs = append(refs, TableRef{Project: hits[i].Project, Dataset: hits[i].Dataset, Table: hits[i].Name})
+		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+
+	base := queryViewBaseTimes(ctx, db, refs)
+	for i := range hits {
+		h := &hits[i]
+		if h.Kind != SearchKindTable || h.TableType != TableTypeView {
+			continue
+		}
+		if ns, ok := base[keyOf(TableRef{Project: h.Project, Dataset: h.Dataset, Table: h.Name})]; ok {
+			setHitTimes(h, mergeHitTimes(hitTimes(h), objectTimes{modified: ns}))
+		}
+	}
+}
+
+// applyViewTimesToSummaries does for table summaries what
+// applyViewTimesToHits does for hits.
+func applyViewTimesToSummaries(ctx context.Context, db sqlQuerier, tables []TableSummary) {
+	var refs []TableRef
+	for i := range tables {
+		if tables[i].Type == TableTypeView {
+			refs = append(refs, tables[i].Ref)
+		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+
+	base := queryViewBaseTimes(ctx, db, refs)
+	for i := range tables {
+		ts := &tables[i]
+		if ns, ok := base[keyOf(ts.Ref)]; ok && ts.Type == TableTypeView {
+			ts.ModifiedTime = nsToTime(max(timeNS(ts.ModifiedTime), ns))
+		}
+	}
+}
+
+// finishHitTimes completes the times of hits read from db: for a windowed
+// search it hydrates the times only cache.db holds, every view hit gets its
+// base tables' time, and, under a window, a hit whose merged times fail it is
+// dropped, so every returned hit passes TimeWindow.Matches.
+func finishHitTimes(ctx context.Context, db sqlQuerier, hits []SearchHit, w compiledTimeWindow) []SearchHit {
+	if w.set {
+		hydrateSearchHitTimes(ctx, db, hits)
+	}
+
+	applyViewTimesToHits(ctx, db, hits)
+
+	if !w.set {
+		return hits
+	}
+
+	return slices.DeleteFunc(hits, func(h SearchHit) bool { return !w.matches(hitTimes(&h)) })
+}
+
+// withViewTimes applies applyViewTimesToSummaries through the store's
+// cache.db, when it has one.
+func (s *Store) withViewTimes(tables []TableSummary) []TableSummary {
+	if s.disk == nil || !slices.ContainsFunc(tables, func(ts TableSummary) bool { return ts.Type == TableTypeView }) {
+		return tables
+	}
+
+	db, release, err := s.disk.acquireDB(false)
+	if err != nil {
+		return tables
+	}
+	defer release()
+
+	applyViewTimesToSummaries(diskReadContext(), db, tables)
+
+	return tables
 }

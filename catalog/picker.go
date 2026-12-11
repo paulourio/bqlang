@@ -143,8 +143,8 @@ func (r *PickerReader) Names(ctx context.Context, req SearchRequest) SearchUpdat
 	if hasObjectLabels && r.db != nil {
 		hydrateSearchHitLabels(ctx, r.db, u.Hits)
 	}
-	if filter.pred.window.set && r.db != nil {
-		hydrateSearchHitTimes(ctx, r.db, u.Hits)
+	if r.db != nil {
+		u.Hits = finishHitTimes(ctx, r.db, u.Hits, filter.pred.window)
 	}
 	return u
 }

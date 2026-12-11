@@ -184,7 +184,7 @@ func (s *Store) DiscoverTablesMatching(
 	if hadCached {
 		mergeTableSummaries(byName, cached)
 		if prefix == "" || hasTablePrefixMatch(byName, prefix) {
-			return sortedTableSummaries(byName), false
+			return s.withViewTimes(sortedTableSummaries(byName)), false
 		}
 	}
 
@@ -195,7 +195,7 @@ func (s *Store) DiscoverTablesMatching(
 		mergeTableSummaries(byName, fetched)
 	}
 
-	return sortedTableSummaries(byName), isIncomplete
+	return s.withViewTimes(sortedTableSummaries(byName)), isIncomplete
 }
 
 func hasDatasetPrefixMatch(seen map[string]struct{}, prefix string) bool {
