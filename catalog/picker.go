@@ -197,7 +197,7 @@ func (r *PickerReader) WalkMetadataFiltered(
 	}
 
 	memEntries := s.snapshotRetainedMemoryTables(now, retention, allowed)
-	seen, stopped, ctxErr := walkMemoryMetadata(ctx, memEntries, compiled, visit)
+	seen, stopped, ctxErr := walkMemoryMetadata(ctx, memEntries, compiled, r.db != nil, visit)
 	if stopped || ctxErr != nil {
 		return partial || stopped, ctxErr
 	}
@@ -230,12 +230,18 @@ func walkMemoryMetadata(
 	ctx context.Context,
 	memEntries []*TableMeta,
 	compiled compiledSearchPredicate,
+	deferViews bool,
 	visit func(*TableMeta) bool,
 ) (seen map[TableRef]bool, stopped bool, err error) {
 	seen = make(map[TableRef]bool, len(memEntries))
 	for _, m := range memEntries {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return seen, false, ctxErr
+		}
+		// Memory has no view lineage: under a time window, cache.db
+		// matches views on max(own, base tables).
+		if deferViews && compiled.window.set && m.Type == TableTypeView {
+			continue
 		}
 		lowerRef := lowerTableRef(m.Ref)
 		if seen[lowerRef] {

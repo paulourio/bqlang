@@ -652,6 +652,10 @@ type memTableCollector struct {
 	memLabels     map[searchHitKey]map[string]string
 	memTimes      map[searchHitKey]objectTimes
 	plainTopK     searchTopK
+	// deferViews leaves views to cache.db under a time window: memory has
+	// no lineage, so a view's own time in the window could pass a view
+	// whose time with its base tables lies past the window's end.
+	deferViews bool
 }
 
 type memDatasetScope struct {
@@ -682,6 +686,7 @@ func (s *Store) collectMemoryTableHitsLocked(
 		tblTerm:    tblTerm,
 		allowSub:   len(tblTerm) >= minSubstringSearchLen,
 		plainTopK:  newUniqueSearchTopK(capLimit),
+		deferViews: filter.pred.window.set && s.disk != nil,
 	}
 
 	for _, entry := range s.mem {
@@ -738,6 +743,10 @@ func (c *memTableCollector) visitMemEntry(
 
 	if tblType == "" {
 		tblType = TableTypeTable
+	}
+
+	if c.deferViews && tblType == TableTypeView {
+		return
 	}
 
 	if c.filter.collapseShards {
@@ -818,6 +827,10 @@ func (c *memTableCollector) visitTableListSummary(
 ) {
 	tblName := ts.Ref.Table
 	tblType := cmp.Or(ts.Type, TableTypeTable)
+	if c.deferViews && tblType == TableTypeView {
+		return
+	}
+
 	labels := c.effectiveTableLabels(scope, tblName, ts.Labels)
 	times := c.effectiveTableTimes(scope, ts)
 

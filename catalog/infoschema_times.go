@@ -80,6 +80,9 @@ type ObjectTimesRefresh struct {
 
 	CopyQueried bool // the PARTITIONS copy was queried
 	CopyRows    int  // table times the copy query returned
+
+	ViewQueries int // INFORMATION_SCHEMA.VIEWS queries sent
+	Views       int // view definitions received
 }
 
 // objectTimesState coalesces RefreshObjectTimes calls: one run at a time per
@@ -112,6 +115,7 @@ type objectTimesRun struct {
 	waiters int
 	result  ObjectTimesRefresh
 	err     error
+	changed objectTimesChanged
 }
 
 func (r *objectTimesRun) covers(keys []string) bool {
@@ -402,6 +406,11 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 				report: func(fn func(*ObjectTimesRefresh)) {
 					st.update(r, fn)
 				},
+				changed: func(refs []TableRef) {
+					st.mu.Lock()
+					r.changed.add(refs)
+					st.mu.Unlock()
+				},
 			}
 
 			outcome := pr.run(ctx)
@@ -432,8 +441,15 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 	}
 
 	if plan.copy != nil && plan.copy.due && !s.copyFresh(plan.billing, plan.copy, s.now()) {
-		return s.refreshCopyTimes(ctx, plan, r)
+		if err := s.refreshCopyTimes(ctx, plan, r); err != nil {
+			return err
+		}
 	}
+
+	st.mu.Lock()
+	changed := r.changed
+	st.mu.Unlock()
+	changed.recompute(s.disk, s.now())
 
 	return nil
 }
@@ -445,6 +461,7 @@ type pairTimesRun struct {
 	billing string
 	t       liveColumnsTarget
 	report  func(fn func(*ObjectTimesRefresh))
+	changed func(refs []TableRef) // tables whose times changed
 }
 
 // pairOutcome is how one pair ended: stop is set when the whole run must
@@ -535,6 +552,14 @@ func (p *pairTimesRun) run(ctx context.Context) pairOutcome {
 			out.failed = true
 		default:
 		}
+	}
+
+	switch p.views(ctx) {
+	case timesErrStop:
+		return pairOutcome{stop: p.stopErr(ctx)}
+	case timesErrFailure:
+		out.failed = true
+	default:
 	}
 
 	return out
@@ -720,6 +745,7 @@ func (p *pairTimesRun) tableStorage(ctx context.Context) timesErrClass {
 			if !idx.store.disk.applyTableTimes(p.t.project, parsed, idx.store.now()) {
 				return p.classify(ctx, scope, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError))
 			}
+			p.changed(tableRowRefs(p.t.project, parsed))
 			if newest > 0 {
 				idx.store.writeWatermark(p.t.project, key, newest, capped)
 			}
@@ -809,6 +835,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 	if !idx.store.disk.applyTableTimes(p.t.project, parsed, idx.store.now()) {
 		return 0, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError)
 	}
+	p.changed(tableRowRefs(p.t.project, parsed))
 
 	newest := make(map[string]int64)
 	for _, r := range parsed {

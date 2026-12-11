@@ -566,7 +566,7 @@ func (p compiledSearchPredicate) structuralTablePredicateSQL(tableAlias string) 
 	appendTextFilterSQL(&b, &args, p.dataset, prefix+"dataset_lower", "", -1)
 	appendTextFilterSQL(&b, &args, p.leaf, prefix+"table_lower", "", -1)
 	appendLabelFiltersSQL(&b, &args, p.labels, labelKindTable, prefix+"project_lower", prefix+"dataset_lower", prefix+"table_lower", -1)
-	appendTimeWindowSQL(&b, &args, p.window, prefix+"creation_ns", prefix+"modified_ns")
+	appendTimeWindowSQL(&b, &args, p.window, prefix+"creation_ns", "max("+prefix+"modified_ns, "+prefix+"base_modified_ns)")
 
 	return b.String(), args
 }

@@ -369,7 +369,7 @@ func TestSchemaV7ToV8Migration(t *testing.T) {
 
 		var version, n int
 		require.NoError(t, db.QueryRowContext(t.Context(), `PRAGMA user_version`).Scan(&version))
-		assert.Equal(t, 8, version)
+		assert.Equal(t, catalogIndexSchemaVersion, version)
 		require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM external_table_times`).Scan(&n))
 		assert.Zero(t, n)
 	}

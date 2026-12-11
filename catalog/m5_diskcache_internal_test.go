@@ -90,7 +90,7 @@ func TestM5EnforceByteCapEvictsLatestPartitionCache(t *testing.T) {
 	opts.CacheTTLSeconds = 3600
 
 	dc := newDiskCache(t.TempDir(), buildCacheTTLPolicy(opts), nil, clock.Now)
-	dc.maxBytes = 220 * 1024
+	dc.maxBytes = 244 * 1024 // schema v9 adds six empty tables and indexes (24 KiB) to the baseline
 	dc.pruneWriteInterval = 1
 	t.Cleanup(func() { _ = dc.Close() })
 

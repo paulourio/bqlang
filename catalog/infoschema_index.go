@@ -66,11 +66,27 @@ type bqQueryParam struct {
 }
 
 type bqQueryParamType struct {
-	Type string `json:"type"`
+	Type      string            `json:"type"`
+	ArrayType *bqQueryParamType `json:"arrayType,omitempty"`
 }
 
 type bqQueryParamScalar struct {
-	Value string `json:"value"`
+	Value       string               `json:"value,omitempty"`
+	ArrayValues []bqQueryParamScalar `json:"arrayValues,omitempty"`
+}
+
+// stringArrayQueryParam returns the named ARRAY<STRING> parameter name = vals.
+func stringArrayQueryParam(name string, vals []string) bqQueryParam {
+	values := make([]bqQueryParamScalar, len(vals))
+	for i, v := range vals {
+		values[i] = bqQueryParamScalar{Value: v}
+	}
+
+	return bqQueryParam{
+		Name:           name,
+		ParameterType:  bqQueryParamType{Type: "ARRAY", ArrayType: &bqQueryParamType{Type: "STRING"}},
+		ParameterValue: bqQueryParamScalar{ArrayValues: values},
+	}
 }
 
 // int64QueryParam returns the named INT64 parameter name = v.
@@ -477,6 +493,15 @@ type infoSchemaRowsQuery struct {
 	maxBytesBilled int64
 	labels         map[string]string
 	params         []bqQueryParam // named parameters (@name in sql)
+	pageSize       int64          // rows per page; 0: infoSchemaPageSize
+}
+
+func (q infoSchemaRowsQuery) rowsPerPage() int64 {
+	if q.pageSize > 0 {
+		return q.pageSize
+	}
+
+	return infoSchemaPageSize
 }
 
 // runInfoSchemaRowsQuery runs q in its location, polls the job until it
@@ -493,7 +518,7 @@ func (c *RestClient) runInfoSchemaRowsQuery(
 		return 0, false, fmt.Errorf("INFORMATION_SCHEMA query context: %w", ctxErr)
 	}
 
-	payload, err := marshalInfoSchemaQueryRequest(q.sql, q.location, q.maxBytesBilled, q.labels, q.params)
+	payload, err := marshalInfoSchemaQueryRequest(q.sql, q.location, q.maxBytesBilled, q.labels, q.params, q.rowsPerPage())
 	if err != nil {
 		return 0, false, err
 	}
@@ -512,7 +537,7 @@ func (c *RestClient) runInfoSchemaRowsQuery(
 	}
 
 	if !resp.JobComplete {
-		resp, err = c.pollInfoSchemaQueryJob(ctx, q.billing, q.location, resp, tokProvider)
+		resp, err = c.pollInfoSchemaQueryJob(ctx, q.billing, q.location, q.rowsPerPage(), resp, tokProvider)
 		if err != nil {
 			return 0, false, err
 		}
@@ -526,6 +551,7 @@ func marshalInfoSchemaQueryRequest(
 	maxBytesBilled int64,
 	labels map[string]string,
 	params []bqQueryParam,
+	pageSize int64,
 ) ([]byte, error) {
 	if maxBytesBilled <= 0 {
 		maxBytesBilled = defaultInfoSchemaMaxBytesBilled
@@ -535,7 +561,7 @@ func marshalInfoSchemaQueryRequest(
 		Query:              sqlText,
 		UseLegacySQL:       false,
 		JobCreationMode:    "JOB_CREATION_REQUIRED",
-		MaxResults:         infoSchemaPageSize,
+		MaxResults:         pageSize,
 		TimeoutMs:          infoSchemaQueryTimeoutMs,
 		Location:           location,
 		MaximumBytesBilled: strconv.FormatInt(maxBytesBilled, 10),
@@ -572,6 +598,7 @@ func decodeAndCheckInfoSchemaResponse(raw []byte) (bqInfoSchemaQueryResponse, er
 func (c *RestClient) pollInfoSchemaQueryJob(
 	ctx context.Context,
 	billingProject, fallbackLoc string,
+	pageSize int64,
 	resp bqInfoSchemaQueryResponse,
 	tokProvider TokenProvider,
 ) (bqInfoSchemaQueryResponse, error) {
@@ -617,7 +644,7 @@ func (c *RestClient) pollInfoSchemaQueryJob(
 			loc = fallbackLoc
 		}
 
-		pollURL := buildQueryResultsURL(c.baseURL, jobProj, resp.JobReference.JobID, loc, "", pollTimeoutMs)
+		pollURL := buildQueryResultsURL(c.baseURL, jobProj, resp.JobReference.JobID, loc, "", pageSize, pollTimeoutMs)
 		pollRaw, err := c.doGETWithToken(ctx, pollURL, tokProvider)
 		if err != nil {
 			return bqInfoSchemaQueryResponse{}, err
@@ -672,7 +699,7 @@ func (c *RestClient) collectInfoSchemaPages(
 			return pagesRead, false, fmt.Errorf("collectInfoSchemaPages context: %w", err)
 		}
 
-		pageURL := buildQueryResultsURL(c.baseURL, jobProj, jobID, loc, pageToken, 0)
+		pageURL := buildQueryResultsURL(c.baseURL, jobProj, jobID, loc, pageToken, q.rowsPerPage(), 0)
 		raw, err := c.doGETWithToken(ctx, pageURL, tokProvider)
 		if err != nil {
 			return pagesRead, false, err
@@ -692,13 +719,13 @@ func (c *RestClient) collectInfoSchemaPages(
 	return pagesRead, false, nil
 }
 
-func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken string, timeoutMs int64) string {
+func buildQueryResultsURL(baseURL, billingProject, jobID, location, pageToken string, pageSize, timeoutMs int64) string {
 	endpoint := fmt.Sprintf(
 		"%sprojects/%s/queries/%s?maxResults=%d",
 		baseURL,
 		url.PathEscape(billingProject),
 		url.PathEscape(jobID),
-		infoSchemaPageSize,
+		pageSize,
 	)
 	if location != "" {
 		endpoint += "&location=" + url.QueryEscape(location)

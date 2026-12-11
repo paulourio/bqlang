@@ -886,6 +886,7 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 
 		return tx.Commit()
 	})
+	c.afterPutTable(meta, now)
 	c.markCoverageDirty()
 }
 

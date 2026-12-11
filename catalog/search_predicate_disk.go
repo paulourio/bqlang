@@ -597,7 +597,7 @@ func appendTableCommonFiltersSQL(
 	appendTextFilterSQL(b, args, pred.leaf, nameExpr, "", skipLeafIdx)
 	appendAnyFilterSQL(b, args, pred.any, projCol, dsCol, nameExpr, friendlyCol, skipAnyIdx)
 	appendLabelFiltersSQL(b, args, pred.labels, labelKindTable, projCol, dsCol, tblCol, skipLabelIdx)
-	appendTimeWindowSQL(b, args, pred.window, prefix+"creation_ns", prefix+"modified_ns")
+	appendTimeWindowSQL(b, args, pred.window, prefix+"creation_ns", "max("+prefix+"modified_ns, "+prefix+"base_modified_ns)")
 }
 
 func tableNameFallbackBuilder(nameCol, driveTerm string, isAnyDrive bool) func(upper string, hasUpper bool) (string, []any) {

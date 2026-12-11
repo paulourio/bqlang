@@ -255,10 +255,11 @@ func (s *Store) refreshCopyTimes(ctx context.Context, plan objectTimesPlan, r *o
 	idx.recordSuccess()
 	s.setCopyError("", nil)
 	s.markCopyFresh(plan.billing, cp)
-	st.update(r, func(o *ObjectTimesRefresh) {
-		o.CopyRows += len(rows)
-		o.Capped = o.Capped || truncated
-	})
+	st.mu.Lock()
+	r.result.CopyRows += len(rows)
+	r.result.Capped = r.result.Capped || truncated
+	r.changed.add(copyRowRefs(parsed))
+	st.mu.Unlock()
 
 	return nil
 }

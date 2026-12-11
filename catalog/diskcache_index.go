@@ -40,9 +40,13 @@ const (
 	// list entries).
 	catalogIndexV7SchemaVersion = 7
 
-	// catalogIndexSchemaVersion marks schema v8 (external_table_times, the
+	// catalogIndexV8SchemaVersion marks schema v8 (external_table_times, the
 	// modification times of a PARTITIONS copy).
-	catalogIndexSchemaVersion = 8
+	catalogIndexV8SchemaVersion = 8
+
+	// catalogIndexSchemaVersion marks schema v9 (view lineage and
+	// base_modified_ns, the latest time of a view's base tables).
+	catalogIndexSchemaVersion = 9
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -173,7 +177,15 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return ensureCurrentV8Schema(ctx, db)
+		return ensureCurrentV9Schema(ctx, db)
+	}
+
+	if userVersion >= catalogIndexV8SchemaVersion {
+		if err := ensureCurrentV8Schema(ctx, db); err != nil {
+			return err
+		}
+
+		return ensureSchemaV9(ctx, db)
 	}
 
 	if userVersion >= catalogIndexV7SchemaVersion {
@@ -181,7 +193,11 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 			return err
 		}
 
-		return ensureSchemaV8(ctx, db)
+		if err := ensureSchemaV8(ctx, db); err != nil {
+			return err
+		}
+
+		return ensureSchemaV9(ctx, db)
 	}
 
 	if userVersion >= catalogIndexV6SchemaVersion {
@@ -202,7 +218,11 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 		return err
 	}
 
-	return ensureSchemaV8(ctx, db)
+	if err := ensureSchemaV8(ctx, db); err != nil {
+		return err
+	}
+
+	return ensureSchemaV9(ctx, db)
 }
 
 func (c *diskCache) ensureLegacySchemas(ctx context.Context, db *sql.DB, userVersion int) error {
@@ -1633,6 +1653,10 @@ func writeTableListAtomic(
 		if err := pickUpExternalTableTimesTx(ctx, tx, projLower, dsLower); err != nil {
 			return err
 		}
+
+		if err := pickUpViewBaseTimesTx(ctx, tx, projLower, dsLower); err != nil {
+			return err
+		}
 	}
 
 	if keepMatchingFetchedAt {
@@ -1698,6 +1722,10 @@ func insertTableListEntriesBatch(
 	}
 
 	if err := pickUpExternalTableTimesTx(ctx, tx, strings.ToLower(project), strings.ToLower(dataset)); err != nil {
+		return err
+	}
+
+	if err := pickUpViewBaseTimesTx(ctx, tx, strings.ToLower(project), strings.ToLower(dataset)); err != nil {
 		return err
 	}
 

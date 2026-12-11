@@ -53,7 +53,8 @@ func (w compiledTimeWindow) matches(t objectTimes) bool {
 }
 
 // appendTimeWindowSQL appends the window as a residual filter on the given
-// creation and modification columns. It writes nothing for an unset window.
+// creation and modification expressions. It writes nothing for an unset
+// window.
 func appendTimeWindowSQL(b *strings.Builder, args *[]any, w compiledTimeWindow, createdCol, modifiedCol string) {
 	if !w.set {
 		return
@@ -145,10 +146,14 @@ func queryHitTimes(ctx context.Context, db sqlQuerier, kind SearchObjectKind, hi
 		query = `SELECT project_lower, dataset_lower, '', creation_ns, modified_ns FROM dataset_list_entry_cache
 		  WHERE (project_lower, dataset_lower, '') IN ` + keys
 	case SearchKindTable, SearchKindShardGroup:
-		query = `SELECT project_lower, dataset_lower, table_lower, creation_ns, modified_ns FROM table_list_entry_cache
+		// A view's modification time is the latest of its own and its
+		// base tables' (base_modified_ns, 0 for other tables).
+		query = `SELECT project_lower, dataset_lower, table_lower, creation_ns, max(modified_ns, base_modified_ns)
+		   FROM table_list_entry_cache
 		  WHERE (project_lower, dataset_lower, table_lower) IN ` + keys + `
 		  UNION ALL
-		 SELECT project_lower, dataset_lower, table_lower, creation_ns, modified_ns FROM table_cache
+		 SELECT project_lower, dataset_lower, table_lower, creation_ns, max(modified_ns, base_modified_ns)
+		   FROM table_cache
 		  WHERE (project_lower, dataset_lower, table_lower) IN ` + keys
 		args = append(args, args...)
 	case SearchKindRoutine, SearchKindModel:

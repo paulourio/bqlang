@@ -31,8 +31,9 @@ type timesFake struct {
 	srv       *httptest.Server
 	schemata  []timesFakeRow
 	storage   []timesFakeRow
-	tables    []timesFakeRow // __TABLES__ rows
-	copyRows  []copyFakeRow  // PARTITIONS copy rows, one per table
+	tables    []timesFakeRow    // __TABLES__ rows
+	copyRows  []copyFakeRow     // PARTITIONS copy rows, one per table
+	viewDefs  map[string]string // "dataset.view" -> SQL, for INFORMATION_SCHEMA.VIEWS
 	requests  map[string][]bqInfoSchemaQueryRequest
 	status    map[string]int    // HTTP status per view
 	reason    map[string]string // error reason per view
@@ -58,6 +59,7 @@ const (
 	viewStorage  = "TABLE_STORAGE"
 	viewTables   = "__TABLES__"
 	viewCopy     = "COPY"
+	viewViews    = "VIEWS"
 )
 
 var (
@@ -110,6 +112,8 @@ func timesViewOf(query string) string {
 	switch {
 	case strings.Contains(query, "`meta_ds`.`partitions`"):
 		return viewCopy
+	case strings.Contains(query, "INFORMATION_SCHEMA.VIEWS"):
+		return viewViews
 	case strings.Contains(query, "INFORMATION_SCHEMA.SCHEMATA"):
 		return viewSchemata
 	case strings.Contains(query, "INFORMATION_SCHEMA.TABLE_STORAGE"):
@@ -153,9 +157,13 @@ func (f *timesFake) serveQuery(w http.ResponseWriter, r *http.Request) {
 	block, blocked := f.block, f.blocked
 	var bad bool
 	for ds := range f.badDS {
-		if view == viewTables && strings.Contains(req.Query, "`"+ds+"`") {
+		datasetView := view == viewTables || (view == viewViews && !strings.Contains(req.Query, "`region-"))
+		if datasetView && strings.Contains(req.Query, "`"+ds+"`") {
 			bad = true
 		}
+	}
+	if view == viewViews && strings.Contains(req.Query, "`region-") && f.status[viewViews+"_region"] != 0 {
+		status, reason = f.status[viewViews+"_region"], "accessDenied"
 	}
 	f.mu.Unlock()
 
@@ -191,6 +199,19 @@ func (f *timesFake) serveQuery(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, _ = w.Write([]byte(f.rowsJSON(view, req, limit)))
+}
+
+func arrayParam(req bqInfoSchemaQueryRequest, name string) []string {
+	var out []string
+	for _, p := range req.QueryParameters {
+		if p.Name == name {
+			for _, v := range p.ParameterValue.ArrayValues {
+				out = append(out, v.Value)
+			}
+		}
+	}
+
+	return out
 }
 
 func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit int) string {
@@ -232,6 +253,13 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 		for _, r := range f.storage {
 			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
 				rows = append(rows, out{newest(r), fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
+			}
+		}
+	case viewViews:
+		for _, k := range arrayParam(req, "keys") {
+			if q, ok := f.viewDefs[k]; ok {
+				ds, tbl, _ := strings.Cut(k, ".")
+				rows = append(rows, out{time.Time{}, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"YES"}]}`, ds, tbl, q)})
 			}
 		}
 	case viewCopy:
