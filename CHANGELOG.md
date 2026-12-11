@@ -2,6 +2,12 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.29.1] - 2026-12-11
+
+### Fixed
+
+- Package `catalog` treats an HTTP 400 with reason `invalid` on a metadata request as a refusal of that one object, such as a linked dataset whose link was removed (`Linked dataset p:ds is unlinked`). Background indexing logs it at `INFO`, skips the dataset for 24 hours, and keeps `CatalogIndexStatus.LastError` clear; an HTTP 400 for any other reason still sets it. The error still wraps `ErrAPIError`.
+
 ## [1.29.0] - 2026-12-10
 
 ### Added
