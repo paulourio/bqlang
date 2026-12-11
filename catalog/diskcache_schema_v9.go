@@ -85,5 +85,22 @@ func ensureV9Tables(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create view lineage tables: %w", err)
 	}
 
+	// Caches written by earlier builds of this schema (never released)
+	// lack read_at and still hold external_table_times, which
+	// stored_table_times replaced.
+	has, err := tableHasColumn(ctx, db, "view_lineage_state", "read_at")
+	if err != nil {
+		return err
+	}
+	if !has {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE view_lineage_state ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add column view_lineage_state.read_at: %w", err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `DROP TABLE IF EXISTS external_table_times`); err != nil {
+		return fmt.Errorf("drop external_table_times: %w", err)
+	}
+
 	return nil
 }

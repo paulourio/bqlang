@@ -600,3 +600,44 @@ func TestSearchWindowCheckBeforeLimit(t *testing.T) {
 	require.NoError(t, u.Err)
 	assert.Equal(t, []string{"table:t2"}, windowHitIDs(u.Hits), "PickerReader.Names")
 }
+
+// A v9 cache.db written by an earlier build of this schema (ee80b50: no
+// view_lineage_state.read_at, an external_table_times table) opens and
+// keeps working.
+func TestSchemaV9FromEarlierBuild(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	s := newTimesTestStore(t, dir, timesNow)
+	s.PutTableList("p", "d", []TableSummary{{Ref: TableRef{Project: "p", Dataset: "d", Table: "t"}, Type: TableTypeTable}})
+	require.NoError(t, s.Close())
+
+	db := openRawCacheDB(t, dir)
+	_, err := db.ExecContext(t.Context(), `
+		ALTER TABLE view_lineage_state DROP COLUMN read_at;
+		CREATE TABLE external_table_times (
+			project_lower TEXT NOT NULL, dataset_lower TEXT NOT NULL, table_lower TEXT NOT NULL,
+			modified_ns INTEGER NOT NULL,
+			PRIMARY KEY (project_lower, dataset_lower, table_lower)) WITHOUT ROWID;
+		CREATE INDEX idx_external_table_times_modified ON external_table_times (modified_ns);
+		PRAGMA user_version = 9;`)
+	require.NoError(t, err)
+
+	s = newTimesTestStore(t, dir, timesNow)
+	t.Cleanup(func() { _ = s.Close() })
+
+	ref := TableRef{Project: "p", Dataset: "d", Table: "v"}
+	s.PutTableList("p", "d", []TableSummary{{Ref: ref, Type: TableTypeView}})
+	putView(s, ref, "SELECT * FROM `p.d.t`", time.Time{})
+	status, _ := lineageStatus(t, s, ref)
+	assert.Equal(t, lineageStatusOK, status)
+	_, err = s.disk.viewsNeedingLineage("p", []string{"d"}, timesWatermark{}, timesNow, 10)
+	require.NoError(t, err)
+
+	has, err := tableHasColumn(t.Context(), db, "view_lineage_state", "read_at")
+	require.NoError(t, err)
+	assert.True(t, has)
+	var n int
+	require.NoError(t, db.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_master WHERE name LIKE '%external_table_times%'`).Scan(&n))
+	assert.Zero(t, n, "the orphaned table and its index are dropped")
+}

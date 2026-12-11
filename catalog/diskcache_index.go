@@ -687,6 +687,8 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 		query = `PRAGMA table_info(routine_list_entry_cache)`
 	case "model_list_entry_cache":
 		query = `PRAGMA table_info(model_list_entry_cache)`
+	case "view_lineage_state":
+		query = `PRAGMA table_info(view_lineage_state)`
 	default:
 		return false, fmt.Errorf("unknown migration table %q", table)
 	}
