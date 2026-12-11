@@ -2,6 +2,18 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.29.0] - 2026-12-10
+
+### Added
+
+- Package `catalog` adds `CatalogIndexStatus.LastErrorScope` (`lastErrorScope` in JSON), naming the failing index request (such as `tables of p.ds`, `datasets of p`, `the project list`, or `INFORMATION_SCHEMA.TABLES`/`COLUMNS` for a project and location), and raises server error snippet truncation in `bqrest.go` and `dryrun.go` from 256 bytes to 1 KiB on UTF-8 rune boundaries.
+
+### Fixed
+
+- Package `catalog` skips expected per-scope refusals during background indexing (HTTP 403 / `accessDenied`, VPC Service Controls, 404 deleted datasets or tables, queries over their byte cap, and rejected references) by logging them at `INFO` without degrading `CatalogIndexStatus.LastError`.
+- Any real catalog indexing error clears on the next successful request or via `Store.ResetIndexState`, and rate limits stay in `CatalogIndexStatus.RateLimited` without setting `LastError`.
+- Failed credentials (HTTP 401 or missing OAuth tokens) no longer tombstone projects or datasets as forbidden for 24 hours, so indexing resumes as soon as authentication succeeds.
+
 ## [1.28.2] - 2026-12-10
 
 ### Fixed
