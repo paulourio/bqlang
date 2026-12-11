@@ -207,7 +207,7 @@ func TestViewsQueryOnlyChanged(t *testing.T) {
 	require.NoError(t, err)
 	q := f.queries(viewViews)
 	require.Len(t, q, 1)
-	assert.Equal(t, []string{"ds_a.v", "ds_a.v2"}, sortedCopy(arrayParam(q[0], "keys")), "views without lineage")
+	assert.Equal(t, []string{"ds_a.v", "ds_a.v2"}, sortedCopy(keysParam(q[0])), "views without lineage")
 	assert.Equal(t, int64(viewsPageSize), q[0].MaxResults)
 	assert.Equal(t, 1, out.ViewQueries)
 	assert.Equal(t, 2, out.Views)
@@ -228,7 +228,7 @@ func TestViewsQueryOnlyChanged(t *testing.T) {
 	require.NoError(t, err)
 	q = f.queries(viewViews)
 	require.Len(t, q, 2)
-	assert.Equal(t, []string{"ds_a.v"}, arrayParam(q[1], "keys"))
+	assert.Equal(t, []string{"ds_a.v"}, keysParam(q[1]))
 
 	// A refused regional view falls back to the dataset views, and a
 	// refused dataset is skipped for a day.

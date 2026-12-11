@@ -104,6 +104,7 @@ func newTimesFake(t *testing.T) *timesFake {
 
 var (
 	limitRE     = regexp.MustCompile(`LIMIT (\d+)`)
+	defCapRE    = regexp.MustCompile(`LENGTH\(view_definition\) <= (\d+)`)
 	tablesDSRE  = regexp.MustCompile("`([A-Za-z0-9_]+)`\\.__TABLES__\\s+WHERE last_modified_time > @(w\\d+)")
 	emptyResult = `{"jobComplete":true,"rows":[]}`
 )
@@ -214,7 +215,10 @@ func stringParam(req bqInfoSchemaQueryRequest, name string) (string, bool) {
 	return "", false
 }
 
-func arrayParam(req bqInfoSchemaQueryRequest, name string) []string {
+// keysParam returns the @keys array a VIEWS query sends.
+func keysParam(req bqInfoSchemaQueryRequest) []string {
+	const name = "keys"
+
 	var out []string
 	for _, p := range req.QueryParameters {
 		if p.Name == name {
@@ -269,10 +273,19 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 			}
 		}
 	case viewViews:
-		for _, k := range arrayParam(req, "keys") {
+		// The query returns NULL for a definition past its LENGTH cap.
+		maxDef := 1 << 30
+		if m := defCapRE.FindStringSubmatch(req.Query); m != nil {
+			maxDef, _ = strconv.Atoi(m[1])
+		}
+		for _, k := range keysParam(req) {
 			if q, ok := f.viewDefs[k]; ok {
 				ds, tbl, _ := strings.Cut(k, ".")
-				rows = append(rows, out{time.Time{}, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%q},{"v":"YES"}]}`, ds, tbl, q)})
+				def := strconv.Quote(q)
+				if len(q) > maxDef {
+					def = "null"
+				}
+				rows = append(rows, out{time.Time{}, fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":"YES"}]}`, ds, tbl, def)})
 			}
 		}
 	case viewCopy:
