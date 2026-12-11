@@ -54,6 +54,8 @@ type DatasetSummary struct {
 	Location     string            `json:"location,omitempty"`
 	Type         string            `json:"type,omitempty"` // DEFAULT, LINKED, EXTERNAL, BIGLAKE_ICEBERG, etc.
 	Labels       map[string]string `json:"labels,omitempty"`
+	CreationTime time.Time         `json:"creationTime,omitzero"`
+	ModifiedTime time.Time         `json:"modifiedTime,omitzero"`
 }
 
 // DatasetListPage holds the normalized result of a datasets.list call,

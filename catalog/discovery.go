@@ -160,16 +160,13 @@ func (s *Store) DiscoverTablesMatching(
 			continue
 		}
 
-		var createdAt time.Time
-		if meta.CreationTime > 0 {
-			createdAt = time.UnixMilli(meta.CreationTime.Int64()).UTC()
-		}
-
+		times := timesFromMeta(meta)
 		byName[strings.ToLower(meta.Ref.Table)] = TableSummary{
 			Ref:          meta.Ref,
 			Type:         meta.Type,
 			FriendlyName: meta.FriendlyName,
-			CreationTime: createdAt,
+			CreationTime: times.createdTime(),
+			ModifiedTime: times.modifiedTime(),
 		}
 	}
 
@@ -608,9 +605,8 @@ func mergeTableSummaries(byName map[string]TableSummary, list []TableSummary) {
 			if existing.FriendlyName == "" && ts.FriendlyName != "" {
 				existing.FriendlyName = ts.FriendlyName
 			}
-			if existing.CreationTime.IsZero() && !ts.CreationTime.IsZero() {
-				existing.CreationTime = ts.CreationTime
-			}
+			merged := mergeHitTimes(timesOf(existing.CreationTime, existing.ModifiedTime), timesOf(ts.CreationTime, ts.ModifiedTime))
+			existing.CreationTime, existing.ModifiedTime = merged.createdTime(), merged.modifiedTime()
 			byName[k] = existing
 			continue
 		}

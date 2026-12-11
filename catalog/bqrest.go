@@ -63,6 +63,7 @@ type TableSummary struct {
 	Type         TableType         `json:"type,omitempty"`
 	FriendlyName string            `json:"friendlyName,omitempty"`
 	CreationTime time.Time         `json:"creationTime,omitzero"`
+	ModifiedTime time.Time         `json:"modifiedTime,omitzero"`
 	Labels       map[string]string `json:"labels,omitempty"`
 }
 
@@ -83,10 +84,10 @@ type projectReference struct {
 }
 
 type datasetListResponse struct {
-	Etag          string           `json:"etag,omitempty"`
-	Datasets      []DatasetSummary `json:"datasets,omitempty"`
-	Unreachable   []string         `json:"unreachable,omitempty"`
-	NextPageToken string           `json:"nextPageToken,omitempty"`
+	Etag          string                `json:"etag,omitempty"`
+	Datasets      []datasetListWireItem `json:"datasets,omitempty"`
+	Unreachable   []string              `json:"unreachable,omitempty"`
+	NextPageToken string                `json:"nextPageToken,omitempty"`
 }
 
 type tableListWireItem struct {
@@ -570,8 +571,26 @@ func (c *RestClient) fetchAllDatasetSummaries(ctx context.Context, projectID, if
 	}, false, nil
 }
 
-func appendDatasetSummaries(dst []DatasetSummary, projectID string, items []DatasetSummary) []DatasetSummary {
-	for _, entry := range items {
+// datasetListWireItem is one datasets.list entry. It has no time fields:
+// datasets.list returns none, and decoding straight into DatasetSummary would
+// fail on a reply that carried creationTime as a millisecond string.
+type datasetListWireItem struct {
+	Ref          DatasetRef        `json:"datasetReference"`
+	FriendlyName string            `json:"friendlyName,omitempty"`
+	Location     string            `json:"location,omitempty"`
+	Type         string            `json:"type,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+}
+
+func appendDatasetSummaries(dst []DatasetSummary, projectID string, items []datasetListWireItem) []DatasetSummary {
+	for _, wire := range items {
+		entry := DatasetSummary{
+			Ref:          wire.Ref,
+			FriendlyName: wire.FriendlyName,
+			Location:     wire.Location,
+			Type:         wire.Type,
+			Labels:       wire.Labels,
+		}
 		if entry.Ref.Project == "" {
 			entry.Ref.Project = projectID
 		}

@@ -30,10 +30,15 @@ const (
 	// idx_object_label_kv for dataset and table resource labels).
 	catalogIndexV5SchemaVersion = 5
 
-	// catalogIndexSchemaVersion marks schema v6 (Unicode-folded friendly_lower
+	// catalogIndexV6SchemaVersion marks schema v6 (Unicode-folded friendly_lower
 	// columns on project_cache, dataset_list_entry_cache,
 	// table_list_entry_cache, and table_cache).
-	catalogIndexSchemaVersion = 6
+	catalogIndexV6SchemaVersion = 6
+
+	// catalogIndexSchemaVersion marks schema v7 (creation_ns and modified_ns
+	// object times on table_cache and the table, dataset, routine and model
+	// list entries).
+	catalogIndexSchemaVersion = 7
 
 	maxDiskCacheProjects         = 10_000
 	maxDiskCacheIndexMeta        = 50_000
@@ -164,14 +169,24 @@ func (c *diskCache) ensureSchemaMigrations(ctx context.Context, db *sql.DB) erro
 	}
 
 	if userVersion >= catalogIndexSchemaVersion {
-		return ensureCurrentV6Schema(ctx, db)
+		return ensureCurrentV7Schema(ctx, db)
 	}
 
-	if err := c.ensureLegacySchemas(ctx, db, userVersion); err != nil {
-		return err
+	if userVersion >= catalogIndexV6SchemaVersion {
+		if err := ensureCurrentV6Schema(ctx, db); err != nil {
+			return err
+		}
+	} else {
+		if err := c.ensureLegacySchemas(ctx, db, userVersion); err != nil {
+			return err
+		}
+
+		if err := ensureSchemaV6(ctx, db); err != nil {
+			return err
+		}
 	}
 
-	return ensureSchemaV6(ctx, db)
+	return ensureSchemaV7(ctx, db)
 }
 
 func (c *diskCache) ensureLegacySchemas(ctx context.Context, db *sql.DB, userVersion int) error {
@@ -632,6 +647,10 @@ func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool
 		query = `PRAGMA table_info(table_list_cache)`
 	case "table_list_entry_cache":
 		query = `PRAGMA table_info(table_list_entry_cache)`
+	case "routine_list_entry_cache":
+		query = `PRAGMA table_info(routine_list_entry_cache)`
+	case "model_list_entry_cache":
+		query = `PRAGMA table_info(model_list_entry_cache)`
 	default:
 		return false, fmt.Errorf("unknown migration table %q", table)
 	}
@@ -807,7 +826,7 @@ func upsertDatasetEntriesBatch(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt); err != nil {
+	if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt, nil); err != nil {
 		return err
 	}
 
@@ -824,14 +843,14 @@ func upsertDatasetEntriesBatch(
 
 const (
 	// maxMultiRowInsertBatch bounds multi-value SQLite INSERT batches to 64 rows
-	// (64*10 = 640 bind params for table_list_entry_cache; 64*8 = 512 for
+	// (64*13 = 832 bind params for table_list_entry_cache; 64*11 = 704 for
 	// dataset_list_entry_cache), safely below SQLite's legacy 999-parameter limit
 	// while cutting per-row ExecContext overhead by ~64x (P1-2).
 	maxMultiRowInsertBatch     = 64
-	datasetEntryInsertColCount = 9
-	tableListEntryInsertColCnt = 11
-	datasetEntryValueTuple     = "(?,?,?,?,?,?,?,?,?)"
-	tableListEntryValueTuple   = "(?,?,?,?,?,?,?,?,?,?,?)"
+	datasetEntryInsertColCount = 11
+	tableListEntryInsertColCnt = 13
+	datasetEntryValueTuple     = "(?,?,?,?,?,?,?,?,?,?,?)"
+	tableListEntryValueTuple   = "(?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 
 var (
@@ -859,7 +878,8 @@ func repeatSQLValueTuples(tuple string, n int) string {
 func buildDatasetEntryInsertSQL(rows int) string {
 	return `INSERT INTO dataset_list_entry_cache (
 			project_lower, dataset_lower, project, dataset,
-			friendly_name, friendly_lower, location, dataset_type, fetched_at
+			friendly_name, friendly_lower, location, dataset_type, fetched_at,
+			creation_ns, modified_ns
 		) VALUES ` + repeatSQLValueTuples(datasetEntryValueTuple, rows) + `
 		ON CONFLICT(project_lower, dataset_lower) DO UPDATE SET
 			project        = excluded.project,
@@ -868,14 +888,15 @@ func buildDatasetEntryInsertSQL(rows int) string {
 			friendly_lower = excluded.friendly_lower,
 			location       = CASE WHEN excluded.location != '' THEN excluded.location ELSE dataset_list_entry_cache.location END,
 			dataset_type   = CASE WHEN excluded.dataset_type != '' THEN excluded.dataset_type ELSE dataset_list_entry_cache.dataset_type END,
-			fetched_at     = excluded.fetched_at`
+			fetched_at     = excluded.fetched_at,
+			` + storedTimesMergeSQL("dataset_list_entry_cache", "excluded.creation_ns", "excluded.modified_ns")
 }
 
 func buildTableListEntryInsertSQL(rows int) string {
 	return `INSERT INTO table_list_entry_cache (
 			project_lower, dataset_lower, table_lower,
 			project, dataset, table_name, table_type, friendly_name, friendly_lower,
-			shard_base_lower, fetched_at
+			shard_base_lower, fetched_at, creation_ns, modified_ns
 		) VALUES ` + repeatSQLValueTuples(tableListEntryValueTuple, rows) + `
 		ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
 			project          = excluded.project,
@@ -885,7 +906,8 @@ func buildTableListEntryInsertSQL(rows int) string {
 			friendly_name    = excluded.friendly_name,
 			friendly_lower   = excluded.friendly_lower,
 			shard_base_lower = excluded.shard_base_lower,
-			fetched_at       = excluded.fetched_at`
+			fetched_at       = excluded.fetched_at,
+			` + storedTimesMergeSQL("table_list_entry_cache", "excluded.creation_ns", "excluded.modified_ns")
 }
 
 type multiRowInsertBatcher struct {
@@ -965,6 +987,7 @@ func insertDatasetEntriesTx(
 	projLower, project string,
 	batch []DatasetSummary,
 	fetchedAt int64,
+	carried map[string]objectTimes,
 ) error {
 	b := newMultiRowInsertBatcher(
 		tx,
@@ -982,10 +1005,15 @@ func insertDatasetEntriesTx(
 			continue
 		}
 
+		lower := strings.ToLower(name)
+		times := timesOf(ds.CreationTime, ds.ModifiedTime)
+		if old, ok := carried[lower]; ok {
+			times = mergeStoredTimes(old, times)
+		}
 		if err := b.add(
 			ctx,
 			projLower,
-			strings.ToLower(name),
+			lower,
 			project,
 			name,
 			ds.FriendlyName,
@@ -993,6 +1021,8 @@ func insertDatasetEntriesTx(
 			ds.Location,
 			ds.Type,
 			fetchedAt,
+			times.created,
+			times.modified,
 		); err != nil {
 			return err
 		}
@@ -1337,7 +1367,18 @@ func writeDatasetListAtomic(
 		return fmt.Errorf("upsert dataset_list_cache: %w", err)
 	}
 
+	var carried map[string]objectTimes
 	if !keepMatchingFetchedAt {
+		var readErr error
+		carried, readErr = readStoredTimesTx(ctx, tx,
+			`SELECT dataset_lower, creation_ns, modified_ns
+			   FROM dataset_list_entry_cache
+			  WHERE project_lower = ? AND (creation_ns != 0 OR modified_ns != 0)`,
+			projLower)
+		if readErr != nil {
+			return readErr
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
 			`DELETE FROM dataset_list_entry_cache WHERE project_lower = ?`,
@@ -1348,7 +1389,7 @@ func writeDatasetListAtomic(
 	}
 
 	if len(batch) > 0 {
-		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt); err != nil {
+		if err := insertDatasetEntriesTx(ctx, tx, projLower, project, batch, fetchedAt, carried); err != nil {
 			return err
 		}
 	}
@@ -1402,6 +1443,8 @@ func filterPersistentDatasetSummaries(project string, datasets []DatasetSummary)
 			Location:     strings.TrimSpace(ds.Location),
 			Type:         strings.ToUpper(strings.TrimSpace(ds.Type)),
 			Labels:       normalizeLabels(ds.Labels),
+			CreationTime: truncTime(ds.CreationTime),
+			ModifiedTime: truncTime(ds.ModifiedTime),
 		})
 	}
 
@@ -1544,7 +1587,18 @@ func writeTableListAtomic(
 		return fmt.Errorf("upsert table_list_cache: %w", err)
 	}
 
+	var carried map[string]objectTimes
 	if !keepMatchingFetchedAt {
+		var readErr error
+		carried, readErr = readStoredTimesTx(ctx, tx,
+			`SELECT table_lower, creation_ns, modified_ns
+			   FROM table_list_entry_cache
+			  WHERE project_lower = ? AND dataset_lower = ? AND (creation_ns != 0 OR modified_ns != 0)`,
+			projLower, dsLower)
+		if readErr != nil {
+			return readErr
+		}
+
 		if _, err := tx.ExecContext(
 			ctx,
 			`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ?`,
@@ -1556,7 +1610,7 @@ func writeTableListAtomic(
 	}
 
 	if len(batch) > 0 {
-		if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt); err != nil {
+		if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt, carried); err != nil {
 			return err
 		}
 	}
@@ -1619,7 +1673,7 @@ func insertTableListEntriesBatch(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt); err != nil {
+	if err := insertTableListEntriesTx(ctx, tx, project, dataset, batch, fetchedAt, nil); err != nil {
 		return err
 	}
 
@@ -1642,6 +1696,7 @@ func insertTableListEntriesTx(
 	project, dataset string,
 	batch []TableSummary,
 	fetchedAt int64,
+	carried map[string]objectTimes,
 ) error {
 	projLower := strings.ToLower(project)
 	dsLower := strings.ToLower(dataset)
@@ -1669,11 +1724,16 @@ func insertTableListEntriesTx(
 			continue
 		}
 
+		tblLower := strings.ToLower(ts.Ref.Table)
+		times := timesOf(ts.CreationTime, ts.ModifiedTime)
+		if old, ok := carried[tblLower]; ok {
+			times = mergeStoredTimes(old, times)
+		}
 		if err := b.add(
 			ctx,
 			projLower,
 			dsLower,
-			strings.ToLower(ts.Ref.Table),
+			tblLower,
 			project,
 			dataset,
 			ts.Ref.Table,
@@ -1682,12 +1742,47 @@ func insertTableListEntriesTx(
 			strings.ToLower(ts.FriendlyName),
 			shardBaseLowerOf(ts.Ref.Table, ts.Type),
 			fetchedAt,
+			times.created,
+			times.modified,
 		); err != nil {
 			return err
 		}
 	}
 
 	return b.flush(ctx)
+}
+
+// readStoredTimesTx reads (name_lower, creation_ns, modified_ns) rows into a
+// map so a delete-and-reinsert list rewrite can carry times that only an
+// earlier write knew (INFORMATION_SCHEMA modification times). The callers'
+// queries are scoped to one dataset or project, so the map is bounded by
+// listEntryLimit or maxIndexedDatasetsPerProject.
+func readStoredTimesTx(ctx context.Context, tx *sql.Tx, query string, args ...any) (map[string]objectTimes, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read stored object times: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out map[string]objectTimes
+	for rows.Next() {
+		var (
+			name string
+			t    objectTimes
+		)
+		if err := rows.Scan(&name, &t.created, &t.modified); err != nil {
+			return nil, fmt.Errorf("scan stored object times: %w", err)
+		}
+		if out == nil {
+			out = make(map[string]objectTimes)
+		}
+		out[name] = t
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate stored object times: %w", err)
+	}
+
+	return out, nil
 }
 
 func boolToInt(v bool) int {

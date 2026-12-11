@@ -9,17 +9,24 @@ import (
 	"time"
 )
 
+const (
+	objectListEntryInsertColCnt = 6
+	objectListEntryValueTuple   = "(?,?,?,?,?,?)"
+)
+
 var (
 	routineListEntryBatch64SQL = buildRoutineListEntryInsertSQL(maxMultiRowInsertBatch)
 	modelListEntryBatch64SQL   = buildModelListEntryInsertSQL(maxMultiRowInsertBatch)
 )
 
 func buildRoutineListEntryInsertSQL(n int) string {
-	return `INSERT INTO routine_list_entry_cache (list_id, name_lower, name, object_type) VALUES ` + repeatSQLValueTuples("(?,?,?,?)", n)
+	return `INSERT INTO routine_list_entry_cache (list_id, name_lower, name, object_type, creation_ns, modified_ns) VALUES ` +
+		repeatSQLValueTuples(objectListEntryValueTuple, n)
 }
 
 func buildModelListEntryInsertSQL(n int) string {
-	return `INSERT INTO model_list_entry_cache (list_id, name_lower, name, object_type) VALUES ` + repeatSQLValueTuples("(?,?,?,?)", n)
+	return `INSERT INTO model_list_entry_cache (list_id, name_lower, name, object_type, creation_ns, modified_ns) VALUES ` +
+		repeatSQLValueTuples(objectListEntryValueTuple, n)
 }
 
 func objectListEntryTable(kind SearchObjectKind) string {
@@ -73,11 +80,12 @@ func replaceObjectList(ctx context.Context, db *sql.DB, list objectList) error {
 		fullSQL = routineListEntryBatch64SQL
 		buildInsert = buildRoutineListEntryInsertSQL
 	}
-	batch := newMultiRowInsertBatcher(tx, table, fullSQL, buildInsert, len(list.entries), 4)
+	batch := newMultiRowInsertBatcher(tx, table, fullSQL, buildInsert, len(list.entries), objectListEntryInsertColCnt)
 	defer batch.close()
 	listID := any(id)
 	for _, entry := range list.entries {
-		if err := batch.add(ctx, listID, strings.ToLower(entry.Name), entry.Name, entry.Type); err != nil {
+		times := timesOf(entry.CreationTime, entry.ModifiedTime)
+		if err := batch.add(ctx, listID, strings.ToLower(entry.Name), entry.Name, entry.Type, times.created, times.modified); err != nil {
 			return err
 		}
 	}
@@ -154,7 +162,7 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.Conn, acc *sear
 		join = " CROSS JOIN "
 	}
 	retention, cutoffs := s.policy.projectRetentionPredicate("p.", now, indexTTL, cutoff)
-	query := `SELECT p.project, p.dataset, e.name, e.object_type, p.fetched_at FROM ` + objectListEntryTable(kind) +
+	query := `SELECT p.project, p.dataset, e.name, e.object_type, p.fetched_at, e.creation_ns, e.modified_ns FROM ` + objectListEntryTable(kind) +
 		` e` + join + `object_list_cache p ON p.id = e.list_id WHERE p.kind = ? AND p.dataset_lower NOT LIKE '\_%' ESCAPE '\' AND ` + retention
 	args := appendSQLArgs([]any{kind}, cutoffs)
 	if dataset != "" {
@@ -189,9 +197,10 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.Conn, acc *sear
 
 	rowCount := 0
 	var (
-		proj, ds string
-		entry    ObjectSummary
-		ts       int64
+		proj, ds              string
+		entry                 ObjectSummary
+		ts                    int64
+		createdNS, modifiedNS int64
 	)
 	for rows.Next() {
 		if acc.fuzzy != nil && rowCount >= maxDiskSearchRows {
@@ -199,9 +208,10 @@ func (s *Store) queryDiskObjectList(ctx context.Context, db *sql.Conn, acc *sear
 			break
 		}
 		rowCount++
-		if err := rows.Scan(&proj, &ds, &entry.Name, &entry.Type, &ts); err != nil {
+		if err := rows.Scan(&proj, &ds, &entry.Name, &entry.Type, &ts, &createdNS, &modifiedNS); err != nil {
 			return err
 		}
+		entry.CreationTime, entry.ModifiedTime = nsToTime(createdNS), nsToTime(modifiedNS)
 		if isTempDataset(ds) {
 			continue
 		}
@@ -223,7 +233,7 @@ func objectListSearchSQL(query, order string, args []any, term string, limit int
 	params = append(params, limit)
 	if len(term) >= minSubstringSearchLen {
 		// Both branches read the same SQLite snapshot during replacement.
-		const columns = "project, dataset, name, object_type, fetched_at"
+		const columns = "project, dataset, name, object_type, fetched_at, creation_ns, modified_ns"
 		searchSQL = "SELECT " + columns + " FROM (" + searchSQL + ") UNION ALL SELECT " + columns +
 			" FROM (" + query + ` AND instr(e.name_lower, ?) > 1` + order + ")"
 		params = appendSQLArgs(params, args, term, limit)

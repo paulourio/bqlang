@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS table_cache (
 	shard_base_lower TEXT NOT NULL DEFAULT '',
 	payload          BLOB NOT NULL,
 	fetched_at       INTEGER NOT NULL,
+	creation_ns      INTEGER NOT NULL DEFAULT 0,
+	modified_ns      INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (project_lower, dataset_lower, table_lower)
 );
 CREATE INDEX IF NOT EXISTS idx_table_cache_proj_ds
@@ -112,6 +114,8 @@ CREATE TABLE IF NOT EXISTS table_list_entry_cache (
 	friendly_lower   TEXT NOT NULL DEFAULT '',
 	shard_base_lower TEXT NOT NULL DEFAULT '',
 	fetched_at       INTEGER NOT NULL,
+	creation_ns      INTEGER NOT NULL DEFAULT 0,
+	modified_ns      INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (project_lower, dataset_lower, table_lower)
 );
 CREATE INDEX IF NOT EXISTS idx_table_list_entry_table
@@ -139,6 +143,8 @@ CREATE TABLE IF NOT EXISTS routine_list_entry_cache (
 	name_lower  TEXT NOT NULL,
 	name        TEXT NOT NULL,
 	object_type TEXT NOT NULL,
+	creation_ns INTEGER NOT NULL DEFAULT 0,
+	modified_ns INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (list_id, name_lower)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_routine_list_name ON routine_list_entry_cache (name_lower);
@@ -148,6 +154,8 @@ CREATE TABLE IF NOT EXISTS model_list_entry_cache (
 	name_lower  TEXT NOT NULL,
 	name        TEXT NOT NULL,
 	object_type TEXT NOT NULL,
+	creation_ns INTEGER NOT NULL DEFAULT 0,
+	modified_ns INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (list_id, name_lower)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_model_list_name ON model_list_entry_cache (name_lower);
@@ -178,6 +186,8 @@ CREATE TABLE IF NOT EXISTS dataset_list_entry_cache (
 	location       TEXT NOT NULL DEFAULT '',
 	dataset_type   TEXT NOT NULL DEFAULT '',
 	fetched_at     INTEGER NOT NULL,
+	creation_ns    INTEGER NOT NULL DEFAULT 0,
+	modified_ns    INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (project_lower, dataset_lower)
 );
 CREATE INDEX IF NOT EXISTS idx_dataset_list_entry_dataset
@@ -820,6 +830,7 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 		return
 	}
 
+	times := timesFromMeta(meta)
 	c.writeCompressed(raw, now, func(ctx context.Context, db *sql.DB, payload []byte) error {
 		tx, txErr := db.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -836,8 +847,8 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			`INSERT INTO table_cache (
 				project_lower, dataset_lower, table_lower,
 				project, dataset, table_name, table_type, friendly_name, friendly_lower,
-				shard_base_lower, payload, fetched_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				shard_base_lower, payload, fetched_at, creation_ns, modified_ns
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(project_lower, dataset_lower, table_lower) DO UPDATE SET
 				project          = excluded.project,
 				dataset          = excluded.dataset,
@@ -847,7 +858,9 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 				friendly_lower   = excluded.friendly_lower,
 				shard_base_lower = excluded.shard_base_lower,
 				payload          = excluded.payload,
-				fetched_at       = excluded.fetched_at`,
+				fetched_at       = excluded.fetched_at,
+				creation_ns      = excluded.creation_ns,
+				modified_ns      = excluded.modified_ns`,
 			projLower,
 			dsLower,
 			tblLower,
@@ -860,6 +873,8 @@ func (c *diskCache) putTable(meta *TableMeta, now time.Time) {
 			shardBaseLowerOf(meta.Ref.Table, meta.Type),
 			payload,
 			now.UnixNano(),
+			times.created,
+			times.modified,
 		); execErr != nil {
 			return execErr
 		}
@@ -1027,7 +1042,7 @@ func (c *diskCache) listTableSummaries(project, dataset string, now time.Time) [
 func queryDiskTableSummaries(ctx context.Context, db *sql.DB, project, dataset string, cutoff int64) ([]TableSummary, error) {
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT project, dataset, table_name, table_type, friendly_name
+		`SELECT project, dataset, table_name, table_type, friendly_name, creation_ns, modified_ns
 		   FROM table_cache
 		  WHERE project_lower = ?
 		    AND dataset_lower = ?
@@ -1043,8 +1058,11 @@ func queryDiskTableSummaries(ctx context.Context, db *sql.DB, project, dataset s
 
 	var out []TableSummary
 	for rows.Next() {
-		var proj, ds, tbl, typ, friendly string
-		if scanErr := rows.Scan(&proj, &ds, &tbl, &typ, &friendly); scanErr != nil || tbl == "" {
+		var (
+			proj, ds, tbl, typ, friendly string
+			createdNS, modifiedNS        int64
+		)
+		if scanErr := rows.Scan(&proj, &ds, &tbl, &typ, &friendly, &createdNS, &modifiedNS); scanErr != nil || tbl == "" {
 			continue
 		}
 
@@ -1057,6 +1075,8 @@ func queryDiskTableSummaries(ctx context.Context, db *sql.DB, project, dataset s
 			Ref:          TableRef{Project: proj, Dataset: ds, Table: tbl},
 			Type:         tableType,
 			FriendlyName: friendly,
+			CreationTime: nsToTime(createdNS),
+			ModifiedTime: nsToTime(modifiedNS),
 		})
 	}
 

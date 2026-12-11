@@ -168,6 +168,8 @@ func normalizeDatasetSummaries(project string, datasets []DatasetSummary) []Data
 			Location:     strings.TrimSpace(ds.Location),
 			Type:         strings.ToUpper(strings.TrimSpace(ds.Type)),
 			Labels:       normalizeLabels(ds.Labels),
+			CreationTime: truncTime(ds.CreationTime),
+			ModifiedTime: truncTime(ds.ModifiedTime),
 		})
 	}
 

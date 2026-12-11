@@ -14,9 +14,13 @@ const (
 
 // ObjectSummary holds a routine or model name within its dataset. Type is the
 // optional BigQuery routineType (e.g. PROCEDURE) or modelType (e.g. PCA).
+// CreationTime and ModifiedTime are the routines.list or models.list
+// creationTime and lastModifiedTime; zero means unknown.
 type ObjectSummary struct {
-	Name string `json:"name"`
-	Type string `json:"type,omitempty"`
+	Name         string    `json:"name"`
+	Type         string    `json:"type,omitempty"`
+	CreationTime time.Time `json:"creationTime,omitzero"`
+	ModifiedTime time.Time `json:"modifiedTime,omitzero"`
 }
 
 // PutRoutineList replaces the dataset's routine listing for catalog search.
@@ -117,6 +121,8 @@ func normalizeObjectList(entries []ObjectSummary, limit int) ([]ObjectSummary, b
 
 		seen[key] = struct{}{}
 		entry.Type = clampUTF8Bytes(strings.ToUpper(strings.TrimSpace(entry.Type)), maxObjectSummaryTypeBytes)
+		entry.CreationTime = truncTime(entry.CreationTime)
+		entry.ModifiedTime = truncTime(entry.ModifiedTime)
 		out = append(out, entry)
 	}
 

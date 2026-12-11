@@ -103,7 +103,8 @@ func normalizeTableSummaries(project, dataset string, tables []TableSummary) []T
 			Ref:          ref,
 			Type:         ts.Type,
 			FriendlyName: ts.FriendlyName,
-			CreationTime: ts.CreationTime,
+			CreationTime: truncTime(ts.CreationTime),
+			ModifiedTime: truncTime(ts.ModifiedTime),
 			Labels:       normalizeLabels(ts.Labels),
 		})
 	}
@@ -127,7 +128,10 @@ func mergeNormalizedTableSummary(dst *TableSummary, src TableSummary) {
 		dst.FriendlyName = src.FriendlyName
 	}
 	if dst.CreationTime.IsZero() && !src.CreationTime.IsZero() {
-		dst.CreationTime = src.CreationTime
+		dst.CreationTime = truncTime(src.CreationTime)
+	}
+	if src.ModifiedTime.After(dst.ModifiedTime) {
+		dst.ModifiedTime = truncTime(src.ModifiedTime)
 	}
 	if len(dst.Labels) == 0 && len(src.Labels) > 0 {
 		dst.Labels = normalizeLabels(src.Labels)
@@ -203,10 +207,13 @@ func (s *Store) collectMemTableMatchesLocked(
 			continue
 		}
 
+		times := timesFromMeta(entry.meta)
 		mergeSearchSummary(byFull, TableSummary{
 			Ref:          ref,
 			Type:         entry.meta.Type,
 			FriendlyName: entry.meta.FriendlyName,
+			CreationTime: times.createdTime(),
+			ModifiedTime: times.modifiedTime(),
 			Labels:       normalizeLabels(entry.meta.Labels),
 		})
 	}
@@ -284,6 +291,8 @@ func mergeSearchSummary(byFull map[string]TableSummary, ts TableSummary) {
 			existing.Labels = normalizeLabels(ts.Labels)
 		}
 
+		merged := mergeHitTimes(timesOf(existing.CreationTime, existing.ModifiedTime), timesOf(ts.CreationTime, ts.ModifiedTime))
+		existing.CreationTime, existing.ModifiedTime = merged.createdTime(), merged.modifiedTime()
 		byFull[k] = existing
 
 		return
@@ -409,7 +418,7 @@ func (c *diskCache) replaceTableListEntriesTx(
 		)
 	}
 
-	return insertTableListEntriesTx(ctx, tx, project, dataset, tables[:limit], fetchedAt)
+	return insertTableListEntriesTx(ctx, tx, project, dataset, tables[:limit], fetchedAt, nil)
 }
 
 type tableListBlobRow struct {
@@ -596,7 +605,7 @@ func buildDiskPrefixQuery(table, lowerQuery, upper string, hasUpper bool, cutoff
 	switch table {
 	case "table_cache":
 		if hasUpper {
-			return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+			return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 			          FROM table_cache
 			         WHERE table_lower >= ? AND table_lower < ?
 			           AND fetched_at >= ?
@@ -605,7 +614,7 @@ func buildDiskPrefixQuery(table, lowerQuery, upper string, hasUpper bool, cutoff
 			         LIMIT ?`, []any{lowerQuery, upper, cutoff, sqlLimit}
 		}
 
-		return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 		          FROM table_cache
 		         WHERE table_lower >= ?
 		           AND fetched_at >= ?
@@ -614,7 +623,7 @@ func buildDiskPrefixQuery(table, lowerQuery, upper string, hasUpper bool, cutoff
 		         LIMIT ?`, []any{lowerQuery, cutoff, sqlLimit}
 	case "table_list_entry_cache":
 		if hasUpper {
-			return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+			return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 			          FROM table_list_entry_cache
 			         WHERE table_lower >= ? AND table_lower < ?
 			           AND fetched_at >= ?
@@ -623,7 +632,7 @@ func buildDiskPrefixQuery(table, lowerQuery, upper string, hasUpper bool, cutoff
 			         LIMIT ?`, []any{lowerQuery, upper, cutoff, sqlLimit}
 		}
 
-		return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		return `SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 		          FROM table_list_entry_cache
 		         WHERE table_lower >= ?
 		           AND fetched_at >= ?
@@ -648,7 +657,7 @@ func (c *diskCache) queryDiskSubstringMatches(
 		ctx,
 		db,
 		byFull,
-		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 		   FROM table_cache
 		  WHERE instr(table_lower, ?) > 1
 		    AND fetched_at >= ?
@@ -665,7 +674,7 @@ func (c *diskCache) queryDiskSubstringMatches(
 		ctx,
 		db,
 		byFull,
-		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at
+		`SELECT project, dataset, table_name, table_type, friendly_name, fetched_at, creation_ns, modified_ns
 		   FROM table_list_entry_cache
 		  WHERE instr(table_lower, ?) > 1
 		    AND fetched_at >= ?
@@ -697,10 +706,10 @@ func (c *diskCache) scanDiskSearchQuery(
 
 	for rows.Next() {
 		var (
-			proj, ds, tbl, typ, friendly string
-			fetchedAt                    int64
+			proj, ds, tbl, typ, friendly     string
+			fetchedAt, createdNS, modifiedNS int64
 		)
-		if scanErr := rows.Scan(&proj, &ds, &tbl, &typ, &friendly, &fetchedAt); scanErr != nil {
+		if scanErr := rows.Scan(&proj, &ds, &tbl, &typ, &friendly, &fetchedAt, &createdNS, &modifiedNS); scanErr != nil {
 			continue
 		}
 
@@ -721,6 +730,8 @@ func (c *diskCache) scanDiskSearchQuery(
 			Ref:          TableRef{Project: proj, Dataset: ds, Table: tbl},
 			Type:         tableType,
 			FriendlyName: friendly,
+			CreationTime: nsToTime(createdNS),
+			ModifiedTime: nsToTime(modifiedNS),
 		})
 	}
 
