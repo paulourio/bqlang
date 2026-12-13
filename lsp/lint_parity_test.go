@@ -84,7 +84,7 @@ BQP003 = "info"
 			filename: "proc_and_gql.sql",
 			sql: strings.Join([]string{
 				"FOR r IN (SELECT user_id FROM users) DO UPDATE orders SET order_status = 'X' WHERE user_id = r.user_id AND order_dt >= DATE '2026-03-01' AND customer_id = 1; END FOR;",
-				"BEGIN BEGIN TRANSACTION; UPDATE users SET country = 'US' WHERE user_id = 1; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;",
+				"BEGIN SELECT 1; BEGIN TRANSACTION; UPDATE users SET country = 'US' WHERE user_id = 1; EXCEPTION WHEN ERROR THEN ROLLBACK TRANSACTION; END;",
 				"CREATE OR REPLACE MODEL m TRANSFORM (ML.STANDARD_SCALER(x) AS sx, y) OPTIONS (model_type = 'LINEAR_REG', input_label_cols = ['y']) AS (SELECT x, y FROM tbl_m);",
 				"SELECT node_id FROM GRAPH_TABLE (g MATCH (a)-[e]->*(b) RETURN a.id AS node_id);",
 				"SELECT n FROM GRAPH_TABLE (g MATCH (n:Account) RETURN n);",

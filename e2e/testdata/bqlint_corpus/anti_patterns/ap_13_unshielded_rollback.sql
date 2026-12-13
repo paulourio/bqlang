@@ -11,6 +11,11 @@ BEGIN
    WHERE account_id = 'B';
 
   COMMIT TRANSACTION;
+
+  INSERT INTO `fin_ledger_04_anl.audit_log`
+    (event_ts)
+  VALUES
+    (CURRENT_TIMESTAMP());
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
 

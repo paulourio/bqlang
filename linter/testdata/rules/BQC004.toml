@@ -4,11 +4,79 @@ rule = "BQC004"
 # 2026-11-28: a handler ROLLBACK with no active transaction fails with "There
 # is no active transaction to rollback" and that error replaces the original
 # one; an inner BEGIN ... EXCEPTION block does not catch it; @@in_transaction
-# does not exist; a BOOL variable set around the transaction guards the
+# does not exist; a handler ROLLBACK when BEGIN TRANSACTION starts the block
+# and nothing fallible runs after COMMIT TRANSACTION always sees an active
+# transaction; otherwise a BOOL variable set around the transaction guards the
 # rollback in every position of the error.
 
 [[cases]]
-description = "Bare ROLLBACK TRANSACTION inside EXCEPTION WHEN ERROR THEN triggers BQC004"
+description = "Tightly scoped BEGIN TRANSACTION ... COMMIT TRANSACTION with direct ROLLBACK in EXCEPTION is exempt"
+kind = "negative"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  SELECT @@error.message;
+  ROLLBACK TRANSACTION;
+  RAISE;
+END;
+"""
+
+[[cases]]
+description = "Leading infallible DECLARE statements before BEGIN TRANSACTION remain exempt"
+kind = "negative"
+input = """
+BEGIN
+  DECLARE affected INT64;
+  DECLARE retries INT64 DEFAULT 0;
+  DECLARE offset_val INT64 DEFAULT -1;
+  DECLARE tags ARRAY<STRING> DEFAULT ['a', 'b'];
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Early ROLLBACK TRANSACTION followed immediately by RETURN keeps the handler safe"
+kind = "negative"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  IF @@row_count = 0 THEN
+    ROLLBACK TRANSACTION;
+    RETURN;
+  END IF;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Terminal IF choosing COMMIT or ROLLBACK as the last statement is exempt"
+kind = "negative"
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  IF @@row_count = 1 THEN
+    COMMIT TRANSACTION;
+  ELSE
+    ROLLBACK TRANSACTION;
+  END IF;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Statement after COMMIT TRANSACTION with bare ROLLBACK in EXCEPTION triggers BQC004"
 kind = "positive"
 expect_count = 1
 expect_severity = "warning"
@@ -17,6 +85,102 @@ BEGIN
   BEGIN TRANSACTION;
   UPDATE users SET country = 'US' WHERE user_id = 1;
   COMMIT TRANSACTION;
+  INSERT INTO audit_log (event_ts) VALUES (CURRENT_TIMESTAMP());
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Statement before BEGIN TRANSACTION with bare ROLLBACK in EXCEPTION triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  SELECT ERROR('before');
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Fallible DECLARE default expression before BEGIN TRANSACTION triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  DECLARE n INT64 DEFAULT (SELECT 1 / 0);
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = n;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Block without BEGIN TRANSACTION triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Early ROLLBACK followed by RAISE inside the transaction triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  IF @@row_count = 0 THEN
+    ROLLBACK TRANSACTION;
+    RAISE USING MESSAGE = 'missing user';
+  END IF;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "Conditional COMMIT before a following statement triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  BEGIN TRANSACTION;
+  IF TRUE THEN
+    COMMIT TRANSACTION;
+  END IF;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+END;
+"""
+
+[[cases]]
+description = "COMMIT inside a loop triggers BQC004"
+kind = "positive"
+expect_count = 1
+input = """
+BEGIN
+  DECLARE i INT64 DEFAULT 0;
+  BEGIN TRANSACTION;
+  WHILE i < 2 DO
+    UPDATE users SET country = 'US' WHERE user_id = i;
+    COMMIT TRANSACTION;
+    SET i = i + 1;
+  END WHILE;
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
 END;
@@ -31,6 +195,7 @@ BEGIN
   BEGIN TRANSACTION;
   UPDATE users SET country = 'US' WHERE user_id = 1;
   COMMIT TRANSACTION;
+  SELECT ERROR('after');
 EXCEPTION WHEN ERROR THEN
   BEGIN
     ROLLBACK TRANSACTION;
@@ -45,6 +210,7 @@ kind = "positive"
 expect_count = 1
 input = """
 BEGIN
+  SELECT ERROR('before');
   BEGIN TRANSACTION;
   INSERT INTO orders (order_id) VALUES (1);
   COMMIT TRANSACTION;
@@ -56,16 +222,18 @@ END;
 """
 
 [[cases]]
-description = "ROLLBACK guarded by a script variable, bare or compared with TRUE, is exempt"
+description = "ROLLBACK guarded by a script variable, bare or compared with TRUE, is exempt even with work outside the transaction"
 kind = "negative"
 input = """
 DECLARE in_tx BOOL DEFAULT FALSE;
 BEGIN
+  SELECT ERROR('before');
   BEGIN TRANSACTION;
   SET in_tx = TRUE;
   INSERT INTO orders (order_id) VALUES (1);
   COMMIT TRANSACTION;
   SET in_tx = FALSE;
+  SELECT ERROR('after');
 EXCEPTION WHEN ERROR THEN
   IF in_tx THEN
     ROLLBACK TRANSACTION;
@@ -84,6 +252,7 @@ expect_count = 3
 input = """
 DECLARE in_tx BOOL DEFAULT FALSE;
 BEGIN
+  SELECT ERROR('before');
   BEGIN TRANSACTION;
   SET in_tx = TRUE;
   INSERT INTO orders (order_id) VALUES (1);
@@ -111,6 +280,7 @@ expect_count = 1
 input = """
 {% if true %}
 BEGIN
+  SELECT ERROR('before');
   BEGIN TRANSACTION;
   UPDATE users SET country = 'US' WHERE user_id = 1;
   COMMIT TRANSACTION;
@@ -121,13 +291,15 @@ END;
 """
 
 [[cases]]
-description = "Pipe query in BEGIN TRANSACTION with unguarded ROLLBACK triggers BQC004"
+description = "Pipe query outside BEGIN TRANSACTION with unguarded ROLLBACK triggers BQC004"
 kind = "pipe"
 expect_count = 1
 input = """
 BEGIN
-  BEGIN TRANSACTION;
   FROM users |> SELECT user_id;
+  BEGIN TRANSACTION;
+  UPDATE users SET country = 'US' WHERE user_id = 1;
+  COMMIT TRANSACTION;
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
 END;
@@ -142,6 +314,7 @@ BEGIN
   BEGIN TRANSACTION;
   UPDATE users SET country = 'US' WHERE user_id = 1;
   COMMIT TRANSACTION;
+  SELECT ERROR('after');
 EXCEPTION WHEN ERROR THEN
   ROLLBACK TRANSACTION;
 END;

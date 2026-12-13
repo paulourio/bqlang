@@ -1205,11 +1205,17 @@ func mergeStmtMatchesASTNode(
 // with "There is no active transaction to rollback", and that error replaces
 // the one the handler caught. Neither an inner BEGIN ... EXCEPTION block,
 // which cannot catch that error, nor @@in_transaction, which BigQuery does
-// not define, avoids it. The rule therefore accepts only a rollback guarded
-// by a script variable, as in IF in_tx THEN ROLLBACK TRANSACTION.
+// not define, avoids it.
 //
-// There is no autofix: the working rewrite declares a variable at the top of
-// the script and sets it around the transaction, edits far from the finding.
+// A rollback is safe when either:
+//   - the enclosing BEGIN ... EXCEPTION block starts with BEGIN TRANSACTION
+//     (preceded only by infallible DECLARE statements) and never runs any
+//     fallible statement after COMMIT TRANSACTION or ROLLBACK TRANSACTION, or
+//   - a script variable guards the rollback (IF in_tx THEN ROLLBACK TRANSACTION).
+//
+// There is no autofix: the working rewrite either narrows the BEGIN ... EXCEPTION
+// block around the transaction or declares and updates a BOOL variable far from
+// the finding.
 func checkBQC004Node(ctx *ASTContext, nodeIdx uint32) {
 	if ctx == nil || ctx.FlatAST == nil {
 		return
@@ -1225,7 +1231,7 @@ func checkBQC004Node(ctx *ASTContext, nodeIdx uint32) {
 		Span: nodeSpan(a, nodeIdx),
 		Message: "ROLLBACK TRANSACTION in an exception handler fails when no transaction is active, " +
 			"as after an error before BEGIN TRANSACTION or after COMMIT TRANSACTION, and its error replaces the original one; " +
-			"set a BOOL variable after BEGIN TRANSACTION, clear it after COMMIT TRANSACTION, and roll back only IF it is TRUE",
+			"wrap only the transaction in BEGIN ... EXCEPTION, or guard ROLLBACK with a BOOL variable set after BEGIN TRANSACTION and cleared after COMMIT TRANSACTION",
 	})
 }
 
@@ -1237,12 +1243,233 @@ func isUnguardedRollbackInException(a *sqlir.FlatAST, rbIdx uint32) bool {
 				return false
 			}
 		case googlesql.ASTNodeKindAstExceptionHandler:
+			return !exceptionHandlerAlwaysHasActiveTx(a, cur)
+		default:
+		}
+	}
+
+	return false
+}
+
+// exceptionHandlerAlwaysHasActiveTx reports whether every fallible statement in
+// the BEGIN ... EXCEPTION block owning handlerIdx executes with an active
+// transaction: the body begins with BEGIN TRANSACTION (preceded only by
+// infallible DECLARE statements) and no fallible statement can run after a
+// COMMIT TRANSACTION or ROLLBACK TRANSACTION.
+func exceptionHandlerAlwaysHasActiveTx(a *sqlir.FlatAST, handlerIdx uint32) bool {
+	handlerList := a.Nodes[handlerIdx].Parent
+	if handlerList == sqlir.InvalidNode || a.Kind(handlerList) != googlesql.ASTNodeKindAstExceptionHandlerList {
+		return false
+	}
+
+	blockIdx := a.Nodes[handlerList].Parent
+	if blockIdx == sqlir.InvalidNode || a.Kind(blockIdx) != googlesql.ASTNodeKindAstBeginEndBlock {
+		return false
+	}
+
+	bodyList := a.ChildByKind(blockIdx, googlesql.ASTNodeKindAstStatementList)
+	if bodyList == sqlir.InvalidNode {
+		return false
+	}
+
+	stmt := a.Nodes[bodyList].FirstChild
+	for stmt != sqlir.InvalidNode && isInfallibleDeclare(a, stmt) {
+		stmt = a.Nodes[stmt].NextSibling
+	}
+
+	if stmt == sqlir.InvalidNode || a.Kind(stmt) != googlesql.ASTNodeKindAstBeginStatement {
+		return false
+	}
+
+	return stmtListKeepsTxActive(a, a.Nodes[stmt].NextSibling, false)
+}
+
+func isInfallibleDeclare(a *sqlir.FlatAST, stmt uint32) bool {
+	if a.Kind(stmt) != googlesql.ASTNodeKindAstVariableDeclaration {
+		return false
+	}
+
+	for c := a.Nodes[stmt].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstIdentifierList,
+			googlesql.ASTNodeKindAstSimpleType,
+			googlesql.ASTNodeKindAstArrayType,
+			googlesql.ASTNodeKindAstStructType,
+			googlesql.ASTNodeKindAstRangeType,
+			googlesql.ASTNodeKindAstMapType,
+			googlesql.ASTNodeKindAstFunctionType:
+		default:
+			if !isInfallibleLiteralExpr(a, c) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func isInfallibleLiteralExpr(a *sqlir.FlatAST, exprID uint32) bool {
+	if exprID == sqlir.InvalidNode {
+		return false
+	}
+
+	switch a.Kind(exprID) {
+	case googlesql.ASTNodeKindAstIntLiteral,
+		googlesql.ASTNodeKindAstFloatLiteral,
+		googlesql.ASTNodeKindAstNumericLiteral,
+		googlesql.ASTNodeKindAstBignumericLiteral,
+		googlesql.ASTNodeKindAstStringLiteral,
+		googlesql.ASTNodeKindAstBytesLiteral,
+		googlesql.ASTNodeKindAstBooleanLiteral,
+		googlesql.ASTNodeKindAstNullLiteral,
+		googlesql.ASTNodeKindAstDateOrTimeLiteral,
+		googlesql.ASTNodeKindAstJsonLiteral,
+		googlesql.ASTNodeKindAstRangeLiteral:
+		return true
+	case googlesql.ASTNodeKindAstUnaryExpression:
+		return isInfallibleLiteralExpr(a, a.Nodes[exprID].FirstChild)
+	case googlesql.ASTNodeKindAstArrayConstructor:
+		for c := a.Nodes[exprID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+			if a.Kind(c) == googlesql.ASTNodeKindAstArrayType {
+				continue
+			}
+
+			if !isInfallibleLiteralExpr(a, c) {
+				return false
+			}
+		}
+
+		return true
+	default:
+		return false
+	}
+}
+
+func subtreeHasTxControl(a *sqlir.FlatAST, root uint32) bool {
+	end := a.Nodes[root].SubtreeEnd
+	for i := root; i < end; i++ {
+		switch a.Kind(i) {
+		case googlesql.ASTNodeKindAstBeginStatement,
+			googlesql.ASTNodeKindAstCommitStatement,
+			googlesql.ASTNodeKindAstRollbackStatement:
 			return true
 		default:
 		}
 	}
 
 	return false
+}
+
+// stmtListKeepsTxActive reports whether every statement reachable from
+// firstStmt (entered with an active transaction) runs while the transaction is
+// still open. hasOuterContinuation is true when normal completion of this list
+// continues into a following statement or loop iteration.
+func stmtListKeepsTxActive(a *sqlir.FlatAST, firstStmt uint32, hasOuterContinuation bool) bool {
+	for stmt := firstStmt; stmt != sqlir.InvalidNode; stmt = a.Nodes[stmt].NextSibling {
+		next := a.Nodes[stmt].NextSibling
+		hasFollowing := hasOuterContinuation
+		if next != sqlir.InvalidNode {
+			hasFollowing = a.Kind(next) != googlesql.ASTNodeKindAstReturnStatement
+		}
+
+		kind := a.Kind(stmt)
+		if kind == googlesql.ASTNodeKindAstReturnStatement {
+			return true
+		}
+
+		if kind == googlesql.ASTNodeKindAstCommitStatement || kind == googlesql.ASTNodeKindAstRollbackStatement {
+			return !hasFollowing
+		}
+
+		if !stmtKeepsTxActive(a, stmt, kind, hasFollowing) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func stmtKeepsTxActive(a *sqlir.FlatAST, stmt uint32, kind googlesql.ASTNodeKind, hasFollowing bool) bool {
+	if kind == googlesql.ASTNodeKindAstBeginStatement {
+		return false
+	}
+
+	if !subtreeHasTxControl(a, stmt) {
+		return true
+	}
+
+	switch kind {
+	case googlesql.ASTNodeKindAstIfStatement:
+		return ifStmtKeepsTxActive(a, stmt, hasFollowing)
+	case googlesql.ASTNodeKindAstCaseStatement:
+		return caseStmtKeepsTxActive(a, stmt, hasFollowing)
+	case googlesql.ASTNodeKindAstBeginEndBlock:
+		if a.ChildByKind(stmt, googlesql.ASTNodeKindAstExceptionHandlerList) != sqlir.InvalidNode {
+			return false
+		}
+
+		innerBody := a.ChildByKind(stmt, googlesql.ASTNodeKindAstStatementList)
+
+		return innerBody != sqlir.InvalidNode && stmtListKeepsTxActive(a, a.Nodes[innerBody].FirstChild, hasFollowing)
+	case googlesql.ASTNodeKindAstWhileStatement,
+		googlesql.ASTNodeKindAstForInStatement,
+		googlesql.ASTNodeKindAstRepeatStatement:
+		loopBody := a.ChildByKind(stmt, googlesql.ASTNodeKindAstStatementList)
+
+		return loopBody != sqlir.InvalidNode && stmtListKeepsTxActive(a, a.Nodes[loopBody].FirstChild, true)
+	default:
+		return false
+	}
+}
+
+func ifStmtKeepsTxActive(a *sqlir.FlatAST, ifID uint32, hasFollowing bool) bool {
+	for c := a.Nodes[ifID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstStatementList:
+			if !stmtListKeepsTxActive(a, a.Nodes[c].FirstChild, hasFollowing) {
+				return false
+			}
+		case googlesql.ASTNodeKindAstElseifClauseList:
+			for ec := a.Nodes[c].FirstChild; ec != sqlir.InvalidNode; ec = a.Nodes[ec].NextSibling {
+				if a.Kind(ec) != googlesql.ASTNodeKindAstElseifClause {
+					continue
+				}
+
+				listID := a.ChildByKind(ec, googlesql.ASTNodeKindAstStatementList)
+				if listID != sqlir.InvalidNode && !stmtListKeepsTxActive(a, a.Nodes[listID].FirstChild, hasFollowing) {
+					return false
+				}
+			}
+		default:
+		}
+	}
+
+	return true
+}
+
+func caseStmtKeepsTxActive(a *sqlir.FlatAST, caseID uint32, hasFollowing bool) bool {
+	for c := a.Nodes[caseID].FirstChild; c != sqlir.InvalidNode; c = a.Nodes[c].NextSibling {
+		switch a.Kind(c) {
+		case googlesql.ASTNodeKindAstWhenThenClauseList:
+			for wc := a.Nodes[c].FirstChild; wc != sqlir.InvalidNode; wc = a.Nodes[wc].NextSibling {
+				if a.Kind(wc) != googlesql.ASTNodeKindAstWhenThenClause {
+					continue
+				}
+
+				listID := a.ChildByKind(wc, googlesql.ASTNodeKindAstStatementList)
+				if listID != sqlir.InvalidNode && !stmtListKeepsTxActive(a, a.Nodes[listID].FirstChild, hasFollowing) {
+					return false
+				}
+			}
+		case googlesql.ASTNodeKindAstStatementList:
+			if !stmtListKeepsTxActive(a, a.Nodes[c].FirstChild, hasFollowing) {
+				return false
+			}
+		default:
+		}
+	}
+
+	return true
 }
 
 // isVariableGuardedBranch reports whether listID is the THEN branch of an IF
