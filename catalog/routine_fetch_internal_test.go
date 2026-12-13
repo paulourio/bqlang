@@ -234,3 +234,135 @@ func TestStoreRoutineCacheBoundsAndRefresh(t *testing.T) {
 	_, ok = store.GetRoutine(staticRef)
 	assert.True(t, ok, "RefreshAll preserves static PutRoutine entries")
 }
+
+func TestStoredUDFsTVFsInfoSchemaAndExternalPseudoCols(t *testing.T) {
+	t.Parallel()
+
+	// Verify DecodeRoutineJSON reads returnType and returnTableType.
+	scalarJSON := []byte(`{
+		"routineType": "SCALAR_FUNCTION",
+		"arguments": [{"name": "x", "argumentKind": "FIXED_TYPE", "dataType": {"typeKind": "INT64"}}],
+		"returnType": {"typeKind": "INT64"}
+	}`)
+	scalarMeta, err := DecodeRoutineJSON(scalarJSON, TableRef{Project: "p1", Dataset: "d1", Table: "double_it"})
+	require.NoError(t, err)
+	require.NotNil(t, scalarMeta.ReturnType)
+	assert.Equal(t, "INT64", scalarMeta.ReturnType.SQLType())
+
+	tvfJSON := []byte(`{
+		"routineType": "TABLE_VALUED_FUNCTION",
+		"arguments": [{"name": "min_id", "argumentKind": "FIXED_TYPE", "dataType": {"typeKind": "INT64"}}],
+		"returnTableType": {"columns": [
+			{"name": "id", "type": {"typeKind": "INT64"}},
+			{"name": "label", "type": {"typeKind": "STRING"}}
+		]}
+	}`)
+	tvfMeta, err := DecodeRoutineJSON(tvfJSON, TableRef{Project: "p1", Dataset: "d1", Table: "fetch_items"})
+	require.NoError(t, err)
+	require.Len(t, tvfMeta.ReturnColumns, 2)
+	assert.Equal(t, "id", tvfMeta.ReturnColumns[0].Name)
+	assert.Equal(t, "STRING", tvfMeta.ReturnColumns[1].SQLType())
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "p1"
+	opts.DefaultDataset = "d1"
+	opts.BigQueryAPIEnabled = false
+	opts.CacheDir = ""
+
+	store, err := NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	store.PutTable(&TableMeta{
+		Ref:  TableRef{Project: "p1", Dataset: "d1", Table: "users"},
+		Type: TableTypeTable,
+		Schema: []ColumnMeta{
+			{Name: "user_id", Type: "INT64"},
+			{Name: "created_ts", Type: "TIMESTAMP"},
+		},
+	})
+	store.PutTable(&TableMeta{
+		Ref:  TableRef{Project: "p1", Dataset: "d1", Table: "ext_logs"},
+		Type: TableTypeExternal,
+		Schema: []ColumnMeta{
+			{Name: "id", Type: "INT64"},
+		},
+	})
+	store.PutRoutine(scalarMeta)
+	store.PutRoutine(tvfMeta)
+	store.MarkRoutineNotFound(TableRef{Project: "p1", Dataset: "d1", Table: "gone_udf"})
+	store.MarkRoutineNotFound(TableRef{Project: "p1", Dataset: "d1", Table: "gone_tvf"})
+
+	lang := DefaultLSPLanguageOptions()
+	ao, err := googlesql.NewAnalyzerOptions(lang)
+	require.NoError(t, err)
+
+	cat, err := NewCatalogForAnalysis(store, lang, nil)
+	require.NoError(t, err)
+
+	analyze := func(sql string) error {
+		var aErr error
+		wasm.WithLock(func() {
+			_, aErr = googlesql.AnalyzeStatement(sql, ao, cat.GoogleSQLCatalog(), cat.TypeFactory())
+		})
+
+		return aErr
+	}
+
+	// Fetched stored UDF & TVF validate return types and signatures.
+	require.NoError(t, analyze("SELECT d1.double_it(user_id) + 1 FROM users"))
+	require.ErrorContains(t, analyze("SELECT STARTS_WITH(d1.double_it(user_id), 'a') FROM users"), "STARTS_WITH")
+	require.NoError(t, analyze("SELECT id, label FROM d1.fetch_items(10)"))
+	require.ErrorContains(t, analyze("SELECT nope FROM d1.fetch_items(10)"), "Unrecognized name: nope")
+
+	// Confirmed-404 stored UDF & TVF still report not found.
+	require.ErrorContains(t, analyze("SELECT d1.gone_udf(1)"), "function not found")
+	require.ErrorContains(t, analyze("SELECT * FROM d1.gone_tvf(1)"), "table-valued function not found")
+
+	// Unprefetched dataset-qualified UDF & TVF stub cleanly while unknown built-ins still error.
+	require.NoError(t, analyze("SELECT d1.unfetched_udf(user_id) FROM users"))
+	require.NoError(t, analyze("SELECT `p1.d1.unfetched_udf`(user_id) FROM users"))
+	require.NoError(t, analyze("SELECT * FROM d1.unfetched_tvf(1)"))
+	require.ErrorContains(t, analyze("SELECT totally_unknown_scalar(1)"), "function not found")
+	require.ErrorContains(t, analyze("SELECT ML.NO_SUCH_ML_FN(1)"), "function not found")
+
+	// Built-in BigQuery TVFs: EXTERNAL_QUERY, APPENDS, CHANGES, GAP_FILL, ML.*.
+	for _, q := range []string{
+		"SELECT * FROM EXTERNAL_QUERY('p1.us.conn', 'SELECT 1')",
+		"SELECT * FROM APPENDS(TABLE users, TIMESTAMP '2026-01-01 00:00:00 UTC', NULL)",
+		"SELECT * FROM CHANGES(TABLE users, TIMESTAMP '2026-01-01 00:00:00 UTC', NULL)",
+		"SELECT * FROM GAP_FILL(TABLE users, 'created_ts', INTERVAL 1 HOUR)",
+		"SELECT * FROM ML.WEIGHTS(MODEL d1.m1)",
+		"SELECT * FROM ML.TRAINING_INFO(MODEL d1.m1)",
+		"SELECT * FROM ML.EXPLAIN_PREDICT(MODEL d1.m1, TABLE users)",
+		"SELECT * FROM ML.GENERATE_EMBEDDING(MODEL d1.m1, TABLE users)",
+	} {
+		require.NoError(t, analyze(q), "query: %s", q)
+	}
+
+	// External table _FILE_NAME pseudo-column, connections, and sequences.
+	require.NoError(t, analyze("SELECT id, _FILE_NAME FROM ext_logs"))
+	connMark := cat.Mark()
+	connErr := analyze("CREATE FUNCTION d1.pyf(x INT64) RETURNS INT64 REMOTE WITH CONNECTION `p1.us.conn` OPTIONS (endpoint = 'https://example.com')")
+	if connErr != nil {
+		assert.True(t, cat.IsApproximationError(connMark, connErr, func() ApproximationContext { return ApproximationContext{} }),
+			"unexpected connection error: %v", connErr)
+	}
+
+	// 4-part INFORMATION_SCHEMA paths record an unresolved miss so semantic errors suppress them
+	// even across repeated statements in the same script.
+	for _, tc := range []struct {
+		sql   string
+		parts []string
+	}{
+		{"SELECT table_name FROM p1.d1.INFORMATION_SCHEMA.TABLES", []string{"p1", "d1", "INFORMATION_SCHEMA", "TABLES"}},
+		{"SELECT table_name FROM `p1.d1.INFORMATION_SCHEMA.TABLES`", []string{"`p1.d1.INFORMATION_SCHEMA.TABLES`"}},
+	} {
+		mark := cat.Mark()
+		err := analyze(tc.sql)
+		require.Error(t, err, "query: %s", tc.sql)
+		ref := TableRefFromPath(tc.parts, "p1", "d1")
+		unresolved, _ := cat.MissedRefs(mark, map[string]struct{}{ref.NormalizedKey(): {}})
+		assert.NotEmpty(t, unresolved, "INFORMATION_SCHEMA query must record unresolved ref: %s", tc.sql)
+	}
+}

@@ -58,6 +58,10 @@ func builtinTVFProfile(upperName string) tvfProfile {
 		return tvfProfile{forwardsInput: true, columns: names(), prefixes: []string{"ml_generate_text_"}}
 	case "ML.FORECAST":
 		return tvfProfile{columns: names()}
+	case "APPENDS", "CHANGES":
+		return tvfProfile{forwardsInput: true, columns: []string{"_change_type", "_change_timestamp"}}
+	case "GAP_FILL":
+		return tvfProfile{forwardsInput: true}
 	default:
 		return tvfProfile{open: true}
 	}
@@ -225,7 +229,7 @@ func (c *Catalog) IsApproximationError(mark AnalysisMark, err error, ctx func() 
 	msg := err.Error()
 	name, unknownColumn := unknownNameInError(msg)
 
-	if systemProcedureOptionalArgError(msg) {
+	if systemProcedureOptionalArgError(msg) || isUnbackedCatalogObjectError(msg) {
 		return true
 	}
 
@@ -244,6 +248,15 @@ func (c *Catalog) IsApproximationError(mark AnalysisMark, err error, ctx func() 
 	}
 
 	return false
+}
+
+// isUnbackedCatalogObjectError reports GoogleSQL errors caused by object kinds
+// that MultiCatalog does not forward and the table catalog does not store
+// (BigQuery connections and sequences).
+func isUnbackedCatalogObjectError(msg string) bool {
+	return strings.Contains(msg, "Connection not found:") ||
+		strings.Contains(msg, "Default connection not found") ||
+		strings.Contains(msg, "Sequence not found:")
 }
 
 // NamedArgumentStubs returns the upper-case names of the stubs used since

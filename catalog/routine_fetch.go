@@ -20,14 +20,20 @@ const (
 )
 
 // RoutineMeta is what routines.get tells about a BigQuery routine, carrying
-// its kind and declared argument signature for CALL validation.
+// its kind, declared argument signature, and return schema.
 type RoutineMeta struct {
 	Ref TableRef `json:"ref"`
 	// RoutineType is the API's routineType, such as PROCEDURE,
-	// SCALAR_FUNCTION, or TABLE_VALUED_FUNCTION.
+	// SCALAR_FUNCTION, AGGREGATE_FUNCTION, or TABLE_VALUED_FUNCTION.
 	RoutineType string `json:"routineType,omitempty"`
 	// Args lists the routine's declared parameters in positional order.
 	Args []RoutineArg `json:"args,omitempty"`
+	// ReturnType is the declared return type of a SCALAR_FUNCTION or
+	// AGGREGATE_FUNCTION, when present.
+	ReturnType *ColumnMeta `json:"returnType,omitempty"`
+	// ReturnColumns lists the declared output columns of a
+	// TABLE_VALUED_FUNCTION, when present.
+	ReturnColumns []ColumnMeta `json:"returnColumns,omitempty"`
 }
 
 // routineJSON is the subset of a routines.get response that RoutineMeta reads.
@@ -39,6 +45,13 @@ type routineJSON struct {
 		Mode         string           `json:"mode"`
 		DataType     *standardSQLType `json:"dataType"`
 	} `json:"arguments"`
+	ReturnType      *standardSQLType `json:"returnType"`
+	ReturnTableType *struct {
+		Columns []struct {
+			Name string           `json:"name"`
+			Type *standardSQLType `json:"type"`
+		} `json:"columns"`
+	} `json:"returnTableType"`
 }
 
 // DecodeRoutineJSON reads a routines.get response for ref.
@@ -55,21 +68,60 @@ func DecodeRoutineJSON(data []byte, ref TableRef) (*RoutineMeta, error) {
 	}
 
 	for _, arg := range raw.Arguments {
-		ra := RoutineArg{Name: arg.Name}
-		if !strings.EqualFold(arg.ArgumentKind, "ANY_TYPE") && arg.DataType != nil && !arg.DataType.isUnspecified() {
-			// An untyped ARRAY without arrayElementType cannot be mapped to a
-			// concrete ARRAY<T> without guessing STRING; leave as ANY TYPE.
-			if !strings.EqualFold(strings.TrimSpace(arg.DataType.TypeKind), "ARRAY") ||
-				(arg.DataType.ArrayElementType != nil && !arg.DataType.ArrayElementType.isUnspecified()) {
-				col := arg.DataType.column(arg.Name)
-				ra.Type = &col
+		meta.Args = append(meta.Args, decodeRoutineArg(arg.Name, arg.ArgumentKind, arg.DataType))
+	}
+
+	if col, ok := decodeConcreteSQLType("", raw.ReturnType); ok {
+		meta.ReturnType = &col
+	}
+
+	if raw.ReturnTableType != nil && len(raw.ReturnTableType.Columns) > 0 {
+		meta.ReturnColumns = make([]ColumnMeta, 0, len(raw.ReturnTableType.Columns))
+		for _, c := range raw.ReturnTableType.Columns {
+			if c.Name == "" {
+				continue
+			}
+			if col, ok := decodeConcreteSQLType(c.Name, c.Type); ok {
+				meta.ReturnColumns = append(meta.ReturnColumns, col)
 			}
 		}
-
-		meta.Args = append(meta.Args, ra)
 	}
 
 	return meta, nil
+}
+
+func decodeRoutineArg(name, kind string, dt *standardSQLType) RoutineArg {
+	ra := RoutineArg{Name: name}
+	if strings.EqualFold(kind, "ANY_TABLE") || strings.EqualFold(kind, "FIXED_TABLE") {
+		ra.IsTable = true
+
+		return ra
+	}
+
+	if strings.EqualFold(kind, "ANY_TYPE") {
+		return ra
+	}
+
+	if col, ok := decodeConcreteSQLType(name, dt); ok {
+		ra.Type = &col
+	}
+
+	return ra
+}
+
+func decodeConcreteSQLType(name string, dt *standardSQLType) (ColumnMeta, bool) {
+	if dt == nil || dt.isUnspecified() {
+		return ColumnMeta{}, false
+	}
+
+	// An untyped ARRAY without arrayElementType cannot be mapped to a concrete
+	// ARRAY<T> without guessing STRING.
+	if strings.EqualFold(strings.TrimSpace(dt.TypeKind), "ARRAY") &&
+		(dt.ArrayElementType == nil || dt.ArrayElementType.isUnspecified()) {
+		return ColumnMeta{}, false
+	}
+
+	return dt.column(name), true
 }
 
 func cloneRoutineMeta(meta *RoutineMeta) *RoutineMeta {
@@ -86,6 +138,18 @@ func cloneRoutineMeta(meta *RoutineMeta) *RoutineMeta {
 				col := cloneColumn(*arg.Type)
 				cp.Args[i].Type = &col
 			}
+		}
+	}
+
+	if meta.ReturnType != nil {
+		col := cloneColumn(*meta.ReturnType)
+		cp.ReturnType = &col
+	}
+
+	if len(meta.ReturnColumns) > 0 {
+		cp.ReturnColumns = make([]ColumnMeta, len(meta.ReturnColumns))
+		for i, col := range meta.ReturnColumns {
+			cp.ReturnColumns[i] = cloneColumn(col)
 		}
 	}
 

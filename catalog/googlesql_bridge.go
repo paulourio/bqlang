@@ -17,7 +17,7 @@ import (
 	"github.com/paulourio/bqlang/internal/wasm"
 )
 
-const maxStubArity = 8
+const maxStubArity = 16
 
 // DefaultLSPLanguageOptions returns bqlang.DefaultLanguageOptions, which
 // includes all BigQuery SQL, scripting, DDL/DML, Pipe, graph, JSON, array,
@@ -576,6 +576,8 @@ type catalogState struct {
 	keepTVFs         []any
 	keepProcs        []*googlesql.Procedure
 	keepModels       []*googlesql.SimpleModel
+	keepConnections  []*googlesql.SimpleConnection
+	keepSequences    []*googlesql.SimpleSequence
 	unresolved       map[string]TableRef
 	// tvfInputs holds the TABLE argument columns of the statement being
 	// analyzed; see Catalog.SetTVFInputs.
@@ -949,19 +951,59 @@ func (a *catalogCallbackAdapter) FindConnection(
 	path []string,
 	_ *googlesql.FindOptions,
 ) (googlesql.ConnectionNode, error) {
-	return nil, fmt.Errorf("connection not found: %s", strings.Join(path, "."))
+	return a.state.findConnection(path)
 }
 
 func (a *catalogCallbackAdapter) FindSequence(
 	path []string,
 	_ *googlesql.FindOptions,
 ) (googlesql.SequenceNode, error) {
-	return nil, fmt.Errorf("sequence not found: %s", strings.Join(path, "."))
+	return a.state.findSequence(path)
+}
+
+func (c *catalogState) findConnection(path []string) (googlesql.ConnectionNode, error) {
+	if len(path) == 0 {
+		return nil, errors.New("connection not found: empty name")
+	}
+
+	name := strings.Join(path, ".")
+	conn, err := googlesql.NewSimpleConnection(name)
+	if err != nil {
+		return nil, fmt.Errorf("NewSimpleConnection %q: %w", name, err)
+	}
+
+	c.mu.Lock()
+	c.keepConnections = append(c.keepConnections, conn)
+	c.mu.Unlock()
+
+	return conn, nil
+}
+
+func (c *catalogState) findSequence(path []string) (googlesql.SequenceNode, error) {
+	if len(path) == 0 {
+		return nil, errors.New("sequence not found: empty name")
+	}
+
+	name := strings.Join(path, ".")
+	seq, err := googlesql.NewSimpleSequence(name)
+	if err != nil {
+		return nil, fmt.Errorf("NewSimpleSequence %q: %w", name, err)
+	}
+
+	c.mu.Lock()
+	c.keepSequences = append(c.keepSequences, seq)
+	c.mu.Unlock()
+
+	return seq, nil
 }
 
 func (c *catalogState) findTable(path []string) (googlesql.TableNode, error) {
 	parts := normalizePathParts(path)
 	if len(parts) == 0 || len(parts) > 3 {
+		if ref, ok := infoSchemaTableRef(path, c.store.DefaultProject(), c.store.DefaultDataset()); ok {
+			c.recordMiss(ref)
+		}
+
 		return nil, fmt.Errorf("table not found: %s", strings.Join(path, "."))
 	}
 
@@ -1230,6 +1272,17 @@ func (c *catalogState) buildPseudoColumns(
 		}
 	}
 
+	if meta.Type == TableTypeExternal {
+		sc, err := c.addExternalFileNamePseudoCol(tbl, fullName, meta)
+		if err != nil {
+			return nil, err
+		}
+
+		if sc != nil {
+			cols = append(cols, sc)
+		}
+	}
+
 	return cols, nil
 }
 
@@ -1286,6 +1339,23 @@ func (c *catalogState) addWildcardPseudoCol(
 	}
 
 	return addPseudoCol(tbl, fullName, "_TABLE_SUFFIX", strType)
+}
+
+func (c *catalogState) addExternalFileNamePseudoCol(
+	tbl *googlesql.SimpleTable,
+	fullName string,
+	meta *TableMeta,
+) (*googlesql.SimpleColumn, error) {
+	if _, exists := meta.FindColumn("_FILE_NAME"); exists {
+		return nil, nil //nolint:nilnil // nil SimpleColumn indicates _FILE_NAME already exists
+	}
+
+	strType, err := c.tf.GetString()
+	if err != nil {
+		return nil, fmt.Errorf("pseudo _FILE_NAME type: %w", err)
+	}
+
+	return addPseudoCol(tbl, fullName, "_FILE_NAME", strType)
 }
 
 func addPseudoCol(
@@ -1431,7 +1501,7 @@ func (c *catalogState) findFunction(path []string) (*googlesql.Function, error) 
 
 	upper := strings.ToUpper(strings.Join(path, "."))
 	if _, ok := c.bqFuncs[upper]; !ok {
-		return nil, fmt.Errorf("function not found: %s", strings.Join(path, "."))
+		return c.findStoredFunction(path, upper)
 	}
 
 	mode, fnOpts := functionModeAndOptions(upper)
@@ -1464,6 +1534,73 @@ func (c *catalogState) findFunction(path []string) (*googlesql.Function, error) 
 	c.mu.Lock()
 	c.keepFuncs = append(c.keepFuncs, fn)
 	c.mu.Unlock()
+	c.approx.addStub(upper)
+
+	return fn, nil
+}
+
+func (c *catalogState) findStoredFunction(path []string, upper string) (*googlesql.Function, error) {
+	norm := normalizePathParts(path)
+	if !isDatasetQualifiedRoutine(norm) {
+		return nil, fmt.Errorf("function not found: %s", strings.Join(path, "."))
+	}
+
+	ref := TableRefFromPath(norm, c.store.DefaultProject(), c.store.DefaultDataset())
+	if ref.IsComplete() {
+		if meta, ok := c.store.GetRoutine(ref); ok {
+			switch meta.RoutineType {
+			case "", "SCALAR_FUNCTION":
+				return c.scriptFunction(path, ScriptRoutine{
+					Kind:    RoutineScalarFunction,
+					Name:    path,
+					Args:    meta.Args,
+					Returns: meta.ReturnType,
+				})
+			case "AGGREGATE_FUNCTION":
+				return c.scriptFunction(path, ScriptRoutine{
+					Kind:    RoutineAggregateFunction,
+					Name:    path,
+					Args:    meta.Args,
+					Returns: meta.ReturnType,
+				})
+			default:
+				return nil, fmt.Errorf("function not found: %s", strings.Join(path, "."))
+			}
+		}
+
+		if c.store.IsRoutineNotFound(ref) {
+			return nil, fmt.Errorf("function not found: %s", strings.Join(path, "."))
+		}
+
+		if c.store.IsRoutinePending(ref) {
+			c.recordPending(ref)
+		}
+	}
+
+	// Offline or while routines.get is in flight: stub dataset-qualified UDFs
+	// with an opaque placeholder return type so argument expressions are still
+	// type-checked without false "function not found" errors.
+	strType, err := c.tf.GetString()
+	if err != nil {
+		return nil, err
+	}
+
+	sigs, err := buildVariadicArbitrarySignatures(strType, maxStubArity)
+	if err != nil {
+		return nil, err
+	}
+
+	fn, err := googlesql.NewFunction(path, "BigQuery", googlesql.FunctionEnums_ModeScalar, sigs, &googlesql.FunctionOptions{
+		SupportsSafeErrorMode: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("NewFunction %q: %w", upper, err)
+	}
+
+	c.mu.Lock()
+	c.keepFuncs = append(c.keepFuncs, fn)
+	c.mu.Unlock()
+	c.approx.addOpaque(path)
 	c.approx.addStub(upper)
 
 	return fn, nil
@@ -1687,7 +1824,7 @@ func (c *catalogState) findTVF(path []string) (*googlesql.TableValuedFunction, e
 
 	upper := strings.ToUpper(strings.Join(path, "."))
 	if !isBigQueryTVF(upper) {
-		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
+		return c.findStoredTVF(path, upper)
 	}
 
 	// An output computed for this statement's calls, such as ML.PREDICT on
@@ -1939,77 +2076,7 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 		return nil, err
 	}
 
-	var patterns [][]googlesql.SignatureArgumentKind
-	switch upperName {
-	case "ML.FORECAST":
-		// ML.FORECAST(MODEL m [, STRUCT(...)] [, {TABLE t | (query)}]); the
-		// input table comes last and only for ARIMA_PLUS_XREG models.
-		patterns = append(patterns,
-			[]googlesql.SignatureArgumentKind{googlesql.SignatureArgumentKindArgTypeModel},
-			[]googlesql.SignatureArgumentKind{
-				googlesql.SignatureArgumentKindArgTypeModel,
-				googlesql.SignatureArgumentKindArgStructAny,
-			},
-			[]googlesql.SignatureArgumentKind{
-				googlesql.SignatureArgumentKindArgTypeModel,
-				googlesql.SignatureArgumentKindArgStructAny,
-				googlesql.SignatureArgumentKindArgTypeRelation,
-			},
-		)
-	case "ML.ENTITY_FEATURES_AT_TIME":
-		// ML.ENTITY_FEATURES_AT_TIME({TABLE t | (query)}, {TABLE t | (query)}
-		// [, num_rows => INT64] [, ignore_feature_nulls => BOOL]).
-		for extra := 0; extra <= maxStubArity-2; extra++ {
-			pat := []googlesql.SignatureArgumentKind{
-				googlesql.SignatureArgumentKindArgTypeRelation,
-				googlesql.SignatureArgumentKindArgTypeRelation,
-			}
-			for range extra {
-				pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
-			}
-
-			patterns = append(patterns, pat)
-		}
-	case "ML.EVALUATE":
-		// ML.EVALUATE also takes the model alone, evaluating it on its
-		// reserved evaluation data. Unlike the others below it has a
-		// (MODEL)-only signature; the "BigQuery functions, aggregates in
-		// GROUP BY, and TVFs" catalog test runs every argument shape
-		// against it.
-		patterns = append(patterns,
-			[]googlesql.SignatureArgumentKind{googlesql.SignatureArgumentKindArgTypeModel},
-			[]googlesql.SignatureArgumentKind{
-				googlesql.SignatureArgumentKindArgTypeModel,
-				googlesql.SignatureArgumentKindArgStructAny,
-			},
-		)
-		patterns = appendModelRelationPatterns(patterns)
-	case "ML.PREDICT", "ML.GENERATE_TEXT", "AI.GENERATE_TABLE", "AI.GENERATE_TEXT":
-		// (MODEL, STRUCT options) and (MODEL, TABLE or query, ...). The options
-		// argument is ARG_STRUCT_ANY rather than arbitrary: a query in second
-		// position would otherwise also match it as a scalar subquery, and
-		// GoogleSQL rejects TVFs whose signatures overlap. Do not add a
-		// (MODEL)-only signature here: next to the (MODEL, relation, ...)
-		// signatures it makes the GoogleSQL WASM build fault on some calls.
-		patterns = append(patterns,
-			[]googlesql.SignatureArgumentKind{
-				googlesql.SignatureArgumentKindArgTypeModel,
-				googlesql.SignatureArgumentKindArgStructAny,
-			},
-		)
-		patterns = appendModelRelationPatterns(patterns)
-	default:
-		for extra := range maxStubArity {
-			pat := make([]googlesql.SignatureArgumentKind, 0, 1+extra)
-			pat = append(pat, googlesql.SignatureArgumentKindArgTypeRelation)
-			for range extra {
-				pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
-			}
-
-			patterns = append(patterns, pat)
-		}
-	}
-
+	patterns := tvfSignaturePatterns(upperName)
 	sigs := make([]*googlesql.FunctionSignature, 0, len(patterns))
 	for i, pat := range patterns {
 		args, err := buildTVFArgs(pat)
@@ -2026,6 +2093,264 @@ func buildTVFSignatures(upperName string) ([]*googlesql.FunctionSignature, error
 	}
 
 	return sigs, nil
+}
+
+func tvfSignaturePatterns(upperName string) [][]googlesql.SignatureArgumentKind {
+	switch {
+	case upperName == "EXTERNAL_QUERY":
+		return [][]googlesql.SignatureArgumentKind{
+			{googlesql.SignatureArgumentKindArgTypeArbitrary, googlesql.SignatureArgumentKindArgTypeArbitrary},
+			{googlesql.SignatureArgumentKindArgTypeArbitrary, googlesql.SignatureArgumentKindArgTypeArbitrary, googlesql.SignatureArgumentKindArgTypeArbitrary},
+		}
+	case upperName == "ML.FORECAST" || upperName == "ML.EXPLAIN_FORECAST" || upperName == "ML.EVALUATE_FORECAST":
+		return [][]googlesql.SignatureArgumentKind{
+			{googlesql.SignatureArgumentKindArgTypeModel},
+			{googlesql.SignatureArgumentKindArgTypeModel, googlesql.SignatureArgumentKindArgStructAny},
+			{googlesql.SignatureArgumentKindArgTypeModel, googlesql.SignatureArgumentKindArgStructAny, googlesql.SignatureArgumentKindArgTypeRelation},
+		}
+	case upperName == "ML.ENTITY_FEATURES_AT_TIME" || upperName == "ML.VALIDATE_DATA_DRIFT" || upperName == "ML.VALIDATE_DATA_SKEW":
+		return relationPrefixPatterns(2)
+	case isModelOnlyMLTVF(upperName):
+		return [][]googlesql.SignatureArgumentKind{
+			{googlesql.SignatureArgumentKindArgTypeModel},
+			{googlesql.SignatureArgumentKindArgTypeModel, googlesql.SignatureArgumentKindArgStructAny},
+		}
+	case upperName == "ML.EVALUATE" || upperName == "ML.CONFUSION_MATRIX" || upperName == "ML.ROC_CURVE":
+		return appendModelRelationPatterns([][]googlesql.SignatureArgumentKind{
+			{googlesql.SignatureArgumentKindArgTypeModel},
+			{googlesql.SignatureArgumentKindArgTypeModel, googlesql.SignatureArgumentKindArgStructAny},
+		})
+	case isModelRelationTVF(upperName):
+		// (MODEL, STRUCT options) and (MODEL, TABLE or query, ...). The options
+		// argument is ARG_STRUCT_ANY rather than arbitrary: a query in second
+		// position would otherwise also match it as a scalar subquery, and
+		// GoogleSQL rejects TVFs whose signatures overlap. Do not add a
+		// (MODEL)-only signature here: next to the (MODEL, relation, ...)
+		// signatures it makes the GoogleSQL WASM build fault on some calls.
+		return appendModelRelationPatterns([][]googlesql.SignatureArgumentKind{
+			{googlesql.SignatureArgumentKindArgTypeModel, googlesql.SignatureArgumentKindArgStructAny},
+		})
+	default:
+		return relationPrefixPatterns(1)
+	}
+}
+
+func relationPrefixPatterns(relCount int) [][]googlesql.SignatureArgumentKind {
+	patterns := make([][]googlesql.SignatureArgumentKind, 0, maxStubArity-relCount+1)
+	for extra := 0; extra <= maxStubArity-relCount; extra++ {
+		pat := make([]googlesql.SignatureArgumentKind, 0, relCount+extra)
+		for range relCount {
+			pat = append(pat, googlesql.SignatureArgumentKindArgTypeRelation)
+		}
+		for range extra {
+			pat = append(pat, googlesql.SignatureArgumentKindArgTypeArbitrary)
+		}
+
+		patterns = append(patterns, pat)
+	}
+
+	return patterns
+}
+
+func isModelOnlyMLTVF(upperName string) bool {
+	switch upperName {
+	case "ML.WEIGHTS",
+		"ML.ADVANCED_WEIGHTS",
+		"ML.TRAINING_INFO",
+		"ML.TRIAL_INFO",
+		"ML.FEATURE_INFO",
+		"ML.CENTROIDS",
+		"ML.PRINCIPAL_COMPONENTS",
+		"ML.PRINCIPAL_COMPONENT_INFO",
+		"ML.ARIMA_EVALUATE",
+		"ML.ARIMA_COEFFICIENTS",
+		"ML.HOLIDAY_INFO",
+		"ML.GLOBAL_EXPLAIN",
+		"ML.FEATURE_IMPORTANCE",
+		"ML.GET_INSIGHTS":
+		return true
+	default:
+		return false
+	}
+}
+
+func isModelRelationTVF(upperName string) bool {
+	switch upperName {
+	case "ML.PREDICT",
+		"ML.EXPLAIN_PREDICT",
+		"ML.DETECT_ANOMALIES",
+		"ML.RECOMMEND",
+		"ML.TRANSFORM",
+		"ML.GENERATE_TEXT",
+		"ML.GENERATE_EMBEDDING",
+		"ML.GENERATE_TABLE",
+		"ML.UNDERSTAND_TEXT",
+		"ML.TRANSLATE",
+		"ML.PROCESS_DOCUMENT",
+		"ML.TRANSCRIBE",
+		"ML.ANNOTATE_IMAGE",
+		"ML.DECODE_IMAGE",
+		"ML.CONVERT_COLOR_SPACE",
+		"ML.RESIZE_IMAGE",
+		"ML.RECONSTRUCT_DATA",
+		"AI.GENERATE_TABLE",
+		"AI.GENERATE_TEXT":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *catalogState) findStoredTVF(path []string, upper string) (*googlesql.TableValuedFunction, error) {
+	norm := normalizePathParts(path)
+	if !isDatasetQualifiedRoutine(norm) {
+		return nil, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
+	}
+
+	if tvf, handled, err := c.lookupCachedStoredTVF(path, norm); handled {
+		return tvf, err
+	}
+
+	return c.buildStubStoredTVF(path, upper)
+}
+
+func (c *catalogState) lookupCachedStoredTVF(path, norm []string) (*googlesql.TableValuedFunction, bool, error) {
+	ref := TableRefFromPath(norm, c.store.DefaultProject(), c.store.DefaultDataset())
+	if !ref.IsComplete() {
+		return nil, false, nil
+	}
+
+	if meta, ok := c.store.GetRoutine(ref); ok {
+		if meta.RoutineType == "" || meta.RoutineType == "TABLE_VALUED_FUNCTION" {
+			tvf, err := c.scriptTVF(path, ScriptRoutine{
+				Kind:    RoutineTableFunction,
+				Name:    path,
+				Args:    meta.Args,
+				Columns: meta.ReturnColumns,
+			})
+
+			return tvf, true, err
+		}
+
+		return nil, true, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
+	}
+
+	if c.store.IsRoutineNotFound(ref) {
+		return nil, true, fmt.Errorf("table-valued function not found: %s", strings.Join(path, "."))
+	}
+
+	if c.store.IsRoutinePending(ref) {
+		c.recordPending(ref)
+	}
+
+	return nil, false, nil
+}
+
+func (c *catalogState) buildStubStoredTVF(path []string, upper string) (*googlesql.TableValuedFunction, error) {
+	retArg, err := googlesql.NewFunctionArgumentTypeAnyRelation()
+	if err != nil {
+		return nil, err
+	}
+
+	sigs, err := buildVariadicArbitraryTVFSignatures(retArg, maxStubArity)
+	if err != nil {
+		return nil, err
+	}
+
+	relSchema, err := c.tvfRelation(stubTVFOutputColumns(""))
+	if err != nil {
+		return nil, fmt.Errorf("TVF %q: %w", upper, err)
+	}
+
+	tvf, err := googlesql.NewFixedOutputSchemaTVF3(path, sigs, relSchema, nil)
+	if err != nil {
+		return nil, fmt.Errorf("NewFixedOutputSchemaTVF3 %q: %w", upper, err)
+	}
+
+	c.keepTVF(tvf)
+	c.approx.addTVF(tvfProfile{open: true})
+	c.approx.addStub(upper)
+
+	return tvf.TableValuedFunction, nil
+}
+
+func buildVariadicArbitraryTVFSignatures(
+	retArg *googlesql.FunctionArgumentType,
+	maxArgs int,
+) ([]*googlesql.FunctionSignature, error) {
+	sigs := make([]*googlesql.FunctionSignature, 0, maxArgs+1)
+	for n := 0; n <= maxArgs; n++ {
+		args := make([]*googlesql.FunctionArgumentType, 0, n)
+		for range n {
+			arg, argErr := googlesql.NewFunctionArgumentType4(googlesql.SignatureArgumentKindArgTypeArbitrary, -1)
+			if argErr != nil {
+				return nil, argErr
+			}
+
+			args = append(args, arg)
+		}
+
+		sig, sigErr := googlesql.NewFunctionSignature3(retArg, args, int64(n))
+		if sigErr != nil {
+			return nil, sigErr
+		}
+
+		sigs = append(sigs, sig)
+	}
+
+	return sigs, nil
+}
+
+func isDatasetQualifiedRoutine(norm []string) bool {
+	if len(norm) < 2 || len(norm) > 3 {
+		return false
+	}
+
+	if len(norm) == 2 {
+		switch strings.ToUpper(norm[0]) {
+		case "AI", "ML", "NET", "SAFE", "KEYS", "AEAD", "HLL_COUNT", "KLL_QUANTILES", "OBJ", "BQ", "S2":
+			return false
+		}
+	}
+
+	return true
+}
+
+// infoSchemaTableRef recognizes 2-, 3-, and 4-segment INFORMATION_SCHEMA view
+// paths (including single backticked `proj.ds.INFORMATION_SCHEMA.TABLES`
+// tokens) and returns a TableRef suitable for recording an unresolved miss.
+func infoSchemaTableRef(path []string, defaultProj, defaultDS string) (TableRef, bool) {
+	if len(path) == 0 {
+		return TableRef{}, false
+	}
+
+	var segs []string
+	for _, raw := range path {
+		s := strings.TrimSpace(raw)
+		if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' {
+			s = s[1 : len(s)-1]
+		}
+		if len(path) == 1 && strings.Contains(strings.ToUpper(s), "INFORMATION_SCHEMA.") {
+			segs = append(segs, strings.Split(s, ".")...)
+		} else {
+			segs = append(segs, s)
+		}
+	}
+
+	n := len(segs)
+	if n < 2 || !strings.EqualFold(segs[n-2], "INFORMATION_SCHEMA") || segs[n-1] == "" {
+		return TableRef{}, false
+	}
+
+	view := segs[n-1]
+	switch n {
+	case 2:
+		return TableRef{Project: defaultProj, Dataset: defaultDS + ".INFORMATION_SCHEMA", Table: view}, true
+	case 3:
+		return TableRef{Project: defaultProj, Dataset: segs[0] + ".INFORMATION_SCHEMA", Table: view}, true
+	default:
+		return TableRef{Project: strings.Join(segs[:n-3], "."), Dataset: segs[n-3] + ".INFORMATION_SCHEMA", Table: view}, true
+	}
 }
 
 // appendModelRelationPatterns adds (MODEL, TABLE or query, ...) patterns
@@ -2079,19 +2404,35 @@ func buildTVFArgs(kinds []googlesql.SignatureArgumentKind) ([]*googlesql.Functio
 }
 
 func isBigQueryTVF(upperName string) bool {
+	if isModelOnlyMLTVF(upperName) || isModelRelationTVF(upperName) {
+		return true
+	}
+
 	switch upperName {
-	case "ML.PREDICT",
-		"ML.EVALUATE",
+	case "ML.EVALUATE",
+		"ML.CONFUSION_MATRIX",
+		"ML.ROC_CURVE",
 		"ML.ENTITY_FEATURES_AT_TIME",
 		"ML.FEATURES_AT_TIME",
 		"ML.FORECAST",
-		"ML.GENERATE_TEXT",
-		"AI.GENERATE_TABLE",
-		"AI.GENERATE_TEXT",
+		"ML.EXPLAIN_FORECAST",
+		"ML.EVALUATE_FORECAST",
+		"ML.VALIDATE_DATA_DRIFT",
+		"ML.VALIDATE_DATA_SKEW",
+		"ML.DESCRIBE_DATA",
 		"AI.FORECAST",
 		"AI.SEARCH",
+		"AI.EMBED",
+		"AI.GENERATE_EMBEDDING",
+		"AI.CLASSIFY",
+		"AI.DETECT_ANOMALIES",
 		"VECTOR_SEARCH",
-		"EXTERNAL_OBJECT_TRANSFORM":
+		"EXTERNAL_OBJECT_TRANSFORM",
+		"EXTERNAL_QUERY",
+		"APPENDS",
+		"CHANGES",
+		"GAP_FILL",
+		"RANGE_SESSIONIZE":
 		return true
 	default:
 		return false

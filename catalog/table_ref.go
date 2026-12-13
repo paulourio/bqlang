@@ -32,7 +32,16 @@ func ParseTableRef(s string) (TableRef, error) {
 // TableRefFromPath resolves the name path of a table or model, split at
 // dots inside backticks too, against the default project and dataset.
 func TableRefFromPath(parts []string, defaultProject, defaultDataset string) TableRef {
-	return normalizeTableParts(normalizePathParts(parts), defaultProject, defaultDataset)
+	norm := normalizePathParts(parts)
+	if ref := normalizeTableParts(norm, defaultProject, defaultDataset); ref.Table != "" {
+		return ref
+	}
+
+	if ref, ok := infoSchemaTableRef(parts, defaultProject, defaultDataset); ok {
+		return ref
+	}
+
+	return TableRef{}
 }
 
 func normalizeTableParts(parts []string, defaultProject, defaultDataset string) TableRef {
