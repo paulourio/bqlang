@@ -190,6 +190,62 @@ func TestDefaultLanguageOptionsNullsFirstLast(t *testing.T) {
 	}
 }
 
+func TestDefaultLanguageOptionsBigQueryFeatures(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, Init())
+	ao, tf, err := NewAnalyzerOptions()
+	require.NoError(t, err)
+
+	cat, err := WithLockErr(func() (*googlesql.SimpleCatalog, error) {
+		c, cErr := googlesql.NewSimpleCatalog("bq_features_cat", tf)
+		if cErr != nil {
+			return nil, cErr
+		}
+
+		if addErr := c.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
+			LanguageOptions: DefaultLanguageOptions(),
+		}); addErr != nil {
+			return nil, addErr
+		}
+
+		return c, nil
+	})
+	require.NoError(t, err)
+
+	queries := []string{
+		"SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
+		"SELECT s, COUNT(*) FROM (SELECT STRUCT(1 AS a) AS s) GROUP BY s",
+		"SELECT a, COUNT(*) FROM (SELECT [1, 2] AS a) GROUP BY a",
+		"SELECT CAST(1.5 AS DECIMAL), CAST(1.5 AS BIGDECIMAL)",
+		"SELECT REGEXP_EXTRACT('abc123def456', r'\\d+', 1, 2), REGEXP_SUBSTR('abc123', r'\\d+', 1, 1)",
+		"SELECT DATE_TRUNC(TIMESTAMP '2026-01-01 00:00:00 UTC', MONTH, 'UTC')",
+		"SELECT ST_GEOGFROMTEXT('POLYGON((0 0, 0 1, 1 1, 1 0, 0 0))', oriented => FALSE)",
+		"SELECT [10, 20, 30][0], STRUCT(1 AS a, 2 AS b)[OFFSET(0)]",
+		"SELECT JSON_VALUE(JSON '{\"a\": 1}', CONCAT('$.', 'a'))",
+		"SELECT CONCAT('a', 1), 'hello ' 'world'",
+		"SELECT BIT_AND(b), BIT_OR(b), BIT_XOR(b) FROM (SELECT b'\\x01' AS b)",
+		"SELECT KLL_QUANTILES.INIT_INT64(x, weight => 2) FROM (SELECT 1 AS x)",
+		"SELECT CSC(1.0), SEC(1.0), COT(1.0), CSCH(1.0), SECH(1.0), COTH(1.0)",
+		"SELECT COSINE_DISTANCE([1.0, 2.0], [3.0, 4.0]), EUCLIDEAN_DISTANCE([1.0, 2.0], [3.0, 4.0])",
+		"SELECT ARRAY_FIRST_N([1, 2, 3], 2)",
+		"CREATE TEMP TABLE t1 (x FLOAT64, y STRING COLLATE 'und:ci') AS SELECT 1, 'a'",
+		"WITH RECURSIVE r AS (SELECT COLLATE('a', 'und:ci') AS s UNION ALL SELECT s FROM r WHERE FALSE) SELECT s FROM r",
+	}
+	for _, q := range queries {
+		_, aErr := WithLockErr(func() (struct{}, error) {
+			out, err := googlesql.AnalyzeStatement(q, ao, cat, tf)
+			if err != nil {
+				return struct{}{}, err
+			}
+			_, rErr := out.ResolvedStatement()
+
+			return struct{}{}, rErr
+		})
+		require.NoError(t, aErr, "query: %s", q)
+	}
+}
+
 // TestParserOptionsCarryNoArenas guards the fix for unbounded WASM memory
 // growth: options holding an arena make every parse allocate into it, and
 // it is freed only with the options, which live for the whole process.

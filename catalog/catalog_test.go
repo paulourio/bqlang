@@ -1049,14 +1049,14 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 
 		// Controls: the documented types still reject misuse.
 		for q, want := range map[string]string{
-			"SELECT CONTAINS_SUBSTR(name, 'a') + 1 FROM emp":         "operator +",
-			"SELECT ML.DISTANCE([1.0], [2.0]) || 'x'":                "operator ||",
-			"SELECT REGEXP_SUBSTR(b'ab', b'a') || 'x' FROM emp":      "operator ||",
-			"SELECT ML.STANDARD_SCALER(salary) FROM emp":             "OVER",
-			"SELECT totally_unknown_fn(name) + 1 FROM emp":           "function not found",
-			"SELECT name FROM emp WHERE AI.GENERATE_BOOL(name)":      "WHERE clause should return type BOOL",
-			"SELECT AI.GENERATE_INT(name).result || 'x' FROM emp":    "operator ||",
-			"SELECT AI.GENERATE_DOUBLE(name).result || 'x' FROM emp": "operator ||",
+			"SELECT CONTAINS_SUBSTR(name, 'a') + 1 FROM emp":                    "operator +",
+			"SELECT STARTS_WITH(ML.DISTANCE([1.0], [2.0]), 'x')":                "STARTS_WITH",
+			"SELECT REGEXP_SUBSTR(b'ab', b'a') || 'x' FROM emp":                 "operator ||",
+			"SELECT ML.STANDARD_SCALER(salary) FROM emp":                        "OVER",
+			"SELECT totally_unknown_fn(name) + 1 FROM emp":                      "function not found",
+			"SELECT name FROM emp WHERE AI.GENERATE_BOOL(name)":                 "WHERE clause should return type BOOL",
+			"SELECT STARTS_WITH(AI.GENERATE_INT(name).result, 'x') FROM emp":    "STARTS_WITH",
+			"SELECT STARTS_WITH(AI.GENERATE_DOUBLE(name).result, 'x') FROM emp": "STARTS_WITH",
 		} {
 			_, analyzeErr := analyzeSQL(q)
 			require.Error(t, analyzeErr, "query: %s", q)
@@ -1186,9 +1186,13 @@ func TestGoogleSQLBridgeAnalyzeLookupWildcardAndOverlays(t *testing.T) {
 			require.NoError(t, qErr, "query: %s", q)
 		}
 
+		// Mark analytics.add_one confirmed absent so the test checks that a
+		// CREATE TEMP FUNCTION add_one does not satisfy a qualified call.
+		store.MarkRoutineNotFound(catalog.TableRef{Project: "myproj", Dataset: "analytics", Table: "add_one"})
+
 		// Genuine errors against the declared signatures are still reported.
 		for q, want := range map[string]string{
-			"SELECT sq(1.5) || 'x'":            "operator ||",
+			"SELECT STARTS_WITH(sq(1.5), 'x')": "STARTS_WITH",
 			"SELECT add_one(1, 2)":             "No matching signature",
 			"SELECT analytics.add_one(1)":      "function not found: analytics.add_one",
 			"SELECT nope FROM top_paid(100)":   "Unrecognized name: nope",

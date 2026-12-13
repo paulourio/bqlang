@@ -290,5 +290,40 @@ var (
 		googlesql.LanguageFeatureFeaturePiFunctions,
 		googlesql.LanguageFeatureFeatureTypeofFunction,
 		googlesql.LanguageFeatureFeatureKllFloat64PrimaryWithDoubleAlias,
+		// Additional BigQuery-verified SQL features: subqueries with WITH,
+		// GROUP BY STRUCT/ARRAY, DECIMAL/BIGDECIMAL aliases, REGEXP_EXTRACT
+		// optional args & REGEXP_SUBSTR, extended date/time & geography
+		// signatures, bare array & struct positional accessors, constant JSON
+		// paths, mixed-type CONCAT, literal concatenation, CTAS column lists,
+		// field annotations, BYTES bitwise aggregates, KLL weights, inverse
+		// trig, float distance functions, AGGREGATION_THRESHOLD, recursive
+		// collation, pipe CALL INPUT TABLE, CLONE DATA, remote/aliased DDL,
+		// and templated/ARRAY_FIRST_N helpers.
+		googlesql.LanguageFeatureFeatureWithOnSubquery,
+		googlesql.LanguageFeatureFeatureGroupByStruct,
+		googlesql.LanguageFeatureFeatureGroupByArray,
+		googlesql.LanguageFeatureFeatureDecimalAlias,
+		googlesql.LanguageFeatureFeatureAllowRegexpExtractOptionals,
+		googlesql.LanguageFeatureFeatureExtendedDateTimeSignatures,
+		googlesql.LanguageFeatureFeatureExtendedGeographyParsers,
+		googlesql.LanguageFeatureFeatureBareArrayAccess,
+		googlesql.LanguageFeatureFeatureStructPositionalAccessor,
+		googlesql.LanguageFeatureFeatureEnableConstantExpressionInJsonPath,
+		googlesql.LanguageFeatureFeatureConcatMixedTypes,
+		googlesql.LanguageFeatureFeatureLiteralConcatenation,
+		googlesql.LanguageFeatureFeatureCreateTableAsSelectColumnList,
+		googlesql.LanguageFeatureFeatureCreateTableFieldAnnotations,
+		googlesql.LanguageFeatureFeatureBitwiseAggregateBytesSignatures,
+		googlesql.LanguageFeatureFeatureKllWeights,
+		googlesql.LanguageFeatureFeatureInverseTrigFunctions,
+		googlesql.LanguageFeatureFeatureEnableFloatDistanceFunctions,
+		googlesql.LanguageFeatureFeatureAggregationThreshold,
+		googlesql.LanguageFeatureFeatureCollationInWithRecursive,
+		googlesql.LanguageFeatureFeaturePipeCallInputTable,
+		googlesql.LanguageFeatureFeatureCloneData,
+		googlesql.LanguageFeatureFeatureCreateFunctionLanguageWithConnection,
+		googlesql.LanguageFeatureFeatureCreateModelWithAliasedQueryList,
+		googlesql.LanguageFeatureFeatureTemplatedSqlFunctionResolveWithTypedArgs,
+		googlesql.LanguageFeatureFeatureFirstAndLastN,
 	}
 )
