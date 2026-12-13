@@ -81,6 +81,7 @@ func (e *Engine) computeDiagnostics(snap *DocumentSnapshot) []Diagnostic {
 	}
 
 	out := fromLinterDiagnostics(lintDiags)
+	out = reconcileDryRunSemanticDiagnostics(out, snap)
 	out = appendCostDiagnostics(out, snap)
 	if snap.StatementsTruncated {
 		out = append(out, Diagnostic{
@@ -450,6 +451,221 @@ func sortDiagnostics(diags []Diagnostic) {
 
 		return a.Message < b.Message
 	})
+}
+
+// reconcileDryRunSemanticDiagnostics reconciles local GoogleSQL "semantic"
+// diagnostics with authoritative BigQuery dry-run outcomes already cached in
+// snap.Store when BigQueryAPIEnabled is active:
+//   - A successful dry-run (or a partition-filter-only rejection, which runs
+//     after BigQuery's semantic check and is owned by BQP001) vetoes local
+//     "semantic" diagnostics on that statement or script.
+//   - A BigQuery HTTP 400 dry-run rejection replaces local "semantic"
+//     diagnostics on that statement or script with BigQuery's exact message
+//     and mapped token range.
+//   - Auth, network, or pending dry-runs leave local diagnostics untouched.
+func reconcileDryRunSemanticDiagnostics(diags []Diagnostic, snap *DocumentSnapshot) []Diagnostic {
+	if snap == nil || snap.Store == nil || snap.Options == nil || !snap.Options.BigQueryAPIEnabled || len(snap.Statements) == 0 {
+		return diags
+	}
+
+	project := snap.Store.EffectiveBillingProject()
+	if project == "" {
+		return diags
+	}
+
+	dataset := snap.Store.DefaultDataset()
+	if isScriptDocument(snap) {
+		return reconcileWholeScriptDryRunSemantic(diags, snap, project, dataset)
+	}
+
+	return reconcilePerStmtDryRunSemantic(diags, snap, project, dataset)
+}
+
+func reconcileWholeScriptDryRunSemantic(
+	diags []Diagnostic,
+	snap *DocumentSnapshot,
+	project, dataset string,
+) []Diagnostic {
+	scriptSQL, ok := wholeScriptDryRunSQL(snap)
+	if !ok {
+		return diags
+	}
+
+	lu := snap.Store.LookupDryRun(project, dataset, scriptSQL)
+	veto, errMsg := classifyDryRunSemanticOutcome(lu)
+	if !veto {
+		return diags
+	}
+
+	out := filterSemanticInSpans(diags, snap.LineIndex, nil, true)
+	if errMsg != "" {
+		leadTrim := max(strings.Index(snap.Projected.SQL, scriptSQL), 0)
+		fallbackOrig := snap.Statements[0].OrigSpan.Start
+		out = append(out, buildDryRunSemanticDiag(snap, scriptSQL, leadTrim, fallbackOrig, errMsg))
+	}
+
+	return out
+}
+
+func reconcilePerStmtDryRunSemantic(
+	diags []Diagnostic,
+	snap *DocumentSnapshot,
+	project, dataset string,
+) []Diagnostic {
+	var (
+		vetoedSpans []syntax.ByteSpan
+		added       []Diagnostic
+	)
+
+	for _, st := range snap.Statements {
+		if st.ParseErr != nil || st.HasExprPlaceholder || strings.Contains(st.SQL, "__bqpls_expr_") {
+			continue
+		}
+
+		trimmed := strings.TrimSpace(st.SQL)
+		if trimmed == "" {
+			continue
+		}
+
+		lu := snap.Store.LookupDryRun(project, dataset, trimmed)
+		veto, errMsg := classifyDryRunSemanticOutcome(lu)
+		if !veto {
+			continue
+		}
+
+		vetoedSpans = append(vetoedSpans, st.OrigSpan)
+		if errMsg != "" {
+			leadTrim := max(strings.Index(st.SQL, trimmed), 0)
+			added = append(added, buildDryRunSemanticDiag(snap, trimmed, st.ShadowSpan.Start+leadTrim, st.OrigSpan.Start, errMsg))
+		}
+	}
+
+	if len(vetoedSpans) == 0 {
+		return diags
+	}
+
+	out := filterSemanticInSpans(diags, snap.LineIndex, vetoedSpans, false)
+
+	return append(out, added...)
+}
+
+// classifyDryRunSemanticOutcome interprets a cached DryRunLookup:
+//   - veto=true, errMsg="" means BigQuery confirmed semantic validity (200 OK
+//     or partition-elimination-only rejection handled by BQP001).
+//   - veto=true, errMsg!= "" means BigQuery rejected the SQL with an
+//     authoritative error that should replace local "semantic" diagnostics.
+//   - veto=false means no authoritative outcome is available yet.
+func classifyDryRunSemanticOutcome(lu catalog.DryRunLookup) (veto bool, errMsg string) {
+	if lu.Result != nil {
+		return true, ""
+	}
+
+	if lu.Error == nil || !lu.Error.Rejected || lu.Error.AuthError {
+		return false, ""
+	}
+
+	msg := strings.TrimSpace(lu.Error.Message)
+	if msg == "" {
+		return false, ""
+	}
+
+	if _, isPart := catalog.ParseRequiredPartitionFilterError(msg); isPart {
+		return true, ""
+	}
+
+	firstLine, _, _ := strings.Cut(msg, "\n")
+
+	return true, strings.TrimSpace(firstLine)
+}
+
+func filterSemanticInSpans(
+	diags []Diagnostic,
+	li *syntax.LineIndex,
+	spans []syntax.ByteSpan,
+	dropAllSemantic bool,
+) []Diagnostic {
+	out := make([]Diagnostic, 0, len(diags))
+	for _, d := range diags {
+		if d.Code != DiagCodeSemantic {
+			out = append(out, d)
+
+			continue
+		}
+
+		if dropAllSemantic {
+			continue
+		}
+
+		if li != nil && offsetInAnySpan(li.ByteOffset(d.Range.Start), spans) {
+			continue
+		}
+
+		out = append(out, d)
+	}
+
+	return out
+}
+
+func offsetInAnySpan(off int, spans []syntax.ByteSpan) bool {
+	for _, sp := range spans {
+		if off >= sp.Start && off <= sp.End {
+			return true
+		}
+	}
+
+	return false
+}
+
+func buildDryRunSemanticDiag(
+	snap *DocumentSnapshot,
+	trimmedSQL string,
+	shadowBase int,
+	fallbackOrig int,
+	msg string,
+) Diagnostic {
+	origOff := fallbackOrig
+	if line, col := syntax.ParseBigQueryErrorLocation(msg); line > 0 {
+		localOff := syntax.NewLineIndex(trimmedSQL).ByteOffsetFromGoogleSQL(line, col)
+		shadowOff := shadowBase + localOff
+		if snap.Projected.OffsetMap != nil {
+			if mapped, ok := snap.Projected.OffsetMap.ShadowByteToOrig(shadowOff); ok {
+				origOff = mapped
+			}
+		} else {
+			origOff = shadowOff
+		}
+	}
+
+	r := dryRunTokenRange(snap, origOff)
+
+	return Diagnostic{
+		Range:    r,
+		Severity: SeverityError,
+		Code:     DiagCodeSemantic,
+		Source:   "bqpls",
+		Message:  msg,
+	}
+}
+
+func dryRunTokenRange(snap *DocumentSnapshot, off int) syntax.Range {
+	if snap == nil || snap.LineIndex == nil {
+		return syntax.Range{}
+	}
+
+	n := len(snap.Text)
+	off = max(0, min(off, n))
+
+	if tok, _, ok := syntax.TokenAt(snap.Tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
+	}
+
+	if tok, _, ok := syntax.TokenBefore(snap.Tokens, off); ok && !tok.IsTrivia() && int(tok.End) > int(tok.Start) {
+		return snap.LineIndex.RangeAt(int(tok.Start), int(tok.End))
+	}
+
+	end := min(off+1, n)
+
+	return snap.LineIndex.RangeAt(off, end)
 }
 
 func walkASTNodes(root googlesql.ASTNode, fn func(googlesql.ASTNode) bool) {

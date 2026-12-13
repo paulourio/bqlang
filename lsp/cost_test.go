@@ -1038,3 +1038,287 @@ warn_above = "$5"
 	assert.Contains(t, costFallback.Summary, "$8.00")
 	assert.Contains(t, logBuf.String(), "costCurrencySymbol")
 }
+
+func TestLSPDryRunSemanticVetoAndAuthoritativeReplacement(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+
+		var req struct {
+			Configuration struct {
+				Query struct {
+					Query string `json:"query"`
+				} `json:"query"`
+			} `json:"configuration"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		q := req.Configuration.Query.Query
+
+		switch {
+		case strings.Contains(q, "veto_ok"):
+			_, _ = w.Write([]byte(`{"statistics":{"totalBytesProcessed":"1024","query":{"totalBytesProcessed":"1024","statementType":"SELECT"}}}`))
+		case strings.Contains(q, "replace_err"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"BigQuery authoritative error on replace_err at [1:8]","errors":[{"reason":"invalidQuery"}]}}`))
+		case strings.Contains(q, "stubbed_udf_bad"):
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"message":"No matching signature for function ds.stubbed_udf_bad at [1:8]","errors":[{"reason":"invalidQuery"}]}}`))
+		case strings.Contains(q, "auth_fail"):
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"message":"Invalid Credentials"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"statistics":{"totalBytesProcessed":"0"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	rest := catalog.NewRestClient(
+		catalog.WithBaseURL(srv.URL),
+		catalog.WithTokenProvider(func(_ context.Context) (string, error) { return "tok", nil }),
+	)
+
+	c := startTestServer(t, lsp.ServerOptions{
+		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(rest)},
+	})
+
+	wsDir := t.TempDir()
+	initResp := c.call("initialize", lsp.InitializeParams{
+		RootURI: costFileURI(wsDir),
+		InitializationOptions: json.RawMessage(`{
+			"defaultProject": "proj",
+			"defaultDataset": "ds",
+			"bigqueryApiEnabled": true,
+			"costEstimationEnabled": true,
+			"costDryRunDebounceMs": 10,
+			"cacheDir": "` + t.TempDir() + `"
+		}`),
+	})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	// 1. Dry-run 200 OK vetoes a local semantic false positive while keeping non-semantic lint diagnostics (CV04).
+	vetoURI := costFileURI(filepath.Join(wsDir, "veto.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        vetoURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT COUNT(1), veto_ok() FROM (SELECT 1 AS a)",
+		},
+	})
+	vetoDiag := c.waitDiagMatching(vetoURI, func(p lsp.PublishDiagnosticsParams) bool {
+		hasCV04 := false
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic {
+				return false
+			}
+			if d.Code == "CV04" {
+				hasCV04 = true
+			}
+		}
+
+		return hasCV04
+	})
+	for _, d := range vetoDiag.Diagnostics {
+		assert.NotEqual(t, analysis.DiagCodeSemantic, d.Code)
+	}
+
+	// 2. Dry-run HTTP 400 replaces local semantic error with BigQuery's exact message and token range.
+	repURI := costFileURI(filepath.Join(wsDir, "replace.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        repURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT replace_err()",
+		},
+	})
+	repDiag := c.waitDiagMatching(repURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic && strings.Contains(d.Message, "BigQuery authoritative error on replace_err") {
+				return true
+			}
+		}
+
+		return false
+	})
+	var semDiags []lsp.Diagnostic
+	for _, d := range repDiag.Diagnostics {
+		if d.Code == analysis.DiagCodeSemantic {
+			semDiags = append(semDiags, d)
+		}
+	}
+	require.Len(t, semDiags, 1)
+	assert.Equal(t, 0, semDiags[0].Range.Start.Line)
+	assert.Equal(t, 7, semDiags[0].Range.Start.Character)
+
+	// 3. Dry-run HTTP 400 catches errors in locally stubbed persistent UDFs.
+	udfURI := costFileURI(filepath.Join(wsDir, "udf.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        udfURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT ds.stubbed_udf_bad('bad')",
+		},
+	})
+	c.waitDiagMatching(udfURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic && strings.Contains(d.Message, "No matching signature for function ds.stubbed_udf_bad") {
+				return true
+			}
+		}
+
+		return false
+	})
+
+	// 4. Whole-script dry-run 200 OK vetoes local semantic errors across the script.
+	scriptURI := costFileURI(filepath.Join(wsDir, "script.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        scriptURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "DECLARE x INT64 DEFAULT 1;\nSELECT veto_ok(x);\n",
+		},
+	})
+	c.waitDiagMatching(scriptURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic {
+				return false
+			}
+		}
+
+		return true
+	})
+
+	// 5. Auth error (HTTP 401) leaves local semantic diagnostics intact.
+	authURI := costFileURI(filepath.Join(wsDir, "auth.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        authURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT auth_fail()",
+		},
+	})
+	authDiag := c.waitDiagMatching(authURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic && strings.Contains(d.Message, "auth_fail") {
+				return true
+			}
+		}
+
+		return false
+	})
+	assert.NotEmpty(t, authDiag.Diagnostics)
+}
+
+func TestLSPDryRunSemanticNonCostEligibleAndCostDisabled(t *testing.T) {
+	t.Parallel()
+
+	var postCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+		postCount.Add(1)
+		_, _ = w.Write([]byte(`{"statistics":{"totalBytesProcessed":"0"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	rest := catalog.NewRestClient(
+		catalog.WithBaseURL(srv.URL),
+		catalog.WithTokenProvider(func(_ context.Context) (string, error) { return "tok", nil }),
+	)
+
+	// 1. Non-cost-eligible statement (BEGIN ... END) with a local semantic error triggers dry-run and gets vetoed on 200 OK.
+	c := startTestServer(t, lsp.ServerOptions{
+		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(rest)},
+	})
+
+	wsDir := t.TempDir()
+	initResp := c.call("initialize", lsp.InitializeParams{
+		RootURI: costFileURI(wsDir),
+		InitializationOptions: json.RawMessage(`{
+			"defaultProject": "proj",
+			"defaultDataset": "ds",
+			"bigqueryApiEnabled": true,
+			"costEstimationEnabled": true,
+			"costDryRunDebounceMs": 10,
+			"cacheDir": "` + t.TempDir() + `"
+		}`),
+	})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	ddlURI := costFileURI(filepath.Join(wsDir, "ddl.sql"))
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        ddlURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "BEGIN SELECT veto_ddl(); END;",
+		},
+	})
+	c.waitDiagMatching(ddlURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic {
+				return false
+			}
+		}
+
+		return postCount.Load() > 0
+	})
+	assert.GreaterOrEqual(t, postCount.Load(), int64(1))
+
+	// 2. When costEstimationEnabled=false, no POST /jobs dry-run requests are sent.
+	beforeDisabled := postCount.Load()
+	c2 := startTestServer(t, lsp.ServerOptions{
+		StoreOptions: []catalog.StoreOption{catalog.WithRestClient(rest)},
+	})
+	wsDir2 := t.TempDir()
+	initResp2 := c2.call("initialize", lsp.InitializeParams{
+		RootURI: costFileURI(wsDir2),
+		InitializationOptions: json.RawMessage(`{
+			"defaultProject": "proj",
+			"defaultDataset": "ds",
+			"bigqueryApiEnabled": true,
+			"costEstimationEnabled": false,
+			"costDryRunDebounceMs": 10,
+			"cacheDir": "` + t.TempDir() + `"
+		}`),
+	})
+	require.Nil(t, initResp2.Error)
+	c2.notify("initialized", map[string]any{})
+
+	offURI := costFileURI(filepath.Join(wsDir2, "off.sql"))
+	c2.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{
+			URI:        offURI,
+			LanguageID: "bqlang",
+			Version:    1,
+			Text:       "SELECT veto_ddl()",
+		},
+	})
+	c2.waitDiagMatching(offURI, func(p lsp.PublishDiagnosticsParams) bool {
+		for _, d := range p.Diagnostics {
+			if d.Code == analysis.DiagCodeSemantic {
+				return true
+			}
+		}
+
+		return false
+	})
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, beforeDisabled, postCount.Load(), "costEstimationEnabled=false must not send POST /jobs dry-run requests")
+}

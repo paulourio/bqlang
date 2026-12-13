@@ -1051,6 +1051,8 @@ func cleanDryRunErrorText(err error) string {
 		ErrDryRunRejected.Error() + ": ",
 		ErrUnauthorized.Error() + ": ",
 		ErrAPIError.Error() + ": ",
+		errInvalidQuery.Error() + ": ",
+		errQueryLimitExceeded.Error() + ": ",
 	} {
 		msg = strings.TrimPrefix(msg, prefix)
 	}

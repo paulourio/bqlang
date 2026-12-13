@@ -663,13 +663,15 @@ func (s *Snapshot) DryRunTargetSpecs() (project, dataset string, targets []DryRu
 		return "", "", nil, false
 	}
 
+	hasSemanticErr := snap.Options.DiagnosticsEnabled && snapshotHasSemanticDiagnostic(snap)
+
 	project = snap.Store.EffectiveBillingProject()
 	if project == "" {
 		return "", "", nil, false
 	}
 
 	dataset = snap.Store.DefaultDataset()
-	targets = collectDryRunTargets(snap)
+	targets = collectDryRunTargets(snap, true, hasSemanticErr)
 	if len(targets) == 0 {
 		return project, dataset, nil, false
 	}
@@ -677,41 +679,98 @@ func (s *Snapshot) DryRunTargetSpecs() (project, dataset string, targets []DryRu
 	return project, dataset, targets, true
 }
 
-func collectDryRunTargets(snap *DocumentSnapshot) []DryRunTarget {
+func collectDryRunTargets(snap *DocumentSnapshot, costEnabled, hasSemanticErr bool) []DryRunTarget {
 	if snap == nil || len(snap.Statements) == 0 {
 		return nil
 	}
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
 	if isScriptDocument(snap) {
-		if scriptSQL, ok := wholeScriptDryRunSQL(snap); ok {
-			var refs []catalog.TableRef
-			for _, st := range snap.Statements {
-				refs = appendStatementTableRefs(refs, st, defProj, defDS)
-			}
-
-			return []DryRunTarget{{
-				SQL:              scriptSQL,
-				ReferencedTables: refs,
-			}}
-		}
-
-		return nil
+		return collectWholeScriptDryRunTarget(snap, defProj, defDS)
 	}
 
 	targets := make([]DryRunTarget, 0, len(snap.Statements))
+	seen := make(map[string]struct{}, len(snap.Statements))
 	for _, st := range snap.Statements {
-		if st.DryRunEligible && st.ParseErr == nil && !st.HasExprPlaceholder && !strings.Contains(st.SQL, "__bqpls_expr_") {
-			if trimmed := strings.TrimSpace(st.SQL); trimmed != "" {
-				targets = append(targets, DryRunTarget{
-					SQL:              trimmed,
-					ReferencedTables: appendStatementTableRefs(nil, st, defProj, defDS),
-				})
-			}
+		trimmed, ok := dryRunSQLForStmt(snap, st, costEnabled, hasSemanticErr)
+		if !ok {
+			continue
 		}
+
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+
+		targets = append(targets, DryRunTarget{
+			SQL:              trimmed,
+			ReferencedTables: appendStatementTableRefs(nil, st, defProj, defDS),
+		})
 	}
 
 	return targets
+}
+
+func collectWholeScriptDryRunTarget(snap *DocumentSnapshot, defProj, defDS string) []DryRunTarget {
+	scriptSQL, ok := wholeScriptDryRunSQL(snap)
+	if !ok {
+		return nil
+	}
+
+	var refs []catalog.TableRef
+	for _, st := range snap.Statements {
+		refs = appendStatementTableRefs(refs, st, defProj, defDS)
+	}
+
+	return []DryRunTarget{{
+		SQL:              scriptSQL,
+		ReferencedTables: refs,
+	}}
+}
+
+func dryRunSQLForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, costEnabled, hasSemanticErr bool) (string, bool) {
+	if st.ParseErr != nil || st.HasExprPlaceholder || strings.Contains(st.SQL, "__bqpls_expr_") {
+		return "", false
+	}
+
+	costEligible := costEnabled && st.DryRunEligible
+	semEligible := hasSemanticErr && stmtHasLocalSemanticError(snap, st)
+	if !costEligible && !semEligible {
+		return "", false
+	}
+
+	trimmed := strings.TrimSpace(st.SQL)
+
+	return trimmed, trimmed != ""
+}
+
+func snapshotHasSemanticDiagnostic(snap *DocumentSnapshot) bool {
+	for _, d := range snap.Diagnostics {
+		if d.Code == DiagCodeSemantic {
+			return true
+		}
+	}
+
+	return false
+}
+
+func stmtHasLocalSemanticError(snap *DocumentSnapshot, st *AnalyzedStatement) bool {
+	if st == nil || snap == nil || snap.LineIndex == nil {
+		return false
+	}
+
+	for _, d := range snap.Diagnostics {
+		if d.Code != DiagCodeSemantic {
+			continue
+		}
+
+		off := snap.LineIndex.ByteOffset(d.Range.Start)
+		if off >= st.OrigSpan.Start && off <= st.OrigSpan.End {
+			return true
+		}
+	}
+
+	return false
 }
 
 func appendStatementTableRefs(dst []catalog.TableRef, st *AnalyzedStatement, defProj, defDS string) []catalog.TableRef {
