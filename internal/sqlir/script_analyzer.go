@@ -838,6 +838,18 @@ func (s *ScriptAnalyzer) analyzeSQLNodeLocked(
 		cat.GoogleSQLCatalog(),
 		s.tf,
 	)
+	if err != nil && strings.Contains(err.Error(), "Positional parameters are not supported") {
+		if setErr := s.analyzerOpts.SetParameterMode(googlesql.ParameterModeParameterPositional); setErr == nil {
+			out, err = googlesql.AnalyzeStatementFromParserAST(
+				astStmt,
+				s.analyzerOpts,
+				stmtSQL,
+				cat.GoogleSQLCatalog(),
+				s.tf,
+			)
+			_ = s.analyzerOpts.SetParameterMode(googlesql.ParameterModeParameterNamed)
+		}
+	}
 	// A stub's named arguments stop GoogleSQL before the rest of the
 	// statement; the retry checks that rest.
 	err = RetryWithoutStubNames(cat, mark, err, flatAST, s.analyzerOpts, s.tf, func(e error) catalog.ApproximationContext {

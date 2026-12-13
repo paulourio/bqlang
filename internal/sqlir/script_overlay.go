@@ -241,6 +241,12 @@ func (s *ScriptAnalyzer) resolveDeclaredVarTypeLocked(
 				typeName = formatGoogleSQLTypeLocked(rt)
 			}
 		}
+	} else if rt := s.inferDeclaredVarTypeFromDefaultLocked(stmtSQL, decl); !isNilResolvedNode(rt) {
+		resolvedType = rt
+		typeSQL = formatGoogleSQLTypeLocked(rt)
+		if s.trackDecls {
+			typeName = typeSQL
+		}
 	}
 
 	if s.trackDecls && typeName == "" {
@@ -248,6 +254,61 @@ func (s *ScriptAnalyzer) resolveDeclaredVarTypeLocked(
 	}
 
 	return typeSQL, typeName, resolvedType
+}
+
+// inferDeclaredVarTypeFromDefaultLocked resolves the type of a DECLARE without
+// an explicit type (e.g. DECLARE x DEFAULT 1; or DECLARE n DEFAULT (SELECT COUNT(*) FROM t);)
+// by analyzing its default expression against the current script catalog.
+func (s *ScriptAnalyzer) inferDeclaredVarTypeFromDefaultLocked(
+	stmtSQL string,
+	decl *googlesql.ASTVariableDeclaration,
+) googlesql.Googlesql_TypeNode {
+	dv, err := decl.DefaultValue()
+	if err != nil || isNilASTNode(dv) {
+		return nil
+	}
+
+	ds, de, ok := astNodeByteRangeLocked(dv)
+	if !ok || de > len(stmtSQL) {
+		return nil
+	}
+
+	exprSQL := strings.TrimSpace(stmtSQL[ds:de])
+	if exprSQL == "" || strings.Contains(exprSQL, "__bqpls_expr_") {
+		return nil
+	}
+
+	out, aErr := googlesql.AnalyzeStatement("SELECT "+exprSQL, s.analyzerOpts, s.Catalog().GoogleSQLCatalog(), s.tf)
+	if aErr != nil || out == nil {
+		return nil
+	}
+
+	rs, rsErr := out.ResolvedStatement()
+	if rsErr != nil || isNilResolvedNode(rs) {
+		return nil
+	}
+
+	qStmt, ok := rs.(*googlesql.ResolvedQueryStmt)
+	if !ok || isNilResolvedNode(qStmt) {
+		return nil
+	}
+
+	cols, colErr := qStmt.OutputColumnList()
+	if colErr != nil || len(cols) == 0 || isNilResolvedNode(cols[0]) {
+		return nil
+	}
+
+	rc, rcErr := cols[0].Column()
+	if rcErr != nil || isNilResolvedNode(rc) {
+		return nil
+	}
+
+	tp, tpErr := rc.Type()
+	if tpErr != nil || isNilResolvedNode(tp) {
+		return nil
+	}
+
+	return tp
 }
 
 func (s *ScriptAnalyzer) registerSingleDeclaredVarLocked(

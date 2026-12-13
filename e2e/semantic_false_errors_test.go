@@ -50,6 +50,42 @@ func semanticFalseErrorCases() []semanticCase {
 				"|> ORDER BY SAFE_CAST(country AS INT64) DESC NULLS LAST;\n",
 		},
 		{
+			name: "bigquery_language_features_batch",
+			sql: "SELECT * FROM (WITH c AS (SELECT user_id, country FROM users) SELECT user_id FROM c);\n" +
+				"SELECT s, COUNT(*) FROM (SELECT STRUCT(user_id, country) AS s FROM users) GROUP BY s;\n" +
+				"SELECT a, COUNT(*) FROM (SELECT [user_id] AS a FROM users) GROUP BY a;\n" +
+				"SELECT CAST(user_id AS DECIMAL), CAST(user_id AS BIGDECIMAL) FROM users;\n" +
+				"SELECT REGEXP_EXTRACT(country, r'\\w+', 1, 2), REGEXP_SUBSTR(country, r'\\w+', 1, 1) FROM users;\n" +
+				"SELECT [user_id, 2][0], STRUCT(user_id AS id)[OFFSET(0)], CONCAT(country, user_id), 'a' 'b' FROM users;\n" +
+				"SELECT CSC(1.0), SEC(1.0), COSINE_DISTANCE([1.0, 2.0], [3.0, 4.0]), ARRAY_FIRST_N([1, 2, 3], 2);\n",
+		},
+		{
+			name: "bigquery_tvfs_udfs_and_infoschema",
+			sql: "SELECT * FROM EXTERNAL_QUERY('my-proj.us.conn', 'SELECT 1');\n" +
+				"SELECT * FROM APPENDS(TABLE users, TIMESTAMP '2026-01-01 00:00:00 UTC', NULL);\n" +
+				"SELECT * FROM CHANGES(TABLE users, TIMESTAMP '2026-01-01 00:00:00 UTC', NULL);\n" +
+				"SELECT * FROM GAP_FILL(TABLE users, ts_column => 'signup_at', bucket_width => INTERVAL 1 HOUR);\n" +
+				"SELECT * FROM ML.WEIGHTS(MODEL analytics.churn);\n" +
+				"SELECT * FROM ML.EXPLAIN_PREDICT(MODEL analytics.churn, TABLE users);\n" +
+				"SELECT analytics.custom_udf(user_id) FROM users;\n" +
+				"SELECT * FROM analytics.custom_tvf(1);\n" +
+				"SELECT table_name FROM `my-proj.analytics.INFORMATION_SCHEMA.TABLES`;\n" +
+				"SELECT table_name FROM my-proj.analytics.INFORMATION_SCHEMA.TABLES;\n",
+		},
+		{
+			name: "declare_inferred_and_positional_params",
+			sql: "DECLARE n DEFAULT 1;\n" +
+				"DECLARE s DEFAULT 'US';\n" +
+				"DECLARE cnt DEFAULT (SELECT COUNT(*) FROM users);\n" +
+				"SELECT user_id + n + cnt FROM users WHERE country = s;\n" +
+				"SELECT user_id FROM users WHERE user_id = ?;\n",
+		},
+		{
+			name:         "control_mixed_positional_and_named_params",
+			sql:          "SELECT user_id FROM users WHERE user_id = ? AND country = @c;\n",
+			wantSemantic: []string{"Named parameters are not supported"},
+		},
+		{
 			name: "ml_forecast",
 			sql:  "SELECT forecast_timestamp, forecast_value FROM ML.FORECAST(MODEL analytics.arima, STRUCT(7 AS horizon));\n",
 		},
@@ -265,8 +301,8 @@ func semanticFalseErrorCases() []semanticCase {
 		{
 			name: "control_any_table_function_output_type",
 			sql: "CREATE OR REPLACE TABLE FUNCTION analytics.pick(t ANY TABLE, k INT64) AS (SELECT user_id * k AS scaled, country FROM t);\n" +
-				"SELECT scaled || 'x' FROM analytics.pick(TABLE users, 2);\n",
-			wantSemantic: []string{"operator ||"},
+				"SELECT STARTS_WITH(scaled, 'x') FROM analytics.pick(TABLE users, 2);\n",
+			wantSemantic: []string{"STARTS_WITH"},
 		},
 		// Stub signatures cannot declare argument names, so a call that
 		// names its arguments is accepted; its arguments are still checked.
