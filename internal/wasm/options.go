@@ -187,6 +187,7 @@ var (
 		googlesql.LanguageFeatureFeatureAlterMaterializedViewAlterColumnSetOptions,
 		googlesql.LanguageFeatureFeatureV13AllowConsecutiveOn,
 		googlesql.LanguageFeatureFeatureV13AllowDashesInTableName,
+		googlesql.LanguageFeatureFeatureNullsFirstLastInOrderBy,
 		googlesql.LanguageFeatureFeatureV13IsDistinct,
 		googlesql.LanguageFeatureFeatureV13Qualify,
 		googlesql.LanguageFeatureFeatureV13RemoteFunction,

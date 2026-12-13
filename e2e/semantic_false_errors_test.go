@@ -36,6 +36,20 @@ func semanticFalseErrorCases() []semanticCase {
 			sql:  "SELECT user_id, country FROM users\nUNION DISTINCT CORRESPONDING\nSELECT country, user_id FROM users;\n",
 		},
 		{
+			name: "order_by_nulls_first_last",
+			sql: "SELECT user_id, country\n  FROM users\n" +
+				" ORDER BY SAFE_CAST(country AS INT64) DESC NULLS LAST, user_id ASC NULLS FIRST;\n" +
+				"SELECT user_id,\n" +
+				"       ROW_NUMBER() OVER (PARTITION BY country ORDER BY SAFE_CAST(country AS INT64) DESC NULLS LAST) AS rn\n" +
+				"  FROM users;\n" +
+				"SELECT country,\n" +
+				"       ARRAY_AGG(user_id ORDER BY SAFE_CAST(country AS INT64) DESC NULLS LAST) AS ids\n" +
+				"  FROM users\n" +
+				" GROUP BY country;\n" +
+				"FROM users\n" +
+				"|> ORDER BY SAFE_CAST(country AS INT64) DESC NULLS LAST;\n",
+		},
+		{
 			name: "ml_forecast",
 			sql:  "SELECT forecast_timestamp, forecast_value FROM ML.FORECAST(MODEL analytics.arima, STRUCT(7 AS horizon));\n",
 		},

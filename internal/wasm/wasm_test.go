@@ -146,6 +146,50 @@ func TestNewParserOptions(t *testing.T) {
 	require.ErrorIs(t, err, ErrTooManyLanguageOptions)
 }
 
+func TestDefaultLanguageOptionsNullsFirstLast(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, Init())
+	ao, tf, err := NewAnalyzerOptions()
+	require.NoError(t, err)
+
+	cat, err := WithLockErr(func() (*googlesql.SimpleCatalog, error) {
+		c, cErr := googlesql.NewSimpleCatalog("nulls_order_cat", tf)
+		if cErr != nil {
+			return nil, cErr
+		}
+
+		if addErr := c.AddBuiltinFunctionsAndTypes(&googlesql.BuiltinFunctionOptions{
+			LanguageOptions: DefaultLanguageOptions(),
+		}); addErr != nil {
+			return nil, addErr
+		}
+
+		return c, nil
+	})
+	require.NoError(t, err)
+
+	queries := []string{
+		"SELECT x FROM UNNEST(['1', '2', NULL]) AS x ORDER BY SAFE_CAST(x AS INT64) DESC NULLS LAST",
+		"SELECT x FROM UNNEST(['1', '2', NULL]) AS x ORDER BY SAFE_CAST(x AS INT64) ASC NULLS FIRST",
+		"SELECT ROW_NUMBER() OVER (ORDER BY SAFE_CAST(x AS INT64) DESC NULLS LAST) FROM UNNEST(['1', NULL]) AS x",
+		"SELECT ARRAY_AGG(x ORDER BY SAFE_CAST(x AS INT64) DESC NULLS LAST) FROM UNNEST(['1', NULL]) AS x",
+		"FROM UNNEST(['1', NULL]) AS x |> ORDER BY SAFE_CAST(x AS INT64) DESC NULLS LAST",
+	}
+	for _, q := range queries {
+		_, aErr := WithLockErr(func() (struct{}, error) {
+			out, err := googlesql.AnalyzeStatement(q, ao, cat, tf)
+			if err != nil {
+				return struct{}{}, err
+			}
+			_, rErr := out.ResolvedStatement()
+
+			return struct{}{}, rErr
+		})
+		require.NoError(t, aErr, "query: %s", q)
+	}
+}
+
 // TestParserOptionsCarryNoArenas guards the fix for unbounded WASM memory
 // growth: options holding an arena make every parse allocate into it, and
 // it is freed only with the options, which live for the whole process.
