@@ -1595,6 +1595,72 @@ func TestObjectTimesDatasetCursorAfterRemoval(t *testing.T) {
 	assert.Equal(t, names, datasetsAfter(names, "ds_d"))
 }
 
+func TestObjectTimesResumePartialDatasetBatch(t *testing.T) {
+	t.Parallel()
+	f := newTimesFake(t)
+	clock := newTimesClock()
+	opts := timesStoreOpts{cacheDir: t.TempDir(), useIS: true, maxRows: 1}
+	next := timesRecent.Add(time.Minute)
+	f.set(func(f *timesFake) {
+		f.status[viewStorage], f.reason[viewStorage] = http.StatusForbidden, "accessDenied"
+		f.tables = []timesFakeRow{
+			{ds: "ds_a", tbl: "a1", created: timesOld, modified: timesRecent},
+			{ds: "ds_a", tbl: "a2", created: timesOld, modified: timesRecent},
+			{ds: "ds_b", tbl: "t2", created: timesOld, modified: next},
+			{ds: "ds_c", tbl: "c1", created: timesOld, modified: timesRecent},
+		}
+	})
+	for day, want := range []string{"", "", "ds_b", ""} {
+		s := timesStore(t, f, clock, opts)
+		s.objectTimes.datasetBatch = 2
+		project := s.currentIndexConfig().PriorityProjects[0]
+		s.PutDatasetList(project, []DatasetSummary{
+			{Ref: DatasetRef{Project: project, Dataset: "ds_a"}, Location: "US"},
+			{Ref: DatasetRef{Project: project, Dataset: "ds_b"}, Location: "US"},
+			{Ref: DatasetRef{Project: project, Dataset: "ds_c"}, Location: "US"},
+		})
+		if day == 3 {
+			f.set(func(f *timesFake) { f.tables = nil })
+		}
+		out, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		require.NoError(t, err)
+		require.Equal(t, day < 3, out.Capped)
+		require.Equal(t, want, s.readWatermark(project, "us#tables_batch").lastKey)
+		if day == 2 {
+			require.Equal(t, timeNS(next), storedEntryTimes(t, s, "ds_b", "t2").modified)
+		}
+		require.NoError(t, s.Close())
+		clock.advance(25 * time.Hour)
+	}
+}
+
+func TestObjectTimesPairCursorFollowsIdentity(t *testing.T) {
+	t.Parallel()
+	f := newTimesFake(t)
+	clock := newTimesClock()
+	opts := timesStoreOpts{cacheDir: t.TempDir(), useIS: true}
+	req := ObjectTimesRequest{Projects: []string{"synthetic-first"}, Locations: []string{"US", "EU"}}
+	s := timesStore(t, f, clock, opts)
+	s.objectTimes.maxPairs = 1
+	out, err := s.RefreshObjectTimes(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, out.Capped)
+	require.NoError(t, s.Close())
+
+	clock.advance(25 * time.Hour)
+	s = timesStore(t, f, clock, opts)
+	req.Projects = []string{"synthetic-second", "synthetic-first"}
+	req.Locations = []string{"EU", "US"}
+	plan, err := s.planObjectTimes(req)
+	require.NoError(t, err)
+	require.NotEmpty(t, plan.due)
+	require.Equal(t, liveColumnsTarget{project: "synthetic-first", location: "EU"}, plan.due[0])
+	out, err = s.RefreshObjectTimes(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, out.Capped)
+	require.Empty(t, s.readWatermark(plan.billing, "#pairs#").lastKey)
+}
+
 func TestObjectTimesInferredCacheOverlap(t *testing.T) {
 	t.Parallel()
 	s := newDiskOnlyStore(t, t.TempDir(), newTimesClock().now)

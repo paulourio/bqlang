@@ -290,7 +290,7 @@ func (p *pairTimesRun) datasetViews(ctx context.Context, pending []pendingView) 
 		batches:    batches,
 		maxQueries: maxStorageDatasetQueries,
 		rowsLeft:   &rowsLeft,
-		run: func(batch []string, _ int) (int, error) {
+		run: func(batch []string, _ int) (int, bool, error) {
 			failScope = fmt.Sprintf("INFORMATION_SCHEMA.VIEWS of %d datasets of %s in %s", len(batch), p.t.project, p.t.location)
 
 			var views []pendingView
@@ -300,12 +300,12 @@ func (p *pairTimesRun) datasetViews(ctx context.Context, pending []pendingView) 
 
 			sqlText, err := buildDatasetViewsSQL(p.t.project, batch)
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
 
 			// The views are bounded by maxViewsPerRun, so the row
 			// budget is never what stops this loop.
-			return 0, p.viewsQuery(ctx, failScope, sqlText, viewKeys(views))
+			return 0, false, p.viewsQuery(ctx, failScope, sqlText, viewKeys(views))
 		},
 		splittable: isObjectTimesRefusal,
 		onAlone: func(ds string, err error) {

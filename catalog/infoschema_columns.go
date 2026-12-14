@@ -717,14 +717,14 @@ func (idx *catalogIndexer) loadDatasetColumns(
 		batches:    batches,
 		maxQueries: maxQueries,
 		rowsLeft:   &rowsLeft,
-		run: func(batch []string, rowsLeft int) (int, error) {
+		run: func(batch []string, rowsLeft int) (int, bool, error) {
 			batchReq := req
 			batchReq.Datasets = batch
 			batchReq.MaxRows = rowsLeft
 
 			res, qErr := s.rest.queryInfoSchemaColumns(ctx, batchReq)
 			if qErr != nil {
-				return 0, qErr
+				return 0, false, qErr
 			}
 
 			out.RowsRead += res.RowsRead
@@ -739,7 +739,7 @@ func (idx *catalogIndexer) loadDatasetColumns(
 				out.Layouts[key] = layout
 			}
 
-			return res.RowsRead, nil
+			return res.RowsRead, false, nil
 		},
 		splittable: isDatasetColumnsDenial,
 		onAlone: func(ds string, err error) {
@@ -767,8 +767,9 @@ type datasetBatchRun struct {
 	maxQueries int
 	// rowsLeft is the row budget; run's row count is taken from it.
 	rowsLeft *int
-	// run queries one batch with the rows left and returns the rows read.
-	run func(batch []string, rowsLeft int) (rows int, err error)
+	// A query with a continuation cursor can stop mid-batch even when
+	// its page limit leaves rows in the overall budget.
+	run func(batch []string, rowsLeft int) (rows int, capped bool, err error)
 	// splittable reports an error caused by one dataset of the batch.
 	splittable func(error) bool
 	// onAlone handles a single dataset whose query failed with a
@@ -798,11 +799,14 @@ func (idx *catalogIndexer) runDatasetBatches(ctx context.Context, r datasetBatch
 		}
 
 		queries++
-		rows, err := r.run(batch, *r.rowsLeft)
+		rows, partial, err := r.run(batch, *r.rowsLeft)
 
 		switch {
 		case err == nil:
 			*r.rowsLeft -= rows
+			if partial {
+				return true, true, nil
+			}
 
 		case !r.splittable(err):
 			return true, false, err

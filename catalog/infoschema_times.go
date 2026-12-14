@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -228,7 +229,8 @@ type objectTimesPlan struct {
 	cfg      IndexConfig
 	billing  string
 	pairs    []liveColumnsTarget // before filtering for freshness
-	nextPair int                 // first omitted pair when capped
+	nextPair string              // first omitted pair when capped
+	resuming bool                // clear the persisted cursor on completion
 	due      []liveColumnsTarget // pairs not fresh
 	copy     *copyPlan           // nil: no copy, or an invalid one
 	report   ObjectTimesRefresh
@@ -399,18 +401,32 @@ func appendTimesLocations(pairs []liveColumnsTarget, seen map[string]struct{}, p
 	return pairs, nil
 }
 
+// The billing project's cache policy can differ from the target project's.
+// Remember which pair is next without retaining its name in another cache.
+func pairCursor(p liveColumnsTarget) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(liveColumnsKey(p.project, p.location))))
+}
+
 // replanObjectTimes spends the pair budget on due targets only. Rotate even
 // when all pairs become due between calls, as happens on a daily restart.
 func (s *Store) replanObjectTimes(plan objectTimesPlan) objectTimesPlan {
 	now := s.now()
 	plan.due = nil
+	plan.nextPair = ""
+	plan.resuming = false
 	plan.report = ObjectTimesRefresh{}
 	maxPairs := cmp.Or(s.objectTimes.maxPairs, maxObjectTimesPairs)
 	start := 0
-	if len(plan.pairs) > maxPairs {
-		last := s.readWatermark(plan.pairs[0].project, "#pairs#"+plan.billing).lastKey
-		if n, err := strconv.Atoi(last); err == nil && n >= 0 && n < len(plan.pairs) {
-			start = n
+	if len(plan.pairs) > 0 {
+		next := s.readWatermark(plan.billing, "#pairs#").lastKey
+		plan.resuming = next != ""
+		if plan.resuming {
+			for i, p := range plan.pairs {
+				if pairCursor(p) == next {
+					start = i
+					break
+				}
+			}
 		}
 	}
 	for i := range plan.pairs {
@@ -421,7 +437,7 @@ func (s *Store) replanObjectTimes(plan objectTimesPlan) objectTimesPlan {
 		}
 		if len(plan.due) == maxPairs {
 			plan.report.Capped = true
-			plan.nextPair = (i + start) % len(plan.pairs)
+			plan.nextPair = pairCursor(p)
 			s.logger.Warn("object times refresh reached the pair cap; a later call covers the rest",
 				slog.Int("pairs", len(plan.pairs)), slog.Int("max_pairs", maxPairs))
 			break
@@ -581,10 +597,8 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 		s.notifyIndexStatusSubscribers()
 	}
 
-	// Persist only an offset. The project hosting this cursor may have a
-	// different retention policy than other projects in the selection.
-	if plan.report.Capped {
-		s.writeWatermarkAfter(plan.pairs[0].project, "#pairs#"+plan.billing, 0, true, strconv.Itoa(plan.nextPair))
+	if plan.report.Capped || plan.resuming {
+		s.writeWatermarkAfter(plan.billing, "#pairs#", 0, plan.report.Capped, plan.nextPair)
 	}
 	if plan.copy != nil && plan.copy.due && !s.copyFresh(plan.billing, plan.copy, s.now()) {
 		return s.refreshCopyTimes(ctx, plan, r)
@@ -1009,7 +1023,8 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 
 	// Even if every batch needs splitting, leave enough queries to
 	// reach at least one singleton before the next restart.
-	batchSize = min(batchSize, 1<<min(maxQueries-1, storageDatasetBatch))
+	const maxSplitDepth = 5 // 2^5 covers the 20 datasets in a full batch.
+	batchSize = min(batchSize, 1<<min(maxQueries-1, maxSplitDepth))
 	datasets := idx.liveColumnsDatasets(p.billing, p.t, idx.store.now(), storageDatasetScope)
 	key := p.watermarkKey("tables_batch")
 	last := idx.store.readWatermark(p.t.project, key).lastKey
@@ -1019,24 +1034,22 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 		batches = append(batches, batch)
 	}
 
-	if len(batches) == 0 {
-		return timesErrNone
-	}
-
 	var failScope, finished string
 
 	_, capped, err := idx.runDatasetBatches(ctx, datasetBatchRun{
 		batches:    batches,
 		maxQueries: maxQueries,
 		rowsLeft:   &rowsLeft,
-		run: func(batch []string, rowsLeft int) (int, error) {
+		run: func(batch []string, rowsLeft int) (int, bool, error) {
 			failScope = fmt.Sprintf("__TABLES__ of %d datasets of %s in %s", len(batch), p.t.project, p.t.location)
 
-			rows, err := p.datasetTablesBatch(ctx, failScope, batch, rowsLeft)
-			if err == nil {
+			rows, partial, err := p.datasetTablesBatch(ctx, failScope, batch, rowsLeft)
+			// Rows interleave by timestamp. Only a complete page proves
+			// that every dataset in the batch has been covered.
+			if err == nil && !partial {
 				finished = batch[len(batch)-1]
 			}
-			return rows, err
+			return rows, partial, err
 		},
 		splittable: isObjectTimesRefusal,
 		onAlone: func(ds string, err error) {
@@ -1048,6 +1061,8 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 	})
 	if capped && finished != "" {
 		idx.store.writeWatermarkAfter(p.t.project, key, 0, true, finished)
+	} else if !capped && err == nil && last != "" {
+		idx.store.writeWatermarkAfter(p.t.project, key, 0, false, "")
 	}
 	if capped {
 		p.report(func(o *ObjectTimesRefresh) { o.Capped = true })
@@ -1063,7 +1078,7 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 	return timesErrNone
 }
 
-func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, batch []string, rowsLeft int) (int, error) {
+func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, batch []string, rowsLeft int) (int, bool, error) {
 	idx := p.idx
 
 	marks := make([]timesWatermark, len(batch))
@@ -1073,17 +1088,17 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 
 	sqlText, params, err := buildDatasetTablesTimesSQL(p.t.project, batch, marks, rowsLeft)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	rows, capped, err := p.query(ctx, scope, sqlText, params, rowsLeft)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	parsed, _ := parseTableTimeRows(rows)
 	if !idx.store.disk.applyTableTimes(p.t.project, parsed, idx.store.now()) {
-		return 0, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError)
+		return 0, false, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError)
 	}
 	p.changed(tableRowRefs(p.t.project, parsed))
 
@@ -1096,7 +1111,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 		p.advance(datasetTablesWatermarkKey(ds), marks[i], max(r.times.created, r.times.modified), capped, r.table)
 	}
 
-	return len(rows), nil
+	return len(rows), capped, nil
 }
 
 func datasetTablesWatermarkKey(dataset string) string {
