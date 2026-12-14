@@ -1096,22 +1096,23 @@ func (s *Store) tryLoadDiskCache(ref TableRef, allowFold bool) (*TableMeta, bool
 	}
 
 	now := s.now()
-	gen, skip := s.recentDiskMissRef(ref, now)
+	gen, skip := s.recentDiskMissRef(ref, now, allowFold)
 	if skip {
 		return nil, false
 	}
 
 	meta, fetchedAt, ok := s.disk.getTable(ref, now)
 	if !ok {
-		s.recordDiskMiss(diskMissKey(ref), gen, now)
+		s.recordDiskMiss(diskMissKey(ref), gen, now, TableRef{})
 
 		return nil, false
 	}
 
-	// SQLite stores one row per folded spelling. A row for another
-	// table cannot answer this request or justify a negative cache hit.
+	// SQLite stores one row per folded spelling. Remember which spelling
+	// exists so only other exact lookups skip this row.
 	if meta.Ref.Dataset != ref.Dataset || meta.Ref.Table != ref.Table {
 		if !allowFold {
+			s.recordDiskMiss(diskMissKey(ref), gen, now, meta.Ref)
 			return nil, false
 		}
 		s.mu.RLock()

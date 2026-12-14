@@ -183,3 +183,47 @@ func TestPutTableClearsDiskMiss(t *testing.T) {
 	_, ok = s.GetTable(missing)
 	assert.True(t, ok)
 }
+
+func TestDiskCaseMiss(t *testing.T) {
+	ref := TableRef{Project: "proj", Dataset: "ds", Table: "Item_fact"}
+	wrong := TableRef{Project: "proj", Dataset: "ds", Table: "item_fact"}
+	for _, mode := range []string{"exact", "folded", "expiry", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			clock := &testClock{now: time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)}
+			s := newDiskOnlyStore(t, t.TempDir(), clock.Now)
+			seedDiskTable(t, s, ref.Table, clock.Now())
+			for _, r := range []TableRef{wrong, wrong, {Project: "PROJ", Dataset: "DS", Table: ref.Table}} {
+				_, ok := s.BorrowTable(r)
+				require.False(t, ok)
+			}
+			require.EqualValues(t, 1, s.Stats().DiskTableQueries)
+			require.Empty(t, s.ListCachedTables())
+			switch mode {
+			case "exact":
+				got, ok := s.BorrowTable(ref)
+				require.True(t, ok)
+				require.Equal(t, ref, got.Ref)
+			case "folded":
+				got, ok := s.GetTable(wrong)
+				require.True(t, ok)
+				require.Equal(t, ref, got.Ref)
+			case "expiry":
+				clock.Advance(diskMissTTL)
+				_, ok := s.BorrowTable(wrong)
+				require.False(t, ok)
+			case "write":
+				s.writeDiskCache(&TableMeta{Ref: TableRef{Project: "proj", Dataset: "ds", Table: "other_fact"}}, clock.Now())
+				_, ok := s.BorrowTable(wrong)
+				require.False(t, ok)
+				require.EqualValues(t, 1, s.Stats().DiskTableQueries)
+				gen := s.diskGeneration()
+				s.writeDiskCache(&TableMeta{Ref: wrong}, clock.Now())
+				s.recordDiskMiss(diskMissKey(wrong), gen, clock.Now(), ref)
+				got, ok := s.BorrowTable(wrong)
+				require.True(t, ok)
+				require.Equal(t, wrong, got.Ref)
+			}
+			require.EqualValues(t, 2, s.Stats().DiskTableQueries)
+		})
+	}
+}

@@ -29,7 +29,7 @@ const (
 // recorded first and query them again. The memo is not safe for concurrent
 // use; Store guards it with s.mu.
 type diskMissMemo struct {
-	at map[string]time.Time
+	at map[string]diskMiss
 	// ring holds the recorded keys oldest first, from head, n entries long.
 	// It grows to at most maxDiskMisses slots.
 	// A slot whose time no longer matches at[key] is stale: the key was
@@ -42,39 +42,51 @@ type diskMissMemo struct {
 	full bool
 }
 
+type diskMiss struct {
+	at time.Time
+	// Empty for an absent row. Otherwise only exact lookups for a
+	// different spelling miss the one row under this folded key.
+	dataset, table string
+}
+
 type diskMissSlot struct {
 	key string
 	at  time.Time
 }
 
 func (m *diskMissMemo) fresh(key string, now time.Time) bool {
-	at, ok := m.at[key]
+	miss, ok := m.at[key]
 
-	return ok && now.Sub(at) < diskMissTTL
+	return ok && now.Sub(miss.at) < diskMissTTL
 }
 
-func (m *diskMissMemo) freshRef(ref TableRef, now time.Time) bool {
+func (m *diskMissMemo) freshRef(ref TableRef, now time.Time, allowFold bool) bool {
 	if len(m.at) == 0 {
 		return false
 	}
 
-	n := fullNameLen(ref)
-	if n > 0 && n <= tableRefStackBufLen &&
-		isASCIIString(ref.Project) && isASCIIString(ref.Dataset) && isASCIIString(ref.Table) {
-		var buf [tableRefStackBufLen]byte
-		lowerBuf := appendFullName(buf[:0], ref, true)
-		at, ok := m.at[string(lowerBuf)]
-
-		return ok && now.Sub(at) < diskMissTTL
+	var miss diskMiss
+	var ok bool
+	var buf [tableRefStackBufLen]byte
+	if key := stackTableKey(buf[:0], ref, true); key != nil {
+		miss, ok = m.at[string(key)]
+	} else {
+		miss, ok = m.at[diskMissKey(ref)]
 	}
-
-	return m.fresh(diskMissKey(ref), now)
+	if !ok || now.Sub(miss.at) >= diskMissTTL {
+		return false
+	}
+	return miss.table == "" || (!allowFold && (miss.dataset != ref.Dataset || miss.table != ref.Table))
 }
 
 // add records a miss for key at now. It reports whether the miss was
 // recorded and, when it was not, whether this is the first refusal since the
 // memo was last able to record one.
 func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool) {
+	return m.record(key, now, TableRef{})
+}
+
+func (m *diskMissMemo) record(key string, now time.Time, present TableRef) (added, firstRefusal bool) {
 	delete(m.at, key) // Its slot, if any, turns stale.
 	m.evictExpired(now)
 
@@ -90,7 +102,7 @@ func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool)
 	}
 
 	if m.at == nil {
-		m.at = make(map[string]time.Time)
+		m.at = make(map[string]diskMiss)
 	}
 
 	if m.n == len(m.ring) {
@@ -107,7 +119,7 @@ func (m *diskMissMemo) add(key string, now time.Time) (added, firstRefusal bool)
 
 	ring[(m.head+m.n)&(len(ring)-1)] = diskMissSlot{key: key, at: now}
 	m.n++
-	m.at[key] = now
+	m.at[key] = diskMiss{at: now, dataset: strings.Clone(present.Dataset), table: strings.Clone(present.Table)}
 	m.full = false
 
 	return true, false
@@ -125,12 +137,12 @@ func (m *diskMissMemo) compact(now time.Time) {
 	write := 0
 	for i := range m.n {
 		slot := ring[(m.head+i)&mask]
-		at, live := m.at[slot.key]
-		if !live || !at.Equal(slot.at) {
+		miss, live := m.at[slot.key]
+		if !live || !miss.at.Equal(slot.at) {
 			continue
 		}
 
-		if now.Sub(at) >= diskMissTTL {
+		if now.Sub(miss.at) >= diskMissTTL {
 			delete(m.at, slot.key)
 
 			continue
@@ -165,10 +177,10 @@ func (m *diskMissMemo) evictExpired(now time.Time) {
 	for m.n > 0 {
 		h := m.head & mask
 		slot := ring[h]
-		at, live := m.at[slot.key]
-		live = live && at.Equal(slot.at)
+		miss, live := m.at[slot.key]
+		live = live && miss.at.Equal(slot.at)
 
-		if live && now.Sub(at) < diskMissTTL {
+		if live && now.Sub(miss.at) < diskMissTTL {
 			return
 		}
 
@@ -216,17 +228,17 @@ func diskMissKey(ref TableRef) string {
 
 // recentDiskMissRef reports the current disk generation and whether a fresh miss
 // for ref is remembered, without allocating a string key for ASCII TableRefs.
-func (s *Store) recentDiskMissRef(ref TableRef, now time.Time) (gen uint64, skip bool) {
+func (s *Store) recentDiskMissRef(ref TableRef, now time.Time, allowFold bool) (gen uint64, skip bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return s.diskGen, s.diskMisses.freshRef(ref, now)
+	return s.diskGen, s.diskMisses.freshRef(ref, now, allowFold)
 }
 
 // recordDiskMiss remembers a miss observed by a lookup that started at gen. A
 // miss is dropped when the generation moved on during the query, because the
 // row may have been written meanwhile.
-func (s *Store) recordDiskMiss(key string, gen uint64, now time.Time) {
+func (s *Store) recordDiskMiss(key string, gen uint64, now time.Time, present TableRef) {
 	s.mu.Lock()
 	if gen != s.diskGen {
 		s.mu.Unlock()
@@ -234,7 +246,7 @@ func (s *Store) recordDiskMiss(key string, gen uint64, now time.Time) {
 		return
 	}
 
-	added, firstRefusal := s.diskMisses.add(key, now)
+	added, firstRefusal := s.diskMisses.record(key, now, present)
 	s.mu.Unlock()
 
 	if added {
