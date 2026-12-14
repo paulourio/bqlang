@@ -94,50 +94,21 @@ func FormatType(name string, opts *PrintOptions) string {
 	return applyCaseToPath(name, effectivePrintOptions(opts).TypeStyle)
 }
 
-// FormatIdentifier formats an unquoted SQL identifier (or dotted identifier
-// path) using PseudoColumnStyle when a segment is a BigQuery pseudo-column
-// (and PseudoColumnStyle is specified) or IdentifierStyle otherwise.
-// Backtick-quoted segments are preserved verbatim.
+// FormatIdentifier styles an unquoted identifier or the root of a path.
+// Selectors retain their spelling because they may be JSON keys.
 func FormatIdentifier(name string, opts *PrintOptions) string {
-	if len(name) == 0 {
+	if name == "" || name[0] == '`' {
 		return name
 	}
 
 	opts = effectivePrintOptions(opts)
-	if !strings.ContainsRune(name, '.') {
-		return formatIdentifierSegment(name, opts)
+	root, _, _ := strings.Cut(name, ".")
+	style := opts.IdentifierStyle
+	if opts.PseudoColumnStyle != Unspecified && IsPseudoColumn(root) {
+		style = opts.PseudoColumnStyle
 	}
 
-	var b strings.Builder
-	b.Grow(len(name))
-
-	segStart := 0
-	for i := 0; i < len(name); i++ {
-		switch name[i] {
-		case '`':
-			i = scanBacktickEnd(name, i) - 1
-		case '.':
-			b.WriteString(formatIdentifierSegment(name[segStart:i], opts))
-			b.WriteByte('.')
-			segStart = i + 1
-		}
-	}
-
-	b.WriteString(formatIdentifierSegment(name[segStart:], opts))
-
-	return b.String()
-}
-
-func formatIdentifierSegment(seg string, opts *PrintOptions) string {
-	if len(seg) == 0 || seg[0] == '`' {
-		return seg
-	}
-
-	if opts.PseudoColumnStyle != Unspecified && IsPseudoColumn(seg) {
-		return ApplyCase(seg, opts.PseudoColumnStyle)
-	}
-
-	return ApplyCase(seg, opts.IdentifierStyle)
+	return ApplyCase(root, style) + name[len(root):]
 }
 
 func applyCaseToPath(name string, style PrintCase) string {

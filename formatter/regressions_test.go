@@ -681,7 +681,7 @@ func TestRegressions(t *testing.T) {
 
 		got, err := formatter.Format(sql, opts)
 		require.NoError(t, err)
-		assert.Contains(t, got, "show materialized views from mycatalog.mydb;")
+		assert.Contains(t, got, "show materialized views from MyCatalog.MyDb;")
 		assert.Contains(t, got, "describe index myidx;")
 		assert.Contains(t, got, "rename table MyDs.OldTbl to MyDs.NewTbl;")
 		assert.Contains(t, got, "create approx view MyDs.ApproxV")

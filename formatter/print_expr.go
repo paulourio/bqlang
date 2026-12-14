@@ -782,6 +782,7 @@ func (p *printer) visitDotIdentifier(n *googlesql.ASTDotIdentifier, d printerDat
 
 	p.printDotBase(expr, d)
 	p.print(".")
+	d.rawIdentifiers = true
 	p.accept(name, d)
 	p.printCloseParenIfNeeded(n)
 }
@@ -1239,13 +1240,12 @@ func isTablePath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
 		return sameNodeSpan(tree, path, tbl)
 	case *googlesql.ASTRenameStatement:
 		id, _ := stmt.Identifier()
-		if !nodeDefined(id) {
-			return false
-		}
 
-		s, _ := id.GetAsString()
+		return isTableObjectType(id)
+	case *googlesql.ASTDescribeStatement:
+		_, table := describePathKinds(tree, stmt, path)
 
-		return strings.EqualFold(s, "TABLE")
+		return table
 	case *googlesql.ASTRenameToClause:
 		nn, _ := stmt.NewName()
 
@@ -1515,8 +1515,82 @@ func (p *printer) visitParameterExpr(n *googlesql.ASTParameterExpr, d printerDat
 	}
 }
 
+// DESCRIBE TABLE names a table and an optional schema. In DESCRIBE
+// COLUMN, the FROM path instead names the table containing the column.
+func describePathKinds(tree *treeCache, stmt *googlesql.ASTDescribeStatement, path *googlesql.ASTPathExpression) (schema, table bool) {
+	id, _ := stmt.OptionalIdentifier()
+	var object string
+	if nodeDefined(id) {
+		object, _ = id.GetAsString()
+	}
+	from, _ := stmt.OptionalFromName()
+	isFrom := sameNodeSpan(tree, path, from)
+
+	switch strings.ToUpper(object) {
+	case "COLUMN":
+		return false, isFrom
+	case "", "TABLE", "VIEW":
+		return isFrom, !isFrom
+	case "SCHEMA":
+		return true, false
+	default:
+		return isFrom, false
+	}
+}
+
+func isSchemaObjectType(id *googlesql.ASTIdentifier) bool {
+	if !nodeDefined(id) {
+		return false
+	}
+
+	object, _ := id.GetAsString()
+
+	return strings.EqualFold(object, "SCHEMA")
+}
+
+// Dataset names can be case-sensitive. IdentifierStyle cannot safely
+// rename a schema, including a schema targeted by a privilege statement.
+func isSchemaPath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
+	switch stmt := tree.parent(path).(type) {
+	case *googlesql.ASTShowStatement, *googlesql.ASTCreateSchemaStatement, *googlesql.ASTAlterSchemaStatement,
+		*googlesql.ASTCreateExternalSchemaStatement, *googlesql.ASTAlterExternalSchemaStatement:
+		return true
+	case *googlesql.ASTDropStatement:
+		kind, _ := stmt.SchemaObjectKind()
+
+		return kind == googlesql.SchemaObjectKindKSchema || kind == googlesql.SchemaObjectKindKExternalSchema
+	case *googlesql.ASTUndropStatement:
+		kind, _ := stmt.SchemaObjectKind()
+
+		return kind == googlesql.SchemaObjectKindKSchema || kind == googlesql.SchemaObjectKindKExternalSchema
+	case *googlesql.ASTRenameStatement:
+		id, _ := stmt.Identifier()
+
+		return isSchemaObjectType(id)
+	case *googlesql.ASTDescribeStatement:
+		schema, _ := describePathKinds(tree, stmt, path)
+
+		return schema
+	case *googlesql.ASTGrantStatement, *googlesql.ASTRevokeStatement:
+		parts := selectChildrenOfType[*googlesql.ASTIdentifier](tree, stmt)
+
+		return len(parts) == 1 && isSchemaObjectType(parts[0])
+	}
+
+	return false
+}
+
 func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerData) {
 	p.moveBefore(n)
+
+	// Unresolved selectors may be case-sensitive JSON keys. A table
+	// path follows the table style, including its identifier fallback.
+	opts := p.fmt.opts
+	styleIdentifiers := opts.IdentifierStyle == LowerCase || opts.IdentifierStyle == UpperCase
+	if (styleIdentifiers || opts.PseudoColumnStyle != Unspecified) && isSchemaPath(p.tree, n) {
+		d.rawIdentifiers = true
+	}
+	tablePath := !d.rawIdentifiers && (opts.TableNameStyle != Unspecified || styleIdentifiers) && isTablePath(p.tree, n)
 
 	if !p.hasComments() {
 		// Pre-populate span before printOpenParenIfNeeded so isParenthesized
@@ -1525,7 +1599,6 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 		start, end := p.tree.span(n)
 		p.printOpenParenIfNeeded(n)
 
-		tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.tree, n)
 		if p.tryPrintSimplePathSpan(start, end, tablePath, d.rawIdentifiers) {
 			p.printCloseParenIfNeeded(n)
 
@@ -1540,7 +1613,6 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 
 	p.printOpenParenIfNeeded(n)
 
-	tablePath := !d.rawIdentifiers && p.fmt.opts.TableNameStyle != Unspecified && isTablePath(p.tree, n)
 	p.printPathNames(n, tablePath, d)
 	p.printCloseParenIfNeeded(n)
 }
@@ -1551,6 +1623,7 @@ func (p *printer) printPathNames(n *googlesql.ASTPathExpression, tablePath bool,
 
 	for i, name := range names {
 		if i > 0 {
+			d.rawIdentifiers = d.rawIdentifiers || !tablePath
 			p.print(".")
 		}
 
@@ -1587,6 +1660,7 @@ func (p *printer) tryPrintSimplePathSpan(start, end int, tablePath, rawIdentifie
 			}
 
 			p.printPathIdentifier(raw[segStart:i], tablePath, rawIdentifiers)
+			rawIdentifiers = rawIdentifiers || !tablePath
 			segStart = i + 1
 		}
 	}
@@ -1648,7 +1722,7 @@ func (p *printer) printPathIdentifier(raw string, tablePath, rawIdentifiers bool
 		return
 	}
 
-	if tablePath {
+	if tablePath && p.fmt.opts.TableNameStyle != Unspecified {
 		p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 
 		return

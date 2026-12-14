@@ -202,9 +202,9 @@ func TestFormatFunctionMixedBackticksAndQualified(t *testing.T) {
 		IdentifierStyle:   formatter.LowerCase,
 		PseudoColumnStyle: formatter.UpperCase,
 	}
-	assert.Equal(t, "t._PARTITIONDATE", formatter.FormatIdentifier("T._partitiondate", optsIdent))
+	assert.Equal(t, "t._partitiondate", formatter.FormatIdentifier("T._partitiondate", optsIdent))
 	assert.Equal(t, "mytbl.`MyCol`", formatter.FormatIdentifier("MyTbl.`MyCol`", optsIdent))
-	assert.Equal(t, "`MyTbl`.mycol", formatter.FormatIdentifier("`MyTbl`.MyCol", optsIdent))
+	assert.Equal(t, "`MyTbl`.MyCol", formatter.FormatIdentifier("`MyTbl`.MyCol", optsIdent))
 	assert.Equal(t, "`a.b`", formatter.FormatIdentifier("`a.b`", optsIdent))
 }
 

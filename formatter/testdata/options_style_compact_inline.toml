@@ -60,7 +60,7 @@ SELECT a.Id,  -- short
        LEFT JOIN
        MYDS.PROFILES AS c
        ON a.Id = c.UserId
- WHERE     a._partitiondate = @rundate
+ WHERE     a._PARTITIONDATE = @rundate
        AND @@PROJECT_ID     = "prod"  -- filter
  GROUP BY a.Id, a.Name, b.Score HAVING b.Score > 10 AND COUNT(*) >= 1 QUALIFY ROW_NUMBER() OVER (ORDER BY b.Score DESC) =
        1

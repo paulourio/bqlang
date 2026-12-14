@@ -1143,7 +1143,7 @@ func TestPrintOptionsCasing(t *testing.T) {
 				o.TableNameStyle = formatter.LowerCase
 			}))
 			assert.Equal(t,
-				"SELECT MYCOL\n  FROM mydataset.mytable AS MYALIAS\n       JOIN\n       `KeepProj.KeepDs.KeepTbl` AS K\n       ON MYALIAS.ID = K.ID\n",
+				"SELECT MYCOL\n  FROM mydataset.mytable AS MYALIAS\n       JOIN\n       `KeepProj.KeepDs.KeepTbl` AS K\n       ON MYALIAS.id = K.id\n",
 				lowerTbl,
 			)
 
@@ -1207,8 +1207,8 @@ func TestPrintOptionsCasing(t *testing.T) {
 				{
 					name:      "grant_on_table_vs_schema",
 					sql:       "GRANT `roles/bigquery.dataViewer` ON TABLE MyDs.SecTbl TO 'user:a@b.com'; GRANT `roles/bigquery.dataViewer` ON SCHEMA MyDs TO 'user:a@b.com';",
-					wantUpper: "GRANT `roles/bigquery.dataViewer` ON TABLE MYDS.SECTBL TO 'user:a@b.com';\n\nGRANT `roles/bigquery.dataViewer` ON SCHEMA myds TO 'user:a@b.com';\n",
-					wantLower: "GRANT `roles/bigquery.dataViewer` ON TABLE myds.sectbl TO 'user:a@b.com';\n\nGRANT `roles/bigquery.dataViewer` ON SCHEMA MYDS TO 'user:a@b.com';\n",
+					wantUpper: "GRANT `roles/bigquery.dataViewer` ON TABLE MYDS.SECTBL TO 'user:a@b.com';\n\nGRANT `roles/bigquery.dataViewer` ON SCHEMA MyDs TO 'user:a@b.com';\n",
+					wantLower: "GRANT `roles/bigquery.dataViewer` ON TABLE myds.sectbl TO 'user:a@b.com';\n\nGRANT `roles/bigquery.dataViewer` ON SCHEMA MyDs TO 'user:a@b.com';\n",
 				},
 				{
 					name:      "revoke_on_view",
@@ -1225,8 +1225,8 @@ func TestPrintOptionsCasing(t *testing.T) {
 				{
 					name:      "drop_table_vs_drop_schema",
 					sql:       "DROP TABLE MyDs.DropTbl; DROP SCHEMA MyDs;",
-					wantUpper: "DROP TABLE MYDS.DROPTBL;\n\nDROP SCHEMA myds;\n",
-					wantLower: "DROP TABLE myds.droptbl;\n\nDROP SCHEMA MYDS;\n",
+					wantUpper: "DROP TABLE MYDS.DROPTBL;\n\nDROP SCHEMA MyDs;\n",
+					wantLower: "DROP TABLE myds.droptbl;\n\nDROP SCHEMA MyDs;\n",
 				},
 			}
 

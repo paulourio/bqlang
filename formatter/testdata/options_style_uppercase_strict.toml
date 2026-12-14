@@ -42,34 +42,34 @@ WITH base_cte AS (SELECT u.user_id, u.`MixedCaseCol`, _partitiondate, CASE WHEN 
 formatted = """
 WITH
   BASE_CTE AS (
-    SELECT U.USER_ID,
+    SELECT U.user_id,
            U.`MixedCaseCol`,
            _PARTITIONDATE,
            CASE
-             WHEN U.TIER = 'gold' THEN 1
+             WHEN U.tier = 'gold' THEN 1
                                   ELSE 0
            END AS IS_GOLD,
       FROM prodds.users AS U
-     WHERE U.ACTIVE  = TRUE
-       AND U.COUNTRY = @TARGET_COUNTRY
+     WHERE U.active  = TRUE
+       AND U.country = @TARGET_COUNTRY
   ),
   ENRICHED AS (
-    SELECT B.USER_ID,
+    SELECT B.user_id,
            B.`MixedCaseCol`,
-           O.ORDER_CNT,
-           P.PLAN_NAME,
+           O.order_cnt,
+           P.plan_name,
       FROM base_cte AS B
 
            JOIN
            prodds.orders AS O
-           ON B.USER_ID = O.USER_ID
+           ON B.user_id = O.user_id
 
            LEFT JOIN
            prodds.plans AS P
-           ON B.USER_ID = P.USER_ID
+           ON B.user_id = P.user_id
 
-     WHERE O.ORDER_CNT >      0
-       AND P.PLAN_NAME IS NOT NULL
+     WHERE O.order_cnt >      0
+       AND P.plan_name IS NOT NULL
   )
 SELECT USER_ID,
        `MixedCaseCol`,
@@ -112,10 +112,10 @@ FROM prodds.events
              SUM(GROSS_AMT) AS TOTAL_AMT, GROUP BY REGION_CD
 |> ORDER BY TOTAL_AMT DESC;
 
-GRAPH PRODDS.FINGRAPH
+GRAPH PRODDS.FinGraph
 MATCH (P:PERSON)-[:OWNS]->(A:ACCOUNT)
-RETURN P.NAME       AS OWNER_NM,
-       A.ACCOUNT_ID AS ACCT_ID;
+RETURN P.name       AS OWNER_NM,
+       A.account_id AS ACCT_ID;
 
 SELECT *
   FROM prodds.ticks
@@ -123,13 +123,13 @@ SELECT *
          PARTITION BY SYMBOL
          ORDER BY TICK_TS
          MEASURES
-           FIRST(A.PRICE) AS START_PX,
-           LAST(B.PRICE)  AS END_PX
+           FIRST(A.price) AS START_PX,
+           LAST(B.price)  AS END_PX
          AFTER MATCH SKIP PAST LAST ROW
          PATTERN (A B+)
          DEFINE
-           A AS A.PRICE > 100,
-           B AS B.PRICE > A.PRICE
+           A AS A.price > 100,
+           B AS B.price > A.price
        );
 """
 

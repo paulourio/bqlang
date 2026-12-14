@@ -73,19 +73,19 @@ raworders as (
            and (region = 'US' or region = 'EU')
 ),
 customeragg as (
-    select o.customerid,
+    select o.CustomerId,
            count(*)         as ordercnt,
-           sum(o.unitprice) as avgsum,  -- totals
+           sum(o.UnitPrice) as avgsum,  -- totals
       from RawOrders as o
 
            left join
            Analytics.Customers as c
-           on o.customerid = c.customerid
+           on o.CustomerId = c.CustomerId
 
-     group by o.customerid
+     group by o.CustomerId
     having     count(*) > 1
-           and sum(o.unitprice) > 10.5e2
-   qualify row_number() over (order by sum(o.unitprice) desc) <= 10
+           and sum(o.UnitPrice) > 10.5e2
+   qualify row_number() over (order by sum(o.UnitPrice) desc) <= 10
 )
 select customerid,
        ordercnt,
@@ -166,13 +166,13 @@ create table Analytics.OrderFact
 
 merge Analytics.OrderFact as t
 using Analytics.DailyOrders as s
-   on t.orderid = s.orderid
- when matched and t.customerid != s.customerid then
+   on t.OrderId = s.OrderId
+ when matched and t.CustomerId != s.CustomerId then
       update set
-          customerid = s.customerid
+          customerid = s.CustomerId
  when not matched then
       insert
           (orderid, customerid)
       values
-          (s.orderid, s.customerid);
+          (s.OrderId, s.CustomerId);
 """
