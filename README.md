@@ -119,7 +119,7 @@ Legacy `.bqfmt.toml` files are not read at runtime. Run `bqfmt config migrate [d
 
 ### `bqlint`
 
-The `bqlint` CLI runs BigQuery, GoogleSQL, Jinja2, and SQLFluff-compatible lint rules with safe autofixes, persistent caching (`lint_cache.db`), and CI-ready output formats (`text`, `concise`, `full`, `json`, `sarif`, `github`, `gitlab`).
+The `bqlint` CLI accepts up to 64 MiB of SQL per file or stdin stream. It runs BigQuery, GoogleSQL, Jinja2, and SQLFluff-compatible lint rules with safe autofixes, persistent caching (`lint_cache.db`), and CI-ready output formats (`text`, `concise`, `full`, `json`, `sarif`, `github`, `gitlab`).
 
 ```bash
 # Lint SQL files or directories

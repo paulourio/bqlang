@@ -803,7 +803,7 @@ func (s *session) isFixMode() bool {
 
 func (s *session) runStdin(ctx context.Context, stdin io.Reader, stdout io.Writer) int {
 	progName := s.opts.Profile.ProgName()
-	raw, err := io.ReadAll(stdin)
+	raw, err := readBoundedStdin(stdin, maxBoundedFileBytes)
 	if err != nil {
 		fmt.Fprintf(s.stderr, "%s: read stdin: %v\n", progName, err)
 
@@ -819,14 +819,15 @@ func (s *session) runStdin(ctx context.Context, stdin io.Reader, stdout io.Write
 		isStdin = false
 	}
 
-	outcome := s.processSingleContent(ctx, displayPath, configTarget, isStdin, string(raw))
+	src := string(raw)
+	outcome := s.processSingleContent(ctx, displayPath, configTarget, isStdin, src)
 	if outcome.err != nil {
 		fmt.Fprintf(s.stderr, "%s: %v\n", progName, outcome.err)
 
 		return 2
 	}
 
-	return s.emitStdinOutcome(stdout, displayPath, string(raw), outcome)
+	return s.emitStdinOutcome(stdout, displayPath, src, outcome)
 }
 
 func (s *session) emitStdinOutcome(stdout io.Writer, displayPath, origSrc string, outcome fileOutcome) int {
@@ -2052,8 +2053,17 @@ func fileStatMeta(entry WalkEntry) (stat linter.FileStat, perm os.FileMode, err 
 	return linter.FileStatOf(info), info.Mode().Perm(), nil
 }
 
-// maxBoundedFileBytes caps a single SQL source file read by the CLI.
+// maxBoundedFileBytes caps one SQL source, whether a file or stdin.
 const maxBoundedFileBytes int64 = 64 << 20
+
+func readBoundedStdin(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("input exceeds the %d-byte limit: %w", limit, fsbound.ErrTooLarge)
+	}
+
+	return raw, err
+}
 
 func readBoundedFile(entry WalkEntry, fdSem chan struct{}) ([]byte, error) {
 	return readBoundedFileLimit(entry, fdSem, maxBoundedFileBytes)
