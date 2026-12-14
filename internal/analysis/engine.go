@@ -160,6 +160,9 @@ func (e *Engine) setEntryRetainedBytesLocked(entry *docEntry, next int64) {
 }
 
 func (e *Engine) refreshEntryRetainedBytesLocked(entry *docEntry) {
+	if entry.closed {
+		return
+	}
 	e.setEntryRetainedBytesLocked(entry, entry.estimateRetainedBytesLocked())
 }
 
@@ -292,6 +295,7 @@ type docEntry struct {
 	lkgSnap         *DocumentSnapshot
 	lkgEdits        []lkgEdit
 	deltaHistory    []tokenDeltaEntry
+	semanticBytes   int64 // current token cache and unique pages from delta history
 
 	closed        bool
 	retainedBytes int64
@@ -317,9 +321,7 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	if entry.projected.SQL != entry.text {
 		total += int64(len(entry.projected.SQL))
 	}
-	if entry.semCache != nil {
-		total += int64(entry.semCache.estimatedBytes())
-	}
+	total += entry.semanticBytes
 	total += entry.astCacheBytes + entry.resolvedCacheBytes
 	total += int64(cap(entry.astOrder))*32 + int64(cap(entry.resolvedOrder))*96
 	if entry.snapshot != nil {
@@ -339,11 +341,42 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	}
 	total += int64(cap(entry.lkgEdits)) * 24
 	total += entry.costCache.estimatedBytes()
-	for _, dh := range entry.deltaHistory {
-		total += int64(cap(dh.paged.pages)) * 32
+	return total
+}
+
+// Only semantic writes change the retained pages. Reuse their total on
+// ordinary edits and cost reads instead of walking and hashing every page.
+func (entry *docEntry) refreshSemanticBytesLocked() {
+	total := int64(entry.semCache.estimatedBytes())
+	if len(entry.deltaHistory) != 0 {
+		// A splice shares immutable token pages with preceding snapshots.
+		// Charge historical pages only once, excluding current cache data.
+		seen := make(map[*semPageData]bool)
+		// History can point to the same page slice as the current cache.
+		slicesSeen := make(map[*semPageRef]bool)
+		if entry.semCache != nil {
+			slicesSeen[unsafe.SliceData(entry.semCache.pages)] = true
+			for _, page := range entry.semCache.pages {
+				seen[page.data] = true
+			}
+		}
+		for _, dh := range entry.deltaHistory {
+			base := unsafe.SliceData(dh.paged.pages)
+			if slicesSeen[base] {
+				continue
+			}
+			slicesSeen[base] = true
+			total += int64(cap(dh.paged.pages)) * int64(unsafe.Sizeof(semPageRef{}))
+			for _, page := range dh.paged.pages {
+				if !seen[page.data] {
+					seen[page.data] = true
+					total += int64(page.data.estimatedBytes())
+				}
+			}
+		}
 	}
 
-	return total
+	entry.semanticBytes = total
 }
 
 // hibernateLocked releases all heavy derived caches on entry while retaining
@@ -385,6 +418,7 @@ func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
 	entry.sameHead = 0
 	entry.sameTail = 0
 	entry.semCache = nil
+	entry.semanticBytes = 0
 	entry.semHead = 0
 	entry.semTail = 0
 	entry.astCache = nil
@@ -1089,6 +1123,7 @@ func (e *Engine) UpdateDocumentConfig(uri string, cfg *DocumentConfig) error {
 	entry.lkgEdits = nil
 	entry.deltaHistory = nil
 	entry.semCache = nil
+	entry.semanticBytes = 0
 
 	e.analyzeEntryLocked(entry)
 	entry.mu.Unlock()
@@ -1163,13 +1198,27 @@ func (e *Engine) LineIndex(uri string) (*syntax.LineIndex, bool) {
 	}
 
 	entry.mu.Lock()
-	idx := entry.lineIdx
-	if idx == nil {
-		idx = syntax.NewLineIndex(entry.text)
-		entry.lineIdx = idx
-	}
+	idx, cached := e.lineIndexLocked(entry)
 	entry.mu.Unlock()
+	if cached {
+		e.enforceRetainedCacheBudget(uri)
+	}
 
+	return idx, true
+}
+
+// lineIndexLocked returns a transient index for a hibernated document.
+// Active documents retain a rebuilt index and charge it to their budget.
+func (e *Engine) lineIndexLocked(entry *docEntry) (*syntax.LineIndex, bool) {
+	if entry.lineIdx != nil {
+		return entry.lineIdx, false
+	}
+	idx := syntax.NewLineIndex(entry.text)
+	if entry.retainedBytes == 0 || entry.closed {
+		return idx, false
+	}
+	entry.lineIdx = idx
+	e.refreshEntryRetainedBytesLocked(entry)
 	return idx, true
 }
 
@@ -1212,11 +1261,11 @@ func (e *Engine) ensureSnapshot(uri string) (*docEntry, *DocumentSnapshot, error
 
 	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
-	reanalyzed := entry.snapshot == nil || entry.analyzedGen != e.catalogGen.Load()
+	previous := entry.snapshot
 	snap := e.ensureEntrySnapshotLocked(entry)
 	entry.mu.Unlock()
 
-	if reanalyzed {
+	if snap != previous {
 		e.enforceRetainedCacheBudget(uri)
 	}
 
@@ -1235,6 +1284,7 @@ func (e *Engine) ensureEntrySnapshotLocked(entry *docEntry) *DocumentSnapshot {
 		cp.Diagnostics = e.computeDiagnostics(&cp)
 		entry.snapshot = &cp
 		entry.analyzedCostGen = costGen
+		e.refreshEntryRetainedBytesLocked(entry)
 	}
 
 	return entry.snapshot

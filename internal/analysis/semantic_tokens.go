@@ -215,8 +215,10 @@ func (s *semanticSnapshot) ensure() *semanticTokenCache {
 		if entry != nil {
 			var enforceURI string
 			entry.mu.Lock()
-			if !entry.closed && entry.snapshot == snap {
+			// A cost-only refresh copies the snapshot and shares this semantic memo.
+			if !entry.closed && entry.snapshot != nil && entry.snapshot.sem == s && entry.contentGen == snap.ContentGen {
 				entry.semCache = c
+				entry.refreshSemanticBytesLocked()
 				entry.semHead = len(snap.Text)
 				entry.semTail = len(snap.Text)
 				if engine != nil {
@@ -730,9 +732,15 @@ func (e *Engine) nextResultID() string {
 	return strconv.FormatUint(e.resultSeq.Add(1), 10)
 }
 
-func recordDeltaSnapshotLocked(entry *docEntry, resultID string, paged pagedSemTokens) {
-	if entry.closed {
-		return
+// A late request still has its snapshot-local history, but must not
+// repopulate an evicted entry or displace a newer version's delta.
+func (s *Snapshot) recordDelta(resultID string, paged pagedSemTokens, previousID string) (pagedSemTokens, bool) {
+	entry := s.entry
+	entry.mu.Lock()
+	prev, ok := findDeltaSnapshotLocked(entry, previousID)
+	if entry.closed || entry.snapshot != s.snap {
+		entry.mu.Unlock()
+		return prev, ok
 	}
 
 	entry.deltaHistory = append(entry.deltaHistory, tokenDeltaEntry{
@@ -748,6 +756,11 @@ func recordDeltaSnapshotLocked(entry *docEntry, resultID string, paged pagedSemT
 		clear(entry.deltaHistory[maxDeltaHistory:])
 		entry.deltaHistory = entry.deltaHistory[:maxDeltaHistory]
 	}
+	entry.refreshSemanticBytesLocked()
+	s.engine.refreshEntryRetainedBytesLocked(entry)
+	entry.mu.Unlock()
+	s.engine.enforceRetainedCacheBudget(entry.uri)
+	return prev, ok
 }
 
 func findDeltaSnapshotLocked(entry *docEntry, resultID string) (pagedSemTokens, bool) {
@@ -830,9 +843,7 @@ func (s *Snapshot) SemanticTokensFull(ctx context.Context) (*SemanticTokensResul
 
 	s.recordLocalDelta(resultID, paged)
 
-	s.entry.mu.Lock()
-	recordDeltaSnapshotLocked(s.entry, resultID, paged)
-	s.entry.mu.Unlock()
+	s.recordDelta(resultID, paged, "")
 
 	return &SemanticTokensResult{
 		ResultID: resultID,
@@ -877,10 +888,7 @@ func (s *Snapshot) SemanticTokensFullDelta(
 	resultID := s.engine.nextResultID()
 	nextPaged := s.snap.ensureSemanticTokens().paged()
 
-	s.entry.mu.Lock()
-	prevPaged, ok := findDeltaSnapshotLocked(s.entry, previousResultID)
-	recordDeltaSnapshotLocked(s.entry, resultID, nextPaged)
-	s.entry.mu.Unlock()
+	prevPaged, ok := s.recordDelta(resultID, nextPaged, previousResultID)
 
 	if !ok {
 		prevPaged, ok = s.findLocalDelta(previousResultID)

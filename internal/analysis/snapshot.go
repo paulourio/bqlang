@@ -81,7 +81,7 @@ func (s *Snapshot) valid() bool {
 	return s != nil && s.engine != nil && s.entry != nil && s.snap != nil
 }
 
-// TextSnapshot is an O(1) point-in-time capture of an open document's raw
+// TextSnapshot is a point-in-time capture of an open document's raw
 // source text, UTF-16 line index, formatter print options, and version
 // without triggering SQL analysis.
 type TextSnapshot struct {
@@ -102,11 +102,7 @@ func (e *Engine) TextSnapshot(uri string) (TextSnapshot, bool) {
 	}
 
 	entry.mu.Lock()
-	idx := entry.lineIdx
-	if idx == nil {
-		idx = syntax.NewLineIndex(entry.text)
-		entry.lineIdx = idx
-	}
+	idx, cached := e.lineIndexLocked(entry)
 
 	ts := TextSnapshot{
 		URI:                      entry.uri,
@@ -117,6 +113,9 @@ func (e *Engine) TextSnapshot(uri string) (TextSnapshot, bool) {
 		FormatIndentationDefined: entry.cfg.LoadedConfig != nil && entry.cfg.LoadedConfig.FormatIndentationDefined,
 	}
 	entry.mu.Unlock()
+	if cached {
+		e.enforceRetainedCacheBudget(uri)
+	}
 
 	return ts, true
 }

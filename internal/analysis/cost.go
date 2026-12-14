@@ -238,7 +238,20 @@ func (s *Snapshot) DocumentCost(ctx context.Context) (*DocumentCostSummary, erro
 		return nil, ErrDocumentNotOpen
 	}
 
-	return cloneDocumentCostSummary(s.snap.documentCost()), nil
+	return cloneDocumentCostSummary(s.documentCost()), nil
+}
+
+// Cost reads outside analysis can populate the shared statement cache,
+// even from a previous snapshot. Release the memo lock before taking entry.mu.
+func (s *Snapshot) documentCost() *DocumentCostSummary {
+	summary := s.snap.documentCost()
+	s.entry.mu.Lock()
+	if s.entry.costCache != nil {
+		s.engine.refreshEntryRetainedBytesLocked(s.entry)
+	}
+	s.entry.mu.Unlock()
+	s.engine.enforceRetainedCacheBudget(s.snap.URI)
+	return summary
 }
 
 func cloneDocumentCostSummary(src *DocumentCostSummary) *DocumentCostSummary {
@@ -598,7 +611,7 @@ func (s *Snapshot) CodeLenses(ctx context.Context) ([]CodeLens, error) {
 		return []CodeLens{}, nil
 	}
 
-	summary := snap.documentCost()
+	summary := s.documentCost()
 	if len(summary.Statements) == 0 {
 		return []CodeLens{}, nil
 	}

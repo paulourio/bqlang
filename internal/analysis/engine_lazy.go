@@ -15,10 +15,16 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 	entry.touch(e.nextAccessSeq())
 	entry.mu.Lock()
 	err := entry.applyChangesLocked(version, changes, e.maxDocumentBytes())
-	if err == nil && len(changes) > 0 {
-		entry.contentGen = e.nextContentGen()
+	if err == nil {
+		if len(changes) > 0 {
+			entry.contentGen = e.nextContentGen()
+		}
+		e.refreshEntryRetainedBytesLocked(entry)
 	}
 	entry.mu.Unlock()
+	if err == nil {
+		e.enforceRetainedCacheBudget(uri)
+	}
 
 	return err
 }

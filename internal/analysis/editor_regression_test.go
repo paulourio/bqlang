@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -70,4 +71,42 @@ func TestOfflineCostIdentityAndCoverage(t *testing.T) {
 	require.Len(t, missing, 1)
 	require.Contains(t, missing[0].Message, "cannot check")
 	require.Positive(t, missing[0].Range.Start.Character)
+}
+
+func TestRetainedAfterLazyAndLateReads(t *testing.T) {
+	eng := newStage4BEngine(t)
+	const uri = "untitled:retained"
+	require.NoError(t, eng.OpenDocument(uri, "SELECT 1", 1, nil))
+	defer eng.CloseDocument(uri)
+	old, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	entry := old.entry
+	require.NoError(t, eng.ApplyChanges(uri, 2, []syntax.TextChange{{Text: strings.Repeat("\n", 12000)}}))
+	require.Equal(t, entry.estimateRetainedBytesLocked(), eng.RetainedCacheBytes())
+	budget := eng.RetainedCacheBytes()
+	eng.SetMaxRetainedCacheBytes(budget)
+	require.NotNil(t, entry.lineIdx)
+	eng.SetMaxRetainedCacheBytes(budget - 1)
+	require.Nil(t, entry.lineIdx)
+	text, ok := eng.TextSnapshot(uri)
+	require.True(t, ok)
+	idx, ok := eng.LineIndex(uri)
+	require.True(t, ok)
+	require.Equal(t, 12000, idx.PositionAt(len(text.Text)).Line)
+	require.Nil(t, entry.lineIdx)
+	first, err := old.SemanticTokensFull(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, entry.deltaHistory)
+	require.Zero(t, eng.RetainedCacheBytes())
+	require.NoError(t, eng.ChangeDocument(uri, 3, []syntax.TextChange{{Text: "SELECT 2"}}))
+	delta, err := old.SemanticTokensFullDelta(t.Context(), first.ResultID)
+	require.NoError(t, err)
+	require.True(t, delta.IsDelta)
+	require.Empty(t, entry.deltaHistory)
+	_, err = eng.SemanticTokensFull(t.Context(), uri)
+	require.NoError(t, err)
+	require.Len(t, entry.deltaHistory, 1)
+	_, err = eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.Equal(t, entry.estimateRetainedBytesLocked(), eng.RetainedCacheBytes())
 }
