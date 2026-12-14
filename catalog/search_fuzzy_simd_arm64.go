@@ -20,6 +20,8 @@ func (m *fuzzyMatcher) tierASCIISIMD(name string, firstPos int) (int16, bool) {
 		return m.tierASCIINEONx8(name, firstPos, n)
 	case n <= 16:
 		return m.tierASCIINEONx16(name, firstPos, n)
+	case n <= 32:
+		return m.tierASCIINEONx32(name, firstPos, n)
 	default:
 		return m.tierASCIINEONx64(name, firstPos, n)
 	}
@@ -33,9 +35,10 @@ func shiftRight1NEON(cur, prev archsimd.Int16x8) archsimd.Int16x8 {
 }
 
 func stepNEONHead(
-	term, best, end, vLower, add1, add4, zero archsimd.Int16x8,
+	term, best, end, vLower, add1, add4 archsimd.Int16x8,
 	lane0Mask archsimd.Mask16x8,
 ) (archsimd.Int16x8, archsimd.Int16x8) {
+	var zero archsimd.Int16x8
 	prevBest := shiftRight1NEON(best, zero)
 	prevEnd := shiftRight1NEON(end, zero)
 	matchMask := term.Equal(vLower)
@@ -78,7 +81,7 @@ func (m *fuzzyMatcher) tierASCIINEONx8(name string, firstPos, n int) (int16, boo
 		bonus := asciiBoundaryBonus(previous, ch)
 		add1 := archsimd.BroadcastInt16x8(1 + bonus)
 		add4 := archsimd.BroadcastInt16x8(4 + bonus)
-		b0, e0 = stepNEONHead(term0, b0, e0, vLower, add1, add4, zero, lane0Mask)
+		b0, e0 = stepNEONHead(term0, b0, e0, vLower, add1, add4, lane0Mask)
 		previous = ch
 	}
 
@@ -107,7 +110,7 @@ func (m *fuzzyMatcher) tierASCIINEONx16(name string, firstPos, n int) (int16, bo
 		bonus := asciiBoundaryBonus(previous, ch)
 		add1 := archsimd.BroadcastInt16x8(1 + bonus)
 		add4 := archsimd.BroadcastInt16x8(4 + bonus)
-		nb0, ne0 := stepNEONHead(term0, b0, e0, vLower, add1, add4, zero, lane0Mask)
+		nb0, ne0 := stepNEONHead(term0, b0, e0, vLower, add1, add4, lane0Mask)
 		b1, e1 = stepNEONTail(term1, b1, e1, b0, e0, vLower, add1, add4)
 		b0, e0 = nb0, ne0
 		previous = ch
@@ -119,17 +122,15 @@ func (m *fuzzyMatcher) tierASCIINEONx16(name string, firstPos, n int) (int16, bo
 	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&7], true
 }
 
-func (m *fuzzyMatcher) tierASCIINEONx64(name string, firstPos, n int) (int16, bool) {
-	if n < 1 || n > maxFuzzyRunes {
-		return 0, false
-	}
-	chunks := (n + 7) >> 3
-	var best, end, term [8]archsimd.Int16x8
-	for c := range chunks {
-		off := c * 8
-		term[c] = archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[off : off+8]))
-	}
-	var zero archsimd.Int16x8
+// Keep the active scores in named vectors so the compiler can allocate
+// registers for them. Update the highest lanes first because each chunk
+// reads its predecessor's scores from the previous character.
+func (m *fuzzyMatcher) tierASCIINEONx32(name string, firstPos, n int) (int16, bool) {
+	term0 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[:8]))
+	term1 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[8:16]))
+	term2 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[16:24]))
+	term3 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[24:32]))
+	var zero, b0, e0, b1, e1, b2, e2, b3, e3 archsimd.Int16x8
 	lane0Mask := archsimd.LoadInt16x8Array(&neonLane0One).Greater(zero)
 
 	var previous byte
@@ -145,20 +146,71 @@ func (m *fuzzyMatcher) tierASCIINEONx64(name string, firstPos, n int) (int16, bo
 		bonus := asciiBoundaryBonus(previous, ch)
 		add1 := archsimd.BroadcastInt16x8(1 + bonus)
 		add4 := archsimd.BroadcastInt16x8(4 + bonus)
-		prevBest := best[0]
-		prevEnd := end[0]
-		best[0], end[0] = stepNEONHead(term[0], best[0], end[0], vLower, add1, add4, zero, lane0Mask)
-		for c := 1; c < chunks; c++ {
-			curBest := best[c]
-			curEnd := end[c]
-			best[c], end[c] = stepNEONTail(term[c], curBest, curEnd, prevBest, prevEnd, vLower, add1, add4)
-			prevBest, prevEnd = curBest, curEnd
-		}
+		b3, e3 = stepNEONTail(term3, b3, e3, b2, e2, vLower, add1, add4)
+		b2, e2 = stepNEONTail(term2, b2, e2, b1, e1, vLower, add1, add4)
+		b1, e1 = stepNEONTail(term1, b1, e1, b0, e0, vLower, add1, add4)
+		b0, e0 = stepNEONHead(term0, b0, e0, vLower, add1, add4, lane0Mask)
 		previous = ch
 	}
 
 	var out [8]int16
-	best[(chunks-1)&7].StoreArray(&out)
+	switch {
+	case n <= 24:
+		b2.StoreArray(&out)
+	default:
+		b3.StoreArray(&out)
+	}
+
+	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&7], true
+}
+
+func (m *fuzzyMatcher) tierASCIINEONx64(name string, firstPos, n int) (int16, bool) {
+	term0 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[:8]))
+	term1 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[8:16]))
+	term2 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[16:24]))
+	term3 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[24:32]))
+	term4 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[32:40]))
+	term5 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[40:48]))
+	term6 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[48:56]))
+	term7 := archsimd.LoadInt16x8Array((*[8]int16)(m.asciiTerm16[56:64]))
+	var zero, b0, e0, b1, e1, b2, e2, b3, e3, b4, e4, b5, e5, b6, e6, b7, e7 archsimd.Int16x8
+	lane0Mask := archsimd.LoadInt16x8Array(&neonLane0One).Greater(zero)
+
+	var previous byte
+	if firstPos > 0 {
+		previous = name[firstPos-1]
+	}
+	for k := firstPos; k < len(name); k++ {
+		ch := name[k]
+		if ch >= asciiRuneSelf {
+			return m.tierRune(name)
+		}
+		vLower := archsimd.BroadcastInt16x8(int16(asciiLowerByte(ch)))
+		bonus := asciiBoundaryBonus(previous, ch)
+		add1 := archsimd.BroadcastInt16x8(1 + bonus)
+		add4 := archsimd.BroadcastInt16x8(4 + bonus)
+		b7, e7 = stepNEONTail(term7, b7, e7, b6, e6, vLower, add1, add4)
+		b6, e6 = stepNEONTail(term6, b6, e6, b5, e5, vLower, add1, add4)
+		b5, e5 = stepNEONTail(term5, b5, e5, b4, e4, vLower, add1, add4)
+		b4, e4 = stepNEONTail(term4, b4, e4, b3, e3, vLower, add1, add4)
+		b3, e3 = stepNEONTail(term3, b3, e3, b2, e2, vLower, add1, add4)
+		b2, e2 = stepNEONTail(term2, b2, e2, b1, e1, vLower, add1, add4)
+		b1, e1 = stepNEONTail(term1, b1, e1, b0, e0, vLower, add1, add4)
+		b0, e0 = stepNEONHead(term0, b0, e0, vLower, add1, add4, lane0Mask)
+		previous = ch
+	}
+
+	var out [8]int16
+	switch {
+	case n <= 40:
+		b4.StoreArray(&out)
+	case n <= 48:
+		b5.StoreArray(&out)
+	case n <= 56:
+		b6.StoreArray(&out)
+	default:
+		b7.StoreArray(&out)
+	}
 
 	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&7], true
 }
