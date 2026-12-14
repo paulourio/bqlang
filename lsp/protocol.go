@@ -200,6 +200,10 @@ func ClassifyAndNormalizeID(raw json.RawMessage) (key string, kind IDKind) {
 	return "", IDInvalid
 }
 
+// Leave room for the rest of the 1 MiB response envelope even if JSON
+// escaping expands every ID byte sixfold. Count the raw JSON token.
+const maxRPCIDBytes = 128 << 10
+
 // DecodeRPCMessage parses and validates a JSON-RPC 2.0 payload into an RPCMessage
 // and MessageKind, returning a *ResponseError (-32700 or -32600) on invalid input.
 func DecodeRPCMessage(payload []byte) (RPCMessage, MessageKind, *ResponseError) {
@@ -223,6 +227,14 @@ func DecodeRPCMessage(payload []byte) (RPCMessage, MessageKind, *ResponseError) 
 		return RPCMessage{}, MessageKindInvalid, &ResponseError{
 			Code:    ErrCodeInvalidRequest,
 			Message: "invalid JSON-RPC message structure",
+		}
+	}
+
+	// Reject before normalizing or echoing the ID, including on errors.
+	if len(msg.ID) > maxRPCIDBytes {
+		return RPCMessage{}, MessageKindInvalid, &ResponseError{
+			Code:    ErrCodeInvalidRequest,
+			Message: fmt.Sprintf("JSON-RPC id exceeds the limit of %d bytes", maxRPCIDBytes),
 		}
 	}
 
