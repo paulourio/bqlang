@@ -235,7 +235,7 @@ func rescanTokens(entry *docEntry) ([]syntax.Token, syntax.TokenTriggerMask) {
 // reusing tokens when no Jinja altered offsets, and incrementally rescanning
 // entry's cached projected tokens when Jinja is present.
 func (entry *docEntry) splitProjectedStatementsLocked(projSQL string) []syntax.StatementSpan {
-	if projSQL == entry.text || (!entry.triggerMask.Has(syntax.MaskHasJinja) && len(projSQL) == len(entry.text)) {
+	if len(projSQL) == len(entry.text) && (!entry.triggerMask.Has(syntax.MaskHasJinja) || projSQL == entry.text) {
 		entry.projSQL = ""
 		entry.projTokens = nil
 
@@ -270,7 +270,7 @@ func (entry *docEntry) splitProjectedStatementsLocked(projSQL string) []syntax.S
 // or blanked comments/BOM in place without moving any non-trivia token), the
 // split reuses tokens instead of scanning the whole document a second time.
 func splitProjectedStatements(projSQL, text string, tokens []syntax.Token, mask syntax.TokenTriggerMask) []syntax.StatementSpan {
-	if projSQL == text || (!mask.Has(syntax.MaskHasJinja) && len(projSQL) == len(text)) {
+	if len(projSQL) == len(text) && (!mask.Has(syntax.MaskHasJinja) || projSQL == text) {
 		return syntax.SplitStatements(projSQL, tokens)
 	}
 

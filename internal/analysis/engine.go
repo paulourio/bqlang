@@ -318,8 +318,9 @@ func (entry *docEntry) estimateRetainedBytesLocked() int64 {
 	}
 	total += int64(cap(entry.tokens)) * int64(syntax.TokenSize)
 	total += int64(cap(entry.projTokens)) * int64(syntax.TokenSize)
-	if entry.projected.SQL != entry.text {
-		total += int64(len(entry.projected.SQL))
+	// Equal text can occupy separate storage after a lazy edit.
+	if sql := entry.projected.SQL; len(sql) > 0 && unsafe.StringData(sql) != unsafe.StringData(entry.text) {
+		total += int64(len(sql))
 	}
 	total += entry.semanticBytes
 	total += entry.astCacheBytes + entry.resolvedCacheBytes

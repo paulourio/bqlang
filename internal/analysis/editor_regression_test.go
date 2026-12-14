@@ -164,6 +164,15 @@ func TestBatchEditsBoundedCopies(t *testing.T) {
 	require.Less(t, allocs, float64(len(edits)/2))
 }
 
+func TestProjectedStorageAccounting(t *testing.T) {
+	entry := &docEntry{text: "SELECT 1"}
+	require.Zero(t, entry.estimateRetainedBytesLocked())
+	entry.projected.SQL = entry.text
+	require.Zero(t, entry.estimateRetainedBytesLocked())
+	entry.projected.SQL = strings.Clone(entry.text)
+	require.EqualValues(t, len(entry.text), entry.estimateRetainedBytesLocked())
+}
+
 func TestRootCompletionAndScannedTableCache(t *testing.T) {
 	eng := newSymbolTestEngine(t)
 	meta := makeMemoSizedTable("item_fact", 1, 123, false)
