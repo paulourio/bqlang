@@ -20,8 +20,11 @@ const (
 	maxReplyColumns      = 20000
 	maxReplyColumnText   = 8 << 20
 	maxReplyEncodedBytes = 63 << 20
-	maxReplyMetaText     = (maxReplyEncodedBytes-3<<20)/6 - maxReplyColumnText - maxReplyRefText
+	maxReplyMetaText     = 1 << 20
 	maxReplyRefText      = 1 << 20
+
+	// The unsigned conversion fails at compile time if the budgets overflow.
+	_ = uint(maxReplyEncodedBytes - (3 << 20) - 6*(maxReplyColumnText+maxReplyMetaText+maxReplyRefText))
 )
 
 // columnBudget tracks what is left of the column bounds while a reply is
