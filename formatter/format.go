@@ -183,7 +183,7 @@ func (f *SQLFormatter) formatBody(input string, indentMinRun int) (string, error
 		return "", err
 	}
 
-	if strings.TrimSpace(rawPrinted) == "" && placeholders == nil && printErr == nil {
+	if strings.TrimSpace(rawPrinted) == "" && printErr == nil {
 		return "", errors.New("Format: no printable SQL in non-whitespace input")
 	}
 
@@ -261,6 +261,11 @@ func (f *SQLFormatter) parseAndPrint(
 
 		tree := newTreeCache()
 		tree.erasedInput = erasedInput
+		// A comment can survive printing even when the parser silently
+		// dropped all other input, such as an isolated backspace.
+		if list := tree.child(root, 0); (!nodeDefined(list) || tree.numChildren(list) == 0) && strings.TrimSpace(erasedInput) != "" {
+			return struct{}{}, errors.New("Format: no printable SQL in non-whitespace input")
+		}
 		tracker := newStartLocationTracker(input, root, tree)
 		errs := &errorQueue{}
 

@@ -228,3 +228,17 @@ func TestTrailingCommaControlSuffix(t *testing.T) {
 		})
 	}
 }
+
+func TestCommentOnlyInput(t *testing.T) {
+	t.Parallel()
+	for _, sql := range []string{"{# comment #}\b", "/* comment */\b", "\b"} {
+		got, err := formatter.Format(sql, nil)
+		require.ErrorContains(t, err, "no printable SQL")
+		assert.Empty(t, got)
+	}
+	for _, sql := range []string{"{# comment #}", "/* comment */", "-- comment", "SELECT '\b'", " \t\n"} {
+		got, err := formatter.Format(sql, nil)
+		require.NoError(t, err)
+		assert.Equal(t, strings.TrimSpace(sql), strings.TrimSpace(got))
+	}
+}
