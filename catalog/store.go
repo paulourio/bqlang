@@ -32,11 +32,12 @@ const (
 )
 
 type cacheEntry struct {
-	key       string
-	meta      *TableMeta
-	fetchedAt time.Time
-	static    bool
-	seq       uint64
+	key         string
+	staticBytes int64
+	meta        *TableMeta
+	fetchedAt   time.Time
+	static      bool
+	seq         uint64
 }
 
 type memOrderEntry struct {
@@ -155,6 +156,7 @@ type Store struct {
 	dryRunPendingEntries  atomic.Int64
 	pruneInterval         time.Duration
 	maxMemTables          int
+	maxStaticBytes        int64
 
 	mu                       sync.RWMutex
 	updateSubs               subRegistry[func(TableRef)]
@@ -162,6 +164,8 @@ type Store struct {
 	indexStatusSubs          subRegistry[func()]
 	mem                      map[string]cacheEntry // exact FullName -> entry
 	memLower                 map[string][]string   // folded name -> live spellings for legacy lookups
+	staticBytes              int64                 // estimated size of pinned schemas across all roots
+	staticLimitErr           error
 	memOrder                 []memOrderEntry
 	memDynamic               int
 	memSeq                   uint64
@@ -231,6 +235,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		viewProbeThresholdBytes: defaultViewPartitionProbeThresholdBytes,
 		pruneInterval:           defaultPruneInterval,
 		maxMemTables:            maxMemTables,
+		maxStaticBytes:          defaultMaxStaticBytes,
 		mem:                     make(map[string]cacheEntry),
 		memLower:                make(map[string][]string),
 		pending:                 make(map[string]struct{}),
@@ -823,22 +828,14 @@ func (s *Store) pruneDryRunMemoryLocked(now time.Time) {
 	pruneExpiredNegMap(s.viewProbeNeg, now)
 }
 
-// PutTable stores meta directly into the in-memory cache.
+// PutTable pins a copy of meta in the in-memory cache. The store logs
+// a warning and keeps the previous entry if the static budget is full.
 func (s *Store) PutTable(meta *TableMeta) {
 	if meta == nil {
 		return
 	}
 
-	cp := meta.Clone()
-	cp.Normalize(TableRef{
-		Project: s.opts.DefaultProject,
-		Dataset: s.opts.DefaultDataset,
-	})
-
-	s.mu.Lock()
-	s.putLocked(cp, time.Time{}, true)
-	s.invalidateDiskMissForLocked(cp.Ref)
-	s.mu.Unlock()
+	s.putStaticCopy(meta)
 }
 
 func (s *Store) memLimit() int {
@@ -860,6 +857,10 @@ func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 	}
 
 	prev, existed := s.mem[key]
+	// An in-flight refresh must never replace a newly pinned schema.
+	if existed && prev.static && !static {
+		return
+	}
 	wasDynamic := existed && !prev.static
 	limit := s.memLimit()
 
@@ -1928,8 +1929,17 @@ func (s *Store) SuggestTableName(parts []string) string {
 }
 
 func (s *Store) loadSchemaDirs() {
+	seen := make(map[string]bool)
 	for _, rawDir := range s.opts.SchemaDirs {
 		dir := filepath.Clean(rawDir)
+		if seen[dir] {
+			continue
+		}
+		if len(seen) >= maxSchemaRoots {
+			s.staticLimit("schema directory limit reached, skipping remaining roots", "max_roots", maxSchemaRoots)
+			return
+		}
+		seen[dir] = true
 		info, err := os.Stat(dir)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -2002,9 +2012,7 @@ func (s *Store) loadSchemaFile(root, path string) {
 	}
 
 	if meta.Ref.Table != "" {
-		s.mu.Lock()
-		s.putLocked(meta, time.Time{}, true)
-		s.mu.Unlock()
+		s.putStatic(meta)
 	}
 }
 

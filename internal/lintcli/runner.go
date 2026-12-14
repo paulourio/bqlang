@@ -2214,6 +2214,10 @@ func (s *session) getOrCreateStore(lspOpts *bqconfig.LSPOptions) (*catalog.Store
 		return nil, fmt.Errorf("open catalog store: %w", err)
 	}
 
+	if err := st.StaticLimitError(); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("load offline schemas: %w", err)
+	}
 	s.stores[key] = st
 	s.owned = append(s.owned, st)
 

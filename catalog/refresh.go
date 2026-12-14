@@ -230,6 +230,7 @@ func (s *Store) deleteMemEntryLocked(key string) {
 		if !entry.static && s.memDynamic > 0 {
 			s.memDynamic--
 		}
+		s.staticBytes -= entry.staticBytes
 		delete(s.mem, key)
 		folded := strings.ToLower(key)
 		keys := s.memLower[folded]

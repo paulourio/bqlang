@@ -368,6 +368,9 @@ func (s *session) resolvePrefetchedLocally(
 	for _, tm := range r.PrefetchedTables {
 		store.PutTable(tm)
 	}
+	if err := store.StaticLimitError(); err != nil {
+		return checkResponse{Err: fmt.Sprintf("load offline schemas: %v", err)}
+	}
 
 	for _, mm := range r.PrefetchedModels {
 		store.PutModel(mm)

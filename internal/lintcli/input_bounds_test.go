@@ -1,6 +1,8 @@
 package lintcli
 
 import (
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -64,4 +66,18 @@ func TestExternalColumnSourcesInOneSession(t *testing.T) {
 		require.Len(t, cached.Schema, 1)
 		require.Equal(t, tc.field, cached.Schema[0].Name)
 	}
+}
+
+func TestCLIReportsSchemaRootLimit(t *testing.T) {
+	s := &session{stores: make(map[string]*catalog.Store)}
+	t.Cleanup(s.closeStores)
+	opts := bqconfig.DefaultLSPOptions()
+	opts.CacheDir = ""
+	opts.BigQueryAPIEnabled = false
+	base := t.TempDir()
+	for i := range 65 {
+		opts.SchemaDirs = append(opts.SchemaDirs, filepath.Join(base, fmt.Sprintf("schema%d", i)))
+	}
+	_, err := s.getOrCreateStore(opts)
+	require.ErrorContains(t, err, "schema directory limit")
 }
