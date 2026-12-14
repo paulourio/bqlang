@@ -242,7 +242,7 @@ Running `bqpls install nvim` writes the Neovim runtime package to `$XDG_DATA_HOM
 When `cost_estimation_enabled = true`, `bqpls` estimates query bytes processed and on-demand USD cost without blocking LSP responsiveness:
 
 - **BigQuery Dry-Run (`bigquery_api_enabled = true`)**: Issues asynchronous zero-cost `POST /bigquery/v2/projects/{projectId}/jobs` (`configuration.dryRun = true`) requests on open, save, and debounced edits (cached in memory by SQL hash for 5 minutes). Dry-run resolves the billing project from `default_project`, `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT` / `CLOUDSDK_CORE_PROJECT`, the active `gcloud` CLI configuration, or the ADC credentials file, and requires the `https://www.googleapis.com/auth/bigquery` OAuth scope and `bigquery.jobs.create` IAM permission.
-- **Offline Fallback**: When the API is disabled, offline, or a dry-run is pending, `bqpls` computes an upper-bound estimate from deduplicated referenced tables' cached `numBytes` metadata and labels it `offline`.
+- **Offline estimates** use the cached `numBytes` of each distinct table. Dataset and table spelling affects identity. When a size is missing, `bqpls` marks the known subtotal as partial and omits the upper-bound symbol. It gives no numeric estimate for a statement with no known sizes.
 - **Editor Surfaces**: Toggleable via settings across statement CodeLenses (`textDocument/codeLens`), the VS Code/Kiro status bar and Neovim `require("bqpls").statusline()` / `:BqplsRefreshCost` (`bqpls/queryCost`, `bqpls/refreshCost`), table hover cards, and threshold diagnostics (`estimated_cost`). Invalid SQL and BigQuery dry-run errors are surfaced directly in the status bar with error details in the tooltip.
 
 #### BigQuery Metadata Caching and Offline Schemas

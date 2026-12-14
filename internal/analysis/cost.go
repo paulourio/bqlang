@@ -41,6 +41,7 @@ type CostSource string
 const (
 	CostSourceDryRun  CostSource = "dry_run"
 	CostSourceOffline CostSource = "offline"
+	accuracyPartial              = "PARTIAL"
 )
 
 // CostStatus describes the overall validation and cost-estimation state of a document.
@@ -96,11 +97,14 @@ type StatementCostEstimate struct {
 
 // DocumentCostSummary aggregates cost estimates across all statements in an open document.
 type DocumentCostSummary struct {
+	// Unknown scans need a threshold diagnostic but have no numeric estimate.
+	unpriced              []int
 	URI                   string                  `json:"uri"`
 	Version               int                     `json:"version"`
 	Enabled               bool                    `json:"enabled"`
 	Status                CostStatus              `json:"status,omitempty"`
 	Pending               bool                    `json:"pending,omitempty"`
+	Partial               bool                    `json:"partial,omitempty"`
 	TotalBytesProcessed   int64                   `json:"totalBytesProcessed"`
 	TotalBytesBilled      int64                   `json:"totalBytesBilled"`
 	TotalEstimatedCostUSD float64                 `json:"totalEstimatedCostUsd"`
@@ -209,7 +213,7 @@ func FormatRowCount(rows int64) string {
 }
 
 // DocumentCost computes the current cost summary for uri using cached dry-run
-// results when available and falling back to offline table-size upper bounds.
+// results when available and marking incomplete offline table-size sums as partial.
 func (e *Engine) DocumentCost(ctx context.Context, uri string) (*DocumentCostSummary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -224,7 +228,7 @@ func (e *Engine) DocumentCost(ctx context.Context, uri string) (*DocumentCostSum
 }
 
 // DocumentCost computes the cost summary for this snapshot using cached dry-run
-// results when available and falling back to offline table-size upper bounds.
+// results when available and marking incomplete offline table-size sums as partial.
 func (s *Snapshot) DocumentCost(ctx context.Context) (*DocumentCostSummary, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -243,6 +247,7 @@ func cloneDocumentCostSummary(src *DocumentCostSummary) *DocumentCostSummary {
 	}
 
 	cp := *src
+	cp.unpriced = nil
 	cp.Errors = slices.Clone(src.Errors)
 	if src.Statements != nil {
 		cp.Statements = make([]StatementCostEstimate, len(src.Statements))
@@ -529,7 +534,7 @@ func (m *costMemo) estimatedBytes() int64 {
 	cache := m.stmts
 	var summaryBytes int64
 	if m.summary != nil {
-		summaryBytes = int64(len(m.summary.Statements)) * 256
+		summaryBytes = int64(len(m.summary.Statements))*256 + int64(cap(m.summary.unpriced))*8
 	}
 	m.mu.Unlock()
 
@@ -986,6 +991,12 @@ func (p *docCostPass) evalStatements(summary *DocumentCostSummary) docDryRunAccu
 
 	for i, st := range p.snap.Statements {
 		entry := p.evalStatement(st)
+		if entry.est.Accuracy == accuracyPartial {
+			summary.Partial = true
+			if !entry.hasEstimate {
+				summary.unpriced = append(summary.unpriced, i)
+			}
+		}
 		if entry.hasEstimate {
 			est := entry.est
 			est.Index = i
@@ -1165,10 +1176,7 @@ func computeStatementCostEntry(
 		}
 	}
 
-	if est, ok := buildOfflineStatementEstimateValues(snap, st, defProj, defDS, price); ok {
-		entry.est = est
-		entry.hasEstimate = true
-	}
+	entry.est, entry.hasEstimate = buildOfflineStatementEstimateValues(snap, st, defProj, defDS, price)
 
 	return entry
 }
@@ -1432,7 +1440,12 @@ func buildOfflineStatementEstimateValues(
 	}
 
 	if knownCount == 0 {
-		return StatementCostEstimate{}, false
+		// Keep the document total partial without presenting a zero-byte estimate.
+		return StatementCostEstimate{Accuracy: accuracyPartial}, false
+	}
+	accuracy := "UPPER_BOUND"
+	if knownCount != len(tables) {
+		accuracy = accuracyPartial
 	}
 
 	stmtOpts := statementCostOptions(snap, statementIndexOf(snap, st))
@@ -1451,7 +1464,7 @@ func buildOfflineStatementEstimateValues(
 		FormattedBytes:    FormatBytes(totalBytes),
 		FormattedCost:     FormatCost(usd, effectiveCurrencySymbol(stmtOpts)),
 		Source:            CostSourceOffline,
-		Accuracy:          "UPPER_BOUND",
+		Accuracy:          accuracy,
 		PartitionFiltered: partitionFiltered,
 		ExceedsThreshold:  exceeds,
 		ThresholdReason:   reason,
@@ -1460,12 +1473,6 @@ func buildOfflineStatementEstimateValues(
 	est.Label = formatEstimateLabel(&est, false)
 
 	return est, true
-}
-
-func tableRefEqualFold(a, b catalog.TableRef) bool {
-	return strings.EqualFold(a.Table, b.Table) &&
-		strings.EqualFold(a.Dataset, b.Dataset) &&
-		strings.EqualFold(a.Project, b.Project)
 }
 
 func parseFullNameTableRef(fullName string) catalog.TableRef {
@@ -1488,44 +1495,6 @@ func parseFullNameTableRef(fullName string) catalog.TableRef {
 	}
 }
 
-const smallTableRefDedupCap = 8
-
-type tableRefDeduper struct {
-	small     [smallTableRefDedupCap]catalog.TableRef
-	seenCount int
-	seenMap   map[string]struct{}
-}
-
-func newTableRefDeduper(expected int) tableRefDeduper {
-	if expected > smallTableRefDedupCap {
-		return tableRefDeduper{seenMap: make(map[string]struct{}, expected)}
-	}
-
-	return tableRefDeduper{}
-}
-
-func (d *tableRefDeduper) add(ref catalog.TableRef) bool {
-	if d.seenMap != nil {
-		key := ref.NormalizedKey()
-		if _, dup := d.seenMap[key]; dup {
-			return false
-		}
-		d.seenMap[key] = struct{}{}
-
-		return true
-	}
-
-	for j := range d.seenCount {
-		if tableRefEqualFold(d.small[j], ref) {
-			return false
-		}
-	}
-	d.small[d.seenCount] = ref
-	d.seenCount++
-
-	return true
-}
-
 func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) []TableCostBreakdown {
 	out := slices.Clone(scanned)
 	if snap.Store == nil {
@@ -1538,7 +1507,7 @@ func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) 
 		}
 		ref := parseFullNameTableRef(out[i].Table)
 		meta, ok := snap.Store.PeekTable(ref)
-		if !ok || meta == nil {
+		if !ok || meta == nil || ref.Dataset != meta.Ref.Dataset || ref.Table != meta.Ref.Table {
 			continue
 		}
 
@@ -1575,17 +1544,20 @@ func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, 
 		return nil
 	}
 
-	dedup := newTableRefDeduper(len(st.ASTTableRefs))
+	seen := make(map[string]bool)
 	var out []TableCostBreakdown
 
 	for _, parts := range st.ASTTableRefs {
 		ref := tableRefFromPath(parts, defProj, defDS)
-		if ref.Table == "" || !dedup.add(ref) {
+		key := ref.IdentityKey()
+		if ref.Table == "" || seen[key] {
 			continue
 		}
 
-		meta, ok := snap.Store.GetTable(ref)
+		seen[key] = true
+		meta, ok := snap.Store.BorrowTable(ref)
 		if !ok || meta == nil {
+			out = append(out, TableCostBreakdown{Table: ref.FullName()})
 			continue
 		}
 
@@ -1631,7 +1603,7 @@ func finalizeDocumentSummary(summary *DocumentCostSummary, price float64, curren
 		summary.Source = CostSourceOffline
 	}
 
-	if len(summary.Statements) == 1 {
+	if len(summary.Statements) == 1 && !summary.Partial {
 		summary.Summary = summary.Statements[0].Label
 
 		return
@@ -1642,9 +1614,12 @@ func finalizeDocumentSummary(summary *DocumentCostSummary, price float64, curren
 		prefix = "⚠ Est."
 	}
 
-	if allDryRun {
+	switch {
+	case summary.Partial:
+		summary.Summary = fmt.Sprintf("%s %s (%s, partial)", prefix, summary.FormattedBytes, summary.FormattedCost)
+	case allDryRun:
 		summary.Summary = fmt.Sprintf("%s %s (%s)", prefix, summary.FormattedBytes, summary.FormattedCost)
-	} else {
+	default:
 		summary.Summary = fmt.Sprintf("%s ≤ %s (%s, offline)", prefix, summary.FormattedBytes, summary.FormattedCost)
 	}
 }
@@ -1674,6 +1649,9 @@ func formatEstimateLabel(est *StatementCostEstimate, isScript bool) string {
 		return fmt.Sprintf("%s %s%s (%s)", prefix, bound, est.FormattedBytes, est.FormattedCost)
 	}
 
+	if est.Accuracy == accuracyPartial {
+		return fmt.Sprintf("%s %s (%s, offline, partial)", prefix, est.FormattedBytes, est.FormattedCost)
+	}
 	if est.PartitionFiltered {
 		return fmt.Sprintf("%s ≤ %s (%s, offline, partition-filtered)", prefix, est.FormattedBytes, est.FormattedCost)
 	}
@@ -1786,30 +1764,16 @@ func appendCostDiagnostics(out []Diagnostic, snap *DocumentSnapshot) []Diagnosti
 	}
 
 	summary := snap.documentCost()
+	out = appendUnpricedDiagnostics(out, snap, summary.unpriced)
 	for _, st := range summary.Statements {
-		if !st.ExceedsThreshold {
+		stmtOpts := statementCostOptions(snap, st.Index)
+		if !st.ExceedsThreshold && (st.Accuracy != accuracyPartial || stmtOpts == nil ||
+			(stmtOpts.CostWarningThresholdBytes <= 0 && stmtOpts.CostWarningThresholdUSD <= 0)) {
 			continue
 		}
-
-		stmtOpts := statementCostOptions(snap, st.Index)
 		sev, enabled := mapCostDiagnosticSeverity(stmtOpts)
 		if !enabled {
 			continue
-		}
-
-		msg := fmt.Sprintf(
-			"estimated query scan %s (%s) exceeds threshold (%s)",
-			st.FormattedBytes,
-			st.FormattedCost,
-			st.ThresholdReason,
-		)
-		if st.Source == CostSourceOffline {
-			msg = fmt.Sprintf(
-				"estimated query scan ≤ %s (%s, offline upper bound) exceeds threshold (%s)",
-				st.FormattedBytes,
-				st.FormattedCost,
-				st.ThresholdReason,
-			)
 		}
 
 		out = append(out, Diagnostic{
@@ -1817,11 +1781,47 @@ func appendCostDiagnostics(out []Diagnostic, snap *DocumentSnapshot) []Diagnosti
 			Severity: sev,
 			Source:   "bqpls",
 			Code:     DiagCodeEstimatedCost,
-			Message:  msg,
+			Message:  costDiagnosticMessage(&st),
 		})
 	}
 
 	return out
+}
+
+func appendUnpricedDiagnostics(out []Diagnostic, snap *DocumentSnapshot, indices []int) []Diagnostic {
+	for _, i := range indices {
+		opts := statementCostOptions(snap, i)
+		if opts == nil || (opts.CostWarningThresholdBytes <= 0 && opts.CostWarningThresholdUSD <= 0) {
+			continue
+		}
+		sev, enabled := mapCostDiagnosticSeverity(opts)
+		if !enabled {
+			continue
+		}
+		_, header := statementRanges(snap, snap.Statements[i])
+		out = append(out, Diagnostic{
+			Range:    header,
+			Severity: sev,
+			Source:   "bqpls",
+			Code:     DiagCodeEstimatedCost,
+			Message:  "cannot check cost threshold without table size metadata",
+		})
+	}
+
+	return out
+}
+
+func costDiagnosticMessage(st *StatementCostEstimate) string {
+	switch {
+	case st.Accuracy == accuracyPartial && !st.ExceedsThreshold:
+		return fmt.Sprintf("cannot check cost threshold with a partial offline scan estimate of %s (%s)", st.FormattedBytes, st.FormattedCost)
+	case st.Accuracy == accuracyPartial:
+		return fmt.Sprintf("partial offline scan estimate %s (%s) exceeds threshold (%s)", st.FormattedBytes, st.FormattedCost, st.ThresholdReason)
+	case st.Source == CostSourceOffline:
+		return fmt.Sprintf("estimated query scan ≤ %s (%s, offline upper bound) exceeds threshold (%s)", st.FormattedBytes, st.FormattedCost, st.ThresholdReason)
+	default:
+		return fmt.Sprintf("estimated query scan %s (%s) exceeds threshold (%s)", st.FormattedBytes, st.FormattedCost, st.ThresholdReason)
+	}
 }
 
 func mapCostDiagnosticSeverity(opts *bqconfig.LSPOptions) (DiagnosticSeverity, bool) {
@@ -1936,38 +1936,21 @@ func collectScannedTablesFromFlatResolved(fr *sqlir.FlatResolved) []TableCostBre
 	}
 
 	filteredScans := sqlir.CollectSargablePartitionScans(fr)
-	if len(fr.TableScans) == 1 {
-		sc := fr.TableScans[0]
-		meta := sc.Meta
-		if !sc.IsDataReadScan() || meta == nil {
-			return nil
-		}
-
-		entry := TableCostBreakdown{
-			Table:             meta.Ref.FullName(),
-			Partitioned:       meta.EffectivePartitioning() != nil,
-			PartitionFiltered: filteredScans[sc.ScanID],
-			fromOverlay:       meta.IsOverlay,
-		}
-		if meta.NumBytes != nil {
-			entry.NumBytes = meta.NumBytes.Int64()
-			entry.HasNumBytes = true
-		}
-
-		return []TableCostBreakdown{entry}
-	}
-
 	byKey := make(map[string]int, len(fr.TableScans))
 	out := make([]TableCostBreakdown, 0, len(fr.TableScans))
 
 	for _, sc := range fr.TableScans {
 		meta := sc.Meta
-		if !sc.IsDataReadScan() || meta == nil {
+		if !sc.IsDataReadScan() {
+			continue
+		}
+		if meta == nil {
+			out = append(out, TableCostBreakdown{Table: sc.FullName})
 			continue
 		}
 
 		fullName := meta.Ref.FullName()
-		key := strings.ToLower(fullName)
+		key := meta.Ref.IdentityKey()
 		if idx, exists := byKey[key]; exists {
 			if filteredScans[sc.ScanID] {
 				out[idx].PartitionFiltered = true

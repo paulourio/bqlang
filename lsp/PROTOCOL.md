@@ -207,10 +207,11 @@ Published asynchronously when a document opens, changes, saves, closes, or finis
 | Field | Values / Notes |
 | :--- | :--- |
 | `status` | `"ok"`, `"error"`, `"pending"`, or `"unavailable"`; omitted when empty (for example, on clearing notifications). |
-| `source` | `"dry_run"` (BigQuery `jobs.insert` dry-run) or `"offline"` (table-size upper bound from cached `numBytes`); omitted when empty. |
+| `source` | `"dry_run"` for a BigQuery dry run or `"offline"` for a sum of cached table sizes. Omitted when empty. |
+| `partial` | True when the document total lacks at least one referenced table size. A statement without any known sizes contributes no numeric estimate. Omitted when false. |
 | `errors` | Optional array of `{ "line"?: int, "column"?: int, "source": string, "message": string }` when `status == "error"`. |
 | `errorCount`, `errorMessage` | Summary count and primary message when `status == "error"`. |
-| `statements[].accuracy` | Optional BigQuery accuracy string (`"EXACT"`, `"LOWER_BOUND"`, `"UPPER_BOUND"`); `"offline"` estimates set `"UPPER_BOUND"`. |
+| `statements[].accuracy` | BigQuery accuracy for a dry run. Offline estimates use `"UPPER_BOUND"` when all table sizes are known and `"PARTIAL"` for a subtotal. |
 | `statements[].cacheHit` | Present and `true` only when a dry-run reports a query cache hit (omitted when `false`). |
 | `statements[].partitionFiltered`, `statements[].referencedTables` | Populated on `"offline"` estimates from cached table metadata (`referencedTables` holds `{ "table", "numBytes", "hasNumBytes", "partitioned"?, "partitionFiltered"? }` entries); omitted when empty or false. |
 | `statements[].thresholdReason` | Optional explanation present when `exceedsThreshold == true`. |

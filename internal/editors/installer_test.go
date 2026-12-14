@@ -1918,7 +1918,12 @@ function makeClient() {
     euroSmall,
     euroBig,
     euroTooltip,
-    poundTooltip
+    poundTooltip,
+    partialTooltip: buildCostTooltip({
+      uri: docUri, status: 'ok', source: 'offline', partial: true,
+      formattedBytes: '100 B', totalEstimatedCostUsd: 0,
+      statements: [{ accuracy: 'PARTIAL' }]
+    }, null).parts.join('')
   }));
   process.exit(0);
 })().catch((e) => {
@@ -1958,6 +1963,7 @@ function makeClient() {
 		EuroBig                string         `json:"euroBig"`
 		EuroTooltip            string         `json:"euroTooltip"`
 		PoundTooltip           string         `json:"poundTooltip"`
+		PartialTooltip         string         `json:"partialTooltip"`
 	}
 	require.NoError(t, json.Unmarshal(out, &got), "raw output: %s", string(out))
 
@@ -2002,6 +2008,9 @@ function makeClient() {
 	assert.Contains(t, got.EuroTooltip, "€0.0050")
 	assert.NotContains(t, got.EuroTooltip, "$")
 	assert.Contains(t, got.PoundTooltip, "£0.01")
+	assert.Contains(t, got.PoundTooltip, "upper bound")
+	assert.Contains(t, got.PartialTooltip, "Partial estimate")
+	assert.NotContains(t, got.PartialTooltip, "upper bound")
 }
 
 func TestInstallNeovimQueryCostDoesNotResurrectWipedBuffer(t *testing.T) {

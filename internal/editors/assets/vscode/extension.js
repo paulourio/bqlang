@@ -1270,7 +1270,9 @@ function buildCostTooltip(cost, activeStmt) {
   }
   const md = new vscode.MarkdownString();
   md.isTrusted = false;
-  const sourceLabel = cost.source === 'dry_run' ? 'BigQuery Dry Run' : 'Offline table-size upper bound';
+  const sourceLabel = cost.partial
+    ? 'Partial estimate, some table sizes are unavailable'
+    : cost.source === 'dry_run' ? 'BigQuery Dry Run' : 'Offline table-size upper bound';
   md.appendMarkdown(`**Estimated Query Cost** (${sourceLabel})\n\n`);
   const resource =
     cost && cost.uri && vscode.Uri && typeof vscode.Uri.parse === 'function'
@@ -1281,8 +1283,9 @@ function buildCostTooltip(cost, activeStmt) {
     md.appendMarkdown(
       `Active statement: **${activeStmt.formattedBytes}** (${formatPreciseUsd(activeStmt.estimatedCostUsd, currencySymbol)})\n\n`
     );
+    const totalLabel = cost.partial ? 'Known subtotal' : `Document total (${cost.statements.length} statements)`;
     md.appendMarkdown(
-      `Document total (${cost.statements.length} statements): **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd, currencySymbol)})\n\n`
+      `${totalLabel}: **${cost.formattedBytes}** (${formatPreciseUsd(cost.totalEstimatedCostUsd, currencySymbol)})\n\n`
     );
   } else {
     md.appendMarkdown(
