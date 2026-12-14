@@ -321,11 +321,12 @@ func TestDocumentTablesReplyColumnBudget(t *testing.T) {
 func TestDocumentTablesReplyTextBudget(t *testing.T) {
 	t.Parallel()
 
-	// One column whose name and description take 1 MiB, so eight entries
+	// One column whose four strings take 1 MiB, so eight entries
 	// fill the 8 MiB text budget while the column counts stay far from
 	// theirs.
 	schemaDir := t.TempDir()
-	desc := strings.Repeat("d", 1<<20-1)
+	const overhead = len("d") + len("STRING") + len("NULLABLE")
+	desc := strings.Repeat("d", 1<<20-overhead)
 	writeTableSchema(t, schemaDir, "described", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, desc)})
 
 	t.Run("control at the budget", func(t *testing.T) {
@@ -361,8 +362,8 @@ func TestDocumentTablesReplyTextBudget(t *testing.T) {
 		// described table (1 MiB) exhausts the 8 MiB budget and sets replyCut,
 		// so a following tiny table (column "x", 1 byte) must still get zero columns.
 		localDir := t.TempDir()
-		desc1M := strings.Repeat("d", 1<<20-1)
-		descAlmost1M := strings.Repeat("d", 1<<20-101)
+		desc1M := strings.Repeat("d", 1<<20-overhead)
+		descAlmost1M := strings.Repeat("d", 1<<20-overhead-100)
 		writeTableSchema(t, localDir, "big", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, desc1M)})
 		writeTableSchema(t, localDir, "almost", "", []string{fmt.Sprintf(`{"name": "d", "type": "STRING", "description": %q}`, descAlmost1M)})
 		writeTableSchema(t, localDir, "tiny", "", []string{`{"name": "x", "type": "INT64"}`})

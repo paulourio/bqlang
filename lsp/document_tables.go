@@ -10,30 +10,35 @@ import (
 	"github.com/paulourio/bqlang/internal/analysis"
 )
 
-// Bounds on the columns bqpls/documentTables returns, nested fields
-// included. A table appears once per statement that names it, so the reply
-// bounds hold for the whole reply. Each column's name and description bytes
-// count against maxReplyColumnText, which keeps a reply of long schema-file
-// descriptions under a client's frame limit (bqui's is 64 MiB): even if JSON
-// escaping grew that text sixfold, it would stay under 48 MiB.
+// Reserve separate budgets so large schemas cannot crowd out references.
+// JSON escapes each input byte to at most six bytes. Reserve 3 MiB for
+// JSON structure (under 96 bytes per column and 512 per table), leaving
+// another MiB for the RPC envelope in a 64 MiB frame. Count clustering
+// punctuation too, since its array can contain arbitrarily many empty strings.
 const (
-	maxTableMetaColumns = 1000
-	maxReplyColumns     = 20000
-	maxReplyColumnText  = 8 << 20
+	maxTableMetaColumns  = 1000
+	maxReplyColumns      = 20000
+	maxReplyColumnText   = 8 << 20
+	maxReplyEncodedBytes = 63 << 20
+	maxReplyMetaText     = (maxReplyEncodedBytes-3<<20)/6 - maxReplyColumnText - maxReplyRefText
+	maxReplyRefText      = 1 << 20
 )
 
 // columnBudget tracks what is left of the column bounds while a reply is
 // built, in entry order: tables first, then extra.
 type columnBudget struct {
-	reply    int  // columns left in the reply
-	text     int  // name and description bytes left in the reply
+	reply    int // columns left in the reply
+	text     int // column string bytes left
+	meta     int // other metadata bytes left
+	refs     int // reference and role bytes left
+	omit     bool
 	table    int  // columns left in the current table
 	cut      bool // current table was cut
 	replyCut bool // reply-wide bound was reached; all later tables take zero columns
 }
 
 func newColumnBudget() *columnBudget {
-	return &columnBudget{reply: maxReplyColumns, text: maxReplyColumnText}
+	return &columnBudget{reply: maxReplyColumns, text: maxReplyColumnText, meta: maxReplyMetaText, refs: maxReplyRefText}
 }
 
 // take charges c to the budget, or reports false and marks the table cut
@@ -52,7 +57,7 @@ func (b *columnBudget) take(c catalog.ColumnMeta) bool {
 		return false
 	}
 
-	n := len(c.Name) + len(c.Description)
+	n := len(c.Name) + len(c.Description) + len(c.Type) + len(c.Mode)
 	if b.reply <= 0 || b.text < n {
 		b.cut = true
 		b.replyCut = true
@@ -105,73 +110,122 @@ func (s *Server) prepareDocumentTables(
 		}
 
 		budget := newColumnBudget()
-		if params.OmitColumns {
-			budget = nil
-		}
+		budget.omit = params.OmitColumns
 
 		for _, t := range res.Tables {
-			meta, cut := tableMetaInfo(t.Meta, budget)
+			ref, meta, cut := budget.project(t.Ref, string(t.Role), t.Meta)
 			out.Truncated = out.Truncated || cut
 			out.Tables = append(out.Tables, DocumentTableEntry{
-				Ref: t.Ref.FullName(), Role: string(t.Role), Statement: t.Statement, Meta: meta,
+				Ref: ref, Role: string(t.Role), Statement: t.Statement, Meta: meta,
 			})
 		}
 
 		for _, t := range res.Extra {
-			meta, cut := tableMetaInfo(t.Meta, budget)
+			ref, meta, cut := budget.project(t.Ref, "", t.Meta)
 			out.Truncated = out.Truncated || cut
-			out.Extra = append(out.Extra, ExtraTableEntry{Ref: t.Ref.FullName(), Meta: meta})
+			out.Extra = append(out.Extra, ExtraTableEntry{Ref: ref, Meta: meta})
 		}
 
 		return out, nil
 	}, nil
 }
 
-// tableMetaInfo projects cached metadata onto the protocol shape and reports
-// whether a column bound cut it. A nil budget leaves the columns out, as
-// omitColumns asks.
+// project keeps an entry even if its reference cannot fit. Check lengths
+// before joining components, since large defaults can repeat across refs.
+func (b *columnBudget) project(ref catalog.TableRef, role string, meta *catalog.TableMeta) (string, *TableMetaInfo, bool) {
+	if len(ref.Project)+len(ref.Dataset)+len(ref.Table)+len(role) > b.refs {
+		return "", nil, true
+	}
+	name := ref.FullName()
+	if len(name)+len(role) > b.refs {
+		return "", nil, true
+	}
+	b.refs -= len(name) + len(role)
+	info, cut := tableMetaInfo(meta, b)
+	return name, info, cut
+}
+
 func tableMetaInfo(meta *catalog.TableMeta, budget *columnBudget) (*TableMetaInfo, bool) {
 	if meta == nil {
 		return nil, false
 	}
 
+	partition := partitioningInfo(meta)
+	n := len(meta.Type)
+	if partition != nil {
+		n += len(partition.Kind) + len(partition.Type) + len(partition.Field)
+	}
+	if meta.Clustering != nil {
+		if len(meta.Clustering.Fields) > (budget.meta-n)/3 {
+			return nil, true
+		}
+		for _, field := range meta.Clustering.Fields {
+			n += len(field) + 3
+			if n > budget.meta {
+				return nil, true
+			}
+		}
+	}
+	if n > budget.meta {
+		return nil, true
+	}
+	budget.meta -= n
 	info := &TableMetaInfo{
 		Type:                   string(meta.Type),
 		Clustering:             clusteringFields(meta),
 		RequirePartitionFilter: meta.RequirePartitionFilter || (meta.TimePartitioning != nil && meta.TimePartitioning.RequirePartitionFilter),
-		Partitioning:           partitioningInfo(meta),
+		Partitioning:           partition,
 		NumRows:                flexInt(meta.NumRows),
 		NumBytes:               flexInt(meta.NumBytes),
 	}
-	if budget == nil {
+	if budget.omit {
 		return info, false
 	}
 
 	budget.table, budget.cut = maxTableMetaColumns, false
 	info.Columns = tableColumns(meta.Schema, budget)
 	info.ColumnsTruncated = budget.cut
-
 	return info, info.ColumnsTruncated
 }
 
-// tableColumns converts cols depth first until a bound stops it, which
-// budget.cut then reports.
+// Measure the accepted prefix before allocating. Every nonempty child
+// list has a parent column, so one counter per accepted column plus the
+// root suffices. Reserving the remaining budget at every depth would
+// charge the same space many times on wide, nested schemas.
 func tableColumns(cols []catalog.ColumnMeta, budget *columnBudget) []TableColumnInfo {
-	out := make([]TableColumnInfo, 0, len(cols))
+	var sizes [maxTableMetaColumns + 1]int
+	counts := countColumnLists(cols, budget, sizes[:0])
+	return projectColumnList(cols, &counts)
+}
 
+func countColumnLists(cols []catalog.ColumnMeta, budget *columnBudget, counts []int) []int {
+	level := len(counts)
+	counts = append(counts, 0)
 	for _, c := range cols {
 		if !budget.take(c) {
 			break
 		}
-
-		col := TableColumnInfo{Name: c.Name, Type: c.Type, Mode: string(c.Mode), Description: c.Description}
+		counts[level]++
 		if len(c.Fields) > 0 {
-			col.Fields = tableColumns(c.Fields, budget)
+			counts = countColumnLists(c.Fields, budget, counts)
+			if budget.cut {
+				break
+			}
 		}
-
-		out = append(out, col)
 	}
+	return counts
+}
 
+func projectColumnList(cols []catalog.ColumnMeta, counts *[]int) []TableColumnInfo {
+	n := (*counts)[0]
+	*counts = (*counts)[1:]
+	out := make([]TableColumnInfo, n)
+	for i, c := range cols[:n] {
+		out[i] = TableColumnInfo{Name: c.Name, Type: c.Type, Mode: string(c.Mode), Description: c.Description}
+		if len(c.Fields) > 0 {
+			out[i].Fields = projectColumnList(c.Fields, counts)
+		}
+	}
 	return out
 }
 
