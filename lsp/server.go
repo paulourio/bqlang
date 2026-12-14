@@ -34,7 +34,10 @@ const (
 	maxWarnedEntries       = 1024
 )
 
-var errCancelledByClient = errors.New("request cancelled by client")
+var (
+	errCancelledByClient = errors.New("request cancelled by client")
+	errSyncOverflow      = errors.New("document sync queue full, restart the session to resynchronize")
+)
 
 type serverLifecycleState uint8
 
@@ -587,12 +590,14 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	readErr := s.runReadLoop(serveCtx, tr, cmdQueue, serveCancel, refreshCancel)
 
-	if s.exitReceived.Load() {
+	// No client responses can arrive once the read loop ends. Wake pending
+	// requests and reject new ones before waiting for workers to drain.
+	tr.FailPending(ErrTransportClosed)
+	if s.exitReceived.Load() || errors.Is(readErr, errSyncOverflow) {
 		s.cancelAllDryRunTimers()
 		s.cancelAllSemanticRecheckTimers()
 		refreshCancel()
 		serveCancel()
-		tr.FailPending(ErrTransportClosed)
 		s.cancelAllInflight(errCancelledByClient)
 		rem := cmdQueue.DrainAndClose()
 		releaseQueuedRequests(rem)
@@ -602,6 +607,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		s.waitBackgroundTasks()
 		_ = s.closeOwnedStores()
 
+		if readErr != nil {
+			return readErr
+		}
 		if !s.shutdownReceived.Load() {
 			return ErrExitedWithoutShutdown
 		}
@@ -618,7 +626,6 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 	refreshCancel()
 	serveCancel()
-	tr.FailPending(ErrTransportClosed)
 	refreshWG.Wait()
 	s.waitBackgroundTasks()
 	_ = s.closeOwnedStores()
@@ -892,11 +899,24 @@ func (s *Server) runReadLoop(
 			continue
 		}
 
-		if shouldStop := s.routeInboundMessage(ctx, tr, cmdQueue, msg, kind, serveCancel, activeCancel); shouldStop {
+		switch s.routeInboundMessage(ctx, tr, cmdQueue, msg, kind, serveCancel, activeCancel) {
+		case readNext:
+			continue
+		case readExit:
 			return nil
+		case readSyncOverflow:
+			return fmt.Errorf("%w (limit %d)", errSyncOverflow, cmdQueue.maxSyncLen)
 		}
 	}
 }
+
+type readAction uint8
+
+const (
+	readNext readAction = iota
+	readExit
+	readSyncOverflow
+)
 
 func (s *Server) routeInboundMessage(
 	ctx context.Context,
@@ -906,37 +926,39 @@ func (s *Server) routeInboundMessage(
 	kind MessageKind,
 	serveCancel context.CancelFunc,
 	activeCancel context.CancelFunc,
-) bool {
+) readAction {
 	switch kind {
 	case MessageKindResponse:
 		tr.DeliverResponse(msg)
-		return false
+		return readNext
 
 	case MessageKindNotification:
 		if msg.Method == "$/cancelRequest" {
 			s.handleCancelNotification(ctx, msg.Params)
-			return false
+			return readNext
 		}
 
 		if msg.Method == "exit" {
 			s.exitReceived.Store(true)
 			activeCancel()
 			serveCancel()
-			return true
+			return readExit
 		}
 
 		if isDocumentSyncNotification(msg.Method) {
 			uri, didChange := parseDidChangeNotification(msg)
 			if res := cmdQueue.PushSync(queuedMessage{msg: msg, kind: kind, uri: uri, didChange: didChange}); res == queueFull {
-				s.logger.WarnContext(
-					ctx,
-					"dropping document sync notification: sync queue full",
-					slog.String("method", msg.Method),
-					slog.String("uri", uri),
-					slog.Int("limit", cmdQueue.maxSyncLen),
-				)
+				// Incremental offsets depend on every preceding edit. LSP has
+				// no server request for a fresh copy of all affected documents.
+				// Stop reading before another delta can target the wrong text.
+				s.logger.ErrorContext(ctx, errSyncOverflow.Error(),
+					slog.String("method", msg.Method), slog.String("uri", uri),
+					slog.Int("limit", cmdQueue.maxSyncLen))
+				activeCancel()
+				serveCancel()
+				return readSyncOverflow
 			}
-			return false
+			return readNext
 		}
 
 		if res := cmdQueue.Push(queuedMessage{msg: msg, kind: kind}); res == queueFull {
@@ -947,17 +969,17 @@ func (s *Server) routeInboundMessage(
 				slog.Int("limit", cmdQueue.maxLen),
 			)
 		}
-		return false
+		return readNext
 
 	case MessageKindRequest:
 		s.enqueueRequest(ctx, tr, cmdQueue, msg, kind)
-		return false
+		return readNext
 
 	case MessageKindInvalid:
-		return false
+		return readNext
 	}
 
-	return false
+	return readNext
 }
 
 func (s *Server) enqueueRequest(
@@ -1167,6 +1189,9 @@ func (s *Server) dispatchRequestItem(
 		res, rpcErr := s.handleShutdown()
 		if rpcErr == nil {
 			activeCancel()
+			// A worker may be awaiting workspace/applyEdit from a client
+			// that is waiting for our shutdown response before sending exit.
+			tr.FailPending(ErrTransportClosed)
 			workerWG.Wait()
 			s.stopCatalogSearchWorkers()
 		}

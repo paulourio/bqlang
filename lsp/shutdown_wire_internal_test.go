@@ -43,6 +43,48 @@ func readPeerMessage(t *testing.T, peer *Transport) RPCMessage {
 	return msg
 }
 
+func TestShutdownReleasesUnansweredApplyEdit(t *testing.T) {
+	peer, done := interactivePeer(t)
+	require.NoError(t, peer.WriteFrame([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"workspace":{"applyEdit":true}}}}`)))
+	init := readPeerMessage(t, peer)
+	require.Nil(t, init.Error)
+	require.Equal(t, "1", string(init.ID))
+	require.NoError(t, peer.SendNotification("initialized", nil))
+	require.NoError(t, peer.WriteFrame([]byte(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:shutdown.sql","version":1,"text":"SELECT COUNT(1) AS n FROM t\n"}}}`)))
+	require.NoError(t, peer.WriteFrame([]byte(`{"jsonrpc":"2.0","id":2,"method":"workspace/executeCommand","params":{"command":"bqpls.applyFixAll","arguments":["untitled:shutdown.sql"]}}`)))
+	for {
+		msg := readPeerMessage(t, peer)
+		if msg.Method == "workspace/applyEdit" {
+			require.NotEmpty(t, msg.ID)
+			break
+		}
+		require.NotEmpty(t, msg.Method, "command completed without requesting an edit")
+	}
+
+	require.NoError(t, peer.WriteFrame([]byte(`{"jsonrpc":"2.0","id":3,"method":"shutdown"}`)))
+	var workerReplied bool
+	for {
+		msg := readPeerMessage(t, peer)
+		switch string(msg.ID) {
+		case "2":
+			require.NotNil(t, msg.Error)
+			workerReplied = true
+		case "3":
+			require.True(t, workerReplied)
+			require.Nil(t, msg.Error)
+			require.JSONEq(t, "null", string(msg.Result))
+			require.NoError(t, peer.SendNotification("exit", nil))
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("server did not exit after shutdown")
+			}
+			return
+		}
+	}
+}
+
 func TestRequestIDWireBudget(t *testing.T) {
 	peer, _ := interactivePeer(t)
 	request := func(version, id string) RPCMessage {

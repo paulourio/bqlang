@@ -2,6 +2,8 @@
 
 This specification defines the custom JSON-RPC 2.0 methods, client configuration payloads, and semantic token legend exposed by `github.com/paulourio/bqlang/lsp` on top of LSP 3.17. All positions and ranges use 0-based UTF-16 line and character offsets as defined by LSP 3.17.
 
+Request IDs can occupy up to 128 KiB in the incoming JSON, including string quotes. For larger IDs the server returns an invalid request error with a null ID. If the synchronization queue fills and the server cannot retain a document change, it ends the session. The client must reconnect and reopen its documents with the current text.
+
 ## 1. Capability Advertisement
 
 In the `initialize` response, `bqpls` advertises custom request support under `capabilities.experimental` and its semantic token legend under `capabilities.semanticTokensProvider.legend`:
