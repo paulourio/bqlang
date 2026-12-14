@@ -261,16 +261,19 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 	switch view {
 	case viewSchemata:
 		w := paramValue(req, "w")
+		key, resume := stringParam(req, "key")
 		for _, r := range f.schemata {
-			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
-				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%s},{"v":%s},{"v":null}]}`, r.ds, micros(r.created), micros(r.modified))})
+			if us := newest(r).UnixMicro(); us > w || (resume && us == w && r.ds > key) {
+				rows = append(rows, out{at: newest(r), key: r.ds, json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%s},{"v":%s},{"v":null}]}`, r.ds, micros(r.created), micros(r.modified))})
 			}
 		}
 	case viewStorage:
 		w := paramValue(req, "w")
+		key, resume := stringParam(req, "key")
 		for _, r := range f.storage {
-			if r.created.UnixMicro() > w || (!r.modified.IsZero() && r.modified.UnixMicro() > w) {
-				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
+			k := r.ds + "." + r.tbl
+			if us := newest(r).UnixMicro(); us > w || (resume && us == w && k > key) {
+				rows = append(rows, out{at: newest(r), key: k, json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":%s},{"v":%s}]}`, r.ds, r.tbl, micros(r.created), micros(r.modified))})
 			}
 		}
 	case viewViews:
@@ -315,16 +318,21 @@ func (f *timesFake) rowsJSON(view string, req bqInfoSchemaQueryRequest, limit in
 		}
 	case viewTables:
 		marks := map[string]int64{}
+		keys := map[string]string{}
 		for _, m := range tablesDSRE.FindAllStringSubmatch(req.Query, -1) {
 			marks[m[1]] = paramValue(req, m[2])
+			if key, ok := stringParam(req, "key"+m[2][1:]); ok {
+				keys[m[1]] = key
+			}
 		}
 		for _, r := range f.tables {
 			w, ok := marks[r.ds]
 			if !ok {
 				continue
 			}
-			if r.created.UnixMilli() > w || r.modified.UnixMilli() > w {
-				rows = append(rows, out{at: newest(r), json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":"%d"},{"v":"%d"}]}`,
+			key, resume := keys[r.ds]
+			if ms := newest(r).UnixMilli(); ms > w || (resume && ms == w && r.tbl > key) {
+				rows = append(rows, out{at: newest(r).Truncate(time.Millisecond), key: r.ds + "." + r.tbl, json: fmt.Sprintf(`{"f":[{"v":%q},{"v":%q},{"v":"%d"},{"v":"%d"}]}`,
 					r.ds, r.tbl, r.created.UnixMilli()*1000, r.modified.UnixMilli()*1000)})
 			}
 		}
@@ -1151,30 +1159,37 @@ func TestObjectTimesBounds(t *testing.T) {
 func TestBuildInfoSchemaTimesSQL(t *testing.T) {
 	t.Parallel()
 
-	for _, build := range []func(string, string, int) (string, error){buildSchemataTimesSQL, buildTableStorageTimesSQL} {
-		sqlText, err := build("example.com:proj", "region-EU", 10)
+	for _, build := range []func(string, string, int, bool) (string, error){buildSchemataTimesSQL, buildTableStorageTimesSQL} {
+		sqlText, err := build("example.com:proj", "region-EU", 10, true)
 		require.NoError(t, err)
 		assert.Contains(t, sqlText, "`example.com:proj`.`region-eu`.INFORMATION_SCHEMA.")
 		assert.Contains(t, sqlText, "TIMESTAMP_MICROS(@w)")
+		identity := "schema_name"
+		if strings.Contains(sqlText, "TABLE_STORAGE") {
+			identity = "CONCAT(table_schema, '.', table_name)"
+		}
+		assert.Contains(t, sqlText, "= TIMESTAMP_MICROS(@w) AND "+identity+" > @key")
+		assert.Contains(t, sqlText, "ASC, "+identity+" ASC")
 		assert.Contains(t, sqlText, "LIMIT 11")
 
-		_, err = build("proj", "us; DROP", 10)
+		_, err = build("proj", "us; DROP", 10, false)
 		require.ErrorIs(t, err, ErrInvalidTableRef)
 	}
 
-	sqlText, params, err := buildDatasetTablesTimesSQL("proj", []string{"a", "_temp", "b"}, []int64{5, 6, 7}, 9)
+	sqlText, params, err := buildDatasetTablesTimesSQL("proj", []string{"a", "_temp", "b"}, []timesWatermark{{ns: int64(objectTimesWatermarkSlack + 5*time.Millisecond)}, {}, {ns: int64(objectTimesWatermarkSlack + 7*time.Millisecond)}}, 9)
 	require.NoError(t, err)
 	assert.Contains(t, sqlText, "`proj`.`a`.__TABLES__")
 	assert.NotContains(t, sqlText, "_temp", "temporary datasets are skipped")
 	assert.Contains(t, sqlText, "`proj`.`b`.__TABLES__\n          WHERE last_modified_time > @w2")
 	assert.Contains(t, sqlText, "LIMIT 10")
+	assert.Contains(t, sqlText, "ORDER BY t_ms ASC, dataset_id ASC, table_id ASC")
 	assert.Equal(t, []bqQueryParam{int64QueryParam("w0", 5), int64QueryParam("w2", 7)}, params)
 
-	_, _, err = buildDatasetTablesTimesSQL("proj", []string{"bad-ds"}, []int64{0}, 9)
+	_, _, err = buildDatasetTablesTimesSQL("proj", []string{"bad-ds"}, []timesWatermark{{}}, 9)
 	require.ErrorIs(t, err, ErrInvalidTableRef)
 	_, _, err = buildDatasetTablesTimesSQL("proj", nil, nil, 9)
 	require.ErrorIs(t, err, ErrInvalidTableRef)
-	_, _, err = buildDatasetTablesTimesSQL("proj", []string{"_temp"}, []int64{0}, 9)
+	_, _, err = buildDatasetTablesTimesSQL("proj", []string{"_temp"}, []timesWatermark{{}}, 9)
 	require.ErrorIs(t, err, ErrInvalidTableRef)
 }
 
@@ -1377,4 +1392,205 @@ func TestPartitionsCopyErrorClearedWithoutCopy(t *testing.T) {
 	_, err = s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
 	require.NoError(t, err)
 	assert.Empty(t, s.CatalogIndexStatus().ObjectTimes.CopyError)
+}
+
+func TestObjectTimesResumeTiesAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			t.Parallel()
+			f := newTimesFake(t)
+			clock := newTimesClock()
+			opts := timesStoreOpts{cacheDir: t.TempDir(), useIS: true, maxRows: 1}
+			f.set(func(f *timesFake) {
+				f.schemata = []timesFakeRow{{ds: "ds_b", created: timesRecent}, {ds: "ds_a", created: timesRecent}}
+				rows := []timesFakeRow{{ds: "ds_b", tbl: "t2", created: timesOld, modified: timesRecent}, {ds: "ds_a", tbl: "t3", created: timesOld, modified: timesRecent}, {ds: "ds_a", tbl: "t1", created: timesOld, modified: timesRecent}}
+				if fallback {
+					f.status[viewStorage], f.reason[viewStorage] = http.StatusForbidden, "accessDenied"
+					f.tables = rows
+				} else {
+					f.storage = rows
+				}
+			})
+			for i := range 3 {
+				s := timesStore(t, f, clock, opts)
+				s.PutTableList("corp-prod", "ds_a", []TableSummary{{Ref: viewRef("t1"), CreationTime: timesOld}, {Ref: viewRef("t3"), CreationTime: timesOld}})
+				out, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+				require.NoError(t, err)
+				require.Zero(t, out.Failed)
+				if i == 0 {
+					require.True(t, out.Capped)
+					assert.Zero(t, storedEntryTimes(t, s, "ds_a", "t3").modified)
+				}
+				if i == 1 {
+					assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_b", "").created)
+					assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_a", "t3").modified)
+				}
+				if i == 2 {
+					assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_b", "t2").modified)
+				}
+				require.NoError(t, s.Close())
+				clock.advance(25 * time.Hour)
+			}
+		})
+	}
+}
+
+func TestObjectTimesRotateAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, delay := range []time.Duration{0, 25 * time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			t.Parallel()
+			f := newTimesFake(t)
+			clock := newTimesClock()
+			opts := timesStoreOpts{cacheDir: t.TempDir(), useIS: true}
+			req := ObjectTimesRequest{Locations: []string{"US", "EU", "asia-northeast1"}}
+			for range 2 {
+				s := timesStore(t, f, clock, opts)
+				s.objectTimes.maxPairs = 2
+				out, err := s.RefreshObjectTimes(t.Context(), req)
+				require.NoError(t, err)
+				require.LessOrEqual(t, out.Queried, 2)
+				require.NoError(t, s.Close())
+				clock.advance(delay)
+			}
+			queries := f.queries(viewSchemata)
+			require.GreaterOrEqual(t, len(queries), 3)
+			assert.Equal(t, "asia-northeast1", queries[2].Location)
+		})
+	}
+}
+
+func TestObjectTimesFallbackRotateAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, denied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("denied=%t", denied), func(t *testing.T) {
+			t.Parallel()
+			f := newTimesFake(t)
+			clock := newTimesClock()
+			opts := timesStoreOpts{cacheDir: t.TempDir(), useIS: true}
+			f.set(func(f *timesFake) {
+				f.status[viewStorage], f.reason[viewStorage] = http.StatusForbidden, "accessDenied"
+				f.badDS["ds_a"] = denied
+				f.tables = []timesFakeRow{{ds: "ds_b", tbl: "t2", created: timesOld, modified: timesRecent}}
+			})
+			for i := range 2 {
+				s := timesStore(t, f, clock, opts)
+				s.objectTimes.maxDatasetQueries = 1
+				if !denied {
+					s.objectTimes.datasetBatch = 1
+				}
+				out, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+				require.NoError(t, err)
+				require.Len(t, f.queries(viewTables), i+1)
+				if i == 0 {
+					assert.True(t, out.Capped)
+				} else {
+					assert.Equal(t, timeNS(timesRecent), storedEntryTimes(t, s, "ds_b", "t2").modified)
+				}
+				require.NoError(t, s.Close())
+				clock.advance(25 * time.Hour)
+			}
+		})
+	}
+}
+
+func TestObjectTimesCappedInsideSlack(t *testing.T) {
+	t.Parallel()
+	f := newTimesFake(t)
+	clock := newTimesClock()
+	s := timesStore(t, f, clock, timesStoreOpts{cacheDir: t.TempDir(), useIS: true, maxRows: 1})
+	first := timesRecent.Add(-time.Minute)
+	s.writeWatermarkAfter("corp-prod", "us#table_storage", timeNS(timesRecent), false, "")
+	f.set(func(f *timesFake) {
+		f.storage = []timesFakeRow{{ds: "ds_a", tbl: "t1", created: timesOld, modified: first}, {ds: "ds_b", tbl: "t2", created: timesOld, modified: first}}
+	})
+	for range 2 {
+		out, err := s.RefreshObjectTimes(t.Context(), ObjectTimesRequest{})
+		require.NoError(t, err)
+		require.Equal(t, 1, out.Rows)
+		clock.advance(25 * time.Hour)
+	}
+	assert.Equal(t, timeNS(first), storedEntryTimes(t, s, "ds_b", "t2").modified)
+	mark := s.readWatermark("corp-prod", "us#table_storage")
+	assert.False(t, mark.capped)
+	assert.Equal(t, timeNS(timesRecent), mark.ns)
+}
+
+func TestObjectTimesPlanningBounds(t *testing.T) {
+	t.Parallel()
+	opts := bqconfig.DefaultLSPOptions()
+	opts.BigQueryAPIEnabled = true
+	opts.CacheDir = t.TempDir()
+	s, err := NewStore(opts, WithIndexConfig(IndexConfig{BillingProject: "synthetic-billing", UseInformationSchema: true}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	const width = 128
+	projects := make([]string, maxObjectTimesCandidates/width)
+	locations := make([]string, width+1)
+	for i := range projects {
+		projects[i] = fmt.Sprintf("synthetic-project-%d", i)
+	}
+	for i := range locations {
+		locations[i] = fmt.Sprintf("region-%d", i)
+	}
+	req := ObjectTimesRequest{Projects: projects, Locations: locations[:width]}
+	plan, err := s.planObjectTimes(req)
+	require.NoError(t, err)
+	assert.Len(t, plan.pairs, maxObjectTimesCandidates)
+	assert.Len(t, plan.due, maxObjectTimesPairs)
+	assert.True(t, plan.report.Capped)
+	req.Locations = locations
+	_, err = s.RefreshObjectTimes(t.Context(), req)
+	require.ErrorIs(t, err, ErrObjectTimesUnavailable)
+	require.ErrorContains(t, err, strconv.Itoa(maxObjectTimesCandidates))
+
+	name := strings.Repeat("a", maxObjectTimesNameBytes)
+	_, err = s.objectTimesTargets([]string{name}, []string{name})
+	require.NoError(t, err)
+	for _, pair := range [][2]string{{name + "b", name}, {name, name + "b"}} {
+		_, err = s.objectTimesTargets([]string{pair[0]}, []string{pair[1]})
+		require.ErrorIs(t, err, ErrObjectTimesUnavailable)
+		require.ErrorContains(t, err, strconv.Itoa(maxObjectTimesNameBytes))
+	}
+}
+
+func TestObjectTimesInferredBounds(t *testing.T) {
+	t.Parallel()
+	s := newDiskOnlyStore(t, t.TempDir(), newTimesClock().now)
+	const project = "synthetic-project"
+	rows := make([]DatasetSummary, maxObjectTimesDatasetChecks+1)
+	for i := range rows {
+		rows[i] = DatasetSummary{Ref: DatasetRef{Project: project, Dataset: "synthetic_ds"}, Location: "US"}
+	}
+	infer := func(n int) ([]liveColumnsTarget, error) {
+		s.mu.Lock()
+		s.datasetLists[project] = datasetListCacheEntry{summaries: rows[:n]}
+		s.mu.Unlock()
+		return s.objectTimesTargets([]string{project}, nil)
+	}
+	pairs, err := infer(maxObjectTimesDatasetChecks)
+	require.NoError(t, err)
+	assert.Equal(t, []liveColumnsTarget{{project: project, location: "US"}}, pairs)
+	_, err = infer(maxObjectTimesDatasetChecks + 1)
+	require.ErrorIs(t, err, ErrObjectTimesUnavailable)
+	require.ErrorContains(t, err, strconv.Itoa(maxObjectTimesDatasetChecks))
+	for i := range maxObjectTimesCandidates + 1 {
+		rows[i].Location = fmt.Sprintf("region-%d", i)
+	}
+	pairs, err = infer(maxObjectTimesCandidates)
+	require.NoError(t, err)
+	assert.Len(t, pairs, maxObjectTimesCandidates)
+	_, err = infer(maxObjectTimesCandidates + 1)
+	require.ErrorIs(t, err, ErrObjectTimesUnavailable)
+	require.ErrorContains(t, err, strconv.Itoa(maxObjectTimesCandidates))
+}
+
+func TestObjectTimesDatasetCursorAfterRemoval(t *testing.T) {
+	t.Parallel()
+	names := []string{"ds_a", "ds_c", "ds_d"}
+	for _, last := range []string{"ds_a", "ds_b"} {
+		assert.Equal(t, []string{"ds_c", "ds_d", "ds_a"}, datasetsAfter(names, last))
+	}
+	assert.Equal(t, names, datasetsAfter(names, "ds_d"))
 }

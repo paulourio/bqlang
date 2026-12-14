@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +30,7 @@ const (
 	// the billed queries run more often.
 	objectTimesTTL = 24 * time.Hour
 	// objectTimesWatermarkSlack re-reads rows just older than the watermark:
-	// TABLE_STORAGE trails writes by minutes, and rows tied at a cap
-	// boundary would otherwise be skipped.
+	// TABLE_STORAGE trails writes by minutes.
 	objectTimesWatermarkSlack = time.Hour
 	// objectTimesWatermarkTTL keeps a watermark between daily runs; a
 	// pruned watermark makes the next run a full (capped) read.
@@ -39,9 +39,13 @@ const (
 	// tried again only after RefreshInformationSchema or this long.
 	storageRefusalTTL = 30 * 24 * time.Hour
 
-	maxObjectTimesPairs      = 64
-	storageDatasetBatch      = 20
-	maxStorageDatasetQueries = 64
+	// Bound planning separately from the number of billable queries.
+	maxObjectTimesCandidates    = 16_384
+	maxObjectTimesNameBytes     = 1024
+	maxObjectTimesDatasetChecks = 100_000
+	maxObjectTimesPairs         = 64
+	storageDatasetBatch         = 20
+	maxStorageDatasetQueries    = 64
 
 	objectTimesScope          = "info_schema_times"
 	objectTimesWatermarkScope = "info_schema_watermark"
@@ -57,7 +61,10 @@ var ErrObjectTimesUnavailable = errors.New("catalog: object times unavailable")
 // ObjectTimesRequest selects the (project, location) pairs RefreshObjectTimes
 // covers. Empty Projects means the index's active projects; empty Locations
 // means IndexConfig.InfoSchemaLocations or, when that is empty, the
-// locations of each project's known datasets.
+// locations of each project's known datasets. Planning accepts at most
+// 16,384 explicit project/location combinations or distinct inferred pairs,
+// 1,024 bytes per project or location and 100,000 dataset summaries for
+// inference.
 type ObjectTimesRequest struct {
 	Projects  []string
 	Locations []string
@@ -70,7 +77,7 @@ type ObjectTimesRequest struct {
 // ObjectTimesRefresh reports one RefreshObjectTimes call. Calls that join a
 // run already going get that run's report.
 type ObjectTimesRefresh struct {
-	Pairs   int  // pairs covered, after the pair cap
+	Pairs   int  // pairs considered, including fresh pairs
 	Fresh   int  // pairs skipped: refreshed within the last day
 	Queried int  // pairs that ran queries
 	Queries int  // SCHEMATA, TABLE_STORAGE and __TABLES__ queries sent
@@ -218,12 +225,13 @@ func (s *Store) RefreshObjectTimes(ctx context.Context, req ObjectTimesRequest) 
 
 // objectTimesPlan is the work of one call.
 type objectTimesPlan struct {
-	cfg     IndexConfig
-	billing string
-	pairs   []liveColumnsTarget // after the cap
-	due     []liveColumnsTarget // pairs not fresh
-	copy    *copyPlan           // nil: no copy, or an invalid one
-	report  ObjectTimesRefresh
+	cfg      IndexConfig
+	billing  string
+	pairs    []liveColumnsTarget // before filtering for freshness
+	nextPair int                 // first omitted pair when capped
+	due      []liveColumnsTarget // pairs not fresh
+	copy     *copyPlan           // nil: no copy, or an invalid one
+	report   ObjectTimesRefresh
 }
 
 // idle reports a plan with nothing due.
@@ -283,43 +291,125 @@ func (s *Store) planObjectTimes(req ObjectTimesRequest) (objectTimesPlan, error)
 		return s.replanObjectTimes(plan), nil
 	}
 
-	projects := slices.Clone(req.Projects)
+	projects := req.Projects
 	if len(projects) == 0 {
 		projects, _ = idx.selectActiveProjects(cfg)
 	}
 
-	targetCfg := cfg
-	if len(req.Locations) > 0 {
-		targetCfg.InfoSchemaLocations = req.Locations
+	locations := req.Locations
+	if len(locations) == 0 {
+		locations = cfg.InfoSchemaLocations
 	}
-
-	plan.pairs = idx.liveColumnsTargets(targetCfg, projects)
-
-	maxPairs := cmp.Or(s.objectTimes.maxPairs, maxObjectTimesPairs)
-	if len(plan.pairs) > maxPairs {
-		s.logger.Warn("object times refresh covers the first pairs only; a later call covers the rest",
-			slog.Int("pairs", len(plan.pairs)), slog.Int("max_pairs", maxPairs))
-		plan.pairs = plan.pairs[:maxPairs]
-		plan.report.Capped = true
+	pairs, err := s.objectTimesTargets(projects, locations)
+	if err != nil {
+		return objectTimesPlan{}, err
 	}
-
-	plan.report.Pairs = len(plan.pairs)
-
+	plan.pairs = pairs
 	return s.replanObjectTimes(plan), nil
 }
 
-// replanObjectTimes recomputes which of plan's pairs are due.
-func (s *Store) replanObjectTimes(plan objectTimesPlan) objectTimesPlan {
-	now := s.now()
-	plan.due = plan.due[:0:0]
-
-	for _, p := range plan.pairs {
-		if !s.indexer.objectTimesFresh(plan.billing, p, now) {
-			plan.due = append(plan.due, p)
+// objectTimesTargets checks the product before expanding it. Duplicates
+// still consume the planning budget even though they share a query.
+func (s *Store) objectTimesTargets(projects, locations []string) ([]liveColumnsTarget, error) {
+	if len(projects) > maxObjectTimesCandidates/max(len(locations), 1) || len(locations) > maxObjectTimesCandidates {
+		return nil, fmt.Errorf("%w: project/location combinations exceed limit %d", ErrObjectTimesUnavailable, maxObjectTimesCandidates)
+	}
+	for _, names := range [][]string{projects, locations} {
+		for _, name := range names {
+			if len(name) > maxObjectTimesNameBytes {
+				return nil, objectTimesNameError()
+			}
 		}
 	}
+	if len(locations) > 0 {
+		return s.indexer.liveColumnsTargets(IndexConfig{InfoSchemaLocations: locations}, projects), nil
+	}
+	return s.inferredTimesTargets(projects)
+}
 
-	plan.report.Fresh = len(plan.pairs) - len(plan.due)
+func objectTimesNameError() error {
+	return fmt.Errorf("%w: project or location exceeds limit of %d bytes", ErrObjectTimesUnavailable, maxObjectTimesNameBytes)
+}
+
+// inferredTimesTargets needs summaries only: bare dataset names have no
+// location. Stop at the budget even when all rows map to the same region.
+func (s *Store) inferredTimesTargets(projects []string) ([]liveColumnsTarget, error) {
+	var pairs []liveColumnsTarget
+	seen := make(map[string]struct{})
+	left := maxObjectTimesDatasetChecks
+	for _, project := range projects {
+		disk := s.disk.listCachedDatasetSummariesForProject(project, min(left+1, maxIndexedDatasetsPerProject))
+		s.mu.RLock()
+		mem := s.datasetLists[strings.ToLower(project)].summaries
+		s.mu.RUnlock()
+		for _, summaries := range [][]DatasetSummary{disk, mem} {
+			if len(summaries) > left {
+				return nil, fmt.Errorf("%w: dataset summaries exceed limit %d while inferring locations", ErrObjectTimesUnavailable, maxObjectTimesDatasetChecks)
+			}
+			left -= len(summaries)
+			var err error
+			pairs, err = appendTimesLocations(pairs, seen, project, summaries)
+			if err != nil {
+				return nil, err
+			}
+
+		}
+	}
+	return pairs, nil
+}
+
+func appendTimesLocations(pairs []liveColumnsTarget, seen map[string]struct{}, project string, summaries []DatasetSummary) ([]liveColumnsTarget, error) {
+	for _, ds := range summaries {
+		if len(ds.Location) > maxObjectTimesNameBytes {
+			return nil, objectTimesNameError()
+		}
+		loc := strings.TrimSpace(ds.Location)
+		if loc == "" || project == "" || !datasetMatchesIndexScope(ds, "") {
+			continue
+		}
+		key := liveColumnsKey(project, loc)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		if len(pairs) == maxObjectTimesCandidates {
+			return nil, fmt.Errorf("%w: inferred project/location combinations exceed limit %d", ErrObjectTimesUnavailable, maxObjectTimesCandidates)
+		}
+		seen[key] = struct{}{}
+		pairs = append(pairs, liveColumnsTarget{project: project, location: loc})
+	}
+	return pairs, nil
+}
+
+// replanObjectTimes spends the pair budget on due targets only. Rotate even
+// when all pairs become due between calls, as happens on a daily restart.
+func (s *Store) replanObjectTimes(plan objectTimesPlan) objectTimesPlan {
+	now := s.now()
+	plan.due = nil
+	plan.report = ObjectTimesRefresh{}
+	maxPairs := cmp.Or(s.objectTimes.maxPairs, maxObjectTimesPairs)
+	start := 0
+	if len(plan.pairs) > maxPairs {
+		last := s.readWatermark(plan.pairs[0].project, "#pairs#"+plan.billing).lastKey
+		if n, err := strconv.Atoi(last); err == nil && n >= 0 && n < len(plan.pairs) {
+			start = n
+		}
+	}
+	for i := range plan.pairs {
+		p := plan.pairs[(i+start)%len(plan.pairs)]
+		if s.indexer.objectTimesFresh(plan.billing, p, now) {
+			plan.report.Fresh++
+			continue
+		}
+		if len(plan.due) == maxPairs {
+			plan.report.Capped = true
+			plan.nextPair = (i + start) % len(plan.pairs)
+			s.logger.Warn("object times refresh reached the pair cap; a later call covers the rest",
+				slog.Int("pairs", len(plan.pairs)), slog.Int("max_pairs", maxPairs))
+			break
+		}
+		plan.due = append(plan.due, p)
+	}
+	plan.report.Pairs = plan.report.Fresh + len(plan.due)
 
 	if plan.copy != nil {
 		plan.copy.due = !s.copyFresh(plan.billing, plan.copy, now)
@@ -472,6 +562,11 @@ func (s *Store) runObjectTimes(ctx context.Context, plan objectTimesPlan, r *obj
 		s.notifyIndexStatusSubscribers()
 	}
 
+	// Persist only an offset. The project hosting this cursor may have a
+	// different retention policy than other projects in the selection.
+	if plan.report.Capped {
+		s.writeWatermarkAfter(plan.pairs[0].project, "#pairs#"+plan.billing, 0, true, strconv.Itoa(plan.nextPair))
+	}
 	if plan.copy != nil && plan.copy.due && !s.copyFresh(plan.billing, plan.copy, s.now()) {
 		return s.refreshCopyTimes(ctx, plan, r)
 	}
@@ -607,8 +702,7 @@ func (p *pairTimesRun) watermarkKey(view string) string {
 type timesWatermark struct {
 	ns     int64
 	capped bool
-	// lastKey names the last row a capped run received, for sources that
-	// continue after it within the same millisecond (the PARTITIONS copy).
+	// lastKey breaks ties at the last timestamp of a capped run.
 	lastKey string
 }
 
@@ -622,6 +716,11 @@ func (w timesWatermark) since(slack time.Duration) int64 {
 	}
 
 	if w.capped {
+		// Older caches recorded only the timestamp. Include the entire
+		// boundary bucket once to recover ties missed by those runs.
+		if w.lastKey == "" {
+			return max(w.ns/int64(time.Microsecond)-1, 0)
+		}
 		return w.ns / int64(time.Microsecond)
 	}
 
@@ -635,20 +734,23 @@ func (s *Store) readWatermark(project, key string) timesWatermark {
 		return timesWatermark{}
 	}
 
-	return timesWatermark{ns: row.NewestTableNS, capped: row.Status == "capped", lastKey: row.ContentHash}
+	// index_meta keeps the maximum observed time. A capped page inside
+	// the slack window can end earlier, so keep its exact time alongside its key.
+	ns := row.NewestTableNS
+	if row.Status == "capped" && row.ETag != "" {
+		if at, err := strconv.ParseInt(row.ETag, 10, 64); err == nil {
+			ns = at
+		}
+	}
+	return timesWatermark{ns: ns, capped: row.Status == "capped", lastKey: row.ContentHash}
 }
 
-// writeWatermark stores newest as the watermark of (project, key). The
-// stored time never moves back.
-func (s *Store) writeWatermark(project, key string, newest int64, capped bool) {
-	s.writeWatermarkAfter(project, key, newest, capped, "")
-}
-
-// writeWatermarkAfter is writeWatermark that also records the last row key
-// of a capped run.
+// writeWatermarkAfter records the last row of a capped page. An empty
+// final page must clear the cursor too, so later runs use slack again.
 func (s *Store) writeWatermarkAfter(project, key string, newest int64, capped bool, lastKey string) {
-	status := "ok"
+	status, at := "ok", ""
 	if capped {
+		at = strconv.FormatInt(newest, 10)
 		status = "capped"
 	}
 
@@ -659,14 +761,32 @@ func (s *Store) writeWatermarkAfter(project, key string, newest int64, capped bo
 		DatasetLower:  key,
 		NewestTableNS: newest,
 		ContentHash:   lastKey,
+		ETag:          at,
 		Status:        status,
 		FetchedAt:     now.UnixNano(),
 		ExpiresAt:     now.Add(objectTimesWatermarkTTL).UnixNano(),
 	}, now)
 }
 
-func (p *pairTimesRun) since(key string) int64 {
-	return p.idx.store.readWatermark(p.t.project, key).since(objectTimesWatermarkSlack)
+func (w timesWatermark) params() []bqQueryParam {
+	params := []bqQueryParam{int64QueryParam("w", w.since(objectTimesWatermarkSlack))}
+	if w.lastKey != "" {
+		params = append(params, stringQueryParam("key", w.lastKey))
+	}
+	return params
+}
+
+func (p *pairTimesRun) advance(key string, previous timesWatermark, newest int64, capped bool, last string) {
+	if newest == 0 {
+		if !previous.capped || capped {
+			return
+		}
+		newest = previous.ns
+	}
+	if !capped {
+		last = ""
+	}
+	p.idx.store.writeWatermarkAfter(p.t.project, key, newest, capped, last)
 }
 
 func (p *pairTimesRun) maxRows() int {
@@ -769,22 +889,26 @@ func (p *pairTimesRun) schemata(ctx context.Context) timesErrClass {
 	maxRows := min(maxIndexedDatasetsPerProject, p.maxRows())
 	key := p.watermarkKey("schemata")
 
-	sqlText, err := buildSchemataTimesSQL(p.t.project, p.t.location, maxRows)
+	wm := idx.store.readWatermark(p.t.project, key)
+	sqlText, err := buildSchemataTimesSQL(p.t.project, p.t.location, maxRows, wm.lastKey != "")
 	if err == nil {
 		var (
 			rows   []bqInfoSchemaRow
 			capped bool
 		)
 
-		rows, capped, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", p.since(key))}, maxRows)
+		rows, capped, err = p.query(ctx, scope, sqlText, wm.params(), maxRows)
 		if err == nil {
 			parsed, newest := parseDatasetTimeRows(rows)
 			if !idx.store.disk.applyDatasetTimes(p.t.project, parsed, idx.store.now()) {
 				return p.classify(ctx, scope, fmt.Errorf("%w: could not write dataset times to cache.db", ErrAPIError))
 			}
-			if newest > 0 {
-				idx.store.writeWatermark(p.t.project, key, newest, capped)
+			var cursor string
+			if capped && len(parsed) > 0 {
+				last := parsed[len(parsed)-1]
+				cursor = last.dataset
 			}
+			p.advance(key, wm, newest, capped, cursor)
 
 			return timesErrNone
 		}
@@ -807,23 +931,27 @@ func (p *pairTimesRun) tableStorage(ctx context.Context) timesErrClass {
 	maxRows := p.maxRows()
 	key := p.watermarkKey("table_storage")
 
-	sqlText, err := buildTableStorageTimesSQL(p.t.project, p.t.location, maxRows)
+	wm := idx.store.readWatermark(p.t.project, key)
+	sqlText, err := buildTableStorageTimesSQL(p.t.project, p.t.location, maxRows, wm.lastKey != "")
 	if err == nil {
 		var (
 			rows   []bqInfoSchemaRow
 			capped bool
 		)
 
-		rows, capped, err = p.query(ctx, scope, sqlText, []bqQueryParam{int64QueryParam("w", p.since(key))}, maxRows)
+		rows, capped, err = p.query(ctx, scope, sqlText, wm.params(), maxRows)
 		if err == nil {
 			parsed, newest := parseTableTimeRows(rows)
 			if !idx.store.disk.applyTableTimes(p.t.project, parsed, idx.store.now()) {
 				return p.classify(ctx, scope, fmt.Errorf("%w: could not write table times to cache.db", ErrAPIError))
 			}
 			p.changed(tableRowRefs(p.t.project, parsed))
-			if newest > 0 {
-				idx.store.writeWatermark(p.t.project, key, newest, capped)
+			var cursor string
+			if capped && len(parsed) > 0 {
+				last := parsed[len(parsed)-1]
+				cursor = last.dataset + "." + last.table
 			}
+			p.advance(key, wm, newest, capped, cursor)
 
 			return timesErrNone
 		}
@@ -837,6 +965,19 @@ func (p *pairTimesRun) tableStorage(ctx context.Context) timesErrClass {
 	return class
 }
 
+// datasetsAfter starts at the first sorted name past the saved cursor,
+// even when a deletion or tombstone has removed the cursor itself.
+func datasetsAfter(datasets []string, last string) []string {
+	pos, found := slices.BinarySearch(datasets, last)
+	if found {
+		pos++
+	}
+	if pos == 0 || pos == len(datasets) {
+		return datasets
+	}
+	return slices.Concat(datasets[pos:], datasets[:pos])
+}
+
 // datasetTables reads table times from the __TABLES__ of the pair's
 // datasets, a batch per query, splitting a refused batch until the
 // refused dataset is alone and skipping that dataset for a day.
@@ -847,8 +988,15 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 	maxQueries := cmp.Or(st.maxDatasetQueries, maxStorageDatasetQueries)
 	rowsLeft := p.maxRows()
 
+	// Even if every batch needs splitting, leave enough queries to
+	// reach at least one singleton before the next restart.
+	batchSize = min(batchSize, 1<<min(maxQueries-1, storageDatasetBatch))
+	datasets := idx.liveColumnsDatasets(p.billing, p.t, idx.store.now(), storageDatasetScope)
+	key := p.watermarkKey("tables_batch")
+	last := idx.store.readWatermark(p.t.project, key).lastKey
+	datasets = datasetsAfter(datasets, last)
 	var batches [][]string
-	for batch := range slices.Chunk(idx.liveColumnsDatasets(p.billing, p.t, idx.store.now(), storageDatasetScope), batchSize) {
+	for batch := range slices.Chunk(datasets, batchSize) {
 		batches = append(batches, batch)
 	}
 
@@ -856,7 +1004,7 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 		return timesErrNone
 	}
 
-	var failScope string
+	var failScope, finished string
 
 	_, capped, err := idx.runDatasetBatches(ctx, datasetBatchRun{
 		batches:    batches,
@@ -865,15 +1013,23 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 		run: func(batch []string, rowsLeft int) (int, error) {
 			failScope = fmt.Sprintf("__TABLES__ of %d datasets of %s in %s", len(batch), p.t.project, p.t.location)
 
-			return p.datasetTablesBatch(ctx, failScope, batch, rowsLeft)
+			rows, err := p.datasetTablesBatch(ctx, failScope, batch, rowsLeft)
+			if err == nil {
+				finished = batch[len(batch)-1]
+			}
+			return rows, err
 		},
 		splittable: isObjectTimesRefusal,
 		onAlone: func(ds string, err error) {
+			finished = ds
 			idx.store.logger.InfoContext(ctx, "object times: __TABLES__ refused for dataset; skipping it",
 				slog.String("project", p.t.project), slog.String("dataset", ds), slog.Any("error", err))
 			idx.putIndexMetaScope(storageDatasetScope, p.billing, p.t.project, ds, err, idx.store.now())
 		},
 	})
+	if capped && finished != "" {
+		idx.store.writeWatermarkAfter(p.t.project, key, 0, true, finished)
+	}
 	if capped {
 		p.report(func(o *ObjectTimesRefresh) { o.Capped = true })
 		idx.store.logger.WarnContext(ctx, "object times: __TABLES__ reads stopped at their cap; the next run resumes",
@@ -891,9 +1047,9 @@ func (p *pairTimesRun) datasetTables(ctx context.Context) timesErrClass {
 func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, batch []string, rowsLeft int) (int, error) {
 	idx := p.idx
 
-	marks := make([]int64, len(batch))
+	marks := make([]timesWatermark, len(batch))
 	for i, ds := range batch {
-		marks[i] = p.since(datasetTablesWatermarkKey(ds)) / 1000
+		marks[i] = idx.store.readWatermark(p.t.project, datasetTablesWatermarkKey(ds))
 	}
 
 	sqlText, params, err := buildDatasetTablesTimesSQL(p.t.project, batch, marks, rowsLeft)
@@ -912,15 +1068,13 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 	}
 	p.changed(tableRowRefs(p.t.project, parsed))
 
-	newest := make(map[string]int64)
+	last := make(map[string]tableTimeRow, len(batch))
 	for _, r := range parsed {
-		low := strings.ToLower(r.dataset)
-		newest[low] = max(newest[low], r.times.created, r.times.modified)
+		last[strings.ToLower(r.dataset)] = r
 	}
-	for ds, ns := range newest {
-		if ns > 0 {
-			idx.store.writeWatermark(p.t.project, datasetTablesWatermarkKey(ds), ns, capped)
-		}
+	for i, ds := range batch {
+		r := last[strings.ToLower(ds)]
+		p.advance(datasetTablesWatermarkKey(ds), marks[i], max(r.times.created, r.times.modified), capped, r.table)
 	}
 
 	return len(rows), nil
@@ -964,58 +1118,68 @@ func (idx *catalogIndexer) resetObjectTimes(projects []string) {
 	}
 }
 
+// regionalTimesPage uses the same expressions for ordering and resuming.
+// Only the timestamp and key values come from the cache, as parameters.
+func regionalTimesPage(at, identity string, maxRows int, resume bool) string {
+	more := ""
+	if resume {
+		more = "\n         OR (" + at + " = TIMESTAMP_MICROS(@w) AND " + identity + " > @key)"
+	}
+	return fmt.Sprintf("    AND (%s > TIMESTAMP_MICROS(@w)%s)\n  ORDER BY %s ASC, %s ASC\n  LIMIT %d", at, more, at, identity, max(maxRows, 1)+1)
+}
+
 // buildSchemataTimesSQL reads dataset times from the regional SCHEMATA view,
 // rows newer than @w (Unix microseconds), oldest first, and at most one row
 // past maxRows so the caller can tell a cut result from a complete one.
-func buildSchemataTimesSQL(projectID, location string, maxRows int) (string, error) {
+func buildSchemataTimesSQL(projectID, location string, maxRows int, resume bool) (string, error) {
 	proj, loc, err := infoSchemaRegionTarget(projectID, location)
 	if err != nil {
 		return "", err
 	}
 
+	const at = "GREATEST(creation_time, IFNULL(last_modified_time, creation_time))"
+	const identity = "schema_name"
 	return fmt.Sprintf(
 		" SELECT schema_name, UNIX_MICROS(creation_time) AS created_us,\n"+
 			"        UNIX_MICROS(last_modified_time) AS modified_us\n"+
 			"   FROM `%s`.`region-%s`.INFORMATION_SCHEMA.SCHEMATA\n"+
 			"  WHERE NOT STARTS_WITH(schema_name, '_')\n"+
-			"    AND (creation_time > TIMESTAMP_MICROS(@w) OR last_modified_time > TIMESTAMP_MICROS(@w))\n"+
-			"  ORDER BY GREATEST(creation_time, IFNULL(last_modified_time, creation_time)) ASC\n"+
-			"  LIMIT %d",
-		proj, loc, max(maxRows, 1)+1,
+			"%s",
+		proj, loc, regionalTimesPage(at, identity, maxRows, resume),
 	), nil
 }
 
 // buildTableStorageTimesSQL reads table times from the regional
 // TABLE_STORAGE view, rows newer than @w (Unix microseconds), oldest first.
 // A new empty table has no storage time yet, hence the creation_time term.
-func buildTableStorageTimesSQL(projectID, location string, maxRows int) (string, error) {
+func buildTableStorageTimesSQL(projectID, location string, maxRows int, resume bool) (string, error) {
 	proj, loc, err := infoSchemaRegionTarget(projectID, location)
 	if err != nil {
 		return "", err
 	}
 
+	const at = "GREATEST(creation_time, IFNULL(storage_last_modified_time, creation_time))"
+	const identity = "CONCAT(table_schema, '.', table_name)"
 	return fmt.Sprintf(
 		" SELECT table_schema, table_name, UNIX_MICROS(creation_time) AS created_us,\n"+
 			"        UNIX_MICROS(storage_last_modified_time) AS modified_us\n"+
 			"   FROM `%s`.`region-%s`.INFORMATION_SCHEMA.TABLE_STORAGE\n"+
 			"  WHERE NOT STARTS_WITH(table_schema, '_')\n"+
-			"    AND (storage_last_modified_time > TIMESTAMP_MICROS(@w) OR creation_time > TIMESTAMP_MICROS(@w))\n"+
-			"  ORDER BY GREATEST(creation_time, IFNULL(storage_last_modified_time, creation_time)) ASC\n"+
-			"  LIMIT %d",
-		proj, loc, max(maxRows, 1)+1,
+			"%s",
+		proj, loc, regionalTimesPage(at, identity, maxRows, resume),
 	), nil
 }
 
 // buildDatasetTablesTimesSQL reads table times from the __TABLES__ of
-// datasets, each above its own watermark sinceMs[i] (@w<i>, Unix
+// datasets, each above its own watermark marks[i] (@w<i>, Unix
 // milliseconds), oldest first. Temporary datasets are skipped.
-func buildDatasetTablesTimesSQL(projectID string, datasets []string, sinceMs []int64, maxRows int) (string, []bqQueryParam, error) {
+func buildDatasetTablesTimesSQL(projectID string, datasets []string, marks []timesWatermark, maxRows int) (string, []bqQueryParam, error) {
 	proj := strings.TrimSpace(projectID)
 	if !isValidInfoSchemaProject(proj) {
 		return "", nil, fmt.Errorf("%w: invalid project id %q for __TABLES__", ErrInvalidTableRef, projectID)
 	}
 
-	if len(datasets) == 0 || len(datasets) != len(sinceMs) {
+	if len(datasets) == 0 || len(datasets) != len(marks) {
 		return "", nil, fmt.Errorf("%w: no datasets for __TABLES__", ErrInvalidTableRef)
 	}
 
@@ -1038,19 +1202,24 @@ func buildDatasetTablesTimesSQL(projectID string, datasets []string, sinceMs []i
 		}
 
 		name := fmt.Sprintf("w%d", i)
-		params = append(params, int64QueryParam(name, sinceMs[i]))
+		params = append(params, int64QueryParam(name, marks[i].since(objectTimesWatermarkSlack)/1000))
 		fmt.Fprintf(&b, "\n         SELECT dataset_id, table_id, creation_time * 1000 AS created_us,\n"+
 			"                last_modified_time * 1000 AS modified_us,\n"+
-			"                GREATEST(creation_time, last_modified_time) AS t_ms\n"+
+			"                GREATEST(creation_time, IFNULL(last_modified_time, creation_time)) AS t_ms\n"+
 			"           FROM `%s`.`%s`.__TABLES__\n"+
 			"          WHERE last_modified_time > @%s OR creation_time > @%s", proj, ds, name, name)
+		if marks[i].lastKey != "" {
+			key := fmt.Sprintf("key%d", i)
+			params = append(params, stringQueryParam(key, marks[i].lastKey))
+			fmt.Fprintf(&b, "\n             OR (GREATEST(creation_time, IFNULL(last_modified_time, creation_time)) = @%s AND table_id > @%s)", name, key)
+		}
 	}
 
 	if len(params) == 0 {
 		return "", nil, fmt.Errorf("%w: no persistent datasets for __TABLES__", ErrInvalidTableRef)
 	}
 
-	fmt.Fprintf(&b, "\n        )\n  ORDER BY t_ms ASC\n  LIMIT %d", max(maxRows, 1)+1)
+	fmt.Fprintf(&b, "\n        )\n  ORDER BY t_ms ASC, dataset_id ASC, table_id ASC\n  LIMIT %d", max(maxRows, 1)+1)
 
 	return b.String(), params, nil
 }
