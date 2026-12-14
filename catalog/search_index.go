@@ -1079,15 +1079,14 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 		return nil, nil, a.truncated
 	}
 
+	// Only move ranking fields and keys during the sort. Fetch the full
+	// hit and its metadata together after applying the result limit.
 	type rankedHit struct {
-		hit      SearchHit
-		meta     searchHitMeta
+		key      searchHitKey
+		name     string
 		tier     int
 		priority int // 0 = priority dataset, 1 = priority project, 2 = normal
 		kindOrd  int
-		nameLow  string
-		projLow  string
-		dsLow    string
 	}
 
 	term := parsed.lastSegment()
@@ -1101,14 +1100,11 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	items := make([]rankedHit, 0, len(a.hits))
 	for k, e := range a.hits {
 		items = append(items, rankedHit{
-			hit:      e.hit,
-			meta:     e.meta,
+			key:      k,
+			name:     e.hit.Name,
 			tier:     computeHitRankTier(e, k.name, term, underTerm, dashTerm, usePredRank, filter.pred),
 			priority: filter.priorityOf(k.project, k.dataset),
 			kindOrd:  searchKindOrder(e.hit.Kind),
-			nameLow:  k.name,
-			projLow:  k.project,
-			dsLow:    k.dataset,
 		})
 	}
 
@@ -1125,19 +1121,19 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 			return c
 		}
 
-		if c := strings.Compare(x.nameLow, y.nameLow); c != 0 {
+		if c := strings.Compare(x.key.name, y.key.name); c != 0 {
 			return c
 		}
 
-		if c := strings.Compare(x.projLow, y.projLow); c != 0 {
+		if c := strings.Compare(x.key.project, y.key.project); c != 0 {
 			return c
 		}
 
-		if c := strings.Compare(x.dsLow, y.dsLow); c != 0 {
+		if c := strings.Compare(x.key.dataset, y.key.dataset); c != 0 {
 			return c
 		}
 
-		return strings.Compare(x.hit.Name, y.hit.Name)
+		return strings.Compare(x.name, y.name)
 	})
 
 	truncated := a.truncated || len(items) > capLimit
@@ -1145,9 +1141,10 @@ func (a *searchAccumulator) finalize(parsed parsedSearchQuery, filter searchFilt
 	out := make([]SearchHit, n)
 	metas := make([]searchHitMeta, n)
 	for i := range n {
-		out[i] = items[i].hit
-		out[i].Labels = cloneLabels(out[i].Labels)
-		metas[i] = items[i].meta
+		e := a.hits[items[i].key]
+		out[i] = e.hit
+		out[i].Labels = cloneLabels(e.hit.Labels)
+		metas[i] = e.meta
 	}
 
 	return out, metas, truncated

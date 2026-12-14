@@ -1201,6 +1201,35 @@ func TestWarmMemorySearchBoundedTopKRankingAndShardDedup(t *testing.T) {
 	assert.Equal(t, "pair_20260602", pairUpd.Hits[0].NewestShard)
 }
 
+func TestSearchFinalizeKeepsMetadataWithRankedHits(t *testing.T) {
+	t.Parallel()
+
+	acc := &searchAccumulator{hits: make(map[searchHitKey]searchAccEntry)}
+	for i, dataset := range []string{"west", "east", "north"} {
+		acc.add(SearchHit{
+			Kind: SearchKindTable, Project: "example", Dataset: dataset,
+			Name: "Orders", Labels: map[string]string{"region": dataset},
+		}, searchHitMeta{fetchedAt: time.Unix(int64(i), 0)})
+	}
+
+	parsed := parseSearchQuery("ord")
+	hits, metas, truncated := acc.finalize(parsed, searchFilter{}, 2)
+	require.True(t, truncated)
+	require.Len(t, hits, 2)
+	require.Len(t, metas, 2)
+	for i, want := range []string{"east", "north"} {
+		require.Equal(t, want, hits[i].Dataset)
+		require.Equal(t, want, hits[i].Labels["region"])
+		require.Equal(t, int64(i+1), metas[i].fetchedAt.Unix())
+	}
+
+	hits[0].Labels["region"] = "changed"
+	all, _, truncated := acc.finalize(parsed, searchFilter{}, 3)
+	require.False(t, truncated)
+	require.Len(t, all, 3)
+	require.Equal(t, "east", all[0].Labels["region"])
+}
+
 func TestSearchAccumulatorFinalizeReconcilesShards(t *testing.T) {
 	t.Parallel()
 
