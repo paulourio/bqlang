@@ -250,6 +250,15 @@ func (f *semanticRecheckFixture) edit(version int, text string) {
 	})
 }
 
+func (f *semanticRecheckFixture) editAndWait(version int, text string) lsp.PublishDiagnosticsParams {
+	f.c.t.Helper()
+	f.edit(version, text)
+	// Catalog updates and saves can publish the previous version again.
+	return f.c.waitDiagMatching(f.uri, func(d lsp.PublishDiagnosticsParams) bool {
+		return d.Version != nil && *d.Version == version
+	})
+}
+
 func (f *semanticRecheckFixture) latestDiags() []lsp.Diagnostic {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
@@ -290,11 +299,8 @@ func TestSemanticRecheckStaleClearsAfterOneRefetch(t *testing.T) {
 	f.clk.Advance(61 * time.Second)
 	f.api.set("orders", "amount", "new_col")
 
-	before := f.c.diagCount(f.uri)
-	f.edit(2, "SELECT amount, new_col FROM orders")
-
 	// Initial publish carries the stale semantic diagnostic.
-	first := f.c.waitDiagnostics(f.uri, before)
+	first := f.editAndWait(2, "SELECT amount, new_col FROM orders")
 	require.True(t, hasSemanticDiag(first.Diagnostics), "expected initial semantic diagnostic, got %+v", first.Diagnostics)
 
 	// After debounce + single refetch, diagnostics clear and total requests == 2.
@@ -319,11 +325,7 @@ func TestSemanticRecheckFreshEntryNotRefetched(t *testing.T) {
 	// Advance only 30s (< 60s).
 	f.clk.Advance(30 * time.Second)
 
-	f.edit(2, "SELECT missing_col FROM orders")
-	// A catalog update can publish another set of diagnostics for version 1.
-	got := f.c.waitDiagMatching(f.uri, func(d lsp.PublishDiagnosticsParams) bool {
-		return d.Version != nil && *d.Version == 2
-	})
+	got := f.editAndWait(2, "SELECT missing_col FROM orders")
 	require.True(t, hasSemanticDiag(got.Diagnostics))
 
 	// Wait well past debounce window; no refetch may occur.
@@ -348,9 +350,7 @@ func TestSemanticRecheckPersistentErrorAtMostOncePerThreshold(t *testing.T) {
 
 	// Advance past 60s and introduce a genuinely non-existent column.
 	f.clk.Advance(61 * time.Second)
-	before := f.c.diagCount(f.uri)
-	f.edit(2, "SELECT never_exists FROM orders")
-	got := f.c.waitDiagnostics(f.uri, before)
+	got := f.editAndWait(2, "SELECT never_exists FROM orders")
 	require.True(t, hasSemanticDiag(got.Diagnostics))
 
 	require.Eventually(t, func() bool {
@@ -364,9 +364,7 @@ func TestSemanticRecheckPersistentErrorAtMostOncePerThreshold(t *testing.T) {
 	f.c.notify("textDocument/didSave", lsp.DidSaveTextDocumentParams{
 		TextDocument: lsp.TextDocumentIdentifier{URI: f.uri},
 	})
-	before = f.c.diagCount(f.uri)
-	f.edit(3, "SELECT never_exists, 1 FROM orders")
-	got = f.c.waitDiagnostics(f.uri, before)
+	got = f.editAndWait(3, "SELECT never_exists, 1 FROM orders")
 	require.True(t, hasSemanticDiag(got.Diagnostics))
 
 	time.Sleep(220 * time.Millisecond)
@@ -374,9 +372,7 @@ func TestSemanticRecheckPersistentErrorAtMostOncePerThreshold(t *testing.T) {
 
 	// Advance another 61s and edit again -> exactly one more refetch permitted.
 	f.clk.Advance(61 * time.Second)
-	before = f.c.diagCount(f.uri)
-	f.edit(4, "SELECT never_exists, 2 FROM orders")
-	_ = f.c.waitDiagnostics(f.uri, before)
+	_ = f.editAndWait(4, "SELECT never_exists, 2 FROM orders")
 
 	require.Eventually(t, func() bool {
 		return f.api.requests.Load() == 3
@@ -425,9 +421,7 @@ func TestSemanticRecheckBurstOfEditsCausesNoRefetch(t *testing.T) {
 
 	// Also verify a rapid unspaced burst (exercising queue coalescing and
 	// applySupersededDidChangeParams) after an armed semantic error causes zero refetches.
-	before := f.c.diagCount(f.uri)
-	f.edit(10, "SELECT broken_start FROM orders")
-	got := f.c.waitDiagnostics(f.uri, before)
+	got := f.editAndWait(10, "SELECT broken_start FROM orders")
 	require.True(t, hasSemanticDiag(got.Diagnostics))
 
 	rapidBurst := []string{
