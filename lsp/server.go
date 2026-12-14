@@ -593,34 +593,18 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	// No client responses can arrive once the read loop ends. Wake pending
 	// requests and reject new ones before waiting for workers to drain.
 	tr.FailPending(ErrTransportClosed)
-	if s.exitReceived.Load() || errors.Is(readErr, errSyncOverflow) {
-		s.cancelAllDryRunTimers()
-		s.cancelAllSemanticRecheckTimers()
+	s.cancelAllDryRunTimers()
+	s.cancelAllSemanticRecheckTimers()
+	abort := s.exitReceived.Load() || errors.Is(readErr, errSyncOverflow)
+	if abort {
 		refreshCancel()
 		serveCancel()
 		s.cancelAllInflight(errCancelledByClient)
-		rem := cmdQueue.DrainAndClose()
-		releaseQueuedRequests(rem)
-		dispatchWG.Wait()
-		workerWG.Wait()
-		refreshWG.Wait()
-		s.waitBackgroundTasks()
-		_ = s.closeOwnedStores()
-
-		if readErr != nil {
-			return readErr
-		}
-		if !s.shutdownReceived.Load() {
-			return ErrExitedWithoutShutdown
-		}
-
-		return nil
+		releaseQueuedRequests(cmdQueue.DrainAndClose())
+	} else {
+		// On EOF or context cancellation, let queued commands finish.
+		cmdQueue.Close()
 	}
-
-	// Clean EOF or context cancellation: drain queued commands before stopping refresh.
-	s.cancelAllDryRunTimers()
-	s.cancelAllSemanticRecheckTimers()
-	cmdQueue.Close()
 	dispatchWG.Wait()
 	workerWG.Wait()
 
@@ -629,6 +613,13 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	refreshWG.Wait()
 	s.waitBackgroundTasks()
 	_ = s.closeOwnedStores()
+
+	if abort {
+		if readErr == nil && !s.shutdownReceived.Load() {
+			return ErrExitedWithoutShutdown
+		}
+		return readErr
+	}
 
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		if errors.Is(readErr, context.Canceled) && ctx.Err() == nil && s.isClosed() {
