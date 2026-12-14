@@ -1088,8 +1088,18 @@ func (s *Store) cachedTable(ref TableRef, allowFold bool) (cacheEntry, bool) {
 	s.mu.RLock()
 	entry, _, ok := s.getEntryFromMemoryLocked(ref, now)
 	if !ok && allowFold {
-		if keys := s.memLower[ref.NormalizedKey()]; len(keys) == 1 {
-			entry, ok = s.lookupLiveMemLocked(keys[0], now)
+		var keys []string
+		var buf [tableRefStackBufLen]byte
+		if key := stackTableKey(buf[:0], ref, true); key != nil {
+			keys = s.memLower[string(key)]
+		} else {
+			keys = s.memLower[ref.NormalizedKey()]
+		}
+		if len(keys) == 1 {
+			entry, ok = s.mem[keys[0]]
+			if ok && s.isMemEntryExpiredLocked(entry, now) {
+				entry, ok = cacheEntry{}, false
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -1659,31 +1669,33 @@ func isASCIIString(s string) bool {
 	return true
 }
 
-func (s *Store) lookupLiveMemLocked(key string, now time.Time) (cacheEntry, bool) {
-	entry, ok := s.mem[key]
-	if !ok || s.isMemEntryExpiredLocked(entry, now) {
-		return cacheEntry{}, false
+// stackTableKey builds an IdentityKey or NormalizedKey for direct map
+// indexing. Longer names and Unicode case conversion use the string methods.
+func stackTableKey(buf []byte, ref TableRef, fold bool) []byte {
+	if fullNameLen(ref) > cap(buf) || !isASCIIString(ref.Project) ||
+		!isASCIIString(ref.Dataset) || !isASCIIString(ref.Table) {
+		return nil
 	}
-
-	return entry, true
+	key := appendFullName(buf, ref, fold)
+	if !fold && ref.Project != "" && ref.Dataset != "" {
+		putSegment(key, ref.Project, true)
+	}
+	return key
 }
 
 func (s *Store) getEntryFromMemoryLocked(ref TableRef, now time.Time) (cacheEntry, string, bool) {
-	n := fullNameLen(ref)
-	if n == 0 {
-		return cacheEntry{}, "", false
-	}
-
-	ref.Project = strings.ToLower(ref.Project)
 	var entry cacheEntry
 	var ok bool
-	if n <= tableRefStackBufLen {
-		var buf [tableRefStackBufLen]byte
-		entry, ok = s.lookupLiveMemLocked(string(appendFullName(buf[:0], ref, false)), now)
+	var buf [tableRefStackBufLen]byte
+	if key := stackTableKey(buf[:0], ref, false); key != nil {
+		entry, ok = s.mem[string(key)]
 	} else {
-		entry, ok = s.lookupLiveMemLocked(ref.FullName(), now)
+		entry, ok = s.mem[ref.IdentityKey()]
 	}
-	return entry, entry.key, ok
+	if !ok || s.isMemEntryExpiredLocked(entry, now) {
+		return cacheEntry{}, "", false
+	}
+	return entry, entry.key, true
 }
 
 func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
@@ -1725,10 +1737,12 @@ func (s *Store) pendingFoldedLocked(ref TableRef) bool {
 // table is queued or in flight.
 func (s *Store) IsTableFetchPending(ref TableRef) bool {
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := resolved.IdentityKey()
 	s.mu.RLock()
-	_, ok := s.pending[key]
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
+	if len(s.pending) == 0 {
+		return false
+	}
+	_, ok := s.pending[resolved.IdentityKey()]
 	return ok
 }
 

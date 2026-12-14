@@ -234,12 +234,12 @@ func (c *boundedEntityCache[V]) pruneLocked(s *Store, now time.Time) {
 
 func (c *boundedEntityCache[V]) isPending(s *Store, ref TableRef) bool {
 	ref = ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(ref.FullName())
-
 	s.mu.RLock()
-	_, ok := c.pending[key]
-	s.mu.RUnlock()
-
+	defer s.mu.RUnlock()
+	if len(c.pending) == 0 {
+		return false
+	}
+	_, ok := c.pending[ref.NormalizedKey()]
 	return ok
 }
 

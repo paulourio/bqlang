@@ -324,7 +324,10 @@ func (p cacheTTLPolicy) ttlForProject(project string) time.Duration {
 }
 
 func (p cacheTTLPolicy) projectOverrideTTL(project string) (time.Duration, bool) {
-	if proj := strings.ToLower(strings.TrimSpace(project)); proj != "" && len(p.projectTTLs) > 0 {
+	if len(p.projectTTLs) == 0 {
+		return 0, false
+	}
+	if proj := strings.ToLower(strings.TrimSpace(project)); proj != "" {
 		if ttl, ok := p.projectTTLs[proj]; ok {
 			return ttl, true
 		}

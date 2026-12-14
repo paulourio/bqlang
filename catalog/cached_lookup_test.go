@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -38,4 +39,61 @@ func TestBorrowCachedTable(t *testing.T) {
 	clock.Advance(s.ttlForProject("proj") + time.Second)
 	_, ok = s.BorrowCachedTable(ref)
 	require.False(t, ok)
+}
+
+func TestCachedTableKeys(t *testing.T) {
+	s := newDiskOnlyStore(t, "", time.Now)
+	for _, ref := range []TableRef{
+		{Project: "PrOj", Dataset: "ds", Table: strings.Repeat("X", 25)},
+		{Project: "PrOj", Dataset: "ds", Table: strings.Repeat("X", 248)},
+		{Project: "PrOj", Dataset: "ds", Table: strings.Repeat("X", 249)},
+		{Project: "PRÖJ", Dataset: "Däta", Table: "Äbc"},
+	} {
+		s.PutTable(&TableMeta{Ref: ref})
+		got, ok := s.BorrowCachedTable(ref)
+		require.True(t, ok)
+		folded := ref
+		folded.Table = strings.ToLower(ref.Table)
+		peek, ok := s.PeekTable(folded)
+		require.True(t, ok)
+		require.Same(t, got, peek)
+		if fullNameLen(ref) <= tableRefStackBufLen && isASCIIString(ref.Project) {
+			miss := ref
+			miss.Table = "Z" + miss.Table[1:]
+			require.Zero(t, testing.AllocsPerRun(10, func() { s.BorrowCachedTable(ref) }))
+			require.Zero(t, testing.AllocsPerRun(10, func() { s.PeekTable(miss) }))
+			require.Zero(t, testing.AllocsPerRun(10, func() { s.IsAnyPending(ref) }))
+		}
+	}
+	for _, ref := range []TableRef{{Project: "PrOj", Table: "Item"}, {Project: "PrOj", Dataset: "Data"}, {Dataset: "Data", Table: "Item"}} {
+		var buf [tableRefStackBufLen]byte
+		require.Equal(t, ref.IdentityKey(), string(stackTableKey(buf[:0], ref, false)))
+		require.Equal(t, ref.NormalizedKey(), string(stackTableKey(buf[:0], ref, true)))
+	}
+	s.mu.Lock()
+	s.pending["proj.ds.Item"] = struct{}{}
+	s.models.pending["proj.ds.model"] = struct{}{}
+	s.routines.pending["proj.ds.routine"] = struct{}{}
+	s.mu.Unlock()
+	require.True(t, s.IsTableFetchPending(TableRef{Table: "Item"}))
+	require.False(t, s.IsAnyPending(TableRef{Table: "item"}))
+	require.True(t, s.IsAnyPending(TableRef{Table: "Model"}))
+	require.True(t, s.IsAnyPending(TableRef{Table: "Routine"}))
+}
+
+func TestDynamicMixedCaseCachedTable(t *testing.T) {
+	s := newDiskOnlyStore(t, t.TempDir(), time.Now)
+	ref := TableRef{Project: "PrOj", Dataset: "ds", Table: strings.Repeat("T", 60)}
+	s.writeDiskCache(&TableMeta{Ref: ref}, time.Now())
+	got, ok := s.BorrowTable(ref)
+	require.True(t, ok)
+	require.Equal(t, ref, got.Ref)
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		if cached, ok := s.PeekTable(ref); !ok || cached != got {
+			t.Fatal("expected a borrowed dynamic table")
+		}
+	}))
+	p := cacheTTLPolicy{baseTTL: time.Hour, projectTTLs: map[string]time.Duration{"proj": 2 * time.Hour}}
+	require.Equal(t, 2*time.Hour, p.ttlForProject(" PrOj "))
+	require.Equal(t, time.Hour, p.ttlForProject("Other"))
 }
