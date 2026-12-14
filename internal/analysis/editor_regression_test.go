@@ -110,3 +110,56 @@ func TestRetainedAfterLazyAndLateReads(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, entry.estimateRetainedBytesLocked(), eng.RetainedCacheBytes())
 }
+
+func TestBatchEditsSequentialAndAtomic(t *testing.T) {
+	eng := newStage4BEngine(t)
+	const uri, src = "untitled:batch", "😀abc\r\nxyz"
+	require.NoError(t, eng.OpenDocument(uri, src, 1, nil))
+	defer eng.CloseDocument(uri)
+	original, ok := eng.TextSnapshot(uri)
+	require.True(t, ok)
+	edit := func(line, a, b int, text string) syntax.TextChange {
+		return syntax.TextChange{Range: &syntax.Range{Start: syntax.Position{Line: line, Character: a}, End: syntax.Position{Line: line, Character: b}}, Text: text}
+	}
+	changes := []syntax.TextChange{
+		edit(0, 2, 4, "12"), edit(0, 3, 5, "34"), edit(0, 4, 5, "\n"),
+		edit(1, 0, 0, "😀"), edit(1, 2, 2, "!"), edit(2, 0, 2, "AB"), edit(2, 1, 3, "CD"),
+	}
+	const want = "😀13\n😀!\r\nACD"
+	eng.maxDocBytes = len(want) - 1
+	require.ErrorIs(t, eng.ApplyChanges(uri, 2, changes), ErrDocumentTooLarge)
+	after, ok := eng.TextSnapshot(uri)
+	require.True(t, ok)
+	require.Equal(t, original, after)
+	eng.maxDocBytes++
+	require.NoError(t, eng.ApplyChanges(uri, 2, changes))
+	after, ok = eng.TextSnapshot(uri)
+	require.True(t, ok)
+	require.Equal(t, want, after.Text)
+	require.Equal(t, src, original.Text)
+	for i := range want {
+		require.Equal(t, syntax.NewLineIndex(want).PositionAt(i), after.LineIndex.PositionAt(i))
+	}
+}
+
+// A run of fixed-width edits should allocate a buffer and an index per
+// batch. An allocation per replacement would exceed even this loose cap.
+func TestBatchEditsBoundedCopies(t *testing.T) {
+	const src = "SELECT 1"
+	text := src + strings.Repeat(" ", 65536)
+	index := syntax.NewLineIndex(text)
+	edits := make([]syntax.TextChange, 256)
+	for i := range edits {
+		edits[i] = syntax.TextChange{Range: &syntax.Range{Start: syntax.Position{Character: 7}, End: syntax.Position{Character: 8}}, Text: string(rune('0' + i%10))}
+	}
+	var result string
+	allocs := testing.AllocsPerRun(3, func() {
+		entry := docEntry{text: text, lineIdx: index}
+		if err := entry.applyChangesLocked(2, edits, len(text)); err != nil {
+			t.Fatal(err)
+		}
+		result = entry.text
+	})
+	require.Equal(t, "SELECT 5", result[:len(src)])
+	require.Less(t, allocs, float64(len(edits)/2))
+}

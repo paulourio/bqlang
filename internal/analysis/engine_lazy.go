@@ -34,37 +34,35 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 // analysis. If any change would push the document past maxBytes, entry is left
 // untouched.
 func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChange, maxBytes int) error {
-	curText := entry.text
-	curIdx := entry.lineIdx
+	batch := editBatch{text: entry.text, index: entry.lineIdx}
 	sameHead := entry.sameHead
 	sameTail := entry.sameTail
 	semHead := entry.semHead
 	semTail := entry.semTail
 
 	var pendingEdits []lkgEdit
-	if len(changes) > 0 {
+	if len(changes) <= maxLKGEdits {
 		pendingEdits = make([]lkgEdit, 0, len(changes))
 	}
 
-	for _, ch := range changes {
-		if maxBytes > 0 {
-			if nextLen := changeResultLen(curText, curIdx, ch); nextLen > maxBytes {
-				return documentTooLargeError(nextLen, maxBytes)
-			}
+	for i, ch := range changes {
+		before := len(batch.text)
+		edit, err := batch.apply(ch, maxBytes, i+1 < len(changes))
+		if err != nil {
+			return err
+		}
+		if pendingEdits != nil {
+			pendingEdits = append(pendingEdits, edit)
 		}
 
-		var start, end int
-		before := len(curText)
-		curText, curIdx, start, end = applySingleChangeText(curText, curIdx, ch)
-		insLen := len(curText) - (before - (end - start))
-		pendingEdits = append(pendingEdits, lkgEdit{start: start, end: end, insLen: insLen})
-
+		start, end := edit.start, edit.end
 		// Bytes before start and after end stay as they were.
 		sameHead = min(sameHead, start)
 		sameTail = min(sameTail, before-end)
 		semHead = min(semHead, start)
 		semTail = min(semTail, before-end)
 	}
+	batch.flush()
 
 	// Capture last-known-good snapshot lazily without cloning or shifting
 	// full-document token slices on every keystroke. Strip C++/WASM handles
@@ -76,7 +74,7 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 		entry.lkgEdits = entry.lkgEdits[:0]
 	}
 	if entry.lkgSnap != nil {
-		if len(entry.lkgEdits)+len(pendingEdits) > maxLKGEdits {
+		if len(entry.lkgEdits)+len(changes) > maxLKGEdits {
 			entry.lkgSnap = nil
 			entry.lkgEdits = nil
 		} else {
@@ -89,12 +87,70 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	entry.semHead = semHead
 	entry.semTail = semTail
 	entry.version = version
-	entry.text = curText
-	entry.lineIdx = curIdx
+	entry.text = batch.text
+	entry.lineIdx = batch.index
 	entry.dirty = true
 	entry.snapshot = nil
 
 	return nil
+}
+
+// Equal-width ASCII replacements leave every UTF-16 position intact,
+// including those inside overlapping edits. Keep the original index
+// until a change can move offsets or the batch ends.
+type editBatch struct {
+	text   string
+	index  *syntax.LineIndex
+	buf    []byte
+	lo, hi int
+}
+
+func (b *editBatch) flush() {
+	if b.buf == nil {
+		return
+	}
+	b.text = string(b.buf)
+	b.index = b.index.Edit(b.text, b.lo, b.hi, b.hi-b.lo)
+	b.buf = nil
+}
+
+func (b *editBatch) apply(ch syntax.TextChange, maxBytes int, more bool) (lkgEdit, error) {
+	before := len(b.text)
+	start, end := 0, before
+	if ch.Range != nil {
+		if b.index == nil {
+			b.index = syntax.NewLineIndex(b.text)
+		}
+		start, end = b.index.ByteRange(*ch.Range)
+	}
+	nextLen := before - (end - start) + len(ch.Text)
+	if maxBytes > 0 && nextLen > maxBytes {
+		return lkgEdit{}, documentTooLargeError(nextLen, maxBytes)
+	}
+
+	if ch.Range != nil && nextLen == before && (b.buf != nil || more) &&
+		inlineASCII(b.text[start:end]) && inlineASCII(ch.Text) {
+		if b.buf == nil {
+			b.buf = []byte(b.text)
+			b.lo, b.hi = start, end
+		}
+		b.lo, b.hi = min(b.lo, start), max(b.hi, end)
+		copy(b.buf[start:end], ch.Text)
+	} else {
+		b.flush()
+		b.text, b.index, start, end = applySingleChangeText(b.text, b.index, ch)
+	}
+	return lkgEdit{start: start, end: end, insLen: nextLen - before + end - start}, nil
+}
+
+func inlineASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 128 || s[i] == '\r' || s[i] == '\n' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // stripSnapshotWASMForLKG returns a shallow copy of snap whose statement slices

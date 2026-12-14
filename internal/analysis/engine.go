@@ -1053,20 +1053,6 @@ func applySingleChangeText(
 	return ch.Text, curIdx.Edit(ch.Text, editStart, editEnd, insLen), editStart, editEnd
 }
 
-func changeResultLen(curText string, curIdx *syntax.LineIndex, ch syntax.TextChange) int {
-	if ch.Range == nil {
-		return len(ch.Text)
-	}
-
-	if curIdx == nil {
-		curIdx = syntax.NewLineIndex(curText)
-	}
-
-	start, end := curIdx.ByteRange(*ch.Range)
-
-	return len(curText) - (end - start) + len(ch.Text)
-}
-
 func diffReplacementBounds(oldText, newText string) (editStart, editEnd, insLen int) {
 	minLen := min(len(oldText), len(newText))
 	prefix := 0
