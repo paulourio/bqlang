@@ -618,6 +618,7 @@ func mergeTableSummaries(byName map[string]TableSummary, list []TableSummary) {
 func sortedTableSummaries(byName map[string]TableSummary) []TableSummary {
 	out := make([]TableSummary, 0, len(byName))
 	for _, ts := range byName {
+		ts.Labels = cloneLabels(ts.Labels)
 		out = append(out, ts)
 	}
 

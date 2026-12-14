@@ -105,6 +105,31 @@ func TestTableIdentityAndOwnership(t *testing.T) {
 	require.False(t, ok, "ambiguous spelling must not select an arbitrary table")
 }
 
+func TestLabeledSearchOnlyCopiesKeptCandidates(t *testing.T) {
+	s := newDiskOnlyStore(t, "", time.Now)
+	rows := make([]TableSummary, 1000)
+	for i := range rows {
+		rows[i] = TableSummary{Ref: TableRef{Project: "proj", Dataset: "ds", Table: fmt.Sprintf("sample_blue_%04d_fact", i)}, Labels: map[string]string{"shade": "blue"}}
+	}
+	req := SearchRequest{Query: "sb", Limit: 10, Kinds: []SearchObjectKind{SearchKindTable}}
+	allocs := func(n int) float64 {
+		s.PutTableList("proj", "ds", rows[:n])
+		page := s.SearchCached(req)
+		require.Len(t, page.Hits, 10)
+		require.Equal(t, n > 10, page.Truncated)
+		require.Equal(t, rows[0].Ref.Table, page.Hits[0].Name)
+		page.Hits[0].Labels["shade"] = "red"
+		result, _ := s.DiscoverTables(t.Context(), "proj", "ds", 0)
+		require.Equal(t, "blue", result[0].Labels["shade"])
+		result[0].Labels["shade"] = "green"
+		require.Equal(t, "blue", s.SearchCached(req).Hits[0].Labels["shade"])
+		return testing.AllocsPerRun(3, func() { _ = s.SearchCached(req) })
+	}
+	small, large := allocs(10), allocs(1000)
+	t.Logf("10 labeled rows %.0f allocations, 1000 rows %.0f", small, large)
+	require.Less(t, large, small+100)
+}
+
 func TestStaticStringsOwned(t *testing.T) {
 	s := newDiskOnlyStore(t, "", time.Now)
 	padded := "INT64" + strings.Repeat(" ", 1<<20)

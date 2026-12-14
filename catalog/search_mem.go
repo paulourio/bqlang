@@ -375,19 +375,21 @@ func (h *searchTopK) offer(
 		}
 	}
 
-	if exists {
-		h.mergeExisting(idx, tier, hit, meta)
-
-		return
-	}
-
-	if h.maxSize > 0 && len(h.items) >= h.maxSize {
+	if !exists && h.maxSize > 0 && len(h.items) >= h.maxSize {
 		worst := &h.items[0]
 		if tier > worst.tier || (tier == worst.tier && compareCandidateAgainstWorst(tier, prio, hit.Name, projLow, dsLow, worst) > 0) {
 			h.truncated = true
 
 			return
 		}
+	}
+
+	// Listings lend us their labels until we decide to keep the hit.
+	hit.Labels = cloneLabels(hit.Labels)
+	if exists {
+		h.mergeExisting(idx, tier, hit, meta)
+
+		return
 	}
 
 	if nameLow == "" && hit.Name != "" {
@@ -876,7 +878,7 @@ func (c *memTableCollector) visitTableListSummary(
 			Name:         tblName,
 			TableType:    tblType,
 			FriendlyName: ts.FriendlyName,
-			Labels:       cloneLabels(labels),
+			Labels:       labels,
 			Source:       SearchSourceMemory,
 			CreationTime: c.listTimes(ts, times).createdTime(),
 			ModifiedTime: c.listTimes(ts, times).modifiedTime(),
@@ -980,7 +982,7 @@ func (c *memTableCollector) visitTableListFuzzy(
 			Name:         tblName,
 			TableType:    tblType,
 			FriendlyName: ts.FriendlyName,
-			Labels:       cloneLabels(labels),
+			Labels:       labels,
 			Source:       SearchSourceMemory,
 			CreationTime: c.listTimes(ts, times).createdTime(),
 			ModifiedTime: c.listTimes(ts, times).modifiedTime(),
