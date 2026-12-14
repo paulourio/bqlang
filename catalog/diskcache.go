@@ -1103,17 +1103,8 @@ func (c *diskCache) matchWildcardTable(project, dataset, tablePrefix string, now
 	})
 
 	for _, ts := range summaries {
-		if strings.HasPrefix(ts.Ref.Table, tablePrefix) {
-			if meta, fetchedAt, ok := c.getTable(ts.Ref, now); ok {
-				return meta, fetchedAt, true
-			}
-		}
-	}
-
-	lowerPrefix := strings.ToLower(tablePrefix)
-	for _, ts := range summaries {
-		if strings.HasPrefix(strings.ToLower(ts.Ref.Table), lowerPrefix) {
-			if meta, fetchedAt, ok := c.getTable(ts.Ref, now); ok {
+		if ts.Ref.Dataset == dataset && strings.HasPrefix(ts.Ref.Table, tablePrefix) {
+			if meta, fetchedAt, ok := c.getTable(ts.Ref, now); ok && meta.Ref.Dataset == dataset && meta.Ref.Table == ts.Ref.Table {
 				return meta, fetchedAt, true
 			}
 		}
@@ -1365,20 +1356,20 @@ func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`DELETE FROM table_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
+		`DELETE FROM table_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ? AND dataset = ? AND table_name = ?`,
 		projLower,
 		dsLower,
-		tblLower,
+		tblLower, ref.Dataset, ref.Table,
 	); err != nil {
 		return
 	}
 
 	res, execErr := tx.ExecContext(
 		ctx,
-		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?`,
+		`DELETE FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ? AND dataset = ? AND table_name = ?`,
 		projLower,
 		dsLower,
-		tblLower,
+		tblLower, ref.Dataset, ref.Table,
 	)
 	if execErr != nil {
 		return
@@ -1399,11 +1390,13 @@ func (c *diskCache) deleteTableRow(ctx context.Context, db *sql.DB, ref TableRef
 	_, _ = tx.ExecContext(
 		ctx,
 		`DELETE FROM object_label_cache
-		  WHERE kind = ? AND project_lower = ? AND dataset_lower = ? AND name_lower = ?`,
+		  WHERE kind = ? AND project_lower = ? AND dataset_lower = ? AND name_lower = ?
+            AND NOT EXISTS (SELECT 1 FROM table_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?)
+            AND NOT EXISTS (SELECT 1 FROM table_list_entry_cache WHERE project_lower = ? AND dataset_lower = ? AND table_lower = ?)`,
 		labelKindTable,
 		projLower,
 		dsLower,
-		tblLower,
+		tblLower, projLower, dsLower, tblLower, projLower, dsLower, tblLower,
 	)
 
 	_ = tx.Commit()

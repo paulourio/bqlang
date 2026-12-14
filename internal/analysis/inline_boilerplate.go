@@ -98,7 +98,7 @@ func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTa
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
 
-	meta, ok := snap.Store.GetTable(tableRefFromPath(parts, defProj, defDS))
+	meta, ok := snap.Store.BorrowTable(tableRefFromPath(parts, defProj, defDS))
 	if !ok || meta == nil || len(meta.Schema) == 0 {
 		return inlineTable{}, false
 	}

@@ -294,13 +294,13 @@ func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL strin
 	refs := extractTableRefsFromTokensWithTemps(stmtSQL, defProj, defDS, snapshotTempTableNamesAt(snap, origOff))
 	var pending []catalog.TableRef
 	for _, ref := range refs {
-		if prewarmMisses && !snap.Store.IsPending(ref) {
-			if _, ok := snap.Store.PeekTable(ref); !ok {
-				_, _ = snap.Store.GetTable(ref)
+		if prewarmMisses && !snap.Store.IsTableFetchPending(ref) {
+			if hit, ok := snap.Store.PeekTable(ref); !ok || hit.Ref.Dataset != ref.Dataset || hit.Ref.Table != ref.Table {
+				_, _ = snap.Store.BorrowTable(ref)
 			}
 		}
 
-		if snap.Store.IsPending(ref) {
+		if snap.Store.IsTableFetchPending(ref) {
 			pending = append(pending, ref)
 		}
 	}
@@ -1776,7 +1776,7 @@ func appendTokenFallbackTableColumns(
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
 	for _, ref := range extractTableRefsFromTokensWithTemps(cleanStmtSQL, defProj, defDS, snapshotTempTableNamesAt(snap, origOff)) {
-		if meta, ok := snap.Store.GetTable(ref); ok {
+		if meta, ok := snap.Store.BorrowTable(ref); ok {
 			items = append(items, completeColumnsOfTableMeta(meta, nil)...)
 		}
 	}

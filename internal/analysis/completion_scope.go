@@ -1559,7 +1559,7 @@ func lookupTableMetaByPartsAt(snap *DocumentSnapshot, tableParts []string, origO
 	}
 
 	if snap.Store != nil {
-		if meta, ok := snap.Store.GetTable(targetRef); ok {
+		if meta, ok := snap.Store.BorrowTable(targetRef); ok {
 			return meta
 		}
 	}

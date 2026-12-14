@@ -487,7 +487,7 @@ func lookupOverlayTable(
 		return nil, false
 	}
 
-	if meta, ok := base.GetTable(ref); ok && meta != nil {
+	if meta, ok := base.BorrowTable(ref); ok && meta != nil {
 		return meta, true
 	}
 
@@ -567,11 +567,7 @@ func casePreservingTableKey(ref catalog.TableRef) string {
 		return ""
 	}
 
-	return catalog.TableRef{
-		Project: strings.ToLower(ref.Project),
-		Dataset: ref.Dataset,
-		Table:   ref.Table,
-	}.FullName()
+	return ref.IdentityKey()
 }
 
 // CollectPreparedTableRefs extracts sorted unique external catalog.TableRef values

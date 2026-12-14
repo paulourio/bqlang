@@ -118,7 +118,7 @@ func (s *Snapshot) DocumentTables(ctx context.Context, extraRefs []string) (Docu
 			return nil
 		}
 
-		meta, _ := snap.Store.GetTable(ref)
+		meta, _ := snap.Store.BorrowTable(ref)
 
 		return meta
 	}
@@ -171,7 +171,7 @@ func documentStatementTables(
 		idx := statementIndexAt(starts, st.OrigSpan.Start)
 		for _, t := range tables {
 			ref := tableRefFromPath(t.parts, defProj, defDS)
-			key := fmt.Sprintf("%d\x00%s\x00%s", idx, t.role, casePreservingTableKey(ref))
+			key := fmt.Sprintf("%d\x00%s\x00%s", idx, t.role, ref.IdentityKey())
 
 			if _, dup := seen[key]; dup || ref.Table == "" {
 				continue
@@ -189,14 +189,6 @@ func documentStatementTables(
 	}
 
 	return out
-}
-
-func casePreservingTableKey(ref catalog.TableRef) string {
-	return catalog.TableRef{
-		Project: strings.ToLower(ref.Project),
-		Dataset: ref.Dataset,
-		Table:   ref.Table,
-	}.FullName()
 }
 
 // statementStarts returns the start offsets of the statements Statements

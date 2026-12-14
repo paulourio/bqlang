@@ -236,7 +236,11 @@ func (o *ScriptOverlay) AddTableMeta(meta *TableMeta) error {
 
 	o.mu.Lock()
 	o.nextVersion++
-	o.tables[strings.ToLower(cp.Ref.FullName())] = overlayTableEntry{
+	key := cp.Ref.IdentityKey()
+	if cp.IsTemp {
+		key = cp.Ref.NormalizedKey()
+	}
+	o.tables[key] = overlayTableEntry{
 		ref:     cp.Ref,
 		meta:    cp,
 		version: o.nextVersion,
@@ -331,8 +335,12 @@ func (o *ScriptOverlay) RemoveTable(parts []string, defaultProj, defaultDS strin
 		return false
 	}
 
-	rawKey := strings.ToLower(strings.Join(normParts, "."))
-	normKey := strings.ToLower(normalizeTableParts(normParts, defaultProj, defaultDS).FullName())
+	rawRef := normalizeTableParts(normParts, "", "")
+	normRef := normalizeTableParts(normParts, defaultProj, defaultDS)
+	rawKey, normKey := rawRef.IdentityKey(), normRef.IdentityKey()
+	if _, _, session := isSessionOverlayParts(normParts, defaultProj); session {
+		rawKey, normKey = rawRef.NormalizedKey(), normRef.NormalizedKey()
+	}
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -483,7 +491,12 @@ func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (o
 	}
 
 	var stackBuf [256]byte
-	if entry, ok := o.tables[string(appendLowerJoinDot(stackBuf[:0], parts))]; ok {
+	if entry, ok := o.lookupTempKeyLocked(appendLowerJoinDot(stackBuf[:0], parts)); ok {
+		return entry, true
+	}
+	raw := normalizeTableParts(parts, "", "")
+	raw.Project = strings.ToLower(raw.Project)
+	if entry, ok := o.tables[string(appendFullName(stackBuf[:0], raw, false))]; ok {
 		return entry, true
 	}
 
@@ -491,7 +504,12 @@ func (o *ScriptOverlay) lookup(parts []string, defaultProj, defaultDS string) (o
 		return entry, true
 	}
 
-	if entry, ok := o.tables[string(appendLowerTableRefKey(stackBuf[:0], normalizeTableParts(parts, defaultProj, defaultDS)))]; ok {
+	ref := normalizeTableParts(parts, defaultProj, defaultDS)
+	if entry, ok := o.lookupTempKeyLocked(appendLowerTableRefKey(stackBuf[:0], ref)); ok {
+		return entry, true
+	}
+	ref.Project = strings.ToLower(ref.Project)
+	if entry, ok := o.tables[string(appendFullName(stackBuf[:0], ref, false))]; ok {
 		return entry, true
 	}
 
@@ -1026,7 +1044,7 @@ func (c *catalogState) findTable(path []string) (googlesql.TableNode, error) {
 	}
 	c.mu.Unlock()
 
-	meta, ok := c.store.GetTable(ref)
+	meta, ok := c.store.BorrowTable(ref)
 	if !ok {
 		c.recordMiss(ref)
 

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/paulourio/bqlang/bqconfig"
-	"github.com/paulourio/bqlang/internal/foldkey"
 	"github.com/paulourio/bqlang/internal/fsbound"
 )
 
@@ -162,7 +161,7 @@ type Store struct {
 	dryRunSubs               subRegistry[func()]
 	indexStatusSubs          subRegistry[func()]
 	mem                      map[string]cacheEntry // exact FullName -> entry
-	memLower                 map[string]string     // lowercase FullName -> exact FullName
+	memLower                 map[string][]string   // folded name -> live spellings for legacy lookups
 	memOrder                 []memOrderEntry
 	memDynamic               int
 	memSeq                   uint64
@@ -233,7 +232,7 @@ func NewStore(opts *bqconfig.LSPOptions, storeOpts ...StoreOption) (*Store, erro
 		pruneInterval:           defaultPruneInterval,
 		maxMemTables:            maxMemTables,
 		mem:                     make(map[string]cacheEntry),
-		memLower:                make(map[string]string),
+		memLower:                make(map[string][]string),
 		pending:                 make(map[string]struct{}),
 		negCache:                make(map[string]negCacheEntry),
 		projects:                make(map[string]projectCacheEntry),
@@ -851,7 +850,7 @@ func (s *Store) memLimit() int {
 }
 
 func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
-	key := meta.Ref.FullName()
+	key := meta.Ref.IdentityKey()
 	if key == "" {
 		return
 	}
@@ -883,8 +882,11 @@ func (s *Store) putLocked(meta *TableMeta, fetchedAt time.Time, static bool) {
 		s.memDynamic--
 	}
 
+	if !existed {
+		folded := strings.ToLower(key)
+		s.memLower[folded] = append(s.memLower[folded], key)
+	}
 	s.mem[key] = cacheEntry{key: key, meta: meta, fetchedAt: fetchedAt, static: static, seq: seq}
-	s.memLower[strings.ToLower(key)] = key
 	s.costGen.Add(1)
 }
 
@@ -962,10 +964,23 @@ func (s *Store) isMemEntryExpiredLocked(entry cacheEntry, now time.Time) bool {
 	return now.Sub(entry.fetchedAt) > ttl
 }
 
-// GetTable resolves ref from memory or the disk TTL cache without blocking on
-// network I/O. On cache miss, if BigQueryAPIEnabled is true, it enqueues an
-// asynchronous fetch and returns (nil, false).
+// GetTable returns an owned copy. It accepts a case-insensitive match
+// when the cache contains only one spelling. For SQL resolution use
+// BorrowTable, which requires matching dataset and table names.
 func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
+	meta, ok := s.lookupTable(ref, true)
+	return meta.Clone(), ok
+}
+
+// BorrowTable looks up metadata without waiting for network I/O. On a
+// cache miss it schedules an asynchronous fetch if the API is enabled.
+// The returned table and its nested data are read-only. Call Clone before
+// making changes, or use GetTable for an owned result.
+func (s *Store) BorrowTable(ref TableRef) (*TableMeta, bool) {
+	return s.lookupTable(ref, false)
+}
+
+func (s *Store) lookupTable(ref TableRef, allowFold bool) (*TableMeta, bool) {
 	s.getTableCalls.Add(1)
 
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
@@ -973,7 +988,7 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	if entry, ok := s.getEntryFromMemory(resolved); ok {
+	if entry, ok := s.cachedTable(resolved, allowFold); ok {
 		meta := entry.meta
 		if !entry.static {
 			if s.isStaleFetch(entry.fetchedAt) {
@@ -995,7 +1010,7 @@ func (s *Store) GetTable(ref TableRef) (*TableMeta, bool) {
 		return meta, true
 	}
 
-	if meta, ok := s.tryLoadDiskCache(resolved); ok {
+	if meta, ok := s.tryLoadDiskCache(resolved, allowFold); ok {
 		s.maybeEnqueueSiblingDatasetPrefetch(resolved)
 		s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
 
@@ -1030,7 +1045,7 @@ func (s *Store) maybeEnqueueSiblingDatasetPrefetch(ref TableRef) {
 	s.indexer.enqueuePrefetch(IndexScope{Project: ref.Project, Dataset: ref.Dataset})
 }
 
-// PeekTable resolves ref from the in-memory cache only, without consulting the
+// PeekTable borrows read-only metadata from the in-memory cache without consulting the
 // disk cache, incrementing GetTable counters, or enqueuing async REST fetches.
 func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
 	if s == nil {
@@ -1042,7 +1057,7 @@ func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	entry, ok := s.getEntryFromMemory(resolved)
+	entry, ok := s.cachedTable(resolved, true)
 	if !ok {
 		return nil, false
 	}
@@ -1051,16 +1066,25 @@ func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
 }
 
 func (s *Store) getEntryFromMemory(ref TableRef) (cacheEntry, bool) {
+	return s.cachedTable(ref, false)
+}
+
+func (s *Store) cachedTable(ref TableRef, allowFold bool) (cacheEntry, bool) {
 	now := s.now()
 
 	s.mu.RLock()
 	entry, _, ok := s.getEntryFromMemoryLocked(ref, now)
+	if !ok && allowFold {
+		if keys := s.memLower[ref.NormalizedKey()]; len(keys) == 1 {
+			entry, ok = s.lookupLiveMemLocked(keys[0], now)
+		}
+	}
 	s.mu.RUnlock()
 
 	return entry, ok
 }
 
-func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
+func (s *Store) tryLoadDiskCache(ref TableRef, allowFold bool) (*TableMeta, bool) {
 	if s.disk == nil || !ref.IsComplete() || isTempDataset(ref.Dataset) {
 		return nil, false
 	}
@@ -1082,6 +1106,20 @@ func (s *Store) tryLoadDiskCache(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
+	// SQLite stores one row per folded spelling. A row for another
+	// table cannot answer this request or justify a negative cache hit.
+	if meta.Ref.Dataset != ref.Dataset || meta.Ref.Table != ref.Table {
+		if !allowFold {
+			return nil, false
+		}
+		s.mu.RLock()
+		keys := s.memLower[ref.NormalizedKey()]
+		ambiguous := len(keys) > 1 || (len(keys) == 1 && keys[0] != meta.Ref.IdentityKey())
+		s.mu.RUnlock()
+		if ambiguous {
+			return nil, false
+		}
+	}
 	s.maybeRetryExternalMetadataLoad()
 	meta = s.externalOverlay(meta)
 	s.cacheDiskRead(meta, fetchedAt, gen)
@@ -1151,7 +1189,7 @@ func (s *Store) cacheDiskRead(meta *TableMeta, fetchedAt time.Time, gen uint64) 
 		s.afterDiskRead(meta.Ref)
 	}
 
-	key := strings.ToLower(meta.Ref.FullName())
+	key := meta.Ref.IdentityKey()
 	now := s.now()
 
 	s.mu.Lock()
@@ -1183,7 +1221,7 @@ func (s *Store) enqueueFetch(ref TableRef) fetchEnqueueResult {
 		return fetchNotNeeded
 	}
 
-	key := strings.ToLower(ref.FullName())
+	key := ref.IdentityKey()
 	now := s.now()
 
 	s.mu.Lock()
@@ -1249,7 +1287,7 @@ func (s *Store) processFetch(ref TableRef) {
 	fetchStarted := s.fetchStartTime()
 	meta, err := s.rest.FetchTable(s.ctx, ref)
 	fullName := ref.FullName()
-	key := strings.ToLower(fullName)
+	key := ref.IdentityKey()
 	now := s.now()
 
 	if err == nil && meta != nil {
@@ -1285,7 +1323,7 @@ func (s *Store) processFetch(ref TableRef) {
 	if !closed && s.ctx.Err() == nil && len(subs) > 0 {
 		notifyUpdateSubscribers(subs, ref)
 		for _, upd := range enriched {
-			if upd.meta.Ref.NormalizedKey() != ref.NormalizedKey() {
+			if upd.meta.Ref.IdentityKey() != ref.IdentityKey() {
 				notifyUpdateSubscribers(subs, upd.meta.Ref)
 			}
 		}
@@ -1331,7 +1369,7 @@ func (s *Store) applyTableFetchOutcomeLocked(
 
 func (s *Store) processWildcardFetch(wildcardRef TableRef) {
 	fullName := wildcardRef.FullName()
-	key := strings.ToLower(fullName)
+	key := wildcardRef.IdentityKey()
 	prefix := strings.TrimSuffix(wildcardRef.Table, "*")
 	listStarted := s.now()
 	summaries, err := s.rest.ListTables(s.ctx, wildcardRef.Project, wildcardRef.Dataset)
@@ -1407,13 +1445,6 @@ func pickWildcardSummaryRef(summaries []TableSummary, prefix string) (TableRef, 
 
 	for _, ts := range sorted {
 		if strings.HasPrefix(ts.Ref.Table, prefix) {
-			return ts.Ref, true
-		}
-	}
-
-	lowerPrefix := strings.ToLower(prefix)
-	for _, ts := range sorted {
-		if strings.HasPrefix(strings.ToLower(ts.Ref.Table), lowerPrefix) {
 			return ts.Ref, true
 		}
 	}
@@ -1517,7 +1548,7 @@ func (s *Store) broadcastViewProbeDoneIfLocked(cond bool) {
 	}
 }
 
-// WaitForTable returns cached metadata for ref immediately if available, or
+// WaitForTable borrows read-only cached metadata for ref immediately if available, or
 // waits up to maxWait (or until ctx is canceled) for an in-flight async
 // BigQuery REST fetch to complete. It never blocks when BigQueryAPIEnabled is
 // false or no fetch is pending.
@@ -1527,11 +1558,11 @@ func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Dur
 		return s.waitForWildcardTable(ctx, resolved, maxWait)
 	}
 
-	if meta, ok := s.GetTable(ref); ok || maxWait <= 0 {
+	if meta, ok := s.BorrowTable(ref); ok || maxWait <= 0 {
 		return meta, ok
 	}
 
-	key := strings.ToLower(resolved.FullName())
+	key := resolved.IdentityKey()
 
 	return waitForCond(ctx, maxWait, func() (*TableMeta, bool, bool, <-chan struct{}) {
 		s.mu.RLock()
@@ -1559,7 +1590,7 @@ func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, max
 		return meta, ok
 	}
 
-	key := strings.ToLower(resolved.FullName())
+	key := resolved.IdentityKey()
 
 	return waitForCond(ctx, maxWait, func() (*TableMeta, bool, bool, <-chan struct{}) {
 		if meta, ok := s.matchWildcardMemory(resolved.Project, resolved.Dataset, prefix); ok {
@@ -1584,16 +1615,8 @@ func (s *Store) waitForWildcardTable(ctx context.Context, resolved TableRef, max
 
 func (s *Store) matchWildcardMemory(project, dataset, tablePrefix string) (*TableMeta, bool) {
 	tables := s.ListTables(project, dataset)
-	lowerPrefix := strings.ToLower(tablePrefix)
-
 	for _, meta := range tables {
-		if strings.HasPrefix(meta.Ref.Table, tablePrefix) {
-			return meta, true
-		}
-	}
-
-	for _, meta := range tables {
-		if strings.HasPrefix(strings.ToLower(meta.Ref.Table), lowerPrefix) {
+		if (dataset == "" || meta.Ref.Dataset == dataset) && strings.HasPrefix(meta.Ref.Table, tablePrefix) {
 			return meta, true
 		}
 	}
@@ -1628,37 +1651,16 @@ func (s *Store) getEntryFromMemoryLocked(ref TableRef, now time.Time) (cacheEntr
 		return cacheEntry{}, "", false
 	}
 
+	ref.Project = strings.ToLower(ref.Project)
+	var entry cacheEntry
+	var ok bool
 	if n <= tableRefStackBufLen {
 		var buf [tableRefStackBufLen]byte
-		exactBuf := appendFullName(buf[:0], ref, false)
-		if entry, ok := s.lookupLiveMemLocked(string(exactBuf), now); ok {
-			return entry, entry.key, true
-		}
-
-		if isASCIIString(ref.Project) && isASCIIString(ref.Dataset) && isASCIIString(ref.Table) {
-			lowerBuf := appendFullName(buf[:0], ref, true)
-			if exact, ok := s.memLower[string(lowerBuf)]; ok {
-				if entry, live := s.lookupLiveMemLocked(exact, now); live {
-					return entry, exact, true
-				}
-			}
-
-			return cacheEntry{}, "", false
-		}
+		entry, ok = s.lookupLiveMemLocked(string(appendFullName(buf[:0], ref, false)), now)
+	} else {
+		entry, ok = s.lookupLiveMemLocked(ref.FullName(), now)
 	}
-
-	key := ref.FullName()
-	if entry, ok := s.lookupLiveMemLocked(key, now); ok {
-		return entry, key, true
-	}
-
-	if exact, ok := foldkey.Lower(s.memLower, key); ok {
-		if entry, live := s.lookupLiveMemLocked(exact, now); live {
-			return entry, exact, true
-		}
-	}
-
-	return cacheEntry{}, "", false
+	return entry, entry.key, ok
 }
 
 func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bool) {
@@ -1670,22 +1672,47 @@ func (s *Store) getFromMemoryLocked(ref TableRef, now time.Time) (*TableMeta, bo
 	return entry.meta, true
 }
 
-// IsPending reports whether an asynchronous fetch for ref is currently queued or in flight.
+// IsPending reports whether a fetch for any spelling of ref is pending.
+// SQL lookups use IsTableFetchPending to distinguish case-sensitive names.
 func (s *Store) IsPending(ref TableRef) bool {
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	key := strings.ToLower(resolved.FullName())
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pendingFoldedLocked(resolved)
+}
 
+func (s *Store) pendingFoldedLocked(ref TableRef) bool {
+	if len(s.pending) == 0 {
+		return false
+	}
+	key := ref.IdentityKey()
+	if _, ok := s.pending[key]; ok {
+		return true
+	}
+	// The pending set is bounded by the fetch queue and active workers.
+	for other := range s.pending {
+		if strings.EqualFold(other, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTableFetchPending reports whether a fetch for this exact dataset and
+// table is queued or in flight.
+func (s *Store) IsTableFetchPending(ref TableRef) bool {
+	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
+	key := resolved.IdentityKey()
 	s.mu.RLock()
 	_, ok := s.pending[key]
 	s.mu.RUnlock()
-
 	return ok
 }
 
 // IsAnyPending reports whether an asynchronous fetch for ref is currently
 // queued or in flight as a table, model, or routine.
 func (s *Store) IsAnyPending(ref TableRef) bool {
-	return s.IsPending(ref) || s.IsModelPending(ref) || s.IsRoutinePending(ref)
+	return s.IsTableFetchPending(ref) || s.IsModelPending(ref) || s.IsRoutinePending(ref)
 }
 
 // ListCachedTables returns a deterministically sorted snapshot of all tables
@@ -1702,6 +1729,9 @@ func (s *Store) ListCachedTables() []*TableMeta {
 	}
 	s.mu.RUnlock()
 
+	for i, meta := range out {
+		out[i] = meta.Clone()
+	}
 	slices.SortFunc(out, func(a, b *TableMeta) int {
 		return strings.Compare(a.Ref.FullName(), b.Ref.FullName())
 	})
@@ -1744,7 +1774,7 @@ func (s *Store) ListDatasets(project string) []string {
 	return out
 }
 
-// ListTables returns sorted cached tables matching project and dataset
+// ListTables returns sorted read-only cached tables matching project and dataset
 // (case-insensitive when non-empty).
 func (s *Store) ListTables(project, dataset string) []*TableMeta {
 	now := s.now()
@@ -1776,7 +1806,7 @@ func (s *Store) ListTables(project, dataset string) []*TableMeta {
 	return out
 }
 
-// MatchWildcardTable finds a deterministic cached table in (project, dataset)
+// MatchWildcardTable borrows a read-only cached table in (project, dataset)
 // whose table name begins with tablePrefix, falling back to the persistent disk
 // cache or enqueuing an asynchronous BigQuery discovery fetch on cache miss.
 func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*TableMeta, bool) {
@@ -1785,19 +1815,8 @@ func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*Table
 		s.opts.DefaultDataset,
 	)
 
-	tables := s.ListTables(resolved.Project, resolved.Dataset)
-	lowerPrefix := strings.ToLower(tablePrefix)
-
-	for _, meta := range tables {
-		if strings.HasPrefix(meta.Ref.Table, tablePrefix) {
-			return meta, true
-		}
-	}
-
-	for _, meta := range tables {
-		if strings.HasPrefix(strings.ToLower(meta.Ref.Table), lowerPrefix) {
-			return meta, true
-		}
+	if meta, ok := s.matchWildcardMemory(resolved.Project, resolved.Dataset, tablePrefix); ok {
+		return meta, true
 	}
 
 	if s.disk != nil && resolved.Project != "" && resolved.Dataset != "" &&
@@ -1838,12 +1857,12 @@ func (s *Store) acceptWildcardDiskMatch(
 		return false
 	}
 
-	tableKey := strings.ToLower(meta.Ref.FullName())
-	wildcardKey := strings.ToLower(TableRef{
+	tableKey := meta.Ref.IdentityKey()
+	wildcardKey := (TableRef{
 		Project: resolved.Project,
 		Dataset: resolved.Dataset,
 		Table:   tablePrefix + "*",
-	}.FullName())
+	}).IdentityKey()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

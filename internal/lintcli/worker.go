@@ -492,7 +492,7 @@ func collectPrefetchedMeta(
 		if prefix, isWild := strings.CutSuffix(ref.Table, "*"); isWild {
 			meta, ok = store.MatchWildcardTable(ref.Project, ref.Dataset, prefix)
 		} else {
-			meta, ok = store.GetTable(ref)
+			meta, ok = store.BorrowTable(ref)
 		}
 
 		if !ok || meta == nil {

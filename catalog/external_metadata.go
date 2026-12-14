@@ -1417,7 +1417,6 @@ func (s *Store) tryUpgradeWithExternalMetaSyncLocked(
 
 	entry.meta = overlaid
 	s.mem[exactKey] = entry
-	s.memLower[strings.ToLower(exactKey)] = exactKey
 	s.costGen.Add(1)
 
 	return overlaid, entry.fetchedAt, true

@@ -1980,7 +1980,7 @@ func prewarmBrokenStatementTables(store *catalog.Store, stmts []*AnalyzedStateme
 		}
 
 		for _, ref := range extractTableRefsFromTokensWithTemps(st.SQL, defProj, defDS, temps) {
-			_, _ = store.GetTable(ref)
+			_, _ = store.BorrowTable(ref)
 		}
 		addUnparsedTempTables(st.SQL, temps)
 	}

@@ -208,7 +208,7 @@ func enqueuePrewarmItems(items []prewarmItem) []prewarmItem {
 			if prefix, isWild := strings.CutSuffix(it.ref.Table, "*"); isWild {
 				_, ok = it.store.MatchWildcardTable(it.ref.Project, it.ref.Dataset, prefix)
 			} else {
-				_, ok = it.store.GetTable(it.ref)
+				_, ok = it.store.BorrowTable(it.ref)
 			}
 		}
 

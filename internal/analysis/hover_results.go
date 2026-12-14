@@ -2160,7 +2160,7 @@ func bindFlatASTTablePath(
 
 	var meta *catalog.TableMeta
 	if snap.Store != nil {
-		if m, found := snap.Store.GetTable(ref); found {
+		if m, found := snap.Store.BorrowTable(ref); found {
 			meta = m
 			if m.Ref.FullName() != "" {
 				fullName = m.Ref.FullName()
@@ -2616,7 +2616,7 @@ func parserFromItemFromFlatTablePath(
 
 	var meta *catalog.TableMeta
 	if snap.Store != nil {
-		if m, found := snap.Store.GetTable(ref); found {
+		if m, found := snap.Store.BorrowTable(ref); found {
 			meta = m
 			if m.Ref.FullName() != "" {
 				fullName = m.Ref.FullName()

@@ -595,7 +595,7 @@ func lookupRefForSchemaDigest(
 		return nil, false
 	}
 
-	if meta, ok := store.GetTable(ref); ok {
+	if meta, ok := store.BorrowTable(ref); ok {
 		return meta, true
 	}
 

@@ -687,7 +687,7 @@ func (s *Store) anyRefPendingLocked(refs []TableRef, now time.Time) bool {
 			continue
 		}
 
-		if _, pending := s.pending[r.NormalizedKey()]; pending {
+		if s.pendingFoldedLocked(r) {
 			return true
 		}
 	}
@@ -819,7 +819,6 @@ func (s *Store) enrichTableInMemoryLocked(
 
 	entry.meta = cloned
 	s.mem[exactKey] = entry
-	s.memLower[strings.ToLower(exactKey)] = exactKey
 	s.costGen.Add(1)
 
 	return enrichedTableUpdate{

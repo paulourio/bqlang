@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -79,7 +80,7 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 	}
 
 	lowerKey := resolved.NormalizedKey()
-	delete(s.negCache, lowerKey)
+	delete(s.negCache, resolved.IdentityKey())
 	delete(s.viewProbeNeg, lowerKey)
 	delete(s.extMeta.checked, lowerKey)
 	delete(s.latestParts, lowerKey)
@@ -230,12 +231,14 @@ func (s *Store) deleteMemEntryLocked(key string) {
 			s.memDynamic--
 		}
 		delete(s.mem, key)
+		folded := strings.ToLower(key)
+		keys := s.memLower[folded]
+		if len(keys) <= 1 {
+			delete(s.memLower, folded)
+		} else if i := slices.Index(keys, key); i >= 0 {
+			s.memLower[folded] = slices.Delete(keys, i, i+1)
+		}
 		s.costGen.Add(1)
-	}
-
-	lower := strings.ToLower(key)
-	if s.memLower[lower] == key {
-		delete(s.memLower, lower)
 	}
 }
 
@@ -306,17 +309,17 @@ func (s *Store) CanRecheckTable(ref TableRef, minAge time.Duration) bool {
 		return false
 	}
 
-	lowerKey := resolved.NormalizedKey()
-	if last, ok := s.semanticRecheckAt[lowerKey]; ok && now.Sub(last) < minAge {
+	tableKey := resolved.IdentityKey()
+	if last, ok := s.semanticRecheckAt[tableKey]; ok && now.Sub(last) < minAge {
 		return false
 	}
 
 	if s.opts.BigQueryAPIEnabled {
-		if _, pending := s.pending[lowerKey]; pending {
+		if _, pending := s.pending[tableKey]; pending {
 			return false
 		}
 
-		if isNegActive(s.negCache, lowerKey, now) {
+		if isNegActive(s.negCache, tableKey, now) {
 			return false
 		}
 	}
@@ -373,36 +376,36 @@ func (s *Store) RecheckTable(ref TableRef, minAge time.Duration) (RefreshStats, 
 		return RefreshStats{}, nil
 	}
 
-	lowerKey := resolved.NormalizedKey()
-	if last, ok := s.semanticRecheckAt[lowerKey]; ok && now.Sub(last) < minAge {
+	tableKey := resolved.IdentityKey()
+	if last, ok := s.semanticRecheckAt[tableKey]; ok && now.Sub(last) < minAge {
 		s.mu.Unlock()
 
 		return RefreshStats{}, nil
 	}
 
 	if !s.opts.BigQueryAPIEnabled {
-		s.recordSemanticRecheckLocked(lowerKey, now, minAge)
-		evicted := s.evictRecheckOfflineLocked(resolved, entry, key, lowerKey, now)
+		s.recordSemanticRecheckLocked(tableKey, now, minAge)
+		evicted := s.evictRecheckOfflineLocked(resolved, entry, key, resolved.NormalizedKey(), now)
 		s.mu.Unlock()
 
 		return RefreshStats{Evicted: evicted}, nil
 	}
 
-	if _, pending := s.pending[lowerKey]; pending {
+	if _, pending := s.pending[tableKey]; pending {
 		s.mu.Unlock()
 
 		return RefreshStats{}, nil
 	}
 
-	if isNegActive(s.negCache, lowerKey, now) {
+	if isNegActive(s.negCache, tableKey, now) {
 		s.mu.Unlock()
 
 		return RefreshStats{}, nil
 	}
 
-	prevAt, hadPrev := s.semanticRecheckAt[lowerKey]
-	s.pending[lowerKey] = struct{}{}
-	s.recordSemanticRecheckLocked(lowerKey, now, minAge)
+	prevAt, hadPrev := s.semanticRecheckAt[tableKey]
+	s.pending[tableKey] = struct{}{}
+	s.recordSemanticRecheckLocked(tableKey, now, minAge)
 	s.mu.Unlock()
 
 	select {
@@ -412,11 +415,11 @@ func (s *Store) RecheckTable(ref TableRef, minAge time.Duration) (RefreshStats, 
 		return RefreshStats{Queued: 1}, nil
 	default:
 		s.mu.Lock()
-		delete(s.pending, lowerKey)
+		delete(s.pending, tableKey)
 		if hadPrev {
-			s.semanticRecheckAt[lowerKey] = prevAt
+			s.semanticRecheckAt[tableKey] = prevAt
 		} else {
-			delete(s.semanticRecheckAt, lowerKey)
+			delete(s.semanticRecheckAt, tableKey)
 		}
 		s.broadcastFetchDoneLocked()
 		s.mu.Unlock()

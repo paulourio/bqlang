@@ -1,8 +1,6 @@
 package analysis
 
 import (
-	"strings"
-
 	"github.com/paulourio/bqlang/catalog"
 )
 
@@ -17,10 +15,10 @@ func (s *scriptState) anyUnresolvedNowCached(refs []catalog.TableRef) bool {
 	}
 
 	for _, ref := range refs {
-		key := strings.ToLower(ref.FullName())
+		key := ref.IdentityKey()
 		found, probed := s.probe[key]
 		if !probed {
-			_, found = store.GetTable(ref)
+			_, found = store.BorrowTable(ref)
 			if s.probe == nil {
 				s.probe = make(map[string]bool)
 			}

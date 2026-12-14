@@ -155,7 +155,7 @@ func pendingStatementTableRefs(snap *DocumentSnapshot, st *AnalyzedStatement, or
 		var pending []catalog.TableRef
 		for _, parts := range st.ASTTableRefs {
 			ref := tableRefFromPath(parts, defProj, defDS)
-			if ref.Table != "" && snap.Store.IsPending(ref) {
+			if ref.Table != "" && snap.Store.IsTableFetchPending(ref) {
 				pending = append(pending, ref)
 			}
 		}

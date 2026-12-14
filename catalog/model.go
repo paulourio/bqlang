@@ -146,6 +146,12 @@ func (r TableRef) IsComplete() bool {
 	return r.Project != "" && r.Dataset != "" && r.Table != ""
 }
 
+// IdentityKey folds only the project. Datasets and tables can differ by case.
+func (r TableRef) IdentityKey() string {
+	r.Project = strings.ToLower(r.Project)
+	return r.FullName()
+}
+
 // NormalizedKey returns a canonical lowercased lookup key for the TableRef.
 func (r TableRef) NormalizedKey() string {
 	return strings.ToLower(r.FullName())

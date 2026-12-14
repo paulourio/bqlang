@@ -183,16 +183,15 @@ func extractStatementReadTables(
 			continue
 		}
 
-		normKey := ref.NormalizedKey()
-		if _, isOverlay := overlayKeys[normKey]; isOverlay {
+		caseKey := ref.IdentityKey()
+		if _, isOverlay := overlayKeys[caseKey]; isOverlay {
 			continue
 		}
 
-		if _, isInnerOverlay := innerOverlays[normKey]; isInnerOverlay {
+		if _, isInnerOverlay := innerOverlays[caseKey]; isInnerOverlay {
 			continue
 		}
 
-		caseKey := casePreservingTableKey(ref)
 		if _, dup := seen[caseKey]; dup {
 			continue
 		}
@@ -253,7 +252,7 @@ func recordOverlayTable(
 	temps map[string]struct{},
 ) {
 	if tt.Dropped {
-		if k := tt.Ref.NormalizedKey(); k != "" {
+		if k := tt.Ref.IdentityKey(); k != "" {
 			delete(overlayKeys, k)
 		}
 		if tt.IsTemp && tt.Ref.Table != "" {
@@ -263,7 +262,7 @@ func recordOverlayTable(
 		return
 	}
 
-	if k := tt.Ref.NormalizedKey(); k != "" {
+	if k := tt.Ref.IdentityKey(); k != "" {
 		overlayKeys[k] = struct{}{}
 	}
 
@@ -279,7 +278,7 @@ func collectInnerOverlayKeys(st *AnalyzedStatement) map[string]struct{} {
 
 	keys := make(map[string]struct{}, len(st.TempTables))
 	for _, tt := range st.TempTables {
-		k := tt.Ref.NormalizedKey()
+		k := tt.Ref.IdentityKey()
 		if k == "" {
 			continue
 		}

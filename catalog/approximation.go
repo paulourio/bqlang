@@ -513,7 +513,7 @@ func (c *Catalog) TableColumns(path []string) ([]ColumnMeta, bool) {
 	var meta *TableMeta
 	if entry, ok := st.overlay.lookup(parts, st.store.DefaultProject(), st.store.DefaultDataset()); ok {
 		meta = entry.meta
-	} else if m, ok := st.store.GetTable(normalizeTableParts(parts, st.store.DefaultProject(), st.store.DefaultDataset())); ok {
+	} else if m, ok := st.store.BorrowTable(normalizeTableParts(parts, st.store.DefaultProject(), st.store.DefaultDataset())); ok {
 		meta = m
 	}
 

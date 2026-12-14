@@ -84,7 +84,7 @@ func (s *ScriptAnalyzer) replayOverlayTables(tables []TempTableInfo, scratch []b
 		}
 
 		_ = s.overlay.AddTableMeta(tt.Meta)
-		s.putOverlayTable(tt.Ref.NormalizedKey(), tt.Meta)
+		s.putOverlayTable(overlayTableKey(tt.Meta), tt.Meta)
 		if s.trackDecls {
 			s.allTempTbls = append(s.allTempTbls, tt)
 			s.recordTableDigest(&tt, scratch)
@@ -98,7 +98,7 @@ func (s *ScriptAnalyzer) replayOverlayTables(tables []TempTableInfo, scratch []b
 func (s *ScriptAnalyzer) replayDroppedOverlayTable(tt TempTableInfo, scratch []byte) bool {
 	defProj, defDS := s.defaultProjectDataset()
 	if !tt.IsTemp {
-		if prev := s.overlayTables[tt.Ref.NormalizedKey()]; prev == nil || prev.IsTemp {
+		if prev := s.overlayTables[tt.Ref.IdentityKey()]; prev == nil || prev.IsTemp {
 			if !s.trackDecls {
 				return false
 			}
@@ -165,6 +165,13 @@ func (s *ScriptAnalyzer) replayRoutines(routines []catalog.ScriptRoutine, scratc
 	}
 
 	return digestChanged
+}
+
+func overlayTableKey(meta *catalog.TableMeta) string {
+	if meta.IsTemp {
+		return meta.Ref.NormalizedKey()
+	}
+	return meta.Ref.IdentityKey()
 }
 
 func (s *ScriptAnalyzer) putOverlayTable(key string, meta *catalog.TableMeta) {
@@ -586,7 +593,7 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 	}
 
 	if !spec.isTemp && !spec.isReplace && s.store != nil {
-		if _, exists := s.store.GetTable(ref); exists {
+		if _, exists := s.store.BorrowTable(ref); exists {
 			return
 		}
 	}
@@ -596,7 +603,7 @@ func (s *ScriptAnalyzer) registerTempTableFromResolvedLocked(
 		return
 	}
 
-	s.putOverlayTable(ref.NormalizedKey(), meta)
+	s.putOverlayTable(overlayTableKey(meta), meta)
 	if !s.trackDecls {
 		return
 	}
@@ -643,7 +650,7 @@ func (s *ScriptAnalyzer) dropOverlayTableLocked(
 	var removed bool
 	if isTempDrop {
 		removed = s.overlay.RemoveTable(norm, defProj, defDS)
-	} else if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && !prev.IsTemp {
+	} else if prev := s.overlayTables[ref.IdentityKey()]; prev != nil && !prev.IsTemp {
 		// Qualified permanent DROP TABLE must never evict a live temp table
 		// that shares the default dataset key in s.overlay / s.overlayTables.
 		removed = s.overlay.RemoveTable(norm, defProj, defDS)
@@ -729,14 +736,20 @@ func (s *ScriptAnalyzer) deleteOverlayTableRefs(ref catalog.TableRef, defProj, d
 	}
 
 	if !isTempDrop {
-		if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && !prev.IsTemp {
-			delete(s.overlayTables, ref.NormalizedKey())
+		if prev := s.overlayTables[ref.IdentityKey()]; prev != nil && !prev.IsTemp {
+			delete(s.overlayTables, ref.IdentityKey())
 		}
 
 		return
 	}
 
-	delete(s.overlayTables, ref.NormalizedKey())
+	if s.hasTempOverlayTable(ref, defProj, defDS, true) {
+		if prev := s.overlayTables[ref.NormalizedKey()]; prev != nil && prev.IsTemp {
+			delete(s.overlayTables, ref.NormalizedKey())
+		}
+	} else {
+		delete(s.overlayTables, ref.IdentityKey())
+	}
 
 	sessionRef := catalog.TableRef{Project: defProj, Dataset: "_SESSION", Table: ref.Table}
 	delete(s.overlayTables, sessionRef.NormalizedKey())
@@ -914,8 +927,11 @@ func (s *ScriptAnalyzer) resolveAlterBaseTableLocked(
 	ref catalog.TableRef,
 	defProj, defDS string,
 ) (*catalog.TableMeta, string) {
-	key := ref.NormalizedKey()
+	key := ref.IdentityKey()
 	base := s.overlayTables[key]
+	if tmp := s.overlayTables[ref.NormalizedKey()]; tmp != nil && tmp.IsTemp {
+		key, base = ref.NormalizedKey(), tmp
+	}
 	if base == nil && (len(namePath) == 1 || (len(namePath) == 2 && strings.EqualFold(namePath[0], "_SESSION"))) {
 		altRef := catalog.TableRef{Project: defProj, Dataset: "_SESSION", Table: ref.Table}
 		if len(namePath) == 2 && strings.EqualFold(namePath[0], "_SESSION") {
@@ -927,7 +943,7 @@ func (s *ScriptAnalyzer) resolveAlterBaseTableLocked(
 		}
 	}
 	if base == nil && s.store != nil {
-		if tm, ok := s.store.GetTable(ref); ok {
+		if tm, ok := s.store.BorrowTable(ref); ok {
 			base = tm
 		}
 	}
@@ -1445,9 +1461,15 @@ func (s *ScriptAnalyzer) recordTableDigest(tt *TempTableInfo, scratch []byte) {
 	scratch = append(scratch, 'T', ':')
 	scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Project)
 	scratch = append(scratch, '.')
-	scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Dataset)
-	scratch = append(scratch, '.')
-	scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Table)
+	if tt.IsTemp {
+		scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Dataset)
+		scratch = append(scratch, '.')
+		scratch = appendLowerASCIIOrUnicode(scratch, tt.Ref.Table)
+	} else {
+		scratch = append(scratch, tt.Ref.Dataset...)
+		scratch = append(scratch, '.')
+		scratch = append(scratch, tt.Ref.Table...)
+	}
 	if tt.Dropped {
 		scratch = append(scratch, ':', 'D')
 		if tt.IsTemp {
