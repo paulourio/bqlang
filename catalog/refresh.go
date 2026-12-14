@@ -104,7 +104,7 @@ func (s *Store) RefreshTable(ref TableRef) (RefreshStats, error) {
 		s.disk.deleteLatestPartition(resolved)
 	}
 
-	switch s.enqueueFetch(resolved) {
+	switch s.enqueueFetch(resolved, true) {
 	case fetchQueued, fetchAlreadyPending:
 		return RefreshStats{Queued: 1}, nil
 	case fetchQueueFull:

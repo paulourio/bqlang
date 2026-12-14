@@ -79,3 +79,36 @@ func TestWildcardRecheckOnlyEvictsExactShards(t *testing.T) {
 		require.Equal(t, i != 1, ok)
 	}
 }
+
+// A lookup can observe a stale entry just before another fetch publishes
+// its result and clears pending. No workers run here so the queue records
+// exactly which follow-up requests the lookup would send.
+func TestRefreshOvertakesStaleLookup(t *testing.T) {
+	ref := TableRef{Project: "proj", Dataset: "demo", Table: "Item"}
+	key := ref.IdentityKey()
+	now := time.Now()
+	for _, completed := range []bool{false, true} {
+		s := &Store{
+			now:     func() time.Time { return now },
+			pending: make(map[string]struct{}),
+			fetchCh: make(chan TableRef, 1),
+			mem:     map[string]cacheEntry{key: {key: key, meta: &TableMeta{Ref: ref}, fetchedAt: now.Add(-time.Minute)}},
+		}
+		s.opts.BigQueryAPIEnabled = true
+		s.refreshAt.Store(now.UnixNano())
+		observed, ok := s.cachedTable(ref, false)
+		require.True(t, ok)
+		require.True(t, s.isStaleFetch(observed.fetchedAt))
+		if completed {
+			s.mem[key] = cacheEntry{key: key, meta: &TableMeta{Ref: ref}, fetchedAt: now}
+		}
+		s.enqueueFetchIfNeeded(ref)
+		require.Equal(t, !completed, s.IsTableFetchPending(ref))
+		require.Equal(t, !completed, len(s.fetchCh) > 0)
+		if completed {
+			stats, err := s.RefreshTable(ref)
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.Queued, "an explicit refresh must still force a fetch")
+		}
+	}
+}

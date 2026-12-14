@@ -1213,12 +1213,12 @@ func (s *Store) diskGeneration() uint64 {
 }
 
 func (s *Store) enqueueFetchIfNeeded(ref TableRef) {
-	s.enqueueFetch(ref)
+	s.enqueueFetch(ref, false)
 }
 
-// enqueueFetch queues an asynchronous fetch of ref unless one is pending, the
-// table is in negative backoff, or the queue is full. It never blocks.
-func (s *Store) enqueueFetch(ref TableRef) fetchEnqueueResult {
+// enqueueFetch reserves a fetch without blocking. Only an explicit
+// RefreshTable can force a new fetch of a fresh entry.
+func (s *Store) enqueueFetch(ref TableRef, force bool) fetchEnqueueResult {
 	if !s.opts.BigQueryAPIEnabled || !ref.IsComplete() {
 		return fetchNotNeeded
 	}
@@ -1237,6 +1237,15 @@ func (s *Store) enqueueFetch(ref TableRef) fetchEnqueueResult {
 		s.mu.Unlock()
 
 		return fetchAlreadyPending
+	}
+
+	// An earlier fetch may have published fresh metadata and cleared
+	// pending since the caller saw a stale entry or a miss.
+	if entry, ok := s.mem[key]; ok && (entry.static ||
+		(!force && !s.isStaleFetch(entry.fetchedAt) && !s.isMemEntryExpiredLocked(entry, now))) {
+		s.mu.Unlock()
+
+		return fetchNotNeeded
 	}
 
 	if neg, hasNeg := s.negCache[key]; hasNeg && now.Before(neg.retryAt) {
