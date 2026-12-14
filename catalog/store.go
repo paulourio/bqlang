@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -1936,7 +1937,7 @@ func (s *Store) loadSchemaDirs() {
 			continue
 		}
 		if len(seen) >= maxSchemaRoots {
-			s.staticLimit("schema directory limit reached, skipping remaining roots", "max_roots", maxSchemaRoots)
+			s.staticLimit(fmt.Errorf("schema directory limit reached, skipping %q and remaining roots (max_roots=%d)", dir, maxSchemaRoots))
 			return
 		}
 		seen[dir] = true
@@ -1979,8 +1980,8 @@ func (s *Store) walkSchemaDir(root string) {
 	}
 
 	if truncated {
-		s.logger.Warn("schema_dir walk stopped at its limit; some schema files were not loaded",
-			slog.String("dir", root), slog.Int("max_entries", schemaDirLimits.MaxEntries), slog.Int("max_depth", schemaDirLimits.MaxDepth))
+		s.staticLimit(fmt.Errorf("schema_dir walk stopped at its limit in %q (max_entries=%d, max_depth=%d)",
+			root, schemaDirLimits.MaxEntries, schemaDirLimits.MaxDepth))
 	}
 }
 
@@ -1998,6 +1999,10 @@ func (s *Store) loadSchemaFile(root, path string) {
 	)
 
 	data, err := fsbound.ReadFileNoFollow(path, maxSchemaFileBytes)
+	if errors.Is(err, fsbound.ErrTooLarge) {
+		s.staticLimit(fmt.Errorf("skipping schema file %q (max_file_bytes=%d): %w", path, maxSchemaFileBytes, err))
+		return
+	}
 	if err != nil {
 		s.logger.Warn("skipping unreadable schema file", slog.String("path", path), slog.Any("error", err))
 

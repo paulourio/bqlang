@@ -101,6 +101,8 @@ func (w *walker) walkDir(path string, depth int) error {
 		case depth >= w.maxDepth:
 			w.truncated = true
 		case w.remaining > 0 || !w.truncated:
+			// At the exact entry limit, probe for a child before
+			// reporting truncation. An empty directory still fits.
 			err = w.walkDir(filepath.Join(path, entry.Name()), depth+1)
 		}
 		if err != nil {

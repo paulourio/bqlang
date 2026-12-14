@@ -179,3 +179,112 @@ func TestStaticDepthBeforeClone(t *testing.T) {
 	s.PutTable(m)
 	require.ErrorContains(t, s.StaticLimitError(), "max_depth")
 }
+
+func TestStaticSchemaFileAndWalkLimits(t *testing.T) {
+	const schema = `[{"name":"item_id","type":"INT64"}]`
+	for _, tc := range []struct {
+		depth, size int
+		limit       string
+	}{
+		{8, maxSchemaFileBytes, ""},
+		{8, maxSchemaFileBytes + 1, "max_file_bytes=8388608"},
+		{9, len(schema), "max_depth=8"},
+	} {
+		root := t.TempDir()
+		path := filepath.Join(root, strings.Repeat("nested/", tc.depth), "proj.ds.sample_fact.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(schema+strings.Repeat(" ", tc.size-len(schema))), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "proj.ds.kept_fact.json"), []byte(schema), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "bad.json"), []byte("{"), 0o600))
+		var log bytes.Buffer
+		s := newDiskOnlyStore(t, "", time.Now, WithLogger(slog.New(slog.NewTextHandler(&log, nil))))
+		s.walkSchemaDir(root)
+		require.Contains(t, log.String(), "corrupt schema file")
+		_, ok := s.BorrowCachedTable(TableRef{Table: "kept_fact"})
+		require.True(t, ok)
+		_, ok = s.BorrowCachedTable(TableRef{Table: "sample_fact"})
+		require.Equal(t, tc.limit == "", ok)
+		if tc.limit == "" {
+			require.NoError(t, s.StaticLimitError())
+			continue
+		}
+		item := root
+		if tc.size > maxSchemaFileBytes {
+			item = path
+		} else {
+			require.ErrorContains(t, s.StaticLimitError(), "max_entries=100000")
+		}
+		for _, want := range []string{tc.limit, item} {
+			require.ErrorContains(t, s.StaticLimitError(), want)
+			require.Contains(t, log.String(), want)
+		}
+	}
+}
+
+func TestStaticSharedExternalSchema(t *testing.T) {
+	s := newDiskOnlyStore(t, "", time.Now)
+	fields := []ColumnMeta{{Name: "item_id", Type: "INT64"}}
+	m := &TableMeta{Ref: TableRef{Project: "proj", Dataset: "ds", Table: "item_fact"}, ExternalDataConfig: &ExternalDataConfiguration{Schema: &TableSchema{Fields: fields}}}
+	s.PutTable(m)
+	require.NoError(t, s.StaticLimitError())
+	size := s.staticBytes
+	s.maxStaticBytes = size
+	m.Normalize(TableRef{})
+	m.Schema[0].Name = "next_id"
+	s.PutTable(m)
+	require.NoError(t, s.StaticLimitError())
+	require.Equal(t, size, s.staticBytes)
+	got, ok := s.BorrowCachedTable(m.Ref)
+	require.True(t, ok)
+	require.Same(t, &got.Schema[0], &got.ExternalDataConfig.Schema.Fields[0])
+	fields[0].Name = "last_id"
+	require.Equal(t, "next_id", got.Schema[0].Name)
+
+	m.Schema = []ColumnMeta{{Name: "base_id", Type: "INT64"}}
+	s.PutTable(m)
+	require.ErrorContains(t, s.StaticLimitError(), "max_bytes")
+	s.maxStaticBytes = 2 * size
+	s.PutTable(m)
+	require.Greater(t, s.staticBytes, size)
+	got, ok = s.BorrowCachedTable(m.Ref)
+	require.True(t, ok)
+	m.Schema[0].Name = "changed_id"
+	fields[0].Name = "other_id"
+	require.Equal(t, "base_id", got.Schema[0].Name)
+	require.Equal(t, "last_id", got.ExternalDataConfig.Schema.Fields[0].Name)
+}
+
+func TestStaticRejectBeforeClone(t *testing.T) {
+	s := newDiskOnlyStore(t, "", time.Now)
+	m := &TableMeta{Ref: TableRef{Table: "item_fact"}}
+	s.PutTable(m)
+	s.PutTable(&TableMeta{Ref: TableRef{Table: "other_fact"}, Description: strings.Repeat("x", 1<<20)})
+	s.maxStaticBytes = s.staticBytes
+	allocs := func(n int) float64 {
+		m.Schema = make([]ColumnMeta, n)
+		for i := range m.Schema {
+			m.Schema[i] = ColumnMeta{Type: "STRUCT", Fields: []ColumnMeta{{Type: "INT64", PolicyTags: &PolicyTags{Names: []string{"tag"}}}}}
+		}
+		return testing.AllocsPerRun(5, func() { s.PutTable(m) })
+	}
+	small, large := allocs(1), allocs(500)
+	require.Less(t, large, small+10)
+	require.ErrorContains(t, s.StaticLimitError(), "proj.ds.item_fact")
+	got, ok := s.BorrowCachedTable(m.Ref)
+	require.True(t, ok)
+	require.Empty(t, got.Schema)
+}
+
+func TestStaticNameBudgetBeforeIdentityKey(t *testing.T) {
+	s := newDiskOnlyStore(t, "", time.Now)
+	ref := TableRef{Project: "PrOj", Dataset: "ds", Table: strings.Repeat("x", 1<<20)}
+	s.maxStaticBytes = int64(fullNameLen(ref) + len(ref.Project) + len(ref.Dataset) + len(ref.Table))
+	_, ok := s.staticAllowance(ref)
+	require.True(t, ok)
+	require.NoError(t, s.StaticLimitError())
+	s.maxStaticBytes--
+	_, ok = s.staticAllowance(ref)
+	require.False(t, ok)
+	require.ErrorContains(t, s.StaticLimitError(), "max_bytes")
+	require.Less(t, len(s.StaticLimitError().Error()), 512)
+}

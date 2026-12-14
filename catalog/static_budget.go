@@ -25,8 +25,7 @@ func (s *Store) StaticLimitError() error {
 	return s.staticLimitErr
 }
 
-func (s *Store) staticLimit(message, name string, limit int64) {
-	err := fmt.Errorf("%s (%s=%d)", message, name, limit)
+func (s *Store) staticLimit(err error) {
 	s.mu.Lock()
 	if s.staticLimitErr == nil {
 		s.staticLimitErr = err
@@ -35,12 +34,75 @@ func (s *Store) staticLimit(message, name string, limit int64) {
 	s.logger.Warn(err.Error())
 }
 
+func (s *Store) staticTableLimit(ref TableRef, name string, limit int64) {
+	// Bound diagnostics even for arbitrarily large caller-supplied names.
+	short := func(v string) string {
+		if len(v) > 256 {
+			return v[:256] + "..."
+		}
+		return v
+	}
+	ref.Project, ref.Dataset, ref.Table = short(ref.Project), short(ref.Dataset), short(ref.Table)
+	s.staticLimit(fmt.Errorf("skipping table %q at static schema limit (%s=%d)", ref.FullName(), name, limit))
+}
+
+// A replacement can reuse the old table's space. Recheck under the write
+// lock after measuring and copying the new table.
+func (s *Store) staticAllowanceLocked(key string) (int64, bool) {
+	prev := s.mem[key]
+	return s.maxStaticBytes - s.staticBytes + prev.staticBytes,
+		prev.static || len(s.mem)-s.memDynamic < s.memLimit()
+}
+
+func (s *Store) staticAllowance(ref TableRef) (int64, bool) {
+	// Reject names that cannot fit alongside their identity key before
+	// allocating it. Subtract each length separately to avoid overflow.
+	remaining := s.maxStaticBytes
+	for _, part := range [...]string{ref.Project, ref.Dataset, ref.Table} {
+		if int64(len(part)) > remaining {
+			s.staticTableLimit(ref, "max_bytes", s.maxStaticBytes)
+			return 0, false
+		}
+		remaining -= int64(len(part))
+	}
+	n := fullNameLen(ref)
+	if n == 0 {
+		return 0, false
+	}
+	if n < 0 || int64(n) > remaining {
+		s.staticTableLimit(ref, "max_bytes", s.maxStaticBytes)
+		return 0, false
+	}
+	key := ref.IdentityKey()
+	s.mu.RLock()
+	available, ok := s.staticAllowanceLocked(key)
+	s.mu.RUnlock()
+	if !ok {
+		s.staticTableLimit(ref, "max_tables", int64(s.memLimit()))
+	}
+	return available, ok
+}
+
+func sharesExternalSchema(m *TableMeta) bool {
+	ext := m.ExternalDataConfig
+	return ext != nil && ext.Schema != nil && len(m.Schema) > 0 &&
+		len(m.Schema) == len(ext.Schema.Fields) && &m.Schema[0] == &ext.Schema.Fields[0]
+}
+
 // Bound caller-owned metadata before Clone and Normalize recurse or allocate.
 // Rebuild labels only once, when copying their keys and values for storage.
 func (s *Store) putStaticCopy(meta *TableMeta) {
 	input := *meta
 	input.Ref = input.Ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
-	if _, ok := s.measureStatic(&input, s.maxStaticBytes, false); !ok {
+	available, ok := s.staticAllowance(input.Ref)
+	if !ok {
+		return
+	}
+	if sharesExternalSchema(&input) {
+		// Normalize will restore the alias after cloning the fields once.
+		input.Schema = nil
+	}
+	if _, ok := s.measureStatic(&input, available, false); !ok {
 		return
 	}
 	input.Labels = nil
@@ -52,33 +114,28 @@ func (s *Store) putStaticCopy(meta *TableMeta) {
 
 // putStatic receives an owned, normalized table. Labels may still be shared.
 func (s *Store) putStatic(meta *TableMeta) {
-	if fullNameLen(meta.Ref) == 0 {
+	available, ok := s.staticAllowance(meta.Ref)
+	if !ok {
 		return
 	}
-	key := meta.Ref.IdentityKey()
-	s.mu.RLock()
-	available := s.maxStaticBytes - s.staticBytes + s.mem[key].staticBytes
-	s.mu.RUnlock()
 	size, ok := s.measureStatic(meta, available, true)
 	if !ok {
 		return
 	}
 	// An incomplete reference's key can itself be a substring.
-	key = meta.Ref.IdentityKey()
+	key := meta.Ref.IdentityKey()
 	s.mu.Lock()
-	prev, present := s.mem[key]
-	overCount := (!present || !prev.static) && len(s.mem)-s.memDynamic >= s.memLimit()
-	next := s.staticBytes - prev.staticBytes + size
-	if overCount || next > s.maxStaticBytes {
+	available, ok = s.staticAllowanceLocked(key)
+	if !ok || size > available {
 		s.mu.Unlock()
-		if overCount {
-			s.staticLimit("skipping table at static schema limit", "max_tables", int64(s.memLimit()))
+		if !ok {
+			s.staticTableLimit(meta.Ref, "max_tables", int64(s.memLimit()))
 		} else {
-			s.staticLimit("skipping table at static schema limit", "max_bytes", s.maxStaticBytes)
+			s.staticTableLimit(meta.Ref, "max_bytes", s.maxStaticBytes)
 		}
 		return
 	}
-	s.staticBytes = next
+	s.staticBytes += size - s.mem[key].staticBytes
 	s.putLocked(meta, time.Time{}, true)
 	entry := s.mem[key]
 	entry.staticBytes = size
@@ -99,11 +156,11 @@ func (s *Store) measureStatic(m *TableMeta, limit int64, compact bool) (int64, b
 	b := staticBudget{limit: limit, compact: compact}
 	b.table(m)
 	if b.depthExceeded {
-		s.staticLimit("skipping table at static schema limit", "max_depth", maxStaticDepth)
+		s.staticTableLimit(m.Ref, "max_depth", maxStaticDepth)
 		return 0, false
 	}
 	if b.n > limit {
-		s.staticLimit("skipping table at static schema limit", "max_bytes", s.maxStaticBytes)
+		s.staticTableLimit(m.Ref, "max_bytes", s.maxStaticBytes)
 		return 0, false
 	}
 	return b.n, true
@@ -152,7 +209,7 @@ func (b *staticBudget) table(m *TableMeta) {
 		b.text(&ext.SourceFormat, &ext.ConnectionID)
 		b.items(ext.SourceUris)
 		// Normalize can use the external schema as the table's own schema.
-		if ext.Schema != nil && (!b.compact || len(m.Schema) == 0 || len(m.Schema) != len(ext.Schema.Fields) || &m.Schema[0] != &ext.Schema.Fields[0]) {
+		if ext.Schema != nil && !sharesExternalSchema(m) {
 			b.columns(ext.Schema.Fields, 1)
 		}
 	}

@@ -1,7 +1,9 @@
 package lintcli
 
 import (
+	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,9 +77,42 @@ func TestCLIReportsSchemaRootLimit(t *testing.T) {
 	opts.CacheDir = ""
 	opts.BigQueryAPIEnabled = false
 	base := t.TempDir()
-	for i := range 65 {
+	for i := range 64 {
 		opts.SchemaDirs = append(opts.SchemaDirs, filepath.Join(base, fmt.Sprintf("schema%d", i)))
 	}
 	_, err := s.getOrCreateStore(opts)
+	require.NoError(t, err)
+	opts.SchemaDirs = append(opts.SchemaDirs, filepath.Join(base, "overflow"))
+	_, err = s.getOrCreateStore(opts)
+	require.ErrorContains(t, err, "overflow")
 	require.ErrorContains(t, err, "schema directory limit")
+}
+
+func TestCLIReportsSchemaFileAndWalkLimits(t *testing.T) {
+	const schema = `[{"name":"item_id","type":"INT64"}]`
+	for _, tc := range []struct {
+		depth, size int
+		limit       string
+	}{
+		{8, 8 << 20, ""},
+		{8, (8 << 20) + 1, "max_file_bytes=8388608"},
+		{9, len(schema), "max_depth=8"},
+	} {
+		base := t.TempDir()
+		root := filepath.Join(base, "schemas")
+		path := filepath.Join(root, strings.Repeat("nested/", tc.depth), "proj.ds.sample_fact.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
+		require.NoError(t, os.WriteFile(path, []byte(schema+strings.Repeat(" ", tc.size-len(schema))), 0o600))
+		query := filepath.Join(base, "query.sql")
+		require.NoError(t, os.WriteFile(query, []byte("SELECT item_id FROM proj.ds.sample_fact;\n"), 0o600))
+		var out, stderr bytes.Buffer
+		code := Run(t.Context(), ProfileStandalone, "test", []string{"--no-cache", "--resolve", "--bigquery-api=false", "--select", "BQL004", "--schema-dir", root, query}, strings.NewReader(""), &out, &stderr)
+		if tc.limit == "" {
+			require.Zero(t, code, "%s %s", out.String(), stderr.String())
+			continue
+		}
+		require.NotZero(t, code)
+		require.Contains(t, stderr.String(), tc.limit)
+		require.Contains(t, stderr.String(), root)
+	}
 }
