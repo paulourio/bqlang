@@ -332,7 +332,8 @@ func objectTimesNameError() error {
 }
 
 // inferredTimesTargets needs summaries only: bare dataset names have no
-// location. Stop at the budget even when all rows map to the same region.
+// location. A summary present in both caches costs one slot. Each cache
+// still has a hard scan bound even when all rows map to the same region.
 func (s *Store) inferredTimesTargets(projects []string) ([]liveColumnsTarget, error) {
 	var pairs []liveColumnsTarget
 	seen := make(map[string]struct{})
@@ -342,20 +343,38 @@ func (s *Store) inferredTimesTargets(projects []string) ([]liveColumnsTarget, er
 		s.mu.RLock()
 		mem := s.datasetLists[strings.ToLower(project)].summaries
 		s.mu.RUnlock()
-		for _, summaries := range [][]DatasetSummary{disk, mem} {
-			if len(summaries) > left {
-				return nil, fmt.Errorf("%w: dataset summaries exceed limit %d while inferring locations", ErrObjectTimesUnavailable, maxObjectTimesDatasetChecks)
+		if len(mem) > left || len(disk) > left {
+			return nil, datasetSummaryLimitError()
+		}
+		// SQLite has one row per dataset. Remove each matched row once so
+		// duplicate inputs within the same list still consume the budget.
+		left -= len(mem)
+		if len(disk) > 0 {
+			unmatched := make(map[string]struct{}, len(disk))
+			for _, ds := range disk {
+				unmatched[ds.Ref.Dataset] = struct{}{}
 			}
-			left -= len(summaries)
+			for _, ds := range mem {
+				delete(unmatched, ds.Ref.Dataset)
+			}
+			left -= len(unmatched)
+			if left < 0 {
+				return nil, datasetSummaryLimitError()
+			}
+		}
+		for _, summaries := range [][]DatasetSummary{disk, mem} {
 			var err error
 			pairs, err = appendTimesLocations(pairs, seen, project, summaries)
 			if err != nil {
 				return nil, err
 			}
-
 		}
 	}
 	return pairs, nil
+}
+
+func datasetSummaryLimitError() error {
+	return fmt.Errorf("%w: dataset summaries exceed limit %d while inferring locations", ErrObjectTimesUnavailable, maxObjectTimesDatasetChecks)
 }
 
 func appendTimesLocations(pairs []liveColumnsTarget, seen map[string]struct{}, project string, summaries []DatasetSummary) ([]liveColumnsTarget, error) {

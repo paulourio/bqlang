@@ -1594,3 +1594,29 @@ func TestObjectTimesDatasetCursorAfterRemoval(t *testing.T) {
 	}
 	assert.Equal(t, names, datasetsAfter(names, "ds_d"))
 }
+
+func TestObjectTimesInferredCacheOverlap(t *testing.T) {
+	t.Parallel()
+	s := newDiskOnlyStore(t, t.TempDir(), newTimesClock().now)
+	const project = "synthetic-project"
+	ds := DatasetSummary{Ref: DatasetRef{Project: project, Dataset: "Sales"}, Location: "US"}
+	s.PutDatasetList(project, []DatasetSummary{ds})
+	require.Len(t, s.disk.listCachedDatasetSummariesForProject(project, 1), 1)
+	rows := make([]DatasetSummary, maxObjectTimesDatasetChecks)
+	for i := range rows {
+		rows[i] = DatasetSummary{Ref: DatasetRef{Project: project, Dataset: fmt.Sprintf("d_%d", i)}, Location: "EU"}
+	}
+	rows[0] = ds
+	s.mu.Lock()
+	s.datasetLists[project] = datasetListCacheEntry{summaries: rows}
+	s.mu.Unlock()
+	pairs, err := s.objectTimesTargets([]string{project}, nil)
+	require.NoError(t, err)
+	require.Len(t, pairs, 2)
+	// The disk row is now distinct, pushing the total over the limit.
+	s.mu.Lock()
+	rows[0].Ref.Dataset = "sales"
+	s.mu.Unlock()
+	_, err = s.objectTimesTargets([]string{project}, nil)
+	require.ErrorIs(t, err, ErrObjectTimesUnavailable)
+}
