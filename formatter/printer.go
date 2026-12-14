@@ -382,6 +382,7 @@ func (p *printer) nestWithOptions(opts *PrintOptions) *printer {
 			maxLength: capacity,
 		},
 		input:               p.input,
+		placeholders:        p.placeholders,
 		erasedInput:         p.erasedInput,
 		tracker:             p.tracker,
 		logger:              p.logger,
@@ -608,7 +609,7 @@ func (p *printer) printIndentedBlock(s string) {
 
 	p.fmt.FlushLine()
 
-	if spaces := p.fmt.depth * p.fmt.indentWidth(); spaces > 0 {
+	if spaces := p.fmt.indentSpaces(); spaces > 0 {
 		s = p.fmt.sentinels.indent.indentLines(s, spaces)
 	}
 

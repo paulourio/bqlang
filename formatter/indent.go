@@ -254,7 +254,9 @@ func (c indentCodec) expand(s string) string {
 
 	var b strings.Builder
 
-	b.Grow(c.width(s))
+	width := c.width(s)
+	checkOutputSize(0, width)
+	b.Grow(width)
 
 	start := 0
 	for ; i >= 0; i, n = c.next(s, start) {
@@ -271,6 +273,7 @@ func (c indentCodec) expand(s string) string {
 const spaces64 = "                                                                "
 
 func writeSpaces(b *strings.Builder, n int) {
+	checkOutputSize(b.Len(), n)
 	for n > len(spaces64) {
 		b.WriteString(spaces64)
 		n -= len(spaces64)

@@ -2650,6 +2650,12 @@ func (s *Server) prepareFormatting(
 		}
 
 		if !ts.FormatIndentationDefined && params.Options.TabSize > 0 {
+			if params.Options.TabSize > formatter.MaxIndentation {
+				return nil, &ResponseError{
+					Code:    ErrCodeInvalidParams,
+					Message: fmt.Sprintf("tabSize exceeds the maximum indentation of %d", formatter.MaxIndentation),
+				}
+			}
 			printOpts = printOpts.Clone()
 			printOpts.Indentation = params.Options.TabSize
 		}

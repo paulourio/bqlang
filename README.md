@@ -113,7 +113,7 @@ bytes_style = "PREFER_SINGLE_QUOTE"
 string_style = "PREFER_SINGLE_QUOTE"
 ```
 
-Leaving `pseudo_column_style`, `table_name_style`, `query_parameter_style`, or `system_variable_style` empty inherits `identifier_style`.
+Leaving `pseudo_column_style`, `table_name_style`, `query_parameter_style`, or `system_variable_style` empty inherits `identifier_style`. The formatter preserves dataset names in schema statements and field selectors that could name case-sensitive JSON keys. Indentation accepts 1 to 64 spaces per level. Formatting stops with an error if the output would exceed 64 MiB.
 
 Legacy `.bqfmt.toml` files are not read at runtime. Run `bqfmt config migrate [dir]` to write `dir/.bqlang/config.toml` from an existing `.bqfmt.toml` and back up the original as `.bqfmt.toml.bak`.
 

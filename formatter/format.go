@@ -2,6 +2,7 @@ package formatter
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -80,22 +81,58 @@ func (f *SQLFormatter) Format(input string) (string, error) {
 	return f.format(input, 0)
 }
 
+const maxOutputBytes = 64 << 20
+
+// Abort the recursive printer at the point where padding would exceed the
+// budget. Only format catches this sentinel, so no partial SQL escapes.
+type outputLimitExceeded struct{}
+
+func checkOutputSize(used, extra int) {
+	if extra < 0 || extra > maxOutputBytes-used {
+		panic(outputLimitExceeded{})
+	}
+}
+
 // format is Format with indent markers for runs of at least indentMinRun
 // spaces (see indent.go); 0 selects the default. Tests lower it to run
 // every case through the markers.
-func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
-	if err := syntax.CheckSourceSize(len(input)); err != nil {
+func (f *SQLFormatter) format(input string, indentMinRun int) (output string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(outputLimitExceeded); !ok {
+				panic(r)
+			}
+
+			output, err = "", fmt.Errorf("Format: output exceeds %d bytes", maxOutputBytes)
+		}
+	}()
+
+	if opts := f.PrintOptions; opts != nil && opts.Indentation > MaxIndentation {
+		return "", opts.validateCounts()
+	}
+	if err = syntax.CheckSourceSize(len(input)); err != nil {
 		return input, err
 	}
-	if body, ok := strings.CutPrefix(input, utf8BOM); ok {
-		out, err := f.format(body, indentMinRun)
-		if err != nil {
-			return input, err
-		}
-
-		return utf8BOM + out, nil
+	body := input
+	for strings.HasPrefix(body, utf8BOM) {
+		body = body[len(utf8BOM):]
 	}
 
+	output, err = f.formatBody(body, indentMinRun)
+	if len(body) == len(input) {
+		return output, err
+	}
+	if err != nil {
+		return input, err
+	}
+
+	prefix := input[:len(input)-len(body)]
+	checkOutputSize(len(output), len(prefix))
+
+	return prefix + output, nil
+}
+
+func (f *SQLFormatter) formatBody(input string, indentMinRun int) (string, error) {
 	if strings.TrimSpace(input) == "" {
 		return "", nil
 	}
@@ -147,6 +184,10 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		return "", err
 	}
 
+	if strings.TrimSpace(rawPrinted) == "" && placeholders == nil && printErr == nil {
+		return "", errors.New("Format: no printable SQL in non-whitespace input")
+	}
+
 	result := sentinels.indent.expand(rawPrinted)
 	result = alignTrailingComments(result, sentinels.trailingComment)
 
@@ -172,6 +213,8 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (string, error) {
 		f.log("## Result with template elements re-inserted\n\n")
 		f.logf("```\n%s\n```\n\n", reverted)
 	}
+
+	checkOutputSize(len(reverted), 0)
 
 	return reverted, printErr
 }

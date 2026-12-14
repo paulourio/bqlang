@@ -184,6 +184,7 @@ func (a *cellAligner) writeLines(line0, line1 int) {
 			if text := a.src[c.start:c.end]; a.encoded && a.leading {
 				a.writeLeadingText(text)
 			} else {
+				checkOutputSize(a.out.Len(), len(text))
 				a.out.WriteString(text)
 			}
 
@@ -211,6 +212,7 @@ func (a *cellAligner) writeLeadingText(text string) {
 	a.codec.writeSpaces(&a.out, a.lead)
 	a.leading = false
 	a.lead = 0
+	checkOutputSize(a.out.Len(), len(text))
 	a.out.WriteString(text)
 }
 

@@ -5,7 +5,10 @@ import (
 	"fmt"
 )
 
-// ErrInvalidPrintOption is returned when a PrintOptions field contains an unrecognized enum value.
+// MaxIndentation bounds the indentation width at each nesting level.
+const MaxIndentation = 64
+
+// ErrInvalidPrintOption is returned when a PrintOptions field is invalid.
 var ErrInvalidPrintOption = errors.New("invalid print option")
 
 // PrintOptions configures SQL formatting layout, alignment, and casing rules.
@@ -194,8 +197,8 @@ func (p *PrintOptions) Validate() error {
 }
 
 func (p *PrintOptions) validateCounts() error {
-	if p.Indentation < 1 {
-		return fmt.Errorf("Validate indentation=%d: must be >= 1: %w", p.Indentation, ErrInvalidPrintOption)
+	if p.Indentation < 1 || p.Indentation > MaxIndentation {
+		return fmt.Errorf("Validate indentation=%d: must be between 1 and %d: %w", p.Indentation, MaxIndentation, ErrInvalidPrintOption)
 	}
 
 	intFields := []struct {

@@ -88,3 +88,19 @@ func TestWrappedTrailingCommaComment(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, got, again)
 }
+
+func TestIndentationBound(t *testing.T) {
+	t.Parallel()
+	opts := formatter.DefaultPrintOptions()
+	opts.Indentation = formatter.MaxIndentation
+	const sql = "BEGIN SELECT 1; END;"
+	require.NoError(t, opts.Validate())
+	got, err := formatter.Format(sql, opts)
+	require.NoError(t, err)
+	require.Contains(t, got, strings.Repeat(" ", opts.Indentation)+"SELECT")
+
+	opts.Indentation++
+	require.ErrorIs(t, opts.Validate(), formatter.ErrInvalidPrintOption)
+	_, err = formatter.Format(sql, opts)
+	require.ErrorIs(t, err, formatter.ErrInvalidPrintOption)
+}

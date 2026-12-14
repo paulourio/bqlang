@@ -237,6 +237,9 @@ func LineLayout(src string, stmtStart, lineStart int, opts *PrintOptions) (Layou
 	}
 
 	indent := opts.Indentation
+	if indent > MaxIndentation {
+		return Layout{}, false
+	}
 	if indent <= 0 {
 		indent = 2
 	}

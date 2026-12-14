@@ -14,6 +14,7 @@ var adversarialFormatInputSeeds = []string{
 	"",
 	"   \n\t  ",
 	"\x00",
+	"\b",
 	"\xff\xfe",
 	"SELECT",
 	"SELECT 1",

@@ -111,6 +111,7 @@ func (p *formatterState) FlushLine() {
 		return
 	}
 
+	checkOutputSize(p.formatted.Len(), p.buffer.Len()+1)
 	p.formatted.WriteString(p.buffer.String())
 	p.formatted.WriteByte('\n')
 	p.buffer.Reset()
@@ -221,8 +222,17 @@ func (p *formatterState) indentWidth() int {
 	return 2
 }
 
+func (p *formatterState) indentSpaces() int {
+	width := p.indentWidth()
+	if p.depth > maxOutputBytes/width {
+		panic(outputLimitExceeded{})
+	}
+
+	return p.depth * width
+}
+
 func (p *formatterState) writeIndent() {
-	p.buffer.WriteString(strings.Repeat(" ", p.depth*p.indentWidth()))
+	writeSpaces(&p.buffer, p.indentSpaces())
 
 	if p.depth > 0 {
 		p.last = ' '
@@ -254,6 +264,7 @@ func (p *formatterState) writeSpace() {
 }
 
 func (p *formatterState) writeToken(s string) {
+	checkOutputSize(p.buffer.Len(), len(s))
 	p.buffer.WriteString(s)
 	p.last, _ = utf8.DecodeLastRuneInString(s)
 
