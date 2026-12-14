@@ -60,8 +60,8 @@ raworders as (
     select orderid,
            customerid,
            _PARTITIONDATE                      as partdt,
-           safe.divide(totalamt, itemqty)      as unitprice,
-           myanalytics.normalizetier(tiername) as tier,
+           SAFE.DIVIDE(totalamt, itemqty)      as unitprice,
+           MyAnalytics.NormalizeTier(tiername) as tier,
            case
            when status = 'PAID' then true
            when status = 'VOID' then false
@@ -145,7 +145,7 @@ WHEN MATCHED AND T.CustomerId != S.CustomerId THEN UPDATE SET CustomerId = S.Cus
 WHEN NOT MATCHED THEN INSERT (OrderId, CustomerId) VALUES (S.OrderId, S.CustomerId);
 """
 formatted = """
-create or replace function analytics.scoreorder
+create or replace function Analytics.ScoreOrder
 (
     orderamt numeric,
     taxrate  float64

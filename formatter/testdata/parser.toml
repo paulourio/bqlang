@@ -229,7 +229,7 @@ input = """
 select a.b.f(x.y) from T;
 """
 formatted = """
-SELECT A.B.F(x.y)
+SELECT a.b.f(x.y)
   FROM T
 """
 
@@ -238,7 +238,7 @@ input = """
 select *, a.b.f(x.y) from T;
 """
 formatted = """
-SELECT *, A.B.F(x.y)
+SELECT *, a.b.f(x.y)
   FROM T
 """
 

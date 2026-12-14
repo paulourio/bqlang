@@ -1184,7 +1184,7 @@ func (p *printer) visitIdentifier(n *googlesql.ASTIdentifier, d printerData) {
 
 	if p.fmt.opts.TableNameStyle != Unspecified {
 		parent := p.tree.parent(n)
-		if path, ok := parent.(*googlesql.ASTPathExpression); ok && isTablePath(p.tree, path) {
+		if path, ok := parent.(*googlesql.ASTPathExpression); ok && classifyPath(p.tree, path) == tableNamePath {
 			p.print(p.identifierWithCase(raw, p.fmt.opts.TableNameStyle))
 
 			return
@@ -1210,68 +1210,106 @@ type tableNameHolder interface {
 	TableName() (*googlesql.ASTPathExpression, error)
 }
 
-func isTablePath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
+type pathKind uint8
+
+const (
+	expressionPath pathKind = iota
+	tableNamePath
+	catalogNamePath
+)
+
+// Only table names follow TableNameStyle. Other catalog names, including
+// dataset prefixes, may be case-sensitive and must retain their spelling.
+func classifyPath(tree *treeCache, path *googlesql.ASTPathExpression) pathKind {
+	catalogTarget := func(table bool) pathKind {
+		if table {
+			return tableNamePath
+		}
+
+		return catalogNamePath
+	}
+
 	parent := tree.parent(path)
 
 	switch stmt := parent.(type) {
 	case *googlesql.ASTDropStatement:
 		sok, _ := stmt.SchemaObjectKind()
 
-		return isTableSchemaObjectKind(sok)
+		return catalogTarget(isTableSchemaObjectKind(sok))
 	case *googlesql.ASTUndropStatement:
 		sok, _ := stmt.SchemaObjectKind()
 
-		return isTableSchemaObjectKind(sok)
+		return catalogTarget(isTableSchemaObjectKind(sok))
 	case *googlesql.ASTCreateRowAccessPolicyStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(tree, path, tbl)
+		if sameNodeSpan(tree, path, tbl) {
+			return tableNamePath
+		}
 	case *googlesql.ASTAlterRowAccessPolicyStatement:
 		tbl, _ := stmt.Path()
 
-		return sameNodeSpan(tree, path, tbl)
+		if sameNodeSpan(tree, path, tbl) {
+			return tableNamePath
+		}
 	case *googlesql.ASTTableClause:
 		tbl, _ := stmt.TablePath()
 
-		return sameNodeSpan(tree, path, tbl)
+		if sameNodeSpan(tree, path, tbl) {
+			return tableNamePath
+		}
 	case *googlesql.ASTGraphElementTable:
 		tbl, _ := stmt.Name()
 
-		return sameNodeSpan(tree, path, tbl)
+		if sameNodeSpan(tree, path, tbl) {
+			return tableNamePath
+		}
 	case *googlesql.ASTRenameStatement:
 		id, _ := stmt.Identifier()
 
-		return isTableObjectType(id)
+		return catalogTarget(isTableObjectType(id))
 	case *googlesql.ASTDescribeStatement:
-		_, table := describePathKinds(tree, stmt, path)
-
-		return table
+		return describePathKind(tree, stmt, path)
 	case *googlesql.ASTRenameToClause:
 		nn, _ := stmt.NewName()
 
-		return sameNodeSpan(tree, path, nn) && isTableRenameClause(tree, stmt)
+		if sameNodeSpan(tree, path, nn) {
+			return catalogTarget(isTableRenameClause(tree, stmt))
+		}
 	case *googlesql.ASTAlterPrivilegeRestrictionStatement:
 		tbl, _ := stmt.Path()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(tree, path, tbl) && isTableObjectType(ot)
+		return catalogTarget(sameNodeSpan(tree, path, tbl) && isTableObjectType(ot))
+	case *googlesql.ASTCreatePrivilegeRestrictionStatement:
+		tbl, _ := stmt.NamePath()
+		ot, _ := stmt.ObjectType()
+
+		return catalogTarget(sameNodeSpan(tree, path, tbl) && isTableObjectType(ot))
 	case *googlesql.ASTDropPrivilegeRestrictionStatement:
 		tbl, _ := stmt.NamePath()
 		ot, _ := stmt.ObjectType()
 
-		return sameNodeSpan(tree, path, tbl) && isTableObjectType(ot)
+		return catalogTarget(sameNodeSpan(tree, path, tbl) && isTableObjectType(ot))
 	case *googlesql.ASTGrantStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt)
+		return catalogTarget(sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt))
 	case *googlesql.ASTRevokeStatement:
 		tbl, _ := stmt.TargetPath()
 
-		return sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt)
+		return catalogTarget(sameNodeSpan(tree, path, tbl) && isTablePrivilegeTarget(tree, stmt))
+	case *googlesql.ASTShowStatement, *googlesql.ASTCreateSchemaStatement, *googlesql.ASTAlterSchemaStatement,
+		*googlesql.ASTCreateExternalSchemaStatement, *googlesql.ASTAlterExternalSchemaStatement,
+		*googlesql.ASTGqlGraphPatternQuery, *googlesql.ASTGqlLinearOpsQuery, *googlesql.ASTGraphTableQuery,
+		*googlesql.ASTCreatePropertyGraphStatement, *googlesql.ASTCreateModelStatement, *googlesql.ASTAlterModelStatement,
+		*googlesql.ASTExportModelStatement, *googlesql.ASTModelClause, *googlesql.ASTCreateProcedureStatement,
+		*googlesql.ASTCallStatement, *googlesql.ASTDropFunctionStatement, *googlesql.ASTDropTableFunctionStatement,
+		*googlesql.ASTConnectionClause, *googlesql.ASTCreateConnectionStatement, *googlesql.ASTAlterConnectionStatement,
+		*googlesql.ASTCreateEntityStatement, *googlesql.ASTAlterEntityStatement, *googlesql.ASTDropEntityStatement:
+		return catalogNamePath
 	case tableNameHolder:
-		tbl, _ := stmt.TableName()
-
-		return sameNodeSpan(tree, path, tbl)
+		return classifyTableReference(tree, path, stmt)
 	}
 
 	switch tree.kind(parent) {
@@ -1299,9 +1337,26 @@ func isTablePath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
 		googlesql.ASTNodeKindAstUpdateStatement,
 		googlesql.ASTNodeKindAstMergeStatement,
 		googlesql.ASTNodeKindAstTruncateStatement:
-		return true
+		return tableNamePath
 	default:
-		return false
+		return expressionPath
+	}
+}
+
+// Index statements name both an index and a table. Only the ON
+// target follows the table style.
+func classifyTableReference(tree *treeCache, path *googlesql.ASTPathExpression, stmt tableNameHolder) pathKind {
+	tbl, _ := stmt.TableName()
+	if sameNodeSpan(tree, path, tbl) {
+		return tableNamePath
+	}
+
+	switch stmt.(type) {
+	case *googlesql.ASTCreateIndexStatement, *googlesql.ASTAlterIndexStatement, *googlesql.ASTDropIndexStatement,
+		*googlesql.ASTDropSearchIndexStatement, *googlesql.ASTDropVectorIndexStatement:
+		return catalogNamePath
+	default:
+		return expressionPath
 	}
 }
 
@@ -1517,7 +1572,7 @@ func (p *printer) visitParameterExpr(n *googlesql.ASTParameterExpr, d printerDat
 
 // DESCRIBE TABLE names a table and an optional schema. In DESCRIBE
 // COLUMN, the FROM path instead names the table containing the column.
-func describePathKinds(tree *treeCache, stmt *googlesql.ASTDescribeStatement, path *googlesql.ASTPathExpression) (schema, table bool) {
+func describePathKind(tree *treeCache, stmt *googlesql.ASTDescribeStatement, path *googlesql.ASTPathExpression) pathKind {
 	id, _ := stmt.OptionalIdentifier()
 	var object string
 	if nodeDefined(id) {
@@ -1528,56 +1583,16 @@ func describePathKinds(tree *treeCache, stmt *googlesql.ASTDescribeStatement, pa
 
 	switch strings.ToUpper(object) {
 	case "COLUMN":
-		return false, isFrom
+		if isFrom {
+			return tableNamePath
+		}
+		return expressionPath
 	case "", "TABLE", "VIEW":
-		return isFrom, !isFrom
-	case "SCHEMA":
-		return true, false
-	default:
-		return isFrom, false
+		if !isFrom {
+			return tableNamePath
+		}
 	}
-}
-
-func isSchemaObjectType(id *googlesql.ASTIdentifier) bool {
-	if !nodeDefined(id) {
-		return false
-	}
-
-	object, _ := id.GetAsString()
-
-	return strings.EqualFold(object, "SCHEMA")
-}
-
-// Dataset names can be case-sensitive. IdentifierStyle cannot safely
-// rename a schema, including a schema targeted by a privilege statement.
-func isSchemaPath(tree *treeCache, path *googlesql.ASTPathExpression) bool {
-	switch stmt := tree.parent(path).(type) {
-	case *googlesql.ASTShowStatement, *googlesql.ASTCreateSchemaStatement, *googlesql.ASTAlterSchemaStatement,
-		*googlesql.ASTCreateExternalSchemaStatement, *googlesql.ASTAlterExternalSchemaStatement:
-		return true
-	case *googlesql.ASTDropStatement:
-		kind, _ := stmt.SchemaObjectKind()
-
-		return kind == googlesql.SchemaObjectKindKSchema || kind == googlesql.SchemaObjectKindKExternalSchema
-	case *googlesql.ASTUndropStatement:
-		kind, _ := stmt.SchemaObjectKind()
-
-		return kind == googlesql.SchemaObjectKindKSchema || kind == googlesql.SchemaObjectKindKExternalSchema
-	case *googlesql.ASTRenameStatement:
-		id, _ := stmt.Identifier()
-
-		return isSchemaObjectType(id)
-	case *googlesql.ASTDescribeStatement:
-		schema, _ := describePathKinds(tree, stmt, path)
-
-		return schema
-	case *googlesql.ASTGrantStatement, *googlesql.ASTRevokeStatement:
-		parts := selectChildrenOfType[*googlesql.ASTIdentifier](tree, stmt)
-
-		return len(parts) == 1 && isSchemaObjectType(parts[0])
-	}
-
-	return false
+	return catalogNamePath
 }
 
 func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerData) {
@@ -1587,10 +1602,13 @@ func (p *printer) visitPathExpression(n *googlesql.ASTPathExpression, d printerD
 	// path follows the table style, including its identifier fallback.
 	opts := p.fmt.opts
 	styleIdentifiers := opts.IdentifierStyle == LowerCase || opts.IdentifierStyle == UpperCase
-	if (styleIdentifiers || opts.PseudoColumnStyle != Unspecified) && isSchemaPath(p.tree, n) {
-		d.rawIdentifiers = true
+	styleTables := styleIdentifiers || opts.TableNameStyle != Unspecified
+	var tablePath bool
+	if !d.rawIdentifiers && (styleTables || opts.PseudoColumnStyle != Unspecified) {
+		kind := classifyPath(p.tree, n)
+		d.rawIdentifiers = kind == catalogNamePath
+		tablePath = styleTables && kind == tableNamePath
 	}
-	tablePath := !d.rawIdentifiers && (opts.TableNameStyle != Unspecified || styleIdentifiers) && isTablePath(p.tree, n)
 
 	if !p.hasComments() {
 		// Pre-populate span before printOpenParenIfNeeded so isParenthesized

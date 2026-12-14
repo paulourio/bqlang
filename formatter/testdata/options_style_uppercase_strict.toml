@@ -112,7 +112,7 @@ FROM prodds.events
              SUM(GROSS_AMT) AS TOTAL_AMT, GROUP BY REGION_CD
 |> ORDER BY TOTAL_AMT DESC;
 
-GRAPH PRODDS.FinGraph
+GRAPH ProdDs.FinGraph
 MATCH (P:PERSON)-[:OWNS]->(A:ACCOUNT)
 RETURN P.name       AS OWNER_NM,
        A.account_id AS ACCT_ID;

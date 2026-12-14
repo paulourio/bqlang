@@ -353,7 +353,7 @@ func (p *printer) visitAlterRowAccessPolicyStatement(n *googlesql.ASTAlterRowAcc
 	}
 
 	if name, _ := n.Name(); nodeDefined(name) {
-		p.accept(name, d)
+		p.accept(name, d.withRawIdentifiers())
 	}
 
 	p.print(p.keyword("ON"))
@@ -741,7 +741,7 @@ func (p *printer) visitCreateRowAccessPolicyStatement(n *googlesql.ASTCreateRowA
 	fu, _ := n.FilterUsing()
 
 	if nodeDefined(name) {
-		p.accept(name, d)
+		p.accept(name, d.withRawIdentifiers())
 	}
 
 	p.println("")
@@ -1559,7 +1559,12 @@ func (p *printer) visitFunctionDeclaration(n *googlesql.ASTFunctionDeclaration, 
 
 	fnName, _ := n.Name()
 	fnParams, _ := n.Parameters()
-	name := p.function(p.toString(fnName, d))
+	name := p.rawPathString(fnName, d)
+	// A qualified declaration always names a user routine, even when
+	// the same spelling would identify a built-in at a call site.
+	if !strings.ContainsRune(name, '.') {
+		name = p.function(name)
+	}
 	params := p.toString(fnParams, d)
 
 	if isSimpleFunctionParameters(p.tree, fnParams, p.fmt.opts.MaxParamsForSingleLineFunction) {
@@ -2152,7 +2157,11 @@ func (p *printer) printDropNamedObject(
 ) {
 	p.moveBefore(n)
 	p.print(p.keyword(dropKeyword(ifExists, kind)))
-	p.accept(name, d)
+	if _, policy := n.(*googlesql.ASTDropRowAccessPolicyStatement); policy {
+		p.accept(name, d.withRawIdentifiers())
+	} else {
+		p.accept(name, d)
+	}
 
 	if nodeDefined(tbl) {
 		p.print(p.keyword("ON"))

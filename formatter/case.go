@@ -35,16 +35,16 @@ func FormatKeyword(text string, opts *PrintOptions) string {
 }
 
 // FormatFunction formats a SQL function name according to FunctionCatalog,
-// BuiltinFunctionNameStyle, and FunctionNameStyle in opts. Backtick-quoted
-// segments in qualified names are preserved verbatim.
+// BuiltinFunctionNameStyle, and FunctionNameStyle in opts. Qualified user-defined
+// routines retain their spelling because catalog names may be case-sensitive.
 func FormatFunction(name string, opts *PrintOptions) string {
 	if len(name) == 0 {
 		return name
 	}
 
 	opts = effectivePrintOptions(opts)
-	if opts.FunctionCatalog == BigQueryCatalog {
-		if canon := lookupBuiltinFunction(name); canon != "" {
+	if canon := lookupBuiltinFunction(name); canon != "" {
+		if opts.FunctionCatalog == BigQueryCatalog {
 			switch opts.BuiltinFunctionNameStyle {
 			case AsIs:
 				return name
@@ -55,6 +55,8 @@ func FormatFunction(name string, opts *PrintOptions) string {
 			default:
 			}
 		}
+	} else if strings.ContainsRune(name, '.') {
+		return name
 	}
 
 	return applyCaseToPath(name, opts.FunctionNameStyle)

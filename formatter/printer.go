@@ -552,10 +552,14 @@ func (p *printer) toString(n googlesql.ASTNode, d printerData) string {
 	return pp.String()
 }
 
-func (p *printer) rawPathString(n googlesql.ASTNode, d printerData) string {
+func (d printerData) withRawIdentifiers() printerData {
 	d.rawIdentifiers = true
 
-	return p.toString(n, d)
+	return d
+}
+
+func (p *printer) rawPathString(n googlesql.ASTNode, d printerData) string {
+	return p.toString(n, d.withRawIdentifiers())
 }
 
 func (p *printer) toTrimmedString(n googlesql.ASTNode, d printerData) string {

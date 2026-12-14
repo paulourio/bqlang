@@ -182,13 +182,17 @@ func TestFormatFunctionMixedBackticksAndQualified(t *testing.T) {
 
 	optsUpperFn := formatter.DefaultPrintOptions()
 	optsUpperFn.FunctionNameStyle = formatter.UpperCase
-	assert.Equal(t, "`SAFE`.COUNTIF", formatter.FormatFunction("`SAFE`.countif", optsUpperFn))
-	assert.Equal(t, "MY_DS.`MyUDF`", formatter.FormatFunction("my_ds.`MyUDF`", optsUpperFn))
+	assert.Equal(t, "`SAFE`.countif", formatter.FormatFunction("`SAFE`.countif", optsUpperFn))
+	assert.Equal(t, "my_ds.`MyUDF`", formatter.FormatFunction("my_ds.`MyUDF`", optsUpperFn))
 
 	optsLowerFn := formatter.DefaultPrintOptions()
 	optsLowerFn.FunctionNameStyle = formatter.LowerCase
-	assert.Equal(t, "`SAFE`.countif", formatter.FormatFunction("`SAFE`.COUNTIF", optsLowerFn))
-	assert.Equal(t, "my_ds.`MyUDF`", formatter.FormatFunction("MY_DS.`MyUDF`", optsLowerFn))
+	assert.Equal(t, "`SAFE`.COUNTIF", formatter.FormatFunction("`SAFE`.COUNTIF", optsLowerFn))
+	assert.Equal(t, "MY_DS.`MyUDF`", formatter.FormatFunction("MY_DS.`MyUDF`", optsLowerFn))
+
+	optsLowerFn.FunctionCatalog = formatter.EmptyCatalog
+	assert.Equal(t, "net.host", formatter.FormatFunction("NET.HOST", optsLowerFn))
+	assert.Equal(t, "Demo.COUNT", formatter.FormatFunction("Demo.COUNT", optsLowerFn))
 
 	optsUpperType := &formatter.PrintOptions{TypeStyle: formatter.UpperCase}
 	assert.Equal(t, "MY_DS.`MyType`", formatter.FormatType("my_ds.`MyType`", optsUpperType))

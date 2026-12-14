@@ -382,21 +382,21 @@ func TestRegressions(t *testing.T) {
 			opts,
 		)
 		require.NoError(t, err)
-		assert.Contains(t, gotPolicy, "POLICY mypol")
+		assert.Contains(t, gotPolicy, "POLICY MyPol")
 		assert.Contains(t, gotPolicy, "ON MyDataset.MyTable")
 
 		gotIdx, err := formatter.Format("CREATE SEARCH INDEX MyIdx ON MyDataset.MyTable (ALL COLUMNS)", opts)
 		require.NoError(t, err)
-		assert.Contains(t, gotIdx, "INDEX myidx")
+		assert.Contains(t, gotIdx, "INDEX MyIdx")
 		assert.Contains(t, gotIdx, "ON MyDataset.MyTable")
 
 		gotDropIdx, err := formatter.Format("DROP SEARCH INDEX MyIdx ON MyDataset.MyTable", opts)
 		require.NoError(t, err)
-		assert.Equal(t, "DROP SEARCH INDEX myidx ON MyDataset.MyTable\n", gotDropIdx)
+		assert.Equal(t, "DROP SEARCH INDEX MyIdx ON MyDataset.MyTable\n", gotDropIdx)
 
 		gotAlterIdx, err := formatter.Format("ALTER SEARCH INDEX MyIdx ON MyDataset.MyTable REBUILD", opts)
 		require.NoError(t, err)
-		assert.Contains(t, gotAlterIdx, "INDEX myidx ON MyDataset.MyTable")
+		assert.Contains(t, gotAlterIdx, "INDEX MyIdx ON MyDataset.MyTable")
 	})
 
 	t.Run("NewlineBeforeClause false does not append clauses onto trailing line comments", func(t *testing.T) {
@@ -682,7 +682,7 @@ func TestRegressions(t *testing.T) {
 		got, err := formatter.Format(sql, opts)
 		require.NoError(t, err)
 		assert.Contains(t, got, "show materialized views from MyCatalog.MyDb;")
-		assert.Contains(t, got, "describe index myidx;")
+		assert.Contains(t, got, "describe index MyIdx;")
 		assert.Contains(t, got, "rename table MyDs.OldTbl to MyDs.NewTbl;")
 		assert.Contains(t, got, "create approx view MyDs.ApproxV")
 		assert.Contains(t, got, "new MYPROTO(1 as a, 2 as (b.c))")

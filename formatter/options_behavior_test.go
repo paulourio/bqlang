@@ -774,7 +774,7 @@ func TestPrintOptionsFunctionCatalogAndCasing(t *testing.T) {
 			o.FunctionNameStyle = formatter.UpperCase
 		}))
 		assert.Equal(t,
-			"SELECT COUNT(x),\n       MY_CUSTOM_UDF(x),\n       MY_DS.MY_UDF(x),\n       `KeepFn`(x)\n  FROM t\n",
+			"SELECT COUNT(x),\n       MY_CUSTOM_UDF(x),\n       my_ds.My_Udf(x),\n       `KeepFn`(x)\n  FROM t\n",
 			upper,
 		)
 
@@ -784,7 +784,7 @@ func TestPrintOptionsFunctionCatalogAndCasing(t *testing.T) {
 			o.FunctionNameStyle = formatter.LowerCase
 		}))
 		assert.Equal(t,
-			"SELECT COUNT(x),\n       my_custom_udf(x),\n       my_ds.my_udf(x),\n       `KeepFn`(x)\n  FROM t\n",
+			"SELECT COUNT(x),\n       my_custom_udf(x),\n       my_ds.My_Udf(x),\n       `KeepFn`(x)\n  FROM t\n",
 			lower,
 		)
 
@@ -1195,8 +1195,8 @@ func TestPrintOptionsCasing(t *testing.T) {
 				{
 					name:      "property_graph_element_table",
 					sql:       "CREATE PROPERTY GRAPH MyGraph NODE TABLES (MyDs.PersonTbl KEY (Id))",
-					wantUpper: "CREATE PROPERTY GRAPH mygraph\n  NODE TABLES (\n    MYDS.PERSONTBL\n      KEY (id)\n  )\n",
-					wantLower: "CREATE PROPERTY GRAPH MYGRAPH\n  NODE TABLES (\n    myds.persontbl\n      KEY (ID)\n  )\n",
+					wantUpper: "CREATE PROPERTY GRAPH MyGraph\n  NODE TABLES (\n    MYDS.PERSONTBL\n      KEY (id)\n  )\n",
+					wantLower: "CREATE PROPERTY GRAPH MyGraph\n  NODE TABLES (\n    myds.persontbl\n      KEY (ID)\n  )\n",
 				},
 				{
 					name:      "alter_table_rename_to",
@@ -1219,8 +1219,8 @@ func TestPrintOptionsCasing(t *testing.T) {
 				{
 					name:      "create_search_index_does_not_style_index_name",
 					sql:       "CREATE SEARCH INDEX MyIdx ON MyDs.IndexedTbl (ALL COLUMNS)",
-					wantUpper: "CREATE SEARCH INDEX myidx\nON MYDS.INDEXEDTBL(ALL COLUMNS)\n",
-					wantLower: "CREATE SEARCH INDEX MYIDX\nON myds.indexedtbl(ALL COLUMNS)\n",
+					wantUpper: "CREATE SEARCH INDEX MyIdx\nON MYDS.INDEXEDTBL(ALL COLUMNS)\n",
+					wantLower: "CREATE SEARCH INDEX MyIdx\nON myds.indexedtbl(ALL COLUMNS)\n",
 				},
 				{
 					name:      "drop_table_vs_drop_schema",
