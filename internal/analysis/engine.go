@@ -298,6 +298,7 @@ type docEntry struct {
 	semanticBytes   int64 // current token cache and unique pages from delta history
 
 	closed        bool
+	hibernated    bool
 	retainedBytes int64
 	lastUsedSeq   atomic.Uint64
 }
@@ -408,6 +409,7 @@ func (entry *docEntry) hibernateLocked(keepDeltaHistory bool) int {
 		entry.lkgSnap.cost.clear()
 	}
 
+	entry.hibernated = true
 	entry.lineIdx = nil
 	entry.tokens = nil
 	entry.triggerMask = 0
@@ -464,7 +466,7 @@ type cachedAST struct {
 	symbolsDone bool
 
 	lastPass uint64
-	estBytes int
+	estBytes int // Base estimate plus any cached outline.
 }
 
 func (c *cachedAST) lastUsedPass() uint64 {
@@ -483,9 +485,6 @@ func (c *cachedAST) estimatedBytes() int {
 	total := c.estBytes
 	if c.flatAST != nil {
 		total += c.flatAST.EstimatedBytes()
-	}
-	if c.symbolsDone {
-		total += cap(c.symbols) * 96
 	}
 
 	return total
@@ -1201,7 +1200,7 @@ func (e *Engine) lineIndexLocked(entry *docEntry) (*syntax.LineIndex, bool) {
 		return entry.lineIdx, false
 	}
 	idx := syntax.NewLineIndex(entry.text)
-	if entry.retainedBytes == 0 || entry.closed {
+	if entry.hibernated || entry.closed {
 		return idx, false
 	}
 	entry.lineIdx = idx
@@ -1310,13 +1309,12 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	entry.beginCachePass(len(spans))
 
 	var (
-		ss             *scriptState
-		pass           statementPass
-		branches       []BranchAnalysis
-		lintBranches   []linter.PreparedBranch
-		hasPending     bool
-		hasUnresolved  bool
-		freshWASMBytes int
+		ss            *scriptState
+		pass          statementPass
+		branches      []BranchAnalysis
+		lintBranches  []linter.PreparedBranch
+		hasPending    bool
+		hasUnresolved bool
 	)
 
 	maxPinned := e.maxPinnedWASMHandles()
@@ -1334,7 +1332,6 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 		}
 		prewarmBrokenStatementTables(entry.cfg.Store, pass.statements)
 		branches, lintBranches = e.analyzeBranchesLocked(entry, proj)
-		freshWASMBytes = pass.freshWASMBytes + entry.endCachePass(maxPinned)
 		hasPending, hasUnresolved = collectCatalogStatus(ss, pass.statements)
 		if ss != nil {
 			e.catalogBuilds.Add(ss.CatalogBuilds())
@@ -1410,6 +1407,9 @@ func (e *Engine) analyzeEntryLocked(entry *docEntry) {
 	}
 
 	snap.Diagnostics = e.computeDiagnostics(snap)
+	// Include scope indexes built lazily by diagnostics in this pass's
+	// cache estimates. Pruning only drops Go references under entry.mu.
+	freshWASMBytes := pass.freshWASMBytes + entry.endCachePass(maxPinned)
 
 	if allParsed {
 		// All statements parsed cleanly; release any prior LKG snapshot immediately

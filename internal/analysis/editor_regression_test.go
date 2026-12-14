@@ -2,7 +2,9 @@ package analysis
 
 import (
 	"strings"
+	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -199,6 +201,114 @@ func TestPendingEditBatchBounds(t *testing.T) {
 	}
 }
 
+func TestOutlineRetainedOnce(t *testing.T) {
+	const uri = "untitled:outline"
+	const stmt = "BEGIN DECLARE a, b INT64; END;"
+	eng := newSymbolTestEngine(t)
+	require.NoError(t, eng.OpenDocument(uri, stmt+stmt, 1, nil))
+	defer eng.CloseDocument(uri)
+	snap, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	entry := snap.entry
+	require.Len(t, snap.snap.Statements, 2)
+	require.Same(t, snap.snap.Statements[0].astEntry, snap.snap.Statements[1].astEntry)
+	before := eng.RetainedCacheBytes()
+	astBefore := entry.astCacheBytes
+	ast := snap.snap.Statements[0].astEntry
+	estimateBefore := ast.estimatedBytes()
+	var wg sync.WaitGroup
+	var results [8][]DocumentSymbol
+	var errs [8]error
+	for i := range results {
+		wg.Go(func() { results[i], errs[i] = snap.DocumentSymbols(t.Context()) })
+	}
+	wg.Wait()
+	for i := range results {
+		require.NoError(t, errs[i])
+		require.Len(t, results[i], 2)
+		require.Equal(t, results[0], results[i])
+	}
+	require.EqualValues(t, 1, eng.symbolWalks.Load())
+	outline := snap.snap.Statements[0].astEntry.symbols
+	children := outline[0].children
+	vars := children[0].vars
+	require.Len(t, vars, 2)
+	delta := int64(cap(outline)+cap(children))*int64(unsafe.Sizeof(stmtSymbol{})) + int64(cap(vars))*int64(unsafe.Sizeof(stmtSymbolVar{}))
+	require.Equal(t, before+delta, eng.RetainedCacheBytes())
+	require.Equal(t, astBefore+delta, entry.astCacheBytes)
+	require.Equal(t, int64(estimateBefore)+delta, int64(ast.estimatedBytes()))
+
+	var total int64
+	for _, cached := range entry.astCache {
+		total += int64(cached.estimatedBytes())
+	}
+	require.Equal(t, total, entry.astCacheBytes)
+}
+
+func TestOutlineBudget(t *testing.T) {
+	for _, over := range []int64{0, 1} {
+		eng := newSymbolTestEngine(t)
+		const uri = "untitled:outline"
+		const idle = "untitled:idle"
+		require.NoError(t, eng.OpenDocument(idle, "SELECT 1", 1, nil))
+		require.NoError(t, eng.OpenDocument(uri, "CREATE TEMP TABLE item_fact AS SELECT 1 AS item_id", 1, nil))
+		idleEntry, ok := eng.lookupEntry(idle)
+		require.True(t, ok)
+		before := eng.RetainedCacheBytes()
+		want := before + int64(unsafe.Sizeof(stmtSymbol{}))
+		eng.SetMaxRetainedCacheBytes(want - over)
+		syms, err := eng.DocumentSymbols(t.Context(), uri)
+		require.NoError(t, err)
+		require.Len(t, syms, 1)
+		require.Equal(t, over == 1, idleEntry.hibernated)
+		if over == 0 {
+			require.Equal(t, want, eng.RetainedCacheBytes())
+		} else {
+			require.Less(t, eng.RetainedCacheBytes(), before)
+		}
+		eng.CloseDocument(idle)
+		eng.CloseDocument(uri)
+	}
+}
+
+func TestHeldOutlineAfterEviction(t *testing.T) {
+	const uri = "untitled:held"
+	const sql = "DECLARE item_id INT64;"
+	eng := newSymbolTestEngine(t)
+	require.NoError(t, eng.OpenDocument(uri, sql, 1, nil))
+	held, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	check := func() {
+		t.Helper()
+		before := eng.RetainedCacheBytes()
+		syms, readErr := held.DocumentSymbols(t.Context())
+		require.NoError(t, readErr)
+		require.Len(t, syms, 1)
+		require.Equal(t, "item_id", syms[0].Name)
+		require.False(t, held.snap.Statements[0].astEntry.symbolsDone)
+		require.Equal(t, before, eng.RetainedCacheBytes())
+	}
+	require.NoError(t, eng.ChangeDocument(uri, 2, []syntax.TextChange{{Text: "SELECT 1"}}))
+	check()
+	eng.SetMaxRetainedCacheBytes(1)
+	check()
+	require.NoError(t, eng.ApplyChanges(uri, 3, nil))
+	entry := held.entry
+	require.Error(t, entry.applyChangesLocked(4, []syntax.TextChange{{Text: sql}}, 1))
+	_, ok := eng.LineIndex(uri)
+	require.True(t, ok)
+	require.True(t, entry.hibernated)
+	require.Nil(t, entry.lineIdx)
+	require.NoError(t, eng.ApplyChanges(uri, 4, []syntax.TextChange{{Text: sql}}))
+	require.False(t, entry.hibernated)
+	fresh, err := eng.Snapshot(uri)
+	require.NoError(t, err)
+	require.NotSame(t, fresh.snap.Statements[0].astEntry, held.snap.Statements[0].astEntry)
+	check()
+	eng.CloseDocument(uri)
+	check()
+}
+
 func TestRootCompletionAndScannedTableCache(t *testing.T) {
 	eng := newSymbolTestEngine(t)
 	meta := makeMemoSizedTable("item_fact", 1, 123, false)
@@ -229,4 +339,26 @@ func TestRootCompletionAndScannedTableCache(t *testing.T) {
 	got := refreshScannedTables(snap, scanned)
 	require.EqualValues(t, 123, got[0].NumBytes)
 	require.Equal(t, scanned[1:], got[1:])
+}
+
+func TestOutlineNameStorage(t *testing.T) {
+	eng := newSymbolTestEngine(t)
+	const uri = "untitled:joined"
+	for _, prefix := range []string{"", "ds.", "proj.ds."} {
+		name := prefix + strings.Repeat("z", 64<<10)
+		require.NoError(t, eng.OpenDocument(uri, "CREATE TABLE "+name+" AS SELECT 1 AS item_id", 1, nil))
+		before := eng.RetainedCacheBytes()
+		want := int64(unsafe.Sizeof(stmtSymbol{}))
+		if prefix != "" {
+			want += int64(len(name))
+		}
+		for range 2 {
+			syms, err := eng.DocumentSymbols(t.Context(), uri)
+			require.NoError(t, err)
+			require.Len(t, syms, 1)
+			require.Equal(t, name, syms[0].Name)
+			require.Equal(t, want, eng.RetainedCacheBytes()-before)
+		}
+		eng.CloseDocument(uri)
+	}
 }

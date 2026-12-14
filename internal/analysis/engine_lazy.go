@@ -93,6 +93,9 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	entry.version = version
 	entry.text = batch.text
 	entry.lineIdx = batch.index
+	if batch.index != nil {
+		entry.hibernated = false
+	}
 	entry.dirty = true
 	entry.snapshot = nil
 
@@ -211,6 +214,7 @@ func (entry *docEntry) rescanIfDirtyLocked() {
 	entry.scannedLen, entry.sameHead, entry.sameTail = len(entry.text), len(entry.text), len(entry.text)
 	entry.projected = syntax.ProjectSQL(entry.text, entry.tokens)
 	entry.dirty = false
+	entry.hibernated = false
 }
 
 // rescanTokens scans the entry's text: from near the edits when its last

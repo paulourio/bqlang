@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/goccy/go-googlesql"
 
@@ -54,6 +55,7 @@ func flatLocalSpan(flat *sqlir.FlatAST, id uint32) localSpan {
 // document.
 type stmtSymbol struct {
 	shape    stmtSymbolShape
+	ownsName bool // Joined path names have their own backing storage.
 	name     string
 	detail   string
 	kind     SymbolKind
@@ -104,14 +106,22 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 	}
 
 	entry.mu.Lock()
+	before := entry.astCacheBytes
 	for _, st := range snap.Statements {
 		if st.ParseErr == nil && (st.FlatAST != nil || (st.astEntry != nil && st.astEntry.symbolsDone)) {
-			if syms := e.statementSymbolsLocked(st); len(syms) > 0 {
+			if syms := e.statementSymbolsLocked(entry, st); len(syms) > 0 {
 				symbols = append(symbols, placeStmtSymbols(snap, st, syms)...)
 			}
 		}
 	}
+	grew := entry.astCacheBytes != before
+	if grew {
+		e.refreshEntryRetainedBytesLocked(entry)
+	}
 	entry.mu.Unlock()
+	if grew {
+		e.enforceRetainedCacheBudget(entry.uri)
+	}
 
 	if len(symbols) > 1 {
 		slices.SortFunc(symbols, func(a, b DocumentSymbol) int {
@@ -126,9 +136,9 @@ func (s *Snapshot) DocumentSymbols(ctx context.Context) ([]DocumentSymbol, error
 }
 
 // statementSymbolsLocked returns the outline of st, walking its pure-Go FlatAST
-// only the first time its AST cache entry is asked. The caller holds entry.mu,
+// once per active AST cache entry. The caller holds entry.mu,
 // and the walk performs no WASM FFI crossings.
-func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
+func (e *Engine) statementSymbolsLocked(entry *docEntry, st *AnalyzedStatement) []stmtSymbol {
 	c := st.astEntry
 	if c != nil && c.symbolsDone {
 		return c.symbols
@@ -141,12 +151,29 @@ func (e *Engine) statementSymbolsLocked(st *AnalyzedStatement) []stmtSymbol {
 		syms = collectFlatStmtSymbols(st.FlatAST, 0)
 	}
 
-	if c != nil {
+	// A held snapshot can outlive a cache pass or even a same-hash
+	// reparse. Never grow the idle or detached cache on its behalf.
+	if c != nil && c.lastPass == entry.passSeq && entry.astCache[st.Hash] == c {
+		size := outlineBytes(syms)
+		c.estBytes += size
+		entry.astCacheBytes += int64(size)
 		c.symbols = syms
 		c.symbolsDone = true
 	}
 
 	return syms
+}
+
+func outlineBytes(syms []stmtSymbol) int {
+	size := cap(syms) * int(unsafe.Sizeof(stmtSymbol{}))
+	for i := range syms {
+		if syms[i].ownsName {
+			size += len(syms[i].name)
+		}
+		size += cap(syms[i].vars) * int(unsafe.Sizeof(stmtSymbolVar{}))
+		size += outlineBytes(syms[i].children)
+	}
+	return size
 }
 
 func collectJinjaDocSymbols(snap *DocumentSnapshot) []DocumentSymbol {
@@ -235,13 +262,14 @@ func namedFlatStmtSymbol(
 		return children
 	}
 
-	name := extractFlatNodeName(flat, nameID)
+	name, ownsName := extractFlatNodeName(flat, nameID)
 	if name == "" {
 		return children
 	}
 
 	return []stmtSymbol{{
 		shape:    stmtSymbolNamed,
+		ownsName: ownsName,
 		name:     name,
 		detail:   detail,
 		kind:     kind,
@@ -346,14 +374,15 @@ func childrenFlatStmtSymbols(flat *sqlir.FlatAST, id uint32) []stmtSymbol {
 	return out
 }
 
-func extractFlatNodeName(flat *sqlir.FlatAST, id uint32) string {
+func extractFlatNodeName(flat *sqlir.FlatAST, id uint32) (name string, owned bool) {
 	switch flat.Kind(id) {
 	case googlesql.ASTNodeKindAstIdentifier:
-		return flat.IdentName(id)
+		return flat.IdentName(id), false
 	case googlesql.ASTNodeKindAstPathExpression:
-		return strings.Join(flat.PathParts(id), ".")
+		parts := flat.PathParts(id)
+		return strings.Join(parts, "."), len(parts) > 1
 	default:
-		return ""
+		return "", false
 	}
 }
 
