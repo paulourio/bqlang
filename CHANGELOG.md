@@ -2,6 +2,40 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.31.0] - 2026-12-14
+
+### Added
+
+- With `bigquery_api` and `cost_estimation_enabled` on, the language server checks local semantic diagnostics against BigQuery's free dry run. A dry run that BigQuery accepts, or rejects only for a missing partition filter (reported by `BQP001`), removes the local semantic errors; a rejection replaces them with BigQuery's error at its reported line and column. Statements that are not cost-estimated, such as `BEGIN ... END` scripts and DDL, get a dry run only when they have local semantic errors. Authentication, network and pending states leave local diagnostics unchanged.
+
+### Fixed
+
+- The GoogleSQL language options enable `NULLS FIRST` and `NULLS LAST` in `ORDER BY` and 26 other features that BigQuery accepts, among them `GROUP BY` on `STRUCT` and `ARRAY`, `DECIMAL` and `BIGDECIMAL` aliases, mixed-type `CONCAT` and `||`, adjacent string literals, CTAS column lists, `AGGREGATION_THRESHOLD`, `CLONE DATA` and `ARRAY_FIRST_N`. Valid queries that use them no longer get semantic errors.
+- The catalog bridge resolves stored scalar and aggregate UDFs and table functions from their `returnType`, `returnTableType` and table arguments, and adds BigQuery's built-in table functions (`EXTERNAL_QUERY`, `APPENDS`, `CHANGES`, `GAP_FILL`, `RANGE_SESSIONIZE`, `AI.*` and the `ML.*` inspection and prediction functions). External tables expose `_FILE_NAME`.
+- `DECLARE` without a type takes the type of its `DEFAULT` expression, and statements with positional `?` parameters are analyzed in positional mode. Mixing `?` and `@name` parameters is still an error.
+- Rule `BQC004` accepts BigQuery's standard transaction block: `BEGIN TRANSACTION` first in the `BEGIN` block (after literal `DECLARE` statements only) and nothing that can fail after `COMMIT TRANSACTION` or `ROLLBACK TRANSACTION`.
+- Rules `ST02` and `ST04` offer their rewrite only when the compared `CASE` operands are token-for-token equal. Before, operands that differed in window modifiers, JSON keys or positional parameters could be merged, changing the query's result.
+- The formatter keeps the case of dataset paths, schema targets, possible JSON keys, catalog objects (models, connections, property graphs, policies, indexes) and qualified user routines when it applies identifier and function styles. Recognized built-ins and table references are styled as before. Before, a style could change the target of statements such as `DROP SCHEMA`.
+- The formatter keeps Jinja conditional suffixes in a `SELECT` list intact, trailing commas included, so neither rendered branch gains a spurious `AS`. A comment after a wrapped trailing comma stays in place on the next pass.
+- The formatter rejects negative or excessive indentation, checks output size before it grows the output, and reports input it cannot print instead of dropping it silently. Comment-only input is kept.
+- Catalog lookups fold only project IDs. Datasets and tables that differ only in case stay distinct in SQL analysis, listings, refresh watermarks, access tombstones and wildcard rechecks; the folded public lookup returns a match only when one spelling exists.
+- Static schemas (`schema_dirs` and direct inserts) share one memory budget. A file over 8 MiB, a walk cut at its entry or depth limit, or a table over the budget is reported as an error by `bqlint` and as a warning by the language server, naming the skipped path or table. A replacement over the budget keeps the previous table.
+- Metadata refreshes that hit a row or page cap resume from a tie-breaking cursor across restarts, so rows with equal timestamps are not skipped. A capped `__TABLES__` batch keeps its cursor until every dataset in it is read, and refreshes rotate through remaining locations and fallback datasets. A dataset found in both caches is counted once.
+- A table lookup that sees a stale entry while another request refreshes it no longer starts a second fetch. The method `RefreshTable` still forces a fetch.
+- The CLI and the language server include the external column source and partition in their shared store key, so stores are not reused across those settings.
+- Offline cost estimates count case-distinct tables separately and label totals with unknown table sizes as partial in diagnostics and tooltips, instead of reporting them as a complete upper bound.
+- The language server ends the session with a resynchronization error when it can no longer hold queued incremental edits, instead of applying later edits to stale text, and names the document in the warning. On end of input or `shutdown` it releases pending client calls and drains in-flight requests, so it cannot deadlock waiting for a client.
+- Language server replies stay within bounds: document table replies budget nested fields, references and metadata across the whole reply and mark omissions, and oversized JSON-RPC request IDs get a reply with a null ID.
+- Folder walks enforce their entry limit while reading each directory, and `bqlint` applies the file size limit to SQL read from standard input.
+- Cached lint fixes copy their replacement text, so a cached fix no longer keeps its whole source document in memory. The editor cache counts lazily built outlines, scope indexes and shared token pages once, and an evicted document's state is not restored by a late read.
+- Editor ranges that end at a file's last line work when the file's length falls exactly on a line-index chunk boundary.
+
+### Changed
+
+- Catalog search copies labels only for returned hits and sorts compact records, cutting allocations for a search over 1,000 labeled tables from 3,069 to 1,069. Long-key table lookups no longer allocate, and repeated lookups with a non-matching case read SQLite once.
+- Fuzzy catalog search adds a 48-lane AVX2 kernel and unrolls the NEON kernel for long terms. Measured end-to-end search time fell 12.5% for 48-character queries on an i9-13900K, and 15% to 26% for 24- to 64-character queries on an Apple M4. Short queries are unchanged.
+- Runs of equal-width ASCII edits reuse text storage and line offsets, so 256 one-byte edits to a 256 KiB document allocate 0.5 MB instead of 67 MB.
+
 ## [1.30.0] - 2026-12-11
 
 ### Added
