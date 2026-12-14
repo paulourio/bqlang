@@ -147,7 +147,9 @@ func scanLineChunk(seg string, chunkStart, capHint int, includeFinalLine bool) (
 			lineStart = i
 			nonASCII = false
 
-			if len(lines) >= lineChunkTarget {
+			// At EOF the scan must append the trailing empty line here.
+			// The outer loop has no remaining byte to start another chunk.
+			if len(lines) >= lineChunkTarget && i < len(seg) {
 				return &lineChunk{lines: lines, byteLen: i - chunkStart}, i
 			}
 
