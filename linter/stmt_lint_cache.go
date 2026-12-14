@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"weak"
@@ -109,6 +110,11 @@ func (c *stmtLintCache) get(key stmtLintCacheKey, resolved []*sqlir.FlatResolved
 
 func (c *stmtLintCache) put(key stmtLintCacheKey, resolved []*sqlir.FlatResolved, findings []rules.Finding) {
 	maxEntries, maxBytes := c.limits()
+	entryBytes := estimateStmtLintEntryBytes(findings, max(0, len(resolved)-1))
+	if entryBytes > maxBytes/2 {
+		return
+	}
+
 	cloned := cloneFindings(findings)
 	var rest []weak.Pointer[sqlir.FlatResolved]
 	if len(resolved) > 1 {
@@ -116,11 +122,6 @@ func (c *stmtLintCache) put(key stmtLintCacheKey, resolved []*sqlir.FlatResolved
 		for i := 1; i < len(resolved); i++ {
 			rest[i-1] = weak.Make(resolved[i])
 		}
-	}
-
-	entryBytes := estimateStmtLintEntryBytes(cloned, len(rest))
-	if entryBytes > maxBytes/2 {
-		return
 	}
 
 	c.mu.Lock()
@@ -266,6 +267,11 @@ func cloneFindings(src []rules.Finding) []rules.Finding {
 			fixes := make([]rules.FixSpec, len(f.Fixes))
 			for j, fx := range f.Fixes {
 				fx.Edits = slices.Clone(fx.Edits)
+				// A short replacement may be a slice of the entire input.
+				for k := range fx.Edits {
+					fx.Edits[k].NewText = strings.Clone(fx.Edits[k].NewText)
+				}
+
 				fx.SourceSpans = slices.Clone(fx.SourceSpans)
 				fixes[j] = fx
 			}
