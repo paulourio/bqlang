@@ -645,6 +645,7 @@ func TestFuzzyTierSIMDParity(t *testing.T) {
 		for _, name := range []string{
 			strings.ToUpper(term),
 			"xx_" + term + "_yy",
+			"xx_" + term + "_é" + term,
 			"prefix_" + strings.ReplaceAll(term, "_", "-Aa_") + "_tail",
 			strings.Repeat("a", n) + term,
 		} {

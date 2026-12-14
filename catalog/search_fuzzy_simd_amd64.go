@@ -62,6 +62,8 @@ func stepAVX2Tail(
 	return best.Max(nextEnd), nextEnd
 }
 
+// Clear the upper vector lanes before returning to scalar code, including
+// when a non-ASCII suffix forces the rune fallback in the middle of a scan.
 func (m *fuzzyMatcher) tierASCIIAVX2x16(name string, firstPos, n int) (int16, bool) {
 	term0 := archsimd.LoadInt16x16Array((*[16]int16)(m.asciiTerm16[:16]))
 	var zero, b0, e0 archsimd.Int16x16
@@ -74,6 +76,7 @@ func (m *fuzzyMatcher) tierASCIIAVX2x16(name string, firstPos, n int) (int16, bo
 	for k := firstPos; k < len(name); k++ {
 		ch := name[k]
 		if ch >= asciiRuneSelf {
+			archsimd.ClearAVXUpperBits()
 			return m.tierRune(name)
 		}
 		vLower := archsimd.BroadcastInt16x16(int16(asciiLowerByte(ch)))
@@ -86,6 +89,7 @@ func (m *fuzzyMatcher) tierASCIIAVX2x16(name string, firstPos, n int) (int16, bo
 
 	var out [16]int16
 	b0.StoreArray(&out)
+	archsimd.ClearAVXUpperBits()
 
 	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&15], true
 }
@@ -103,6 +107,7 @@ func (m *fuzzyMatcher) tierASCIIAVX2x32(name string, firstPos, n int) (int16, bo
 	for k := firstPos; k < len(name); k++ {
 		ch := name[k]
 		if ch >= asciiRuneSelf {
+			archsimd.ClearAVXUpperBits()
 			return m.tierRune(name)
 		}
 		vLower := archsimd.BroadcastInt16x16(int16(asciiLowerByte(ch)))
@@ -117,6 +122,7 @@ func (m *fuzzyMatcher) tierASCIIAVX2x32(name string, firstPos, n int) (int16, bo
 
 	var out [16]int16
 	b1.StoreArray(&out)
+	archsimd.ClearAVXUpperBits()
 
 	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&15], true
 }
@@ -136,6 +142,7 @@ func (m *fuzzyMatcher) tierASCIIAVX2x64(name string, firstPos, n int) (int16, bo
 	for k := firstPos; k < len(name); k++ {
 		ch := name[k]
 		if ch >= asciiRuneSelf {
+			archsimd.ClearAVXUpperBits()
 			return m.tierRune(name)
 		}
 		vLower := archsimd.BroadcastInt16x16(int16(asciiLowerByte(ch)))
@@ -151,12 +158,12 @@ func (m *fuzzyMatcher) tierASCIIAVX2x64(name string, firstPos, n int) (int16, bo
 		previous = ch
 	}
 
-	var out [16]int16
 	if n <= 48 {
-		b2.StoreArray(&out)
-	} else {
-		b3.StoreArray(&out)
+		b3 = b2
 	}
+	var out [16]int16
+	b3.StoreArray(&out)
+	archsimd.ClearAVXUpperBits()
 
 	return ordinarySearchTiers + maxFuzzyRunes*maxFuzzyRuneScore - out[(n-1)&15], true
 }
