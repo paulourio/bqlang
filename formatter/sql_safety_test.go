@@ -190,3 +190,41 @@ func TestCatalogPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestTrailingCommaControlSuffix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ prefix, yes, no, tail string }{
+		{"SELECT 1 ", "+ 1,", "", " FROM t"},
+		{"SELECT 1 ", "AS value_qty,", "", " FROM t"},
+		{"SELECT 1 ", "+ 1,", ",", " 2"},
+		{"SELECT 1 AS ", "x,", "y,", " 2"},
+		{"SELECT ", "1,", "", " 2"},
+		{"SELECT DISTINCT ", "1,", "", " 2"},
+		{"SELECT ALL ", "1,", "", " 2"},
+		{"SELECT 0, ", "1,", "", " 2"},
+	} {
+		block := "{% if enabled %} " + tc.yes + " "
+		if tc.no != "" {
+			block += "{% else %} " + tc.no + " "
+		}
+		block += "{% endif %}"
+		sql := tc.prefix + block + tc.tail
+		t.Run(sql, func(t *testing.T) {
+			t.Parallel()
+			got, err := formatter.Format(sql, nil)
+			require.NoError(t, err)
+			require.Contains(t, got, block)
+			again, err := formatter.Format(got, nil)
+			require.NoError(t, err)
+			assert.Equal(t, got, again)
+			for _, body := range []string{tc.yes, tc.no} {
+				rendered := strings.Replace(got, block, body, 1)
+				formatted, err := formatter.Format(rendered, nil)
+				require.NoError(t, err, rendered)
+				want, err := formatter.Format(tc.prefix+body+tc.tail, nil)
+				require.NoError(t, err)
+				assert.Equal(t, want, formatted)
+			}
+		})
+	}
+}

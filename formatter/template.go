@@ -61,7 +61,8 @@ func (t *templatePlaceholders) isControlSuffix(start, end int) bool {
 	}
 
 	ph := t.Placeholders[i]
-	return ph.PreStart <= start && end <= ph.PreEnd && end-start == len(ph.Token) && ph.RevertKind == revertInline &&
+	return ph.PreStart <= start && end <= ph.PreEnd && end-start == len(ph.Token) &&
+		(ph.RevertKind == revertInline || ph.RevertKind == revertTrailingComma) &&
 		(ph.Element.Kind == ast.TemplateIfBlock || ph.Element.Kind == ast.TemplateForBlock)
 }
 
