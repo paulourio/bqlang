@@ -1811,6 +1811,7 @@ func (s *Store) ListTables(project, dataset string) []*TableMeta {
 // MatchWildcardTable borrows a read-only cached table in (project, dataset)
 // whose table name begins with tablePrefix, falling back to the persistent disk
 // cache or enqueuing an asynchronous BigQuery discovery fetch on cache miss.
+// Dataset and prefix matching are case-sensitive.
 func (s *Store) MatchWildcardTable(project, dataset, tablePrefix string) (*TableMeta, bool) {
 	resolved := TableRef{Project: project, Dataset: dataset}.WithDefaults(
 		s.opts.DefaultProject,

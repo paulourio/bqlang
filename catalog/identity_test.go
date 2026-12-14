@@ -48,3 +48,34 @@ func TestOverlayKeepsDistinctPersistentNames(t *testing.T) {
 	_, ok = o.lookup([]string{"item"}, "proj", "demo")
 	require.True(t, ok)
 }
+
+func TestWildcardRecheckOnlyEvictsExactShards(t *testing.T) {
+	t.Parallel()
+	clock := newTimesClock()
+	s := newDiskOnlyStore(t, "", clock.now)
+	refs := []TableRef{
+		{Project: "proj", Dataset: "Demo", Table: "Item_01"},
+		{Project: "proj", Dataset: "Demo", Table: "item_01"},
+		{Project: "proj", Dataset: "demo", Table: "Item_01"},
+	}
+	s.mu.Lock()
+	for _, ref := range refs {
+		s.putLocked(&TableMeta{Ref: ref, Type: TableTypeTable}, clock.now(), false)
+	}
+	s.mu.Unlock()
+	clock.advance(2 * time.Minute)
+	ref := TableRef{Project: "PROJ", Dataset: "demo", Table: "item_*"}
+	require.False(t, s.CanRecheckTable(ref, time.Minute))
+	stats, err := s.RecheckTable(ref, time.Minute)
+	require.NoError(t, err)
+	require.Empty(t, stats)
+	ref.Dataset = "Demo"
+	require.True(t, s.CanRecheckTable(ref, time.Minute))
+	stats, err = s.RecheckTable(ref, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, 1, stats.Evicted)
+	for i, shard := range refs {
+		_, ok := s.BorrowTable(shard)
+		require.Equal(t, i != 1, ok)
+	}
+}

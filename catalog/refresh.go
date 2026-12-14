@@ -448,14 +448,14 @@ func (s *Store) evictRecheckOfflineLocked(
 		return 1
 	}
 
-	lowerPrefix := strings.ToLower(strings.TrimSuffix(resolved.Table, "*"))
+	prefix := strings.TrimSuffix(resolved.Table, "*")
 	evicted := 0
 	for k, e := range s.mem {
 		if e.static || !s.matchesWildcardDatasetLocked(e, resolved, now) {
 			continue
 		}
 
-		if !strings.HasPrefix(strings.ToLower(e.meta.Ref.Table), lowerPrefix) {
+		if !strings.HasPrefix(e.meta.Ref.Table, prefix) {
 			continue
 		}
 
@@ -506,39 +506,20 @@ func (s *Store) lookupRecheckEntryLocked(resolved TableRef, now time.Time) (cach
 
 func (s *Store) lookupWildcardRecheckEntryLocked(resolved TableRef, now time.Time) (cacheEntry, string, bool) {
 	prefix := strings.TrimSuffix(resolved.Table, "*")
-	lowerPrefix := strings.ToLower(prefix)
-
-	var (
-		exactEntry cacheEntry
-		exactKey   string
-		exactFound bool
-		foldEntry  cacheEntry
-		foldKey    string
-		foldFound  bool
-	)
+	var best cacheEntry
+	var bestKey string
 
 	for key, entry := range s.mem {
-		if !s.matchesWildcardDatasetLocked(entry, resolved, now) {
+		if !s.matchesWildcardDatasetLocked(entry, resolved, now) || !strings.HasPrefix(entry.meta.Ref.Table, prefix) {
 			continue
 		}
 
-		table := entry.meta.Ref.Table
-		if strings.HasPrefix(table, prefix) {
-			exactEntry, exactKey, exactFound = pickSmallerEntry(exactEntry, exactKey, exactFound, entry, key)
-
-			continue
-		}
-
-		if !exactFound && strings.HasPrefix(strings.ToLower(table), lowerPrefix) {
-			foldEntry, foldKey, foldFound = pickSmallerEntry(foldEntry, foldKey, foldFound, entry, key)
+		if best.meta == nil || key < bestKey {
+			best, bestKey = entry, key
 		}
 	}
 
-	if exactFound {
-		return exactEntry, exactKey, true
-	}
-
-	return foldEntry, foldKey, foldFound
+	return best, bestKey, best.meta != nil
 }
 
 func (s *Store) matchesWildcardDatasetLocked(entry cacheEntry, resolved TableRef, now time.Time) bool {
@@ -548,19 +529,5 @@ func (s *Store) matchesWildcardDatasetLocked(entry cacheEntry, resolved TableRef
 
 	ref := entry.meta.Ref
 
-	return strings.EqualFold(ref.Project, resolved.Project) && strings.EqualFold(ref.Dataset, resolved.Dataset)
-}
-
-func pickSmallerEntry(
-	best cacheEntry,
-	bestKey string,
-	hasBest bool,
-	cand cacheEntry,
-	candKey string,
-) (cacheEntry, string, bool) {
-	if !hasBest || cand.meta.Ref.FullName() < best.meta.Ref.FullName() {
-		return cand, candKey, true
-	}
-
-	return best, bestKey, hasBest
+	return strings.EqualFold(ref.Project, resolved.Project) && ref.Dataset == resolved.Dataset
 }
