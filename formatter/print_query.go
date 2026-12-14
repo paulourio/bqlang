@@ -1363,9 +1363,10 @@ func (p *printer) visitSelectList(n *googlesql.ASTSelectList, d printerData) {
 	if !singleLine && len(cols) > 0 &&
 		p.shouldPrintSelectListTrailingComma(n, cols) {
 		pp.print(",")
-	}
-
-	if len(cols) > 0 {
+		// The comma may have wrapped onto its own line on a previous pass.
+		// Attach comments relative to the comma in that case.
+		pp.movePastLine(n)
+	} else if len(cols) > 0 {
 		pp.movePastLine(cols[len(cols)-1])
 	}
 

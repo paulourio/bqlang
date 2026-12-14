@@ -72,3 +72,19 @@ func TestDescribePathStyles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "UNDROP SCHEMA _partitiondate", strings.TrimSpace(got))
 }
+
+func TestWrappedTrailingCommaComment(t *testing.T) {
+	t.Parallel()
+	opts := formatter.DefaultPrintOptions()
+	opts.SoftMaxColumns = 2
+	opts.ColumnListTrailingComma = formatter.Always
+	opts.MaxColumnsForSingleLineSelect = 0
+	opts.AlignTrailingComments = false
+	const sql = "SELECT * -- key,\nFROM `Samples`/*tablesample system (1 percent)*/\nWHERE ID = 1 -- 2\n"
+	got, err := formatter.Format(sql, opts)
+	require.NoError(t, err)
+	require.Contains(t, got, "-- key,")
+	again, err := formatter.Format(got, opts)
+	require.NoError(t, err)
+	assert.Equal(t, got, again)
+}
