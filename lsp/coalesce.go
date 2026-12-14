@@ -45,6 +45,21 @@ func parseDidChangeNotification(msg RPCMessage) (string, *DidChangeTextDocumentP
 	return params.TextDocument.URI, &params
 }
 
+// Only didChange needs decoding on the normal queue path. For other sync
+// messages extract the URI on overflow without copying the document text.
+func syncOverflowURI(msg RPCMessage, uri string) string {
+	if uri != "" {
+		return uri
+	}
+	var params struct {
+		TextDocument TextDocumentIdentifier `json:"textDocument"`
+	}
+	if json.Unmarshal(msg.Params, &params) != nil {
+		return ""
+	}
+	return params.TextDocument.URI
+}
+
 // mergeDidChangeParams appends next's incremental edits onto dst and advances
 // dst's version. If next contains a full-document replacement (Range == nil),
 // all preceding edits are superseded and discarded. Returns false when merging

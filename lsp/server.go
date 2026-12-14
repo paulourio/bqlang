@@ -952,7 +952,7 @@ func (s *Server) routeInboundMessage(
 				// no server request for a fresh copy of all affected documents.
 				// Stop reading before another delta can target the wrong text.
 				s.logger.ErrorContext(ctx, errSyncOverflow.Error(),
-					slog.String("method", msg.Method), slog.String("uri", uri),
+					slog.String("method", msg.Method), slog.String("uri", syncOverflowURI(msg, uri)),
 					slog.Int("limit", cmdQueue.maxSyncLen))
 				activeCancel()
 				serveCancel()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -47,6 +48,24 @@ func TestSyncOverflowStopsBeforeNextDelta(t *testing.T) {
 			require.Equal(t, "SELECT 100 AS a;", text)
 		}
 		cancel()
+	}
+}
+
+func TestSyncOverflowLogsDocument(t *testing.T) {
+	const uri = "untitled:overflow.sql"
+	for _, method := range []string{methodDidOpen, methodDidSave, methodDidClose} {
+		srv := newCoalesceTestServer(t)
+		var logs bytes.Buffer
+		srv.logger = slog.New(slog.NewTextHandler(&logs, nil))
+		q := newBoundedCommandQueueWithSyncLimit(1, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		tr := NewTransport(nil, io.Discard)
+		open := didOpenMsg(t, "untitled:full.sql", "SELECT 1")
+		require.Equal(t, readNext, srv.routeInboundMessage(ctx, tr, q, open, MessageKindNotification, cancel, cancel))
+		msg := notification(t, method, DidOpenTextDocumentParams{TextDocument: TextDocumentItem{URI: uri}})
+		require.Equal(t, readSyncOverflow, srv.routeInboundMessage(ctx, tr, q, msg, MessageKindNotification, cancel, cancel))
+		cancel()
+		require.Contains(t, logs.String(), "uri="+uri)
 	}
 }
 
