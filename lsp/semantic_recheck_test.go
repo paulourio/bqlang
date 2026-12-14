@@ -319,9 +319,11 @@ func TestSemanticRecheckFreshEntryNotRefetched(t *testing.T) {
 	// Advance only 30s (< 60s).
 	f.clk.Advance(30 * time.Second)
 
-	before := f.c.diagCount(f.uri)
 	f.edit(2, "SELECT missing_col FROM orders")
-	got := f.c.waitDiagnostics(f.uri, before)
+	// A catalog update can publish another set of diagnostics for version 1.
+	got := f.c.waitDiagMatching(f.uri, func(d lsp.PublishDiagnosticsParams) bool {
+		return d.Version != nil && *d.Version == 2
+	})
 	require.True(t, hasSemanticDiag(got.Diagnostics))
 
 	// Wait well past debounce window; no refetch may occur.

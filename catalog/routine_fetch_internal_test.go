@@ -90,7 +90,10 @@ func TestStoreRoutineFetchAndCallValidation(t *testing.T) {
 	opts.BigQueryAPIEnabled = true
 	opts.CacheDir = ""
 
-	store, err := NewStore(opts, WithRestClient(rest))
+	// The parallel subtests can resume after the 404 backoff expires.
+	// Keep the prefetched catalog at the instant this test is checking.
+	now := time.Now()
+	store, err := NewStore(opts, WithRestClient(rest), WithClock(func() time.Time { return now }))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 
