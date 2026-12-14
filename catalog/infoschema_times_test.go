@@ -1620,3 +1620,27 @@ func TestObjectTimesInferredCacheOverlap(t *testing.T) {
 	_, err = s.objectTimesTargets([]string{project}, nil)
 	require.ErrorIs(t, err, ErrObjectTimesUnavailable)
 }
+
+func TestDatasetFallbackCaseSensitive(t *testing.T) {
+	t.Parallel()
+	clock := newTimesClock()
+	s := newDiskOnlyStore(t, t.TempDir(), clock.now)
+	const project = "synthetic-project"
+	s.PutDatasetList(project, []DatasetSummary{
+		{Ref: DatasetRef{Project: project, Dataset: "Sales"}, Location: "US"},
+		{Ref: DatasetRef{Project: project, Dataset: "sales"}, Location: "US"},
+	})
+	target := liveColumnsTarget{project: project, location: "US"}
+	for _, scope := range []string{infoSchemaColumnsDatasetScope, storageDatasetScope, viewsDatasetScope} {
+		list := func() []string { return s.indexer.liveColumnsDatasets(project, target, clock.now(), scope) }
+		require.Equal(t, []string{"Sales", "sales"}, list())
+		s.indexer.putIndexMetaScope(scope, project, project, "Sales", errAccessDenied, clock.now())
+		require.Equal(t, []string{"sales"}, list())
+	}
+	for _, ds := range []string{"Sales", "sales"} {
+		s.writeWatermarkAfter(project, datasetTablesWatermarkKey(ds), timeNS(timesRecent), true, ds+"_fact")
+	}
+	for _, ds := range []string{"Sales", "sales"} {
+		require.Equal(t, ds+"_fact", s.readWatermark(project, datasetTablesWatermarkKey(ds)).lastKey)
+	}
+}

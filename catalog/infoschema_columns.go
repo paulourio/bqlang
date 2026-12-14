@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -675,11 +676,10 @@ func (idx *catalogIndexer) liveColumnsDatasets(billing string, t liveColumnsTarg
 			return
 		}
 
-		low := strings.ToLower(ds.Ref.Dataset)
-		if _, dup := seen[low]; dup {
+		if _, dup := seen[ds.Ref.Dataset]; dup {
 			return
 		}
-		seen[low] = struct{}{}
+		seen[ds.Ref.Dataset] = struct{}{}
 
 		if !idx.hasIndexMetaScope(tombstoneScope, billing, t.project, ds.Ref.Dataset, now) {
 			out = append(out, ds.Ref.Dataset)
@@ -837,6 +837,21 @@ func isAccessDenied(err error) bool {
 	return errors.Is(err, errAccessDenied) || errors.Is(err, ErrVPCServiceControls)
 }
 
+// index_meta folds keys to lowercase. Encode dataset names reversibly and
+// use a prefix outside the dataset alphabet to avoid old folded entries.
+func exactDatasetKey(dataset string) string {
+	return "#" + hex.EncodeToString([]byte(dataset))
+}
+
+func indexScopeKey(scope, key string) string {
+	switch scope {
+	case infoSchemaColumnsDatasetScope, storageDatasetScope, viewsDatasetScope:
+		return exactDatasetKey(key)
+	default:
+		return key
+	}
+}
+
 // hasIndexMetaScope reports whether index_meta holds an unexpired row for
 // (scope, billing, project, key), such as a tombstone.
 func (idx *catalogIndexer) hasIndexMetaScope(scope, billing, project, key string, now time.Time) bool {
@@ -844,7 +859,7 @@ func (idx *catalogIndexer) hasIndexMetaScope(scope, billing, project, key string
 		return false
 	}
 
-	row, ok := idx.store.disk.getIndexMeta(scope, strings.ToLower(billing), strings.ToLower(project), strings.ToLower(key))
+	row, ok := idx.store.disk.getIndexMeta(scope, billing, project, indexScopeKey(scope, key))
 
 	return ok && row.ExpiresAt > now.UnixNano()
 }
@@ -860,7 +875,7 @@ func (idx *catalogIndexer) putIndexMetaScope(scope, billing, project, key string
 		ScopeKind:    scope,
 		BillingLower: strings.ToLower(billing),
 		ProjectLower: strings.ToLower(project),
-		DatasetLower: strings.ToLower(key),
+		DatasetLower: indexScopeKey(scope, key),
 		Status:       "forbidden",
 		Reason:       err.Error(),
 		FetchedAt:    now.UnixNano(),

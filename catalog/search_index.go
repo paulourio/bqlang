@@ -151,11 +151,10 @@ func normalizeDatasetSummaries(project string, datasets []DatasetSummary) []Data
 			continue
 		}
 
-		lower := strings.ToLower(name)
-		if _, dup := seen[lower]; dup {
+		if _, dup := seen[name]; dup {
 			continue
 		}
-		seen[lower] = struct{}{}
+		seen[name] = struct{}{}
 
 		proj := strings.TrimSpace(ds.Ref.Project)
 		if proj == "" {

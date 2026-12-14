@@ -1089,10 +1089,10 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 
 	last := make(map[string]tableTimeRow, len(batch))
 	for _, r := range parsed {
-		last[strings.ToLower(r.dataset)] = r
+		last[r.dataset] = r
 	}
 	for i, ds := range batch {
-		r := last[strings.ToLower(ds)]
+		r := last[ds]
 		p.advance(datasetTablesWatermarkKey(ds), marks[i], max(r.times.created, r.times.modified), capped, r.table)
 	}
 
@@ -1100,7 +1100,7 @@ func (p *pairTimesRun) datasetTablesBatch(ctx context.Context, scope string, bat
 }
 
 func datasetTablesWatermarkKey(dataset string) string {
-	return "#tables#" + strings.ToLower(dataset)
+	return "#tables#" + exactDatasetKey(dataset)
 }
 
 // putIndexMetaScopeFor tombstones (scope, billing, project, key) for ttl.
