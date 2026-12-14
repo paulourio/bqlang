@@ -11,7 +11,6 @@ import (
 	"os"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2193,48 +2192,7 @@ func applyCLILSPOverrides(dst *bqconfig.LSPOptions, opts Options) {
 }
 
 func storeCacheKey(opts *bqconfig.LSPOptions) string {
-	if opts == nil {
-		return ""
-	}
-
-	return fmt.Sprintf(
-		"%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%d\x00%s",
-		opts.DefaultProject,
-		opts.DefaultDataset,
-		strings.Join(opts.SchemaDirs, "\x01"),
-		opts.BigQueryAPIEnabled,
-		opts.GcloudPath,
-		opts.CacheDir,
-		opts.CacheTTLSeconds,
-		formatProjectTTLCacheKey(opts.ProjectCacheTTLSeconds),
-	)
-}
-
-func formatProjectTTLCacheKey(m map[string]int) string {
-	if len(m) == 0 {
-		return ""
-	}
-
-	norm := bqconfig.NormalizeProjectCacheTTLs(m)
-	keys := make([]string, 0, len(norm))
-	for k := range norm {
-		keys = append(keys, k)
-	}
-
-	slices.Sort(keys)
-
-	var b strings.Builder
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte('\x01')
-		}
-
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(strconv.Itoa(norm[k]))
-	}
-
-	return b.String()
+	return opts.StoreCacheKey()
 }
 
 func (s *session) getOrCreateStore(lspOpts *bqconfig.LSPOptions) (*catalog.Store, error) {

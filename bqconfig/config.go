@@ -119,6 +119,22 @@ type LSPOptions struct {
 	CostDryRunDebounceMs                  int      `toml:"cost_dry_run_debounce_ms" json:"cost_dry_run_debounce_ms"`
 }
 
+// StoreCacheKey identifies the settings used to construct a catalog store.
+// Keep CLI and language-server reuse in sync. Formatting with %q separates
+// strings even when a directory name contains a delimiter, and %#v sorts
+// the normalized project map by key.
+func (o *LSPOptions) StoreCacheKey() string {
+	if o == nil {
+		return ""
+	}
+
+	return fmt.Sprintf("%q %q %q %t %q %q %d %#v %q %q",
+		o.DefaultProject, o.DefaultDataset, o.SchemaDirs, o.BigQueryAPIEnabled,
+		o.GcloudPath, o.CacheDir, o.CacheTTLSeconds, NormalizeProjectCacheTTLs(o.ProjectCacheTTLSeconds),
+		strings.TrimSpace(o.ExternalInfoSchemaColumnsID),
+		strings.TrimSpace(o.ExternalInfoSchemaColumnsPartition))
+}
+
 // DefaultLSPOptions returns the default language server configuration.
 func DefaultLSPOptions() *LSPOptions {
 	return &LSPOptions{
