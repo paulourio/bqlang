@@ -107,7 +107,7 @@ func (f *SQLFormatter) format(input string, indentMinRun int) (output string, er
 		}
 	}()
 
-	if opts := f.PrintOptions; opts != nil && opts.Indentation > MaxIndentation {
+	if opts := f.PrintOptions; opts != nil && (opts.Indentation < 0 || opts.Indentation > MaxIndentation) {
 		return "", opts.validateCounts()
 	}
 	if err = syntax.CheckSourceSize(len(input)); err != nil {
@@ -179,7 +179,6 @@ func (f *SQLFormatter) formatBody(input string, indentMinRun int) (string, error
 	sentinels := newFormatSentinels(input, indentMinRun)
 
 	rawPrinted, printErr, err := f.parseAndPrint(inputOriginal, input, comms, elems, placeholders, opts, sentinels, dirPlan)
-	wasm.MaybeReclaim(len(input))
 	if err != nil {
 		return "", err
 	}
@@ -230,6 +229,8 @@ func (f *SQLFormatter) parseAndPrint(
 	sentinels *formatSentinels,
 	dirPlan *formatDirectives,
 ) (printed string, printErr, fatalErr error) {
+	defer wasm.MaybeReclaim(len(input))
+
 	var out string
 	var pErr error
 

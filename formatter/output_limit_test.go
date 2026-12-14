@@ -1,6 +1,7 @@
 package formatter
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -21,8 +22,31 @@ func TestOutputLimit(t *testing.T) {
 		codec.expand(encoded.String() + "xx")
 	})
 
-	state := formatterState{opts: &PrintOptions{Indentation: MaxIndentation}, depth: maxOutputBytes / MaxIndentation}
-	require.Equal(t, maxOutputBytes, state.indentSpaces())
-	state.depth++
-	require.PanicsWithValue(t, outputLimitExceeded{}, state.writeIndent)
+	for _, width := range []int{1, MaxIndentation} {
+		state := formatterState{opts: &PrintOptions{Indentation: width}, depth: maxOutputBytes / width}
+		require.Equal(t, maxOutputBytes, state.indentSpaces())
+		state.depth++
+		require.PanicsWithValue(t, outputLimitExceeded{}, state.writeIndent)
+		state.depth = math.MaxInt
+		require.PanicsWithValue(t, outputLimitExceeded{}, state.writeIndent)
+	}
+}
+
+func TestFormatOutputLimit(t *testing.T) {
+	// One long WHEN operand forces the printer to pad each subsequent
+	// arm to align THEN, expanding a small input across the output limit.
+	const width = 64 << 10
+	const arms = maxOutputBytes / width
+	sql := func(n int) string {
+		return "SELECT CASE 'x' WHEN '" + strings.Repeat("a", width) + "' THEN 1" + strings.Repeat(" WHEN 'x' THEN 1", n) + " END"
+	}
+	got, err := Format(sql(arms-2), nil)
+	require.NoError(t, err)
+	require.Greater(t, len(got), maxOutputBytes-2*width)
+	got, err = Format(sql(arms), nil)
+	require.ErrorContains(t, err, "output exceeds")
+	require.Empty(t, got)
+	got, err = Format("SELECT 1", nil)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT 1\n", got)
 }

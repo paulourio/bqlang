@@ -99,8 +99,14 @@ func TestIndentationBound(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, got, strings.Repeat(" ", opts.Indentation)+"SELECT")
 
-	opts.Indentation++
-	require.ErrorIs(t, opts.Validate(), formatter.ErrInvalidPrintOption)
-	_, err = formatter.Format(sql, opts)
-	require.ErrorIs(t, err, formatter.ErrInvalidPrintOption)
+	for _, width := range []int{-1, formatter.MaxIndentation + 1} {
+		opts.Indentation = width
+		require.ErrorIs(t, opts.Validate(), formatter.ErrInvalidPrintOption)
+		_, err = formatter.Format(sql, opts)
+		require.ErrorIs(t, err, formatter.ErrInvalidPrintOption)
+	}
+	opts.Indentation = 0
+	got, err = formatter.Format(sql, opts)
+	require.NoError(t, err)
+	require.Contains(t, got, "\n  SELECT")
 }

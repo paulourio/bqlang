@@ -224,7 +224,7 @@ func (p *formatterState) indentWidth() int {
 
 func (p *formatterState) indentSpaces() int {
 	width := p.indentWidth()
-	if p.depth > maxOutputBytes/width {
+	if p.depth < 0 || p.depth > maxOutputBytes || width > MaxIndentation || int64(p.depth)*int64(width) > maxOutputBytes {
 		panic(outputLimitExceeded{})
 	}
 
