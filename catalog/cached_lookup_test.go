@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,32 @@ func TestCachedTableKeys(t *testing.T) {
 	require.False(t, s.IsAnyPending(TableRef{Table: "item"}))
 	require.True(t, s.IsAnyPending(TableRef{Table: "Model"}))
 	require.True(t, s.IsAnyPending(TableRef{Table: "Routine"}))
+}
+
+func TestSearchMemoryLabelOwnership(t *testing.T) {
+	plain, labeled := newDiskOnlyStore(t, "", time.Now), newDiskOnlyStore(t, "", time.Now)
+	for i := range 500 {
+		m := &TableMeta{Ref: TableRef{Table: fmt.Sprintf("sample_blue_%04d_fact", i)}}
+		plain.PutTable(m)
+		m.Labels = map[string]string{"shade": "blue"}
+		labeled.PutTable(m)
+	}
+	for _, q := range []string{"sample", "sb"} {
+		req := SearchRequest{Query: q, Limit: 10, Kinds: []SearchObjectKind{SearchKindTable}}
+		page := labeled.SearchCached(req)
+		require.Len(t, page.Hits, 10)
+		hit := page.Hits[0]
+		require.Equal(t, "blue", hit.Labels["shade"])
+		hit.Labels["shade"] = "red"
+		got, ok := labeled.BorrowCachedTable(TableRef{Table: hit.Name})
+		require.True(t, ok)
+		require.Equal(t, "blue", got.Labels["shade"])
+		require.Equal(t, "blue", labeled.SearchCached(req).Hits[0].Labels["shade"])
+		allocs := func(s *Store) float64 {
+			return testing.AllocsPerRun(5, func() { s.SearchCached(req) })
+		}
+		require.Less(t, allocs(labeled), allocs(plain)+100)
+	}
 }
 
 func TestDynamicMixedCaseCachedTable(t *testing.T) {

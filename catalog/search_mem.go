@@ -384,8 +384,7 @@ func (h *searchTopK) offer(
 		}
 	}
 
-	// Listings lend us their labels until we decide to keep the hit.
-	hit.Labels = cloneLabels(hit.Labels)
+	// Cached labels are immutable. finalize copies the winning maps.
 	if exists {
 		h.mergeExisting(idx, tier, hit, meta)
 
@@ -795,7 +794,7 @@ func (c *memTableCollector) visitMemEntry(
 		Name:         ref.Table,
 		TableType:    tblType,
 		FriendlyName: friendly,
-		Labels:       cloneLabels(labels),
+		Labels:       labels,
 		Source:       SearchSourceMemory,
 		CreationTime: times.createdTime(),
 		ModifiedTime: times.modifiedTime(),
