@@ -1047,9 +1047,20 @@ func (s *Store) maybeEnqueueSiblingDatasetPrefetch(ref TableRef) {
 	s.indexer.enqueuePrefetch(IndexScope{Project: ref.Project, Dataset: ref.Dataset})
 }
 
-// PeekTable borrows read-only metadata from the in-memory cache without consulting the
-// disk cache, incrementing GetTable counters, or enqueuing async REST fetches.
+// PeekTable borrows read-only metadata from memory. Like GetTable, it
+// accepts a folded match when only one spelling is cached.
 func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
+	return s.borrowCachedTable(ref, true)
+}
+
+// BorrowCachedTable borrows read-only metadata with exact dataset and table
+// spelling, ignoring project case. Like PeekTable, it never queries disk,
+// updates lookup counters or schedules a fetch.
+func (s *Store) BorrowCachedTable(ref TableRef) (*TableMeta, bool) {
+	return s.borrowCachedTable(ref, false)
+}
+
+func (s *Store) borrowCachedTable(ref TableRef, allowFold bool) (*TableMeta, bool) {
 	if s == nil {
 		return nil, false
 	}
@@ -1059,7 +1070,7 @@ func (s *Store) PeekTable(ref TableRef) (*TableMeta, bool) {
 		return nil, false
 	}
 
-	entry, ok := s.cachedTable(resolved, true)
+	entry, ok := s.cachedTable(resolved, allowFold)
 	if !ok {
 		return nil, false
 	}
@@ -1563,7 +1574,7 @@ func (s *Store) broadcastViewProbeDoneIfLocked(cond bool) {
 // WaitForTable borrows read-only cached metadata for ref immediately if available, or
 // waits up to maxWait (or until ctx is canceled) for an in-flight async
 // BigQuery REST fetch to complete. It never blocks when BigQueryAPIEnabled is
-// false or no fetch is pending.
+// false or no fetch is pending. Dataset and table names are case-sensitive.
 func (s *Store) WaitForTable(ctx context.Context, ref TableRef, maxWait time.Duration) (*TableMeta, bool) {
 	resolved := ref.WithDefaults(s.opts.DefaultProject, s.opts.DefaultDataset)
 	if strings.HasSuffix(resolved.Table, "*") {
@@ -1727,8 +1738,7 @@ func (s *Store) IsAnyPending(ref TableRef) bool {
 	return s.IsTableFetchPending(ref) || s.IsModelPending(ref) || s.IsRoutinePending(ref)
 }
 
-// ListCachedTables returns a deterministically sorted snapshot of all tables
-// currently in the in-memory store.
+// ListCachedTables returns sorted, owned copies of all live tables in memory.
 func (s *Store) ListCachedTables() []*TableMeta {
 	now := s.now()
 

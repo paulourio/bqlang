@@ -44,14 +44,14 @@ type DocumentTable struct {
 	Role TableRole
 	// Statement indexes the statements that Statements returns.
 	Statement int
-	Meta      *catalog.TableMeta
+	Meta      *catalog.TableMeta // Borrowed from the catalog. Treat as read-only.
 }
 
 // ExtraTable is a table the caller named outside the document, resolved
 // with the document's default project and dataset.
 type ExtraTable struct {
 	Ref  catalog.TableRef
-	Meta *catalog.TableMeta
+	Meta *catalog.TableMeta // Borrowed from the catalog. Treat as read-only.
 }
 
 // DocumentTablesResult lists the tables of a document in statement order.

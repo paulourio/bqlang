@@ -1519,8 +1519,8 @@ func refreshScannedTables(snap *DocumentSnapshot, scanned []TableCostBreakdown) 
 			continue
 		}
 		ref := parseFullNameTableRef(out[i].Table)
-		meta, ok := snap.Store.PeekTable(ref)
-		if !ok || meta == nil || ref.Dataset != meta.Ref.Dataset || ref.Table != meta.Ref.Table {
+		meta, ok := snap.Store.BorrowCachedTable(ref)
+		if !ok || meta == nil {
 			continue
 		}
 

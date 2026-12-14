@@ -134,7 +134,7 @@ func storeTablePathCompletions(snap *DocumentSnapshot, segs []string) []Completi
 			})
 		}
 
-		for _, tbl := range snap.Store.ListCachedTables() {
+		for _, tbl := range snap.Store.ListTables("", "") {
 			items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Table, "1_"))
 			if tbl.Ref.Dataset != "" {
 				items = append(items, tableMetaCompletionItem(tbl, tbl.Ref.Dataset+"."+tbl.Ref.Table, "2_"))

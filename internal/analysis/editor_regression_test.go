@@ -163,3 +163,35 @@ func TestBatchEditsBoundedCopies(t *testing.T) {
 	require.Equal(t, "SELECT 5", result[:len(src)])
 	require.Less(t, allocs, float64(len(edits)/2))
 }
+
+func TestRootCompletionAndScannedTableCache(t *testing.T) {
+	eng := newSymbolTestEngine(t)
+	meta := makeMemoSizedTable("item_fact", 1, 123, false)
+	meta.Description = "Items"
+	eng.defaultStore.PutTable(meta)
+	snap := &DocumentSnapshot{Store: eng.defaultStore}
+	root, _ := completeRootTablePath(t.Context(), snap, "", "proj", "ds", tablePathContext{partial: "item"}, tablePathEditContext{}, 0, CompletionHooks{})
+	for _, items := range [][]CompletionItem{root, storeTablePathCompletions(snap, nil)} {
+		var found bool
+		for _, item := range items {
+			if item.Label == "item_fact" && item.Detail == meta.Ref.FullName() && item.Documentation != nil {
+				require.Equal(t, "Items", item.Documentation.Value)
+				item.Documentation.Value = "changed"
+				found = true
+			}
+		}
+		require.True(t, found)
+	}
+	cached, ok := snap.Store.PeekTable(meta.Ref)
+	require.True(t, ok)
+	require.Equal(t, "Items", cached.Description)
+	scanned := []TableCostBreakdown{
+		{Table: "proj.ds.item_fact"},
+		{Table: "proj.Ds.item_fact"},
+		{Table: "proj.ds.Item_fact"},
+		{Table: "proj.ds.item_fact", fromOverlay: true},
+	}
+	got := refreshScannedTables(snap, scanned)
+	require.EqualValues(t, 123, got[0].NumBytes)
+	require.Equal(t, scanned[1:], got[1:])
+}

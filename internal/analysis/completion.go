@@ -295,7 +295,7 @@ func pendingCompletionTableRefsWithPrewarm(snap *DocumentSnapshot, stmtSQL strin
 	var pending []catalog.TableRef
 	for _, ref := range refs {
 		if prewarmMisses && !snap.Store.IsTableFetchPending(ref) {
-			if hit, ok := snap.Store.PeekTable(ref); !ok || hit.Ref.Dataset != ref.Dataset || hit.Ref.Table != ref.Table {
+			if _, ok := snap.Store.BorrowCachedTable(ref); !ok {
 				_, _ = snap.Store.BorrowTable(ref)
 			}
 		}

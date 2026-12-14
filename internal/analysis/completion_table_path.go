@@ -713,7 +713,7 @@ func completeRootTablePath(
 		items = appendRootHotTableItems(snap, defProj, defDS, tpCtx.insideBacktick, items)
 	}
 
-	for _, tbl := range snap.Store.ListCachedTables() {
+	for _, tbl := range snap.Store.ListTables("", "") {
 		items = appendRootCachedMemTableItems(items, snap.Store, tbl, defProj, defDS, tpCtx.insideBacktick)
 	}
 
