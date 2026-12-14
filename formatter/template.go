@@ -3,6 +3,7 @@ package formatter
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,22 @@ type placeholderInfo struct {
 	RevertKind   placeholderRevertKind
 	PrefixTokens []string
 	IsParam      bool
+}
+
+// A standalone control block after an expression can parse as an implicit
+// alias even when its body is an operator or contains its own AS. Leave the
+// entire suffix conditional. An explicit AS is outside the placeholder.
+func (t *templatePlaceholders) isControlSuffix(start, end int) bool {
+	i := sort.Search(len(t.Placeholders), func(i int) bool {
+		return t.Placeholders[i].PreEnd > start
+	})
+	if i == len(t.Placeholders) {
+		return false
+	}
+
+	ph := t.Placeholders[i]
+	return ph.PreStart <= start && end <= ph.PreEnd && end-start == len(ph.Token) && ph.RevertKind == revertInline &&
+		(ph.Element.Kind == ast.TemplateIfBlock || ph.Element.Kind == ast.TemplateForBlock)
 }
 
 // newTemplatePlaceholders creates a placeholder registry whose identifier

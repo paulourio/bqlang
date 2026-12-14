@@ -10,6 +10,27 @@ import (
 	"github.com/paulourio/bqlang/formatter"
 )
 
+func TestControlSuffixBranches(t *testing.T) {
+	t.Parallel()
+	for _, suffix := range []string{"+ 1", "AS value_qty"} {
+		block := "{% if enabled %} " + suffix + " {% endif %}"
+		got, err := formatter.Format("SELECT 1 "+block, nil)
+		require.NoError(t, err)
+		require.Contains(t, got, block)
+		for _, body := range []string{"", suffix} {
+			rendered := strings.Replace(got, block, body, 1)
+			formatted, err := formatter.Format(rendered, nil)
+			require.NoError(t, err)
+			assert.Equal(t, strings.TrimSpace("SELECT 1 "+body), strings.TrimSpace(formatted))
+		}
+	}
+
+	const explicit = "SELECT 1 AS {% if enabled %} x {% else %} y {% endif %}"
+	got, err := formatter.Format(explicit, nil)
+	require.NoError(t, err)
+	assert.Equal(t, explicit+"\n", got)
+}
+
 func TestSensitivePathCase(t *testing.T) {
 	t.Parallel()
 	opts := formatter.DefaultPrintOptions()

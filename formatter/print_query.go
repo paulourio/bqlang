@@ -8,6 +8,13 @@ import (
 )
 
 func (p *printer) visitAlias(n *googlesql.ASTAlias, d printerData) {
+	if p.placeholders != nil && p.placeholders.isControlSuffix(p.tree.span(n)) {
+		id, _ := n.Identifier()
+		p.accept(id, d)
+
+		return
+	}
+
 	parent := p.tree.parent(n)
 	if !nodeDefined(parent) || p.tree.kind(parent) != googlesql.ASTNodeKindAstWithOffset {
 		p.print(p.keyword("AS"))
