@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -198,5 +199,35 @@ func TestReadHead(t *testing.T) {
 
 	if b, err := ReadHead(path, 64); err != nil || string(b) != "0123456789" {
 		t.Fatalf("short file: got %q, %v", b, err)
+	}
+}
+
+func TestWalkWideDirectory(t *testing.T) {
+	root := t.TempDir()
+	const count = 512
+	for i := range count {
+		touch(t, filepath.Join(root, strconv.Itoa(count-i)), 0)
+	}
+
+	// Listing the whole directory allocates at least one DirEntry per file.
+	// A one-entry walk only needs its entry and one lookahead, even when
+	// the directory contains several batches of siblings.
+	allocs := testing.AllocsPerRun(3, func() {
+		got, cut := walkNames(t, root, Limits{MaxEntries: 1})
+		if len(got) != 1 || !cut {
+			t.Fatalf("visited %d files, truncated=%v", len(got), cut)
+		}
+	})
+	if allocs >= count {
+		t.Fatalf("one-entry walk allocated %.0f objects for %d siblings", allocs, count)
+	}
+
+	got, cut := walkNames(t, root, Limits{MaxEntries: count})
+	if cut || len(got) != count || !slices.IsSorted(got) {
+		t.Fatalf("exact-fit walk failed: %d files, truncated=%v", len(got), cut)
+	}
+
+	if names, truncated := walkNames(t, root, Limits{}); len(names) != 0 || !truncated {
+		t.Fatalf("zero budget: %d files, truncated=%v", len(names), truncated)
 	}
 }
