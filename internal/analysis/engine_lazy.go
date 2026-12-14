@@ -40,8 +40,12 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	semHead := entry.semHead
 	semTail := entry.semTail
 
+	var pendingBuf [8]lkgEdit
 	var pendingEdits []lkgEdit
-	if len(changes) <= maxLKGEdits {
+	switch {
+	case len(changes) <= len(pendingBuf):
+		pendingEdits = pendingBuf[:0]
+	case len(changes) <= maxLKGEdits:
 		pendingEdits = make([]lkgEdit, 0, len(changes))
 	}
 

@@ -173,6 +173,32 @@ func TestProjectedStorageAccounting(t *testing.T) {
 	require.EqualValues(t, len(entry.text), entry.estimateRetainedBytesLocked())
 }
 
+func TestPendingEditBatchBounds(t *testing.T) {
+	for _, n := range []int{8, 9, maxLKGEdits, maxLKGEdits + 1} {
+		entry := &docEntry{text: "a", snapshot: &DocumentSnapshot{}}
+		changes := make([]syntax.TextChange, n)
+		for i := range changes {
+			changes[i] = syntax.TextChange{Text: "x", Range: &syntax.Range{End: syntax.Position{Character: 1}}}
+		}
+		changes[n-1].Text = "xx"
+		require.Error(t, entry.applyChangesLocked(2, changes, 1))
+		require.Equal(t, "a", entry.text)
+		require.NotNil(t, entry.snapshot)
+		require.Nil(t, entry.lkgSnap)
+		require.Nil(t, entry.lkgEdits)
+		require.NoError(t, entry.applyChangesLocked(2, changes, 2))
+		require.Equal(t, "xx", entry.text)
+		if n > maxLKGEdits {
+			require.Nil(t, entry.lkgSnap)
+			require.Nil(t, entry.lkgEdits)
+			continue
+		}
+		require.NotNil(t, entry.lkgSnap)
+		require.Len(t, entry.lkgEdits, n)
+		require.Equal(t, lkgEdit{end: 1, insLen: 2}, entry.lkgEdits[n-1])
+	}
+}
+
 func TestRootCompletionAndScannedTableCache(t *testing.T) {
 	eng := newSymbolTestEngine(t)
 	meta := makeMemoSizedTable("item_fact", 1, 123, false)
