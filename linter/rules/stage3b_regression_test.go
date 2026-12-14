@@ -683,3 +683,32 @@ func TestStage3B_CB29_CRLFDeleteLineOrSpan(t *testing.T) {
 	assert.NotContains(t, fixed, "\r\r\n")
 	assert.Equal(t, "WITH sorted AS (\r\n  SELECT user_id\r\n  FROM users\r\n)\r\nSELECT user_id FROM sorted;\r\n", fixed)
 }
+
+func TestCaseOperandIdentity(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		left, right string
+		match       bool
+	}{
+		{"FIRST_VALUE(x IGNORE NULLS) OVER (ORDER BY y)", "FIRST_VALUE(x RESPECT NULLS) OVER (ORDER BY y)", false},
+		{"FIRST_VALUE(x IGNORE NULLS) OVER (ORDER BY y)", "FIRST_VALUE(x  IGNORE NULLS) OVER (ORDER BY y)", true},
+		{"JSON_VALUE(j.Foo)", "JSON_VALUE(j.foo)", false},
+		{"JSON_VALUE(j.Foo)", "JSON_VALUE(j.Foo)", true},
+		{"?", "?", false},
+	} {
+		for rule, sql := range map[string]string{
+			"ST02": "SELECT CASE WHEN " + tc.left + " IS NULL THEN 0 ELSE " + tc.right + " END AS n",
+			"ST04": "SELECT CASE " + tc.left + " WHEN 1 THEN 2 ELSE CASE " + tc.right + " WHEN 3 THEN 4 END END AS n",
+		} {
+			got := runSingleRuleOnSQL(t, rule, sql, nil, nil, nil)
+			if !tc.match {
+				assert.Empty(t, got, sql)
+				continue
+			}
+			require.Len(t, got, 1, sql)
+			require.Len(t, got[0].Fixes, 1, sql)
+			assert.Equal(t, rules.ApplicabilitySafe, got[0].Fixes[0].Applicability, sql)
+		}
+	}
+}

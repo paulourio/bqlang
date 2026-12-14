@@ -124,7 +124,7 @@ func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Re
 		return st02Rewrite{}, false
 	}
 
-	if !sqlir.EqualSubtree(a, subject, same) || !st02PathFieldCaseMatches(a, subject, same) {
+	if !sameCaseOperand(ctx, subject, same) {
 		return st02Rewrite{}, false
 	}
 
@@ -202,37 +202,44 @@ func st02IsNullSubject(a *sqlir.FlatAST, condID uint32) (subject uint32, isNot, 
 	return lhs, op == "IS NOT" || a.Nodes[condID].Flags&sqlir.FlagIsNot != 0, true
 }
 
-// st02PathFieldCaseMatches verifies that matching multi-part ASTPathExpressions
-// inside two structurally equal subtrees preserve exact case on field segments
-// (parts[1:]), because BigQuery JSON field access (j.Foo vs j.foo) is
-// case-sensitive even though ASTPathExpression identifier folding is not.
-func st02PathFieldCaseMatches(a *sqlir.FlatAST, n1, n2 uint32) bool {
-	if a.Kind(n1) == googlesql.ASTNodeKindAstPathExpression && a.Kind(n2) == googlesql.ASTNodeKindAstPathExpression {
-		p1, p2 := a.PathParts(n1), a.PathParts(n2)
-		if len(p1) != len(p2) {
-			return false
-		}
-
-		for i := 1; i < len(p1); i++ {
-			if p1[i] != p2[i] {
-				return false
-			}
-		}
-
-		return true
+// Normalized trees can fold JSON keys and omit function modifiers such as
+// IGNORE NULLS. Before deleting an operand, also require identical SQL
+// tokens. Positional parameters denote different values at each occurrence.
+func sameCaseOperand(ctx *ASTContext, left, right uint32) bool {
+	a := ctx.FlatAST
+	if !sqlir.EqualSubtree(a, left, right) {
+		return false
 	}
 
-	c1, c2 := a.Nodes[n1].FirstChild, a.Nodes[n2].FirstChild
-	for c1 != sqlir.InvalidNode && c2 != sqlir.InvalidNode {
-		if !st02PathFieldCaseMatches(a, c1, c2) {
+	l, r := a.Nodes[left], a.Nodes[right]
+	i := syntax.TokenIndexFrom(a.Tokens, int(l.Start))
+	j := syntax.TokenIndexFrom(a.Tokens, int(r.Start))
+	for i < len(a.Tokens) && j < len(a.Tokens) {
+		t, u := a.Tokens[i], a.Tokens[j]
+		if int(t.End) > int(l.End) || int(u.End) > int(r.End) {
 			return false
 		}
+		if t.IsTrivia() {
+			i++
+			continue
+		}
+		if u.IsTrivia() {
+			j++
+			continue
+		}
+		if !t.IsSQLCode() || !u.IsSQLCode() || t.Kind != u.Kind ||
+			t.Text(ctx.StmtSQL) == "?" || t.Text(ctx.StmtSQL) != u.Text(ctx.StmtSQL) {
+			return false
+		}
+		if int(t.End) == int(l.End) || int(u.End) == int(r.End) {
+			return int(t.End) == int(l.End) && int(u.End) == int(r.End)
+		}
 
-		c1 = a.Nodes[c1].NextSibling
-		c2 = a.Nodes[c2].NextSibling
+		i++
+		j++
 	}
 
-	return c1 == sqlir.InvalidNode && c2 == sqlir.InvalidNode
+	return false
 }
 
 // --- ST04: Nested CASE in ELSE -> flatten into the parent CASE ---
@@ -262,7 +269,7 @@ func checkST04Node(ctx *ASTContext, nodeIdx uint32) {
 	app := ApplicabilitySafe
 	whenSearchStart := int(a.Nodes[inner].Start)
 	if isValue {
-		if !sqlir.EqualSubtree(a, outerKids[0], innerKids[0]) {
+		if !sameCaseOperand(ctx, outerKids[0], innerKids[0]) {
 			return
 		}
 
