@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // commonAffixes returns the lengths of the longest common prefix and of the
@@ -224,6 +225,7 @@ func TestLineIndexEditMatchesNewLineIndex(t *testing.T) {
 
 		next := cur[:start] + ins + cur[end:]
 		nextIdx := curIdx.Edit(next, start, end, len(ins))
+		checkIndexBytes(t, nextIdx)
 		want := NewLineIndex(next)
 
 		if nextIdx.LineCount() != want.LineCount() {
@@ -290,5 +292,33 @@ func TestCompactTokenBounds(t *testing.T) {
 		if _, _, ok := RescanEditBounds("x", Scan("x"), 0, 1, delta); ok {
 			t.Fatal("accepted invalid length delta", delta)
 		}
+	}
+}
+
+func checkIndexBytes(t *testing.T, idx *LineIndex) {
+	t.Helper()
+
+	want := int(unsafe.Sizeof(*idx)) + cap(idx.chunks)*int(unsafe.Sizeof(lineChunkRef{}))
+	for _, ref := range idx.chunks {
+		want += int(unsafe.Sizeof(*ref.chunk)) + cap(ref.chunk.lines)*int(unsafe.Sizeof(lineInfo{}))
+	}
+	if got := idx.EstimatedBytes(); got != want {
+		t.Fatalf("EstimatedBytes = %d, want %d", got, want)
+	}
+}
+
+func TestLineIndexBytes(t *testing.T) {
+	t.Parallel()
+
+	var empty *LineIndex
+	if empty.EstimatedBytes() != 0 {
+		t.Fatal("nil index retained bytes")
+	}
+	for _, src := range []string{"", strings.Repeat("\n", lineChunkTarget), strings.Repeat("x\r\n", 3*lineChunkTarget)} {
+		idx := NewLineIndex(src)
+		checkIndexBytes(t, idx)
+		checkIndexBytes(t, idx.Edit(strings.Clone(src), 0, 0, 0))
+		checkIndexBytes(t, idx.Edit(src, -1, 0, 0))
+		checkIndexBytes(t, idx.Edit(src+"x", len(src), len(src), 1))
 	}
 }

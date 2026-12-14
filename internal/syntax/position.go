@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Position represents a 0-based line and UTF-16 code unit offset, matching LSP 3.17.
@@ -57,20 +58,22 @@ type lineChunkRef struct {
 // LineIndex maps between UTF-8 byte offsets and LSP 0-based UTF-16 Positions.
 // LineIndex values are immutable and safe for concurrent reads across snapshots.
 type LineIndex struct {
-	src       string
-	lineCount int
-	chunks    []lineChunkRef
+	src          string
+	lineCount    int
+	lineCapacity int // Sum of line slice capacities across chunks.
+	chunks       []lineChunkRef
 }
 
 // NewLineIndex builds a line and UTF-16 offset index for src, treating
 // "\r\n", "\n", and "\r" as line terminators.
 func NewLineIndex(src string) *LineIndex {
-	chunks, lineCount := buildLineChunks(src, 0, 0, true)
+	chunks, lineCount, lineCapacity := buildLineChunks(src, 0, 0, true)
 
 	return &LineIndex{
-		src:       src,
-		lineCount: lineCount,
-		chunks:    chunks,
+		src:          src,
+		lineCount:    lineCount,
+		lineCapacity: lineCapacity,
+		chunks:       chunks,
 	}
 }
 
@@ -79,24 +82,24 @@ func NewLineIndex(src string) *LineIndex {
 // the trailing line after the last terminator (or the sole empty line for "")
 // is included. When includeFinalLine is false, seg must be empty or end with
 // a complete line terminator.
-func buildLineChunks(seg string, baseByte, baseLine int, includeFinalLine bool) ([]lineChunkRef, int) {
+func buildLineChunks(seg string, baseByte, baseLine int, includeFinalLine bool) ([]lineChunkRef, int, int) {
 	if len(seg) == 0 {
 		if !includeFinalLine {
-			return nil, 0
+			return nil, 0, 0
 		}
 
 		c := &lineChunk{
 			lines: []lineInfo{{start: 0, end: 0}},
 		}
 
-		return []lineChunkRef{{byteBase: baseByte, startLine: baseLine, chunk: c}}, 1
+		return []lineChunkRef{{byteBase: baseByte, startLine: baseLine, chunk: c}}, 1, 1
 	}
 
 	estLines := estimateLineCount(seg)
 	estChunks := max(1, (estLines+lineChunkTarget-1)/lineChunkTarget)
 	chunks := make([]lineChunkRef, 0, estChunks)
 
-	totalLines := 0
+	totalLines, lineCapacity := 0, 0
 	for pos := 0; pos < len(seg); {
 		rem := max(1, estLines-totalLines)
 		chunk, nextPos := scanLineChunk(seg, pos, min(rem, lineChunkTarget), includeFinalLine)
@@ -110,10 +113,11 @@ func buildLineChunks(seg string, baseByte, baseLine int, includeFinalLine bool) 
 			chunk:     chunk,
 		})
 		totalLines += len(chunk.lines)
+		lineCapacity += cap(chunk.lines)
 		pos = nextPos
 	}
 
-	return chunks, totalLines
+	return chunks, totalLines, lineCapacity
 }
 
 func estimateLineCount(seg string) int {
@@ -188,11 +192,9 @@ func (li *LineIndex) Edit(newSrc string, start, end, insLen int) *LineIndex {
 	}
 
 	if start == end && insLen == 0 {
-		return &LineIndex{
-			src:       newSrc,
-			lineCount: li.lineCount,
-			chunks:    li.chunks,
-		}
+		next := *li
+		next.src = newSrc
+		return &next
 	}
 
 	// Single-chunk documents are small (<= 256 lines); rebuilding directly avoids
@@ -227,11 +229,12 @@ func (li *LineIndex) Edit(newSrc string, start, end, insLen int) *LineIndex {
 	}
 
 	baseLine := li.chunks[firstChunk].startLine
-	midChunks, midLines := buildLineChunks(seg, regionStart, baseLine, toEOF)
+	midChunks, midLines, capacityDelta := buildLineChunks(seg, regionStart, baseLine, toEOF)
 
 	oldMidLines := 0
 	for i := firstChunk; i <= lastChunk; i++ {
 		oldMidLines += len(li.chunks[i].chunk.lines)
+		capacityDelta -= cap(li.chunks[i].chunk.lines)
 	}
 	lineDelta := midLines - oldMidLines
 
@@ -250,9 +253,10 @@ func (li *LineIndex) Edit(newSrc string, start, end, insLen int) *LineIndex {
 	}
 
 	return &LineIndex{
-		src:       newSrc,
-		lineCount: li.lineCount + lineDelta,
-		chunks:    outChunks,
+		src:          newSrc,
+		lineCount:    li.lineCount + lineDelta,
+		lineCapacity: li.lineCapacity + capacityDelta,
+		chunks:       outChunks,
 	}
 }
 
@@ -263,21 +267,8 @@ func (li *LineIndex) EstimatedBytes() int {
 		return 0
 	}
 
-	// LineIndex struct + chunks slice + each lineChunk struct & lines slice.
-	const (
-		chunkRefBytes = 24
-		chunkHdrBytes = 32
-		lineInfoBytes = 24
-	)
-
-	total := 48 + cap(li.chunks)*chunkRefBytes
-	for _, ref := range li.chunks {
-		if ref.chunk != nil {
-			total += chunkHdrBytes + cap(ref.chunk.lines)*lineInfoBytes
-		}
-	}
-
-	return total
+	return int(unsafe.Sizeof(*li)) + cap(li.chunks)*int(unsafe.Sizeof(lineChunkRef{})) +
+		len(li.chunks)*int(unsafe.Sizeof(lineChunk{})) + li.lineCapacity*int(unsafe.Sizeof(lineInfo{}))
 }
 
 func (li *LineIndex) chunkIndexForByte(offset int) int {
