@@ -154,4 +154,16 @@ func TestCompletionFollowsConfiguredCase(t *testing.T) {
 		got = completeByKind(t, eng, defaultCfg, "SELECT d.OrderID"+from+" WH", "d WH")
 		assert.Contains(t, got[analysis.CompletionKindKeyword], "WHERE")
 	})
+
+	t.Run("unambiguous case-folded table references complete columns in configured case", func(t *testing.T) {
+		t.Parallel()
+
+		gotWhere := completeByKind(t, eng, lowerCfg, "SELECT *\n  FROM proj.sales.dailyorders\nWHERE ", "WHERE ")
+		assert.Contains(t, gotWhere[analysis.CompletionKindField], "orderid")
+		assert.Contains(t, gotWhere[analysis.CompletionKindField], "amount")
+
+		gotSelect := completeByKind(t, eng, lowerCfg, "SELECT \n  FROM proj.sales.dailyorders", "SELECT ")
+		assert.Contains(t, gotSelect[analysis.CompletionKindField], "orderid")
+		assert.Contains(t, gotSelect[analysis.CompletionKindField], "amount")
+	})
 }

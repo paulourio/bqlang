@@ -1734,7 +1734,25 @@ func MatchGlob(pattern, relSlashPath string) bool {
 		patSegs = append([]string{"/"}, patSegs...)
 	}
 
-	return matchGlobSegments(patSegs, pathSegs)
+	if matchGlobSegments(patSegs, pathSegs) {
+		return true
+	}
+
+	if !caseFoldPaths {
+		return false
+	}
+
+	lowerPat := make([]string, len(patSegs))
+	for i, s := range patSegs {
+		lowerPat[i] = strings.ToLower(s)
+	}
+
+	lowerPath := make([]string, len(pathSegs))
+	for i, s := range pathSegs {
+		lowerPath[i] = strings.ToLower(s)
+	}
+
+	return matchGlobSegments(lowerPat, lowerPath)
 }
 
 func matchGlobSegments(patSegs, pathSegs []string) bool {
@@ -1956,7 +1974,7 @@ func relativeMatchPath(baseDir, slashFile string, fileIsAbs bool) (string, bool)
 		return "", false
 	}
 
-	rel, relErr := filepath.Rel(absBase, absFile)
+	rel, relErr := relPath(absBase, absFile)
 	if relErr != nil {
 		return "", false
 	}

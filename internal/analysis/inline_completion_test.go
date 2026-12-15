@@ -343,3 +343,58 @@ func TestInlineSuppressesStringsAndUnclosedTokens(t *testing.T) {
 	// Control: after a closed string literal, closing paren still fires.
 	assert.Equal(t, []string{")"}, inlineAt(t, eng, cfg, "SELECT ('closed'|"))
 }
+
+func TestInlineIdentifiersFollowConfiguredCase(t *testing.T) {
+	t.Parallel()
+
+	store, eng := newTestStoreAndEngine(t)
+	store.PutTable(&catalog.TableMeta{
+		Ref:              catalog.TableRef{Project: "my-proj", Dataset: "analytics", Table: "UPPER_ORDERS"},
+		Type:             catalog.TableTypeTable,
+		TimePartitioning: &catalog.TimePartitioning{Type: "DAY", Field: "CREATED_DATE"},
+		Schema: []catalog.ColumnMeta{
+			{Name: "ORDER_ID", Type: "INT64"},
+			{Name: "CUSTOMER_NAME", Type: "STRING"},
+			{Name: "CREATED_DATE", Type: "DATE"},
+		},
+	})
+	store.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "my-proj", Dataset: "analytics", Table: "UPPER_CUSTOMERS"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "ORDER_ID", Type: "INT64"},
+			{Name: "TIER_CODE", Type: "STRING"},
+		},
+	})
+	store.PutTable(&catalog.TableMeta{
+		Ref:              catalog.TableRef{Project: "my-proj", Dataset: "analytics", Table: "UPPER_INGESTED"},
+		Type:             catalog.TableTypeTable,
+		TimePartitioning: &catalog.TimePartitioning{Type: "DAY"},
+		Schema:           []catalog.ColumnMeta{{Name: "EVENT_ID", Type: "INT64"}},
+	})
+
+	opts := formatter.DefaultPrintOptions()
+	opts.IdentifierStyle = formatter.LowerCase
+	cfg := &analysis.DocumentConfig{Store: store, PrintOptions: opts}
+
+	assert.Equal(t, []string{
+		"WHERE created_date = CURRENT_DATE()",
+		"WHERE created_date = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+		"WHERE created_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+	}, inlineAt(t, eng, cfg, "SELECT *\n  FROM analytics.upper_orders |"))
+
+	assert.Equal(t, []string{
+		"WHERE _partitiondate = CURRENT_DATE()",
+		"WHERE _partitiondate = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)",
+		"WHERE _partitiondate >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)",
+	}, inlineAt(t, eng, cfg, "SELECT *\n  FROM analytics.UPPER_INGESTED |"))
+
+	assert.Equal(t, []string{"order_id, customer_name, created_date)"},
+		inlineAt(t, eng, cfg, "INSERT INTO analytics.UPPER_ORDERS (|"))
+
+	assert.Equal(t, []string{"o.order_id = c.order_id"},
+		inlineAt(t, eng, cfg, "SELECT * FROM analytics.UPPER_ORDERS AS O JOIN analytics.UPPER_CUSTOMERS AS C ON |"))
+
+	assert.Equal(t, []string{"customer_name = s.customer_name, created_date = s.created_date"},
+		inlineAt(t, eng, cfg, "MERGE analytics.UPPER_ORDERS AS T USING analytics.UPPER_ORDERS AS S ON T.ORDER_ID = S.ORDER_ID WHEN MATCHED THEN UPDATE SET |"))
+}

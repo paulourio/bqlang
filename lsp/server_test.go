@@ -1647,3 +1647,72 @@ func TestSemanticTokensInterleavedWithDidChangeBurst(t *testing.T) {
 		})
 	}
 }
+
+func TestInMemoryDocumentUsesUserConfigWithoutWalkingWorkingDir(t *testing.T) {
+	tmp := t.TempDir()
+	userCfg := filepath.Join(tmp, "user_config.toml")
+	require.NoError(t, os.WriteFile(userCfg, []byte("[format]\nidentifier_style = \"LOWER_CASE\"\n"), 0o600))
+	t.Setenv(bqconfig.UserConfigEnv, userCfg)
+
+	// Working directory has a folder config setting UPPER_CASE; an embedded
+	// server with injected DefaultLSPOptions/Store must apply user_config.toml
+	// to inmemory:// URIs while ignoring the working directory's folder config.
+	wdDir := filepath.Join(tmp, "wd")
+	require.NoError(t, os.MkdirAll(filepath.Join(wdDir, ".bqlang"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(wdDir, ".bqlang", "config.toml"), []byte("[format]\nidentifier_style = \"UPPER_CASE\"\n"), 0o600))
+	t.Chdir(wdDir)
+
+	loader, err := bqconfig.NewLoader("")
+	require.NoError(t, err)
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "my-proj"
+	opts.BigQueryAPIEnabled = false
+
+	st, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	st.PutTable(&catalog.TableMeta{
+		Ref:  catalog.TableRef{Project: "my-proj", Dataset: "my_ds", Table: "UPPER_TBL"},
+		Type: catalog.TableTypeTable,
+		Schema: []catalog.ColumnMeta{
+			{Name: "ORDER_ID", Type: "INT64"},
+			{Name: "CUSTOMER_NAME", Type: "STRING"},
+		},
+	})
+
+	c := startTestServer(t, lsp.ServerOptions{
+		DefaultLSPOptions: opts,
+		Store:             st,
+		Loader:            loader,
+	})
+	initResp := c.call("initialize", lsp.InitializeParams{})
+	require.Nil(t, initResp.Error)
+	c.notify("initialized", map[string]any{})
+
+	const uri = "inmemory://model/1"
+	const sql = "SELECT *\n  FROM `my-proj.my_ds.UPPER_TBL`\nWHERE "
+	c.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "sql", Version: 1, Text: sql},
+	})
+
+	compResp := c.call("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.Position{Line: 2, Character: 6},
+	})
+	require.Nil(t, compResp.Error)
+
+	var list analysis.CompletionList
+	require.NoError(t, json.Unmarshal(compResp.Result, &list))
+
+	var fields []string
+	for _, it := range list.Items {
+		if it.Kind == analysis.CompletionKindField {
+			fields = append(fields, it.Label)
+		}
+	}
+	assert.Contains(t, fields, "order_id")
+	assert.Contains(t, fields, "customer_name")
+	assert.NotContains(t, fields, "ORDER_ID")
+}

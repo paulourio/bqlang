@@ -89,6 +89,7 @@ type inlineTable struct {
 	meta      *catalog.TableMeta
 	qual      string
 	tableName string
+	hasAlias  bool
 }
 
 func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTable, bool) {
@@ -98,18 +99,19 @@ func cachedTable(snap *DocumentSnapshot, parts []string, alias string) (inlineTa
 
 	defProj, defDS := storeDefaultProjectDataset(snap)
 
-	meta, ok := snap.Store.BorrowTable(tableRefFromPath(parts, defProj, defDS))
+	meta, ok := snap.Store.BorrowTableFolded(tableRefFromPath(parts, defProj, defDS))
 	if !ok || meta == nil || len(meta.Schema) == 0 {
 		return inlineTable{}, false
 	}
 
 	tableName := parts[len(parts)-1]
+	hasAlias := alias != ""
 	qual := alias
-	if qual == "" {
+	if !hasAlias {
 		qual = tableName
 	}
 
-	return inlineTable{meta: meta, qual: qual, tableName: tableName}, true
+	return inlineTable{meta: meta, qual: qual, tableName: tableName, hasAlias: hasAlias}, true
 }
 
 // columnNames returns the table's top-level column names, in schema order.
@@ -140,6 +142,24 @@ func quoteName(name string) string {
 	}
 
 	return syntax.QuoteIdentIfNeeded(name)
+}
+
+// formatInlineIdent formats an unquoted identifier as bqfmt would under opts,
+// preserving backtick-quoted names verbatim.
+func formatInlineIdent(name string, opts *formatter.PrintOptions) string {
+	if q := quoteName(name); q != name {
+		return q
+	}
+
+	return formatter.FormatIdentifier(name, opts)
+}
+
+func (t inlineTable) formatQual(opts *formatter.PrintOptions) string {
+	if t.hasAlias {
+		return formatInlineIdent(t.qual, opts)
+	}
+
+	return quoteName(t.qual)
 }
 
 // boilerplateSuggestions returns the column list or join column the
@@ -183,7 +203,7 @@ func insertColumnList(snap *DocumentSnapshot, r inlineToks, _ int) string {
 
 	cols := t.columnNames()
 	for i := range cols {
-		cols[i] = quoteName(cols[i])
+		cols[i] = formatInlineIdent(cols[i], snap.PrintOptions)
 	}
 
 	return strings.Join(cols, ", ") + ")"
@@ -239,11 +259,12 @@ func joinColumn(snap *DocumentSnapshot, r inlineToks, off int) string {
 		return ""
 	}
 
+	col := formatInlineIdent(shared, snap.PrintOptions)
 	if usingParen {
-		return quoteName(shared) + ")"
+		return col + ")"
 	}
 
-	return quoteName(owner.qual) + "." + quoteName(shared) + " = " + quoteName(right.qual) + "." + quoteName(shared)
+	return owner.formatQual(snap.PrintOptions) + "." + col + " = " + right.formatQual(snap.PrintOptions) + "." + col
 }
 
 func findMatchingFromBefore(r inlineToks, tail int) int {
@@ -370,7 +391,7 @@ func mergeAction(snap *DocumentSnapshot, r inlineToks, off int) string {
 
 	switch {
 	case update && matched:
-		return mergeUpdateSet(target, source, onKeys)
+		return mergeUpdateSet(target, source, onKeys, snap.PrintOptions)
 	case insert && byTarget:
 		return mergeInsertValues(target, source, snap)
 	default:
@@ -378,11 +399,13 @@ func mergeAction(snap *DocumentSnapshot, r inlineToks, off int) string {
 	}
 }
 
-func mergeUpdateSet(target, source inlineTable, onKeys map[string]bool) string {
+func mergeUpdateSet(target, source inlineTable, onKeys map[string]bool, opts *formatter.PrintOptions) string {
 	var sets []string
+	srcQual := source.formatQual(opts)
 	for _, col := range target.columnNames() {
 		if source.hasColumn(col) && !onKeys[strings.ToLower(col)] {
-			sets = append(sets, quoteName(col)+" = "+quoteName(source.qual)+"."+quoteName(col))
+			formatted := formatInlineIdent(col, opts)
+			sets = append(sets, formatted+" = "+srcQual+"."+formatted)
 		}
 	}
 
@@ -392,14 +415,15 @@ func mergeUpdateSet(target, source inlineTable, onKeys map[string]bool) string {
 func mergeInsertValues(target, source inlineTable, snap *DocumentSnapshot) string {
 	cols := target.columnNames()
 	vals := make([]string, len(cols))
+	srcQual := source.formatQual(snap.PrintOptions)
 
 	for i, col := range cols {
 		if !source.hasColumn(col) {
 			return ""
 		}
 
-		cols[i] = quoteName(col)
-		vals[i] = quoteName(source.qual) + "." + cols[i]
+		cols[i] = formatInlineIdent(col, snap.PrintOptions)
+		vals[i] = srcQual + "." + cols[i]
 	}
 
 	return "(" + strings.Join(cols, ", ") + ") " + formatter.FormatKeyword("VALUES", snap.PrintOptions) + " (" + strings.Join(vals, ", ") + ")"

@@ -730,8 +730,8 @@ func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, q
 	if len(tables) == 1 {
 		t := tables[0]
 		qual := ""
-		if qualify || t.qual != t.tableName {
-			qual = t.qual
+		if qualify || t.hasAlias {
+			qual = t.formatQual(snap.PrintOptions)
 		}
 
 		return partitionPredicates(t.meta, qual, zone, snap.PrintOptions)
@@ -742,8 +742,8 @@ func combinedPartitionPredicates(snap *DocumentSnapshot, tables []inlineTable, q
 	most := 0
 	for _, t := range tables {
 		qual := ""
-		if qualify || t.qual != t.tableName {
-			qual = t.qual
+		if qualify || t.hasAlias {
+			qual = t.formatQual(snap.PrintOptions)
 		}
 
 		preds := partitionPredicates(t.meta, qual, zone, snap.PrintOptions)
@@ -916,13 +916,13 @@ func partitionPredicates(meta *catalog.TableMeta, alias, zone string, opts *form
 
 	if tp.Field == "" {
 		if strings.EqualFold(tp.Type, "DAY") {
-			return daily("_PARTITIONDATE")
+			return daily(formatter.FormatIdentifier("_PARTITIONDATE", opts))
 		}
 
 		return nil
 	}
 
-	col := tp.Field
+	col := formatInlineIdent(tp.Field, opts)
 	if alias != "" {
 		col = alias + "." + col
 	}

@@ -118,7 +118,7 @@ func (s *Snapshot) DocumentTables(ctx context.Context, extraRefs []string) (Docu
 			return nil
 		}
 
-		meta, _ := snap.Store.BorrowTable(ref)
+		meta, _ := snap.Store.BorrowTableFolded(ref)
 
 		return meta
 	}

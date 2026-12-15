@@ -30,3 +30,31 @@ func within(path, dir string) bool {
 
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
+
+// relPath returns target relative to baseDir, folding directory prefix case on
+// case-insensitive platforms (such as macOS when an LSP client lowercases
+// document URIs) while preserving target's own suffix casing.
+func relPath(baseDir, target string) (string, error) {
+	rel, err := filepath.Rel(baseDir, target)
+	if !caseFoldPaths || (err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return rel, err
+	}
+
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(target)
+	if strings.EqualFold(cleanBase, cleanTarget) {
+		return ".", nil
+	}
+
+	sep := string(filepath.Separator)
+	prefix := cleanBase
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+
+	if len(cleanTarget) > len(prefix) && strings.EqualFold(cleanTarget[:len(prefix)], prefix) {
+		return cleanTarget[len(prefix):], nil
+	}
+
+	return filepath.Rel(strings.ToLower(cleanBase), strings.ToLower(cleanTarget))
+}

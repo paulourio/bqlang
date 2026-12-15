@@ -684,7 +684,7 @@ func IsBQLFilename(name string) bool {
 func matchPathFor(baseDir, filename string) string {
 	if baseDir != "" {
 		if absFile, err := filepath.Abs(filename); err == nil {
-			rel, relErr := filepath.Rel(baseDir, absFile)
+			rel, relErr := relPath(baseDir, absFile)
 			if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				return filepath.ToSlash(rel)
 			}

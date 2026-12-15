@@ -2844,6 +2844,14 @@ func (s *Server) loadRawConfigForURI(ctx context.Context, rawURI string) *bqconf
 	}
 
 	if s.opts.ConfigPath == "" && (s.defaultLSPOptions != nil || s.opts.Store != nil) {
+		if loaded, err := s.loader.UserConfig(); err == nil && loaded != nil {
+			s.logConfigWarnings(ctx, loaded.Warnings)
+
+			return s.normalizeLoadedConfig(loaded)
+		} else if err != nil {
+			s.logger.WarnContext(ctx, "failed to load user config; using defaults", slog.String("uri", rawURI), slog.Any("error", err))
+		}
+
 		return s.defaultLoadedConfig()
 	}
 

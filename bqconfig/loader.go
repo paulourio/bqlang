@@ -302,6 +302,35 @@ func (l *Loader) ConfigFor(filename string, isStdin bool) (*LoadedConfig, error)
 	return r.cfg, nil
 }
 
+// UserConfig resolves the user configuration file alone (or built-in defaults
+// when disabled or missing) without walking any working-directory folder
+// chain. When an explicit config file was passed to NewLoader, that explicit
+// file takes precedence.
+func (l *Loader) UserConfig() (*LoadedConfig, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	user, ok, err := l.userLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	if !ok {
+		user = nil
+	}
+
+	var chain *parsedConfig
+	if l.explicitPath != "" {
+		if chain, err = l.chainLocked(l.explicitPath); err != nil {
+			return nil, err
+		}
+
+		l.explicitCfg = chain
+	}
+
+	return l.compose("", true, user, chain, nil), nil
+}
+
 // resolved is one resolution of a SQL file's configuration: the composed
 // result and the parsed user file and folder chain it came from.
 type resolved struct {
@@ -330,9 +359,13 @@ func (l *Loader) resolve(filename string, isStdin bool) (resolved, error) {
 
 	var warnings []string
 
-	user, _, err := l.userLocked()
+	user, ok, err := l.userLocked()
 	if err != nil {
 		return resolved{}, err
+	}
+
+	if !ok {
+		user = nil
 	}
 
 	var chain *parsedConfig
@@ -430,8 +463,7 @@ func (l *Loader) compose(target string, isStdin bool, user, chain *parsedConfig,
 	return out
 }
 
-// userLocked returns the merged user file; ok is false when it is disabled
-// or missing.
+// userLocked returns the merged user file, or ok=false when disabled or missing.
 func (l *Loader) userLocked() (cfg *parsedConfig, ok bool, err error) {
 	if l.userPath == "" {
 		return nil, false, nil
@@ -442,7 +474,11 @@ func (l *Loader) userLocked() (cfg *parsedConfig, ok bool, err error) {
 		return nil, false, nil
 	}
 
-	return cfg, err == nil, err
+	if err != nil {
+		return nil, false, err
+	}
+
+	return cfg, true, nil
 }
 
 // discoverLocked walks from dir upward and returns the nearest config file.

@@ -982,6 +982,15 @@ func (s *Store) BorrowTable(ref TableRef) (*TableMeta, bool) {
 	return s.lookupTable(ref, false)
 }
 
+// BorrowTableFolded is BorrowTable with an unambiguous case-insensitive
+// fallback on dataset and table names, matching GetTable's resolution
+// without cloning the cached metadata. Exact dataset and table matches
+// take precedence; a folded match is returned only when the cache holds
+// a single spelling.
+func (s *Store) BorrowTableFolded(ref TableRef) (*TableMeta, bool) {
+	return s.lookupTable(ref, true)
+}
+
 func (s *Store) lookupTable(ref TableRef, allowFold bool) (*TableMeta, bool) {
 	s.getTableCalls.Add(1)
 
@@ -993,20 +1002,25 @@ func (s *Store) lookupTable(ref TableRef, allowFold bool) (*TableMeta, bool) {
 	if entry, ok := s.cachedTable(resolved, allowFold); ok {
 		meta := entry.meta
 		if !entry.static {
+			actual := resolved
+			if meta != nil && meta.Ref.IsComplete() {
+				actual = meta.Ref
+			}
+
 			if s.isStaleFetch(entry.fetchedAt) {
-				s.enqueueFetchIfNeeded(resolved)
+				s.enqueueFetchIfNeeded(actual)
 			}
 
 			if meta != nil {
 				s.maybeRetryExternalMetadataLoad()
-				if upgraded, ok := s.tryUpgradeCachedSync(resolved, meta); ok {
+				if upgraded, ok := s.tryUpgradeCachedSync(actual, meta); ok {
 					meta = upgraded
 				}
 			}
 
 			s.enqueueViewProbeIfNeeded(meta)
-			s.maybeEnqueueSiblingDatasetPrefetch(resolved)
-			s.recordCoalescedDatasetHit(resolved.Project, resolved.Dataset)
+			s.maybeEnqueueSiblingDatasetPrefetch(actual)
+			s.recordCoalescedDatasetHit(actual.Project, actual.Dataset)
 		}
 
 		return meta, true
@@ -1149,7 +1163,12 @@ func (s *Store) tryLoadDiskCache(ref TableRef, allowFold bool) (*TableMeta, bool
 	s.cacheDiskRead(meta, fetchedAt, gen)
 
 	if s.isStaleFetch(fetchedAt) {
-		s.enqueueFetchIfNeeded(ref)
+		actual := ref
+		if meta != nil && meta.Ref.IsComplete() {
+			actual = meta.Ref
+		}
+
+		s.enqueueFetchIfNeeded(actual)
 	}
 
 	s.enqueueViewProbeIfNeeded(meta)
