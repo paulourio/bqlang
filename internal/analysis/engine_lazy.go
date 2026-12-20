@@ -31,8 +31,8 @@ func (e *Engine) ApplyChanges(uri string, version int, changes []syntax.TextChan
 
 // applyChangesLocked updates the text, incremental line index, and lazy LKG
 // edit log, and drops the snapshot. Scanning and projection wait for the next
-// analysis. If any change would push the document past maxBytes, entry is left
-// untouched.
+// analysis. If the batch leaves the document past maxBytes, or a change in it
+// would push the text past batchLimit(maxBytes), entry is left untouched.
 func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChange, maxBytes int) error {
 	batch := editBatch{text: entry.text, index: entry.lineIdx}
 	sameHead := entry.sameHead
@@ -51,7 +51,7 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 
 	for i, ch := range changes {
 		before := len(batch.text)
-		edit, err := batch.apply(ch, maxBytes, i+1 < len(changes))
+		edit, err := batch.apply(ch, batchLimit(maxBytes), i+1 < len(changes))
 		if err != nil {
 			return err
 		}
@@ -67,6 +67,9 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 		semTail = min(semTail, before-end)
 	}
 	batch.flush()
+	if maxBytes > 0 && len(batch.text) > maxBytes {
+		return documentTooLargeError(len(batch.text), maxBytes)
+	}
 
 	// Capture last-known-good snapshot lazily without cloning or shifting
 	// full-document token slices on every keystroke. Strip C++/WASM handles
@@ -100,6 +103,19 @@ func (entry *docEntry) applyChangesLocked(version int, changes []syntax.TextChan
 	entry.snapshot = nil
 
 	return nil
+}
+
+// batchLimit is the largest text a change inside a batch may produce. Only
+// the text at the end of a batch must fit maxBytes, so a client that grows
+// a document past the limit and shrinks it back within one batch (a paste
+// and its undo, coalesced) stays in sync; the cap at twice the limit
+// bounds the text held in between.
+func batchLimit(maxBytes int) int {
+	if maxBytes <= 0 {
+		return 0
+	}
+
+	return 2 * maxBytes
 }
 
 // Equal-width ASCII replacements leave every UTF-16 position intact,
@@ -294,10 +310,13 @@ func (e *Engine) ReplacementText(text string, suffix []syntax.TextChange) (strin
 	}
 	batch := editBatch{text: text}
 	for i, ch := range suffix {
-		if _, err := batch.apply(ch, limit, i+1 < len(suffix)); err != nil {
+		if _, err := batch.apply(ch, batchLimit(limit), i+1 < len(suffix)); err != nil {
 			return "", err
 		}
 	}
 	batch.flush()
+	if limit > 0 && len(batch.text) > limit {
+		return "", documentTooLargeError(len(batch.text), limit)
+	}
 	return batch.text, nil
 }

@@ -194,7 +194,10 @@ func TestRejectedChangeRequiresFullSync(t *testing.T) {
 	change := func(version int, events ...TextDocumentContentChangeEvent) *DidChangeTextDocumentParams {
 		return &DidChangeTextDocumentParams{TextDocument: VersionedTextDocumentIdentifier{URI: uri, Version: version}, ContentChanges: events}
 	}
-	for _, mode := range []string{"at limit", "mixed", "save", "immediate", "merged", "superseded"} {
+	// Modes that end in sync: the text at the end of each batch fits the
+	// limit, even when a change inside the batch passes it.
+	synced := map[string]bool{"at limit": true, "mixed": true, "save": true, "merged": true, "batch": true}
+	for _, mode := range []string{"at limit", "mixed", "save", "batch", "immediate", "merged", "superseded", "batch past cap"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := newCoalesceTestServer(t)
 			tr := NewTransport(bytes.NewReader(nil), io.Discard)
@@ -202,8 +205,11 @@ func TestRejectedChangeRequiresFullSync(t *testing.T) {
 			srv.dispatchNotification(ctx, tr, didOpenMsg(t, uri, original))
 			srv.dispatchNotification(ctx, tr, didOpenMsg(t, other, "select 2;"))
 			peak := analysis.MaxDocumentBytes + 1
-			if mode == "at limit" {
+			switch mode {
+			case "at limit":
 				peak--
+			case "batch past cap":
+				peak = 2*analysis.MaxDocumentBytes + 1
 			}
 			grow := edit(7, 9, "3;--"+strings.Repeat("x", peak-len(original)-2))
 			shrink := edit(9, peak, "")
@@ -211,6 +217,8 @@ func TestRejectedChangeRequiresFullSync(t *testing.T) {
 			switch mode {
 			case "mixed":
 				srv.handleDidChangeParams(ctx, tr, change(3, grow, TextDocumentContentChangeEvent{Text: "select 3;"}))
+			case "batch", "batch past cap":
+				srv.handleDidChangeParams(ctx, tr, change(3, grow, shrink))
 			case "merged", "superseded":
 				q := newCommandQueue()
 				require.Equal(t, queuePushed, q.PushSync(queuedMessage{uri: uri, didChange: first}))
@@ -229,7 +237,7 @@ func TestRejectedChangeRequiresFullSync(t *testing.T) {
 			if mode == "save" {
 				srv.dispatchNotification(ctx, tr, notification(t, methodDidSave, DidSaveTextDocumentParams{TextDocument: TextDocumentIdentifier{URI: uri}, Text: new("select 3;")}))
 			}
-			if mode == "at limit" || mode == "mixed" || mode == "save" {
+			if synced[mode] {
 				state, ok := srv.engine.TextSnapshot(uri)
 				require.True(t, ok)
 				require.Equal(t, "select 3;", state.Text)
