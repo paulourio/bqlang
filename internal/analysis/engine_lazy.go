@@ -304,8 +304,9 @@ func splitProjectedStatements(projSQL, text string, tokens []syntax.Token, mask 
 // ReplacementText validates a full replacement and its incremental suffix
 // before a disconnected document is made visible to readers again.
 func (e *Engine) ReplacementText(text string, suffix []syntax.TextChange) (string, error) {
+	// Like a change batch, only the text at the end must fit the limit.
 	limit := e.maxDocumentBytes()
-	if len(text) > limit {
+	if most := batchLimit(limit); most > 0 && len(text) > most {
 		return "", documentTooLargeError(len(text), limit)
 	}
 	batch := editBatch{text: text}

@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -65,4 +66,53 @@ func allocatedBytes(fn func()) uint64 {
 	runtime.ReadMemStats(&after)
 
 	return (after.TotalAlloc - before.TotalAlloc) / runs
+}
+
+// TestReplacementTextChecksFinalText checks that a recovering full
+// replacement follows the batch rule: only its final text must fit the
+// limit, and no step may pass twice the limit.
+func TestReplacementTextChecksFinalText(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewEngine(nil, nil)
+	require.NoError(t, err)
+
+	shrinkTo := func(text string) []syntax.TextChange {
+		li := syntax.NewLineIndex(text)
+		r := li.RangeAt(9, len(text))
+
+		return []syntax.TextChange{{Range: &r}}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		text   string
+		shrink bool
+		ok     bool
+	}{
+		{"over the limit, shrunk", "select 3;" + strings.Repeat("x", MaxDocumentBytes+100), true, true},
+		{"at twice the limit, shrunk", "select 3;" + strings.Repeat("x", 2*MaxDocumentBytes-9), true, true},
+		{"past twice the limit", "select 3;" + strings.Repeat("x", 2*MaxDocumentBytes-8), true, false},
+		{"over the limit at the end", "select 3;" + strings.Repeat("x", MaxDocumentBytes), false, false},
+		{"at the limit", "select 3;" + strings.Repeat("x", MaxDocumentBytes-9), false, true},
+	} {
+		var suffix []syntax.TextChange
+		if tc.shrink {
+			suffix = shrinkTo(tc.text)
+		}
+
+		got, err := eng.ReplacementText(tc.text, suffix)
+		if !tc.ok {
+			require.ErrorIs(t, err, ErrDocumentTooLarge, tc.name)
+
+			continue
+		}
+
+		require.NoError(t, err, tc.name)
+		if tc.shrink {
+			assert.Equal(t, "select 3;", got, tc.name)
+		} else {
+			assert.Len(t, got, len(tc.text), tc.name)
+		}
+	}
 }
