@@ -712,3 +712,41 @@ func TestCaseOperandIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestST02OrdinalPosition(t *testing.T) {
+	t.Parallel()
+
+	for _, expr := range []string{"+1", "-1", "+(1)", "+(+1)", "'abc'", "b'abc'", "1.2", "TRUE", "NULL"} {
+		key := "CASE WHEN " + expr + " IS NOT NULL THEN " + expr + " END"
+		for _, sql := range []string{
+			"SELECT x FROM t ORDER BY " + key,
+			"SELECT COUNT(*) FROM t GROUP BY " + key,
+			"SELECT ARRAY_AGG(x ORDER BY " + key + ") FROM t",
+		} {
+			assert.Empty(t, runSingleRuleOnSQL(t, "ST02", sql, nil, nil, nil), sql)
+		}
+	}
+
+	const key = "CASE WHEN 1 IS NOT NULL THEN 1 END"
+	for _, sql := range []string{
+		"SELECT x FROM t ORDER BY +" + key + ", x DESC LIMIT 1",
+		"SELECT x FROM UNNEST([2, 1]) AS x ORDER BY " + key + ", x DESC LIMIT 1",
+		"SELECT x FROM t ORDER BY CASE WHEN 2 IS NOT NULL THEN 2 END",
+		"SELECT COUNT(*) FROM t GROUP BY " + key,
+		"SELECT COUNT(*) FROM t GROUP BY CASE WHEN 1 IS NULL THEN NULL ELSE 1 END",
+		"SELECT COUNT(*) FROM t GROUP BY ROLLUP(" + key + ")",
+	} {
+		assert.Empty(t, runSingleRuleOnSQL(t, "ST02", sql, nil, nil, nil), sql)
+	}
+
+	for _, sql := range []string{
+		"SELECT " + key,
+		"SELECT x FROM t ORDER BY x + " + key,
+		"SELECT x FROM t ORDER BY CASE WHEN 1 IS NOT NULL THEN 1 ELSE 0 END",
+	} {
+		got := runSingleRuleOnSQL(t, "ST02", sql, nil, nil, nil)
+		require.Len(t, got, 1, sql)
+		require.Len(t, got[0].Fixes, 1, sql)
+		assert.Equal(t, rules.ApplicabilitySafe, got[0].Fixes[0].Applicability, sql)
+	}
+}

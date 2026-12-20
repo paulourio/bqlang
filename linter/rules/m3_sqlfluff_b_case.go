@@ -135,6 +135,10 @@ func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Re
 
 	subjectText := m3bOuterText(a, ctx.StmtSQL, subject)
 	if other == sqlir.InvalidNode || a.Kind(other) == googlesql.ASTNodeKindAstNullLiteral {
+		if st02IntroducesLiteralKey(a, caseID, subject) {
+			return st02Rewrite{}, false
+		}
+
 		if st02UnaliasedSelectGainsImplicitName(a, caseID, subject) {
 			app = ApplicabilityUnsafe
 		}
@@ -154,6 +158,35 @@ func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Re
 		message: "unnecessary CASE null check; use COALESCE",
 		app:     app,
 	}, true
+}
+
+// Bare literals can become column positions or invalid keys in ORDER BY
+// and GROUP BY. Unary signs on either side of CASE can preserve that effect.
+func st02IntroducesLiteralKey(a *sqlir.FlatAST, id, subject uint32) bool {
+	for a.Kind(subject) == googlesql.ASTNodeKindAstUnaryExpression {
+		subject = a.Nodes[subject].FirstChild
+	}
+	switch a.Kind(subject) {
+	case googlesql.ASTNodeKindAstIntLiteral, googlesql.ASTNodeKindAstFloatLiteral,
+		googlesql.ASTNodeKindAstStringLiteral, googlesql.ASTNodeKindAstBytesLiteral,
+		googlesql.ASTNodeKindAstBooleanLiteral, googlesql.ASTNodeKindAstNullLiteral:
+	default:
+		return false
+	}
+
+	for p := a.Nodes[id].Parent; p != sqlir.InvalidNode; p = a.Nodes[p].Parent {
+		switch a.Kind(p) {
+		case googlesql.ASTNodeKindAstOrderingExpression, googlesql.ASTNodeKindAstGroupingItem,
+			googlesql.ASTNodeKindAstRollup, googlesql.ASTNodeKindAstCube, googlesql.ASTNodeKindAstGroupingSet:
+			return true
+		case googlesql.ASTNodeKindAstStructConstructorWithParens, googlesql.ASTNodeKindAstUnaryExpression:
+			continue
+		default:
+			return false
+		}
+	}
+
+	return false
 }
 
 func st02UnaliasedSelectGainsImplicitName(a *sqlir.FlatAST, caseID, subject uint32) bool {
