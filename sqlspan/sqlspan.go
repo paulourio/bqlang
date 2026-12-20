@@ -1,7 +1,8 @@
 // Package sqlspan reports where comments, quoted literals and top-level
 // statements lie in BigQuery SQL that may contain Jinja templates. It uses the
 // scanner and statement splitter of the bqlang language server, so its
-// statement bounds equal the bqpls/statements reply for the same text.
+// statement bounds equal the bqpls/statements reply for the same text, for
+// any text within MaxBytes.
 package sqlspan
 
 import (
@@ -11,23 +12,15 @@ import (
 	"github.com/paulourio/bqlang/internal/syntax"
 )
 
-// Limits on the text Scan accepts. They keep its peak memory under about
-// 200 MB whatever the text holds; a hand-written script of MaxBytes needs
-// about 40 MB besides the text.
-const (
-	// MaxBytes is the longest text: 16 MiB, the language server's document
-	// limit (analysis.MaxDocumentBytes) and bqui's query file limit.
-	MaxBytes = 16 << 20
-	// MaxTokens is the most lexical tokens, white space and punctuation
-	// included. A hand-written script of MaxBytes has about 3 million.
-	MaxTokens = 1 << 22
-	// MaxStatements is the most semicolons outside literals and comments.
-	// Each can end a statement, so Scan counts them all, including empty and
-	// nested statements.
-	MaxStatements = 1 << 19
-)
+// MaxBytes is the longest text Scan accepts: 16 MiB, the language server's
+// document limit (analysis.MaxDocumentBytes) and bqui's query file limit.
+// Scan's memory grows with the number of tokens and spans, which MaxBytes
+// bounds: at most 24 bytes per byte of text, 384 MB at MaxBytes, for text
+// made of one-byte tokens. A hand-written script of MaxBytes needs about
+// 40 MB and a generated INSERT dump 85 to 175 MB.
+const MaxBytes = 16 << 20
 
-// ErrTooLarge is the error Scan wraps when src passes one of its limits.
+// ErrTooLarge is the error Scan wraps when src is longer than MaxBytes.
 var ErrTooLarge = errors.New("sqlspan: SQL text too large")
 
 // Kind classifies a Span.
@@ -88,8 +81,7 @@ type Layout struct {
 }
 
 // Scan scans src. It returns an error that wraps ErrTooLarge and names the
-// limit when src passes MaxBytes, MaxTokens or MaxStatements, and an empty
-// Layout for empty src. It is safe for concurrent use.
+// limit when src is longer than MaxBytes, and an empty Layout for empty src. It is safe for concurrent use.
 //
 // Offsets are bytes into src. Line comments end before their line break. A
 // single- or double-quoted literal or a backtick identifier without its
@@ -107,10 +99,7 @@ func Scan(src string) (Layout, error) {
 		return Layout{}, nil
 	}
 
-	numTokens, numSpans, err := count(src)
-	if err != nil {
-		return Layout{}, err
-	}
+	numTokens, numSpans, numSemicolons := count(src)
 
 	tokens, _ := syntax.ScanWithFlagsSized(src, numTokens)
 
@@ -124,38 +113,32 @@ func Scan(src string) (Layout, error) {
 		}
 	}
 
-	if bounds := syntax.StatementBounds(src, tokens); len(bounds) > 0 {
-		lay.Statements = make([]Span, len(bounds))
-		for i, b := range bounds {
-			lay.Statements[i] = Span{Start: b[0], End: b[1], Kind: Statement}
-		}
+	// Every statement but the last ends at a semicolon.
+	lay.Statements = make([]Span, 0, numSemicolons+1)
+	syntax.EachStatementBound(src, tokens, func(start, end int) {
+		lay.Statements = append(lay.Statements, Span{Start: start, End: end, Kind: Statement})
+	})
+	if len(lay.Statements) == 0 {
+		lay.Statements = nil
 	}
 
 	return lay, nil
 }
 
-// count counts the tokens of src and those Scan reports, and checks
-// MaxTokens and MaxStatements before Scan allocates anything.
-func count(src string) (numTokens, numSpans int, err error) {
-	numSemicolons := 0
+// count counts the tokens of src, those Scan reports and the SQL
+// semicolons, so Scan can allocate each slice once.
+func count(src string) (numTokens, numSpans, numSemicolons int) {
 	for c := syntax.NewCursor(src); ; {
 		t, ok := c.Next()
 		if !ok {
-			return numTokens, numSpans, nil
+			return numTokens, numSpans, numSemicolons
 		}
 
 		numTokens++
-		if numTokens > MaxTokens {
-			return 0, 0, fmt.Errorf("%w: more than %d tokens", ErrTooLarge, MaxTokens)
-		}
-
 		if tokenKind(t.Kind) != 0 {
 			numSpans++
 		} else if t.Kind == syntax.TokenPunct && t.Mode == syntax.ModeSQL && src[t.Start] == ';' {
 			numSemicolons++
-			if numSemicolons > MaxStatements {
-				return 0, 0, fmt.Errorf("%w: more than %d semicolons", ErrTooLarge, MaxStatements)
-			}
 		}
 	}
 }

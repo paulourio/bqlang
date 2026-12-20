@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/paulourio/bqlang/internal/jinjacorpus"
+	"github.com/paulourio/bqlang/internal/syntax"
 	"github.com/paulourio/bqlang/sqlspan"
 )
 
@@ -43,6 +44,16 @@ func FuzzScan(f *testing.F) {
 				if tk.Kind == sqlspan.Comment && tk.Start == s.Start {
 					t.Fatalf("statement %+v starts at comment %+v in %q", s, tk, src)
 				}
+			}
+		}
+
+		bounds := syntax.StatementBounds(src, nil)
+		if len(bounds) != len(lay.Statements) {
+			t.Fatalf("%d statements, StatementBounds %d, in %q", len(lay.Statements), len(bounds), src)
+		}
+		for i, b := range bounds {
+			if s := lay.Statements[i]; s.Start != b[0] || s.End != b[1] {
+				t.Fatalf("statement %d = %+v, StatementBounds %v, in %q", i, s, b, src)
 			}
 		}
 

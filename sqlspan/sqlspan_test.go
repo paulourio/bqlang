@@ -215,35 +215,30 @@ func TestScanSizeLimit(t *testing.T) {
 	checkTooLarge(t, atLimit+"x", sqlspan.MaxBytes)
 }
 
-func TestScanTokenLimit(t *testing.T) {
-	// " a" is two tokens: white space and an identifier.
-	atLimit := strings.Repeat(" a", sqlspan.MaxTokens/2)
-	lay, err := sqlspan.Scan(atLimit)
+// TestScanDenseDump checks that a generated dump of MaxBytes, with about
+// 0.6 tokens per byte, scans whole.
+func TestScanDenseDump(t *testing.T) {
+	const row = "(12345,1,0,NULL),"
+	src := "INSERT INTO t VALUES " + strings.Repeat(row, (sqlspan.MaxBytes-64)/len(row)) + "(0,0,0,NULL);"
+	lay, err := sqlspan.Scan(src)
 	if err != nil {
-		t.Fatalf("Scan at the limit: %v", err)
+		t.Fatalf("Scan: %v", err)
 	}
-	if want := []sqlspan.Span{stmt(1, len(atLimit))}; !slices.Equal(lay.Statements, want) {
-		t.Fatalf("Scan at the limit = %v, want one statement", lay.Statements)
+	if want := []sqlspan.Span{stmt(0, len(src)-1)}; !slices.Equal(lay.Statements, want) {
+		t.Fatalf("Statements = %v, want %v", lay.Statements, want)
 	}
-
-	checkTooLarge(t, atLimit+" ", sqlspan.MaxTokens)
 }
 
-func TestScanStatementLimit(t *testing.T) {
-	atLimit := strings.Repeat("1;", sqlspan.MaxStatements)
-	lay, err := sqlspan.Scan(atLimit)
+// TestScanManyStatements checks that a script of short statements, one per
+// two bytes, scans whole.
+func TestScanManyStatements(t *testing.T) {
+	src := strings.Repeat("1;", sqlspan.MaxBytes/2)
+	lay, err := sqlspan.Scan(src)
 	if err != nil {
-		t.Fatalf("Scan at the limit: %v", err)
+		t.Fatalf("Scan: %v", err)
 	}
-	if len(lay.Statements) != sqlspan.MaxStatements {
-		t.Fatalf("Scan at the limit found %d statements, want %d", len(lay.Statements), sqlspan.MaxStatements)
-	}
-
-	// Empty statements count: the splitter keeps a span for each.
-	checkTooLarge(t, atLimit+";", sqlspan.MaxStatements)
-	// Semicolons in literals and comments do not.
-	if _, err := sqlspan.Scan(atLimit + "';' -- ;"); err != nil {
-		t.Fatalf("Scan with semicolons in a literal and a comment: %v", err)
+	if len(lay.Statements) != sqlspan.MaxBytes/2 {
+		t.Fatalf("found %d statements, want %d", len(lay.Statements), sqlspan.MaxBytes/2)
 	}
 }
 

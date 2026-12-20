@@ -28,6 +28,28 @@ func StatementBounds(src string, tokens []Token) [][2]int {
 	return out
 }
 
+// EachStatementBound calls yield with the bounds StatementBounds returns, in
+// the same order, without holding the statements in between. tokens must be
+// Scan(src).
+func EachStatementBound(src string, tokens []Token, yield func(start, end int)) {
+	if src == "" {
+		return
+	}
+
+	sp := stmtSplitter{
+		src:         src,
+		tokens:      tokens,
+		stmtStart:   -1,
+		atStmtStart: true,
+		emit: func(span StatementSpan) {
+			if start, end := trimStatementBounds(src, tokens, span); start < end {
+				yield(start, end)
+			}
+		},
+	}
+	sp.run()
+}
+
 func trimStatementBounds(src string, tokens []Token, sp StatementSpan) (int, int) {
 	rawStart := max(0, min(sp.Start, len(src)))
 	rawEnd := max(rawStart, min(sp.End, len(src)))

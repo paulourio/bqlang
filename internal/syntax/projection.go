@@ -1674,6 +1674,8 @@ type sqlBlockFrame struct {
 }
 
 type stmtSplitter struct {
+	// emit, when set, receives each span instead of spans.
+	emit           func(StatementSpan)
 	src            string
 	tokens         []Token
 	spans          []StatementSpan
@@ -1693,12 +1695,23 @@ type stmtSplitter struct {
 	sawTypeCtor    bool
 }
 
+// add records a statement span, or passes it to emit when set.
+func (s *stmtSplitter) add(sp StatementSpan) {
+	if s.emit != nil {
+		s.emit(sp)
+
+		return
+	}
+
+	s.spans = append(s.spans, sp)
+}
+
 func (s *stmtSplitter) run() {
 	for i := 0; i < len(s.tokens); i++ {
 		i = s.step(i)
 	}
 	if s.stmtStart >= 0 && s.hasContent && s.stmtEnd > s.stmtStart {
-		s.spans = append(s.spans, StatementSpan{
+		s.add(StatementSpan{
 			Start:        s.stmtStart,
 			End:          s.stmtEnd,
 			HasSemicolon: false,
@@ -1876,7 +1889,7 @@ func (s *stmtSplitter) handleSemicolon(idx int, tok Token) int {
 	if s.parenDepth == 0 && s.bracketDepth == 0 && s.braceDepth == 0 &&
 		len(s.jinjaStack) == 0 && len(s.sqlStack) == 0 {
 		if s.stmtStart >= 0 && s.hasContent {
-			s.spans = append(s.spans, StatementSpan{
+			s.add(StatementSpan{
 				Start:        s.stmtStart,
 				End:          int(tok.End),
 				HasSemicolon: true,
