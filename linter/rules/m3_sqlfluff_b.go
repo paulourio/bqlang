@@ -123,25 +123,69 @@ func m3bOuterText(a *sqlir.FlatAST, sql string, id uint32) string {
 	return sql[s:e]
 }
 
-var m3bVolatileFunctions = map[string]struct{}{
-	"RAND":               {},
-	"GENERATE_UUID":      {},
-	"KEYS.NEW_KEYSET":    {},
-	"KEYS.ROTATE_KEYSET": {},
-	"AEAD.ENCRYPT":       {},
+// volatileFunctions lists the built-ins that may return a different value
+// each time they run, so a rewrite may not move, merge or repeat a call to
+// them. CURRENT_DATE, CURRENT_TIMESTAMP and the other CURRENT_* functions and
+// SESSION_USER are not listed: BigQuery gives them one value per statement.
+var volatileFunctions = map[string]struct{}{
+	"RAND":          {},
+	"GENERATE_UUID": {},
+	// ANY_VALUE picks an arbitrary row.
+	"ANY_VALUE": {},
+	// Keysets and ciphertexts carry random keys, key IDs or nonces.
+	"AEAD.ENCRYPT":                {},
+	"KEYS.ADD_KEY_FROM_RAW_BYTES": {},
+	"KEYS.NEW_KEYSET":             {},
+	"KEYS.NEW_WRAPPED_KEYSET":     {},
+	"KEYS.REWRAP_KEYSET":          {},
+	"KEYS.ROTATE_KEYSET":          {},
+	"KEYS.ROTATE_WRAPPED_KEYSET":  {},
+	// Calls to external services.
+	"EXTERNAL_OBJECT_TRANSFORM": {},
+	"EXTERNAL_QUERY":            {},
+}
+
+// volatileFunctionPrefixes lists namespaces whose every function is
+// volatile: model inference (AI., ML.) and Cloud Storage object access
+// (OBJ.), whose signed URLs and metadata change between calls.
+var volatileFunctionPrefixes = [...]string{"AI.", "ML.", "OBJ."}
+
+// TempFunctionKey is the key under which the script temp-table set records a
+// temporary function named upperName. The NUL byte keeps it apart from every
+// table path.
+func TempFunctionKey(upperName string) string {
+	return "\x00fn:" + upperName
+}
+
+// isVolatileFunctionName reports whether a call to upperName, an upper-case
+// name with or without a SAFE. prefix, may return a different value each
+// time it runs.
+func isVolatileFunctionName(upperName string) bool {
+	name := strings.TrimPrefix(upperName, "SAFE.")
+	if _, ok := volatileFunctions[name]; ok {
+		return true
+	}
+
+	for _, prefix := range volatileFunctionPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // m3bSubtreeIsVolatile reports whether evaluating id twice may yield different
 // results or side effects (non-deterministic calls, opaque routines, or
 // subqueries).
-func m3bSubtreeIsVolatile(a *sqlir.FlatAST, id uint32) bool {
+func m3bSubtreeIsVolatile(a *sqlir.FlatAST, scriptTemps map[string]struct{}, id uint32) bool {
 	end := a.Nodes[id].SubtreeEnd
 	for i := id; i < end; i++ {
 		switch a.Kind(i) {
 		case googlesql.ASTNodeKindAstExpressionSubquery:
 			return true
 		case googlesql.ASTNodeKindAstFunctionCall:
-			if m3bFunctionIsVolatile(a, i) {
+			if m3bFunctionIsVolatile(a, scriptTemps, i) {
 				return true
 			}
 		default:
@@ -152,10 +196,12 @@ func m3bSubtreeIsVolatile(a *sqlir.FlatAST, id uint32) bool {
 }
 
 // m3bFunctionIsVolatile reports whether a call may give different results when
-// evaluated twice. Only recognized built-ins outside the non-deterministic set
-// count as stable: a name the built-in catalog does not know can be a temporary
-// or persistent UDF, and a quoted or non-ASCII spelling can name one too.
-func m3bFunctionIsVolatile(a *sqlir.FlatAST, callID uint32) bool {
+// evaluated twice. Only recognized built-ins outside the volatile list count
+// as stable: a name the built-in catalog does not know can be a temporary or
+// persistent UDF, a quoted or non-ASCII spelling can name one too, and so can
+// a built-in name that a temporary function of the script (scriptTemps)
+// shadows.
+func m3bFunctionIsVolatile(a *sqlir.FlatAST, scriptTemps map[string]struct{}, callID uint32) bool {
 	fnPath := a.Nodes[callID].FirstChild
 	if fnPath == sqlir.InvalidNode || a.Kind(fnPath) != googlesql.ASTNodeKindAstPathExpression {
 		return true
@@ -173,7 +219,11 @@ func m3bFunctionIsVolatile(a *sqlir.FlatAST, callID uint32) bool {
 	}
 
 	name := strings.ToUpper(strings.Join(parts, "."))
-	if _, ok := m3bVolatileFunctions[name]; ok || isVolatileFunctionName(name) || strings.HasPrefix(name, "ML.") {
+	if isVolatileFunctionName(name) {
+		return true
+	}
+
+	if _, ok := scriptTemps[TempFunctionKey(name)]; ok {
 		return true
 	}
 

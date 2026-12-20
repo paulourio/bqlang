@@ -777,6 +777,18 @@ func TestCaseOpaqueCalls(t *testing.T) {
 		{"KEYS.NEW_KEYSET('AEAD_AES_GCM_256')", rules.ApplicabilityUnsafe},
 		{"AI.GENERATE(x)", rules.ApplicabilityUnsafe},
 		{"ML.PREDICT(x)", rules.ApplicabilityUnsafe},
+		{"ANY_VALUE(x)", rules.ApplicabilityUnsafe},
+		{"OBJ.GET_ACCESS_URL(x, 'r')", rules.ApplicabilityUnsafe},
+		{"OBJ.FETCH_METADATA(x)", rules.ApplicabilityUnsafe},
+		{"KEYS.NEW_WRAPPED_KEYSET('kms', 'AEAD_AES_GCM_256')", rules.ApplicabilityUnsafe},
+		{"KEYS.ROTATE_WRAPPED_KEYSET('kms', x, 'AEAD_AES_GCM_256')", rules.ApplicabilityUnsafe},
+		{"KEYS.REWRAP_KEYSET('kms', 'kms2', x)", rules.ApplicabilityUnsafe},
+		{"KEYS.ADD_KEY_FROM_RAW_BYTES(x, 'AES_CBC_PKCS', b'k')", rules.ApplicabilityUnsafe},
+		{"SAFE.ANY_VALUE(x)", rules.ApplicabilityUnsafe},
+		// One value per statement in BigQuery.
+		{"CURRENT_TIMESTAMP()", rules.ApplicabilitySafe},
+		{"CURRENT_DATE()", rules.ApplicabilitySafe},
+		{"SESSION_USER()", rules.ApplicabilitySafe},
 	} {
 		for rule, sql := range map[string]string{
 			"ST02": "SELECT CASE WHEN " + tc.expr + " IS NULL THEN 2 ELSE " + tc.expr + " END",
@@ -786,6 +798,34 @@ func TestCaseOpaqueCalls(t *testing.T) {
 			require.Len(t, got, 1, sql)
 			require.Len(t, got[0].Fixes, 1, sql)
 			assert.Equal(t, tc.want, got[0].Fixes[0].Applicability, sql)
+		}
+	}
+}
+
+// TestCaseTempFunctionShadowsBuiltin checks that a call to a temporary
+// function of the script that shadows a built-in name gets no safe fix.
+func TestCaseTempFunctionShadowsBuiltin(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		temps map[string]struct{}
+		want  rules.Applicability
+	}{
+		{map[string]struct{}{rules.TempFunctionKey("ABS"): {}}, rules.ApplicabilityUnsafe},
+		// Controls: another temporary function, a temporary table named abs,
+		// and no script context leave ABS built-in.
+		{map[string]struct{}{rules.TempFunctionKey("OTHER"): {}}, rules.ApplicabilitySafe},
+		{map[string]struct{}{"abs": {}}, rules.ApplicabilitySafe},
+		{nil, rules.ApplicabilitySafe},
+	} {
+		for rule, sql := range map[string]string{
+			"ST02": "SELECT CASE WHEN abs(1) IS NULL THEN 2 ELSE abs(1) END",
+			"ST04": "SELECT CASE ABS(1) WHEN 1 THEN 0 ELSE CASE ABS(1) WHEN 1 THEN 1 ELSE 2 END END",
+		} {
+			got := runSingleRuleOnSQL(t, rule, sql, nil, nil, tc.temps)
+			require.Len(t, got, 1, sql)
+			require.Len(t, got[0].Fixes, 1, sql)
+			assert.Equal(t, tc.want, got[0].Fixes[0].Applicability, "%s %v", sql, tc.temps)
 		}
 	}
 }

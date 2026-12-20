@@ -117,6 +117,7 @@ func runSingleRuleOnSQL(
 			}
 			findings = append(findings, f)
 		})
+		astCtx.ScriptTempTables = scriptTemps
 		astCtx.SetCurrentCode(code)
 		for i := range flatAST.Nodes {
 			if slices.Contains(binding.ASTKinds, flatAST.Kind(uint32(i))) {

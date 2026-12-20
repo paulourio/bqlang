@@ -776,19 +776,6 @@ func scanGroupByAllChildren(a *sqlir.FlatAST, firstChild uint32) (hasAgg, hasRef
 	return hasAgg, hasRef, true
 }
 
-// isVolatileFunctionName reports whether a call to upperName may return a
-// different value each time it runs, so it cannot be moved, merged or
-// repeated. Every AI.* function calls a model and is not deterministic.
-func isVolatileFunctionName(upperName string) bool {
-	name := strings.TrimPrefix(upperName, "SAFE.")
-	switch name {
-	case "RAND", "GENERATE_UUID":
-		return true
-	default:
-		return strings.HasPrefix(name, "AI.")
-	}
-}
-
 // groupingKeySelectIndex maps a GROUP BY item to the 0-based select-list index
 // it designates: an integer ordinal, a single-part select alias, or an
 // expression structurally equal to a select item's expression.

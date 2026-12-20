@@ -327,7 +327,7 @@ func TestASTContextDecodesOptionsOncePerStatement(t *testing.T) {
 		}
 
 		return opts
-	}, false, nil, func(Finding) {})
+	}, false, nil, nil, func(Finding) {})
 
 	for _, id := range idents {
 		checkRF05Node(ctx, id)

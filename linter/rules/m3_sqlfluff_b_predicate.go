@@ -396,7 +396,7 @@ func checkST10Node(ctx *ASTContext, nodeIdx uint32) {
 
 		msg = fmt.Sprintf("comparison between constants %q always yields the same result", a.Text(nodeIdx))
 	case op != "!=" && op != "<>" && !st10IsLiteral(a, lhs) && sqlir.EqualSubtree(a, lhs, rhs) &&
-		!m3bSubtreeIsVolatile(a, lhs) && st10IsColumnish(a, lhs):
+		!m3bSubtreeIsVolatile(a, ctx.ScriptTempTables, lhs) && st10IsColumnish(a, lhs):
 		msg = fmt.Sprintf("expression compared with itself in %q; likely a mistyped column", a.Text(nodeIdx))
 	default:
 		return

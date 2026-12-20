@@ -18,6 +18,9 @@ func TestCaseFixSafety(t *testing.T) {
 		"SELECT x FROM UNNEST([2, 1]) AS x ORDER BY CASE WHEN 1 IS NOT NULL THEN 1 END, x DESC LIMIT 1",
 		udf + "CASE WHEN sampleValue() IS NULL THEN 2 ELSE sampleValue() END",
 		udf + "CASE sampleValue() WHEN 1 THEN 0 ELSE CASE sampleValue() WHEN 1 THEN 1 ELSE 2 END END",
+		// A temporary function that shadows a built-in name.
+		"CREATE TEMP FUNCTION ABS(x INT64) AS (x + CAST(RAND() * 10 AS INT64)); " +
+			"SELECT CASE WHEN ABS(1) IS NULL THEN 2 ELSE ABS(1) END",
 	} {
 		sql := query + "; SELECT COUNT(1) AS n FROM UNNEST([1]) AS v"
 		f, _ := newCAFixture(t, modernCaps())

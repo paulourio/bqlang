@@ -129,7 +129,7 @@ func st02NullCheckRewrite(ctx *ASTContext, caseID uint32, kids []uint32) (st02Re
 	}
 
 	app := ApplicabilitySafe
-	if m3bSubtreeIsVolatile(a, subject) {
+	if m3bSubtreeIsVolatile(a, ctx.ScriptTempTables, subject) {
 		app = ApplicabilityUnsafe
 	}
 
@@ -306,7 +306,7 @@ func checkST04Node(ctx *ASTContext, nodeIdx uint32) {
 			return
 		}
 
-		if m3bSubtreeIsVolatile(a, outerKids[0]) {
+		if m3bSubtreeIsVolatile(a, ctx.ScriptTempTables, outerKids[0]) {
 			app = ApplicabilityUnsafe
 		}
 

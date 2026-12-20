@@ -21,12 +21,15 @@ func TestFunctionClassPredicates(t *testing.T) {
 	assert.False(t, isAggregateFunctionName("AI.CLASSIFY"))
 	assert.False(t, isAggregateFunctionName("ABS"))
 
-	volatile := []string{"RAND", "SAFE.RAND", "GENERATE_UUID", "AI.GENERATE", "AI.CLASSIFY", "AI.IF", "AI.SCORE", "SAFE.AI.GENERATE"}
+	volatile := []string{
+		"RAND", "SAFE.RAND", "GENERATE_UUID", "AI.GENERATE", "AI.CLASSIFY", "AI.IF", "AI.SCORE", "SAFE.AI.GENERATE",
+		"ML.BUCKETIZE", "OBJ.GET_ACCESS_URL", "KEYS.NEW_WRAPPED_KEYSET", "ANY_VALUE", "EXTERNAL_QUERY",
+	}
 	for _, name := range volatile {
 		assert.True(t, isVolatileFunctionName(name), "%s is volatile", name)
 	}
 
-	for _, name := range []string{"ABS", "SAFE.ABS", "NET.HOST", "ML.BUCKETIZE", "DATE_BUCKET"} {
+	for _, name := range []string{"ABS", "SAFE.ABS", "NET.HOST", "DATE_BUCKET", "CURRENT_TIMESTAMP", "SESSION_USER", "DETERMINISTIC_ENCRYPT"} {
 		assert.False(t, isVolatileFunctionName(name), "%s is deterministic", name)
 	}
 }

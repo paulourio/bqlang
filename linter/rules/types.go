@@ -143,11 +143,15 @@ type ASTContext struct {
 	JinjaControlFlow bool
 	// ScriptVars holds the lower-cased names of variables DECLAREd by earlier
 	// statements of the script (nil when unknown).
-	ScriptVars    map[string]struct{}
-	currentCode   string
-	reportFn      func(Finding)
-	decodedMask   astOptBit
-	decodedCustom *astDecodedOpts
+	ScriptVars map[string]struct{}
+	// ScriptTempTables holds the temporary tables and, under TempFunctionKey,
+	// the temporary functions created by earlier statements of the script
+	// (nil when unknown).
+	ScriptTempTables map[string]struct{}
+	currentCode      string
+	reportFn         func(Finding)
+	decodedMask      astOptBit
+	decodedCustom    *astDecodedOpts
 }
 
 // NewASTContext constructs an ASTContext bound to a single statement and finding sink.
@@ -177,7 +181,7 @@ func (c *ASTContext) Reset(
 	printOpts *formatter.PrintOptions,
 	ruleOptsFn func(code string) bqconfig.RuleOptions,
 	jinjaControlFlow bool,
-	scriptVars map[string]struct{},
+	scriptVars, scriptTemps map[string]struct{},
 	reportFn func(Finding),
 ) {
 	c.StmtSQL = stmtSQL
@@ -187,6 +191,7 @@ func (c *ASTContext) Reset(
 	c.RuleOptsFn = ruleOptsFn
 	c.JinjaControlFlow = jinjaControlFlow
 	c.ScriptVars = scriptVars
+	c.ScriptTempTables = scriptTemps
 	c.currentCode = ""
 	c.reportFn = reportFn
 	c.decodedMask = 0

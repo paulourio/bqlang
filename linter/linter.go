@@ -1523,6 +1523,8 @@ func extractTempTableMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMuta
 		if !dropStatementIsTable(flatAST.Payload(uid)) {
 			return tempTableMutation{}, false
 		}
+	case googlesql.ASTNodeKindAstCreateFunctionStatement:
+		return tempFunctionMutation(flatAST, uid)
 	default:
 		return tempTableMutation{}, false
 	}
@@ -1547,6 +1549,29 @@ func extractTempTableMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMuta
 	return tempTableMutation{create: isCreate, lowerPath: lp, sessionAlias: sa}, true
 }
 
+// tempFunctionMutation records a one-part CREATE TEMP FUNCTION name, the
+// only kind of function that can shadow a built-in, under
+// rules.TempFunctionKey. Functions are never removed: a later DROP leaves the
+// name volatile, which only withholds a fix.
+func tempFunctionMutation(flatAST *sqlir.FlatAST, uid uint32) (tempTableMutation, bool) {
+	declID := flatAST.ChildByKind(uid, googlesql.ASTNodeKindAstFunctionDeclaration)
+	if declID == sqlir.InvalidNode {
+		return tempTableMutation{}, false
+	}
+
+	pathID := flatAST.ChildByKind(declID, googlesql.ASTNodeKindAstPathExpression)
+	if pathID == sqlir.InvalidNode {
+		return tempTableMutation{}, false
+	}
+
+	parts := flatAST.PathParts(pathID)
+	if len(parts) != 1 {
+		return tempTableMutation{}, false
+	}
+
+	return tempTableMutation{create: true, lowerPath: rules.TempFunctionKey(strings.ToUpper(parts[0]))}, true
+}
+
 // updateScriptTempTables applies CREATE TEMP TABLE and DROP TABLE events in
 // node-index (source) order across flatAST, returning the updated temp-table
 // name set and whether the set changed relative to existing.
@@ -1556,7 +1581,8 @@ func updateScriptTempTables(existing map[string]struct{}, flatAST *sqlir.FlatAST
 	}
 
 	if !flatAST.HasKind(googlesql.ASTNodeKindAstCreateTableStatement) &&
-		!flatAST.HasKind(googlesql.ASTNodeKindAstDropStatement) {
+		!flatAST.HasKind(googlesql.ASTNodeKindAstDropStatement) &&
+		!flatAST.HasKind(googlesql.ASTNodeKindAstCreateFunctionStatement) {
 		return existing, false
 	}
 
@@ -1750,7 +1776,7 @@ func (l *Linter) runStatementRules(
 func (l *Linter) runStatementASTRules(
 	eff effectiveConfig,
 	st *PreparedStatement,
-	scriptVars map[string]struct{},
+	scriptTempTables, scriptVars map[string]struct{},
 	printOpts *formatter.PrintOptions,
 	ruleOptsFn func(string) bqconfig.RuleOptions,
 	jinjaControlFlow bool,
@@ -1788,6 +1814,7 @@ func (l *Linter) runStatementASTRules(
 		ruleOptsFn,
 		jinjaControlFlow,
 		scriptVars,
+		scriptTempTables,
 		reportFn,
 	)
 	l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
@@ -1806,7 +1833,7 @@ func (l *Linter) runStatementRulesWithState(
 	reportFn func(rules.Finding),
 ) {
 	l.runStatementASTRules(
-		eff, st, scriptVars, printOpts, ruleOptsFn, jinjaControlFlow, astCtx, reportFn,
+		eff, st, scriptTempTables, scriptVars, printOpts, ruleOptsFn, jinjaControlFlow, astCtx, reportFn,
 	)
 
 	stmtHandlers := eff.enabledRules
