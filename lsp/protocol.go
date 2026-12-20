@@ -1069,6 +1069,15 @@ type PublishDiagnosticsParams struct {
 	Diagnostics []Diagnostic `json:"diagnostics"`
 }
 
+// MessageTypeWarning is the window/showMessage type of a warning.
+const MessageTypeWarning = 2
+
+// ShowMessageParams carries parameters for window/showMessage.
+type ShowMessageParams struct {
+	Type    int    `json:"type"`
+	Message string `json:"message"`
+}
+
 // CancelParams carries parameters for $/cancelRequest.
 type CancelParams struct {
 	ID json.RawMessage `json:"id"`

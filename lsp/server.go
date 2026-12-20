@@ -1743,15 +1743,17 @@ func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawM
 	}
 
 	synced, reopened := s.applySavedText(ctx, tr, uri, params.Text)
+	// A save may follow a table the user just created, so forget the
+	// tables known to be missing even when the document is not in sync.
+	if store := s.storeForURI(uri); store != nil {
+		store.ClearNegativeCache()
+	}
 	if !synced {
 		return
 	}
 
 	// A reopen resolved the configuration already.
 	configChanged := !reopened && s.refreshSingleOpenDocConfig(ctx, uri)
-	if store := s.storeForURI(uri); store != nil {
-		store.ClearNegativeCache()
-	}
 	if s.publishDocDiagnostics(ctx, tr, uri) {
 		s.scheduleSemanticRecheck(uri, false)
 	}
@@ -2075,6 +2077,7 @@ func (s *Server) dropDocument(ctx context.Context, tr *Transport, uri string, ve
 		wasPublished = doc.hasPublishedCost
 	}
 	delete(s.docs, uri)
+	_, wasDesynced := s.desynced[uri]
 	if cause != nil {
 		s.desynced[uri] = version
 	} else {
@@ -2099,6 +2102,28 @@ func (s *Server) dropDocument(ctx context.Context, tr *Transport, uri string, ve
 
 	if wasPublished {
 		s.publishEmptyDocCost(ctx, tr, uri)
+	}
+
+	if cause != nil && !wasDesynced {
+		s.warnDesynced(ctx, tr, uri, cause)
+	}
+}
+
+// warnDesynced tells the user, once per desync, that the server stopped
+// analyzing uri and how to resume. Without it a client that never resends
+// full text would lose diagnostics, completion and formatting silently.
+func (s *Server) warnDesynced(ctx context.Context, tr *Transport, uri string, cause error) {
+	name := uri
+	if i := strings.LastIndexByte(name, '/'); i >= 0 && i+1 < len(name) {
+		name = name[i+1:]
+	}
+	if unescaped, err := url.PathUnescape(name); err == nil {
+		name = unescaped
+	}
+
+	msg := fmt.Sprintf("bqls stopped analyzing %s: %v. Reopen the file to resume.", name, cause)
+	if err := tr.SendNotification("window/showMessage", ShowMessageParams{Type: MessageTypeWarning, Message: msg}); err != nil {
+		s.logger.DebugContext(ctx, "failed to show desync warning", slog.String("uri", uri), slog.Any("error", err))
 	}
 }
 
