@@ -5,6 +5,7 @@ import (
 
 	"github.com/goccy/go-googlesql"
 
+	"github.com/paulourio/bqlang/formatter"
 	"github.com/paulourio/bqlang/internal/sqlir"
 	"github.com/paulourio/bqlang/internal/syntax"
 )
@@ -150,12 +151,19 @@ func m3bSubtreeIsVolatile(a *sqlir.FlatAST, id uint32) bool {
 	return false
 }
 
-// m3bFunctionIsVolatile treats known non-deterministic built-ins and every
-// qualified routine outside the SAFE./NET./KEYS./AEAD. built-in namespaces
-// (persistent UDFs, AI.* and ML.* inference) as volatile.
+// m3bFunctionIsVolatile reports whether a call may give different results when
+// evaluated twice. Only recognized built-ins outside the non-deterministic set
+// count as stable: a name the built-in catalog does not know can be a temporary
+// or persistent UDF, and a quoted or non-ASCII spelling can name one too.
 func m3bFunctionIsVolatile(a *sqlir.FlatAST, callID uint32) bool {
 	fnPath := a.Nodes[callID].FirstChild
 	if fnPath == sqlir.InvalidNode || a.Kind(fnPath) != googlesql.ASTNodeKindAstPathExpression {
+		return true
+	}
+
+	// Check the spelling before unquoting or case folding (`ABS`, ABſ).
+	raw := a.Text(fnPath)
+	if raw == "" || !isASCIIIdent(raw) || strings.ContainsRune(raw, '`') {
 		return true
 	}
 
@@ -165,20 +173,11 @@ func m3bFunctionIsVolatile(a *sqlir.FlatAST, callID uint32) bool {
 	}
 
 	name := strings.ToUpper(strings.Join(parts, "."))
-	if _, ok := m3bVolatileFunctions[name]; ok {
+	if _, ok := m3bVolatileFunctions[name]; ok || isVolatileFunctionName(name) || strings.HasPrefix(name, "ML.") {
 		return true
 	}
 
-	if len(parts) <= 1 {
-		return false
-	}
-
-	switch strings.ToUpper(parts[0]) {
-	case "NET", "KEYS", "AEAD", "HLL_COUNT", "KLL_QUANTILES", "S2", "ST":
-		return false
-	default:
-		return true
-	}
+	return !formatter.IsBuiltinFunction(name)
 }
 
 // m3bIsPrimaryExpr reports whether id renders as a self-delimited operand that

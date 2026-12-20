@@ -750,3 +750,42 @@ func TestST02OrdinalPosition(t *testing.T) {
 		assert.Equal(t, rules.ApplicabilitySafe, got[0].Fixes[0].Applicability, sql)
 	}
 }
+
+func TestCaseOpaqueCalls(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		expr string
+		want rules.Applicability
+	}{
+		{"x", rules.ApplicabilitySafe},
+		{"SAFE.ABS(x)", rules.ApplicabilitySafe},
+		{"abs(x)", rules.ApplicabilitySafe},
+		{"SQRT(x)", rules.ApplicabilitySafe},
+		{"FARM_FINGERPRINT(x)", rules.ApplicabilitySafe},
+		{"NET.HOST(x)", rules.ApplicabilitySafe},
+		{"DATE_TRUNC(x, DAY)", rules.ApplicabilitySafe},
+		{"`ABſ`(x)", rules.ApplicabilityUnsafe},
+		{"`ABS`(x)", rules.ApplicabilityUnsafe},
+		{"SAFE.`ABS`(x)", rules.ApplicabilityUnsafe},
+		{"sampleValue()", rules.ApplicabilityUnsafe},
+		{"SAFE.sampleValue()", rules.ApplicabilityUnsafe},
+		{"NET.unknown(x)", rules.ApplicabilityUnsafe},
+		{"ABS(sampleValue())", rules.ApplicabilityUnsafe},
+		{"RAND()", rules.ApplicabilityUnsafe},
+		{"GENERATE_UUID()", rules.ApplicabilityUnsafe},
+		{"KEYS.NEW_KEYSET('AEAD_AES_GCM_256')", rules.ApplicabilityUnsafe},
+		{"AI.GENERATE(x)", rules.ApplicabilityUnsafe},
+		{"ML.PREDICT(x)", rules.ApplicabilityUnsafe},
+	} {
+		for rule, sql := range map[string]string{
+			"ST02": "SELECT CASE WHEN " + tc.expr + " IS NULL THEN 2 ELSE " + tc.expr + " END",
+			"ST04": "SELECT CASE " + tc.expr + " WHEN 1 THEN 0 ELSE CASE " + tc.expr + " WHEN 1 THEN 1 ELSE 2 END END",
+		} {
+			got := runSingleRuleOnSQL(t, rule, sql, nil, nil, nil)
+			require.Len(t, got, 1, sql)
+			require.Len(t, got[0].Fixes, 1, sql)
+			assert.Equal(t, tc.want, got[0].Fixes[0].Applicability, sql)
+		}
+	}
+}
