@@ -2,6 +2,7 @@ package lsp_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -196,19 +197,19 @@ func TestLSPFormattingOptions(t *testing.T) {
 		ws := t.TempDir()
 		c := startFormattingServer(t, ws)
 
-		kept := formatViaLSP(t, c, pathToURI(filepath.Join(ws, "a.sql")), "select 1\n\n\n", lsp.FormattingOptions{
-			TabSize:           2,
-			InsertSpaces:      true,
-			TrimFinalNewlines: new(false),
-		})
-		assert.Equal(t, "SELECT 1\n\n\n", kept)
-
-		trimmed := formatViaLSP(t, c, pathToURI(filepath.Join(ws, "b.sql")), "select 1\n\n\n", lsp.FormattingOptions{
-			TabSize:           2,
-			InsertSpaces:      true,
-			TrimFinalNewlines: new(true),
-		})
-		assert.Equal(t, "SELECT 1\n", trimmed)
+		for i, endings := range []string{"\n\n\n", "\r\n\r\n\r\n", "\n\r\n\n", "\r\r\r"} {
+			for _, trim := range []bool{false, true} {
+				uri := pathToURI(filepath.Join(ws, fmt.Sprintf("q%d_%t.sql", i, trim)))
+				got := formatViaLSP(t, c, uri, "select 1"+endings, lsp.FormattingOptions{
+					TabSize: 2, InsertSpaces: true, TrimFinalNewlines: new(trim),
+				})
+				want := "SELECT 1\n\n\n"
+				if trim {
+					want = "SELECT 1\n"
+				}
+				assert.Equal(t, want, got, "endings=%q trim=%t", endings, trim)
+			}
+		}
 	})
 
 	t.Run("trimTrailingWhitespace_true_removes_trailing_spaces", func(t *testing.T) {

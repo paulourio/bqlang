@@ -2714,10 +2714,19 @@ func applyLSPFormattingOptions(original, formatted string, opts FormattingOption
 	return formatted
 }
 
+// countTrailingNewlines counts the line endings at the end of s: "\r\n", "\n"
+// and a lone "\r" each count once, as in syntax.NewLineIndex.
 func countTrailingNewlines(s string) int {
 	n := 0
-	for i := len(s) - 1; i >= 0 && s[i] == '\n'; i-- {
-		n++
+	for i := len(s); i > 0; n++ {
+		switch {
+		case s[i-1] == '\n' && i > 1 && s[i-2] == '\r':
+			i -= 2
+		case s[i-1] == '\n' || s[i-1] == '\r':
+			i--
+		default:
+			return n
+		}
 	}
 
 	return n
