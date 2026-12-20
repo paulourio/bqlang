@@ -47,7 +47,18 @@ func FuzzScan(f *testing.F) {
 			}
 		}
 
+		// At most one statement slot per two bytes, plus one.
+		if c := cap(lay.Statements); c > len(src)/2+1 {
+			t.Fatalf("statement capacity %d for %d bytes", c, len(src))
+		}
+
+		var each [][2]int
+		syntax.EachStatementBound(src, nil, func(start, end int) { each = append(each, [2]int{start, end}) })
+
 		bounds := syntax.StatementBounds(src, nil)
+		if len(each) != len(bounds) {
+			t.Fatalf("EachStatementBound yields %d bounds, StatementBounds %d, in %q", len(each), len(bounds), src)
+		}
 		if len(bounds) != len(lay.Statements) {
 			t.Fatalf("%d statements, StatementBounds %d, in %q", len(lay.Statements), len(bounds), src)
 		}

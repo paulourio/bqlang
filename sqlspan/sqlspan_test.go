@@ -242,6 +242,25 @@ func TestScanManyStatements(t *testing.T) {
 	}
 }
 
+// TestScanSemicolonsReserveNoDeadCapacity checks that semicolons that end
+// no statement reserve no statement slots.
+func TestScanSemicolonsReserveNoDeadCapacity(t *testing.T) {
+	for name, src := range map[string]string{
+		"semicolons":       strings.Repeat(";", sqlspan.MaxBytes),
+		"one statement":    "1" + strings.Repeat(";", sqlspan.MaxBytes-1),
+		"nested":           "(" + strings.Repeat(";", sqlspan.MaxBytes-2) + ")",
+		"comments between": strings.Repeat("1;--\n;", sqlspan.MaxBytes/6),
+	} {
+		lay, err := sqlspan.Scan(src)
+		if err != nil {
+			t.Fatalf("%s: Scan: %v", name, err)
+		}
+		if c := cap(lay.Statements); c > len(lay.Statements)+1 {
+			t.Errorf("%s: %d statements hold capacity %d", name, len(lay.Statements), c)
+		}
+	}
+}
+
 func checkTooLarge(t *testing.T, src string, limit int) {
 	t.Helper()
 

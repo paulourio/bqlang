@@ -99,7 +99,7 @@ func Scan(src string) (Layout, error) {
 		return Layout{}, nil
 	}
 
-	numTokens, numSpans, numSemicolons := count(src)
+	numTokens, numSpans, numStatementEnds := count(src)
 
 	tokens, _ := syntax.ScanWithFlagsSized(src, numTokens)
 
@@ -113,8 +113,8 @@ func Scan(src string) (Layout, error) {
 		}
 	}
 
-	// Every statement but the last ends at a semicolon.
-	lay.Statements = make([]Span, 0, numSemicolons+1)
+	// Every statement but the last ends at a semicolon after its content.
+	lay.Statements = make([]Span, 0, numStatementEnds+1)
 	syntax.EachStatementBound(src, tokens, func(start, end int) {
 		lay.Statements = append(lay.Statements, Span{Start: start, End: end, Kind: Statement})
 	})
@@ -125,20 +125,32 @@ func Scan(src string) (Layout, error) {
 	return lay, nil
 }
 
-// count counts the tokens of src, those Scan reports and the SQL
-// semicolons, so Scan can allocate each slice once.
-func count(src string) (numTokens, numSpans, numSemicolons int) {
+// count counts the tokens of src, those Scan reports, and the SQL
+// semicolons that follow content (a token other than white space, a comment
+// or a semicolon) since the previous one, so Scan can allocate each slice
+// once. A statement ends only at such a semicolon or at the end of src, so
+// numStatementEnds+1 bounds the statements, at one per two bytes.
+func count(src string) (numTokens, numSpans, numStatementEnds int) {
+	content := false
 	for c := syntax.NewCursor(src); ; {
 		t, ok := c.Next()
 		if !ok {
-			return numTokens, numSpans, numSemicolons
+			return numTokens, numSpans, numStatementEnds
 		}
 
 		numTokens++
 		if tokenKind(t.Kind) != 0 {
 			numSpans++
-		} else if t.Kind == syntax.TokenPunct && t.Mode == syntax.ModeSQL && src[t.Start] == ';' {
-			numSemicolons++
+		}
+
+		switch {
+		case t.Kind == syntax.TokenPunct && t.Mode == syntax.ModeSQL && src[t.Start] == ';':
+			if content {
+				numStatementEnds++
+				content = false
+			}
+		case !t.IsTrivia():
+			content = true
 		}
 	}
 }

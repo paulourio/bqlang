@@ -30,10 +30,14 @@ func StatementBounds(src string, tokens []Token) [][2]int {
 
 // EachStatementBound calls yield with the bounds StatementBounds returns, in
 // the same order, without holding the statements in between. tokens must be
-// Scan(src).
+// Scan(src); when nil, EachStatementBound scans src itself.
 func EachStatementBound(src string, tokens []Token, yield func(start, end int)) {
 	if src == "" {
 		return
+	}
+
+	if tokens == nil {
+		tokens = Scan(src)
 	}
 
 	sp := stmtSplitter{
