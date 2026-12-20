@@ -132,6 +132,10 @@ var volatileFunctions = map[string]struct{}{
 	"GENERATE_UUID": {},
 	// ANY_VALUE picks an arbitrary row.
 	"ANY_VALUE": {},
+	// Sketches whose result depends on the order of the input rows.
+	"APPROX_QUANTILES": {},
+	"APPROX_TOP_COUNT": {},
+	"APPROX_TOP_SUM":   {},
 	// Keysets and ciphertexts carry random keys, key IDs or nonces.
 	"AEAD.ENCRYPT":                {},
 	"KEYS.ADD_KEY_FROM_RAW_BYTES": {},
@@ -227,7 +231,19 @@ func m3bFunctionIsVolatile(a *sqlir.FlatAST, scriptTemps map[string]struct{}, ca
 		return true
 	}
 
+	if _, ok := orderedAggregates[name]; ok && a.ChildByKind(callID, googlesql.ASTNodeKindAstOrderBy) == sqlir.InvalidNode {
+		return true
+	}
+
 	return !formatter.IsBuiltinFunction(name)
+}
+
+// orderedAggregates lists the aggregates whose result follows the order of
+// the input rows, which is arbitrary unless the call has an ORDER BY.
+var orderedAggregates = map[string]struct{}{
+	"ARRAY_AGG":        {},
+	"ARRAY_CONCAT_AGG": {},
+	"STRING_AGG":       {},
 }
 
 // m3bIsPrimaryExpr reports whether id renders as a self-delimited operand that
