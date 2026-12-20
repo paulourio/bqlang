@@ -146,7 +146,7 @@ type ASTContext struct {
 	ScriptVars map[string]struct{}
 	// ScriptTempTables holds the temporary tables and, under TempFunctionKey,
 	// the temporary functions created by earlier statements of the script
-	// (nil when unknown).
+	// (nil when unknown). Reset clears it; set it after Reset.
 	ScriptTempTables map[string]struct{}
 	currentCode      string
 	reportFn         func(Finding)
@@ -181,7 +181,7 @@ func (c *ASTContext) Reset(
 	printOpts *formatter.PrintOptions,
 	ruleOptsFn func(code string) bqconfig.RuleOptions,
 	jinjaControlFlow bool,
-	scriptVars, scriptTemps map[string]struct{},
+	scriptVars map[string]struct{},
 	reportFn func(Finding),
 ) {
 	c.StmtSQL = stmtSQL
@@ -191,7 +191,7 @@ func (c *ASTContext) Reset(
 	c.RuleOptsFn = ruleOptsFn
 	c.JinjaControlFlow = jinjaControlFlow
 	c.ScriptVars = scriptVars
-	c.ScriptTempTables = scriptTemps
+	c.ScriptTempTables = nil
 	c.currentCode = ""
 	c.reportFn = reportFn
 	c.decodedMask = 0

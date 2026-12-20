@@ -1814,9 +1814,9 @@ func (l *Linter) runStatementASTRules(
 		ruleOptsFn,
 		jinjaControlFlow,
 		scriptVars,
-		scriptTempTables,
 		reportFn,
 	)
+	astCtx.ScriptTempTables = scriptTempTables
 	l.registry.dispatcher.Dispatch(astCtx, st.FlatAST, stmtActive)
 }
 
