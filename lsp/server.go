@@ -378,6 +378,10 @@ type Server struct {
 	serveCancel context.CancelFunc
 	serving     bool
 	closed      bool
+
+	// testBeforeDiagSend, when set by a test, runs in publishDocDiagnostics
+	// right before the notification is sent.
+	testBeforeDiagSend func(uri string)
 }
 
 // NewServer creates a Server with a shared bqconfig.Loader, default catalog.Store,
@@ -1977,16 +1981,18 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 	s.docsMu.Unlock()
 
 	s.engine.CloseDocument(uri)
-	s.diagMu.Unlock()
 
-	s.pruneUnusedOwnedStores()
-
+	// Clear while holding diagMu, so a publish that passed its check before
+	// the close cannot land after the clear.
 	if err := tr.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 		URI:         uri,
 		Diagnostics: []Diagnostic{},
 	}); err != nil {
 		s.logger.DebugContext(ctx, "failed to publish empty diagnostics on close", slog.Any("error", err))
 	}
+	s.diagMu.Unlock()
+
+	s.pruneUnusedOwnedStores()
 
 	if wasPublished {
 		s.publishEmptyDocCost(ctx, tr, uri)
@@ -2017,10 +2023,13 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 		diags = toLSPDiagnostics(state.Diagnostics, state.Version, state.ContentGen, s.features())
 	}
 
+	// Hold diagMu through the send, so a close cannot clear the document
+	// between the check and the send and then see these diagnostics land
+	// after its clear.
 	s.diagMu.Lock()
-	current := s.isDocDiagStateCurrent(uri, version, contentGen, diagEnabled)
-	s.diagMu.Unlock()
-	if !current {
+	defer s.diagMu.Unlock()
+
+	if !s.isDocDiagStateCurrent(uri, version, contentGen, diagEnabled) {
 		return false
 	}
 
@@ -2035,6 +2044,10 @@ func (s *Server) publishDocDiagnostics(ctx context.Context, tr *Transport, uri s
 	if s.features().diagVersion {
 		v := version
 		params.Version = &v
+	}
+
+	if s.testBeforeDiagSend != nil {
+		s.testBeforeDiagSend(uri)
 	}
 
 	if err := tr.SendNotification("textDocument/publishDiagnostics", params); err != nil {
