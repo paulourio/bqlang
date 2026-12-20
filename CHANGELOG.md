@@ -2,6 +2,32 @@
 
 All notable changes to `bqlang` are documented in this file.
 
+## [1.32.0] - 2026-12-20
+
+### Added
+
+- Package `sqlspan` reports where comments, string and bytes literals, quoted identifiers, Jinja raw blocks and top-level statements lie in a SQL document. The function `sqlspan.Scan` runs the language server's scanner and statement splitter and returns byte offsets; its statements equal the `bqpls/statements` reply for the same text. An editor can find the statement under the cursor or the statement a selection belongs to, and can trim trailing white space outside literals, without a round trip to the language server. Text over 16 MiB returns an error that wraps `sqlspan.ErrTooLarge` and names the limit. A scan of 16 MiB needs about 40 MB for a hand-written script, 85 to 175 MB for a generated `INSERT` dump and at most 384 MB for any text, a bound reached only by text of one-byte tokens.
+
+### Fixed
+
+- Rule `ST02` no longer replaces a `CASE` in `ORDER BY` or `GROUP BY` with a bare literal, which BigQuery reads as a column position. Before, `ORDER BY CASE WHEN 1 IS NOT NULL THEN 1 END, x DESC` became `ORDER BY 1, x DESC` and returned a different row.
+- Rules `ST02` and `ST04` mark a fix safe only when every call it evaluates a different number of times is a built-in function outside a list of non-deterministic ones. The list holds `RAND`, `GENERATE_UUID`, `ANY_VALUE`, `APPROX_QUANTILES`, `APPROX_TOP_COUNT`, `APPROX_TOP_SUM`, `ARRAY_AGG`, `STRING_AGG` and `ARRAY_CONCAT_AGG` without `ORDER BY`, `AEAD.ENCRYPT`, the `KEYS.*` functions that create, add, rotate or rewrap keys, `EXTERNAL_QUERY`, `EXTERNAL_OBJECT_TRANSFORM` and every `AI.*`, `ML.*` and `OBJ.*` function. A temporary function counts as non-deterministic, also when it reuses a built-in name such as `ABS`. Before, a temporary function, for example one that calls `RAND()`, counted as deterministic, and Fix All rewrote its `CASE` into a `COALESCE` that calls it once. `CURRENT_DATE`, `CURRENT_TIMESTAMP` and the other `CURRENT_*` functions stay deterministic, because BigQuery gives each one value per statement, and so do `APPROX_COUNT_DISTINCT` and `HLL_COUNT.*`, whose results do not depend on row order.
+- The formatter keeps a chained call such as `( x).LOWER()` when a non-ASCII space (U+00A0, U+2003 or U+3000) follows the opening parenthesis. Before, it printed `x.LOWER()`, a call to a different function.
+- A statement's own `cost.*` directives now set its price, its cost warning and its cache entry for offline and dry-run estimates, and a whole-script dry run uses the first statement's settings. The document total is the sum of the statement costs. Before, a statement could show another statement's price or warning, and the total priced every byte at the file rate. When statements use different `cost.currency_symbol` values, the total reads "mixed currencies".
+- After the language server rejects an edit, for example one that makes the document larger than 16 MiB, it clears the document's diagnostics and cost, shows one warning that the file is over the 16 MiB limit and that analysis resumes when it is reopened at or under the limit, and answers requests about it with an error until the client reopens it or sends its full text. Before, it applied later edits to its outdated copy, and formatting could return edits computed on text the user no longer had, at the current document version. The limit applies to the text at the end of each change notification, so a notification whose final text fits is applied even when an edit inside it, up to twice the limit, or an earlier edit before a full-text replacement, did not fit. The same rule applies to the full-text change that restores a rejected document.
+- Diagnostics computed while a document closes no longer reach the client after the empty list that clears them.
+- The table hover prices a full scan with the cost directives of the statement it sits in, as the statement's code lens does.
+- With `trimFinalNewlines` off, formatting keeps every trailing blank line of a file with CRLF or CR line endings. Before, only LF endings were counted.
+
+## [1.31.1] - 2026-12-15
+
+### Fixed
+
+- Completion, hover, document tables and inline suggestions find a cached table again when the query spells its dataset or table in another case, provided the cache holds only one spelling. Column completion after `FROM proj.sales.dailyorders` lists the columns of `proj.Sales.DailyOrders` again. A refresh of a stale entry keeps the table's cached spelling.
+- Inline suggestions (column lists, join conditions and `MERGE` assignments) format column names and aliases in the configured identifier style, as the formatter does.
+- On macOS and Windows, folder configuration paths and globs match a document whose `file://` URI the client sent in lower case.
+- A document without a file path, such as one an embedding editor keeps in memory, uses the user configuration file without reading a folder configuration from the working directory.
+
 ## [1.31.0] - 2026-12-14
 
 ### Added
