@@ -409,3 +409,33 @@ func TestOfflineCostSkipsNonReadDDLAndInsertTargets(t *testing.T) {
 	assert.False(t, mBad.Statements[0].PartitionFiltered)
 	eng.CloseDocument(uriMergeBad)
 }
+
+// TestTableHoverUsesStatementPrice checks that a table hover prices a full
+// scan with the cost directives of the statement it sits in.
+func TestTableHoverUsesStatementPrice(t *testing.T) {
+	t.Parallel()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.PutTable(makeSizedTable("big_events", 5000000, analysis.BytesPerTiB, false))
+
+	eng, err := analysis.NewEngine(store, opts)
+	require.NoError(t, err)
+
+	const uri = "file:///queries/priced.sql"
+	text := "SELECT id FROM proj.ds.big_events;\n" +
+		"-- bqlang: cost.price_per_tib = 12.5\n" +
+		"SELECT id FROM proj.ds.big_events;\n"
+	require.NoError(t, eng.OpenDocument(uri, text, 1, &analysis.DocumentConfig{Store: store, Options: opts}))
+
+	for line, want := range map[int]string{0: "(full scan $6.25)", 2: "(full scan $12.50)"} {
+		hover, err := eng.Hover(t.Context(), uri, syntax.Position{Line: line, Character: 24})
+		require.NoError(t, err)
+		require.NotNil(t, hover, "line %d", line)
+		assert.Contains(t, hover.Contents.Value, want, "line %d", line)
+	}
+}

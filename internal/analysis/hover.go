@@ -1552,7 +1552,9 @@ func makeTableHover(snap *DocumentSnapshot, st *AnalyzedStatement, meta *catalog
 	}
 
 	if meta.NumRows != nil || meta.NumBytes != nil {
-		writeTableHoverStats(&b, snap.Options, meta)
+		// Price the scan with the statement's own cost directives, as its
+		// code lens and cost estimate do.
+		writeTableHoverStats(&b, statementCostOptions(snap, statementIndexOf(snap, st)), meta)
 	}
 
 	if len(meta.Schema) > 0 {
