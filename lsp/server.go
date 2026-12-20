@@ -2122,6 +2122,10 @@ func (s *Server) warnDesynced(ctx context.Context, tr *Transport, uri string, ca
 	}
 
 	msg := fmt.Sprintf("bqls stopped analyzing %s: %v. Reopen the file to resume.", name, cause)
+	if errors.Is(cause, analysis.ErrDocumentTooLarge) {
+		msg = fmt.Sprintf("bqls stopped analyzing %s: the file is over the %d MiB limit (%v). "+
+			"Analysis resumes when you reopen the file at or under the limit.", name, analysis.MaxDocumentBytes>>20, cause)
+	}
 	if err := tr.SendNotification("window/showMessage", ShowMessageParams{Type: MessageTypeWarning, Message: msg}); err != nil {
 		s.logger.DebugContext(ctx, "failed to show desync warning", slog.String("uri", uri), slog.Any("error", err))
 	}

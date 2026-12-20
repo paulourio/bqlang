@@ -57,7 +57,8 @@ func TestRejectedEditOnTheWire(t *testing.T) {
 	assert.Equal(t, MessageTypeWarning, warnings[0].Type)
 	assert.Contains(t, warnings[0].Message, "my query.sql")
 	assert.Contains(t, warnings[0].Message, "16777216")
-	assert.Contains(t, warnings[0].Message, "Reopen the file")
+	assert.Contains(t, warnings[0].Message, "over the 16 MiB limit")
+	assert.Contains(t, warnings[0].Message, "reopen the file at or under the limit")
 
 	// Further rejections of the same desync warn no more.
 	srv.handleDidChangeParams(ctx, tr, &DidChangeTextDocumentParams{
