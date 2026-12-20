@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/paulourio/bqlang/bqconfig"
 	"github.com/paulourio/bqlang/catalog"
+	"github.com/paulourio/bqlang/internal/analysis"
 )
 
 // lockedBuffer is an io.Writer that background goroutines may share.
@@ -180,4 +182,82 @@ func TestQueuedDidChangeCoalescesPerURI(t *testing.T) {
 
 	assert.Equal(t, []int{1, 3}, got[uriA], "A: %v", got)
 	assert.Equal(t, []int{1, 2}, got[uriB], "B: %v", got)
+}
+
+func TestRejectedChangeRequiresFullSync(t *testing.T) {
+	const uri = "untitled:sync.sql"
+	const other = "untitled:other.sql"
+	original := "select 1;--" + strings.Repeat("x", 4096)
+	edit := func(start, end int, text string) TextDocumentContentChangeEvent {
+		return TextDocumentContentChangeEvent{Range: &Range{Start: Position{Character: start}, End: Position{Character: end}}, Text: text}
+	}
+	change := func(version int, events ...TextDocumentContentChangeEvent) *DidChangeTextDocumentParams {
+		return &DidChangeTextDocumentParams{TextDocument: VersionedTextDocumentIdentifier{URI: uri, Version: version}, ContentChanges: events}
+	}
+	for _, mode := range []string{"at limit", "mixed", "save", "immediate", "merged", "superseded"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := newCoalesceTestServer(t)
+			tr := NewTransport(bytes.NewReader(nil), io.Discard)
+			ctx := t.Context()
+			srv.dispatchNotification(ctx, tr, didOpenMsg(t, uri, original))
+			srv.dispatchNotification(ctx, tr, didOpenMsg(t, other, "select 2;"))
+			peak := analysis.MaxDocumentBytes + 1
+			if mode == "at limit" {
+				peak--
+			}
+			grow := edit(7, 9, "3;--"+strings.Repeat("x", peak-len(original)-2))
+			shrink := edit(9, peak, "")
+			first, last := change(2, grow), change(3, shrink)
+			switch mode {
+			case "mixed":
+				srv.handleDidChangeParams(ctx, tr, change(3, grow, TextDocumentContentChangeEvent{Text: "select 3;"}))
+			case "merged", "superseded":
+				q := newCommandQueue()
+				require.Equal(t, queuePushed, q.PushSync(queuedMessage{uri: uri, didChange: first}))
+				if mode == "superseded" {
+					require.Equal(t, queuePushed, q.PushSync(queuedMessage{msg: didOpenMsg(t, other, "select 2;")}))
+				}
+				require.Equal(t, queuePushed, q.PushSync(queuedMessage{uri: uri, didChange: last}))
+				q.Close()
+				for item, ok := q.Pop(); ok; item, ok = q.Pop() {
+					srv.dispatchQueuedNotification(ctx, tr, q, item)
+				}
+			default:
+				srv.handleDidChangeParams(ctx, tr, first)
+				srv.handleDidChangeParams(ctx, tr, last)
+			}
+			if mode == "save" {
+				srv.dispatchNotification(ctx, tr, notification(t, methodDidSave, DidSaveTextDocumentParams{TextDocument: TextDocumentIdentifier{URI: uri}, Text: new("select 3;")}))
+			}
+			if mode == "at limit" || mode == "mixed" || mode == "save" {
+				state, ok := srv.engine.TextSnapshot(uri)
+				require.True(t, ok)
+				require.Equal(t, "select 3;", state.Text)
+				require.Equal(t, 3, state.Version)
+				return
+			}
+			srv.handleDidChangeParams(ctx, tr, change(4, edit(7, 8, "5")))
+			_, ok := srv.engine.TextSnapshot(uri)
+			require.False(t, ok)
+			_, rpcErr := srv.prepareFormatting(ctx, mustMarshalParams(t, DocumentFormattingParams{TextDocument: TextDocumentIdentifier{URI: uri}}))
+			require.NotNil(t, rpcErr)
+			_, err := srv.engine.Statements(ctx, uri)
+			require.ErrorIs(t, err, analysis.ErrDocumentNotOpen)
+			_, err = srv.engine.FixAll(ctx, uri)
+			require.ErrorIs(t, err, analysis.ErrDocumentNotOpen)
+			_, err = srv.engine.Statements(ctx, other)
+			require.NoError(t, err)
+			if mode == "immediate" {
+				srv.dispatchNotification(ctx, tr, didOpenMsg(t, uri, "select 6;"))
+			} else {
+				srv.handleDidChangeParams(ctx, tr, change(5, TextDocumentContentChangeEvent{Text: original}, grow))
+				_, ok = srv.engine.TextSnapshot(uri)
+				require.False(t, ok)
+				srv.handleDidChangeParams(ctx, tr, change(6, shrink, TextDocumentContentChangeEvent{Text: "select 3;"}, edit(7, 8, "6")))
+			}
+			text, ok := srv.engine.DocumentText(uri)
+			require.True(t, ok)
+			require.Equal(t, "select 6;", text)
+		})
+	}
 }

@@ -379,6 +379,16 @@ type Server struct {
 	serving     bool
 	closed      bool
 
+	// desynced maps each URI whose text the server rejected (an edit or an
+	// open past the document limit) to the latest version the client sent
+	// for it. Such a document is closed in the engine and absent from docs,
+	// so every request treats it as not open, until didOpen, a change with
+	// a full replacement or a didSave with text restores it. An entry exists
+	// only for a URI the client opened and is removed at didClose or a
+	// successful reopen, so docs and desynced together hold at most one
+	// entry per open URI. Guarded by docsMu.
+	desynced map[string]int
+
 	// testBeforeDiagSend, when set by a test, runs in publishDocDiagnostics
 	// right before the notification is sent.
 	testBeforeDiagSend func(uri string)
@@ -424,6 +434,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		storeCreating:     make(map[string]*storeCreateCall),
 		storeUnsubs:       make(map[*catalog.Store][]func()),
 		docs:              make(map[string]*openDocState),
+		desynced:          make(map[string]int),
 		inflight:          make(map[string]inflightEntry),
 		reqSem:            make(chan struct{}, maxConcurrentRequests),
 		refreshCh:         make(chan struct{}, 1),
@@ -1570,22 +1581,37 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 	}
 
 	uri := params.TextDocument.URI
+	if !s.openDocument(ctx, tr, uri, params.TextDocument.Text, params.TextDocument.Version) {
+		return
+	}
+
+	if s.publishDocDiagnostics(ctx, tr, uri) {
+		s.scheduleSemanticRecheck(uri, false)
+	}
+	s.scheduleDryRun(uri, true)
+	s.publishDocCost(ctx, tr, uri)
+}
+
+// openDocument opens uri in the engine with text at version and records its
+// state. When the engine rejects the text, it drops the document and
+// returns false.
+func (s *Server) openDocument(ctx context.Context, tr *Transport, uri, text string, version int) bool {
 	loaded, docCfg := s.resolveDocConfig(ctx, uri)
 	storeKey := storeCacheKey(loaded.LSP)
 	cKey := costConfigKey(loaded.LSP)
 
-	if err := s.engine.OpenDocument(uri, params.TextDocument.Text, params.TextDocument.Version, docCfg); err != nil {
-		s.logger.WarnContext(ctx, "didOpen failed", slog.String("uri", uri), slog.Any("error", err))
-		s.pruneUnusedOwnedStores()
-		return
+	if err := s.engine.OpenDocument(uri, text, version, docCfg); err != nil {
+		s.dropDocument(ctx, tr, uri, version, err)
+		return false
 	}
 
 	gen, _ := s.engine.DocumentContentGen(uri)
 	s.cancelSemanticRecheckTimer(uri)
 	s.docsMu.Lock()
+	delete(s.desynced, uri)
 	s.docs[uri] = &openDocState{
 		uri:                         uri,
-		version:                     params.TextDocument.Version,
+		version:                     version,
 		contentGen:                  gen,
 		diagnosticsEnabled:          loaded.LSP.DiagnosticsEnabled,
 		semanticRecheckAfterSeconds: loaded.LSP.SemanticRecheckAfterSeconds,
@@ -1597,11 +1623,7 @@ func (s *Server) handleDidOpen(ctx context.Context, tr *Transport, raw json.RawM
 	}
 	s.docsMu.Unlock()
 
-	if s.publishDocDiagnostics(ctx, tr, uri) {
-		s.scheduleSemanticRecheck(uri, false)
-	}
-	s.scheduleDryRun(uri, true)
-	s.publishDocCost(ctx, tr, uri)
+	return true
 }
 
 func (s *Server) handleDidChange(ctx context.Context, tr *Transport, raw json.RawMessage) {
@@ -1616,17 +1638,77 @@ func (s *Server) handleDidChange(ctx context.Context, tr *Transport, raw json.Ra
 
 func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, params *DidChangeTextDocumentParams) {
 	uri := params.TextDocument.URI
-	changes := make([]syntax.TextChange, 0, len(params.ContentChanges))
-	for _, ch := range params.ContentChanges {
+	if !s.applyDidChange(ctx, tr, params, false) {
+		return
+	}
+
+	if s.publishDocDiagnostics(ctx, tr, uri) {
+		s.scheduleSemanticRecheck(uri, false)
+	}
+	s.publishDocCost(ctx, tr, uri)
+	s.scheduleDryRun(uri, false)
+}
+
+// applyDidChange applies a didChange batch from its last full replacement
+// on, and reports whether the document is open and in sync afterwards.
+// superseded applies it without analysis, for a batch a queued one follows.
+func (s *Server) applyDidChange(ctx context.Context, tr *Transport, params *DidChangeTextDocumentParams, superseded bool) bool {
+	events := params.ContentChanges
+	if i := lastReplacement(events); i >= 0 {
+		events = events[i:]
+	}
+
+	changes := make([]syntax.TextChange, 0, len(events))
+	for _, ch := range events {
 		changes = append(changes, syntax.TextChange{
 			Range: toSyntaxRangePtr(ch.Range),
 			Text:  ch.Text,
 		})
 	}
 
-	if err := s.engine.ChangeDocument(uri, params.TextDocument.Version, changes); err != nil {
-		s.logger.WarnContext(ctx, "didChange failed", slog.String("uri", uri), slog.Any("error", err))
-		return
+	return s.syncDocument(ctx, tr, params.TextDocument.URI, params.TextDocument.Version, changes, superseded)
+}
+
+// syncDocument applies changes to uri at version and reports whether the
+// document is open and in sync afterwards. A desynced document takes only a
+// batch that starts with a full replacement, which reopens it. A rejected
+// change drops the document.
+func (s *Server) syncDocument(ctx context.Context, tr *Transport, uri string, version int, changes []syntax.TextChange, superseded bool) bool {
+	s.docsMu.Lock()
+	_, open := s.docs[uri]
+	_, desynced := s.desynced[uri]
+	if desynced {
+		s.desynced[uri] = version
+	}
+	s.docsMu.Unlock()
+
+	if desynced {
+		// Only a full replacement gives incremental ranges a known base.
+		if len(changes) == 0 || changes[0].Range != nil {
+			s.logger.DebugContext(ctx, "ignoring incremental change to a desynced document", slog.String("uri", uri), slog.Int("version", version))
+			return false
+		}
+
+		text, err := s.engine.ReplacementText(changes[0].Text, changes[1:])
+		if err != nil {
+			s.dropDocument(ctx, tr, uri, version, err)
+			return false
+		}
+
+		return s.openDocument(ctx, tr, uri, text, version)
+	}
+
+	if !open {
+		return false
+	}
+
+	apply := s.engine.ChangeDocument
+	if superseded {
+		apply = s.engine.ApplyChanges
+	}
+	if err := apply(uri, version, changes); err != nil {
+		s.dropDocument(ctx, tr, uri, version, err)
+		return false
 	}
 
 	s.cancelSemanticRecheckTimer(uri)
@@ -1634,7 +1716,7 @@ func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, param
 	gen, _ := s.engine.DocumentContentGen(uri)
 	s.docsMu.Lock()
 	if doc, ok := s.docs[uri]; ok {
-		doc.version = params.TextDocument.Version
+		doc.version = version
 		if gen != 0 && doc.contentGen != gen {
 			doc.contentGen = gen
 			doc.resetRecheckState()
@@ -1642,11 +1724,7 @@ func (s *Server) handleDidChangeParams(ctx context.Context, tr *Transport, param
 	}
 	s.docsMu.Unlock()
 
-	if s.publishDocDiagnostics(ctx, tr, uri) {
-		s.scheduleSemanticRecheck(uri, false)
-	}
-	s.publishDocCost(ctx, tr, uri)
-	s.scheduleDryRun(uri, false)
+	return true
 }
 
 func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawMessage) {
@@ -1664,8 +1742,13 @@ func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawM
 		return
 	}
 
-	s.applySavedTextIfChanged(ctx, uri, params.Text)
-	configChanged := s.refreshSingleOpenDocConfig(ctx, uri)
+	synced, reopened := s.applySavedText(ctx, tr, uri, params.Text)
+	if !synced {
+		return
+	}
+
+	// A reopen resolved the configuration already.
+	configChanged := !reopened && s.refreshSingleOpenDocConfig(ctx, uri)
 	if store := s.storeForURI(uri); store != nil {
 		store.ClearNegativeCache()
 	}
@@ -1680,42 +1763,41 @@ func (s *Server) handleDidSave(ctx context.Context, tr *Transport, raw json.RawM
 	}
 }
 
-func (s *Server) applySavedTextIfChanged(ctx context.Context, uri string, savedText *string) {
-	if savedText == nil {
-		return
-	}
-
-	curText, ok := s.engine.DocumentText(uri)
-	if !ok || curText == *savedText {
-		return
-	}
-
-	// Keep the client-authoritative LSP document version unchanged; the engine
-	// advances its internal monotonic contentGen so stale quick-fix byte
-	// offsets can never splice into a later edit at the same LSP version.
-	curVersion := 0
+// applySavedText brings uri in line with the text of a didSave, when the
+// client sent it. synced reports that the document is open and in sync
+// afterwards; reopened, that the saved text restored a desynced document.
+func (s *Server) applySavedText(ctx context.Context, tr *Transport, uri string, saved *string) (synced, reopened bool) {
 	s.docsMu.RLock()
-	if doc, exists := s.docs[uri]; exists {
-		curVersion = doc.version
+	doc, open := s.docs[uri]
+	version := 0
+	if open {
+		version = doc.version
 	}
+	desyncedVersion, desynced := s.desynced[uri]
 	s.docsMu.RUnlock()
 
-	if err := s.engine.ChangeDocument(uri, curVersion, []syntax.TextChange{{Text: *savedText}}); err != nil {
-		s.logger.WarnContext(ctx, "didSave text sync failed", slog.String("uri", uri), slog.Any("error", err))
-
-		return
-	}
-
-	s.cancelSemanticRecheckTimer(uri)
-
-	if gen, hasGen := s.engine.DocumentContentGen(uri); hasGen {
-		s.docsMu.Lock()
-		if doc, exists := s.docs[uri]; exists && doc.contentGen != gen {
-			doc.contentGen = gen
-			doc.resetRecheckState()
+	switch {
+	case desynced:
+		if saved == nil {
+			return false, false
 		}
-		s.docsMu.Unlock()
+
+		ok := s.openDocument(ctx, tr, uri, *saved, desyncedVersion)
+
+		return ok, ok
+	case !open:
+		return false, false
+	case saved == nil:
+		return true, false
 	}
+
+	if cur, ok := s.engine.DocumentText(uri); ok && cur == *saved {
+		return true, false
+	}
+
+	// Saves carry no LSP version: keep the client's, while the engine's new
+	// content generation invalidates fixes computed on the old text.
+	return s.syncDocument(ctx, tr, uri, version, []syntax.TextChange{{Text: *saved}}, false), false
 }
 
 func (s *Server) refreshSingleOpenDocConfig(ctx context.Context, uri string) bool {
@@ -1967,10 +2049,25 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 		return
 	}
 
-	uri := params.TextDocument.URI
+	s.dropDocument(ctx, tr, params.TextDocument.URI, 0, nil)
+}
+
+// dropDocument closes uri in the engine, forgets its state and clears its
+// diagnostics and published cost. With cause nil the client closed it. With
+// a cause the server rejected its text at version: it stays desynced until
+// the client reopens it or sends its full text.
+func (s *Server) dropDocument(ctx context.Context, tr *Transport, uri string, version int, cause error) {
+	if cause != nil {
+		s.logger.WarnContext(ctx, "document rejected; waiting for its full text or a reopen",
+			slog.String("uri", uri), slog.Int("version", version), slog.Any("error", cause))
+	}
+
 	s.cancelDryRunTimer(uri)
 	s.cancelSemanticRecheckTimer(uri)
 
+	// costMu lets an in-flight cost publish finish before reading whether
+	// the client holds a cost to clear.
+	s.costMu.Lock()
 	s.diagMu.Lock()
 	s.docsMu.Lock()
 	wasPublished := false
@@ -1978,7 +2075,13 @@ func (s *Server) handleDidClose(ctx context.Context, tr *Transport, raw json.Raw
 		wasPublished = doc.hasPublishedCost
 	}
 	delete(s.docs, uri)
+	if cause != nil {
+		s.desynced[uri] = version
+	} else {
+		delete(s.desynced, uri)
+	}
 	s.docsMu.Unlock()
+	s.costMu.Unlock()
 
 	s.engine.CloseDocument(uri)
 

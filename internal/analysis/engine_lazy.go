@@ -284,3 +284,20 @@ func splitProjectedStatements(projSQL, text string, tokens []syntax.Token, mask 
 
 	return syntax.SplitStatements(projSQL, nil)
 }
+
+// ReplacementText validates a full replacement and its incremental suffix
+// before a disconnected document is made visible to readers again.
+func (e *Engine) ReplacementText(text string, suffix []syntax.TextChange) (string, error) {
+	limit := e.maxDocumentBytes()
+	if len(text) > limit {
+		return "", documentTooLargeError(len(text), limit)
+	}
+	batch := editBatch{text: text}
+	for i, ch := range suffix {
+		if _, err := batch.apply(ch, limit, i+1 < len(suffix)); err != nil {
+			return "", err
+		}
+	}
+	batch.flush()
+	return batch.text, nil
+}

@@ -495,9 +495,10 @@ func TestGetOrCreateStoreWaiterRespectsContextCancel(t *testing.T) {
 	}
 }
 
-// TestApplySavedTextIfChangedDoesNotAdvanceVersionOnError checks Minor #5:
-// doc.version must only advance after engine.ChangeDocument succeeds.
-func TestApplySavedTextIfChangedDoesNotAdvanceVersionOnError(t *testing.T) {
+// TestApplySavedTextDropsDocumentOnError checks Minor #5 and A5: a saved
+// text the engine rejects leaves no document state at a newer version; the
+// document waits, desynced at the client's version, for text that fits.
+func TestApplySavedTextDropsDocumentOnError(t *testing.T) {
 	t.Parallel()
 
 	srv, err := NewServer(ServerOptions{})
@@ -512,12 +513,30 @@ func TestApplySavedTextIfChangedDoesNotAdvanceVersionOnError(t *testing.T) {
 
 	// Exceed analysis.MaxDocumentBytes so ChangeDocument fails.
 	tooBig := string(bytes.Repeat([]byte("a"), analysis.MaxDocumentBytes+1))
-	srv.applySavedTextIfChanged(t.Context(), uri, &tooBig)
+	tr := NewTransport(bytes.NewReader(nil), io.Discard)
+	synced, _ := srv.applySavedText(t.Context(), tr, uri, &tooBig)
+	require.False(t, synced)
+	synced, _ = srv.applySavedText(t.Context(), tr, uri, nil)
+	require.False(t, synced)
+	_, ok := srv.engine.TextSnapshot(uri)
+	require.False(t, ok)
 
 	srv.docsMu.RLock()
-	gotVer := srv.docs[uri].version
+	_, open := srv.docs[uri]
+	desyncedVersion, desynced := srv.desynced[uri]
 	srv.docsMu.RUnlock()
-	assert.Equal(t, 3, gotVer, "doc.version must not advance when ChangeDocument fails")
+	assert.False(t, open)
+	require.True(t, desynced)
+	assert.Equal(t, 3, desyncedVersion, "the client's version must not advance when the save fails")
+
+	empty := ""
+	synced, reopened := srv.applySavedText(t.Context(), tr, uri, &empty)
+	require.True(t, synced)
+	require.True(t, reopened)
+	state, ok := srv.engine.TextSnapshot(uri)
+	require.True(t, ok)
+	assert.Empty(t, state.Text)
+	assert.Equal(t, 3, state.Version)
 }
 
 // TestPublishDiagnosticsHonorsVersionSupport checks MAJ-14:

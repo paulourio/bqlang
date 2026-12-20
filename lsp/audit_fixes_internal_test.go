@@ -62,7 +62,9 @@ func TestDidSavePreservesVersionAndContentGenRejectsStaleFixes(t *testing.T) {
 
 	// didSave with updated text must NOT fabricate version 2, and MUST advance contentGen.
 	savedText := "-- header added on save\nSELECT COUNT(1) AS n FROM t\n"
-	srv.applySavedTextIfChanged(t.Context(), uri, &savedText)
+	synced, reopened := srv.applySavedText(t.Context(), tr, uri, &savedText)
+	require.True(t, synced)
+	require.False(t, reopened)
 
 	srv.docsMu.RLock()
 	vAfterSave := srv.docs[uri].version

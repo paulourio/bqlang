@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"slices"
 
 	"github.com/paulourio/bqlang/internal/analysis"
-	"github.com/paulourio/bqlang/internal/syntax"
 )
 
 const (
@@ -60,19 +60,23 @@ func syncOverflowURI(msg RPCMessage, uri string) string {
 	return params.TextDocument.URI
 }
 
+// A full replacement supersedes every preceding edit, even within a
+// single notification that never goes through queue coalescing.
+func lastReplacement(changes []TextDocumentContentChangeEvent) int {
+	for i, ch := range slices.Backward(changes) {
+		if ch.Range == nil {
+			return i
+		}
+	}
+	return -1
+}
+
 // mergeDidChangeParams appends next's incremental edits onto dst and advances
 // dst's version. If next contains a full-document replacement (Range == nil),
 // all preceding edits are superseded and discarded. Returns false when merging
 // would exceed maxCoalescedDidChanges or maxCoalescedDidChangeBytes.
 func mergeDidChangeParams(dst, next *DidChangeTextDocumentParams) bool {
-	lastFull := -1
-	for i, ch := range next.ContentChanges {
-		if ch.Range == nil {
-			lastFull = i
-		}
-	}
-
-	if lastFull >= 0 {
+	if lastFull := lastReplacement(next.ContentChanges); lastFull >= 0 {
 		tail := next.ContentChanges[lastFull:]
 		if len(tail) > maxCoalescedDidChanges || contentChangesTextBytes(tail) > maxCoalescedDidChangeBytes {
 			return false
@@ -131,7 +135,7 @@ func (s *Server) dispatchQueuedNotification(ctx context.Context, tr *Transport, 
 			return
 		}
 		if item.uri != "" && q.hasPendingDidChange(item.uri) {
-			s.applySupersededDidChangeParams(ctx, item.didChange)
+			s.applyDidChange(ctx, tr, item.didChange, true)
 			return
 		}
 		s.handleDidChangeParams(ctx, tr, item.didChange)
@@ -139,7 +143,7 @@ func (s *Server) dispatchQueuedNotification(ctx context.Context, tr *Transport, 
 	}
 
 	if item.uri != "" && s.currentState() == stateInitialized && q.hasPendingDidChange(item.uri) {
-		s.applySupersededDidChange(ctx, item.msg.Params)
+		s.applySupersededDidChange(ctx, tr, item.msg.Params)
 
 		return
 	}
@@ -147,7 +151,7 @@ func (s *Server) dispatchQueuedNotification(ctx context.Context, tr *Transport, 
 	s.dispatchNotification(ctx, tr, item.msg)
 }
 
-func (s *Server) applySupersededDidChange(ctx context.Context, raw json.RawMessage) {
+func (s *Server) applySupersededDidChange(ctx context.Context, tr *Transport, raw json.RawMessage) {
 	var params DidChangeTextDocumentParams
 	if err := json.Unmarshal(raw, &params); err != nil {
 		s.logger.WarnContext(ctx, "invalid didChange params", slog.Any("error", err))
@@ -155,35 +159,5 @@ func (s *Server) applySupersededDidChange(ctx context.Context, raw json.RawMessa
 		return
 	}
 
-	s.applySupersededDidChangeParams(ctx, &params)
-}
-
-func (s *Server) applySupersededDidChangeParams(ctx context.Context, params *DidChangeTextDocumentParams) {
-	uri := params.TextDocument.URI
-	changes := make([]syntax.TextChange, 0, len(params.ContentChanges))
-	for _, ch := range params.ContentChanges {
-		changes = append(changes, syntax.TextChange{
-			Range: toSyntaxRangePtr(ch.Range),
-			Text:  ch.Text,
-		})
-	}
-
-	if err := s.engine.ApplyChanges(uri, params.TextDocument.Version, changes); err != nil {
-		s.logger.WarnContext(ctx, "didChange failed", slog.String("uri", uri), slog.Any("error", err))
-
-		return
-	}
-
-	s.cancelSemanticRecheckTimer(uri)
-
-	gen, _ := s.engine.DocumentContentGen(uri)
-	s.docsMu.Lock()
-	if doc, ok := s.docs[uri]; ok {
-		doc.version = params.TextDocument.Version
-		if gen != 0 && doc.contentGen != gen {
-			doc.contentGen = gen
-			doc.resetRecheckState()
-		}
-	}
-	s.docsMu.Unlock()
+	s.applyDidChange(ctx, tr, &params, true)
 }
