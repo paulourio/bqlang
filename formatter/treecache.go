@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/goccy/go-googlesql"
 )
@@ -308,7 +309,8 @@ func couldBeParenthesized(erasedInput string, start int) bool {
 		case ' ', '\t', '\n', '\r', '\f', '\v', '\b':
 			continue
 		default:
-			return erasedInput[i] == '('
+			// A non-ASCII byte may end a Unicode space. Ask the parser.
+			return erasedInput[i] == '(' || erasedInput[i] >= utf8.RuneSelf
 		}
 	}
 

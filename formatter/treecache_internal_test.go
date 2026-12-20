@@ -362,3 +362,55 @@ func TestNodeRegistryInvariants(t *testing.T) {
 
 	require.Equal(t, 432, registeredVisitors)
 }
+
+func TestChainedCallWhitespace(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		expr, path string
+		chained    bool
+	}{
+		{"( x).LOWER()", "LOWER", true},
+		{"(\u00a0x).LOWER()", "LOWER", true},
+		{"(\u2003x).LOWER()", "LOWER", true},
+		{"(\u3000x).LOWER()", "LOWER", true},
+		{"( \u2003\t x).LOWER()", "LOWER", true},
+		{"x.LOWER()", "x.LOWER", false},
+	} {
+		sql := "SELECT " + tc.expr + " FROM UNNEST(['Hi']) AS x"
+		formatted, err := Format(sql, nil)
+		require.NoError(t, err)
+		for _, src := range []string{sql, formatted} {
+			var calls int
+			err := (*treeCache)(nil).walk(parseRoot(t, src), func(n googlesql.ASTNode) error {
+				call, ok := n.(*googlesql.ASTFunctionCall)
+				if !ok {
+					return nil
+				}
+				calls++
+				chained, err := call.IsChainedCall()
+				require.NoError(t, err)
+				assert.Equal(t, tc.chained, chained, src)
+				fn, err := call.Function()
+				require.NoError(t, err)
+				path, err := fn.ToIdentifierPathString(10)
+				require.NoError(t, err)
+				assert.Equal(t, tc.path, path, src)
+				args := functionCallArgs(nil, call)
+				if !tc.chained {
+					assert.Empty(t, args, src)
+					return nil
+				}
+				require.Len(t, args, 1, src)
+				receiver, ok := args[0].(*googlesql.ASTPathExpression)
+				require.True(t, ok)
+				name, err := receiver.ToIdentifierPathString(10)
+				require.NoError(t, err)
+				assert.Equal(t, "x", name, src)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls, src)
+		}
+	}
+}
