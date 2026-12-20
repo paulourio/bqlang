@@ -250,200 +250,12 @@ func statementBounds(snap *DocumentSnapshot) [][2]int {
 	}
 
 	if m := snap.bounds; m != nil {
-		m.once.Do(func() { m.bounds = computeStatementBounds(snap) })
+		m.once.Do(func() { m.bounds = syntax.StatementBounds(snap.Text, snap.Tokens) })
 
 		return m.bounds
 	}
 
-	return computeStatementBounds(snap)
-}
-
-func computeStatementBounds(snap *DocumentSnapshot) [][2]int {
-	spans := syntax.SplitStatements(snap.Text, snap.Tokens)
-	out := make([][2]int, 0, len(spans))
-
-	for _, sp := range spans {
-		if start, end := trimStatementBounds(snap.Text, snap.Tokens, sp); start < end {
-			out = append(out, [2]int{start, end})
-		}
-	}
-
-	return out
-}
-
-func trimStatementBounds(src string, tokens []syntax.Token, sp syntax.StatementSpan) (int, int) {
-	rawStart := max(0, min(sp.Start, len(src)))
-	rawEnd := max(rawStart, min(sp.End, len(src)))
-
-	if sp.HasSemicolon && rawEnd > rawStart && src[rawEnd-1] == ';' {
-		rawEnd--
-	}
-
-	startIdx := findFirstTokenAtOrAfter(tokens, rawStart)
-	endIdx := findLastTokenEndingAtOrBefore(tokens, rawEnd)
-	if startIdx < 0 || endIdx < startIdx {
-		return 0, 0
-	}
-
-	// If SplitStatements stopped before a closing Jinja block tag that closes a
-	// block opened inside this statement (when there was no trailing ';'),
-	// extend endIdx through the matching closing tag.
-	if !sp.HasSemicolon {
-		endIdx = extendForUnclosedJinjaBlocks(src, tokens, startIdx, endIdx)
-	}
-
-	for startIdx <= endIdx && tokens[startIdx].IsTrivia() {
-		startIdx++
-	}
-
-	for endIdx >= startIdx && tokens[endIdx].IsTrivia() {
-		endIdx--
-	}
-
-	if startIdx > endIdx {
-		return 0, 0
-	}
-
-	return int(tokens[startIdx].Start), int(tokens[endIdx].End)
-}
-
-func findFirstTokenAtOrAfter(tokens []syntax.Token, offset int) int {
-	lo, hi := 0, len(tokens)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if int(tokens[mid].End) <= offset {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-
-	if lo >= len(tokens) {
-		return -1
-	}
-
-	return lo
-}
-
-func findLastTokenEndingAtOrBefore(tokens []syntax.Token, offset int) int {
-	lo, hi := 0, len(tokens)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if int(tokens[mid].Start) < offset {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-
-	return lo - 1
-}
-
-var stmtJinjaEndToOpen = map[string]string{
-	"endif":     "if",
-	"endfor":    "for",
-	"endmacro":  "macro",
-	"endcall":   "call",
-	"endfilter": "filter",
-	"endwith":   "with",
-	"endraw":    "raw",
-	"endset":    "set",
-}
-
-func extendForUnclosedJinjaBlocks(src string, tokens []syntax.Token, startIdx, endIdx int) int {
-	var stack []string
-	for i := startIdx; i <= endIdx; i++ {
-		if tokens[i].Kind != syntax.TokenJinjaBlockOpen {
-			continue
-		}
-
-		closeIdx, kw, hasAssign := inspectJinjaBlockTag(src, tokens, i)
-		stack = stepJinjaBlockStack(stack, kw, hasAssign)
-		if closeIdx > i {
-			i = closeIdx
-		}
-	}
-
-	if len(stack) == 0 {
-		return endIdx
-	}
-
-	extended := endIdx
-	for i := endIdx + 1; i < len(tokens) && len(stack) > 0; i++ {
-		tok := tokens[i]
-		if tok.Mode == syntax.ModeSQL && tok.Kind == syntax.TokenPunct && src[tok.Start] == ';' {
-			break
-		}
-
-		if tok.Kind != syntax.TokenJinjaBlockOpen {
-			continue
-		}
-
-		closeIdx, kw, hasAssign := inspectJinjaBlockTag(src, tokens, i)
-		prevLen := len(stack)
-		stack = stepJinjaBlockStack(stack, kw, hasAssign)
-		if len(stack) < prevLen && closeIdx >= i {
-			extended = closeIdx
-		}
-
-		if closeIdx > i {
-			i = closeIdx
-		}
-	}
-
-	return extended
-}
-
-func inspectJinjaBlockTag(src string, tokens []syntax.Token, openIdx int) (closeIdx int, kw string, hasAssign bool) {
-	closeIdx = openIdx
-	for i := openIdx + 1; i < len(tokens); i++ {
-		tok := tokens[i]
-		if tok.Kind == syntax.TokenJinjaBlockClose {
-			closeIdx = i
-			break
-		}
-
-		if tok.Mode != syntax.ModeJinjaTag {
-			closeIdx = i - 1
-			break
-		}
-
-		if tok.Kind == syntax.TokenJinjaTagKeyword && kw == "" {
-			kw = tok.Text(src)
-		} else if tok.Kind == syntax.TokenJinjaOperator && tok.Text(src) == "=" {
-			hasAssign = true
-		}
-
-		closeIdx = i
-	}
-
-	return closeIdx, kw, hasAssign
-}
-
-func stepJinjaBlockStack(stack []string, kw string, hasAssign bool) []string {
-	switch kw {
-	case "if", "for", "macro", "call", "filter", "with", "raw":
-		return append(stack, kw)
-	case "set":
-		if !hasAssign {
-			return append(stack, kw)
-		}
-
-		return stack
-	default:
-		opener, isEnd := stmtJinjaEndToOpen[kw]
-		if !isEnd {
-			return stack
-		}
-
-		for i, item := range slices.Backward(stack) {
-			if item == opener {
-				return stack[:i]
-			}
-		}
-
-		return stack
-	}
+	return syntax.StatementBounds(snap.Text, snap.Tokens)
 }
 
 func classifyFlatASTStatement(flat *sqlir.FlatAST) StatementKind {
@@ -588,8 +400,8 @@ func classifyFlatTrailingPipeSink(flat *sqlir.FlatAST, parent uint32) (Statement
 }
 
 func classifyStatementFromTokens(src string, tokens []syntax.Token, start, end int) StatementKind {
-	startIdx := findFirstTokenAtOrAfter(tokens, start)
-	endIdx := findLastTokenEndingAtOrBefore(tokens, end)
+	startIdx := syntax.FirstTokenAtOrAfter(tokens, start)
+	endIdx := syntax.LastTokenEndingAtOrBefore(tokens, end)
 	if startIdx < 0 || endIdx < startIdx {
 		return StatementKindOther
 	}
