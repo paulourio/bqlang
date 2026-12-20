@@ -892,3 +892,138 @@ func TestCostMemoTrailingOverlayDoesNotSuppressRefreshOrPoisonCache(t *testing.T
 			"prior CREATE OR REPLACE TABLE overlay must shadow catalog bytes")
 	})
 }
+
+func TestStatementCostDirectiveRevisions(t *testing.T) {
+	t.Parallel()
+	const query = "SELECT id FROM proj.ds.items"
+	const uri = "untitled:rates.sql"
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.PutTable(makeMemoSizedTable("items", 100, BytesPerTiB, false))
+	cfg := &DocumentConfig{Store: store, Options: opts}
+	for _, source := range []CostSource{CostSourceOffline, CostSourceDryRun} {
+		if source == CostSourceDryRun {
+			store.PutDryRun("proj", "ds", query, &catalog.DryRunResult{TotalBytesProcessed: BytesPerTiB, TotalBytesBilled: BytesPerTiB, Accuracy: "PRECISE", StatementType: "SELECT"})
+		}
+		warm, err := NewEngine(store, opts)
+		require.NoError(t, err)
+		for i, tc := range []struct {
+			directive string
+			price     float64
+			warn      bool
+		}{
+			{"", 6.25, false},
+			{`-- bqlang: cost.price_per_tib = 12.5, cost.warn_above = "1 GB"`, 12.5, true},
+			{`-- bqlang: cost.price_per_tib = 12.5, cost.warn_above = "2 TB"`, 12.5, false},
+			{`-- bqlang: cost.price_per_tib = 12.5, cost.warn_above = "$10"`, 12.5, true},
+			{"", 6.25, false},
+		} {
+			text := query + ";\n" + tc.directive + "\n" + query + ";\n"
+			if i == 0 {
+				require.NoError(t, warm.OpenDocument(uri, text, i+1, cfg))
+			} else {
+				require.NoError(t, warm.ChangeDocument(uri, i+1, []syntax.TextChange{{Text: text}}))
+			}
+			got, err := warm.DocumentCost(t.Context(), uri)
+			require.NoError(t, err)
+			cold, err := NewEngine(store, opts)
+			require.NoError(t, err)
+			require.NoError(t, cold.OpenDocument(uri, text, i+1, cfg))
+			want, err := cold.DocumentCost(t.Context(), uri)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			require.Len(t, got.Statements, 2)
+			for _, st := range got.Statements {
+				assert.Equal(t, source, st.Source)
+			}
+			assert.False(t, got.Statements[0].ExceedsThreshold)
+			assert.InDelta(t, 6.25, got.Statements[0].EstimatedCostUSD, 1e-10)
+			assert.Equal(t, tc.warn, got.Statements[1].ExceedsThreshold)
+			assert.InDelta(t, tc.price, got.Statements[1].EstimatedCostUSD, 1e-10)
+			assert.Equal(t, tc.warn, got.ExceedsThreshold)
+			assert.InDelta(t, 6.25+tc.price, got.TotalEstimatedCostUSD, 1e-10)
+			cold.CloseDocument(uri)
+		}
+		warm.CloseDocument(uri)
+	}
+}
+
+// costTestEngine returns an engine whose store prices proj.ds.items at
+// one TiB.
+func costTestEngine(t *testing.T) (*Engine, *catalog.Store, *DocumentConfig) {
+	t.Helper()
+
+	opts := bqconfig.DefaultLSPOptions()
+	opts.DefaultProject = "proj"
+	opts.DefaultDataset = "ds"
+	store, err := catalog.NewStore(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	store.PutTable(makeMemoSizedTable("items", 100, BytesPerTiB, false))
+	eng, err := NewEngine(store, opts)
+	require.NoError(t, err)
+
+	return eng, store, &DocumentConfig{Store: store, Options: opts}
+}
+
+func TestDocumentCostCurrency(t *testing.T) {
+	t.Parallel()
+
+	const (
+		query = "SELECT id FROM proj.ds.items;\n"
+		euro  = "-- bqlang: cost.currency_symbol = \"€\"\n"
+	)
+	for _, tc := range []struct {
+		name, text, cost string
+	}{
+		{"mixed", query + euro + query, "mixed currencies"},
+		{"all_statements_euro", "-- header\n\n" + euro + query + euro + query, "€12.50"},
+		{"no_directives", query + query, "$12.50"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			eng, _, cfg := costTestEngine(t)
+			const uri = "untitled:currency.sql"
+			require.NoError(t, eng.OpenDocument(uri, tc.text, 1, cfg))
+			got, err := eng.DocumentCost(t.Context(), uri)
+			require.NoError(t, err)
+			require.Len(t, got.Statements, 2)
+			assert.Equal(t, tc.cost, got.FormattedCost)
+			assert.Contains(t, got.Summary, tc.cost)
+			assert.InDelta(t, got.Statements[0].EstimatedCostUSD+got.Statements[1].EstimatedCostUSD, got.TotalEstimatedCostUSD, 1e-10)
+		})
+	}
+}
+
+func TestScriptDryRunUsesFirstStatementCost(t *testing.T) {
+	t.Parallel()
+
+	eng, store, cfg := costTestEngine(t)
+	const uri = "untitled:script.sql"
+	const text = "-- header\n\n-- bqlang: cost.price_per_tib = 12.5, cost.warn_above = \"1 GB\"\n" +
+		"DECLARE x INT64 DEFAULT 1;\nSELECT x FROM proj.ds.items;\n"
+	require.NoError(t, eng.OpenDocument(uri, text, 1, cfg))
+	_, snap, err := eng.ensureSnapshot(uri)
+	require.NoError(t, err)
+	require.True(t, isScriptDocument(snap))
+	scriptSQL, ok := wholeScriptDryRunSQL(snap)
+	require.True(t, ok)
+	store.PutDryRun("proj", "ds", scriptSQL, &catalog.DryRunResult{
+		TotalBytesProcessed: BytesPerTiB, TotalBytesBilled: BytesPerTiB, Accuracy: "PRECISE", StatementType: "SCRIPT",
+	})
+
+	got, err := eng.DocumentCost(t.Context(), uri)
+	require.NoError(t, err)
+	require.Len(t, got.Statements, 1)
+	est := got.Statements[0]
+	assert.Equal(t, CostSourceDryRun, est.Source)
+	assert.InDelta(t, 12.5, est.EstimatedCostUSD, 1e-10)
+	assert.True(t, est.ExceedsThreshold)
+	assert.True(t, got.ExceedsThreshold)
+	assert.InDelta(t, 12.5, got.TotalEstimatedCostUSD, 1e-10)
+}

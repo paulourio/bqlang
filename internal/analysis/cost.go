@@ -890,22 +890,17 @@ func effectiveCurrencySymbol(opts *bqconfig.LSPOptions) string {
 }
 
 type docCostPass struct {
-	snap             *DocumentSnapshot
-	cache            *stmtCostCache
-	store            *catalog.Store
-	storeCostGen     uint64
-	dryRunVer        catalog.DryRunVersion
-	billingProject   string
-	storeDefaultDS   string
-	defProj          string
-	defDS            string
-	currencySymbol   string
-	price            float64
-	priceBits        uint64
-	thresholdBytes   int64
-	thresholdUSDBits uint64
-	apiEnabled       bool
-	isScript         bool
+	snap           *DocumentSnapshot
+	cache          *stmtCostCache
+	store          *catalog.Store
+	storeCostGen   uint64
+	dryRunVer      catalog.DryRunVersion
+	billingProject string
+	storeDefaultDS string
+	defProj        string
+	defDS          string
+	apiEnabled     bool
+	isScript       bool
 }
 
 type docDryRunAccum struct {
@@ -941,44 +936,36 @@ func newDocCostPass(
 	cache *stmtCostCache,
 	storeCostGen uint64,
 	dryRunVer catalog.DryRunVersion,
-	price float64,
-	currencySymbol string,
 ) docCostPass {
 	p := docCostPass{
-		snap:           snap,
-		cache:          cache,
-		store:          snap.Store,
-		storeCostGen:   storeCostGen,
-		dryRunVer:      dryRunVer,
-		currencySymbol: currencySymbol,
-		price:          price,
-		priceBits:      math.Float64bits(price),
-		apiEnabled:     snap.Options != nil && snap.Options.BigQueryAPIEnabled,
-		isScript:       isScriptDocument(snap),
+		snap:         snap,
+		cache:        cache,
+		store:        snap.Store,
+		storeCostGen: storeCostGen,
+		dryRunVer:    dryRunVer,
+		apiEnabled:   snap.Options != nil && snap.Options.BigQueryAPIEnabled,
+		isScript:     isScriptDocument(snap),
 	}
 	if p.store != nil {
 		p.billingProject = p.store.EffectiveBillingProject()
 		p.storeDefaultDS = p.store.DefaultDataset()
 	}
 	p.defProj, p.defDS = storeDefaultProjectDataset(snap)
-	if snap.Options != nil {
-		p.thresholdBytes = snap.Options.CostWarningThresholdBytes
-		p.thresholdUSDBits = math.Float64bits(snap.Options.CostWarningThresholdUSD)
-	}
 
 	return p
 }
 
-func (p *docCostPass) evalStatement(st *AnalyzedStatement) cachedStmtCost {
+func (p *docCostPass) evalStatement(i int, st *AnalyzedStatement) cachedStmtCost {
+	opts := statementCostOptions(p.snap, i)
+	price := effectivePricePerTiB(opts)
 	if p.cache == nil {
-		return computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, p.price, p.dryRunVer)
+		return computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, opts, price, p.dryRunVer)
 	}
 
 	key := buildStmtCostKey(
 		st, st.OverlayDigest, p.store, p.storeCostGen,
 		p.billingProject, p.defProj, p.defDS, p.storeDefaultDS,
-		p.currencySymbol,
-		p.priceBits, p.thresholdBytes, p.thresholdUSDBits, p.apiEnabled,
+		opts, price, p.apiEnabled,
 	)
 	if cached, ok := p.cache.lookup(key); ok &&
 		(!cached.hasDryRunState || cached.dryRunVer.Unchanged(p.dryRunVer)) &&
@@ -986,7 +973,7 @@ func (p *docCostPass) evalStatement(st *AnalyzedStatement) cachedStmtCost {
 		return cached
 	}
 
-	entry := computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, p.price, p.dryRunVer)
+	entry := computeStatementCostEntry(p.snap, st, p.billingProject, p.storeDefaultDS, p.defProj, p.defDS, opts, price, p.dryRunVer)
 	entry.approxBytes = approxStmtCostEntryBytes(key, entry)
 	p.cache.put(key, entry)
 
@@ -1003,7 +990,7 @@ func (p *docCostPass) evalStatements(summary *DocumentCostSummary) docDryRunAccu
 	var accum docDryRunAccum
 
 	for i, st := range p.snap.Statements {
-		entry := p.evalStatement(st)
+		entry := p.evalStatement(i, st)
 		if entry.est.Accuracy == accuracyPartial {
 			summary.Partial = true
 			if !entry.hasEstimate {
@@ -1046,10 +1033,8 @@ func computeDocumentCostWithCache(
 		return summary
 	}
 
-	price := effectivePricePerTiB(snap.Options)
-	currencySymbol := effectiveCurrencySymbol(snap.Options)
 	localErrors := collectLocalSQLErrors(snap)
-	pass := newDocCostPass(snap, cache, storeCostGen, dryRunVer, price, currencySymbol)
+	pass := newDocCostPass(snap, cache, storeCostGen, dryRunVer)
 	apiActive := pass.apiEnabled && pass.store != nil
 
 	var (
@@ -1061,10 +1046,10 @@ func computeDocumentCostWithCache(
 			scriptEst StatementCostEstimate
 			hit       bool
 		)
-		scriptEst, scriptLookup, hasScriptSQL, hit = tryScriptDryRunEstimate(snap, pass.billingProject, pass.storeDefaultDS, price)
+		scriptEst, scriptLookup, hasScriptSQL, hit = tryScriptDryRunEstimate(snap, pass.billingProject, pass.storeDefaultDS)
 		if hit {
 			summary.Statements = []StatementCostEstimate{scriptEst}
-			finalizeDocumentSummary(summary, price, currencySymbol)
+			finalizeDocumentSummary(summary, snap)
 			applyScriptDocumentCostStatus(summary, localErrors, apiActive, pass.billingProject, hasScriptSQL, scriptLookup)
 
 			return summary
@@ -1072,7 +1057,7 @@ func computeDocumentCostWithCache(
 	}
 
 	accum := pass.evalStatements(summary)
-	finalizeDocumentSummary(summary, price, currencySymbol)
+	finalizeDocumentSummary(summary, snap)
 	if pass.isScript {
 		applyScriptDocumentCostStatus(summary, localErrors, apiActive, pass.billingProject, hasScriptSQL, scriptLookup)
 	} else {
@@ -1087,11 +1072,8 @@ func buildStmtCostKey(
 	overlayDigest [32]byte,
 	store *catalog.Store,
 	storeCostGen uint64,
-	billingProject, defProj, defDS, storeDefaultDS, currencySymbol string,
-	priceBits uint64,
-	thresholdBytes int64,
-	thresholdUSDBits uint64,
-	apiEnabled bool,
+	billingProject, defProj, defDS, storeDefaultDS string,
+	opts *bqconfig.LSPOptions, price float64, apiEnabled bool,
 ) stmtCostKey {
 	stmtHash := st.Hash
 	if stmtHash == ([32]byte{}) && st.SQL != "" {
@@ -1118,6 +1100,12 @@ func buildStmtCostKey(
 		flags |= stmtCostFlagHasASTTableRefs
 	}
 
+	var thresholdBytes int64
+	var thresholdUSDBits uint64
+	if opts != nil {
+		thresholdBytes = opts.CostWarningThresholdBytes
+		thresholdUSDBits = math.Float64bits(opts.CostWarningThresholdUSD)
+	}
 	return stmtCostKey{
 		stmtHash:         stmtHash,
 		overlayDigest:    overlayDigest,
@@ -1127,8 +1115,8 @@ func buildStmtCostKey(
 		defaultProject:   defProj,
 		defaultDataset:   defDS,
 		dryRunDataset:    storeDefaultDS,
-		currencySymbol:   currencySymbol,
-		priceBits:        priceBits,
+		currencySymbol:   effectiveCurrencySymbol(opts),
+		priceBits:        math.Float64bits(price),
 		thresholdBytes:   thresholdBytes,
 		thresholdUSDBits: thresholdUSDBits,
 		flags:            flags,
@@ -1151,6 +1139,7 @@ func computeStatementCostEntry(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	billingProject, storeDefaultDS, defProj, defDS string,
+	stmtOpts *bqconfig.LSPOptions,
 	price float64,
 	dryRunVer catalog.DryRunVersion,
 ) cachedStmtCost {
@@ -1178,7 +1167,7 @@ func computeStatementCostEntry(
 		}
 
 		if lookup.Result != nil {
-			entry.est = buildDryRunStatementEstimateValues(snap.Options, lookup.Result, price, false)
+			entry.est = buildDryRunStatementEstimateValues(stmtOpts, lookup.Result, price, false)
 			entry.hasEstimate = true
 
 			return entry
@@ -1189,7 +1178,7 @@ func computeStatementCostEntry(
 		}
 	}
 
-	entry.est, entry.hasEstimate = buildOfflineStatementEstimateValues(snap, st, defProj, defDS, price)
+	entry.est, entry.hasEstimate = buildOfflineStatementEstimateValues(snap, st, defProj, defDS, stmtOpts, price)
 
 	return entry
 }
@@ -1359,7 +1348,6 @@ func applyDocumentCostStatusWithDryRun(
 func tryScriptDryRunEstimate(
 	snap *DocumentSnapshot,
 	billingProject, storeDefaultDS string,
-	price float64,
 ) (StatementCostEstimate, catalog.DryRunLookup, bool, bool) {
 	if snap.Store == nil {
 		return StatementCostEstimate{}, catalog.DryRunLookup{}, false, false
@@ -1379,8 +1367,11 @@ func tryScriptDryRunEstimate(
 		return StatementCostEstimate{}, lookup, true, false
 	}
 
+	// The script is priced and checked with the first statement's cost
+	// settings, its own directives included.
 	firstStmt := snap.Statements[0]
-	est := buildDryRunStatementEstimateValues(snap.Options, lookup.Result, price, true)
+	opts := statementCostOptions(snap, 0)
+	est := buildDryRunStatementEstimateValues(opts, lookup.Result, effectivePricePerTiB(opts), true)
 	est.Index = 0
 	est.Range, est.HeaderRange = statementRanges(snap, firstStmt)
 
@@ -1424,6 +1415,7 @@ func buildOfflineStatementEstimateValues(
 	snap *DocumentSnapshot,
 	st *AnalyzedStatement,
 	defProj, defDS string,
+	stmtOpts *bqconfig.LSPOptions,
 	price float64,
 ) (StatementCostEstimate, bool) {
 	if st == nil {
@@ -1461,13 +1453,7 @@ func buildOfflineStatementEstimateValues(
 		accuracy = accuracyPartial
 	}
 
-	stmtOpts := statementCostOptions(snap, statementIndexOf(snap, st))
-	stmtPrice := effectivePricePerTiB(stmtOpts)
-	if stmtPrice <= 0 {
-		stmtPrice = price
-	}
-
-	usd := EstimateCostUSD(totalBytes, stmtPrice)
+	usd := EstimateCostUSD(totalBytes, price)
 	exceeds, reason := checkCostThreshold(stmtOpts, totalBytes, usd)
 
 	est := StatementCostEstimate{
@@ -1589,7 +1575,30 @@ func collectOfflineTablesForStmt(snap *DocumentSnapshot, st *AnalyzedStatement, 
 	return out
 }
 
-func finalizeDocumentSummary(summary *DocumentCostSummary, price float64, currencySymbol string) {
+// mixedCurrencies is the document cost shown when statements use different
+// cost.currency_symbol values, since their sum has no single currency.
+const mixedCurrencies = "mixed currencies"
+
+// documentCurrency returns the currency symbol shared by the priced
+// statements, the file's when none is priced, and mixed=true when they differ.
+func documentCurrency(snap *DocumentSnapshot, ests []StatementCostEstimate) (symbol string, mixed bool) {
+	for i, est := range ests {
+		sym := effectiveCurrencySymbol(statementCostOptions(snap, est.Index))
+		if i == 0 {
+			symbol = sym
+		} else if sym != symbol {
+			return "", true
+		}
+	}
+
+	if len(ests) == 0 {
+		symbol = effectiveCurrencySymbol(snap.Options)
+	}
+
+	return symbol, false
+}
+
+func finalizeDocumentSummary(summary *DocumentCostSummary, snap *DocumentSnapshot) {
 	if len(summary.Statements) == 0 {
 		return
 	}
@@ -1598,6 +1607,7 @@ func finalizeDocumentSummary(summary *DocumentCostSummary, price float64, curren
 	for _, st := range summary.Statements {
 		summary.TotalBytesProcessed += st.BytesProcessed
 		summary.TotalBytesBilled += st.BytesBilled
+		summary.TotalEstimatedCostUSD += st.EstimatedCostUSD
 		if st.ExceedsThreshold {
 			summary.ExceedsThreshold = true
 		}
@@ -1606,9 +1616,12 @@ func finalizeDocumentSummary(summary *DocumentCostSummary, price float64, curren
 		}
 	}
 
-	summary.TotalEstimatedCostUSD = EstimateCostUSD(summary.TotalBytesBilled, price)
 	summary.FormattedBytes = FormatBytes(summary.TotalBytesProcessed)
-	summary.FormattedCost = FormatCost(summary.TotalEstimatedCostUSD, currencySymbol)
+	if symbol, mixed := documentCurrency(snap, summary.Statements); mixed {
+		summary.FormattedCost = mixedCurrencies
+	} else {
+		summary.FormattedCost = FormatCost(summary.TotalEstimatedCostUSD, symbol)
+	}
 
 	if allDryRun {
 		summary.Source = CostSourceDryRun
